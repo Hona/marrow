@@ -2067,6 +2067,14 @@ priv fn mrhi_stage_and_drain_resources(mut b: HostBridge) needs { sys.SysC } {
     }
     b.pending_mesh_tex_binds.clear()
     mrhi_drain_uploads(mut b)
+    if b.gpu_stream.pending_terrain_clear_all || b.gpu_stream.pending_terrain_syncs.len() > 0u64 {
+        if mrhi_has_client_ring(b) {
+            let _tb: u64 = rt_flush_pending_terrain_bindings(mut b)
+        } else {
+            b.gpu_stream.pending_terrain_clear_all = false
+            b.gpu_stream.pending_terrain_syncs.clear()
+        }
+    }
 }
 
 /// Drains queued GPU resource deletes, creates, and streaming texture/UBO writes onto `clientCmd`

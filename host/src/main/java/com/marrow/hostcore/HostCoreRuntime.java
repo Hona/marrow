@@ -5147,6 +5147,62 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Returns all mod IDs declared in {@code SECT_MOD_TABLE} across currently mounted (or, when
+     * unbound, discovered) {@code .clot} slots in deterministic slot and topological pack order,
+     * deduplicated on first occurrence.
+     */
+    public synchronized List<String> mountedModIdsInOrder() {
+        Path[] src = backend.isBound() ? mountedClots : discoveredClots;
+        java.util.LinkedHashSet<String> ordered = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < MAX_CLOT_SLOTS; i++) {
+            Path path = src[i];
+            if (path == null) {
+                continue;
+            }
+            ordered.addAll(readClotModIds(path));
+        }
+        return ordered.isEmpty() ? List.of() : List.copyOf(ordered);
+    }
+
+    /**
+     * Reads every mod ID in {@code clotPath}'s {@code SECT_MOD_TABLE} (section {@code 0}) in
+     * stored topological order without hashing the full image. Returns an empty list if missing
+     * or malformed.
+     */
+    public static List<String> readClotModIds(Path clotPath) {
+        if (clotPath == null) {
+            return List.of();
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+            byte[] hdr = ClotReader.readAndVerifyHeader(raf, false);
+            ClotReader.SectionBound arena = ClotReader.sectionBound(hdr, SECT_DATA_ARENA);
+            ClotReader.SectionBound mt = ClotReader.sectionBound(hdr, 0);
+            if (arena == null || mt == null || mt.elemCount <= 0L || mt.elemCount > MAX_CLOT_SLOTS
+                || mt.elemCount * 32L != mt.byteLen) {
+                return List.of();
+            }
+            int count = (int) mt.elemCount;
+            byte[] table = ClotReader.readFullyAt(raf, mt.offset, count * 32);
+            List<String> out = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                int base = i * 32;
+                long idOff = Integer.toUnsignedLong(Xxh64.le32(table, base));
+                int idLen = (table[base + 4] & 0xFF) | ((table[base + 5] & 0xFF) << 8);
+                if (idLen > 0 && idLen <= 64 && idOff <= arena.byteLen && idLen <= arena.byteLen - idOff) {
+                    byte[] idBytes = ClotReader.readFullyAt(raf, arena.offset + idOff, idLen);
+                    String cand = decodeStrictUtf8(idBytes, 0, idBytes.length);
+                    if (cand != null && cand.indexOf('\0') < 0) {
+                        out.add(cand);
+                    }
+                }
+            }
+            return out.isEmpty() ? List.of() : List.copyOf(out);
+        } catch (IOException | IllegalArgumentException e) {
+            return List.of();
+        }
+    }
+
+    /**
      * Returns {@code true} when {@code rel} is a strictly safe, forward-slash-only relative
      * {@code .clot} path confined under {@code <gameDir>/.marrow/dev/}.
      *

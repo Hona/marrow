@@ -17,6 +17,19 @@ pub const GPU_POST_MAX_EXTRA_BINDINGS: u64 = 4u64
 /// Highest `set = 0` descriptor binding index accepted by `Gpu.post_pass_ex` (`u6`).
 pub const GPU_POST_LAST_EXTRA_BINDING: u8 = 6u8
 
+/// Maximum number of mod-local terrain-pass bindings accepted by `Gpu.terrain_set_bindings` (`0..=3`).
+pub const GPU_TERRAIN_MAX_BINDINGS: u64 = 4u64
+/// Highest mod-local terrain-pass binding slot index accepted by `Gpu.terrain_set_bindings` (`3`).
+pub const GPU_TERRAIN_LAST_BINDING: u8 = 3u8
+/// Maximum composed `set = 0` custom terrain-pass bindings across all active mods on Vulkan and Bloodstream v2 (`8`; Metal 3 vanilla `core/terrain` caps at `4` to stay below `VBO_SLOT_BASE = 16`).
+pub const GPU_TERRAIN_MAX_GLOBAL_BINDINGS: u32 = 8u32
+/// Maximum concurrent mod slots holding non-empty retained terrain-pass bindings (`32`).
+pub const GPU_TERRAIN_MAX_MODS: u32 = 32u32
+/// Encoded fixed header byte length of a `Gpu.terrain_set_bindings` request (`4` bytes: `count: u8, pad: [u8; 3]`).
+pub const TERRAIN_BINDINGS_HDR_WIRE_BYTES: u64 = 4u64
+/// Maximum encoded byte length of a `Gpu.terrain_set_bindings` request (`4 + 4 * 8 = 36` bytes).
+pub const TERRAIN_BINDINGS_MAX_WIRE_BYTES: u64 = 36u64
+
 /// `std140` byte alignment applied to every `Gpu.ubo_create` backing GPU buffer (`16`).
 pub const GPU_UBO_ALIGN_BYTES: u32 = 16u32
 /// Maximum logical byte size accepted by `Gpu.ubo_create` (`64 KiB`, matching Metal's constant-buffer cap).
@@ -48,10 +61,10 @@ pub const GPU_RESOURCE_SHARE_REQ_WIRE_BYTES: u64 = 16u64
 /// Encoded byte length of a `Gpu.resource_lookup` request (`16` bytes: `key: u64, kind: u8, pad: [u8; 7]`).
 pub const GPU_RESOURCE_LOOKUP_REQ_WIRE_BYTES: u64 = 16u64
 
-/// One extra `set = 0` resource binding (`u3..u6`) passed to `Gpu.post_pass_ex`.
+/// One custom resource binding passed to `Gpu.post_pass_ex` (`3..=6`) or `Gpu.terrain_set_bindings` (`0..=3`).
 @derive(Copy, Eq)
 pub struct GpuBinding {
-    /// Descriptor binding index in `set = 0` (`3..=6`, matching `u3..u6`).
+    /// Binding index: `3..=6` (`set = 0`, `u3..u6`) for `Gpu.post_pass_ex`, or mod-local slot `0..=3` for `Gpu.terrain_set_bindings`.
     pub binding: u8
     /// Resource kind: `GPU_BIND_TEXTURE` (`1`) or `GPU_BIND_UBO` (`2`), or `GPU_BIND_NONE` (`0`) in empty array slots.
     pub kind: u8
@@ -67,20 +80,20 @@ pub fn gpu_bind_none() -> GpuBinding {
     GpuBinding { binding: 0u8, kind: GPU_BIND_NONE, flags: 0u16, handle: 0u32 }
 }
 
-/// Returns a 4-element array of empty `GpuBinding` placeholders covering `u3..u6`.
+/// Returns a 4-element array of empty `GpuBinding` placeholders.
 @budget(max_heap_allocs: 0)
 pub fn gpu_bindings_empty() -> [GpuBinding; 4] {
     let z: GpuBinding = gpu_bind_none()
     [z, z, z, z]
 }
 
-/// Constructs a `GpuBinding` attaching 2D RGBA8 texture `tex_id` to `set = 0, binding = binding` (`3..=6`).
+/// Constructs a `GpuBinding` attaching 2D RGBA8 texture `tex_id` to `binding` (`3..=6` for `post_pass_ex`, `0..=3` for `terrain_set_bindings`).
 @budget(max_heap_allocs: 0)
 pub fn gpu_bind_texture(binding: u8, tex_id: u32) -> GpuBinding {
     GpuBinding { binding: binding, kind: GPU_BIND_TEXTURE, flags: 0u16, handle: tex_id }
 }
 
-/// Constructs a `GpuBinding` attaching uniform buffer `ubo_id` to `set = 0, binding = binding` (`3..=6`).
+/// Constructs a `GpuBinding` attaching uniform buffer `ubo_id` to `binding` (`3..=6` for `post_pass_ex`, `0..=3` for `terrain_set_bindings`).
 @budget(max_heap_allocs: 0)
 pub fn gpu_bind_ubo(binding: u8, ubo_id: u32) -> GpuBinding {
     GpuBinding { binding: binding, kind: GPU_BIND_UBO, flags: 0u16, handle: ubo_id }
@@ -314,6 +327,95 @@ pub fn decode_gpu_binding(src: [u8]) -> Option<GpuBinding> {
     })
 }
 
+/// Validates and packs up to `GPU_TERRAIN_MAX_BINDINGS` (`4`) mod-local terrain-pass bindings
+/// (`binding` in `0..=3`, no duplicates, `flags == 0`, valid kind and non-zero handle) into
+/// `(layout, slots)` where `layout` packs 2 bits per local slot (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_terrain_bindings_pack(bindings: [GpuBinding]) -> Option<(u8, [GpuBinding; 4])> {
+    if bindings.len() > GPU_TERRAIN_MAX_BINDINGS {
+        return .None
+    }
+    let slots: [GpuBinding; 4] = gpu_bindings_empty()
+    let layout: u8 = 0u8
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let b: GpuBinding = bindings[i]
+        if b.binding > GPU_TERRAIN_LAST_BINDING {
+            return .None
+        }
+        if !gpu_bind_kind_valid(b.kind) || b.flags != 0u16 {
+            return .None
+        }
+        if b.handle == 0u32 || b.handle > GPU_STREAM_MAX_HANDLE {
+            return .None
+        }
+        let si: u64 = b.binding.to_u64()
+        if slots[si].kind != GPU_BIND_NONE {
+            return .None
+        }
+        slots[si] = b
+        let shift: u8 = b.binding * 2u8
+        layout = layout | ((b.kind & 3u8) << shift)
+        i += 1u64
+    }
+    .Some((layout, slots))
+}
+
+/// Encodes a `Gpu.terrain_set_bindings` request into `out` without allocating.
+/// Returns the encoded byte length (`4..=36`), or `0` when `bindings.len() > 4` or `out` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_terrain_bindings_req(mut out: [u8], bindings: [GpuBinding]) -> u64 {
+    let n: u64 = bindings.len()
+    if n > GPU_TERRAIN_MAX_BINDINGS {
+        return 0u64
+    }
+    let total: u64 = TERRAIN_BINDINGS_HDR_WIRE_BYTES + n * GPU_BINDING_WIRE_BYTES
+    if out.len() < total {
+        return 0u64
+    }
+    out[0u64] = n.to_u8()
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = TERRAIN_BINDINGS_HDR_WIRE_BYTES + i * GPU_BINDING_WIRE_BYTES
+        let _ok: bool = encode_gpu_binding(mut out[off..(off + GPU_BINDING_WIRE_BYTES)], bindings[i])
+        i += 1u64
+    }
+    total
+}
+
+/// Validates framing and decodes a `Gpu.terrain_set_bindings` request into `(count, bindings)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn decode_terrain_bindings_req(src: [u8]) -> Option<(u8, [GpuBinding; 4])> {
+    if src.len() < TERRAIN_BINDINGS_HDR_WIRE_BYTES {
+        return .None
+    }
+    let count: u8 = src[0u64]
+    if src[1u64] != 0u8 || src[2u64] != 0u8 || src[3u64] != 0u8 {
+        return .None
+    }
+    let n: u64 = count.to_u64()
+    if n > GPU_TERRAIN_MAX_BINDINGS {
+        return .None
+    }
+    if src.len() != TERRAIN_BINDINGS_HDR_WIRE_BYTES + n * GPU_BINDING_WIRE_BYTES {
+        return .None
+    }
+    let out: [GpuBinding; 4] = gpu_bindings_empty()
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = TERRAIN_BINDINGS_HDR_WIRE_BYTES + i * GPU_BINDING_WIRE_BYTES
+        let .Some(b) = decode_gpu_binding(src[off..(off + GPU_BINDING_WIRE_BYTES)]) else {
+            return .None
+        }
+        out[i] = b
+        i += 1u64
+    }
+    .Some((count, out))
+}
+
 /// Decoded fixed header and binding table of a `Gpu.post_pass_ex` wire request.
 @derive(Copy, Eq)
 pub struct PostPassExHdr {
@@ -519,7 +621,20 @@ pub struct SimGpuSharedResource {
     pub handle: u32
 }
 
-/// Shared ownership, UBO, and read-only cross-mod resource-sharing state stored on `SimState`.
+/// Retained custom terrain-pass bindings (`0..=3`) owned by a single mod slot.
+@derive(Copy, Eq)
+pub struct SimTerrainBindingSet {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// `xxh64(mod_id, 0)` used to match `assets/<mod_id>/shaders/terrain_hook.{vsh,fsh}` on the host (`0` when unnamed in `SimHost`).
+    pub mod_key: u64
+    /// Packed 2-bit-per-slot binding kind layout for local slots `0..=3`.
+    pub layout: u8
+    /// Mod-local terrain binding slots `0..=3` (`GPU_BIND_NONE` when unbound).
+    pub slots: [GpuBinding; 4]
+}
+
+/// Shared ownership, UBO, terrain-binding, and read-only cross-mod resource-sharing state stored on `SimState`.
 pub struct SimGpuStreamState {
     /// Owning mod slot per live custom RGBA8 texture handle created via `Gpu.texture_upload_rgba8`.
     pub tex_owners: Map<u32, u32>
@@ -529,6 +644,8 @@ pub struct SimGpuStreamState {
     pub ubos: Vec<SimGpuUbo>
     /// Published read-only cross-mod GPU resources (bounded by `GPU_SHARED_MAX_LIVE`).
     pub shared: Vec<SimGpuSharedResource>
+    /// Retained non-empty per-mod terrain-pass binding sets (bounded by `GPU_TERRAIN_MAX_MODS`).
+    pub terrain_bindings: Vec<SimTerrainBindingSet>
     /// Total accepted `Gpu.texture_write_rgba8` calls (for deterministic `SimHost` inspection).
     pub tex_write_count: u64
 }
@@ -540,16 +657,18 @@ pub fn SimGpuStreamState.new() -> SimGpuStreamState {
         next_ubo_id: 1u32,
         ubos: Vec.new<SimGpuUbo>(),
         shared: Vec.new<SimGpuSharedResource>(),
+        terrain_bindings: Vec.new<SimTerrainBindingSet>(),
         tex_write_count: 0u64,
     }
 }
 
-/// Clears all tracked texture owners, UBOs, and shared resource entries.
+/// Clears all tracked texture owners, UBOs, terrain bindings, and shared resource entries.
 pub fn SimGpuStreamState.clear(mut s: SimGpuStreamState) {
     s.tex_owners.clear()
     s.next_ubo_id = 1u32
     s.ubos.clear()
     s.shared.clear()
+    s.terrain_bindings.clear()
     s.tex_write_count = 0u64
 }
 
@@ -822,6 +941,7 @@ pub fn sim_gpu_resource_share(mut sim: SimState, caller_slot: u32, key: u64, kin
                     sim.gpu_stream.shared[i] = sim.gpu_stream.shared[last]
                 }
                 try { let _ = sim.gpu_stream.shared.pop()? } catch { std.NotFound { .. } => () }
+                let _pruned: u32 = sim_gpu_prune_unshared_terrain_bindings(mut sim, e.kind, e.handle)
                 return true
             }
             i += 1u64
@@ -849,11 +969,16 @@ pub fn sim_gpu_resource_share(mut sim: SimState, caller_slot: u32, key: u64, kin
             if sim.gpu_stream.shared[i].owner_slot != caller_slot {
                 return false
             }
+            let prev_kind: u8 = sim.gpu_stream.shared[i].kind
+            let prev_handle: u32 = sim.gpu_stream.shared[i].handle
             sim.gpu_stream.shared[i] = SimGpuSharedResource {
                 key: key,
                 owner_slot: caller_slot,
                 kind: kind,
                 handle: handle,
+            }
+            if prev_kind != kind || prev_handle != handle {
+                let _pruned: u32 = sim_gpu_prune_unshared_terrain_bindings(mut sim, prev_kind, prev_handle)
             }
             return true
         }
@@ -1007,16 +1132,285 @@ pub fn sim_gpu_shared_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64
     })
 }
 
-/// Frees all UBOs, shared GPU resources, and queued post passes owned by `owner_slot` on `SimHost`
-/// (mirroring runtime mod unload/reload/quarantine cleanup). Returns the number of freed UBOs.
+@budget(max_heap_allocs: 0)
+priv fn gpu_terrain_recompute_layout(slots: [GpuBinding; 4]) -> u8 {
+    let layout: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let k: u8 = slots[i].kind
+        if k != GPU_BIND_NONE {
+            layout = layout | ((k & 3u8) << (i.to_u8() * 2u8))
+        }
+        i += 1u64
+    }
+    layout
+}
+
+/// Returns the retained terrain-pass binding set for `owner_slot`, or `.None` when empty.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.terrain_bindings_for_owner(s: SimGpuStreamState, owner_slot: u32) -> Option<SimTerrainBindingSet> {
+    let i: u64 = 0u64
+    while i < s.terrain_bindings.len() {
+        if s.terrain_bindings[i].owner_slot == owner_slot {
+            return .Some(s.terrain_bindings[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Removes `owner_slot`'s retained terrain-pass binding set, returning the removed entry's `mod_key` if present.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.clear_terrain_bindings_for_owner(mut s: SimGpuStreamState, owner_slot: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.terrain_bindings.len() {
+        if s.terrain_bindings[i].owner_slot == owner_slot {
+            let mk: u64 = s.terrain_bindings[i].mod_key
+            let last: u64 = s.terrain_bindings.len() - 1u64
+            if i != last {
+                s.terrain_bindings[i] = s.terrain_bindings[last]
+            }
+            try { let _ = s.terrain_bindings.pop()? } catch { std.NotFound { .. } => () }
+            return .Some(mk)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clears every retained terrain-pass binding slot referencing `(kind, handle)` across all mods.
+/// Records each affected `(owner_slot, mod_key)` into `affected` (up to `affected.len()`) and returns
+/// the number of modified mod sets.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.drop_terrain_bindings_for_resource(
+    mut s: SimGpuStreamState,
+    kind: u8,
+    handle: u32,
+    mut affected: [(u32, u64)],
+) -> u32 {
+    if handle == 0u32 || !gpu_bind_kind_valid(kind) {
+        return 0u32
+    }
+    let changed_mods: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.terrain_bindings.len() {
+        let entry: SimTerrainBindingSet = s.terrain_bindings[i]
+        let hit: bool = false
+        let si: u64 = 0u64
+        while si < 4u64 {
+            if entry.slots[si].kind == kind && entry.slots[si].handle == handle {
+                entry.slots[si] = gpu_bind_none()
+                hit = true
+            }
+            si += 1u64
+        }
+        if hit {
+            let ai: u64 = changed_mods.to_u64()
+            if ai < affected.len() {
+                affected[ai] = (entry.owner_slot, entry.mod_key)
+            }
+            changed_mods += 1u32
+            entry.layout = gpu_terrain_recompute_layout(entry.slots)
+            if entry.layout == 0u8 {
+                let last: u64 = s.terrain_bindings.len() - 1u64
+                if i != last {
+                    s.terrain_bindings[i] = s.terrain_bindings[last]
+                }
+                try { let _ = s.terrain_bindings.pop()? } catch { std.NotFound { .. } => () }
+            } else {
+                s.terrain_bindings[i] = entry
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    changed_mods
+}
+
+/// Clears retained terrain-pass bindings on non-owning mods that reference `(kind, handle)` once it
+/// is no longer published via `Gpu.resource_share`. Returns the number of modified mod sets.
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_prune_unshared_terrain_bindings(mut sim: SimState, kind: u8, handle: u32) -> u32 {
+    let sink: [(u32, u64); 0] = []
+    sim_gpu_prune_unshared_terrain_bindings_into(mut sim, kind, handle, mut sink)
+}
+
+/// Clears retained terrain-pass bindings on mods that can no longer bind `(kind, handle)` (for
+/// example after `Gpu.resource_share` unpublishes or replaces a key), recording affected
+/// `(owner_slot, mod_key)` pairs into `affected`.
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_prune_unshared_terrain_bindings_into(
+    mut sim: SimState,
+    kind: u8,
+    handle: u32,
+    mut affected: [(u32, u64)],
+) -> u32 {
+    if handle == 0u32 || !gpu_bind_kind_valid(kind) {
+        return 0u32
+    }
+    if sim.gpu_stream.is_shared(kind, handle) {
+        return 0u32
+    }
+    let changed_mods: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sim.gpu_stream.terrain_bindings.len() {
+        let entry: SimTerrainBindingSet = sim.gpu_stream.terrain_bindings[i]
+        let hit: bool = false
+        let si: u64 = 0u64
+        while si < 4u64 {
+            if entry.slots[si].kind == kind && entry.slots[si].handle == handle
+                && !sim_gpu_can_bind(sim, entry.owner_slot, kind, handle)
+            {
+                entry.slots[si] = gpu_bind_none()
+                hit = true
+            }
+            si += 1u64
+        }
+        if hit {
+            let ai: u64 = changed_mods.to_u64()
+            if ai < affected.len() {
+                affected[ai] = (entry.owner_slot, entry.mod_key)
+            }
+            changed_mods += 1u32
+            entry.layout = gpu_terrain_recompute_layout(entry.slots)
+            if entry.layout == 0u8 {
+                let last: u64 = sim.gpu_stream.terrain_bindings.len() - 1u64
+                if i != last {
+                    sim.gpu_stream.terrain_bindings[i] = sim.gpu_stream.terrain_bindings[last]
+                }
+                try { let _ = sim.gpu_stream.terrain_bindings.pop()? } catch { std.NotFound { .. } => () }
+            } else {
+                sim.gpu_stream.terrain_bindings[i] = entry
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    changed_mods
+}
+
+/// Clears any retained terrain-pass binding slot across all mods that is no longer readable via
+/// `sim_gpu_can_bind`, recording affected `(owner_slot, mod_key)` pairs into `affected`.
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_prune_all_invalid_terrain_bindings(
+    mut sim: SimState,
+    mut affected: [(u32, u64)],
+) -> u32 {
+    let changed_mods: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sim.gpu_stream.terrain_bindings.len() {
+        let entry: SimTerrainBindingSet = sim.gpu_stream.terrain_bindings[i]
+        let hit: bool = false
+        let si: u64 = 0u64
+        while si < 4u64 {
+            let b: GpuBinding = entry.slots[si]
+            if b.kind != GPU_BIND_NONE && !sim_gpu_can_bind(sim, entry.owner_slot, b.kind, b.handle) {
+                entry.slots[si] = gpu_bind_none()
+                hit = true
+            }
+            si += 1u64
+        }
+        if hit {
+            let ai: u64 = changed_mods.to_u64()
+            if ai < affected.len() {
+                affected[ai] = (entry.owner_slot, entry.mod_key)
+            }
+            changed_mods += 1u32
+            entry.layout = gpu_terrain_recompute_layout(entry.slots)
+            if entry.layout == 0u8 {
+                let last: u64 = sim.gpu_stream.terrain_bindings.len() - 1u64
+                if i != last {
+                    sim.gpu_stream.terrain_bindings[i] = sim.gpu_stream.terrain_bindings[last]
+                }
+                try { let _ = sim.gpu_stream.terrain_bindings.pop()? } catch { std.NotFound { .. } => () }
+            } else {
+                sim.gpu_stream.terrain_bindings[i] = entry
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    changed_mods
+}
+
+/// Atomically validates and replaces `caller_slot`'s retained terrain-pass bindings (`0..=3`).
+/// Returns `false` and leaves prior bindings untouched on any invalid slot, duplicate, dead/unowned
+/// handle, or `GPU_TERRAIN_MAX_MODS` overflow.
+pub fn sim_gpu_terrain_set_bindings(
+    mut sim: SimState,
+    caller_slot: u32,
+    mod_key: u64,
+    bindings: [GpuBinding],
+) -> bool {
+    let .Some((layout, slots)) = gpu_terrain_bindings_pack(bindings) else {
+        return false
+    }
+    if layout == 0u8 {
+        let _prev: Option<u64> = SimGpuStreamState.clear_terrain_bindings_for_owner(mut sim.gpu_stream, caller_slot)
+        return true
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if slots[i].kind != GPU_BIND_NONE {
+            if !sim_gpu_can_bind(sim, caller_slot, slots[i].kind, slots[i].handle) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sim.gpu_stream.terrain_bindings.len() {
+        if sim.gpu_stream.terrain_bindings[j].owner_slot == caller_slot {
+            sim.gpu_stream.terrain_bindings[j] = SimTerrainBindingSet {
+                owner_slot: caller_slot,
+                mod_key: mod_key,
+                layout: layout,
+                slots: slots,
+            }
+            return true
+        }
+        j += 1u64
+    }
+    if sim.gpu_stream.terrain_bindings.len() >= GPU_TERRAIN_MAX_MODS.to_u64() {
+        return false
+    }
+    sim.gpu_stream.terrain_bindings.push(SimTerrainBindingSet {
+        owner_slot: caller_slot,
+        mod_key: mod_key,
+        layout: layout,
+        slots: slots,
+    })
+    true
+}
+
+/// Returns `owner_slot`'s retained terrain-pass binding slots (`0..=3`) on `SimHost` (all `GPU_BIND_NONE` when unset).
+pub fn sim_gpu_terrain_bindings(s: std.sync.Shared<std.sync.Mutex<SimState>>, owner_slot: u32) -> [GpuBinding; 4] {
+    std.sync.Shared.with_mutex<SimState, [GpuBinding; 4]>(s, |mut st: SimState| -> [GpuBinding; 4] {
+        match st.gpu_stream.terrain_bindings_for_owner(owner_slot) {
+            .Some(entry) => entry.slots,
+            .None => gpu_bindings_empty(),
+        }
+    })
+}
+
+/// Frees all UBOs, shared GPU resources, terrain bindings, and queued post passes owned by
+/// `owner_slot` on `SimHost` (mirroring runtime mod unload/reload/quarantine cleanup).
+/// Returns the number of freed UBOs.
 pub fn sim_gpu_clear_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, owner_slot: u32) -> u32 {
     std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let _tb: Option<u64> = SimGpuStreamState.clear_terrain_bindings_for_owner(mut st.gpu_stream, owner_slot)
         let freed: Vec<u32> = SimGpuStreamState.take_ubos_for_owner(mut st.gpu_stream, owner_slot)
+        let sink: [(u32, u64); 0] = []
         let i: u64 = 0u64
         while i < freed.len() {
             SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_UBO, freed[i])
+            let _d: u32 = SimGpuStreamState.drop_terrain_bindings_for_resource(mut st.gpu_stream, GPU_BIND_UBO, freed[i], mut sink)
             i += 1u64
         }
+        let _p: u32 = sim_gpu_prune_all_invalid_terrain_bindings(mut st, mut sink)
         SimGpuVfxState.drop_post_passes_for_owner(mut st.vfx, owner_slot)
         freed.len().to_u32()
     })

@@ -125,6 +125,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long FIRST_USER_HANDLE = 16L;
     /** Upper 4-bit mask selecting disjoint user-handle {@code MRHI} namespaces. */
     public static final long NS_MASK = 0xF000_0000L;
+    /** Matches {@code rhi.MRHI_NS_TEXTURE} (user-uploaded RGBA8 2D textures). */
+    public static final long NS_TEXTURE = 0x3000_0000L;
     /** Matches {@code rhi.MRHI_NS_UBO} (3-frame host-ringed mod uniform buffers). */
     public static final long NS_UBO = 0x5000_0000L;
     /** {@code std140} backing byte alignment for {@code Gpu.ubo_create} buffers (matches {@code marrow.GPU_UBO_ALIGN_BYTES}). */
@@ -231,6 +233,17 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_WRITE_TEXTURE_SUBRECT = 12;
     /** {@code CMD_MRHI_RESOURCE} sub-op: bake an item/block icon via vanilla {@code FeatureRenderDispatcher}. */
     public static final int RES_BAKE_ITEM_ICON = 13;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: per-mod (or clear-all) custom terrain-pass bindings ({@code 48} B). */
+    public static final int RES_TERRAIN_BINDINGS = 14;
+    /** Exact byte length of one {@link #RES_TERRAIN_BINDINGS} packet ({@code 16} B header + {@code 4 * 8} B slots). */
+    public static final int TERRAIN_BINDINGS_BYTES = 48;
+    /** {@link #RES_TERRAIN_BINDINGS} flag clearing all mods' retained terrain-pass bindings. */
+    public static final int TERRAIN_BIND_FLAG_CLEAR_ALL = 1;
+    /** Maximum concurrent mods holding non-empty terrain-pass bindings (matches {@code marrow.GPU_TERRAIN_MAX_MODS}). */
+    public static final int MAX_TERRAIN_BINDING_MODS = 32;
+    private static final int TERRAIN_TEX_FLAG_LINEAR = 1;
+    private static final int TERRAIN_TEX_FLAG_REPEAT = 2;
+    private static final int TERRAIN_TEX_FLAG_MASK = TERRAIN_TEX_FLAG_LINEAR | TERRAIN_TEX_FLAG_REPEAT;
     /** {@code CMD_MRHI_RESOURCE} sub-op: 512-byte {@code BSV2} Bloodstream v2 shader state packet. */
     public static final int RES_BLOODSTREAM_STATE = com.marrow.hostcore.BloodstreamStatePacket.SUBOP;
     /** {@code CMD_MRHI_RESOURCE} sub-op: inline {@code BSZN} v1 {@code .bszp} bundle notification packet. */
@@ -344,6 +357,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private GpuSampler linearRepeatSampler;
     private GpuTexture whiteTex;
     private GpuTextureView whiteTexView;
+    private GpuBuffer dummyTerrainUbo;
+    private GpuTexture dummyTerrainTex;
+    private GpuTextureView dummyTerrainTexView;
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<TerrainModBindings> terrainBindings =
+        new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
     private GpuTexture sceneCopyTex;
     private GpuTextureView sceneCopyView;
     private int sceneCopyW;
@@ -607,7 +625,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (prev != null) {
             prev.close();
         }
-        return prevUbo != null || prev != null;
+        if (prevUbo != null || prev != null) {
+            pruneTerrainBindingsForHandle(TerrainShaderHooks.BIND_UBO, handle);
+            return true;
+        }
+        return false;
     }
 
     public void registerTexture(long handle, GpuTexture tex, GpuTextureView view) {
@@ -624,7 +646,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         GpuTexture prevT = textures.remove(handle);
         if (prevV != null) prevV.close();
         if (prevT != null) prevT.close();
-        return prevV != null || prevT != null;
+        if (prevV != null || prevT != null) {
+            pruneTerrainBindingsForHandle(TerrainShaderHooks.BIND_TEXTURE, handle);
+            return true;
+        }
+        return false;
     }
 
     private static boolean isBuiltinRepeatSampler(long handle) {
@@ -1064,6 +1090,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             int recLen = (int) rec.byteSize();
             ByteBuffer bb = rec.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
             int subop = bb.getInt();
+            if (subop == RES_TERRAIN_BINDINGS) {
+                applyTerrainBindingsPacket(bb, recLen);
+                continue;
+            }
             long handle = Integer.toUnsignedLong(bb.getInt());
             if (handle < FIRST_USER_HANDLE) continue;
             try {
@@ -1371,7 +1401,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
      * @return {@code true} if at least one GPU transfer was encoded.
      */
     public boolean flushPendingResources(Minecraft mc, HostCoreRuntime runtime) {
-        if (pendingResources.isEmpty() || mc == null) return false;
+        if (mc == null) return false;
+        if (pendingResources.isEmpty() && !needsTerrainDummies(TerrainShaderHooks.activePlan())) return false;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
@@ -1387,19 +1418,293 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public boolean flushPendingResources(
         GpuDevice device, GpuTextureView color, GpuTextureView depth, HostCoreRuntime runtime
     ) {
-        if (pendingResources.isEmpty() || device == null || color == null) return false;
+        TerrainShaderHooks.Plan thPlan = TerrainShaderHooks.activePlan();
+        boolean needDummies = needsTerrainDummies(thPlan);
+        if ((pendingResources.isEmpty() && !needDummies) || device == null || color == null) return false;
         activeDevice = device;
         mainColorView = color;
         mainDepthView = depth;
         activeIsUi = false;
         try {
-            ensurePipelineFormats(color, depth);
-            return drainResourceCommands(device, device.createCommandEncoder(), runtime);
+            CommandEncoder enc = device.createCommandEncoder();
+            boolean encoded = false;
+            if (!pendingResources.isEmpty()) {
+                ensurePipelineFormats(color, depth);
+                encoded |= drainResourceCommands(device, enc, runtime);
+            }
+            if (needDummies) {
+                encoded |= ensureTerrainDummies(device, enc, thPlan);
+            }
+            return encoded;
         } finally {
             activeDevice = null;
             mainColorView = null;
             mainDepthView = null;
             activeIsUi = false;
+        }
+    }
+
+    private static final class TerrainModBindings {
+        final byte[] kind = new byte[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+        final byte[] texFlags = new byte[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+        final long[] handle = new long[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+
+        boolean isEmpty() {
+            for (int i = 0; i < kind.length; i++) {
+                if (kind[i] != TerrainShaderHooks.BIND_NONE) return false;
+            }
+            return true;
+        }
+    }
+
+    /** Returns the number of mods currently holding non-empty terrain-pass bindings (for tests). */
+    int terrainBindingModCount() {
+        return terrainBindings.size();
+    }
+
+    /** Returns the lazily allocated zeroed fallback terrain UBO, or {@code null} (for tests). */
+    GpuBuffer dummyTerrainUboForTest() {
+        return dummyTerrainUbo;
+    }
+
+    /** Returns the lazily allocated zeroed 1x1 fallback terrain texture view, or {@code null} (for tests). */
+    GpuTextureView dummyTerrainTexViewForTest() {
+        return dummyTerrainTexView;
+    }
+
+    private void applyTerrainBindingsPacket(ByteBuffer bb, int recLen) {
+        if (recLen != TERRAIN_BINDINGS_BYTES) {
+            return;
+        }
+        int flags = bb.getInt();
+        long modKey = bb.getLong();
+        if (flags == TERRAIN_BIND_FLAG_CLEAR_ALL) {
+            terrainBindings.clear();
+            return;
+        }
+        if (flags != 0 || modKey == 0L) {
+            return;
+        }
+        byte[] kinds = new byte[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+        byte[] tflags = new byte[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+        long[] handles = new long[TerrainShaderHooks.MAX_LOCAL_BINDINGS];
+        boolean any = false;
+        for (int s = 0; s < TerrainShaderHooks.MAX_LOCAL_BINDINGS; s++) {
+            int k = Byte.toUnsignedInt(bb.get());
+            int tf = Byte.toUnsignedInt(bb.get());
+            int reserved = Short.toUnsignedInt(bb.getShort());
+            long h = Integer.toUnsignedLong(bb.getInt());
+            if (reserved != 0) {
+                return;
+            }
+            if (k == TerrainShaderHooks.BIND_NONE) {
+                if (h != 0L || tf != 0) return;
+            } else if (k == TerrainShaderHooks.BIND_TEXTURE) {
+                if ((h & NS_MASK) != NS_TEXTURE || (h & ~NS_MASK) == 0L || (tf & ~TERRAIN_TEX_FLAG_MASK) != 0) {
+                    return;
+                }
+                any = true;
+            } else if (k == TerrainShaderHooks.BIND_UBO) {
+                if (!isRingedUboHandle(h) || tf != 0) {
+                    return;
+                }
+                any = true;
+            } else {
+                return;
+            }
+            kinds[s] = (byte) k;
+            tflags[s] = (byte) tf;
+            handles[s] = h;
+        }
+        if (!any) {
+            terrainBindings.remove(modKey);
+            return;
+        }
+        TerrainModBindings entry = terrainBindings.get(modKey);
+        if (entry == null) {
+            if (terrainBindings.size() >= MAX_TERRAIN_BINDING_MODS) {
+                return;
+            }
+            entry = new TerrainModBindings();
+            terrainBindings.put(modKey, entry);
+        }
+        System.arraycopy(kinds, 0, entry.kind, 0, kinds.length);
+        System.arraycopy(tflags, 0, entry.texFlags, 0, tflags.length);
+        System.arraycopy(handles, 0, entry.handle, 0, handles.length);
+    }
+
+    private void pruneTerrainBindingsForHandle(int kind, long handle) {
+        if (terrainBindings.isEmpty()) {
+            return;
+        }
+        var it = terrainBindings.long2ObjectEntrySet().iterator();
+        while (it.hasNext()) {
+            TerrainModBindings entry = it.next().getValue();
+            boolean changed = false;
+            for (int s = 0; s < entry.kind.length; s++) {
+                if (entry.kind[s] == kind && entry.handle[s] == handle) {
+                    entry.kind[s] = TerrainShaderHooks.BIND_NONE;
+                    entry.texFlags[s] = 0;
+                    entry.handle[s] = 0L;
+                    changed = true;
+                }
+            }
+            if (changed && entry.isEmpty()) {
+                it.remove();
+            }
+        }
+    }
+
+    private boolean needsTerrainDummies(TerrainShaderHooks.Plan plan) {
+        if (plan == null || plan.bindings().isEmpty()) {
+            return false;
+        }
+        if (plan.hasUboBinding() && (dummyTerrainUbo == null || dummyTerrainUbo.isClosed())) {
+            return true;
+        }
+        if (plan.hasTextureBinding() && (dummyTerrainTexView == null || dummyTerrainTexView.isClosed()
+            || nearestSampler == null || linearSampler == null
+            || nearestRepeatSampler == null || linearRepeatSampler == null)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Lazily allocates zeroed fallback GPU resources (64 KiB UBO and 1x1 RGBA8 zero texture) plus
+     * built-in samplers for {@code plan}'s custom terrain bindings. Must be called outside any
+     * active {@link com.mojang.renderpearl.api.commands.RenderPass}.
+     *
+     * @return {@code true} if at least one GPU transfer was encoded.
+     */
+    public boolean ensureTerrainDummies(GpuDevice device, CommandEncoder encoder, TerrainShaderHooks.Plan plan) {
+        if (device == null || encoder == null || !needsTerrainDummies(plan)) {
+            return false;
+        }
+        boolean encoded = false;
+        if (plan.hasUboBinding() && (dummyTerrainUbo == null || dummyTerrainUbo.isClosed())) {
+            dummyTerrainUbo = device.createBuffer(
+                () -> "marrow_terrain_dummy_ubo",
+                GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                MAX_USER_UBO_BYTES
+            );
+            ByteBuffer zeros = ByteBuffer.allocateDirect(MAX_USER_UBO_BYTES);
+            encoder.writeToBuffer(dummyTerrainUbo.slice(), zeros);
+            encoded = true;
+        }
+        if (plan.hasTextureBinding()) {
+            if (dummyTerrainTexView == null || dummyTerrainTexView.isClosed()) {
+                if (dummyTerrainTex != null && !dummyTerrainTex.isClosed()) {
+                    dummyTerrainTex.close();
+                }
+                dummyTerrainTex = device.createTexture(
+                    "marrow_terrain_dummy_1x1",
+                    GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST,
+                    GpuFormat.RGBA8_UNORM, 1, 1, 1, 1
+                );
+                ByteBuffer px = ByteBuffer.allocateDirect(4);
+                encoder.writeToTexture(dummyTerrainTex, px, 0, 0, 0, 0, 1, 1);
+                dummyTerrainTexView = device.createTextureView(dummyTerrainTex);
+                encoded = true;
+            }
+            ensureBuiltinSamplers(device);
+        }
+        return encoded;
+    }
+
+    private void ensureBuiltinSamplers(GpuDevice device) {
+        if (nearestSampler == null) {
+            nearestSampler = device.createSampler(
+                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty()
+            );
+        }
+        if (linearSampler == null) {
+            linearSampler = device.createSampler(
+                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
+            );
+        }
+        if (nearestRepeatSampler == null) {
+            nearestRepeatSampler = device.createSampler(
+                AddressMode.REPEAT, AddressMode.REPEAT,
+                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty()
+            );
+        }
+        if (linearRepeatSampler == null) {
+            linearRepeatSampler = device.createSampler(
+                AddressMode.REPEAT, AddressMode.REPEAT,
+                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
+            );
+        }
+    }
+
+    private GpuSampler samplerForTerrainTexFlags(int texFlags) {
+        boolean linear = (texFlags & TERRAIN_TEX_FLAG_LINEAR) != 0;
+        boolean repeat = (texFlags & TERRAIN_TEX_FLAG_REPEAT) != 0;
+        GpuSampler s;
+        if (repeat) {
+            s = linear ? linearRepeatSampler : nearestRepeatSampler;
+        } else {
+            s = linear ? linearSampler : nearestSampler;
+        }
+        return s != null ? s : nearestSampler;
+    }
+
+    /**
+     * Binds all custom {@code set = 0} terrain-pass uniforms declared by {@code plan} onto
+     * {@code pass}. Unbound, unready, mismatched, or closed handles safely fall back to the
+     * zeroed dummy UBO or 1x1 zeroed RGBA8 texture. Zero-cost no-op when {@code plan} declares
+     * no bindings.
+     */
+    public void bindTerrainUniforms(
+        com.mojang.renderpearl.api.commands.RenderPass pass,
+        TerrainShaderHooks.Plan plan
+    ) {
+        if (pass == null || plan == null) {
+            return;
+        }
+        List<TerrainShaderHooks.GlobalBinding> list = plan.bindings();
+        int n = list.size();
+        if (n == 0) {
+            return;
+        }
+        for (int i = 0; i < n; i++) {
+            TerrainShaderHooks.GlobalBinding gb = list.get(i);
+            TerrainModBindings mod = terrainBindings.isEmpty() ? null : terrainBindings.get(gb.modKey());
+            int ls = gb.localSlot();
+            if (gb.kind() == TerrainShaderHooks.BIND_UBO) {
+                GpuBuffer buf = null;
+                if (mod != null && mod.kind[ls] == TerrainShaderHooks.BIND_UBO) {
+                    GpuBuffer cand = buffer(mod.handle[ls]);
+                    if (cand != null && !cand.isClosed() && (cand.usage() & GpuBuffer.USAGE_UNIFORM) != 0) {
+                        buf = cand;
+                    }
+                }
+                if (buf == null && dummyTerrainUbo != null && !dummyTerrainUbo.isClosed()) {
+                    buf = dummyTerrainUbo;
+                }
+                if (buf != null) {
+                    pass.setUniform(gb.uniformName(), buf);
+                }
+            } else if (gb.kind() == TerrainShaderHooks.BIND_TEXTURE) {
+                GpuTextureView view = null;
+                GpuSampler samp = nearestSampler;
+                if (mod != null && mod.kind[ls] == TerrainShaderHooks.BIND_TEXTURE) {
+                    GpuTextureView cand = textureView(mod.handle[ls]);
+                    if (cand != null && !cand.isClosed() && cand.texture() != null && !cand.texture().isClosed()) {
+                        view = cand;
+                        samp = samplerForTerrainTexFlags(mod.texFlags[ls]);
+                    }
+                }
+                if (view == null && dummyTerrainTexView != null && !dummyTerrainTexView.isClosed()) {
+                    view = dummyTerrainTexView;
+                    samp = nearestSampler;
+                }
+                if (view != null && samp != null) {
+                    pass.setUniform(gb.uniformName(), view, samp);
+                }
+            }
         }
     }
 
@@ -1655,30 +1960,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             encoder.writeToTexture(whiteTex, px, 0, 0, 0, 0, 1, 1);
             whiteTexView = device.createTextureView(whiteTex);
         }
-        if (nearestSampler == null) {
-            nearestSampler = device.createSampler(
-                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
-                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty()
-            );
-        }
-        if (linearSampler == null) {
-            linearSampler = device.createSampler(
-                AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
-                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
-            );
-        }
-        if (nearestRepeatSampler == null) {
-            nearestRepeatSampler = device.createSampler(
-                AddressMode.REPEAT, AddressMode.REPEAT,
-                FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty()
-            );
-        }
-        if (linearRepeatSampler == null) {
-            linearRepeatSampler = device.createSampler(
-                AddressMode.REPEAT, AddressMode.REPEAT,
-                FilterMode.LINEAR, FilterMode.LINEAR, 1, OptionalDouble.empty()
-            );
-        }
+        ensureBuiltinSamplers(device);
     }
 
     private void ensurePipelineFormats(GpuTextureView color, GpuTextureView depth) {
@@ -2027,6 +2309,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         iconBaker.reset();
         for (GpuSampler s : samplers.values()) s.close();
         samplers.clear();
+        terrainBindings.clear();
         dirtyUbos.clear();
         for (RingedUbo u : ringedUbos.values()) u.close();
         ringedUbos.clear();
@@ -2091,6 +2374,10 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (sceneCopyTex != null) { sceneCopyTex.close(); sceneCopyTex = null; }
         sceneCopyW = 0; sceneCopyH = 0; sceneCopyFmt = null;
         cameraOffset = CameraOffset.NEUTRAL;
+        terrainBindings.clear();
+        if (dummyTerrainUbo != null) { dummyTerrainUbo.close(); dummyTerrainUbo = null; }
+        if (dummyTerrainTexView != null) { dummyTerrainTexView.close(); dummyTerrainTexView = null; }
+        if (dummyTerrainTex != null) { dummyTerrainTex.close(); dummyTerrainTex = null; }
         if (whiteTexView != null) { whiteTexView.close(); whiteTexView = null; }
         if (whiteTex != null) { whiteTex.close(); whiteTex = null; }
         if (nearestSampler != null) { nearestSampler.close(); nearestSampler = null; }

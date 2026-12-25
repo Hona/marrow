@@ -306,6 +306,11 @@ priv layer GsMockInvoker(ms: std.sync.Shared<std.sync.Mutex<GsMockState>>): Vtab
             wire.put_u32_le(mut out_buf, 0u64, 99u32)
             return 4i32
         }
+        if op == OP_GPU_TERRAIN_SET_BINDINGS {
+            if decode_terrain_bindings_req(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
 }
@@ -327,6 +332,8 @@ test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP
             assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], []) == 0u32
             assert !Gpu.resource_share(key, GPU_BIND_TEXTURE, 1u32)
             assert Gpu.resource_lookup(key, GPU_BIND_TEXTURE) == 0u32
+            assert !Gpu.terrain_set_bindings([])
+            assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, 1u32)])
         }
         provide { Gpu = BmodGpuLayer(ctx_ok) } {
             // Stack fast path (<= 1024 B) and heap path (> 1024 B).
@@ -342,7 +349,10 @@ test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP
             assert Gpu.resource_share(key, GPU_BIND_UBO, 42u32)
             assert Gpu.resource_share(key, GPU_BIND_NONE, 0u32)
             assert Gpu.resource_lookup(key, GPU_BIND_UBO) == 99u32
+            assert Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, 42u32), gpu_bind_texture(3u8, 1u32)])
+            assert Gpu.terrain_set_bindings([])
             // Invalid args rejected client-side without invoking vtable.
+            assert !Gpu.terrain_set_bindings([gpu_bind_ubo(4u8, 1u32)])
             assert !Gpu.texture_write_rgba8(0u32, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
             assert Gpu.ubo_create(0u32) == 0u32
             assert !Gpu.ubo_write(0u32, 0u32, [0u8; 4])
@@ -350,6 +360,143 @@ test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP
         }
     }
     let calls: u32 = std.sync.Shared.with_mutex<GsMockState, u32>(ms, |mut st: GsMockState| -> u32 { st.calls })
-    assert calls == 10u32
+    assert calls == 12u32
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gs_zero_alloc_terrain_binding_codec() -> bool {
+    // Empty clear request encodes to 4 zero bytes.
+    let buf: [u8; 36] = [0xFFu8; 36]
+    if encode_terrain_bindings_req(mut buf, []) != 4u64 { return false }
+    let .Some((c0, _)) = decode_terrain_bindings_req(buf[0u64..4u64]) else { return false }
+    if c0 != 0u8 { return false }
+
+    // Sparse bindings: slot 0 = UBO, slot 2 = TEXTURE -> layout = (2 << 0) | (1 << 4) = 0x12.
+    let bs: [GpuBinding; 2] = [gpu_bind_texture(2u8, 11u32), gpu_bind_ubo(0u8, 7u32)]
+    let .Some((lay, slots)) = gpu_terrain_bindings_pack(bs) else { return false }
+    if lay != 0x12u8 { return false }
+    if slots[0u64] != gpu_bind_ubo(0u8, 7u32) || slots[1u64].kind != GPU_BIND_NONE { return false }
+    if slots[2u64] != gpu_bind_texture(2u8, 11u32) || slots[3u64].kind != GPU_BIND_NONE { return false }
+
+    let n: u64 = encode_terrain_bindings_req(mut buf, bs)
+    if n != 20u64 { return false }
+    let .Some((c2, dec)) = decode_terrain_bindings_req(buf[0u64..n]) else { return false }
+    if c2 != 2u8 || dec[0u64] != bs[0u64] || dec[1u64] != bs[1u64] { return false }
+
+    // Reject truncated, trailing, non-zero pad, and count > 4.
+    if decode_terrain_bindings_req(buf[0u64..3u64]).is_some() { return false }
+    if decode_terrain_bindings_req(buf[0u64..19u64]).is_some() { return false }
+    if decode_terrain_bindings_req(buf[0u64..21u64]).is_some() { return false }
+    let bad_pad: [u8; 4] = [0u8, 1u8, 0u8, 0u8]
+    if decode_terrain_bindings_req(bad_pad).is_some() { return false }
+    let bad_cnt: [u8; 4] = [5u8, 0u8, 0u8, 0u8]
+    if decode_terrain_bindings_req(bad_cnt).is_some() { return false }
+
+    // Reject out-of-range slot, duplicate slot, bad kind, non-zero flags, zero/oversized handle, >4 entries.
+    if gpu_terrain_bindings_pack([gpu_bind_ubo(4u8, 1u32)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([gpu_bind_ubo(1u8, 1u32), gpu_bind_texture(1u8, 2u32)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([gpu_bind_ubo(0u8, 0u32)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([gpu_bind_ubo(0u8, GPU_STREAM_MAX_HANDLE + 1u32)]).is_some() { return false }
+    if gpu_terrain_bindings_pack([GpuBinding { binding: 0u8, kind: 3u8, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_terrain_bindings_pack([GpuBinding { binding: 0u8, kind: GPU_BIND_UBO, flags: 1u16, handle: 1u32 }]).is_some() { return false }
+    let five: [GpuBinding; 5] = [
+        gpu_bind_ubo(0u8, 1u32), gpu_bind_ubo(1u8, 2u32), gpu_bind_ubo(2u8, 3u32),
+        gpu_bind_ubo(3u8, 4u32), gpu_bind_ubo(0u8, 5u32),
+    ]
+    if gpu_terrain_bindings_pack(five).is_some() { return false }
+    if encode_terrain_bindings_req(mut buf, five) != 0u64 { return false }
+    let tiny: [u8; 12] = [0u8; 12]
+    if encode_terrain_bindings_req(mut tiny, bs) != 0u64 { return false }
+    true
+}
+
+test "gpu_stream SimHost terrain_set_bindings ownership, sharing, revocation, and cleanup" {
+    assert gs_zero_alloc_terrain_binding_codec()
+    let s = sim_new()
+    defer sim_close(move s)
+    let wind_key: u64 = gpu_resource_key("vento:wind_field")
+    let cfg_key: u64 = gpu_resource_key("vento:wind_cfg")
+
+    sim_set_active_mod_slot(s, 1u16)
+    let tex1: u32 = 0u32
+    let tex2: u32 = 0u32
+    let ubo1: u32 = 0u32
+    provide { SimHost(s) } {
+        tex1 = Gpu.texture_upload_rgba8(2u32, 2u32, [0x11u8; 16], TEX_FLAG_LINEAR)
+        tex2 = Gpu.texture_upload_rgba8(2u32, 2u32, [0x22u8; 16], TEX_FLAG_NEAREST)
+        ubo1 = Gpu.ubo_create(128u32)
+        assert tex1 != 0u32 && tex2 != 0u32 && ubo1 != 0u32
+        assert Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1), gpu_bind_texture(1u8, tex1), gpu_bind_texture(3u8, tex2)])
+        // Atomic failure keeps prior bindings intact.
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1), gpu_bind_texture(1u8, 999u32)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(4u8, ubo1)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1), gpu_bind_texture(0u8, tex1)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_texture(0u8, ubo1 + 100u32)])
+    }
+    let b1: [GpuBinding; 4] = sim_gpu_terrain_bindings(s, 1u32)
+    assert b1[0u64] == gpu_bind_ubo(0u8, ubo1)
+    assert b1[1u64] == gpu_bind_texture(1u8, tex1)
+    assert b1[2u64].kind == GPU_BIND_NONE
+    assert b1[3u64] == gpu_bind_texture(3u8, tex2)
+
+    // Slot 2 cannot bind unshared handles; succeeds after slot 1 shares them.
+    sim_set_active_mod_slot(s, 2u16)
+    let ubo2: u32 = 0u32
+    provide { SimHost(s) } {
+        ubo2 = Gpu.ubo_create(64u32)
+        assert !Gpu.terrain_set_bindings([gpu_bind_texture(0u8, tex1)])
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1)])
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex1)
+        assert Gpu.resource_share(cfg_key, GPU_BIND_UBO, ubo1)
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo2), gpu_bind_texture(1u8, tex1), gpu_bind_ubo(2u8, ubo1)])
+    }
+
+    // Unpublishing wind_key revokes slot 2's tex1 binding while keeping slot 1's own tex1 and slot 2's ubo2/ubo1.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, 0u32)
+    }
+    assert sim_gpu_terrain_bindings(s, 1u32)[1u64] == gpu_bind_texture(1u8, tex1)
+    let b2a: [GpuBinding; 4] = sim_gpu_terrain_bindings(s, 2u32)
+    assert b2a[0u64] == gpu_bind_ubo(0u8, ubo2)
+    assert b2a[1u64].kind == GPU_BIND_NONE
+    assert b2a[2u64] == gpu_bind_ubo(2u8, ubo1)
+
+    // Destroying tex2 clears slot 1's slot 3; destroying ubo1 clears both slot 1 and slot 2.
+    provide { SimHost(s) } {
+        assert Gpu.tex_destroy(tex2)
+        assert Gpu.ubo_destroy(ubo1)
+        assert !Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo1)])
+    }
+    assert sim_gpu_terrain_bindings(s, 1u32)[0u64].kind == GPU_BIND_NONE
+    assert sim_gpu_terrain_bindings(s, 1u32)[3u64].kind == GPU_BIND_NONE
+    assert sim_gpu_terrain_bindings(s, 1u32)[1u64] == gpu_bind_texture(1u8, tex1)
+    assert sim_gpu_terrain_bindings(s, 2u32)[2u64].kind == GPU_BIND_NONE
+    assert sim_gpu_terrain_bindings(s, 2u32)[0u64] == gpu_bind_ubo(0u8, ubo2)
+
+    // Replacing a shared key revokes the previous handle from consumers; sim_gpu_clear_slot clears owner and consumers.
+    provide { SimHost(s) } {
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex1)
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Gpu.terrain_set_bindings([gpu_bind_ubo(0u8, ubo2), gpu_bind_texture(1u8, tex1)])
+    }
+    let _freed: u32 = sim_gpu_clear_slot(s, 1u32)
+    assert sim_gpu_terrain_bindings(s, 1u32)[1u64].kind == GPU_BIND_NONE
+    assert sim_gpu_terrain_bindings(s, 2u32)[1u64].kind == GPU_BIND_NONE
+    assert sim_gpu_terrain_bindings(s, 2u32)[0u64] == gpu_bind_ubo(0u8, ubo2)
+
+    // Empty slice clears slot 2.
+    provide { SimHost(s) } {
+        assert Gpu.terrain_set_bindings([])
+    }
+    assert sim_gpu_terrain_bindings(s, 2u32)[0u64].kind == GPU_BIND_NONE
 }

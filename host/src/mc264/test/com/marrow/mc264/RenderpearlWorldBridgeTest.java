@@ -1549,6 +1549,711 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static byte[] resTerrainBindings(int flags, long modKey, int[] kinds, int[] texFlags, int[] handles) {
+        ByteBuffer bb = ByteBuffer.allocate(RenderpearlWorldBridge.TERRAIN_BINDINGS_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(RenderpearlWorldBridge.RES_TERRAIN_BINDINGS);
+        bb.putInt(flags);
+        bb.putLong(modKey);
+        for (int i = 0; i < 4; i++) {
+            bb.put((byte) (kinds != null ? kinds[i] : 0));
+            bb.put((byte) (texFlags != null ? texFlags[i] : 0));
+            bb.putShort((short) 0);
+            bb.putInt(handles != null ? handles[i] : 0);
+        }
+        return bb.array();
+    }
+
+    private static void testTerrainBindingsBridgeAndDummies() {
+        String vsh = """
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params { vec4 wind; } p;
+            // @marrow bind 2 sampler2D
+            uniform sampler2D uWind;
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                v.localPos.xy += p.wind.xy + textureLod(uWind, vec2(0.5), 0.0).xy;
+            }
+            """;
+        TerrainShaderHooks.Plan plan = TerrainShaderHooks.buildPlan(
+            List.of(new TerrainShaderHooks.RawHook("vento", vsh, null)),
+            List.of("vento"), TerrainShaderHooks.MAX_GLOBAL_BINDINGS, null, null);
+        check(plan.bindings().size() == 2, "vento plan has 2 bindings");
+        long ventoKey = com.marrow.hostcore.Xxh64.hash("vento", 0L);
+
+        List<RecordingBuffer> created = new ArrayList<>();
+        int[] submits = {0};
+        int[] texWrites = {0};
+        int[] bufWrites = {0};
+        var dev = makeRecordingDevice(created, submits, texWrites, bufWrites);
+        FakeTextureView color = new FakeTextureView(new FakeTexture("main_color", 32, 32));
+
+        java.util.Map<String, Object> bound = new java.util.HashMap<>();
+        java.util.Map<String, Object> boundSamp = new java.util.HashMap<>();
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        var pass = (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class},
+            (pr, m, a) -> {
+                if ("setUniform".equals(m.getName())) {
+                    bound.put((String) a[0], a[1]);
+                    if (a.length == 3) boundSamp.put((String) a[0], a[2]);
+                }
+                return null;
+            });
+
+        GpuBuffer savedDummyUbo;
+        GpuTextureView savedDummyTex;
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            // 0-binding fast path allocates nothing and binds nothing.
+            TerrainShaderHooks.installPlanForTest(TerrainShaderHooks.Plan.EMPTY);
+            check(!bridge.flushPendingResources(dev, color, null, null), "empty plan allocates no dummies");
+            bridge.bindTerrainUniforms(pass, TerrainShaderHooks.Plan.EMPTY);
+            check(bound.isEmpty() && bridge.dummyTerrainUboForTest() == null && bridge.dummyTerrainTexViewForTest() == null,
+                "empty plan binds nothing and allocates no dummies");
+
+            // Installing a plan with bindings lazily creates zeroed 64 KiB UBO + 1x1 RGBA8 tex in flushPendingResources.
+            TerrainShaderHooks.installPlanForTest(plan);
+            check(bridge.flushPendingResources(dev, color, null, null), "active plan allocates zeroed dummies");
+            check(submits[0] == 0, "dummy creation defers encoder.submit()");
+            savedDummyUbo = bridge.dummyTerrainUboForTest();
+            savedDummyTex = bridge.dummyTerrainTexViewForTest();
+            check(savedDummyUbo != null && savedDummyUbo.size() == RenderpearlWorldBridge.MAX_USER_UBO_BYTES
+                && (savedDummyUbo.usage() & GpuBuffer.USAGE_UNIFORM) != 0, "dummy UBO is 64 KiB USAGE_UNIFORM");
+            check(savedDummyTex != null && savedDummyTex.texture().getWidth(0) == 1, "dummy tex is 1x1");
+            check(!bridge.flushPendingResources(dev, color, null, null), "second idle flush does not re-create dummies");
+
+            // Unbound slots bind zeroed dummies.
+            bridge.bindTerrainUniforms(pass, plan);
+            check(bound.get("MarrowTerrainB0") == savedDummyUbo, "unbound UBO slot binds dummy UBO");
+            check(bound.get("MarrowTerrainB1") == savedDummyTex, "unbound tex slot binds dummy tex");
+            Object nearestSamp = boundSamp.get("MarrowTerrainB1");
+            check(nearestSamp != null, "dummy tex uses nearest sampler");
+
+            // Malformed RES_TERRAIN_BINDINGS packets are ignored.
+            int uh = (int) (RenderpearlWorldBridge.NS_UBO | 7L);
+            int th = (int) (RenderpearlWorldBridge.NS_TEXTURE | 9L);
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_TERRAIN_BINDINGS).array());
+            bridge.enqueueResourceCommand(resTerrainBindings(2, ventoKey, null, null, null));
+            bridge.enqueueResourceCommand(resTerrainBindings(0, 0L, new int[] {2, 0, 0, 0}, null, new int[] {uh, 0, 0, 0}));
+            bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {th, 0, 0, 0}));
+            bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {1, 0, 0, 0}, new int[] {4, 0, 0, 0}, new int[] {th, 0, 0, 0}));
+            bridge.enqueueResourceCommand(resTerrainBindings(0, ventoKey, new int[] {3, 0, 0, 0}, null, new int[] {uh, 0, 0, 0}));
+            byte[] badRes = resTerrainBindings(0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {uh, 0, 0, 0});
+            badRes[18] = 1;
+            bridge.enqueueResourceCommand(badRes);
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.terrainBindingModCount() == 0, "malformed RES_TERRAIN_BINDINGS ignored");
+
+            // Binding before resources exist safely falls back to dummies, then resolves once created.
+            bridge.enqueueResourceCommand(resTerrainBindings(
+                0, ventoKey, new int[] {2, 0, 1, 0}, new int[] {0, 0, 3, 0}, new int[] {uh, 0, th, 0}));
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.terrainBindingModCount() == 1, "valid RES_TERRAIN_BINDINGS stored");
+            bound.clear();
+            bridge.bindTerrainUniforms(pass, plan);
+            check(bound.get("MarrowTerrainB0") == savedDummyUbo && bound.get("MarrowTerrainB1") == savedDummyTex,
+                "unready handles fall back to dummies");
+
+            bridge.enqueueResourceCommand(resCreateBuf(uh, GpuBuffer.USAGE_UNIFORM, 64));
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_CREATE_TEXTURE_RGBA8).putInt(th).putInt(4).putInt(4).array());
+            bridge.beginFrame();
+            bridge.flushPendingResources(dev, color, null, null);
+            bound.clear();
+            boundSamp.clear();
+            bridge.bindTerrainUniforms(pass, plan);
+            check(bound.get("MarrowTerrainB0") == bridge.buffer(uh), "live UBO bound to MarrowTerrainB0");
+            check(bound.get("MarrowTerrainB1") == bridge.textureView(th), "live texture bound to MarrowTerrainB1");
+            check(boundSamp.get("MarrowTerrainB1") != null && boundSamp.get("MarrowTerrainB1") != nearestSamp,
+                "LINEAR|REPEAT texture selects distinct built-in sampler");
+
+            // Kind mismatch (texture supplied for UBO slot 0) falls back to dummy UBO.
+            bridge.enqueueResourceCommand(resTerrainBindings(
+                0, ventoKey, new int[] {1, 0, 1, 0}, new int[] {0, 0, 0, 0}, new int[] {th, 0, th, 0}));
+            bridge.flushPendingResources(dev, color, null, null);
+            bound.clear();
+            bridge.bindTerrainUniforms(pass, plan);
+            check(bound.get("MarrowTerrainB0") == savedDummyUbo, "kind-mismatched UBO slot falls back to dummy");
+
+            // Destroying texture prunes it and falls back to dummy; CLEAR_ALL and resetUserResources clear map.
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_DESTROY_TEXTURE).putInt(th).putInt(0).putInt(0).array());
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.terrainBindingModCount() == 0, "destroying last bound texture prunes mod entry");
+            bound.clear();
+            bridge.bindTerrainUniforms(pass, plan);
+            check(bound.get("MarrowTerrainB1") == savedDummyTex, "destroyed texture falls back to dummy");
+
+            bridge.enqueueResourceCommand(resTerrainBindings(
+                0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {uh, 0, 0, 0}));
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.terrainBindingModCount() == 1, "re-bound UBO recorded");
+            bridge.enqueueResourceCommand(resTerrainBindings(
+                RenderpearlWorldBridge.TERRAIN_BIND_FLAG_CLEAR_ALL, 0L, null, null, null));
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.terrainBindingModCount() == 0, "CLEAR_ALL clears terrain bindings");
+
+            bridge.enqueueResourceCommand(resTerrainBindings(
+                0, ventoKey, new int[] {2, 0, 0, 0}, null, new int[] {uh, 0, 0, 0}));
+            bridge.flushPendingResources(dev, color, null, null);
+            bridge.resetUserResources();
+            check(bridge.terrainBindingModCount() == 0, "resetUserResources clears terrain bindings");
+        } finally {
+            TerrainShaderHooks.installPlanForTest(TerrainShaderHooks.Plan.EMPTY);
+        }
+        check(savedDummyUbo.isClosed() && savedDummyTex.isClosed(), "bridge.close() closes terrain dummies");
+    }
+
+    private static String readClasspathUtf8(String path) throws IOException {
+        try (var in = RenderpearlWorldBridgeTest.class.getResourceAsStream(path)) {
+            if (in == null) return null;
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8).replace("\r\n", "\n");
+        }
+    }
+
+    private static String inlineMinecraftIncludes(String src, java.util.Map<String, String> overrides) throws IOException {
+        String out = src;
+        java.util.regex.Pattern pat = java.util.regex.Pattern.compile("^[ \\t]*#include\\s+<minecraft:([^>]+)>", java.util.regex.Pattern.MULTILINE);
+        for (int depth = 0; depth < 8; depth++) {
+            var m = pat.matcher(out);
+            if (!m.find()) break;
+            StringBuilder sb = new StringBuilder(out.length() + 512);
+            do {
+                String name = m.group(1);
+                String inc = overrides.get(name);
+                if (inc == null) {
+                    inc = readClasspathUtf8("/assets/minecraft/shaders/include/" + name);
+                }
+                if (inc == null) {
+                    throw new IOException("Missing vanilla shader include: minecraft:" + name);
+                }
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(inc));
+            } while (m.find());
+            m.appendTail(sb);
+            out = sb.toString();
+        }
+        return out;
+    }
+
+    private static void testTerrainShaderHooksCompositionAndCompile() throws Exception {
+        // 1. Bundled Bloodstream v2 GLSL sources exist in marrow-agent-core.jar.
+        java.util.Map<String, String> bsSrc = TerrainShaderHooks.loadBundledBloodstreamSources();
+        check(bsSrc.size() == 7, "all 7 bundled Bloodstream terrain shaders loaded");
+
+        // 2. Zero-mod fast path is byte-identical (same reference).
+        String sampleVsh = "void main() {\n    VertexData vertexData = decodeVertex(TerrainVertexBuffer, BufferStartOffsets, gl_VertexIndex);\n}\n";
+        String sampleFsh = "void main() {\n    vec4 color = vec4(1.0);\n    #ifdef ALPHA_CUTOUT\n    if (color.a < 0.5) discard;\n    #endif\n}\n";
+        TerrainShaderHooks.Plan empty = TerrainShaderHooks.buildPlan(List.of(), List.of(), 8, null, null);
+        check(empty == TerrainShaderHooks.Plan.EMPTY && empty.generation() == 0L && empty.isEmpty(), "0 hooks -> Plan.EMPTY");
+        check(TerrainShaderHooks.composeVanillaVertex(sampleVsh, empty) == sampleVsh, "0 hooks vsh same ref");
+        check(TerrainShaderHooks.composeVanillaFragment(sampleFsh, empty) == sampleFsh, "0 hooks fsh same ref");
+        check(!TerrainShaderHooks.compileBloodstreamShaders(empty, bsSrc, (l, s, g) -> {
+            throw new AssertionError("must not compile on empty plan");
+        }).hasOverrides(), "0 hooks skips Bloodstream compile");
+
+        // 3. Vertex-only 1-mod plan leaves fragment shader untouched and skips normal helper when unused.
+        String simpleVsh = """
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                if ((v.matBits & 0x80000000u) != 0u && !v.isShadow) {
+                    v.localPos.y += 0.01 * sin(v.gameTime);
+                }
+            }
+            """;
+        TerrainShaderHooks.Plan vOnly = TerrainShaderHooks.buildPlan(
+            List.of(new TerrainShaderHooks.RawHook("breeze", simpleVsh, null)), List.of("breeze"), 8, null, null);
+        check(vOnly.hasVertexHooks() && !vOnly.hasFragmentHooks() && !vOnly.needsNormal() && vOnly.bindGroupLayout() == null,
+            "vertex-only plan metadata");
+        String vOnlyOut = TerrainShaderHooks.composeVanillaVertex(sampleVsh, vOnly);
+        check(!vOnlyOut.contains("marrowThLocalPos") && !vOnlyOut.contains("marrowThComputeNormal"),
+            "vertex-only omits extra varyings and normal helper");
+        check(TerrainShaderHooks.composeVanillaFragment(sampleFsh, vOnly) == sampleFsh,
+            "vertex-only leaves fsh byte-identical");
+
+        // 4. Multi-mod deterministic topological order, symbol isolation, shared VS/FS slot, and macro #undef.
+        String ventoVsh = """
+            #define SCALE 2.0
+            const uint MAT_LEAVES = 7u;
+            const int N_TAPS = 2;
+            struct Sample { vec4 val; };
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params {
+                vec4 windDirSpeed;
+                Sample taps[N_TAPS];
+            } params;
+            // @marrow bind 1 sampler2D
+            uniform sampler2D uWind;
+            // @marrow bind 2 sampler2D
+            uniform sampler2D uBend;
+            float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+            #define CALL_HASH(q) hash(q)
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                if ((v.matBits & 0x80000000u) == 0u) return;
+                uint cls = v.matBits & 0x1Fu;
+                vec3 baked = v.localPos - v.blockOffsetPos;
+                vec3 rel = v.localPos + vec3(v.chunkPos - v.cameraBlockPos) + v.cameraOffset;
+                vec2 w = textureLod(uWind, rel.xz * 0.0625 + 0.5, 0.0).xy;
+                vec2 b = textureLod(uBend, baked.xz, 0.0).xy;
+                float h = CALL_HASH(vec2(float(v.cornerId), float(v.auxBits & 0xFFu)));
+                float amp = (cls == MAT_LEAVES ? 0.05 : 0.1) * SCALE * params.windDirSpeed.w;
+                v.localPos.xz += (w + b + params.taps[0].val.xy) * amp * (0.5 + 0.5 * h);
+                v.normal = normalize(v.normal + vec3(w.x * 0.1, 0.0, w.y * 0.1));
+                v.replaceWave = true;
+            }
+            """;
+        String ventoFsh = """
+            #define SCALE 0.9
+            const uint MAT_LEAVES = 7u;
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params {
+                vec4 windDirSpeed;
+                vec4 taps[2];
+            } params;
+            float hash(vec2 p) { return fract(p.x * 0.31 + p.y * 0.17); }
+            void marrow_terrain_fragment(inout MarrowTerrainFrag f) {
+                if ((f.matBits & 0x1Fu) == MAT_LEAVES) {
+                    f.color.rgb *= mix(1.0, SCALE, clamp(params.windDirSpeed.w * hash(f.uv0), 0.0, 1.0));
+                }
+            }
+            """;
+        String frostVsh = """
+            #define SCALE 0.5
+            const uint MAT_LEAVES = 7u;
+            struct Sample { vec4 val; };
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params { vec4 snow; } params;
+            float hash(vec2 p) { return fract(p.x + p.y); }
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                if ((v.matBits & 0x1Fu) == MAT_LEAVES) {
+                    v.localPos.y -= params.snow.x * SCALE * 0.02 * hash(v.localPos.xz);
+                }
+            }
+            """;
+        String frostFsh = """
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params { vec4 snow; } params;
+            // @marrow bind 1 sampler2D
+            uniform sampler2D uMask;
+            float hash(vec2 p) { return fract(p.x * 1.7 + p.y); }
+            void marrow_terrain_fragment(inout MarrowTerrainFrag f) {
+                float m = texture(uMask, f.localPos.xz * 0.0625).r * params.snow.x;
+                if (f.normal.y > 0.5 && m > 0.01) {
+                    f.color.rgb = mix(f.color.rgb, vec3(0.95), clamp(m + hash(f.blockOffsetPos.xz) * 0.05, 0.0, 1.0));
+                }
+                if (f.isCutout && f.auxBits == 0xFFFFu && m > 0.99) {
+                    f.discardFrag = true;
+                }
+            }
+            """;
+        String zetaVsh = """
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                v.color.rgb *= 1.0;
+            }
+            """;
+
+        // 5. Parser fail-closed rejections (each bad snippet dropped, valid ones kept).
+        String[] badSnippets = {
+            "#version 450\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#extension GL_ARB_gpu_shader5 : enable\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#include <minecraft:globals.glsl>\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "uniform sampler2D stray;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "layout(location = 9) in vec3 bad;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "void main() {}\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "void helper() {}",
+            "void marrow_terrain_fragment(inout MarrowTerrainFrag f) {}",
+            "// @marrow bind 4 ubo\nlayout(std140) uniform P { vec4 a; } p;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "// @marrow bind 0 sampler3D\nuniform sampler2D s;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "// @marrow bind 0 ubo\nlayout(std140) uniform P { vec4 a; };\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "// @marrow bind 0 sampler2D\nuniform sampler2D a;\n// @marrow bind 0 sampler2D\nuniform sampler2D b;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#ifdef FOO\n// @marrow bind 0 sampler2D\nuniform sampler2D a;\n#endif\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#ifdef FOO\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#define ALPHA_CUTOUT 0.1\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "#undef ALPHA_CUTOUT\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "void marrow_terrain_vertex(inout MarrowTerrainVertex v) { gl_Position = vec4(0.0); }",
+            "void marrow_terrain_vertex(inout MarrowTerrainVertex v) { discard; }",
+        };
+        for (int i = 0; i < badSnippets.length; i++) {
+            List<TerrainShaderHooks.Diagnostic> ds = new ArrayList<>();
+            TerrainShaderHooks.Plan bp = TerrainShaderHooks.buildPlan(
+                List.of(new TerrainShaderHooks.RawHook("bad" + i, badSnippets[i], null)),
+                List.of(), 8, null, ds::add);
+            check(bp.isEmpty() && ds.size() == 1 && ds.get(0).modId().equals("bad" + i)
+                && ds.get(0).path().contains("terrain_hook.vsh"), "rejected bad snippet #" + i);
+        }
+
+        // Cross-stage binding kind mismatch drops only the conflicting .fsh.
+        List<TerrainShaderHooks.Diagnostic> mmDiags = new ArrayList<>();
+        TerrainShaderHooks.Plan mmPlan = TerrainShaderHooks.buildPlan(
+            List.of(new TerrainShaderHooks.RawHook(
+                "mismatch",
+                "// @marrow bind 0 ubo\nlayout(std140) uniform P { vec4 a; } p;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) { v.localPos += p.a.xyz; }",
+                "// @marrow bind 0 sampler2D\nuniform sampler2D s;\nvoid marrow_terrain_fragment(inout MarrowTerrainFrag f) { f.color *= texture(s, f.uv0); }"
+            )), List.of(), 8, null, mmDiags::add);
+        check(mmPlan.hasVertexHooks() && !mmPlan.hasFragmentHooks() && mmPlan.bindings().size() == 1 && mmDiags.size() == 1,
+            "cross-stage kind mismatch drops only conflicting fsh");
+
+        // Metal budget (4 slots): vento (3) + frost.vsh (1) = 4 accepted, frost.fsh (+1 = 5) dropped, zeta (0) kept!
+        List<TerrainShaderHooks.Diagnostic> metalDiags = new ArrayList<>();
+        TerrainShaderHooks.Plan metalPlan = TerrainShaderHooks.buildPlan(
+            List.of(
+                new TerrainShaderHooks.RawHook("zeta", zetaVsh, null),
+                new TerrainShaderHooks.RawHook("frost", frostVsh, frostFsh),
+                new TerrainShaderHooks.RawHook("vento", ventoVsh, ventoFsh)
+            ),
+            List.of("vento", "frost"), TerrainShaderHooks.MAX_METAL_GLOBAL_BINDINGS, null, metalDiags::add);
+        check(metalPlan.bindings().size() == 4, "Metal plan caps at 4 global bindings");
+        check(metalPlan.vertexHooks().size() == 3 && metalPlan.fragmentHooks().size() == 1,
+            "Metal plan keeps vento(v+f), frost(v), zeta(v) and drops over-budget frost(f)");
+        check(metalDiags.size() == 1 && "frost".equals(metalDiags.get(0).modId())
+            && metalDiags.get(0).message().contains("4"), "Metal budget diagnostic names frost and 4");
+
+        // Non-discarding fragment hook preserves early_fragment_tests on Bloodstream solid and vanilla.
+        check(!metalPlan.fragMayDiscard(), "vento fsh does not discard");
+        check(TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, metalPlan, false)
+            .contains("layout(early_fragment_tests) in;"), "non-discarding fsh keeps BS early-Z");
+
+        // Full 8-slot plan (with real glslc validator when available, plus 2 intentionally broken snippets).
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        Path tmp = Files.createTempDirectory("marrow-th-test-");
+        try {
+            TerrainShaderHooks.SnippetValidator validator = null;
+            if (glslc != null && spirvVal != null) {
+                int[] seq = {0};
+                validator = (label, stage, glsl, is450) -> {
+                    int id = seq[0]++;
+                    String ext = stage == com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX ? ".vert" : ".frag";
+                    Path sf = tmp.resolve("val_" + id + ext);
+                    Path spv = tmp.resolve("val_" + id + ".spv");
+                    try {
+                        Files.writeString(sf, glsl, StandardCharsets.UTF_8);
+                        List<String> cmd = new ArrayList<>();
+                        cmd.add(glslc.toString());
+                        cmd.add(is450 ? "--target-env=vulkan1.0" : "--target-env=vulkan1.2");
+                        if (!is450) cmd.add("-fauto-bind-uniforms");
+                        cmd.add(is450 ? "-O" : "-O0");
+                        cmd.add(sf.toString());
+                        cmd.add("-o");
+                        cmd.add(spv.toString());
+                        Process pr = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                        String out = new String(pr.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (pr.waitFor() != 0) {
+                            throw new com.mojang.renderpearl.util.ShaderCompileException(out.trim());
+                        }
+                        Process vp = new ProcessBuilder(spirvVal.toString(), "--target-env",
+                            is450 ? "vulkan1.0" : "vulkan1.2", spv.toString()).redirectErrorStream(true).start();
+                        String vout = new String(vp.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (vp.waitFor() != 0) {
+                            throw new com.mojang.renderpearl.util.ShaderCompileException(vout.trim());
+                        }
+                    } catch (IOException | InterruptedException ex) {
+                        throw new com.mojang.renderpearl.util.ShaderCompileException(ex.getMessage());
+                    }
+                };
+            }
+
+            List<TerrainShaderHooks.RawHook> raw = new ArrayList<>(List.of(
+                new TerrainShaderHooks.RawHook("zeta", zetaVsh, null),
+                new TerrainShaderHooks.RawHook("frost", frostVsh, frostFsh),
+                new TerrainShaderHooks.RawHook("vento", ventoVsh, ventoFsh)
+            ));
+            if (validator != null) {
+                // Broken syntax + tentative binding slot (must NOT leak slot!) and vanilla-only global reference.
+                raw.add(new TerrainShaderHooks.RawHook("broken",
+                    "// @marrow bind 0 ubo\nlayout(std140) uniform B { vec4 x; } b;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) { v.localPos += undefinedSymbol; }",
+                    null));
+                raw.add(new TerrainShaderHooks.RawHook("leaky",
+                    "void marrow_terrain_vertex(inout MarrowTerrainVertex v) { v.localPos.x += GameTime; }",
+                    null));
+            }
+            List<TerrainShaderHooks.Diagnostic> diags = new ArrayList<>();
+            TerrainShaderHooks.Plan plan = TerrainShaderHooks.buildPlan(
+                raw, List.of("vento", "broken", "frost", "leaky"), TerrainShaderHooks.MAX_GLOBAL_BINDINGS, validator, diags::add);
+            check(plan.vertexHooks().size() == 3, "3 valid vertex hooks kept");
+            check(plan.vertexHooks().get(0).modId().equals("vento")
+                && plan.vertexHooks().get(1).modId().equals("frost")
+                && plan.vertexHooks().get(2).modId().equals("zeta"),
+                "deterministic topological order vento -> frost -> zeta");
+            check(plan.fragmentHooks().size() == 2
+                && plan.fragmentHooks().get(0).modId().equals("vento")
+                && plan.fragmentHooks().get(1).modId().equals("frost"),
+                "fragment hooks ordered vento -> frost");
+            check(plan.bindings().size() == 5, "5 global bindings (vento 0..2 shared, frost 3..4; broken slot not leaked)");
+            check(plan.bindings().get(0).bloodstreamBinding() == 4
+                && plan.bindings().get(4).bloodstreamBinding() == 8, "Bloodstream bindings assigned 4..8");
+            check(plan.needsNormal() && plan.fragMayDiscard(), "plan detects normal + discardFrag");
+            if (validator != null) {
+                check(diags.size() == 2
+                    && diags.stream().anyMatch(d -> "broken".equals(d.modId()))
+                    && diags.stream().anyMatch(d -> "leaky".equals(d.modId())),
+                    "broken and vanilla-global-leaking snippets rejected with diagnostics");
+            }
+
+            // Verify extendBindGroupLayouts and fallbackShaderSource (non-recursive).
+            plan.baseVsh = sampleVsh;
+            plan.baseFsh = sampleFsh;
+            String composedSampleVsh = TerrainShaderHooks.composeVanillaVertex(sampleVsh, plan);
+            String composedSampleFsh = TerrainShaderHooks.composeVanillaFragment(sampleFsh, plan);
+            check(composedSampleFsh.contains(TerrainShaderHooks.NO_EARLY_Z_MARKER), "discarding fsh marks NO_EARLY_Z");
+            check(TerrainShaderHooks.extractGeneration(composedSampleVsh) == plan.generation(), "generation marker extracted");
+            ClassLoader rcl = RenderpearlWorldBridgeTest.class.getClassLoader();
+            boolean hasNettyCodec = rcl.getResource("io/netty/handler/codec/EncoderException.class") != null
+                && rcl.getResource("com/mojang/util/UndashedUuid.class") != null;
+            if (hasNettyCodec) {
+            var terrainPipe = com.mojang.blaze3d.pipeline.RenderPipeline.builder()
+                .withLocation("pipeline/test_terrain")
+                .withVertexShader("core/terrain")
+                .withFragmentShader("core/terrain")
+                .withPrimitiveTopology(com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS)
+                .build();
+            var otherPipe = com.mojang.blaze3d.pipeline.RenderPipeline.builder()
+                .withLocation("pipeline/test_other")
+                .withVertexShader("core/position")
+                .withFragmentShader("core/position")
+                .withPrimitiveTopology(com.mojang.renderpearl.api.pipeline.PrimitiveTopology.TRIANGLES)
+                .build();
+            var ss = new com.mojang.blaze3d.pipeline.ShaderSource() {
+                @Override public String getShader(net.minecraft.resources.Identifier id, com.mojang.renderpearl.api.pipeline.ShaderType t) {
+                    if ("core/terrain".equals(id.getPath())) {
+                        return t == com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX ? composedSampleVsh : composedSampleFsh;
+                    }
+                    return null;
+                }
+                @Override public CachedIncludeSource getInclude(net.minecraft.resources.Identifier id) { return null; }
+                @Override public void close() {}
+            };
+            try {
+                TerrainShaderHooks.installPlanForTest(plan);
+                List<com.mojang.renderpearl.api.pipeline.BindGroupLayout> baseLayouts = List.of();
+                check(TerrainShaderHooks.extendBindGroupLayouts(baseLayouts, otherPipe, ss) == baseLayouts,
+                    "non-terrain pipeline layouts untouched");
+                var ext = TerrainShaderHooks.extendBindGroupLayouts(baseLayouts, terrainPipe, ss);
+                check(ext.size() == 1 && ext.get(0).uniforms().size() == 5,
+                    "terrain pipeline receives 5-uniform BindGroupLayout");
+                var fb = TerrainShaderHooks.fallbackShaderSource(terrainPipe, ss);
+                check(fb != null
+                    && sampleVsh.equals(fb.getShader(net.minecraft.resources.Identifier.withDefaultNamespace("core/terrain"),
+                        com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX))
+                    && sampleFsh.equals(fb.getShader(net.minecraft.resources.Identifier.withDefaultNamespace("core/terrain"),
+                        com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT)),
+                    "fallbackShaderSource serves unhooked base vsh/fsh");
+                check(TerrainShaderHooks.fallbackShaderSource(terrainPipe, fb) == null,
+                    "fallbackShaderSource does not recurse");
+                check(TerrainShaderHooks.extendBindGroupLayouts(baseLayouts, terrainPipe, fb) == baseLayouts,
+                    "fallbackShaderSource does not extend BindGroupLayouts");
+            } finally {
+                TerrainShaderHooks.installPlanForTest(TerrainShaderHooks.Plan.EMPTY);
+            }
+            } else {
+                System.out.println("[RenderpearlWorldBridgeTest] NOTE: skipped RenderPipeline/Identifier sub-check (compile-only MARROW_MC264_CP)");
+            }
+
+            // Verify Bloodstream per-snippet fail-closed fallback.
+            String frostEntry = plan.vertexHooks().get(1).entryFn();
+            byte[] dummySpv = new byte[20];
+            var bcPartial = TerrainShaderHooks.compileBloodstreamShaders(plan, bsSrc, (label, stage, glsl) -> {
+                if (glsl.contains(frostEntry)) {
+                    throw new com.mojang.renderpearl.util.ShaderCompileException("simulated frost failure");
+                }
+                return dummySpv;
+            });
+            check(bcPartial.hasOverrides() && bcPartial.effectivePlan().vertexHooks().size() == 2
+                && bcPartial.effectivePlan().fragmentHooks().size() == 2
+                && bcPartial.diagnostics().size() == 1
+                && "frost".equals(bcPartial.diagnostics().get(0).modId()),
+                "Bloodstream fallback drops only failing frost vertex snippet");
+            var bcNone = TerrainShaderHooks.compileBloodstreamShaders(plan, bsSrc, (label, stage, glsl) -> {
+                throw new com.mojang.renderpearl.util.ShaderCompileException("all fail");
+            });
+            check(!bcNone.hasOverrides() && !bcNone.diagnostics().isEmpty(),
+                "Bloodstream fallback returns empty when all snippets fail");
+
+            // 5b. Exercise real lwjgl-shaderc defaultValidator() and BloodstreamShaderc when natives are on the classpath.
+            if ("1".equals(System.getenv("MARROW_TEST_SHADERC_NATIVE"))) {
+                List<TerrainShaderHooks.Diagnostic> natDiags = new ArrayList<>();
+                TerrainShaderHooks.Plan natPlan = TerrainShaderHooks.buildPlan(
+                    raw, List.of("vento", "broken", "frost", "leaky"),
+                    TerrainShaderHooks.MAX_GLOBAL_BINDINGS, TerrainShaderHooks.defaultValidator(), natDiags::add);
+                check(natPlan.vertexHooks().size() == 3 && natPlan.fragmentHooks().size() == 2 && natPlan.bindings().size() == 5,
+                    "lwjgl-shaderc defaultValidator accepts 3 vert + 2 frag hooks and rejects broken/leaky");
+                Path spvCache = tmp.resolve("bs-cache");
+                var natBc = TerrainShaderHooks.compileBloodstreamShaders(natPlan, spvCache);
+                check(natBc.hasOverrides() && natBc.diagnostics().isEmpty()
+                    && natBc.gbufVertSpv() != null && natBc.gbufSolidFragSpv() != null
+                    && natBc.gbufCutoutFragSpv() != null && natBc.shadowSolidVertSpv() != null
+                    && natBc.shadowCutoutVertSpv() != null,
+                    "lwjgl-shaderc BloodstreamShaderc compiles + SPV-validates all 5 hooked BS shaders: " + natBc.diagnostics());
+                checkSpirvHeader(natBc.gbufVertSpv(), "natBc.gbufVertSpv");
+                checkSpirvHeader(natBc.gbufSolidFragSpv(), "natBc.gbufSolidFragSpv");
+                checkSpirvHeader(natBc.gbufCutoutFragSpv(), "natBc.gbufCutoutFragSpv");
+                checkSpirvHeader(natBc.shadowSolidVertSpv(), "natBc.shadowSolidVertSpv");
+                checkSpirvHeader(natBc.shadowCutoutVertSpv(), "natBc.shadowCutoutVertSpv");
+                // Second call hits SHA-256 disk cache cleanly.
+                var natBc2 = TerrainShaderHooks.compileBloodstreamShaders(natPlan, spvCache);
+                check(natBc2.hasOverrides() && natBc2.gbufVertSpv().length == natBc.gbufVertSpv().length,
+                    "BloodstreamShaderc disk cache hit returns matching SPIR-V");
+                System.out.println("[RenderpearlWorldBridgeTest] lwjgl-shaderc native defaultValidator + 5 BS shaders OK");
+            }
+
+            // 6. Real glslc + spirv-val + spirv-cross MSL 3.0 + reflection for vanilla, TerrainShaderAccel, and Bloodstream v2.
+            if (glslc == null || spirvVal == null || spirvCross == null) {
+                if ("1".equals(System.getenv("MARROW_REQUIRE_GLSLC"))) {
+                    throw new AssertionError("FAIL: MARROW_REQUIRE_GLSLC=1 but glslc/spirv-val/spirv-cross missing");
+                }
+                System.out.println("[RenderpearlWorldBridgeTest] NOTE: glslc/spirv-val/spirv-cross not found; skipped terrain hook SPIR-V/MSL compile");
+                return;
+            }
+
+            // 6a. All 5 Bloodstream v2 composed shaders (Vulkan 1.0 + MSL 3.0 + reflection).
+            String bsGv = TerrainShaderHooks.composeBloodstreamGbufVertex(bsSrc, plan);
+            String bsGs = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, plan, false);
+            String bsGc = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, plan, true);
+            String bsSs = TerrainShaderHooks.composeBloodstreamShadowSolidVertex(bsSrc, plan);
+            String bsSc = TerrainShaderHooks.composeBloodstreamShadowCutoutVertex(bsSrc, plan);
+            check(!bsGs.contains("layout(early_fragment_tests) in;"), "discarding fsh strips BS solid early-Z");
+            String[][] bsCases = {
+                {"bs_gbuf", ".vert", bsGv},
+                {"bs_gbuf_solid", ".frag", bsGs},
+                {"bs_gbuf_cutout", ".frag", bsGc},
+                {"bs_shadow_solid", ".vert", bsSs},
+                {"bs_shadow_cutout", ".vert", bsSc},
+            };
+            for (String[] c : bsCases) {
+                Path sf = tmp.resolve(c[0] + c[1]);
+                Path spv = tmp.resolve(c[0] + ".spv");
+                Path msl = tmp.resolve(c[0] + ".metal");
+                Path json = tmp.resolve(c[0] + ".json");
+                Files.writeString(sf, c[2], StandardCharsets.UTF_8);
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror", sf.toString(), "-o", spv.toString()),
+                    "glslc " + c[0]);
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()),
+                    "spirv-val " + c[0]);
+                List<String> mslCmd = new ArrayList<>(List.of(
+                    spirvCross.toString(), spv.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native"));
+                if (".vert".equals(c[1])) mslCmd.add("--flip-vert-y");
+                mslCmd.add("--output");
+                mslCmd.add(msl.toString());
+                runTool(mslCmd, "spirv-cross MSL 3.0 " + c[0]);
+                runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", json.toString()),
+                    "spirv-cross reflect " + c[0]);
+                var root = com.google.gson.JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                for (String cat : new String[] {"ubos", "textures"}) {
+                    if (!root.has(cat)) continue;
+                    for (var el : root.getAsJsonArray(cat)) {
+                        var obj = el.getAsJsonObject();
+                        int set = obj.get("set").getAsInt();
+                        int b = obj.get("binding").getAsInt();
+                        check(set == 0 && b >= 0 && b <= 15, c[0] + " descriptor set=" + set + " binding=" + b + " in 0..15");
+                    }
+                }
+            }
+
+            // 6b. Real vanilla 26.4.1 core/terrain.{vsh,fsh} (raw AND TerrainShaderAccel compact+MVP+fast-sampling).
+            String rawVsh = readClasspathUtf8("/assets/minecraft/shaders/core/terrain.vsh");
+            String rawFsh = readClasspathUtf8("/assets/minecraft/shaders/core/terrain.fsh");
+            String rawSamp = readClasspathUtf8("/assets/minecraft/shaders/include/texture_sampling.glsl");
+            if (rawVsh != null && rawFsh != null && rawSamp != null) {
+                String accelVsh = TerrainShaderAccel.rewriteTerrainVertex(rawVsh, true, true);
+                String accelFsh = TerrainShaderAccel.rewriteTerrainFragment(rawFsh);
+                String accelSamp = TerrainShaderAccel.rewriteTextureSampling(rawSamp);
+                check(accelVsh.contains(TerrainShaderAccel.COMPACT_QUAD_MARKER)
+                    && accelVsh.contains(TerrainShaderAccel.TERRAIN_MVP_MARKER), "TerrainShaderAccel markers active");
+
+                String compRawV = TerrainShaderHooks.composeVanillaVertex(rawVsh, plan);
+                String compRawF = TerrainShaderHooks.composeVanillaFragment(rawFsh, plan);
+                String compAccV = TerrainShaderHooks.composeVanillaVertex(accelVsh, plan);
+                String compAccF = TerrainShaderHooks.composeVanillaFragment(accelFsh, plan);
+                check(compAccV.contains(TerrainShaderAccel.COMPACT_QUAD_MARKER)
+                    && compAccV.contains(TerrainShaderAccel.TERRAIN_MVP_MARKER)
+                    && compAccV.contains("gl_Position = ModelViewMat * vec4(pos, 1.0);"),
+                    "composed accel vsh preserves compact quad and pre-multiplied MVP");
+
+                // Early-Z skipped on discarding fragment hook, injected on non-discarding fragment hook.
+                var vkInfo = new com.mojang.renderpearl.api.device.DeviceInfo(
+                    "test", "test", "test", true, "Vulkan", 1f, null, null, java.util.Set.of(), null, null);
+                String noEz = TerrainShaderAccel.transformBeforeCompile(
+                    compAccF, com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT,
+                    net.minecraft.client.renderer.ShaderDefines.EMPTY, vkInfo);
+                check(!noEz.contains("early_fragment_tests"), "NO_EARLY_Z suppresses early_fragment_tests");
+                String compMetalAccF = TerrainShaderHooks.composeVanillaFragment(accelFsh, metalPlan);
+                String yesEz = TerrainShaderAccel.transformBeforeCompile(
+                    compMetalAccF, com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT,
+                    net.minecraft.client.renderer.ShaderDefines.EMPTY, vkInfo);
+                check(yesEz.contains("early_fragment_tests"), "non-discarding fsh keeps early_fragment_tests");
+
+                String[][] variants = {
+                    {"raw_md_solid", "raw", "-DMULTIDRAW_TERRAIN"},
+                    {"raw_sep_cutout_fog", "raw", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG", "-DCLOUDS_IN_FOG", "-DCHECK_WATER_MASK"},
+                    {"acc_md_solid", "acc", "-DMULTIDRAW_TERRAIN"},
+                    {"acc_md_cutout", "acc", "-DMULTIDRAW_TERRAIN", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG"},
+                    {"acc_md_oit_alpha", "acc", "-DMULTIDRAW_TERRAIN", "-DOIT_ALPHA_ONLY"},
+                    {"metal_worst_case", "metal", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG", "-DCLOUDS_IN_FOG", "-DCHECK_WATER_MASK"},
+                };
+                for (String[] vr : variants) {
+                    String tag = vr[0];
+                    String mode = vr[1];
+                    java.util.Map<String, String> incOv = "acc".equals(mode)
+                        ? java.util.Map.of("texture_sampling.glsl", accelSamp) : java.util.Map.of();
+                    String vsText = inlineMinecraftIncludes(
+                        "acc".equals(mode) ? compAccV
+                            : ("metal".equals(mode) ? TerrainShaderHooks.composeVanillaVertex(rawVsh, metalPlan) : compRawV),
+                        incOv);
+                    String fsText = inlineMinecraftIncludes(
+                        "acc".equals(mode) ? compAccF
+                            : ("metal".equals(mode) ? TerrainShaderHooks.composeVanillaFragment(rawFsh, metalPlan) : compRawF),
+                        incOv);
+                    java.util.Set<String> uniqueDesc = new java.util.HashSet<>();
+                    for (int st = 0; st < 2; st++) {
+                        String ext = st == 0 ? ".vert" : ".frag";
+                        Path sf = tmp.resolve(tag + ext);
+                        Path spv = tmp.resolve(tag + ext + ".spv");
+                        Path msl = tmp.resolve(tag + ext + ".metal");
+                        Path json = tmp.resolve(tag + ext + ".json");
+                        Files.writeString(sf, st == 0 ? vsText : fsText, StandardCharsets.UTF_8);
+                        List<String> cmd = new ArrayList<>(List.of(
+                            glslc.toString(), "--target-env=vulkan1.2", "-fauto-bind-uniforms", "-g", "-O0",
+                            "-DPER_FACE_INCREMENT=2", "-DPER_BAKED_FACE_INCREMENT=8", "-DPER_BAKED_FACE_VERTEX_INCREMENT=2"));
+                        for (int di = 2; di < vr.length; di++) cmd.add(vr[di]);
+                        cmd.add(sf.toString());
+                        cmd.add("-o");
+                        cmd.add(spv.toString());
+                        runTool(cmd, "glslc " + tag + ext);
+                        runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.2", spv.toString()),
+                            "spirv-val " + tag + ext);
+                        List<String> mslCmd = new ArrayList<>(List.of(
+                            spirvCross.toString(), spv.toString(), "--msl", "--msl-version", "30000",
+                            "--msl-decoration-binding", "--msl-texture-buffer-native"));
+                        if (st == 0) mslCmd.add("--flip-vert-y");
+                        mslCmd.add("--output");
+                        mslCmd.add(msl.toString());
+                        runTool(mslCmd, "spirv-cross MSL 3.0 " + tag + ext);
+                        runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", json.toString()),
+                            "spirv-cross reflect " + tag + ext);
+                        var root = com.google.gson.JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                        for (String cat : new String[] {"ubos", "textures"}) {
+                            if (!root.has(cat)) continue;
+                            for (var el : root.getAsJsonArray(cat)) {
+                                uniqueDesc.add(el.getAsJsonObject().get("name").getAsString());
+                            }
+                        }
+                    }
+                    check(uniqueDesc.contains("MarrowTerrainB0") && uniqueDesc.contains("MarrowTerrainB1"),
+                        tag + " reflects MarrowTerrainB0/B1 by block/sampler name");
+                    if ("metal".equals(mode)) {
+                        check(uniqueDesc.size() <= 16,
+                            "Metal worst-case vanilla terrain stays <= 16 descriptors (got " + uniqueDesc.size() + ": " + uniqueDesc + ")");
+                    }
+                }
+            }
+        } finally {
+            try (var walk = Files.walk(tmp)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(f -> {
+                    try { Files.deleteIfExists(f); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();
@@ -1561,6 +2266,8 @@ public final class RenderpearlWorldBridgeTest {
         testLightPassVariantSelectionAndLifecycle();
         testLightShadersInvariantsAndCompile();
         testBloodstreamWaterAndGlassClassificationAndSpirv();
+        testTerrainBindingsBridgeAndDummies();
+        testTerrainShaderHooksCompositionAndCompile();
         System.out.println("[RenderpearlWorldBridgeTest] PASS (" + checks + " checks)");
     }
 }

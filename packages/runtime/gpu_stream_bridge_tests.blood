@@ -55,8 +55,8 @@ test "gpu_stream_bridge enforces cap, client-only, ownership, FIFO MRHI drain, s
         let bh: u64 = rt_slot_new<HostBridge>(move b0)
         defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
 
-        // 1. All 7 opcodes deny without CAP_GPU, on server hooks, and with HOST_FLAG_SERVER.
-        let ops: [u32; 7] = [
+        // 1. All 8 opcodes deny without CAP_GPU, on server hooks, and with HOST_FLAG_SERVER.
+        let ops: [u32; 8] = [
             marrow.OP_GPU_TEX_WRITE_RGBA8,
             marrow.OP_GPU_UBO_CREATE,
             marrow.OP_GPU_UBO_WRITE,
@@ -64,9 +64,10 @@ test "gpu_stream_bridge enforces cap, client-only, ownership, FIFO MRHI drain, s
             marrow.OP_GPU_POST_PASS_EX,
             marrow.OP_GPU_RESOURCE_SHARE,
             marrow.OP_GPU_RESOURCE_LOOKUP,
+            marrow.OP_GPU_TERRAIN_SET_BINDINGS,
         ]
         let oi: u64 = 0u64
-        while oi < 7u64 {
+        while oi < 8u64 {
             assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, ops[oi], p_in, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
             assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, ops[oi], p_in, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
             oi += 1u64
@@ -306,5 +307,164 @@ test "gpu_stream_bridge skips unready post_pass_ex bindings and uses direct MRHI
         assert wire.get_u32_le(raw, 0u64) == MRHI_RES_WRITE_BUFFER
         assert wire.get_u32_le(raw, 4u64) == (rhi.MRHI_NS_UBO | uid)
         assert raw[16u64] == 0x5Au8 && raw[31u64] == 0x5Au8
+    }
+}
+
+test "gpu_stream_bridge terrain_set_bindings cap/server denial, sharing, revocation, FIFO, and slot cleanup" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 65536u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(4096u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        rt_slot_mod_id_set(mut b0, 1u32, "vento")
+        rt_slot_mod_id_set(mut b0, 2u32, "foliage")
+        b0.host_flags = wire.HOST_FLAG_SERVER
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let empty_req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_write(p_in, empty_req)
+        // Denied without .Render, with HOST_FLAG_SERVER, and on server hook.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.host_flags = 0u32
+            bs.is_server_hook = true
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, p_in, 4u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.is_server_hook = false
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        // Malformed payload -> SVC_ERR_BAD_ARG; out_cap == 0 -> SVC_ERR_TOO_SMALL.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, p_in, 3u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, p_in, 4u32, p_out, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Slot 1 ("vento") creates a linear+repeat texture and a 64 B UBO, binds both in the same frame.
+        let up_req: Vec<u8> = marrow.encode_tex_upload_rgba8_req(2u32, 2u32, [0x33u8; 16], marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+        let (_, tid): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_TEX_UPLOAD_RGBA8, up_req.view_of(), p_in, p_out)
+        let uc_req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut uc_req, 0u64, 64u32)
+        let (_, uid): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_UBO_CREATE, uc_req, p_in, p_out)
+        assert tid == 1u32 && uid == 1u32
+
+        let req: [u8; 36] = [0u8; 36]
+        let n1: u64 = marrow.encode_terrain_bindings_req(mut req, [marrow.gpu_bind_ubo(0u8, uid), marrow.gpu_bind_texture(2u8, tid)])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n1], p_in, p_out) == (1i32, true)
+        // Foreign slot 2 denied before share; invalid handle rejected cleanly without overwriting slot 1.
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n1], p_in, p_out) == (1i32, false)
+        let n_bad: u64 = marrow.encode_terrain_bindings_req(mut req, [marrow.gpu_bind_ubo(0u8, 999u32)])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n_bad], p_in, p_out) == (1i32, false)
+
+        // Flush emits CREATE_TEXTURE, WRITE_TEXTURE_ROWS, CREATE_BUFFER, THEN 48 B RES_TERRAIN_BINDINGS.
+        rt_flush_mrhi_resources(bh)
+        let pkt: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        let vento_key: u64 = std.hash.xxh64("vento", 0u64)
+        let foliage_key: u64 = std.hash.xxh64("foliage", 0u64)
+        let th: u32 = rhi.MRHI_NS_TEXTURE | tid
+        let uh: u32 = rhi.MRHI_NS_UBO | uid
+        let saw_create_tex: bool = false
+        let saw_create_ubo: bool = false
+        let saw_bind: bool = false
+        while dual_ring_cmd_pop(cc, mut pkt) is .Some((op, _, ln)) {
+            assert op == wire.CMD_MRHI_RESOURCE
+            let sub: u32 = wire.get_u32_le(pkt, 0u64)
+            if sub == MRHI_RES_CREATE_TEXTURE_RGBA8 { saw_create_tex = true }
+            if sub == MRHI_RES_CREATE_BUFFER { saw_create_ubo = true }
+            if sub == MRHI_RES_TERRAIN_BINDINGS {
+                assert saw_create_tex && saw_create_ubo
+                assert ln == 48u32
+                assert wire.get_u32_le(pkt, 4u64) == 0u32
+                assert wire.get_u64_le(pkt, 8u64) == vento_key
+                // Slot 0: UBO
+                assert pkt[16u64] == marrow.GPU_BIND_UBO && pkt[17u64] == 0u8
+                assert wire.get_u32_le(pkt, 20u64) == uh
+                // Slot 1: NONE
+                assert pkt[24u64] == marrow.GPU_BIND_NONE && wire.get_u32_le(pkt, 28u64) == 0u32
+                // Slot 2: TEXTURE with LINEAR | REPEAT flags (3)
+                assert pkt[32u64] == marrow.GPU_BIND_TEXTURE && pkt[33u64] == 3u8
+                assert wire.get_u32_le(pkt, 36u64) == th
+                // Slot 3: NONE
+                assert pkt[40u64] == marrow.GPU_BIND_NONE && wire.get_u32_le(pkt, 44u64) == 0u32
+                saw_bind = true
+            }
+        }
+        assert saw_bind
+
+        // Share tex + ubo -> slot 2 ("foliage") binds both; unsharing tex pushes an updated packet for foliage only.
+        let wind_key: u64 = marrow.gpu_resource_key("vento:wind")
+        let cfg_key: u64 = marrow.gpu_resource_key("vento:cfg")
+        let sr: [u8; 16] = [0u8; 16]
+        assert marrow.encode_gpu_resource_share_req(mut sr, wind_key, marrow.GPU_BIND_TEXTURE, tid)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, true)
+        assert marrow.encode_gpu_resource_share_req(mut sr, cfg_key, marrow.GPU_BIND_UBO, uid)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, true)
+
+        let n2: u64 = marrow.encode_terrain_bindings_req(mut req, [marrow.gpu_bind_texture(0u8, tid), marrow.gpu_bind_ubo(1u8, uid)])
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n2], p_in, p_out) == (1i32, true)
+        rt_flush_mrhi_resources(bh)
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert wire.get_u32_le(pkt, 0u64) == MRHI_RES_TERRAIN_BINDINGS && wire.get_u64_le(pkt, 8u64) == foliage_key
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        assert marrow.encode_gpu_resource_share_req(mut sr, wind_key, marrow.GPU_BIND_TEXTURE, 0u32)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, true)
+        rt_flush_mrhi_resources(bh)
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert wire.get_u32_le(pkt, 0u64) == MRHI_RES_TERRAIN_BINDINGS && wire.get_u64_le(pkt, 8u64) == foliage_key
+        assert pkt[16u64] == marrow.GPU_BIND_NONE && pkt[24u64] == marrow.GPU_BIND_UBO
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // Unload/quarantine slot 1 clears vento's bindings AND drops uid from foliage's bindings.
+        {
+            let bq: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_gpu_stream_clear_slot(mut bq, 1u32)
+            rt_slot_put<HostBridge>(bh, move bq)
+        }
+        rt_flush_mrhi_resources(bh)
+        let cleared_vento: bool = false
+        let cleared_foliage: bool = false
+        while dual_ring_cmd_pop(cc, mut pkt) is .Some((_, _, _)) {
+            if wire.get_u32_le(pkt, 0u64) == MRHI_RES_TERRAIN_BINDINGS {
+                let mk: u64 = wire.get_u64_le(pkt, 8u64)
+                assert pkt[16u64] == 0u8 && pkt[24u64] == 0u8 && pkt[32u64] == 0u8 && pkt[40u64] == 0u8
+                if mk == vento_key { cleared_vento = true }
+                if mk == foliage_key { cleared_foliage = true }
+            }
+        }
+        assert cleared_vento && cleared_foliage
+
+        // Slot 2 binds its own UBO, then rt_gpu_stream_clear_all(true) emits CLEAR_ALL; clear_all(false) clears silently.
+        let (_, uid2): (i32, u32) = gsb_call_u32(bh, 2u32, marrow.OP_GPU_UBO_CREATE, uc_req, p_in, p_out)
+        let n3: u64 = marrow.encode_terrain_bindings_req(mut req, [marrow.gpu_bind_ubo(0u8, uid2)])
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TERRAIN_SET_BINDINGS, req[0u64..n3], p_in, p_out) == (1i32, true)
+        rt_flush_mrhi_resources(bh)
+        while dual_ring_cmd_pop(cc, mut pkt).is_some() {}
+        {
+            let ba: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_gpu_stream_clear_all(mut ba, true)
+            rt_slot_put<HostBridge>(bh, move ba)
+        }
+        rt_flush_mrhi_resources(bh)
+        let saw_clear_all: bool = false
+        while dual_ring_cmd_pop(cc, mut pkt) is .Some((_, _, ln)) {
+            if wire.get_u32_le(pkt, 0u64) == MRHI_RES_TERRAIN_BINDINGS {
+                assert ln == 48u32 && wire.get_u32_le(pkt, 4u64) == MRHI_TERRAIN_BIND_FLAG_CLEAR_ALL
+                saw_clear_all = true
+            }
+        }
+        assert saw_clear_all
     }
 }

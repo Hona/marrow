@@ -2,6 +2,7 @@ package com.marrow.mc264.bloodstream;
 
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.RenderpearlWorldBridge;
+import com.marrow.mc264.TerrainShaderHooks;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
@@ -101,6 +102,16 @@ final class BloodstreamPipelines implements AutoCloseable {
     CompiledRenderPipeline depthClear;
     CompiledRenderPipeline terrainGbufSolid;
     CompiledRenderPipeline terrainGbufCutout;
+    private CompiledRenderPipeline baseShadowTerrainSolid;
+    private CompiledRenderPipeline baseShadowTerrainCutout;
+    private CompiledRenderPipeline baseTerrainGbufSolid;
+    private CompiledRenderPipeline baseTerrainGbufCutout;
+    private CompiledRenderPipeline hookedShadowTerrainSolid;
+    private CompiledRenderPipeline hookedShadowTerrainCutout;
+    private CompiledRenderPipeline hookedTerrainGbufSolid;
+    private CompiledRenderPipeline hookedTerrainGbufCutout;
+    private long appliedTerrainHookGen;
+    private TerrainShaderHooks.Plan appliedTerrainHookPlan = TerrainShaderHooks.Plan.EMPTY;
     CompiledRenderPipeline skyLut;
     CompiledRenderPipeline gi;
     CompiledRenderPipeline volumetrics;
@@ -171,7 +182,8 @@ final class BloodstreamPipelines implements AutoCloseable {
         GpuDevice device,
         BloodstreamTargets targets,
         GpuFormat mainColorFormat,
-        HostCoreRuntime runtime
+        HostCoreRuntime runtime,
+        boolean allowCustomTerrainBindings
     ) {
         if (compileFailed) {
             return false;
@@ -183,6 +195,7 @@ final class BloodstreamPipelines implements AutoCloseable {
         this.hdrTranslucentSubpass = targets.hdrTranslucentSubpass;
 
         if (compiled && finalPass != null && finalPassFormat == mainColorFormat) {
+            syncTerrainHookPipelines(device, targets, runtime, allowCustomTerrainBindings);
             return true;
         }
         try {
@@ -239,6 +252,10 @@ final class BloodstreamPipelines implements AutoCloseable {
                     CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
                     0, DS_OPAQUE, true, CT_4_OPAQUE,
                     PrimitiveTopology.QUADS, targets.gbufferSubpass);
+                baseShadowTerrainSolid = shadowTerrainSolid;
+                baseShadowTerrainCutout = shadowTerrainCutout;
+                baseTerrainGbufSolid = terrainGbufSolid;
+                baseTerrainGbufCutout = terrainGbufCutout;
 
                 skyLut = compileFullscreen(
                     device, "bs:sky_lut", fsVert, BloodstreamSpirv.skyLutFrag(),
@@ -343,6 +360,7 @@ final class BloodstreamPipelines implements AutoCloseable {
                     0, CT_1_OPAQUE, targets.finalLayout(mainColorFormat).subpass(0));
                 finalPassFormat = mainColorFormat;
             }
+            syncTerrainHookPipelines(device, targets, runtime, allowCustomTerrainBindings);
             return true;
         } catch (ShaderCompileException | RuntimeException ex) {
             compileFailed = true;
@@ -883,13 +901,157 @@ final class BloodstreamPipelines implements AutoCloseable {
         loggedUnmapped.clear();
     }
 
+    /** Returns the terrain-hook plan currently bound to the active G-buffer/shadow terrain pipelines. */
+    TerrainShaderHooks.Plan activeTerrainHookPlan() {
+        return appliedTerrainHookPlan;
+    }
+
+    private void syncTerrainHookPipelines(
+        GpuDevice device,
+        BloodstreamTargets targets,
+        HostCoreRuntime runtime,
+        boolean allowCustomBindings
+    ) {
+        TerrainShaderHooks.Plan desired = TerrainShaderHooks.activePlan();
+        if (!allowCustomBindings && !desired.bindings().isEmpty()) {
+            desired = TerrainShaderHooks.Plan.EMPTY;
+        }
+        long desiredGen = desired.isEmpty() ? 0L : desired.generation();
+        if (desiredGen == appliedTerrainHookGen) {
+            return;
+        }
+        appliedTerrainHookGen = desiredGen;
+        if (desired.isEmpty()) {
+            restoreBaseTerrainPipelines();
+            return;
+        }
+
+        java.nio.file.Path cacheDir = (runtime != null && runtime.gameDir() != null)
+            ? runtime.gameDir().resolve(".marrow").resolve("shader-cache").resolve("terrain-hooks")
+            : null;
+        TerrainShaderHooks.BloodstreamCompiled bc = TerrainShaderHooks.compileBloodstreamShaders(desired, cacheDir);
+        for (TerrainShaderHooks.Diagnostic d : bc.diagnostics()) {
+            String msg = d.format();
+            System.err.println("[bloodstream] WARN " + d.code() + ": " + msg);
+            if (runtime != null) {
+                runtime.diagnostics().warn(d.code(), msg);
+            }
+        }
+        if (!bc.hasOverrides()) {
+            restoreBaseTerrainPipelines();
+            return;
+        }
+
+        TerrainShaderHooks.Plan eff = bc.effectivePlan();
+        List<CreateInfo.Uniform> extra = eff.bloodstreamUniforms();
+        List<CreateInfo.Uniform> gbufUnis = withExtraUniforms(
+            List.of(ubo("u0", 0), texel("u1", 1), tex("u2", 2), tex("u3", 3)), extra);
+        List<CreateInfo.Uniform> shadowSolidUnis = withExtraUniforms(
+            List.of(ubo("u0", 0), texel("u1", 1)), extra);
+
+        CompiledRenderPipeline newGbufSolid = null;
+        CompiledRenderPipeline newGbufCutout = null;
+        CompiledRenderPipeline newShadowSolid = null;
+        CompiledRenderPipeline newShadowCutout = null;
+        try {
+            byte[] solidFrag = bc.gbufSolidFragSpv() != null
+                ? bc.gbufSolidFragSpv() : BloodstreamSpirv.terrainGbufSolidFrag();
+            byte[] cutoutFrag = bc.gbufCutoutFragSpv() != null
+                ? bc.gbufCutoutFragSpv() : BloodstreamSpirv.terrainGbufCutoutFrag();
+            newGbufSolid = compile(
+                device, "bs:terrain_gbuf_solid",
+                bc.gbufVertSpv(), solidFrag,
+                CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
+                0, DS_OPAQUE, true, CT_4_OPAQUE,
+                PrimitiveTopology.QUADS, targets.gbufferSubpass);
+            newGbufCutout = compile(
+                device, "bs:terrain_gbuf_cutout",
+                bc.gbufVertSpv(), cutoutFrag,
+                CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
+                0, DS_OPAQUE, true, CT_4_OPAQUE,
+                PrimitiveTopology.QUADS, targets.gbufferSubpass);
+            if (bc.shadowSolidVertSpv() != null) {
+                newShadowSolid = compile(
+                    device, "bs:shadow_terrain_solid",
+                    bc.shadowSolidVertSpv(), spvShadowSolidFrag,
+                    CHUNK_VBS, CHUNK_ATTRIBS, shadowSolidUnis,
+                    SHADOW_PC_BYTES, DS_SHADOW, true, CT_EMPTY,
+                    PrimitiveTopology.QUADS, targets.shadowSubpass);
+            }
+            if (bc.shadowCutoutVertSpv() != null) {
+                newShadowCutout = compile(
+                    device, "bs:shadow_terrain_cutout",
+                    bc.shadowCutoutVertSpv(), BloodstreamSpirv.shadowCutoutFrag(),
+                    CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
+                    SHADOW_PC_BYTES, DS_SHADOW, true, CT_EMPTY,
+                    PrimitiveTopology.QUADS, targets.shadowSubpass);
+            }
+        } catch (ShaderCompileException | RuntimeException ex) {
+            closePipe(newGbufSolid);
+            closePipe(newGbufCutout);
+            closePipe(newShadowSolid);
+            closePipe(newShadowCutout);
+            String msg = String.join(",", eff.modIds()) + ": " + ex.getMessage();
+            System.err.println("[bloodstream] WARN BS_TERRAIN_HOOK_FALLBACK: " + msg);
+            if (runtime != null) {
+                runtime.diagnostics().warn("BS_TERRAIN_HOOK_FALLBACK", msg);
+            }
+            restoreBaseTerrainPipelines();
+            return;
+        }
+
+        closeHookedTerrainPipelines();
+        hookedTerrainGbufSolid = newGbufSolid;
+        hookedTerrainGbufCutout = newGbufCutout;
+        hookedShadowTerrainSolid = newShadowSolid;
+        hookedShadowTerrainCutout = newShadowCutout;
+        terrainGbufSolid = newGbufSolid;
+        terrainGbufCutout = newGbufCutout;
+        shadowTerrainSolid = newShadowSolid != null ? newShadowSolid : baseShadowTerrainSolid;
+        shadowTerrainCutout = newShadowCutout != null ? newShadowCutout : baseShadowTerrainCutout;
+        appliedTerrainHookPlan = eff;
+    }
+
+    private static List<CreateInfo.Uniform> withExtraUniforms(
+        List<CreateInfo.Uniform> base, List<CreateInfo.Uniform> extra
+    ) {
+        if (extra.isEmpty()) return base;
+        List<CreateInfo.Uniform> out = new ArrayList<>(base.size() + extra.size());
+        out.addAll(base);
+        out.addAll(extra);
+        return out;
+    }
+
+    private void restoreBaseTerrainPipelines() {
+        closeHookedTerrainPipelines();
+        shadowTerrainSolid = baseShadowTerrainSolid;
+        shadowTerrainCutout = baseShadowTerrainCutout;
+        terrainGbufSolid = baseTerrainGbufSolid;
+        terrainGbufCutout = baseTerrainGbufCutout;
+        appliedTerrainHookPlan = TerrainShaderHooks.Plan.EMPTY;
+    }
+
+    private void closeHookedTerrainPipelines() {
+        hookedShadowTerrainSolid = closePipe(hookedShadowTerrainSolid);
+        hookedShadowTerrainCutout = closePipe(hookedShadowTerrainCutout);
+        hookedTerrainGbufSolid = closePipe(hookedTerrainGbufSolid);
+        hookedTerrainGbufCutout = closePipe(hookedTerrainGbufCutout);
+    }
+
     private void closeCorePipelines() {
+        closeHookedTerrainPipelines();
+        baseShadowTerrainSolid = closePipe(baseShadowTerrainSolid);
+        baseShadowTerrainCutout = closePipe(baseShadowTerrainCutout);
+        baseTerrainGbufSolid = closePipe(baseTerrainGbufSolid);
+        baseTerrainGbufCutout = closePipe(baseTerrainGbufCutout);
         shadowTerrainSolid = closePipe(shadowTerrainSolid);
         shadowTerrainCutout = closePipe(shadowTerrainCutout);
         shadowColor = closePipe(shadowColor);
         depthClear = closePipe(depthClear);
         terrainGbufSolid = closePipe(terrainGbufSolid);
         terrainGbufCutout = closePipe(terrainGbufCutout);
+        appliedTerrainHookGen = 0L;
+        appliedTerrainHookPlan = TerrainShaderHooks.Plan.EMPTY;
         skyLut = closePipe(skyLut);
         gi = closePipe(gi);
         volumetrics = closePipe(volumetrics);

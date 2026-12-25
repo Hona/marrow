@@ -43,7 +43,7 @@ public final class Mc264TerrainHooksTest {
     private static void testTargetSetInvariants() {
         check(Mc264TerrainHooks.targetClasses(true).isEmpty(), "dedicated server targets empty");
         Set<String> client = Mc264TerrainHooks.targetClasses(false);
-        check(client.size() == 16, "expected 16 client targets, got " + client.size());
+        check(client.size() == 18, "expected 18 client targets, got " + client.size());
         for (String cls : client) {
             check(Mc264TerrainHooks.isTargetClass(cls, false), "isTargetClass client: " + cls);
             check(!Mc264TerrainHooks.isTargetClass(cls, true), "isTargetClass server false: " + cls);
@@ -65,6 +65,7 @@ public final class Mc264TerrainHooksTest {
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainMaterialClassifier.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainStrandSubdivider.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderAccel.java"),
+            Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainShaderHooks.java"),
             Path.of("host", "src", "mc264", "java", "com", "marrow", "mc264", "TerrainSwOccluder.java")
         };
         for (Path p : files) {
@@ -95,7 +96,7 @@ public final class Mc264TerrainHooksTest {
     private static Map<String, Set<String>> loadCompiledAccelMethods() throws Exception {
         Map<String, Set<String>> out = new HashMap<>();
         ClassLoader cl = Mc264TerrainHooksTest.class.getClassLoader();
-        for (String internal : new String[] { Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.SHADER_ACCEL }) {
+        for (String internal : new String[] { Mc264TerrainHooks.ACCEL, Mc264TerrainHooks.SHADER_ACCEL, Mc264TerrainHooks.SHADER_HOOKS }) {
             try (InputStream in = cl.getResourceAsStream(internal + ".class")) {
                 if (in == null) {
                     continue;
@@ -252,6 +253,51 @@ public final class Mc264TerrainHooksTest {
                     }
                     check(sawStamp && sawRigid && sawSubdiv && sawAux,
                         "4-way chained SectionBufferBuilder preserves TerrainMaterialClassifier and TerrainStrandSubdivider hooks");
+                }
+                if (Mc264TerrainHooks.CLS_SHADER_MANAGER.equals(internal)) {
+                    boolean sawBegin = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.SHADER_HOOKS.equals(inv.owner().asInternalName())
+                                && "beginReload".equals(inv.name().stringValue())) {
+                                sawBegin = true;
+                            }
+                        }
+                    }
+                    check(sawBegin, "ShaderManager calls TerrainShaderHooks.beginReload");
+                }
+                if (Mc264TerrainHooks.CLS_PIPELINE_BUILDER.equals(internal)) {
+                    boolean sawExtend = false;
+                    int retryCount = 0;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.SHADER_HOOKS.equals(inv.owner().asInternalName())) {
+                                String nm = inv.name().stringValue();
+                                if ("extendBindGroupLayouts".equals(nm)) sawExtend = true;
+                                if ("retryIfFailed".equals(nm)) retryCount++;
+                            }
+                        }
+                    }
+                    check(sawExtend && retryCount >= 2,
+                        "PipelineBuilder calls extendBindGroupLayouts and retryIfFailed (retries=" + retryCount + ")");
+                }
+                if (Mc264TerrainHooks.CLS_CHUNK_SECTIONS_TO_RENDER.equals(internal)) {
+                    boolean sawBind = false;
+                    for (MethodModel mm : pm.methods()) {
+                        if (mm.code().isEmpty()) continue;
+                        for (CodeElement el : mm.code().orElseThrow()) {
+                            if (el instanceof InvokeInstruction inv
+                                && Mc264TerrainHooks.SHADER_HOOKS.equals(inv.owner().asInternalName())
+                                && "bindForVanillaPass".equals(inv.name().stringValue())) {
+                                sawBind = true;
+                            }
+                        }
+                    }
+                    check(sawBind, "ChunkSectionsToRender calls TerrainShaderHooks.bindForVanillaPass");
                 }
                 if (Mc264TerrainHooks.CLS_UBER_BUFFER.equals(internal)) {
                     check(hasInterface(pm, "com/marrow/hostcore/Mc264TerrainHooks$UberTagHolder"),

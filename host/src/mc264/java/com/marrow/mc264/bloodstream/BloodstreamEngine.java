@@ -5,6 +5,7 @@ import com.marrow.hostcore.BszpBundle;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.mc264.MarrowBlock;
 import com.marrow.mc264.RenderpearlWorldBridge;
+import com.marrow.mc264.TerrainShaderHooks;
 import com.marrow.mc264.bloodstream.zip.BloodstreamZipRunner;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
@@ -734,7 +735,7 @@ public final class BloodstreamEngine implements AutoCloseable {
             return false;
         }
 
-        if (!pipelines.ensureCompiled(device, targets, mainColorFmt, runtime)) {
+        if (!pipelines.ensureCompiled(device, targets, mainColorFmt, runtime, worldBridge != null)) {
             active = false;
             profiler.publishError(runtime);
             return false;
@@ -1159,10 +1160,17 @@ public final class BloodstreamEngine implements AutoCloseable {
         final long tRec0 = DEBUG_CPU ? System.nanoTime() : 0L;
         profiler.beginFrame(device, encoder);
 
+        final TerrainShaderHooks.Plan thPlan = pipelines.activeTerrainHookPlan();
+        final boolean bindTerrainHooks = worldBridge != null && !thPlan.bindings().isEmpty();
+        if (bindTerrainHooks) {
+            worldBridge.ensureTerrainDummies(device, encoder, thPlan);
+        }
+
         // Pass 0 (+ 0b): Shadow atlas + optional colored translucent shadow.
         shadowPass.render(
             device, encoder, targets, pipelines, frameUbo,
-            matLutView, blockAtlasView, atlasSampler, noise.whiteRgba8(), preparedFrame);
+            matLutView, blockAtlasView, atlasSampler, noise.whiteRgba8(), preparedFrame,
+            bindTerrainHooks ? worldBridge : null);
         profiler.mark(encoder, BloodstreamProfiler.TS_AFTER_SHADOW);
 
         // Pass 1: Full-res 4-MRT G-Buffer + opaqueDepth.
@@ -1170,6 +1178,9 @@ public final class BloodstreamEngine implements AutoCloseable {
             pass.setUniform("u0", frameUbo);
             pass.setUniform("u2", matLutView, targets.nearestClamp);
             pass.setUniform("u3", blockAtlasView, atlasSampler);
+            if (bindTerrainHooks) {
+                worldBridge.bindTerrainUniforms(pass, thPlan);
+            }
             if (!gbufSolidBatch.isEmpty()) {
                 pass.setPipeline(pipelines.terrainGbufSolid);
                 gbufSolidBatch.draw(pass, "u1", seqIb, seqIt, maxIndirect, nonZeroFirstInst);

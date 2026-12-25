@@ -204,6 +204,11 @@ if [ -n "${MARROW_MC264_CP:-}" ]; then
     find "$SRC_DIR/mc264/java" -name '*.java' | sort > "$SRC_LIST_TMP"
     while IFS= read -r f; do MC264_SRC+=("$f"); done < "$SRC_LIST_TMP"
     "$JAVAC" --release 25 -Xlint:all,-classfile -Werror -cp "$BRIDGE_JAR:$AGENT_CLASSES:$MARROW_MC264_CP" -d "$AGENT_CLASSES" "${MC264_SRC[@]}"
+    BS_SHADER_DST="$AGENT_CLASSES/META-INF/marrow/shaders/bs"
+    mkdir -p "$BS_SHADER_DST"
+    for sf in bs_common.glsl bs_terrain.glsl terrain_gbuf.vert terrain_gbuf_solid.frag terrain_gbuf_cutout.frag shadow_terrain.vert shadow_terrain_solid.vert; do
+        cp "$SRC_DIR/mc264/shaders/bs/$sf" "$BS_SHADER_DST/$sf"
+    done
     echo "[build-core] compiled com.marrow.mc264 (${#MC264_SRC[@]} files)"
 fi
 
