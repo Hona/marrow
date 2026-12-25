@@ -3265,6 +3265,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             (dy, dp)
         })
     }
+    fn window_focused() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+                return false
+            }
+            st.window_focused
+        })
+    }
     fn debug_key_event() -> Option<DebugKeyEvent> {
         std.sync.Shared.with_mutex<SimState, Option<DebugKeyEvent>>(s, |mut st: SimState| -> Option<DebugKeyEvent> {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {

@@ -1763,6 +1763,8 @@ pub struct SimState {
     pub scroll: f32
     /// Whether the mouse cursor is currently grabbed.
     pub cursor_grabbed: bool
+    /// Whether the simulated game window currently holds input focus (defaults to `true`).
+    pub window_focused: bool
     /// Recorded log entries emitted via `Host.log`.
     pub logs: Vec<(LogLevel, str)>
     /// When `true`, `Core.dev_emit` records events into `dev_events` (simulates `--agent`).
@@ -2710,6 +2712,7 @@ pub fn SimState.new() -> SimState {
         mouse_buttons: 0u32
         scroll: 0.0f32
         cursor_grabbed: false
+        window_focused: true
         logs: Vec.new<(LogLevel, str)>()
         agent_active: false
         dev_events: Vec.new<SimDevEvent>()
@@ -4178,6 +4181,13 @@ pub fn sim_close(move s: std.sync.Shared<std.sync.Mutex<SimState>>) {
 pub fn sim_set_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32, down: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.keys_down = key_bit_set(mut st.keys_down, code, down)
+    })
+}
+
+/// Sets whether the simulated game window holds input focus (`Input.window_focused()`).
+pub fn sim_set_window_focused(s: std.sync.Shared<std.sync.Mutex<SimState>>, focused: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.window_focused = focused
     })
 }
 

@@ -348,9 +348,9 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-17-service capability-split, side-scoped mod SDK v3 (724 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+17-service capability-split, side-scoped mod SDK v3 (725 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
-2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, and typed open-screen mouse events (\`screen_mouse_event\`).
+2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, window focus (\`window_focused\`), and typed open-screen mouse events (\`screen_mouse_event\`).
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
 4. \`marrow.Net\`: framed channel messaging across server, player, and chunk-tracking scopes, paced, cancellable, policy-gated bulk transfers over optional \`marrow:bulk\` and cooperative \`share_allowed\`, plus optional encrypted lossy datagrams with TCP fallback over \`marrow:udp\`.
 5. \`marrow.Admin\`: privileged host commands, weather, world time, and server broadcasts.

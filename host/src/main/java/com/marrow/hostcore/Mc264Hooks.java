@@ -3807,7 +3807,11 @@ public final class Mc264Hooks {
                 ADAPTER, "onBeforeWindowCreate", "()V"),
             Hook.head(
                 "show", "()V",
-                ADAPTER, "onBeforeWindowShow", "()V")
+                ADAPTER, "onBeforeWindowShow", "()V"),
+            Hook.tail(
+                "onFocus", "(Z)V",
+                ADAPTER, "onWindowFocus", "(Z)V",
+                Arg.iload(1))
         )),
         Map.entry(CLS_ABSTRACT_CONTAINER_MENU, List.of(
             Hook.tail(

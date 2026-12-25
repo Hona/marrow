@@ -236,6 +236,7 @@ priv fn mock_dispatch(
             let _ = encode_bool_resp(mut out, code == KEY_SPACE)
             mock_finish(lm, 1u64)
         },
+        0x011Bu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
         // 2: Assets
         0x0201u32 => {
@@ -821,6 +822,8 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert Input.mods_mask() == (MOD_SHIFT | MOD_CTRL)
             assert Input.key_just_pressed(KEY_SPACE)
             assert Input.key_just_released(KEY_SPACE)
+            assert Input.window_focused()
+            assert mock_last_req(s).len() == 0u64
 
             // 2: Assets (3)
             let abuf: [u8; 16] = [0u8; 16]
@@ -1039,9 +1042,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 140 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 141 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 140u64 {
+        if st.calls.len() != 141u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1134,6 +1137,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Input.mods_mask() == 0u8
                         assert !Input.key_just_pressed(KEY_SPACE)
                         assert !Input.key_just_released(KEY_SPACE)
+                        assert !Input.window_focused()
                         assert !Input.action_down(ACTION_FORWARD)
                         assert !Input.action_raw_down(ACTION_FORWARD)
                         assert !Input.action_just_pressed(ACTION_FORWARD)
@@ -1346,9 +1350,10 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
         granted_caps: abi_vtable.SVC_ALL_MASK
     }
     provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
-        provide { marrow.Core = BmodCoreLayer(unbound), marrow.Save = BmodSaveLayer(unbound) } {
+        provide { marrow.Core = BmodCoreLayer(unbound), marrow.Input = BmodInputLayer(unbound), marrow.Save = BmodSaveLayer(unbound) } {
             let ub: [u8; 8] = [0u8; 8]
             assert Core.tick() == 0u64
+            assert !Input.window_focused()
             assert Save.load_blob(1u64, mut ub) == -2i64
             assert Save.cfg_get("k", "fb") == "fb"
             assert !Save.cfg_flush()
@@ -1383,12 +1388,14 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
         provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
             provide {
                 marrow.Core = BmodCoreLayer(ctx),
+                marrow.Input = BmodInputLayer(ctx),
                 marrow.Assets = BmodAssetsLayer(ctx),
                 marrow.Ui = BmodUiLayer(ctx),
                 marrow.Save = BmodSaveLayer(ctx),
             } {
                 assert Core.tick() == 0u64
                 assert Core.dt() == 0.0f32
+                assert !Input.window_focused()
                 let b: [u8; 4] = [0u8; 4]
                 assert Assets.read_asset(1u64, mut b) == -1i64
                 assert Ui.tokens() == theme.vanilla_light()
@@ -1397,7 +1404,7 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
                 assert !Save.cfg_flush()
             }
         }
-        assert mock_call_count(s) == 7u64
+        assert mock_call_count(s) == 8u64
         ei += 1u64
     }
 

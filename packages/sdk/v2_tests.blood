@@ -4514,7 +4514,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 724u32
+    assert SDK_OP_COUNT == 725u32
+    assert is_compatible_sdk_schema_hash(0xC49AAAA7E45C1A9Eu64)
     assert is_compatible_sdk_schema_hash(0x618CBFCAB7FF5013u64)
     assert is_compatible_sdk_schema_hash(0xAB1CF759741AB108u64)
     assert is_compatible_sdk_schema_hash(0x1E714BF64720FB9Eu64)
@@ -4891,4 +4892,46 @@ test "issue_963_sim_host_save_cfg_flush_parity" {
     })
     assert !d3 && c3 == 2u32
     assert OP_SAVE_CFG_FLUSH == 0x0906u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_read_window_focused() -> bool needs { Input } {
+    Input.window_focused()
+}
+
+test "issue_981_sim_host_input_window_focused_parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    // Defaults to focused in SimHost, and stays zero-allocation.
+    provide { SimHost(s) } {
+        assert v2t_read_window_focused()
+    }
+
+    // Hold a key while focused, then lose focus and release it in the same frame:
+    // key_just_released fires while window_focused is already false.
+    sim_set_key(s, KEY_SPACE, true)
+    sim_advance_frame(s)
+    sim_set_window_focused(s, false)
+    sim_set_key(s, KEY_SPACE, false)
+    provide { SimHost(s) } {
+        assert !Input.key_down(KEY_SPACE)
+        assert Input.key_just_released(KEY_SPACE)
+        assert !v2t_read_window_focused()
+    }
+
+    // Regaining focus restores true, and clearing SVC_BIT_INPUT (dedicated server) forces false.
+    sim_set_window_focused(s, true)
+    provide { SimHost(s) } {
+        assert v2t_read_window_focused()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_INPUT)
+    })
+    provide { SimHost(s) } {
+        assert !v2t_read_window_focused()
+    }
+    assert OP_INPUT_WINDOW_FOCUSED == 0x011Bu32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0xC49AAAA7E45C1A9Eu64)
 }

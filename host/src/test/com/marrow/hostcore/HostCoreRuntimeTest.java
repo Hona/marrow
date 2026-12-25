@@ -124,6 +124,7 @@ public final class HostCoreRuntimeTest {
             testIssue948BlockEventMirrorFlushAndIngestLock(tmp);
             testIssue960RedstoneMirrorDedupCoalesceAndDefer(tmp);
             testIssue954BlockPlaceCancelRollbackAndDedup(tmp);
+            testIssue981CursorStateWordAndWindowFocus(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -16454,6 +16455,60 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static void testIssue981CursorStateWordAndWindowFocus(Path tmp) throws Exception {
+        checkEq(1, HostCoreRuntime.CURSOR_FLAG_GRABBED, "i981: CURSOR_FLAG_GRABBED bit 0");
+        checkEq(2, HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED, "i981: CURSOR_FLAG_WINDOW_FOCUSED bit 1");
+        checkEq(0, HostCoreRuntime.cursorStateWord(false, false), "i981: cursorStateWord(false, false)");
+        checkEq(1, HostCoreRuntime.cursorStateWord(true, false), "i981: cursorStateWord(true, false)");
+        checkEq(2, HostCoreRuntime.cursorStateWord(false, true), "i981: cursorStateWord(false, true)");
+        checkEq(3, HostCoreRuntime.cursorStateWord(true, true), "i981: cursorStateWord(true, true)");
+
+        // Client runtime preserves CURSOR_FLAG_GRABBED while toggling CURSOR_FLAG_WINDOW_FOCUSED,
+        // and keeps a pre-init focus write across init(0L) so mod on_init sees it.
+        Path cDir = Files.createDirectories(tmp.resolve("i981-client"));
+        MockBackend cBe = new MockBackend();
+        HostCoreRuntime cRt = new HostCoreRuntime(cBe, cDir, HostAbi.MC_26_4_1, false, false, false);
+        try {
+            OffHeapRegion frame = cRt.hostFrame();
+            checkEq(0, frame.getInt(HostAbi.HF_CURSOR_GRABBED), "i981: starts 0");
+            cRt.setWindowFocused(true);
+            checkEq(HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED, frame.getInt(HostAbi.HF_CURSOR_GRABBED),
+                "i981: pre-init setWindowFocused(true)");
+            check(cRt.init(0L), "i981: client init");
+            checkEq(HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED, frame.getInt(HostAbi.HF_CURSOR_GRABBED),
+                "i981: pre-init focus survives init(0L)");
+            frame.putInt(HostAbi.HF_CURSOR_GRABBED, HostCoreRuntime.cursorStateWord(true, true));
+            cRt.setWindowFocused(false);
+            checkEq(HostCoreRuntime.CURSOR_FLAG_GRABBED, frame.getInt(HostAbi.HF_CURSOR_GRABBED),
+                "i981: clearing focus preserves grabbed bit");
+            cRt.setWindowFocused(true);
+            checkEq(HostCoreRuntime.CURSOR_FLAG_GRABBED | HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED,
+                frame.getInt(HostAbi.HF_CURSOR_GRABBED), "i981: setting focus preserves grabbed bit");
+        } finally {
+            cRt.shutdown();
+        }
+
+        // Dedicated server always clears CURSOR_FLAG_WINDOW_FOCUSED.
+        Path sDir = Files.createDirectories(tmp.resolve("i981-server"));
+        MockBackend sBe = new MockBackend();
+        HostCoreRuntime sRt = new HostCoreRuntime(sBe, sDir, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            OffHeapRegion frame = sRt.hostFrame();
+            frame.putInt(HostAbi.HF_CURSOR_GRABBED, HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED);
+            sRt.setWindowFocused(true);
+            checkEq(0, frame.getInt(HostAbi.HF_CURSOR_GRABBED),
+                "i981: dedicated server clears window focus bit");
+        } finally {
+            sRt.shutdown();
+        }
+
+        // Prior 724-op ABI v4 snapshot stays compatible alongside the new 725-op hash.
+        check(VersionPolicy.checkClotCompat("prev.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
+            HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 114, "i981: at least 114 compatible ABI v4 hashes");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

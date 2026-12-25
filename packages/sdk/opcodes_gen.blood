@@ -137,6 +137,8 @@ pub const OP_INPUT_RAW_EVENTS: u32 = 0x0118u32
 pub const OP_INPUT_DEBUG_KEY_EVENT: u32 = 0x0119u32
 /// Generated SDK vtable opcode for `OP_INPUT_TAKE_CAPTURED_LOOK`.
 pub const OP_INPUT_TAKE_CAPTURED_LOOK: u32 = 0x011Au32
+/// Generated SDK vtable opcode for `OP_INPUT_WINDOW_FOCUSED`.
+pub const OP_INPUT_WINDOW_FOCUSED: u32 = 0x011Bu32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -1459,17 +1461,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 724u32
+pub const SDK_OP_COUNT: u32 = 725u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xC49AAAA7E45C1A9Eu64
+pub const SDK_SCHEMA_HASH: u64 = 0x47C895948F105D80u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,86,169,165,6,18,15,9,7,5,6,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,27,4,22,4,133,86,169,165,6,18,15,9,7,5,6,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x47C895948F105D80u64 => true,
         0xC49AAAA7E45C1A9Eu64 => true,
         0x618CBFCAB7FF5013u64 => true,
         0xAB1CF759741AB108u64 => true,
@@ -1601,7 +1604,7 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 41u32,
-        1u32 => 26u32,
+        1u32 => 27u32,
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 4u32,

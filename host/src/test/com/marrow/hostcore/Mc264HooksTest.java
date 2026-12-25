@@ -8993,6 +8993,16 @@ public final class Mc264HooksTest {
         check("marrow.audio_cmd_ring".equals(HostCoreRuntime.CFG_AUDIO_CMD_RING), "audio cmd config key");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, false), "client targets Window");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WINDOW, true), "dedicated server skips Window");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WINDOW, false, false, false).stream()
+            .anyMatch(h -> "onFocus".equals(h.methodName())
+                && "(Z)V".equals(h.methodDesc())
+                && h.point() == ClassFileHooker.Point.TAIL
+                && Mc264Hooks.ADAPTER.equals(h.targetOwner())
+                && "onWindowFocus".equals(h.targetName())
+                && "(Z)V".equals(h.targetDesc())),
+            "client hooks Window.onFocus(Z)V tail -> Mc264Adapter.onWindowFocus(Z)V");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WINDOW, true, false, false).isEmpty(),
+            "dedicated server installs zero Window hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, false), "client full set targets InputConstants");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_INPUT_CONSTANTS, true), "dedicated server skips InputConstants");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TEXT_INPUT_MANAGER, false), "client full set targets TextInputManager");

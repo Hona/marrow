@@ -1862,8 +1862,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN,
                 HostCoreRuntime.screenOpenWord(vanillaOpen, containerOpen, marrowOpen) | buttonBits | extraBits);
-            int grabbed = (mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) ? 1 : 0;
-            frame.putInt(HostAbi.HF_CURSOR_GRABBED, grabbed);
+            boolean grabbed = mc != null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+            boolean focused = !runtime.isDedicatedServer() && (onClientThread
+                ? sampleWindowFocused(mc)
+                : (frame.getInt(HostAbi.HF_CURSOR_GRABBED) & HostCoreRuntime.CURSOR_FLAG_WINDOW_FOCUSED) != 0);
+            frame.putInt(HostAbi.HF_CURSOR_GRABBED, HostCoreRuntime.cursorStateWord(grabbed, focused));
         }
         if (onClientThread && runtime.isInitialized() && runtime.backend().isBound()) {
             pubMcPauseScreen = publishBoolConfig(CFG_UI_MC_PAUSE_SCREEN, pubMcPauseScreen,
@@ -8213,6 +8216,79 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         verifyHeadlessWindowing();
     }
 
+    /**
+     * Resolves whether the game window currently holds input focus.
+     *
+     * <p>SDL3 calls {@code SDL_ResetKeyboard()} (queuing {@code SDL_EVENT_KEY_UP}) before queuing
+     * {@code SDL_EVENT_WINDOW_FOCUS_LOST} inside {@code SDL_SetKeyboardFocus(NULL)}, while already
+     * clearing {@code SDL_GetKeyboardFocus()} during {@code SDL_PumpEvents()}. Requiring both
+     * {@code windowFocused} and {@code sdlKeyboardFocus == windowHandle} ensures focus is already
+     * {@code false} on the first key or button release hook triggered by losing focus.
+     */
+    static boolean computeWindowFocused(
+        boolean dedicatedServer,
+        boolean headless,
+        boolean simFocused,
+        boolean windowFocused,
+        long windowHandle,
+        long sdlKeyboardFocus
+    ) {
+        if (dedicatedServer) {
+            return false;
+        }
+        if (headless) {
+            return simFocused;
+        }
+        return windowFocused && windowHandle != 0L && sdlKeyboardFocus == windowHandle;
+    }
+
+    private boolean sampleWindowFocused(Minecraft mc) {
+        if (runtime.isDedicatedServer() || mc == null) {
+            return false;
+        }
+        Window win = mc.getWindow();
+        if (win == null) {
+            return false;
+        }
+        if (runtime.isHeadless()) {
+            boolean sim = runtime.isAgentEnabled() && Mc264AgentDriver.isSimFocused();
+            return computeWindowFocused(false, true, sim, false, 0L, 0L);
+        }
+        boolean winFocused = win.isFocused();
+        long handle = win.handle();
+        long sdlFocus = (winFocused && handle != 0L) ? SDLKeyboard.SDL_GetKeyboardFocus() : 0L;
+        return computeWindowFocused(false, false, false, winFocused, handle, sdlFocus);
+    }
+
+    private void syncWindowFocus(Minecraft mc) {
+        if (runtime.isDedicatedServer()) {
+            return;
+        }
+        boolean onClientThread = mc == null || mc.getRunningThread() == null
+            || Thread.currentThread() == mc.getRunningThread();
+        if (!onClientThread) {
+            return;
+        }
+        runtime.setWindowFocused(sampleWindowFocused(mc));
+    }
+
+    /** Tail hook for {@code Window.onFocus(boolean)} so focus changes reach {@code HostFrame} right away. */
+    public static void onWindowFocus(boolean focused) {
+        Mc264Adapter ad = active;
+        if (ad == null || ad.runtime.isDedicatedServer()) {
+            return;
+        }
+        if (ad.runtime.isHeadless()) {
+            ad.syncWindowFocus(ad.client);
+            return;
+        }
+        if (!focused) {
+            ad.runtime.setWindowFocused(false);
+            return;
+        }
+        ad.syncWindowFocus(ad.client);
+    }
+
     /** Head-veto for {@code Window.isFocused()} when {@code headless && agentEnabled}. */
     public static boolean shouldSimulateWindowFocused() {
         Mc264Adapter ad = active;
@@ -8281,6 +8357,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.runtime.setClientInstance(mc);
         ad.syncViewport(mc);
         ad.runtime.flushInputToHostFrame();
+        ad.syncWindowFocus(mc);
         ad.ensureBloodstream();
         ad.ensureAtmosphere();
         ad.ensureCameraOps();
@@ -8310,6 +8387,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.init(ad.runtime);
+            ad.syncWindowFocus(mc);
         }
     }
 
@@ -10173,6 +10251,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (camOps != null) {
                     camOps.syncBeforeHooks(ad.client, ad.runtime);
                 }
+            } else {
+                ad.syncWindowFocus(ad.client);
             }
             if (ad.worldBridge != null) {
                 ad.worldBridge.beginFrame();
@@ -10938,6 +11018,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isRenderFrameActive()) {
             syncScreenOpenFlag(client);
             syncLogicalInput(client);
+        } else {
+            syncWindowFocus(client);
         }
         runtime.pushClientEvent(kind, mods, a, b, c);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
@@ -11038,6 +11120,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         boolean smCancelled = false;
         if (wasMarrow && ad.isScreenMouseHookActive()) {
+            ad.syncWindowFocus(ad.client);
             smCancelled = Mc264ContainerScreen.onMarrowScreenButton(ad, ad.client, button, mods, action == InputConstants.PRESS);
         }
         boolean cancelled = smCancelled || ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, btn);
@@ -11060,6 +11143,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         boolean wasMarrow = ad.isMarrowScreenActive();
         boolean smActive = wasMarrow && ad.isScreenMouseHookActive();
+        if (smActive) {
+            ad.syncWindowFocus(ad.client);
+        }
         if (smActive && Mc264ContainerScreen.onMarrowScreenScroll(ad, ad.client, dx, dy, false, false)) {
             return true;
         }

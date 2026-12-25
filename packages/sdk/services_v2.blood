@@ -888,7 +888,7 @@ pub const ACTION_COUNT: u32 = 21u32
 pub const ACTION_VALID_MASK: u32 = 0x1FFFFFu32
 
 /// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
-/// active modifier keys, logical player action reads, and local player view angles.
+/// active modifier keys, logical player action reads, local player view angles, and window focus.
 pub shareable service Input {
     /// Returns `true` while the given GLFW-compatible key code is held down.
     fn key_down(code: u32) -> bool
@@ -968,6 +968,12 @@ pub shareable service Input {
     /// mouse-look delta `(delta_yaw_deg, delta_pitch_deg)` intercepted while `INPUT_CAP_LOOK` is
     /// active (`(0.0, 0.0)` when idle). Client-only; denied on `.Server` hooks.
     fn take_captured_look() -> (f32, f32)
+    /// Returns `true` while the game window holds input focus. Already `false` on the first
+    /// `HOOK_INPUT`, frame, or `.ClientTick` that observes key or button releases caused by
+    /// losing focus (even when SDL3 queues `SDL_EVENT_KEY_UP` before `SDL_EVENT_WINDOW_FOCUS_LOST`).
+    /// In headless mode, mirrors simulated agent focus (`marrow.agent.sim_focus`) and is `false`
+    /// otherwise. Returns `false` on a dedicated server; denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn window_focused() -> bool
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,

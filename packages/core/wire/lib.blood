@@ -869,7 +869,7 @@ pub const HF_SCROLL_DY: u64 = 0x17Cu64
 /// `mouse_buttons: u32` (bitmask of currently depressed mouse buttons).
 pub const HF_MOUSE_BUTTONS: u64 = 0x180u64
 
-/// `cursor_grabbed: u32` (`1` when Minecraft currently grabs the mouse cursor).
+/// `cursor_grabbed: u32` (bit 0: mouse cursor is grabbed; bit 1: game window has input focus).
 pub const HF_CURSOR_GRABBED: u64 = 0x184u64
 
 /// `mc_screen_open: u32` (`1` when a Minecraft GUI screen is open).

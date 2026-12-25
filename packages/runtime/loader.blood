@@ -5103,6 +5103,19 @@ priv fn svc_dispatch_input(
         let (dy, dp) = rt_cam_take_captured_look(mut b_sl_cl[0u64])
         rt_box_put<HostBridge>(bh, move b_bx_cl)
         svc_reply_f32_pair(out_ptr, out_cap, dy, dp)
+    } else if op == marrow.OP_INPUT_WINDOW_FOCUSED {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx_wf: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_wf: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_wf)
+        if b_sl_wf[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx_wf)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let focused: bool = rt_bridge_window_focused(b_sl_wf[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx_wf)
+        svc_reply_bool(out_ptr, out_cap, focused)
     } else if op == marrow.OP_INPUT_DEBUG_KEY_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
