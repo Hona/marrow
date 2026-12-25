@@ -330,6 +330,25 @@ pub const EV_FLAG_ITEM_STACK_ON_OTHER: u32 = 1u32 << 12u32
 /// `EventContext.flags` bit 13: `HOOK_ITEM_ACTION` fired from `Item.onCraftedBy` on a Marrow item (server-only).
 /// Call `WorldWrite.item_crafted_set_meta` during this callback to apply an interned component patch in place.
 pub const EV_FLAG_ITEM_CRAFTED: u32 = 1u32 << 13u32
+/// Bitmask of all non-plain `HOOK_ITEM_ACTION` sub-event flags (entity interact, use lifecycle,
+/// `EV_FLAG_USE_FIRST`, container stack-click, and crafted).
+pub const EV_FLAG_ITEM_SUBEVENT_MASK: u32 =
+    EV_FLAG_ENTITY_INTERACT
+    | EV_FLAG_ITEM_FINISH_USE
+    | EV_FLAG_ITEM_USE_TICK
+    | EV_FLAG_ITEM_RELEASE_USE
+    | EV_FLAG_USE_FIRST
+    | EV_FLAG_ITEM_STACK_ON_ME
+    | EV_FLAG_ITEM_STACK_ON_OTHER
+    | EV_FLAG_ITEM_CRAFTED
+
+/// Returns `true` when a `HOOK_ITEM_ACTION` `EventContext` is a plain item `use` or `useOn`
+/// (none of the `EV_FLAG_ITEM_SUBEVENT_MASK` sub-event bits are set; sneaking, offhand, and
+/// creative modifier flags remain allowed).
+@budget(max_heap_allocs: 0)
+pub fn event_is_plain_item_use(ev: EventContext) -> bool {
+    (ev.flags & EV_FLAG_ITEM_SUBEVENT_MASK) == 0u32
+}
 
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
 /// (`(ev.flags & EV_FLAG_ENTITY_INTERACT) != 0`), or `ai.ENTITY_NULL` otherwise.
@@ -1426,11 +1445,13 @@ pub shareable service Ui {
     /// and `CAP_WORLD_READ`. Returns `0` (empty) whenever `showOnlyReducedInfo()` is `true`
     /// or nothing is hit, total byte length when present, or `-1` when unavailable.
     fn debug_target(max_dist: f32, mut out: [u8]) -> i64
-    /// Reads a supported bounded client integer option (`CLIENT_OPT_RENDER_DISTANCE` or
-    /// `CLIENT_OPT_SIMULATION_DISTANCE`). Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
+    /// Reads a supported bounded client integer option (`CLIENT_OPT_RENDER_DISTANCE`,
+    /// `CLIENT_OPT_SIMULATION_DISTANCE`, `CLIENT_OPT_PARTICLES`, or `CLIENT_OPT_BIOME_BLEND_RADIUS`).
+    /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_get(opt_id: u32) -> Option<i32>
-    /// Sets a supported client integer option (`CLIENT_OPT_RENDER_DISTANCE` or
-    /// `CLIENT_OPT_SIMULATION_DISTANCE`), clamped strictly to vanilla `OptionInstance` bounds.
+    /// Sets a supported client integer option (`CLIENT_OPT_RENDER_DISTANCE`,
+    /// `CLIENT_OPT_SIMULATION_DISTANCE`, `CLIENT_OPT_PARTICLES`, or `CLIENT_OPT_BIOME_BLEND_RADIUS`),
+    /// clamped strictly to vanilla `OptionInstance` bounds.
     /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_set(opt_id: u32, val: i32) -> bool
     /// Writes up to `min(out.len(), slot_count)` extended `MenuSlotMetaEx` entries (container identity group, unwrapped `SlotWrapper` target, bare `slot_cap`, `SINGLE_ITEM`, `MAY_PLACE_GENERIC`, and `DYED_COLOR`) for the open vanilla `AbstractContainerScreen`. Returns total `slot_count` (`0` when closed; empty `out` probes count). Client-only.
@@ -4522,6 +4543,15 @@ pub shareable service WorldWrite {
     /// to `state_id` (capped by `max_destroy_progress` when `> 0.0`). Pass `state_id = 0` to clear.
     /// Rejects `MarrowBlock` self-imitation and clears automatically when the block is removed.
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool
+    /// Opens an owner-only vanilla server-authoritative menu for `player_id` (`VANILLA_MENU_ENDER_CHEST = 0`).
+    /// Fails closed (`false`) when the player is missing, removed, dead, or in spectator mode, or `kind` is unknown.
+    fn open_vanilla_menu(player_id: u32, kind: u8) -> bool
+    /// Writes or clears vanilla `minecraft:container` (`ItemContainerContents`) onto `base_meta_id`,
+    /// preserving all sibling `MCP1` components and nested child `meta_id`s. Pass an empty `slots` slice
+    /// to remove `minecraft:container` from the patch. Validates `slots.len() <= 256`, unique `slot < 256`,
+    /// `count in 1..=99`, container nesting depth, and `DELTA_MAX_PAYLOAD_BYTES`; returns the new transient
+    /// `meta_id` or `META_ID_INVALID` on failure.
+    fn component_set_container(base_meta_id: u32, slots: [ContainerSlot]) -> u32
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

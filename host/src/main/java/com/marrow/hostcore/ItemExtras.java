@@ -50,7 +50,8 @@ public final class ItemExtras {
     public static final int FLAG_NO_CONTAINER_NEST = 1 << 8;
     public static final int FLAG_EQUIP_UNSWAPPABLE = 1 << 9;
     public static final int FLAG_HAS_ATTACK_KNOCKBACK = 1 << 10;
-    public static final int FLAGS_MASK = (1 << 11) - 1;
+    public static final int FLAG_NO_REEQUIP_ANIM = 1 << 11;
+    public static final int FLAGS_MASK = (1 << 12) - 1;
 
     public static final int EFF_AMBIENT = 1 << 0;
     public static final int EFF_HIDE_PARTICLES = 1 << 1;

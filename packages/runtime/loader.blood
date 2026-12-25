@@ -8632,7 +8632,10 @@ priv fn svc_dispatch_world_write(
         svc_ww_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_PLAYER_MENU_PERMUTE || op == marrow.OP_WW_PLAYER_MENU_MOVE {
         svc_ww_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WW_SPAWN_ENTITY_NBT && op <= marrow.OP_WW_BLOCK_SET_SHAPE_OVERRIDE {
+    } else if (op >= marrow.OP_WW_SPAWN_ENTITY_NBT && op <= marrow.OP_WW_BLOCK_SET_SHAPE_OVERRIDE)
+        || op == marrow.OP_WW_OPEN_VANILLA_MENU
+        || op == marrow.OP_WW_COMPONENT_SET_CONTAINER
+    {
         svc_ww_world_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_STORAGE_TRANSFER_EX && op <= marrow.OP_WW_PORT_IO_REPLY {
         svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)

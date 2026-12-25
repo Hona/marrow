@@ -8957,6 +8957,47 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 24u64, flags)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_IMITATE, req)
     }
+    fn open_vanilla_menu(player_id: u32, kind: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !vanilla_menu_kind_valid(kind) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = kind
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_OPEN_VANILLA_MENU, req)
+    }
+    fn component_set_container(base_meta_id: u32, slots: [ContainerSlot]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !component_set_container_args_ok(base_meta_id, slots)
+        {
+            return META_ID_INVALID
+        }
+        let total: u64 = 8u64 + slots.len() * CONTAINER_SLOT_WIRE_BYTES
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rm, 0u64, base_meta_id)
+        wire.put_u32_le(mut rm, 4u64, slots.len().to_u32())
+        let i: u64 = 0u64
+        let tmp: [u8; 32] = [0u8; 32]
+        while i < slots.len() {
+            if !encode_container_slot(slots[i], mut tmp) {
+                return META_ID_INVALID
+            }
+            let off: u64 = 8u64 + i * CONTAINER_SLOT_WIRE_BYTES
+            let k: u64 = 0u64
+            while k < CONTAINER_SLOT_WIRE_BYTES {
+                rm[off + k] = tmp[k]
+                k += 1u64
+            }
+            i += 1u64
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPONENT_SET_CONTAINER, req.view_of(), mut resp) else {
+            return META_ID_INVALID
+        }
+        if n < 4u64 { return META_ID_INVALID }
+        wire.get_u32_le(resp, 0u64)
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {

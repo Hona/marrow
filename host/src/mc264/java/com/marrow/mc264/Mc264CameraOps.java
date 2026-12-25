@@ -235,6 +235,7 @@ public final class Mc264CameraOps {
         if (cam != null && cam.isPanoramicMode()) flags |= LodBridgeCodec.CAMERA_FLAG_PANORAMIC;
         if (cam != null && cam.isDetached()) flags |= LodBridgeCodec.CAMERA_FLAG_DETACHED;
         if (mc.level != null && mc.player != null) flags |= LodBridgeCodec.CAMERA_FLAG_IN_WORLD;
+        if (mc.isPaused()) flags |= LodBridgeCodec.CAMERA_FLAG_PAUSED;
 
         int len = LodBridgeCodec.encodeCameraState(stateBuf, 0, fovDeg, optFov, hudFov, camType, flags);
         if (len == LodBridgeCodec.MGM1_CAMERA_STATE_BYTES) {

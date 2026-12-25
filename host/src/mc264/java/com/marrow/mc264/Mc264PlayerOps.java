@@ -1008,7 +1008,9 @@ public final class Mc264PlayerOps {
                  PlayerOpsCodec.SYNC_OP_ITEM_SET_RUNTIME_PROPS,
                  PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META,
                  PlayerOpsCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS,
-                 PlayerOpsCodec.SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE ->
+                 PlayerOpsCodec.SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE,
+                 PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU,
+                 PlayerOpsCodec.SYNC_OP_COMPONENT_SET_CONTAINER ->
                 Mc264WorldOps.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };

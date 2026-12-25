@@ -66,6 +66,7 @@ pub const COLOR_WHITE: u32 = 0xFFFFFFFFu32
 priv const SECTION_LEAD: u8 = 0xC2u8
 priv const SECTION_TRAIL: u8 = 0xA7u8
 priv const HEX_SEQ_BYTES: u64 = 21u64
+priv const HASH_HEX_SEQ_BYTES: u64 = 9u64
 priv const THOUSAND: u64 = 1000u64
 priv const MILLION: u64 = 1000000u64
 priv const BILLION: u64 = 1000000000u64
@@ -166,9 +167,27 @@ priv fn parse_hex_seq(raw: [u8], i: u64) -> Option<u32> {
     .Some((rgb << 8u32) | 0xFFu32)
 }
 
+priv fn parse_hash_hex_seq(raw: [u8], i: u64) -> Option<u32> {
+    let n: u64 = raw.len()
+    if n < HASH_HEX_SEQ_BYTES || i > n - HASH_HEX_SEQ_BYTES {
+        return .None
+    }
+    let rgb: u32 = 0u32
+    let d: u64 = 0u64
+    while d < 6u64 {
+        let nib: u32 = match prim.hex_nibble(raw[i + 3u64 + d]) {
+            .None => return .None,
+            .Some(v) => v.to_u32(),
+        }
+        rgb = (rgb << 4u32) | nib
+        d += 1u64
+    }
+    .Some((rgb << 8u32) | 0xFFu32)
+}
+
 /// Parses Minecraft legacy `§` formatting codes into plain UTF-8 text and exact byte-range spans.
-/// Supports `§0..§f`, `§l/o/n/m/k/r` (case-insensitive), and 24-bit `§x§R§R§G§G§B§B` hex colors.
-/// Color codes (including `§x` hex) clear active style flags; a trailing lone `§` is stripped.
+/// Supports `§0..§f`, `§l/o/n/m/k/r` (case-insensitive), and 24-bit `§x§R§R§G§G§B§B` and `§#RRGGBB` hex colors.
+/// Color codes (including `§x` and `§#` hex) clear active style flags; a trailing lone `§` is stripped.
 pub fn parse_legacy(src: str, default_rgba: u32) -> RichText {
     let raw: [u8] = src
     let n: u64 = raw.len()
@@ -188,6 +207,15 @@ pub fn parse_legacy(src: str, default_rgba: u32) -> RichText {
                 if parse_hex_seq(raw, i) is .Some(hex_rgba) {
                     cur = TextStyle { rgba: hex_rgba, flags: 0u8 }
                     i += HEX_SEQ_BYTES
+                    continue
+                }
+                i += 3u64
+                continue
+            }
+            if code == '#' {
+                if parse_hash_hex_seq(raw, i) is .Some(hex_rgba) {
+                    cur = TextStyle { rgba: hex_rgba, flags: 0u8 }
+                    i += HASH_HEX_SEQ_BYTES
                     continue
                 }
                 i += 3u64
@@ -257,7 +285,7 @@ pub fn parse_legacy(src: str, default_rgba: u32) -> RichText {
     RichText { plain: bytes_to_owned_str(out), spans: move spans }
 }
 
-/// Removes all legacy `§` formatting sequences (including `§x` hex and a trailing lone `§`).
+/// Removes all legacy `§` formatting sequences (including `§x` and `§#RRGGBB` hex and a trailing lone `§`).
 pub fn strip_legacy(src: str) -> str {
     let raw: [u8] = src
     let n: u64 = raw.len()
@@ -271,6 +299,8 @@ pub fn strip_legacy(src: str) -> str {
             let code: u8 = raw[i + 2u64]
             if (code == 'x' || code == 'X') && parse_hex_seq(raw, i).is_some() {
                 i += HEX_SEQ_BYTES
+            } else if code == '#' && parse_hash_hex_seq(raw, i).is_some() {
+                i += HASH_HEX_SEQ_BYTES
             } else {
                 i = utf8_next_boundary(raw, i + 2u64)
             }

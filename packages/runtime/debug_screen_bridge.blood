@@ -584,8 +584,12 @@ pub fn rt_dispatch_ui_debug_svc(
         if offline {
             let v: i32 = if opt_id == marrow.CLIENT_OPT_RENDER_DISTANCE {
                 b_sl[0u64].sim.client_opt_render_dist
-            } else {
+            } else if opt_id == marrow.CLIENT_OPT_SIMULATION_DISTANCE {
                 b_sl[0u64].sim.client_opt_sim_dist
+            } else if opt_id == marrow.CLIENT_OPT_PARTICLES {
+                b_sl[0u64].sim.client_opt_particles
+            } else {
+                b_sl[0u64].sim.client_opt_biome_blend
             }
             out_buf[0u64] = 1u8
             wire.put_i32_le(mut out_buf, 1u64, v)
@@ -613,8 +617,12 @@ pub fn rt_dispatch_ui_debug_svc(
         if offline {
             if opt_id == marrow.CLIENT_OPT_RENDER_DISTANCE {
                 b_sl[0u64].sim.client_opt_render_dist = clamped
-            } else {
+            } else if opt_id == marrow.CLIENT_OPT_SIMULATION_DISTANCE {
                 b_sl[0u64].sim.client_opt_sim_dist = clamped
+            } else if opt_id == marrow.CLIENT_OPT_PARTICLES {
+                b_sl[0u64].sim.client_opt_particles = clamped
+            } else {
+                b_sl[0u64].sim.client_opt_biome_blend = clamped
             }
             return svc_reply_bool(out_ptr, out_cap, true)
         }

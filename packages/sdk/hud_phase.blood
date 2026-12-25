@@ -232,8 +232,10 @@ pub const HUD_BAR_FLAG_SCREEN_OPEN: u32 = 1u32 << 10u32
 pub const HUD_BAR_FLAG_SPECTATOR: u32 = 1u32 << 11u32
 /// `HudBarsInfo.flags` bit: `Minecraft.showOnlyReducedInfo()` is active.
 pub const HUD_BAR_FLAG_REDUCED_DEBUG: u32 = 1u32 << 12u32
+/// `HudBarsInfo.flags` bit: `Minecraft.isPaused()` is true (singleplayer pause, false on multiplayer).
+pub const HUD_BAR_FLAG_PAUSED: u32 = 1u32 << 13u32
 /// Bitmask of all defined `HudBarsInfo.flags` bits.
-pub const HUD_BAR_FLAG_MASK: u32 = (1u32 << 13u32) - 1u32
+pub const HUD_BAR_FLAG_MASK: u32 = (1u32 << 14u32) - 1u32
 
 /// `HudBarsInfo.main_arm` value matching `HumanoidArm.LEFT`.
 pub const MAIN_ARM_LEFT: u8 = 0u8

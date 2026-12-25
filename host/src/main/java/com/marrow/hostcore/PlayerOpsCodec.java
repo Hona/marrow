@@ -171,6 +171,10 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS = 26;
     /** Synchronous host upcall opcode: set or clear a runtime {@code VoxelShape} override on a Marrow block. */
     public static final int SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE = 27;
+    /** Open an owner-only vanilla server-side menu for a player (for example Ender Chest). */
+    public static final int SYNC_OP_OPEN_VANILLA_MENU = 28;
+    /** Write or clear {@code minecraft:container} while preserving sibling {@code MCP1} entries. */
+    public static final int SYNC_OP_COMPONENT_SET_CONTAINER = 29;
 
     /** {@link #SYNC_OP_DEATH_EVENT_TEXT} kind: plain UTF-8 localized death message. */
     public static final int DEATH_TEXT_PLAIN = 0;
@@ -208,8 +212,24 @@ public final class PlayerOpsCodec {
     public static final int ITEM_DEFAULT_MAX_STACK = 1;
     /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 1: override {@code FOOD}. */
     public static final int ITEM_DEFAULT_FOOD = 1 << 1;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 2: remove default {@code EQUIPPABLE}. */
+    public static final int ITEM_DEFAULT_CLEAR_EQUIPPABLE = 1 << 2;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 3: restore original default {@code EQUIPPABLE}. */
+    public static final int ITEM_DEFAULT_RESTORE_EQUIPPABLE = 1 << 3;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 4: set default {@code DAMAGE_RESISTANT} to {@code #minecraft:is_fire}. */
+    public static final int ITEM_DEFAULT_FIRE_IMMUNE = 1 << 4;
+    /** {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS} mask bit 5: remove default {@code DAMAGE_RESISTANT}. */
+    public static final int ITEM_DEFAULT_CLEAR_FIRE_IMMUNE = 1 << 5;
     /** Valid mask bits for {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
-    public static final int ITEM_DEFAULT_MASK = ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD;
+    public static final int ITEM_DEFAULT_MASK = ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD
+        | ITEM_DEFAULT_CLEAR_EQUIPPABLE | ITEM_DEFAULT_RESTORE_EQUIPPABLE
+        | ITEM_DEFAULT_FIRE_IMMUNE | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE;
+    /** {@link #SYNC_OP_OPEN_VANILLA_MENU} kind: player's own 9x3 {@code PlayerEnderChestContainer}. */
+    public static final int VANILLA_MENU_ENDER_CHEST = 0;
+    /** Maximum slot count accepted by {@link #SYNC_OP_COMPONENT_SET_CONTAINER}. */
+    public static final int CONTAINER_SET_MAX_SLOTS = 256;
+    /** Maximum stack count per slot accepted by {@link #SYNC_OP_COMPONENT_SET_CONTAINER}. */
+    public static final int CONTAINER_SET_MAX_COUNT = 99;
     /** Maximum {@code MAX_STACK_SIZE} accepted by {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */
     public static final int ITEM_DEFAULT_MAX_STACK_CAP = 99;
     /** Maximum {@code FoodProperties.nutrition} accepted by {@link #SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS}. */

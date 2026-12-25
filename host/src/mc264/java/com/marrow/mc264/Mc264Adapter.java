@@ -274,6 +274,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264ItemComponents itemComponents;
     private final Mc264TooltipBridge tooltipBridge;
     private final Mc264DataResources dataResources;
+
+    /** Clears cached client {@code ResourceManager} listings and bytes after reload or disconnect. */
+    void invalidateClientDataResources() {
+        if (this.dataResources != null) {
+            this.dataResources.invalidateClient();
+        }
+    }
     private static final int PATCH_META_CACHE_MAX = 2048;
     private static final int FAILED_PATCH_CACHE_MAX = 128;
     private final Object patchMetaCacheLock = new Object();
@@ -3132,6 +3139,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (this.clientRecipes != null) {
             this.clientRecipes.resetLocal();
         }
+        invalidateClientDataResources();
         if (!hadRemote && this.server != null) {
             // Integrated server is still active or tearing down on its own thread; onServerStop
             // clears this.server only after runtime.onServerStop clears worldDir.
@@ -3176,6 +3184,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         }
                         yield true;
                     }
+                }
+                if (Mc264WorldOps.tryHandleIdempotentTimeSet(srv, cmd)) {
+                    yield true;
                 }
                 CommandSourceStack src = srv.createCommandSourceStack().withCallback((ok, result) -> {
                     if (!ok) {

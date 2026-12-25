@@ -297,10 +297,15 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
             return out
         },
     }
-    if rtype == "marrow:custom_crafting" && is_26 {
-        return out
-    }
-    if fuse_is_non_minecraft_id(rtype) {
+    let is_marrow_custom: bool = rtype == "marrow:custom_crafting" && is_26
+    if is_marrow_custom {
+        let has_pat: bool = root.get("pattern").is_some()
+        let has_key: bool = root.get("key").is_some()
+        let has_res: bool = root.get("result").is_some()
+        if (has_pat || has_key || has_res) && !(has_pat && has_key && has_res) {
+            fuse_push_diag(mut out, pack_path, "marrow:custom_crafting shaped display requires all three of 'pattern', 'key', and 'result'", true)
+        }
+    } else if fuse_is_non_minecraft_id(rtype) {
         fuse_push_diag(mut out, pack_path, "custom recipe type '${rtype}' will not be loaded as a vanilla recipe", false)
         return out
     }

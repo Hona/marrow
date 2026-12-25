@@ -1017,6 +1017,7 @@ public final class Mc264DebugScreen {
         return switch (optId) {
             case DebugScreenCodec.OPT_RENDER_DISTANCE -> mc.options.renderDistance();
             case DebugScreenCodec.OPT_SIMULATION_DISTANCE -> mc.options.simulationDistance();
+            case DebugScreenCodec.OPT_BIOME_BLEND_RADIUS -> mc.options.biomeBlendRadius();
             default -> null;
         };
     }
@@ -1025,11 +1026,24 @@ public final class Mc264DebugScreen {
         if (in == null || inLen != 4 || out == null || outCap < 4) {
             return -1;
         }
-        OptionInstance<Integer> opt = resolveIntOption(mc, le32(in, 0));
-        if (opt == null) {
-            return -1;
+        int optId = le32(in, 0);
+        int v;
+        if (optId == DebugScreenCodec.OPT_PARTICLES) {
+            if (mc == null || mc.options == null || mc.options.particles() == null) {
+                return -1;
+            }
+            net.minecraft.server.level.ParticleStatus st = mc.options.particles().get();
+            if (st == null) {
+                return -1;
+            }
+            v = st.ordinal();
+        } else {
+            OptionInstance<Integer> opt = resolveIntOption(mc, optId);
+            if (opt == null) {
+                return -1;
+            }
+            v = opt.get().intValue();
         }
-        int v = opt.get().intValue();
         out[0] = (byte) v;
         out[1] = (byte) (v >>> 8);
         out[2] = (byte) (v >>> 16);
@@ -1043,12 +1057,27 @@ public final class Mc264DebugScreen {
         }
         int optId = le32(in, 0);
         int val = le32(in, 4);
+        if (optId == DebugScreenCodec.OPT_PARTICLES) {
+            if (mc == null || mc.options == null || mc.options.particles() == null) {
+                return replyBool(out, outCap, false);
+            }
+            net.minecraft.server.level.ParticleStatus[] vals = net.minecraft.server.level.ParticleStatus.values();
+            if (vals.length == 0) {
+                return replyBool(out, outCap, false);
+            }
+            mc.options.particles().set(vals[Math.clamp(val, 0, vals.length - 1)]);
+            return replyBool(out, outCap, true);
+        }
         OptionInstance<Integer> opt = resolveIntOption(mc, optId);
         if (opt == null) {
             return replyBool(out, outCap, false);
         }
-        int lo = optId == DebugScreenCodec.OPT_RENDER_DISTANCE ? 2 : 5;
-        int hi = 32;
+        int lo = switch (optId) {
+            case DebugScreenCodec.OPT_RENDER_DISTANCE -> 2;
+            case DebugScreenCodec.OPT_BIOME_BLEND_RADIUS -> 0;
+            default -> 5;
+        };
+        int hi = optId == DebugScreenCodec.OPT_BIOME_BLEND_RADIUS ? 7 : 32;
         if (opt.values() instanceof OptionInstance.IntRange range) {
             lo = range.minInclusive();
             hi = range.maxInclusive();

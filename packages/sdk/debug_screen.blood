@@ -852,6 +852,17 @@ pub fn decode_debug_target(src: [u8]) -> Option<DebugTarget> {
 pub const CLIENT_OPT_RENDER_DISTANCE: u32 = 1u32
 /// `Options.simulationDistance()` (`5..=32`).
 pub const CLIENT_OPT_SIMULATION_DISTANCE: u32 = 2u32
+/// `Options.particles()` (`0..=2`: `PARTICLE_STATUS_ALL`, `PARTICLE_STATUS_DECREASED`, `PARTICLE_STATUS_MINIMAL`).
+pub const CLIENT_OPT_PARTICLES: u32 = 3u32
+/// `Options.biomeBlendRadius()` (`0..=7`).
+pub const CLIENT_OPT_BIOME_BLEND_RADIUS: u32 = 4u32
+
+/// `CLIENT_OPT_PARTICLES` value matching `ParticleStatus.ALL`.
+pub const PARTICLE_STATUS_ALL: i32 = 0i32
+/// `CLIENT_OPT_PARTICLES` value matching `ParticleStatus.DECREASED`.
+pub const PARTICLE_STATUS_DECREASED: i32 = 1i32
+/// `CLIENT_OPT_PARTICLES` value matching `ParticleStatus.MINIMAL`.
+pub const PARTICLE_STATUS_MINIMAL: i32 = 2i32
 
 /// Returns `(min, max)` inclusive bounds for a supported `CLIENT_OPT_*` ID, or `.None` if unknown.
 pub fn client_option_int_bounds(opt_id: u32) -> Option<(i32, i32)> {
@@ -859,6 +870,10 @@ pub fn client_option_int_bounds(opt_id: u32) -> Option<(i32, i32)> {
         .Some((2i32, 32i32))
     } else if opt_id == CLIENT_OPT_SIMULATION_DISTANCE {
         .Some((5i32, 32i32))
+    } else if opt_id == CLIENT_OPT_PARTICLES {
+        .Some((PARTICLE_STATUS_ALL, PARTICLE_STATUS_MINIMAL))
+    } else if opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS {
+        .Some((0i32, 7i32))
     } else {
         .None
     }

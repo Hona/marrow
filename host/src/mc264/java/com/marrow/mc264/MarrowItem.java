@@ -35,7 +35,17 @@ public class MarrowItem extends Item {
     private final ItemDisplay.BarDef barDef;
     private volatile int useDurationOverride = -1;
     private volatile boolean runtimeEnabled = true;
+    private volatile boolean noReequipAnim;
     private long cachedItemHash;
+
+    void setNoReequipAnim(boolean noReequipAnim) {
+        this.noReequipAnim = noReequipAnim;
+    }
+
+    /** Returns {@code true} when {@code MITX_FLAG_NO_REEQUIP_ANIM} suppresses same-item re-equip bob. */
+    public boolean isNoReequipAnim() {
+        return this.noReequipAnim;
+    }
 
     public MarrowItem(int defId, Item.Properties properties, HostCoreRuntime runtime) {
         this(defId, 0, properties, runtime);

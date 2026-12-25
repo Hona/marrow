@@ -116,8 +116,10 @@ public final class Mc264ItemProps {
         ItemUseAnimation animOverride = (contTicks > 0 && ex.useAnim != ItemExtras.USE_ANIM_NONE)
             ? resolveUseAnimation(ex.useAnim) : null;
         ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
-        return new DoubleHighMarrowBlockItem(
+        DoubleHighMarrowBlockItem bi = new DoubleHighMarrowBlockItem(
             it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
+        bi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
+        return bi;
     }
 
     /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
@@ -166,9 +168,10 @@ public final class Mc264ItemProps {
             }
             boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
                 || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
-            net.minecraft.world.item.BlockItem bi = doubleHigh
+            MarrowBlockItem bi = doubleHigh
                 ? new DoubleHighMarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar)
                 : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar);
+            bi.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
             net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
             // Do not overwrite an existing primary Block -> Item mapping when a secondary item aliases a block.
             if (ex.blockId.isEmpty() || !Item.BY_BLOCK.containsKey(paired)) {
@@ -184,6 +187,7 @@ public final class Mc264ItemProps {
         MarrowItem item = isProj
             ? new MarrowProjectileItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar)
             : new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar);
+        item.setNoReequipAnim(ex.hasFlag(ItemExtras.FLAG_NO_REEQUIP_ANIM));
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }
 

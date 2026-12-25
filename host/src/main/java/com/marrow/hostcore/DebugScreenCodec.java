@@ -148,6 +148,8 @@ public final class DebugScreenCodec {
 
     public static final int OPT_RENDER_DISTANCE = 1;
     public static final int OPT_SIMULATION_DISTANCE = 2;
+    public static final int OPT_PARTICLES = 3;
+    public static final int OPT_BIOME_BLEND_RADIUS = 4;
 
     /** Returns {@code true} when {@code flags} is a valid {@code ENTRY_FLAG_*} combination. */
     public static boolean isValidEntryFlags(int flags) {

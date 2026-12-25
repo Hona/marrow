@@ -7427,6 +7427,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_block_set_shape_override(mut b_sl[0u64], block_hash, boxes)
     }
+    fn open_vanilla_menu(player_id: u32, kind: u8) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_open_vanilla_menu(mut b_sl[0u64], player_id, kind)
+    }
+    fn component_set_container(base_meta_id: u32, slots: [marrow.ContainerSlot]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_component_set_container(mut b_sl[0u64], base_meta_id, slots)
+    }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)
     }

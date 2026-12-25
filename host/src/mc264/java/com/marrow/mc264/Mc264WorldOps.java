@@ -14,17 +14,26 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.EndTag;
 import net.minecraft.nbt.ListTag;
@@ -33,8 +42,22 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.nbt.TagParser;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.recipebook.PlaceRecipeHelper;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.DamageTypeTags;
+import net.minecraft.world.SimpleMenuProvider;
+import net.minecraft.world.clock.ClockTimeMarker;
+import net.minecraft.world.clock.ClockTimeMarkers;
+import net.minecraft.world.clock.ServerClockManager;
+import net.minecraft.world.clock.WorldClock;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.PlayerEnderChestContainer;
+import net.minecraft.world.item.component.DamageResistant;
+import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -261,9 +284,13 @@ public final class Mc264WorldOps {
             case PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META ->
                 syncItemCraftedSetMeta(adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS ->
-                syncItemSetDefaultComponents(adapter, in, inLen, out, outCap);
+                syncItemSetDefaultComponents(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE ->
                 syncBlockSetShapeOverride(in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU ->
+                syncOpenVanillaMenu(srv, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_COMPONENT_SET_CONTAINER ->
+                syncComponentSetContainer(srv, adapter, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -571,7 +598,21 @@ public final class Mc264WorldOps {
         return 1;
     }
 
-    private static int syncItemSetDefaultComponents(Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+    static boolean isValidItemDefaultMask(int mask) {
+        if ((mask & ~PlayerOpsCodec.ITEM_DEFAULT_MASK) != 0) {
+            return false;
+        }
+        int eqBoth = PlayerOpsCodec.ITEM_DEFAULT_CLEAR_EQUIPPABLE | PlayerOpsCodec.ITEM_DEFAULT_RESTORE_EQUIPPABLE;
+        if ((mask & eqBoth) == eqBoth) {
+            return false;
+        }
+        int fireBoth = PlayerOpsCodec.ITEM_DEFAULT_FIRE_IMMUNE | PlayerOpsCodec.ITEM_DEFAULT_CLEAR_FIRE_IMMUNE;
+        return (mask & fireBoth) != fireBoth;
+    }
+
+    private static int syncItemSetDefaultComponents(
+        MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap
+    ) {
         if (inLen != 20 || outCap < 1) {
             return -1;
         }
@@ -582,7 +623,7 @@ public final class Mc264WorldOps {
         int maxStack = in[17] & 0xFF;
         int alwaysEat = in[18] & 0xFF;
         int pad = in[19] & 0xFF;
-        if (pad != 0 || itemHash == 0L || (mask & ~PlayerOpsCodec.ITEM_DEFAULT_MASK) != 0 || alwaysEat > 1) {
+        if (pad != 0 || itemHash == 0L || !isValidItemDefaultMask(mask) || alwaysEat > 1) {
             out[0] = 0;
             return 1;
         }
@@ -603,19 +644,47 @@ public final class Mc264WorldOps {
             out[0] = 0;
             return 1;
         }
-        out[0] = (byte) (applyItemDefaultComponents(item, mask, maxStack, nutrition, saturation, alwaysEat != 0) ? 1 : 0);
+        HolderLookup.Provider regs = srv != null ? srv.registryAccess() : null;
+        out[0] = (byte) (applyItemDefaultComponents(item, mask, maxStack, nutrition, saturation, alwaysEat != 0, regs) ? 1 : 0);
         return 1;
     }
 
     static boolean applyItemDefaultComponents(
         Item item, int mask, int maxStack, int nutrition, float saturation, boolean canAlwaysEat
     ) {
-        if (item == null || item == Items.AIR) {
+        return applyItemDefaultComponents(item, mask, maxStack, nutrition, saturation, canAlwaysEat, null);
+    }
+
+    static boolean applyItemDefaultComponents(
+        Item item,
+        int mask,
+        int maxStack,
+        int nutrition,
+        float saturation,
+        boolean canAlwaysEat,
+        HolderLookup.Provider registries
+    ) {
+        if (item == null || item == Items.AIR || !isValidItemDefaultMask(mask)) {
             return false;
         }
         Holder.Reference<Item> ref = itemHolder(item);
         if (ref == null || !ref.isBound() || !ref.areComponentsBound()) {
             return false;
+        }
+        DamageResistant fireRes = null;
+        if ((mask & PlayerOpsCodec.ITEM_DEFAULT_FIRE_IMMUNE) != 0) {
+            if (registries == null) {
+                return false;
+            }
+            Optional<? extends HolderLookup.RegistryLookup<DamageType>> dtLookup = registries.lookup(Registries.DAMAGE_TYPE);
+            if (dtLookup.isEmpty()) {
+                return false;
+            }
+            Optional<HolderSet.Named<DamageType>> fireTag = dtLookup.get().get(DamageTypeTags.IS_FIRE);
+            if (fireTag.isEmpty()) {
+                return false;
+            }
+            fireRes = new DamageResistant(fireTag.get());
         }
         synchronized (OVERRIDE_LOCK) {
             if (mask == 0) {
@@ -630,7 +699,10 @@ public final class Mc264WorldOps {
                 && maxStack > 1 && current.has(DataComponents.MAX_DAMAGE)) {
                 return false;
             }
-            ORIGINAL_ITEM_COMPONENTS.putIfAbsent(item, current);
+            DataComponentMap orig = ORIGINAL_ITEM_COMPONENTS.putIfAbsent(item, current);
+            if (orig == null) {
+                orig = current;
+            }
             DataComponentMap.Builder b = DataComponentMap.builder().addAll(current);
             if ((mask & PlayerOpsCodec.ITEM_DEFAULT_MAX_STACK) != 0) {
                 b.set(DataComponents.MAX_STACK_SIZE, Integer.valueOf(maxStack));
@@ -638,9 +710,264 @@ public final class Mc264WorldOps {
             if ((mask & PlayerOpsCodec.ITEM_DEFAULT_FOOD) != 0) {
                 b.set(DataComponents.FOOD, new FoodProperties(nutrition, saturation, canAlwaysEat));
             }
+            if ((mask & PlayerOpsCodec.ITEM_DEFAULT_CLEAR_EQUIPPABLE) != 0) {
+                b.set(DataComponents.EQUIPPABLE, null);
+            } else if ((mask & PlayerOpsCodec.ITEM_DEFAULT_RESTORE_EQUIPPABLE) != 0) {
+                b.set(DataComponents.EQUIPPABLE, orig.get(DataComponents.EQUIPPABLE));
+            }
+            if ((mask & PlayerOpsCodec.ITEM_DEFAULT_FIRE_IMMUNE) != 0) {
+                b.set(DataComponents.DAMAGE_RESISTANT, fireRes);
+            } else if ((mask & PlayerOpsCodec.ITEM_DEFAULT_CLEAR_FIRE_IMMUNE) != 0) {
+                b.set(DataComponents.DAMAGE_RESISTANT, null);
+            }
             ref.bindComponents(b.build());
             return true;
         }
+    }
+
+    private static int syncOpenVanillaMenu(MinecraftServer srv, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 1) {
+            return -1;
+        }
+        int mcId = PlayerOpsCodec.le32(in, 0);
+        int kind = in[4] & 0xFF;
+        if (in[5] != 0 || in[6] != 0 || in[7] != 0
+            || srv == null || !srv.isSameThread()
+            || kind != PlayerOpsCodec.VANILLA_MENU_ENDER_CHEST) {
+            out[0] = 0;
+            return 1;
+        }
+        ServerPlayer sp = findPlayer(srv, mcId);
+        if (sp == null || sp.isRemoved() || !sp.isAlive() || sp.isSpectator()) {
+            out[0] = 0;
+            return 1;
+        }
+        // Owner-only: always bind sp's own PlayerEnderChestContainer. Clear activeChest inside
+        // createMenu (after ServerPlayer.openMenu closes any prior container so an open Ender
+        // Chest block still decrements its viewer count) so a stale block cannot close the menu.
+        PlayerEnderChestContainer ec = sp.getEnderChestInventory();
+        OptionalInt id = sp.openMenu(new SimpleMenuProvider(
+            (syncId, inv, p) -> {
+                if (p != sp) {
+                    return null;
+                }
+                ec.setActiveChest(null);
+                return ChestMenu.threeRows(syncId, inv, ec);
+            },
+            Component.translatable("container.enderchest")
+        ));
+        out[0] = (byte) (id.isPresent() ? 1 : 0);
+        return 1;
+    }
+
+    private static int syncComponentSetContainer(
+        MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap
+    ) {
+        if (inLen < 8 || outCap < 4) {
+            return -1;
+        }
+        int baseMetaId = PlayerOpsCodec.le32(in, 0);
+        int count = PlayerOpsCodec.le32(in, 4);
+        if (srv == null || !srv.isSameThread() || adapter == null
+            || baseMetaId == ComponentInternBridge.META_ID_INVALID
+            || count < 0 || count > PlayerOpsCodec.CONTAINER_SET_MAX_SLOTS
+            || 8 + count * PlayerOpsCodec.CONTAINER_SLOT_BYTES != inLen) {
+            PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+            return 4;
+        }
+        if (count == 0) {
+            int cleared = adapter.itemComponents().setContainerAndIntern(baseMetaId, null);
+            PlayerOpsCodec.putLe32(out, 0, cleared);
+            return 4;
+        }
+        long[] seen = new long[4];
+        int[] slotIdx = new int[count];
+        ItemStack[] stacks = new ItemStack[count];
+        int maxSlot = 0;
+        for (int i = 0; i < count; i++) {
+            int off = 8 + i * PlayerOpsCodec.CONTAINER_SLOT_BYTES;
+            int slot = (in[off] & 0xFF) | ((in[off + 1] & 0xFF) << 8);
+            int cnt = PlayerOpsCodec.le32(in, off + 4);
+            long itemHash = PlayerOpsCodec.le64(in, off + 8);
+            int metaId = PlayerOpsCodec.le32(in, off + 16);
+            int pad0 = PlayerOpsCodec.le32(in, off + 28);
+            if (pad0 != 0 || slot >= PlayerOpsCodec.CONTAINER_SET_MAX_SLOTS
+                || cnt < 1 || cnt > PlayerOpsCodec.CONTAINER_SET_MAX_COUNT
+                || itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID) {
+                PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+                return 4;
+            }
+            int word = slot >>> 6;
+            long bit = 1L << (slot & 63);
+            if ((seen[word] & bit) != 0L) {
+                PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+                return 4;
+            }
+            seen[word] |= bit;
+            Item item = adapter.resolveItemByHash(itemHash);
+            if (item == null || item == Items.AIR) {
+                PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+                return 4;
+            }
+            ItemStack st = adapter.buildItemStack(item, itemHash, cnt, metaId, "COMP_SET_CONTAINER_META");
+            if (st == null || st.isEmpty() || cnt > st.getMaxStackSize()) {
+                PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+                return 4;
+            }
+            slotIdx[i] = slot;
+            stacks[i] = st;
+            if (slot > maxSlot) {
+                maxSlot = slot;
+            }
+        }
+        List<ItemStack> items = new ArrayList<>(maxSlot + 1);
+        for (int i = 0; i <= maxSlot; i++) {
+            items.add(ItemStack.EMPTY);
+        }
+        for (int i = 0; i < count; i++) {
+            items.set(slotIdx[i], stacks[i]);
+        }
+        ItemContainerContents contents;
+        try {
+            contents = ItemContainerContents.fromItems(items);
+        } catch (RuntimeException e) {
+            PlayerOpsCodec.putLe32(out, 0, ComponentInternBridge.META_ID_INVALID);
+            return 4;
+        }
+        int res = adapter.itemComponents().setContainerAndIntern(baseMetaId, contents);
+        PlayerOpsCodec.putLe32(out, 0, res);
+        return 4;
+    }
+
+    /**
+     * Redirect target for {@code FirstPersonHandsAndItems.shouldInstantlyReplaceVisibleItem}:
+     * suppresses the held-item re-equip bob when components update on the same
+     * {@code MITX_FLAG_NO_REEQUIP_ANIM} Marrow item (never imports client classes).
+     */
+    public static boolean matchesIgnoringReequip(
+        ItemStack oldStack, ItemStack newStack, Predicate<DataComponentType<?>> ignored
+    ) {
+        if (ItemStack.matchesIgnoringComponents(oldStack, newStack, ignored)) {
+            return true;
+        }
+        if (oldStack == null || newStack == null || oldStack.isEmpty() || newStack.isEmpty()) {
+            return false;
+        }
+        Item item = oldStack.getItem();
+        if (item != newStack.getItem()) {
+            return false;
+        }
+        if (item instanceof MarrowItem mi) {
+            return mi.isNoReequipAnim();
+        }
+        if (item instanceof MarrowBlockItem mbi) {
+            return mbi.isNoReequipAnim();
+        }
+        return false;
+    }
+
+    /**
+     * Redirect target for {@code ServerPlaceRecipe.placeRecipe}: preserves shaped width and height
+     * for {@link MarrowCustomRecipe} instances that declare optional shaped display metadata.
+     */
+    public static <T> void placeRecipeInGrid(
+        int gridWidth,
+        int gridHeight,
+        Recipe<?> recipe,
+        Iterable<T> ingredients,
+        PlaceRecipeHelper.Output<T> output
+    ) {
+        if (recipe instanceof MarrowCustomRecipe mcr && mcr.hasShapedDisplay()) {
+            PlaceRecipeHelper.placeRecipe(
+                gridWidth, gridHeight, mcr.displayWidth(), mcr.displayHeight(), ingredients, output
+            );
+            return;
+        }
+        PlaceRecipeHelper.placeRecipe(gridWidth, gridHeight, recipe, ingredients, output);
+    }
+
+    /**
+     * Parses a non-negative integer {@code /time set} argument (with optional {@code t}, {@code s},
+     * or {@code d} suffix), returning {@code -1L} when {@code arg} is not a plain integer tick value.
+     */
+    static long parseTimeSetTicks(String arg) {
+        if (arg == null || arg.isEmpty()) {
+            return -1L;
+        }
+        int end = arg.length();
+        long mult = 1L;
+        char last = arg.charAt(end - 1);
+        if (last == 't' || last == 's' || last == 'd') {
+            mult = last == 't' ? 1L : (last == 's' ? 20L : 24_000L);
+            end--;
+        }
+        if (end <= 0 || end > 10) {
+            return -1L;
+        }
+        long acc = 0L;
+        for (int i = 0; i < end; i++) {
+            char c = arg.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+            acc = acc * 10L + (c - '0');
+            if (acc > Integer.MAX_VALUE) {
+                return -1L;
+            }
+        }
+        long total = acc * mult;
+        return total <= Integer.MAX_VALUE ? total : -1L;
+    }
+
+    /**
+     * Makes {@code CMD_EXEC} {@code /time set <ticks|marker>} idempotent on Minecraft {@code 26.4.1},
+     * where {@code TimeCommand.setTotalTicks} throws {@code ERROR_ALREADY_AT_TIME} (and
+     * {@code setTimeToTimeMarker} fails on {@code NOT_MOVED}) when the default clock is already at
+     * the requested time (for example {@code world.time: 6000} on a paused flatworld initialized at
+     * {@code 6000}). Returns {@code true} only when handled cleanly; returns {@code false} so vanilla
+     * {@code TimeCommand} executes and reports any real change or error.
+     */
+    static boolean tryHandleIdempotentTimeSet(MinecraftServer srv, String cmd) {
+        if (srv == null || cmd == null) {
+            return false;
+        }
+        String bare = cmd.trim();
+        if (bare.startsWith("/")) {
+            bare = bare.substring(1).trim();
+        }
+        if (!bare.startsWith("time set ")) {
+            return false;
+        }
+        String arg = bare.substring("time set ".length()).trim();
+        if (arg.isEmpty() || arg.indexOf(' ') >= 0 || arg.indexOf('	') >= 0) {
+            return false;
+        }
+        ServerLevel lvl = srv.createCommandSourceStack().getLevel();
+        if (lvl == null) {
+            return false;
+        }
+        Optional<Holder<WorldClock>> clkOpt = lvl.dimensionType().defaultClock();
+        if (clkOpt.isEmpty()) {
+            return false;
+        }
+        Holder<WorldClock> clock = clkOpt.get();
+        ServerClockManager mgr = srv.clockManager();
+        long ticks = parseTimeSetTicks(arg);
+        if (ticks >= 0L) {
+            return mgr.getInstance(clock).totalTicks() == ticks;
+        }
+        char first = arg.charAt(0);
+        if (first >= '0' && first <= '9' || first == '-' || first == '+') {
+            return false;
+        }
+        Identifier id = Identifier.tryParse(arg);
+        if (id == null) {
+            return false;
+        }
+        ResourceKey<ClockTimeMarker> markerKey = ResourceKey.create(ClockTimeMarkers.ROOT_ID, id);
+        ServerClockManager.MoveResult res = mgr.moveToTimeMarker(clock, markerKey);
+        return res == ServerClockManager.MoveResult.NOT_MOVED
+            || res == ServerClockManager.MoveResult.MOVED;
     }
 
     private static int syncBlockSetShapeOverride(byte[] in, int inLen, byte[] out, int outCap) {

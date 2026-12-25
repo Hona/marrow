@@ -127,9 +127,11 @@ public final class LodBridgeCodec {
     public static final int CAMERA_FLAG_PANORAMIC = 8;
     public static final int CAMERA_FLAG_DETACHED = 16;
     public static final int CAMERA_FLAG_IN_WORLD = 32;
+    public static final int CAMERA_FLAG_PAUSED = 64;
     public static final int CAMERA_FLAG_VALID_MASK =
         CAMERA_FLAG_SMOOTH | CAMERA_FLAG_USER_SMOOTH | CAMERA_FLAG_INITIALIZED
-            | CAMERA_FLAG_PANORAMIC | CAMERA_FLAG_DETACHED | CAMERA_FLAG_IN_WORLD;
+            | CAMERA_FLAG_PANORAMIC | CAMERA_FLAG_DETACHED | CAMERA_FLAG_IN_WORLD
+            | CAMERA_FLAG_PAUSED;
 
     /** {@code Gpu.set_smooth_camera_override} modes. */
     public static final int SMOOTH_CAMERA_INHERIT = 0;

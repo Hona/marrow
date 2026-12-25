@@ -136,6 +136,65 @@ public final class Mc264WorldOpsTest {
             ranDigBoot = true;
         }
 
+        // 11. Pillar J PR 1: ITEM_DEFAULT_* equippable/fire-immune masks, sync ops, time-set parser,
+        //    MITX_FLAG_NO_REEQUIP_ANIM, client option/pause flags, and Mc264DataResources.invalidateClient.
+        checkEq(28, PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU, "SYNC_OP_OPEN_VANILLA_MENU == 28");
+        checkEq(29, PlayerOpsCodec.SYNC_OP_COMPONENT_SET_CONTAINER, "SYNC_OP_COMPONENT_SET_CONTAINER == 29");
+        checkEq(0, PlayerOpsCodec.VANILLA_MENU_ENDER_CHEST, "VANILLA_MENU_ENDER_CHEST == 0");
+        checkEq(256, PlayerOpsCodec.CONTAINER_SET_MAX_SLOTS, "CONTAINER_SET_MAX_SLOTS == 256");
+        checkEq(99, PlayerOpsCodec.CONTAINER_SET_MAX_COUNT, "CONTAINER_SET_MAX_COUNT == 99");
+        checkEq(1 << 11, com.marrow.hostcore.ItemExtras.FLAG_NO_REEQUIP_ANIM, "FLAG_NO_REEQUIP_ANIM bit 11");
+        checkEq(3, com.marrow.hostcore.DebugScreenCodec.OPT_PARTICLES, "OPT_PARTICLES == 3");
+        checkEq(4, com.marrow.hostcore.DebugScreenCodec.OPT_BIOME_BLEND_RADIUS, "OPT_BIOME_BLEND_RADIUS == 4");
+        checkEq(1 << 13, com.marrow.hostcore.HudPhaseCodec.BAR_FLAG_PAUSED, "BAR_FLAG_PAUSED bit 13");
+        checkEq(64, com.marrow.hostcore.LodBridgeCodec.CAMERA_FLAG_PAUSED, "CAMERA_FLAG_PAUSED bit 6");
+        check((com.marrow.hostcore.LodBridgeCodec.CAMERA_FLAG_VALID_MASK
+            & com.marrow.hostcore.LodBridgeCodec.CAMERA_FLAG_PAUSED) != 0, "CAMERA_FLAG_PAUSED in valid mask");
+
+        check(Mc264WorldOps.isValidItemDefaultMask(0), "mask 0 valid");
+        check(Mc264WorldOps.isValidItemDefaultMask(
+            PlayerOpsCodec.ITEM_DEFAULT_CLEAR_EQUIPPABLE | PlayerOpsCodec.ITEM_DEFAULT_FIRE_IMMUNE),
+            "clear equippable + fire immune valid");
+        check(Mc264WorldOps.isValidItemDefaultMask(
+            PlayerOpsCodec.ITEM_DEFAULT_RESTORE_EQUIPPABLE | PlayerOpsCodec.ITEM_DEFAULT_CLEAR_FIRE_IMMUNE),
+            "restore equippable + clear fire immune valid");
+        check(!Mc264WorldOps.isValidItemDefaultMask(
+            PlayerOpsCodec.ITEM_DEFAULT_CLEAR_EQUIPPABLE | PlayerOpsCodec.ITEM_DEFAULT_RESTORE_EQUIPPABLE),
+            "clear+restore equippable rejected");
+        check(!Mc264WorldOps.isValidItemDefaultMask(
+            PlayerOpsCodec.ITEM_DEFAULT_FIRE_IMMUNE | PlayerOpsCodec.ITEM_DEFAULT_CLEAR_FIRE_IMMUNE),
+            "fire+clear fire rejected");
+        check(!Mc264WorldOps.isValidItemDefaultMask(1 << 6), "unknown item default bit rejected");
+
+        checkEq(0L, Mc264WorldOps.parseTimeSetTicks("0"), "time 0");
+        checkEq(6000L, Mc264WorldOps.parseTimeSetTicks("6000"), "time 6000");
+        checkEq(6000L, Mc264WorldOps.parseTimeSetTicks("6000t"), "time 6000t");
+        checkEq(200L, Mc264WorldOps.parseTimeSetTicks("10s"), "time 10s");
+        checkEq(24000L, Mc264WorldOps.parseTimeSetTicks("1d"), "time 1d");
+        checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("noon"), "time noon is marker");
+        checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("-1"), "time -1 rejected");
+        checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("99999999999"), "time overflow rejected");
+        checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("100000d"), "time day overflow rejected");
+        checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("t"), "bare suffix rejected");
+
+        // Fail-closed sync calls with null server / bad padding.
+        byte[] menuOut = new byte[1];
+        checkEq(1, Mc264WorldOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU,
+            new byte[8], 8, menuOut, 1), "open_vanilla_menu null srv writes 1B");
+        checkEq(0, menuOut[0], "open_vanilla_menu null srv returns false");
+        checkEq(-1, Mc264WorldOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU,
+            new byte[4], 4, menuOut, 1), "open_vanilla_menu short req rejected");
+        byte[] contOut = new byte[4];
+        checkEq(4, Mc264WorldOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_COMPONENT_SET_CONTAINER,
+            new byte[8], 8, contOut, 4), "component_set_container null srv writes 4B");
+        checkEq(com.marrow.hostcore.ComponentInternBridge.META_ID_INVALID,
+            PlayerOpsCodec.le32(contOut, 0), "component_set_container null srv returns META_ID_INVALID");
+
+        Mc264DataResources dr = new Mc264DataResources(() -> null, () -> null);
+        long rev0 = dr.clientRevision();
+        dr.invalidateClient();
+        checkEq(rev0 + 1L, dr.clientRevision(), "invalidateClient bumps clientRevision");
+
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
             + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
             + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");

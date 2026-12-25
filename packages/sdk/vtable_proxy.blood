@@ -2315,9 +2315,25 @@ priv fn sim_measure_line_px(raw: [u8], start: u64, end: u64, scale: f32, flags: 
         if rich && b == 0xC2u8 && i + 1u64 < end && raw[i + 1u64] == 0xA7u8 {
             i += 2u64
             if i < end {
+                let code: u8 = raw[i]
                 i += 1u64
-                while i < end && (raw[i] & 0xC0u8) == 0x80u8 {
-                    i += 1u64
+                if code == '#' && i + 6u64 <= end {
+                    let all_hex: bool = true
+                    let d: u64 = 0u64
+                    while d < 6u64 {
+                        if prim.hex_nibble(raw[i + d]).is_none() {
+                            all_hex = false
+                            break
+                        }
+                        d += 1u64
+                    }
+                    if all_hex {
+                        i += 6u64
+                    }
+                } else {
+                    while i < end && (raw[i] & 0xC0u8) == 0x80u8 {
+                        i += 1u64
+                    }
                 }
             }
         } else {
@@ -7844,8 +7860,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
             if opt_id == CLIENT_OPT_RENDER_DISTANCE {
                 .Some(st.client_opt_render_dist)
-            } else {
+            } else if opt_id == CLIENT_OPT_SIMULATION_DISTANCE {
                 .Some(st.client_opt_sim_dist)
+            } else if opt_id == CLIENT_OPT_PARTICLES {
+                .Some(st.client_opt_particles)
+            } else if opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS {
+                .Some(st.client_opt_biome_blend)
+            } else {
+                .None
             }
         })
     }
@@ -7861,8 +7883,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
             if opt_id == CLIENT_OPT_RENDER_DISTANCE {
                 st.client_opt_render_dist = clamped
-            } else {
+            } else if opt_id == CLIENT_OPT_SIMULATION_DISTANCE {
                 st.client_opt_sim_dist = clamped
+            } else if opt_id == CLIENT_OPT_PARTICLES {
+                st.client_opt_particles = clamped
+            } else if opt_id == CLIENT_OPT_BIOME_BLEND_RADIUS {
+                st.client_opt_biome_blend = clamped
+            } else {
+                return false
             }
             true
         })
@@ -8735,6 +8763,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn block_set_shape_override(block_hash: u64, boxes: [BlockShapeBox]) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_block_set_shape_override_locked(mut st, block_hash, boxes)
+        })
+    }
+    fn open_vanilla_menu(player_id: u32, kind: u8) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_open_vanilla_menu_locked(mut st, player_id, kind)
+        })
+    }
+    fn component_set_container(base_meta_id: u32, slots: [ContainerSlot]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_component_set_container_locked(mut st, base_meta_id, slots)
         })
     }
 
@@ -11677,6 +11715,41 @@ pub fn sim_set_hud_bars(
 ) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud_bars = bars
+    })
+}
+
+/// Sets or clears the simulated `Minecraft.isPaused()` flag on `SimHost` (`CAMERA_FLAG_PAUSED`
+/// on `Gpu.camera_state()` and `HUD_BAR_FLAG_PAUSED` on `Ui.hud_bars()` when present).
+pub fn sim_set_paused(s: std.sync.Shared<std.sync.Mutex<SimState>>, paused: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if paused {
+            st.camera_state.flags = st.camera_state.flags | CAMERA_FLAG_PAUSED
+        } else {
+            st.camera_state.flags = st.camera_state.flags & (~CAMERA_FLAG_PAUSED)
+        }
+        if st.hud_bars is .Some(b) {
+            let nb: HudBarsInfo = b
+            if paused {
+                nb.flags = nb.flags | HUD_BAR_FLAG_PAUSED
+            } else {
+                nb.flags = nb.flags & (~HUD_BAR_FLAG_PAUSED)
+            }
+            st.hud_bars = .Some(nb)
+        }
+    })
+}
+
+/// Sets the simulated `Options.particles()` value (`PARTICLE_STATUS_ALL..=PARTICLE_STATUS_MINIMAL`) on `SimHost`.
+pub fn sim_set_client_opt_particles(s: std.sync.Shared<std.sync.Mutex<SimState>>, status: i32) {
+    let clamped: i32 = if status < PARTICLE_STATUS_ALL {
+        PARTICLE_STATUS_ALL
+    } else if status > PARTICLE_STATUS_MINIMAL {
+        PARTICLE_STATUS_MINIMAL
+    } else {
+        status
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.client_opt_particles = clamped
     })
 }
 

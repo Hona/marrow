@@ -94,6 +94,7 @@ public final class Mc264Hooks {
     public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
     public static final String CLS_FIRST_PERSON_HANDS = "net/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer";
+    public static final String CLS_FIRST_PERSON_HANDS_STATE = "net/minecraft/client/player/FirstPersonHandsAndItems";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
     public static final String CLS_LIVING_ENTITY_RENDER_STATE =
@@ -137,6 +138,7 @@ public final class Mc264Hooks {
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_DEDICATED_SERVER = "net/minecraft/server/dedicated/DedicatedServer";
     public static final String CLS_END_PLATFORM_FEATURE = "net/minecraft/world/level/levelgen/feature/EndPlatformFeature";
+    public static final String CLS_SERVER_PLACE_RECIPE = "net/minecraft/recipebook/ServerPlaceRecipe";
     public static final String CLS_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
     public static final String CLS_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/BlockEntity";
     public static final String CLS_BASE_CONTAINER_BLOCK_ENTITY =
@@ -1007,6 +1009,18 @@ public final class Mc264Hooks {
                 WORLD_OPS, "shouldSkipEndPlatformReplace",
                 "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z")
         )),
+        Map.entry(CLS_SERVER_PLACE_RECIPE, List.of(
+            // Preserve shaped width/height when auto-filling MarrowCustomRecipe entries from the recipe book.
+            Hook.redirectInvoke(
+                "placeRecipe",
+                "(Lnet/minecraft/world/item/crafting/RecipeHolder;Lnet/minecraft/world/entity/player/StackedItemContents;)V",
+                InvokeMatch.first(
+                    "net/minecraft/recipebook/PlaceRecipeHelper",
+                    "placeRecipe",
+                    "(IILnet/minecraft/world/item/crafting/Recipe;Ljava/lang/Iterable;Lnet/minecraft/recipebook/PlaceRecipeHelper$Output;)V"),
+                WORLD_OPS, "placeRecipeInGrid",
+                "(IILnet/minecraft/world/item/crafting/Recipe;Ljava/lang/Iterable;Lnet/minecraft/recipebook/PlaceRecipeHelper$Output;)V")
+        )),
         Map.entry(CLS_LOOT_TABLE, List.of(
             // Zero-tax global loot modifier hook (HOOK_LOOT_MODIFY) wrapping outermost getRandomItemsRaw.
             Hook.headVeto(
@@ -1503,6 +1517,18 @@ public final class Mc264Hooks {
                 Arg.aload(3),
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "model", "Lnet/minecraft/client/model/EntityModel;"),
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "layers", "Ljava/util/List;"))
+        )),
+        Map.entry(CLS_FIRST_PERSON_HANDS_STATE, List.of(
+            // Suppress first-person held-item re-equip bob on component updates for MITX_FLAG_NO_REEQUIP_ANIM items.
+            Hook.redirectInvoke(
+                "shouldInstantlyReplaceVisibleItem",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/client/player/LocalPlayer;)Z",
+                InvokeMatch.first(
+                    CLS_ITEM_STACK,
+                    "matchesIgnoringComponents",
+                    "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Predicate;)Z"),
+                WORLD_OPS, "matchesIgnoringReequip",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;Ljava/util/function/Predicate;)Z")
         )),
         Map.entry(CLS_FLUID_STATE_MODEL_SET, List.of(
             Hook.tailFilterReturn(

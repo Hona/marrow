@@ -830,6 +830,7 @@ public final class Mc264HudPhases {
         if (screen != null) flags |= HudPhaseCodec.BAR_FLAG_SCREEN_OPEN;
         if (spectator) flags |= HudPhaseCodec.BAR_FLAG_SPECTATOR;
         if (mc.showOnlyReducedInfo()) flags |= HudPhaseCodec.BAR_FLAG_REDUCED_DEBUG;
+        if (mc.isPaused()) flags |= HudPhaseCodec.BAR_FLAG_PAUSED;
 
         if (HudPhaseCodec.encodeHudBars(
             BARS_SCRATCH, 0,
