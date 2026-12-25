@@ -132,6 +132,6 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow gc | Lists unused layers in the shared store, or removes them with `--apply` (`--instance`, `--json`). |
 | marrow cache \<list\|clear> | Lists or clears rebuildable per-world `MCH1` mod caches strictly inside `<gameDir>/.marrow/mod-cache`, refusing symlinks and traversal (`--game-dir`, `--mod`, `--world`, `--json`). |
 | marrow tree \[dir\] | Prints the resolved mod dependency tree (`--json`). |
-| marrow logo | Generates a deterministic 3D isometric mod logo PNG (`--name`, `--seed`, `-o`). |
+| marrow logo | Generates a deterministic mod logo PNG or SVG (`--name`, `--seed`, `--symbol`, `--palette`, `--shape`, `--bg`, `--size`, `--format`, `--sheet`, `--cols`, `--list-traits`, `--json`, `-o`). |
 
 Continue with [Your first mod](first-mod.md) for the full SDK v3 walkthrough, [Live reload on save](hot-reload.md) for `marrow dev`, [Architecture](architecture.md) for runtime internals, or browse the [API reference](/api).

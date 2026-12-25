@@ -444,6 +444,7 @@ priv fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             out_line("next: marrow check --sandbox ${out_dir}")
         } else {
             out_line("next: marrow test ${out_dir}")
+            out_line("icon: marrow logo --name ${mod_id} -o ${out_dir}/assets/${mod_id}/icon.png")
             if !use_ui {
                 out_line("tip: pass --ui to add a visible in-game HUD badge (.Hud capability)")
             }
@@ -2495,6 +2496,7 @@ pub fn skill_markdown() -> str {
     b.push_str("\n")
     b.push_str("```sh\n")
     b.push_str("marrow new ping [--empty|--ui|--gpu|--world] # scaffold a mod (--empty: minimal 1-file sandboxed lib.blood)\n")
+    b.push_str("marrow logo --name ping -o assets/ping/icon.png # deterministic mod icon PNG/SVG (--list-traits --json)\n")
     b.push_str("marrow check [root] [--sandbox]         # verify DAG, manifest, hook caps & strict sandbox policy\n")
     b.push_str("marrow test ping                        # check hook caps + < 10 ms SimHost unit test (isolated --db)\n")
     b.push_str("marrow build ping [--dev|--release]     # compile the mod library alone (host caps denied by default)\n")
@@ -2659,6 +2661,8 @@ test "cli_skill_markdown_no_em_dash_and_sdk_v2" {
     assert sk.contains("CAP_WORKBENCH_DEFAULT_MASK")
     assert sk.contains("--sandbox")
     assert sk.contains("--empty")
+    assert sk.contains("marrow logo --name ping -o assets/ping/icon.png")
+    assert sk.contains("--list-traits --json")
     assert std.text.count(sk, "\n") < 160u64
 }
 

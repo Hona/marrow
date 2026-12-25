@@ -73,7 +73,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  gc [--apply] [--instance <d>]... [--json]     list or remove unused layers from shared store\n")
     b.push_str("  cache <list|clear> [--game-dir <d>] [opts]    list or clear per-world mod cache (.marrow/mod-cache)\n")
     b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n")
-    b.push_str("  logo [--name <m>] [--seed <s>] [-o <p>] [opts] generate deterministic 3D isometric mod logo\n\n")
+    b.push_str("  logo [--name <m>] [--seed <s>] [-o <p>] [opts] generate deterministic mod logo (PNG/SVG)\n\n")
     b.push_str("flags: -V, --version, -h, --help\n")
     out_bytes(b.view_of())
 }
