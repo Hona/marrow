@@ -1635,14 +1635,6 @@ public final class Mc264Hooks {
     private static final Map<String, List<Hook>> CLIENT_HOOKS = Map.ofEntries(
         Map.entry(CLS_CLIENT_MAIN, List.of(GAME_SHUTDOWN_HOOK)),
         Map.entry(CLS_OPTIONS, List.of(
-            // Append TBL_KEYBIND KeyMapping instances to Options.keyMappings (second Stream.toArray;
-            // ordinal 0 builds debugKeys) before Options.load() reads options.txt.
-            Hook.redirectInvoke(
-                "<init>",
-                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V",
-                new InvokeMatch("java/util/stream/Stream", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", 1),
-                ADAPTER, "appendModKeyMappings",
-                "(Ljava/util/stream/Stream;Ljava/util/function/IntFunction;)[Ljava/lang/Object;"),
             Hook.head("load", "()V",
                 KEYBINDS, "onOptionsLoadHead", "(Lnet/minecraft/client/Options;)V",
                 Arg.THIS),

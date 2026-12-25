@@ -125,6 +125,8 @@ public final class HostCoreRuntimeTest {
         // 1. McntDefs keyMappingName & parseKeybindCategory.
         checkEq("key.logical_zoom.zoom", McntDefs.keyMappingName("logical_zoom:zoom"), "keyMappingName basic");
         checkEq("key.demo.sub.act", McntDefs.keyMappingName("demo:sub/act"), "keyMappingName slash");
+        checkEq("key.jei.showRecipe", McntDefs.keyMappingName("jei:showRecipe"), "keyMappingName camelCase");
+        checkEq("key.jei.sub.showUses", McntDefs.keyMappingName("jei:sub/showUses"), "keyMappingName camelCase slash");
         checkEq("", McntDefs.keyMappingName("invalid"), "keyMappingName invalid");
 
         String[] c1 = McntDefs.parseKeybindCategory("key.category.logicalzoom.logical_zoom", "logical_zoom");
@@ -135,16 +137,23 @@ public final class HostCoreRuntimeTest {
         check(c3 != null && "enderio".equals(c3[0]) && "enderio".equals(c3[1]), "category legacy mod");
         String[] c4 = McntDefs.parseKeybindCategory("minecraft:gameplay", "toms_storage");
         check(c4 != null && "minecraft".equals(c4[0]) && "gameplay".equals(c4[1]), "category ns:path");
+        String[] c5 = McntDefs.parseKeybindCategory("JEI", "jei");
+        check(c5 != null && "jei".equals(c5[0]) && "jei".equals(c5[1]), "category bare mixed-case");
         check(McntDefs.parseKeybindCategory("  ", "demo") == null, "category blank rejected");
 
-        // 2. McntDefs.parseKeybinds (TBL_KEYBIND = 13, stride 32) with dedup and empty-category skip.
+        // 2. McntDefs.parseKeybinds (TBL_KEYBIND = 13, stride 32) with dedup, empty-category skip, and camelCase ID.
         byte[] sId1 = "demo:zoom".getBytes(StandardCharsets.UTF_8);
         byte[] sCat1 = "key.category.demo.main".getBytes(StandardCharsets.UTF_8);
         byte[] sId2 = "demo:bad".getBytes(StandardCharsets.UTF_8);
-        int poolLen = sId1.length + sCat1.length + sId2.length;
+        byte[] sId3 = "jei:showRecipe".getBytes(StandardCharsets.UTF_8);
+        byte[] sCat3 = "jei".getBytes(StandardCharsets.UTF_8);
+        int offId2 = sId1.length + sCat1.length;
+        int offId3 = offId2 + sId2.length;
+        int offCat3 = offId3 + sId3.length;
+        int poolLen = offCat3 + sCat3.length;
         int tableCount = McntDefs.MCNT_TABLE_COUNT;
         int tblOff = McntDefs.MCNT_HEADER_BYTES + tableCount * McntDefs.MCNT_DIR_ENTRY_BYTES;
-        int recCount = 3;
+        int recCount = 4;
         int poolOff = tblOff + recCount * McntDefs.STRIDE_KEYBIND;
         byte[] mcnt = new byte[poolOff + poolLen];
         ByteBuffer bb = ByteBuffer.wrap(mcnt).order(ByteOrder.LITTLE_ENDIAN);
@@ -161,7 +170,9 @@ public final class HostCoreRuntimeTest {
         bb.putInt(dirAt + 8, McntDefs.STRIDE_KEYBIND);
         System.arraycopy(sId1, 0, mcnt, poolOff, sId1.length);
         System.arraycopy(sCat1, 0, mcnt, poolOff + sId1.length, sCat1.length);
-        System.arraycopy(sId2, 0, mcnt, poolOff + sId1.length + sCat1.length, sId2.length);
+        System.arraycopy(sId2, 0, mcnt, poolOff + offId2, sId2.length);
+        System.arraycopy(sId3, 0, mcnt, poolOff + offId3, sId3.length);
+        System.arraycopy(sCat3, 0, mcnt, poolOff + offCat3, sCat3.length);
         // rec 0: demo:zoom (C = 67, SHIFT, INGAME)
         bb.putLong(tblOff, Xxh64.hash("demo:zoom"));
         bb.putInt(tblOff + 8, 0);
@@ -182,16 +193,31 @@ public final class HostCoreRuntimeTest {
         // rec 2: demo:bad with empty category (skipped, but recorded in seen)
         int r2 = tblOff + 64;
         bb.putLong(r2, Xxh64.hash("demo:bad"));
-        bb.putInt(r2 + 8, sId1.length + sCat1.length);
+        bb.putInt(r2 + 8, offId2);
         bb.putInt(r2 + 12, sId2.length);
         bb.putInt(r2 + 16, 0);
         bb.putInt(r2 + 20, 0);
+        // rec 3: jei:showRecipe (camelCase ID, bare category, R = 82, GUI)
+        int r3 = tblOff + 96;
+        bb.putLong(r3, Xxh64.hash("jei:showRecipe"));
+        bb.putInt(r3 + 8, offId3);
+        bb.putInt(r3 + 12, sId3.length);
+        bb.putInt(r3 + 16, offCat3);
+        bb.putInt(r3 + 20, sCat3.length);
+        bb.putShort(r3 + 24, (short) 82);
+        bb.putShort(r3 + 26, (short) 0);
+        mcnt[r3 + 28] = (byte) McntDefs.KEYCTX_GUI;
         java.util.Set<Long> seen = new java.util.LinkedHashSet<>();
         McntDefs.KeybindDef[] parsed = McntDefs.parseKeybinds(mcnt, 0, seen);
-        checkEq(1, parsed.length, "parseKeybinds keeps 1 valid unique entry");
+        checkEq(2, parsed.length, "parseKeybinds keeps 2 valid unique entries");
         checkEq("demo:zoom", parsed[0].id(), "parseKeybinds id");
         checkEq(67, parsed[0].defaultKey(), "parseKeybinds keeps first defaultKey");
         checkEq(McntDefs.KEYMOD_SHIFT, parsed[0].modMask(), "parseKeybinds modMask");
+        checkEq("jei:showRecipe", parsed[1].id(), "parseKeybinds preserves camelCase id");
+        checkEq("key.jei.showRecipe", McntDefs.keyMappingName(parsed[1].id()), "parseKeybinds camelCase mappingName");
+        checkEq("jei", parsed[1].category(), "parseKeybinds bare category");
+        checkEq(82, parsed[1].defaultKey(), "parseKeybinds camelCase defaultKey");
+        checkEq(McntDefs.KEYCTX_GUI, parsed[1].context(), "parseKeybinds camelCase context");
         check(seen.contains(Xxh64.hash("demo:bad")), "parseKeybinds records empty-cat hash in seen");
 
         // 3. KeybindCodec MKB1 / MKS1 / MKA1 round-trip & validation.

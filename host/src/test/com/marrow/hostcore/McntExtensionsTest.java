@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,16 +66,17 @@ public final class McntExtensionsTest {
         check(McntDefs.extractMapColorRgb(0x00707070) == 0x707070, "24-bit RGB");
         check(McntDefs.extractMapColorRgb(0xFFFFFFFF) == 0xFFFFFF, "white");
 
-        check("theoneprobe:keys".equals(McntDefs.normalizeKeybindCategoryId(
-            "theoneprobe:toggle_visible", "key.category.theoneprobe.keys")), "26.4 key.category.*");
-        check("constructionwand:main".equals(McntDefs.normalizeKeybindCategoryId(
-            "constructionwand:opt_key", "key.categories.constructionwand")), "legacy key.categories.<mod>");
-        check("minecraft:misc".equals(McntDefs.normalizeKeybindCategoryId(
-            "demo:k", "key.categories.misc")), "vanilla misc");
-        check("demo:custom".equals(McntDefs.normalizeKeybindCategoryId(
-            "demo:k", "demo:custom")), "explicit ns:path");
-        check("demo:keys".equals(McntDefs.normalizeKeybindCategoryId(
-            "demo:k", "")), "empty fallback");
+        check(Arrays.equals(new String[] { "theoneprobe", "keys" },
+            McntDefs.parseKeybindCategory("key.category.theoneprobe.keys", "theoneprobe")), "26.4 key.category.*");
+        check(Arrays.equals(new String[] { "constructionwand", "constructionwand" },
+            McntDefs.parseKeybindCategory("key.categories.constructionwand", "constructionwand")), "legacy key.categories.<mod>");
+        check(Arrays.equals(new String[] { "minecraft", "misc" },
+            McntDefs.parseKeybindCategory("key.categories.misc", "demo")), "vanilla misc");
+        check(Arrays.equals(new String[] { "demo", "custom" },
+            McntDefs.parseKeybindCategory("demo:custom", "demo")), "explicit ns:path");
+        check(Arrays.equals(new String[] { "jei", "jei" },
+            McntDefs.parseKeybindCategory("jei", "jei")), "bare mod category");
+        check(McntDefs.parseKeybindCategory("", "demo") == null, "empty category rejected");
 
         check(McntDefs.isValidPropertyToken("half_2"), "valid prop token");
         check(!McntDefs.isValidPropertyToken("Half"), "uppercase rejected");
