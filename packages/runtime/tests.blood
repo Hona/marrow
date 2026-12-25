@@ -9442,6 +9442,7 @@ test "v41_rt_mounted_clot_font_include_replace" {
 
         let core: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
         let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let prev_inc: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_include_default_json, Vec.new<u8>())
         let prev_addr: u64 = core.clot_addrs[0u64]
         let prev_len: u64 = core.clot_lens[0u64]
         let prev_gen: u64 = core.clot_gens[0u64]
@@ -9479,6 +9480,7 @@ test "v41_rt_mounted_clot_font_include_replace" {
         core.clot_lens[0u64] = prev_len
         core.clot_gens[0u64] = prev_gen
         core.mc_font_default_json = move prev_json
+        core.mc_font_include_default_json = move prev_inc
         rt_slot_put<RuntimeCore>(ch, move core)
     }
 }
@@ -14455,6 +14457,14 @@ test "vanilla default json with missing space and unifont enables paged unicode 
         let def_b: [u8] = def_json
         let def_hex: str = test_encode_hex(def_b, false)
 
+        // Host font uploads must not trigger HOOK_CONFIG_RELOAD across mods.
+        assert !rt_cfg_would_change("ui.mc_font_ascii_hex", ascii_hex)
+        assert !rt_cfg_would_change("ui.mc_font_nonlatin_hex", nl_hex)
+        assert !rt_cfg_would_change("ui.mc_font_accented_hex", acc_hex)
+        assert !rt_cfg_would_change("ui.mc_font_include_default_json_hex", inc_hex)
+        assert !rt_cfg_would_change("ui.mc_font_default_json_hex", def_hex)
+        assert !rt_cfg_would_change("ui.mc_font_default_json", def_json)
+
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_ascii_hex", ascii_hex.clone()) == 0i32
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_nonlatin_hex", nl_hex.clone()) == 0i32
         assert apply_config_inner(mut core, 0u64, "ui.mc_font_accented_hex", acc_hex.clone()) == 0i32
@@ -14474,6 +14484,9 @@ test "vanilla default json with missing space and unifont enables paged unicode 
         assert ctx2.use_unicode_atlas
         assert ui.font_atlas_page_count(ctx2.font_bridge.system.atlas) == pages1
         assert ui.font_dirty_mask(ctx2.font_bridge) == dirty1
+        let drained: Vec<(u32, Vec<u8>)> = ui.drain_dirty_unicode_font_pages(mut ctx2, false)
+        assert drained.len() == pages1
+        assert ui.font_dirty_mask(ctx2.font_bridge) == 0u32
         rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
 
         apply_pending_mc_fonts(core)

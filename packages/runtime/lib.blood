@@ -6596,6 +6596,12 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_BLOODSTREAM_ZIP_ERROR
         || key == CFG_AGENT_ASSET_RELOAD_RESULT
         || key == CFG_UI_CLIPBOARD
+        || key == "ui.mc_font_ascii_hex"
+        || key == "ui.mc_font_nonlatin_hex"
+        || key == "ui.mc_font_accented_hex"
+        || key == "ui.mc_font_include_default_json_hex"
+        || key == "ui.mc_font_default_json_hex"
+        || key == "ui.mc_font_default_json"
         || key == CFG_CLIENT_COMMAND_REGION
         || key == CFG_SCREEN_MOUSE_REGION
         || key == CFG_SERVER_EVENT_REGION
