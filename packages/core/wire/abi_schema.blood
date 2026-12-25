@@ -786,6 +786,8 @@ pub fn additive_cmd_host_status(opcode: u16) -> Option<HostStatus> {
         .Some(.Wired)
     } else if opcode == CMD_SERVER_SOUND {
         .Some(.Wired)
+    } else if opcode == CMD_PLAYER_OP {
+        .Some(.Wired)
     } else {
         .None
     }

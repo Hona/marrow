@@ -1,0 +1,161 @@
+namespace runtime
+
+test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capability/side gating" {
+    provide { sys.SysC, RtC } {
+        // 1. MWM1 game rules, dim bounds, and ender chest revision.
+        let st: WorldMetaState = rt_world_meta_state_new()
+        let gr_rec: [u8; 48] = [0u8; 48]
+        wire.put_u32_le(mut gr_rec, 0u64, MWM1_MAGIC)
+        wire.put_u32_le(mut gr_rec, 4u64, MWM1_OP_GAME_RULES_SET)
+        wire.put_i32_le(mut gr_rec, 8u64, 0i32)
+        wire.put_u16_le(mut gr_rec, 12u64, 2u16)
+        wire.put_u16_le(mut gr_rec, 14u64, MWM1_GAME_RULES_FLAG_REPLACE)
+        wire.put_u64_le(mut gr_rec, 16u64, 0x101u64)
+        wire.put_i32_le(mut gr_rec, 24u64, 1i32)
+        gr_rec[28u64] = GAME_RULE_KIND_BOOL
+        wire.put_u64_le(mut gr_rec, 32u64, 0x202u64)
+        wire.put_i32_le(mut gr_rec, 40u64, 42i32)
+        gr_rec[44u64] = GAME_RULE_KIND_INT
+        assert rt_world_meta_apply_record(mut st, gr_rec)
+        assert rt_world_meta_game_rule_bool(st, 0i32, 0x101u64) == .Some(true)
+        assert rt_world_meta_game_rule_int(st, 0i32, 0x101u64) is .None
+        assert rt_world_meta_game_rule_int(st, 0i32, 0x202u64) == .Some(42i32)
+        assert rt_world_meta_game_rule_bool(st, 0i32, 0x202u64) is .None
+
+        let db_rec: [u8; 72] = [0u8; 72]
+        wire.put_u32_le(mut db_rec, 0u64, MWM1_MAGIC)
+        wire.put_u32_le(mut db_rec, 4u64, MWM1_OP_DIM_BOUNDS_SET)
+        wire.put_i32_le(mut db_rec, 8u64, 0i32)
+        wire.put_u32_le(mut db_rec, 12u64, DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE)
+        wire.put_u64_le(mut db_rec, 16u64, (-100.0f64).to_bits())
+        wire.put_u64_le(mut db_rec, 24u64, (-100.0f64).to_bits())
+        wire.put_u64_le(mut db_rec, 32u64, (100.0f64).to_bits())
+        wire.put_u64_le(mut db_rec, 40u64, (100.0f64).to_bits())
+        wire.put_i32_le(mut db_rec, 48u64, -64i32)
+        wire.put_i32_le(mut db_rec, 52u64, 384i32)
+        wire.put_i32_le(mut db_rec, 56u64, 0i32)
+        wire.put_i32_le(mut db_rec, 60u64, 0i32)
+        wire.put_i32_le(mut db_rec, 64u64, 16i32)
+        assert rt_world_meta_apply_record(mut st, db_rec)
+
+        let ec_rec: [u8; 24] = [0u8; 24]
+        wire.put_u32_le(mut ec_rec, 0u64, MWM1_MAGIC)
+        wire.put_u32_le(mut ec_rec, 4u64, MWM1_OP_ENDER_CHEST_REV)
+        wire.put_u64_le(mut ec_rec, 8u64, (1u64 << 32u64) | 7u64)
+        wire.put_u64_le(mut ec_rec, 16u64, 5u64)
+        assert rt_world_meta_apply_record(mut st, ec_rec)
+        assert rt_world_meta_ender_chest_rev(st, (1u64 << 32u64) | 7u64) == 5u64
+
+        // 2. Live HostBridge + MEM1_FLAG_HAS_PLAYER_EXT + server/client hook gating.
+        let f_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(1024u64)
+        assert f_addr != 0u64 && in_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(f_addr)
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.frame_addr = f_addr
+        b0.is_server_hook = true
+        b0.world_meta = move st
+
+        let eid7: u64 = (1u64 << 32u64) | 7u64
+        let eid8: u64 = (1u64 << 32u64) | 8u64
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid7, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, -1i32, 0u8, 0u8)
+        assert world_mirror.upsert_player_pose(mut b0.world_mirror.players, eid8, 3u64, 4u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 1i32, 0u8, 0u8)
+
+        let ext_batch: [u8; 68] = [0u8; 68]
+        assert world_mirror.encode_entity_mirror_header(mut ext_batch, 0u64, world_mirror.MEM1_FLAG_HAS_PLAYER_EXT, 0u16, 0u32, 1u32)
+        wire.put_u16_le(mut ext_batch, 16u64, 2u16)
+        wire.put_u64_le(mut ext_batch, 20u64, eid7)
+        wire.put_u32_le(mut ext_batch, 28u64, (2.5f32).to_bits())
+        wire.put_u32_le(mut ext_batch, 32u64, (1.62f32).to_bits())
+        ext_batch[36u64] = 0u8
+        ext_batch[37u64] = world_mirror.PLAYER_EXT_FLAG_HAS_EXHAUSTION
+        wire.put_u64_le(mut ext_batch, 44u64, eid8)
+        wire.put_u32_le(mut ext_batch, 52u64, (0.0f32).to_bits())
+        wire.put_u32_le(mut ext_batch, 56u64, (1.27f32).to_bits())
+        ext_batch[60u64] = 4u8
+        ext_batch[61u64] = world_mirror.PLAYER_EXT_FLAG_HAS_EXHAUSTION | world_mirror.PLAYER_EXT_FLAG_IS_OP
+        assert world_mirror.decode_entity_mirror_batch(mut b0.world_mirror.entities, mut b0.world_mirror.players, ext_batch).is_some()
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // Authoritative per-player dim, exhaustion, eye height, perm level, may_interact, ender chest rev.
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_dim(7u32) == -1i32
+            assert marrow.WorldRead.player_dim(8u32) == 1i32
+            assert marrow.WorldRead.player_exhaustion(7u32) == .Some(2.5f32)
+            assert marrow.WorldRead.player_eye_height(8u32) == .Some(1.27f32)
+            assert marrow.WorldRead.player_perm_level(7u32) == 0u8
+            assert marrow.WorldRead.player_perm_level(8u32) == 4u8
+            assert !marrow.WorldRead.player_may_interact(7u32, 0i32, 16i32, 64i32, 0i32)
+            assert marrow.WorldRead.player_may_interact(7u32, 0i32, 17i32, 64i32, 0i32)
+            assert marrow.WorldRead.player_may_interact(8u32, 0i32, 0i32, 64i32, 0i32)
+            assert !marrow.WorldRead.player_may_interact(8u32, 0i32, 100i32, 64i32, 0i32)
+            assert marrow.WorldRead.player_may_interact(8u32, 0i32, -100i32, 64i32, 0i32)
+            assert marrow.WorldRead.player_ender_chest_revision(7u32) == 5u64
+        }
+
+        // CFG_HOST_SYNC_CALL is parsed, cleared, and never stored in b.config.
+        let core: RuntimeCore = RuntimeCore.new()
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SYNC_CALL.clone(), "not-a-ptr") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SYNC_CALL.clone(), "4096") == 0i32
+        assert core.host_sync_call_fn == 4096u64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].host_sync_call_fn == 4096u64
+            assert !sl[0u64].config.contains(CFG_HOST_SYNC_CALL)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert apply_config_inner(mut core, 0u64, CFG_HOST_SYNC_CALL.clone(), "") == 0i32
+        assert core.host_sync_call_fn == 0u64
+
+        // Capability denial & client-hook denial.
+        let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let wr: u32 = abi_vtable.SVC_WORLD_READ
+        let ww: u32 = abi_vtable.SVC_WORLD_WRITE
+        let req4: [u8; 4] = [7u8, 0u8, 0u8, 0u8]
+        sys.SysC.msys_mem_write(in_addr, req4)
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_CORE, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EXHAUSTION, in_addr, 4u32, out_addr, 5u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EXHAUSTION, in_addr, 4u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(wr, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_PLAYER_EXHAUSTION, in_addr, 4u32, out_addr, 5u32, 0u64, bh) == 5i32
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WW_PLAYER_CLEAR_FIRE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Switch to client hook: WorldWrite ops return SVC_ERR_DENIED, Ender Chest rev returns 0.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_PLAYER_CLEAR_FIRE, in_addr, 4u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.player_ender_chest_revision(7u32) == 0u64
+        }
+
+        // Non-finite float rejected with SVC_ERR_BAD_ARG.
+        let req_nan: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req_nan, 0u64, 7u32)
+        wire.put_u32_le(mut req_nan, 4u64, 0x7FC0_0000u32)
+        sys.SysC.msys_mem_write(in_addr, req_nan)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_PLAYER_HEAL, in_addr, 8u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Invalid UTF-8 rejected on OP_WW_SEND_PLAYER_MESSAGE.
+        let req_bad_utf8: [u8; 9] = [7u8, 0u8, 0u8, 0u8, marrow.MSG_KIND_SYSTEM, 0u8, 1u8, 0u8, 0xFFu8]
+        sys.SysC.msys_mem_write(in_addr, req_bad_utf8)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_SEND_PLAYER_MESSAGE, in_addr, 9u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+    }
+}

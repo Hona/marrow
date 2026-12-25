@@ -195,6 +195,49 @@ pub struct OwnPlayer {
     pub pitch: f32
     pub has_vitals: bool
     pub vitals: MirroredPlayerVitals
+    /// Whether `ext` holds a client-published `MirroredPlayerExt` snapshot.
+    pub has_ext: bool
+    /// Client-published extended state (exhaustion, eye height, perm level, flags).
+    pub ext: MirroredPlayerExt
+}
+
+/// `MirroredPlayerExt.flags` bit 0: player is a server operator (bypasses spawn protection).
+pub const PLAYER_EXT_FLAG_IS_OP: u8 = 1u8 << 0u8
+/// `MirroredPlayerExt.flags` bit 1: `exhaustion` was read from `FoodData.exhaustionLevel`.
+pub const PLAYER_EXT_FLAG_HAS_EXHAUSTION: u8 = 1u8 << 1u8
+/// `MirroredPlayerExt.flags` bit 2: an active effect carries `EFF_FLAG_ALLOW_ALWAYS_EAT`.
+pub const PLAYER_EXT_FLAG_CAN_ALWAYS_EAT: u8 = 1u8 << 2u8
+/// Bitmask of all defined `PLAYER_EXT_FLAG_*` bits.
+pub const PLAYER_EXT_FLAG_MASK: u8 = 7u8
+
+/// Fixed little-endian byte size of one `MEM1` extended player record (`24` bytes).
+///
+/// Layout: `entity_id: u64 @ 0`, `exhaustion: f32 @ 8`, `eye_height: f32 @ 12`,
+/// `perm_level: u8 @ 16`, `flags: u8 @ 17`, `pad: u16 @ 18`, `pad2: u32 @ 20`.
+pub const PLAYER_EXT_RECORD_BYTES: u64 = 24u64
+
+/// Additive per-player extended state kept outside the 120-byte `MirroredPlayerVitals` payload.
+@derive(Copy, Eq)
+pub struct MirroredPlayerExt {
+    /// Food exhaustion level (`FoodData.exhaustionLevel`, sanitized to finite `>= 0.0`).
+    pub exhaustion: f32
+    /// Exact current eye height in blocks (`Entity.getEyeHeight`, sanitized to finite `>= 0.0`).
+    pub eye_height: f32
+    /// Command permission level (`0..=4`).
+    pub perm_level: u8
+    /// Bitmask of `PLAYER_EXT_FLAG_*`.
+    pub flags: u8
+}
+
+/// Returns a zero-initialized `MirroredPlayerExt`.
+@budget(max_heap_allocs: 0)
+pub fn mirrored_player_ext_empty() -> MirroredPlayerExt {
+    MirroredPlayerExt {
+        exhaustion: 0.0f32,
+        eye_height: 0.0f32,
+        perm_level: 0u8,
+        flags: 0u8,
+    }
 }
 
 /// Returns the absent `OwnPlayer`.
@@ -209,6 +252,8 @@ pub fn own_player_empty() -> OwnPlayer {
         pitch: 0.0f32,
         has_vitals: false,
         vitals: mirrored_player_vitals_empty(),
+        has_ext: false,
+        ext: mirrored_player_ext_empty(),
     }
 }
 
@@ -687,6 +732,10 @@ pub struct PlayerMirror {
     priv has_vitals: Vec<u8>
     /// Parallel mirrored vitals, movement state, and crosshair target per dense player slot.
     priv vitals: Vec<MirroredPlayerVitals>
+    /// Parallel presence flags (`0` absent, `1` present) for `ext`.
+    priv has_ext: Vec<u8>
+    /// Parallel mirrored extended player state (exhaustion, eye height, perm level, op/eat flags).
+    priv ext: Vec<MirroredPlayerExt>
     /// Parallel active effect counts (`0..=64`) per dense player slot.
     priv effect_counts: Vec<u8>
     /// Flat pre-allocated active effect storage (`MAX_PLAYERS * PLAYER_MAX_EFFECTS` entries).
@@ -713,6 +762,8 @@ pub fn PlayerMirror.new() -> PlayerMirror {
         own: own_player_empty(),
         has_vitals: Vec.filled<u8>(MAX_PLAYERS, 0u8),
         vitals: Vec.filled<MirroredPlayerVitals>(MAX_PLAYERS, mirrored_player_vitals_empty()),
+        has_ext: Vec.filled<u8>(MAX_PLAYERS, 0u8),
+        ext: Vec.filled<MirroredPlayerExt>(MAX_PLAYERS, mirrored_player_ext_empty()),
         effect_counts: Vec.filled<u8>(MAX_PLAYERS, 0u8),
         effects: Vec.filled<MirroredActiveEffect>(MAX_PLAYERS * PLAYER_MAX_EFFECTS, mirrored_active_effect_empty()),
         has_mining: Vec.filled<u8>(MAX_PLAYERS, 0u8),
@@ -838,6 +889,8 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
         pm.input_bits[du] = pm.input_bits[last_u]
         pm.has_vitals[du] = pm.has_vitals[last_u]
         pm.vitals[du] = pm.vitals[last_u]
+        pm.has_ext[du] = pm.has_ext[last_u]
+        pm.ext[du] = pm.ext[last_u]
         let ec: u64 = pm.effect_counts[last_u].to_u64()
         pm.effect_counts[du] = ec.to_u8()
         let src_base: u64 = last_u * PLAYER_MAX_EFFECTS
@@ -867,6 +920,8 @@ priv fn player_remove_dense(mut pm: PlayerMirror, du: u64) {
     pm.input_bits[last_u] = 0u8
     pm.has_vitals[last_u] = 0u8
     pm.vitals[last_u] = mirrored_player_vitals_empty()
+    pm.has_ext[last_u] = 0u8
+    pm.ext[last_u] = mirrored_player_ext_empty()
     pm.effect_counts[last_u] = 0u8
     pm.has_mining[last_u] = 0u8
 }
@@ -912,6 +967,8 @@ pub fn clear_players_all(mut pm: PlayerMirror) {
         pm.input_bits[p] = 0u8
         pm.has_vitals[p] = 0u8
         pm.vitals[p] = mirrored_player_vitals_empty()
+        pm.has_ext[p] = 0u8
+        pm.ext[p] = mirrored_player_ext_empty()
         pm.effect_counts[p] = 0u8
         pm.has_mining[p] = 0u8
         p += 1u64
@@ -1436,6 +1493,60 @@ pub fn get_player_vitals(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPla
         return .None
     }
     .Some(pm.vitals[du])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_ext_normalized(e: MirroredPlayerExt) -> MirroredPlayerExt {
+    let exh: f32 = if std.f32.is_finite(e.exhaustion) && e.exhaustion >= 0.0f32 { e.exhaustion } else { 0.0f32 }
+    let eye: f32 = if std.f32.is_finite(e.eye_height) && e.eye_height >= 0.0f32 { e.eye_height } else { 0.0f32 }
+    let perm: u8 = if e.perm_level > 4u8 { 4u8 } else { e.perm_level }
+    MirroredPlayerExt {
+        exhaustion: exh,
+        eye_height: eye,
+        perm_level: perm,
+        flags: e.flags & PLAYER_EXT_FLAG_MASK,
+    }
+}
+
+/// Stores extended player state for an existing mirrored player `entity_id`.
+@budget(max_heap_allocs: 0)
+pub fn set_player_ext(mut pm: PlayerMirror, entity_id: u64, e: MirroredPlayerExt) -> bool {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return false
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count {
+        return false
+    }
+    pm.ext[du] = player_ext_normalized(e)
+    pm.has_ext[du] = 1u8
+    true
+}
+
+/// Stores the local player's own extended state; refused before its pose.
+@budget(max_heap_allocs: 0)
+pub fn set_own_player_ext(mut pm: PlayerMirror, entity_id: u64, e: MirroredPlayerExt) -> bool {
+    if entity_id == 0u64 || pm.own.entity_id != entity_id {
+        return false
+    }
+    let own: OwnPlayer = pm.own
+    own.ext = player_ext_normalized(e)
+    own.has_ext = true
+    pm.own = own
+    true
+}
+
+/// Returns the mirrored extended player state for `entity_id`, or `.None` when absent.
+@budget(max_heap_allocs: 0)
+pub fn get_player_ext(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPlayerExt> {
+    let .Some(ti) = player_find_table(pm, entity_id) else {
+        return .None
+    }
+    let du: u64 = pm.table[ti].dense_idx.to_u64()
+    if du >= pm.count || pm.has_ext[du] == 0u8 {
+        return .None
+    }
+    .Some(pm.ext[du])
 }
 
 /// Replaces the mirrored active status effects for an existing player keyed by `entity_id`,

@@ -12,6 +12,7 @@ priv const MCNT_MBSP_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * 
 priv const MCNT_MBLB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_FLUID * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MSET_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ENTITY * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MCNT_MITM_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_CHEMICAL * MCNT_DIR_ENTRY_BYTES + 12u64
+priv const MCNT_MCST_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_ADVANCEMENT * MCNT_DIR_ENTRY_BYTES + 12u64
 priv const MBSP_MAX_BLOCK_PROPS: u64 = 255u64
 priv const MBSP_INDEX_BYTES: u64 = 4u64
 priv const MCNT_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -132,6 +133,12 @@ pub struct BlockStatePropSpan {
     pub prop_count: u8
 }
 
+@derive(Copy, Eq)
+priv struct CustomStatEntry {
+    pub seq: u64
+    pub def: CustomStatDef
+}
+
 /// Deterministic builder that packs all 16 content definition tables (sorted by `id_hash`)
 /// and a deduplicated, canonically ordered UTF-8 string pool into one `MCNT` v1 byte blob.
 pub struct ContentPackBuilder {
@@ -162,6 +169,7 @@ pub struct ContentPackBuilder {
     priv entity_seat_links: Vec<EntitySeatLink>
     priv entity_seat_pool: Vec<EntitySeat>
     priv item_metas: Vec<ItemMetaStaged>
+    priv custom_stats: Vec<CustomStatEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -188,6 +196,7 @@ pub struct ContentPackView {
     priv bases: TableSpan
     priv entity_seats: MsetSpan
     priv item_metas: TableSpan
+    priv custom_stats: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +406,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         entity_seat_links: Vec.new<EntitySeatLink>()
         entity_seat_pool: Vec.new<EntitySeat>()
         item_metas: Vec.new<ItemMetaStaged>()
+        custom_stats: Vec.new<CustomStatEntry>()
     }
 }
 
@@ -1013,6 +1023,26 @@ pub fn ContentPackBuilder.add_sound(
     d.subtitle_off = sub_id
     d.subtitle_len = 0u32
     b.sounds.push(SoundEntry { seq: b.sounds.len(), def: d })
+}
+
+/// Adds a custom player statistic (`BuiltInRegistries.CUSTOM_STAT` + `Stats.CUSTOM`) keyed by
+/// `id_hash(ns, path)` with display `formatter` (`STAT_FMT_*`). Stored in the optional trailing
+/// `MCST` table; invalid formatters fail `finish_checked` with `.MalformedPacket`.
+pub fn ContentPackBuilder.add_custom_stat(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    formatter: u8,
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: CustomStatDef = CustomStatDef {
+        id_hash: id_hash(ns, path),
+        name_off: sid,
+        name_len: 0u32,
+        formatter: formatter,
+    }
+    b.custom_stats.push(CustomStatEntry { seq: b.custom_stats.len(), def: d })
 }
 
 /// Adds a `ParticleDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
@@ -2363,6 +2393,62 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             }
         }
     }
+    // Optional trailing MCST custom player-statistic table (TBL_ADVANCEMENT dir +12).
+    let mcst_off: u32 = 0u32
+    let cs_n: u64 = b.custom_stats.len()
+    if cs_n > 0u64 {
+        if cs_n > CUSTOM_STAT_MAX_COUNT {
+            return .Err(.TableOutOfBounds)
+        }
+        let csi: u64 = 0u64
+        while csi < cs_n {
+            if b.custom_stats[csi].def.formatter > STAT_FMT_MAX {
+                return .Err(.MalformedPacket)
+            }
+            let sp: StrSpan = resolve_span(spans, b.custom_stats[csi].def.name_off)
+            if sp.len == 0u32 {
+                return .Err(.MalformedPacket)
+            }
+            b.custom_stats[csi].def.name_off = sp.off
+            b.custom_stats[csi].def.name_len = sp.len
+            csi += 1u64
+        }
+        if cs_n > 1u64 {
+            let sl = b.custom_stats.items.slice_mut(0u64, cs_n)
+            std.slice.sort_by(mut sl, |a: CustomStatEntry, c: CustomStatEntry| -> Ordering {
+                cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+            })
+        }
+        // Deduplicate identical id_hash keeping the first staged entry so MCST stays strictly sorted.
+        let uniq: Vec<CustomStatDef> = Vec.with_capacity<CustomStatDef>(cs_n)
+        csi = 0u64
+        while csi < cs_n {
+            let d: CustomStatDef = b.custom_stats[csi].def
+            if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].id_hash != d.id_hash {
+                uniq.push(d)
+            }
+            csi += 1u64
+        }
+        pad_8(mut out)
+        if out.len() > MCNT_U32_MAX_U64 {
+            return .Err(.TableOutOfBounds)
+        }
+        mcst_off = out.len().to_u32()
+        out.push_u32_le(CUSTOM_STAT_MAGIC)
+        out.push_u32_le(uniq.len().to_u32())
+        out.push_u32_le(STRIDE_CUSTOM_STAT)
+        out.push_u32_le(CUSTOM_STAT_VERSION)
+        csi = 0u64
+        while csi < uniq.len() {
+            let d: CustomStatDef = uniq[csi]
+            push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+            out.push_byte(d.formatter)
+            out.push_byte(0u8)
+            out.push_u16_le(0u16)
+            out.push_u32_le(0u32)
+            csi += 1u64
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2373,6 +2459,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mblb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_BASES }
     if mset_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_SEATS }
     if mitm_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_META }
+    if mcst_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CUSTOM_STATS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2394,6 +2481,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mitm_off
         } else if i == TBL_ENTITY {
             mset_off
+        } else if i == TBL_ADVANCEMENT {
+            mcst_off
         } else if i == TBL_STATE_PROP {
             mbsp_off
         } else {
@@ -2598,6 +2687,10 @@ priv struct TrailingSpans {
     pub mitm_off: u64
     pub mitm_end: u64
     pub mitm: TableSpan
+    pub has_mcst: bool
+    pub mcst_off: u64
+    pub mcst_end: u64
+    pub mcst: TableSpan
 }
 
 @derive(Copy, Eq)
@@ -2778,6 +2871,37 @@ priv fn validate_mset_header(raw: [u8], layout: DirLayout) -> Result<MsetSpan, C
     })
 }
 
+priv fn validate_mcst_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MCST_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || CUSTOM_STAT_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != CUSTOM_STAT_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if stride != STRIDE_CUSTOM_STAT {
+        return .Err(.BadStride)
+    }
+    if version != CUSTOM_STAT_VERSION {
+        return .Err(.BadVersion)
+    }
+    let s64: u64 = STRIDE_CUSTOM_STAT.to_u64()
+    let rem: u64 = layout.total - ext_off - CUSTOM_STAT_HEADER_BYTES
+    if entry_count > CUSTOM_STAT_MAX_COUNT || entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + CUSTOM_STAT_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
 priv fn ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
     a0 < b1 && b0 < a1
 }
@@ -2906,6 +3030,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mblb: bool = (layout.flags & CONTENT_FLAG_BLOCK_BASES) != 0u32
     let has_mset: bool = (layout.flags & CONTENT_FLAG_ENTITY_SEATS) != 0u32
     let has_mitm: bool = (layout.flags & CONTENT_FLAG_ITEM_META) != 0u32
+    let has_mcst: bool = (layout.flags & CONTENT_FLAG_CUSTOM_STATS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3011,6 +3136,37 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mcst_off: u64 = 0u64
+    let mcst_end: u64 = 0u64
+    let mcst: TableSpan = empty_span()
+    if has_mcst {
+        match validate_mcst_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mcst_off = value.0
+                mcst_end = value.1
+                mcst = value.2
+            },
+        }
+        if has_mshp && ranges_overlap(mshp_off, mshp_end, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mblb && ranges_overlap(mblb_off, mblb_end, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if mset.present && ranges_overlap(mset.off, mset.off + mset.len, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if has_mitm && ranges_overlap(mitm_off, mitm_end, mcst_off, mcst_end) {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3027,6 +3183,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mitm_off: mitm_off
         mitm_end: mitm_end
         mitm: mitm
+        has_mcst: has_mcst
+        mcst_off: mcst_off
+        mcst_end: mcst_end
+        mcst: mcst
     })
 }
 
@@ -3173,6 +3333,46 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
+    }
+    if tr.has_mcst {
+        match validate_mcst_body(raw, layout, tr.mcst) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_mcst_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let h: u64 = wire.get_u64_le(raw, rec)
+        if i > 0u64 && h <= prev_hash {
+            return .Err(.TableOutOfBounds)
+        }
+        let noff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let nlen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if nlen == 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        match check_pool_span(raw, po, pl, noff, nlen) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        let fmt: u8 = raw[rec + 16u64]
+        if fmt > STAT_FMT_MAX
+            || raw[rec + 17u64] != 0u8
+            || wire.get_u16_le(raw, rec + 18u64) != 0u16
+            || wire.get_u32_le(raw, rec + 20u64) != 0u32
+        {
+            return .Err(.MalformedPacket)
+        }
+        prev_hash = h
+        i += 1u64
     }
     .Ok(())
 }
@@ -3464,6 +3664,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         bases: trailing.mblb
         entity_seats: trailing.mset
         item_metas: trailing.mitm
+        custom_stats: trailing.mcst
     }
 }
 
@@ -4640,4 +4841,30 @@ pub fn find_state_prop(raw: [u8], hash: u64) -> Option<StatePropSpec> {
         return .Some(decode_state_prop(raw, sp.off + i.to_u64() * sp.stride))
     }
     .None
+}
+
+/// Returns the number of custom player statistics stored in this view's optional trailing `MCST` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.custom_stat_count(v: ContentPackView) -> u32 {
+    v.custom_stats.count.to_u32()
+}
+
+/// Returns the `CustomStatDef` at sorted index `idx` from this view's optional trailing `MCST` table,
+/// or `.None` when `idx` is out of bounds or `raw` is shorter than `v.total_bytes`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.custom_stat_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<CustomStatDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.custom_stats.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.custom_stats.off + i * v.custom_stats.stride
+    if at + STRIDE_CUSTOM_STAT.to_u64() > raw.len() {
+        return .None
+    }
+    .Some(CustomStatDef {
+        id_hash: wire.get_u64_le(raw, at),
+        name_off: wire.get_u32_le(raw, at + 8u64),
+        name_len: wire.get_u32_le(raw, at + 12u64),
+        formatter: raw[at + 16u64],
+    })
 }

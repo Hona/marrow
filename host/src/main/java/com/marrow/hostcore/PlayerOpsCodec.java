@@ -1,0 +1,218 @@
+package com.marrow.hostcore;
+
+/**
+ * Pure {@code java.base} wire constants and codecs for {@link HostAbi#CMD_PLAYER_OP} (opcode 45)
+ * and synchronous server-thread host upcalls ({@link HostCoreRuntime#CFG_HOST_SYNC_CALL}).
+ */
+public final class PlayerOpsCodec {
+    private PlayerOpsCodec() {}
+
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code Player.causeFoodExhaustion} (12 B). */
+    public static final int SUB_ADD_EXHAUSTION = 1;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or add {@code FoodData} fields (20 B). */
+    public static final int SUB_SET_FOOD = 2;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.heal} (12 B). */
+    public static final int SUB_HEAL = 3;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.setHealth} (12 B). */
+    public static final int SUB_SET_HEALTH = 4;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.removeAllEffects} (8 B). */
+    public static final int SUB_CLEAR_EFFECTS = 5;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code Entity.clearFire} (8 B). */
+    public static final int SUB_CLEAR_FIRE = 6;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: player arm swing animation (12 B). */
+    public static final int SUB_SWING = 7;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code ServerPlayer.awardStat} (24 B). */
+    public static final int SUB_AWARD_STAT = 8;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: per-player system or actionbar message (12 + len B). */
+    public static final int SUB_MESSAGE = 9;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code PlayerAdvancements.award} (12 + adv + crit B). */
+    public static final int SUB_GRANT_ADVANCEMENT = 10;
+
+    /** {@link #SUB_SET_FOOD} flag bit 0: update food level. */
+    public static final int FOOD_MASK_FOOD = 1;
+    /** {@link #SUB_SET_FOOD} flag bit 1: update saturation level. */
+    public static final int FOOD_MASK_SATURATION = 1 << 1;
+    /** {@link #SUB_SET_FOOD} flag bit 2: update exhaustion level. */
+    public static final int FOOD_MASK_EXHAUSTION = 1 << 2;
+    /** {@link #SUB_SET_FOOD} flag bit 3: treat selected fields as signed deltas. */
+    public static final int FOOD_MASK_ADD = 1 << 3;
+    /** Bitmask of the three selectable {@code FoodData} fields. */
+    public static final int FOOD_MASK_FIELDS = FOOD_MASK_FOOD | FOOD_MASK_SATURATION | FOOD_MASK_EXHAUSTION;
+    /** Bitmask of all valid {@code FOOD_MASK_*} bits. */
+    public static final int FOOD_MASK_ALL = FOOD_MASK_FIELDS | FOOD_MASK_ADD;
+
+    /** Sentinel slot selecting the player's currently selected main-hand hotbar slot. */
+    public static final int SLOT_MAIN_HAND = 0xFFFE;
+    /** Sentinel slot selecting the player's offhand slot (40). */
+    public static final int SLOT_OFF_HAND = 0xFFFD;
+
+    /** Hand discriminant: main hand. */
+    public static final int HAND_MAIN = 0;
+    /** Hand discriminant: offhand. */
+    public static final int HAND_OFF = 1;
+
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.BLOCK_MINED}. */
+    public static final int STAT_BLOCK_MINED = 0;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.ITEM_USED}. */
+    public static final int STAT_ITEM_USED = 1;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.ITEM_CRAFTED}. */
+    public static final int STAT_ITEM_CRAFTED = 2;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.ITEM_BROKEN}. */
+    public static final int STAT_ITEM_BROKEN = 3;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.ITEM_PICKED_UP}. */
+    public static final int STAT_ITEM_PICKED_UP = 4;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.ITEM_DROPPED}. */
+    public static final int STAT_ITEM_DROPPED = 5;
+    /** {@link #SUB_AWARD_STAT} stat type: {@code Stats.CUSTOM}. */
+    public static final int STAT_CUSTOM = 6;
+
+    /** {@link #SUB_MESSAGE} format: literal text (supports legacy section formatting codes). */
+    public static final int MSG_FMT_LITERAL = 0;
+    /** {@link #SUB_MESSAGE} format: JSON text component (click events rejected). */
+    public static final int MSG_FMT_JSON = 1;
+    /** {@link #SUB_MESSAGE} format: translation key ({@code Component.translatable}). */
+    public static final int MSG_FMT_TRANSLATABLE = 2;
+    /** Maximum UTF-8 byte length of a {@link #SUB_MESSAGE} payload. */
+    public static final int MSG_MAX_BYTES = 4096;
+
+    /** Maximum UTF-8 byte length of an advancement ID or criterion name. */
+    public static final int ADVANCEMENT_STR_MAX_BYTES = 256;
+
+    /** Synchronous host upcall opcode: {@code ItemStack.hurtAndBreak}. */
+    public static final int SYNC_OP_DAMAGE_PLAYER_ITEM = 1;
+    /** Synchronous host upcall opcode: read a player's 27-slot Ender Chest. */
+    public static final int SYNC_OP_ENDER_CHEST_SLOTS = 2;
+
+    /** Exact request byte size of {@link #SYNC_OP_DAMAGE_PLAYER_ITEM}. */
+    public static final int SYNC_DAMAGE_REQ_BYTES = 12;
+    /** Exact response byte size of {@link #SYNC_OP_DAMAGE_PLAYER_ITEM}. */
+    public static final int SYNC_DAMAGE_RESP_BYTES = 36;
+    /** Exact request byte size of {@link #SYNC_OP_ENDER_CHEST_SLOTS}. */
+    public static final int SYNC_ENDER_REQ_BYTES = 8;
+    /** Number of slots in a vanilla Ender Chest. */
+    public static final int ENDER_CHEST_SLOTS = 27;
+    /** Fixed byte size of one serialized {@code ContainerSlot} (32 B). */
+    public static final int CONTAINER_SLOT_BYTES = 32;
+
+    /** {@code ContainerSlot.flags} bit 0: enchantment glint ({@code ItemStack.hasFoil}). */
+    public static final int CONTAINER_SLOT_FLAG_GLINT = 1;
+    /** {@code ContainerSlot.flags} bit 1: {@code minecraft:unbreakable}. */
+    public static final int CONTAINER_SLOT_FLAG_UNBREAKABLE = 1 << 1;
+    /** {@code ContainerSlot.flags} bit 2: {@code minecraft:container}. */
+    public static final int CONTAINER_SLOT_FLAG_HAS_CONTAINER = 1 << 2;
+    /** {@code ContainerSlot.flags} bit 3: {@code minecraft:bundle_contents}. */
+    public static final int CONTAINER_SLOT_FLAG_HAS_BUNDLE = 1 << 3;
+    /** {@code ContainerSlot.flags} bit 4: {@code minecraft:container_loot}. */
+    public static final int CONTAINER_SLOT_FLAG_HAS_LOOT_TABLE = 1 << 4;
+    /** {@code ContainerSlot.flags} bit 5: {@code minecraft:tooltip_display} with {@code hideTooltip}. */
+    public static final int CONTAINER_SLOT_FLAG_HIDE_TOOLTIP = 1 << 5;
+    /** Bitmask of all defined {@code CONTAINER_SLOT_FLAG_*} bits. */
+    public static final int CONTAINER_SLOT_FLAG_MASK = 0x003F;
+
+    /** Maximum nesting depth allowed when validating JSON text components. */
+    public static final int JSON_COMPONENT_MAX_DEPTH = 16;
+
+    /** Encodes one 32-byte little-endian {@code ContainerSlot} into {@code dst} at {@code off}. */
+    public static int encodeContainerSlot(
+        byte[] dst,
+        int off,
+        int slot,
+        int flags,
+        int count,
+        long itemHash,
+        int metaId,
+        int damage,
+        int maxDamage
+    ) {
+        if (dst == null || off < 0 || dst.length - off < CONTAINER_SLOT_BYTES) {
+            return 0;
+        }
+        putLe16(dst, off, slot);
+        if (count <= 0 || itemHash == 0L) {
+            putLe16(dst, off + 2, 0);
+            putLe32(dst, off + 4, 0);
+            putLe64(dst, off + 8, 0L);
+            putLe32(dst, off + 16, 0);
+            putLe32(dst, off + 20, 0);
+            putLe32(dst, off + 24, 0);
+            putLe32(dst, off + 28, 0);
+            return CONTAINER_SLOT_BYTES;
+        }
+        putLe16(dst, off + 2, flags & CONTAINER_SLOT_FLAG_MASK);
+        putLe32(dst, off + 4, count);
+        putLe64(dst, off + 8, itemHash);
+        putLe32(dst, off + 16, metaId);
+        putLe32(dst, off + 20, Math.max(0, damage));
+        putLe32(dst, off + 24, Math.max(0, maxDamage));
+        putLe32(dst, off + 28, 0);
+        return CONTAINER_SLOT_BYTES;
+    }
+
+    /** Encodes one 36-byte {@link #SYNC_OP_DAMAGE_PLAYER_ITEM} response into {@code dst} at {@code off}. */
+    public static int encodeDamageResponse(
+        byte[] dst,
+        int off,
+        boolean applied,
+        boolean broke,
+        int resolvedSlot,
+        int remaining,
+        int maxDamage,
+        long itemHash,
+        int count,
+        int maxStack,
+        int metaId
+    ) {
+        if (dst == null || off < 0 || dst.length - off < SYNC_DAMAGE_RESP_BYTES) {
+            return 0;
+        }
+        dst[off] = (byte) (applied ? 1 : 0);
+        dst[off + 1] = (byte) (broke ? 1 : 0);
+        putLe16(dst, off + 2, resolvedSlot);
+        putLe32(dst, off + 4, Math.max(0, remaining));
+        putLe32(dst, off + 8, Math.max(0, maxDamage));
+        putLe64(dst, off + 12, itemHash);
+        putLe32(dst, off + 20, Math.max(0, count));
+        putLe32(dst, off + 24, Math.max(0, maxStack));
+        putLe32(dst, off + 28, metaId);
+        putLe32(dst, off + 32, 0);
+        return SYNC_DAMAGE_RESP_BYTES;
+    }
+
+    /** Reads an unsigned 16-bit little-endian integer. */
+    public static int le16(byte[] src, int off) {
+        return (src[off] & 0xFF) | ((src[off + 1] & 0xFF) << 8);
+    }
+
+    /** Reads a 32-bit little-endian integer. */
+    public static int le32(byte[] src, int off) {
+        return (src[off] & 0xFF)
+            | ((src[off + 1] & 0xFF) << 8)
+            | ((src[off + 2] & 0xFF) << 16)
+            | ((src[off + 3] & 0xFF) << 24);
+    }
+
+    /** Reads a 64-bit little-endian integer. */
+    public static long le64(byte[] src, int off) {
+        return (le32(src, off) & 0xFFFF_FFFFL) | ((le32(src, off + 4) & 0xFFFF_FFFFL) << 32);
+    }
+
+    /** Writes a 16-bit little-endian integer. */
+    public static void putLe16(byte[] dst, int off, int v) {
+        dst[off] = (byte) v;
+        dst[off + 1] = (byte) (v >>> 8);
+    }
+
+    /** Writes a 32-bit little-endian integer. */
+    public static void putLe32(byte[] dst, int off, int v) {
+        dst[off] = (byte) v;
+        dst[off + 1] = (byte) (v >>> 8);
+        dst[off + 2] = (byte) (v >>> 16);
+        dst[off + 3] = (byte) (v >>> 24);
+    }
+
+    /** Writes a 64-bit little-endian integer. */
+    public static void putLe64(byte[] dst, int off, long v) {
+        putLe32(dst, off, (int) v);
+        putLe32(dst, off + 4, (int) (v >>> 32));
+    }
+}

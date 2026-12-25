@@ -1140,6 +1140,11 @@ pub const MEM1_FLAG_HAS_PLAYER_MINING: u16 = 1u16 << 8u16
 /// The batch holds the local player as the client has it (one player record, or one vitals record), sent
 /// by a host that runs the server too. It goes to `OwnPlayer` and changes nothing that is mirrored.
 pub const MEM1_FLAG_OWN_PLAYER: u16 = 1u16 << 9u16
+/// `MEM1` header flag bit 10: a 4-byte count header (`count: u16, pad: u16`) plus `count`
+/// 24-byte `MirroredPlayerExt` records follow earlier sections.
+pub const MEM1_FLAG_HAS_PLAYER_EXT: u16 = 1u16 << 10u16
+/// Byte size of the `MEM1` player-ext section header (`count: u16, pad: u16`).
+pub const MEM1_PLAYER_EXT_HEADER_BYTES: u64 = 4u64
 
 /// Byte size of the `MEM1` player-mining section header (`player_count: u16`, `pad: u16`).
 pub const MEM1_PLAYER_MINING_HEADER_BYTES: u64 = 4u64
@@ -1594,6 +1599,7 @@ pub fn decode_entity_mirror_batch(
     let has_vitals: bool = (flags & MEM1_FLAG_HAS_PLAYER_VITALS) != 0u16
     let has_effects: bool = (flags & MEM1_FLAG_HAS_PLAYER_EFFECTS) != 0u16
     let has_mining: bool = (flags & MEM1_FLAG_HAS_PLAYER_MINING) != 0u16
+    let has_ext: bool = (flags & MEM1_FLAG_HAS_PLAYER_EXT) != 0u16
     let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
@@ -1705,6 +1711,23 @@ pub fn decode_entity_mirror_batch(
             mpi += 1u64
         }
     }
+    let ext_count: u64 = 0u64
+    let ext_at: u64 = 0u64
+    if has_ext {
+        if expected > raw.len() || raw.len() - expected < MEM1_PLAYER_EXT_HEADER_BYTES {
+            return .None
+        }
+        ext_count = wire.get_u16_le(raw, expected).to_u64()
+        if ext_count > MAX_PLAYERS {
+            return .None
+        }
+        expected += MEM1_PLAYER_EXT_HEADER_BYTES
+        ext_at = expected
+        if raw.len() - expected < ext_count * PLAYER_EXT_RECORD_BYTES {
+            return .None
+        }
+        expected += ext_count * PLAYER_EXT_RECORD_BYTES
+    }
     if raw.len() != expected {
         return .None
     }
@@ -1726,6 +1749,18 @@ pub fn decode_entity_mirror_batch(
                 mut pm,
                 wire.get_u64_le(raw, vitals_at),
                 decode_vitals_record(raw, vitals_at),
+            )
+        }
+        if ext_count == 1u64 {
+            let _own_e: bool = set_own_player_ext(
+                mut pm,
+                wire.get_u64_le(raw, ext_at),
+                MirroredPlayerExt {
+                    exhaustion: wire.get_f32_le(raw, ext_at + 8u64),
+                    eye_height: wire.get_f32_le(raw, ext_at + 12u64),
+                    perm_level: raw[ext_at + 16u64],
+                    flags: raw[ext_at + 17u64],
+                },
             )
         }
         return .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })
@@ -1928,6 +1963,23 @@ pub fn decode_entity_mirror_batch(
             }
             cur += MEM1_PLAYER_MINING_ENTRY_HEADER_BYTES + ocnt * PLAYER_MINING_SLOT_BYTES
             mpi += 1u64
+        }
+    }
+    if has_ext {
+        cur += MEM1_PLAYER_EXT_HEADER_BYTES
+        let exi: u64 = 0u64
+        while exi < ext_count {
+            let eid: u64 = wire.get_u64_le(raw, cur)
+            if eid != 0u64 {
+                let _e_ok: bool = set_player_ext(mut pm, eid, MirroredPlayerExt {
+                    exhaustion: wire.get_f32_le(raw, cur + 8u64),
+                    eye_height: wire.get_f32_le(raw, cur + 12u64),
+                    perm_level: raw[cur + 16u64],
+                    flags: raw[cur + 17u64],
+                })
+            }
+            cur += PLAYER_EXT_RECORD_BYTES
+            exi += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

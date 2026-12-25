@@ -334,6 +334,8 @@ public final class HostCoreRuntime {
      * advertised by {@code Core.host_caps_mask}.
      */
     public static final String CFG_HOST_SVC_CAPS_MASK = "marrow.host_svc_caps_mask";
+    /** Host-only config key carrying the unsigned decimal FFM upcall address for synchronous server-thread ops. */
+    public static final String CFG_HOST_SYNC_CALL = "marrow.host_sync_call";
 
     /**
      * Native config key carrying the unsigned decimal server world seed returned by
@@ -1340,6 +1342,8 @@ public final class HostCoreRuntime {
     private volatile McntDefs.EffectDef[] effectDefs = new McntDefs.EffectDef[0];
     private volatile McntDefs.SoundDef[] soundDefs = new McntDefs.SoundDef[0];
     private volatile McntDefs.ParticleDef[] particleDefs = new McntDefs.ParticleDef[0];
+    private volatile McntDefs.CustomStatDef[] customStatDefs = new McntDefs.CustomStatDef[0];
+    private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
     private volatile Map<Integer, McntDefs.ItemMeta> itemMetaByDefId = Collections.emptyMap();
@@ -1811,6 +1815,44 @@ public final class HostCoreRuntime {
 
     public void setServerCommandListener(ServerCommandListener listener) {
         this.serverCommandListener = listener;
+    }
+
+    /** Installs (or clears when {@code null}) the synchronous native-to-host upcall handler. */
+    public synchronized void setHostSyncCallHandler(NativeBackend.HostSyncCallHandler handler) {
+        this.hostSyncCallHandler = handler;
+        if (shutdownDone) {
+            backend.bindHostSyncCall(null);
+            return;
+        }
+        if (initialized) {
+            publishHostSyncCall();
+        }
+    }
+
+    private void publishHostSyncCall() {
+        NativeBackend.HostSyncCallHandler h = this.hostSyncCallHandler;
+        long addr = (h != null && !shutdownDone) ? backend.bindHostSyncCall(this::dispatchHostSyncCall) : backend.bindHostSyncCall(null);
+        String val = addr != 0L ? Long.toUnsignedString(addr) : "";
+        int rc = backend.setConfig(0L, CFG_HOST_SYNC_CALL, val);
+        if (rc != 0 && addr != 0L) {
+            diagRing.warn("HOST_SYNC_CALL_REJECTED", "setConfig rejected " + CFG_HOST_SYNC_CALL + " rc=" + rc);
+        }
+    }
+
+    private int dispatchHostSyncCall(int op, byte[] in, int inLen, byte[] out, int outCap) {
+        if (shutdownDone) {
+            return -1;
+        }
+        NativeBackend.HostSyncCallHandler h = this.hostSyncCallHandler;
+        if (h == null) {
+            return -1;
+        }
+        try {
+            return h.onHostSyncCall(op, in, inLen, out, outCap);
+        } catch (Throwable t) {
+            diagRing.error("HOST_SYNC_CALL_FAIL", "Host sync call op=" + op + " failed: " + t);
+            return -1;
+        }
     }
 
     /** Sets the listener receiving non-sound client-domain commands. */
@@ -2461,6 +2503,9 @@ public final class HostCoreRuntime {
         }
         if (worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
+        }
+        if (hostSyncCallHandler != null) {
+            publishHostSyncCall();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -4074,6 +4119,7 @@ public final class HostCoreRuntime {
             this.effectDefs = new McntDefs.EffectDef[0];
             this.soundDefs = new McntDefs.SoundDef[0];
             this.particleDefs = new McntDefs.ParticleDef[0];
+            this.customStatDefs = new McntDefs.CustomStatDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
@@ -4185,6 +4231,19 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_PARTICLE_PARSE_FAIL", "Failed parsing MCNT particle table: " + e.getMessage());
         }
+        try {
+            McntDefs.CustomStatDef[] prevStats = this.customStatDefs;
+            McntDefs.CustomStatDef[] decodedStats = McntDefs.parseCustomStats(mcntRaw);
+            if (prevStats.length == 0) {
+                this.customStatDefs = decodedStats;
+            } else if (decodedStats.length > 0) {
+                McntDefs.CustomStatDef[] merged = java.util.Arrays.copyOf(prevStats, prevStats.length + decodedStats.length);
+                System.arraycopy(decodedStats, 0, merged, prevStats.length, decodedStats.length);
+                this.customStatDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_STAT_PARSE_FAIL", "Failed parsing MCNT custom stat table: " + e.getMessage());
+        }
         if (decodedTabs != null) {
             for (int i = 0; i < decodedTabs.length; i++) {
                 McntDefs.CreativeTabDef td = decodedTabs[i];
@@ -4261,6 +4320,7 @@ public final class HostCoreRuntime {
         this.effectDefs = new McntDefs.EffectDef[0];
         this.soundDefs = new McntDefs.SoundDef[0];
         this.particleDefs = new McntDefs.ParticleDef[0];
+        this.customStatDefs = new McntDefs.CustomStatDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
@@ -5403,6 +5463,13 @@ public final class HostCoreRuntime {
         drainNativeDiag();
         if (bridgeInstalled) {
             uninstallFromBridge();
+        }
+        this.hostSyncCallHandler = null;
+        try {
+            backend.bindHostSyncCall(null);
+            backend.setConfig(0L, CFG_HOST_SYNC_CALL, "");
+        } catch (Throwable t) {
+            diagRing.warn("HOST_SYNC_CALL_CLEAR_FAIL", "Clearing host sync call threw: " + t);
         }
         try {
             try {
@@ -6999,6 +7066,7 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_ACT:
                 case HostAbi.CMD_PLAYER_XP:
                 case HostAbi.CMD_SERVER_SOUND:
+                case HostAbi.CMD_PLAYER_OP:
                     diagRing.warn(
                         "CMD_WRONG_DOMAIN",
                         "Server-only opcode=" + opcode + " arrived on clientCmd ring"
@@ -9193,7 +9261,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SERVER_SOUND;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_PLAYER_OP;
     }
 
     /** Returns the canonical {@code CMD_*} name for a {@link HostAbi} command opcode, or {@code "CMD_UNKNOWN"}. */
@@ -9243,6 +9311,7 @@ public final class HostCoreRuntime {
             case HostAbi.CMD_SYNTH_KEY -> "CMD_SYNTH_KEY";
             case HostAbi.CMD_PLAYER_XP -> "CMD_PLAYER_XP";
             case HostAbi.CMD_SERVER_SOUND -> "CMD_SERVER_SOUND";
+            case HostAbi.CMD_PLAYER_OP -> "CMD_PLAYER_OP";
             case HostAbi.CMD_WRAP -> "CMD_WRAP";
             default -> "CMD_UNKNOWN";
         };
@@ -9764,6 +9833,7 @@ public final class HostCoreRuntime {
     public McntDefs.EffectDef[] effectDefs() { return effectDefs.clone(); }
     public McntDefs.SoundDef[] soundDefs() { return soundDefs.clone(); }
     public McntDefs.ParticleDef[] particleDefs() { return particleDefs.clone(); }
+    public McntDefs.CustomStatDef[] customStatDefs() { return customStatDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }

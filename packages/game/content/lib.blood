@@ -125,6 +125,28 @@ pub const ITEM_META_HEADER_BYTES: u64 = 16u64
 /// Fixed byte stride of one sparse `MITM` item metadata record (`32` bytes).
 pub const STRIDE_ITEM_META: u32 = 32u32
 
+/// Header flag bit indicating an optional trailing `MCST` custom player-statistic table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x12C` (`TBL_ADVANCEMENT` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MCST` table within `total_bytes`.
+/// When clear, no `MCST` bytes are emitted.
+pub const CONTENT_FLAG_CUSTOM_STATS: u32 = 1u32 << 7u32
+
+/// Little-endian 4-byte magic word (`"MCST"`, `0x5453434D`) starting the optional custom statistic table.
+pub const CUSTOM_STAT_MAGIC: u32 = 0x5453434Du32
+
+/// Binary format version of the optional trailing `MCST` custom statistic table (`1`).
+pub const CUSTOM_STAT_VERSION: u32 = 1u32
+
+/// Fixed header size in bytes of the optional trailing `MCST` custom statistic table (`16` bytes).
+pub const CUSTOM_STAT_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one `MCST` custom statistic record (`24` bytes: `id_hash: u64, name_off: u32, name_len: u32, formatter: u8, pad: [u8; 7]`).
+pub const STRIDE_CUSTOM_STAT: u32 = 24u32
+
+/// Maximum number of custom statistics allowed in one `MCST` table (`4096`).
+pub const CUSTOM_STAT_MAX_COUNT: u64 = 4096u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

@@ -1,0 +1,953 @@
+namespace runtime
+
+// Live + simulated runtime bridge and vtable dispatchers for `WorldRead`
+// (ops 61..69) and `WorldWrite` (ops 33..43) player vitals, game rules,
+// tool wear, messaging, stats, Ender Chest, `mayInteract`, and advancements.
+
+/// Synchronous host upcall opcode: `ItemStack.hurtAndBreak` on the server thread.
+/// Request (`12 B`): `mc_id: u32 @ 0, slot: u16 @ 4, pad: u16 @ 6, amount: u32 @ 8`.
+/// Response (`36 B`): `applied: u8 @ 0, broke: u8 @ 1, resolved_slot: u16 @ 2, remaining: u32 @ 4,
+/// max_damage: u32 @ 8, item_hash: u64 @ 12, count: i32 @ 20, max_stack: i32 @ 24,
+/// meta_id: u32 @ 28, pad: u32 @ 32`.
+pub const SYNC_OP_DAMAGE_PLAYER_ITEM: u32 = 1u32
+
+/// Synchronous host upcall opcode: read a `ServerPlayer`'s 27-slot Ender Chest on the server thread,
+/// lazily interning `meta_id` for non-empty component patches.
+/// Request (`8 B`): `mc_id: u32 @ 0, max_slots: u32 @ 4`.
+/// Response (`8 + written * 32 B`): `total: u32 @ 0, written: u32 @ 4, slots[written] @ 8`.
+pub const SYNC_OP_ENDER_CHEST_SLOTS: u32 = 2u32
+
+priv const SYNC_DAMAGE_REQ_BYTES: u64 = 12u64
+priv const SYNC_DAMAGE_RESP_BYTES: u64 = 36u64
+priv const SYNC_ENDER_REQ_BYTES: u64 = 8u64
+priv const SYNC_ENDER_RESP_MAX_BYTES: u64 = 872u64
+
+priv fn rtp_resolve_live_player(mut b: HostBridge, player_id: u32) -> Option<(u64, u32)> needs { sys.SysC } {
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    if eid == 0u64 || !world_mirror.player_exists(b.world_mirror.players, eid) {
+        return .None
+    }
+    let mc_id: u32 = (eid & 0xFFFF_FFFFu64).to_u32()
+    if mc_id == 0u32 {
+        return .None
+    }
+    .Some((eid, mc_id))
+}
+
+priv fn rtp_get_player_ext(mut b: HostBridge, player_id: u32) -> Option<world_mirror.MirroredPlayerExt> needs { sys.SysC } {
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    let eid: u64 = rt_resolve_player_entity_id(b, player_id)
+    if eid == 0u64 {
+        return .None
+    }
+    if rt_own_player(b, eid) is .Some(own) {
+        if own.has_ext {
+            return .Some(own.ext)
+        }
+    }
+    world_mirror.get_player_ext(b.world_mirror.players, eid)
+}
+
+priv fn rtp_push_player_op(b: HostBridge, payload: [u8]) -> bool needs { sys.SysC } {
+    if !rt_bridge_has_server_cmd_ring(b) && !rt_bridge_has_cmd_ring(b) {
+        return false
+    }
+    rt_bridge_cmd_push_domain(b, CMD_DOMAIN_SERVER, wire.CMD_PLAYER_OP, 0u16, payload)
+}
+
+priv fn rtp_put_hdr(mut buf: [u8], sub_op: u16, flags: u16, mc_id: u32) {
+    wire.put_u16_le(mut buf, 0u64, sub_op)
+    wire.put_u16_le(mut buf, 2u64, flags)
+    wire.put_u32_le(mut buf, 4u64, mc_id)
+}
+
+priv fn rtp_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rtp_abs_diff_i64(a: i32, b: i32) -> i64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { -d } else { d }
+}
+
+// ---------------------------------------------------------------------------
+// WorldRead (ops 61..69)
+// ---------------------------------------------------------------------------
+
+/// Runtime implementation of `WorldRead.player_exhaustion`.
+pub fn rtw_player_exhaustion(mut b: HostBridge, player_id: u32) -> Option<f32> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let .Some(ext) = rtp_get_player_ext(mut b, player_id) else {
+            return .None
+        }
+        if (ext.flags & world_mirror.PLAYER_EXT_FLAG_HAS_EXHAUSTION) == 0u8 {
+            return .None
+        }
+        return .Some(if std.f32.is_finite(ext.exhaustion) && ext.exhaustion >= 0.0f32 { ext.exhaustion } else { 0.0f32 })
+    }
+    marrow.sim_player_exhaustion_locked(b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldRead.game_rule_bool`.
+pub fn rtw_game_rule_bool(mut b: HostBridge, dim: i32, rule_hash: u64) -> Option<bool> needs { sys.SysC } {
+    let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_game_rule_bool(b.world_meta, dim, rule_hash)
+    }
+    marrow.sim_game_rule_bool_locked(b.sim, dim, rule_hash)
+}
+
+/// Runtime implementation of `WorldRead.game_rule_int`.
+pub fn rtw_game_rule_int(mut b: HostBridge, dim: i32, rule_hash: u64) -> Option<i32> needs { sys.SysC } {
+    let _synced: u32 = rt_sync_world_meta_from_bridge(mut b)
+    if rt_bridge_uses_live_world(b) || b.world_meta_ring_addr != 0u64 || b.world_meta.touched {
+        return rt_world_meta_game_rule_int(b.world_meta, dim, rule_hash)
+    }
+    marrow.sim_game_rule_int_locked(b.sim, dim, rule_hash)
+}
+
+/// Runtime implementation of `WorldRead.player_perm_level`.
+pub fn rtw_player_perm_level(mut b: HostBridge, player_id: u32) -> u8 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let .Some(ext) = rtp_get_player_ext(mut b, player_id) else {
+            return 0u8
+        }
+        return if ext.perm_level > 4u8 { 4u8 } else { ext.perm_level }
+    }
+    marrow.sim_player_perm_level_locked(b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldRead.player_eye_height`.
+pub fn rtw_player_eye_height(mut b: HostBridge, player_id: u32) -> Option<f32> needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let .Some(ext) = rtp_get_player_ext(mut b, player_id) else {
+            return .None
+        }
+        return .Some(if std.f32.is_finite(ext.eye_height) && ext.eye_height >= 0.0f32 { ext.eye_height } else { 0.0f32 })
+    }
+    marrow.sim_player_eye_height_locked(b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldRead.player_can_eat`.
+pub fn rtw_player_can_eat(mut b: HostBridge, player_id: u32, ignore_hunger: bool) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        let .Some(v) = rtw_player_vitals(mut b, player_id) else {
+            return false
+        }
+        if (v.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32 || ignore_hunger || v.food < 20u32 {
+            return true
+        }
+        if rtp_get_player_ext(mut b, player_id) is .Some(ext) {
+            return (ext.flags & world_mirror.PLAYER_EXT_FLAG_CAN_ALWAYS_EAT) != 0u8
+        }
+        return false
+    }
+    marrow.sim_player_can_eat_locked(b.sim, player_id, ignore_hunger)
+}
+
+/// Runtime implementation of `WorldRead.player_may_interact`.
+pub fn rtw_player_may_interact(
+    mut b: HostBridge,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { sys.SysC } {
+    let _synced_wm: u32 = rt_sync_world_meta_from_bridge(mut b)
+    if rt_bridge_uses_live_world(b) {
+        let .Some((eid, _mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let .Some(db) = rt_world_meta_dim_bounds(b.world_meta, dim) else {
+            return false
+        }
+        if db.height <= 0i32 {
+            return false
+        }
+        let y64: i64 = y.to_i64()
+        if y64 < db.min_y.to_i64() || y64 >= db.min_y.to_i64() + db.height.to_i64() {
+            return false
+        }
+        let xd: f64 = x.to_f64()
+        let zd: f64 = z.to_f64()
+        if !(xd >= db.min_x && xd < db.max_x && zd >= db.min_z && zd < db.max_z) {
+            return false
+        }
+        if (db.flags & DIM_BOUNDS_FLAG_SPAWN_PROT_ACTIVE) != 0u32 && db.spawn_radius > 0i32 {
+            let is_op: bool = match world_mirror.get_player_ext(b.world_mirror.players, eid) {
+                .Some(ext) => (ext.flags & world_mirror.PLAYER_EXT_FLAG_IS_OP) != 0u8,
+                .None => false,
+            }
+            if !is_op {
+                let dx: i64 = rtp_abs_diff_i64(x, db.spawn_x)
+                let dz: i64 = rtp_abs_diff_i64(z, db.spawn_z)
+                let dist: i64 = if dx >= dz { dx } else { dz }
+                if dist <= db.spawn_radius.to_i64() {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    marrow.sim_player_may_interact_locked(b.sim, player_id, dim, x, y, z)
+}
+
+/// Runtime implementation of `WorldRead.player_ender_chest_revision`.
+pub fn rtw_player_ender_chest_revision(mut b: HostBridge, player_id: u32) -> u64 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook {
+            return 0u64
+        }
+        let _synced_wm: u32 = rt_sync_world_meta_from_bridge(mut b)
+        let .Some((eid, _mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return 0u64
+        }
+        return rt_world_meta_ender_chest_rev(b.world_meta, eid)
+    }
+    marrow.sim_player_ender_chest_rev_locked(b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldRead.player_ender_chest_slots`.
+pub fn rtw_player_ender_chest_slots(
+    mut b: HostBridge,
+    player_id: u32,
+    mut out: [marrow.ContainerSlot],
+) -> u32 needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 {
+            return 0u32
+        }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return 0u32
+        }
+        let max_ec: u64 = marrow.ENDER_CHEST_SLOTS.to_u64()
+        let want: u64 = if out.len() < max_ec { out.len() } else { max_ec }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, mc_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: [u8; 872] = [0u8; 872]
+        let cap: u64 = 8u64 + want * marrow.CONTAINER_SLOT_WIRE_BYTES
+        let rc: i32 = sys.SysC.msys_host_sync_call(
+            b.host_sync_call_fn,
+            SYNC_OP_ENDER_CHEST_SLOTS,
+            req,
+            mut resp[0u64..cap],
+        )
+        if rc < 8i32 {
+            return 0u32
+        }
+        let n: u64 = rc.to_u64()
+        if n > cap {
+            return 0u32
+        }
+        let total: u32 = wire.get_u32_le(resp, 0u64)
+        let written: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let avail: u64 = (n - 8u64) / marrow.CONTAINER_SLOT_WIRE_BYTES
+        let cnt: u64 = if written < want { written } else { want }
+        let lim: u64 = if cnt < avail { cnt } else { avail }
+        let i: u64 = 0u64
+        while i < lim {
+            let at: u64 = 8u64 + i * marrow.CONTAINER_SLOT_WIRE_BYTES
+            if marrow.decode_container_slot(resp[at..(at + marrow.CONTAINER_SLOT_WIRE_BYTES)]) is .Some(cs) {
+                out[i] = cs
+            }
+            i += 1u64
+        }
+        return if total > marrow.ENDER_CHEST_SLOTS { marrow.ENDER_CHEST_SLOTS } else { total }
+    }
+    marrow.sim_player_ender_chest_slots_locked(b.sim, player_id, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WorldWrite (ops 33..43)
+// ---------------------------------------------------------------------------
+
+/// Runtime implementation of `WorldWrite.player_add_exhaustion`.
+pub fn rtw_player_add_exhaustion(mut b: HostBridge, player_id: u32, amount: f32) -> bool needs { sys.SysC } {
+    if !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        if amount == 0.0f32 {
+            return true
+        }
+        let payload: [u8; 12] = [0u8; 12]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_ADD_EXHAUSTION, 0u16, mc_id)
+        wire.put_u32_le(mut payload, 8u64, amount.to_bits())
+        if !rtp_push_player_op(b, payload) {
+            return false
+        }
+        // Optimistically advance mirrored exhaustion when not invulnerable so same-tick reads stay consistent.
+        let invuln: bool = match world_mirror.get_player_vitals(b.world_mirror.players, eid) {
+            .Some(v) => (v.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32
+                || v.game_mode == marrow.GAME_MODE_CREATIVE
+                || v.game_mode == marrow.GAME_MODE_SPECTATOR,
+            .None => false,
+        }
+        if !invuln {
+            if world_mirror.get_player_ext(b.world_mirror.players, eid) is .Some(ext0) {
+                let ext: world_mirror.MirroredPlayerExt = ext0
+                ext.exhaustion = rtp_clamp_f32(ext.exhaustion + amount, 0.0f32, 40.0f32)
+                ext.flags = ext.flags | world_mirror.PLAYER_EXT_FLAG_HAS_EXHAUSTION
+                let _ok: bool = world_mirror.set_player_ext(mut b.world_mirror.players, eid, ext)
+            }
+        }
+        return true
+    }
+    marrow.sim_player_add_exhaustion_locked(mut b.sim, player_id, amount)
+}
+
+/// Runtime implementation of `WorldWrite.player_set_food`.
+pub fn rtw_player_set_food(
+    mut b: HostBridge,
+    player_id: u32,
+    food: i32,
+    saturation: f32,
+    exhaustion: f32,
+    mask: u8,
+) -> bool needs { sys.SysC } {
+    if (mask & (0xFFu8 ^ marrow.FOOD_MASK_ALL)) != 0u8 || (mask & marrow.FOOD_MASK_FIELDS) == 0u8 {
+        return false
+    }
+    let do_food: bool = (mask & marrow.FOOD_MASK_FOOD) != 0u8
+    let do_sat: bool = (mask & marrow.FOOD_MASK_SATURATION) != 0u8
+    let do_exh: bool = (mask & marrow.FOOD_MASK_EXHAUSTION) != 0u8
+    let is_add: bool = (mask & marrow.FOOD_MASK_ADD) != 0u8
+    if (do_sat && !std.f32.is_finite(saturation)) || (do_exh && !std.f32.is_finite(exhaustion)) {
+        return false
+    }
+    if !is_add {
+        if do_food && (food < 0i32 || food > 20i32) { return false }
+        if do_sat && saturation < 0.0f32 { return false }
+        if do_exh && exhaustion < 0.0f32 { return false }
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 20] = [0u8; 20]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_SET_FOOD, mask.to_u16(), mc_id)
+        wire.put_i32_le(mut payload, 8u64, if do_food { food } else { 0i32 })
+        wire.put_u32_le(mut payload, 12u64, if do_sat { saturation.to_bits() } else { 0u32 })
+        wire.put_u32_le(mut payload, 16u64, if do_exh { exhaustion.to_bits() } else { 0u32 })
+        if !rtp_push_player_op(b, payload) {
+            return false
+        }
+        if (do_food || do_sat) {
+            if world_mirror.get_player_vitals(b.world_mirror.players, eid) is .Some(v0) {
+                let v: world_mirror.MirroredPlayerVitals = v0
+                if do_food {
+                    let nf: i64 = if is_add { v.food.to_i64() + food.to_i64() } else { food.to_i64() }
+                    v.food = if nf < 0i64 { 0u32 } else if nf > 20i64 { 20u32 } else { nf.to_u32() }
+                }
+                if do_sat {
+                    v.saturation = if is_add {
+                        rtp_clamp_f32(v.saturation + saturation, 0.0f32, v.food.to_f32())
+                    } else {
+                        rtp_clamp_f32(saturation, 0.0f32, 20.0f32)
+                    }
+                }
+                let _ok: bool = world_mirror.set_player_vitals(mut b.world_mirror.players, eid, v)
+            }
+        }
+        if do_exh {
+            if world_mirror.get_player_ext(b.world_mirror.players, eid) is .Some(ext0) {
+                let ext: world_mirror.MirroredPlayerExt = ext0
+                let next: f32 = if is_add { ext.exhaustion + exhaustion } else { exhaustion }
+                ext.exhaustion = rtp_clamp_f32(next, 0.0f32, 40.0f32)
+                ext.flags = ext.flags | world_mirror.PLAYER_EXT_FLAG_HAS_EXHAUSTION
+                let _ok: bool = world_mirror.set_player_ext(mut b.world_mirror.players, eid, ext)
+            }
+        }
+        return true
+    }
+    marrow.sim_player_set_food_locked(mut b.sim, player_id, food, saturation, exhaustion, mask)
+}
+
+/// Runtime implementation of `WorldWrite.player_heal`.
+pub fn rtw_player_heal(mut b: HostBridge, player_id: u32, amount: f32) -> bool needs { sys.SysC } {
+    if !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        if amount == 0.0f32 {
+            return true
+        }
+        let payload: [u8; 12] = [0u8; 12]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_HEAL, 0u16, mc_id)
+        wire.put_u32_le(mut payload, 8u64, amount.to_bits())
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_heal_locked(mut b.sim, player_id, amount)
+}
+
+/// Runtime implementation of `WorldWrite.player_set_health`.
+pub fn rtw_player_set_health(mut b: HostBridge, player_id: u32, health: f32) -> bool needs { sys.SysC } {
+    if !std.f32.is_finite(health) || health < 0.0f32 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 12] = [0u8; 12]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_SET_HEALTH, 0u16, mc_id)
+        wire.put_u32_le(mut payload, 8u64, health.to_bits())
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_set_health_locked(mut b.sim, player_id, health)
+}
+
+/// Runtime implementation of `WorldWrite.player_clear_effects`.
+pub fn rtw_player_clear_effects(mut b: HostBridge, player_id: u32) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 8] = [0u8; 8]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_CLEAR_EFFECTS, 0u16, mc_id)
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_clear_effects_locked(mut b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldWrite.player_clear_fire`.
+pub fn rtw_player_clear_fire(mut b: HostBridge, player_id: u32) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 8] = [0u8; 8]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_CLEAR_FIRE, 0u16, mc_id)
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_clear_fire_locked(mut b.sim, player_id)
+}
+
+/// Runtime implementation of `WorldWrite.damage_player_item`.
+pub fn rtw_damage_player_item(
+    mut b: HostBridge,
+    player_id: u32,
+    slot: u16,
+    amount: u32,
+) -> marrow.ItemDamageResult needs { sys.SysC } {
+    if amount == 0u32 || !marrow.damage_player_slot_valid(slot) {
+        return marrow.item_damage_result_none()
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 {
+            return marrow.item_damage_result_none()
+        }
+        let .Some((eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return marrow.item_damage_result_none()
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, mc_id)
+        wire.put_u16_le(mut req, 4u64, slot)
+        wire.put_u16_le(mut req, 6u64, 0u16)
+        wire.put_u32_le(mut req, 8u64, amount)
+        let resp: [u8; 36] = [0u8; 36]
+        let rc: i32 = sys.SysC.msys_host_sync_call(
+            b.host_sync_call_fn,
+            SYNC_OP_DAMAGE_PLAYER_ITEM,
+            req,
+            mut resp,
+        )
+        if rc != SYNC_DAMAGE_RESP_BYTES.to_i32() {
+            return marrow.item_damage_result_none()
+        }
+        let applied: bool = resp[0u64] != 0u8
+        let broke: bool = resp[1u64] != 0u8
+        let resolved: u16 = wire.get_u16_le(resp, 2u64)
+        let remaining: u32 = wire.get_u32_le(resp, 4u64)
+        let max_damage: u32 = wire.get_u32_le(resp, 8u64)
+        if applied && resolved <= 40u16 {
+            let ms: world_mirror.MirrorStack = world_mirror.mirror_stack_normalize(world_mirror.MirrorStack {
+                item_hash: wire.get_u64_le(resp, 12u64),
+                count: wire.get_i32_le(resp, 20u64),
+                max_stack: wire.get_i32_le(resp, 24u64),
+                meta_id: wire.get_u32_le(resp, 28u64),
+            })
+            if world_mirror.get_player(b.world_mirror.players, eid) is .Some(p) {
+                let _ok: bool = world_mirror.set_player_slot(mut b.world_mirror.players, eid, resolved.to_u8(), ms, p.inv_gen)
+            }
+            if eid == b.local_player_entity_id && resolved.to_u64() < b.inv.slots.len() {
+                b.inv.slots[resolved.to_u64()] = rt_inv_slot_from_mirror(ms)
+            }
+            let _em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+            let _mid: u32 = rt_sync_player_item_details_from_bridge(mut b)
+        }
+        return marrow.ItemDamageResult { applied, broke, remaining, max_damage }
+    }
+    marrow.sim_damage_player_item_locked(mut b.sim, player_id, slot, amount)
+}
+
+/// Runtime implementation of `WorldWrite.player_swing`.
+pub fn rtw_player_swing(mut b: HostBridge, player_id: u32, hand: u8) -> bool needs { sys.SysC } {
+    if hand > marrow.HAND_OFF {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 12] = [0u8; 12]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_SWING, 0u16, mc_id)
+        payload[8u64] = hand
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_swing_locked(mut b.sim, player_id, hand)
+}
+
+/// Runtime implementation of `WorldWrite.player_award_stat`.
+pub fn rtw_player_award_stat(
+    mut b: HostBridge,
+    player_id: u32,
+    stat_type: u8,
+    target_hash: u64,
+    amount: i32,
+) -> bool needs { sys.SysC } {
+    if stat_type > marrow.STAT_TYPE_MAX || target_hash == 0u64 || amount <= 0i32 {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let payload: [u8; 24] = [0u8; 24]
+        rtp_put_hdr(mut payload, wire.PLAYER_OP_AWARD_STAT, 0u16, mc_id)
+        payload[8u64] = stat_type
+        wire.put_i32_le(mut payload, 12u64, amount)
+        wire.put_u64_le(mut payload, 16u64, target_hash)
+        return rtp_push_player_op(b, payload)
+    }
+    marrow.sim_player_award_stat_locked(mut b.sim, player_id, stat_type, target_hash, amount)
+}
+
+/// Runtime implementation of `WorldWrite.send_player_message`.
+pub fn rtw_send_player_message(mut b: HostBridge, player_id: u32, kind: u8, text: str) -> bool needs { sys.SysC } {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if !marrow.player_msg_kind_valid(kind) || n > marrow.CLIENT_MESSAGE_MAX_BYTES.to_u64() {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let base_kind: u8 = kind & marrow.MSG_KIND_MASK
+        let fmt: u8 = if (kind & marrow.MSG_FLAG_JSON) != 0u8 {
+            1u8
+        } else if (kind & marrow.MSG_FLAG_TRANSLATABLE) != 0u8 {
+            2u8
+        } else {
+            0u8
+        }
+        let mc_id: u32 = if player_id == marrow.LOCAL_PLAYER_ID && b.local_player_entity_id == 0u64 {
+            // Dedicated server console target; actionbar has no console surface.
+            if base_kind != marrow.MSG_KIND_SYSTEM {
+                return false
+            }
+            0u32
+        } else {
+            let .Some((_eid, id)) = rtp_resolve_live_player(mut b, player_id) else {
+                return false
+            }
+            id
+        }
+        if n <= 256u64 {
+            let sbuf: [u8; 268] = [0u8; 268]
+            rtp_put_hdr(mut sbuf, wire.PLAYER_OP_MESSAGE, 0u16, mc_id)
+            sbuf[8u64] = base_kind
+            sbuf[9u64] = fmt
+            wire.put_u16_le(mut sbuf, 10u64, n.to_u16())
+            let i: u64 = 0u64
+            while i < n {
+                sbuf[12u64 + i] = raw[i]
+                i += 1u64
+            }
+            return rtp_push_player_op(b, sbuf[0u64..(12u64 + n)])
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(12u64 + n, 0u8)
+        let bv = buf.view_of_mut()
+        rtp_put_hdr(mut bv, wire.PLAYER_OP_MESSAGE, 0u16, mc_id)
+        bv[8u64] = base_kind
+        bv[9u64] = fmt
+        wire.put_u16_le(mut bv, 10u64, n.to_u16())
+        let i: u64 = 0u64
+        while i < n {
+            bv[12u64 + i] = raw[i]
+            i += 1u64
+        }
+        return rtp_push_player_op(b, buf.view_of())
+    }
+    marrow.sim_send_player_message_locked(mut b.sim, player_id, kind, text)
+}
+
+/// Runtime implementation of `WorldWrite.grant_advancement`.
+pub fn rtw_grant_advancement(mut b: HostBridge, player_id: u32, adv_id: str, criterion: str) -> bool needs { sys.SysC } {
+    let ab: [u8] = adv_id
+    let cb: [u8] = criterion
+    if ab.len() == 0u64
+        || ab.len() > marrow.ADVANCEMENT_ID_MAX_BYTES.to_u64()
+        || cb.len() > marrow.ADVANCEMENT_CRITERION_MAX_BYTES.to_u64()
+    {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook { return false }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let sbuf: [u8; 524] = [0u8; 524]
+        rtp_put_hdr(mut sbuf, wire.PLAYER_OP_GRANT_ADVANCEMENT, 0u16, mc_id)
+        wire.put_u16_le(mut sbuf, 8u64, ab.len().to_u16())
+        wire.put_u16_le(mut sbuf, 10u64, cb.len().to_u16())
+        let i: u64 = 0u64
+        while i < ab.len() {
+            sbuf[12u64 + i] = ab[i]
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < cb.len() {
+            sbuf[12u64 + ab.len() + j] = cb[j]
+            j += 1u64
+        }
+        return rtp_push_player_op(b, sbuf[0u64..(12u64 + ab.len() + cb.len())])
+    }
+    marrow.sim_grant_advancement_locked(mut b.sim, player_id, adv_id, criterion)
+}
+
+// ---------------------------------------------------------------------------
+// Vtable dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn rtp_reply_opt_f32(out_ptr: u64, out_cap: u32, v: Option<f32>) -> i32 needs { sys.SysC } {
+    if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 5] = [0u8; 5]
+    if v is .Some(f) {
+        buf[0u64] = 1u8
+        wire.put_u32_le(mut buf, 1u64, f.to_bits())
+    }
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+priv fn svc_wr_player_ops(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WR_PLAYER_EXHAUSTION {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<f32> = rtw_player_exhaustion(mut b_sl[0u64], pid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        rtp_reply_opt_f32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_WR_GAME_RULE_BOOL {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 2u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let rh: u64 = wire.get_u64_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<bool> = rtw_game_rule_bool(mut b_sl[0u64], dim, rh)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 2] = [0u8; 2]
+        if v is .Some(flag) {
+            buf[0u64] = 1u8
+            buf[1u64] = if flag { 1u8 } else { 0u8 }
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf)
+    } else if op == marrow.OP_WR_GAME_RULE_INT {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let rh: u64 = wire.get_u64_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<i32> = rtw_game_rule_int(mut b_sl[0u64], dim, rh)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 5] = [0u8; 5]
+        if v is .Some(n) {
+            buf[0u64] = 1u8
+            wire.put_i32_le(mut buf, 1u64, n)
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf)
+    } else if op == marrow.OP_WR_PLAYER_PERM_LEVEL {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let lvl: u8 = rtw_player_perm_level(mut b_sl[0u64], pid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u8(out_ptr, out_cap, lvl)
+    } else if op == marrow.OP_WR_PLAYER_EYE_HEIGHT {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let v: Option<f32> = rtw_player_eye_height(mut b_sl[0u64], pid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        rtp_reply_opt_f32(out_ptr, out_cap, v)
+    } else if op == marrow.OP_WR_PLAYER_CAN_EAT {
+        if in_bytes.len() != 5u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let ign: bool = in_bytes[4u64] != 0u8
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_player_can_eat(mut b_sl[0u64], pid, ign)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WR_PLAYER_MAY_INTERACT {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let dim: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_player_may_interact(mut b_sl[0u64], pid, dim, x, y, z)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WR_PLAYER_ENDER_CHEST_REV {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let rev: u64 = rtw_player_ender_chest_revision(mut b_sl[0u64], pid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_u64(out_ptr, out_cap, rev)
+    } else if op == marrow.OP_WR_PLAYER_ENDER_CHEST_SLOTS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let max_ec: u64 = marrow.ENDER_CHEST_SLOTS.to_u64()
+        let want: u64 = if req_max < max_ec { req_max } else { max_ec }
+        let need: u64 = 8u64 + want * marrow.CONTAINER_SLOT_WIRE_BYTES
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let slots: [marrow.ContainerSlot; 27] = [marrow.container_slot_empty(); 27]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let total: u32 = rtw_player_ender_chest_slots(mut b_sl[0u64], pid, mut slots[0u64..want])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let written: u64 = if total == 0u32 { 0u64 } else { want }
+        let resp: [u8; 872] = [0u8; 872]
+        wire.put_u32_le(mut resp, 0u64, total)
+        wire.put_u32_le(mut resp, 4u64, written.to_u32())
+        let i: u64 = 0u64
+        while i < written {
+            let at: u64 = 8u64 + i * marrow.CONTAINER_SLOT_WIRE_BYTES
+            let _ok: bool = marrow.encode_container_slot(slots[i], mut resp[at..(at + marrow.CONTAINER_SLOT_WIRE_BYTES)])
+            i += 1u64
+        }
+        svc_reply_bytes(out_ptr, out_cap, resp[0u64..(8u64 + written * marrow.CONTAINER_SLOT_WIRE_BYTES)])
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_ww_player_ops(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_WW_PLAYER_ADD_EXHAUSTION {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let amt: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 4u64))
+        if !std.f32.is_finite(amt) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_add_exhaustion(mut b_sl[0u64], pid, amt)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PLAYER_SET_FOOD {
+        if in_bytes.len() != 17u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let food: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let sat: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        let exh: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        let mask: u8 = in_bytes[16u64]
+        if ((mask & marrow.FOOD_MASK_SATURATION) != 0u8 && !std.f32.is_finite(sat))
+            || ((mask & marrow.FOOD_MASK_EXHAUSTION) != 0u8 && !std.f32.is_finite(exh))
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_set_food(mut b_sl[0u64], pid, food, sat, exh, mask)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PLAYER_HEAL || op == marrow.OP_WW_PLAYER_SET_HEALTH {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let val: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 4u64))
+        if !std.f32.is_finite(val) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = if op == marrow.OP_WW_PLAYER_HEAL {
+            rtw_player_heal(mut b_sl[0u64], pid, val)
+        } else {
+            rtw_player_set_health(mut b_sl[0u64], pid, val)
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PLAYER_CLEAR_EFFECTS || op == marrow.OP_WW_PLAYER_CLEAR_FIRE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = if op == marrow.OP_WW_PLAYER_CLEAR_EFFECTS {
+            rtw_player_clear_effects(mut b_sl[0u64], pid)
+        } else {
+            rtw_player_clear_fire(mut b_sl[0u64], pid)
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_DAMAGE_PLAYER_ITEM {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap.to_u64() < marrow.ITEM_DAMAGE_RESULT_WIRE_BYTES { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let slot: u16 = wire.get_u16_le(in_bytes, 4u64)
+        let amt: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let res: marrow.ItemDamageResult = rtw_damage_player_item(mut b_sl[0u64], pid, slot, amt)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 12] = [0u8; 12]
+        let _ok: bool = marrow.encode_item_damage_result(res, mut resp)
+        svc_reply_bytes(out_ptr, out_cap, resp)
+    } else if op == marrow.OP_WW_PLAYER_SWING {
+        if in_bytes.len() != 5u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let hand: u8 = in_bytes[4u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_swing(mut b_sl[0u64], pid, hand)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PLAYER_AWARD_STAT {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let st_ty: u8 = in_bytes[4u64]
+        let amt: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let th: u64 = wire.get_u64_le(in_bytes, 12u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_player_award_stat(mut b_sl[0u64], pid, st_ty, th, amt)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_SEND_PLAYER_MESSAGE {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let kind: u8 = in_bytes[4u64]
+        let tlen: u64 = wire.get_u16_le(in_bytes, 6u64).to_u64()
+        if tlen > marrow.CLIENT_MESSAGE_MAX_BYTES.to_u64() || 8u64 + tlen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let text: str = std.text.from_utf8_slice(in_bytes[8u64..(8u64 + tlen)]) catch {
+            std.Malformed { .. } => return abi_vtable.SVC_ERR_BAD_ARG,
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_send_player_message(mut b_sl[0u64], pid, kind, text)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_GRANT_ADVANCEMENT {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let alen: u64 = wire.get_u16_le(in_bytes, 4u64).to_u64()
+        let clen: u64 = wire.get_u16_le(in_bytes, 6u64).to_u64()
+        if alen == 0u64
+            || alen > marrow.ADVANCEMENT_ID_MAX_BYTES.to_u64()
+            || clen > marrow.ADVANCEMENT_CRITERION_MAX_BYTES.to_u64()
+            || 8u64 + alen + clen != in_bytes.len()
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let adv: str = std.text.from_utf8_slice(in_bytes[8u64..(8u64 + alen)]) catch {
+            std.Malformed { .. } => return abi_vtable.SVC_ERR_BAD_ARG,
+        }
+        let crit: str = std.text.from_utf8_slice(in_bytes[(8u64 + alen)..(8u64 + alen + clen)]) catch {
+            std.Malformed { .. } => return abi_vtable.SVC_ERR_BAD_ARG,
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_grant_advancement(mut b_sl[0u64], pid, adv, crit)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

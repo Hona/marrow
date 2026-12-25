@@ -1168,8 +1168,8 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssues151And152BlockStateResolverAndCommandNames() {
-        // Every known opcode in 1..CMD_SERVER_SOUND and CMD_WRAP maps to a distinct CMD_* name.
-        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_SERVER_SOUND; op++) {
+        // Every known opcode in 1..CMD_PLAYER_OP and CMD_WRAP maps to a distinct CMD_* name.
+        for (int op = HostAbi.CMD_SET_BLOCK; op <= HostAbi.CMD_PLAYER_OP; op++) {
             String name = HostCoreRuntime.commandName(op);
             check(name.startsWith("CMD_") && !"CMD_UNKNOWN".equals(name), "i152: commandName(" + op + ")=" + name);
         }
@@ -1205,6 +1205,12 @@ public final class HostCoreRuntimeTest {
         check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_SERVER_SOUND)) == 0L, "CMD_SERVER_SOUND not client domain");
         checkEq(32, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_SERVER_SOUND), "CMD_SERVER_SOUND min payload 32 B");
         checkEq(16, HostAbi.SOUND_SRC_PLAYERS, "SOUND_SRC_PLAYERS bit 4");
+        check("CMD_PLAYER_OP".equals(HostCoreRuntime.commandName(HostAbi.CMD_PLAYER_OP)), "CMD_PLAYER_OP name");
+        check(HostAbi.CMD_PLAYER_OP == 45 && HostAbi.CMD_PLAYER_OP_MIN_BYTES == 8, "CMD_PLAYER_OP opcode and min size");
+        checkEq(8, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_PLAYER_OP), "CMD_PLAYER_OP min payload 8 B");
+        check((HostAbi.CMD_WIRED_MASK & (1L << HostAbi.CMD_PLAYER_OP)) != 0L, "CMD_PLAYER_OP is wired");
+        check((HostAbi.CMD_DOMAIN_SERVER_MASK & (1L << HostAbi.CMD_PLAYER_OP)) != 0L, "CMD_PLAYER_OP is server domain");
+        check((HostAbi.CMD_DOMAIN_CLIENT_MASK & (1L << HostAbi.CMD_PLAYER_OP)) == 0L, "CMD_PLAYER_OP is not client domain");
         check("CMD_WRAP".equals(HostCoreRuntime.commandName(HostAbi.CMD_WRAP)), "i152: CMD_WRAP");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(0)), "i152: opcode 0 unknown");
         check("CMD_UNKNOWN".equals(HostCoreRuntime.commandName(999)), "i152: opcode 999 unknown");

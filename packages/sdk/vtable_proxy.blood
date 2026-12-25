@@ -4650,6 +4650,66 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         cn.to_u32()
     }
+    fn player_exhaustion(player_id: u32) -> Option<f32> {
+        std.sync.Shared.with_mutex<SimState, Option<f32>>(s, |mut st: SimState| -> Option<f32> {
+            sim_player_exhaustion_locked(st, player_id)
+        })
+    }
+    fn game_rule_bool(dim: i32, rule_hash: u64) -> Option<bool> {
+        std.sync.Shared.with_mutex<SimState, Option<bool>>(s, |mut st: SimState| -> Option<bool> {
+            sim_game_rule_bool_locked(st, dim, rule_hash)
+        })
+    }
+    fn game_rule_int(dim: i32, rule_hash: u64) -> Option<i32> {
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            sim_game_rule_int_locked(st, dim, rule_hash)
+        })
+    }
+    fn player_perm_level(player_id: u32) -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            sim_player_perm_level_locked(st, player_id)
+        })
+    }
+    fn player_eye_height(player_id: u32) -> Option<f32> {
+        std.sync.Shared.with_mutex<SimState, Option<f32>>(s, |mut st: SimState| -> Option<f32> {
+            sim_player_eye_height_locked(st, player_id)
+        })
+    }
+    fn player_can_eat(player_id: u32, ignore_hunger: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_can_eat_locked(st, player_id, ignore_hunger)
+        })
+    }
+    fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_may_interact_locked(st, player_id, dim, x, y, z)
+        })
+    }
+    fn player_ender_chest_revision(player_id: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            sim_player_ender_chest_rev_locked(st, player_id)
+        })
+    }
+    fn player_ender_chest_slots(player_id: u32, mut out: [ContainerSlot]) -> u32 {
+        let (total, buf): (u32, [ContainerSlot; 27]) = std.sync.Shared.with_mutex<SimState, (u32, [ContainerSlot; 27])>(
+            s,
+            |mut st: SimState| -> (u32, [ContainerSlot; 27]) {
+                let tmp: [ContainerSlot; 27] = [container_slot_empty(); 27]
+                let n: u32 = sim_player_ender_chest_slots_locked(st, player_id, mut tmp)
+                (n, tmp)
+            },
+        )
+        if total == 0u32 {
+            return 0u32
+        }
+        let lim: u64 = if out.len() < 27u64 { out.len() } else { 27u64 }
+        let i: u64 = 0u64
+        while i < lim {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        total
+    }
 
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
@@ -5953,6 +6013,64 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_entity_set_velocity_locked(mut st, entity, vx, vy, vz)
+        })
+    }
+    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_add_exhaustion_locked(mut st, player_id, amount)
+        })
+    }
+    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_set_food_locked(mut st, player_id, food, saturation, exhaustion, mask)
+        })
+    }
+    fn player_heal(player_id: u32, amount: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_heal_locked(mut st, player_id, amount)
+        })
+    }
+    fn player_set_health(player_id: u32, health: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_set_health_locked(mut st, player_id, health)
+        })
+    }
+    fn player_clear_effects(player_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_clear_effects_locked(mut st, player_id)
+        })
+    }
+    fn player_clear_fire(player_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_clear_fire_locked(mut st, player_id)
+        })
+    }
+    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> ItemDamageResult {
+        std.sync.Shared.with_mutex<SimState, ItemDamageResult>(s, |mut st: SimState| -> ItemDamageResult {
+            sim_damage_player_item_locked(mut st, player_id, slot, amount)
+        })
+    }
+    fn player_swing(player_id: u32, hand: u8) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_swing_locked(mut st, player_id, hand)
+        })
+    }
+    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_award_stat_locked(mut st, player_id, stat_type, target_hash, amount)
+        })
+    }
+    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool {
+        let msg: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_send_player_message_locked(mut st, player_id, kind, msg)
+        })
+    }
+    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool {
+        let a: str = adv_id.clone()
+        let c: str = criterion.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_grant_advancement_locked(mut st, player_id, a, c)
         })
     }
 

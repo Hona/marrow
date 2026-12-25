@@ -76,6 +76,49 @@ public final class PlayerInvSync {
     public static final int PLAYER_FLAG_DEAD = 1 << 9;
     /** {@code PlayerVitals.flags} bit 10: player is jumping. */
     public static final int PLAYER_FLAG_JUMPING = 1 << 10;
+    /** {@code PlayerVitals.flags} bit 11: player is invulnerable ({@code Abilities.invulnerable}). */
+    public static final int PLAYER_FLAG_INVULNERABLE = 1 << 11;
+    /** {@code PlayerVitals.flags} bit 12: player is fully frozen ({@code Entity.isFullyFrozen}). */
+    public static final int PLAYER_FLAG_FULLY_FROZEN = 1 << 12;
+
+    /** {@code MEM1} header flag bit 10: trailing 24-byte extended player records. */
+    public static final int MEM1_FLAG_HAS_PLAYER_EXT = 1 << 10;
+    /** Fixed byte size of one {@code MEM1} extended player record ({@code 24}). */
+    public static final int PLAYER_EXT_RECORD_BYTES = 24;
+    /** {@code MirroredPlayerExt.flags} bit 0: player is a server operator. */
+    public static final int PLAYER_EXT_FLAG_IS_OP = 1;
+    /** {@code MirroredPlayerExt.flags} bit 1: {@code exhaustion} was read from {@code FoodData}. */
+    public static final int PLAYER_EXT_FLAG_HAS_EXHAUSTION = 1 << 1;
+    /** {@code MirroredPlayerExt.flags} bit 2: active effect allows eating while full. */
+    public static final int PLAYER_EXT_FLAG_CAN_ALWAYS_EAT = 1 << 2;
+    /** Bitmask of all defined {@code PLAYER_EXT_FLAG_*} bits. */
+    public static final int PLAYER_EXT_FLAG_MASK = 7;
+
+    /** Encodes one 24-byte little-endian {@code MirroredPlayerExt} record into {@code dst} at {@code off}. */
+    public static int encodePlayerExtRecord(
+        byte[] dst,
+        int off,
+        long entityId,
+        float exhaustion,
+        float eyeHeight,
+        int permLevel,
+        int flags
+    ) {
+        if (dst == null || off < 0 || dst.length - off < PLAYER_EXT_RECORD_BYTES || entityId == 0L) {
+            return 0;
+        }
+        float cleanExh = Float.isFinite(exhaustion) && exhaustion >= 0.0f ? exhaustion : 0.0f;
+        float cleanEye = Float.isFinite(eyeHeight) && eyeHeight >= 0.0f ? eyeHeight : 0.0f;
+        int cleanPerm = Math.max(0, Math.min(4, permLevel));
+        PlayerOpsCodec.putLe64(dst, off, entityId);
+        PlayerOpsCodec.putLe32(dst, off + 8, Float.floatToRawIntBits(cleanExh));
+        PlayerOpsCodec.putLe32(dst, off + 12, Float.floatToRawIntBits(cleanEye));
+        dst[off + 16] = (byte) cleanPerm;
+        dst[off + 17] = (byte) (flags & PLAYER_EXT_FLAG_MASK);
+        PlayerOpsCodec.putLe16(dst, off + 18, 0);
+        PlayerOpsCodec.putLe32(dst, off + 20, 0);
+        return PLAYER_EXT_RECORD_BYTES;
+    }
 
     /** Unknown or unavailable game mode discriminant ({@code 255}). */
     public static final int GAME_MODE_UNKNOWN = 255;

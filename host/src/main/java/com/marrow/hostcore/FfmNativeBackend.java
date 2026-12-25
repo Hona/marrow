@@ -7,6 +7,8 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.Reference;
 import java.nio.ByteOrder;
@@ -65,6 +67,81 @@ final class FfmNativeBackend implements NativeBackend {
 
     // Lazy holder so the single restricted reinterpret(Long.MAX_VALUE) call runs at most once
     // and only when raw-address cursor access is invoked, avoiding per-call segment allocation.
+    private static final int SYNC_SCRATCH_BYTES = 4096;
+    private static final int SYNC_MAX_BYTES = 1024 * 1024;
+    private static final ThreadLocal<SyncScratch> SYNC_SCRATCH = ThreadLocal.withInitial(SyncScratch::new);
+    private volatile HostSyncCallHandler syncCallHandler;
+    private volatile MemorySegment syncCallStub;
+
+    private static final class SyncScratch {
+        final byte[] in = new byte[SYNC_SCRATCH_BYTES];
+        final byte[] out = new byte[SYNC_SCRATCH_BYTES];
+        boolean inUse;
+    }
+
+    @Override
+    @SuppressWarnings("restricted")
+    public synchronized long bindHostSyncCall(HostSyncCallHandler handler) {
+        this.syncCallHandler = handler;
+        if (handler == null) {
+            return 0L;
+        }
+        MemorySegment stub = this.syncCallStub;
+        if (stub == null) {
+            try {
+                MethodHandle mh = MethodHandles.lookup().findVirtual(
+                    FfmNativeBackend.class,
+                    "invokeHostSyncCall",
+                    MethodType.methodType(int.class, int.class, long.class, int.class, long.class, int.class)
+                ).bindTo(this);
+                FunctionDescriptor fd = FunctionDescriptor.of(
+                    JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT
+                );
+                stub = Linker.nativeLinker().upcallStub(mh, fd, Arena.global());
+                this.syncCallStub = stub;
+            } catch (ReflectiveOperationException e) {
+                this.syncCallHandler = null;
+                throw new IllegalStateException("Failed to bind FFM host sync upcall stub", e);
+            }
+        }
+        return stub.address();
+    }
+
+    private int invokeHostSyncCall(int op, long inAddr, int inLen, long outAddr, int outCap) {
+        HostSyncCallHandler handler = this.syncCallHandler;
+        if (handler == null || inLen < 0 || outCap < 0 || inLen > SYNC_MAX_BYTES || outCap > SYNC_MAX_BYTES) {
+            return -1;
+        }
+        if ((inLen > 0 && inAddr == 0L) || (outCap > 0 && outAddr == 0L)) {
+            return -1;
+        }
+        SyncScratch sc = SYNC_SCRATCH.get();
+        if (sc.inUse) {
+            return -1;
+        }
+        sc.inUse = true;
+        try {
+            byte[] inBuf = inLen == 0 ? EMPTY_BYTES : (inLen <= SYNC_SCRATCH_BYTES ? sc.in : new byte[inLen]);
+            byte[] outBuf = outCap == 0 ? EMPTY_BYTES : (outCap <= SYNC_SCRATCH_BYTES ? sc.out : new byte[outCap]);
+            if (inLen > 0) {
+                MemorySegment.copy(AllMemory.SEGMENT, JAVA_BYTE, inAddr, inBuf, 0, inLen);
+            }
+            int written = handler.onHostSyncCall(op, inBuf, inLen, outBuf, outCap);
+            if (written < 0 || written > outCap) {
+                return -1;
+            }
+            if (written > 0) {
+                MemorySegment.copy(outBuf, 0, AllMemory.SEGMENT, JAVA_BYTE, outAddr, written);
+            }
+            return written;
+        } catch (Throwable t) {
+            System.err.println("[Marrow] WARN: HOST_SYNC_CALL_ERROR op=" + op + ": " + t);
+            return -1;
+        } finally {
+            sc.inUse = false;
+        }
+    }
+
     private static final class AllMemory {
         @SuppressWarnings("restricted")
         static final MemorySegment SEGMENT = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);

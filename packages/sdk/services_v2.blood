@@ -1657,10 +1657,10 @@ pub shareable service WorldRead {
     /// is mirrored), this reports the active camera/eye position from `HostFrame` (not feet height),
     /// and `(0, 0, 0)` on a dedicated server with no local client.
     fn player_pos(player_id: u32) -> Vec3d
-    /// Returns the local player's current dimension identifier (`0` Overworld, `-1` Nether, `1` End).
-    /// In live client and integrated-server sessions (until an authoritative `PlayerSnapshot` pose
-    /// is mirrored), this reports the active dimension from `HostFrame`, and `0` on a dedicated
-    /// server with no local client.
+    /// Returns `player_id`'s current dimension identifier (`0` Overworld, `-1` Nether, `1` End,
+    /// or a custom dimension ID). On server hooks (including dedicated servers and multiplayer LAN),
+    /// reads the authoritative mirrored `ServerPlayer` dimension (returning `0` when absent).
+    /// For `LOCAL_PLAYER_ID` (`0`), falls back to the `HostFrame` dimension until a pose is mirrored.
     fn player_dim(player_id: u32) -> i32
     /// Queries the adjacent block reached from `(dim, x, y, z)` along `face` for a `PortBus` endpoint
     /// matching `domain` (`PORT_DOMAIN_*`). Checks `opposite_face(face)` first, then `prim.FACE_NONE`,
@@ -1951,6 +1951,36 @@ pub shareable service WorldRead {
     /// unpreviewed `.Gen` (`HOOK_CHUNK_GEN`) mod count, and `PREVIEW_INFO_FLAG_*` bits for `dim`.
     /// Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and remote clients.
     fn terrain_preview_info(dim: i32) -> TerrainPreviewInfo
+    /// Returns `player_id`'s `FoodData.exhaustionLevel` (sanitized to finite `>= 0.0`), or `.None`
+    /// when the player is absent or no exhaustion snapshot has been mirrored. Vanilla does not sync
+    /// exhaustion to remote clients; read it on server hooks and sync via `Net` when needed.
+    fn player_exhaustion(player_id: u32) -> Option<f32>
+    /// Returns the boolean value of `GameRule` `rule_hash` (`xxh64("ns:path", 0)`) in `dim`,
+    /// or `.None` when `dim` is unloaded, the rule is unknown or integer-typed, or on a remote client.
+    fn game_rule_bool(dim: i32, rule_hash: u64) -> Option<bool>
+    /// Returns the integer value of `GameRule` `rule_hash` (`xxh64("ns:path", 0)`) in `dim`,
+    /// or `.None` when `dim` is unloaded, the rule is unknown or boolean-typed, or on a remote client.
+    fn game_rule_int(dim: i32, rule_hash: u64) -> Option<i32>
+    /// Returns `player_id`'s command permission level (`0..=4`), or `0` when absent.
+    /// Supports `LOCAL_PLAYER_ID`.
+    fn player_perm_level(player_id: u32) -> u8
+    /// Returns `player_id`'s exact current eye height in blocks (`Entity.getEyeHeight`), reflecting
+    /// pose (sneaking, crawling, swimming, gliding, sleeping) and `Attributes.SCALE`, or `.None` when absent.
+    fn player_eye_height(player_id: u32) -> Option<f32>
+    /// Returns whether `player_id` may eat (`Player.canEat(ignore_hunger)`), accounting for
+    /// `Abilities.invulnerable`, hunger below `20`, and active `EFF_FLAG_ALLOW_ALWAYS_EAT` effects.
+    fn player_can_eat(player_id: u32, ignore_hunger: bool) -> bool
+    /// Returns whether `player_id` may interact with block `(dim, x, y, z)` under vanilla
+    /// `ServerLevel.mayInteract` (spawn protection and world border) and dimension build height.
+    /// Fails closed (`false`) for unknown players, unloaded dimensions, or out-of-bounds positions.
+    fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Returns a monotonic (`>= 1`) revision counter bumped on every server-side mutation of
+    /// `player_id`'s `PlayerEnderChestContainer`. Returns `0` when absent or on a live client hook.
+    fn player_ender_chest_revision(player_id: u32) -> u64
+    /// Copies up to `min(out.len(), ENDER_CHEST_SLOTS)` slots of `player_id`'s server-side Ender Chest
+    /// (lazily interning `meta_id` for non-empty component patches) and returns `27`, or `0` when
+    /// absent or called on a live client hook.
+    fn player_ender_chest_slots(player_id: u32, mut out: [ContainerSlot]) -> u32
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -2633,6 +2663,10 @@ pub const PLAYER_FLAG_SLEEPING: u32 = 1u32 << 8u32
 pub const PLAYER_FLAG_DEAD: u32 = 1u32 << 9u32
 /// `PlayerVitals.flags` bit 10: player is jumping (`LivingEntity.isJumping` or jump input held).
 pub const PLAYER_FLAG_JUMPING: u32 = 1u32 << 10u32
+/// `PlayerVitals.flags` bit 11: player is invulnerable via abilities (`Abilities.invulnerable`).
+pub const PLAYER_FLAG_INVULNERABLE: u32 = 1u32 << 11u32
+/// `PlayerVitals.flags` bit 12: player is fully frozen in powder snow (`Entity.isFullyFrozen`).
+pub const PLAYER_FLAG_FULLY_FROZEN: u32 = 1u32 << 12u32
 
 /// Vanilla survival game mode discriminant (`0`).
 pub const GAME_MODE_SURVIVAL: u8 = 0u8
@@ -3079,6 +3113,39 @@ pub shareable service WorldWrite {
     /// can queue the update. Vanilla movement physics applies friction, air drag, collisions, and
     /// gravity (unless the entity ignores gravity); call every tick to maintain a speed.
     fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool
+    /// Adds `amount` (`>= 0.0`) food exhaustion to `player_id` via `Player.causeFoodExhaustion`
+    /// (skips invulnerable/Creative players). Server-only; rejects non-finite or negative values.
+    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool
+    /// Sets (or adds when `FOOD_MASK_ADD` is set) the `FoodData` fields selected by `mask`
+    /// (`FOOD_MASK_FOOD`, `FOOD_MASK_SATURATION`, `FOOD_MASK_EXHAUSTION`). Server-only.
+    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool
+    /// Heals `player_id` by `amount` (`>= 0.0`, clamped to `max_health`) via `LivingEntity.heal`. Server-only.
+    fn player_heal(player_id: u32, amount: f32) -> bool
+    /// Sets `player_id`'s health to `health` (`>= 0.0`, clamped to `max_health`) via `LivingEntity.setHealth`. Server-only.
+    fn player_set_health(player_id: u32, health: f32) -> bool
+    /// Removes all active status effects from `player_id` via `LivingEntity.removeAllEffects`. Server-only.
+    fn player_clear_effects(player_id: u32) -> bool
+    /// Extinguishes `player_id` via `Entity.clearFire`. Server-only.
+    fn player_clear_fire(player_id: u32) -> bool
+    /// Synchronously damages the item in `slot` (`0..=40`, `PLAYER_SLOT_MAIN_HAND`, or `PLAYER_SLOT_OFF_HAND`)
+    /// by `amount` using vanilla `ItemStack.hurtAndBreak` (Unbreaking, `UNBREAKABLE`, Creative immunity,
+    /// `ITEM_DURABILITY_CHANGED`, `Stats.ITEM_BROKEN`, break sound/particles, and immediate mirror sync).
+    /// Server-only; returns `item_damage_result_none()` on invalid input, empty/undamageable stack, or denial.
+    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> ItemDamageResult
+    /// Triggers an arm swing animation for `player_id` on `hand` (`HAND_MAIN` or `HAND_OFF`),
+    /// visible to the player and nearby players. Server-only.
+    fn player_swing(player_id: u32, hand: u8) -> bool
+    /// Awards `amount` (`> 0`) of statistic `(stat_type, target_hash)` (`STAT_*`) to `player_id`.
+    /// Unknown registry hashes and air are ignored safely by the host. Server-only.
+    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool
+    /// Sends a private system chat (`MSG_KIND_SYSTEM`) or actionbar overlay (`MSG_KIND_ACTIONBAR`)
+    /// message to `player_id` (bounded to `CLIENT_MESSAGE_MAX_BYTES`, no `.Host` capability required).
+    /// Combine `kind` with `MSG_FLAG_JSON` or `MSG_FLAG_TRANSLATABLE` for structured or localized text.
+    /// On a dedicated server, `player_id == 0` with `MSG_KIND_SYSTEM` writes to the server console.
+    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool
+    /// Awards `criterion` on advancement `adv_id` (`"ns:path"`) to `player_id`. When `criterion` is
+    /// empty, awards all remaining criteria of the advancement. Server-only.
+    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

@@ -441,6 +441,24 @@ pub const OP_WR_WORLD_QUERY_TAKE: u32 = 0x073Au32
 pub const OP_WR_TERRAIN_SAMPLE_REQ: u32 = 0x073Bu32
 /// Generated SDK vtable opcode for `OP_WR_TERRAIN_PREVIEW_INFO`.
 pub const OP_WR_TERRAIN_PREVIEW_INFO: u32 = 0x073Cu32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_EXHAUSTION`.
+pub const OP_WR_PLAYER_EXHAUSTION: u32 = 0x073Du32
+/// Generated SDK vtable opcode for `OP_WR_GAME_RULE_BOOL`.
+pub const OP_WR_GAME_RULE_BOOL: u32 = 0x073Eu32
+/// Generated SDK vtable opcode for `OP_WR_GAME_RULE_INT`.
+pub const OP_WR_GAME_RULE_INT: u32 = 0x073Fu32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_PERM_LEVEL`.
+pub const OP_WR_PLAYER_PERM_LEVEL: u32 = 0x0740u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_EYE_HEIGHT`.
+pub const OP_WR_PLAYER_EYE_HEIGHT: u32 = 0x0741u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_CAN_EAT`.
+pub const OP_WR_PLAYER_CAN_EAT: u32 = 0x0742u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_MAY_INTERACT`.
+pub const OP_WR_PLAYER_MAY_INTERACT: u32 = 0x0743u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_ENDER_CHEST_REV`.
+pub const OP_WR_PLAYER_ENDER_CHEST_REV: u32 = 0x0744u32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_ENDER_CHEST_SLOTS`.
+pub const OP_WR_PLAYER_ENDER_CHEST_SLOTS: u32 = 0x0745u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -505,6 +523,28 @@ pub const OP_WW_ENTITY_SET_POSE: u32 = 0x081Eu32
 pub const OP_WW_ACT: u32 = 0x081Fu32
 /// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_VELOCITY`.
 pub const OP_WW_ENTITY_SET_VELOCITY: u32 = 0x0820u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_ADD_EXHAUSTION`.
+pub const OP_WW_PLAYER_ADD_EXHAUSTION: u32 = 0x0821u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_SET_FOOD`.
+pub const OP_WW_PLAYER_SET_FOOD: u32 = 0x0822u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_HEAL`.
+pub const OP_WW_PLAYER_HEAL: u32 = 0x0823u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_SET_HEALTH`.
+pub const OP_WW_PLAYER_SET_HEALTH: u32 = 0x0824u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_CLEAR_EFFECTS`.
+pub const OP_WW_PLAYER_CLEAR_EFFECTS: u32 = 0x0825u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_CLEAR_FIRE`.
+pub const OP_WW_PLAYER_CLEAR_FIRE: u32 = 0x0826u32
+/// Generated SDK vtable opcode for `OP_WW_DAMAGE_PLAYER_ITEM`.
+pub const OP_WW_DAMAGE_PLAYER_ITEM: u32 = 0x0827u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_SWING`.
+pub const OP_WW_PLAYER_SWING: u32 = 0x0828u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_AWARD_STAT`.
+pub const OP_WW_PLAYER_AWARD_STAT: u32 = 0x0829u32
+/// Generated SDK vtable opcode for `OP_WW_SEND_PLAYER_MESSAGE`.
+pub const OP_WW_SEND_PLAYER_MESSAGE: u32 = 0x082Au32
+/// Generated SDK vtable opcode for `OP_WW_GRANT_ADVANCEMENT`.
+pub const OP_WW_GRANT_ADVANCEMENT: u32 = 0x082Bu32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -611,17 +651,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 300u32
+pub const SDK_OP_COUNT: u32 = 320u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x114D896AC5F8569Cu64
+pub const SDK_SCHEMA_HASH: u64 = 0x617843B987948C5Au64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,63,39,60,32,5,6,9,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[23,13,3,14,4,63,39,69,43,5,6,9,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x617843B987948C5Au64 => true,
         0x114D896AC5F8569Cu64 => true,
         0xBFABA0E1EF51CD97u64 => true,
         0x42900D432C123407u64 => true,
@@ -682,8 +723,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 63u32,
         6u32 => 39u32,
-        7u32 => 60u32,
-        8u32 => 32u32,
+        7u32 => 69u32,
+        8u32 => 43u32,
         9u32 => 5u32,
         10u32 => 6u32,
         11u32 => 9u32,

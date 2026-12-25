@@ -2011,6 +2011,8 @@ pub struct SimState {
     pub biome_tints: Map<u32, BiomeTint>
     /// Active deterministic fault-injection schedule for `SimHost` write operations.
     pub faults: SimFaultConfig
+    /// Simulated player vitals extensions, game rules, protected boxes, Ender Chests, and write logs.
+    pub player_ops: SimPlayerOpsState
 }
 
 /// Simulated UUID, custom name, and held or dropped item state for one entity in `SimState`.
@@ -2580,6 +2582,7 @@ pub fn SimState.new() -> SimState {
         block_appearances: Map.new<u32, BlockAppearance>()
         biome_tints: Map.new<u32, BiomeTint>()
         faults: SimFaultConfig.none()
+        player_ops: SimPlayerOpsState.new()
     }
 }
 

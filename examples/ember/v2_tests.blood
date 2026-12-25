@@ -3350,6 +3350,17 @@ priv layer V2tGatedCloseWorldWrite(
     fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch) } }
     fn act(player_id: u32, a: marrow.Act) -> marrow.ActReply { provide { marrow.SimHost(s) } { marrow.WorldWrite.act(player_id, a) } }
     fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_velocity(entity, vx, vy, vz) } }
+    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_exhaustion(player_id, amount) } }
+    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_food(player_id, food, saturation, exhaustion, mask) } }
+    fn player_heal(player_id: u32, amount: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_heal(player_id, amount) } }
+    fn player_set_health(player_id: u32, health: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_health(player_id, health) } }
+    fn player_clear_effects(player_id: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_clear_effects(player_id) } }
+    fn player_clear_fire(player_id: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_clear_fire(player_id) } }
+    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> marrow.ItemDamageResult { provide { marrow.SimHost(s) } { marrow.WorldWrite.damage_player_item(player_id, slot, amount) } }
+    fn player_swing(player_id: u32, hand: u8) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_swing(player_id, hand) } }
+    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_award_stat(player_id, stat_type, target_hash, amount) } }
+    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.send_player_message(player_id, kind, text) } }
+    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.grant_advancement(player_id, adv_id, criterion) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {
