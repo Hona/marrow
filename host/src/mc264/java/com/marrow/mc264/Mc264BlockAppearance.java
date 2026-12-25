@@ -261,6 +261,7 @@ public final class Mc264BlockAppearance {
         }
         flushPending(ad, mc, mc.getModelManager(), true);
         Mc264HostAssets.onResourceLoadFinished(ad, mc);
+        Mc264Keybinds.markDirty();
     }
 
     /** Called when {@code Minecraft.updateLevelInEngines} changes the active {@link ClientLevel}. */

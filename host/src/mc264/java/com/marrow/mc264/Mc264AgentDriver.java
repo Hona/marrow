@@ -13,7 +13,11 @@ import java.util.Objects;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.events.ContainerEventHandler;
+import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Overlay;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 import net.minecraft.client.input.KeyEvent;
@@ -687,6 +691,8 @@ final class Mc264AgentDriver {
         }
         sb.append(",\"menu\":");
         Mc264ContainerScreen.appendAgentMenuJson(sb, mc, screen);
+        sb.append(",\"screen_widgets\":");
+        appendScreenWidgets(sb, screen, marrowScreenOpen);
         sb.append(",\"player\":");
         LocalPlayer p = mc.player;
         if (p == null) {
@@ -710,6 +716,77 @@ final class Mc264AgentDriver {
         }
         sb.append('}');
         runtime.publishClientStateJson(sb.toString());
+    }
+
+    private static final int MAX_SCREEN_WIDGETS = 64;
+    private static final int MAX_WIDGET_LABEL_CHARS = 128;
+
+    private static void appendScreenWidgets(StringBuilder sb, Screen screen, boolean marrowScreenOpen) {
+        if (screen == null || marrowScreenOpen) {
+            sb.append("[]");
+            return;
+        }
+        sb.append('[');
+        int[] count = new int[1];
+        collectScreenWidgets(sb, screen.children(), 0, count);
+        sb.append(']');
+    }
+
+    private static void collectScreenWidgets(
+        StringBuilder sb,
+        java.util.List<? extends GuiEventListener> children,
+        int depth,
+        int[] count
+    ) {
+        if (children == null || depth > 3) {
+            return;
+        }
+        for (GuiEventListener child : children) {
+            if (count[0] >= MAX_SCREEN_WIDGETS) {
+                return;
+            }
+            if (child instanceof AbstractWidget w) {
+                if (!w.isVisible()) {
+                    continue;
+                }
+                if (child instanceof ContainerEventHandler ceh && !ceh.children().isEmpty()) {
+                    collectScreenWidgets(sb, ceh.children(), depth + 1, count);
+                    continue;
+                }
+                if (count[0] > 0) {
+                    sb.append(',');
+                }
+                count[0]++;
+                String key = null;
+                String label = "";
+                if (w.getMessage() != null) {
+                    if (w.getMessage().getContents() instanceof TranslatableContents tc) {
+                        key = tc.getKey();
+                    }
+                    String s = w.getMessage().getString();
+                    if (s != null) {
+                        label = s.length() > MAX_WIDGET_LABEL_CHARS ? s.substring(0, MAX_WIDGET_LABEL_CHARS) : s;
+                    }
+                }
+                sb.append("{\"key\":");
+                if (key != null) {
+                    HostCoreRuntime.appendJsonString(sb, key);
+                } else {
+                    sb.append("null");
+                }
+                sb.append(",\"label\":");
+                HostCoreRuntime.appendJsonString(sb, label);
+                sb.append(",\"x\":").append(w.getX());
+                sb.append(",\"y\":").append(w.getY());
+                sb.append(",\"w\":").append(w.getWidth());
+                sb.append(",\"h\":").append(w.getHeight());
+                sb.append(",\"active\":").append(w.isActive());
+                sb.append(",\"visible\":").append(w.isVisible());
+                sb.append('}');
+            } else if (child instanceof ContainerEventHandler ceh) {
+                collectScreenWidgets(sb, ceh.children(), depth + 1, count);
+            }
+        }
     }
 
     private static void appendCrosshair(StringBuilder sb, Minecraft mc) {

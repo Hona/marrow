@@ -89,6 +89,7 @@ public final class HostCoreRuntimeTest {
             testHudPhaseAndStateRegions(tmp);
             testIssue454PlayerDeathAndRespawnExtHooks(tmp);
             testServerEventMailboxAndXpOrbHook(tmp);
+            testKeybindCodecMcntAndGating(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testIssue342ShaderZipErrorDiagnostics(tmp);
@@ -106,6 +107,134 @@ public final class HostCoreRuntimeTest {
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
+        }
+    }
+
+    private static void testKeybindCodecMcntAndGating(Path tmp) throws Exception {
+        // 1. McntDefs keyMappingName & parseKeybindCategory.
+        checkEq("key.logical_zoom.zoom", McntDefs.keyMappingName("logical_zoom:zoom"), "keyMappingName basic");
+        checkEq("key.demo.sub.act", McntDefs.keyMappingName("demo:sub/act"), "keyMappingName slash");
+        checkEq("", McntDefs.keyMappingName("invalid"), "keyMappingName invalid");
+
+        String[] c1 = McntDefs.parseKeybindCategory("key.category.logicalzoom.logical_zoom", "logical_zoom");
+        check(c1 != null && "logicalzoom".equals(c1[0]) && "logical_zoom".equals(c1[1]), "category key.category.<ns>.<path>");
+        String[] c2 = McntDefs.parseKeybindCategory("key.categories.misc", "modmenu");
+        check(c2 != null && "minecraft".equals(c2[0]) && "misc".equals(c2[1]), "category legacy vanilla misc");
+        String[] c3 = McntDefs.parseKeybindCategory("key.categories.enderio", "enderio");
+        check(c3 != null && "enderio".equals(c3[0]) && "enderio".equals(c3[1]), "category legacy mod");
+        String[] c4 = McntDefs.parseKeybindCategory("minecraft:gameplay", "toms_storage");
+        check(c4 != null && "minecraft".equals(c4[0]) && "gameplay".equals(c4[1]), "category ns:path");
+        check(McntDefs.parseKeybindCategory("  ", "demo") == null, "category blank rejected");
+
+        // 2. McntDefs.parseKeybinds (TBL_KEYBIND = 13, stride 32) with dedup and empty-category skip.
+        byte[] sId1 = "demo:zoom".getBytes(StandardCharsets.UTF_8);
+        byte[] sCat1 = "key.category.demo.main".getBytes(StandardCharsets.UTF_8);
+        byte[] sId2 = "demo:bad".getBytes(StandardCharsets.UTF_8);
+        int poolLen = sId1.length + sCat1.length + sId2.length;
+        int tableCount = McntDefs.MCNT_TABLE_COUNT;
+        int tblOff = McntDefs.MCNT_HEADER_BYTES + tableCount * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        int recCount = 3;
+        int poolOff = tblOff + recCount * McntDefs.STRIDE_KEYBIND;
+        byte[] mcnt = new byte[poolOff + poolLen];
+        ByteBuffer bb = ByteBuffer.wrap(mcnt).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, McntDefs.MCNT_VERSION);
+        bb.putInt(8, 0);
+        bb.putInt(12, tableCount);
+        bb.putLong(16, mcnt.length);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolLen);
+        int dirAt = McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_KEYBIND * McntDefs.MCNT_DIR_ENTRY_BYTES;
+        bb.putInt(dirAt, tblOff);
+        bb.putInt(dirAt + 4, recCount);
+        bb.putInt(dirAt + 8, McntDefs.STRIDE_KEYBIND);
+        System.arraycopy(sId1, 0, mcnt, poolOff, sId1.length);
+        System.arraycopy(sCat1, 0, mcnt, poolOff + sId1.length, sCat1.length);
+        System.arraycopy(sId2, 0, mcnt, poolOff + sId1.length + sCat1.length, sId2.length);
+        // rec 0: demo:zoom (C = 67, SHIFT, INGAME)
+        bb.putLong(tblOff, Xxh64.hash("demo:zoom"));
+        bb.putInt(tblOff + 8, 0);
+        bb.putInt(tblOff + 12, sId1.length);
+        bb.putInt(tblOff + 16, sId1.length);
+        bb.putInt(tblOff + 20, sCat1.length);
+        bb.putShort(tblOff + 24, (short) 67);
+        bb.putShort(tblOff + 26, (short) McntDefs.KEYMOD_SHIFT);
+        mcnt[tblOff + 28] = (byte) McntDefs.KEYCTX_INGAME;
+        // rec 1: duplicate demo:zoom (skipped, keeping first)
+        int r1 = tblOff + 32;
+        bb.putLong(r1, Xxh64.hash("demo:zoom"));
+        bb.putInt(r1 + 8, 0);
+        bb.putInt(r1 + 12, sId1.length);
+        bb.putInt(r1 + 16, sId1.length);
+        bb.putInt(r1 + 20, sCat1.length);
+        bb.putShort(r1 + 24, (short) 68);
+        // rec 2: demo:bad with empty category (skipped, but recorded in seen)
+        int r2 = tblOff + 64;
+        bb.putLong(r2, Xxh64.hash("demo:bad"));
+        bb.putInt(r2 + 8, sId1.length + sCat1.length);
+        bb.putInt(r2 + 12, sId2.length);
+        bb.putInt(r2 + 16, 0);
+        bb.putInt(r2 + 20, 0);
+        java.util.Set<Long> seen = new java.util.LinkedHashSet<>();
+        McntDefs.KeybindDef[] parsed = McntDefs.parseKeybinds(mcnt, 0, seen);
+        checkEq(1, parsed.length, "parseKeybinds keeps 1 valid unique entry");
+        checkEq("demo:zoom", parsed[0].id(), "parseKeybinds id");
+        checkEq(67, parsed[0].defaultKey(), "parseKeybinds keeps first defaultKey");
+        checkEq(McntDefs.KEYMOD_SHIFT, parsed[0].modMask(), "parseKeybinds modMask");
+        check(seen.contains(Xxh64.hash("demo:bad")), "parseKeybinds records empty-cat hash in seen");
+
+        // 3. KeybindCodec MKB1 / MKS1 / MKA1 round-trip & validation.
+        KeybindCodec.KeybindEntry ke = new KeybindCodec.KeybindEntry(
+            Xxh64.hash("key.demo.zoom"), Xxh64.hash("demo:zoom"), Xxh64.hash("key.category.demo.main"),
+            KeybindCodec.FLAG_DEFAULT | KeybindCodec.FLAG_MOD | KeybindCodec.FLAG_SUPPORTS_MODS,
+            8, 0, 6, 6, 0, 0, KeybindCodec.KEY_TYPE_KEYBOARD, KeybindCodec.KEY_TYPE_KEYBOARD,
+            McntDefs.KEYCTX_INGAME,
+            "key.demo.zoom", "Zoom", "key.category.demo.main", "Demo",
+            "key.keyboard.c", "C", "key.keyboard.c", "C"
+        );
+        KeybindCodec.KnownKeyEntry kke = new KeybindCodec.KnownKeyEntry(
+            Xxh64.hash("key.mouse.4"), 4, KeybindCodec.KEY_TYPE_MOUSE, 0, "key.mouse.4", "Button 4"
+        );
+        check(KeybindCodec.encodeMkb1(0L, List.of(ke), List.of(kke)) == null, "MKB1 rejects rev 0");
+        byte[] mkb1 = KeybindCodec.encodeMkb1(1L, List.of(ke), List.of(kke));
+        check(KeybindCodec.hasValidMkb1Header(mkb1), "MKB1 valid header");
+        byte[] mks = new byte[KeybindCodec.MKS1_HEADER_BYTES + 2];
+        int mksLen = KeybindCodec.encodeMks1(1L, 1, new byte[] { 1 }, new byte[] { 1 }, mks);
+        check(mksLen == mks.length && KeybindCodec.hasValidMks1(mks, 0, mksLen), "MKS1 valid");
+        byte[] mka = KeybindCodec.encodeMka1(KeybindCodec.MKA1_OP_SET, 42L, KeybindCodec.KEY_TYPE_MOUSE, 5, McntDefs.KEYMOD_CTRL);
+        KeybindCodec.Action dec = KeybindCodec.decodeMka1(mka, mka.length);
+        check(dec != null && dec.op() == KeybindCodec.MKA1_OP_SET && dec.idHash() == 42L && dec.keyCode() == 5 && dec.modMask() == McntDefs.KEYMOD_CTRL, "MKA1 round-trip");
+        byte[] badMka = KeybindCodec.encodeMka1(KeybindCodec.MKA1_OP_SET, 42L, KeybindCodec.KEY_TYPE_MOUSE, 0, 0);
+        check(KeybindCodec.decodeMka1(badMka, badMka.length) == null, "MKA1 rejects mouse button 0");
+        check(!KeybindCodec.contextsOverlap(McntDefs.KEYCTX_INGAME, McntDefs.KEYCTX_GUI), "INGAME/GUI disjoint");
+
+        // 4. HostCoreRuntime gating (client CAP_INPUT / CAP_INPUT_WRITE vs dedicated server).
+        Path gd = Files.createDirectories(tmp.resolve("kb-gating"));
+        HostCoreRuntime cli = new HostCoreRuntime(new MockBackend(), gd, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(!cli.isKeybindMirrorActive() && !cli.isKeybindWriteActive(), "keybind mirror inactive without caps");
+            check(!cli.publishKeybindsRegion(mkb1), "publishKeybindsRegion denied without cap");
+            cli.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_INPUT);
+            cli.syncHooksMask();
+            check(cli.isKeybindMirrorActive() && !cli.isKeybindWriteActive(), "CAP_INPUT enables read mirror only");
+            check(cli.publishKeybindsRegion(mkb1) && cli.hasKeybindsRegion(), "publishKeybindsRegion succeeds with CAP_INPUT");
+            check(cli.publishKeybindState(mks, 0, mksLen), "publishKeybindState succeeds with CAP_INPUT");
+            cli.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_INPUT_WRITE);
+            cli.syncHooksMask();
+            check(cli.isKeybindMirrorActive() && cli.isKeybindWriteActive(), "CAP_INPUT_WRITE enables mirror and write");
+            check(cli.keybindActionRing() != null, "keybindActionRing allocates on client");
+        } finally {
+            cli.shutdown();
+        }
+        HostCoreRuntime srv = new HostCoreRuntime(new MockBackend(), gd, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            srv.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) (HostAbi.CAP_INPUT | HostAbi.CAP_INPUT_WRITE));
+            srv.syncHooksMask();
+            check(!srv.isKeybindMirrorActive() && !srv.isKeybindWriteActive(), "dedicated server disables keybind mirror/write");
+            check(!srv.publishKeybindsRegion(mkb1), "dedicated server rejects publishKeybindsRegion");
+            check(srv.keybindActionRing() == null, "dedicated server returns null keybindActionRing");
+        } finally {
+            srv.shutdown();
         }
     }
 

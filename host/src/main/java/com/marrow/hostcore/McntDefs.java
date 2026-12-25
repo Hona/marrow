@@ -1304,6 +1304,18 @@ public final class McntDefs {
     /** Fixed serialized byte stride of one {@code CreativeTabDef} record (32 bytes). */
     public static final int STRIDE_CREATIVE_TAB = 32;
 
+    /** {@code KeybindDef.modMask}: Shift modifier. */
+    public static final int KEYMOD_SHIFT = 1 << 0;
+    /** {@code KeybindDef.modMask}: Ctrl modifier. */
+    public static final int KEYMOD_CTRL = 1 << 1;
+    /** {@code KeybindDef.modMask}: Alt modifier. */
+    public static final int KEYMOD_ALT = 1 << 2;
+    /** {@code KeybindDef.modMask}: Super/GUI modifier. */
+    public static final int KEYMOD_SUPER = 1 << 3;
+    /** Bitmask of all defined {@code KEYMOD_*} bits. */
+    public static final int KEYMOD_MASK = KEYMOD_SHIFT | KEYMOD_CTRL | KEYMOD_ALT | KEYMOD_SUPER;
+
+
     /** {@code ParticleDef.flags}: bypass the client particle-distance/count limiter. */
     public static final int PART_FLAG_OVERRIDE_LIMITER = 1 << 0;
     /** {@code ParticleDef.flags}: collide with solid blocks during particle ticking. */
@@ -2186,6 +2198,169 @@ public final class McntDefs {
                     le16u(mcntRaw, at + 30));
         }
         return out;
+    }
+
+
+    /** Parses {@code TBL_KEYBIND} (table 13, stride 32) from an {@code MCNT} v1 image. */
+    public static KeybindDef[] parseKeybinds(byte[] mcntRaw) {
+        return parseKeybinds(mcntRaw, 0, null);
+    }
+
+    /**
+     * Parses {@code TBL_KEYBIND} (table 13, stride 32) from an {@code MCNT} v1 image, assigning
+     * sequential {@link KeybindDef#defId()} values starting at {@code baseDefIndex} and
+     * deduplicating by {@code idHash} (recording keys in {@code seenHashes} before skipping empty
+     * or invalid categories to match {@code rt_collect_merged_keybind_hashes_view}).
+     */
+    public static KeybindDef[] parseKeybinds(byte[] mcntRaw, int baseDefIndex, Set<Long> seenHashes) {
+        TableSlice slice = resolveTable(mcntRaw, TBL_KEYBIND, STRIDE_KEYBIND, "TBL_KEYBIND", baseDefIndex);
+        if (slice.count == 0) {
+            return new KeybindDef[0];
+        }
+        Set<Long> seen = seenHashes != null ? seenHashes : new LinkedHashSet<>();
+        List<KeybindDef> out = new ArrayList<>(slice.count);
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_KEYBIND;
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength,
+                    le32(mcntRaw, at + 8), le32(mcntRaw, at + 12));
+            int colon = id.indexOf(':');
+            if (colon <= 0 || colon >= id.length() - 1) {
+                continue;
+            }
+            long recHash = le64(mcntRaw, at);
+            long keyHash = recHash != 0L ? recHash : Xxh64.hash(id);
+            if (!seen.add(Long.valueOf(keyHash))) {
+                continue;
+            }
+            int catOff = le32(mcntRaw, at + 16);
+            int catLen = le32(mcntRaw, at + 20);
+            if (catLen <= 0) {
+                continue;
+            }
+            String category;
+            try {
+                category = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength, catOff, catLen);
+            } catch (IllegalArgumentException badCat) {
+                continue;
+            }
+            if (category.isEmpty()) {
+                continue;
+            }
+            int defaultKey = le16u(mcntRaw, at + 24);
+            int modMask = le16u(mcntRaw, at + 26) & KEYMOD_MASK;
+            int ctx = mcntRaw[at + 28] & 0xFF;
+            if (ctx > KEYCTX_ANY) {
+                ctx = KEYCTX_INGAME;
+            }
+            out.add(new KeybindDef(baseDefIndex + out.size(), id, keyHash, category, defaultKey, modMask, ctx));
+        }
+        return out.toArray(new KeybindDef[0]);
+    }
+
+    /**
+     * Maps a {@code TBL_KEYBIND} {@code ns:path} ID to its vanilla {@code KeyMapping} translation
+     * key {@code "key.<ns>.<path>"} (replacing {@code '/'} with {@code '.'}), or {@code ""} when invalid.
+     */
+    public static String keyMappingName(String id) {
+        if (id == null || id.isEmpty()) {
+            return "";
+        }
+        int colon = id.indexOf(':');
+        if (colon <= 0 || colon >= id.length() - 1) {
+            return "";
+        }
+        String ns = id.substring(0, colon);
+        String path = id.substring(colon + 1).replace('/', '.');
+        return "key." + ns + "." + path;
+    }
+
+    /**
+     * Parses a {@code TBL_KEYBIND} category string into a sanitized {@code {namespace, path}} pair
+     * suitable for {@code Identifier.tryBuild}, or {@code null} when empty.
+     *
+     * <p>Accepts {@code "key.category.<ns>.<path>"}, {@code "<ns>:<path>"}, legacy
+     * {@code "key.categories.<name>"} (mapping the 8 vanilla names to {@code minecraft:<name>}),
+     * and bare names.
+     */
+    public static String[] parseKeybindCategory(String raw, String fallbackNs) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        String fb = sanitizeIdPart(fallbackNs == null || fallbackNs.isEmpty() ? "marrow" : fallbackNs, false);
+        if (fb.isEmpty()) {
+            fb = "marrow";
+        }
+        String ns;
+        String path;
+        if (s.startsWith("key.category.")) {
+            String rest = s.substring("key.category.".length());
+            int dot = rest.indexOf('.');
+            if (dot > 0 && dot < rest.length() - 1) {
+                ns = rest.substring(0, dot);
+                path = rest.substring(dot + 1);
+            } else {
+                ns = fb;
+                path = rest;
+            }
+        } else if (s.startsWith("key.categories.")) {
+            String name = s.substring("key.categories.".length());
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (isVanillaKeyCategory(lower)) {
+                ns = "minecraft";
+                path = lower;
+            } else {
+                ns = fb;
+                path = name;
+            }
+        } else {
+            int colon = s.indexOf(':');
+            if (colon > 0 && colon < s.length() - 1) {
+                ns = s.substring(0, colon);
+                path = s.substring(colon + 1);
+            } else {
+                String lower = s.toLowerCase(Locale.ROOT);
+                if (isVanillaKeyCategory(lower)) {
+                    ns = "minecraft";
+                    path = lower;
+                } else {
+                    ns = fb;
+                    path = s;
+                }
+            }
+        }
+        ns = sanitizeIdPart(ns, false);
+        path = sanitizeIdPart(path, true);
+        if (ns.isEmpty() || path.isEmpty()) {
+            return null;
+        }
+        return new String[] { ns, path };
+    }
+
+    private static boolean isVanillaKeyCategory(String lower) {
+        return switch (lower) {
+            case "movement", "misc", "multiplayer", "gameplay", "inventory", "creative", "spectator", "debug" -> true;
+            default -> false;
+        };
+    }
+
+    private static String sanitizeIdPart(String s, boolean allowSlash) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = Character.toLowerCase(s.charAt(i));
+            boolean ok = (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '_' || c == '-' || c == '.'
+                || (allowSlash && c == '/');
+            sb.append(ok ? c : '_');
+        }
+        return sb.toString();
     }
 
     /**

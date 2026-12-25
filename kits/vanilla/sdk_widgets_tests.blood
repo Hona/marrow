@@ -922,6 +922,9 @@ priv layer VtestFracUi(
     fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
     fn hovered_tooltip() -> Option<marrow.HoveredTooltip> { provide { marrow.SimHost(s) } { marrow.Ui.hovered_tooltip() } }
     fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_tooltip_line(text, color_rgb, flags) } }
+    fn text_edit_cursor(id: str) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_cursor(id) } }
+    fn text_edit_set_cursor(id: str, byte_offset: u32) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_cursor(id, byte_offset) } }
+    fn text_edit_set_spans(id: str, spans: [marrow.TextStyleSpan]) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_spans(id, spans) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1258,6 +1261,9 @@ priv layer VtestClipUi(
     fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
     fn hovered_tooltip() -> Option<marrow.HoveredTooltip> { provide { marrow.SimHost(s) } { marrow.Ui.hovered_tooltip() } }
     fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_tooltip_line(text, color_rgb, flags) } }
+    fn text_edit_cursor(id: str) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_cursor(id) } }
+    fn text_edit_set_cursor(id: str, byte_offset: u32) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_cursor(id, byte_offset) } }
+    fn text_edit_set_spans(id: str, spans: [marrow.TextStyleSpan]) { provide { marrow.SimHost(s) } { marrow.Ui.text_edit_set_spans(id, spans) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

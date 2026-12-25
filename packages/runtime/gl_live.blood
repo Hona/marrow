@@ -45,6 +45,7 @@ priv struct RtAgentMouse {
     pub left_down: bool
     pub right_down: bool
     pub mid_down: bool
+    pub extra_buttons: u32
     pub left_clicked: bool
     pub right_clicked: bool
     pub last_host_x: f32
@@ -62,6 +63,7 @@ priv fn RtAgentMouse.new() -> RtAgentMouse {
         left_down: false,
         right_down: false,
         mid_down: false,
+        extra_buttons: 0u32,
         left_clicked: false,
         right_clicked: false,
         last_host_x: 0.0f32,
@@ -79,6 +81,7 @@ priv fn RtAgentMouse.clear(mut m: RtAgentMouse) {
     m.left_down = false
     m.right_down = false
     m.mid_down = false
+    m.extra_buttons = 0u32
     m.left_clicked = false
     m.right_clicked = false
     m.last_host_x = 0.0f32
@@ -2956,6 +2959,8 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
                 aux_sl35[0u64].agent_mouse.right_down = true
             } else if ev.button == 2u8 {
                 aux_sl35[0u64].agent_mouse.mid_down = true
+            } else if ev.button < 32u8 {
+                aux_sl35[0u64].agent_mouse.extra_buttons = aux_sl35[0u64].agent_mouse.extra_buttons | (1u32 << ev.button.to_u32())
             }
         } else if ev.action == agent.MOUSE_ACTION_UP {
             if ev.button == 0u8 {
@@ -2964,6 +2969,8 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
                 aux_sl35[0u64].agent_mouse.right_down = false
             } else if ev.button == 2u8 {
                 aux_sl35[0u64].agent_mouse.mid_down = false
+            } else if ev.button < 32u8 {
+                aux_sl35[0u64].agent_mouse.extra_buttons = aux_sl35[0u64].agent_mouse.extra_buttons & (~(1u32 << ev.button.to_u32()))
             }
         }
     }
@@ -2979,7 +2986,7 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
         left_down: aux_sl35[0u64].agent_mouse.left_down,
         left_clicked: aux_sl35[0u64].agent_mouse.left_clicked,
         right_clicked: aux_sl35[0u64].agent_mouse.right_clicked,
-        buttons: b0 | b1 | b2,
+        buttons: b0 | b1 | b2 | aux_sl35[0u64].agent_mouse.extra_buttons,
     })
 }
 

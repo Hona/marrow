@@ -1,0 +1,632 @@
+namespace marrow
+
+// Native keybind catalog, live keybind state, known keys, raw input capture,
+// and inline `Ui.text_edit` syntax-highlight span types, constants, codecs,
+// and `SimHost` state helpers.
+
+// ---------------------------------------------------------------------------
+// Key types, flags, and text kinds (Input / InputWrite keybind APIs)
+// ---------------------------------------------------------------------------
+
+/// `KeybindInfo.key_type` / `KnownKeyInfo.key_type`: keyboard key (SDL3 USB scancode; `0` is unbound `UNKNOWN`).
+pub const KEY_TYPE_KEYBOARD: u8 = 0u8
+/// `KeybindInfo.key_type` / `KnownKeyInfo.key_type`: mouse button (SDL3 button `1..=32`).
+pub const KEY_TYPE_MOUSE: u8 = 1u8
+
+/// Maximum accepted SDL3 keyboard scancode for `InputWrite.keybind_set`.
+pub const KEYBIND_MAX_KEYBOARD_CODE: i32 = 512i32
+/// Minimum accepted SDL3 mouse button code for `InputWrite.keybind_set`.
+pub const KEYBIND_MIN_MOUSE_CODE: i32 = 1i32
+/// Maximum accepted SDL3 mouse button code for `InputWrite.keybind_set`.
+pub const KEYBIND_MAX_MOUSE_CODE: i32 = 32i32
+
+/// Modifier bitmask: Shift required for a mod `TBL_KEYBIND` chord.
+pub const KEYBIND_MOD_SHIFT: u16 = 1u16 << 0u16
+/// Modifier bitmask: Ctrl required for a mod `TBL_KEYBIND` chord.
+pub const KEYBIND_MOD_CTRL: u16 = 1u16 << 1u16
+/// Modifier bitmask: Alt required for a mod `TBL_KEYBIND` chord.
+pub const KEYBIND_MOD_ALT: u16 = 1u16 << 2u16
+/// Modifier bitmask: Super/GUI required for a mod `TBL_KEYBIND` chord.
+pub const KEYBIND_MOD_SUPER: u16 = 1u16 << 3u16
+/// Bitmask of all defined `KEYBIND_MOD_*` bits.
+pub const KEYBIND_MOD_MASK: u16 = KEYBIND_MOD_SHIFT | KEYBIND_MOD_CTRL | KEYBIND_MOD_ALT | KEYBIND_MOD_SUPER
+
+/// Keybind activation context: active only while in-game with no screen open.
+pub const KEYBIND_CTX_INGAME: u8 = 0u8
+/// Keybind activation context: active only while a GUI screen is open.
+pub const KEYBIND_CTX_GUI: u8 = 1u8
+/// Keybind activation context: active in-game and in GUIs (default for vanilla `KeyMapping`s).
+pub const KEYBIND_CTX_UNIVERSAL: u8 = 2u8
+/// Keybind activation context: active in any context including menus without a world.
+pub const KEYBIND_CTX_ANY: u8 = 3u8
+
+/// `KeybindInfo.flags` bit 0: current binding (and modifier mask) matches its default.
+pub const KEYBIND_FLAG_DEFAULT: u32 = 1u32 << 0u32
+/// `KeybindInfo.flags` bit 1: currently unbound (`KEY_TYPE_KEYBOARD`, `key_code == 0`).
+pub const KEYBIND_FLAG_UNBOUND: u32 = 1u32 << 1u32
+/// `KeybindInfo.flags` bit 2: registered by a Marrow mod from `TBL_KEYBIND`.
+pub const KEYBIND_FLAG_MOD: u32 = 1u32 << 2u32
+/// `KeybindInfo.flags` bit 3: backed by vanilla `ToggleKeyMapping`.
+pub const KEYBIND_FLAG_TOGGLE: u32 = 1u32 << 3u32
+/// `KeybindInfo.flags` bit 4: supports `KEYBIND_MOD_*` modifier chords in `InputWrite.keybind_set`.
+pub const KEYBIND_FLAG_SUPPORTS_MODS: u32 = 1u32 << 4u32
+/// `KeybindInfo.flags` bit 5: shares the same bound key and modifiers with another mapping in an overlapping context.
+pub const KEYBIND_FLAG_CONFLICT: u32 = 1u32 << 5u32
+/// Bitmask of all defined `KEYBIND_FLAG_*` bits.
+pub const KEYBIND_FLAG_MASK: u32 = KEYBIND_FLAG_DEFAULT | KEYBIND_FLAG_UNBOUND | KEYBIND_FLAG_MOD | KEYBIND_FLAG_TOGGLE | KEYBIND_FLAG_SUPPORTS_MODS | KEYBIND_FLAG_CONFLICT
+
+/// `Input.keybind_text` kind: canonical `KeyMapping.getName()` translation key (for example `"key.jump"`).
+pub const KEYBIND_TEXT_NAME_KEY: u8 = 0u8
+/// `Input.keybind_text` kind: localized display name of the keybind.
+pub const KEYBIND_TEXT_DISPLAY_NAME: u8 = 1u8
+/// `Input.keybind_text` kind: category translation key (for example `"key.category.minecraft.movement"`).
+pub const KEYBIND_TEXT_CATEGORY_KEY: u8 = 2u8
+/// `Input.keybind_text` kind: localized category label.
+pub const KEYBIND_TEXT_CATEGORY_LABEL: u8 = 3u8
+/// `Input.keybind_text` kind: canonical `KeyMapping.saveString()` for the currently bound key.
+pub const KEYBIND_TEXT_KEY_NAME: u8 = 4u8
+/// `Input.keybind_text` kind: localized, layout-aware label for the currently bound key.
+pub const KEYBIND_TEXT_KEY_LABEL: u8 = 5u8
+/// `Input.keybind_text` kind: canonical key name for the default binding.
+pub const KEYBIND_TEXT_DEFAULT_KEY_NAME: u8 = 6u8
+/// `Input.keybind_text` kind: localized, layout-aware label for the default binding.
+pub const KEYBIND_TEXT_DEFAULT_KEY_LABEL: u8 = 7u8
+/// Total number of `KEYBIND_TEXT_*` kinds (`0..KEYBIND_TEXT_KIND_COUNT`).
+pub const KEYBIND_TEXT_KIND_COUNT: u8 = 8u8
+
+/// `KnownKeyInfo.flags` bit 0: entry is `InputConstants.UNKNOWN` (`key.keyboard.unknown`).
+pub const KNOWN_KEY_FLAG_UNKNOWN: u8 = 1u8 << 0u8
+/// Bitmask of all defined `KNOWN_KEY_FLAG_*` bits.
+pub const KNOWN_KEY_FLAG_MASK: u8 = KNOWN_KEY_FLAG_UNKNOWN
+
+/// `Input.known_key_text` kind: canonical `InputConstants.Key.getName()` (for example `"key.keyboard.g"`).
+pub const KNOWN_KEY_TEXT_NAME: u8 = 0u8
+/// `Input.known_key_text` kind: localized, layout-aware `InputConstants.Key.getDisplayName()`.
+pub const KNOWN_KEY_TEXT_DISPLAY_NAME: u8 = 1u8
+/// Total number of `KNOWN_KEY_TEXT_*` kinds (`0..KNOWN_KEY_TEXT_KIND_COUNT`).
+pub const KNOWN_KEY_TEXT_KIND_COUNT: u8 = 2u8
+
+/// Maximum UTF-8 byte length copied by one `Input.keybind_text` or `Input.known_key_text` call.
+pub const KEYBIND_TEXT_MAX_BYTES: u32 = 1024u32
+/// Fixed little-endian wire byte size of one `KeybindInfo` record.
+pub const KEYBIND_INFO_WIRE_BYTES: u64 = 48u64
+/// Fixed little-endian wire byte size of one `KnownKeyInfo` record.
+pub const KNOWN_KEY_INFO_WIRE_BYTES: u64 = 16u64
+
+/// Fixed-layout snapshot of one entry in Minecraft's `Options.keyMappings` (vanilla or Marrow `TBL_KEYBIND`).
+@derive(Copy, Eq)
+pub struct KeybindInfo {
+    /// `xxh64(name_key, 0)` where `name_key` is `KeyMapping.getName()`.
+    pub id_hash: u64
+    /// `xxh64(category_key, 0)` where `category_key` is `category.id().toLanguageKey("key.category")`.
+    pub category_hash: u64
+    /// Bitmask of `KEYBIND_FLAG_*` flags.
+    pub flags: u32
+    /// Zero-based position of this mapping's category in `KeyMapping.Category.SORT_ORDER`.
+    pub category_order: u32
+    /// Vanilla intra-category `KeyMapping.order` tie-breaker.
+    pub order: i32
+    /// Current bound key code (SDL3 scancode for `KEY_TYPE_KEYBOARD`, `0` = unbound; SDL3 button `1..=32` for `KEY_TYPE_MOUSE`).
+    pub key_code: i32
+    /// Default bound key code in the same `(key_type, key_code)` space.
+    pub default_key_code: i32
+    /// Active modifier chord mask (`KEYBIND_MOD_*`; `0` for vanilla bindings).
+    pub mod_mask: u16
+    /// Default modifier chord mask (`KEYBIND_MOD_*`; `0` for vanilla bindings).
+    pub default_mod_mask: u16
+    /// Current key type (`KEY_TYPE_KEYBOARD` or `KEY_TYPE_MOUSE`).
+    pub key_type: u8
+    /// Default key type (`KEY_TYPE_KEYBOARD` or `KEY_TYPE_MOUSE`).
+    pub default_key_type: u8
+    /// Activation context (`KEYBIND_CTX_*`; `KEYBIND_CTX_UNIVERSAL` for vanilla bindings).
+    pub context: u8
+}
+
+/// Returns a zeroed `KeybindInfo` marked unbound.
+@budget(max_heap_allocs: 0)
+pub fn keybind_info_empty() -> KeybindInfo {
+    KeybindInfo {
+        id_hash: 0u64
+        category_hash: 0u64
+        flags: KEYBIND_FLAG_UNBOUND | KEYBIND_FLAG_DEFAULT
+        category_order: 0u32
+        order: 0i32
+        key_code: 0i32
+        default_key_code: 0i32
+        mod_mask: 0u16
+        default_mod_mask: 0u16
+        key_type: KEY_TYPE_KEYBOARD
+        default_key_type: KEY_TYPE_KEYBOARD
+        context: KEYBIND_CTX_UNIVERSAL
+    }
+}
+
+/// Encodes one `KeybindInfo` into `dst[0..48]` in little-endian order. Returns `48` or `0` when `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_keybind_info(info: KeybindInfo, mut dst: [u8]) -> u64 {
+    if dst.len() < KEYBIND_INFO_WIRE_BYTES {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, 0u64, info.id_hash)
+    wire.put_u64_le(mut dst, 8u64, info.category_hash)
+    wire.put_u32_le(mut dst, 16u64, info.flags)
+    wire.put_u32_le(mut dst, 20u64, info.category_order)
+    wire.put_i32_le(mut dst, 24u64, info.order)
+    wire.put_i32_le(mut dst, 28u64, info.key_code)
+    wire.put_i32_le(mut dst, 32u64, info.default_key_code)
+    wire.put_u16_le(mut dst, 36u64, info.mod_mask)
+    wire.put_u16_le(mut dst, 38u64, info.default_mod_mask)
+    dst[40u64] = info.key_type
+    dst[41u64] = info.default_key_type
+    dst[42u64] = info.context
+    dst[43u64] = 0u8
+    wire.put_u32_le(mut dst, 44u64, 0u32)
+    KEYBIND_INFO_WIRE_BYTES
+}
+
+/// Decodes one `KeybindInfo` from a 48-byte little-endian slice.
+@budget(max_heap_allocs: 0)
+pub fn decode_keybind_info(src: [u8]) -> Option<KeybindInfo> {
+    if src.len() < KEYBIND_INFO_WIRE_BYTES {
+        return .None
+    }
+    let kt: u8 = src[40u64]
+    let dkt: u8 = src[41u64]
+    if kt > KEY_TYPE_MOUSE || dkt > KEY_TYPE_MOUSE {
+        return .None
+    }
+    .Some(KeybindInfo {
+        id_hash: wire.get_u64_le(src, 0u64)
+        category_hash: wire.get_u64_le(src, 8u64)
+        flags: wire.get_u32_le(src, 16u64)
+        category_order: wire.get_u32_le(src, 20u64)
+        order: wire.get_i32_le(src, 24u64)
+        key_code: wire.get_i32_le(src, 28u64)
+        default_key_code: wire.get_i32_le(src, 32u64)
+        mod_mask: wire.get_u16_le(src, 36u64)
+        default_mod_mask: wire.get_u16_le(src, 38u64)
+        key_type: kt
+        default_key_type: dkt
+        context: src[42u64]
+    })
+}
+
+/// Returns `true` when `(key_type, key_code, mod_mask)` is a valid `InputWrite.keybind_set` target.
+@budget(max_heap_allocs: 0)
+pub fn keybind_target_valid(key_type: u8, key_code: i32, mod_mask: u16) -> bool {
+    if (mod_mask & (~KEYBIND_MOD_MASK)) != 0u16 {
+        return false
+    }
+    if key_type == KEY_TYPE_KEYBOARD {
+        key_code >= 0i32 && key_code <= KEYBIND_MAX_KEYBOARD_CODE
+    } else if key_type == KEY_TYPE_MOUSE {
+        key_code >= KEYBIND_MIN_MOUSE_CODE && key_code <= KEYBIND_MAX_MOUSE_CODE
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when two `KEYBIND_CTX_*` activation contexts can be active at the same time.
+@budget(max_heap_allocs: 0)
+pub fn keybind_contexts_overlap(a: u8, b: u8) -> bool {
+    if a == KEYBIND_CTX_INGAME && b == KEYBIND_CTX_GUI {
+        return false
+    }
+    if a == KEYBIND_CTX_GUI && b == KEYBIND_CTX_INGAME {
+        return false
+    }
+    true
+}
+
+/// Fixed-layout snapshot of one registered entry in `InputConstants.Key.NAME_MAP`.
+@derive(Copy, Eq)
+pub struct KnownKeyInfo {
+    /// `xxh64(name, 0)` where `name` is `InputConstants.Key.getName()`.
+    pub name_hash: u64
+    /// SDL3 scancode (`KEY_TYPE_KEYBOARD`) or SDL3 button `1..=32` (`KEY_TYPE_MOUSE`).
+    pub code: i32
+    /// Key type (`KEY_TYPE_KEYBOARD` or `KEY_TYPE_MOUSE`).
+    pub key_type: u8
+    /// Bitmask of `KNOWN_KEY_FLAG_*` flags.
+    pub flags: u8
+}
+
+/// Returns a zeroed `KnownKeyInfo` representing `UNKNOWN`.
+@budget(max_heap_allocs: 0)
+pub fn known_key_info_empty() -> KnownKeyInfo {
+    KnownKeyInfo {
+        name_hash: 0u64
+        code: 0i32
+        key_type: KEY_TYPE_KEYBOARD
+        flags: KNOWN_KEY_FLAG_UNKNOWN
+    }
+}
+
+/// Encodes one `KnownKeyInfo` into `dst[0..16]` in little-endian order. Returns `16` or `0` when `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_known_key_info(info: KnownKeyInfo, mut dst: [u8]) -> u64 {
+    if dst.len() < KNOWN_KEY_INFO_WIRE_BYTES {
+        return 0u64
+    }
+    wire.put_u64_le(mut dst, 0u64, info.name_hash)
+    wire.put_i32_le(mut dst, 8u64, info.code)
+    dst[12u64] = info.key_type
+    dst[13u64] = info.flags
+    wire.put_u16_le(mut dst, 14u64, 0u16)
+    KNOWN_KEY_INFO_WIRE_BYTES
+}
+
+/// Decodes one `KnownKeyInfo` from a 16-byte little-endian slice.
+@budget(max_heap_allocs: 0)
+pub fn decode_known_key_info(src: [u8]) -> Option<KnownKeyInfo> {
+    if src.len() < KNOWN_KEY_INFO_WIRE_BYTES {
+        return .None
+    }
+    let kt: u8 = src[12u64]
+    if kt > KEY_TYPE_MOUSE {
+        return .None
+    }
+    .Some(KnownKeyInfo {
+        name_hash: wire.get_u64_le(src, 0u64)
+        code: wire.get_i32_le(src, 8u64)
+        key_type: kt
+        flags: src[13u64]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RawInputEvent (HOOK_INPUT / Input.raw_event / Input.raw_events)
+// ---------------------------------------------------------------------------
+
+/// `RawInputEvent.kind`: keyboard key press, release, or repeat (`EV_KEY`).
+pub const RAW_INPUT_KEY: u8 = 1u8
+/// `RawInputEvent.kind`: mouse button press or release (`EV_MOUSE_BTN`, GLFW `0..=31` / SDL3 `1..=32`).
+pub const RAW_INPUT_MOUSE_BTN: u8 = 2u8
+/// `RawInputEvent.kind`: typed Unicode scalar value (`EV_CHAR`).
+pub const RAW_INPUT_CHAR: u8 = 3u8
+/// `RawInputEvent.kind`: mouse wheel scroll (`EV_SCROLL`; `code` = `dx` f32 bits, `native_code` = `dy` f32 bits).
+pub const RAW_INPUT_SCROLL: u8 = 4u8
+
+/// `RawInputEvent.action`: key or mouse button released.
+pub const RAW_INPUT_ACTION_RELEASE: u8 = 0u8
+/// `RawInputEvent.action`: key or mouse button pressed.
+pub const RAW_INPUT_ACTION_PRESS: u8 = 1u8
+/// `RawInputEvent.action`: keyboard key repeat.
+pub const RAW_INPUT_ACTION_REPEAT: u8 = 2u8
+
+/// Maximum number of `RawInputEvent` records retained per `HOOK_INPUT` dispatch.
+pub const MAX_RAW_INPUT_EVENTS: u64 = 64u64
+/// Fixed little-endian wire byte size of one `RawInputEvent` record.
+pub const RAW_INPUT_EVENT_WIRE_BYTES: u64 = 16u64
+
+/// Single raw client input event captured during `HOOK_INPUT`, including unmapped SDL3 scancodes
+/// and all mouse buttons `0..=31`.
+@derive(Copy, Eq)
+pub struct RawInputEvent {
+    /// Event kind (`RAW_INPUT_KEY`, `RAW_INPUT_MOUSE_BTN`, `RAW_INPUT_CHAR`, or `RAW_INPUT_SCROLL`).
+    pub kind: u8
+    /// Action (`RAW_INPUT_ACTION_RELEASE`, `RAW_INPUT_ACTION_PRESS`, or `RAW_INPUT_ACTION_REPEAT`; `0` for char/scroll).
+    pub action: u8
+    /// Active modifier bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
+    pub mods: u8
+    /// Reserved event flags (`0`).
+    pub flags: u8
+    /// GLFW key code (`-1` when unmapped), GLFW mouse button `0..=31`, Unicode codepoint (`CHAR`), or `dx` raw `f32` bits (`SCROLL`).
+    pub code: i32
+    /// Raw SDL3 USB scancode (`KEY`), raw SDL3 mouse button `1..=32` (`MOUSE_BTN`), `0` (`CHAR`), or `dy` raw `f32` bits (`SCROLL`).
+    pub native_code: i32
+}
+
+/// Returns a zeroed `RawInputEvent`.
+@budget(max_heap_allocs: 0)
+pub fn raw_input_event_empty() -> RawInputEvent {
+    RawInputEvent {
+        kind: 0u8
+        action: 0u8
+        mods: 0u8
+        flags: 0u8
+        code: 0i32
+        native_code: 0i32
+    }
+}
+
+/// Encodes one `RawInputEvent` into `dst[0..16]` in little-endian order. Returns `16` or `0` when `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_raw_input_event(ev: RawInputEvent, mut dst: [u8]) -> u64 {
+    if dst.len() < RAW_INPUT_EVENT_WIRE_BYTES {
+        return 0u64
+    }
+    dst[0u64] = ev.kind
+    dst[1u64] = ev.action
+    dst[2u64] = ev.mods
+    dst[3u64] = ev.flags
+    wire.put_i32_le(mut dst, 4u64, ev.code)
+    wire.put_i32_le(mut dst, 8u64, ev.native_code)
+    wire.put_i32_le(mut dst, 12u64, 0i32)
+    RAW_INPUT_EVENT_WIRE_BYTES
+}
+
+/// Decodes one `RawInputEvent` from a 16-byte little-endian slice.
+@budget(max_heap_allocs: 0)
+pub fn decode_raw_input_event(src: [u8]) -> Option<RawInputEvent> {
+    if src.len() < RAW_INPUT_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[0u64]
+    if kind < RAW_INPUT_KEY || kind > RAW_INPUT_SCROLL {
+        return .None
+    }
+    .Some(RawInputEvent {
+        kind: kind
+        action: src[1u64]
+        mods: src[2u64]
+        flags: src[3u64]
+        code: wire.get_i32_le(src, 4u64)
+        native_code: wire.get_i32_le(src, 8u64)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// TextStyleSpan (Ui.text_edit_set_spans)
+// ---------------------------------------------------------------------------
+
+/// `TextStyleSpan.flags` bit 0: draw a crisp 1px underline beneath the span.
+pub const TEXT_SPAN_FLAG_UNDERLINE: u8 = 1u8 << 0u8
+/// `TextStyleSpan.flags` bit 1: draw the span with +1px bold double strike.
+pub const TEXT_SPAN_FLAG_BOLD: u8 = 1u8 << 1u8
+/// `TextStyleSpan.flags` bit 2: draw the span with italic slant.
+pub const TEXT_SPAN_FLAG_ITALIC: u8 = 1u8 << 2u8
+/// Bitmask of all defined `TEXT_SPAN_FLAG_*` bits.
+pub const TEXT_SPAN_FLAG_MASK: u8 = TEXT_SPAN_FLAG_UNDERLINE | TEXT_SPAN_FLAG_BOLD | TEXT_SPAN_FLAG_ITALIC
+
+/// Maximum number of `TextStyleSpan` entries accepted by one `Ui.text_edit_set_spans` call.
+pub const MAX_TEXT_STYLE_SPANS: u64 = 256u64
+/// Fixed little-endian wire byte size of one `TextStyleSpan` record.
+pub const TEXT_STYLE_SPAN_WIRE_BYTES: u64 = 16u64
+
+/// Inline syntax-highlight span applied to a UTF-8 byte range `[start, end)` of a `Ui.text_edit` field.
+@derive(Copy, Eq)
+pub struct TextStyleSpan {
+    /// Inclusive UTF-8 start byte offset (clamped to a valid char boundary on draw).
+    pub start: u32
+    /// Exclusive UTF-8 end byte offset (clamped to a valid char boundary on draw).
+    pub end: u32
+    /// Packed `0xRRGGBBAA` foreground ink color.
+    pub rgba: u32
+    /// Bitmask of `TEXT_SPAN_FLAG_*` style bits.
+    pub flags: u8
+}
+
+/// Encodes one `TextStyleSpan` into `dst[0..16]` in little-endian order. Returns `16` or `0` when `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_text_style_span(sp: TextStyleSpan, mut dst: [u8]) -> u64 {
+    if dst.len() < TEXT_STYLE_SPAN_WIRE_BYTES {
+        return 0u64
+    }
+    wire.put_u32_le(mut dst, 0u64, sp.start)
+    wire.put_u32_le(mut dst, 4u64, sp.end)
+    wire.put_u32_le(mut dst, 8u64, sp.rgba)
+    dst[12u64] = sp.flags & TEXT_SPAN_FLAG_MASK
+    dst[13u64] = 0u8
+    dst[14u64] = 0u8
+    dst[15u64] = 0u8
+    TEXT_STYLE_SPAN_WIRE_BYTES
+}
+
+/// Decodes one `TextStyleSpan` from a 16-byte little-endian slice.
+@budget(max_heap_allocs: 0)
+pub fn decode_text_style_span(src: [u8]) -> Option<TextStyleSpan> {
+    if src.len() < TEXT_STYLE_SPAN_WIRE_BYTES {
+        return .None
+    }
+    let flags: u8 = src[12u64]
+    if (flags & (~TEXT_SPAN_FLAG_MASK)) != 0u8 {
+        return .None
+    }
+    .Some(TextStyleSpan {
+        start: wire.get_u32_le(src, 0u64)
+        end: wire.get_u32_le(src, 4u64)
+        rgba: wire.get_u32_le(src, 8u64)
+        flags: flags
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// One simulated `Options.keyMappings` entry stored in `SimKeybindsState`.
+pub struct SimKeybindEntry {
+    /// Fixed-layout metadata returned by `Input.keybinds`.
+    pub info: KeybindInfo
+    /// Optional `TBL_KEYBIND` `xxh64("ns:path", 0)` alias (`0` for vanilla bindings).
+    pub def_id_hash: u64
+    /// Canonical `KeyMapping.getName()` translation key.
+    pub name_key: str
+    /// Localized display name.
+    pub display_name: str
+    /// Category translation key.
+    pub category_key: str
+    /// Localized category label.
+    pub category_label: str
+    /// Canonical current key name (`saveString()`).
+    pub key_name: str
+    /// Localized current key label.
+    pub key_label: str
+    /// Canonical default key name.
+    pub default_key_name: str
+    /// Localized default key label.
+    pub default_key_label: str
+}
+
+/// One simulated `InputConstants.Key.NAME_MAP` entry stored in `SimKeybindsState`.
+pub struct SimKnownKeyEntry {
+    /// Fixed-layout metadata returned by `Input.known_keys`.
+    pub info: KnownKeyInfo
+    /// Canonical key name (for example `"key.keyboard.g"`).
+    pub name: str
+    /// Localized, layout-aware display label.
+    pub display_name: str
+}
+
+/// Simulated keybind catalog, live keybind state, known keys, and raw input mailbox for `SimHost`.
+pub struct SimKeybindsState {
+    /// Monotonic catalog revision returned by `Input.keybinds_revision` (`0` before init).
+    pub revision: u64
+    /// Ordered simulated `Options.keyMappings` entries.
+    pub entries: Vec<SimKeybindEntry>
+    /// Ordered simulated `InputConstants.Key.NAME_MAP` entries.
+    pub known_keys: Vec<SimKnownKeyEntry>
+    /// Set of currently held keybind `id_hash` values (or `def_id_hash` aliases).
+    pub down: Set<u64>
+    /// Set of keybind `id_hash` values pressed on the current simulated frame/tick.
+    pub just_pressed: Set<u64>
+    /// Number of `InputWrite.keybind_save()` calls recorded.
+    pub saves: u32
+    /// Queued raw input events returned by `Input.raw_event` and `Input.raw_events`.
+    pub raw_events: Vec<RawInputEvent>
+}
+
+/// Creates an empty `SimKeybindsState`.
+pub fn SimKeybindsState.new() -> SimKeybindsState {
+    SimKeybindsState {
+        revision: 0u64
+        entries: Vec.new<SimKeybindEntry>()
+        known_keys: Vec.new<SimKnownKeyEntry>()
+        down: Set.new<u64>()
+        just_pressed: Set.new<u64>()
+        saves: 0u32
+        raw_events: Vec.new<RawInputEvent>()
+    }
+}
+
+/// Recomputes `KEYBIND_FLAG_DEFAULT`, `KEYBIND_FLAG_UNBOUND`, and `KEYBIND_FLAG_CONFLICT` across `entries`.
+pub fn sim_recompute_keybind_flags(mut entries: Vec<SimKeybindEntry>) {
+    let n: u64 = entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let info: KeybindInfo = entries[i].info
+        let base: u32 = info.flags & (~(KEYBIND_FLAG_DEFAULT | KEYBIND_FLAG_UNBOUND | KEYBIND_FLAG_CONFLICT))
+        let unbound: bool = info.key_type == KEY_TYPE_KEYBOARD && info.key_code == 0i32
+        let is_def: bool = info.key_type == info.default_key_type
+            && info.key_code == info.default_key_code
+            && info.mod_mask == info.default_mod_mask
+        let fl: u32 = base
+        if unbound { fl = fl | KEYBIND_FLAG_UNBOUND }
+        if is_def { fl = fl | KEYBIND_FLAG_DEFAULT }
+        entries[i].info.flags = fl
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        let a: KeybindInfo = entries[i].info
+        if (a.flags & KEYBIND_FLAG_UNBOUND) == 0u32 {
+            let j: u64 = i + 1u64
+            while j < n {
+                let b: KeybindInfo = entries[j].info
+                if (b.flags & KEYBIND_FLAG_UNBOUND) == 0u32
+                    && a.key_type == b.key_type
+                    && a.key_code == b.key_code
+                    && a.mod_mask == b.mod_mask
+                    && keybind_contexts_overlap(a.context, b.context)
+                {
+                    entries[i].info.flags = entries[i].info.flags | KEYBIND_FLAG_CONFLICT
+                    entries[j].info.flags = entries[j].info.flags | KEYBIND_FLAG_CONFLICT
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Replaces the simulated keybind catalog, recomputes flags, and bumps `revision` (at least `1`).
+pub fn sim_set_keybinds(mut st: SimState, move entries: Vec<SimKeybindEntry>) {
+    st.keybinds.entries = move entries
+    sim_recompute_keybind_flags(mut st.keybinds.entries)
+    st.keybinds.revision = if st.keybinds.revision == 0u64 { 1u64 } else { st.keybinds.revision + 1u64 }
+}
+
+/// Replaces the simulated known-key catalog and bumps `revision` (at least `1`).
+pub fn sim_set_known_keys(mut st: SimState, move keys: Vec<SimKnownKeyEntry>) {
+    st.keybinds.known_keys = move keys
+    st.keybinds.revision = if st.keybinds.revision == 0u64 { 1u64 } else { st.keybinds.revision + 1u64 }
+}
+
+/// Sets whether simulated keybind `id_hash` is held down; a rising edge also marks it `just_pressed`.
+pub fn sim_set_keybind(mut st: SimState, id_hash: u64, down: bool) {
+    if down {
+        if st.keybinds.down.insert(id_hash) {
+            let _ = st.keybinds.just_pressed.insert(id_hash)
+        }
+    } else {
+        let _ = st.keybinds.down.remove(id_hash)
+    }
+}
+
+/// Marks simulated keybind `id_hash` as `just_pressed` without leaving it held down.
+pub fn sim_tap_keybind(mut st: SimState, id_hash: u64) {
+    let _ = st.keybinds.just_pressed.insert(id_hash)
+}
+
+/// Sets (or clears with `.None`) the single simulated `RawInputEvent` returned by `Input.raw_event`.
+pub fn sim_set_raw_input_event(mut st: SimState, ev: Option<RawInputEvent>) {
+    st.keybinds.raw_events.clear()
+    if ev is .Some(v) {
+        st.keybinds.raw_events.push(v)
+    }
+}
+
+/// Replaces the simulated `RawInputEvent` batch returned by `Input.raw_events` (capped at `MAX_RAW_INPUT_EVENTS`).
+pub fn sim_set_raw_input_events(mut st: SimState, events: [RawInputEvent]) {
+    st.keybinds.raw_events.clear()
+    let n: u64 = if events.len() < MAX_RAW_INPUT_EVENTS { events.len() } else { MAX_RAW_INPUT_EVENTS }
+    let i: u64 = 0u64
+    while i < n {
+        st.keybinds.raw_events.push(events[i])
+        i += 1u64
+    }
+}
+
+priv fn sim_keybind_find_index(entries: [SimKeybindEntry], id_hash: u64) -> Option<u64> {
+    if id_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].info.id_hash == id_hash || (entries[i].def_id_hash != 0u64 && entries[i].def_id_hash == id_hash) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sim_keybind_text_of(e: SimKeybindEntry, kind: u8) -> str {
+    if kind == KEYBIND_TEXT_NAME_KEY { e.name_key.clone() }
+    else if kind == KEYBIND_TEXT_DISPLAY_NAME { e.display_name.clone() }
+    else if kind == KEYBIND_TEXT_CATEGORY_KEY { e.category_key.clone() }
+    else if kind == KEYBIND_TEXT_CATEGORY_LABEL { e.category_label.clone() }
+    else if kind == KEYBIND_TEXT_KEY_NAME { e.key_name.clone() }
+    else if kind == KEYBIND_TEXT_KEY_LABEL { e.key_label.clone() }
+    else if kind == KEYBIND_TEXT_DEFAULT_KEY_NAME { e.default_key_name.clone() }
+    else if kind == KEYBIND_TEXT_DEFAULT_KEY_LABEL { e.default_key_label.clone() }
+    else { "" }
+}
+
+priv fn sim_keybind_lookup_key_labels(keys: [SimKnownKeyEntry], key_type: u8, key_code: i32) -> (str, str) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].info.key_type == key_type && keys[i].info.code == key_code {
+            return (keys[i].name.clone(), keys[i].display_name.clone())
+        }
+        i += 1u64
+    }
+    if key_type == KEY_TYPE_KEYBOARD && key_code == 0i32 {
+        ("key.keyboard.unknown", "Not Bound")
+    } else if key_type == KEY_TYPE_MOUSE {
+        ("key.mouse.${key_code}", "Button ${key_code}")
+    } else {
+        ("key.keyboard.${key_code}", "Key ${key_code}")
+    }
+}

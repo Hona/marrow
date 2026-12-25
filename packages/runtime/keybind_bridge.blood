@@ -1,0 +1,748 @@
+namespace runtime
+
+// Client-only keybind catalog (`MKB1` v1), live keybind state (`MKS1` v1),
+// and queued keybind mutation actions (`MKA1` v1) bridged with `Mc264Keybinds`
+// without altering `HostAbi` or `ABI_SCHEMA_HASH`.
+//
+// Config keys:
+//   - `marrow.keybinds_region`      (RetainedRegion, JVM -> native, `MKB1` v1)
+//   - `marrow.keybind_state_ring`   (DualSpscRing,   JVM -> native, `MKS1` v1)
+//   - `marrow.keybind_action_ring`  (DualSpscRing,   native -> JVM, `MKA1` v1)
+
+/// Config key carrying `"<addr>:<len>"` of the retained `MKB1` v1 keybind catalog snapshot.
+pub const CFG_KEYBINDS_REGION: str = "marrow.keybinds_region"
+/// Config key carrying `"<addr>:<len>"` of the `MKS1` v1 live keybind state SPSC ring.
+pub const CFG_KEYBIND_STATE_RING: str = "marrow.keybind_state_ring"
+/// Config key carrying `"<addr>:<len>"` of the `MKA1` v1 keybind mutation action SPSC ring.
+pub const CFG_KEYBIND_ACTION_RING: str = "marrow.keybind_action_ring"
+
+/// Little-endian `"MKB1"` magic word (`0x31424B4D`).
+pub const MKB1_MAGIC: u32 = 0x3142_4B4Du32
+/// `MKB1` format version.
+pub const MKB1_VERSION: u16 = 1u16
+/// Fixed `MKB1` header size in bytes.
+pub const MKB1_HEADER_BYTES: u64 = 32u64
+/// Maximum accepted `MKB1` snapshot size in bytes (4 MiB).
+pub const MKB1_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// Maximum accepted keybind entries in one `MKB1` snapshot.
+pub const MKB1_MAX_KEYBINDS: u64 = 4096u64
+/// Maximum accepted known-key entries in one `MKB1` snapshot.
+pub const MKB1_MAX_KNOWN_KEYS: u64 = 2048u64
+
+/// Little-endian `"MKS1"` magic word (`0x31534B4D`).
+pub const MKS1_MAGIC: u32 = 0x3153_4B4Du32
+/// `MKS1` format version.
+pub const MKS1_VERSION: u16 = 1u16
+/// Fixed `MKS1` header size in bytes.
+pub const MKS1_HEADER_BYTES: u64 = 24u64
+/// Maximum accepted `MKS1` record size in bytes (`24 + 2 * 512`).
+pub const MKS1_MAX_RECORD_BYTES: u64 = 1048u64
+
+/// Little-endian `"MKA1"` magic word (`0x31414B4D`).
+pub const MKA1_MAGIC: u32 = 0x3141_4B4Du32
+/// `MKA1` format version.
+pub const MKA1_VERSION: u16 = 1u16
+/// Fixed `MKA1` record size in bytes.
+pub const MKA1_RECORD_BYTES: u64 = 24u64
+/// `MKA1` op: rebind one keybind to `(key_type, key_code, mod_mask)`.
+pub const MKA1_OP_SET: u8 = 1u8
+/// `MKA1` op: reset one keybind to its default.
+pub const MKA1_OP_RESET: u8 = 2u8
+/// `MKA1` op: reset all keybinds to their defaults.
+pub const MKA1_OP_RESET_ALL: u8 = 3u8
+/// `MKA1` op: persist `Options` via `Options.save()`.
+pub const MKA1_OP_SAVE: u8 = 4u8
+
+/// Maximum queued outbound `MKA1` records retained before dropping new requests.
+pub const MAX_PENDING_KEYBIND_ACTIONS: u64 = 512u64
+priv const MKS1_DRAIN_LIMIT: u32 = 128u32
+priv const KB_SPAN_BYTES: u64 = 64u64
+priv const KK_SPAN_BYTES: u64 = 16u64
+
+/// One queued `MKA1` keybind mutation awaiting flush into `marrow.keybind_action_ring`.
+@derive(Copy, Eq)
+pub struct PendingKeybindAction {
+    /// `MKA1_OP_*` operation code.
+    pub op: u8
+    /// Target key type (`marrow.KEY_TYPE_*`).
+    pub key_type: u8
+    /// Target modifier mask (`marrow.KEYBIND_MOD_*`).
+    pub mod_mask: u16
+    /// Target key code (SDL3 scancode or SDL3 mouse button).
+    pub key_code: i32
+    /// Target keybind `id_hash` (or `TBL_KEYBIND` `def_id_hash`).
+    pub id_hash: u64
+}
+
+/// Runtime mirror of `Options.keyMappings`, `InputConstants.Key.NAME_MAP`, live keybind
+/// down/pressed bitsets, queued `MKA1` mutations, and active `HOOK_INPUT` raw events.
+pub struct KeybindsState {
+    /// Monotonic catalog revision (`0` before init or after clear).
+    pub revision: u64
+    /// Number of validated `KeybindInfo` entries in `raw`.
+    pub keybind_count: u32
+    /// Number of validated `KnownKeyInfo` entries in `raw`.
+    pub known_key_count: u32
+    /// Byte offset of `def_id_hash` array inside `raw`.
+    pub def_hashes_off: u64
+    /// Byte offset of keybind 8-span string table inside `raw`.
+    pub kb_spans_off: u64
+    /// Byte offset of `KnownKeyInfo` array inside `raw`.
+    pub known_keys_off: u64
+    /// Byte offset of known-key 2-span string table inside `raw`.
+    pub kk_spans_off: u64
+    /// Byte offset of UTF-8 string pool inside `raw`.
+    pub pool_off: u64
+    /// Byte length of UTF-8 string pool inside `raw`.
+    pub pool_len: u64
+    /// Owned validated `MKB1` v1 snapshot bytes.
+    pub raw: Vec<u8>
+    /// Lookup from `id_hash` (and non-zero `def_id_hash`) to sorted keybind index.
+    pub by_hash: Map<u64, u32>
+    /// Live held-down bitset (`ceil(keybind_count / 8)` bytes).
+    pub down_bits: Vec<u8>
+    /// Rising-edge / click bitset latched for the current/next `.ClientTick`.
+    pub tapped_tick: Vec<u8>
+    /// Rising-edge / click bitset latched for the current render frame.
+    pub tapped_frame: Vec<u8>
+    /// Queued outbound `MKA1` mutations awaiting ring flush.
+    pub pending: Vec<PendingKeybindAction>
+    /// Cached `CFG_KEYBIND_STATE_RING` descriptor string.
+    pub state_ring_cfg: str
+    /// Cached `CFG_KEYBIND_STATE_RING` native address.
+    pub state_ring_addr: u64
+    /// Cached `CFG_KEYBIND_STATE_RING` byte length.
+    pub state_ring_len: u64
+    /// Cached `CFG_KEYBIND_ACTION_RING` descriptor string.
+    pub action_ring_cfg: str
+    /// Cached `CFG_KEYBIND_ACTION_RING` native address.
+    pub action_ring_addr: u64
+    /// Cached `CFG_KEYBIND_ACTION_RING` byte length.
+    pub action_ring_len: u64
+    /// Raw input events visible to `Input.raw_event` / `Input.raw_events` during the active `HOOK_INPUT`.
+    pub active_raw_events: Vec<marrow.RawInputEvent>
+}
+
+/// Creates an empty `KeybindsState`.
+pub fn rt_keybinds_state_new() -> KeybindsState {
+    KeybindsState {
+        revision: 0u64
+        keybind_count: 0u32
+        known_key_count: 0u32
+        def_hashes_off: 0u64
+        kb_spans_off: 0u64
+        known_keys_off: 0u64
+        kk_spans_off: 0u64
+        pool_off: 0u64
+        pool_len: 0u64
+        raw: Vec.new<u8>()
+        by_hash: Map.new<u64, u32>()
+        down_bits: Vec.new<u8>()
+        tapped_tick: Vec.new<u8>()
+        tapped_frame: Vec.new<u8>()
+        pending: Vec.new<PendingKeybindAction>()
+        state_ring_cfg: ""
+        state_ring_addr: 0u64
+        state_ring_len: 0u64
+        action_ring_cfg: ""
+        action_ring_addr: 0u64
+        action_ring_len: 0u64
+        active_raw_events: Vec.new<marrow.RawInputEvent>()
+    }
+}
+
+/// Clears the mirrored `MKB1` catalog and live bitsets while preserving ring bindings.
+pub fn rt_keybinds_clear_catalog(mut st: KeybindsState) {
+    st.revision = 0u64
+    st.keybind_count = 0u32
+    st.known_key_count = 0u32
+    st.def_hashes_off = 0u64
+    st.kb_spans_off = 0u64
+    st.known_keys_off = 0u64
+    st.kk_spans_off = 0u64
+    st.pool_off = 0u64
+    st.pool_len = 0u64
+    st.raw.clear()
+    st.by_hash = Map.new<u64, u32>()
+    st.down_bits.clear()
+    st.tapped_tick.clear()
+    st.tapped_frame.clear()
+}
+
+/// Validates and installs an `MKB1` v1 snapshot into `st`. Returns `false` and leaves `st`
+/// unchanged when the buffer is malformed.
+pub fn rt_keybinds_apply_mkb1(mut st: KeybindsState, move raw: Vec<u8>) -> bool {
+    let sl: [u8] = raw.view_of()
+    let total: u64 = sl.len()
+    if total < MKB1_HEADER_BYTES || total > MKB1_MAX_BYTES {
+        return false
+    }
+    if wire.get_u32_le(sl, 0u64) != MKB1_MAGIC {
+        return false
+    }
+    if wire.get_u16_le(sl, 4u64) != MKB1_VERSION || wire.get_u16_le(sl, 6u64) != 0u16 {
+        return false
+    }
+    let rev: u64 = wire.get_u64_le(sl, 8u64)
+    if rev == 0u64 {
+        return false
+    }
+    let kb_cnt: u64 = wire.get_u32_le(sl, 16u64).to_u64()
+    let kk_cnt: u64 = wire.get_u32_le(sl, 20u64).to_u64()
+    let pool_off: u64 = wire.get_u32_le(sl, 24u64).to_u64()
+    let pool_len: u64 = wire.get_u32_le(sl, 28u64).to_u64()
+    if kb_cnt > MKB1_MAX_KEYBINDS || kk_cnt > MKB1_MAX_KNOWN_KEYS {
+        return false
+    }
+    let def_off: u64 = MKB1_HEADER_BYTES + kb_cnt * marrow.KEYBIND_INFO_WIRE_BYTES
+    let kb_sp_off: u64 = def_off + kb_cnt * 8u64
+    let kk_off: u64 = kb_sp_off + kb_cnt * KB_SPAN_BYTES
+    let kk_sp_off: u64 = kk_off + kk_cnt * marrow.KNOWN_KEY_INFO_WIRE_BYTES
+    let expect_pool_off: u64 = kk_sp_off + kk_cnt * KK_SPAN_BYTES
+    if pool_off != expect_pool_off || pool_off > total || pool_len != total - pool_off {
+        return false
+    }
+    let pool: [u8] = sl[pool_off..total]
+    let i: u64 = 0u64
+    while i < kb_cnt {
+        let rec_off: u64 = MKB1_HEADER_BYTES + i * marrow.KEYBIND_INFO_WIRE_BYTES
+        if marrow.decode_keybind_info(sl[rec_off..(rec_off + marrow.KEYBIND_INFO_WIRE_BYTES)]).is_none() {
+            return false
+        }
+        let sp_base: u64 = kb_sp_off + i * KB_SPAN_BYTES
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let so: u64 = wire.get_u32_le(sl, sp_base + k * 8u64).to_u64()
+            let sn: u64 = wire.get_u32_le(sl, sp_base + k * 8u64 + 4u64).to_u64()
+            if so > pool_len || sn > pool_len - so || !std.bytes.is_valid_utf8(pool[so..(so + sn)]) {
+                return false
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < kk_cnt {
+        let rec_off: u64 = kk_off + i * marrow.KNOWN_KEY_INFO_WIRE_BYTES
+        if marrow.decode_known_key_info(sl[rec_off..(rec_off + marrow.KNOWN_KEY_INFO_WIRE_BYTES)]).is_none() {
+            return false
+        }
+        let sp_base: u64 = kk_sp_off + i * KK_SPAN_BYTES
+        let k: u64 = 0u64
+        while k < 2u64 {
+            let so: u64 = wire.get_u32_le(sl, sp_base + k * 8u64).to_u64()
+            let sn: u64 = wire.get_u32_le(sl, sp_base + k * 8u64 + 4u64).to_u64()
+            if so > pool_len || sn > pool_len - so || !std.bytes.is_valid_utf8(pool[so..(so + sn)]) {
+                return false
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let map: Map<u64, u32> = Map.new<u64, u32>()
+    i = 0u64
+    while i < kb_cnt {
+        let rec_off: u64 = MKB1_HEADER_BYTES + i * marrow.KEYBIND_INFO_WIRE_BYTES
+        let id_h: u64 = wire.get_u64_le(sl, rec_off)
+        let def_h: u64 = wire.get_u64_le(sl, def_off + i * 8u64)
+        if id_h != 0u64 && !map.contains(id_h) {
+            let _ = map.insert(id_h, i.to_u32())
+        }
+        if def_h != 0u64 && !map.contains(def_h) {
+            let _ = map.insert(def_h, i.to_u32())
+        }
+        i += 1u64
+    }
+    let bit_bytes: u64 = (kb_cnt + 7u64) / 8u64
+    st.revision = rev
+    st.keybind_count = kb_cnt.to_u32()
+    st.known_key_count = kk_cnt.to_u32()
+    st.def_hashes_off = def_off
+    st.kb_spans_off = kb_sp_off
+    st.known_keys_off = kk_off
+    st.kk_spans_off = kk_sp_off
+    st.pool_off = pool_off
+    st.pool_len = pool_len
+    st.raw = move raw
+    st.by_hash = move map
+    st.down_bits = Vec.filled<u8>(bit_bytes, 0u8)
+    st.tapped_tick = Vec.filled<u8>(bit_bytes, 0u8)
+    st.tapped_frame = Vec.filled<u8>(bit_bytes, 0u8)
+    true
+}
+
+priv fn rt_apply_keybinds_region(val: str) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_keybinds_clear_catalog(mut b_sl[0u64].keybinds)
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || len < MKB1_HEADER_BYTES || len > MKB1_MAX_BYTES {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_keybinds_apply_mkb1(mut b_sl[0u64].keybinds, move raw_buf)
+}
+
+/// Applies one validated `MKS1` v1 live keybind state record matching `st.revision`.
+pub fn rt_keybinds_apply_mks1(mut st: KeybindsState, rec: [u8]) -> bool {
+    if rec.len() < MKS1_HEADER_BYTES || st.revision == 0u64 {
+        return false
+    }
+    if wire.get_u32_le(rec, 0u64) != MKS1_MAGIC {
+        return false
+    }
+    if wire.get_u16_le(rec, 4u64) != MKS1_VERSION || wire.get_u16_le(rec, 6u64) != 0u16 {
+        return false
+    }
+    let rev: u64 = wire.get_u64_le(rec, 8u64)
+    let cnt: u32 = wire.get_u32_le(rec, 16u64)
+    if rev != st.revision || cnt != st.keybind_count {
+        return false
+    }
+    let bit_bytes: u64 = (cnt.to_u64() + 7u64) / 8u64
+    if rec.len() != MKS1_HEADER_BYTES + bit_bytes * 2u64 || st.down_bits.len() != bit_bytes {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bit_bytes {
+        let next_down: u8 = rec[MKS1_HEADER_BYTES + i]
+        let pressed: u8 = rec[MKS1_HEADER_BYTES + bit_bytes + i]
+        let rising: u8 = next_down & (~st.down_bits[i])
+        let edge: u8 = pressed | rising
+        st.down_bits[i] = next_down
+        st.tapped_tick[i] = st.tapped_tick[i] | edge
+        st.tapped_frame[i] = st.tapped_frame[i] | edge
+        i += 1u64
+    }
+    true
+}
+
+/// Drains pending `MKS1` v1 records from `marrow.keybind_state_ring` if bound.
+pub fn rt_drain_keybind_state_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_KEYBIND_STATE_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.keybinds.state_ring_cfg,
+        mut b.keybinds.state_ring_addr,
+        mut b.keybinds.state_ring_len,
+    )
+    let ring_addr: u64 = b.keybinds.state_ring_addr
+    let ring_len: u64 = b.keybinds.state_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let buf: [u8; 1048] = [0u8; 1048]
+    let drained: u32 = 0u32
+    while drained < MKS1_DRAIN_LIMIT {
+        let got: i64 = dual_ring_pop(ring_addr, mut buf)
+        if got <= 0i64 {
+            break
+        }
+        let n: u64 = got.to_u64()
+        if n <= MKS1_MAX_RECORD_BYTES {
+            let _ = rt_keybinds_apply_mks1(mut b.keybinds, buf[0u64..n])
+        }
+        drained += 1u32
+    }
+    drained
+}
+
+/// Clears per-frame keybind rising-edge bits at `HOOK_FRAME_END`.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybinds_clear_frame_edges(mut st: KeybindsState) {
+    let i: u64 = 0u64
+    while i < st.tapped_frame.len() {
+        st.tapped_frame[i] = 0u8
+        i += 1u64
+    }
+}
+
+/// Clears per-tick keybind rising-edge bits at the end of `HOOK_CLIENT_TICK`.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybinds_clear_tick_edges(mut st: KeybindsState) {
+    let i: u64 = 0u64
+    while i < st.tapped_tick.len() {
+        st.tapped_tick[i] = 0u8
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_kb_bit_get(bits: [u8], idx: u32) -> bool {
+    let byte_i: u64 = idx.to_u64() >> 3u64
+    if byte_i >= bits.len() {
+        return false
+    }
+    let mask: u8 = 1u8 << (idx & 7u32).to_u8()
+    (bits[byte_i] & mask) != 0u8
+}
+
+/// Returns `true` when keybind `id_hash` (or `TBL_KEYBIND` alias) is currently held down.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybind_is_down(st: KeybindsState, id_hash: u64) -> bool {
+    if id_hash == 0u64 || st.revision == 0u64 {
+        return false
+    }
+    match st.by_hash.lookup(id_hash) {
+        .Some(idx) => rt_kb_bit_get(st.down_bits.view_of(), idx),
+        .None => false,
+    }
+}
+
+/// Returns `true` when keybind `id_hash` (or `TBL_KEYBIND` alias) fired a press edge on this tick/frame.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybind_is_just_pressed(st: KeybindsState, id_hash: u64, tick_edges: bool) -> bool {
+    if id_hash == 0u64 || st.revision == 0u64 {
+        return false
+    }
+    match st.by_hash.lookup(id_hash) {
+        .Some(idx) => {
+            if tick_edges {
+                rt_kb_bit_get(st.tapped_tick.view_of(), idx)
+            } else {
+                rt_kb_bit_get(st.tapped_frame.view_of(), idx)
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Returns `(count, byte_off, byte_end)` for a slice of `KeybindInfo` wire records in `st.raw`.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybinds_slice_range(st: KeybindsState, start: u32, max_n: u64) -> (u64, u64, u64) {
+    let total: u64 = st.keybind_count.to_u64()
+    let s0: u64 = start.to_u64()
+    if s0 >= total || max_n == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    let rem: u64 = total - s0
+    let cnt: u64 = if max_n < rem { max_n } else { rem }
+    let off: u64 = MKB1_HEADER_BYTES + s0 * marrow.KEYBIND_INFO_WIRE_BYTES
+    (cnt, off, off + cnt * marrow.KEYBIND_INFO_WIRE_BYTES)
+}
+
+/// Returns `(count, byte_off, byte_end)` for a slice of `KnownKeyInfo` wire records in `st.raw`.
+@budget(max_heap_allocs: 0)
+pub fn rt_known_keys_slice_range(st: KeybindsState, start: u32, max_n: u64) -> (u64, u64, u64) {
+    let total: u64 = st.known_key_count.to_u64()
+    let s0: u64 = start.to_u64()
+    if s0 >= total || max_n == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    let rem: u64 = total - s0
+    let cnt: u64 = if max_n < rem { max_n } else { rem }
+    let off: u64 = st.known_keys_off + s0 * marrow.KNOWN_KEY_INFO_WIRE_BYTES
+    (cnt, off, off + cnt * marrow.KNOWN_KEY_INFO_WIRE_BYTES)
+}
+
+/// Returns `(byte_off, byte_len)` inside `st.raw` for keybind `index` string field `kind`.
+@budget(max_heap_allocs: 0)
+pub fn rt_keybind_text_span(st: KeybindsState, index: u32, kind: u8) -> (u64, u64) {
+    if index >= st.keybind_count || kind >= marrow.KEYBIND_TEXT_KIND_COUNT {
+        return (0u64, 0u64)
+    }
+    let sl: [u8] = st.raw.view_of()
+    let at: u64 = st.kb_spans_off + index.to_u64() * KB_SPAN_BYTES + kind.to_u64() * 8u64
+    let so: u64 = wire.get_u32_le(sl, at).to_u64()
+    let sn: u64 = wire.get_u32_le(sl, at + 4u64).to_u64()
+    (st.pool_off + so, sn)
+}
+
+/// Returns `(byte_off, byte_len)` inside `st.raw` for known key `index` string field `kind`.
+@budget(max_heap_allocs: 0)
+pub fn rt_known_key_text_span(st: KeybindsState, index: u32, kind: u8) -> (u64, u64) {
+    if index >= st.known_key_count || kind >= marrow.KNOWN_KEY_TEXT_KIND_COUNT {
+        return (0u64, 0u64)
+    }
+    let sl: [u8] = st.raw.view_of()
+    let at: u64 = st.kk_spans_off + index.to_u64() * KK_SPAN_BYTES + kind.to_u64() * 8u64
+    let so: u64 = wire.get_u32_le(sl, at).to_u64()
+    let sn: u64 = wire.get_u32_le(sl, at + 4u64).to_u64()
+    (st.pool_off + so, sn)
+}
+
+/// Validates and enqueues a `keybind_set` mutation against the mirrored `MKB1` snapshot.
+pub fn rt_keybind_enqueue_set(
+    mut st: KeybindsState,
+    id_hash: u64,
+    key_type: u8,
+    key_code: i32,
+    mod_mask: u16,
+) -> bool {
+    if st.revision == 0u64 || id_hash == 0u64 || !marrow.keybind_target_valid(key_type, key_code, mod_mask) {
+        return false
+    }
+    if st.pending.len() >= MAX_PENDING_KEYBIND_ACTIONS {
+        return false
+    }
+    let .Some(idx) = st.by_hash.lookup(id_hash) else {
+        return false
+    }
+    let rec_off: u64 = MKB1_HEADER_BYTES + idx.to_u64() * marrow.KEYBIND_INFO_WIRE_BYTES
+    let flags: u32 = wire.get_u32_le(st.raw.view_of(), rec_off + 16u64)
+    if mod_mask != 0u16 && (flags & marrow.KEYBIND_FLAG_SUPPORTS_MODS) == 0u32 {
+        return false
+    }
+    st.pending.push(PendingKeybindAction {
+        op: MKA1_OP_SET
+        key_type: key_type
+        mod_mask: mod_mask
+        key_code: key_code
+        id_hash: id_hash
+    })
+    true
+}
+
+/// Validates and enqueues a `keybind_reset` mutation against the mirrored `MKB1` snapshot.
+pub fn rt_keybind_enqueue_reset(mut st: KeybindsState, id_hash: u64) -> bool {
+    if st.revision == 0u64 || id_hash == 0u64 || st.pending.len() >= MAX_PENDING_KEYBIND_ACTIONS {
+        return false
+    }
+    if !st.by_hash.contains(id_hash) {
+        return false
+    }
+    st.pending.push(PendingKeybindAction {
+        op: MKA1_OP_RESET
+        key_type: 0u8
+        mod_mask: 0u16
+        key_code: 0i32
+        id_hash: id_hash
+    })
+    true
+}
+
+/// Enqueues a `keybind_reset_all` mutation when the catalog is initialized.
+pub fn rt_keybind_enqueue_reset_all(mut st: KeybindsState) -> bool {
+    if st.revision == 0u64 || st.pending.len() >= MAX_PENDING_KEYBIND_ACTIONS {
+        return false
+    }
+    st.pending.push(PendingKeybindAction {
+        op: MKA1_OP_RESET_ALL
+        key_type: 0u8
+        mod_mask: 0u16
+        key_code: 0i32
+        id_hash: 0u64
+    })
+    true
+}
+
+/// Enqueues a `keybind_save` request, coalescing an immediately preceding queued save.
+pub fn rt_keybind_enqueue_save(mut st: KeybindsState) -> bool {
+    let n: u64 = st.pending.len()
+    if n > 0u64 && st.pending[n - 1u64].op == MKA1_OP_SAVE {
+        return true
+    }
+    if n >= MAX_PENDING_KEYBIND_ACTIONS {
+        return false
+    }
+    st.pending.push(PendingKeybindAction {
+        op: MKA1_OP_SAVE
+        key_type: 0u8
+        mod_mask: 0u16
+        key_code: 0i32
+        id_hash: 0u64
+    })
+    true
+}
+
+/// Encodes one 24-byte `MKA1` v1 record into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn rt_encode_mka1(act: PendingKeybindAction, mut dst: [u8]) -> u64 {
+    if dst.len() < MKA1_RECORD_BYTES {
+        return 0u64
+    }
+    wire.put_u32_le(mut dst, 0u64, MKA1_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, MKA1_VERSION)
+    dst[6u64] = act.op
+    dst[7u64] = act.key_type
+    wire.put_u64_le(mut dst, 8u64, act.id_hash)
+    wire.put_i32_le(mut dst, 16u64, act.key_code)
+    wire.put_u16_le(mut dst, 20u64, act.mod_mask)
+    wire.put_u16_le(mut dst, 22u64, 0u16)
+    MKA1_RECORD_BYTES
+}
+
+/// Flushes queued `MKA1` v1 records into `marrow.keybind_action_ring` in FIFO order.
+pub fn rt_flush_pending_keybind_actions(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.keybinds.pending.len() == 0u64 {
+        return 0u64
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_KEYBIND_ACTION_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.keybinds.action_ring_cfg,
+        mut b.keybinds.action_ring_addr,
+        mut b.keybinds.action_ring_len,
+    )
+    let ring_addr: u64 = b.keybinds.action_ring_addr
+    let ring_len: u64 = b.keybinds.action_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u64
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u64
+    }
+    let rec: [u8; 24] = [0u8; 24]
+    let n: u64 = b.keybinds.pending.len()
+    let idx: u64 = 0u64
+    while idx < n {
+        let _ = rt_encode_mka1(b.keybinds.pending[idx], mut rec)
+        if !dual_ring_push(ring_addr, rec) {
+            break
+        }
+        idx += 1u64
+    }
+    if idx >= n {
+        b.keybinds.pending.clear()
+    } else if idx > 0u64 {
+        let rem: u64 = n - idx
+        let k: u64 = 0u64
+        while k < rem {
+            b.keybinds.pending[k] = b.keybinds.pending[idx + k]
+            k += 1u64
+        }
+        while b.keybinds.pending.len() > rem {
+            let _ = try { b.keybinds.pending.pop()? } catch { NotFound { .. } => PendingKeybindAction {
+                op: 0u8, key_type: 0u8, mod_mask: 0u16, key_code: 0i32, id_hash: 0u64,
+            } }
+        }
+    }
+    idx
+}
+
+priv fn rt_set_bridge_raw_events(events: [marrow.RawInputEvent]) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].keybinds.active_raw_events.clear()
+    let n: u64 = if events.len() < marrow.MAX_RAW_INPUT_EVENTS { events.len() } else { marrow.MAX_RAW_INPUT_EVENTS }
+    let i: u64 = 0u64
+    while i < n {
+        b_sl[0u64].keybinds.active_raw_events.push(events[i])
+        i += 1u64
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_clear_bridge_raw_events() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].keybinds.active_raw_events.clear()
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_raw_event_from_wire(ev: wire.EventRecord, scroll_is_f32_bits: bool) -> Option<marrow.RawInputEvent> {
+    let mods: u8 = (ev.mods & 0x0Fu16).to_u8()
+    let tmp_c: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut tmp_c, 0u64, ev.c)
+    let c_i32: i32 = wire.get_i32_le(tmp_c, 0u64)
+    if ev.kind == wire.EV_KEY {
+        let act: u8 = if ev.b == 2i32 {
+            marrow.RAW_INPUT_ACTION_REPEAT
+        } else if ev.b == 1i32 {
+            marrow.RAW_INPUT_ACTION_PRESS
+        } else {
+            marrow.RAW_INPUT_ACTION_RELEASE
+        }
+        .Some(marrow.RawInputEvent {
+            kind: marrow.RAW_INPUT_KEY
+            action: act
+            mods: mods
+            flags: 0u8
+            code: ev.a
+            native_code: c_i32
+        })
+    } else if ev.kind == wire.EV_MOUSE_BTN && ev.a >= 0i32 && ev.a < 32i32 {
+        let act: u8 = if ev.b != 0i32 { marrow.RAW_INPUT_ACTION_PRESS } else { marrow.RAW_INPUT_ACTION_RELEASE }
+        let native_btn: i32 = if c_i32 > 0i32 {
+            c_i32
+        } else if ev.a == 0i32 {
+            1i32
+        } else if ev.a == 1i32 {
+            3i32
+        } else if ev.a == 2i32 {
+            2i32
+        } else {
+            ev.a + 1i32
+        }
+        .Some(marrow.RawInputEvent {
+            kind: marrow.RAW_INPUT_MOUSE_BTN
+            action: act
+            mods: mods
+            flags: 0u8
+            code: ev.a
+            native_code: native_btn
+        })
+    } else if ev.kind == wire.EV_CHAR && ev.a > 0i32 && ev.a <= 0x10FFFFi32 {
+        .Some(marrow.RawInputEvent {
+            kind: marrow.RAW_INPUT_CHAR
+            action: 0u8
+            mods: mods
+            flags: 0u8
+            code: ev.a
+            native_code: 0i32
+        })
+    } else if ev.kind == wire.EV_SCROLL {
+        let dx_bits: i32 = if scroll_is_f32_bits {
+            ev.a
+        } else {
+            let t: [u8; 4] = [0u8; 4]
+            wire.put_f32_le(mut t, 0u64, ev.a.to_f32())
+            wire.get_i32_le(t, 0u64)
+        }
+        let dy_bits: i32 = if scroll_is_f32_bits {
+            ev.b
+        } else {
+            let t: [u8; 4] = [0u8; 4]
+            wire.put_f32_le(mut t, 0u64, ev.b.to_f32())
+            wire.get_i32_le(t, 0u64)
+        }
+        .Some(marrow.RawInputEvent {
+            kind: marrow.RAW_INPUT_SCROLL
+            action: 0u8
+            mods: mods
+            flags: 0u8
+            code: dx_bits
+            native_code: dy_bits
+        })
+    } else {
+        .None
+    }
+}

@@ -1872,6 +1872,225 @@ pub layer BmodInputLayer(ctx: VtableCallCtx): Input needs { VtableInvoker } {
         }
         decode_screen_mouse_event(out[1u64..41u64])
     }
+    fn keybind_down(id_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBIND_DOWN, req)
+    }
+    fn keybind_just_pressed(id_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBIND_JUST_PRESSED, req)
+    }
+    fn keybinds_revision() -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return 0u64
+        }
+        let empty: [u8; 0] = []
+        bmod_call_u64(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBINDS_REVISION, empty)
+    }
+    fn keybind_count() -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return 0u32
+        }
+        let empty: [u8; 0] = []
+        bmod_call_u32(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBIND_COUNT, empty)
+    }
+    fn keybinds(start: u32, mut out: [KeybindInfo]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) || out.len() == 0u64 {
+            return 0u32
+        }
+        bmod_call_keybinds_chunked(ctx, start, mut out)
+    }
+    fn keybind_text(index: u32, kind: u8, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) || kind >= KEYBIND_TEXT_KIND_COUNT {
+            return 0u32
+        }
+        bmod_call_indexed_text(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBIND_TEXT, index, kind, mut out)
+    }
+    fn known_key_count() -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return 0u32
+        }
+        let empty: [u8; 0] = []
+        bmod_call_u32(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KNOWN_KEY_COUNT, empty)
+    }
+    fn known_keys(start: u32, mut out: [KnownKeyInfo]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) || out.len() == 0u64 {
+            return 0u32
+        }
+        bmod_call_known_keys_chunked(ctx, start, mut out)
+    }
+    fn known_key_text(index: u32, kind: u8, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) || kind >= KNOWN_KEY_TEXT_KIND_COUNT {
+            return 0u32
+        }
+        bmod_call_indexed_text(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KNOWN_KEY_TEXT, index, kind, mut out)
+    }
+    fn raw_event() -> Option<RawInputEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) {
+            return .None
+        }
+        let out: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_RAW_EVENT, "", mut out) else {
+            return .None
+        }
+        if n < 17u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_raw_input_event(out[1u64..17u64])
+    }
+    fn raw_events(mut out: [RawInputEvent]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT) || out.len() == 0u64 {
+            return 0u32
+        }
+        let want: u64 = if out.len() < MAX_RAW_INPUT_EVENTS { out.len() } else { MAX_RAW_INPUT_EVENTS }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, want.to_u32())
+        let need: u64 = 4u64 + want * RAW_INPUT_EVENT_WIRE_BYTES
+        let resp: [u8; 1028] = [0u8; 1028]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_RAW_EVENTS, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        if n < 4u64 {
+            return 0u32
+        }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt > want || cnt > (n - 4u64) / RAW_INPUT_EVENT_WIRE_BYTES {
+            return 0u32
+        }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * RAW_INPUT_EVENT_WIRE_BYTES
+            let .Some(ev) = decode_raw_input_event(resp[off..(off + RAW_INPUT_EVENT_WIRE_BYTES)]) else {
+                return i.to_u32()
+            }
+            out[i] = ev
+            i += 1u64
+        }
+        cnt.to_u32()
+    }
+}
+
+priv const BMOD_KEYBINDS_CHUNK: u64 = 64u64
+priv const BMOD_KNOWN_KEYS_CHUNK: u64 = 128u64
+
+priv fn bmod_call_keybinds_chunked(
+    ctx: VtableCallCtx,
+    start: u32,
+    mut out: [KeybindInfo],
+) -> u32 needs { VtableInvoker } {
+    let req: [u8; 8] = [0u8; 8]
+    let resp: [u8; 3076] = [0u8; 3076]
+    let written: u64 = 0u64
+    let u32_end: u64 = 0x1_0000_0000u64
+    while written < out.len() {
+        let cur_start: u64 = start.to_u64() + written
+        if cur_start >= u32_end { break }
+        let rem: u64 = out.len() - written
+        let id_rem: u64 = u32_end - cur_start
+        let cap0: u64 = if rem < BMOD_KEYBINDS_CHUNK { rem } else { BMOD_KEYBINDS_CHUNK }
+        let want: u64 = if cap0 < id_rem { cap0 } else { id_rem }
+        wire.put_u32_le(mut req, 0u64, cur_start.to_u32())
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let need: u64 = 4u64 + want * KEYBIND_INFO_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KEYBINDS, req, mut resp[0u64..need]) else {
+            break
+        }
+        if n < 4u64 { break }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt == 0u64 || cnt > want || cnt > (n - 4u64) / KEYBIND_INFO_WIRE_BYTES { break }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * KEYBIND_INFO_WIRE_BYTES
+            let .Some(info) = decode_keybind_info(resp[off..(off + KEYBIND_INFO_WIRE_BYTES)]) else {
+                return (written + i).to_u32()
+            }
+            out[written + i] = info
+            i += 1u64
+        }
+        written += cnt
+        if cnt < want { break }
+    }
+    written.to_u32()
+}
+
+priv fn bmod_call_known_keys_chunked(
+    ctx: VtableCallCtx,
+    start: u32,
+    mut out: [KnownKeyInfo],
+) -> u32 needs { VtableInvoker } {
+    let req: [u8; 8] = [0u8; 8]
+    let resp: [u8; 2052] = [0u8; 2052]
+    let written: u64 = 0u64
+    let u32_end: u64 = 0x1_0000_0000u64
+    while written < out.len() {
+        let cur_start: u64 = start.to_u64() + written
+        if cur_start >= u32_end { break }
+        let rem: u64 = out.len() - written
+        let id_rem: u64 = u32_end - cur_start
+        let cap0: u64 = if rem < BMOD_KNOWN_KEYS_CHUNK { rem } else { BMOD_KNOWN_KEYS_CHUNK }
+        let want: u64 = if cap0 < id_rem { cap0 } else { id_rem }
+        wire.put_u32_le(mut req, 0u64, cur_start.to_u32())
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let need: u64 = 4u64 + want * KNOWN_KEY_INFO_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_INPUT, OP_INPUT_KNOWN_KEYS, req, mut resp[0u64..need]) else {
+            break
+        }
+        if n < 4u64 { break }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt == 0u64 || cnt > want || cnt > (n - 4u64) / KNOWN_KEY_INFO_WIRE_BYTES { break }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * KNOWN_KEY_INFO_WIRE_BYTES
+            let .Some(info) = decode_known_key_info(resp[off..(off + KNOWN_KEY_INFO_WIRE_BYTES)]) else {
+                return (written + i).to_u32()
+            }
+            out[written + i] = info
+            i += 1u64
+        }
+        written += cnt
+        if cnt < want { break }
+    }
+    written.to_u32()
+}
+
+priv fn bmod_call_indexed_text(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    index: u32,
+    kind: u8,
+    mut out: [u8],
+) -> u32 needs { VtableInvoker } {
+    let hard: u64 = KEYBIND_TEXT_MAX_BYTES.to_u64()
+    let capped: u64 = if out.len() < hard { out.len() } else { hard }
+    let max_bytes: u64 = bmod_clamp_items(capped, 8u64, 1u64)
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut req, 0u64, index)
+    req[4u64] = kind
+    wire.put_u32_le(mut req, 8u64, max_bytes.to_u32())
+    let need: u64 = 8u64 + max_bytes
+    let resp: [u8; 1032] = [0u8; 1032]
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else {
+        return 0u32
+    }
+    if n < 8u64 {
+        return 0u32
+    }
+    let total: u32 = wire.get_u32_le(resp, 0u64)
+    let copied: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+    if copied > n - 8u64 {
+        return 0u32
+    }
+    let _w: u64 = copy_bytes_into(resp[8u64..(8u64 + copied)], mut out)
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -2959,6 +3178,58 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         bmod_wr_item_view(mut w, carried)
         let req: Vec<u8> = w.into_vec()
         bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_SET_SCREEN_MENU_META, req.view_of())
+    }
+    fn text_edit_cursor(id: str) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0u32
+        }
+        let id_b: [u8] = id
+        if id_b.len() > 0xFFFF_FFFFu64 {
+            return 0u32
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(4u64 + id_b.len())
+        w.push_u32_le(id_b.len().to_u32())
+        w.push_bytes(id_b)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_u32(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_CURSOR, req.view_of())
+    }
+    fn text_edit_set_cursor(id: str, byte_offset: u32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return
+        }
+        let id_b: [u8] = id
+        if id_b.len() > 0xFFFF_FFFFu64 {
+            return
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + id_b.len())
+        w.push_u32_le(id_b.len().to_u32())
+        w.push_bytes(id_b)
+        w.push_u32_le(byte_offset)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_SET_CURSOR, req.view_of())
+    }
+    fn text_edit_set_spans(id: str, spans: [TextStyleSpan]) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return
+        }
+        let id_b: [u8] = id
+        if id_b.len() > 4096u64 {
+            return
+        }
+        let n: u64 = if spans.len() < MAX_TEXT_STYLE_SPANS { spans.len() } else { MAX_TEXT_STYLE_SPANS }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + id_b.len() + n * TEXT_STYLE_SPAN_WIRE_BYTES)
+        w.push_u32_le(id_b.len().to_u32())
+        w.push_bytes(id_b)
+        w.push_u32_le(n.to_u32())
+        let tmp: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < n {
+            let _ = encode_text_style_span(spans[i], mut tmp)
+            w.push_bytes(tmp)
+            i += 1u64
+        }
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_SET_SPANS, req.view_of())
     }
     fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
@@ -7266,6 +7537,43 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
             return false
         }
         bmod_call_bool_str(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_BOOK_DONE, title)
+    }
+    fn keybind_set(id_hash: u64, key_type: u8, key_code: i32, mod_mask: u16) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        if id_hash == 0u64 || !keybind_target_valid(key_type, key_code, mod_mask) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, id_hash)
+        wire.put_i32_le(mut req, 8u64, key_code)
+        wire.put_u16_le(mut req, 12u64, mod_mask)
+        req[14u64] = key_type
+        req[15u64] = 0u8
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_KEYBIND_SET, req)
+    }
+    fn keybind_reset(id_hash: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) || id_hash == 0u64 {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_KEYBIND_RESET, req)
+    }
+    fn keybind_reset_all() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let empty: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_KEYBIND_RESET_ALL, empty)
+    }
+    fn keybind_save() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let empty: [u8; 0] = []
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_KEYBIND_SAVE, empty)
     }
 }
 

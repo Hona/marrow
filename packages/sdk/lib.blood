@@ -705,6 +705,10 @@ pub const KEY_LEFT: u32 = 263u32
 pub const KEY_DOWN: u32 = 264u32
 /// GLFW-compatible key code for the Up Arrow key (`265`).
 pub const KEY_UP: u32 = 265u32
+/// GLFW key code for Page Up (`266`).
+pub const KEY_PAGE_UP: u32 = 266u32
+/// GLFW key code for Page Down (`267`).
+pub const KEY_PAGE_DOWN: u32 = 267u32
 /// GLFW-compatible key code for the `F1` function key (`290`).
 pub const KEY_F1: u32 = 290u32
 /// GLFW-compatible key code for the `F6` function key (`295`).

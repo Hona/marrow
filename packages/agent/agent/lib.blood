@@ -157,8 +157,8 @@ priv const MAX_PATH_STR_BYTES: u64 = 4096u64
 /// Maximum accepted horizontal or vertical coordinate for `POST /act` mouse events.
 priv const MAX_MOUSE_COORD: f64 = 16384.0f64
 
-/// Maximum accepted mouse button index (`0` = left, `1` = right, `2` = middle).
-priv const MAX_MOUSE_BUTTON: u64 = 2u64
+/// Maximum accepted mouse button index (`0` = left, `1` = right, `2` = middle, `3..=7` = Mouse 4..8).
+priv const MAX_MOUSE_BUTTON: u64 = 7u64
 
 /// Internal action tag requesting a paired down-then-up tap for `key` or coordinate `click`.
 priv const INPUT_ACTION_TAP: u8 = 3u8

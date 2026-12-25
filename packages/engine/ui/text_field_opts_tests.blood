@@ -1,0 +1,64 @@
+namespace ui
+
+// Tests for `EDIT_FLAG_SELECT_ALL_ON_FOCUS`, `EDIT_FLAG_READ_ONLY`, `EDIT_FLAG_NO_HISTORY`,
+// `EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT`, `text_field_set_cursor` persistence, and `text_field_set_spans`.
+
+test "text_field_opts_flags_cursor_and_spans" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 160.0f32, h: 18.0f32 }
+
+    // 1. SELECT_ALL_ON_FOCUS selects the entire buffer when clicked to focus.
+    text_field_set_text(mut ctx, "search", "name:jump")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 15.0f32, true, true, 0.0f32)
+    let ev1: TextFieldEvent = draw_text_field_flags(mut ctx, "search", r, "Search", 64u32, false, marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS)
+    assert ev1.focused
+    assert ev1.selection == (0u64, 9u64)
+
+    // 2. NO_HISTORY + KEEP_FOCUS_ON_SUBMIT keeps focus on Enter and does not record/browse history.
+    text_field_push_history(mut ctx, "search", "older")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 15.0f32, false, false, 0.0f32)
+    ctx.key_queue[0u64] = input.KEY_ENTER
+    ctx.key_count = 1u8
+    let opts: u8 = marrow.EDIT_FLAG_NO_HISTORY | marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT
+    let ev2: TextFieldEvent = draw_text_field_flags(mut ctx, "search", r, "Search", 64u32, false, opts)
+    assert ev2.submitted
+    assert ev2.focused
+    assert ev2.text == "name:jump"
+
+    // Up arrow with NO_HISTORY leaves text untouched and keeps KEY_UP unconsumed.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 15.0f32, false, false, 0.0f32)
+    ctx.key_queue[0u64] = input.KEY_UP
+    ctx.key_count = 1u8
+    let ev3: TextFieldEvent = draw_text_field_flags(mut ctx, "search", r, "Search", 64u32, false, opts)
+    assert ev3.text == "name:jump"
+    assert !ev3.changed
+    assert ctx.key_count == 1u8 && ctx.key_queue[0u64] == input.KEY_UP
+
+    // 3. text_field_set_cursor survives same-frame text_field_set_text and clamps UTF-8.
+    text_field_set_cursor(mut ctx, "search", 9u64)
+    text_field_set_text(mut ctx, "search", "category: name:jump")
+    text_field_set_spans(mut ctx, "search", [
+        marrow.TextStyleSpan { start: 0u32, end: 9u32, rgba: 0x669B_BCFFu32, flags: marrow.TEXT_SPAN_FLAG_BOLD },
+        marrow.TextStyleSpan { start: 10u32, end: 99u32, rgba: 0xFF00_00FFu32, flags: marrow.TEXT_SPAN_FLAG_UNDERLINE },
+    ])
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 15.0f32, false, false, 0.0f32)
+    let ev4: TextFieldEvent = draw_text_field_flags(mut ctx, "search", r, "Search", 64u32, false, opts)
+    assert ev4.cursor == 9u64
+    assert text_field_cursor(ctx, "search") == 9u64
+    assemble_layers(mut ctx)
+    assert ctx.inst_count > 0u32
+
+    // 4. READ_ONLY draws quads, rejects typed chars and right-click clear.
+    text_field_set_text(mut ctx, "ro", "locked")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 15.0f32, true, true, 0.0f32)
+    ctx.mouse_right_clicked = true
+    ctx.char_queue[0u64] = 120u32
+    ctx.char_count = 1u16
+    let ev5: TextFieldEvent = draw_text_field_flags(mut ctx, "ro", r, "", 64u32, false, marrow.EDIT_FLAG_READ_ONLY)
+    assemble_layers(mut ctx)
+    assert ev5.text == "locked"
+    assert !ev5.changed
+    assert !ev5.cleared
+    assert !ev5.submitted
+    assert ctx.inst_count > 2u32
+}
