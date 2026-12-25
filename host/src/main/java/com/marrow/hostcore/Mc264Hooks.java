@@ -45,6 +45,7 @@ public final class Mc264Hooks {
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
     public static final String PACK_SYNC_CLIENT = "com/marrow/mc264/Mc264PackSyncClient";
+    public static final String CLIENT_COMMANDS = "com/marrow/mc264/Mc264ClientCommands";
     public static final String IFACE_REGISTRY_RESET = "com/marrow/bridge/MarrowRegistryReset";
     public static final String IFACE_ID_MAPPER_RESET = "com/marrow/bridge/MarrowIdMapperReset";
     public static final String IFACE_LIST_RESET = "com/marrow/bridge/MarrowListReset";
@@ -132,6 +133,7 @@ public final class Mc264Hooks {
     public static final String CLS_MULTI_PLAYER_GAME_MODE = "net/minecraft/client/multiplayer/MultiPlayerGameMode";
     public static final String CLS_LOOT_TABLE = "net/minecraft/world/level/storage/loot/LootTable";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
+    public static final String CLS_SUGGESTION_BOX = "net/minecraft/commands/SuggestionBox";
     public static final String CLS_ENTITY = "net/minecraft/world/entity/Entity";
     public static final String CLS_SERVER_ENTITY_CALLBACKS =
         "net/minecraft/server/level/ServerLevel$EntityCallbacks";
@@ -1690,6 +1692,20 @@ public final class Mc264Hooks {
             Hook.head("extractDeferredElements", "()V",
                 TOOLTIP_BRIDGE, "onBeforeExtractDeferredElements", DESC_TOAST_EXTRACT,
                 Arg.THIS)
+        )),
+        // Inject client-side /mod and /marrow tab-completion nodes into SuggestionBox.fromPacket
+        // (never fromFullTree) right after CommandDispatcher.<init>(RootCommandNode).
+        Map.entry(CLS_SUGGESTION_BOX, List.of(
+            Hook.afterInvoke(
+                "fromPacket",
+                "(Lnet/minecraft/network/protocol/game/ClientboundCommandsPacket;)Lnet/minecraft/commands/SuggestionBox;",
+                InvokeMatch.first(
+                    "com/mojang/brigadier/CommandDispatcher",
+                    "<init>",
+                    "(Lcom/mojang/brigadier/tree/RootCommandNode;)V"),
+                CLIENT_COMMANDS,
+                "onSuggestionBoxDispatcher",
+                "(Lcom/mojang/brigadier/CommandDispatcher;)Lcom/mojang/brigadier/CommandDispatcher;")
         ))
     );
 

@@ -7274,6 +7274,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 frame.putFloat(HostAbi.HF_OUT_MOVE_STEP_H, 0.0f);
             }
         }
+        if (ad.runtime.shouldPollClientModQueues()) {
+            Mc264PackLoadHost.onClientTick(ad, mc);
+            Mc264ClientCommands.drainClientNotices(mc, ad.runtime);
+        }
         if (ad.runtime.isAgentEnabled()) {
             Mc264AgentDriver.flush(mc, ad.runtime);
             if (ad.runtime.isInitialized()) {
@@ -12075,6 +12079,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return false;
         }
         Minecraft mc = ad.client;
+        if (!ad.runtime.isDedicatedServer() && Mc264ClientCommands.handleClientSendCommand(ad, mc, command)) {
+            return true;
+        }
         boolean onClientThread = mc != null && (mc.getRunningThread() == null
             || Thread.currentThread() == mc.getRunningThread());
         boolean hookActive = !ad.runtime.isDedicatedServer()
@@ -12121,6 +12128,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || command == null) {
             return false;
         }
+        if (Mc264ServerCommands.handleServerCommand(ad.runtime, source, command)) {
+            return true;
+        }
         if (source != null && ad.serverWorldLoaded && ad.runtime.isInitialized()
             && ad.runtime.isPortMirrorActive()
             && (ad.runtime.activeHooksMask() & HostAbi.HOOK_COMMAND_EXEC) != 0L) {
@@ -12137,7 +12147,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return ad.runtime.dispatchCommandExec(entity != null ? entity.getId() : 0L, permissionLevel(source), command);
     }
 
-    private static int permissionLevel(CommandSourceStack source) {
+    static int permissionLevel(CommandSourceStack source) {
         if (source == null) {
             return 0;
         }

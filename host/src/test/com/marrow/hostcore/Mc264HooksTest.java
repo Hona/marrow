@@ -6487,13 +6487,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 51, "expected 51 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 104,
-            "expected 104 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 105,
+            "expected 105 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 105,
-            "expected 105 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 106,
+            "expected 106 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 106, "expected 106 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 107, "expected 107 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6524,6 +6524,17 @@ public final class Mc264HooksTest {
             "client targets ClientConfigurationPacketListenerImpl");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CONFIG_NET, true),
             "dedicated server skips ClientConfigurationPacketListenerImpl");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SUGGESTION_BOX, false), "client targets SuggestionBox");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SUGGESTION_BOX, true), "dedicated server skips SuggestionBox");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SUGGESTION_BOX, false).stream().anyMatch(hook ->
+            hook.methodName().equals("fromPacket")
+                && hook.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && hook.targetOwner().equals(Mc264Hooks.CLIENT_COMMANDS)
+                && hook.targetName().equals("onSuggestionBoxDispatcher")),
+            "client hooks SuggestionBox.fromPacket afterInvoke");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SUGGESTION_BOX, false).stream().noneMatch(hook ->
+            hook.methodName().equals("fromFullTree")),
+            "client does not hook SuggestionBox.fromFullTree");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),

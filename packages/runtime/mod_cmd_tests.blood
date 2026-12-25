@@ -1,0 +1,245 @@
+namespace runtime
+
+priv fn mct_pop_notice() -> Option<(u8, str)> needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(QUERY_CLIENT_NOTICE, 0u64, 0u64, 0u64)
+    if need <= 0i64 {
+        return .None
+    }
+    let n: u64 = need.to_u64()
+    // Short probe must not pop.
+    let short_addr: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(short_addr)
+    if n > 1u64 {
+        assert rt_query(QUERY_CLIENT_NOTICE, 0u64, short_addr, n - 1u64) == need
+    }
+    let got: i64 = rt_query(QUERY_CLIENT_NOTICE, 0u64, short_addr, n)
+    assert got == need
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(short_addr, mut buf.view_of_mut())
+    let lvl: u8 = buf[0u64]
+    let text: str = std.text.from_utf8_lossy(buf.view_of()[1u64..n])
+    .Some((lvl, move text))
+}
+
+priv fn mct_drain_notices() -> Vec<(u8, str)> needs { sys.SysC, RtC } {
+    let out: Vec<(u8, str)> = Vec.new<(u8, str)>()
+    loop {
+        let .Some(item) = mct_pop_notice() else { break }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn mct_pop_pack_load() -> Option<str> needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64)
+    if need <= 0i64 {
+        return .None
+    }
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(addr)
+    // Short probe must not pop/claim.
+    assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, addr, n - 1u64) == need
+    let got: i64 = rt_query(QUERY_AGENT_PACK_LOAD, 0u64, addr, n)
+    assert got == need
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+test "mod_cmd_read_only_remote_and_deferred_workbench_open" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        // dev_mode = 0, remote session = 1.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=0;auto_confirm=0") == CTL_OK
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+
+        // Bare /mod schedules 1-tick deferred 0xFF01 open even on remote server.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "") == CTL_OK
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].pending_builtin_screen == SCREEN_WORKBENCH
+            assert !c_sl[0u64].agent.dev_mode
+            assert c_sl[0u64].agent.remote_session
+            assert !c_sl[0u64].agent.local_singleplayer
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // /mod list and /mod status work read-only and emit Q30 notices.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "status") == CTL_OK
+        let ns: Vec<(u8, str)> = mct_drain_notices()
+        assert ns.len() == 2u64
+        assert ns[0u64].1.contains("No mods loaded")
+        assert ns[1u64].1.contains("remote (read-only)")
+
+        // All mutating subcommands are denied (-3).
+        let muts: Vec<str> = [
+            "allow",
+            "new add a hook",
+            "edit grapple faster",
+            "reload grapple",
+            "load revs/grapple/r1.clot",
+            "rollback grapple",
+            "unload grapple",
+            "enable grapple",
+            "disable grapple",
+            "cancel",
+        ]
+        let i: u64 = 0u64
+        while i < muts.len() {
+            assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", muts[i]) == CTL_ERR_DENIED
+            i += 1u64
+        }
+        let _err_ns: Vec<(u8, str)> = mct_drain_notices()
+        assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64) == 0i64
+    }
+}
+
+test "mod_cmd_local_dev_jobs_q29_q30_and_agent_result" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-modcmd-rt-")?
+        let dir: str = td.path().clone()
+        defer {
+            let _ = try { td.close()? } catch { std.sys.IoError { .. } => () }
+        }
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=1;auto_confirm=0") == CTL_OK
+        assert test_set_cfg(0u64, "game_dir", dir) == 0i32
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+        assert rt_init(f_addr, 0u64) == 0i32
+
+        // Even with dev=1, remote and LAN-published (local_sp=0) reject mutations.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "allow") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=0") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "allow") == CTL_ERR_DENIED
+        let _d0: Vec<(u8, str)> = mct_drain_notices()
+
+        // Enter local unpublished singleplayer.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+
+        // Embedded CR/LF control chars are rejected in single-line /mod commands.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list\nallow") == CTL_ERR_INVALID
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "list\rallow") == CTL_ERR_INVALID
+
+        // /mod new requires /mod allow when auto_confirm=0.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "new add a grapple") == CTL_ERR_DENIED
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "allow") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "new add a grapple") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "edit grapple blue beam") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "cancel 1") == CTL_OK
+        let _d1: Vec<(u8, str)> = mct_drain_notices()
+
+        // /mod load with traversal rejected; valid staged .clot queued on Q29.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "load ../escape.clot") == CTL_ERR_DENIED
+        let rev_dir: str = path_join(dir, ".marrow/dev/revs/grapple")
+        std.sys.Fs.make_dir_all(rev_dir)?
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _midx: u32 = pack.ClotBuilder.add_mod(mut cb, "grapple", "0.1.0", 2u8, 0u64, 0u64)
+        let dummy_asset: [u8] = "{}"
+        pack.ClotBuilder.add_asset(mut cb, "assets/grapple/lang/en_us.json", dummy_asset)
+        pack.ClotBuilder.add_asset(mut cb, "data/grapple/recipe/hook.json", dummy_asset)
+        let dummy_mcnt: [u8] = "MCNT-PROBE"
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_CONTENT_DEFS, 1u32, dummy_mcnt)
+        let clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        std.sys.Fs.write_atomic(path_join(rev_dir, "r1.clot"), clot_bytes.view_of())?
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "load revs/grapple/r1.clot") == CTL_OK
+        let _d2: Vec<(u8, str)> = mct_drain_notices()
+
+        let .Some(q29) = mct_pop_pack_load() else {
+            assert false
+            return
+        }
+        assert q29.contains("\"req_id\":1")
+        assert q29.contains("\"op\":\"load\"")
+        assert q29.contains("\"rel_path\":\"revs/grapple/r1.clot\"")
+        assert q29.contains("\"mod_id\":\"grapple\"")
+        assert q29.contains("\"has_mcnt\":true")
+        assert q29.contains("\"has_assets\":true")
+        assert q29.contains("\"has_data\":true")
+        assert rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64) == 0i64
+
+        // Host reports agent_result -> command-initiated notice pushed to Q30.
+        assert sp_call_c_set_config(
+            0u64,
+            "marrow.ctl.pack.agent_result",
+            "{\"req_id\":1,\"ok\":true,\"status_code\":200,\"slot\":0,\"clot_slot\":1,\"mod_id\":\"grapple\",\"rev\":1,\"state_bytes\":0,\"needs_restart\":false,\"retained_ids\":[]}",
+        ) == CTL_OK
+        let ns_ok: Vec<(u8, str)> = mct_drain_notices()
+        assert ns_ok.len() == 1u64
+        assert ns_ok[0u64].0 == CLIENT_NOTICE_OK
+        assert ns_ok[0u64].1.contains("Loaded grapple r1")
+
+        // /mod rollback and /mod unload also route through Q29 (for VirtualPackV2 unmount-before-close).
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "rollback grapple 1") == CTL_OK
+        let .Some(q_rb) = mct_pop_pack_load() else {
+            assert false
+            return
+        }
+        assert q_rb.contains("\"op\":\"rollback\"")
+        assert q_rb.contains("\"rev\":1")
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{\"req_id\":2,\"ok\":true,\"status_code\":200,\"slot\":0,\"clot_slot\":2,\"mod_id\":\"grapple\",\"rev\":1}") == CTL_OK
+
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "unload grapple") == CTL_OK
+        let .Some(q_ul) = mct_pop_pack_load() else {
+            assert false
+            return
+        }
+        assert q_ul.contains("\"op\":\"unload\"")
+        assert sp_call_c_set_config(0u64, "marrow.ctl.pack.agent_result", "{\"req_id\":3,\"ok\":true,\"status_code\":200,\"mod_id\":\"grapple\",\"kept_mcnt\":true,\"retained_ids\":[\"grapple:hook\"]}") == CTL_OK
+        let _d3: Vec<(u8, str)> = mct_drain_notices()
+
+        // rt_poll_ext drains parked /xray and /timeline clients (with dummy client_id; IPC returns <=0 safely when offline).
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].pending_xray.push(-1i32)
+            c_sl[0u64].agent.wb_ext[0u64].pending_timeline.push(-1i32)
+            rt_poll_ext(mut c_sl[0u64], f_addr)
+            assert !agent.has_pending_xray(c_sl[0u64].agent)
+            assert !agent.has_pending_timeline(c_sl[0u64].agent)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK also fails closed.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].host_svc_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert sp_call_c_set_config(0u64, "marrow.ctl.mod.cmd", "unload grapple") == CTL_ERR_DENIED
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].host_svc_caps_mask = abi_vtable.SVC_ALL_MASK
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+    }
+}

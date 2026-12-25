@@ -1184,6 +1184,72 @@ public final class HostCoreRuntime {
     public static final String CTL_DEV_FLAGS = "marrow.ctl.dev_flags";
     /** Live session-kind control key ({@code "local_sp=0|1;remote=0|1"}). */
     public static final String CTL_SESSION_STATE = "marrow.ctl.session_state";
+    /** Client-only {@code /mod} command router control key. */
+    public static final String CTL_MOD_CMD = "marrow.ctl.mod.cmd";
+    /** Mod quarantine toggle control key ({@code "set:<mod_id>"} or {@code "clear:<mod_id>"}). */
+    public static final String CTL_MOD_QUARANTINE = "marrow.ctl.mod.quarantine";
+    /** Built-in {@code MarrowScreen} open/close control key ({@code "0xFF01"}, {@code "0xFF02"}, {@code "close"}). */
+    public static final String CTL_UI_OPEN_BUILTIN = "marrow.ctl.ui.open_builtin";
+    /** Single-mod {@code .clot} staging control key (returns staged {@code clot_slot >= 0}). */
+    public static final String CTL_PACK_STAGE_SINGLE = "marrow.ctl.pack.stage_single";
+    /** Single-mod {@code .clot} commit control key (returns mod {@code base_slot >= 0}). */
+    public static final String CTL_PACK_COMMIT_SINGLE = "marrow.ctl.pack.commit_single";
+    /** Single-mod {@code .clot} staging abort control key (payload: decimal {@code clot_slot}). */
+    public static final String CTL_PACK_ABORT_SINGLE = "marrow.ctl.pack.abort_single";
+    /** Single-mod {@code .clot} rollback control key (returns restored {@code rev >= 0}). */
+    public static final String CTL_PACK_ROLLBACK_SINGLE = "marrow.ctl.pack.rollback_single";
+    /** Single-mod {@code .clot} unload control key. */
+    public static final String CTL_PACK_UNLOAD_SINGLE = "marrow.ctl.pack.unload_single";
+    /** Host completion callback for parked {@link #QUERY_AGENT_PACK_LOAD} requests. */
+    public static final String CTL_PACK_AGENT_RESULT = "marrow.ctl.pack.agent_result";
+    /** Server-side local {@code config/<mod>.bcfg} reload control key. */
+    public static final String CTL_CFG_RELOAD_LOCAL = "marrow.ctl.cfg.reload_local";
+    /** Timeline snapshot capture control key. */
+    public static final String CTL_SIM_SNAPSHOT = "marrow.ctl.sim.snapshot";
+    /** Timeline snapshot restore control key. */
+    public static final String CTL_SIM_RESTORE = "marrow.ctl.sim.restore";
+    /** Timeline synchronous forecast control key. */
+    public static final String CTL_SIM_RUN_FORECAST = "marrow.ctl.sim.run_forecast";
+    /** Timeline time-sliced fast-forward start control key. */
+    public static final String CTL_SIM_START_FF = "marrow.ctl.sim.start_ff";
+    /** Timeline fast-forward cancel control key. */
+    public static final String CTL_SIM_CANCEL_FF = "marrow.ctl.sim.cancel_ff";
+    /** Timeline offline catch-up skip control key. */
+    public static final String CTL_SIM_SKIP_CATCHUP = "marrow.ctl.sim.skip_catchup";
+    /** Client notice severity byte: informational. */
+    public static final int CLIENT_NOTICE_INFO = 0;
+    /** Client notice severity byte: warning. */
+    public static final int CLIENT_NOTICE_WARN = 1;
+    /** Client notice severity byte: error. */
+    public static final int CLIENT_NOTICE_ERROR = 2;
+    /** Client notice severity byte: success. */
+    public static final int CLIENT_NOTICE_OK = 3;
+    /** Maximum byte length of one {@link #QUERY_CLIENT_NOTICE} record (including 1-byte severity prefix). */
+    public static final int MAX_CLIENT_NOTICE_BYTES = 1024;
+    /** Maximum byte length of one {@link #QUERY_AGENT_PACK_LOAD} UTF-8 JSON payload. */
+    public static final int MAX_AGENT_PACK_LOAD_BYTES = 65_536;
+    /** Maximum byte size accepted for a live-loaded dev {@code .clot} file (256 MiB). */
+    public static final long MAX_DEV_CLOT_FILE_BYTES = 256L * 1024L * 1024L;
+    /** Native pack-swap return code indicating a capability/policy rejection. */
+    public static final int PACK_SWAP_ERR_POLICY = -12;
+    /** Native pack-swap return code indicating a missing mod or revision. */
+    public static final int PACK_SWAP_ERR_NOT_FOUND = -14;
+
+    /** Severity-tagged local client system-chat notice claimed from {@link #QUERY_CLIENT_NOTICE}. */
+    public record ClientNotice(int level, String text) {
+        public ClientNotice {
+            text = text == null ? "" : text;
+        }
+    }
+
+    /** Lightweight section-presence summary for a single {@code .clot} file or mounted slot. */
+    public record ClotSlotProbe(boolean mounted, boolean hasAssets, boolean hasData, boolean hasMcnt, String modId) {
+        public static final ClotSlotProbe EMPTY = new ClotSlotProbe(false, false, false, false, "");
+
+        public ClotSlotProbe {
+            modId = modId == null ? "" : modId;
+        }
+    }
     /** Maximum byte length accepted for one {@code marrow.ctl.*} payload (1 MiB, mirrors {@code MAX_ABI_STR_BYTES}). */
     public static final int MAX_CONTROL_BYTES = 1024 * 1024;
     /** System property pointing at an explicit absolute {@code marrow} CLI binary path. */
@@ -1515,6 +1581,7 @@ public final class HostCoreRuntime {
     private volatile boolean warnedSessionStateUnsupported;
     private volatile int mountedClotCount;
     private volatile int discoveredClotCount;
+    private volatile boolean appendModeDirty;
     private volatile Msh2ShapeReader shapeReader;
     private volatile long requiredPackHash;
     private volatile McntDefs.BlockDef[] blockDefs = new McntDefs.BlockDef[0];
@@ -4512,6 +4579,495 @@ public final class HostCoreRuntime {
         }
     }
 
+    private void recomputeMountedClotCountLocked() {
+        int count = 0;
+        for (int i = 0; i < MAX_CLOT_SLOTS; i++) {
+            if (mountedClots[i] != null || virtualPack.isSlotMounted(i)) {
+                count++;
+            }
+        }
+        mountedClotCount = count;
+    }
+
+    /** Returns the recorded {@code .clot} path for {@code slot}, or {@code null} when unknown/unmounted. */
+    public synchronized Path mountedClotPath(int slot) {
+        if (slot < 0 || slot >= MAX_CLOT_SLOTS) {
+            return null;
+        }
+        return mountedClots[slot];
+    }
+
+    /**
+     * Unmounts a single {@link VirtualPackV2} slot, closing any scoped off-heap
+     * {@link #QUERY_CLOT_SLOT_SPANS} view before native code calls {@code msys_mmap_close}.
+     * Returns the previously recorded {@code .clot} path (may be {@code null}) so callers can
+     * re-mount the slot if a subsequent native swap fails and leaves the old slot alive.
+     */
+    public synchronized Path unmountVirtualPackSlot(int slot) {
+        if (slot < 0 || slot >= MAX_CLOT_SLOTS) {
+            throw new IllegalArgumentException("Clot slot out of range 0..255: " + slot);
+        }
+        Path prev = mountedClots[slot];
+        virtualPack.unmountSlot(slot);
+        mountedClots[slot] = null;
+        recomputeMountedClotCountLocked();
+        return prev;
+    }
+
+    /**
+     * Mounts (or re-mounts) a single {@code .clot} slot into {@link VirtualPackV2}, preferring a
+     * zero-copy {@link NativeBackend#openClotSlotView(int)} span view when the backend is bound
+     * and falling back to {@code clotPath} only when the backend does not expose native spans.
+     *
+     * <p>Probes {@code assets/}, {@code data/}, and {@code MCNT} presence from the same opened
+     * view so callers never open two concurrent views on one slot.
+     */
+    public synchronized ClotSlotProbe mountSingleVirtualPackSlot(int slot, Path clotPath) {
+        if (slot < 0 || slot >= MAX_CLOT_SLOTS) {
+            throw new IllegalArgumentException("Clot slot out of range 0..255: " + slot);
+        }
+        virtualPack.unmountSlot(slot);
+        Path abs = clotPath != null ? clotPath.toAbsolutePath().normalize() : null;
+        boolean hasAssets = false;
+        boolean hasData = false;
+        boolean hasMcnt = false;
+        String modId = "";
+        boolean viewFailed = false;
+        NativeBackend.ClotSlotView view = null;
+        if (backend.isBound() && !shutdownDone) {
+            try {
+                view = backend.openClotSlotView(slot);
+            } catch (IllegalArgumentException e) {
+                viewFailed = true;
+                diagRing.warn(
+                    "VPACK_MOUNT_FAIL",
+                    "Failed opening native clot span view for slot " + slot + " (" + abs + "): " + e.getMessage()
+                );
+            }
+        }
+        if (view != null) {
+            boolean probed = false;
+            try {
+                boolean[] flags = probeVfsViewFlags(view);
+                hasAssets = flags[0];
+                hasData = flags[1];
+                hasMcnt = view.contentDefs() != null && view.contentDefs().byteSize() > 0L;
+                probed = true;
+            } catch (RuntimeException e) {
+                view.close();
+                diagRing.warn(
+                    "VPACK_MOUNT_FAIL",
+                    "Failed probing native clot span view for slot " + slot + " (" + abs + "): " + e.getMessage()
+                );
+            }
+            if (probed) {
+                mountVirtualPackSlotFromView(slot, abs, view);
+            }
+        } else if (!viewFailed && abs != null) {
+            ClotSlotProbe fileProbe = probeClotFile(abs);
+            hasAssets = fileProbe.hasAssets();
+            hasData = fileProbe.hasData();
+            hasMcnt = fileProbe.hasMcnt();
+            modId = fileProbe.modId();
+            mountVirtualPackSlot(slot, abs);
+        }
+        boolean mounted = virtualPack.isSlotMounted(slot);
+        if (mounted) {
+            mountedClots[slot] = abs;
+        } else {
+            mountedClots[slot] = null;
+        }
+        recomputeMountedClotCountLocked();
+        return new ClotSlotProbe(mounted, hasAssets, hasData, hasMcnt, modId);
+    }
+
+    /**
+     * Scans recorded single-mod {@code .clot} files across {@code 0..255} and returns the slot
+     * whose sole {@code SECT_MOD_TABLE} entry matches {@code modId}, or {@code -1} if none.
+     */
+    public synchronized int findMountedSingleModClotSlot(String modId) {
+        if (modId == null || modId.isEmpty()) {
+            return -1;
+        }
+        for (int i = 0; i < MAX_CLOT_SLOTS; i++) {
+            Path p = mountedClots[i];
+            if (p == null) {
+                continue;
+            }
+            ClotSlotProbe probe = probeClotFile(p);
+            if (modId.equals(probe.modId())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean[] probeVfsViewFlags(NativeBackend.ClotSlotView view) {
+        OffHeapRegion vfs = view.assetVfs();
+        OffHeapRegion arena = view.dataArena();
+        long elems = view.assetVfsElems();
+        if (vfs == null || arena == null || elems <= 0L) {
+            return new boolean[] { false, false };
+        }
+        long vfsLen = vfs.byteSize();
+        long arenaLen = arena.byteSize();
+        if (elems > VirtualPackV2.MAX_SECTION_BYTES / VirtualPackV2.ASSET_ENTRY_STRIDE
+            || elems * VirtualPackV2.ASSET_ENTRY_STRIDE != vfsLen) {
+            return new boolean[] { false, false };
+        }
+        long pathOffBase = elems * 8L;
+        long pathLenBase = elems * 12L;
+        byte[] pfx = new byte[7];
+        boolean hasAssets = false;
+        boolean hasData = false;
+        for (long i = 0L; i < elems && !(hasAssets && hasData); i++) {
+            long po = Integer.toUnsignedLong(vfs.getInt(pathOffBase + i * 4L));
+            long pl = Integer.toUnsignedLong(vfs.getInt(pathLenBase + i * 4L));
+            if (pl < 5L || po > arenaLen || pl > arenaLen - po) {
+                continue;
+            }
+            int want = (int) Math.min(7L, pl);
+            arena.getBytes(po, pfx, 0, want);
+            if (want == 7 && pfx[0] == 'a' && pfx[1] == 's' && pfx[2] == 's'
+                && pfx[3] == 'e' && pfx[4] == 't' && pfx[5] == 's' && pfx[6] == '/') {
+                hasAssets = true;
+            } else if (pfx[0] == 'd' && pfx[1] == 'a' && pfx[2] == 't'
+                && pfx[3] == 'a' && pfx[4] == '/') {
+                hasData = true;
+            }
+        }
+        return new boolean[] { hasAssets, hasData };
+    }
+
+    /**
+     * Reads a {@code .clot} file's header directory (without full digest hashing) to report
+     * {@code hasAssets}, {@code hasData}, {@code hasMcnt}, and its single-mod {@code modId}.
+     * Returns {@link ClotSlotProbe#EMPTY} if the file is missing or malformed.
+     */
+    public static ClotSlotProbe probeClotFile(Path clotPath) {
+        if (clotPath == null) {
+            return ClotSlotProbe.EMPTY;
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+            byte[] hdr = ClotReader.readAndVerifyHeader(raf, false);
+            boolean hasMcnt = ClotReader.sectionBound(hdr, SECT_CONTENT_DEFS) != null;
+            ClotReader.SectionBound arena = ClotReader.sectionBound(hdr, SECT_DATA_ARENA);
+            String modId = "";
+            boolean hasAssets = false;
+            boolean hasData = false;
+            if (arena != null) {
+                ClotReader.SectionBound mt = ClotReader.sectionBound(hdr, 0);
+                if (mt != null && mt.elemCount == 1L && mt.byteLen == 32L) {
+                    byte[] rec = ClotReader.readFullyAt(raf, mt.offset, 32);
+                    long idOff = Integer.toUnsignedLong(Xxh64.le32(rec, 0));
+                    int idLen = (rec[4] & 0xFF) | ((rec[5] & 0xFF) << 8);
+                    if (idLen > 0 && idLen <= 64 && idOff <= arena.byteLen && idLen <= arena.byteLen - idOff) {
+                        byte[] idBytes = ClotReader.readFullyAt(raf, arena.offset + idOff, idLen);
+                        String cand = decodeStrictUtf8(idBytes, 0, idBytes.length);
+                        if (cand != null && cand.indexOf('\0') < 0) {
+                            modId = cand;
+                        }
+                    }
+                }
+                ClotReader.SectionBound vfs = ClotReader.sectionBound(hdr, VirtualPackV2.SECT_ASSET_VFS);
+                if (vfs != null && vfs.elemCount > 0L
+                    && vfs.elemCount <= VirtualPackV2.MAX_SECTION_BYTES / VirtualPackV2.ASSET_ENTRY_STRIDE
+                    && vfs.elemCount * VirtualPackV2.ASSET_ENTRY_STRIDE == vfs.byteLen) {
+                    if (vfs.elemCount > 4096L) {
+                        hasAssets = true;
+                        hasData = true;
+                    } else {
+                        int n = (int) vfs.elemCount;
+                        byte[] offs = ClotReader.readFullyAt(raf, vfs.offset + (long) n * 8L, n * 4);
+                        byte[] lens = ClotReader.readFullyAt(raf, vfs.offset + (long) n * 12L, n * 4);
+                        byte[] pfx = new byte[7];
+                        for (int i = 0; i < n && !(hasAssets && hasData); i++) {
+                            long po = Integer.toUnsignedLong(Xxh64.le32(offs, i * 4));
+                            long pl = Integer.toUnsignedLong(Xxh64.le32(lens, i * 4));
+                            if (pl < 5L || po > arena.byteLen || pl > arena.byteLen - po) {
+                                continue;
+                            }
+                            int want = (int) Math.min(7L, pl);
+                            raf.seek(arena.offset + po);
+                            raf.readFully(pfx, 0, want);
+                            if (want == 7 && pfx[0] == 'a' && pfx[1] == 's' && pfx[2] == 's'
+                                && pfx[3] == 'e' && pfx[4] == 't' && pfx[5] == 's' && pfx[6] == '/') {
+                                hasAssets = true;
+                            } else if (pfx[0] == 'd' && pfx[1] == 'a' && pfx[2] == 't'
+                                && pfx[3] == 'a' && pfx[4] == '/') {
+                                hasData = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return new ClotSlotProbe(true, hasAssets, hasData, hasMcnt, modId);
+        } catch (IOException | IllegalArgumentException e) {
+            return ClotSlotProbe.EMPTY;
+        }
+    }
+
+    /**
+     * Returns {@code true} when {@code rel} is a strictly safe, forward-slash-only relative
+     * {@code .clot} path confined under {@code <gameDir>/.marrow/dev/}.
+     *
+     * <p>Rejects absolute paths, leading {@code -}, trailing {@code /}, backslashes, colons,
+     * NUL/control/surrogate characters, {@code ..}, {@code .}, dot-prefixed segments, empty
+     * segments, invalid Windows filename characters, trailing spaces/dots, DOS device names
+     * ({@code CON}, {@code PRN}, {@code AUX}, {@code NUL}, {@code COM0..9}, {@code LPT0..9},
+     * {@code CONIN$}, {@code CONOUT$}, {@code CLOCK$}), and non-{@code .clot} extensions.
+     */
+    public static boolean isSafeDevClotRelPath(String rel) {
+        if (rel == null || rel.length() <= 5 || rel.length() > VirtualPackV2.MAX_PATH_BYTES) {
+            return false;
+        }
+        int len = rel.length();
+        char c0 = rel.charAt(0);
+        if (c0 == '/' || c0 == '\\' || c0 == '-' || rel.charAt(len - 1) == '/') {
+            return false;
+        }
+        int segStart = 0;
+        int lastSegStart = 0;
+        for (int i = 0; i <= len; i++) {
+            if (i == len || rel.charAt(i) == '/') {
+                int segLen = i - segStart;
+                if (segLen == 0) {
+                    return false;
+                }
+                char first = rel.charAt(segStart);
+                char last = rel.charAt(i - 1);
+                if (first == '.' || last == '.' || last == ' ') {
+                    return false;
+                }
+                String seg = rel.substring(segStart, i);
+                if (isDosReservedDeviceSegment(seg)) {
+                    return false;
+                }
+                lastSegStart = segStart;
+                segStart = i + 1;
+            } else {
+                char ch = rel.charAt(i);
+                if (ch < 0x20 || ch == 0x7F || ch == '\\' || ch == ':'
+                    || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*'
+                    || Character.isSurrogate(ch)) {
+                    return false;
+                }
+            }
+        }
+        String leaf = rel.substring(lastSegStart);
+        if (leaf.length() <= 5 || !leaf.regionMatches(true, leaf.length() - 5, ".clot", 0, 5)) {
+            return false;
+        }
+        return rel.getBytes(StandardCharsets.UTF_8).length <= VirtualPackV2.MAX_PATH_BYTES;
+    }
+
+    private static boolean isDosReservedDeviceSegment(String seg) {
+        int end = seg.length();
+        while (end > 0 && (seg.charAt(end - 1) == ' ' || seg.charAt(end - 1) == '.')) {
+            end--;
+        }
+        int stemEnd = 0;
+        while (stemEnd < end && seg.charAt(stemEnd) != '.') {
+            stemEnd++;
+        }
+        while (stemEnd > 0 && seg.charAt(stemEnd - 1) == ' ') {
+            stemEnd--;
+        }
+        String s = seg.substring(0, stemEnd).toLowerCase(Locale.ROOT);
+        if (stemEnd == 3) {
+            return "con".equals(s) || "prn".equals(s) || "aux".equals(s) || "nul".equals(s);
+        }
+        if (stemEnd == 4) {
+            char d = s.charAt(3);
+            if (d >= '0' && d <= '9') {
+                return s.startsWith("com") || s.startsWith("lpt");
+            }
+            return false;
+        }
+        return "conin$".equals(s) || "conout$".equals(s) || "clock$".equals(s);
+    }
+
+    /**
+     * Resolves {@code rel} strictly under {@code <gameDir>/.marrow/dev/}, rejecting symlinks,
+     * NTFS junctions/reparse points, directories, oversized files, and missing files via both
+     * {@code NOFOLLOW_LINKS} {@code lstat} and {@link Path#toRealPath}. Returns the canonical
+     * real path, or {@code null} when rejected.
+     */
+    public static Path resolveSafeDevClot(Path gameDir, String rel) {
+        if (gameDir == null || !isSafeDevClotRelPath(rel)) {
+            return null;
+        }
+        try {
+            Path realGameDir = gameDir.toRealPath();
+            Path marrowDir = realGameDir.resolve(".marrow");
+            if (lstatKind(marrowDir) != 2
+                || !marrowDir.toRealPath().equals(marrowDir.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+                return null;
+            }
+            Path devRoot = marrowDir.resolve("dev");
+            if (lstatKind(devRoot) != 2) {
+                return null;
+            }
+            Path realDevRoot = devRoot.toRealPath();
+            if (!realDevRoot.equals(devRoot.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+                return null;
+            }
+            Path cur = realDevRoot;
+            int start = 0;
+            int len = rel.length();
+            while (start <= len) {
+                int slash = rel.indexOf('/', start);
+                boolean last = slash < 0;
+                String seg = last ? rel.substring(start) : rel.substring(start, slash);
+                cur = cur.resolve(seg);
+                int k = lstatKind(cur);
+                if (last ? (k != 3) : (k != 2)) {
+                    return null;
+                }
+                Path realCur = cur.toRealPath();
+                Path noFollowCur = cur.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if (!realCur.equals(noFollowCur) || !realCur.startsWith(realDevRoot)) {
+                    return null;
+                }
+                if (last) {
+                    if (realCur.equals(realDevRoot)) {
+                        return null;
+                    }
+                    long size = Files.size(realCur);
+                    if (size < 0L || size > MAX_DEV_CLOT_FILE_BYTES) {
+                        return null;
+                    }
+                    return realCur;
+                }
+                start = slash + 1;
+            }
+            return null;
+        } catch (IOException | java.nio.file.InvalidPathException | SecurityException e) {
+            return null;
+        }
+    }
+
+    private static String decodeStrictUtf8(byte[] raw, int off, int len) {
+        if (raw == null || off < 0 || len < 0 || off > raw.length - len) {
+            return null;
+        }
+        java.nio.charset.CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+        try {
+            return dec.decode(ByteBuffer.wrap(raw, off, len)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    private byte[] pollBoundedClaimQuery(long kind, int maxBytes) {
+        if (!initialized || shutdownDone || !backend.isBound()) {
+            return null;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        synchronized (queryLock) {
+            long need = backend.query(kind, 0L, 0L, 0L);
+            if (need <= 0L || need > maxBytes) {
+                return null;
+            }
+            if (queryBuf.byteSize() < need) {
+                long cap = queryBuf.byteSize();
+                while (cap < need && cap < MAX_QUERY_BYTES) {
+                    cap = Math.min(MAX_QUERY_BYTES, cap * 2L);
+                }
+                if (cap < need) {
+                    cap = need;
+                }
+                queryBuf = backend.allocAligned(cap, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return null;
+            }
+            long got = backend.query(kind, 0L, queryBuf.address(), need);
+            if (got <= 0L || got > need) {
+                return null;
+            }
+            byte[] out = new byte[(int) got];
+            queryBuf.getBytes(0L, out, 0, out.length);
+            return out;
+        }
+    }
+
+    /**
+     * Claims the next parked {@link #QUERY_AGENT_PACK_LOAD} ({@code 29}) request as strict UTF-8
+     * JSON, or returns {@code null} when empty or unavailable.
+     */
+    public String pollAgentPackLoadJson() {
+        byte[] raw = pollBoundedClaimQuery(QUERY_AGENT_PACK_LOAD, MAX_AGENT_PACK_LOAD_BYTES);
+        if (raw == null || raw.length == 0) {
+            return null;
+        }
+        return decodeStrictUtf8(raw, 0, raw.length);
+    }
+
+    /** Reports a completed {@link #QUERY_AGENT_PACK_LOAD} outcome via {@value #CTL_PACK_AGENT_RESULT}. */
+    public int reportAgentPackLoadResult(String resultJson) {
+        return setControl(CTL_PACK_AGENT_RESULT, resultJson);
+    }
+
+    /**
+     * Claims the next queued {@link #QUERY_CLIENT_NOTICE} ({@code 30}) local system-chat notice,
+     * or returns {@code null} when empty or malformed.
+     */
+    public ClientNotice pollClientNotice() {
+        byte[] raw = pollBoundedClaimQuery(QUERY_CLIENT_NOTICE, MAX_CLIENT_NOTICE_BYTES);
+        return decodeClientNotice(raw);
+    }
+
+    /** Decodes one raw {@link #QUERY_CLIENT_NOTICE} buffer ({@code level: u8} + UTF-8 text). */
+    public static ClientNotice decodeClientNotice(byte[] raw) {
+        if (raw == null || raw.length < 1 || raw.length > MAX_CLIENT_NOTICE_BYTES) {
+            return null;
+        }
+        int level = raw[0] & 0xFF;
+        if (level > CLIENT_NOTICE_OK) {
+            level = CLIENT_NOTICE_INFO;
+        }
+        String text = decodeStrictUtf8(raw, 1, raw.length - 1);
+        if (text == null) {
+            return null;
+        }
+        return new ClientNotice(level, text);
+    }
+
+    /** Returns {@code true} when the loopback HTTP agent is enabled and the runtime is live. */
+    public boolean isAgentActive() {
+        return agentEnabled && initialized && !shutdownDone && backend.isBound();
+    }
+
+    /** Returns {@code true} when at least one {@code .clot} slot is currently mounted. */
+    public boolean hasMountedMods() {
+        return mountedClotCount > 0 || virtualPack.mountedSlotCount() > 0;
+    }
+
+    /**
+     * Zero-tax client-tick gate for polling {@link #QUERY_AGENT_PACK_LOAD} ({@code 29}) and
+     * {@link #QUERY_CLIENT_NOTICE} ({@code 30}). Bare 0-mod, non-dev, non-agent clients return
+     * {@code false} and issue zero extra {@code marrow_query} calls.
+     */
+    public boolean shouldPollClientModQueues() {
+        return initialized && !shutdownDone && !dedicatedServer && backend.isBound()
+            && (agentEnabled || devMode || hasMountedMods());
+    }
+
+    /** Returns {@code true} when a mid-world {@code APPEND_ONLY} registry append occurred in this session. */
+    public boolean isAppendModeDirty() {
+        return appendModeDirty;
+    }
+
+    /** Updates the mid-world {@code APPEND_ONLY} dirty flag (cleared after a baseline {@code FULL_REBUILD}). */
+    public void setAppendModeDirty(boolean dirty) {
+        this.appendModeDirty = dirty;
+    }
+
     private List<Path> resolveClotPaths(String clotProp) {
         if (clotProp == null || clotProp.trim().isEmpty()) {
             Path p0 = gameDir.resolve("pack.clot");
@@ -6477,6 +7033,11 @@ public final class HostCoreRuntime {
         if (depth[0] > 0) {
             depth[0]--;
         }
+    }
+
+    /** Returns {@code true} while the calling thread is inside a mod-synthesized {@code Ui.send_chat} command. */
+    public boolean isClientCommandSuppressed() {
+        return clientCommandGuard.get()[0] > 0;
     }
 
     /**

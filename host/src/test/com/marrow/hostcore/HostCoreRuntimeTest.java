@@ -104,6 +104,7 @@ public final class HostCoreRuntimeTest {
             testIssue477PlayerMirrorCapAndDiagWiring(tmp);
             testIssue411ConcurrentServerTickAndChunkGenDoNotStallClient(tmp);
             testIssue411ReentrantDispatchSkipsEventContextLock(tmp);
+            testDevClotConfinementSingleSlotMountAndNotices(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -12180,6 +12181,99 @@ public final class HostCoreRuntimeTest {
                 rt.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, xpPayload, xpLen, 0, 1, 64, 1),
                 "i411r: dispatchServerEvent works after throw");
             checkEq(2, afterCalls.get(), "i411r: both post-throw dispatches executed");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testDevClotConfinementSingleSlotMountAndNotices(Path tmp) throws Exception {
+        // 1. Lexical isSafeDevClotRelPath matrix.
+        check(HostCoreRuntime.isSafeDevClotRelPath("foo.clot"), "devclot: foo.clot");
+        check(HostCoreRuntime.isSafeDevClotRelPath("revs/grapple/r1.clot"), "devclot: nested");
+        check(HostCoreRuntime.isSafeDevClotRelPath("revs/a..b/r2.CLOT"), "devclot: dots in stem + upper ext");
+        for (String bad : List.of(
+            "", ".clot", "a.dll", "a.clot.bak", "/a.clot", "-a.clot", "a.clot/",
+            "../a.clot", "revs/../a.clot", "revs/./a.clot", "revs/.hid/a.clot",
+            ".marrow/dev/a.clot", "revs//a.clot", "revs\\a.clot", "C:/a.clot",
+            "revs/a:b.clot", "revs/a\nb.clot", "revs/a\0b.clot", "revs/a*.clot",
+            "revs/dir /a.clot", "revs/dir./a.clot", "CON.clot", "nul.clot",
+            "com0.clot", "COM1.clot", "lpt0.clot", "LPT9.clot", "conin$.clot",
+            "conout$.clot", "clock$.clot", "revs/AUX/r1.clot"
+        )) {
+            check(!HostCoreRuntime.isSafeDevClotRelPath(bad), "devclot rejects: " + bad);
+        }
+        check(!HostCoreRuntime.isSafeDevClotRelPath(null), "devclot rejects null");
+
+        // 2. Filesystem resolveSafeDevClot (regular file, missing, dir-named-.clot, symlink).
+        Path game = tmp.resolve("devclot-game");
+        Path revDir = game.resolve(".marrow").resolve("dev").resolve("revs").resolve("grapple");
+        Files.createDirectories(revDir);
+        byte[] clotBytes = buildSingleAssetClotWithMmet(
+            "assets/grapple/lang/en_us.json", "{}".getBytes(StandardCharsets.UTF_8), null, null);
+        Path r1 = revDir.resolve("r1.clot");
+        Files.write(r1, clotBytes);
+        Path resolved = HostCoreRuntime.resolveSafeDevClot(game, "revs/grapple/r1.clot");
+        check(resolved != null && resolved.equals(r1.toRealPath()), "devclot resolves valid file");
+        check(HostCoreRuntime.resolveSafeDevClot(game, "revs/grapple/missing.clot") == null, "devclot rejects missing");
+        Files.createDirectories(game.resolve(".marrow/dev/dir.clot"));
+        check(HostCoreRuntime.resolveSafeDevClot(game, "dir.clot") == null, "devclot rejects directory");
+        Path outside = tmp.resolve("outside-dev.clot");
+        Files.write(outside, clotBytes);
+        Path sym = game.resolve(".marrow/dev/sym.clot");
+        boolean symCreated = false;
+        try {
+            Files.createSymbolicLink(sym, outside);
+            symCreated = true;
+        } catch (IOException | UnsupportedOperationException | SecurityException ignored) {
+            // Unprivileged Windows without Developer Mode cannot create file symlinks.
+        }
+        if (symCreated) {
+            check(HostCoreRuntime.resolveSafeDevClot(game, "sym.clot") == null, "devclot rejects symlink");
+        }
+
+        // 3. probeClotFile detects assets/ vs data/.
+        HostCoreRuntime.ClotSlotProbe pAsset = HostCoreRuntime.probeClotFile(r1);
+        check(pAsset.mounted() && pAsset.hasAssets() && !pAsset.hasData() && !pAsset.hasMcnt(),
+            "probeClotFile detects assets-only clot");
+        Path d1 = revDir.resolve("d1.clot");
+        Files.write(d1, buildSingleAssetClotWithMmet(
+            "data/grapple/recipe/hook.json", "{}".getBytes(StandardCharsets.UTF_8), null, null));
+        HostCoreRuntime.ClotSlotProbe pData = HostCoreRuntime.probeClotFile(d1);
+        check(pData.mounted() && !pData.hasAssets() && pData.hasData(), "probeClotFile detects data-only clot");
+
+        // 4. decodeClientNotice strict UTF-8 and severity byte.
+        byte[] okMsg = new byte[] { (byte) HostCoreRuntime.CLIENT_NOTICE_OK, 'h', 'i' };
+        HostCoreRuntime.ClientNotice cn = HostCoreRuntime.decodeClientNotice(okMsg);
+        check(cn != null && cn.level() == HostCoreRuntime.CLIENT_NOTICE_OK && "hi".equals(cn.text()),
+            "decodeClientNotice valid");
+        check(HostCoreRuntime.decodeClientNotice(new byte[] { 0, (byte) 0xFF }) == null,
+            "decodeClientNotice rejects invalid UTF-8");
+        check(HostCoreRuntime.decodeClientNotice(new byte[0]) == null, "decodeClientNotice rejects empty");
+
+        // 5. Single-slot VirtualPackV2 mount/unmount + isClientCommandSuppressed + zero-tax gate.
+        HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), game, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            check(!rt.isClientCommandSuppressed(), "not suppressed initially");
+            rt.enterClientCommandSuppress();
+            check(rt.isClientCommandSuppressed(), "suppressed inside scope");
+            rt.exitClientCommandSuppress();
+            check(!rt.isClientCommandSuppressed(), "unsuppressed after exit");
+            check(!rt.shouldPollClientModQueues(), "zero-tax when unbound/0-mod/non-dev/non-agent");
+            check(!rt.hasMountedMods(), "no mounted mods initially");
+
+            HostCoreRuntime.ClotSlotProbe mp = rt.mountSingleVirtualPackSlot(3, r1);
+            check(mp.mounted() && mp.hasAssets(), "mountSingleVirtualPackSlot mounts slot 3");
+            check(rt.hasMountedMods() && rt.mountedClotCount() == 1, "mountedClotCount tracks sparse slot 3");
+            check(rt.getVirtualPack().getResource(false, "grapple", "lang/en_us.json") != null,
+                "slot 3 serves asset");
+            Path prev = rt.unmountVirtualPackSlot(3);
+            check(prev != null && prev.equals(r1.toAbsolutePath().normalize()), "unmount returns previous path");
+            check(!rt.getVirtualPack().isSlotMounted(3) && rt.mountedClotCount() == 0, "slot 3 unmounted");
+            // Re-mount after simulated commit failure.
+            check(rt.mountSingleVirtualPackSlot(3, prev).mounted(), "re-mount slot 3 succeeds");
+            check(!rt.isAppendModeDirty(), "appendModeDirty initially false");
+            rt.setAppendModeDirty(true);
+            check(rt.isAppendModeDirty(), "appendModeDirty set");
         } finally {
             rt.shutdown();
         }

@@ -1,0 +1,527 @@
+namespace agent
+
+priv fn mj_send_raw(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    cid: i32,
+    now_ns: u64,
+    raw: [u8],
+) -> Option<(u16, str)> {
+    match dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, cid, now_ns, raw) {
+        .Some(bytes) => {
+            let (code, _hdrs, body) = split_resp(bytes.view_of())
+            .Some((code, move body))
+        },
+        .None => .None,
+    }
+}
+
+
+test "mod_pack_is_safe_dev_clot_rel_path_matrix" {
+    assert is_safe_dev_clot_rel_path("foo.clot")
+    assert is_safe_dev_clot_rel_path("revs/grapple/r1.clot")
+    assert is_safe_dev_clot_rel_path("revs/my-mod_2/r12.CLOT")
+    assert is_safe_dev_clot_rel_path("revs/a..b/r1.clot")
+
+    let bad: Vec<str> = [
+        "",
+        ".clot",
+        "a.dll",
+        "a.so",
+        "a.dylib",
+        "a.clot.bak",
+        "a.clot/",
+        "/revs/grapple/r1.clot",
+        "-evil.clot",
+        "../r1.clot",
+        "revs/../r1.clot",
+        "revs/./r1.clot",
+        "revs/.hidden/r1.clot",
+        ".marrow/dev/r1.clot",
+        "revs//r1.clot",
+        "revs\\grapple\\r1.clot",
+        "C:/r1.clot",
+        "revs/a:b.clot",
+        "revs/a\nb.clot",
+        "revs/a\tb.clot",
+        "revs/a*.clot",
+        "revs/a?.clot",
+        "revs/a .clot/",
+        "revs/dir /r1.clot",
+        "revs/dir./r1.clot",
+        "CON.clot",
+        "nul.clot",
+        "prn.clot",
+        "aux.clot",
+        "com0.clot",
+        "COM1.clot",
+        "lpt0.clot",
+        "LPT9.clot",
+        "conin$.clot",
+        "conout$.clot",
+        "clock$.clot",
+        "revs/NUL/r1.clot",
+        "revs/com3/r1.clot",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert !is_safe_dev_clot_rel_path(bad[i])
+        i += 1u64
+    }
+    // Embedded NUL byte.
+    let nul_bytes: [u8; 7] = ['a', 0u8, '.', 'c', 'l', 'o', 't']
+    let nul_str: str = std.text.from_utf8_lossy(nul_bytes)
+    assert !is_safe_dev_clot_rel_path(nul_str)
+}
+
+test "mod_and_pack_routes_auth_origin_host_and_dev_gate" {
+    let port: u32 = 40315u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Zero lazy allocation on fresh offline server.
+    assert srv.wb_ext.is_empty()
+    assert !has_mod_ext_work(srv)
+
+    let mut_routes: Vec<(str, str)> = [
+        ("/mod/workbench/heartbeat", "{\"pid\":123,\"agent_configured\":true,\"agent_label\":\"local\",\"sdk_ready\":true}"),
+        ("/mod/jobs", "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}"),
+        ("/mod/jobs/claim", "{\"pid\":123}"),
+        ("/mod/jobs/update", "{\"id\":1,\"phase\":\"compiling\"}"),
+        ("/mod/jobs/cancel", "{}"),
+        ("/mod/jobs/1/cancel", ""),
+        ("/pack/load", "{\"path\":\"revs/grapple/r1.clot\",\"mode\":\"load_or_replace\",\"policy\":\"workbench\"}"),
+        ("/pack/rollback", "{\"mod_id\":\"grapple\"}"),
+        ("/pack/unload", "{\"mod_id\":\"grapple\"}"),
+    ]
+
+    let i: u64 = 0u64
+    while i < mut_routes.len() {
+        let path: str = mut_routes[i].0.clone()
+        let body: str = mut_routes[i].1.clone()
+
+        // 401 missing/wrong token.
+        let r_bad_tok: Vec<u8> = make_req("POST", path, port, "wrong", "", body)
+        let .Some((c1, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, r_bad_tok.view_of()) else {
+            assert false
+            return
+        }
+        assert c1 == 401u16
+
+        let no_auth: str = "POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let .Some((c1b, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, no_auth) else {
+            assert false
+            return
+        }
+        assert c1b == 401u16
+
+        // 403 Origin, Sec-Fetch-Site, and invalid Host.
+        let r_orig: Vec<u8> = make_req("POST", path, port, TEST_TOKEN, "Origin: https://evil.test\r\n", body)
+        let .Some((c2, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, r_orig.view_of()) else {
+            assert false
+            return
+        }
+        assert c2 == 403u16
+
+        let r_sfs: Vec<u8> = make_req("POST", path, port, TEST_TOKEN, "Sec-Fetch-Site: cross-site\r\n", body)
+        let .Some((c3, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, r_sfs.view_of()) else {
+            assert false
+            return
+        }
+        assert c3 == 403u16
+
+        let bad_host: str = "POST ${path} HTTP/1.1\r\nHost: evil.test\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let .Some((c4, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 100u64, bad_host) else {
+            assert false
+            return
+        }
+        assert c4 == 403u16
+
+        // 403 when dev_mode is false (even in local singleplayer).
+        set_dev_session_gate(mut srv, false, false, true, false)
+        let (c_nodev, b_nodev) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", path, 100u64, body)
+        assert c_nodev == 403u16
+        assert b_nodev.contains("dev_mode_required")
+
+        // 403 when dev_mode is true but on a remote server.
+        set_dev_session_gate(mut srv, true, true, false, true)
+        let (c_rem, b_rem) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", path, 100u64, body)
+        assert c_rem == 403u16
+        assert b_rem.contains("remote_session_forbidden")
+
+        // 403 when dev_mode is true but LAN-published / not local_singleplayer.
+        set_dev_session_gate(mut srv, true, true, false, false)
+        let (c_lan, b_lan) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", path, 100u64, body)
+        assert c_lan == 403u16
+        assert b_lan.contains("local_singleplayer_required")
+
+        i += 1u64
+    }
+
+    // Read-only GET /mod/jobs, GET /xray, GET /timeline enforce 401/403 firewall and work when !dev_mode.
+    set_dev_session_gate(mut srv, false, false, false, true)
+    let (gj_code, gj_body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/mod/jobs", 100u64, "")
+    assert gj_code == 200u16
+    assert gj_body.contains("\"connected\":false")
+    assert gj_body.contains("\"jobs\":[]")
+
+    let rx_bad: Vec<u8> = make_req("GET", "/xray", port, "bad", "", "")
+    let .Some((rx_401, _)) = mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 2i32, 100u64, rx_bad.view_of()) else {
+        assert false
+        return
+    }
+    assert rx_401 == 401u16
+
+    let rx_ok: Vec<u8> = make_req("GET", "/xray", port, TEST_TOKEN, "", "")
+    assert mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 100u64, rx_ok.view_of()) is .None
+    assert has_pending_xray(srv)
+    let x_cids: Vec<i32> = take_pending_xray(mut srv)
+    assert x_cids.len() == 1u64 && x_cids[0u64] == 11i32
+    assert !has_pending_xray(srv)
+
+    let rt_ok: Vec<u8> = make_req("GET", "/timeline", port, TEST_TOKEN, "", "")
+    assert mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 12i32, 100u64, rt_ok.view_of()) is .None
+    assert has_pending_timeline(srv)
+    let t_cids: Vec<i32> = take_pending_timeline(mut srv)
+    assert t_cids.len() == 1u64 && t_cids[0u64] == 12i32
+    assert !has_pending_timeline(srv)
+
+    // 405 on wrong methods.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/xray", 100u64, "{}").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/timeline", 100u64, "{}").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/pack/load", 100u64, "").0 == 405u16
+    // Invalid job id still checks dev/local-SP gate before returning 400.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/abc/cancel", 100u64, "").0 == 403u16
+    set_dev_session_gate(mut srv, true, false, true, false)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/abc/cancel", 100u64, "").0 == 400u16
+}
+
+test "mod_jobs_heartbeat_ttl_consent_state_machine_ring_and_cancel" {
+    let port: u32 = 40316u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    set_dev_session_gate(mut srv, true, false, true, false)
+
+    // Heartbeat TTL (5 s).
+    let (hb_c, hb_b) = send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "POST", "/mod/workbench/heartbeat", 1_000_000_000u64,
+        "{\"pid\":777,\"agent_configured\":true,\"agent_label\":\"runner\\n1\",\"sdk_ready\":true}",
+    )
+    assert hb_c == 200u16
+    assert hb_b.contains("\"dev_mode\":true")
+    assert is_companion_connected(srv, 1_000_000_000u64 + WORKBENCH_HEARTBEAT_TTL_NS)
+    assert !is_companion_connected(srv, 1_000_000_000u64 + WORKBENCH_HEARTBEAT_TTL_NS + 1u64)
+    assert companion_snapshot(srv, 2_000_000_000u64).agent_label == "runner 1"
+
+    // Consent gate: new/edit rejected until allowed or dev_auto_confirm is set.
+    let (nc, nb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 2_000u64, "{\"kind\":\"new\",\"prompt\":\"add grapple\"}")
+    assert nc == 403u16
+    assert nb.contains("agent_consent_required")
+
+    // Grant per-session consent; verify remote, LAN publish, and world exit all revoke it.
+    set_agent_allowed(mut srv, true)
+    assert is_agent_allowed(srv)
+    set_dev_session_gate(mut srv, true, false, false, true)
+    assert !is_agent_allowed(srv)
+    set_agent_allowed(mut srv, true)
+    assert !is_agent_allowed(srv)
+
+    // LAN publish / world exit (local_sp=false, remote=false) revokes consent and stays revoked on re-entry.
+    set_dev_session_gate(mut srv, true, false, true, false)
+    set_agent_allowed(mut srv, true)
+    assert is_agent_allowed(srv)
+    set_dev_session_gate(mut srv, true, false, false, false)
+    assert !is_agent_allowed(srv)
+    set_dev_session_gate(mut srv, true, false, true, false)
+    assert !is_agent_allowed(srv)
+
+    // dev_auto_confirm=true still reports false on remote and LAN/menu.
+    set_dev_session_gate(mut srv, true, true, false, true)
+    assert !is_agent_allowed(srv)
+    set_dev_session_gate(mut srv, true, true, false, false)
+    assert !is_agent_allowed(srv)
+
+    // Re-enter local SP with dev_auto_confirm = true.
+    set_dev_session_gate(mut srv, true, true, true, false)
+    assert is_agent_allowed(srv)
+
+    // Prompt > 4096 B and prompt with control char rejected.
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bi: u64 = 0u64
+    while bi < 4097u64 {
+        big.push_byte('a')
+        bi += 1u64
+    }
+    let big_body: str = "{\"kind\":\"new\",\"prompt\":\"${finish_utf8(big)}\"}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 3_000u64, big_body).0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 3_000u64, "{\"kind\":\"new\",\"prompt\":\"hi\\u0007\"}").0 == 400u16
+
+    // Valid new job with newline/tab in prompt.
+    let (jc, jb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 4_000u64, "{\"kind\":\"new\",\"prompt\":\"add\\tgrapple\\nhook\"}")
+    assert jc == 200u16
+    assert jb.contains("\"id\":1")
+    assert jb.contains("\"phase\":\"queued\"")
+
+    // Updating an unclaimed queued job is rejected (409).
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 4_100u64, "{\"id\":1,\"phase\":\"compiling\"}").0 == 409u16
+
+    // Claim transitions queued -> scaffolding.
+    let (cc, cb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 5_000u64, "{\"pid\":777}")
+    assert cc == 200u16
+    assert cb.contains("\"phase\":\"scaffolding\"")
+    // Second claim sees null.
+    let (cc2, cb2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 5_100u64, "{\"pid\":777}")
+    assert cc2 == 200u16
+    assert cb2.contains("\"job\":null")
+
+    // Forward transitions + repair retry (compiling -> generating) + invalid back-to-queued.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 6_000u64, "{\"id\":1,\"phase\":\"compiling\",\"mod_id\":\"grapple\",\"log_lines\":[\"line 1\"]}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 6_100u64, "{\"id\":1,\"phase\":\"generating\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 6_200u64, "{\"id\":1,\"phase\":\"queued\"}").0 == 409u16
+
+    // Log lines are bounded to 64 lines and 240 bytes each.
+    let long_line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let li: u64 = 0u64
+    while li < 300u64 {
+        long_line.push_byte('x')
+        li += 1u64
+    }
+    let ll_str: str = finish_utf8(long_line)
+    let k: u64 = 0u64
+    while k < 70u64 {
+        let up: str = "{\"id\":1,\"phase\":\"compiling\",\"log_lines\":[\"${k}:${ll_str}\"]}"
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 7_000u64 + k, up).0 == 200u16
+        k += 1u64
+    }
+    assert srv.wb_ext[0u64].jobs[0u64].log_lines.len() == MAX_MOD_JOB_LOG_LINES
+    assert srv.wb_ext[0u64].jobs[0u64].log_lines[0u64].len() <= MAX_MOD_JOB_LOG_LINE_BYTES
+
+    // Cancel active job via /mod/jobs/1/cancel sets cancel_requested, seen by next update.
+    let (xc, xb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/1/cancel", 8_000u64, "")
+    assert xc == 200u16
+    assert xb.contains("\"cancel_requested\":true")
+    let (uc, ub) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 8_100u64, "{\"id\":1,\"phase\":\"cancelled\"}")
+    assert uc == 200u16
+    assert ub.contains("\"cancel_requested\":true")
+    // Terminal phase is immutable.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", 8_200u64, "{\"id\":1,\"phase\":\"ready\"}").0 == 409u16
+
+    // Cancel missing job -> 404.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/999/cancel", 8_300u64, "").0 == 404u16
+
+    // Queued job cancels immediately via POST /mod/jobs/cancel.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 9_000u64, "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}").0 == 200u16
+    let (xc2, xb2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/cancel", 9_100u64, "{}")
+    assert xc2 == 200u16
+    assert xb2.contains("\"phase\":\"cancelled\"")
+
+    // Ring bound: 16 queued jobs evict the 2 terminal jobs; 17th active/queued returns 409.
+    let qi: u64 = 0u64
+    while qi < MAX_MOD_JOBS {
+        let (rc, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 10_000u64 + qi, "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}")
+        assert rc == 200u16
+        qi += 1u64
+    }
+    assert srv.wb_ext[0u64].jobs.len() == MAX_MOD_JOBS
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 11_000u64, "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}").0 == 409u16
+
+    // mod_job events were emitted into GET /events.
+    let (ev_c, ev_b) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 11_100u64, "")
+    assert ev_c == 200u16
+    assert ev_b.contains("mod_job")
+}
+
+test "mod_jobs_claim_skips_new_and_edit_when_consent_revoked" {
+    let port: u32 = 40318u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    set_dev_session_gate(mut srv, true, false, true, false)
+    set_agent_allowed(mut srv, true)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 100u64, "{\"kind\":\"new\",\"prompt\":\"hook\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 101u64, "{\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"blue\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 102u64, "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", 103u64, "{\"kind\":\"load\",\"target\":\"grapple\"}").0 == 200u16
+
+    // Revoke consent: claim must skip new (#1) and edit (#2), returning reload (#3) and load (#4).
+    set_agent_allowed(mut srv, false)
+    let (c1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 200u64, "{\"pid\":42}")
+    assert c1 == 200u16 && b1.contains("\"id\":3") && b1.contains("\"kind\":\"reload\"")
+    let (c2, b2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 201u64, "{\"pid\":42}")
+    assert c2 == 200u16 && b2.contains("\"id\":4") && b2.contains("\"kind\":\"load\"")
+    let (c3, b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 202u64, "{\"pid\":42}")
+    assert c3 == 200u16 && b3.contains("\"job\":null")
+
+    // Re-grant consent: #1 (new) is now claimable.
+    set_agent_allowed(mut srv, true)
+    let (c4, b4) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", 203u64, "{\"pid\":42}")
+    assert c4 == 200u16 && b4.contains("\"id\":1") && b4.contains("\"kind\":\"new\"")
+}
+
+test "pack_load_park_query_fifo_result_timeout_and_fs_confinement" {
+    let port: u32 = 40317u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    set_dev_session_gate(mut srv, true, false, true, false)
+
+    // Traversal and non-.clot rejected with 403.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/pack/load", 100u64, "{\"path\":\"../evil.clot\"}").0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/pack/load", 100u64, "{\"path\":\"revs\\\\a.clot\"}").0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/pack/load", 100u64, "{\"path\":\"a.dll\"}").0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/pack/load", 100u64, "{\"path\":\"CON.clot\"}").0 == 403u16
+
+    // Park load, rollback, unload in FIFO order.
+    let req1: Vec<u8> = make_req("POST", "/pack/load", port, TEST_TOKEN, "", "{\"path\":\"revs/grapple/r1.clot\",\"mode\":\"load_or_replace\",\"rev\":1,\"policy\":\"workbench\"}")
+    assert mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 21i32, 1000u64, req1.view_of()) is .None
+    let req2: Vec<u8> = make_req("POST", "/pack/rollback", port, TEST_TOKEN, "", "{\"mod_id\":\"grapple\",\"rev\":1}")
+    assert mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 22i32, 1000u64, req2.view_of()) is .None
+    let req3: Vec<u8> = make_req("POST", "/pack/unload", port, TEST_TOKEN, "", "{\"mod_id\":\"grapple\"}")
+    assert mj_send_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 23i32, 1000u64, req3.view_of()) is .None
+
+    // Short buffer does NOT claim head.
+    let need1: u64 = next_pack_load_byte_len(srv)
+    assert need1 > 0u64
+    let short_buf: Vec<u8> = Vec.filled<u8>(need1 - 1u64, 0u8)
+    assert take_next_pack_load_bytes(mut srv, mut short_buf.view_of_mut()) == 0u64
+    assert next_pack_load_byte_len(srv) == need1
+
+    // Exact buffer claims req_id=1 and holds req_id=2 until req_id=1 resolves.
+    let buf1: Vec<u8> = Vec.filled<u8>(need1, 0u8)
+    assert take_next_pack_load_bytes(mut srv, mut buf1.view_of_mut()) == need1
+    let j1: str = std.text.from_utf8_lossy(buf1.view_of())
+    assert j1.contains("\"req_id\":1")
+    assert j1.contains("\"op\":\"load\"")
+    assert next_pack_load_byte_len(srv) == 0u64
+
+    // Malformed result returns Err.
+    assert resolve_pack_load_result(mut srv, "{}") is .Err(_)
+
+    // Resolve req_id=1 (ok).
+    let .Ok(res1) = resolve_pack_load_result(
+        mut srv,
+        "{\"req_id\":1,\"ok\":true,\"status_code\":200,\"slot\":2,\"clot_slot\":3,\"mod_id\":\"grapple\",\"rev\":1,\"state_bytes\":0,\"needs_restart\":false,\"retained_ids\":[]}",
+    ) else {
+        assert false
+        return
+    }
+    let .Some((cid1, resp1)) = res1.http_reply else {
+        assert false
+        return
+    }
+    assert cid1 == 21i32
+    let (sc1, _sh1, sb1) = split_resp(resp1.view_of())
+    assert sc1 == 200u16
+    assert sb1.contains("\"clot_slot\":3")
+    assert sb1.contains("\"mod_id\":\"grapple\"")
+
+    // Now req_id=2 is claimable; resolve it as failure with needs_restart=true.
+    let need2: u64 = next_pack_load_byte_len(srv)
+    assert need2 > 0u64
+    let buf2: Vec<u8> = Vec.filled<u8>(need2, 0u8)
+    assert take_next_pack_load_bytes(mut srv, mut buf2.view_of_mut()) == need2
+    let .Ok(res2) = resolve_pack_load_result(
+        mut srv,
+        "{\"req_id\":2,\"ok\":false,\"status_code\":409,\"mod_id\":\"grapple\",\"needs_restart\":true,\"retained_ids\":[\"grapple:old\"],\"error\":\"new effect\"}",
+    ) else {
+        assert false
+        return
+    }
+    let .Some((cid2, resp2)) = res2.http_reply else {
+        assert false
+        return
+    }
+    assert cid2 == 22i32
+    let (sc2, _sh2, sb2) = split_resp(resp2.view_of())
+    assert sc2 == 409u16
+    assert sb2.contains("\"needs_restart\":true")
+    assert sb2.contains("grapple:old")
+
+    // Expire req_id=3 on timeout -> 504.
+    let exp: Vec<(i32, std.bytes.Bytes)> = take_expired_pack_loads(mut srv, 1000u64 + PACK_LOAD_TIMEOUT_NS)
+    assert exp.len() == 1u64
+    assert exp[0u64].0 == 23i32
+    assert split_resp(exp[0u64].1.view_of()).0 == 504u16
+    assert !has_pending_pack_loads(srv)
+
+    // Real filesystem confinement + header probe + symlink rejection (when OS permits symlink).
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-modjob-agent-")?
+        let root: str = td.path().clone()
+        defer {
+            let _ = try { td.close()? } catch { std.sys.IoError { .. } => () }
+        }
+        let dev_dir: str = join_path(join_path(root, ".marrow"), "dev")
+        let rev_dir: str = join_path(join_path(dev_dir, "revs"), "grapple")
+        std.sys.Fs.make_dir_all(rev_dir)?
+        let clot_bytes: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        let clot_path: str = join_path(rev_dir, "r1.clot")
+        std.sys.Fs.write_atomic(clot_path, clot_bytes.view_of())?
+
+        let .Ok(resolved) = resolve_dev_clot_path_checked(root, "revs/grapple/r1.clot") else {
+            assert false
+            return
+        }
+        assert resolved.ends_with("r1.clot")
+
+        // Verify unprobed_pack_loads / set_pack_load_hints refreshes encoded Q29 JSON.
+        let fs_srv: AgentServer = new_offline(root, "26.4.1", TEST_TOKEN, port)
+        set_dev_session_gate(mut fs_srv, true, false, true, false)
+        let empty_h: ClotHeaderHints = ClotHeaderHints { has_mcnt: false, has_assets: false, has_data: false, mod_id: "" }
+        let .Ok(rid) = enqueue_pack_load_request(mut fs_srv, .Some(99i32), "load", resolved, "revs/grapple/r1.clot", "", false, 1u32, false, "workbench", "", empty_h, 100u64) else {
+            assert false
+            return
+        }
+        let up: Vec<(u64, str)> = unprobed_pack_loads(fs_srv)
+        assert up.len() == 1u64 && up[0u64].0 == rid
+        set_pack_load_hints(mut fs_srv, rid, ClotHeaderHints { has_mcnt: true, has_assets: true, has_data: false, mod_id: "grapple" })
+        assert unprobed_pack_loads(fs_srv).is_empty()
+        let hn: u64 = next_pack_load_byte_len(fs_srv)
+        let hb: Vec<u8> = Vec.filled<u8>(hn, 0u8)
+        assert take_next_pack_load_bytes(mut fs_srv, mut hb.view_of_mut()) == hn
+        let hj: str = std.text.from_utf8_lossy(hb.view_of())
+        assert hj.contains("\"has_mcnt\":true") && hj.contains("\"has_assets\":true") && hj.contains("\"mod_id\":\"grapple\"")
+
+        // Missing file -> 404.
+        match resolve_dev_clot_path_checked(root, "revs/grapple/missing.clot") {
+            .Err { error } => assert error.0 == 404u16,
+            .Ok { .. } => assert false,
+        }
+
+        // Directory named *.clot -> 403.
+        let fake_dir: str = join_path(dev_dir, "dir.clot")
+        std.sys.Fs.make_dir_all(fake_dir)?
+        match resolve_dev_clot_path_checked(root, "dir.clot") {
+            .Err { error } => assert error.0 == 403u16,
+            .Ok { .. } => assert false,
+        }
+
+        // Symlink (if allowed without elevated privileges on this host) -> 403.
+        let outside: str = join_path(root, "outside.clot")
+        std.sys.Fs.write_atomic(outside, clot_bytes.view_of())?
+        let link_path: str = join_path(dev_dir, "link.clot")
+        let linked: bool = try {
+            std.sys.Fs.symlink(outside, link_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if linked {
+            match resolve_dev_clot_path_checked(root, "link.clot") {
+                .Err { error } => assert error.0 == 403u16,
+                .Ok { .. } => assert false,
+            }
+        }
+    }
+}

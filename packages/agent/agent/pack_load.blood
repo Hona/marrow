@@ -1,0 +1,1064 @@
+namespace agent
+
+// Park-and-query `POST /pack/{load,rollback,unload}` queue and strict
+// `<game_dir>/.marrow/dev/` `.clot` path confinement.
+//
+// Mirrors `asset_reload.blood`: requests are validated and parked with a
+// monotonic `req_id`, claimed by the Java host via `QUERY_AGENT_PACK_LOAD` (29)
+// using a non-mutating two-step `(NULL, 0)` sizing probe, and resolved via
+// `marrow.ctl.pack.agent_result`.
+
+/// Maximum number of concurrently parked `/pack/*` requests.
+pub const MAX_PENDING_PACK_LOADS: u64 = 4u64
+
+/// Maximum byte size accepted for a live-loaded dev `.clot` file (256 MiB).
+pub const MAX_DEV_CLOT_FILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Default timeout for a parked `/pack/*` request in nanoseconds (60 seconds).
+pub const PACK_LOAD_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// Maximum number of `retained_ids` strings accepted in a host `agent_result`.
+priv const MAX_PACK_RETAINED_IDS: u64 = 256u64
+
+
+/// Lightweight section-presence hints read from a `.clot` header before staging.
+pub struct ClotHeaderHints {
+    /// `true` when `SECT_CONTENT_DEFS` is non-empty.
+    pub has_mcnt: bool
+    /// `true` when `SECT_ASSET_VFS` contains at least one `assets/` entry.
+    pub has_assets: bool
+    /// `true` when `SECT_ASSET_VFS` contains at least one `data/` entry.
+    pub has_data: bool
+    /// Single-mod ID from `SECT_MOD_TABLE[0]`, or empty when absent/multi-mod.
+    pub mod_id: str
+}
+
+/// One parked `/pack/{load,rollback,unload}` (or `/mod` command) request awaiting the host.
+pub struct PendingPackLoad {
+    /// Monotonic 1-based request identifier echoed in `marrow.ctl.pack.agent_result`.
+    pub req_id: u64
+    /// Parked HTTP IPC client ID, or `.None` for command/UI-initiated requests.
+    pub client_id: Option<i32>
+    /// Operation name: `"load"`, `"rollback"`, or `"unload"`.
+    pub op: str
+    /// Resolved absolute `.clot` path (for `"load"`).
+    pub abs_path: str
+    /// Validated relative `.clot` path under `.marrow/dev/` (for `"load"`).
+    pub rel_path: str
+    /// Target or hinted mod identifier.
+    pub mod_id: str
+    /// `true` when an explicit `rev` was requested.
+    pub has_rev: bool
+    /// Requested revision number (`r<N>`).
+    pub rev: u32
+    /// `true` to discard prior mod serialized state on swap.
+    pub reset_state: bool
+    /// Capability policy: `"workbench"` or `"local"`.
+    pub policy: str
+    /// Optional hex `allowed_svc_mask` override (empty uses policy default).
+    pub allowed_svc_mask_hex: str
+    /// Hint indicating whether `SECT_CONTENT_DEFS` is non-empty.
+    pub has_mcnt: bool
+    /// Hint indicating whether `assets/` entries exist.
+    pub has_assets: bool
+    /// Hint indicating whether `data/` entries exist.
+    pub has_data: bool
+    /// `true` once `runtime` has populated section-presence hints (or not applicable).
+    pub hints_probed: bool
+    /// `true` once claimed by the host via `take_next_pack_load_bytes`.
+    pub dispatched: bool
+    /// Monotonic deadline in nanoseconds (`std.sys.Clock.now()`).
+    pub deadline_ns: u64
+    /// Pre-encoded UTF-8 JSON payload served by `QUERY_AGENT_PACK_LOAD` (29).
+    pub encoded_json: str
+}
+
+/// Parsed `POST /pack/load` payload awaiting filesystem `lstat` verification.
+priv struct ParsedPackLoad {
+    priv rel_path: str
+    priv mod_id: str
+    priv has_rev: bool
+    priv rev: u32
+    priv reset_state: bool
+    priv policy: str
+    priv allowed_svc_mask_hex: str
+}
+
+/// Outcome of resolving a `marrow.ctl.pack.agent_result` JSON payload.
+pub struct ResolvedPackLoad {
+    /// Framed HTTP/1.1 response for a parked IPC client, if any.
+    pub http_reply: Option<(i32, std.bytes.Bytes)>
+    /// Optional local client chat notice (populated for command-initiated requests).
+    pub notice: Option<ModJobNotice>
+}
+
+/// Returns `true` when `path` is a strictly safe, forward-slash-only relative `.clot` path
+/// confined under `<game_dir>/.marrow/dev/`.
+///
+/// Rejects empty or oversized paths, absolute paths, leading `-`, trailing `/`,
+/// backslashes (`\`), colons/drive letters, NUL and control bytes, `..`, `.`,
+/// dot-prefixed segments, empty segments (`//`), invalid Windows filename characters,
+/// trailing spaces/dots on any segment, DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM0..9`, `LPT0..9`, `CONIN$`, `CONOUT$`, `CLOCK$`), and non-`.clot` extensions.
+pub fn is_safe_dev_clot_rel_path(path: str) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n <= 5u64 || n > MAX_PATH_STR_BYTES {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < n {
+        let b: u8 = raw[bi]
+        if b == '\\' || b == ':' || b < 32u8 || b == 127u8 {
+            return false
+        }
+        bi += 1u64
+    }
+    let .Some(leaf_start) = validate_confined_rel_path(path) else {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            if i == seg_start || raw[seg_start] == '.' {
+                return false
+            }
+            if is_dos_reserved_seg(raw[seg_start..i]) {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let leaf: [u8] = raw[leaf_start..n]
+    leaf.len() > 5u64 && has_ext_icase(leaf, ".clot")
+}
+
+/// Resolves `rel_path` strictly under `<game_dir>/.marrow/dev/`, rejecting any symlink,
+/// junction/special entry, directory, or missing file via `std.sys.Fs.lstat`.
+/// Returns `.Ok(abs_path)` or `.Err((http_status, err_code, message))`.
+pub fn resolve_dev_clot_path_checked(
+    game_dir: str,
+    rel_path: str,
+) -> Result<str, (u16, str, str)> needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 || has_ctrl_byte(game_dir) {
+        return .Err((403u16, "forbidden_path", "game directory is not configured"))
+    }
+    if !is_safe_dev_clot_rel_path(rel_path) {
+        return .Err((403u16, "forbidden_path", "path must be a safe relative .clot path under .marrow/dev/"))
+    }
+    if !is_confined_no_symlink(game_dir, "dev", rel_path) {
+        return .Err((403u16, "forbidden_path", "refusing symlinked or non-regular path under .marrow/dev/"))
+    }
+    let full: str = join_path(marrow_dev_dir_path(game_dir), rel_path)
+    if full.len() > MAX_PATH_STR_BYTES {
+        return .Err((400u16, "invalid_path", "resolved .clot path exceeds maximum length"))
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.lstat(full)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match st_res {
+        .Err { error: kind } => {
+            if kind == std.sys.IoKind.NotFound {
+                .Err((404u16, "missing_clot", "staged .clot not found: ${rel_path}"))
+            } else {
+                .Err((403u16, "forbidden_path", "cannot inspect staged .clot: ${rel_path}"))
+            }
+        },
+        .Ok { value: st } => {
+            if st.kind != std.sys.FileKind.File {
+                .Err((403u16, "forbidden_path", "refusing non-regular .clot path: ${rel_path}"))
+            } else if st.len > MAX_DEV_CLOT_FILE_BYTES {
+                .Err((413u16, "payload_too_large", ".clot exceeds 256 MiB limit"))
+            } else {
+                .Ok(move full)
+            }
+        },
+    }
+}
+
+/// Returns `(req_id, abs_path)` pairs for undispatched `"load"` requests whose `.clot`
+/// header hints have not yet been populated by `runtime` via `packages/core/pack`.
+pub fn unprobed_pack_loads(srv: AgentServer) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.new<(u64, str)>()
+    if srv.wb_ext.is_empty() {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].pending_pack_loads.len() {
+        if !srv.wb_ext[0u64].pending_pack_loads[i].dispatched
+            && !srv.wb_ext[0u64].pending_pack_loads[i].hints_probed
+            && srv.wb_ext[0u64].pending_pack_loads[i].op == "load"
+            && srv.wb_ext[0u64].pending_pack_loads[i].abs_path.len() > 0u64
+        {
+            out.push((
+                srv.wb_ext[0u64].pending_pack_loads[i].req_id,
+                srv.wb_ext[0u64].pending_pack_loads[i].abs_path.clone(),
+            ))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Applies `runtime`-probed `.clot` header hints to an undispatched `PendingPackLoad`
+/// and refreshes its pre-encoded `QUERY_AGENT_PACK_LOAD` JSON payload.
+pub fn set_pack_load_hints(mut srv: AgentServer, req_id: u64, hints: ClotHeaderHints) {
+    if srv.wb_ext.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].pending_pack_loads.len() {
+        if srv.wb_ext[0u64].pending_pack_loads[i].req_id == req_id {
+            if srv.wb_ext[0u64].pending_pack_loads[i].dispatched {
+                return
+            }
+            if srv.wb_ext[0u64].pending_pack_loads[i].mod_id.len() == 0u64 && hints.mod_id.len() > 0u64 {
+                srv.wb_ext[0u64].pending_pack_loads[i].mod_id = hints.mod_id.clone()
+            }
+            srv.wb_ext[0u64].pending_pack_loads[i].has_mcnt = hints.has_mcnt
+            srv.wb_ext[0u64].pending_pack_loads[i].has_assets = hints.has_assets
+            srv.wb_ext[0u64].pending_pack_loads[i].has_data = hints.has_data
+            srv.wb_ext[0u64].pending_pack_loads[i].hints_probed = true
+            let encoded: str = encode_pack_load_query_json(
+                srv.wb_ext[0u64].pending_pack_loads[i].req_id,
+                srv.wb_ext[0u64].pending_pack_loads[i].op,
+                srv.wb_ext[0u64].pending_pack_loads[i].abs_path,
+                srv.wb_ext[0u64].pending_pack_loads[i].rel_path,
+                srv.wb_ext[0u64].pending_pack_loads[i].mod_id,
+                srv.wb_ext[0u64].pending_pack_loads[i].has_rev,
+                srv.wb_ext[0u64].pending_pack_loads[i].rev,
+                srv.wb_ext[0u64].pending_pack_loads[i].reset_state,
+                srv.wb_ext[0u64].pending_pack_loads[i].policy,
+                srv.wb_ext[0u64].pending_pack_loads[i].allowed_svc_mask_hex,
+                hints.has_mcnt,
+                hints.has_assets,
+                hints.has_data,
+            )
+            srv.wb_ext[0u64].pending_pack_loads[i].encoded_json = move encoded
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_valid_hex_mask_str(s: str) -> bool {
+    if s.len() == 0u64 {
+        return true
+    }
+    let raw: [u8] = s
+    let start: u64 = if raw.len() >= 2u64 && raw[0u64] == '0' && (raw[1u64] == 'x' || raw[1u64] == 'X') {
+        2u64
+    } else {
+        0u64
+    }
+    let digits: u64 = raw.len() - start
+    if digits == 0u64 || digits > 16u64 {
+        return false
+    }
+    let i: u64 = start
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn encode_pack_load_query_json(
+    req_id: u64,
+    op: str,
+    abs_path: str,
+    rel_path: str,
+    mod_id: str,
+    has_rev: bool,
+    rev: u32,
+    reset_state: bool,
+    policy: str,
+    allowed_svc_mask_hex: str,
+    has_mcnt: bool,
+    has_assets: bool,
+    has_data: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"req_id\":")
+    push_dec_u64(mut out, req_id)
+    out.push_str(",\"op\":")
+    push_json_str(mut out, op, 16u64)
+    out.push_str(",\"abs_path\":")
+    push_json_str(mut out, abs_path, MAX_PATH_STR_BYTES)
+    out.push_str(",\"rel_path\":")
+    push_json_str(mut out, rel_path, MAX_PATH_STR_BYTES)
+    out.push_str(",\"mod_id\":")
+    push_json_str(mut out, mod_id, 64u64)
+    out.push_str(",\"rev\":")
+    if has_rev {
+        push_dec_u64(mut out, rev.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"reset_state\":")
+    out.push_str(if reset_state { "true" } else { "false" })
+    out.push_str(",\"policy\":")
+    push_json_str(mut out, policy, 16u64)
+    out.push_str(",\"allowed_svc_mask_hex\":")
+    push_json_str(mut out, allowed_svc_mask_hex, 32u64)
+    out.push_str(",\"has_mcnt\":")
+    out.push_str(if has_mcnt { "true" } else { "false" })
+    out.push_str(",\"has_assets\":")
+    out.push_str(if has_assets { "true" } else { "false" })
+    out.push_str(",\"has_data\":")
+    out.push_str(if has_data { "true" } else { "false" })
+    out.push_byte('}')
+    finish_utf8(out)
+}
+
+priv fn clone_pending_pack_load(p: PendingPackLoad) -> PendingPackLoad {
+    PendingPackLoad {
+        req_id: p.req_id,
+        client_id: p.client_id,
+        op: p.op.clone(),
+        abs_path: p.abs_path.clone(),
+        rel_path: p.rel_path.clone(),
+        mod_id: p.mod_id.clone(),
+        has_rev: p.has_rev,
+        rev: p.rev,
+        reset_state: p.reset_state,
+        policy: p.policy.clone(),
+        allowed_svc_mask_hex: p.allowed_svc_mask_hex.clone(),
+        has_mcnt: p.has_mcnt,
+        has_assets: p.has_assets,
+        has_data: p.has_data,
+        hints_probed: p.hints_probed,
+        dispatched: p.dispatched,
+        deadline_ns: p.deadline_ns,
+        encoded_json: p.encoded_json.clone(),
+    }
+}
+
+/// Enqueues a validated pack operation (`"load"`, `"rollback"`, or `"unload"`) onto the
+/// `QUERY_AGENT_PACK_LOAD` (29) FIFO queue. Pass `client_id = .None` for `/mod` commands.
+pub fn enqueue_pack_load_request(
+    mut srv: AgentServer,
+    client_id: Option<i32>,
+    op: str,
+    abs_path: str,
+    rel_path: str,
+    mod_id: str,
+    has_rev: bool,
+    rev: u32,
+    reset_state: bool,
+    policy: str,
+    allowed_svc_mask_hex: str,
+    hints: ClotHeaderHints,
+    now_ns: u64,
+) -> Result<u64, (u16, str, str)> {
+    if !is_dev_mutation_allowed(srv) {
+        if !srv.dev_mode {
+            return .Err((403u16, "dev_mode_required", "Launch with -Dmarrow.dev=true to use live pack loading."))
+        }
+        if srv.remote_session {
+            return .Err((403u16, "remote_session_forbidden", "Live pack operations are disabled on remote servers."))
+        }
+        return .Err((403u16, "local_singleplayer_required", "Live pack operations require an unpublished local singleplayer world."))
+    }
+    if srv.host_asset_reload_mode == ASSET_RELOAD_MODE_SERVER {
+        return .Err((403u16, "dedicated_server_forbidden", "Live pack operations are disabled on dedicated servers."))
+    }
+    ensure_mod_ext(mut srv)
+    if srv.wb_ext[0u64].pending_pack_loads.len() >= MAX_PENDING_PACK_LOADS {
+        return .Err((503u16, "pack_load_busy", "too many pending pack operations (max 4)"))
+    }
+    let req_id: u64 = srv.wb_ext[0u64].next_pack_req_id
+    srv.wb_ext[0u64].next_pack_req_id = if req_id < std.u64.MAX { req_id + 1u64 } else { std.u64.MAX }
+    let eff_mod_id: str = if mod_id.len() > 0u64 { mod_id.clone() } else { hints.mod_id.clone() }
+    let deadline: u64 = std.u64.saturating_add(now_ns, PACK_LOAD_TIMEOUT_NS)
+    let encoded: str = encode_pack_load_query_json(
+        req_id,
+        op,
+        abs_path,
+        rel_path,
+        eff_mod_id,
+        has_rev,
+        rev,
+        reset_state,
+        policy,
+        allowed_svc_mask_hex,
+        hints.has_mcnt,
+        hints.has_assets,
+        hints.has_data,
+    )
+    srv.wb_ext[0u64].pending_pack_loads.push(PendingPackLoad {
+        req_id: req_id,
+        client_id: client_id,
+        op: op.clone(),
+        abs_path: abs_path.clone(),
+        rel_path: rel_path.clone(),
+        mod_id: move eff_mod_id,
+        has_rev: has_rev,
+        rev: rev,
+        reset_state: reset_state,
+        policy: policy.clone(),
+        allowed_svc_mask_hex: allowed_svc_mask_hex.clone(),
+        has_mcnt: hints.has_mcnt,
+        has_assets: hints.has_assets,
+        has_data: hints.has_data,
+        hints_probed: op != "load" || hints.has_mcnt || hints.has_assets || hints.has_data || hints.mod_id.len() > 0u64,
+        dispatched: false,
+        deadline_ns: deadline,
+        encoded_json: move encoded,
+    })
+    .Ok(req_id)
+}
+
+priv fn parse_pack_load_body(srv: AgentServer, body: [u8]) -> Result<ParsedPackLoad, std.bytes.Bytes> {
+    if !is_dev_mutation_allowed(srv) {
+        return .Err(dev_gate_err_resp(srv))
+    }
+    if !json_object_is_complete(body) {
+        return .Err(mod_err_resp(400u16, "bad_request", "expected a JSON object"))
+    }
+    let saw_path: bool = false
+    let rel_path: str = ""
+    let mod_id: str = ""
+    let has_rev: bool = false
+    let rev: u32 = 1u32
+    let reset_state: bool = false
+    let policy: str = "workbench"
+    let mask_hex: str = ""
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "malformed JSON")),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("path") {
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "path must be a string")) }
+            if !is_safe_dev_clot_rel_path(s) {
+                return .Err(mod_err_resp(403u16, "forbidden_path", "path must be a safe relative .clot path under .marrow/dev/"))
+            }
+            rel_path = move s
+            saw_path = true
+        } else if f.key_eq("mode") {
+            if !json_cursor_is_null(f.value) {
+                let m: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "mode must be a string")) }
+                if m != "load_or_replace" {
+                    return .Err(mod_err_resp(400u16, "bad_request", "mode must be load_or_replace"))
+                }
+            }
+        } else if f.key_eq("mod_id") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "mod_id must be a string")) }
+                if s.len() > 0u64 && !is_valid_agent_mod_id(s) {
+                    return .Err(mod_err_resp(400u16, "bad_mod_id", "invalid mod_id"))
+                }
+                mod_id = move s
+            }
+        } else if f.key_eq("rev") {
+            if !json_cursor_is_null(f.value) {
+                let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "rev must be an unsigned integer")) }
+                if v == 0u64 || v > 0x7FFF_FFFFu64 {
+                    return .Err(mod_err_resp(400u16, "bad_request", "rev must be in 1..2147483647"))
+                }
+                rev = v.to_u32()
+                has_rev = true
+            }
+        } else if f.key_eq("reset_state") {
+            if !json_cursor_is_null(f.value) {
+                let b: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "reset_state must be a boolean")) }
+                reset_state = b
+            }
+        } else if f.key_eq("policy") {
+            if !json_cursor_is_null(f.value) {
+                let p: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "policy must be a string")) }
+                if p != "workbench" && p != "local" {
+                    return .Err(mod_err_resp(400u16, "bad_request", "policy must be workbench or local"))
+                }
+                policy = move p
+            }
+        } else if f.key_eq("allowed_svc_mask_hex") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(mod_err_resp(400u16, "bad_request", "allowed_svc_mask_hex must be a string")) }
+                if !is_valid_hex_mask_str(s) {
+                    return .Err(mod_err_resp(400u16, "bad_request", "invalid allowed_svc_mask_hex"))
+                }
+                mask_hex = move s
+            }
+        } else {
+            return .Err(mod_err_resp(400u16, "bad_request", "unknown /pack/load field"))
+        }
+    }
+    if !saw_path {
+        return .Err(mod_err_resp(400u16, "bad_request", "path is required"))
+    }
+    .Ok(ParsedPackLoad {
+        rel_path: move rel_path,
+        mod_id: move mod_id,
+        has_rev: has_rev,
+        rev: rev,
+        reset_state: reset_state,
+        policy: move policy,
+        allowed_svc_mask_hex: move mask_hex,
+    })
+}
+
+priv fn park_pack_load_pure(
+    mut srv: AgentServer,
+    client_id: i32,
+    now_ns: u64,
+    move parsed: ParsedPackLoad,
+) -> Option<std.bytes.Bytes> {
+    let abs_path: str = if srv.game_dir.len() > 0u64 {
+        join_path(marrow_dev_dir_path(srv.game_dir), parsed.rel_path)
+    } else {
+        parsed.rel_path.clone()
+    }
+    let hints: ClotHeaderHints = ClotHeaderHints {
+        has_mcnt: false,
+        has_assets: false,
+        has_data: false,
+        mod_id: "",
+    }
+    match enqueue_pack_load_request(
+        mut srv,
+        .Some(client_id),
+        "load",
+        abs_path,
+        parsed.rel_path,
+        parsed.mod_id,
+        parsed.has_rev,
+        parsed.rev,
+        parsed.reset_state,
+        parsed.policy,
+        parsed.allowed_svc_mask_hex,
+        hints,
+        now_ns,
+    ) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(mod_err_resp(error.0, error.1, error.2)),
+    }
+}
+
+priv fn validate_and_park_pack_load(
+    mut srv: AgentServer,
+    client_id: i32,
+    now_ns: u64,
+    move parsed: ParsedPackLoad,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if !is_dev_mutation_allowed(srv) {
+        return .Some(dev_gate_err_resp(srv))
+    }
+    let abs_path: str = match resolve_dev_clot_path_checked(srv.game_dir, parsed.rel_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Some(mod_err_resp(error.0, error.1, error.2)),
+    }
+    let hints: ClotHeaderHints = ClotHeaderHints {
+        has_mcnt: false,
+        has_assets: false,
+        has_data: false,
+        mod_id: "",
+    }
+    match enqueue_pack_load_request(
+        mut srv,
+        .Some(client_id),
+        "load",
+        abs_path,
+        parsed.rel_path,
+        parsed.mod_id,
+        parsed.has_rev,
+        parsed.rev,
+        parsed.reset_state,
+        parsed.policy,
+        parsed.allowed_svc_mask_hex,
+        hints,
+        now_ns,
+    ) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(mod_err_resp(error.0, error.1, error.2)),
+    }
+}
+
+priv fn handle_pack_rollback_post(
+    mut srv: AgentServer,
+    client_id: i32,
+    body: [u8],
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    if !is_dev_mutation_allowed(srv) {
+        return .Some(dev_gate_err_resp(srv))
+    }
+    if !json_object_is_complete(body) {
+        return .Some(mod_err_resp(400u16, "bad_request", "expected a JSON object"))
+    }
+    let mod_id: str = ""
+    let has_rev: bool = false
+    let rev: u32 = 0u32
+    let reset_state: bool = false
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "malformed JSON")),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("mod_id") {
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "mod_id must be a string")) }
+            mod_id = move s
+        } else if f.key_eq("rev") {
+            if !json_cursor_is_null(f.value) {
+                let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "rev must be an unsigned integer")) }
+                if v == 0u64 || v > 0x7FFF_FFFFu64 {
+                    return .Some(mod_err_resp(400u16, "bad_request", "rev must be in 1..2147483647"))
+                }
+                rev = v.to_u32()
+                has_rev = true
+            }
+        } else if f.key_eq("reset_state") {
+            if !json_cursor_is_null(f.value) {
+                let b: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "reset_state must be a boolean")) }
+                reset_state = b
+            }
+        } else {
+            return .Some(mod_err_resp(400u16, "bad_request", "unknown /pack/rollback field"))
+        }
+    }
+    if !is_valid_agent_mod_id(mod_id) {
+        return .Some(mod_err_resp(400u16, "bad_mod_id", "valid mod_id is required"))
+    }
+    let hints: ClotHeaderHints = ClotHeaderHints { has_mcnt: false, has_assets: false, has_data: false, mod_id: "" }
+    match enqueue_pack_load_request(
+        mut srv,
+        .Some(client_id),
+        "rollback",
+        "",
+        "",
+        mod_id,
+        has_rev,
+        rev,
+        reset_state,
+        "workbench",
+        "",
+        hints,
+        now_ns,
+    ) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(mod_err_resp(error.0, error.1, error.2)),
+    }
+}
+
+priv fn handle_pack_unload_post(
+    mut srv: AgentServer,
+    client_id: i32,
+    body: [u8],
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
+    if !is_dev_mutation_allowed(srv) {
+        return .Some(dev_gate_err_resp(srv))
+    }
+    if !json_object_is_complete(body) {
+        return .Some(mod_err_resp(400u16, "bad_request", "expected a JSON object"))
+    }
+    let mod_id: str = ""
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let fo: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "malformed JSON")),
+        }
+        let .Some(f) = fo else { break }
+        if f.key_eq("mod_id") {
+            let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Some(mod_err_resp(400u16, "bad_request", "mod_id must be a string")) }
+            mod_id = move s
+        } else {
+            return .Some(mod_err_resp(400u16, "bad_request", "unknown /pack/unload field"))
+        }
+    }
+    if !is_valid_agent_mod_id(mod_id) {
+        return .Some(mod_err_resp(400u16, "bad_mod_id", "valid mod_id is required"))
+    }
+    let hints: ClotHeaderHints = ClotHeaderHints { has_mcnt: false, has_assets: false, has_data: false, mod_id: "" }
+    match enqueue_pack_load_request(
+        mut srv,
+        .Some(client_id),
+        "unload",
+        "",
+        "",
+        mod_id,
+        false,
+        0u32,
+        false,
+        "workbench",
+        "",
+        hints,
+        now_ns,
+    ) {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(mod_err_resp(error.0, error.1, error.2)),
+    }
+}
+
+/// Returns `true` when at least one `/pack/*` request is parked (queued or in flight).
+@budget(max_heap_allocs: 0)
+pub fn has_pending_pack_loads(srv: AgentServer) -> bool {
+    !srv.wb_ext.is_empty() && !srv.wb_ext[0u64].pending_pack_loads.is_empty()
+}
+
+/// Returns the UTF-8 JSON byte length of the next undispatched `QUERY_AGENT_PACK_LOAD`
+/// request, or `0` when the queue is empty or the head request is already in flight.
+@budget(max_heap_allocs: 0)
+pub fn next_pack_load_byte_len(srv: AgentServer) -> u64 {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].pending_pack_loads.is_empty() {
+        return 0u64
+    }
+    if srv.wb_ext[0u64].pending_pack_loads[0u64].dispatched {
+        return 0u64
+    }
+    srv.wb_ext[0u64].pending_pack_loads[0u64].encoded_json.len()
+}
+
+/// Copies the next undispatched `QUERY_AGENT_PACK_LOAD` JSON payload into `dst` and marks
+/// it `dispatched = true`. Returns `0` without mutating state when none is ready or `dst`
+/// is smaller than `next_pack_load_byte_len(srv)`.
+pub fn take_next_pack_load_bytes(mut srv: AgentServer, mut dst: [u8]) -> u64 {
+    let need: u64 = next_pack_load_byte_len(srv)
+    if need == 0u64 || dst.len() < need {
+        return 0u64
+    }
+    let raw: [u8] = srv.wb_ext[0u64].pending_pack_loads[0u64].encoded_json
+    let i: u64 = 0u64
+    while i < need {
+        dst[i] = raw[i]
+        i += 1u64
+    }
+    srv.wb_ext[0u64].pending_pack_loads[0u64].dispatched = true
+    need
+}
+
+priv fn is_allowed_pack_result_status(code: u64) -> bool {
+    code == 200u64
+        || code == 400u64
+        || code == 403u64
+        || code == 404u64
+        || code == 409u64
+        || code == 413u64
+        || code == 503u64
+        || code == 504u64
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, xs[i], 256u64)
+        i += 1u64
+    }
+    out.push_byte(']')
+}
+
+/// Parses a host-reported `marrow.ctl.pack.agent_result` JSON payload, removes the matching
+/// parked request (preserving FIFO order), and returns the framed HTTP reply and/or notice.
+/// Returns `.Err(())` only when `result_json` is malformed.
+pub fn resolve_pack_load_result(
+    mut srv: AgentServer,
+    result_json: str,
+) -> Result<ResolvedPackLoad, ()> {
+    let raw: [u8] = result_json
+    if !json_object_is_complete(raw) {
+        return .Err(())
+    }
+    let saw_req_id: bool = false
+    let req_id: u64 = 0u64
+    let saw_ok: bool = false
+    let ok: bool = false
+    let saw_status: bool = false
+    let status_u64: u64 = 200u64
+    let slot: i64 = -1i64
+    let clot_slot: i64 = -1i64
+    let mod_id: str = ""
+    let rev: u64 = 0u64
+    let state_bytes: u64 = 0u64
+    let needs_restart: bool = false
+    let kept_mcnt: bool = false
+    let err_msg: str = ""
+    let retained: Vec<str> = Vec.new<str>()
+
+    let it: std.json.Cursor = std.json.Cursor.new(raw)
+    loop {
+        let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(()) }
+        let .Some(f) = fo else { break }
+        if f.key_eq("req_id") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            if v == 0u64 { return .Err(()) }
+            req_id = v
+            saw_req_id = true
+        } else if f.key_eq("ok") {
+            ok = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err(()) }
+            saw_ok = true
+        } else if f.key_eq("status_code") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            if !is_allowed_pack_result_status(v) { return .Err(()) }
+            status_u64 = v
+            saw_status = true
+        } else if f.key_eq("slot") {
+            if !json_cursor_is_null(f.value) {
+                slot = try { f.value.as_i64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("clot_slot") {
+            if !json_cursor_is_null(f.value) {
+                clot_slot = try { f.value.as_i64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("mod_id") {
+            if !json_cursor_is_null(f.value) {
+                mod_id = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("rev") {
+            if !json_cursor_is_null(f.value) {
+                rev = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("state_bytes") {
+            if !json_cursor_is_null(f.value) {
+                state_bytes = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("needs_restart") {
+            if !json_cursor_is_null(f.value) {
+                needs_restart = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("kept_mcnt") {
+            if !json_cursor_is_null(f.value) {
+                kept_mcnt = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err(()) }
+            }
+        } else if f.key_eq("error") {
+            if !json_cursor_is_null(f.value) {
+                let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err(()) }
+                err_msg = sanitize_single_line(s, MAX_LOG_STR_BYTES)
+            }
+        } else if f.key_eq("retained_ids") {
+            if !json_cursor_is_null(f.value) {
+                let k: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err(()) }
+                if k != .Array { return .Err(()) }
+                let ait: std.json.Cursor = f.value
+                loop {
+                    let eo: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return .Err(()) }
+                    let .Some(el) = eo else { break }
+                    let s: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err(()) }
+                    if retained.len() < MAX_PACK_RETAINED_IDS {
+                        retained.push(sanitize_single_line(s, 256u64))
+                    }
+                }
+            }
+        } else {
+            return .Err(())
+        }
+    }
+    if !saw_req_id || !saw_ok {
+        return .Err(())
+    }
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].pending_pack_loads.is_empty() {
+        return .Ok(ResolvedPackLoad { http_reply: .None, notice: .None })
+    }
+    let found: Option<PendingPackLoad> = .None
+    let kept: Vec<PendingPackLoad> = Vec.new<PendingPackLoad>()
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].pending_pack_loads.len() {
+        if found is .None && srv.wb_ext[0u64].pending_pack_loads[i].req_id == req_id {
+            found = .Some(clone_pending_pack_load(srv.wb_ext[0u64].pending_pack_loads[i]))
+        } else {
+            kept.push(clone_pending_pack_load(srv.wb_ext[0u64].pending_pack_loads[i]))
+        }
+        i += 1u64
+    }
+    let .Some(req) = found else {
+        return .Ok(ResolvedPackLoad { http_reply: .None, notice: .None })
+    }
+    srv.wb_ext[0u64].pending_pack_loads = move kept
+
+    let eff_mod: str = if mod_id.len() > 0u64 { mod_id } else { req.mod_id.clone() }
+    let status: u16 = if ok {
+        200u16
+    } else if saw_status && status_u64 != 200u64 {
+        status_u64.to_u16()
+    } else {
+        409u16
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if ok {
+        if req.op == "rollback" {
+            out.push_str("{\"ok\":true,\"mod_id\":")
+            push_json_str(mut out, eff_mod, 64u64)
+            out.push_str(",\"rev\":")
+            push_dec_u64(mut out, rev)
+            out.push_str(",\"slot\":")
+            push_dec_i64(mut out, slot)
+            out.push_str(",\"clot_slot\":")
+            push_dec_i64(mut out, clot_slot)
+            out.push_str(",\"retained_ids\":")
+            push_str_array_json(mut out, retained.view_of())
+            out.push_byte('}')
+        } else if req.op == "unload" {
+            out.push_str("{\"ok\":true,\"mod_id\":")
+            push_json_str(mut out, eff_mod, 64u64)
+            out.push_str(",\"kept_mcnt\":")
+            out.push_str(if kept_mcnt { "true" } else { "false" })
+            out.push_str(",\"retained_ids\":")
+            push_str_array_json(mut out, retained.view_of())
+            out.push_byte('}')
+        } else {
+            out.push_str("{\"ok\":true,\"slot\":")
+            push_dec_i64(mut out, slot)
+            out.push_str(",\"clot_slot\":")
+            push_dec_i64(mut out, clot_slot)
+            out.push_str(",\"mod_id\":")
+            push_json_str(mut out, eff_mod, 64u64)
+            out.push_str(",\"rev\":")
+            push_dec_u64(mut out, rev)
+            out.push_str(",\"state_bytes\":")
+            push_dec_u64(mut out, state_bytes)
+            out.push_str(",\"needs_restart\":")
+            out.push_str(if needs_restart { "true" } else { "false" })
+            out.push_str(",\"retained_ids\":")
+            push_str_array_json(mut out, retained.view_of())
+            out.push_byte('}')
+        }
+    } else {
+        out.push_str("{\"ok\":false,\"mod_id\":")
+        push_json_str(mut out, eff_mod, 64u64)
+        out.push_str(",\"needs_restart\":")
+        out.push_str(if needs_restart { "true" } else { "false" })
+        out.push_str(",\"retained_ids\":")
+        push_str_array_json(mut out, retained.view_of())
+        out.push_str(",\"error\":")
+        push_json_str(mut out, if err_msg.len() > 0u64 { err_msg } else { "pack_operation_failed" }, MAX_LOG_STR_BYTES)
+        out.push_byte('}')
+    }
+
+    let http_reply: Option<(i32, std.bytes.Bytes)> = match req.client_id {
+        .Some(cid) => .Some((cid, build_json_response(status, finish_utf8(out)))),
+        .None => .None,
+    }
+    let notice: Option<ModJobNotice> = if req.client_id is .None {
+        let label: str = if eff_mod.len() > 0u64 { eff_mod } else { req.rel_path }
+        if ok {
+            let ret_note: str = if !retained.is_empty() {
+                " (${retained.len()} registry IDs kept until world exit)"
+            } else {
+                ""
+            }
+            if req.op == "rollback" {
+                .Some(ModJobNotice { level: MOD_NOTICE_OK, text: "Rolled back ${label} to r${rev}${ret_note}." })
+            } else if req.op == "unload" {
+                .Some(ModJobNotice { level: MOD_NOTICE_OK, text: "Unloaded ${label}${ret_note}." })
+            } else {
+                .Some(ModJobNotice { level: MOD_NOTICE_OK, text: "Loaded ${label} r${rev} (slot ${slot})${ret_note}." })
+            }
+        } else {
+            let restart_note: str = if needs_restart { " (restart required)" } else { "" }
+            let detail: str = if err_msg.len() > 0u64 { ": ${err_msg}" } else { "" }
+            .Some(ModJobNotice { level: MOD_NOTICE_ERROR, text: "Failed to ${req.op} ${label}${restart_note}${detail}" })
+        }
+    } else {
+        .None
+    }
+    .Ok(ResolvedPackLoad { http_reply: move http_reply, notice: move notice })
+}
+
+/// Applies a host-reported `marrow.ctl.pack.agent_result` JSON payload, sends the HTTP
+/// response to any parked IPC client, and returns an optional local chat notice.
+/// Returns `.Err(())` only on malformed JSON.
+pub fn complete_pack_load_result(
+    mut srv: AgentServer,
+    result_json: str,
+) -> Result<Option<ModJobNotice>, ()> needs { sys.SysC } {
+    match resolve_pack_load_result(mut srv, result_json) {
+        .Ok { value: res } => {
+            let ResolvedPackLoad { http_reply, notice } = move res
+            if http_reply is .Some((cid, resp)) {
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
+            }
+            .Ok(move notice)
+        },
+        .Err { .. } => .Err(()),
+    }
+}
+
+/// Removes parked `/pack/*` requests that have expired at `now_ns` (or undispatched
+/// requests when `is_dev_mutation_allowed(srv)` turned `false`) and returns
+/// `(client_id, response)` pairs to send.
+pub fn take_expired_pack_loads(mut srv: AgentServer, now_ns: u64) -> Vec<(i32, std.bytes.Bytes)> {
+    let expired: Vec<(i32, std.bytes.Bytes)> = Vec.new<(i32, std.bytes.Bytes)>()
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].pending_pack_loads.is_empty() {
+        return expired
+    }
+    let gate_ok: bool = is_dev_mutation_allowed(srv)
+    let kept: Vec<PendingPackLoad> = Vec.new<PendingPackLoad>()
+    let dropped_any: bool = false
+    let cmd_notices: Vec<ModJobNotice> = Vec.new<ModJobNotice>()
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].pending_pack_loads.len() {
+        let is_timeout: bool = now_ns >= srv.wb_ext[0u64].pending_pack_loads[i].deadline_ns
+        let is_revoked: bool = !gate_ok && !srv.wb_ext[0u64].pending_pack_loads[i].dispatched
+        if is_timeout || is_revoked {
+            dropped_any = true
+            let op: str = srv.wb_ext[0u64].pending_pack_loads[i].op.clone()
+            let cid_opt: Option<i32> = srv.wb_ext[0u64].pending_pack_loads[i].client_id
+            match cid_opt {
+                .Some(cid) => {
+                    let resp: std.bytes.Bytes = if is_revoked {
+                        dev_gate_err_resp(srv)
+                    } else {
+                        build_json_response(
+                            504u16,
+                            "{\"ok\":false,\"needs_restart\":false,\"retained_ids\":[],\"error\":\"pack_load_timeout\"}",
+                        )
+                    }
+                    expired.push((cid, move resp))
+                },
+                .None => {
+                    let msg: str = if is_revoked {
+                        "Cancelled queued /mod ${op}: left local singleplayer dev session."
+                    } else {
+                        "Queued /mod ${op} timed out waiting for host."
+                    }
+                    cmd_notices.push(ModJobNotice { level: MOD_NOTICE_ERROR, text: move msg })
+                },
+            }
+        } else {
+            kept.push(clone_pending_pack_load(srv.wb_ext[0u64].pending_pack_loads[i]))
+        }
+        i += 1u64
+    }
+    if dropped_any {
+        srv.wb_ext[0u64].pending_pack_loads = move kept
+        let ni: u64 = 0u64
+        while ni < cmd_notices.len() {
+            push_mod_notice(mut srv, cmd_notices[ni].level, cmd_notices[ni].text)
+            ni += 1u64
+        }
+    }
+    expired
+}
+
+/// Expires timed-out (or session-revoked undispatched) parked `/pack/*` requests and
+/// sends their HTTP error responses.
+pub fn expire_pack_loads(mut srv: AgentServer, now_ns: u64) needs { sys.SysC } {
+    let expired: Vec<(i32, std.bytes.Bytes)> = take_expired_pack_loads(mut srv, now_ns)
+    let i: u64 = 0u64
+    while i < expired.len() {
+        let _sent: i32 = sys.SysC.msys_ipc_send_resp(expired[i].0, expired[i].1.view_of())
+        i += 1u64
+    }
+}

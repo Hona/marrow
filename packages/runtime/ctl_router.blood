@@ -190,6 +190,8 @@ priv fn ctl_handle_dev_flags(mut core: RuntimeCore, payload: [u8]) -> i32 {
     core.dev_mode = dev_val
     core.dev_auto_confirm = auto_val
     core.dev_flags_locked = true
+    core.agent.dev_mode = dev_val
+    core.agent.dev_auto_confirm = auto_val
     CTL_OK
 }
 
@@ -237,6 +239,7 @@ priv fn ctl_handle_session_state(mut core: RuntimeCore, payload: [u8]) -> i32 ne
         rt_box_put<HostBridge>(bh, move b_bx)
     }
     rt_pt_sync_bridge_flag(core.xray_enabled)
+    rt_mod_sync_agent_gate(mut core)
     CTL_OK
 }
 
@@ -498,8 +501,11 @@ priv fn rt_dispatch_ctl(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Keys: marrow.ctl.mod.cmd, marrow.ctl.pack.agent_result.
     // =========================================================================
-    if key == "marrow.ctl.mod.cmd" || key == "marrow.ctl.pack.agent_result" {
-        return CTL_ERR_UNSUPPORTED
+    if key == "marrow.ctl.mod.cmd" {
+        return rt_mod_cmd_ctl(mut core, payload)
+    }
+    if key == "marrow.ctl.pack.agent_result" {
+        return rt_pack_agent_result_ctl(mut core, payload)
     }
 
     // =========================================================================
@@ -643,8 +649,11 @@ priv fn rt_query_ext(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Both claim queues return 0 when empty.
     // =========================================================================
-    if kind == QUERY_AGENT_PACK_LOAD || kind == QUERY_CLIENT_NOTICE {
-        return 0i64
+    if kind == QUERY_AGENT_PACK_LOAD {
+        return rt_query_agent_pack_load(mut core, out_ptr, out_len)
+    }
+    if kind == QUERY_CLIENT_NOTICE {
+        return rt_query_client_notice(out_ptr, out_len)
     }
 
     // =========================================================================
@@ -738,6 +747,7 @@ priv fn rt_poll_ext(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Must stay zero-alloc when no request is parked.
     // =========================================================================
+    rt_mod_poll_ext(mut _core)
 
     // =========================================================================
     // [SECTION: WORKBENCH] - Agent poll hook for Mod Workbench UI state.
