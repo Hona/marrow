@@ -665,7 +665,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 343u32
+        assert total_ops == 344u32
 
         // Contiguous Core opcodes through OP_CORE_TERRAIN_PREVIEW_CONFIG (0x0017) and bounds check at 0x0018.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -803,7 +803,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_DETAILS_FOR) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_ENCHANTMENTS_FOR) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ITEM_TEXT_FOR) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x074Fu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_TARGET) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0750u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_ENTITY_SET_VELOCITY (0x0820) and bounds check at 0x0821.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -15402,6 +15403,141 @@ test "issue_329_entity_extras_ring_and_vtable" {
         assert world_mirror.entity_extras_len(bx.world_mirror.entities) == 0u64
         rt_slot_put<HostBridge>(bh, move bx)
         assert wire.ABI_SCHEMA_HASH == 0x91BB_175C_2DA2_780Du64
+    }
+}
+
+test "issue_455_entity_target_server_only_ring_and_vtable" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 65536u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert em_addr != 0u64 && f_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(f_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        b0.frame_addr = f_addr
+        b0.is_headless_sim = false
+        b0.is_server_hook = false
+        b0.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 19u32
+        let slot_no: u32 = 20u32
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_ok, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_no, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_no, 0u64, 0u32)
+        }
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_ok, granted_caps: caps,
+        }
+
+        let p_id: u64 = (1u64 << 32u64) | 301u64
+        let m_id: u64 = (1u64 << 32u64) | 302u64
+        let pe: ai.EntityId = ai.EntityId { bits: p_id }
+        let me: ai.EntityId = ai.EntityId { bits: m_id }
+
+        // 1. Missing cap, bad arg length, and undersized output buffer.
+        let req7: [u8; 7] = [0u8; 7]
+        let req8: [u8; 8] = [0u8; 8]
+        let req9: [u8; 9] = [0u8; 9]
+        let out7: [u8; 7] = [0u8; 7]
+        let out8: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req8, 0u64, m_id)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_no, marrow.OP_WR_ENTITY_TARGET, req8, mut out8) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req7, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req9, mut out8) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req8, mut out7) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 2. Publish integrated-server MEM1 + EEX1 with mob targeting player.
+        let mem1: [u8; 288] = [0u8; 288]
+        assert world_mirror.encode_entity_mirror_header(mut mem1, 0u64, world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 2u32, 1u32)
+        assert world_mirror.encode_entity_mirror_entity(mut mem1, 16u64, world_mirror.mirrored_entity_box(p_id, 1u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+        assert world_mirror.encode_entity_mirror_entity(mut mem1, 16u64 + 136u64, world_mirror.mirrored_entity_box(m_id, 2u64, 0i32, 3.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32))
+        assert dual_ring_push(em_addr, mem1)
+
+        let empty_b: [u8; 0] = []
+        let eex: [u8; 128] = [0u8; 128]
+        let ep: u64 = world_mirror.EEX1_HEADER_BYTES
+        ep += world_mirror.encode_eex1_set_with_target(mut eex, ep, m_id, .Some((0xAAu64, 0xBBu64)), false, empty_b, .None, .None, p_id)
+        assert world_mirror.encode_eex1_header(mut eex, 0u64, 0u8, 1u32, 1u32)
+        assert dual_ring_push(em_addr, eex[0u64..ep])
+
+        // 3. Client hook (even on an integrated server with SVC_ALL_MASK) cannot see the target.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req8, mut out8) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
+        }
+
+        // 4. Server hook (with only .WorldRead granted to the mod) reads the target.
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move bs)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req8, mut out8) == 8i32
+        assert wire.get_u64_le(out8, 0u64) == p_id
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_target(me) == pe
+                assert marrow.WorldRead.entity_target(pe) == ai.ENTITY_NULL
+                assert marrow.WorldRead.entity_target(ai.ENTITY_NULL) == ai.ENTITY_NULL
+                assert marrow.WorldRead.entity_target(ai.EntityId { bits: m_id + 99u64 }) == ai.ENTITY_NULL
+            }
+        }
+
+        // 5. Switching back to a client hook after the mirror was already synced still hides it.
+        let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+        bc.is_server_hook = false
+        rt_slot_put<HostBridge>(bh, move bc)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req8, mut out8) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
+        }
+
+        // 6. Remote-client host mask denies even if is_server_hook were set.
+        let br: HostBridge = rt_slot_take<HostBridge>(bh)
+        br.is_server_hook = true
+        br.sim.host_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
+        rt_slot_put<HostBridge>(bh, move br)
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_TARGET, req8, mut out8) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
+        }
+
+        // 7. Dedicated-server mask allows reads; clearing target in EEX1 returns ENTITY_NULL.
+        let bd: HostBridge = rt_slot_take<HostBridge>(bh)
+        bd.sim.host_caps_mask = RT_SVC_DEDICATED_SERVER_MASK
+        rt_slot_put<HostBridge>(bh, move bd)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_target(me) == pe
+            }
+        }
+        let eex_clr: [u8; 64] = [0u8; 64]
+        let cw: u64 = world_mirror.encode_eex1_set_with_target(mut eex_clr, 16u64, m_id, .Some((0xAAu64, 0xBBu64)), false, empty_b, .None, .None, 0u64)
+        assert world_mirror.encode_eex1_header(mut eex_clr, 0u64, 0u8, 1u32, 2u32)
+        assert dual_ring_push(em_addr, eex_clr[0u64..16u64 + cw])
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx) } {
+                assert marrow.WorldRead.entity_target(me) == ai.ENTITY_NULL
+            }
+        }
+        assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
     }
 }
 

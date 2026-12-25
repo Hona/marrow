@@ -6895,6 +6895,21 @@ priv fn svc_dispatch_world_read(
         svc_wr_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_COMPONENT_READ && op <= marrow.OP_WR_ITEM_TEXT_FOR {
         svc_wr_item_comp(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_ENTITY_TARGET {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if (b_sl[0u64].sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+            || (rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook)
+        {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let target: ai.EntityId = rtw_entity_target(mut b_sl[0u64], eid)
+        svc_reply_u64(out_ptr, out_cap, target.bits)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

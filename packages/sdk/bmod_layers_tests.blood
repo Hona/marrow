@@ -4438,6 +4438,23 @@ priv layer Eex329MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Eex329MockState>
             st.mode
         })
         let expected_eid: u64 = (1u64 << 32u64) | 77u64
+        if op == OP_WR_ENTITY_TARGET {
+            assert in_bytes.len() == 8u64 && out_buf.len() == 8u64
+            assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
+            if mode == 1u32 {
+                wire.put_u64_le(mut out_buf, 0u64, 0u64)
+                return 8i32
+            }
+            if mode == 2u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            if mode == 3u32 {
+                // Truncated reply must fail closed to ENTITY_NULL.
+                return 4i32
+            }
+            wire.put_u64_le(mut out_buf, 0u64, (1u64 << 32u64) | 88u64)
+            return 8i32
+        }
         if op == OP_WR_ENTITY_UUID {
             assert in_bytes.len() == 8u64 && out_buf.len() == 17u64
             assert wire.get_u64_le(in_bytes, 0u64) == expected_eid
@@ -4523,10 +4540,12 @@ priv fn eex329_zero_alloc_probe(ctx: VtableCallCtx, eid: ai.EntityId, mut big_ou
         let n: i64 = WorldRead.entity_custom_name(eid, mut big_out)
         let st: StackHandle = WorldRead.entity_item(eid, ENTITY_HAND_MAIN)
         let det: Option<ItemDetails> = WorldRead.entity_item_details(eid, ENTITY_HAND_MAIN)
+        let tgt: ai.EntityId = WorldRead.entity_target(eid)
         u == .Some((0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64))
             && n == 7i64 && big_out[0u64] == 'B' && big_out[6u64] == 'y'
             && st.key.bits == 0xBEEFu64 && st.amount == 5i64 && st.aux_val == 19u64
             && det.is_some()
+            && tgt == ai.EntityId { bits: (1u64 << 32u64) | 88u64 }
     }
 }
 
@@ -4552,6 +4571,7 @@ test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
             // Null entity and invalid hand >= 2 short-circuit without calling host.
             let c0: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
             assert WorldRead.entity_uuid(ai.ENTITY_NULL) is .None
+            assert WorldRead.entity_target(ai.ENTITY_NULL) == ai.ENTITY_NULL
             assert WorldRead.entity_custom_name(ai.ENTITY_NULL, mut empty) == -1i64
             assert stack_handle_is_empty(WorldRead.entity_item(ai.ENTITY_NULL, 0u8))
             assert stack_handle_is_empty(WorldRead.entity_item(eid, 2u8))
@@ -4562,18 +4582,22 @@ test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
             // Absent, explicit empty, and corrupt oversized name replies.
             std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 1u32 })
             assert WorldRead.entity_uuid(eid) is .None
+            assert WorldRead.entity_target(eid) == ai.ENTITY_NULL
             assert WorldRead.entity_custom_name(eid, mut short) == -1i64
             assert stack_handle_is_empty(WorldRead.entity_item(eid, 0u8))
             assert WorldRead.entity_item_details(eid, 0u8) is .None
             std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 2u32 })
             assert WorldRead.entity_custom_name(eid, mut empty) == 0i64
+            assert WorldRead.entity_target(eid) == ai.ENTITY_NULL
             std.sync.Shared.with_mutex<Eex329MockState, ()>(ms, |mut st: Eex329MockState| { st.mode = 3u32 })
             assert WorldRead.entity_custom_name(eid, mut empty) == -1i64
+            assert WorldRead.entity_target(eid) == ai.ENTITY_NULL
         }
         let before: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
         provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
             let empty: [u8; 0] = []
             assert WorldRead.entity_uuid(eid) is .None
+            assert WorldRead.entity_target(eid) == ai.ENTITY_NULL
             assert WorldRead.entity_custom_name(eid, mut empty) == -1i64
             assert stack_handle_is_empty(WorldRead.entity_item(eid, 0u8))
             assert WorldRead.entity_item_details(eid, 0u8) is .None
@@ -4581,7 +4605,7 @@ test "issue_329_bmod_entity_extras_wire_and_zero_alloc" {
         let after: u32 = std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.calls })
         assert before == after
     }
-    assert std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.denied }) == 4u32
+    assert std.sync.Shared.with_mutex<Eex329MockState, u32>(ms, |mut st: Eex329MockState| -> u32 { st.denied }) == 6u32
 }
 
 priv struct Rc338MockState {

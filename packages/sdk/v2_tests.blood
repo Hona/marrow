@@ -3791,6 +3791,65 @@ test "issue_329_sim_host_entity_extras_and_compat_hash" {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn sim_target455_zero_alloc_probe(s: std.sync.Shared<std.sync.Mutex<SimState>>, eid: ai.EntityId, want: ai.EntityId) -> bool {
+    provide { SimHost(s) } {
+        WorldRead.entity_target(eid) == want
+    }
+}
+
+test "issue_455_sim_host_entity_target_and_zero_alloc" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let zombie: ai.EntityId = provide { SimHost(s) } {
+        WorldWrite.spawn_entity(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    }
+    let prey: ai.EntityId = provide { SimHost(s) } {
+        WorldWrite.spawn_entity(2u32, 0i32, Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 20.0f32)
+    }
+    let unknown: ai.EntityId = ai.EntityId { bits: (99u64 << 32u64) | 777u64 }
+
+    assert sim_target455_zero_alloc_probe(s, zombie, ai.ENTITY_NULL)
+    assert sim_target455_zero_alloc_probe(s, ai.ENTITY_NULL, ai.ENTITY_NULL)
+
+    sim_set_entity_target(s, zombie, prey)
+    sim_set_entity_target(s, unknown, prey)
+    sim_set_entity_target(s, ai.ENTITY_NULL, prey)
+    assert sim_target455_zero_alloc_probe(s, zombie, prey)
+    assert sim_target455_zero_alloc_probe(s, unknown, ai.ENTITY_NULL)
+    assert sim_target455_zero_alloc_probe(s, prey, ai.ENTITY_NULL)
+
+    // Client-only host mask hides server-only mob targets.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    assert sim_target455_zero_alloc_probe(s, zombie, ai.ENTITY_NULL)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+    assert sim_target455_zero_alloc_probe(s, zombie, prey)
+
+    // Self-target and ENTITY_NULL both clear the target and drop empty extras entries.
+    sim_set_entity_target(s, zombie, zombie)
+    assert sim_target455_zero_alloc_probe(s, zombie, ai.ENTITY_NULL)
+    sim_set_entity_target(s, zombie, prey)
+    sim_set_entity_target(s, zombie, ai.ENTITY_NULL)
+    assert sim_target455_zero_alloc_probe(s, zombie, ai.ENTITY_NULL)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.entity_extras.contains(zombie.bits)
+    })
+
+    // Despawning the creature clears its stored target.
+    sim_set_entity_target(s, zombie, prey)
+    provide { SimHost(s) } {
+        assert WorldRead.entity_target(zombie) == prey
+        assert WorldWrite.entity_despawn(zombie)
+        assert WorldRead.entity_target(zombie) == ai.ENTITY_NULL
+    }
+    assert OP_WR_ENTITY_TARGET == 0x074Fu32
+}
+
+@budget(max_heap_allocs: 0)
 priv fn i338_sim_zero_alloc_probe(st: SimState) -> bool {
     let eye: Vec3d = Vec3d { x: 0.5f64, y: 65.62f64, z: 9.5f64 }
     let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
@@ -4170,7 +4229,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 343u32
+    assert SDK_OP_COUNT == 344u32
+    assert is_compatible_sdk_schema_hash(0xA8CDE4E180470A45u64)
     assert is_compatible_sdk_schema_hash(0x5B10CFC87C3EC92Au64)
     assert is_compatible_sdk_schema_hash(0xE9B187D02C71154Au64)
     assert is_compatible_sdk_schema_hash(0x617843B987948C5Au64)

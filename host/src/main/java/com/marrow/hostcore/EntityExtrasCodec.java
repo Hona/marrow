@@ -4,7 +4,7 @@ package com.marrow.hostcore;
  * Pure-JDK little-endian encoder for bounded {@code EEX1} v1 entity-extras batch frames
  * published on {@link HostCoreRuntime#CFG_ENTITY_MIRROR_RING} and consumed by
  * {@code world_mirror} ({@code WorldRead.entity_uuid}, {@code entity_custom_name},
- * {@code entity_item}, and {@code entity_item_details}).
+ * {@code entity_item}, {@code entity_item_details}, and server-only {@code entity_target}).
  *
  * <p>Unnamed, empty-handed entities encode in 28 bytes (12-byte record header plus 16-byte
  * UUID). Held or dropped item stacks and custom names are omitted when absent.
@@ -24,9 +24,11 @@ public final class EntityExtrasCodec {
     public static final int ITEM_BYTES = PlayerInvSync.PLAYER_SLOT_BYTES + ItemDetailsCodec.SUMMARY_BYTES;
     /** Maximum retained plain UTF-8 bytes for one entity custom name ({@code 512}). */
     public static final int MAX_CUSTOM_NAME_BYTES = 512;
-    /** Hard upper bound on one {@code EEX1} record ({@code 660} bytes). */
+    /** Byte length of an encoded server-side attack target entity ID ({@code 8}). */
+    public static final int TARGET_BYTES = 8;
+    /** Hard upper bound on one {@code EEX1} record ({@code 668} bytes). */
     public static final int MAX_RECORD_BYTES =
-        RECORD_HEADER_BYTES + UUID_BYTES + ITEM_BYTES * 2 + MAX_CUSTOM_NAME_BYTES;
+        RECORD_HEADER_BYTES + UUID_BYTES + ITEM_BYTES * 2 + MAX_CUSTOM_NAME_BYTES + TARGET_BYTES;
     /** Maximum records allowed in a single {@code EEX1} batch ({@code 4096}). */
     public static final int MAX_RECORDS_PER_BATCH = 4096;
     /** Target maximum byte size of one {@code EEX1} batch frame ({@code 61,440} bytes, matching {@code MEM1}). */
@@ -50,6 +52,8 @@ public final class EntityExtrasCodec {
     public static final int HAS_MAIN_ITEM = 4;
     /** {@link #OP_SET} mask bit 3: off-hand 60-byte stack and summary present. */
     public static final int HAS_OFF_ITEM = 8;
+    /** {@link #OP_SET} mask bit 4: trailing non-zero 8-byte server-side attack target entity ID present. */
+    public static final int HAS_TARGET = 16;
 
     private EntityExtrasCodec() {}
 
@@ -69,6 +73,16 @@ public final class EntityExtrasCodec {
      * {@code nameLen < 0} means no custom name is present.
      */
     public static int setRecordSize(boolean hasUuid, int nameLen, boolean hasMain, boolean hasOff) {
+        return setRecordSize(hasUuid, nameLen, hasMain, hasOff, false);
+    }
+
+    /**
+     * Returns the exact encoded byte length of an {@link #OP_SET} record, including an optional
+     * trailing 8-byte attack target entity ID. {@code nameLen < 0} means no custom name is present.
+     */
+    public static int setRecordSize(
+        boolean hasUuid, int nameLen, boolean hasMain, boolean hasOff, boolean hasTarget
+    ) {
         int n = RECORD_HEADER_BYTES;
         if (hasUuid) {
             n += UUID_BYTES;
@@ -81,6 +95,9 @@ public final class EntityExtrasCodec {
         }
         if (nameLen > 0) {
             n += Math.min(nameLen, MAX_CUSTOM_NAME_BYTES);
+        }
+        if (hasTarget) {
+            n += TARGET_BYTES;
         }
         return n;
     }
@@ -156,6 +173,33 @@ public final class EntityExtrasCodec {
         byte[] offStack24,
         byte[] offSummary36
     ) {
+        return encodeSet(
+            dst, off, entityId, hasUuid, uuidHi, uuidLo, customNameUtf8,
+            mainStack24, mainSummary36, offStack24, offSummary36, 0L
+        );
+    }
+
+    /**
+     * Encodes one {@link #OP_SET} record at {@code dst[off..]}, including an optional trailing
+     * server-side attack target entity ID ({@code 0L} omits {@link #HAS_TARGET}).
+     *
+     * @return exact number of bytes written, or {@code 0} when arguments are invalid or {@code dst}
+     *     is too small
+     */
+    public static int encodeSet(
+        byte[] dst,
+        int off,
+        long entityId,
+        boolean hasUuid,
+        long uuidHi,
+        long uuidLo,
+        byte[] customNameUtf8,
+        byte[] mainStack24,
+        byte[] mainSummary36,
+        byte[] offStack24,
+        byte[] offSummary36,
+        long targetEntityId
+    ) {
         if (dst == null || entityId == 0L || off < 0 || off > dst.length) {
             return 0;
         }
@@ -174,14 +218,16 @@ public final class EntityExtrasCodec {
                 customNameUtf8, customNameUtf8.length, MAX_CUSTOM_NAME_BYTES
             );
         }
-        int need = setRecordSize(hasUuid, hasName ? nameLen : -1, hasMain, hasOff);
+        boolean hasTarget = targetEntityId != 0L;
+        int need = setRecordSize(hasUuid, hasName ? nameLen : -1, hasMain, hasOff, hasTarget);
         if (dst.length - off < need) {
             return 0;
         }
         int mask = (hasUuid ? HAS_UUID : 0)
             | (hasName ? HAS_CUSTOM_NAME : 0)
             | (hasMain ? HAS_MAIN_ITEM : 0)
-            | (hasOff ? HAS_OFF_ITEM : 0);
+            | (hasOff ? HAS_OFF_ITEM : 0)
+            | (hasTarget ? HAS_TARGET : 0);
         ComponentInternBridge.putI64Le(dst, off, entityId);
         dst[off + 8] = OP_SET;
         dst[off + 9] = (byte) mask;
@@ -209,6 +255,10 @@ public final class EntityExtrasCodec {
         if (nameLen > 0) {
             System.arraycopy(customNameUtf8, 0, dst, cur, nameLen);
             cur += nameLen;
+        }
+        if (hasTarget) {
+            ComponentInternBridge.putI64Le(dst, cur, targetEntityId);
+            cur += TARGET_BYTES;
         }
         return cur - off;
     }

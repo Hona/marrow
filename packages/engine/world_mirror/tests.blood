@@ -3955,7 +3955,9 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     hdr_bad[25u64] = 0u8
     assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
     hdr_bad[24u64] = EEX1_OP_SET
-    hdr_bad[25u64] = 0x10u8 // unknown mask bit
+    hdr_bad[25u64] = 0x20u8 // unknown mask bit
+    assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
+    hdr_bad[25u64] = EEX1_HAS_TARGET // truncated target payload
     assert decode_entity_extras_batch(mut wm.entities, hdr_bad[0u64..28u64]) is .None
     // Invalid ItemDetails flags rejected.
     let bad_det: [u8; 128] = [0u8; 128]
@@ -4054,6 +4056,101 @@ test "issue_329_eex1_entity_extras_codec_lifecycle_and_zero_alloc" {
     let t3: u64 = encode_eex1_set(mut sbuf, 16u64, 3u64, .Some((3u64, 3u64)), false, empty_bytes, .None, .None)
     assert decode_entity_extras_into(mut tiny, sbuf[0u64..16u64 + t3]).is_some()
     assert entity_extras_store_len(tiny) == 2u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eex1_target_zero_alloc_probe(em: EntityMirror, eid: u64) -> u64 {
+    get_entity_target(em, eid)
+}
+
+test "issue_455_eex1_entity_target_codec_lifecycle_and_zero_alloc" {
+    assert EEX1_MAX_RECORD_BYTES == 668u64
+    assert EEX1_HAS_TARGET == 0x10u8
+    assert EEX1_MASK_ALL == 0x1Fu8
+
+    let wm: WorldMirror = WorldMirror.new()
+    let eid_zombie: u64 = (1u64 << 32u64) | 201u64
+    let eid_warden: u64 = (1u64 << 32u64) | 202u64
+    let eid_player: u64 = (1u64 << 32u64) | 203u64
+    let eid_other: u64 = (1u64 << 32u64) | 204u64
+    let mem: [u8; 424] = [0u8; 424]
+    assert encode_entity_mirror_header(mut mem, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 3u32, 1u32)
+    assert encode_entity_mirror_entity(mut mem, 16u64, mirrored_entity_box(eid_zombie, 1u64, DIM_OVERWORLD, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32))
+    assert encode_entity_mirror_entity(mut mem, 16u64 + MEM1_ENTITY_BYTES, mirrored_entity_box(eid_warden, 2u64, DIM_OVERWORLD, 5.0f64, 64.0f64, 0.0f64, 0.45f64, 2.9f64, 500.0f32))
+    assert encode_entity_mirror_entity(mut mem, 16u64 + 2u64 * MEM1_ENTITY_BYTES, mirrored_entity_box(eid_player, 3u64, DIM_OVERWORLD, 2.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, mem).is_some()
+
+    let empty: [u8; 0] = []
+    let sword: MirrorStack = MirrorStack { item_hash: 0x55u64, count: 1i32, max_stack: 1i32, meta_id: 0u32 }
+    let sword_det: MirroredItemDetails = MirroredItemDetails {
+        max_stack: 1u32, damage: 3u32, max_damage: 250u32, potion_hash: 0u64,
+        enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    let pos: u64 = EEX1_HEADER_BYTES
+    // UUID + target is 12 + 16 + 8 = 36 bytes; short buffer rejected.
+    let short35: [u8; 35] = [0u8; 35]
+    assert encode_eex1_set_with_target(mut short35, 0u64, eid_zombie, .Some((1u64, 2u64)), false, empty, .None, .None, eid_player) == 0u64
+    let wz: u64 = encode_eex1_set_with_target(mut buf, pos, eid_zombie, .Some((1u64, 2u64)), false, empty, .None, .None, eid_player)
+    assert wz == 36u64
+    assert buf[pos + 9u64] == (EEX1_HAS_UUID | EEX1_HAS_TARGET)
+    assert wire.get_u64_le(buf, pos + 28u64) == eid_player
+    pos += wz
+    // Full record with UUID + main item + custom name + trailing target.
+    let ww: u64 = encode_eex1_set_with_target(mut buf, pos, eid_warden, .Some((3u64, 4u64)), true, "Grim", .Some((sword, sword_det)), .None, eid_other)
+    assert ww == 12u64 + 16u64 + 60u64 + 4u64 + 8u64
+    assert wire.get_u64_le(buf, pos + ww - 8u64) == eid_other
+    pos += ww
+    // target_id == 0 omits EEX1_HAS_TARGET (stays 28 bytes).
+    let wp: u64 = encode_eex1_set_with_target(mut buf, pos, eid_player, .Some((5u64, 6u64)), false, empty, .None, .None, 0u64)
+    assert wp == 28u64
+    assert buf[pos + 9u64] == EEX1_HAS_UUID
+    pos += wp
+    assert encode_eex1_header(mut buf, 0u64, 0u8, 3u32, 1u32)
+    assert decode_entity_extras_batch(mut wm.entities, buf[0u64..pos]).is_some()
+
+    assert eex1_target_zero_alloc_probe(wm.entities, eid_zombie) == eid_player
+    assert eex1_target_zero_alloc_probe(wm.entities, eid_warden) == eid_other
+    assert eex1_target_zero_alloc_probe(wm.entities, eid_player) == 0u64
+    assert eex1_target_zero_alloc_probe(wm.entities, 0u64) == 0u64
+    assert eex1_target_zero_alloc_probe(wm.entities, 99999u64) == 0u64
+    let nb: [u8; 8] = [0u8; 8]
+    assert get_entity_custom_name(wm.entities, eid_warden, mut nb) == 4i64
+    assert nb[0u64] == 'G' && nb[3u64] == 'm'
+
+    // EEX1_HAS_TARGET with zero target ID or truncated tail is rejected atomically (even with CLEAR_ALL).
+    let bad: [u8; 36] = [0u8; 36]
+    assert encode_eex1_header(mut bad, 0u64, EEX1_FLAG_CLEAR_ALL, 1u32, 2u32)
+    wire.put_u64_le(mut bad, 16u64, eid_zombie)
+    bad[24u64] = EEX1_OP_SET
+    bad[25u64] = EEX1_HAS_TARGET
+    wire.put_u64_le(mut bad, 28u64, 0u64)
+    assert decode_entity_extras_batch(mut wm.entities, bad) is .None
+    wire.put_u64_le(mut bad, 28u64, eid_other)
+    assert decode_entity_extras_batch(mut wm.entities, bad[0u64..35u64]) is .None
+    assert get_entity_target(wm.entities, eid_zombie) == eid_player
+    assert entity_extras_len(wm.entities) == 3u64
+
+    // Target-only 20B record updates target; re-sending without HAS_TARGET clears it.
+    let upd: [u8; 64] = [0u8; 64]
+    let wu: u64 = encode_eex1_set_with_target(mut upd, 16u64, eid_zombie, .None, false, empty, .None, .None, eid_other)
+    assert wu == 20u64
+    assert encode_eex1_header(mut upd, 0u64, 0u8, 1u32, 2u32)
+    assert decode_entity_extras_batch(mut wm.entities, upd[0u64..16u64 + wu]).is_some()
+    assert get_entity_target(wm.entities, eid_zombie) == eid_other
+    let wc: u64 = encode_eex1_set_with_target(mut upd, 16u64, eid_zombie, .None, false, empty, .None, .None, 0u64)
+    assert wc == 12u64
+    assert encode_eex1_header(mut upd, 0u64, 0u8, 1u32, 3u32)
+    assert decode_entity_extras_batch(mut wm.entities, upd[0u64..16u64 + wc]).is_some()
+    assert get_entity_target(wm.entities, eid_zombie) == 0u64
+    assert entity_extras_len(wm.entities) == 2u64
+
+    // Despawning warden in MEM1 hides its target immediately before EEX1 REMOVE.
+    let mem2: [u8; 152] = [0u8; 152]
+    assert encode_entity_mirror_header(mut mem2, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR, 0u16, 1u32, 4u32)
+    assert encode_entity_mirror_entity(mut mem2, 16u64, mirrored_entity_box(eid_player, 3u64, DIM_OVERWORLD, 2.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32))
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, mem2).is_some()
+    assert get_entity_target(wm.entities, eid_warden) == 0u64
 }
 
 priv fn test_build_issue_338_mbf1() -> Vec<u8> {

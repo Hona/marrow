@@ -4965,6 +4965,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_entity_uuid(mut b_sl[0u64], entity)
     }
+    fn entity_target(entity: ai.EntityId) -> ai.EntityId {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_target(mut b_sl[0u64], entity)
+    }
     fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -5390,6 +5396,21 @@ priv fn rtw_entity_uuid(mut b: HostBridge, entity: ai.EntityId) -> Option<(u64, 
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
     world_mirror.get_entity_uuid(b.world_mirror.entities, entity.bits)
+}
+
+priv fn rtw_entity_target(mut b: HostBridge, entity: ai.EntityId) -> ai.EntityId needs { sys.SysC } {
+    if entity.bits == 0u64 || (b.sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+        return ai.ENTITY_NULL
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_entity_target_locked(b.sim, entity)
+    }
+    // Server-only: never leak integrated-server mob targets to client hooks.
+    if !b.is_server_hook {
+        return ai.ENTITY_NULL
+    }
+    let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+    ai.EntityId { bits: world_mirror.get_entity_target(b.world_mirror.entities, entity.bits) }
 }
 
 priv fn rtw_entity_custom_name(mut b: HostBridge, entity: ai.EntityId, mut out: [u8]) -> i64 needs { sys.SysC } {

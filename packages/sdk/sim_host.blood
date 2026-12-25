@@ -2041,7 +2041,7 @@ pub struct SimState {
     pub player_ops: SimPlayerOpsState
 }
 
-/// Simulated UUID, custom name, and held or dropped item state for one entity in `SimState`.
+/// Simulated UUID, custom name, held or dropped item state, and attack target for one entity in `SimState`.
 pub struct SimEntityExtras {
     /// Simulated `(uuid_hi, uuid_lo)` pair, or `.None` when unset.
     pub uuid: Option<(u64, u64)>
@@ -2057,6 +2057,8 @@ pub struct SimEntityExtras {
     pub main_details: Option<ItemDetails>
     /// Simulated off-hand item details (`ENTITY_HAND_OFF`).
     pub off_details: Option<ItemDetails>
+    /// Simulated server-side attack target (`ai.ENTITY_NULL` when none).
+    pub target: ai.EntityId
 }
 
 priv fn sim_entity_extras_empty() -> SimEntityExtras {
@@ -2068,6 +2070,7 @@ priv fn sim_entity_extras_empty() -> SimEntityExtras {
         off_item: stack_handle_empty(),
         main_details: .None,
         off_details: .None,
+        target: ai.ENTITY_NULL,
     }
 }
 
@@ -5215,6 +5218,7 @@ priv fn sim_entity_extras_is_empty(ex: SimEntityExtras) -> bool {
         && stack_handle_is_empty(ex.off_item)
         && ex.main_details is .None
         && ex.off_details is .None
+        && ex.target.bits == 0u64
 }
 
 priv fn sim_alloc_entity_def_id_locked(st: SimState, type_hash: u64) -> Option<(u32, bool)> {
@@ -5432,6 +5436,40 @@ pub fn sim_set_entity_item_details(
             st.entity_extras.insert(bits, move ex)
         }
     })
+}
+
+/// Sets or clears the simulated attack target returned by `WorldRead.entity_target` for `entity`.
+/// Pass `ai.ENTITY_NULL` to clear the target. Reads answer only while `entity` is alive in
+/// `SimState.entities` (matching `WorldRead.entity_get`) and the host advertises server support.
+pub fn sim_set_entity_target(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    target: ai.EntityId,
+) {
+    if entity.bits == 0u64 {
+        return
+    }
+    let bits: u64 = entity.bits
+    let clean_target: ai.EntityId = if target.bits == bits { ai.ENTITY_NULL } else { target }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
+        ex.target = clean_target
+        if !sim_entity_extras_is_empty(ex) {
+            st.entity_extras.insert(bits, move ex)
+        }
+    })
+}
+
+/// Returns the simulated attack target for `entity`, or `ai.ENTITY_NULL` when null, dead, or unset.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_target_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
+    if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .None {
+        return ai.ENTITY_NULL
+    }
+    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+        return ai.ENTITY_NULL
+    }
+    ex.target
 }
 
 /// Returns the simulated `(uuid_hi, uuid_lo)` for `entity`, or `.None` when null, dead, or unset.

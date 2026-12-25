@@ -2113,6 +2113,15 @@ pub shareable service WorldRead {
     /// Copies UTF-8 text selected by `(kind, index)` (`ITEM_TEXT_*`) for an arbitrary
     /// `(item_hash, meta_id)` stack into `out`, returning the full UTF-8 byte length (`0` when absent).
     fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32
+    /// Returns the current attack target of `entity` (`Mob.getTarget()`, including brain-based
+    /// creatures such as the warden, breeze, piglin, hoglin, creaking, and nautilus), or `ai.ENTITY_NULL`
+    /// when `entity` is null, unknown, not a living mob, has no valid living target in its
+    /// dimension, or when called outside a server hook.
+    ///
+    /// Server-only: Minecraft does not send mob targets to clients. Calling this from a live
+    /// client hook (including in singleplayer with an integrated server) is denied on the vtable
+    /// (`SVC_ERR_DENIED`) and returns `ai.ENTITY_NULL` through `WorldRead`.
+    fn entity_target(entity: ai.EntityId) -> ai.EntityId
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -2882,6 +2891,8 @@ pub const ENTITY_HAND_COUNT: u8 = 2u8
 pub const ENTITY_CUSTOM_NAME_MAX_BYTES: u32 = 512u32
 
 /// Latest mirrored state of one entity, returned by `WorldRead.entity_get`.
+///
+/// Server hooks can read a creature's current attack target with `WorldRead.entity_target`.
 @derive(Copy)
 pub struct EntityInfo {
     /// `xxh64("ns:path", 0)` of the entity type (for example `"minecraft:zombie"`), `0` when unknown.
