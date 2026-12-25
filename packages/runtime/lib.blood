@@ -2285,6 +2285,25 @@ priv fn rt_slot_is_multi_domain(hooks_mask: u64, audio_tick: bool) -> bool {
     (has_cli && has_srv) || (audio_tick && (has_cli || has_srv))
 }
 
+/// Extended hooks that a server hook of another mod can reach without the exclusive lock.
+priv const RT_EXT_HOOKS_FROM_SERVER_HOOK: u64 = wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL
+
+/// Returns `true` when two threads could be inside this mod at once, so every call into it has to
+/// hold `g_mrt_slot_locks[slot]`. All paths into a mod must decide through this one function.
+@inline
+priv fn rt_slot_needs_hook_lock(s: BmodSlot) -> bool {
+    let srv_ext: u64 = if (s.ext_hooks_mask & RT_EXT_HOOKS_FROM_SERVER_HOOK) != 0u64 { wire.HOOK_SERVER_TICK } else { 0u64 }
+    s.has_services || rt_slot_is_multi_domain(s.hooks_mask | srv_ext, s.audio_tick)
+}
+
+@inline
+priv fn rt_holds_all_domains() -> bool needs { RtC } {
+    RtC.mrt_is_entered() != 0i32
+        || (RtC.mrt_domain_is_entered(MRT_DOMAIN_CLIENT) != 0i32
+            && RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) != 0i32
+            && RtC.mrt_domain_is_entered(MRT_DOMAIN_AUDIO) != 0i32)
+}
+
 @inline
 priv fn rt_is_server_domain_hook(hook_bit: u64) -> bool {
     if wire.is_ext_hook_dispatch(hook_bit) {
@@ -7501,7 +7520,7 @@ priv fn rt_dyn_pick_next_boxed(
             && !core_sl[0u64].loader.slots[li].quarantined
             && (core_sl[0u64].loader.slots[li].hooks_mask & hook_bit) != 0u64
         {
-            if rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick) || core_sl[0u64].loader.slots[li].has_services {
+            if rt_slot_needs_hook_lock(core_sl[0u64].loader.slots[li]) {
                 let p: RtDynPrep = rt_dyn_prep_empty()
                 p.found = true
                 p.need_slot_lock = true
@@ -7725,15 +7744,20 @@ priv fn rt_dispatch_dyn_boxed(
             slot_locked = RtC.mrt_slot_lock(locked_slot) != 0i32
             RtC.mrt_state_lock()
             rt_bridge_mount_domain_boxed(bridge_handle(), dom_u8)
+            if !slot_locked {
+                let core_rs_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let core_rs_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_rs_bx)
+                rt_dyn_resync_cursor(mut core_rs_sl[0u64], locked_slot, mut cur)
+                rt_box_put<RuntimeCore>(ch, move core_rs_bx)
+                continue
+            }
             prep = rt_dyn_prepare_slot_locked_boxed(
                 ch, hook_bit, locked_slot, mut cur,
                 cap_down, cap_tap_tick, cap_tap_frame,
                 mut saved_down, mut saved_tap, mut saved_prev, mut saved_prev_tick,
             )
             if !prep.ready {
-                if slot_locked {
-                    RtC.mrt_slot_unlock(locked_slot)
-                }
+                RtC.mrt_slot_unlock(locked_slot)
                 continue
             }
         }
@@ -13302,7 +13326,7 @@ priv fn rt_drain_pending_open_config_boxed(
             let (ds, a1): (u32, u64) = loader_dispatch_target(core_sl[0u64].loader, slot_u, wire.HOOK_SCREEN_LIFECYCLE)
             let nl: bool = domain < MRT_DOMAIN_EXCLUSIVE
                 && RtC.mrt_is_entered() == 0i32
-                && rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick)
+                && rt_slot_needs_hook_lock(core_sl[0u64].loader.slots[li])
             let iw: bool = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY) != 0u64
             (true, ds, a1, nl, iw)
         }
@@ -13322,6 +13346,42 @@ priv fn rt_drain_pending_open_config_boxed(
         slot_locked = RtC.mrt_slot_lock(slot_u) != 0i32
         RtC.mrt_state_lock()
         rt_bridge_mount_domain_boxed(bh, dom_u8)
+        let still_ready: bool = if !slot_locked {
+            false
+        } else {
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move core_bx)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            if (core_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32
+                || li >= core_sl[0u64].loader.slots.len()
+                || !core_sl[0u64].loader.slots[li].active
+                || !core_sl[0u64].loader.slots[li].enabled
+                || core_sl[0u64].loader.slots[li].quarantined
+                || (core_sl[0u64].loader.slots[li].hooks_mask & wire.HOOK_SCREEN_LIFECYCLE) == 0u64
+            {
+                false
+            } else {
+                let (ds2, a1_2): (u32, u64) = loader_dispatch_target(core_sl[0u64].loader, slot_u, wire.HOOK_SCREEN_LIFECYCLE)
+                dslot = ds2
+                dispatch_a1 = a1_2
+                in_world = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY) != 0u64
+                true
+            }
+        }
+        if !still_ready {
+            if slot_locked {
+                RtC.mrt_slot_unlock(slot_u)
+            }
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].screen_meta.last_config_open_status = if slot_locked {
+                marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+            } else {
+                marrow.CONFIG_OPEN_FAILED_OR_TRAPPED
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return 0u32
+        }
     }
     let ev_ctx: marrow.EventContext = {
         let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)

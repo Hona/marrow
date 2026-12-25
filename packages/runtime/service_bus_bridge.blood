@@ -471,6 +471,8 @@ priv fn sb_invoke_one(
             RtC.mrt_slot_unlock_ipc(target.mod_slot)
             return (marrow.SERVICE_ERR_NOT_FOUND, 0u32)
         }
+    } else if RtC.mrt_active_domain() < MRT_DOMAIN_EXCLUSIVE && !rt_holds_all_domains() {
+        return (marrow.SERVICE_ERR_REENTRANT, 0u32)
     }
 
     let desc_addr: u64 = RtC.mrt_alloc_zero(wire.SERVICE_CALL_DESC_BYTES)

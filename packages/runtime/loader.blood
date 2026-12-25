@@ -1191,6 +1191,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].ext_hooks_mask = 0u64
             ldr.slots[su].audio_tick = false
+            ldr.slots[su].has_services = false
             ldr.slots[su].granted_caps = 0u64
             ldr.slots[su].vtable_bytes = [0u8; 200]
         }
@@ -1247,6 +1248,7 @@ priv fn activate_fused_siblings_c_and_loader(
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].ext_hooks_mask = 0u64
             ldr.slots[su].audio_tick = false
+            ldr.slots[su].has_services = false
             ldr.slots[su].granted_caps = child_svc
         }
         RtC.mrt_slot_caps_set(s, child_svc, BMOD_SLOT_FLAG_ACTIVE)
@@ -1341,6 +1343,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].ext_hooks_mask = 0u64
     ldr.slots[idx].audio_tick = false
+    ldr.slots[idx].has_services = false
     ldr.slots[idx].granted_caps = 0u64
     ldr.slots[idx].vtable_bytes = [0u8; 200]
     ldr.last_error = reason.clone()
@@ -1383,6 +1386,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     ldr.slots[in_idx].hooks_mask = 0u64
     ldr.slots[in_idx].ext_hooks_mask = 0u64
     ldr.slots[in_idx].audio_tick = false
+    ldr.slots[in_idx].has_services = false
     ldr.slots[in_idx].granted_caps = 0u64
     if slot != root {
         ldr.slots[in_idx].vtable_bytes = [0u8; 200]
@@ -2228,6 +2232,7 @@ priv fn rehearse_module(
     let snap_jobs: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_prev: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_audio: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let snap_svc: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_ext: Vec<u64> = Vec.with_capacity<u64>(run_len.to_u64())
     let snap_gen: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_ver: Vec<str> = Vec.with_capacity<str>(run_len.to_u64())
@@ -2237,6 +2242,7 @@ priv fn rehearse_module(
         snap_jobs.push(ldr.slots[jsu].has_jobs)
         snap_prev.push(ldr.slots[jsu].gen_preview)
         snap_audio.push(ldr.slots[jsu].audio_tick)
+        snap_svc.push(ldr.slots[jsu].has_services)
         snap_ext.push(ldr.slots[jsu].ext_hooks_mask)
         snap_gen.push(ldr.slots[jsu].has_cap_gen)
         snap_ver.push(ldr.slots[jsu].version.clone())
@@ -2282,6 +2288,7 @@ priv fn rehearse_module(
             ldr.slots[su].has_jobs = hj
             ldr.slots[su].gen_preview = gp
             ldr.slots[su].audio_tick = ki < snap_audio.len() && snap_audio[ki]
+            ldr.slots[su].has_services = ki < snap_svc.len() && snap_svc[ki]
             ldr.slots[su].ext_hooks_mask = if ki < snap_ext.len() { snap_ext[ki] } else { 0u64 }
             if ki < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ki] }
             if ki < snap_ver.len() { ldr.slots[su].version = snap_ver[ki].clone() }
@@ -2305,6 +2312,7 @@ priv fn rehearse_module(
                 ldr.slots[su].has_jobs = hj
                 ldr.slots[su].gen_preview = gp
                 ldr.slots[su].audio_tick = ri < snap_audio.len() && snap_audio[ri]
+                ldr.slots[su].has_services = ri < snap_svc.len() && snap_svc[ri]
                 ldr.slots[su].ext_hooks_mask = if ri < snap_ext.len() { snap_ext[ri] } else { 0u64 }
                 if ri < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ri] }
                 if ri < snap_ver.len() { ldr.slots[su].version = snap_ver[ri].clone() }
