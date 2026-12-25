@@ -2748,7 +2748,7 @@ priv struct FuseAssetStage {
     pub saw_c_tag_ref: bool
     /// `true` when built-in conventional `c:*` tags must be seeded into `MTAG` and `SECT_ASSET_VFS`.
     pub emit_c_tags: bool
-    /// Staged tag JSON files awaiting `MCNT` membership checks (populated after tag merging).
+    /// Staged tag JSON files awaiting registry membership checks (populated after tag merging).
     pub staged_tag_checks: Vec<StagedTagCheck>
     /// Accumulated byte totals per `assets/<ns>/<cat>` and `data/<ns>/<cat>` folder.
     pub folder_bytes: Map<str, u64>
@@ -4728,7 +4728,7 @@ priv fn fuse_stage_finalize_sections(
     fuse_append_warnings(mut item_warnings, st.atlas_warnings)
     fuse_stage_flush_tags(mut st, mut cb, mut item_warnings)
     fuse_stage_flush_langs(mut st, mut cb, mut item_warnings)
-    match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), mut item_warnings) {
+    match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), st.seen_assets, mut item_warnings) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
