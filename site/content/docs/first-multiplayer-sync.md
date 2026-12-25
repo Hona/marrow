@@ -333,6 +333,14 @@ Voice chat and streaming audio mods can add `.AudioTick` to `hooks: [...]` in `m
 - **What still waits for a render frame:** While the render thread is frozen, OpenAL stream writes/progress, microphone reads, reliable C2S/S2C packets, and lossy `marrow:udp` frames (UDP and TCP fallback) all keep flowing. Capture-device enumeration (`Mic.mic_device`, refreshed every 2 s), vanilla Master/Voice slider changes, OpenAL listener position updates, and flushing buffered `Core.log` lines to the game log stay on the render thread and use the last snapshot until the next frame.
 - **Offline testing:** Call `marrow.sim_audio_tick(sim, dt_ms)` in `SimHost` tests (pass `0` for the default `20` ms) to drain `dt_ms * 48` queued samples from open streams, advance `time_ns` without advancing `frame`, and set `Core.event_context().hook_id` to `marrow.AUDIO_TICK_EVENT_ID`.
 
+## Open a screen for one player {#open-screen-for-player}
+
+`marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z)` in a server hook opens your mod screen in that player's own game, in singleplayer, for LAN guests, and on a dedicated server. `close_screen(player_id)` closes it there.
+
+- `Net` messages sent before `open_screen` arrive first, so send the data and then open the screen.
+- `open_screen` returns `false` when the player is gone or plays without Marrow. In the first seconds after a join, before the player's game has answered, it returns `true`.
+- Once the player closes the screen, `marrow.WorldRead.player_open_menu(player_id)` returns `.None` again.
+
 ## Player mirror limit {#player-mirror-limit}
 
 Marrow mirrors up to **1,024** simultaneous players (`world_mirror.MAX_PLAYERS` in Blood and `PlayerInvSync.MAX_PLAYERS` in Java). Both tables start at `64` slots and double on demand up to `1,024`, so small servers pay no extra heap memory, and live `MEM1` snapshots split across multiple `64 KiB` frames on the `16 MiB` `marrow.entity_mirror_ring` when more than `435` players are online.

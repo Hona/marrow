@@ -10,8 +10,11 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HudBridgeCodec;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.ScreenMetaCodec.ScreenFrame;
+import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldMetaCodec;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.serialization.DataResult;
@@ -30,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.advancements.AdvancementHolder;
 import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.core.BlockPos;
@@ -38,6 +43,7 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -98,6 +104,8 @@ public final class Mc264PlayerOps {
     private final Long2LongOpenHashMap enderChestRevs = new Long2LongOpenHashMap();
     private final Long2LongOpenHashMap publishedEnderChestRevs = new Long2LongOpenHashMap();
     private final Int2ObjectOpenHashMap<OpenMenuEntry> openMenus = new Int2ObjectOpenHashMap<>();
+    private final ConcurrentHashMap<UUID, Long> screenPeers = new ConcurrentHashMap<>();
+    private int lastScreenToken;
     private boolean pendingUseValid;
     private int pendingUsePlayerId;
     private int pendingUseDim;
@@ -390,6 +398,7 @@ public final class Mc264PlayerOps {
         if (player == null) {
             return;
         }
+        screenPeers.putIfAbsent(player.getUUID(), serverTick(player) + VersionPolicy.handshakeTimeoutTicks());
         long eid = Mc264Adapter.liveEntityId(player.getId());
         PlayerEnderChestContainer ec = player.getEnderChestInventory();
         if (ec != null) {
@@ -410,6 +419,7 @@ public final class Mc264PlayerOps {
         }
         int pid = player.getId();
         openMenus.remove(pid);
+        screenPeers.remove(player.getUUID());
         if (pendingUseValid && pendingUsePlayerId == pid) {
             endUseItemOn();
         }
@@ -443,6 +453,7 @@ public final class Mc264PlayerOps {
         int containerId;
         int vanillaGen;
         int menuSeq;
+        int screenToken;
         int dim;
         int x;
         int y;
@@ -586,6 +597,61 @@ public final class Mc264PlayerOps {
         }
     }
 
+    private static long serverTick(ServerPlayer player) {
+        MinecraftServer srv = player.level() != null ? player.level().getServer() : null;
+        return srv != null ? Integer.toUnsignedLong(srv.getTickCount()) : 0L;
+    }
+
+    /** Remembers that the game of {@code player} can show mod screens. It may say so while they still join. */
+    void onScreenClient(ServerPlayer player) {
+        screenPeers.put(player.getUUID(), Long.MAX_VALUE);
+    }
+
+    /** Whether the game of {@code player} can show mod screens, or joined so recently that it may still say so. */
+    private boolean canShowScreens(ServerPlayer player) {
+        Long until = screenPeers.get(player.getUUID());
+        return until != null && !VersionPolicy.isHandshakeExpired(serverTick(player), until);
+    }
+
+    private boolean handleScreen(ServerPlayer sp, int subFlags, byte[] payload, int offset, int length) {
+        if (length != PlayerOpsCodec.SCREEN_CMD_BYTES || (subFlags & ~1) != 0) {
+            return false;
+        }
+        if (sp.connection == null || !canShowScreens(sp)) {
+            return true;
+        }
+        boolean open = subFlags == 1;
+        int token = open ? recordScreenOpened(sp.getId()) : 0;
+        if (!open) {
+            getOrCreateOpenMenu(sp.getId()).screenToken = 0;
+        }
+        ScreenFrame frame = new ScreenFrame(open, token, PlayerOpsCodec.le16(payload, offset + 8),
+            PlayerOpsCodec.le32(payload, offset + 12), PlayerOpsCodec.le64(payload, offset + 16));
+        sp.connection.send(new ClientboundCustomPayloadPacket(
+            new MarrowPayload(MarrowPayload.typeFor(PackSyncCodec.CHANNEL_SCREEN), frame.encode())
+        ));
+        return true;
+    }
+
+    /** Remembers a mod screen sent to {@code playerId} and returns its non-zero token. */
+    int recordScreenOpened(int playerId) {
+        lastScreenToken = nextMenuSeq(lastScreenToken);
+        getOrCreateOpenMenu(playerId).screenToken = lastScreenToken;
+        return lastScreenToken;
+    }
+
+    /**
+     * Invalidates the mod screen of {@code playerId} once their game has closed it. A late answer about an
+     * older screen changes nothing.
+     */
+    void onScreenClosed(int playerId, int token) {
+        OpenMenuEntry e = openMenus.get(playerId);
+        if (e != null && token != 0 && e.screenToken == token) {
+            e.screenToken = 0;
+            e.menuSeq = nextMenuSeq(e.menuSeq);
+        }
+    }
+
     /** Clears all tracked per-player open-menu entries across a world load. */
     void onWorldLoad() {
         openMenus.clear();
@@ -607,7 +673,16 @@ public final class Mc264PlayerOps {
         boolean liveVanilla = menu != null && menu != sp.inventoryMenu;
         int liveCid = liveVanilla ? (menu.containerId & 0xFFFF) : 0;
         int fallbackDim = (liveVanilla && sp.level() != null) ? Mc264Adapter.dimensionId(sp.level()) : 0;
-        return encodeTrackedOpenMenu(sp.getId(), liveVanilla, liveCid, fallbackDim, out, outCap);
+        boolean screens = canShowScreens(sp);
+        OpenMenuEntry e = openMenus.get(sp.getId());
+        if (!screens && e != null) {
+            onScreenClosed(sp.getId(), e.screenToken);
+        }
+        int n = encodeTrackedOpenMenu(sp.getId(), liveVanilla, liveCid, fallbackDim, out, outCap);
+        if (n > 0 && screens) {
+            out[0] |= (byte) PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_SCREENS;
+        }
+        return n;
     }
 
     /** Package-private read-only encoder shared with {@link #syncPlayerOpenMenu}. */
@@ -644,6 +719,7 @@ public final class Mc264PlayerOps {
         enderChestOwners.clear();
         enderChestRevs.clear();
         openMenus.clear();
+        screenPeers.clear();
         endUseItemOn();
     }
 
@@ -889,6 +965,7 @@ public final class Mc264PlayerOps {
             return true;
         }
         return switch (subOp) {
+            case PlayerOpsCodec.SUB_SCREEN -> handleScreen(sp, subFlags, payload, offset, length);
             case PlayerOpsCodec.SUB_SET_ITEM_COOLDOWN ->
                 Mc264WorldOps.handleSetItemCooldown(adapter, sp, payload, offset, length);
             case PlayerOpsCodec.SUB_PLAYER_RESET_ATTACK_STRENGTH -> {

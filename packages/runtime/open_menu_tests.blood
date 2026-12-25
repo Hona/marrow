@@ -548,7 +548,7 @@ test "issue_677_runtime_lan_s2c_isolation_and_host_sync_open_menu_lifecycle" {
         assert rtw_player_open_menu(mut b, 7u32) is .None
         omt_set_spy(spy_mem, 3u32, 0u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
         assert rtw_player_open_menu(mut b, 7u32) is .None
-        omt_set_spy(spy_mem, 1u32, 4u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
+        omt_set_spy(spy_mem, 1u32, 8u16, 0u16, 0u32, 7u32, 0i32, 0i32, 0i32, 0i32)
         assert rtw_player_open_menu(mut b, 7u32) is .None
         omt_set_spy(spy_mem, 0u32, 0u16, 0u16, 0u32, 0u32, 0i32, 0i32, 0i32, 0i32)
         assert rtw_player_open_menu(mut b, 7u32) is .None
@@ -601,5 +601,135 @@ test "issue_677_runtime_lan_s2c_isolation_and_host_sync_open_menu_lifecycle" {
             assert b_sl[0u64].net_ring_epoch == 0u8
             rt_box_put<HostBridge>(bh, move b_bx)
         }
+    }
+}
+
+priv fn omt_screen_bridge(server: u64, client: u64, spy_fn: u64) -> HostBridge {
+    let b: HostBridge = HostBridge.new()
+    b.is_headless_sim = false
+    b.world_borrowed = true
+    b.is_server_hook = true
+    b.host_sync_call_fn = spy_fn
+    b.ring_routes.is_dual = true
+    b.ring_routes.server_cmd = server
+    b.ring_routes.client_cmd = client
+    b.out_flags = wire.OUT_GRAB_CURSOR
+    for id in [7u64, 70_008u64] {
+        assert world_mirror.upsert_player(mut b.world_mirror.players, world_mirror.mirrored_player_new(id, 1u64, id, "Player"))
+    }
+    b
+}
+
+test "open_screen and close_screen reach the player's own game" {
+    provide { sys.SysC, RtC, OmtSyncSpySym } {
+        let spy_mem: u64 = RtC.mrt_alloc_zero(40u64)
+        let server: u64 = lt_alloc_ring(4096u64)
+        let client: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(server)
+        defer RtC.mrt_free(client)
+        let saved_slot: u64 = RtC.mrt_slot_get(OMT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(OMT_SYNC_SPY_SLOT, saved_slot)
+        let buf: [u8; 32] = [0u8; 32]
+
+        let b: HostBridge = omt_screen_bridge(server, client, std.ffi.CFn.raw(OmtSyncSpySym.entry()))
+        b.host_flags = wire.HOST_FLAG_SERVER
+
+        // A player without Marrow sees nothing, and nothing is recorded.
+        omt_set_spy(spy_mem, 1u32, 0u16, 0u16, 0u32, 1u32, 0i32, 0i32, 0i32, 0i32)
+        assert !rtw_open_screen_for(mut b, 3u32, 70_008u32, 5u16, 0i32, 1i32, 2i32, 3i32)
+        assert dual_ring_cmd_pop(server, mut buf) is .None && b.open_menus.entries.len() == 0u64
+
+        // With Marrow the server ring carries the whole entity ID, and this machine shows nothing itself.
+        omt_set_spy(spy_mem, 1u32, RT_OPEN_MENU_FLAG_SCREENS, 0u16, 0u32, 1u32, 0i32, 0i32, 0i32, 0i32)
+        b.current_event.hook_id = 22u16
+        assert rtw_open_screen_for(mut b, 3u32, 70_008u32, 5u16, -1i32, 1i32, 2i32, 3i32)
+        let .Some((op, _, len)) = dual_ring_cmd_pop(server, mut buf) else { assert false; return }
+        assert op == wire.CMD_PLAYER_OP && len.to_u64() == RT_PLAYER_OP_SCREEN_BYTES
+        assert wire.get_u16_le(buf, 0u64) == RT_PLAYER_OP_SCREEN && wire.get_u16_le(buf, 2u64) == 1u16
+        assert wire.get_u32_le(buf, 4u64) == 70_008u32 && wire.get_u16_le(buf, 8u64) == 5u16
+        assert wire.get_i32_le(buf, 12u64) == -1i32 && wire.get_u64_le(buf, 16u64) == marrow.pack_block_pos(1i32, 2i32, 3i32)
+        assert dual_ring_cmd_pop(client, mut buf) is .None
+        assert !b.marrow_screen_open && !b.screen_open && b.active_screen_id == 0u32
+        assert b.out_flags == wire.OUT_GRAB_CURSOR | wire.OUT_CANCEL_INTERACT | wire.OUT_CANCEL_EVENT
+        let .Some(m) = rtw_player_open_menu(mut b, 70_008u32) else { assert false; return }
+        assert m.screen_id == 5u16 && m.dim == -1i32 && !m.is_vanilla_container
+
+        // The host counts on when that game reports the screen closed.
+        omt_set_spy(spy_mem, 1u32, RT_OPEN_MENU_FLAG_SCREENS, 0u16, 0u32, 2u32, 0i32, 0i32, 0i32, 0i32)
+        assert rtw_player_open_menu(mut b, 70_008u32) is .None
+
+        assert rt_close_screen_elsewhere(b, 70_008u64) && !rt_close_screen_elsewhere(b, 9u64)
+        let .Some((cop, _, _)) = dual_ring_cmd_pop(server, mut buf) else { assert false; return }
+        assert cop == wire.CMD_PLAYER_OP && wire.get_u16_le(buf, 2u64) == 0u16 && wire.get_u32_le(buf, 4u64) == 70_008u32
+
+        // The host of a LAN world opens their own screen here and a guest's screen in the guest's game.
+        b.host_flags = 0u32
+        b.local_player_entity_id = 7u64
+        assert rtw_open_screen_for(mut b, 3u32, 70_008u32, 6u16, 0i32, 1i32, 2i32, 3i32)
+        assert dual_ring_cmd_pop(client, mut buf) is .None && !b.marrow_screen_open
+        assert dual_ring_cmd_pop(server, mut buf) is .Some(_)
+        assert rtw_open_screen_for(mut b, 3u32, 7u32, 8u16, 0i32, 1i32, 2i32, 3i32)
+        assert dual_ring_cmd_pop(server, mut buf) is .None && b.active_screen_id == 8u32
+        let .Some((lop, lfl, _)) = dual_ring_cmd_pop(client, mut buf) else { assert false; return }
+        assert lop == wire.CMD_OPEN_SCREEN && lfl == 1u16 && wire.get_u16_le(buf, 2u64) == 8u16
+
+        // Client code cannot open a screen for somebody else.
+        b.is_server_hook = false
+        assert !rtw_open_screen_for(mut b, 3u32, 70_008u32, 9u16, 0i32, 1i32, 2i32, 3i32)
+        assert !rt_close_screen_elsewhere(b, 70_008u64)
+        assert dual_ring_cmd_pop(server, mut buf) is .None && dual_ring_cmd_pop(client, mut buf) is .None
+    }
+}
+
+priv fn omt_server_screen(open: bool, screen_id: u16) -> [u8; 24] {
+    let rec: [u8; 24] = [0u8; 24]
+    wire.put_u32_le(mut rec, 0u64, MSN1_MAGIC)
+    wire.put_u16_le(mut rec, 4u64, MSN1_VERSION)
+    wire.put_u16_le(mut rec, 6u64, MSN1_SERVER_SCREEN)
+    wire.put_u16_le(mut rec, 8u64, if open { 1u16 } else { 0u16 })
+    wire.put_u16_le(mut rec, 10u64, screen_id)
+    wire.put_i32_le(mut rec, 12u64, -1i32)
+    wire.put_u64_le(mut rec, 16u64, marrow.pack_block_pos(1i32, 2i32, 3i32))
+    rec
+}
+
+test "a screen from the server opens and closes in this game" {
+    provide { sys.SysC, RtC } {
+        let notify: u64 = lt_alloc_ring(1024u64)
+        let client: u64 = lt_alloc_ring(1024u64)
+        defer RtC.mrt_free(notify)
+        defer RtC.mrt_free(client)
+        let buf: [u8; 32] = [0u8; 32]
+        let b: HostBridge = omt_screen_bridge(0u64, client, 0u64)
+        b.is_server_hook = false
+        b.local_player_entity_id = 7u64
+        b.config.insert(CFG_SCREEN_NOTIFY_RING.clone(), "${notify}:${dual_ring_total_bytes(1024u64)}")
+
+        // Built-in runtime screens are not the server's to open.
+        assert dual_ring_push(notify, omt_server_screen(true, BUILTIN_SCREEN_MIN))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert !b.marrow_screen_open && dual_ring_cmd_pop(client, mut buf) is .None
+
+        assert dual_ring_push(notify, omt_server_screen(true, 5u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert b.marrow_screen_open && b.active_screen_id == 5u32 && (b.out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
+        let .Some((op, fl, _)) = dual_ring_cmd_pop(client, mut buf) else { assert false; return }
+        assert op == wire.CMD_OPEN_SCREEN && fl == 1u16 && wire.get_u16_le(buf, 2u64) == 5u16
+        assert wire.get_i32_le(buf, 4u64) == -1i32 && wire.get_u64_le(buf, 8u64) == marrow.pack_block_pos(1i32, 2i32, 3i32)
+
+        assert dual_ring_push(notify, omt_server_screen(false, 0u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert !b.marrow_screen_open && b.active_screen_id == 0u32
+        let .Some((cop, cfl, _)) = dual_ring_cmd_pop(client, mut buf) else { assert false; return }
+        assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
+
+        // The server does not close a built-in screen the player opened.
+        b.marrow_screen_open = true
+        b.active_screen_id = BUILTIN_SCREEN_MIN.to_u32()
+        assert dual_ring_push(notify, omt_server_screen(false, 0u16))
+        assert rt_drain_screen_notifies_if_bound(mut b) == 1u32
+        assert b.marrow_screen_open && dual_ring_cmd_pop(client, mut buf) is .None
     }
 }

@@ -1508,6 +1508,7 @@ public final class McntDefs {
         PackSyncCodec.CHANNEL_PACK_SYNC,
         PackSyncCodec.CHANNEL_CFG_SYNC,
         PackSyncCodec.CHANNEL_XRAY,
+        PackSyncCodec.CHANNEL_SCREEN,
         WearablesCodec.CHANNEL_TRAITS
     );
 

@@ -25,6 +25,7 @@ import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.PortMirrorContainer;
 import com.marrow.hostcore.PublishedSlotTable;
 import com.marrow.hostcore.RenderFrameSync;
+import com.marrow.hostcore.ScreenMetaCodec;
 import com.marrow.hostcore.VersionPolicy;
 import com.marrow.hostcore.WorldEventGate;
 import com.marrow.hostcore.WorldIdentity;
@@ -66,6 +67,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.DeathScreen;
 import net.minecraft.client.gui.screens.InBedChatScreen;
+import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
@@ -777,6 +779,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile int activeMarrowScreenId;
     private volatile boolean suspendedForVanillaChild;
     private volatile int pendingOpenScreenFlags;
+    private ScreenMetaCodec.ScreenFrame pendingServerScreen;
+    private Screen screenBeforeServerScreen;
+    private int serverScreen;
+    private boolean serverScreenShown;
     private boolean closingMarrowScreen;
     /** True on the client thread while {@link #onClientSendCommand(String)} is dispatching. */
     private boolean inClientSendCommand;
@@ -1325,6 +1331,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastMenuInstance = null;
         marrowScreenOpen = false;
         activeMarrowScreenId = 0;
+        forgetServerScreen();
         suspendedForVanillaChild = false;
         inClientSendCommand = false;
         drawerCursorOwned = false;
@@ -1528,6 +1535,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     private void applyOpenScreen(Minecraft mc, boolean open, int flags) {
         if (open) {
+            serverScreenShown = serverScreen != 0;
             drawerCursorOwned = false;
             releaseModHolds(mc, false);
             physicalMouseButtons = 0;
@@ -1686,6 +1694,45 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    private void forgetServerScreen() {
+        pendingServerScreen = null;
+        screenBeforeServerScreen = null;
+        serverScreen = 0;
+        serverScreenShown = false;
+    }
+
+    /**
+     * Hands the newest screen request of the server to the runtime. Runs after the client tick has given
+     * mods the {@code Net} messages sent before it, and waits for the loading screen to go away. A vanilla
+     * screen that opened since the request came in wins.
+     */
+    private void applyServerScreen(Minecraft mc) {
+        ScreenMetaCodec.ScreenFrame frame = pendingServerScreen;
+        Screen now = mc.gui != null ? mc.gui.screen() : null;
+        if (frame == null || mc.player == null || now instanceof LevelLoadingScreen) {
+            return;
+        }
+        if (frame.open() && now != null && now != screenBeforeServerScreen && !MarrowScreen.isInstance(now)) {
+            pendingServerScreen = null;
+            screenBeforeServerScreen = null;
+            sendScreenClosed(mc.getConnection(), frame.token());
+            return;
+        }
+        if (runtime.pushScreenNotify(ScreenMetaCodec.encodeServerScreen(frame), 0, ScreenMetaCodec.MSN1_SCREEN_BYTES)) {
+            forgetServerScreen();
+            serverScreen = frame.open() ? frame.token() : 0;
+        }
+    }
+
+    private static void sendScreenClosed(ClientPacketListener conn, int token) {
+        if (conn != null) {
+            conn.send(new ServerboundCustomPayloadPacket(new MarrowPayload(
+                MarrowPayload.typeFor(PackSyncCodec.CHANNEL_SCREEN),
+                new ScreenMetaCodec.ScreenFrame(false, token, 0, 0, 0L).encode()
+            )));
+        }
+    }
+
     void syncScreenOpenFlag(Minecraft mc) {
         Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
         boolean vanillaOpen = screen != null && !MarrowScreen.isInstance(screen);
@@ -1699,6 +1746,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         boolean containerOpen = (screenFlags & Mc264ScreenFlags.FLAG_CONTAINER) != 0;
         boolean marrowOpen = marrowScreenOpen;
+        if (onClientThread && serverScreenShown && !marrowOpen) {
+            sendScreenClosed(mc != null ? mc.getConnection() : null, serverScreen);
+            serverScreen = 0;
+            serverScreenShown = false;
+        }
         OffHeapRegion frame = runtime.hostFrame();
         if (frame != null && frame.address() != 0L) {
             boolean canPress = onClientThread && vanillaOpen && !marrowOpen
@@ -8186,6 +8238,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             tickCamOps.syncBeforeHooks(mc, ad.runtime);
         }
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        ad.applyServerScreen(mc);
         if (ad.runtime.isAgentEnabled()) {
             ad.agentBotActiveLastTick = ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) || ad.agentDigTargetActive;
         }
@@ -9564,6 +9617,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.marrowScreenOpen = false;
         ad.activeMarrowScreenId = 0;
+        ad.forgetServerScreen();
         ad.suspendedForVanillaChild = false;
         MarrowScreen.clearParent(mc);
         Mc264ScreenHooks.resetForScreenClosed();
@@ -13986,6 +14040,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.xraySync.onServerPayload(ad.server, player, data, ad.runtime);
             return true;
         }
+        if (PackSyncCodec.CHANNEL_SCREEN.equals(channel)) {
+            ScreenMetaCodec.ScreenFrame frame = ScreenMetaCodec.ScreenFrame.decode(data);
+            MinecraftServer srv = ad.server;
+            if (frame != null && !frame.open() && frame.token() == 0) {
+                ad.playerOps.onScreenClient(player);
+            } else if (frame != null && !frame.open() && srv != null) {
+                srv.execute(() -> ad.playerOps.onScreenClosed(player.getId(), frame.token()));
+            }
+            return true;
+        }
         if (BulkNetScheduler.CHANNEL.equals(channel)) {
             ad.bulkNet.onServerPayload(player, data);
             return true;
@@ -14446,6 +14510,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return true;
         }
+        if (PackSyncCodec.CHANNEL_SCREEN.equals(channel)) {
+            Minecraft mc = ad.client;
+            ScreenMetaCodec.ScreenFrame frame = ScreenMetaCodec.ScreenFrame.decode(data);
+            if (frame == null) {
+                ad.runtime.diagnostics().warn("SCREEN_S2C_INVALID", "Dropped malformed MSC1 frame len=" + data.length);
+            } else if (mc != null && ad.server == null) {
+                mc.execute(() -> {
+                    ad.pendingServerScreen = frame;
+                    ad.screenBeforeServerScreen = mc.gui != null ? mc.gui.screen() : null;
+                });
+            }
+            return true;
+        }
         if (PackSyncCodec.CHANNEL_PACK_SYNC.equals(channel)) {
             if (ad.packSyncClient != null) {
                 ad.packSyncClient.onClientPackSyncPayload(listener, data);
@@ -14498,6 +14575,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.bulkNet.onClientSawMarrowServer(ad.currentClientConnection());
             ad.lossyNet.onClientSawMarrowServer(ad.currentClientConnection());
+            if (listener instanceof ClientPacketListener game) {
+                sendScreenClosed(game, 0);
+            }
             return true;
         }
         if (data.length > MarrowPayload.MAX_PAYLOAD_BYTES) {

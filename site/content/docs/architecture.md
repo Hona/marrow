@@ -74,6 +74,7 @@ The runtime keeps its 17-function C ABI fixed and holds optional subsystems in *
 |---|---|---|
 | Pack swap & config overlay | `marrow:pack_sync` (`MPS1`), `marrow:cfg_sync` (`MCS1`) | Full-pack and single-mod swaps, 8-revision rollback ring, `APPEND_ONLY` `MCNT` IDs, and firewalled server config overlays. See [Server pack sync](server-sync.md). |
 | Factory X-Ray | `marrow:xray` (`MXR1`), `PIPE_VFX_XRAY` | Through-wall `PortBus` overlay (`F8`) and 4 Hz op-gated multiplayer snapshots. See [Factory X-Ray & timeline](xray-and-timeline.md). |
+| Screens for one player | `marrow:screen` (`MSC1`) | Mod screens that server code opens or closes in one player's own game. See [Open a screen for one player](first-multiplayer-sync.md#open-screen-for-player). |
 | `SimCmdSink` & Timeline | Screen `0xFF02` | Coalesced fast-forward/catch-up (`512` records / `48 KiB` per flush step), dry-run forecasts, and up to `32` in-memory snapshots. |
 | Mod Workbench | Screen `0xFF01` | Client-only `/mod` screen paired with the external `marrow dev --workbench` companion so process spawning stays out of the runtime. See [Live reload on save](hot-reload.md#workbench). |
 | Headless fuzzer & sim | `marrow fuzz`, `marrow bench --sim` | Loads the compiled runtime in recycled CLI worker processes to fuzz conservation and run offline ticks. See [Conservation fuzzing](fuzzing.md). |

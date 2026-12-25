@@ -71,6 +71,10 @@ public final class PlayerOpsCodec {
     public static final int SUB_ENTITY_SET_INVULN_TIME = 28;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: call {@code Player.resetAttackStrengthTicker()} (8 B). */
     public static final int SUB_PLAYER_RESET_ATTACK_STRENGTH = 29;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: open (flag {@code 1}) or close a mod screen in the player's own game (24 B). */
+    public static final int SUB_SCREEN = 30;
+    /** Exact byte length of {@link #SUB_SCREEN}: header, {@code screen:u16, pad:u16, dim:i32, pos64:u64}. */
+    public static final int SCREEN_CMD_BYTES = 24;
     /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */
     public static final int JIGSAW_POOL_ADD_HDR_BYTES = 28;
     /** Fixed header byte length of {@link #SUB_SPAWN_ENTITY_NBT} (56 B). */
@@ -207,6 +211,8 @@ public final class PlayerOpsCodec {
     /** Bitmask of all valid {@link #SYNC_OP_PLAYER_OPEN_MENU} flag bits. */
     public static final int PLAYER_OPEN_MENU_FLAG_MASK =
         PLAYER_OPEN_MENU_FLAG_VANILLA_OPEN | PLAYER_OPEN_MENU_FLAG_HAS_POS;
+    /** Bit 2, added to the encoded {@link #SYNC_OP_PLAYER_OPEN_MENU} flags: the player's game can show mod screens. */
+    public static final int PLAYER_OPEN_MENU_FLAG_SCREENS = 1 << 2;
 
     /** Fixed header byte size of a {@link #SYNC_OP_PLAYER_TEAM} response. */
     public static final int PLAYER_TEAM_HDR_BYTES = 24;
