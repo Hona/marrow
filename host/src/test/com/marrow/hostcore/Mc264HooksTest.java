@@ -8106,6 +8106,10 @@ public final class Mc264HooksTest {
             "ClientLevel has 15 client hooks (incl. block-ack prediction, mimic particle, particle-filter, and weather hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, false, false, false).size() == 4,
+            "WeatherEffectRenderer has 4 client hooks (extractRenderState head/tail, prepare head, uploadVertexBuffer head)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WEATHER_EFFECT_RENDERER, true, false, false).isEmpty(),
+            "dedicated server has 0 WeatherEffectRenderer hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, true), "dedicated server skips ClientChunkCache");
         for (String method : List.of("updateViewRadius", "updateViewCenter")) {

@@ -481,7 +481,7 @@ public final class Mc264ClientParticles {
         Mc264BiomeClimate.onLeafDecayBeforeRemove(state, level, pos);
     }
 
-    // ---- Client-only sync-op dispatcher (400..409) ----
+    // ---- Client-only sync-op dispatcher (400..409, 414..420) ----
 
     /** Handles client-only {@link ClientVfxCodec} sync calls (no client types in signature). */
     static int handleSyncCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -513,6 +513,7 @@ public final class Mc264ClientParticles {
                  ClientVfxCodec.SYNC_OP_BLOCK_SCENE_DRAW,
                  ClientVfxCodec.SYNC_OP_BLOCK_SCENE_FREE,
                  ClientVfxCodec.SYNC_OP_UI_BLOCK_SCENE -> Mc264BlockScene.handleSyncCall(mc, op, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_WEATHER_LEAN -> Mc264WeatherControl.syncSetWeatherLean(mc, in, inLen, out, outCap);
             default -> -1;
         };
     }

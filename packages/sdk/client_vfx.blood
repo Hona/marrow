@@ -680,6 +680,10 @@ pub struct SimClientVfxState {
     pub weather_suppress_by_slot: Map<u32, u32>
     /// OR-composed `WEATHER_SUPPRESS_*` bitmask across active mod slots.
     pub weather_suppress_mask: u32
+    /// Active per-mod-slot weather lean contributions and remaining TTL ticks.
+    pub weather_lean_by_slot: Map<u32, SimWeatherLean>
+    /// Clamped summed `(rain_x, rain_z, snow_x, snow_z)` weather lean across active mod slots.
+    pub weather_lean: (f32, f32, f32, f32)
     /// Active per-mod-slot particle tint rules in insertion/update order.
     pub tint_rules: Vec<SimParticleTintRule>
     /// Active per-mod-slot client particle wind acceleration vectors `(ax, ay, az)`.
@@ -707,6 +711,8 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         next_intercept_seq: 1u64,
         weather_suppress_by_slot: Map.new<u32, u32>(),
         weather_suppress_mask: 0u32,
+        weather_lean_by_slot: Map.new<u32, SimWeatherLean>(),
+        weather_lean: (0.0f32, 0.0f32, 0.0f32, 0.0f32),
         tint_rules: Vec.new<SimParticleTintRule>(),
         wind_by_slot: Map.new<u32, (f32, f32, f32)>(),
         wind_field_by_slot: Map.new<u32, SimParticleWindField>(),

@@ -2,9 +2,13 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.ClientVfxCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormatElement;
+import com.mojang.renderpearl.api.GpuFormat;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -25,7 +29,8 @@ import net.minecraft.world.phys.AABB;
 
 /**
  * Client-only Minecraft {@code 26.4.1} handler for per-mod-slot vanilla weather suppression
- * ({@code Gpu.set_weather_suppress}), {@link SingleQuadParticle} creation tint rules
+ * ({@code Gpu.set_weather_suppress}), additive rain/snow column lean ({@code Gpu.set_weather_lean}),
+ * {@link SingleQuadParticle} creation tint rules
  * ({@code Gpu.set_particle_tint_rule}), and per-tick wind acceleration on
  * {@code PARTICLE_FLAG_WIND_COUPLED} particles ({@code Gpu.set_client_particle_wind}).
  *
@@ -192,6 +197,46 @@ public final class Mc264WeatherControl {
     private static volatile boolean hasAnyTracked;
     private static volatile boolean hasAnyWindField;
 
+    private static final double LEAN_EASE_RATE = 12.0;
+    private static final double LEAN_FIRST_STEP_SEC = 1.0 / 60.0;
+    private static final double LEAN_MAX_DT_SEC = 0.25;
+    private static final float LEAN_SNAP_EPS = 1.0e-4f;
+
+    private static final class LeanEntry {
+        float rainX;
+        float rainZ;
+        float snowX;
+        float snowZ;
+        int ttl;
+
+        LeanEntry(float rainX, float rainZ, float snowX, float snowZ, int ttl) {
+            this.rainX = rainX;
+            this.rainZ = rainZ;
+            this.snowX = snowX;
+            this.snowZ = snowZ;
+            this.ttl = ttl;
+        }
+    }
+
+    private static final HashMap<Integer, LeanEntry> LEAN_BY_SLOT = new HashMap<>();
+    private static volatile boolean hasAnyLeanEntry;
+    private static volatile boolean leanActive;
+    private static volatile float targetRainX;
+    private static volatile float targetRainZ;
+    private static volatile float targetSnowX;
+    private static volatile float targetSnowZ;
+    private static volatile float curRainX;
+    private static volatile float curRainZ;
+    private static volatile float curSnowX;
+    private static volatile float curSnowZ;
+    private static long lastLeanStepNs;
+    // Render-thread-only quad counts captured in prepare() and consumed in uploadVertexBuffer().
+    private static int pendingRainQuads;
+    private static int pendingSnowQuads;
+    // Lazily cached DefaultVertexFormat.PARTICLE layout (0 = unresolved, -1 = incompatible).
+    private static int particleStride;
+    private static int particlePosOffset;
+
     // Client-thread-only bracket around ClientLevel.addParticle when PARTICLE_FLAG_WIND_COUPLED is set.
     private static int pendingWindSlot = -1;
     private static float pendingWindScale = 1.0f;
@@ -257,7 +302,7 @@ public final class Mc264WeatherControl {
         pendingWindScale = 1.0f;
     }
 
-    /** Drops transient tracked particles and world-space wind fields on dimension swap while preserving active per-slot rules. */
+    /** Drops transient tracked particles, world-space wind fields, and weather lean on world/dimension swap while preserving suppression/tint rules. */
     static void onWorldSwap() {
         pendingWindSlot = -1;
         pendingWindScale = 1.0f;
@@ -266,6 +311,7 @@ public final class Mc264WeatherControl {
             hasAnyTracked = false;
             WIND_FIELD_BY_SLOT.clear();
             hasAnyWindField = false;
+            clearWeatherLeanLocked();
         }
     }
 
@@ -275,6 +321,9 @@ public final class Mc264WeatherControl {
         synchronized (LOCK) {
             if (WEATHER_BY_SLOT.remove(key) != null) {
                 recomputeWeatherMaskLocked();
+            }
+            if (LEAN_BY_SLOT.remove(key) != null) {
+                recomputeWeatherLeanLocked();
             }
             if (removeTintRulesLocked(slot, 0L)) {
                 rebuildTintSnapshotLocked();
@@ -304,19 +353,25 @@ public final class Mc264WeatherControl {
             hasAnyWindField = false;
             TRACKED_BY_SLOT.clear();
             hasAnyTracked = false;
+            clearWeatherLeanLocked();
         }
     }
 
-    /** Applies per-slot wind acceleration and 2D wind fields to tracked particles and prunes expired state. */
+    /** Applies per-slot wind acceleration and 2D wind fields to tracked particles, prunes expired state, and ticks weather lean TTLs. */
     static void onClientTick() {
-        if (!hasAnyTracked && !hasAnyWindField) {
+        if (!hasAnyTracked && !hasAnyWindField && !hasAnyLeanEntry) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
         if (mc != null && mc.isPaused()) {
             return;
         }
-        stepWindTick();
+        if (hasAnyTracked || hasAnyWindField) {
+            stepWindTick();
+        }
+        if (hasAnyLeanEntry) {
+            stepWeatherLeanTick();
+        }
     }
 
     static void stepWindTick() {
@@ -409,7 +464,278 @@ public final class Mc264WeatherControl {
         }
     }
 
-    // ---- Sync-op handlers (407..409) ----
+    static boolean isWeatherLeanActive() {
+        return leanActive;
+    }
+
+    static boolean hasAnyWeatherLeanEntry() {
+        return hasAnyLeanEntry;
+    }
+
+    static float[] weatherLeanTarget() {
+        synchronized (LOCK) {
+            return new float[] { targetRainX, targetRainZ, targetSnowX, targetSnowZ };
+        }
+    }
+
+    static float[] weatherLeanCurrent() {
+        synchronized (LOCK) {
+            return new float[] { curRainX, curRainZ, curSnowX, curSnowZ };
+        }
+    }
+
+    /** Clears all per-mod weather lean entries and immediately snaps target and eased lean to zero. */
+    static void clearWeatherLean() {
+        synchronized (LOCK) {
+            clearWeatherLeanLocked();
+        }
+    }
+
+    private static void clearWeatherLeanLocked() {
+        LEAN_BY_SLOT.clear();
+        hasAnyLeanEntry = false;
+        targetRainX = 0.0f;
+        targetRainZ = 0.0f;
+        targetSnowX = 0.0f;
+        targetSnowZ = 0.0f;
+        curRainX = 0.0f;
+        curRainZ = 0.0f;
+        curSnowX = 0.0f;
+        curSnowZ = 0.0f;
+        lastLeanStepNs = 0L;
+        pendingRainQuads = 0;
+        pendingSnowQuads = 0;
+        leanActive = false;
+    }
+
+    static void stepWeatherLeanTick() {
+        synchronized (LOCK) {
+            if (LEAN_BY_SLOT.isEmpty()) {
+                hasAnyLeanEntry = false;
+                return;
+            }
+            boolean changed = false;
+            Iterator<LeanEntry> it = LEAN_BY_SLOT.values().iterator();
+            while (it.hasNext()) {
+                LeanEntry e = it.next();
+                if (--e.ttl <= 0) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+            if (changed) {
+                recomputeWeatherLeanLocked();
+            }
+        }
+    }
+
+    static int syncSetWeatherLean(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != ClientVfxCodec.SET_WEATHER_LEAN_SYNC_BYTES || out == null || outCap < 1) {
+            return -1;
+        }
+        if (mc != null && !mc.isSameThread()) {
+            out[0] = 0;
+            return 1;
+        }
+        int slot = PlayerOpsCodec.le32(in, 0);
+        float rainX = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 4));
+        float rainZ = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 8));
+        float snowX = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 12));
+        float snowZ = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 16));
+        out[0] = setWeatherLean(slot, rainX, rainZ, snowX, snowZ) ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    static boolean setWeatherLean(int slot, float rainX, float rainZ, float snowX, float snowZ) {
+        if (slot < 0 || slot >= MAX_MOD_SLOTS
+            || !ClientVfxCodec.isValidWeatherLean(rainX, rainZ, snowX, snowZ)) {
+            return false;
+        }
+        float crx = ClientVfxCodec.clampWeatherLean(rainX);
+        float crz = ClientVfxCodec.clampWeatherLean(rainZ);
+        float csx = ClientVfxCodec.clampWeatherLean(snowX);
+        float csz = ClientVfxCodec.clampWeatherLean(snowZ);
+        Integer key = Integer.valueOf(slot);
+        synchronized (LOCK) {
+            if (crx == 0.0f && crz == 0.0f && csx == 0.0f && csz == 0.0f) {
+                if (LEAN_BY_SLOT.remove(key) != null) {
+                    recomputeWeatherLeanLocked();
+                }
+            } else {
+                LeanEntry existing = LEAN_BY_SLOT.get(key);
+                if (existing != null) {
+                    existing.rainX = crx;
+                    existing.rainZ = crz;
+                    existing.snowX = csx;
+                    existing.snowZ = csz;
+                    existing.ttl = ClientVfxCodec.WEATHER_LEAN_TTL_TICKS;
+                } else {
+                    LEAN_BY_SLOT.put(key, new LeanEntry(
+                        crx, crz, csx, csz, ClientVfxCodec.WEATHER_LEAN_TTL_TICKS));
+                }
+                recomputeWeatherLeanLocked();
+            }
+        }
+        return true;
+    }
+
+    private static void recomputeWeatherLeanLocked() {
+        double rx = 0.0;
+        double rz = 0.0;
+        double sx = 0.0;
+        double sz = 0.0;
+        for (LeanEntry e : LEAN_BY_SLOT.values()) {
+            rx += e.rainX;
+            rz += e.rainZ;
+            sx += e.snowX;
+            sz += e.snowZ;
+        }
+        float trx = ClientVfxCodec.clampWeatherLean((float) rx);
+        float trz = ClientVfxCodec.clampWeatherLean((float) rz);
+        float tsx = ClientVfxCodec.clampWeatherLean((float) sx);
+        float tsz = ClientVfxCodec.clampWeatherLean((float) sz);
+        targetRainX = trx;
+        targetRainZ = trz;
+        targetSnowX = tsx;
+        targetSnowZ = tsz;
+        hasAnyLeanEntry = !LEAN_BY_SLOT.isEmpty();
+        boolean any = trx != 0.0f || trz != 0.0f || tsx != 0.0f || tsz != 0.0f
+            || curRainX != 0.0f || curRainZ != 0.0f || curSnowX != 0.0f || curSnowZ != 0.0f;
+        if (!any) {
+            lastLeanStepNs = 0L;
+        }
+        leanActive = any;
+    }
+
+    static void stepWeatherLeanAt(long nowNs) {
+        long safeNow = nowNs == 0L ? 1L : nowNs;
+        synchronized (LOCK) {
+            if (!leanActive) {
+                return;
+            }
+            double dtSec;
+            if (lastLeanStepNs == 0L) {
+                dtSec = LEAN_FIRST_STEP_SEC;
+            } else {
+                long deltaNs = safeNow - lastLeanStepNs;
+                dtSec = deltaNs <= 0L ? 0.0 : Math.min(deltaNs * 1.0e-9, LEAN_MAX_DT_SEC);
+            }
+            lastLeanStepNs = safeNow;
+            float alpha = dtSec <= 0.0 ? 0.0f : (float) (1.0 - Math.exp(-LEAN_EASE_RATE * dtSec));
+            float nrx = easeLeanComponent(curRainX, targetRainX, alpha);
+            float nrz = easeLeanComponent(curRainZ, targetRainZ, alpha);
+            float nsx = easeLeanComponent(curSnowX, targetSnowX, alpha);
+            float nsz = easeLeanComponent(curSnowZ, targetSnowZ, alpha);
+            curRainX = nrx;
+            curRainZ = nrz;
+            curSnowX = nsx;
+            curSnowZ = nsz;
+            boolean any = nrx != 0.0f || nrz != 0.0f || nsx != 0.0f || nsz != 0.0f
+                || targetRainX != 0.0f || targetRainZ != 0.0f
+                || targetSnowX != 0.0f || targetSnowZ != 0.0f;
+            if (!any) {
+                lastLeanStepNs = 0L;
+            }
+            leanActive = any;
+        }
+    }
+
+    private static float easeLeanComponent(float cur, float target, float alpha) {
+        if (cur == target) {
+            return target;
+        }
+        float next = cur + (target - cur) * alpha;
+        if (Math.abs(target - next) <= LEAN_SNAP_EPS) {
+            return target;
+        }
+        return next == 0.0f ? 0.0f : next;
+    }
+
+    static void prepareWeatherLean(WeatherRenderState state, long nowNs, boolean paused) {
+        if (!leanActive) {
+            pendingRainQuads = 0;
+            pendingSnowQuads = 0;
+            return;
+        }
+        if (paused) {
+            long safeNow = nowNs == 0L ? 1L : nowNs;
+            synchronized (LOCK) {
+                if (lastLeanStepNs != 0L) {
+                    lastLeanStepNs = safeNow;
+                }
+            }
+        } else {
+            stepWeatherLeanAt(nowNs);
+        }
+        if (state != null && leanActive
+            && (curRainX != 0.0f || curRainZ != 0.0f || curSnowX != 0.0f || curSnowZ != 0.0f)) {
+            pendingRainQuads = state.rainColumns.size();
+            pendingSnowQuads = state.snowColumns.size();
+        } else {
+            pendingRainQuads = 0;
+            pendingSnowQuads = 0;
+        }
+    }
+
+    /**
+     * Shifts the two top vertices (indices 0 and 1) of each {@code WeatherEffectRenderer} column
+     * quad against the wind by {@code (-leanX * height, -leanZ * height)}, leaving the two bottom
+     * vertices (indices 2 and 3), UVs, color, light, and buffer position/limit untouched.
+     */
+    static void applyWeatherLeanToBuffer(
+        ByteBuffer buf,
+        int stride,
+        int posOffset,
+        int rainQuads,
+        int snowQuads,
+        float rainX,
+        float rainZ,
+        float snowX,
+        float snowZ
+    ) {
+        if (buf == null || buf.isReadOnly() || posOffset < 0 || stride < posOffset + 12) {
+            return;
+        }
+        int rCount = Math.max(0, rainQuads);
+        int sCount = Math.max(0, snowQuads);
+        long quadStride = (long) stride * 4L;
+        long totalQuads = (long) rCount + (long) sCount;
+        if (totalQuads == 0L || totalQuads > (long) buf.remaining() / quadStride) {
+            return;
+        }
+        int base = buf.position() + posOffset;
+        int qs = stride * 4;
+        if (rCount > 0 && (rainX != 0.0f || rainZ != 0.0f)) {
+            shiftQuadTops(buf, base, stride, qs, 0, rCount, rainX, rainZ);
+        }
+        if (sCount > 0 && (snowX != 0.0f || snowZ != 0.0f)) {
+            shiftQuadTops(buf, base, stride, qs, rCount, rCount + sCount, snowX, snowZ);
+        }
+    }
+
+    private static void shiftQuadTops(
+        ByteBuffer buf, int base, int stride, int quadStride,
+        int startQuad, int endQuad, float leanX, float leanZ
+    ) {
+        int twoStride = stride * 2;
+        for (int q = startQuad; q < endQuad; q++) {
+            int v0 = base + q * quadStride;
+            int v1 = v0 + stride;
+            int v2 = v0 + twoStride;
+            float height = buf.getFloat(v0 + 4) - buf.getFloat(v2 + 4);
+            if (!(height > 0.0f) || !Float.isFinite(height)) {
+                continue;
+            }
+            float dx = -leanX * height;
+            float dz = -leanZ * height;
+            buf.putFloat(v0, buf.getFloat(v0) + dx);
+            buf.putFloat(v0 + 8, buf.getFloat(v0 + 8) + dz);
+            buf.putFloat(v1, buf.getFloat(v1) + dx);
+            buf.putFloat(v1 + 8, buf.getFloat(v1 + 8) + dz);
+        }
+    }
+
+    // ---- Sync-op handlers (407..409, 419..420) ----
 
     static int syncSetWeatherSuppress(byte[] in, int inLen, byte[] out, int outCap) {
         if (in == null || inLen != ClientVfxCodec.SET_WEATHER_SUPPRESS_SYNC_BYTES || out == null || outCap < 1) {
@@ -762,6 +1088,64 @@ public final class Mc264WeatherControl {
         if ((m & ClientVfxCodec.WEATHER_SUPPRESS_SNOW_RENDER) != 0) {
             state.snowColumns.clear();
         }
+    }
+
+    /**
+     * Head hook on {@code WeatherEffectRenderer.prepare}: eases weather lean toward the summed
+     * per-mod target and records the rain/snow quad split for {@link #onWeatherUploadHead}.
+     * Single volatile read when both current and target lean are zero.
+     */
+    public static void onWeatherPrepareHead(WeatherRenderState state) {
+        if (!leanActive) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        prepareWeatherLean(state, System.nanoTime(), mc != null && mc.isPaused());
+    }
+
+    /**
+     * Head hook on {@code WeatherEffectRenderer.uploadVertexBuffer}: tilts the top vertices of
+     * prepared rain and snow quads in place before GPU upload, leaving bottom vertices fixed.
+     * Single volatile read when both current and target lean are zero.
+     */
+    public static void onWeatherUploadHead(ByteBuffer buf) {
+        if (!leanActive) {
+            return;
+        }
+        int rainQuads = pendingRainQuads;
+        int snowQuads = pendingSnowQuads;
+        pendingRainQuads = 0;
+        pendingSnowQuads = 0;
+        if (buf == null || buf.isReadOnly() || (rainQuads <= 0 && snowQuads <= 0)) {
+            return;
+        }
+        float rx = curRainX;
+        float rz = curRainZ;
+        float sx = curSnowX;
+        float sz = curSnowZ;
+        if (rx == 0.0f && rz == 0.0f && sx == 0.0f && sz == 0.0f) {
+            return;
+        }
+        int stride = particleStride;
+        int posOff = particlePosOffset;
+        if (stride == 0) {
+            VertexFormatElement posElem = DefaultVertexFormat.PARTICLE.getElement("Position");
+            if (posElem == null || posElem.format() != GpuFormat.RGB32_FLOAT) {
+                particleStride = -1;
+                return;
+            }
+            stride = DefaultVertexFormat.PARTICLE.getVertexSize();
+            posOff = posElem.offset();
+            if (posOff < 0 || stride < posOff + 12) {
+                particleStride = -1;
+                return;
+            }
+            particlePosOffset = posOff;
+            particleStride = stride;
+        } else if (stride < 0) {
+            return;
+        }
+        applyWeatherLeanToBuffer(buf, stride, posOff, rainQuads, snowQuads, rx, rz, sx, sz);
     }
 
     /**

@@ -1,6 +1,6 @@
 namespace marrow
 
-// Vanilla weather suppression (`Gpu.set_weather_suppress`), per-particle tint rules
+// Vanilla weather suppression (`Gpu.set_weather_suppress`), weather lean (`Gpu.set_weather_lean`), per-particle tint rules
 // (`Gpu.set_particle_tint_rule`), wind-coupled client particles (`Gpu.set_client_particle_wind`),
 // and the exact Minecraft 26.4.1 `MapColor` palette for `BlockMeta.map_color_id`.
 
@@ -22,6 +22,58 @@ pub const WEATHER_SUPPRESS_VALID_MASK: u32 =
     | WEATHER_SUPPRESS_SNOW_RENDER
     | WEATHER_SUPPRESS_SPLASH_PARTICLES
     | WEATHER_SUPPRESS_RAIN_SOUND
+
+// ---------------------------------------------------------------------------
+// `Gpu.set_weather_lean`
+// ---------------------------------------------------------------------------
+
+/// Maximum absolute sideways shift (blocks per block of fall) for `Gpu.set_weather_lean`.
+/// Applied both per mod slot before summing and to the summed total across active mod slots.
+pub const WEATHER_LEAN_MAX: f32 = 0.75f32
+/// Lifetime in unpaused client ticks before an unrefreshed `Gpu.set_weather_lean` entry expires.
+pub const WEATHER_LEAN_TTL_TICKS: u32 = 10u32
+/// Fixed wire byte length of an `OP_GPU_SET_WEATHER_LEAN` request (`16` bytes: four `f32` LE).
+pub const WEATHER_LEAN_REQ_WIRE_BYTES: u64 = 16u64
+
+/// Returns `true` when all four `Gpu.set_weather_lean` components are finite.
+@budget(max_heap_allocs: 0)
+pub fn weather_lean_valid(rain_x: f32, rain_z: f32, snow_x: f32, snow_z: f32) -> bool {
+    std.f32.is_finite(rain_x)
+        && std.f32.is_finite(rain_z)
+        && std.f32.is_finite(snow_x)
+        && std.f32.is_finite(snow_z)
+}
+
+/// Clamps one finite weather-lean component to `[-WEATHER_LEAN_MAX, WEATHER_LEAN_MAX]`
+/// and normalizes `-0.0` to `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn weather_lean_clamp(v: f32) -> f32 {
+    if v < -WEATHER_LEAN_MAX {
+        return -WEATHER_LEAN_MAX
+    }
+    if v > WEATHER_LEAN_MAX {
+        return WEATHER_LEAN_MAX
+    }
+    if v == 0.0f32 {
+        return 0.0f32
+    }
+    v
+}
+
+/// One simulated per-mod-slot weather lean contribution stored in `SimClientVfxState`.
+@derive(Copy, Eq)
+pub struct SimWeatherLean {
+    /// Clamped rain X lean (blocks shifted along `+X` per block of fall).
+    pub rain_x: f32
+    /// Clamped rain Z lean (blocks shifted along `+Z` per block of fall).
+    pub rain_z: f32
+    /// Clamped snow X lean (blocks shifted along `+X` per block of fall).
+    pub snow_x: f32
+    /// Clamped snow Z lean (blocks shifted along `+Z` per block of fall).
+    pub snow_z: f32
+    /// Remaining unpaused client ticks before this entry expires.
+    pub ttl_ticks: u32
+}
 
 // ---------------------------------------------------------------------------
 // `Gpu.set_particle_tint_rule`
@@ -355,6 +407,140 @@ pub fn sim_set_weather_suppress_locked(mut st: SimState, slot: u32, mask: u32) -
     }
     st.client_vfx.weather_suppress_mask = acc
     true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_recompute_weather_lean_locked(mut st: SimState) {
+    let rx: f64 = 0.0f64
+    let rz: f64 = 0.0f64
+    let sx: f64 = 0.0f64
+    let sz: f64 = 0.0f64
+    let keys: [u32] = st.client_vfx.weather_lean_by_slot.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if st.client_vfx.weather_lean_by_slot.lookup(keys[i]) is .Some(e) {
+            rx += e.rain_x.to_f64()
+            rz += e.rain_z.to_f64()
+            sx += e.snow_x.to_f64()
+            sz += e.snow_z.to_f64()
+        }
+        i += 1u64
+    }
+    st.client_vfx.weather_lean = (
+        weather_lean_clamp(rx.to_f32()),
+        weather_lean_clamp(rz.to_f32()),
+        weather_lean_clamp(sx.to_f32()),
+        weather_lean_clamp(sz.to_f32()),
+    )
+}
+
+/// Applies `Gpu.set_weather_lean` on a locked `SimState` (per-slot clamp, additive sum, total clamp, 10-tick TTL).
+pub fn sim_set_weather_lean_locked(
+    mut st: SimState,
+    slot: u32,
+    rain_x: f32,
+    rain_z: f32,
+    snow_x: f32,
+    snow_z: f32,
+) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !weather_lean_valid(rain_x, rain_z, snow_x, snow_z) {
+        return false
+    }
+    let crx: f32 = weather_lean_clamp(rain_x)
+    let crz: f32 = weather_lean_clamp(rain_z)
+    let csx: f32 = weather_lean_clamp(snow_x)
+    let csz: f32 = weather_lean_clamp(snow_z)
+    if crx == 0.0f32 && crz == 0.0f32 && csx == 0.0f32 && csz == 0.0f32 {
+        let _ = st.client_vfx.weather_lean_by_slot.remove(slot)
+    } else {
+        let _ = st.client_vfx.weather_lean_by_slot.insert(slot, SimWeatherLean {
+            rain_x: crx,
+            rain_z: crz,
+            snow_x: csx,
+            snow_z: csz,
+            ttl_ticks: WEATHER_LEAN_TTL_TICKS,
+        })
+    }
+    sim_recompute_weather_lean_locked(mut st)
+    true
+}
+
+/// Removes one mod slot's simulated weather lean contribution and recomputes the clamped sum.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_weather_lean_slot_locked(mut st: SimState, slot: u32) {
+    if st.client_vfx.weather_lean_by_slot.is_empty() {
+        return
+    }
+    if st.client_vfx.weather_lean_by_slot.remove(slot) is .Some(_) {
+        sim_recompute_weather_lean_locked(mut st)
+    }
+}
+
+/// Clears all simulated weather lean contributions on a locked `SimState`.
+pub fn sim_clear_weather_lean_locked(mut st: SimState) {
+    st.client_vfx.weather_lean_by_slot.clear()
+    st.client_vfx.weather_lean = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+/// Advances simulated weather lean TTLs by one client tick, removing expired slot entries.
+pub fn sim_tick_weather_lean_locked(mut st: SimState) {
+    if st.client_vfx.weather_lean_by_slot.is_empty() {
+        return
+    }
+    let keys: Vec<u32> = Vec.with_capacity<u32>(st.client_vfx.weather_lean_by_slot.len())
+    let kv: [u32] = st.client_vfx.weather_lean_by_slot.keys_view()
+    let i: u64 = 0u64
+    while i < kv.len() {
+        keys.push(kv[i])
+        i += 1u64
+    }
+    let changed: bool = false
+    let j: u64 = 0u64
+    while j < keys.len() {
+        let slot: u32 = keys[j]
+        if st.client_vfx.weather_lean_by_slot.lookup(slot) is .Some(e) {
+            if e.ttl_ticks <= 1u32 {
+                let _ = st.client_vfx.weather_lean_by_slot.remove(slot)
+                changed = true
+            } else {
+                let next: SimWeatherLean = e
+                next.ttl_ticks = e.ttl_ticks - 1u32
+                let _ = st.client_vfx.weather_lean_by_slot.insert(slot, next)
+            }
+        }
+        j += 1u64
+    }
+    if changed {
+        sim_recompute_weather_lean_locked(mut st)
+    }
+}
+
+/// Returns the clamped summed `(rain_x, rain_z, snow_x, snow_z)` weather lean on `SimHost`.
+pub fn sim_weather_lean(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> (f32, f32, f32, f32) {
+    std.sync.Shared.with_mutex<SimState, (f32, f32, f32, f32)>(s, |mut st: SimState| -> (f32, f32, f32, f32) {
+        st.client_vfx.weather_lean
+    })
+}
+
+/// Advances simulated weather lean TTLs by one client tick on `SimHost`.
+pub fn sim_tick_weather_lean(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_tick_weather_lean_locked(mut st)
+    })
+}
+
+/// Clears one mod slot's simulated weather lean contribution on `SimHost`.
+pub fn sim_clear_weather_lean_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, slot: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_weather_lean_slot_locked(mut st, slot)
+    })
+}
+
+/// Clears all simulated weather lean contributions on `SimHost`.
+pub fn sim_clear_weather_lean(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_clear_weather_lean_locked(mut st)
+    })
 }
 
 /// Applies `Gpu.set_particle_tint_rule` on a locked `SimState`.

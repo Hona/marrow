@@ -148,3 +148,87 @@ test "issue_766_wind_field_dispatch_bounds_denial_and_slot_clear" {
         assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 3u32, op, in_addr, 20u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
     }
 }
+
+test "issue_755_weather_lean_dispatch_guards_and_slot_clear" {
+    provide { sys.SysC, RtC } {
+        // Audio-tick and background job-worker allowlists deny Gpu.set_weather_lean.
+        assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_WEATHER_LEAN)
+        assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_WEATHER_LEAN)
+        assert rt_is_gpu_client_vfx_op(marrow.OP_GPU_SET_WEATHER_LEAN)
+        assert !rt_is_gpu_client_vfx_op(marrow.OP_GPU_BANNER_CLOTH_SET)
+        assert rt_host_sync_op_is_mutating(SYNC_OP_SET_WEATHER_LEAN)
+        assert !rt_host_sync_op_is_read_only(SYNC_OP_SET_WEATHER_LEAN)
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        let lreq: [u8; 16] = [0u8; 16]
+        wire.put_f32_le(mut lreq, 0u64, 1.0f32)
+        wire.put_f32_le(mut lreq, 4u64, -0.25f32)
+        wire.put_f32_le(mut lreq, 8u64, 0.5f32)
+        wire.put_f32_le(mut lreq, 12u64, -0.5f32)
+        sys.SysC.msys_mem_write(in_addr, lreq)
+
+        // Missing .Render capability -> denied.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        // Bad length and too-small output buffer.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 0u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Non-finite floats rejected in every component.
+        let bad: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut bad, 0u64, 0x7FC0_0000u32)
+        sys.SysC.msys_mem_write(in_addr, bad)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        bad = [0u8; 16]
+        wire.put_u32_le(mut bad, 12u64, 0xFF80_0000u32)
+        sys.SysC.msys_mem_write(in_addr, bad)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Valid offline dispatch records clamped lean; rt_lod_clear_slot clears offline lean too.
+        sys.SysC.msys_mem_write(in_addr, lreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let resp: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 1u8
+
+        let bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx1)
+        assert sl1[0u64].sim.client_vfx.weather_lean == (0.75f32, -0.25f32, 0.5f32, -0.5f32)
+        sl1[0u64].client_vfx.active_weather[0u64] = 1u64 << 2u64
+        let _d: u32 = rt_lod_clear_slot(mut sl1[0u64], 2u32)
+        assert sl1[0u64].sim.client_vfx.weather_lean == (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        assert (sl1[0u64].client_vfx.pending_clear_filters[0u64] & (1u64 << 2u64)) != 0u64
+        // Dedicated server flag denies even without is_server_hook.
+        sl1[0u64].host_flags = wire.HOST_FLAG_SERVER
+        rt_box_put<HostBridge>(bh, move bx1)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Server hook denies on client host; live world without sync fn returns bool false.
+        let bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl2: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx2)
+        sl2[0u64].host_flags = 0u32
+        sl2[0u64].is_headless_sim = false
+        sl2[0u64].is_server_hook = true
+        sl2[0u64].frame_addr = 0x1000u64
+        rt_box_put<HostBridge>(bh, move bx2)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl3: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx3)
+        sl3[0u64].is_server_hook = false
+        rt_box_put<HostBridge>(bh, move bx3)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_WEATHER_LEAN, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut resp)
+        assert resp[0u64] == 0u8
+    }
+}
