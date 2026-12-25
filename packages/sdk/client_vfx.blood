@@ -15,7 +15,8 @@ pub const PARTICLE_FLAG_TINT: u32 = 1u32 << 3u32
 /// `Gpu.spawn_client_particle` flag bit 4: pass `alwaysShow = true` to `ClientLevel.addParticle`.
 pub const PARTICLE_FLAG_ALWAYS_SHOW: u32 = 1u32 << 4u32
 /// `Gpu.spawn_client_particle` flag bit 5: track the spawned particle (up to `PARTICLE_WIND_MAX_TRACKED_PER_SLOT`
-/// per mod slot, `6000` ticks) for per-tick acceleration from `Gpu.set_client_particle_wind`. Optional `f32`
+/// per mod slot, `6000` ticks) for per-tick acceleration from `Gpu.set_client_particle_wind` and
+/// horizontal drift from `Gpu.set_client_particle_wind_field`. Optional `f32`
 /// wind scale (`0` bits = `1.0`) is read from `extra` low 32 bits (or high 32 bits when `BLOCK`/`TINT` is set;
 /// fixed `1.0` when `ITEM` is set).
 pub const PARTICLE_FLAG_WIND_COUPLED: u32 = 1u32 << 5u32
@@ -92,6 +93,8 @@ pub const INTERCEPT_RING_CAP: u64 = 256u64
 pub const INTERCEPT_POLL_MAX: u64 = 64u64
 /// Fixed little-endian wire size of one `InterceptedParticle` (`96` bytes).
 pub const INTERCEPTED_PARTICLE_WIRE_BYTES: u64 = 96u64
+/// Bitmask of `PARTICLE_FLAG_*` bits captured from `ClientLevel.doAddParticle` in `InterceptedParticle.flags`.
+pub const INTERCEPTED_PARTICLE_FLAG_MASK: u32 = PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW
 
 /// One vanilla particle emission captured and suppressed by `PARTICLE_FILTER_INTERCEPT`.
 @derive(Copy)
@@ -116,6 +119,8 @@ pub struct InterceptedParticle {
     pub pos: Vec3d
     /// Spawn velocity.
     pub vel: Vec3d
+    /// `ClientLevel.doAddParticle` visibility flags (`PARTICLE_FLAG_OVERRIDE_LIMITER` and/or `PARTICLE_FLAG_ALWAYS_SHOW`).
+    pub flags: u32 = 0u32
 }
 
 /// Returns a zeroed `InterceptedParticle`.
@@ -132,6 +137,7 @@ pub fn intercepted_particle_empty() -> InterceptedParticle {
         source_kind: PARTICLE_SRC_OTHER,
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
         vel: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        flags: 0u32,
     }
 }
 
@@ -149,7 +155,7 @@ pub fn encode_intercepted_particle(p: InterceptedParticle, mut dst: [u8]) -> boo
     wire.put_u32_le(mut dst, 36u64, p.block_state_id)
     wire.put_u32_le(mut dst, 40u64, p.tint_rgba)
     dst[44u64] = p.source_kind
-    dst[45u64] = 0u8
+    dst[45u64] = (p.flags & INTERCEPTED_PARTICLE_FLAG_MASK).to_u8()
     dst[46u64] = 0u8
     dst[47u64] = 0u8
     wire.put_u64_le(mut dst, 48u64, cv_safe_f64(p.pos.x).to_bits())
@@ -186,6 +192,7 @@ pub fn decode_intercepted_particle(src: [u8]) -> Option<InterceptedParticle> {
             y: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 80u64))),
             z: cv_safe_f64(f64.from_bits(wire.get_u64_le(src, 88u64))),
         },
+        flags: src[45u64].to_u32() & INTERCEPTED_PARTICLE_FLAG_MASK,
     })
 }
 
@@ -677,6 +684,8 @@ pub struct SimClientVfxState {
     pub tint_rules: Vec<SimParticleTintRule>
     /// Active per-mod-slot client particle wind acceleration vectors `(ax, ay, az)`.
     pub wind_by_slot: Map<u32, (f32, f32, f32)>
+    /// Active per-mod-slot 2D client particle wind fields.
+    pub wind_field_by_slot: Map<u32, SimParticleWindField>
     /// Number of `PARTICLE_WIND_FLAG_CLEAR_*` requests recorded on `SimHost`.
     pub wind_clear_count: u32
 }
@@ -700,6 +709,7 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         weather_suppress_mask: 0u32,
         tint_rules: Vec.new<SimParticleTintRule>(),
         wind_by_slot: Map.new<u32, (f32, f32, f32)>(),
+        wind_field_by_slot: Map.new<u32, SimParticleWindField>(),
         wind_clear_count: 0u32,
     }
 }
@@ -759,6 +769,7 @@ pub fn sim_push_intercepted_particle(s: std.sync.Shared<std.sync.Mutex<SimState>
         }
         let rec: InterceptedParticle = p
         rec.seq = st.client_vfx.next_intercept_seq
+        rec.flags = p.flags & INTERCEPTED_PARTICLE_FLAG_MASK
         st.client_vfx.next_intercept_seq += 1u64
         if f.queue.len() >= INTERCEPT_RING_CAP {
             let _ = try { let _d = f.queue.remove(0u64)?; true } catch { std.NotFound { .. } => false }

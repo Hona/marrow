@@ -78,6 +78,247 @@ pub fn particle_wind_valid(ax: f32, ay: f32, az: f32, flags: u32) -> bool {
         && std.f32.is_finite(az) && std.f32.abs(az) <= PARTICLE_WIND_MAX_ACCEL
 }
 
+// ---------------------------------------------------------------------------
+// `Gpu.set_client_particle_wind_field`
+// ---------------------------------------------------------------------------
+
+/// Maximum cells along X or Z in `Gpu.set_client_particle_wind_field` (`32`).
+pub const PARTICLE_WIND_FIELD_MAX_DIM: u32 = 32u32
+/// Maximum square cell width in blocks in `Gpu.set_client_particle_wind_field` (`64`).
+pub const PARTICLE_WIND_FIELD_MAX_CELL: u32 = 64u32
+/// Maximum `f32` count in `Gpu.set_client_particle_wind_field` `flow` (`32 * 32 * 2 = 2048`).
+pub const PARTICLE_WIND_FIELD_MAX_FLOATS: u64 = 2048u64
+/// Maximum absolute horizontal flow component in `Gpu.set_client_particle_wind_field` (blocks/tick).
+pub const PARTICLE_WIND_FIELD_MAX_FLOW: f32 = 4.0f32
+/// Client-tick lifetime of a `Gpu.set_client_particle_wind_field` grid before automatic expiry (`10`).
+pub const PARTICLE_WIND_FIELD_TTL_TICKS: u32 = 10u32
+/// Fixed wire header byte length of an `OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD` request (`20` bytes).
+pub const PARTICLE_WIND_FIELD_REQ_HDR_WIRE_BYTES: u64 = 20u64
+/// Maximum wire byte length of an `OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD` request (`20 + 2048 * 4 = 8212` bytes).
+pub const PARTICLE_WIND_FIELD_MAX_REQ_WIRE_BYTES: u64 = 8212u64
+
+/// Returns `true` when `(cell, nx, nz)` are valid non-empty `Gpu.set_client_particle_wind_field` dimensions.
+@budget(max_heap_allocs: 0)
+pub fn particle_wind_field_dims_valid(cell: u32, nx: u32, nz: u32) -> bool {
+    cell >= 1u32 && cell <= PARTICLE_WIND_FIELD_MAX_CELL
+        && nx >= 1u32 && nx <= PARTICLE_WIND_FIELD_MAX_DIM
+        && nz >= 1u32 && nz <= PARTICLE_WIND_FIELD_MAX_DIM
+}
+
+/// Returns `true` when `(cell, nx, nz, flow)` is a valid `Gpu.set_client_particle_wind_field` request.
+/// An empty `flow` is always valid and clears the calling mod's active field.
+@budget(max_heap_allocs: 0)
+pub fn particle_wind_field_valid(cell: u32, nx: u32, nz: u32, flow: [f32]) -> bool {
+    if flow.is_empty() {
+        return true
+    }
+    if !particle_wind_field_dims_valid(cell, nx, nz) {
+        return false
+    }
+    let want: u64 = nx.to_u64() * nz.to_u64() * 2u64
+    if flow.len() != want {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < want {
+        let v: f32 = flow[i]
+        if !std.f32.is_finite(v) || std.f32.abs(v) > PARTICLE_WIND_FIELD_MAX_FLOW {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wf_edge_fade(coord: f64, n: u32) -> f64 {
+    let nf: f64 = n.to_f64()
+    let dist: f64 = if coord < nf - coord { coord } else { nf - coord }
+    let margin: f64 = if n == 1u32 { 0.5f64 } else { 1.0f64 }
+    if dist >= margin {
+        return 1.0f64
+    }
+    if dist <= 0.0f64 {
+        return 0.0f64
+    }
+    let t: f64 = dist / margin
+    t * t * (3.0f64 - 2.0f64 * t)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wf_axis_span(coord: f64, n: u32) -> (u64, u64, f64) {
+    let nu: u64 = n.to_u64()
+    if nu <= 1u64 {
+        return (0u64, 0u64, 0.0f64)
+    }
+    let g: f64 = coord - 0.5f64
+    if g <= 0.0f64 {
+        return (0u64, 0u64, 0.0f64)
+    }
+    let last: u64 = nu - 1u64
+    if g >= last.to_f64() {
+        return (last, last, 0.0f64)
+    }
+    let i0: u64 = 0u64
+    let step: u64 = 16u64
+    while step > 0u64 {
+        let cand: u64 = i0 + step
+        if cand < last && cand.to_f64() <= g {
+            i0 = cand
+        }
+        step = step >> 1u64
+    }
+    (i0, i0 + 1u64, g - i0.to_f64())
+}
+
+/// Samples a `Gpu.set_client_particle_wind_field` grid at world `(x, z)` using cell-centered
+/// bilinear interpolation and a smoothstep edge fade over the outer 1 cell (`0.5` cell when
+/// `nx == 1` or `nz == 1`). Returns `(0.0, 0.0)` on and outside the field or on invalid inputs.
+@budget(max_heap_allocs: 0)
+pub fn sample_particle_wind_field(
+    x0: i32,
+    z0: i32,
+    cell: u32,
+    nx: u32,
+    nz: u32,
+    flow: [f32],
+    x: f64,
+    z: f64,
+) -> (f64, f64) {
+    if !particle_wind_field_dims_valid(cell, nx, nz) {
+        return (0.0f64, 0.0f64)
+    }
+    let nxu: u64 = nx.to_u64()
+    let nzu: u64 = nz.to_u64()
+    if flow.len() != nxu * nzu * 2u64 {
+        return (0.0f64, 0.0f64)
+    }
+    let cf: f64 = cell.to_f64()
+    let u: f64 = (x - x0.to_f64()) / cf
+    let v: f64 = (z - z0.to_f64()) / cf
+    if !(u > 0.0f64 && u < nx.to_f64() && v > 0.0f64 && v < nz.to_f64()) {
+        return (0.0f64, 0.0f64)
+    }
+    let fade: f64 = wf_edge_fade(u, nx) * wf_edge_fade(v, nz)
+    if fade <= 0.0f64 {
+        return (0.0f64, 0.0f64)
+    }
+    let (ix0, ix1, tx) = wf_axis_span(u, nx)
+    let (iz0, iz1, tz) = wf_axis_span(v, nz)
+    let i00: u64 = (iz0 * nxu + ix0) * 2u64
+    let i10: u64 = (iz0 * nxu + ix1) * 2u64
+    let i01: u64 = (iz1 * nxu + ix0) * 2u64
+    let i11: u64 = (iz1 * nxu + ix1) * 2u64
+    let fx0: f64 = flow[i00].to_f64() + (flow[i10].to_f64() - flow[i00].to_f64()) * tx
+    let fx1: f64 = flow[i01].to_f64() + (flow[i11].to_f64() - flow[i01].to_f64()) * tx
+    let fz0: f64 = flow[i00 + 1u64].to_f64() + (flow[i10 + 1u64].to_f64() - flow[i00 + 1u64].to_f64()) * tx
+    let fz1: f64 = flow[i01 + 1u64].to_f64() + (flow[i11 + 1u64].to_f64() - flow[i01 + 1u64].to_f64()) * tx
+    ((fx0 + (fx1 - fx0) * tz) * fade, (fz0 + (fz1 - fz0) * tz) * fade)
+}
+
+/// One simulated per-mod-slot wind field recorded in `SimClientVfxState`.
+pub struct SimParticleWindField {
+    /// Minimum world X coordinate (blocks) of cell `(0, 0)`.
+    pub x0: i32
+    /// Minimum world Z coordinate (blocks) of cell `(0, 0)`.
+    pub z0: i32
+    /// Square cell width in blocks (`1..=64`).
+    pub cell: u32
+    /// Number of cells along X (`1..=32`).
+    pub nx: u32
+    /// Number of cells along Z (`1..=32`).
+    pub nz: u32
+    /// Remaining client ticks before automatic expiry (`1..=10`).
+    pub remaining_ticks: u32
+    /// Row-major `(fx, fz)` pairs in blocks/tick, indexed by `(iz * nx + ix) * 2`.
+    pub flow: Vec<f32>
+}
+
+/// Applies `Gpu.set_client_particle_wind_field` on a locked `SimState`.
+pub fn sim_set_client_particle_wind_field_locked(
+    mut st: SimState,
+    slot: u32,
+    x0: i32,
+    z0: i32,
+    cell: u32,
+    nx: u32,
+    nz: u32,
+    flow: [f32],
+) -> bool {
+    if slot >= abi_vtable.BMOD_MAX_MOD_SLOTS || !particle_wind_field_valid(cell, nx, nz, flow) {
+        return false
+    }
+    if flow.is_empty() {
+        let _ = st.client_vfx.wind_field_by_slot.remove(slot)
+        return true
+    }
+    let copied: Vec<f32> = Vec.with_capacity<f32>(flow.len())
+    let i: u64 = 0u64
+    while i < flow.len() {
+        copied.push(flow[i])
+        i += 1u64
+    }
+    let _ = st.client_vfx.wind_field_by_slot.insert(slot, SimParticleWindField {
+        x0,
+        z0,
+        cell,
+        nx,
+        nz,
+        remaining_ticks: PARTICLE_WIND_FIELD_TTL_TICKS,
+        flow: move copied,
+    })
+    true
+}
+
+/// Clears `slot`'s simulated client particle wind field on a locked `SimClientVfxState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_client_particle_wind_field_locked(mut cv: SimClientVfxState, slot: u32) {
+    let _ = cv.wind_field_by_slot.remove(slot)
+}
+
+/// Advances all simulated client particle wind fields by one client tick and drops expired entries.
+pub fn sim_step_client_particle_wind_fields(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let kv: [u32] = st.client_vfx.wind_field_by_slot.keys_view()
+        let keys: Vec<u32> = Vec.with_capacity<u32>(kv.len())
+        let i: u64 = 0u64
+        while i < kv.len() {
+            keys.push(kv[i])
+            i += 1u64
+        }
+        let k: u64 = 0u64
+        while k < keys.len() {
+            let slot: u32 = keys[k]
+            if st.client_vfx.wind_field_by_slot.remove(slot) is .Some(f) {
+                if f.remaining_ticks > 1u32 {
+                    let next: SimParticleWindField = move f
+                    next.remaining_ticks -= 1u32
+                    let _ = st.client_vfx.wind_field_by_slot.insert(slot, move next)
+                }
+            }
+            k += 1u64
+        }
+    })
+}
+
+/// Samples `slot`'s active simulated client particle wind field at world `(x, z)`, or `(0.0, 0.0)`.
+pub fn sim_sample_client_particle_wind_field(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    slot: u32,
+    x: f64,
+    z: f64,
+) -> (f64, f64) {
+    std.sync.Shared.with_mutex<SimState, (f64, f64)>(s, |mut st: SimState| -> (f64, f64) {
+        let .Some(f) = st.client_vfx.wind_field_by_slot.get_view(slot) else {
+            return (0.0f64, 0.0f64)
+        }
+        if f.remaining_ticks == 0u32 {
+            return (0.0f64, 0.0f64)
+        }
+        sample_particle_wind_field(f.x0, f.z0, f.cell, f.nx, f.nz, f.flow.view_of(), x, z)
+    })
+}
+
 /// One simulated particle tint rule recorded in `SimClientVfxState`.
 @derive(Copy, Eq)
 pub struct SimParticleTintRule {

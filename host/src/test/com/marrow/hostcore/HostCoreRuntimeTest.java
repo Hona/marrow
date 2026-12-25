@@ -10471,6 +10471,15 @@ public final class HostCoreRuntimeTest {
         checkEq(-1, LodBridgeCodec.encodeBannerClothEntry(bcBuf, 16, 0, 0, 0, bcRows), "i742: reject > 4.0");
         bcRows[5] = Float.NaN;
         checkEq(-1, LodBridgeCodec.encodeBannerClothEntry(bcBuf, 16, 0, 0, 0, bcRows), "i742: reject NaN");
+        // #766 ClientVfxCodec wind field (419) + InterceptedParticle flags mask.
+        checkEq(419, ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, "i766: sync op 419");
+        check(ClientVfxCodec.isClientSyncOp(419) && !ClientVfxCodec.isCommonSyncOp(419), "i766: client-only 419");
+        checkEq(ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER | ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW,
+            ClientVfxCodec.INTERCEPTED_PARTICLE_FLAG_MASK, "i766: intercept flag mask");
+        check(ClientVfxCodec.isValidParticleWindField(4, 2, 2, new float[8]), "i766: 2x2 ok");
+        check(ClientVfxCodec.isValidParticleWindField(0, 0, 0, new float[0]), "i766: empty clear ok");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 33, 1, new float[66]), "i766: dim > 32 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { 4.1f, 0f }), "i766: flow > 4 rejected");
         // #640 MRHI_RES_TERRAIN_SUBDIV (33, 16 B) codec.
         checkEq(33, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV, "i640: subop 33");
         checkEq(16, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV_BYTES, "i640: bytes 16");

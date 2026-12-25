@@ -34,7 +34,16 @@ priv fn cv_check_zero_alloc_codecs() {
     let ipb: [u8; 96] = [0u8; 96]
     assert encode_intercepted_particle(ip, mut ipb)
     let .Some(ipd) = decode_intercepted_particle(ipb) else { assert false; return }
-    assert ipd.seq == 9u64 && ipd.source_size == 4i32 && ipd.vel.y == 0.0f64 && ipd.tint_rgba == 0x70922DFFu32
+    assert ipd.seq == 9u64 && ipd.source_size == 4i32 && ipd.vel.y == 0.0f64 && ipd.tint_rgba == 0x70922DFFu32 && ipd.flags == 0u32
+    assert ipb[45u64] == 0u8 && ipb[46u64] == 0u8 && ipb[47u64] == 0u8
+    let ip_fl: InterceptedParticle = ip
+    ip_fl.flags = PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW | PARTICLE_FLAG_WIND_COUPLED | 0xFF00u32
+    assert encode_intercepted_particle(ip_fl, mut ipb)
+    assert ipb[45u64] == (PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW).to_u8()
+    assert ipb[46u64] == 0u8 && ipb[47u64] == 0u8
+    ipb[45u64] = 0xFFu8
+    let .Some(ipfd) = decode_intercepted_particle(ipb) else { assert false; return }
+    assert ipfd.flags == (PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW)
     assert decode_intercepted_particle(ipb[0u64..95u64]) is .None
 
     let bc: BiomeClimate = BiomeClimate {
@@ -126,10 +135,12 @@ test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
         let ip: InterceptedParticle = intercepted_particle_empty()
         ip.particle_hash = slime_p
         ip.source_size = 2i32
+        ip.flags = PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW | PARTICLE_FLAG_TINT
         assert sim_push_intercepted_particle(sim, 0u32, ip)
         let iout: [InterceptedParticle; 4] = [intercepted_particle_empty(); 4]
         assert Gpu.poll_intercepted_particles(mut iout) == 1u32
         assert iout[0u64].source_size == 2i32
+        assert iout[0u64].flags == (PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW)
         assert Gpu.poll_intercepted_particles(mut iout) == 0u32
         let empty_h: [u64; 0] = []
         assert Gpu.set_particle_filter(empty_h, PARTICLE_FILTER_OFF, 0u8, 0u64)

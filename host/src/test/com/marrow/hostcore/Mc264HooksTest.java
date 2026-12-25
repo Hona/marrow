@@ -9178,6 +9178,23 @@ public final class Mc264HooksTest {
                         check(endIdx >= 0 && hookIdx > endIdx,
                             "patched 26.4.1 ClientLevel.handleBlockChangedAck calls onClientBlockChangedAck after endPredictionsUpTo: "
                                 + ackOrder);
+                        boolean sawDoAddParticleFlags = false;
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("doAddParticle".equals(mm.methodName().stringValue())
+                                && "(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDDDD)V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                        && Mc264Hooks.CLIENT_PARTICLES.equals(inv.owner().asInternalName())
+                                        && "onDoAddParticle".equals(inv.name().stringValue())
+                                        && "(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDDDD)Z".equals(inv.type().stringValue())) {
+                                        sawDoAddParticleFlags = true;
+                                    }
+                                }
+                            }
+                        }
+                        check(sawDoAddParticleFlags,
+                            "patched 26.4.1 ClientLevel.doAddParticle forwards overrideLimiter and alwaysShow to onDoAddParticle");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientLevel");
                     } else if (Mc264Hooks.CLS_CLIENT_CHUNK_CACHE.equals(internal)) {

@@ -105,17 +105,19 @@ public final class Mc264PillarJPr2Test {
         check(Mc264ClientParticles.hasAnyFilter(), "hasAnyFilter true");
 
         // /particle cherry_leaves (outside animateTick) is NOT suppressed; inside animateTick IS suppressed.
-        check(!Mc264ClientParticles.evaluateFilter(cherry, false, false, 0L, 0L, 0, 0, 0, 1, 2, 3, 0, 0, 0),
+        check(!Mc264ClientParticles.evaluateFilter(cherry, false, false, 0L, 0L, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0),
             "cherry outside animateTick passes");
-        check(Mc264ClientParticles.evaluateFilter(cherry, true, false, 0L, 0L, 0, 0, 0, 1, 2, 3, 0, 0, 0),
+        check(Mc264ClientParticles.evaluateFilter(cherry, true, false, 0L, 0L, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0),
             "cherry inside animateTick suppressed");
 
-        // item_slime from SlimeBlock or MagmaCube passes; from Slime is intercepted with size & coords.
-        check(!Mc264ClientParticles.evaluateFilter(itemSlime, false, false, 0L, 0L, 0, 0, 0, 4, 5, 6, 0, 0, 0),
+        // item_slime from SlimeBlock or MagmaCube passes; from Slime is intercepted with size, flags & coords.
+        check(!Mc264ClientParticles.evaluateFilter(itemSlime, false, false, 0L, 0L, 0, 0, 0, 0, 4, 5, 6, 0, 0, 0),
             "slime block bounce passes");
-        check(!Mc264ClientParticles.evaluateFilter(itemSlime, false, true, 99L, magmaType, 2, 0, 0, 4, 5, 6, 0, 0, 0),
+        check(!Mc264ClientParticles.evaluateFilter(itemSlime, false, true, 99L, magmaType, 2, 0, 0, 0, 4, 5, 6, 0, 0, 0),
             "magma cube passes");
-        check(Mc264ClientParticles.evaluateFilter(itemSlime, false, true, 42L, slimeType, 4, 0, 0, 4.5, 64.0, 6.25, 0.1, 0.2, 0.3),
+        int rawFlags = ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER | ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW
+            | ClientVfxCodec.PARTICLE_FLAG_WIND_COUPLED | 0x80;
+        check(Mc264ClientParticles.evaluateFilter(itemSlime, false, true, 42L, slimeType, 4, 0, 0, rawFlags, 4.5, 64.0, 6.25, 0.1, 0.2, 0.3),
             "slime landing intercepted");
         byte[] pollBuf = new byte[4 + 4 * ClientVfxCodec.INTERCEPTED_PARTICLE_BYTES];
         checkEq(4, Mc264ClientParticles.pollIntercepted(1, 4, pollBuf, pollBuf.length), "slot 1 has 0 intercepts");
@@ -127,8 +129,24 @@ public final class Mc264PillarJPr2Test {
         checkEq(slimeType, PlayerOpsCodec.le64(pollBuf, 4 + 24), "intercept source_type_hash");
         checkEq(4, PlayerOpsCodec.le32(pollBuf, 4 + 32), "intercept source_size");
         checkEq(ClientVfxCodec.PARTICLE_SRC_ENTITY_TICK, pollBuf[4 + 44] & 0xFF, "intercept srcKind");
+        checkEq(ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER | ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW,
+            pollBuf[4 + 45] & 0xFF, "intercept flags masked to overrideLimiter|alwaysShow");
+        checkEq(0, pollBuf[4 + 46] & 0xFF, "intercept pad 46 zero");
+        checkEq(0, pollBuf[4 + 47] & 0xFF, "intercept pad 47 zero");
         check(Double.longBitsToDouble(PlayerOpsCodec.le64(pollBuf, 4 + 48)) == 4.5, "intercept x");
         checkEq(4, Mc264ClientParticles.pollIntercepted(2, 4, pollBuf, pollBuf.length), "slot 2 drained");
+        // Verify individual flag bits (none, overrideLimiter-only, alwaysShow-only) in byte 45.
+        int[] flagCases = { 0, ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER, ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW };
+        for (int fc : flagCases) {
+            check(Mc264ClientParticles.evaluateFilter(itemSlime, false, true, 42L, slimeType, 1, 0, 0, fc, 0, 0, 0, 0, 0, 0),
+                "intercept flag case " + fc);
+        }
+        checkEq(4 + 3 * ClientVfxCodec.INTERCEPTED_PARTICLE_BYTES,
+            Mc264ClientParticles.pollIntercepted(2, 4, pollBuf, pollBuf.length), "poll 3 flag cases");
+        for (int i = 0; i < flagCases.length; i++) {
+            int base = 4 + i * ClientVfxCodec.INTERCEPTED_PARTICLE_BYTES;
+            checkEq(flagCases[i], pollBuf[base + 45] & 0xFF, "intercept flag byte case " + i);
+        }
 
         // Reject zero hash and invalid mode/scope.
         check(!Mc264ClientParticles.setFilter(3, ClientVfxCodec.FILTER_MODE_SUPPRESS, 0, 0L, new long[] { 0L }), "zero hash rejected");

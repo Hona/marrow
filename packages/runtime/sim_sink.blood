@@ -1435,6 +1435,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_BLOCK_SCENE_DRAW
         || op == SYNC_OP_BLOCK_SCENE_FREE
         || op == SYNC_OP_UI_BLOCK_SCENE
+        || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD
         // 600..699: ClientMediaCodec (4 mutating)
         || op == SYNC_OP_CREATIVE_TAB_SET_STACKS
         || op == SYNC_OP_CLIENT_SOUND_VOICE

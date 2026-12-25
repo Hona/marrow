@@ -5060,6 +5060,28 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         wire.put_u32_le(mut req, 12u64, az.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CLIENT_PARTICLE_WIND, req)
     }
+    fn set_client_particle_wind_field(x0: i32, z0: i32, cell: u32, nx: u32, nz: u32, flow: [f32]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !particle_wind_field_valid(cell, nx, nz, flow) {
+            return false
+        }
+        if flow.is_empty() {
+            let clr: [u8; 20] = [0u8; 20]
+            return bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD, clr)
+        }
+        let req: Vec<u8> = Vec.filled<u8>(PARTICLE_WIND_FIELD_REQ_HDR_WIRE_BYTES + flow.len() * 4u64, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_i32_le(mut rm, 0u64, x0)
+        wire.put_i32_le(mut rm, 4u64, z0)
+        wire.put_u32_le(mut rm, 8u64, cell)
+        wire.put_u32_le(mut rm, 12u64, nx)
+        wire.put_u32_le(mut rm, 16u64, nz)
+        let i: u64 = 0u64
+        while i < flow.len() {
+            wire.put_u32_le(mut rm, PARTICLE_WIND_FIELD_REQ_HDR_WIRE_BYTES + i * 4u64, flow[i].to_bits())
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD, req.view_of())
+    }
     fn world_block_draw(instances: [WorldBlockInstance]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || instances.len() == 0u64 { return 0u32 }
         let cap: u64 = if instances.len() < WORLD_BLOCK_MAX_PER_FRAME { instances.len() } else { WORLD_BLOCK_MAX_PER_FRAME }
