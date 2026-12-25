@@ -28,6 +28,8 @@ public final class VersionPolicy {
 
     /** Little-endian FourCC {@code "MMET"} in {@code SECT_BIN_TABLES}. */
     public static final int FOURCC_MMET = 0x5445_4D4D;
+    /** Little-endian FourCC {@code "MCAT"} for the rich mod-catalog subtable in {@code SECT_BIN_TABLES}. */
+    public static final int FOURCC_MCAT = 0x5441_434D;
     /** Little-endian FourCC {@code "BMOD"} in {@code SECT_BIN_TABLES}. */
     public static final int FOURCC_BMOD = 0x444F_4D42;
     /** Little-endian FourCC {@code "BWIN"} in {@code SECT_BIN_TABLES} (Windows {@code .bmod}). */
@@ -40,12 +42,13 @@ public final class VersionPolicy {
      * Canonical SDK v3 service/opcode schema fingerprint (mirrors
      * {@code packages/sdk/opcodes_gen.blood} {@code SDK_SCHEMA_HASH}).
      */
-    public static final long SDK_SCHEMA_HASH = 0x816B15EEC8321C3EL;
+    public static final long SDK_SCHEMA_HASH = 0x6406B20C1156427DL;
     /**
      * Verified additive ABI v4 {@code SDK_SCHEMA_HASH} prefix snapshots (mirrors
      * {@code packages/sdk/opcodes_gen.blood} {@code is_compatible_sdk_schema_hash}).
      */
     private static final long[] COMPATIBLE_SDK_SCHEMA_HASHES = {
+        0x6406B20C1156427DL,
         0x816B15EEC8321C3EL,
         0x112A6D7A8D4407A0L,
         0x7238320CC1B8F9C1L,

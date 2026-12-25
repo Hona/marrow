@@ -1,0 +1,1651 @@
+namespace runtime
+
+// Rich mod catalog (`MCAT` v1 -> live `MMET` v1), cached host-mediated mod updates (`MUP1` v1),
+// `HOOK_SCREEN_LIFECYCLE` (`MSL1` v1), bounded local screen stack, retained vanilla menu buttons,
+// safe user-confirmed host actions (`MSA1` v1), and menu-button click notifications (`MSN1` v1).
+//
+// Config keys (all host-owned, hidden from mod-writable config):
+//   - `marrow.screen_event_region` (RetainedRegion, 64 B, `MSL1` v1, JVM <-> native)
+//   - `marrow.screen_action_ring`  (DualSpscRing,   64 KiB, `MSA1` v1, native -> JVM)
+//   - `marrow.screen_notify_ring`  (DualSpscRing,   16 KiB, `MSN1` v1, JVM -> native)
+//   - `marrow.mod_updates_region`  (RetainedRegion, <= 1 MiB, `MUP1` v1, JVM -> native)
+
+/// Config key carrying `"<addr>:<len>"` of the 64-byte `MSL1` `HOOK_SCREEN_LIFECYCLE` mailbox.
+pub const CFG_SCREEN_EVENT_REGION: str = "marrow.screen_event_region"
+/// Config key carrying `"<addr>:<len>"` of the `MSA1` native-to-JVM screen action SPSC ring.
+pub const CFG_SCREEN_ACTION_RING: str = "marrow.screen_action_ring"
+/// Config key carrying `"<addr>:<len>"` of the `MSN1` JVM-to-native screen notify SPSC ring.
+pub const CFG_SCREEN_NOTIFY_RING: str = "marrow.screen_notify_ring"
+/// Config key carrying `"<addr>:<len>"` of the retained `MUP1` cached mod-update region.
+pub const CFG_MOD_UPDATES_REGION: str = "marrow.mod_updates_region"
+
+/// Little-endian `"MSL1"` magic (`0x314C534D`).
+pub const MSL1_MAGIC: u32 = 0x314C_534Du32
+/// Exact byte size of the `MSL1` mailbox region.
+pub const MSL1_MAILBOX_BYTES: u64 = 64u64
+/// Offset of `replace_screen_id: u32` inside `MSL1`.
+pub const MSL1_OFF_REPLACE_ID: u64 = 44u64
+/// Offset of `replace_flags: u32` inside `MSL1`.
+pub const MSL1_OFF_REPLACE_FLAGS: u64 = 48u64
+/// Offset of `replace_owner_slot: u32` inside `MSL1`.
+pub const MSL1_OFF_REPLACE_OWNER: u64 = 52u64
+
+/// Little-endian `"MSA1"` magic (`0x3141534D`).
+pub const MSA1_MAGIC: u32 = 0x3141_534Du32
+/// `MSA1` format version.
+pub const MSA1_VERSION: u16 = 1u16
+/// `MSA1` action: register/update a vanilla menu button.
+pub const MSA1_SET_MENU_BUTTON: u16 = 1u16
+/// `MSA1` action: clear one vanilla menu button by `(owner_slot, id_hash)`.
+pub const MSA1_CLEAR_MENU_BUTTON: u16 = 2u16
+/// `MSA1` action: clear all menu buttons and title suffix owned by `owner_slot`.
+pub const MSA1_CLEAR_SLOT_MENU: u16 = 3u16
+/// `MSA1` action: clear all menu buttons and title suffix across all slots.
+pub const MSA1_CLEAR_ALL_MENU: u16 = 4u16
+/// `MSA1` action: set/clear the `TitleScreen` version-line suffix.
+pub const MSA1_SET_TITLE_SUFFIX: u16 = 5u16
+/// `MSA1` action: open vanilla `ConfirmLinkScreen` for a validated URL.
+pub const MSA1_CONFIRM_OPEN_URL: u16 = 6u16
+/// `MSA1` action: open a fixed `KNOWN_FOLDER_*` directory under `<gameDir>`.
+pub const MSA1_OPEN_KNOWN_FOLDER: u16 = 7u16
+/// `MSA1` action: open a `VANILLA_SCREEN_*` child screen suspending `MarrowScreen`.
+pub const MSA1_OPEN_VANILLA_SCREEN: u16 = 8u16
+/// `MSA1` action: toggle host-side `.marrow`/`.clot` drag-and-drop on `MarrowScreen`.
+pub const MSA1_SET_ACCEPT_MOD_DROP: u16 = 9u16
+/// `MSA1` action: request a `CURSOR_*` pointer shape on the active `MarrowScreen`.
+pub const MSA1_REQUEST_CURSOR: u16 = 10u16
+
+/// Little-endian `"MSN1"` magic (`0x314E534D`).
+pub const MSN1_MAGIC: u32 = 0x314E_534Du32
+/// `MSN1` format version.
+pub const MSN1_VERSION: u16 = 1u16
+/// `MSN1` notification: an injected vanilla menu button was clicked.
+pub const MSN1_MENU_BUTTON_CLICK: u16 = 1u16
+/// Fixed byte size of an `MSN1_MENU_BUTTON_CLICK` record.
+pub const MSN1_CLICK_BYTES: u64 = 20u64
+
+/// Little-endian `"MUP1"` magic (`0x3150554D`).
+pub const MUP1_MAGIC: u32 = 0x3150_554Du32
+/// `MUP1` format version.
+pub const MUP1_VERSION: u16 = 1u16
+/// Maximum accepted `MUP1` region size (1 MiB).
+pub const MUP1_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum update entries accepted in one `MUP1` region.
+pub const MUP1_MAX_ENTRIES: u32 = 2048u32
+
+/// `HF_MC_SCREEN_OPEN` bit 5: active vanilla screen permits `SCREEN_FLAG_ALLOW_OVER_MENU`.
+pub const RT_MC_SCREEN_ALLOW_OVER_MENU: u32 = 32u32
+/// `HF_MC_SCREEN_OPEN` bit 6: `MarrowScreen` is suspended behind a vanilla child screen.
+pub const RT_MC_SCREEN_MARROW_SUSPENDED: u32 = 64u32
+
+/// `CMD_OPEN_SCREEN` flag (with bit 0): allow opening over an eligible vanilla menu screen.
+pub const RT_OPEN_SCREEN_FLAG_ALLOW_OVER_MENU: u16 = 64u16
+/// `CMD_OPEN_SCREEN` flag (with bit 0): pause singleplayer while `MarrowScreen` is open.
+pub const RT_OPEN_SCREEN_FLAG_PAUSE: u16 = 128u16
+/// `CMD_OPEN_SCREEN` flag (with bit 0): render vanilla menu panorama/blur background.
+pub const RT_OPEN_SCREEN_FLAG_MENU_BG: u16 = 256u16
+
+priv const MAX_RETAINED_MENU_BUTTONS: u64 = 64u64
+priv const MAX_PENDING_SCREEN_ACTIONS: u64 = 128u64
+priv const MAX_PENDING_MENU_CLICKS: u64 = 64u64
+priv const MSN1_DRAIN_LIMIT: u32 = 64u32
+priv const HOST_ACTION_RATE_WINDOW_NS: u64 = 1_000_000_000u64
+priv const HOST_ACTION_MAX_PER_WINDOW: u32 = 4u32
+
+/// One saved frame on the bounded local Marrow screen stack.
+@derive(Copy, Eq)
+pub struct ScreenStackEntry {
+    /// Owning mod slot (`NO_ACTIVE_MOD_SLOT` when unknown).
+    pub owner_slot: u32
+    /// Saved `screen_id`.
+    pub screen_id: u16
+    /// Saved `SCREEN_FLAG_*` bits.
+    pub flags: u16
+}
+
+/// Deferred `Ui.open_mod_config` dispatch queued for the end of the active client hook.
+pub struct PendingOpenConfig {
+    /// Mod slot that requested `open_mod_config`.
+    pub caller_slot: u32
+    /// Resolved provider mod slot to receive `SCREEN_EVENT_OPEN_CONFIG`.
+    pub provider_slot: u32
+    /// Target mod ID exposed via `Core.command_text()` and `target_mod_hash`.
+    pub target_mod_id: str
+}
+
+/// Retained menu button owned by a specific mod slot.
+pub struct RetainedMenuButton {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Button specification.
+    pub spec: marrow.MenuButtonSpec
+}
+
+/// Queued menu-button click notification awaiting `Ui.poll_menu_action()`.
+@derive(Copy, Eq)
+pub struct QueuedMenuAction {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Caller-supplied `action_id`.
+    pub action_id: u32
+}
+
+/// Cached `MUP1` update entry for one mod ID.
+pub struct CachedModUpdate {
+    /// Target mod ID.
+    pub mod_id: str
+    /// Update metadata.
+    pub info: marrow.ModUpdateInfo
+}
+
+/// Runtime state for rich mod metadata, updates, screen lifecycle, stack, and menu hooks.
+pub struct ScreenMetaState {
+    /// Merged static `MCAT` v1 records and `provides_config_for` mappings from mounted `.clot`s.
+    pub mcat: manifest.McatTable
+    /// Cached `MUP1` update entries published by the host.
+    pub updates: Vec<CachedModUpdate>
+    /// Cached off-heap `MSL1` mailbox address (`0` when unbound).
+    pub event_addr: u64
+    /// Cached off-heap `MSL1` mailbox length.
+    pub event_len: u64
+    /// Active `ScreenLifecycleEvent` during `HOOK_SCREEN_LIFECYCLE`.
+    pub current_event: Option<marrow.ScreenLifecycleEvent>
+    /// `screen_id` chosen by `Ui.replace_opening_screen` during `OPEN_PRE` (`0` when none).
+    pub replace_screen_id: u16
+    /// `SCREEN_REPLACE_*` flags chosen during `OPEN_PRE`.
+    pub replace_flags: u32
+    /// Slot that won `Ui.replace_opening_screen` during `OPEN_PRE`.
+    pub replace_owner_slot: u32
+    /// `true` strictly while dispatching a targeted `SCREEN_EVENT_OPEN_CONFIG`.
+    pub in_open_config: bool
+    /// `true` once the targeted `OPEN_CONFIG` handler successfully opened a screen.
+    pub open_config_opened: bool
+    /// `true` when the targeted `OPEN_CONFIG` handler pushed a parent onto `stack`.
+    pub open_config_pushed: bool
+    /// Target mod ID readable via `Core.command_text()` during `SCREEN_EVENT_OPEN_CONFIG`.
+    pub open_config_target: str
+    /// Pending deferred `open_mod_config` request (at most one per hook flush).
+    pub pending_open_config: Option<PendingOpenConfig>
+    /// Most recent `CONFIG_OPEN_*` status returned by `Ui.last_config_open_status()`.
+    pub last_config_open_status: i32
+    /// Owning mod slot of the currently active local `MarrowScreen` (`NO_ACTIVE_MOD_SLOT` if none/legacy).
+    pub active_screen_owner: u32
+    /// Active `SCREEN_FLAG_*` bits of the top local screen.
+    pub active_screen_flags: u16
+    /// `true` when the top local screen has a vanilla parent screen to return to.
+    pub has_vanilla_parent: bool
+    /// `true` while `MarrowScreen` is suspended behind a vanilla child screen.
+    pub suspended_for_vanilla_child: bool
+    /// Bounded nested local screen stack (max `marrow.MAX_SCREEN_STACK_DEPTH`).
+    pub stack: Vec<ScreenStackEntry>
+    /// Retained vanilla menu buttons across all active mod slots.
+    pub menu_buttons: Vec<RetainedMenuButton>
+    /// Slot currently owning `title_suffix` (`NO_ACTIVE_MOD_SLOT` when unset).
+    pub title_suffix_owner: u32
+    /// Active `TitleScreen` version-line suffix.
+    pub title_suffix: str
+    /// Queued `MSA1` outbound records (encoded bytes) awaiting flush into `marrow.screen_action_ring`.
+    pub pending_actions: Vec<Vec<u8>>
+    /// Queued `MSN1` menu-button click actions awaiting `Ui.poll_menu_action()`.
+    pub pending_clicks: Vec<QueuedMenuAction>
+    /// Cached `CFG_SCREEN_ACTION_RING` descriptor string.
+    pub action_ring_cfg: str
+    /// Cached `CFG_SCREEN_ACTION_RING` address.
+    pub action_ring_addr: u64
+    /// Cached `CFG_SCREEN_ACTION_RING` byte length.
+    pub action_ring_len: u64
+    /// Cached `CFG_SCREEN_NOTIFY_RING` descriptor string.
+    pub notify_ring_cfg: str
+    /// Cached `CFG_SCREEN_NOTIFY_RING` address.
+    pub notify_ring_addr: u64
+    /// Cached `CFG_SCREEN_NOTIFY_RING` byte length.
+    pub notify_ring_len: u64
+    /// Current `CURSOR_*` requested during this frame.
+    pub requested_cursor: u8
+    /// Last `CURSOR_*` flushed to the host.
+    pub last_sent_cursor: u8
+    /// `true` when `Ui.set_accept_mod_drop(true)` is active for the current screen.
+    pub accept_mod_drop: bool
+    /// `true` when a stack push/pop occurred and `flush_bridge_outputs` should clear UI focus/clicks.
+    pub clear_focus_pending: bool
+    /// Start timestamp of the current safe-host-action rate-limit window.
+    pub rate_window_start_ns: u64
+    /// Count of safe host actions accepted in the current window.
+    pub rate_window_count: u32
+}
+
+/// Constructs an empty `ScreenMetaState`.
+pub fn rt_screen_meta_state_new() -> ScreenMetaState {
+    ScreenMetaState {
+        mcat: manifest.McatTable {
+            records: Vec.new<manifest.CatalogRecord>(),
+            config_providers: Vec.new<manifest.CatalogConfigProvider>(),
+        },
+        updates: Vec.new<CachedModUpdate>(),
+        event_addr: 0u64,
+        event_len: 0u64,
+        current_event: .None,
+        replace_screen_id: 0u16,
+        replace_flags: 0u32,
+        replace_owner_slot: NO_ACTIVE_MOD_SLOT,
+        in_open_config: false,
+        open_config_opened: false,
+        open_config_pushed: false,
+        open_config_target: "",
+        pending_open_config: .None,
+        last_config_open_status: marrow.CONFIG_OPEN_NONE,
+        active_screen_owner: NO_ACTIVE_MOD_SLOT,
+        active_screen_flags: 0u16,
+        has_vanilla_parent: false,
+        suspended_for_vanilla_child: false,
+        stack: Vec.new<ScreenStackEntry>(),
+        menu_buttons: Vec.new<RetainedMenuButton>(),
+        title_suffix_owner: NO_ACTIVE_MOD_SLOT,
+        title_suffix: "",
+        pending_actions: Vec.new<Vec<u8>>(),
+        pending_clicks: Vec.new<QueuedMenuAction>(),
+        action_ring_cfg: "",
+        action_ring_addr: 0u64,
+        action_ring_len: 0u64,
+        notify_ring_cfg: "",
+        notify_ring_addr: 0u64,
+        notify_ring_len: 0u64,
+        requested_cursor: marrow.CURSOR_DEFAULT,
+        last_sent_cursor: marrow.CURSOR_DEFAULT,
+        accept_mod_drop: false,
+        clear_focus_pending: false,
+        rate_window_start_ns: 0u64,
+        rate_window_count: 0u32,
+    }
+}
+
+/// Clears active local screen ownership and stack (for disconnect, external close, or full close).
+@budget(max_heap_allocs: 0)
+pub fn rt_screen_stack_reset(mut st: ScreenMetaState) {
+    st.stack.clear()
+    st.active_screen_owner = NO_ACTIVE_MOD_SLOT
+    st.active_screen_flags = 0u16
+    st.has_vanilla_parent = false
+    st.suspended_for_vanilla_child = false
+    st.accept_mod_drop = false
+    st.requested_cursor = marrow.CURSOR_DEFAULT
+}
+
+priv fn rt_msa_enqueue(mut st: ScreenMetaState, move rec: Vec<u8>) -> bool {
+    if st.pending_actions.len() >= MAX_PENDING_SCREEN_ACTIONS {
+        return false
+    }
+    st.pending_actions.push(move rec)
+    true
+}
+
+priv fn rt_msa_header(kind: u16, owner_slot: u32, extra_cap: u64) -> prim.ByteWriter {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + extra_cap)
+    w.push_u32_le(MSA1_MAGIC)
+    w.push_u16_le(MSA1_VERSION)
+    w.push_u16_le(kind)
+    w.push_u32_le(owner_slot)
+    w
+}
+
+priv fn rt_msa_encode_set_button(owner_slot: u32, spec: marrow.MenuButtonSpec) -> Vec<u8> {
+    let body: Vec<u8> = marrow.encode_menu_button_spec(spec)
+    let w: prim.ByteWriter = rt_msa_header(MSA1_SET_MENU_BUTTON, owner_slot, body.len())
+    w.push_bytes(body.view_of())
+    w.into_vec()
+}
+
+priv fn rt_msa_encode_u64(kind: u16, owner_slot: u32, val: u64) -> Vec<u8> {
+    let w: prim.ByteWriter = rt_msa_header(kind, owner_slot, 8u64)
+    w.push_u64_le(val)
+    w.into_vec()
+}
+
+priv fn rt_msa_encode_u8(kind: u16, owner_slot: u32, val: u8) -> Vec<u8> {
+    let w: prim.ByteWriter = rt_msa_header(kind, owner_slot, 4u64)
+    w.push_u8(val)
+    w.push_u8(0u8)
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+priv fn rt_msa_encode_str(kind: u16, owner_slot: u32, s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let w: prim.ByteWriter = rt_msa_header(kind, owner_slot, 4u64 + b.len())
+    w.push_u32_le(b.len().to_u32())
+    if b.len() > 0u64 {
+        w.push_bytes(b)
+    }
+    w.into_vec()
+}
+
+/// Clears all retained menu buttons, title suffix, and queued clicks owned by `slot`.
+pub fn rt_screen_meta_clear_slot(mut b: HostBridge, slot: u32) {
+    let had: bool = false
+    let i: u64 = 0u64
+    while i < b.screen_meta.menu_buttons.len() {
+        if b.screen_meta.menu_buttons[i].owner_slot == slot {
+            try { let _ = b.screen_meta.menu_buttons.remove(i)? } catch { std.NotFound { .. } => () }
+            had = true
+        } else {
+            i += 1u64
+        }
+    }
+    if b.screen_meta.title_suffix_owner == slot {
+        b.screen_meta.title_suffix_owner = NO_ACTIVE_MOD_SLOT
+        b.screen_meta.title_suffix = ""
+        had = true
+    }
+    let ci: u64 = 0u64
+    while ci < b.screen_meta.pending_clicks.len() {
+        if b.screen_meta.pending_clicks[ci].owner_slot == slot {
+            try { let _ = b.screen_meta.pending_clicks.remove(ci)? } catch { std.NotFound { .. } => () }
+        } else {
+            ci += 1u64
+        }
+    }
+    if b.screen_meta.pending_open_config is .Some(p) {
+        if p.provider_slot == slot || p.caller_slot == slot {
+            b.screen_meta.pending_open_config = .None
+            b.screen_meta.last_config_open_status = marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+        }
+    }
+    if had {
+        let w: prim.ByteWriter = rt_msa_header(MSA1_CLEAR_SLOT_MENU, slot, 0u64)
+        let _ = rt_msa_enqueue(mut b.screen_meta, w.into_vec())
+    }
+}
+
+/// Clears all retained menu buttons and screen state across all slots while preserving ring bindings.
+pub fn rt_screen_meta_clear_all_pack(mut b: HostBridge) {
+    b.screen_meta.mcat.records.clear()
+    b.screen_meta.mcat.config_providers.clear()
+    b.screen_meta.menu_buttons.clear()
+    b.screen_meta.title_suffix_owner = NO_ACTIVE_MOD_SLOT
+    b.screen_meta.title_suffix = ""
+    b.screen_meta.pending_clicks.clear()
+    b.screen_meta.pending_open_config = .None
+    b.screen_meta.current_event = .None
+    b.screen_meta.in_open_config = false
+    b.screen_meta.open_config_opened = false
+    b.screen_meta.open_config_pushed = false
+    b.screen_meta.open_config_target = ""
+    b.screen_meta.last_config_open_status = marrow.CONFIG_OPEN_NONE
+    rt_screen_stack_reset(mut b.screen_meta)
+    b.screen_meta.pending_actions.clear()
+    let w: prim.ByteWriter = rt_msa_header(MSA1_CLEAR_ALL_MENU, 0u32, 0u64)
+    let _ = rt_msa_enqueue(mut b.screen_meta, w.into_vec())
+}
+
+/// Flushes a clear-all record (if bound) and resets all `ScreenMetaState` bindings on shutdown.
+pub fn rt_screen_meta_reset_shutdown(mut b: HostBridge) needs { sys.SysC } {
+    rt_screen_meta_clear_all_pack(mut b)
+    let _ = rt_flush_pending_screen_actions(mut b)
+    b.screen_meta = rt_screen_meta_state_new()
+}
+
+/// Applies `marrow.screen_event_region` (`"<addr>:<len>"` or empty to clear).
+priv fn rt_apply_screen_event_region(core: RuntimeCore, val: str) -> bool needs { RtC } {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return val.len() == 0u64 || val == "0"
+    }
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].screen_meta.event_addr = 0u64
+            b_sl[0u64].screen_meta.event_len = 0u64
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || len < MSL1_MAILBOX_BYTES || addr > std.u64.MAX - len || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].screen_meta.event_addr = addr
+    b_sl[0u64].screen_meta.event_len = len
+    true
+}
+
+priv fn rt_mup_read_str(mut r: prim.ByteReader, max_len: u64) -> Option<str> {
+    let .Some(n_u32) = r.read_u32_le() else { return .None }
+    let n: u64 = n_u32.to_u64()
+    if n > max_len { return .None }
+    let .Some(sl) = r.take(n) else { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(sl)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Strictly decodes an `MUP1` v1 cached mod-update blob into `st.updates`.
+pub fn rt_apply_mup1_bytes(mut st: ScreenMetaState, raw: [u8]) -> bool {
+    if raw.len() < 12u64 || raw.len() > MUP1_MAX_BYTES {
+        return false
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return false }
+    let .Some(ver) = r.read_u16_le() else { return false }
+    let .Some(rsv) = r.read_u16_le() else { return false }
+    let .Some(cnt) = r.read_u32_le() else { return false }
+    if magic != MUP1_MAGIC || ver != MUP1_VERSION || rsv != 0u16 || cnt > MUP1_MAX_ENTRIES {
+        return false
+    }
+    if r.remaining() < cnt.to_u64() * 20u64 {
+        return false
+    }
+    let out: Vec<CachedModUpdate> = Vec.with_capacity<CachedModUpdate>(cnt.to_u64())
+    let i: u32 = 0u32
+    while i < cnt {
+        let .Some(avail) = r.read_u8() else { return false }
+        let .Some(ch) = r.read_u8() else { return false }
+        let .Some(_pad) = r.read_u16_le() else { return false }
+        if avail > 1u8 || ch > marrow.UPDATE_CHANNEL_RELEASE {
+            return false
+        }
+        let .Some(mid) = rt_mup_read_str(mut r, marrow.MAX_MOD_ID_ARG_BYTES) else { return false }
+        let .Some(ver_s) = rt_mup_read_str(mut r, 256u64) else { return false }
+        let .Some(src_s) = rt_mup_read_str(mut r, 256u64) else { return false }
+        let .Some(url_s) = rt_mup_read_str(mut r, marrow.MAX_CONFIRM_URL_BYTES) else { return false }
+        if mid.len() > 0u64 && ver_s.len() > 0u64 && (url_s.len() == 0u64 || marrow.is_valid_confirm_url(url_s)) {
+            out.push(CachedModUpdate {
+                mod_id: move mid,
+                info: marrow.ModUpdateInfo {
+                    available: avail != 0u8,
+                    channel: ch,
+                    version: move ver_s,
+                    source_name: move src_s,
+                    download_url: move url_s,
+                },
+            })
+        }
+        i += 1u32
+    }
+    if r.remaining() != 0u64 {
+        return false
+    }
+    st.updates = move out
+    true
+}
+
+/// Applies `marrow.mod_updates_region` (`"<addr>:<len>"` or empty to clear).
+priv fn rt_apply_mod_updates_region(val: str) -> bool needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].screen_meta.updates.clear()
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || len < 12u64 || len > MUP1_MAX_BYTES || bh == 0u64 {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_apply_mup1_bytes(mut b_sl[0u64].screen_meta, buf.view_of())
+}
+
+/// Reads and merges `MCAT` v1 subtables across all mounted `.clot` slots into `b.screen_meta.mcat`.
+pub fn rt_sync_clot_mcat(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC } {
+    let merged: manifest.McatTable = manifest.McatTable {
+        records: Vec.new<manifest.CatalogRecord>(),
+        config_providers: Vec.new<manifest.CatalogConfigProvider>(),
+    }
+    let cs: u32 = 0u32
+    while cs < MAX_MMAP_SLOTS {
+        let cidx: u64 = cs.to_u64()
+        let addr: u64 = core.clot_addrs[cidx]
+        let clen: u64 = core.clot_lens[cidx]
+        let gen: u64 = core.clot_gens[cidx]
+        if addr != 0u64 && clen >= CLOT_HEADER_AND_DIR {
+            let raw_opt: Option<Vec<u8>> = if gen != 0u64 {
+                let probe: [u8; 0] = []
+                let sz: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCAT, mut probe)
+                if sz >= 16i64 && sz.to_u64() <= manifest.CATALOG_MAX_BYTES {
+                    let buf: Vec<u8> = Vec.filled<u8>(sz.to_u64(), 0u8)
+                    let got: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCAT, mut buf.view_of_mut())
+                    if got == sz { .Some(move buf) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                match clot_locate_bin_subtable(addr, clen, wire.FOURCC_MCAT) {
+                    .Some((src, dlen)) => if dlen >= 16u64 && dlen <= manifest.CATALOG_MAX_BYTES {
+                        let buf: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+                        sys.SysC.msys_mem_copy(src, mut buf.view_of_mut())
+                        .Some(move buf)
+                    } else {
+                        .None
+                    },
+                    .None => .None,
+                }
+            }
+            if raw_opt is .Some(raw) {
+                if manifest.decode_mcat_v1(raw.view_of()) is .Ok(tbl) {
+                    let origin: manifest.CatalogOrigin = if cs == 0u32 {
+                        manifest.CatalogOrigin.Pack
+                    } else {
+                        manifest.CatalogOrigin.Sideloaded
+                    }
+                    let ri: u64 = 0u64
+                    while ri < tbl.records.len() {
+                        tbl.records[ri].origin = origin
+                        if cs != 0u32 {
+                            tbl.records[ri].badges_mask = tbl.records[ri].badges_mask | manifest.CATALOG_BADGE_SIDELOADED
+                        }
+                        ri += 1u64
+                    }
+                    manifest.merge_mcat_into(mut merged, tbl)
+                }
+            }
+        }
+        cs += 1u32
+    }
+    b.screen_meta.mcat = move merged
+}
+
+priv fn rt_find_mod_meta_by_id(mods: [ModMeta], id: str) -> i64 {
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if mods[i].id == id {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn rt_is_populated_mod_meta(m: ModMeta) -> bool {
+    m.id.len() > 0u64
+        && (m.enabled || m.quarantined || m.has_manifest_caps || m.caps_mask != 0u64 || m.hooks_mask != 0u64 || m.traps != 0u32)
+}
+
+/// Builds the merged static-plus-live `CatalogRecord` list for `Core.mod_catalog` and `Core.mod_count`.
+pub fn rt_build_live_catalog_records(b: HostBridge) -> Vec<manifest.CatalogRecord> {
+    let out: Vec<manifest.CatalogRecord> = Vec.with_capacity<manifest.CatalogRecord>(
+        b.screen_meta.mcat.records.len() + b.mods.len()
+    )
+    let i: u64 = 0u64
+    while i < b.screen_meta.mcat.records.len() {
+        let rec: manifest.CatalogRecord = manifest.clone_catalog_record(b.screen_meta.mcat.records[i])
+        // Reset delegated provider before re-resolving against live enabled/quarantined state.
+        if rec.config_provider_id.len() > 0u64 {
+            rec.config_provider_id = ""
+            rec.flags = rec.flags & (~manifest.CATALOG_FLAG_HAS_CONFIG)
+        }
+        let mi: i64 = rt_find_mod_meta_by_id(b.mods.view_of(), rec.id)
+        if mi >= 0i64 {
+            let mm: view ModMeta = b.mods[mi.to_u64()]
+            rec.slot = mm.slot
+            rec.traps = mm.traps
+            rec.last_us = mm.last_us
+            if mm.hooks_mask != 0u64 {
+                rec.hooks_mask = mm.hooks_mask
+            }
+            if mm.has_manifest_caps {
+                rec.caps_mask = mm.caps_mask
+            }
+            rec.flags = rec.flags & (~(manifest.CATALOG_FLAG_ENABLED | manifest.CATALOG_FLAG_QUARANTINED))
+            if mm.enabled && !mm.quarantined {
+                rec.flags = rec.flags | manifest.CATALOG_FLAG_ENABLED
+            }
+            if mm.quarantined {
+                rec.flags = rec.flags | manifest.CATALOG_FLAG_QUARANTINED
+                rec.badges_mask = rec.badges_mask | manifest.CATALOG_BADGE_QUARANTINED
+            }
+            if mm.trap_reason.len() > 0u64 {
+                rec.trap_reason = mm.trap_reason.clone()
+            }
+        } else if !(rec.kind is manifest.PkgKind.Mod) {
+            rec.slot = manifest.CATALOG_NO_SLOT
+        }
+        out.push(move rec)
+        i += 1u64
+    }
+    // Append any populated runtime mod slots that came from a legacy .clot without `MCAT`.
+    let j: u64 = 0u64
+    while j < b.mods.len() {
+        let mm: view ModMeta = b.mods[j]
+        if rt_is_populated_mod_meta(mm) && out.len() < manifest.CATALOG_MAX_MODS {
+            let seen: bool = false
+            let k: u64 = 0u64
+            while k < out.len() {
+                if out[k].id == mm.id {
+                    seen = true
+                    break
+                }
+                k += 1u64
+            }
+            if !seen {
+                let rec: manifest.CatalogRecord = manifest.catalog_record_minimal(mm.id, mm.id, mm.version)
+                rec.slot = mm.slot
+                rec.origin = if mm.slot < BUILTIN_MOD_COUNT {
+                    manifest.CatalogOrigin.Builtin
+                } else {
+                    manifest.CatalogOrigin.Pack
+                }
+                rec.caps_mask = mm.caps_mask
+                rec.hooks_mask = mm.hooks_mask
+                rec.traps = mm.traps
+                rec.last_us = mm.last_us
+                rec.trap_reason = mm.trap_reason.clone()
+                rec.flags = manifest.CATALOG_FLAG_IS_REAL
+                if mm.enabled && !mm.quarantined {
+                    rec.flags = rec.flags | manifest.CATALOG_FLAG_ENABLED
+                }
+                if mm.quarantined {
+                    rec.flags = rec.flags | manifest.CATALOG_FLAG_QUARANTINED
+                    rec.badges_mask = rec.badges_mask | manifest.CATALOG_BADGE_QUARANTINED
+                }
+                rec.namespaces.push(mm.id.clone())
+                out.push(move rec)
+            }
+        }
+        j += 1u64
+    }
+    manifest.resolve_catalog_config_providers(mut out, b.screen_meta.mcat.config_providers.view_of())
+    out
+}
+
+/// Begins a `HOOK_SCREEN_LIFECYCLE` dispatch by reading `MSL1` from `marrow.screen_event_region`.
+pub fn rt_begin_screen_lifecycle() -> Option<marrow.ScreenLifecycleEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return .None
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].screen_meta.current_event = .None
+    b_sl[0u64].screen_meta.replace_screen_id = 0u16
+    b_sl[0u64].screen_meta.replace_flags = 0u32
+    b_sl[0u64].screen_meta.replace_owner_slot = NO_ACTIVE_MOD_SLOT
+    let addr: u64 = b_sl[0u64].screen_meta.event_addr
+    let len: u64 = b_sl[0u64].screen_meta.event_len
+    if addr == 0u64 || len < MSL1_MAILBOX_BYTES {
+        return .None
+    }
+    let raw: [u8; 44] = [0u8; 44]
+    sys.SysC.msys_mem_copy(addr, mut raw)
+    if wire.get_u32_le(raw, 0u64) != MSL1_MAGIC {
+        return .None
+    }
+    let .Some(ev) = marrow.decode_screen_event(raw[4u64..44u64]) else {
+        return .None
+    }
+    b_sl[0u64].screen_meta.current_event = .Some(ev)
+    .Some(ev)
+}
+
+/// Ends a `HOOK_SCREEN_LIFECYCLE` dispatch, writing any `replace_opening_screen` result back to `MSL1`.
+pub fn rt_end_screen_lifecycle() -> bool needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let rid: u16 = b_sl[0u64].screen_meta.replace_screen_id
+    let rfl: u32 = b_sl[0u64].screen_meta.replace_flags
+    let rowner: u32 = b_sl[0u64].screen_meta.replace_owner_slot
+    let addr: u64 = b_sl[0u64].screen_meta.event_addr
+    let len: u64 = b_sl[0u64].screen_meta.event_len
+    let has_parent: bool = match b_sl[0u64].screen_meta.current_event {
+        .Some(ev) => (ev.flags & marrow.SCREEN_EV_HAS_PARENT) != 0u32,
+        .None => false,
+    }
+    b_sl[0u64].screen_meta.current_event = .None
+    b_sl[0u64].screen_meta.replace_screen_id = 0u16
+    b_sl[0u64].screen_meta.replace_flags = 0u32
+    b_sl[0u64].screen_meta.replace_owner_slot = NO_ACTIVE_MOD_SLOT
+    if rid != 0u16 && addr != 0u64 && len >= MSL1_MAILBOX_BYTES {
+        raw_write_u32(addr + MSL1_OFF_REPLACE_ID, rid.to_u32())
+        raw_write_u32(addr + MSL1_OFF_REPLACE_FLAGS, rfl)
+        raw_write_u32(addr + MSL1_OFF_REPLACE_OWNER, rowner)
+        b_sl[0u64].active_screen_id = rid.to_u32()
+        b_sl[0u64].marrow_screen_open = true
+        b_sl[0u64].marrow_screen_host_acked = false
+        b_sl[0u64].screen_open = true
+        b_sl[0u64].screen_meta.active_screen_owner = rowner
+        b_sl[0u64].screen_meta.active_screen_flags = rfl.to_u16()
+        b_sl[0u64].screen_meta.has_vanilla_parent = has_parent && (rfl & marrow.SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
+        b_sl[0u64].screen_meta.suspended_for_vanilla_child = false
+        b_sl[0u64].screen_meta.clear_focus_pending = true
+        b_sl[0u64].out_flags = (b_sl[0u64].out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+        return true
+    }
+    false
+}
+
+/// Drains pending `MSN1` menu-button click notifications from `marrow.screen_notify_ring`.
+pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_SCREEN_NOTIFY_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.screen_meta.notify_ring_cfg,
+        mut b.screen_meta.notify_ring_addr,
+        mut b.screen_meta.notify_ring_len,
+    )
+    let ring_addr: u64 = b.screen_meta.notify_ring_addr
+    let ring_len: u64 = b.screen_meta.notify_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let drained: u32 = 0u32
+    while drained < MSN1_DRAIN_LIMIT {
+        let got: i64 = dual_ring_pop(ring_addr, mut buf)
+        if got <= 0i64 {
+            break
+        }
+        if got.to_u64() == MSN1_CLICK_BYTES
+            && wire.get_u32_le(buf, 0u64) == MSN1_MAGIC
+            && wire.get_u16_le(buf, 4u64) == MSN1_VERSION
+            && wire.get_u16_le(buf, 6u64) == MSN1_MENU_BUTTON_CLICK
+        {
+            let owner_slot: u32 = wire.get_u32_le(buf, 8u64)
+            let action_id: u32 = wire.get_u32_le(buf, 12u64)
+            let open_screen_id: u16 = wire.get_u16_le(buf, 16u64)
+            let flags: u16 = wire.get_u16_le(buf, 18u64)
+            if open_screen_id != 0u16 && !is_reserved_builtin_screen_id(open_screen_id) {
+                b.active_screen_id = open_screen_id.to_u32()
+                b.marrow_screen_open = true
+                b.marrow_screen_host_acked = true
+                b.screen_open = true
+                b.screen_meta.stack.clear()
+                b.screen_meta.active_screen_owner = owner_slot
+                b.screen_meta.active_screen_flags = flags
+                b.screen_meta.has_vanilla_parent = true
+                b.screen_meta.suspended_for_vanilla_child = false
+                b.screen_meta.clear_focus_pending = true
+            }
+            if action_id != 0u32 && b.screen_meta.pending_clicks.len() < MAX_PENDING_MENU_CLICKS {
+                b.screen_meta.pending_clicks.push(QueuedMenuAction {
+                    owner_slot: owner_slot,
+                    action_id: action_id,
+                })
+            }
+        }
+        drained += 1u32
+    }
+    drained
+}
+
+/// Flushes queued `MSA1` records (and cursor changes) into `marrow.screen_action_ring`.
+pub fn rt_flush_pending_screen_actions(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.screen_meta.requested_cursor != b.screen_meta.last_sent_cursor {
+        let c: u8 = b.screen_meta.requested_cursor
+        if rt_msa_enqueue(mut b.screen_meta, rt_msa_encode_u8(MSA1_REQUEST_CURSOR, 0u32, c)) {
+            b.screen_meta.last_sent_cursor = c
+        }
+    }
+    if b.screen_meta.pending_actions.len() == 0u64 {
+        return 0u64
+    }
+    let cfg_opt: Option<str> = b.config.lookup(CFG_SCREEN_ACTION_RING)
+    rt_refresh_menu_ring_cfg(
+        cfg_opt,
+        mut b.screen_meta.action_ring_cfg,
+        mut b.screen_meta.action_ring_addr,
+        mut b.screen_meta.action_ring_len,
+    )
+    let ring_addr: u64 = b.screen_meta.action_ring_addr
+    let ring_len: u64 = b.screen_meta.action_ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u64
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u64
+    }
+    let sent: u64 = 0u64
+    while b.screen_meta.pending_actions.len() > 0u64 {
+        let ok: bool = dual_ring_push(ring_addr, b.screen_meta.pending_actions[0u64].view_of())
+        if !ok {
+            break
+        }
+        try { let _ = b.screen_meta.pending_actions.remove(0u64)? } catch { std.NotFound { .. } => break }
+        sent += 1u64
+    }
+    sent
+}
+
+/// Opens a local `MarrowScreen` with `SCREEN_FLAG_*` options, supporting `OPEN_CONFIG` stack push
+/// and `SCREEN_FLAG_ALLOW_OVER_MENU` over eligible vanilla menu screens.
+pub fn rtw_open_local_screen_ex(
+    mut b: HostBridge,
+    owner_slot: u32,
+    screen_id: u16,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    if screen_id == 0u16
+        || is_reserved_builtin_screen_id(screen_id)
+        || (flags & (~marrow.SCREEN_FLAG_VALID_MASK)) != 0u32
+    {
+        return false
+    }
+    // During targeted SCREEN_EVENT_OPEN_CONFIG, push the currently open MarrowScreen onto the stack
+    // without tearing down the host MarrowScreen or re-grabbing the cursor.
+    if b.screen_meta.in_open_config && rt_bridge_has_marrow_screen(b) {
+        if b.screen_meta.open_config_opened {
+            return false
+        }
+        if b.screen_meta.stack.len() >= marrow.MAX_SCREEN_STACK_DEPTH {
+            return false
+        }
+        b.screen_meta.stack.push(ScreenStackEntry {
+            owner_slot: b.screen_meta.active_screen_owner,
+            screen_id: b.active_screen_id.to_u16(),
+            flags: b.screen_meta.active_screen_flags,
+        })
+        b.active_screen_id = screen_id.to_u32()
+        b.screen_meta.active_screen_owner = owner_slot
+        b.screen_meta.active_screen_flags = flags.to_u16()
+        b.screen_meta.open_config_opened = true
+        b.screen_meta.open_config_pushed = true
+        b.screen_meta.accept_mod_drop = false
+        b.screen_meta.clear_focus_pending = true
+        if !rt_bridge_uses_live_world(b) {
+            b.sim.gui_screen_open = true
+            b.sim.gui_screen_id = screen_id.to_u32()
+        }
+        b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+        return true
+    }
+    if rt_bridge_has_marrow_screen(b) {
+        return false
+    }
+    let shown: u32 = if b.frame_addr != 0u64 {
+        raw_read_u32(b.frame_addr + wire.HF_MC_SCREEN_OPEN)
+    } else {
+        0u32
+    }
+    let allow_over_menu: bool = (flags & marrow.SCREEN_FLAG_ALLOW_OVER_MENU) != 0u32
+        || b.screen_meta.in_open_config
+    let over_vanilla_menu: bool = false
+    if shown != 0u32 || b.screen_open {
+        let is_eligible_menu: bool = (shown & RT_MC_SCREEN_ALLOW_OVER_MENU) != 0u32
+            && (shown & RT_MC_SCREEN_MARROW) == 0u32
+            && (shown & RT_MC_SCREEN_CONTAINER) == 0u32
+        if !allow_over_menu || !is_eligible_menu {
+            return false
+        }
+        over_vanilla_menu = true
+    }
+    let cmd_flags: u16 = 1u16
+    if (flags & marrow.SCREEN_FLAG_ALLOW_OVER_MENU) != 0u32 || over_vanilla_menu {
+        cmd_flags = cmd_flags | RT_OPEN_SCREEN_FLAG_ALLOW_OVER_MENU
+    }
+    if (flags & marrow.SCREEN_FLAG_PAUSE) != 0u32 {
+        cmd_flags = cmd_flags | RT_OPEN_SCREEN_FLAG_PAUSE
+    }
+    if (flags & marrow.SCREEN_FLAG_MENU_BG) != 0u32 {
+        cmd_flags = cmd_flags | RT_OPEN_SCREEN_FLAG_MENU_BG
+    }
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut payload, 2u64, screen_id)
+        if !rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, cmd_flags, payload) {
+            return false
+        }
+    }
+    if !rt_bridge_uses_live_world(b) {
+        b.sim.gui_screen_open = true
+        b.sim.gui_screen_id = screen_id.to_u32()
+    }
+    b.active_screen_id = screen_id.to_u32()
+    b.marrow_screen_open = true
+    b.marrow_screen_host_acked = false
+    b.screen_open = true
+    b.screen_meta.active_screen_owner = owner_slot
+    b.screen_meta.active_screen_flags = flags.to_u16()
+    b.screen_meta.has_vanilla_parent = over_vanilla_menu
+    b.screen_meta.suspended_for_vanilla_child = false
+    b.screen_meta.accept_mod_drop = false
+    if b.screen_meta.in_open_config {
+        b.screen_meta.open_config_opened = true
+        b.screen_meta.open_config_pushed = false
+    }
+    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+    true
+}
+
+/// Pops one saved screen from `b.screen_meta.stack` if non-empty, keeping `MarrowScreen` open.
+@budget(max_heap_allocs: 0)
+pub fn rtw_pop_local_screen_stack(mut b: HostBridge) -> bool {
+    let n: u64 = b.screen_meta.stack.len()
+    if n == 0u64 {
+        return false
+    }
+    let top: ScreenStackEntry = b.screen_meta.stack[n - 1u64]
+    b.screen_meta.stack.truncate(n - 1u64)
+    b.active_screen_id = top.screen_id.to_u32()
+    b.marrow_screen_open = true
+    b.screen_open = true
+    b.screen_meta.active_screen_owner = top.owner_slot
+    b.screen_meta.active_screen_flags = top.flags
+    b.screen_meta.accept_mod_drop = false
+    b.screen_meta.clear_focus_pending = true
+    if !rt_bridge_uses_live_world(b) {
+        b.sim.gui_screen_open = true
+        b.sim.gui_screen_id = top.screen_id.to_u32()
+    }
+    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+    true
+}
+
+priv fn rt_caller_owns_active_screen(b: HostBridge, mod_slot: u32) -> bool {
+    if !rt_bridge_has_marrow_screen(b) || b.screen_meta.suspended_for_vanilla_child {
+        return false
+    }
+    let owner: u32 = b.screen_meta.active_screen_owner
+    owner == mod_slot || owner == NO_ACTIVE_MOD_SLOT
+}
+
+priv fn rt_allow_host_action(mut b: HostBridge) -> bool needs { sys.SysC } {
+    let now: u64 = sys.SysC.msys_monotonic_ns()
+    if now == 0u64 {
+        return true
+    }
+    if b.screen_meta.rate_window_start_ns == 0u64
+        || now < b.screen_meta.rate_window_start_ns
+        || now - b.screen_meta.rate_window_start_ns >= HOST_ACTION_RATE_WINDOW_NS
+    {
+        b.screen_meta.rate_window_start_ns = now
+        b.screen_meta.rate_window_count = 1u32
+        return true
+    }
+    if b.screen_meta.rate_window_count >= HOST_ACTION_MAX_PER_WINDOW {
+        return false
+    }
+    b.screen_meta.rate_window_count += 1u32
+    true
+}
+
+priv fn rt_reply_read_i64_slice(out_ptr: u64, out_cap: u32, req_max: u64, data: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let total: u64 = data.len()
+    let want: u64 = if total < req_max { total } else { req_max }
+    if out_cap.to_u64() < 12u64 + want {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if want <= 256u64 {
+        let buf: [u8; 268] = [0u8; 268]
+        wire.put_i64_le(mut buf, 0u64, total.to_i64())
+        wire.put_u32_le(mut buf, 8u64, want.to_u32())
+        let i: u64 = 0u64
+        while i < want {
+            buf[12u64 + i] = data[i]
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(12u64 + want)])
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(12u64 + want, 0u8)
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_i64_le(mut sl, 0u64, total.to_i64())
+    wire.put_u32_le(mut sl, 8u64, want.to_u32())
+    let i: u64 = 0u64
+    while i < want {
+        sl[12u64 + i] = data[i]
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, buf.view_of())
+}
+
+priv fn rt_reply_read_i64_miss(out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let buf: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut buf, 0u64, -1i64)
+    wire.put_u32_le(mut buf, 8u64, 0u32)
+    svc_reply_bytes(out_ptr, out_cap, buf)
+}
+
+/// Dispatches the 7 additive `Core` mod-metadata and update-info opcodes (`0x0019..0x001F`).
+priv fn svc_dispatch_core_mod_meta(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_CORE_MOD_COUNT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let cnt: u32 = rt_build_live_catalog_records(b_sl[0u64]).len().to_u32()
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u32(out_ptr, out_cap, cnt)
+    }
+    if op == marrow.OP_CORE_SELF_MOD_SLOT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        return svc_reply_u32(out_ptr, out_cap, mod_slot)
+    }
+    if op == marrow.OP_CORE_MOD_CATALOG {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req_max_raw: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        let req_max: u64 = if req_max_raw > manifest.CATALOG_MAX_BYTES { manifest.CATALOG_MAX_BYTES } else { req_max_raw }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let recs: Vec<manifest.CatalogRecord> = rt_build_live_catalog_records(b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let payload: Vec<u8> = manifest.encode_mod_catalog_v1(recs.view_of())
+        return rt_reply_read_i64_slice(out_ptr, out_cap, req_max, payload.view_of())
+    }
+    if op == marrow.OP_CORE_MOD_ID || op == marrow.OP_CORE_MOD_NAME {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let slot_u64: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if slot_u64 > 0xFFFF_FFFFu64 {
+            return rt_reply_read_i64_miss(out_ptr, out_cap)
+        }
+        let slot: u32 = slot_u64.to_u32()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let found_id: Option<str> = .None
+        let i: u64 = 0u64
+        while i < b_sl[0u64].mods.len() {
+            if b_sl[0u64].mods[i].slot == slot && rt_is_populated_mod_meta(b_sl[0u64].mods[i]) {
+                found_id = .Some(b_sl[0u64].mods[i].id.clone())
+                break
+            }
+            i += 1u64
+        }
+        let ans: Option<str> = match found_id {
+            .None => .None,
+            .Some(mid) => if op == marrow.OP_CORE_MOD_ID {
+                .Some(move mid)
+            } else {
+                let disp: str = mid.clone()
+                let ri: u64 = 0u64
+                while ri < b_sl[0u64].screen_meta.mcat.records.len() {
+                    if b_sl[0u64].screen_meta.mcat.records[ri].id == mid {
+                        let nm: str = b_sl[0u64].screen_meta.mcat.records[ri].name
+                        if nm.len() > 0u64 {
+                            disp = nm.clone()
+                        }
+                        break
+                    }
+                    ri += 1u64
+                }
+                .Some(move disp)
+            },
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match ans {
+            .Some(s) => rt_reply_read_i64_slice(out_ptr, out_cap, req_max, s),
+            .None => rt_reply_read_i64_miss(out_ptr, out_cap),
+        }
+    }
+    if op == marrow.OP_CORE_MOD_NAME_FOR_NAMESPACE {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(req_max_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(ns) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 || ns.len() > marrow.MAX_MOD_ID_ARG_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req_max: u64 = req_max_u32.to_u64()
+        if ns.len() == 0u64 {
+            return rt_reply_read_i64_miss(out_ptr, out_cap)
+        }
+        if ns == "minecraft" {
+            return rt_reply_read_i64_slice(out_ptr, out_cap, req_max, "Minecraft")
+        }
+        if ns == "marrow" {
+            return rt_reply_read_i64_slice(out_ptr, out_cap, req_max, "Marrow")
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ans: Option<str> = .None
+        let ri: u64 = 0u64
+        while ri < b_sl[0u64].screen_meta.mcat.records.len() && (ans is .None) {
+            let rec: view manifest.CatalogRecord = b_sl[0u64].screen_meta.mcat.records[ri]
+            let ni: u64 = 0u64
+            while ni < rec.namespaces.len() {
+                if rec.namespaces[ni] == ns {
+                    ans = .Some(if rec.name.len() > 0u64 { rec.name.clone() } else { rec.id.clone() })
+                    break
+                }
+                ni += 1u64
+            }
+            ri += 1u64
+        }
+        if ans is .None {
+            let ri2: u64 = 0u64
+            while ri2 < b_sl[0u64].screen_meta.mcat.records.len() {
+                let rec: view manifest.CatalogRecord = b_sl[0u64].screen_meta.mcat.records[ri2]
+                if rec.id == ns {
+                    ans = .Some(if rec.name.len() > 0u64 { rec.name.clone() } else { rec.id.clone() })
+                    break
+                }
+                ri2 += 1u64
+            }
+        }
+        if ans is .None {
+            let mi: i64 = rt_find_mod_meta_by_id(b_sl[0u64].mods.view_of(), ns)
+            if mi >= 0i64 && rt_is_populated_mod_meta(b_sl[0u64].mods[mi.to_u64()]) {
+                ans = .Some(b_sl[0u64].mods[mi.to_u64()].id.clone())
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match ans {
+            .Some(s) => rt_reply_read_i64_slice(out_ptr, out_cap, req_max, s),
+            .None => rt_reply_read_i64_miss(out_ptr, out_cap),
+        }
+    }
+    if op == marrow.OP_CORE_MOD_UPDATE_INFO {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(req_max_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(min_ch) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_p0) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(_p1) = r.read_u16_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(mid) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 || mid.len() > marrow.MAX_MOD_ID_ARG_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if mid.len() == 0u64 || min_ch > marrow.UPDATE_CHANNEL_RELEASE {
+            return rt_reply_read_i64_miss(out_ptr, out_cap)
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let allowed: bool = true
+        let installed_ver: str = ""
+        let ri: u64 = 0u64
+        while ri < b_sl[0u64].screen_meta.mcat.records.len() {
+            if b_sl[0u64].screen_meta.mcat.records[ri].id == mid {
+                allowed = (b_sl[0u64].screen_meta.mcat.records[ri].flags & manifest.CATALOG_FLAG_ALLOW_UPDATES) != 0u32
+                installed_ver = b_sl[0u64].screen_meta.mcat.records[ri].version.clone()
+                break
+            }
+            ri += 1u64
+        }
+        let enc: Option<Vec<u8>> = .None
+        if allowed {
+            let ui: u64 = 0u64
+            while ui < b_sl[0u64].screen_meta.updates.len() {
+                let e: view CachedModUpdate = b_sl[0u64].screen_meta.updates[ui]
+                if e.mod_id == mid && e.info.available && e.info.channel >= min_ch {
+                    if installed_ver.len() == 0u64 || e.info.version != installed_ver {
+                        enc = .Some(marrow.encode_mod_update_info(e.info))
+                        break
+                    }
+                }
+                ui += 1u64
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match enc {
+            .Some(raw) => rt_reply_read_i64_slice(out_ptr, out_cap, req_max_u32.to_u64(), raw.view_of()),
+            .None => rt_reply_read_i64_miss(out_ptr, out_cap),
+        }
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn rt_resolve_open_mod_config(mut b: HostBridge, caller_slot: u32, mod_id: str) -> i32 needs { sys.SysC } {
+    if mod_id.len() == 0u64 || mod_id.len() > marrow.MAX_MOD_ID_ARG_BYTES {
+        return marrow.CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+    }
+    if b.screen_meta.stack.len() >= marrow.MAX_SCREEN_STACK_DEPTH {
+        return marrow.CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+    }
+    if mod_id == "minecraft" {
+        if !rt_caller_owns_active_screen(b, caller_slot) || !rt_allow_host_action(mut b) {
+            return marrow.CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+        }
+        let ok: bool = rt_msa_enqueue(
+            mut b.screen_meta,
+            rt_msa_encode_u8(MSA1_OPEN_VANILLA_SCREEN, caller_slot, marrow.VANILLA_SCREEN_OPTIONS),
+        )
+        return if ok { marrow.CONFIG_OPEN_OK } else { marrow.CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT }
+    }
+    // Check whether target mod exists in MCAT or live mods.
+    let target_known: bool = false
+    let target_own_cfg: bool = false
+    let ri: u64 = 0u64
+    while ri < b.screen_meta.mcat.records.len() {
+        let rec: view manifest.CatalogRecord = b.screen_meta.mcat.records[ri]
+        if rec.id == mod_id {
+            target_known = true
+            target_own_cfg = (rec.flags & manifest.CATALOG_FLAG_HAS_CONFIG) != 0u32
+                && rec.config_provider_id.len() == 0u64
+            break
+        }
+        ri += 1u64
+    }
+    let t_mi: i64 = rt_find_mod_meta_by_id(b.mods.view_of(), mod_id)
+    if t_mi >= 0i64 && rt_is_populated_mod_meta(b.mods[t_mi.to_u64()]) {
+        target_known = true
+    }
+    if !target_known {
+        return marrow.CONFIG_OPEN_UNKNOWN_MOD
+    }
+    // 1. Target's own config screen takes priority.
+    if target_own_cfg {
+        if t_mi < 0i64 {
+            return marrow.CONFIG_OPEN_NO_CONFIG_SCREEN
+        }
+        let mm: view ModMeta = b.mods[t_mi.to_u64()]
+        if !mm.enabled || mm.quarantined {
+            return marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+        }
+        if (mm.hooks_mask & wire.HOOK_SCREEN_LIFECYCLE) == 0u64 {
+            return marrow.CONFIG_OPEN_NO_CONFIG_SCREEN
+        }
+        b.screen_meta.pending_open_config = .Some(PendingOpenConfig {
+            caller_slot: caller_slot,
+            provider_slot: mm.slot,
+            target_mod_id: mod_id.clone(),
+        })
+        b.screen_meta.last_config_open_status = marrow.CONFIG_OPEN_PENDING
+        return marrow.CONFIG_OPEN_OK
+    }
+    // 2. Second priority: another mod's `provides_config_for`.
+    let saw_disabled_prov: bool = false
+    let pi: u64 = 0u64
+    while pi < b.screen_meta.mcat.config_providers.len() {
+        let cp: view manifest.CatalogConfigProvider = b.screen_meta.mcat.config_providers[pi]
+        if cp.target_id == mod_id {
+            let p_mi: i64 = rt_find_mod_meta_by_id(b.mods.view_of(), cp.provider_id)
+            if p_mi >= 0i64 {
+                let pm: view ModMeta = b.mods[p_mi.to_u64()]
+                if !pm.enabled || pm.quarantined {
+                    saw_disabled_prov = true
+                } else if (pm.hooks_mask & wire.HOOK_SCREEN_LIFECYCLE) != 0u64 {
+                    b.screen_meta.pending_open_config = .Some(PendingOpenConfig {
+                        caller_slot: caller_slot,
+                        provider_slot: pm.slot,
+                        target_mod_id: mod_id.clone(),
+                    })
+                    b.screen_meta.last_config_open_status = marrow.CONFIG_OPEN_PENDING
+                    return marrow.CONFIG_OPEN_OK
+                }
+            }
+        }
+        pi += 1u64
+    }
+    if saw_disabled_prov {
+        marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+    } else {
+        marrow.CONFIG_OPEN_NO_CONFIG_SCREEN
+    }
+}
+
+/// Returns `true` when `op` is one of the 15 additive `Ui` screen-lifecycle/menu/host-action opcodes.
+@budget(max_heap_allocs: 0)
+priv fn is_ui_screen_meta_op(op: u32) -> bool {
+    op >= marrow.OP_UI_OPEN_LOCAL_SCREEN_EX && op <= marrow.OP_UI_REQUEST_CURSOR
+}
+
+/// Dispatches the 15 additive `Ui` screen-lifecycle, menu-button, and safe host-action opcodes.
+priv fn svc_dispatch_ui_screen_meta(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_UI_OPEN_LOCAL_SCREEN_EX {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let raw_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 4u64)
+        if raw_id > 0xFFFFu32 || (flags & (~marrow.SCREEN_FLAG_VALID_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_open_local_screen_ex(mut b_sl[0u64], mod_slot, raw_id.to_u16(), flags)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_SCREEN_EVENT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ev_opt: Option<marrow.ScreenLifecycleEvent> = b_sl[0u64].screen_meta.current_event
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match ev_opt {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(ev) => {
+                let buf: [u8; 41] = [0u8; 41]
+                buf[0u64] = 1u8
+                let _ = marrow.encode_screen_event(mut buf[1u64..41u64], ev)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_UI_REPLACE_OPENING_SCREEN {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let raw_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let flags: u32 = wire.get_u32_le(in_bytes, 4u64)
+        if raw_id > 0xFFFFu32 || (flags & (~marrow.SCREEN_REPLACE_VALID_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let sid: u16 = raw_id.to_u16()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = if sid == 0u16 || is_reserved_builtin_screen_id(sid) || b_sl[0u64].screen_meta.replace_screen_id != 0u16 {
+            false
+        } else {
+            match b_sl[0u64].screen_meta.current_event {
+                .Some(ev) => if ev.kind == marrow.SCREEN_EVENT_OPEN_PRE {
+                    b_sl[0u64].screen_meta.replace_screen_id = sid
+                    b_sl[0u64].screen_meta.replace_flags = flags
+                    b_sl[0u64].screen_meta.replace_owner_slot = mod_slot
+                    true
+                } else {
+                    false
+                },
+                .None => false,
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_OPEN_MOD_CONFIG {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(mid) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let rc: i32 = rt_resolve_open_mod_config(mut b_sl[0u64], mod_slot, mid)
+        if rc != marrow.CONFIG_OPEN_OK || mid == "minecraft" {
+            b_sl[0u64].screen_meta.last_config_open_status = rc
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_i32(out_ptr, out_cap, rc)
+    }
+    if op == marrow.OP_UI_LAST_CONFIG_OPEN_STATUS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let st: i32 = b_sl[0u64].screen_meta.last_config_open_status
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_i32(out_ptr, out_cap, st)
+    }
+    if op == marrow.OP_UI_IS_SCREEN_SUSPENDED {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let susp: bool = b_sl[0u64].screen_meta.suspended_for_vanilla_child
+        if !susp {
+            let i: u64 = 0u64
+            while i < b_sl[0u64].screen_meta.stack.len() {
+                if b_sl[0u64].screen_meta.stack[i].owner_slot == mod_slot {
+                    susp = true
+                    break
+                }
+                i += 1u64
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, susp)
+    }
+    if op == marrow.OP_UI_SET_MENU_BUTTON {
+        let .Some(spec) = marrow.decode_menu_button_spec(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let rec: Vec<u8> = rt_msa_encode_set_button(mod_slot, spec)
+        let found: i64 = -1i64
+        let i: u64 = 0u64
+        while i < b_sl[0u64].screen_meta.menu_buttons.len() {
+            if b_sl[0u64].screen_meta.menu_buttons[i].owner_slot == mod_slot
+                && b_sl[0u64].screen_meta.menu_buttons[i].spec.id_hash == spec.id_hash
+            {
+                found = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        let ok: bool = if found < 0i64 && b_sl[0u64].screen_meta.menu_buttons.len() >= MAX_RETAINED_MENU_BUTTONS {
+            false
+        } else if !rt_msa_enqueue(mut b_sl[0u64].screen_meta, move rec) {
+            false
+        } else {
+            if found >= 0i64 {
+                b_sl[0u64].screen_meta.menu_buttons[found.to_u64()].spec = move spec
+            } else {
+                b_sl[0u64].screen_meta.menu_buttons.push(RetainedMenuButton {
+                    owner_slot: mod_slot,
+                    spec: move spec,
+                })
+            }
+            true
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_CLEAR_MENU_BUTTON {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let id_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let removed: bool = false
+        let i: u64 = 0u64
+        while i < b_sl[0u64].screen_meta.menu_buttons.len() {
+            if b_sl[0u64].screen_meta.menu_buttons[i].owner_slot == mod_slot
+                && b_sl[0u64].screen_meta.menu_buttons[i].spec.id_hash == id_hash
+            {
+                try { let _ = b_sl[0u64].screen_meta.menu_buttons.remove(i)? } catch { std.NotFound { .. } => () }
+                removed = true
+                break
+            }
+            i += 1u64
+        }
+        if removed {
+            let _ = rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u64(MSA1_CLEAR_MENU_BUTTON, mod_slot, id_hash))
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, removed)
+    }
+    if op == marrow.OP_UI_POLL_MENU_ACTION {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let _ = rt_drain_screen_notifies_if_bound(mut b_sl[0u64])
+        let found: Option<u32> = .None
+        let i: u64 = 0u64
+        while i < b_sl[0u64].screen_meta.pending_clicks.len() {
+            if b_sl[0u64].screen_meta.pending_clicks[i].owner_slot == mod_slot {
+                found = try { .Some(b_sl[0u64].screen_meta.pending_clicks.remove(i)?.action_id) } catch { std.NotFound { .. } => .None }
+                break
+            }
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return match found {
+            .None => svc_reply_u8(out_ptr, out_cap, 0u8),
+            .Some(aid) => {
+                let buf: [u8; 5] = [0u8; 5]
+                buf[0u64] = 1u8
+                wire.put_u32_le(mut buf, 1u64, aid)
+                svc_reply_bytes(out_ptr, out_cap, buf)
+            },
+        }
+    }
+    if op == marrow.OP_UI_SET_TITLE_VERSION_SUFFIX {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(suffix) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 || suffix.len() > marrow.MAX_TITLE_VERSION_SUFFIX_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_str(MSA1_SET_TITLE_SUFFIX, mod_slot, suffix))
+        if ok {
+            if suffix.len() == 0u64 {
+                b_sl[0u64].screen_meta.title_suffix_owner = NO_ACTIVE_MOD_SLOT
+                b_sl[0u64].screen_meta.title_suffix = ""
+            } else {
+                b_sl[0u64].screen_meta.title_suffix_owner = mod_slot
+                b_sl[0u64].screen_meta.title_suffix = move suffix
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_CONFIRM_OPEN_URL {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(url) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = marrow.is_valid_confirm_url(url)
+            && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+            && rt_allow_host_action(mut b_sl[0u64])
+            && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_str(MSA1_CONFIRM_OPEN_URL, mod_slot, url))
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_OPEN_KNOWN_FOLDER {
+        if in_bytes.len() != 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let kind: u8 = in_bytes[0u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = kind < marrow.KNOWN_FOLDER_COUNT
+            && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+            && rt_allow_host_action(mut b_sl[0u64])
+            && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_OPEN_KNOWN_FOLDER, mod_slot, kind))
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_OPEN_VANILLA_SCREEN {
+        if in_bytes.len() != 1u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let kind: u8 = in_bytes[0u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = kind < marrow.VANILLA_SCREEN_COUNT
+            && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+            && rt_allow_host_action(mut b_sl[0u64])
+            && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_OPEN_VANILLA_SCREEN, mod_slot, kind))
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_SET_ACCEPT_MOD_DROP {
+        if in_bytes.len() != 1u64 || in_bytes[0u64] > 1u8 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let enabled: bool = in_bytes[0u64] != 0u8
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = if !rt_caller_owns_active_screen(b_sl[0u64], mod_slot) {
+            false
+        } else if b_sl[0u64].screen_meta.accept_mod_drop == enabled {
+            true
+        } else {
+            rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_SET_ACCEPT_MOD_DROP, mod_slot, if enabled { 1u8 } else { 0u8 }))
+        }
+        if ok {
+            b_sl[0u64].screen_meta.accept_mod_drop = enabled
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_UI_REQUEST_CURSOR {
+        if in_bytes.len() != 1u64 || in_bytes[0u64] >= marrow.CURSOR_COUNT {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let kind: u8 = in_bytes[0u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        b_sl[0u64].screen_meta.requested_cursor = kind
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_OK
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

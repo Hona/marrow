@@ -34,6 +34,9 @@ public final class Mc264Hooks {
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
     public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
+    public static final String SCREEN_HOOKS = "com/marrow/mc264/Mc264ScreenHooks";
+    public static final String SCREEN_ACCESS = "com/marrow/hostcore/ScreenAccess";
+    public static final String OPTIONS_SUB_SCREEN_ACCESS = "com/marrow/hostcore/OptionsSubScreenAccess";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String MIMIC_MODELS = "com/marrow/mc264/Mc264MimicModels";
@@ -192,6 +195,10 @@ public final class Mc264Hooks {
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
     public static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
+    public static final String CLS_TITLE_SCREEN = "net/minecraft/client/gui/screens/TitleScreen";
+    public static final String CLS_PAUSE_SCREEN = "net/minecraft/client/gui/screens/PauseScreen";
+    public static final String CLS_OPTIONS_SUB_SCREEN = "net/minecraft/client/gui/screens/options/OptionsSubScreen";
+    public static final String CLS_CLIENT_BRAND_RETRIEVER = "net/minecraft/client/ClientBrandRetriever";
     public static final String CLS_KEY_MAPPING = "net/minecraft/client/KeyMapping";
     public static final String CLS_KEY_MAPPING_CATEGORY = "net/minecraft/client/KeyMapping$Category";
     public static final String CLS_INPUT_CONSTANTS_KEY = "com/mojang/blaze3d/platform/InputConstants$Key";
@@ -1847,7 +1854,10 @@ public final class Mc264Hooks {
                 Arg.THIS),
             Hook.head("removed", "()V",
                 TOOLTIP_BRIDGE, "onScreenRemoved", "(Lnet/minecraft/client/gui/screens/Screen;)V",
-                Arg.THIS)
+                Arg.THIS),
+            Hook.tail("init", "(II)V",
+                SCREEN_HOOKS, "onScreenInitPost", "(Lnet/minecraft/client/gui/screens/Screen;II)V",
+                Arg.THIS, Arg.iload(1), Arg.iload(2))
         )),
         Map.entry(CLS_GUI_GRAPHICS_EXTRACTOR, List.of(
             Hook.headVeto(
@@ -1882,6 +1892,31 @@ public final class Mc264Hooks {
                 CLIENT_COMMANDS,
                 "onSuggestionBoxDispatcher",
                 "(Lcom/mojang/brigadier/CommandDispatcher;)Lcom/mojang/brigadier/CommandDispatcher;")
+        )),
+        Map.entry(CLS_TITLE_SCREEN, List.of(
+            Hook.redirectInvoke("init", "()V",
+                InvokeMatch.first("com/mojang/realmsclient/gui/screens/RealmsNotificationsScreen", "init", "(II)V"),
+                SCREEN_HOOKS, "onRealmsNotificationsInit",
+                "(Lcom/mojang/realmsclient/gui/screens/RealmsNotificationsScreen;II)V"),
+            Hook.tail("init", "()V",
+                SCREEN_HOOKS, "onTitleScreenInit", "(Lnet/minecraft/client/gui/screens/TitleScreen;)V",
+                Arg.THIS),
+            Hook.tailFilterReturn("realmsNotificationsEnabled", "()Z",
+                SCREEN_HOOKS, "filterRealmsNotificationsEnabled", "(Z)Z"),
+            Hook.redirectInvoke("extractRenderState", "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                InvokeMatch.first("net/minecraft/client/resources/language/I18n", "get", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;"),
+                SCREEN_HOOKS, "onTitleModdedText", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;")
+        )),
+        Map.entry(CLS_PAUSE_SCREEN, List.of(
+            Hook.redirectInvoke("createPauseMenu", "()V",
+                new InvokeMatch("net/minecraft/client/gui/layouts/GridLayout$RowHelper", "addChild",
+                    "(Lnet/minecraft/client/gui/layouts/LayoutElement;ILnet/minecraft/client/gui/layouts/LayoutSettings;)Lnet/minecraft/client/gui/layouts/LayoutElement;", 1),
+                SCREEN_HOOKS, "onPauseAddIconRow",
+                "(Lnet/minecraft/client/gui/layouts/GridLayout$RowHelper;Lnet/minecraft/client/gui/layouts/LayoutElement;ILnet/minecraft/client/gui/layouts/LayoutSettings;)Lnet/minecraft/client/gui/layouts/LayoutElement;")
+        )),
+        Map.entry(CLS_CLIENT_BRAND_RETRIEVER, List.of(
+            Hook.headOverrideRef("getClientModName", "()Ljava/lang/String;",
+                SCREEN_HOOKS, "getClientBrand", "()Ljava/lang/String;")
         ))
     );
 
@@ -1935,6 +1970,7 @@ public final class Mc264Hooks {
         cli.add(CLS_ABSTRACT_CONTAINER_SCREEN);
         cli.add(CLS_PLAYER_TAB_OVERLAY);
         cli.add(CLS_LIVING_ENTITY_RENDER_STATE);
+        cli.add(CLS_OPTIONS_SUB_SCREEN);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -2099,6 +2135,9 @@ public final class Mc264Hooks {
         if (!dedicatedServer && CLS_LIVING_ENTITY_RENDER_STATE.equals(internalName)) {
             return patchLivingEntityRenderStateAccess(classBytes, resolver);
         }
+        if (!dedicatedServer && CLS_OPTIONS_SUB_SCREEN.equals(internalName)) {
+            return patchOptionsSubScreenAccess(classBytes, resolver);
+        }
         if (CLS_ANVIL_MENU.equals(internalName)) {
             return patchAnvilMenu(classBytes, resolver);
         }
@@ -2169,6 +2208,16 @@ public final class Mc264Hooks {
         if (!dedicatedServer && CLS_OPTIONS.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchOptionsAccess(base, resolver);
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_GUI.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchGuiSetScreen(base, resolver);
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_SCREEN.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchScreenAccess(base, resolver);
             return next != null ? next : patched;
         }
         return patched;
@@ -2767,10 +2816,150 @@ public final class Mc264Hooks {
     }
 
     /**
-     * Clears {@code ACC_FINAL} on {@code Options.keyMappings} and implements {@link OptionsAccess}
-     * so {@code Mc264Keybinds} can append Marrow {@code TBL_KEYBIND} entries before
-     * {@code Options.load()} (and on late mounts) with zero reflection.
+     * Prepends {@code newScreen = Mc264ScreenHooks.onGuiSetScreen(this, newScreen)} at the head of
+     * {@code Gui.setScreen(Screen)} so {@code HOOK_SCREEN_LIFECYCLE} can replace an opening vanilla
+     * screen synchronously with zero 1-frame flash.
      */
+    static byte[] patchGuiSetScreen(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        String desc = "(Lnet/minecraft/client/gui/screens/Screen;)V";
+        boolean found = false;
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if ("setScreen".equals(mm.methodName().stringValue()) && desc.equals(mm.methodType().stringValue())) {
+                found = true;
+                if (mm.code().isPresent()) {
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii
+                            && SCREEN_HOOKS.equals(ii.owner().asInternalName())
+                            && "onGuiSetScreen".equals(ii.name().stringValue())) {
+                            return null;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
+            throw new IllegalArgumentException("Gui.setScreen(Screen) missing for Mc264ScreenHooks");
+        }
+        java.lang.constant.ClassDesc cdHooks = java.lang.constant.ClassDesc.ofInternalName(SCREEN_HOOKS);
+        java.lang.constant.MethodTypeDesc mtd = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/client/gui/Gui;Lnet/minecraft/client/gui/screens/Screen;)Lnet/minecraft/client/gui/screens/Screen;");
+        return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "setScreen".equals(mm.methodName().stringValue()) && desc.equals(mm.methodType().stringValue()),
+            new java.lang.classfile.CodeTransform() {
+                @Override
+                public void atStart(java.lang.classfile.CodeBuilder cb) {
+                    cb.aload(0).aload(1).invokestatic(cdHooks, "onGuiSetScreen", mtd).astore(1);
+                }
+
+                @Override
+                public void accept(java.lang.classfile.CodeBuilder cb, java.lang.classfile.CodeElement ce) {
+                    cb.with(ce);
+                }
+            }));
+    }
+
+    /** Implements {@link ScreenAccess} on {@code Screen} with zero reflection. */
+    static byte[] patchScreenAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, SCREEN_ACCESS)) {
+            return null;
+        }
+        String gel = "net/minecraft/client/gui/components/events/GuiEventListener";
+        String addDesc = "(L" + gel + ";)L" + gel + ";";
+        String remDesc = "(L" + gel + ";)V";
+        if (!hasMethod(model, "addRenderableWidget", addDesc)
+            || !hasMethod(model, "removeWidget", remDesc)
+            || !hasMethod(model, "rebuildWidgets", "()V")) {
+            throw new IllegalArgumentException("Required Screen method missing for ScreenAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_SCREEN);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(SCREEN_ACCESS);
+        java.lang.constant.ClassDesc cdGel = java.lang.constant.ClassDesc.ofInternalName(gel);
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) return;
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$addRenderableWidget",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)V"),
+                    pubSynth,
+                    c -> c.aload(0).aload(1).checkcast(cdGel)
+                        .invokevirtual(cdSelf, "addRenderableWidget", java.lang.constant.MethodTypeDesc.ofDescriptor(addDesc))
+                        .pop().return_());
+                cb.withMethodBody("marrow$removeWidget",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)V"),
+                    pubSynth,
+                    c -> c.aload(0).aload(1).checkcast(cdGel)
+                        .invokevirtual(cdSelf, "removeWidget", java.lang.constant.MethodTypeDesc.ofDescriptor(remDesc))
+                        .return_());
+                cb.withMethodBody("marrow$rebuildWidgets",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("()V"),
+                    pubSynth,
+                    c -> c.aload(0)
+                        .invokevirtual(cdSelf, "rebuildWidgets", java.lang.constant.MethodTypeDesc.ofDescriptor("()V"))
+                        .return_());
+            }
+        });
+    }
+
+    /** Implements {@link OptionsSubScreenAccess} on {@code OptionsSubScreen} with zero reflection. */
+    static byte[] patchOptionsSubScreenAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, OPTIONS_SUB_SCREEN_ACCESS)) {
+            return null;
+        }
+        String scrDesc = "Lnet/minecraft/client/gui/screens/Screen;";
+        if (!hasField(model, "lastScreen", scrDesc)) {
+            throw new IllegalArgumentException("OptionsSubScreen.lastScreen missing for OptionsSubScreenAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_OPTIONS_SUB_SCREEN);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(OPTIONS_SUB_SCREEN_ACCESS);
+        java.lang.constant.ClassDesc cdScr = java.lang.constant.ClassDesc.ofDescriptor(scrDesc);
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) return;
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$getLastScreen",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"),
+                    pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "lastScreen", cdScr).areturn());
+            }
+        });
+    }
+
     static byte[] patchOptionsAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
         ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
         java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(

@@ -663,6 +663,27 @@ pub shareable service Core {
     /// Returns total bytes written (`>= 0`), `SERVICE_ERR_REENTRANT` (`-2`), `SERVICE_ERR_TOO_SMALL`
     /// (`-3`), or `SERVICE_ERR_BAD_ARG` (`-5`).
     fn service_emit(topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64
+    /// Returns the total number of loaded/registered mod catalog entries, including quarantined
+    /// mods and zero-hook `Library`/`Kit` packages.
+    fn mod_count() -> u32
+    /// Returns the calling mod's zero-based runtime slot index.
+    fn self_mod_slot() -> u32
+    /// Copies the live `MMET` v1 mod catalog payload into `out` and returns its exact total byte
+    /// length (probe with an empty `out` slice to query the required length; `-1` on error).
+    fn mod_catalog(mut out: [u8]) -> i64
+    /// Copies the canonical mod ID for runtime `slot` into `out` and returns its total UTF-8 byte
+    /// length, or `-1` when `slot` is unknown.
+    fn mod_id(slot: u32, mut out: [u8]) -> i64
+    /// Copies the human-readable display name for runtime `slot` into `out` and returns its total
+    /// UTF-8 byte length, or `-1` when `slot` is unknown.
+    fn mod_name(slot: u32, mut out: [u8]) -> i64
+    /// Copies the owning mod's display name for resource namespace `ns` into `out` (`"Minecraft"`
+    /// for `"minecraft"`, `"Marrow"` for `"marrow"`), returning its total byte length or `-1` on miss.
+    fn mod_name_for_namespace(ns: str, mut out: [u8]) -> i64
+    /// Copies cached, host-mediated `ModUpdateInfo` bytes for `mod_id` at or above `min_channel`
+    /// (`UPDATE_CHANNEL_*`) into `out` (decode with `decode_mod_update_info`). Returns total byte
+    /// length (probe with empty `out`), or `-1` when no update is cached or update checks are disabled.
+    fn mod_update_info(mod_id: str, min_channel: u8, mut out: [u8]) -> i64
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).
@@ -1356,6 +1377,50 @@ pub shareable service Ui {
     /// `CLIENT_OPT_SIMULATION_DISTANCE`), clamped strictly to vanilla `OptionInstance` bounds.
     /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
     fn client_option_int_set(opt_id: u32, val: i32) -> bool
+    /// Opens a local client-only `MarrowScreen` with `SCREEN_FLAG_*` options (for example opening
+    /// over `TitleScreen`/`PauseScreen`/`OptionsScreen`, pausing singleplayer, and drawing the
+    /// vanilla menu panorama/blur background). Works both when `mc.level == null` and in-world.
+    fn open_local_screen_ex(screen_id: u16, flags: u32) -> bool
+    /// Returns the active `ScreenLifecycleEvent` while inside `HOOK_SCREEN_LIFECYCLE`, or `.None`.
+    fn screen_event() -> Option<ScreenLifecycleEvent>
+    /// Synchronously replaces the vanilla screen being opened during `HOOK_SCREEN_LIFECYCLE`
+    /// (`SCREEN_EVENT_OPEN_PRE`) with a `MarrowScreen` for `screen_id` and `SCREEN_REPLACE_*` flags.
+    /// First caller wins; returns `false` outside `OPEN_PRE`, on `screen_id == 0`, or on reserved IDs.
+    fn replace_opening_screen(screen_id: u16, flags: u32) -> bool
+    /// Requests opening `mod_id`'s config screen (pushing the active local screen onto the bounded
+    /// screen stack of depth `MAX_SCREEN_STACK_DEPTH`). Returns `CONFIG_OPEN_*`; for `"minecraft"`,
+    /// opens vanilla `OptionsScreen`. Check `last_config_open_status()` on the next frame for
+    /// deferred `CONFIG_OPEN_FAILED_OR_TRAPPED` outcomes.
+    fn open_mod_config(mod_id: str) -> i32
+    /// Returns the most recent `CONFIG_OPEN_*` outcome (or `CONFIG_OPEN_NONE` before any call).
+    fn last_config_open_status() -> i32
+    /// Returns `true` when the calling mod's local screen is currently suspended beneath a pushed
+    /// child mod screen or a vanilla child screen (`OptionsScreen`, `ConfirmLinkScreen`, etc.).
+    fn is_screen_suspended() -> bool
+    /// Registers or updates a retained declarative button on vanilla `TitleScreen` or `PauseScreen`.
+    /// Automatically removed when the owning mod is disabled, quarantined, reloaded, or shut down.
+    fn set_menu_button(spec: MenuButtonSpec) -> bool
+    /// Removes a previously registered vanilla menu button owned by the calling mod.
+    fn clear_menu_button(id_hash: u64) -> bool
+    /// Pops the next queued `action_id` triggered by clicking one of the calling mod's menu buttons.
+    fn poll_menu_action() -> Option<u32>
+    /// Sets (or clears when empty) the `TitleScreen` bottom-left version-line suffix replacing
+    /// `menu.modded` (max `MAX_TITLE_VERSION_SUFFIX_BYTES` UTF-8 bytes).
+    fn set_title_version_suffix(suffix: str) -> bool
+    /// Opens vanilla's `ConfirmLinkScreen` (`trusted = false`) for a strictly validated `https://`,
+    /// `http://`, or `mailto:` URL while the calling mod's `MarrowScreen` is active.
+    fn confirm_open_url(url: str) -> bool
+    /// Opens a fixed `KNOWN_FOLDER_*` directory under `<gameDir>` in the OS file manager (no path
+    /// argument; suppressed and logged under headless mode). Requires an active caller `MarrowScreen`.
+    fn open_known_folder(kind: u8) -> bool
+    /// Opens a vanilla child screen (`VANILLA_SCREEN_*`) with the active `MarrowScreen` suspended
+    /// as its parent so closing it returns cleanly to the mod screen.
+    fn open_vanilla_screen(kind: u8) -> bool
+    /// Enables or disables host-side drag-and-drop installation of `.marrow`/`.clot` files onto the
+    /// active `MarrowScreen` (always gated by vanilla `ConfirmScreen`; host paths never reach mods).
+    fn set_accept_mod_drop(enabled: bool) -> bool
+    /// Requests a pointer cursor shape (`CURSOR_*`) for the current frame on the active `MarrowScreen`.
+    fn request_cursor(kind: u8)
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).

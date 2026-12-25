@@ -1973,6 +1973,8 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         // Clear derived HUD phase controls/stream state while preserving bound off-heap region addresses.
         rt_hud_phase_clear_all_controls(mut b_sl[0u64])
         rt_hud_ctrl_flush(mut b_sl[0u64])
+        rt_screen_meta_clear_all_pack(mut b_sl[0u64])
+        let _sm_f: u64 = rt_flush_pending_screen_actions(mut b_sl[0u64])
         b_sl[0u64].hud_phase.current_ctx = .None
         b_sl[0u64].hud_phase.stream_bytes = 0u64
         b_sl[0u64].hud_phase.stream_count = 0u32
@@ -3003,6 +3005,10 @@ priv fn ps_reset_mod_meta_slot(mut core: RuntimeCore, slot: u32) needs { RtC } {
         if idx < b_sl[0u64].mods.len() {
             b_sl[0u64].mods[idx].id = "mod_${slot}"
             b_sl[0u64].mods[idx].caps_mask = 0u64
+            b_sl[0u64].mods[idx].granted_svc_mask = 0u64
+            b_sl[0u64].mods[idx].has_manifest_caps = false
+            b_sl[0u64].mods[idx].version = ""
+            b_sl[0u64].mods[idx].trap_reason = ""
             b_sl[0u64].mods[idx].hooks_mask = 0u64
         }
         rt_slot_mod_id_clear(mut b_sl[0u64], slot)

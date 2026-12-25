@@ -1323,6 +1323,10 @@ pub fn verify_data_clot_bytes(raw: [u8], expected_blake3_hex: str) -> Result<Dat
             if !text.verify_mloc2(payload) {
                 return .Err("data-only .clot SECT_BIN_TABLES MLC2 failed validation")
             }
+        } else if sub.fourcc == wire.FOURCC_MCAT {
+            if !manifest.verify_mcat_v1(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MCAT failed validation")
+            }
         } else {
             return .Err("data-only .clot contains forbidden/unknown SECT_BIN_TABLES subtable '${fourcc_to_str(sub.fourcc)}'")
         }

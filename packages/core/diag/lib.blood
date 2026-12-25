@@ -85,6 +85,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_ENTITY_INTERACT { return "EntityInteract" }
     if hook_bit == wire.HOOK_DEBUG_KEY { return "DebugKey" }
     if hook_bit == wire.HOOK_ENTITY_SPAWN { return "EntitySpawn" }
+    if hook_bit == wire.HOOK_SCREEN_LIFECYCLE { return "ScreenLifecycle" }
     "Unknown"
 }
 

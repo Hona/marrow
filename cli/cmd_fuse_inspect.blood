@@ -99,6 +99,8 @@ pub const FOURCC_BMOD: u32 = 0x444F_4D42u32
 
 /// Little-endian FourCC for the canonical `.clot` metadata subtable (`"MMET"`, v1).
 pub const FOURCC_MMET: u32 = wire.FOURCC_MMET
+/// Little-endian FourCC for the rich mod-catalog subtable (`"MCAT"`, v1).
+pub const FOURCC_MCAT: u32 = wire.FOURCC_MCAT
 
 priv fn mmet_data_version_for_mc(mc_code: u32) -> u32 {
     if mc_code == wire.MC_26_4_1 {
@@ -1279,6 +1281,7 @@ priv fn fuse_mods_from_dir_with_outputs(
 
     let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
     let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+    fuse_stage_seed_mcat(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of())
 
     let ai: u64 = 0u64
     while ai < resolved_n {
@@ -2660,6 +2663,8 @@ priv struct FuseAssetStage {
     pub bin_payloads: Vec<Vec<u8>>
     /// Optional index into `bin_tags` aliased by `FOURCC_BMOD` (`-1` when absent).
     pub bmod_alias_idx: i64
+    /// Structured `MCAT` v1 rich mod catalog merged across fused manifests and `--merge-clot` inputs.
+    pub mcat: manifest.McatTable
     /// Extra loaded mod ID hashes unlocked by imported companion addon JARs.
     pub extra_loaded_mods: Vec<u64>
     /// Count of external `.clot` images ingested.
@@ -2762,6 +2767,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         bin_tags: Vec.new<u32>()
         bin_payloads: Vec.new<Vec<u8>>()
         bmod_alias_idx: -1i64
+        mcat: manifest.McatTable { records: Vec.new<manifest.CatalogRecord>(), config_providers: Vec.new<manifest.CatalogConfigProvider>() }
         extra_loaded_mods: Vec.new<u64>()
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
@@ -3853,6 +3859,10 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
             }
         } else if sub.fourcc == FOURCC_MMET {
             // Re-emitted freshly for the fused pack in fuse_stage_finalize_sections.
+        } else if sub.fourcc == FOURCC_MCAT {
+            if manifest.decode_mcat_v1(payload) is .Ok(tbl) {
+                manifest.merge_mcat_into(mut st.mcat, tbl)
+            }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
                 deferred_bmod = .Some(sub)
@@ -4534,7 +4544,12 @@ priv fn fuse_stage_finalize_sections(
         cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mtag_cnt, mtag_bytes.view_of())
     }
 
-    // 6. Slot 5 (`SECT_BIN_TABLES`), always including canonical `MMET` v1 when `mc_code != 0`.
+    // 6. Slot 5 (`SECT_BIN_TABLES`), including `MCAT` v1 catalog and canonical `MMET` v1 when `mc_code != 0`.
+    if st.mcat.records.len() > 0u64 || st.mcat.config_providers.len() > 0u64 {
+        let mcat_bytes: Vec<u8> = manifest.encode_mcat_v1(st.mcat.records.view_of(), st.mcat.config_providers.view_of())
+        bin_tags.push(FOURCC_MCAT)
+        bin_payloads.push(move mcat_bytes)
+    }
     if mc_code != 0u32 {
         let mmet: Vec<u8> = encode_mmet_v1(mc_code, both_mods_hash, mcnt_bytes.view_of())
         bin_tags.push(FOURCC_MMET)
@@ -4558,6 +4573,89 @@ priv fn fuse_stage_finalize_sections(
         item_warnings: move item_warnings
         top_asset_data_dirs: move top_dirs
     })
+}
+
+priv fn fuse_collect_mod_asset_namespaces(mod_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let adir: str = pjoin(mod_dir, "assets")
+    if !fs_is_dir(adir) {
+        return out
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(adir)?
+    } catch {
+        _ => return out,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if nm.len() > 0u64 && nm != "minecraft" && nm != "c" && nm != "marrow" && !nm.starts_with(".") {
+            if fs_is_dir(pjoin(adir, nm)) {
+                out.push(move nm)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuse_stage_seed_mcat(
+    mut st: FuseAssetStage,
+    mods: [manifest.ModManifest],
+    mod_dirs: [str],
+    order: [u32],
+) needs { std.sys.Fs } {
+    let has_root_pack: bool = false
+    let ri: u64 = 0u64
+    while ri < order.len() {
+        let oi: u64 = order[ri].to_u64()
+        if oi < mods.len() && (mods[oi].kind is manifest.PkgKind.Pack) {
+            has_root_pack = true
+            break
+        }
+        ri += 1u64
+    }
+    let recs: Vec<manifest.CatalogRecord> = Vec.with_capacity<manifest.CatalogRecord>(order.len())
+    let provs: Vec<manifest.CatalogConfigProvider> = Vec.new<manifest.CatalogConfigProvider>()
+    let i: u64 = 0u64
+    while i < order.len() {
+        let oi: u64 = order[i].to_u64()
+        if oi < mods.len() {
+            let extra_ns: Vec<str> = if oi < mod_dirs.len() {
+                fuse_collect_mod_asset_namespaces(mod_dirs[oi])
+            } else {
+                Vec.new<str>()
+            }
+            let slot: u32 = if mods[oi].kind is manifest.PkgKind.Mod {
+                i.to_u32()
+            } else {
+                manifest.CATALOG_NO_SLOT
+            }
+            let rec: manifest.CatalogRecord = manifest.catalog_record_from_manifest(
+                mods[oi],
+                slot,
+                extra_ns.view_of(),
+                has_root_pack,
+            )
+            let pi: u64 = 0u64
+            while pi < mods[oi].provides_config_for.len() {
+                provs.push(manifest.CatalogConfigProvider {
+                    provider_id: mods[oi].id.clone(),
+                    target_id: mods[oi].provides_config_for[pi].clone(),
+                })
+                pi += 1u64
+            }
+            recs.push(move rec)
+        }
+        i += 1u64
+    }
+    // Also include any discovered Library/Kit packages not in `order`? `order` already holds all
+    // resolved packages in `solve_pack_v2`; merge any remaining `.Library`/`.Kit` only if absent.
+    let tbl: manifest.McatTable = manifest.McatTable {
+        records: move recs,
+        config_providers: move provs,
+    }
+    manifest.merge_mcat_into(mut st.mcat, tbl)
 }
 
 priv fn nonzero_u32(v: u32) -> u32 {
@@ -6640,6 +6738,7 @@ priv fn assemble_compiled_clot_with_outputs(
 
     let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
     let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+    fuse_stage_seed_mcat(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of())
 
     // Seed SECT_BIN_TABLES (5) first so freshly compiled MMAP + host .bmod (+ BMOD alias)
     // always take precedence over any native payload inside merged .clot files.

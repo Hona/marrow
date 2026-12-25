@@ -14,7 +14,7 @@ Mixin lets any mod rewrite any Minecraft method at launch. That power comes with
 | @Mixin + @Inject | 55 typed engine hooks (`hooks: [...]`) | Shared contract across all mods; `0.3 ns` skip when unused. |
 | @Inject(..., cancellable = true) | `marrow.Core.cancel_event()` on vetoable hooks | Supported on `BlockPlace`, `BlockBreak`, `BlockInteract`, `CommandExec`, `ClientCommand`, and `ScreenMouse`. |
 | @Redirect / @ModifyVariable | Typed overrides & runtime config | Use `Gpu.set_fov`, `Gpu.set_camera`, `WorldWrite.player_set_move`, or `fog.rgba`. |
-| @Accessor / @Invoker | `needs { ... }` + `caps: [...]` | Explicit, audited access through the 17 SDK v3 services (466 opcodes). |
+| @Accessor / @Invoker | `needs { ... }` + `caps: [...]` | Explicit, audited access through the 17 SDK v3 services (488 opcodes). |
 | refmap.json | None | Mods never name an obfuscated or Mojang-mapped JVM class. |
 | Custom Block/Item subclass | `MarrowBlock` / `MarrowItem` / `MarrowEntity` | Direct-compiled in `com.marrow.mc264`, registered from `MCNT` before freeze. |
 | PackRepository injection | `VirtualPackV2` / `MarrowPackResources` | Serves `assets/<ns>/...` and `data/<ns>/...` straight from `.clot`. |
@@ -22,7 +22,7 @@ Mixin lets any mod rewrite any Minecraft method at launch. That power comes with
 
 ## 1. The 55 typed engine hooks {#typed-hooks}
 
-Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **55 canonical hooks** assigned today (bits `0..54`) and 9 slots open for future canonical hooks. When no mod subscribes to a bit, Java does not even cross the native boundary. Hooks not yet wired on the live `26.4.1` host run in `SimHost` only; `marrow check` and `marrow fuse` warn when a manifest declares an unwired hook.
+Marrow reserves a 64-bit `active_hooks_mask` in the shared 4,096-byte `HostFrame`, with **56 canonical hooks** assigned today (bits `0..55`) and 8 slots open for future canonical hooks. When no mod subscribes to a bit, Java does not even cross the native boundary. Hooks not yet wired on the live `26.4.1` host run in `SimHost` only; `marrow check` and `marrow fuse` warn when a manifest declares an unwired hook.
 
 | Category | Manifest hook variants (marrow.blood) | Live host status |
 |---|---|---|
@@ -134,4 +134,4 @@ When a Mixin throws inside a tick or render loop, the whole JVM crashes and stac
 ## 7. What if the hook you need does not exist yet? {#missing-hook}
 
 > [!WARNING] Add one canonical hook instead of monkey-patching
-> If your mod genuinely needs a Minecraft touchpoint outside the 55 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`55..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 17-service capability-split SDK v3 (466 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.
+> If your mod genuinely needs a Minecraft touchpoint outside the 56 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`56..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 17-service capability-split SDK v3 (488 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.

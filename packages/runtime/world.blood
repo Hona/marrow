@@ -4696,6 +4696,9 @@ pub fn rtw_open_local_screen(mut b: HostBridge, screen_id: u16) -> bool needs { 
     if screen_id == 0u16 || is_reserved_builtin_screen_id(screen_id) {
         return false
     }
+    if b.screen_meta.in_open_config {
+        return rtw_open_local_screen_ex(mut b, b.active_mod_slot, screen_id, 0u32)
+    }
     rtw_open_local_screen_unchecked(mut b, screen_id)
 }
 
@@ -4756,6 +4759,9 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
     if !container && !own {
         return false
     }
+    if !container && own && rtw_pop_local_screen_stack(mut b) {
+        return true
+    }
     let flags: u16 = if container { RT_SCREEN_CMD_CLOSE_CONTAINER } else { 0u16 }
     if !rtw_push_close_screen_cmd(b, 0u32, flags) {
         return false
@@ -4770,14 +4776,20 @@ pub fn rtw_close_local_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
 }
 
 priv fn rtw_forget_screen(mut b: HostBridge) {
+    let had_parent: bool = b.screen_meta.has_vanilla_parent
     b.active_screen_id = 0u32
     b.marrow_screen_open = false
     b.marrow_screen_host_acked = false
     b.screen_open = false
     b.sim.gui_screen_open = false
     b.sim.gui_screen_id = 0u32
+    rt_screen_stack_reset(mut b.screen_meta)
     rt_menu_close_local(mut b)
-    b.out_flags = (b.out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
+    if had_parent {
+        b.out_flags = b.out_flags & (~wire.OUT_GRAB_CURSOR)
+    } else {
+        b.out_flags = (b.out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
+    }
 }
 
 /// Returns `true` when `b.section_lens` still describes the mounted `.clot` slots. Slots without

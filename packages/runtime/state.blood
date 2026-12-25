@@ -637,6 +637,14 @@ pub struct ModMeta {
     pub quarantined: bool
     /// Most recent dispatch execution time in microseconds.
     pub last_us: u32
+    /// Effective `abi_vtable.SVC_BIT_*` service mask granted to this slot (kept separate from `manifest.CAP_*` `caps_mask`).
+    pub granted_svc_mask: u64 = 0u64
+    /// `true` once `caps_mask` has been populated from a `.clot` `SECT_MOD_TABLE` (`manifest.CAP_*` bitspace).
+    pub has_manifest_caps: bool = false
+    /// Version string from `.clot` `SECT_MOD_TABLE` (empty when unknown).
+    pub version: str = ""
+    /// Most recent trap reason string recorded for this slot (empty when none).
+    pub trap_reason: str = ""
 }
 
 /// Native diagnostic code carrying a forwarded `marrow.Core.log` line (`<mod_id>\t<msg>`).
@@ -1191,6 +1199,8 @@ pub struct HostBridge {
     pub host_assets: HostAssetsState
     /// Client-only keybind catalog (`MKB1`), live state (`MKS1`), queued actions (`MKA1`), and raw input mailbox.
     pub keybinds: KeybindsState
+    /// Rich mod catalog (`MCAT`), cached updates (`MUP1`), `HOOK_SCREEN_LIFECYCLE` (`MSL1`), screen stack, and menu/host actions (`MSA1`/`MSN1`).
+    pub screen_meta: ScreenMetaState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
     pub block_change_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
@@ -2096,6 +2106,7 @@ pub fn HostBridge.new() -> HostBridge {
         registry_ids: rt_registry_ids_state_new(),
         host_assets: rt_host_assets_state_new(),
         keybinds: rt_keybinds_state_new(),
+        screen_meta: rt_screen_meta_state_new(),
         block_change_ring_addr: 0u64,
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",
@@ -10201,7 +10212,7 @@ pub fn compute_active_hooks(
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if !is_client {
-        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE | wire.HOOK_ITEM_TOOLTIP | wire.HOOK_DEBUG_KEY))
+        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE | wire.HOOK_ITEM_TOOLTIP | wire.HOOK_DEBUG_KEY | wire.HOOK_SCREEN_LIFECYCLE))
     }
     let eff_ext: u64 = if is_client {
         core.loader.active_ext_hooks_mask
@@ -10293,14 +10304,32 @@ pub fn clone_mod_meta(m: ModMeta) -> ModMeta {
         enabled: m.enabled,
         quarantined: m.quarantined,
         last_us: m.last_us,
+        granted_svc_mask: m.granted_svc_mask,
+        has_manifest_caps: m.has_manifest_caps,
+        version: m.version.clone(),
+        trap_reason: m.trap_reason.clone(),
     }
 }
 
 /// Builds a `marrow.ModInfo` snapshot for `slot` from `mods`, populating
 /// `is_builtin` from `slot < BUILTIN_MOD_COUNT` for both populated and absent slots.
 pub fn build_mod_info(mods: [ModMeta], slot: u32) -> marrow.ModInfo {
-    let idx: u64 = slot.to_u64()
-    if idx >= mods.len() {
+    let fast: u64 = slot.to_u64()
+    let found: i64 = if fast < mods.len() && mods[fast].slot == slot {
+        fast.to_i64()
+    } else {
+        let f: i64 = -1i64
+        let i: u64 = 0u64
+        while i < mods.len() {
+            if mods[i].slot == slot {
+                f = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        f
+    }
+    if found < 0i64 {
         return marrow.ModInfo {
             slot: slot,
             caps_mask: 0u64,
@@ -10311,7 +10340,7 @@ pub fn build_mod_info(mods: [ModMeta], slot: u32) -> marrow.ModInfo {
             is_builtin: slot < BUILTIN_MOD_COUNT,
         }
     }
-    let m: ModMeta = clone_mod_meta(mods[idx])
+    let m: ModMeta = clone_mod_meta(mods[found.to_u64()])
     marrow.ModInfo {
         slot: m.slot,
         caps_mask: m.caps_mask,

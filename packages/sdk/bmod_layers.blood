@@ -1398,6 +1398,28 @@ priv fn bmod_call_read_i64_bytes(
     bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, fail_code, 0u64)
 }
 
+priv fn bmod_call_read_i64_req(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    req: [u8],
+    mut out: [u8],
+    max_bytes: u64,
+    oversize_limit: u64,
+) -> i64 needs { VtableInvoker } {
+    let need: u64 = 12u64 + max_bytes
+    if max_bytes <= 256u64 {
+        let resp: [u8; 268] = [0u8; 268]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else { return -1i64 }
+        return bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, oversize_limit)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    bmod_poison_read_i64_hdr(mut resp.view_of_mut())
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else { return -1i64 }
+    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, oversize_limit)
+}
+
 priv fn bmod_encode_str_only(s: str) -> Vec<u8> {
     let raw: [u8] = s
     let w: prim.ByteWriter = prim.ByteWriter.with_capacity(4u64 + raw.len())
@@ -1753,6 +1775,57 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
     }
     fn service_emit(topic_hash: u64, op: u16, payload: [u8], mut out: [u8]) -> i64 {
         bmod_call_service_io(ctx, OP_CORE_SERVICE_EMIT, topic_hash, op, payload, mut out)
+    }
+    fn mod_count() -> u32 {
+        bmod_call_u32(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_COUNT, "")
+    }
+    fn self_mod_slot() -> u32 {
+        bmod_call_u32(ctx, abi_vtable.SVC_CORE, OP_CORE_SELF_MOD_SLOT, "")
+    }
+    fn mod_catalog(mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return -1i64
+        }
+        let max_payload: u64 = 4_194_304u64
+        let max_bytes: u64 = if out.len() > max_payload { max_payload } else { out.len() }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, max_bytes.to_u32())
+        bmod_call_read_i64_req(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_CATALOG, req, mut out, max_bytes, max_payload)
+    }
+    fn mod_id(slot: u32, mut out: [u8]) -> i64 {
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_ID, slot.to_u64(), mut out, -1i64)
+    }
+    fn mod_name(slot: u32, mut out: [u8]) -> i64 {
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_NAME, slot.to_u64(), mut out, -1i64)
+    }
+    fn mod_name_for_namespace(ns: str, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || ns.len() == 0u64 || ns.len() > MAX_MOD_ID_ARG_BYTES {
+            return -1i64
+        }
+        let max_bytes: u64 = bmod_clamp_items(out.len(), 12u64, 1u64)
+        let nb: [u8] = ns
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + nb.len())
+        w.push_u32_le(max_bytes.to_u32())
+        w.push_u32_le(nb.len().to_u32())
+        w.push_bytes(nb)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_read_i64_req(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_NAME_FOR_NAMESPACE, req.view_of(), mut out, max_bytes, 0u64)
+    }
+    fn mod_update_info(mod_id: str, min_channel: u8, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) || mod_id.len() == 0u64 || mod_id.len() > MAX_MOD_ID_ARG_BYTES || min_channel > UPDATE_CHANNEL_RELEASE {
+            return -1i64
+        }
+        let max_bytes: u64 = if out.len() > 8192u64 { 8192u64 } else { out.len() }
+        let mb: [u8] = mod_id
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + mb.len())
+        w.push_u32_le(max_bytes.to_u32())
+        w.push_u8(min_channel)
+        w.push_u8(0u8)
+        w.push_u16_le(0u16)
+        w.push_u32_le(mb.len().to_u32())
+        w.push_bytes(mb)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_read_i64_req(ctx, abi_vtable.SVC_CORE, OP_CORE_MOD_UPDATE_INFO, req.view_of(), mut out, max_bytes, 0u64)
     }
 }
 
@@ -3322,6 +3395,132 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         let req: Vec<u8> = w.into_vec()
         bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_TEXT_EDIT_SET_SPANS, req.view_of())
+    }
+    fn open_local_screen_ex(screen_id: u16, flags: u32) -> bool {
+        if screen_id == 0u16 || (flags & (~SCREEN_FLAG_VALID_MASK)) != 0u32 {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, screen_id.to_u32())
+        wire.put_u32_le(mut req, 4u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_OPEN_LOCAL_SCREEN_EX, req)
+    }
+    fn screen_event() -> Option<ScreenLifecycleEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let out: [u8; 41] = [0u8; 41]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_SCREEN_EVENT, "", mut out) else {
+            return .None
+        }
+        if n < 41u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_screen_event(out[1u64..41u64])
+    }
+    fn replace_opening_screen(screen_id: u16, flags: u32) -> bool {
+        if screen_id == 0u16 || (flags & (~SCREEN_REPLACE_VALID_MASK)) != 0u32 {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, screen_id.to_u32())
+        wire.put_u32_le(mut req, 4u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_REPLACE_OPENING_SCREEN, req)
+    }
+    fn open_mod_config(mod_id: str) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || mod_id.len() == 0u64 || mod_id.len() > MAX_MOD_ID_ARG_BYTES {
+            return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+        }
+        let req: Vec<u8> = bmod_encode_str_only(mod_id)
+        let out: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_OPEN_MOD_CONFIG, req.view_of(), mut out) else {
+            return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+        }
+        if n != 4u64 {
+            return CONFIG_OPEN_DENIED_OR_DEPTH_LIMIT
+        }
+        wire.get_i32_le(out, 0u64)
+    }
+    fn last_config_open_status() -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return CONFIG_OPEN_NONE
+        }
+        let out: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_LAST_CONFIG_OPEN_STATUS, "", mut out) else {
+            return CONFIG_OPEN_NONE
+        }
+        if n != 4u64 {
+            return CONFIG_OPEN_NONE
+        }
+        wire.get_i32_le(out, 0u64)
+    }
+    fn is_screen_suspended() -> bool {
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_IS_SCREEN_SUSPENDED, "")
+    }
+    fn set_menu_button(spec: MenuButtonSpec) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || !is_valid_menu_button_spec(spec) {
+            return false
+        }
+        let req: Vec<u8> = encode_menu_button_spec(spec)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_MENU_BUTTON, req.view_of())
+    }
+    fn clear_menu_button(id_hash: u64) -> bool {
+        if id_hash == 0u64 {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, id_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_CLEAR_MENU_BUTTON, req)
+    }
+    fn poll_menu_action() -> Option<u32> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let out: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_POLL_MENU_ACTION, "", mut out) else {
+            return .None
+        }
+        if n < 5u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        .Some(wire.get_u32_le(out, 1u64))
+    }
+    fn set_title_version_suffix(suffix: str) -> bool {
+        if suffix.len() > MAX_TITLE_VERSION_SUFFIX_BYTES {
+            return false
+        }
+        bmod_call_bool_str(ctx, abi_vtable.SVC_UI, OP_UI_SET_TITLE_VERSION_SUFFIX, suffix)
+    }
+    fn confirm_open_url(url: str) -> bool {
+        if !is_valid_confirm_url(url) {
+            return false
+        }
+        bmod_call_bool_str(ctx, abi_vtable.SVC_UI, OP_UI_CONFIRM_OPEN_URL, url)
+    }
+    fn open_known_folder(kind: u8) -> bool {
+        if kind >= KNOWN_FOLDER_COUNT {
+            return false
+        }
+        let req: [u8; 1] = [kind]
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_OPEN_KNOWN_FOLDER, req)
+    }
+    fn open_vanilla_screen(kind: u8) -> bool {
+        if kind >= VANILLA_SCREEN_COUNT {
+            return false
+        }
+        let req: [u8; 1] = [kind]
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_OPEN_VANILLA_SCREEN, req)
+    }
+    fn set_accept_mod_drop(enabled: bool) -> bool {
+        let req: [u8; 1] = [if enabled { 1u8 } else { 0u8 }]
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_ACCEPT_MOD_DROP, req)
+    }
+    fn request_cursor(kind: u8) {
+        if kind >= CURSOR_COUNT {
+            return
+        }
+        let req: [u8; 1] = [kind]
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_REQUEST_CURSOR, req)
     }
     fn player_tab_entry(index: u32, mut text: [u8]) -> Option<(u32, i32, u64, u64)> {
         if !bmod_can_call(ctx, abi_vtable.SVC_UI) {

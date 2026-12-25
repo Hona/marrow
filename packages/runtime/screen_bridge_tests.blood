@@ -1,0 +1,145 @@
+namespace runtime
+
+test "screen_bridge build_mod_info matches m.slot and live catalog merges MCAT with caps_mask and providers" {
+    let mods: Vec<ModMeta> = Vec.new<ModMeta>()
+    mods.push(ModMeta {
+        slot: 5u32,
+        id: "alpha",
+        caps_mask: manifest.CAP_HUD | manifest.CAP_INPUT,
+        hooks_mask: wire.HOOK_SCREEN_LIFECYCLE,
+        traps: 1u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 42u32,
+        granted_svc_mask: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_INPUT,
+        has_manifest_caps: true,
+        version: "1.0.0",
+        trap_reason: "minor",
+    })
+    assert !build_mod_info(mods.view_of(), 0u32).enabled
+    let info5: marrow.ModInfo = build_mod_info(mods.view_of(), 5u32)
+    assert info5.slot == 5u32 && info5.enabled && info5.caps_mask == (manifest.CAP_HUD | manifest.CAP_INPUT)
+
+    let b: HostBridge = HostBridge.new()
+    b.mods = move mods
+    b.mods.push(ModMeta {
+        slot: 6u32,
+        id: "beta",
+        caps_mask: manifest.CAP_SAVE,
+        hooks_mask: 0u64,
+        traps: 3u32,
+        enabled: true,
+        quarantined: true,
+        last_us: 9u32,
+        has_manifest_caps: true,
+        version: "0.2.0",
+        trap_reason: "boom",
+    })
+    let ra: manifest.CatalogRecord = manifest.catalog_record_minimal("alpha", "Alpha Mod", "1.0.0")
+    ra.flags = ra.flags | manifest.CATALOG_FLAG_HAS_CONFIG
+    ra.namespaces.push("alpha_ns")
+    let rb: manifest.CatalogRecord = manifest.catalog_record_minimal("beta", "Beta Mod", "0.2.0")
+    let rl: manifest.CatalogRecord = manifest.catalog_record_minimal("libx", "Lib X", "0.1.0")
+    rl.kind = manifest.PkgKind.Library
+    b.screen_meta.mcat.records.push(move ra)
+    b.screen_meta.mcat.records.push(move rb)
+    b.screen_meta.mcat.records.push(move rl)
+    b.screen_meta.mcat.config_providers.push(manifest.CatalogConfigProvider {
+        provider_id: "alpha",
+        target_id: "libx",
+    })
+
+    let live: Vec<manifest.CatalogRecord> = rt_build_live_catalog_records(b)
+    assert live.len() == 3u64
+    assert live[0u64].slot == 5u32 && live[0u64].caps_mask == (manifest.CAP_HUD | manifest.CAP_INPUT)
+    assert (live[1u64].flags & manifest.CATALOG_FLAG_QUARANTINED) != 0u32
+    assert (live[1u64].flags & manifest.CATALOG_FLAG_ENABLED) == 0u32
+    assert live[1u64].trap_reason == "boom"
+    assert live[2u64].slot == manifest.CATALOG_NO_SLOT
+    assert live[2u64].config_provider_id == "alpha"
+    assert (live[2u64].flags & manifest.CATALOG_FLAG_HAS_CONFIG) != 0u32
+
+    provide { sys.SysC } {
+        assert rt_resolve_open_mod_config(mut b, 5u32, "missing") == marrow.CONFIG_OPEN_UNKNOWN_MOD
+        assert rt_resolve_open_mod_config(mut b, 5u32, "beta") == marrow.CONFIG_OPEN_NO_CONFIG_SCREEN
+        assert rt_resolve_open_mod_config(mut b, 5u32, "libx") == marrow.CONFIG_OPEN_OK
+    }
+    assert b.screen_meta.last_config_open_status == marrow.CONFIG_OPEN_PENDING
+    assert b.screen_meta.pending_open_config is .Some(_)
+
+    // MUP1 decode + fail-closed validation.
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(96u64)
+    w.push_u32_le(MUP1_MAGIC)
+    w.push_u16_le(MUP1_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(1u32)
+    w.push_u8(1u8)
+    w.push_u8(marrow.UPDATE_CHANNEL_RELEASE)
+    w.push_u16_le(0u16)
+    let id_b: [u8] = "alpha"
+    w.push_u32_le(id_b.len().to_u32()); w.push_bytes(id_b)
+    let v_b: [u8] = "1.1.0"
+    w.push_u32_le(v_b.len().to_u32()); w.push_bytes(v_b)
+    let s_b: [u8] = "Marrow Registry"
+    w.push_u32_le(s_b.len().to_u32()); w.push_bytes(s_b)
+    let u_b: [u8] = "https://marrowmc.com/mods/alpha"
+    w.push_u32_le(u_b.len().to_u32()); w.push_bytes(u_b)
+    let mup: Vec<u8> = w.into_vec()
+    assert rt_apply_mup1_bytes(mut b.screen_meta, mup.view_of())
+    assert b.screen_meta.updates.len() == 1u64
+    let bad_mup: Vec<u8> = mup.clone()
+    bad_mup[0u64] = 0u8
+    assert !rt_apply_mup1_bytes(mut b.screen_meta, bad_mup.view_of())
+
+    // Slot cleanup removes retained menu buttons & title suffix and queues MSA1_CLEAR_SLOT_MENU.
+    b.screen_meta.menu_buttons.push(RetainedMenuButton {
+        owner_slot: 5u32,
+        spec: marrow.MenuButtonSpec {
+            id_hash: 123u64,
+            target: marrow.MENU_TARGET_TITLE,
+            placement: marrow.MENU_PLACE_ICON_ROW,
+            open_screen_id: 10u16,
+            label: "Mods",
+        },
+    })
+    b.screen_meta.title_suffix_owner = 5u32
+    b.screen_meta.title_suffix = " (3 Mods)"
+    rt_screen_meta_clear_slot(mut b, 5u32)
+    assert b.screen_meta.menu_buttons.is_empty()
+    assert b.screen_meta.title_suffix == ""
+    assert b.screen_meta.pending_actions.len() == 1u64
+    assert wire.get_u16_le(b.screen_meta.pending_actions[0u64].view_of(), 6u64) == MSA1_CLEAR_SLOT_MENU
+}
+
+test "screen_bridge local screen stack pushes during OPEN_CONFIG, pops on close, and enforces depth 8" {
+    provide { sys.SysC, RtC } {
+        let b: HostBridge = HostBridge.new()
+        assert rtw_open_local_screen_ex(mut b, 1u32, 100u16, marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG)
+        assert b.active_screen_id == 100u32 && b.screen_meta.active_screen_owner == 1u32
+        assert !rtw_open_local_screen_ex(mut b, 2u32, 101u16, 0u32)
+        let d: u32 = 0u32
+        while d < 8u32 {
+            b.screen_meta.in_open_config = true
+            b.screen_meta.open_config_opened = false
+            assert rtw_open_local_screen_ex(mut b, 2u32 + d, (101u32 + d).to_u16(), 0u32)
+            assert !rtw_open_local_screen_ex(mut b, 2u32 + d, 200u16, 0u32)
+            b.screen_meta.in_open_config = false
+            d += 1u32
+        }
+        assert b.screen_meta.stack.len() == 8u64
+        b.screen_meta.in_open_config = true
+        b.screen_meta.open_config_opened = false
+        assert !rtw_open_local_screen_ex(mut b, 20u32, 250u16, 0u32)
+        b.screen_meta.in_open_config = false
+
+        let p: u32 = 0u32
+        while p < 8u32 {
+            assert rtw_close_local_screen(mut b)
+            assert b.marrow_screen_open
+            p += 1u32
+        }
+        assert b.active_screen_id == 100u32 && b.screen_meta.active_screen_owner == 1u32
+        assert rtw_close_local_screen(mut b)
+        assert !b.marrow_screen_open && b.active_screen_id == 0u32
+    }
+}

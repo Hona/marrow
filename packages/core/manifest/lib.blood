@@ -33,6 +33,40 @@ pub enum PkgKind {
     Pack
 }
 
+/// Optional labeled external link declared in a `marrow.blood` manifest.
+pub struct ModLinkSpec {
+    /// Translation key or display label (for example `"modmenu.discord"`).
+    pub key: str
+    /// Target URL string.
+    pub url: str
+}
+
+/// Optional contributor or credit entry declared in a `marrow.blood` manifest.
+pub struct CreditSpec {
+    /// Person or group display name.
+    pub name: str
+    /// Role heading (defaults to `"Contributor"` when omitted).
+    pub role: str = "Contributor"
+    /// Optional contact email.
+    pub email: str = ""
+    /// Optional homepage URL.
+    pub homepage: str = ""
+}
+
+/// Optional virtual parent metadata declared via `parent: Parent { ... }` in `marrow.blood`.
+pub struct ParentMeta {
+    /// Virtual parent package identifier.
+    pub id: str
+    /// Human-readable parent display name (defaults to `id` when omitted).
+    pub name: str = ""
+    /// Optional short description.
+    pub description: str = ""
+    /// Optional VFS icon path.
+    pub icon: str = ""
+    /// Optional badge names (`"library"`, `"deprecated"`, `"modpack"`).
+    pub badges: Vec<str> = []
+}
+
 /// Parsed representation of a `marrow.blood` mod manifest.
 pub struct ModManifest {
     /// Unique mod identifier.
@@ -87,6 +121,32 @@ pub struct ModManifest {
     pub has_services: bool = false
     /// Optional Marrow SDK SemVer requirement (for example `"^0.3.1"`; empty skips check during `0.3.x`).
     pub sdk: str = ""
+    /// Optional short human-readable description shown in mod browsers.
+    pub description: str = ""
+    /// Optional VFS PNG icon path (for example `"assets/mymod/icon.png"`).
+    pub icon: str = ""
+    /// Optional project homepage URL.
+    pub homepage: str = ""
+    /// Optional issue tracker URL.
+    pub issues: str = ""
+    /// Optional parent mod ID (populated for both `parent: "id"` and `parent: Parent { ... }`).
+    pub parent: str = ""
+    /// Optional virtual parent metadata when `parent: Parent { ... }` is declared.
+    pub parent_meta: Option<ParentMeta> = .None
+    /// Optional metadata badges (`"library"`, `"deprecated"`, `"modpack"`).
+    pub badges: Vec<str> = []
+    /// Optional custom labeled links (`Link { key, url }` or `("key", "url")`).
+    pub links: Vec<ModLinkSpec> = []
+    /// Optional contributor credits (bare `"Name"` or `Credit { name, role, email, homepage }`).
+    pub contributors: Vec<CreditSpec> = []
+    /// Whether this package opts into host-mediated update-info lookups (defaults to `true`).
+    pub update_checker: bool = true
+    /// `true` when this mod opens its own config screen on `HOOK_SCREEN_LIFECYCLE` (`SCREEN_EVENT_OPEN_CONFIG`).
+    pub has_config_screen: bool = false
+    /// Other mod IDs whose config screens this mod provides on `SCREEN_EVENT_OPEN_CONFIG`.
+    pub provides_config_for: Vec<str> = []
+    /// Owned resource namespaces (auto-populated from `assets/<ns>/` and `MCNT` when omitted).
+    pub namespaces: Vec<str> = []
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -266,6 +326,33 @@ pub fn clone_dep(dep: DepSpec) -> DepSpec {
 
 /// Produces a deep copy of a `ModManifest`.
 pub fn clone_manifest(m: ModManifest) -> ModManifest {
+    let links: Vec<ModLinkSpec> = Vec.with_capacity<ModLinkSpec>(m.links.len())
+    let li: u64 = 0u64
+    while li < m.links.len() {
+        links.push(ModLinkSpec { key: m.links[li].key.clone(), url: m.links[li].url.clone() })
+        li += 1u64
+    }
+    let contributors: Vec<CreditSpec> = Vec.with_capacity<CreditSpec>(m.contributors.len())
+    let ci: u64 = 0u64
+    while ci < m.contributors.len() {
+        contributors.push(CreditSpec {
+            name: m.contributors[ci].name.clone(),
+            role: m.contributors[ci].role.clone(),
+            email: m.contributors[ci].email.clone(),
+            homepage: m.contributors[ci].homepage.clone(),
+        })
+        ci += 1u64
+    }
+    let parent_meta: Option<ParentMeta> = match m.parent_meta {
+        .None => .None,
+        .Some(pm) => .Some(ParentMeta {
+            id: pm.id.clone(),
+            name: pm.name.clone(),
+            description: pm.description.clone(),
+            icon: pm.icon.clone(),
+            badges: clone_str_vec(pm.badges),
+        }),
+    }
     ModManifest {
         id: m.id.clone()
         name: m.name.clone()
@@ -291,6 +378,19 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         terrain_preview: m.terrain_preview
         has_services: m.has_services
         sdk: m.sdk.clone()
+        description: m.description.clone()
+        icon: m.icon.clone()
+        homepage: m.homepage.clone()
+        issues: m.issues.clone()
+        parent: m.parent.clone()
+        parent_meta: move parent_meta
+        badges: clone_str_vec(m.badges)
+        links: move links
+        contributors: move contributors
+        update_checker: m.update_checker
+        has_config_screen: m.has_config_screen
+        provides_config_for: clone_str_vec(m.provides_config_for)
+        namespaces: clone_str_vec(m.namespaces)
     }
 }
 

@@ -1,0 +1,151 @@
+namespace marrow
+
+test "screens URL validator enforces strict scheme and rejects userinfo, whitespace, and backslashes" {
+    assert is_valid_confirm_url("https://marrowmc.com")
+    assert is_valid_confirm_url("HTTPS://github.com/MarrowMC/marrow/issues?q=1#top")
+    assert is_valid_confirm_url("http://example.com:8080/path/@ok-in-path")
+    assert is_valid_confirm_url("mailto:dev@example.com")
+    assert is_valid_confirm_url("mailto:dev@example.com?subject=hi")
+
+    assert !is_valid_confirm_url("")
+    assert !is_valid_confirm_url("file:///etc/passwd")
+    assert !is_valid_confirm_url("javascript:alert(1)")
+    assert !is_valid_confirm_url("https://user:pass@example.com/")
+    assert !is_valid_confirm_url("https://user@example.com")
+    assert !is_valid_confirm_url("https://example.com/a b")
+    assert !is_valid_confirm_url("https://example.com/a\\b")
+    assert !is_valid_confirm_url("https://example.com/a\nb")
+    assert !is_valid_confirm_url("https://")
+    assert !is_valid_confirm_url("mailto:not-an-email")
+    assert !is_valid_confirm_url("mailto://user@example.com")
+    assert !is_valid_confirm_url("mailto:a@b@c.com")
+}
+
+test "screens codecs round-trip ScreenLifecycleEvent, MenuButtonSpec, and ModUpdateInfo" {
+    let ev: ScreenLifecycleEvent = ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_PRE,
+        screen_kind: SCREEN_KIND_KEY_BINDS,
+        flags: SCREEN_EV_HAS_PARENT | SCREEN_EV_EXACT_CLASS,
+        width: 427u16,
+        height: 240u16,
+        class_hash: 0x1122_3344_5566_7788u64,
+        parent_class_hash: 0xAABB_CCDD_EEFF_0011u64,
+        target_mod_hash: 0u64,
+    }
+    let buf: [u8; 40] = [0u8; 40]
+    assert encode_screen_event(mut buf, ev)
+    assert decode_screen_event(buf) == .Some(ev)
+    assert decode_screen_event(buf[0u64..39u64]) is .None
+    let bad: [u8; 40] = buf
+    wire.put_u32_le(mut bad, 0u64, 99u32)
+    assert decode_screen_event(bad) is .None
+
+    let spec: MenuButtonSpec = MenuButtonSpec {
+        id_hash: prim.id_hash_full("modmenu:mods"),
+        target: MENU_TARGET_TITLE,
+        placement: MENU_PLACE_SPLIT_RIGHT_OF_KEY,
+        show_badge: true,
+        open_screen_id: 42u16,
+        action_id: 7u32,
+        anchor_key: "menu.online",
+        label: "Mods (3)",
+        tooltip: "Open mod menu",
+        sprite_enabled: "modmenu:mods/enabled",
+        sprite_disabled: "modmenu:mods/disabled",
+        sprite_focused: "modmenu:mods/focused",
+    }
+    assert is_valid_menu_button_spec(spec)
+    let raw_spec: Vec<u8> = encode_menu_button_spec(spec)
+    let .Some(dec_spec) = decode_menu_button_spec(raw_spec.view_of()) else { assert false; return }
+    assert dec_spec.id_hash == spec.id_hash && dec_spec.show_badge && dec_spec.open_screen_id == 42u16
+    assert dec_spec.label == "Mods (3)" && dec_spec.anchor_key == "menu.online"
+
+    let bad_spec: MenuButtonSpec = clone_menu_button_spec(spec)
+    bad_spec.target = MENU_TARGET_PAUSE
+    assert !is_valid_menu_button_spec(bad_spec)
+
+    let upd: ModUpdateInfo = ModUpdateInfo {
+        available: true,
+        channel: UPDATE_CHANNEL_RELEASE,
+        version: "1.4.0",
+        source_name: "Marrow Registry",
+        download_url: "https://marrowmc.com/mods/demo",
+    }
+    let raw_upd: Vec<u8> = encode_mod_update_info(upd)
+    let .Some(dec_upd) = decode_mod_update_info(raw_upd.view_of()) else { assert false; return }
+    assert dec_upd.available && dec_upd.channel == UPDATE_CHANNEL_RELEASE && dec_upd.version == "1.4.0"
+}
+
+test "SimHost covers mod metadata, screen lifecycle, screen stack, host actions, and focus parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.screen_meta.self_slot = 2u32
+        let _ = st.screen_meta.mod_ids.insert(0u32, "tomsstorage")
+        let _ = st.screen_meta.mod_names.insert(0u32, "Tom's Simple Storage")
+        let _ = st.screen_meta.namespace_names.insert("toms_storage", "Tom's Simple Storage")
+        st.screen_meta.mod_catalog_bytes = [0x4Du8, 0x4Du8, 0x45u8, 0x54u8]
+        let _ = st.screen_meta.mod_updates.insert("tomsstorage", ModUpdateInfo {
+            available: true,
+            channel: UPDATE_CHANNEL_BETA,
+            version: "2.0.0-beta.1",
+            source_name: "Marrow Registry",
+            download_url: "https://marrowmc.com/mods/tomsstorage",
+        })
+        let _ = st.screen_meta.config_open_results.insert("appleskin", CONFIG_OPEN_OK)
+        st.screen_meta.owner_mod = "modmenu"
+        st.gui_screen_open = true
+        st.screen_meta.vanilla_parent_screen = SCREEN_KIND_TITLE
+    })
+    provide { SimHost(s) } {
+        assert Core.self_mod_slot() == 2u32
+        assert Core.mod_count() == 1u32
+        let empty: [u8; 0] = []
+        assert Core.mod_catalog(mut empty) == 4i64
+        let buf: [u8; 64] = [0u8; 64]
+        assert Core.mod_name_for_namespace("minecraft", mut buf) == 9i64
+        assert Core.mod_name_for_namespace("toms_storage", mut buf) == 20i64
+        assert Core.mod_name_for_namespace("missing", mut buf) == -1i64
+        assert Core.mod_id(0u32, mut buf) == 11i64
+        assert Core.mod_name(0u32, mut buf) == 20i64
+        assert Core.mod_update_info("tomsstorage", UPDATE_CHANNEL_RELEASE, mut buf) == -1i64
+        assert Core.mod_update_info("tomsstorage", UPDATE_CHANNEL_BETA, mut empty) > 16i64
+
+        // Cannot open over TitleScreen without ALLOW_OVER_MENU.
+        assert !Ui.open_local_screen_ex(10u16, 0u32)
+        assert Ui.open_local_screen_ex(10u16, SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_MENU_BG)
+        assert Ui.gui_screen_id() == 10u32
+        assert Ui.confirm_open_url("https://marrowmc.com")
+        assert !Ui.confirm_open_url("file:///tmp/x")
+        assert Ui.open_known_folder(KNOWN_FOLDER_MODS)
+        assert !Ui.open_known_folder(99u8)
+        assert Ui.set_accept_mod_drop(true)
+        Ui.request_cursor(CURSOR_POINTING_HAND)
+        assert Ui.open_mod_config("appleskin") == CONFIG_OPEN_OK
+        assert Ui.last_config_open_status() == CONFIG_OPEN_OK
+        assert Ui.open_mod_config("minecraft") == CONFIG_OPEN_OK
+        assert Ui.is_screen_suspended()
+
+        // Qualified focus hash matches in SimHost when owner_mod is set.
+        Ui.set_focus(prim.id_hash_full("mod:modmenu/search"))
+        let r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 80.0f32, h: 16.0f32 }
+        let ir: InputResult = Ui.text_edit("search", "", "", 64u32, r, 0u8)
+        assert ir.focused
+    }
+    sim_set_screen_event(s, .Some(ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: SCREEN_KIND_MARROW,
+        flags: 0u32,
+        width: 0u16,
+        height: 0u16,
+        class_hash: 0u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("appleskin"),
+    }))
+    provide { SimHost(s) } {
+        assert Ui.open_local_screen(20u16)
+        assert Ui.gui_screen_id() == 20u32
+        assert Ui.close_local_screen()
+        assert Ui.gui_screen_id() == 10u32
+    }
+    sim_close(move s)
+}
