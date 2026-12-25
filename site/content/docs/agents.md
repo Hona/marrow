@@ -38,7 +38,7 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 | interact \<x> \<y> \<z> \[face\] | Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down\|up\|north\|south\|west\|east` or `0..5`. |
 | wait --frames \<n> | Pauses wall time and advances an exact number of rendered frames (`POST /wait`). |
 | shot -o \<file.png> | Captures a PNG (`--stage final\|world\|ui`, optional `--region x,y,w,h`). |
-| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`, each with `seq`, `level`, `mod_id`, `msg`, `trap_msg`, and `quarantined`). |
+| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`, optional `--mod <id>` and `--all` to include `runtime` `slow_frame` entries; each entry has `seq`, `level`, `mod_id`, `msg`, `trap_msg`, and `quarantined`). |
 | POST /act (JSON) | Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more. |
 | GET /events | Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP. |
 | POST /record/start\|stop | Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`). |
@@ -71,7 +71,7 @@ For CI and headless recording workflows, validate specs with `marrow e2e --valid
 
 ## Connect an MCP client {#mcp}
 
-Run `marrow mcp` over stdio JSON-RPC 2.0 so coding agents can inspect the semantic UI tree, click widgets, step frames, read logs, and capture screenshots without scraping pixels.
+Run `marrow mcp` over stdio JSON-RPC 2.0 so coding agents can inspect the semantic UI tree, click widgets, step frames, read logs (`mc_logs` accepts optional `since`, `mod`, and `all`, defaulting to `all: false` to hide `runtime` `slow_frame` entries), and capture screenshots without scraping pixels.
 
 ```json title=mcp.json
 {

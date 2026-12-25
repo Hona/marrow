@@ -446,6 +446,61 @@ pub fn is_valid_drive_verb(verb: str) -> bool {
         || verb == "interact"
 }
 
+priv const LOGS_MOD_FILTER_MAX_BYTES: u64 = 128u64
+
+priv fn validate_logs_mod_filter(mod_filter: str) -> Result<(), str> {
+    let raw: [u8] = mod_filter
+    let n: u64 = raw.len()
+    if n > LOGS_MOD_FILTER_MAX_BYTES {
+        return .Err("mod filter exceeds ${LOGS_MOD_FILTER_MAX_BYTES} bytes (${n} bytes)")
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        return .Err("mod filter must be valid UTF-8")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 {
+            return .Err("mod filter must not contain control characters")
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return .Err("mod filter must not contain control characters")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn build_logs_query_path(since_raw: str, mod_filter: str, show_all: bool) -> Result<str, str> {
+    match validate_logs_mod_filter(mod_filter) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    pb.push_str("/logs")
+    let has_q: bool = false
+    if since_raw.len() > 0u64 {
+        pb.push_str("?since=")
+        pb.push_str(url_encode_query(since_raw))
+        has_q = true
+    }
+    if mod_filter.len() > 0u64 {
+        pb.push_byte(if has_q { '&' } else { '?' })
+        pb.push_str("mod=")
+        pb.push_str(url_encode_query(mod_filter))
+        has_q = true
+    }
+    if !show_all {
+        pb.push_byte(if has_q { '&' } else { '?' })
+        pb.push_str("hide_slow_frame=1")
+    }
+    let out: str = bytes_to_str_lossy(pb)
+    if !is_valid_http_target(out) {
+        return .Err("logs query target is invalid or exceeds maximum length")
+    }
+    .Ok(move out)
+}
+
 /// Parses `marrow drive <verb> ...` arguments into a validated `DrivePlan`.
 pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, str> {
     if args.len() < 2u64 {
@@ -558,31 +613,16 @@ pub fn parse_drive_args(args: Vec<str>, default_gdir: str) -> Result<DrivePlan, 
             if pos.len() > 0u64 {
                 return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
             }
-            eff_since = url_encode_query(since)
+            eff_since = since.clone()
         } else if pos.len() == 1u64 && is_all_digits(pos[0u64]) {
             eff_since = pos[0u64].clone()
         } else if pos.len() > 0u64 {
             return .Err("unexpected argument '${pos[0u64]}' for 'marrow drive logs'")
         }
-        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
-        pb.push_str("/logs")
-        let has_q: bool = false
-        if eff_since.len() > 0u64 {
-            pb.push_str("?since=")
-            pb.push_str(eff_since)
-            has_q = true
+        path = match build_logs_query_path(eff_since, mod_filter, show_all_logs) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
         }
-        if mod_filter.len() > 0u64 {
-            pb.push_byte(if has_q { '&' } else { '?' })
-            pb.push_str("mod=")
-            pb.push_str(url_encode_query(mod_filter))
-            has_q = true
-        }
-        if !show_all_logs {
-            pb.push_byte(if has_q { '&' } else { '?' })
-            pb.push_str("hide_slow_frame=1")
-        }
-        path = bytes_to_str_lossy(pb)
     } else if sub == "act" {
         method = "POST"
         path = "/act"
@@ -4442,7 +4482,7 @@ priv fn mcp_tools_list_json() -> str {
     b.push_str("{\"name\":\"mc_act\",\"description\":\"Send a virtual input, UI, command, or mod_reload action without stealing focus (POST /act).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"},\"checked\":{\"type\":\"boolean\"},\"slot\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"},\"yaw\":{\"type\":\"number\"},\"pitch\":{\"type\":\"number\"},\"face\":{\"type\":[\"string\",\"integer\"],\"description\":\"Block face (down|up|north|south|west|east or 0..5)\"},\"button\":{\"type\":\"integer\",\"minimum\":0},\"action\":{\"type\":\"string\",\"description\":\"Press or slot action (tap, down, up, pickup_all, ...)\"},\"target\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Target [x,y,z] coordinates\"}},\"required\":[\"type\"]}},")
     b.push_str("{\"name\":\"mc_wait\",\"description\":\"Advance deterministic frames or wait for a predicate (POST /wait).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\",\"minimum\":0},\"tree_has\":{\"type\":\"string\"},\"state_eq\":{\"type\":\"object\"},\"idle\":{\"type\":\"boolean\"},\"splash_done\":{\"type\":\"boolean\"},\"job_done\":{\"type\":\"integer\",\"minimum\":1},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}}}},")
     b.push_str("{\"name\":\"mc_bench\",\"description\":\"Read live frame-time and per-mod telemetry (GET /bench).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-    b.push_str("{\"name\":\"mc_logs\",\"description\":\"Read host and mod log ring entries (GET /logs).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0}}}},")
+    b.push_str("{\"name\":\"mc_logs\",\"description\":\"Read host and mod log ring entries (GET /logs). Hides runtime slow_frame entries unless all is true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0},\"mod\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Optional mod id filter (for example a mod id, runtime, or agent).\"},\"all\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Include runtime slow_frame entries (default false).\"}}}},")
     b.push_str("{\"name\":\"mc_screenshot\",\"description\":\"Capture a PNG framebuffer screenshot without stealing focus (GET /screenshot).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"stage\":{\"type\":\"string\",\"enum\":[\"final\",\"world\",\"ui\"]},\"region\":{\"type\":\"string\",\"description\":\"Optional x,y,w,h crop region\"}}}}")
     b.push_str("]}")
     bytes_to_str_lossy(b)
@@ -4536,6 +4576,42 @@ pub fn mcp_handle_protocol(line: str) -> Option<Option<str>> {
     .Some(.Some(http.format_rpc_error(req.id, http.RPC_ERR_METHOD_NOT_FOUND, "Method not found: ${req.method}", "")))
 }
 
+priv fn mcp_build_logs_path(args_raw: str) -> Result<str, str> {
+    let args_bytes: [u8] = args_raw
+    let ac: std.json.Cursor = std.json.Cursor.new(args_bytes)
+    let since_str: str = match (try { ac.get_field("since")? } catch { std.json.Bad { .. } => return .Err("Invalid params.arguments.since: malformed JSON") }) {
+        .None => "",
+        .Some(sc) => {
+            let sv: u64 = try {
+                sc.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Err("Invalid params.arguments.since: expected non-negative integer"),
+            }
+            "${sv}"
+        },
+    }
+    let mod_str: str = match (try { ac.get_field("mod")? } catch { std.json.Bad { .. } => return .Err("Invalid params.arguments.mod: malformed JSON") }) {
+        .None => "",
+        .Some(mc) => try {
+            mc.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("Invalid params.arguments.mod: expected string"),
+        },
+    }
+    let show_all: bool = match (try { ac.get_field("all")? } catch { std.json.Bad { .. } => return .Err("Invalid params.arguments.all: malformed JSON") }) {
+        .None => false,
+        .Some(bc) => try {
+            bc.as_bool()?
+        } catch {
+            std.json.Bad { .. } => return .Err("Invalid params.arguments.all: expected boolean"),
+        },
+    }
+    match build_logs_query_path(since_str, mod_str, show_all) {
+        .Ok { value } => .Ok(move value),
+        .Err { error } => .Err("Invalid params.arguments.mod: ${error}"),
+    }
+}
+
 priv fn mcp_handle_tool_call(line: str, game_dir: str) -> str needs { std.sys.Fs, sys.SysC } {
     let bytes: [u8] = line.trim()
     let req: http.RpcRequest = match http.parse_rpc_request(bytes) {
@@ -4591,14 +4667,9 @@ priv fn mcp_handle_tool_call(line: str, game_dir: str) -> str needs { std.sys.Fs
         timeout_ms = wait_socket_ms(eb_json_field_u64(args_raw, "timeout_ms") ?? 0u64)
         body = args_raw.clone()
     } else if tname == "mc_logs" {
-        let since_opt: Option<u64> = try {
-            .Some(ac.field("since")?.as_u64()?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
-        path = match since_opt {
-            .Some(sv) => "/logs?since=${sv}",
-            .None => "/logs",
+        path = match mcp_build_logs_path(args_raw) {
+            .Ok { value } => move value,
+            .Err { error } => return http.format_rpc_error(req.id, http.RPC_ERR_INVALID_PARAMS, error, ""),
         }
     } else if tname == "mc_screenshot" {
         is_img = true
@@ -6317,6 +6388,128 @@ test "cli_issue_65_drive_mcp_and_dev_ergonomics" {
         assert install_capture_take(out_cap).contains("\"ok\":false")
         assert cmd_dev(["dev", "--db", "--json"]) == 2u8
         assert install_capture_take(out_cap).contains("\"ok\":false")
+    }
+}
+
+test "cli_issue_596_mcp_logs_mod_and_all_filters" {
+    // Schema exposes since, mod (bounded string), and all (boolean, default false).
+    let tools_json: str = mcp_tools_list_json()
+    assert_valid_json_str(tools_json)
+    assert tools_json.contains("\"name\":\"mc_logs\"")
+    assert tools_json.contains("\"mod\":{\"type\":\"string\",\"maxLength\":128")
+    assert tools_json.contains("\"all\":{\"type\":\"boolean\",\"default\":false")
+
+    // Default matches `marrow drive logs` (hide_slow_frame=1); all: false and all: true toggle it.
+    match mcp_build_logs_path("{}") {
+        .Ok { value } => assert value == "/logs?hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"all\":false}") {
+        .Ok { value } => assert value == "/logs?hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"all\":true}") {
+        .Ok { value } => assert value == "/logs",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"since\":0}") {
+        .Ok { value } => assert value == "/logs?since=0&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"mod\":\"synapse\"}") {
+        .Ok { value } => assert value == "/logs?mod=synapse&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"mod\":\"\"}") {
+        .Ok { value } => assert value == "/logs?hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"since\":12,\"mod\":\"synapse\",\"all\":false}") {
+        .Ok { value } => assert value == "/logs?since=12&mod=synapse&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"since\":12,\"mod\":\"synapse\",\"all\":true}") {
+        .Ok { value } => assert value == "/logs?since=12&mod=synapse",
+        .Err { .. } => assert false,
+    }
+
+    // URL-encoding prevents query-parameter, fragment, and request-line injection in mod.
+    match mcp_build_logs_path("{\"mod\":\"demo&hide_slow_frame=0\"}") {
+        .Ok { value } => {
+            assert value == "/logs?mod=demo%26hide_slow_frame%3d0&hide_slow_frame=1"
+            assert is_valid_http_target(value)
+        },
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"mod\":\"a b+c#frag?x=1%20/:\"}") {
+        .Ok { value } => {
+            assert value == "/logs?mod=a%20b%2bc%23frag%3fx%3d1%2520%2f%3a&hide_slow_frame=1"
+            assert is_valid_http_target(value)
+        },
+        .Err { .. } => assert false,
+    }
+    match mcp_build_logs_path("{\"mod\":\"demo HTTP/1.1\",\"all\":true}") {
+        .Ok { value } => {
+            assert value == "/logs?mod=demo%20HTTP%2f1.1"
+            assert is_valid_http_target(value)
+        },
+        .Err { .. } => assert false,
+    }
+    // Shared helper keeps `marrow drive logs` URL-encoding and bounds identical.
+    match parse_drive_args(["drive", "logs", "--mod", "demo&hide_slow_frame=0"], ".") {
+        .Ok { value } => assert value.path == "/logs?mod=demo%26hide_slow_frame%3d0&hide_slow_frame=1",
+        .Err { .. } => assert false,
+    }
+
+    // Length boundary: 128 bytes accepted, 129 bytes rejected (both MCP and drive).
+    let ok_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LOGS_MOD_FILTER_MAX_BYTES)
+    let i: u64 = 0u64
+    while i < LOGS_MOD_FILTER_MAX_BYTES {
+        ok_b.push_byte('m')
+        i += 1u64
+    }
+    let ok_mod: str = bytes_to_str_lossy(ok_b)
+    let too_long_mod: str = "${ok_mod}x"
+    assert mcp_build_logs_path("{\"mod\":\"${ok_mod}\"}") is .Ok
+    assert mcp_build_logs_path("{\"mod\":\"${too_long_mod}\"}") is .Err
+    assert parse_drive_args(["drive", "logs", "--mod", ok_mod], ".") is .Ok
+    assert parse_drive_args(["drive", "logs", "--mod", too_long_mod.clone()], ".") is .Err
+
+    // Control characters (CRLF, NUL, DEL, C1) and wrong JSON types are rejected.
+    assert mcp_build_logs_path("{\"mod\":\"demo\\r\\nX-Bad: 1\"}") is .Err
+    assert mcp_build_logs_path("{\"mod\":\"demo\\n\"}") is .Err
+    assert mcp_build_logs_path("{\"mod\":\"demo\\u0000\"}") is .Err
+    assert mcp_build_logs_path("{\"mod\":\"demo\\u007f\"}") is .Err
+    assert mcp_build_logs_path("{\"mod\":\"demo\\u0085\"}") is .Err
+    assert mcp_build_logs_path("{\"mod\":42}") is .Err
+    assert mcp_build_logs_path("{\"mod\":null}") is .Err
+    assert mcp_build_logs_path("{\"all\":\"true\"}") is .Err
+    assert mcp_build_logs_path("{\"all\":1}") is .Err
+    assert mcp_build_logs_path("{\"all\":null}") is .Err
+    assert mcp_build_logs_path("{\"since\":-1}") is .Err
+    assert mcp_build_logs_path("{\"since\":\"5\"}") is .Err
+    assert parse_drive_args(["drive", "logs", "--mod", "demo\r\nX-Bad: 1"], ".") is .Err
+
+    // mcp_handle_tool_call returns JSON-RPC -32602 (Invalid params) before touching control.json.
+    provide { std.sys.SystemFs, sys.SysC } {
+        let bad_mod: str = mcp_handle_tool_call(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"mc_logs\",\"arguments\":{\"mod\":\"a\\r\\nb\"}}}",
+            "nonexistent-marrow-game-dir-596",
+        )
+        assert_valid_json_str(bad_mod)
+        assert bad_mod.contains("-32602")
+        let bad_all: str = mcp_handle_tool_call(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"mc_logs\",\"arguments\":{\"all\":\"yes\"}}}",
+            "nonexistent-marrow-game-dir-596",
+        )
+        assert_valid_json_str(bad_all)
+        assert bad_all.contains("-32602")
+        let bad_len: str = mcp_handle_tool_call(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mc_logs\",\"arguments\":{\"mod\":\"${too_long_mod}\"}}}",
+            "nonexistent-marrow-game-dir-596",
+        )
+        assert_valid_json_str(bad_len)
+        assert bad_len.contains("-32602")
     }
 }
 
