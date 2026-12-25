@@ -11098,6 +11098,24 @@ priv fn rt_dispatch_core_dev_emit(
     svc_reply_bool(out_ptr, out_cap, ok)
 }
 
+/// Dispatches `OP_CORE_NOTE_SIM_ACTIVITY` (`0x0029`) with zero heap allocation
+/// before the generic `in_len > 256` heap spill. Increments
+/// `HostBridge.sim_activity_seq` only during non-live simulation on a server hook.
+@budget(max_heap_allocs: 0)
+priv fn rt_dispatch_core_note_sim_activity(bh: u64, in_len: u32) -> i32 {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if in_len != 0u32 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    rt_bridge_note_sim_activity(mut b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+    abi_vtable.SVC_ERR_OK
+}
+
 priv fn svc_dispatch_with_handles_aux(
     svc_id: u32,
     granted_caps: u64,
@@ -11150,6 +11168,9 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_DEV_EMIT {
         return rt_dispatch_core_dev_emit(bh, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_NOTE_SIM_ACTIVITY {
+        return rt_dispatch_core_note_sim_activity(bh, in_len)
     }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)

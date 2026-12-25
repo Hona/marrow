@@ -742,6 +742,20 @@ pub shareable service Core {
     /// to `latest.log`, `GET /logs`, or the per-mod `Core.log` rate limiter. Safe
     /// to call from `.AudioTick`. Requires no extra capability.
     fn dev_emit(tag: u32, payload: [u8]) -> bool
+    /// Signals that this mod made real internal simulation progress on the current
+    /// server tick so non-exact fast-forward, offline catch-up, and forecast runs
+    /// reset their `1,200`-tick quiet window instead of stopping early with
+    /// `steady_state_idle`.
+    ///
+    /// Zero-allocation and requires no extra capability. In live play (outside
+    /// fast-forward, catch-up, and forecast) and on client hooks it is a no-op;
+    /// it is denied inside `.AudioTick` and background `on_job` workers. Call it
+    /// only on real progress (such as an active recipe tick or completion), never
+    /// unconditionally every tick, or idle worlds will keep simulating until the
+    /// requested tick count, `576,000`-tick cap, or wall-clock `max_ms` budget
+    /// stops the run. Unlike this hint, `Save.mark_dirty` never resets the quiet
+    /// window.
+    fn note_sim_activity()
 }
 
 /// Maximum payload byte length accepted by `Core.dev_emit` (`16 KiB`).
@@ -4754,7 +4768,8 @@ pub shareable service Save {
     ///
     /// Dirty blobs flush atomically via `.msav.tmp` -> `.msav.bak` -> `.msav` within about 2 seconds
     /// (coalesced from the first dirty mark) during gameplay, and immediately on `HOOK_WORLD_SAVE`
-    /// and clean shutdown.
+    /// and clean shutdown. Does not reset the fast-forward or catch-up quiet window; call
+    /// `Core.note_sim_activity` on real internal simulation progress instead.
     fn mark_dirty()
     /// Reads a string config entry for `key`, returning `fallback` if unset.
     ///

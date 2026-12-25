@@ -1057,6 +1057,7 @@ priv fn sim_sink_intercept_inner(
 /// Passing `SIM_CMD_LIVE` (or any value outside `SIM_CMD_COALESCE` / `SIM_CMD_FORECAST`)
 /// clears both `sim_cmd_mode` and `sim_sink_handle`.
 pub fn rt_sim_sink_enter(mut b: HostBridge, mode: u8) needs { RtC } {
+    b.sim_activity_seq = 0u64
     if mode != SIM_CMD_COALESCE && mode != SIM_CMD_FORECAST {
         b.sim_cmd_mode = SIM_CMD_LIVE
         b.sim_sink_handle = 0u64
@@ -1066,11 +1067,13 @@ pub fn rt_sim_sink_enter(mut b: HostBridge, mode: u8) needs { RtC } {
     b.sim_cmd_mode = mode
 }
 
-/// Switches `b` back to `SIM_CMD_LIVE` and clears its cached `SLOT_SIM_SINK` handle.
+/// Switches `b` back to `SIM_CMD_LIVE` and clears its cached `SLOT_SIM_SINK` handle
+/// and `sim_activity_seq` counter.
 @budget(max_heap_allocs: 0)
 pub fn rt_sim_sink_leave(mut b: HostBridge) {
     b.sim_cmd_mode = SIM_CMD_LIVE
     b.sim_sink_handle = 0u64
+    b.sim_activity_seq = 0u64
 }
 
 /// Intercepts one outbound `HostBridge` command when `mode != SIM_CMD_LIVE`,

@@ -2028,6 +2028,9 @@ pub struct SimState {
     pub event_cancelled: bool
     /// Set to `true` when `Core.suppress_vanilla_drops` is called during the active simulated hook.
     pub vanilla_drops_suppressed: bool
+    /// Monotonic count of `Core.note_sim_activity` calls recorded outside `STATE_DOMAIN_CLIENT`
+    /// (saturates at `std.u64.MAX`).
+    pub sim_activity_count: u64
     /// Outgoing damage override recorded by `WorldWrite.set_damage_out` (`0.0` initially).
     pub damage_out: f32
     /// Active combat damage mailbox snapshot returned by `Core.combat_info`.
@@ -2781,6 +2784,7 @@ pub fn SimState.new() -> SimState {
         current_command_text: ""
         event_cancelled: false
         vanilla_drops_suppressed: false
+        sim_activity_count: 0u64
         damage_out: 0.0f32
         current_combat_info: combat_event_info_empty()
         custom_tex_ids: Set.new<u32>()

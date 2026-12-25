@@ -1883,6 +1883,12 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         bmod_call_dev_emit_16k(ctx, tag, payload)
     }
+    fn note_sim_activity() {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return
+        }
+        bmod_call_void(ctx, abi_vtable.SVC_CORE, OP_CORE_NOTE_SIM_ACTIVITY, "")
+    }
 }
 
 priv fn bmod_call_dev_emit_2k(ctx: VtableCallCtx, tag: u32, payload: [u8]) -> bool needs { VtableInvoker } {
