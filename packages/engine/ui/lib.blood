@@ -74,6 +74,15 @@ pub const GRAD_AUX3_HORIZONTAL: u8 = 1u8
 /// Bit 0 of `aux1` selecting `uSpriteArray` (instead of `uItem` / `uItemArray`) when `FLAG_ITEM_TEX` is set.
 pub const ITEM_AUX1_SPRITE_ARRAY: u8 = 1u8
 
+/// Bit shift of the 4-bit `marrow.SPRITE_*` quarter-turn/flip transform in `aux1` when `FLAG_ITEM_TEX` is set.
+pub const ITEM_AUX1_TRANSFORM_SHIFT: u8 = 1u8
+
+/// Bitmask of the 4-bit `marrow.SPRITE_*` quarter-turn/flip transform in `aux1` (bits `1..=4`).
+pub const ITEM_AUX1_TRANSFORM_MASK: u8 = 0x1Eu8
+
+/// Canonical `0xRRGGBBAA` enchantment glint tint packed into `rgba1` when `ItemView.glint` is `true`.
+pub const COLOR_ITEM_GLINT: u32 = 0x8040_CC88u32
+
 /// Instance flag bit 0: sample textured bitmap glyph from `uFont`.
 pub const FLAG_GLYPH: u8 = 1u8
 
@@ -1497,12 +1506,26 @@ pub fn clear_item_icon_uv_layers(mut ctx: UiContext) {
 /// first and falling back to legacy single-layer `icon_slots` (layer `0`). Returns `true` on
 /// hit; on miss queues `key` once in `ctx.missing_icons` and returns `false`.
 pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: marrow.Rect) -> bool {
+    draw_item_icon_uv_layer_ex(mut ctx, key, tint, dst, false)
+}
+
+/// Variant of `draw_item_icon_uv_layer` that populates `rgba1` (`COLOR_ITEM_GLINT`) and
+/// scrolling phase `aux0` (derived from `frame_time_ms`, or `icon_uv_frame` when unset)
+/// when `glint` is `true`.
+pub fn draw_item_icon_uv_layer_ex(mut ctx: UiContext, key: u64, tint: u32, dst: marrow.Rect, glint: bool) -> bool {
     if key == 0u64 || !is_valid_rect(dst) || (tint & 0xFFu32) == 0u32 {
         return false
     }
     let sr: marrow.Rect = snap_rect(dst)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
         return false
+    }
+    let glint_rgba: u32 = if glint { pack_rgba_le(COLOR_ITEM_GLINT) } else { 0u32 }
+    let glint_phase: u8 = if glint {
+        let t: u64 = if ctx.has_frame_time { ctx.frame_time_ms / 12u64 } else { ctx.icon_uv_frame * 2u64 }
+        (t & 0xFFu64).to_u8()
+    } else {
+        0u8
     }
     if lookup_item_icon_uv_layer(ctx, key) is .Some(uv) {
         if ctx.icon_uv_slot_of_key.lookup(key) is .Some(slot) {
@@ -1527,8 +1550,8 @@ pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: mar
                 border_px: 0u8
                 clip_idx: ctx.current_clip
                 flags: FLAG_ITEM_TEX
-                rgba1: 0u32
-                aux0: 0u8
+                rgba1: glint_rgba
+                aux0: glint_phase
                 aux1: 0u8
                 aux2: 0u8
                 aux3: uv.layer
@@ -1555,8 +1578,8 @@ pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: mar
                 border_px: 0u8
                 clip_idx: ctx.current_clip
                 flags: FLAG_ITEM_TEX
-                rgba1: 0u32
-                aux0: 0u8
+                rgba1: glint_rgba
+                aux0: glint_phase
                 aux1: 0u8
                 aux2: 0u8
                 aux3: layer
@@ -3020,6 +3043,14 @@ pub fn apply_pending_focus(mut ctx: UiContext, id: str) {
     }
 }
 
+/// Returns `true` when widget `id` (qualified with `ctx.owner_mod`) currently holds keyboard focus.
+pub fn is_widget_focused(ctx: UiContext, id: str) -> bool {
+    if id.len() == 0u64 || ctx.focused_id.len() == 0u64 {
+        return false
+    }
+    ctx.focused_id == qualify_id(ctx.owner_mod, id)
+}
+
 /// Queues a synthetic one-shot click for the widget with qualified identifier `id`.
 pub fn inject_click(mut ctx: UiContext, id: str) {
     let _: bool = ctx.pending_clicks.insert(id.clone())
@@ -3572,6 +3603,32 @@ priv fn snap_px(v: f32) -> f32 {
     if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
 }
 
+priv fn snap_text_px(ctx: UiContext, v: f32, scale: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    // Keep integer font scales on the integer logical GUI grid; snap fractional
+    // scales to physical framebuffer pixels so multi-span runs do not jitter.
+    if scale == std.f32.floor(scale) || !(ctx.gui_scale > 1.0f32) || !std.f32.is_finite(ctx.gui_scale) {
+        return std.f32.floor(v + 0.5f32)
+    }
+    let gs: f32 = ctx.gui_scale
+    std.f32.floor(v * gs + 0.5f32) / gs
+}
+
+priv fn text_shadow_offset(ctx: UiContext, scale: f32) -> f32 {
+    if !std.f32.is_finite(scale) || !(scale > 0.0f32) {
+        return 0.0f32
+    }
+    if scale == std.f32.floor(scale) {
+        return scale
+    }
+    let gs: f32 = if std.f32.is_finite(ctx.gui_scale) && ctx.gui_scale >= 1.0f32 { ctx.gui_scale } else { 1.0f32 }
+    let min_px: f32 = 1.0f32 / gs
+    let snapped: f32 = std.f32.floor(scale * gs + 0.5f32) / gs
+    if snapped < min_px { min_px } else { snapped }
+}
+
 priv fn snap_rect(r: marrow.Rect) -> marrow.Rect {
     if !std.f32.is_finite(r.x)
         || !std.f32.is_finite(r.y)
@@ -3605,9 +3662,9 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
     let line_h: f32 = FONT_LINE_H * scale
     let cell_w: f32 = FONT_CELL_W.to_f32() * scale
     let cell_h: f32 = FONT_CELL_H.to_f32() * scale
-    let start_x: f32 = snap_px(x)
+    let start_x: f32 = snap_text_px(ctx, x, scale)
     let pen_x: f32 = start_x
-    let pen_y: f32 = snap_px(y)
+    let pen_y: f32 = snap_text_px(ctx, y, scale)
     let raw: [u8] = content
     if ctx.use_unicode_atlas {
         let ui_idx: u64 = 0u64
@@ -3641,12 +3698,12 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
                         }
                         let qw: f32 = g.w.to_f32() * g_scale
                         let qh: f32 = g.h.to_f32() * g_scale
-                        let gy: f32 = snap_px(pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale)
+                        let gy: f32 = snap_text_px(ctx, pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale, scale)
                         let tex_layer: u8 = if g.page > 255u16 { 255u8 } else { g.page.to_u8() }
                         emit_inst_layer(
                             mut ctx,
                             UiInstance {
-                                x: snap_px(pen_x)
+                                x: snap_text_px(ctx, pen_x, scale)
                                 y: gy
                                 w: qw
                                 h: qh
@@ -3694,8 +3751,8 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
                 emit_inst(
                     mut ctx,
                     UiInstance {
-                        x: snap_px(pen_x)
-                        y: snap_px(pen_y)
+                        x: snap_text_px(ctx, pen_x, scale)
+                        y: snap_text_px(ctx, pen_y, scale)
                         w: cell_w
                         h: cell_h
                         u0
@@ -3732,10 +3789,11 @@ pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale:
     {
         return
     }
-    let sx: f32 = snap_px(x)
-    let sy: f32 = snap_px(y)
+    let sx: f32 = snap_text_px(ctx, x, scale)
+    let sy: f32 = snap_text_px(ctx, y, scale)
+    let off: f32 = text_shadow_offset(ctx, scale)
     let sh_col: u32 = mc_shadow_color(rgba)
-    draw_text_raw(mut ctx, content, sx + scale, sy + scale, scale, sh_col)
+    draw_text_raw(mut ctx, content, sx + off, sy + off, scale, sh_col)
     draw_text_raw(mut ctx, content, sx, sy, scale, rgba)
 }
 
@@ -5482,8 +5540,8 @@ pub fn glyph_run(
         }
         return
     }
-    let sx: f32 = snap_px(x)
-    let sy: f32 = snap_px(y)
+    let sx: f32 = snap_text_px(ctx, x, sc)
+    let sy: f32 = snap_text_px(ctx, y, sc)
     let shadow: bool = (flags & marrow.GLYPH_FLAG_SHADOW) != 0u8
     let italic: bool = (flags & marrow.GLYPH_FLAG_ITALIC) != 0u8
     let bold: bool = (flags & marrow.GLYPH_FLAG_BOLD) != 0u8
@@ -5557,7 +5615,7 @@ pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect)
         } else {
             sr
         }
-        draw_item_contents(mut ctx, key, amt, item_view_dur01(stack), stack.cooldown01, sr, icon_r)
+        draw_item_contents_ex(mut ctx, key, amt, item_view_dur01(stack), stack.cooldown01, sr, icon_r, stack.glint)
     }
     record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, amt.to_f32(), false, false, sr)
 }

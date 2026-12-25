@@ -622,7 +622,7 @@ pub fn draw_text_field(
     placeholder: str,
     max_chars: u32,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false, false)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false, false, false)
 }
 
 /// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55`
@@ -636,7 +636,7 @@ pub fn draw_text_field_styled(
     max_chars: u32,
     highlight: bool,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, false)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, false, false)
 }
 
 /// Variant of `draw_text_field` supporting both the inventory-highlight border and
@@ -651,7 +651,35 @@ pub fn draw_text_field_ex(
     highlight: bool,
     borderless: bool,
 ) -> TextFieldEvent {
-    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, borderless)
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, borderless, false)
+}
+
+/// Variant of `draw_text_field_ex` that also supports `select_all_on_focus`
+/// (`marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS`), selecting the full buffer whenever
+/// the field transitions from unfocused to focused via click or Tab.
+pub fn draw_text_field_opts(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    highlight: bool,
+    borderless: bool,
+    select_all_on_focus: bool,
+) -> TextFieldEvent {
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight, borderless, select_all_on_focus)
+}
+
+/// Selects the entire current text of text field `id` (qualified with `ctx.owner_mod`).
+pub fn text_field_select_all(mut ctx: UiContext, id: str) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if full_id.len() == 0u64 {
+        return
+    }
+    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, 1024u32)
+    let n: u64 = ctx.text_fields.entries[idx].controller.buf.len()
+    ctx.text_fields.entries[idx].controller.anchor = 0u64
+    ctx.text_fields.entries[idx].controller.cursor = n
 }
 
 priv fn tf_register_focus_order(mut ctx: UiContext, full_id: str) -> u64 {
@@ -711,6 +739,7 @@ priv fn draw_text_field_impl(
     max_chars: u32,
     highlight_arg: bool,
     borderless: bool,
+    select_all_on_focus: bool,
 ) -> TextFieldEvent {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
@@ -774,6 +803,12 @@ priv fn draw_text_field_impl(
     let tabbed_out: bool = false
     let paste_requested: bool = false
     let clipboard_write: Option<str> = .None
+
+    if select_all_on_focus && reset_blink && !right_clicked {
+        let sel_n: u64 = ctx.text_fields.entries[idx].controller.buf.len()
+        ctx.text_fields.entries[idx].controller.anchor = 0u64
+        ctx.text_fields.entries[idx].controller.cursor = sel_n
+    }
 
     if right_clicked {
         let prev_rc: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)

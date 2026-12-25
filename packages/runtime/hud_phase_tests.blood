@@ -1,0 +1,326 @@
+namespace runtime
+
+priv struct HpTestState {
+    priv trap_slot: u32
+    priv leave_clip_slot: u32
+    priv calls: u32
+    priv last_phase: u8
+    priv saw_bars_ticks: i32
+}
+
+priv layer HpTestDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_HUD_PHASE {
+            return 0i64
+        }
+        let st_in: HpTestState = std.hot.box_take<HpTestState>(sh)
+        let do_trap: bool = slot == st_in.trap_slot
+        let do_leave_clip: bool = slot == st_in.leave_clip_slot
+        std.hot.box_put<HpTestState>(sh, move st_in)
+
+        let seen_ops: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen_ops)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI,
+        }
+        let got_phase: u8 = 255u8
+        let got_ticks: i32 = -1i32
+        provide { LiveMrtInvoker(seen_ops) } {
+            provide { marrow.BmodCoreLayer(vctx), marrow.BmodUiLayer(vctx) } {
+                if marrow.Ui.hud_phase_context() is .Some(pc) {
+                    got_phase = pc.phase
+                }
+                if marrow.Ui.hud_bars() is .Some(b) {
+                    got_ticks = b.gui_ticks
+                }
+                let r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 20.0f32, w: 40.0f32, h: 9.0f32 }
+                let style: marrow.SurfaceStyle = marrow.SurfaceStyle {
+                    mode: marrow.SURF_SOLID_RECT,
+                    rgba0: 0xFF00_0080u32,
+                    rgba1: 0u32,
+                    radius_px: 0u8,
+                    border_half_px: 0u8,
+                    uv: (0u16, 0u16, 0u16, 0u16),
+                    aux: (0u8, 0u8, 0u8, 0u8),
+                    flags: 0u8,
+                }
+                if do_leave_clip {
+                    marrow.Ui.push_clip(r)
+                }
+                marrow.Ui.surface(r, style)
+                if !do_trap {
+                    marrow.Ui.glyph_run("lbl", "OK", 12.0f32, 21.0f32, 0u8, 0.75f32, 0xFFFF_FFFFu32, marrow.GLYPH_FLAG_SHADOW)
+                    let iv: marrow.ItemView = marrow.item_view_empty()
+                    iv.id = "minecraft:diamond_helmet"
+                    iv.count = 1u32
+                    iv.glint = true
+                    marrow.Ui.item("it", iv, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 16.0f32, h: 16.0f32 })
+                }
+            }
+        }
+        let st_out: HpTestState = std.hot.box_take<HpTestState>(sh)
+        st_out.calls += 1u32
+        st_out.last_phase = got_phase
+        st_out.saw_bars_ticks = got_ticks
+        std.hot.box_put<HpTestState>(sh, move st_out)
+        if do_trap {
+            mock_write_trap(mut trap_out, "hud phase trap")
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+
+        let st_addr: u64 = RtC.mrt_alloc_zero(HUD_STATE_REGION_BYTES)
+        let cc_len: u64 = dual_ring_total_bytes(8192u64)
+        let cc_addr: u64 = RtC.mrt_alloc_zero(cc_len)
+        let sc_len: u64 = dual_ring_total_bytes(4096u64)
+        let sc_addr: u64 = RtC.mrt_alloc_zero(sc_len)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(st_addr)
+        defer RtC.mrt_free(cc_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+        assert dual_ring_init(cc_addr, 8192u64)
+        assert dual_ring_init(sc_addr, 4096u64)
+
+        let sa: u32 = BUILTIN_MOD_COUNT
+        let sb: u32 = BUILTIN_MOD_COUNT + 1u32
+        let s_nocap: u32 = BUILTIN_MOD_COUNT + 2u32
+        RtC.mrt_slot_caps_set(sa, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(sb, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(sa, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(sb, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s_nocap, 0u64, 0u32)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        nb.hud_phase.state_addr = st_addr
+        nb.hud_phase.state_len = HUD_STATE_REGION_BYTES
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc_addr
+        nb.ring_routes.server_cmd = sc_addr
+        nb.sim.local_player_selected_slot = 6u32
+        assert svc_wr_player_selected_slot(nb, 0u64) == 6u32
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        // MHB1 seqlock: odd seq ignored, even seq decoded.
+        let bars: marrow.HudBarsInfo = marrow.hud_bars_info_default()
+        bars.gui_ticks = 321i32
+        bars.main_arm = marrow.MAIN_ARM_LEFT
+        let bbuf: [u8; 104] = [0u8; 104]
+        assert marrow.encode_hud_bars_info(mut bbuf, bars)
+        sys.SysC.msys_mem_write(st_addr + MHB1_PAYLOAD_OFF, bbuf)
+        raw_write_u32(st_addr + 4u64, 1u32)
+        raw_write_u32(st_addr, MHB1_MAGIC)
+
+        let va: marrow.VtableCallCtx = lt_mock_vctx(sa, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+        let vb: marrow.VtableCallCtx = lt_mock_vctx(sb, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(va) } {
+                assert marrow.Ui.hud_bars() is .None
+            }
+        }
+        raw_write_u32(st_addr + 4u64, 2u32)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(va) } {
+                assert marrow.Ui.hud_bars() == .Some(bars)
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_BOSSBAR)
+                assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_BOSSBAR_TOP, 20i32)
+                assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_SUBTITLES_BOTTOM, 14i32)
+                assert marrow.Ui.play_client_sound(0xCAFEu64, marrow.SOUND_SOURCE_PLAYERS, 0.5f32, 1.0f32, true, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+                assert marrow.Ui.add_client_message("/local-only", marrow.CLIENT_MSG_SYSTEM)
+            }
+            provide { marrow.Ui = marrow.BmodUiLayer(vb) } {
+                assert marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_SIDEBAR | marrow.HUD_SUPPRESS_DEBUG_CROSSHAIR)
+                assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_BOSSBAR_TOP, 48i32)
+                assert marrow.Ui.set_hud_inset(marrow.HUD_INSET_EFFECTS_TOP, 9999i32)
+                assert marrow.Ui.add_client_message("drop-me", marrow.CLIENT_MSG_ACTIONBAR)
+            }
+        }
+
+        // Combined MHC1: OR of suppress, MAX of insets (clamped to 2048).
+        assert raw_read_u32(st_addr + MHC1_OFF) == MHC1_MAGIC
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == marrow.HUD_SUPPRESS_VALID_MASK
+        assert raw_read_u32(st_addr + MHC1_OFF + 12u64) == 48u32
+        assert raw_read_u32(st_addr + MHC1_OFF + 16u64) == 2048u32
+        assert raw_read_u32(st_addr + MHC1_OFF + 20u64) == 14u32
+
+        // Quarantine/clear slot B: slot A's suppress, inset (20), and queued message survive; slot B's are dropped.
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_phase_clear_slot(mut b1, sb)
+        rt_hud_ctrl_flush(mut b1)
+        assert rt_flush_pending_local_msgs(mut b1) == 1u64
+        rt_slot_put<HostBridge>(bh, move b1)
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == marrow.HUD_SUPPRESS_BOSSBAR
+        assert raw_read_u32(st_addr + MHC1_OFF + 12u64) == 20u32
+        assert raw_read_u32(st_addr + MHC1_OFF + 16u64) == 0u32
+        assert raw_read_u32(st_addr + MHC1_OFF + 20u64) == 14u32
+
+        // Verify CMD_SOUND and local CMD_CHAT landed on client_cmd, NEVER server_cmd.
+        assert dual_ring_peek_len(sc_addr) == DUAL_RING_EMPTY
+        let pop: [u8; 256] = [0u8; 256]
+        let .Some((op0, fl0, n0)) = dual_ring_cmd_pop(cc_addr, mut pop) else { assert false; return }
+        assert op0 == wire.CMD_SOUND && n0 == 32u32
+        assert marrow.sound_flags_source(fl0) == marrow.SOUND_SOURCE_PLAYERS
+        assert (fl0 & wire.SOUND_UI_2D) != 0u16
+        assert wire.get_u64_le(pop, 0u64) == 0xCAFEu64
+        let .Some((op1, fl1, n1)) = dual_ring_cmd_pop(cc_addr, mut pop) else { assert false; return }
+        assert op1 == wire.CMD_CHAT && fl1 == (wire.CHAT_FLAG_LOCAL | marrow.CLIENT_MSG_SYSTEM.to_u16())
+        assert bytes_to_str(pop[0u64..n1.to_u64()]) == "/local-only"
+
+        // Host disconnect reset via MHB1_RESET_SEQ_OFF clears slot A too.
+        raw_write_u32(st_addr + MHB1_RESET_SEQ_OFF, 1u32)
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_hud_ctrl_flush(mut b2)
+        assert b2.hud_phase.eff_suppress == 0u32
+        assert b2.hud_phase.eff_insets[0u64] == 0i32
+        assert b2.hud_phase.eff_insets[2u64] == 0i32
+        rt_slot_put<HostBridge>(bh, move b2)
+        assert raw_read_u32(st_addr + MHC1_OFF + 8u64) == 0u32
+        assert raw_read_u32(st_addr + MHC1_OFF + 12u64) == 0u32
+
+        // Large (> 256 B) and oversized (> 1024 B) OP_UI_ADD_CLIENT_MESSAGE via raw vtable dispatch.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+        let bi: u64 = 0u64
+        while bi < 300u64 { big.push_byte(65u8); bi += 1u64 }
+        let big_s: str = bytes_to_str(big.view_of())
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(va) } {
+                assert marrow.Ui.add_client_message(big_s, marrow.CLIENT_MSG_DEBUG)
+            }
+        }
+        let hdr_over: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut hdr_over, 4u64, 1025u32)
+        sys.SysC.msys_mem_write(in_s, hdr_over)
+        let rc_over: i32 = mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_ADD_CLIENT_MESSAGE, in_s, 1033u32, out_s, 1u32)
+        let ob: [u8; 1] = [1u8; 1]
+        sys.SysC.msys_mem_copy(out_s, mut ob)
+        assert rc_over == 1i32 && ob[0u64] == 0u8
+
+        // Capability denial (no CAP_HUD) and server-hook denial.
+        let rc_nocap: i32 = mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_nocap, marrow.OP_UI_HUD_BARS, 0u64, 0u32, out_s, 105u32)
+        assert rc_nocap == abi_vtable.SVC_ERR_DENIED
+        let b3: HostBridge = rt_slot_take<HostBridge>(bh)
+        b3.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b3)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_HUD_BARS, 0u64, 0u32, out_s, 105u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_HUD_PHASE_CONTEXT, 0u64, 0u32, out_s, 57u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_SET_HUD_SUPPRESS, in_s, 4u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_SET_HUD_INSET, in_s, 8u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_PLAY_CLIENT_SOUND, in_s, 44u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_ADD_CLIENT_MESSAGE, in_s, 8u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, sa, marrow.OP_UI_SPRITE_EX, in_s, 48u32, out_s, 1u32) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "rt_hud_phase_dispatch_stream_clip_balance_and_trap_rollback" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let st_addr: u64 = RtC.mrt_alloc_zero(HUD_STATE_REGION_BYTES)
+        let ph_addr: u64 = RtC.mrt_alloc_zero(HUD_PHASE_REGION_BYTES)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(st_addr)
+        defer RtC.mrt_free(ph_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        assert test_set_cfg(0u64, CFG_HUD_STATE_REGION, "${st_addr}:16") == -2i32
+        assert test_set_cfg(0u64, CFG_HUD_STATE_REGION, "${st_addr}:${HUD_STATE_REGION_BYTES}") == 0i32
+        assert test_set_cfg(0u64, CFG_HUD_PHASE_REGION, "${ph_addr}:${HUD_PHASE_REGION_BYTES}") == 0i32
+
+        let bars: marrow.HudBarsInfo = marrow.hud_bars_info_default()
+        bars.gui_ticks = 88i32
+        let bbuf: [u8; 104] = [0u8; 104]
+        assert marrow.encode_hud_bars_info(mut bbuf, bars)
+        sys.SysC.msys_mem_write(st_addr + MHB1_PAYLOAD_OFF, bbuf)
+        raw_write_u32(st_addr + 4u64, 2u32)
+        raw_write_u32(st_addr, MHB1_MAGIC)
+
+        let s0: u32 = BUILTIN_MOD_COUNT
+        let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(s0, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(s0, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+        }
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut c0, mut b0, (s1 + 1u32).to_u64())
+        c0.mod_count = s1 + 1u32
+        test_mount_module(mut c0, s0, wire.HOOK_HUD_PHASE)
+        test_mount_module(mut c0, s1, wire.HOOK_HUD_PHASE)
+        c0.agent.mod_enabled[s0.to_u64()] = true
+        c0.agent.mod_enabled[s1.to_u64()] = true
+        b0.mods[s0.to_u64()].hooks_mask = wire.HOOK_HUD_PHASE
+        b0.mods[s1.to_u64()].hooks_mask = wire.HOOK_HUD_PHASE
+        sync_mod_tables(mut c0, mut b0)
+        c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+        assert (c0.active_hooks_mask & wire.HOOK_HUD_PHASE) != 0u64
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        // Stage MHP1 PRE_FOOD. s0 leaves an unclosed push_clip + fill + text + item (auto-popped -> 5 cmds).
+        // s1 pushes a fill and then traps -> s1's partial draw is rolled back!
+        let cbuf: [u8; 56] = [0u8; 56]
+        assert marrow.encode_hud_phase_context(mut cbuf, marrow.hud_phase_context_empty(marrow.HUD_PHASE_PRE_FOOD))
+        raw_write_u32(ph_addr + 4u64, MHP1_VERSION)
+        sys.SysC.msys_mem_write(ph_addr + MHP1_CTX_OFF, cbuf)
+        raw_write_u32(ph_addr, MHP1_MAGIC)
+
+        let sh: u64 = std.hot.box_new<HpTestState>(HpTestState {
+            trap_slot: s1, leave_clip_slot: s0, calls: 0u32, last_phase: 255u8, saw_bars_ticks: -1i32,
+        })
+        defer { let _drop: HpTestState = std.hot.box_take<HpTestState>(sh) }
+
+        provide { HpTestDyn(sh) } {
+            let _rc: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_PHASE)
+        }
+        let st_done: HpTestState = std.hot.box_take<HpTestState>(sh)
+        assert st_done.calls == 2u32
+        assert st_done.last_phase == marrow.HUD_PHASE_PRE_FOOD
+        assert st_done.saw_bars_ticks == 88i32
+        std.hot.box_put<HpTestState>(sh, move st_done)
+
+        // Exactly 5 commands from s0: PUSH_CLIP(24) + FILL(36) + TEXT(28+2) + ITEM(56+24) + auto POP_CLIP(8) = 178 B.
+        assert raw_read_u32(ph_addr) == 0u32
+        assert raw_read_u32(ph_addr + MHP1_STREAM_HDR_OFF) == 5u32
+        assert raw_read_u32(ph_addr + MHP1_STREAM_HDR_OFF + 4u64) == 178u32
+        assert raw_read_u32(ph_addr + MHP1_STREAM_HDR_OFF + 8u64) == 0u32
+        let stream: [u8; 178] = [0u8; 178]
+        sys.SysC.msys_mem_copy(ph_addr + MHP1_STREAM_DATA_OFF, mut stream)
+        assert stream[0u64] == MHP_CMD_PUSH_CLIP
+        assert stream[24u64] == MHP_CMD_FILL
+        assert stream[60u64] == MHP_CMD_TEXT
+        assert stream[90u64] == MHP_CMD_ITEM && (stream[91u64] & MHP_ITEM_FLAG_GLINT) != 0u8
+        assert stream[170u64] == MHP_CMD_POP_CLIP
+        assert !rt_hud_phase_is_active(bh)
+    }
+}

@@ -1964,7 +1964,7 @@ priv fn v2t_zero_alloc_player_selected_slot(
     provide { SimHost(s) } {
         if WorldRead.player_selected_slot(eid_bits) != 5u32 { ok = false }
         if WorldRead.player_selected_slot(7u64) != 5u32 { ok = false }
-        if WorldRead.player_selected_slot(0u64) != 0u32 { ok = false }
+        if WorldRead.player_selected_slot(0u64) != 3u32 { ok = false }
         if WorldRead.player_selected_slot(999u64) != 0u32 { ok = false }
         if WorldRead.player_selected_slot(0x0009_0000_0000_0007u64) != 0u32 { ok = false }
     }
@@ -1990,7 +1990,7 @@ test "sdk_v2_player_selected_slot_sim_host_clamp_and_zero_alloc" {
     sim_set_player_selected_slot(s, eid1.bits, 5u32)
     // Set by 32-bit id and verify clamping > 8 to 8.
     sim_set_player_selected_slot(s, 11u64, 42u32)
-    // Unknown and 0 IDs are ignored.
+    // LOCAL_PLAYER_ID (0) tracks the local player's selected slot; unknown non-zero IDs are ignored.
     sim_set_player_selected_slot(s, 0u64, 3u32)
     sim_set_player_selected_slot(s, 999u64, 4u32)
     sim_set_player_selected_slot(s, 0x0009_0000_0000_0007u64, 2u32)
@@ -2000,7 +2000,7 @@ test "sdk_v2_player_selected_slot_sim_host_clamp_and_zero_alloc" {
         assert WorldRead.player_selected_slot(7u64) == 5u32
         assert WorldRead.player_selected_slot(eid2.bits) == 8u32
         assert WorldRead.player_selected_slot(11u64) == 8u32
-        assert WorldRead.player_selected_slot(0u64) == 0u32
+        assert WorldRead.player_selected_slot(0u64) == 3u32
         assert WorldRead.player_selected_slot(999u64) == 0u32
     }
     assert v2t_zero_alloc_player_selected_slot(s, eid1.bits)
@@ -4170,7 +4170,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 336u32
+    assert SDK_OP_COUNT == 343u32
+    assert is_compatible_sdk_schema_hash(0x5B10CFC87C3EC92Au64)
     assert is_compatible_sdk_schema_hash(0xE9B187D02C71154Au64)
     assert is_compatible_sdk_schema_hash(0x617843B987948C5Au64)
     assert is_compatible_sdk_schema_hash(0x114D896AC5F8569Cu64)

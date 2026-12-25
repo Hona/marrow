@@ -24,6 +24,7 @@ public final class Mc264Hooks {
     public static final String CREATIVE_TAB_PAGES = "com/marrow/mc264/CreativeTabPages";
     public static final String SCREEN_TEXT = "com/marrow/mc264/Mc264ScreenText";
     public static final String CONTAINER_SCREEN = "com/marrow/mc264/Mc264ContainerScreen";
+    public static final String HUD_PHASES = "com/marrow/mc264/Mc264HudPhases";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
@@ -75,6 +76,9 @@ public final class Mc264Hooks {
     public static final String CLS_CHAT_LISTENER = "net/minecraft/client/multiplayer/chat/ChatListener";
     public static final String CLS_BOSS_HEALTH_OVERLAY = "net/minecraft/client/gui/components/BossHealthOverlay";
     public static final String CLS_PLAYER_TAB_OVERLAY = "net/minecraft/client/gui/components/PlayerTabOverlay";
+    public static final String CLS_SUBTITLE_OVERLAY = "net/minecraft/client/gui/components/SubtitleOverlay";
+    public static final String CLS_DEBUG_SCREEN_ENTRY_LIST =
+        "net/minecraft/client/gui/components/debug/DebugScreenEntryList";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
@@ -894,7 +898,86 @@ public final class Mc264Hooks {
                 ADAPTER, "onHudSubtitle", "(Lnet/minecraft/network/chat/Component;)V",
                 Arg.aload(1)),
             Hook.tail("onDisconnected", "()V",
-                ADAPTER, "onHudDisconnected", "()V")
+                ADAPTER, "onHudDisconnected", "()V"),
+            Hook.head("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onHudExtractHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onHudExtractTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.head("extractItemHotbar", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onHotbarHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("extractItemHotbar", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onHotbarTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("extractHotbarAndDecorations", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onHotbarDecorationsTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.head("extractArmor",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V",
+                HUD_PHASES, "onArmorHead",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V",
+                Arg.aload(0), Arg.aload(1), Arg.iload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5)),
+            Hook.tail("extractArmor",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V",
+                HUD_PHASES, "onArmorTail",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIII)V",
+                Arg.aload(0), Arg.aload(1), Arg.iload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5)),
+            Hook.head("extractHearts",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V",
+                HUD_PHASES, "onHeartsHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5),
+                Arg.iload(6), Arg.fload(7), Arg.iload(8), Arg.iload(9), Arg.iload(10), Arg.iload(11)),
+            Hook.tail("extractHearts",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V",
+                HUD_PHASES, "onHeartsTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;IIIIFIIIZ)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5),
+                Arg.iload(6), Arg.fload(7), Arg.iload(8), Arg.iload(9), Arg.iload(10), Arg.iload(11)),
+            Hook.head("extractFood",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V",
+                HUD_PHASES, "onFoodHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4)),
+            Hook.tail("extractFood",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V",
+                HUD_PHASES, "onFoodTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;II)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4)),
+            Hook.head("extractAirBubbles",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V",
+                HUD_PHASES, "onAirHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5)),
+            Hook.tail("extractAirBubbles",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V",
+                HUD_PHASES, "onAirTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/entity/player/Player;III)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5)),
+            Hook.head("extractDebugOverlay", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onDebugHead",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tail("extractDebugOverlay", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onDebugTail",
+                "(Lnet/minecraft/client/gui/Hud;Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto("displayScoreboardSidebar",
+                "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/world/scores/Objective;)V",
+                HUD_PHASES, "shouldSuppressSidebar", "()Z"),
+            Hook.head("extractEffects", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onEffectsExtractHead", DESC_TOAST_EXTRACT,
+                Arg.aload(1)),
+            Hook.exit("extractEffects", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onEffectsExtractExit", DESC_TOAST_EXTRACT,
+                Arg.aload(1))
         )),
         Map.entry(CLS_CHAT_LISTENER, List.of(
             // Bracket showMessageToPlayer so ChatComponent.logChatMessage receives the sender UUID
@@ -920,7 +1003,28 @@ public final class Mc264Hooks {
                 ADAPTER, "onBossOverlayUpdate", "(Lnet/minecraft/network/protocol/game/ClientboundBossEventPacket;)V",
                 Arg.aload(1)),
             Hook.tail("reset", "()V",
-                ADAPTER, "onBossOverlayReset", "()V")
+                ADAPTER, "onBossOverlayReset", "()V"),
+            Hook.headVeto("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "shouldSuppressBossbar", "()Z"),
+            Hook.head("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onBossbarExtractHead", DESC_TOAST_EXTRACT,
+                Arg.aload(1)),
+            Hook.exit("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onBossbarExtractExit", DESC_TOAST_EXTRACT,
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_SUBTITLE_OVERLAY, List.of(
+            Hook.head("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onSubtitlesExtractHead", DESC_TOAST_EXTRACT,
+                Arg.aload(1)),
+            Hook.exit("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "onSubtitlesExtractExit", DESC_TOAST_EXTRACT,
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_DEBUG_SCREEN_ENTRY_LIST, List.of(
+            Hook.headVeto("isCurrentlyEnabled", "(Lnet/minecraft/resources/ResourceKey;)Z",
+                HUD_PHASES, "shouldSuppressDebugEntry", "(Lnet/minecraft/resources/ResourceKey;)Z",
+                Arg.aload(1))
         )),
         Map.entry(CLS_KEYBOARD, List.of(
             Hook.headVeto("keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V",

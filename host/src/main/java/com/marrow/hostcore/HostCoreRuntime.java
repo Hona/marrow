@@ -398,6 +398,19 @@ public final class HostCoreRuntime {
     /** Exact byte size of the {@code MSM1} screen-mouse mailbox region ({@value MenuScreenCodec#MSM1_MAILBOX_BYTES}). */
     public static final int SCREEN_MOUSE_MAILBOX_BYTES = MenuScreenCodec.MSM1_MAILBOX_BYTES;
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 256-byte {@code MHB1}/{@code MHC1} HUD state region. */
+    public static final String CFG_HUD_STATE_REGION = "marrow.hud_state_region";
+
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 128 KiB {@code MHP1} HUD phase draw region. */
+    public static final String CFG_HUD_PHASE_REGION = "marrow.hud_phase_region";
+
+    /** Callback receiving a validated copy of the {@code MHP1} draw stream produced by {@link #dispatchHudPhase}. */
+    @FunctionalInterface
+    public interface HudPhaseStreamConsumer {
+        /** Invoked on the calling render thread outside {@code eventContextLock}. */
+        void accept(byte[] buf, int cmdBytes, int cmdCount, int droppedCount);
+    }
+
     /** Native config key carrying {@code "<addr>:<len>"} of the retained static {@code MRG1} v1 registry ID region. */
     public static final String CFG_REGISTRY_IDS_STATIC_REGION = "marrow.registry_ids_static_region";
 
@@ -573,7 +586,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0x5127BA9F851A3F1EL;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x91BB175C2DA2780DL;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -952,6 +965,12 @@ public final class HostCoreRuntime {
     private final RetainedRegion screenMouseRegion = new RetainedRegion(CFG_SCREEN_MOUSE_REGION, "SCREEN_MOUSE");
     private final ThreadLocal<int[]> screenMouseGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final byte[] screenMouseScratch = new byte[SCREEN_MOUSE_MAILBOX_BYTES];
+    private final RetainedRegion hudStateRegion = new RetainedRegion(CFG_HUD_STATE_REGION, "HUD_STATE");
+    private final RetainedRegion hudPhaseRegion = new RetainedRegion(CFG_HUD_PHASE_REGION, "HUD_PHASE");
+    private final ThreadLocal<int[]> hudPhaseGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private byte[] hudPhaseStreamScratch;
+    private int hudBarsSeq;
+    private int hudStateResetSeq;
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
@@ -5412,6 +5431,8 @@ public final class HostCoreRuntime {
         clientRecipesRegion.clearOnShutdown();
         clientCommandRegion.clearOnShutdown();
         screenMouseRegion.clearOnShutdown();
+        hudStateRegion.clearOnShutdown();
+        hudPhaseRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
         hostLocaleRegion.clearOnShutdown();
@@ -5927,6 +5948,212 @@ public final class HostCoreRuntime {
 
     OffHeapRegion screenMouseRegionForTest() {
         return screenMouseRegion.current();
+    }
+
+    /**
+     * Lazily allocates and publishes the 256-byte {@code MHB1}/{@code MHC1} off-heap HUD state
+     * region on clients while {@link #isHudMirrorActive()} is {@code true}.
+     */
+    public OffHeapRegion ensureHudStateRegion() {
+        if (shutdownDone || dedicatedServer || !initialized) {
+            return null;
+        }
+        OffHeapRegion existing = hudStateRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!isHudMirrorActive()) {
+            return null;
+        }
+        if (!hudStateRegion.publish(
+            new byte[HudPhaseCodec.HUD_STATE_REGION_BYTES],
+            HudPhaseCodec.HUD_STATE_REGION_BYTES,
+            HudPhaseCodec.HUD_STATE_REGION_BYTES
+        )) {
+            return null;
+        }
+        return hudStateRegion.current();
+    }
+
+    private OffHeapRegion ensureHudPhaseRegion() {
+        OffHeapRegion existing = hudPhaseRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!hudPhaseRegion.publish(
+            new byte[HudPhaseCodec.HUD_PHASE_REGION_BYTES],
+            HudPhaseCodec.HUD_PHASE_REGION_BYTES,
+            HudPhaseCodec.HUD_PHASE_REGION_BYTES
+        )) {
+            return null;
+        }
+        return hudPhaseRegion.current();
+    }
+
+    /**
+     * Publishes a 104-byte encoded {@code HudBarsInfo} snapshot into {@value #CFG_HUD_STATE_REGION}
+     * using an even/odd seqlock word. Zero-cost no-op on dedicated servers or without {@code CAP_HUD}.
+     */
+    public boolean publishHudBars(byte[] encoded104) {
+        if (shutdownDone || !isHudMirrorActive() || encoded104 == null
+            || encoded104.length < HudPhaseCodec.HUD_BARS_INFO_BYTES) {
+            return false;
+        }
+        OffHeapRegion reg = ensureHudStateRegion();
+        if (reg == null) {
+            return false;
+        }
+        synchronized (hudMsgSeqLock) {
+            if (shutdownDone || hudStateRegion.current() != reg) {
+                return false;
+            }
+            int odd = (hudBarsSeq + 1) | 1;
+            int even = odd + 1;
+            if (even == 0) {
+                odd = 1;
+                even = 2;
+            }
+            hudBarsSeq = even;
+            reg.putInt(HudPhaseCodec.MHB1_SEQ_OFF, odd);
+            backend.releaseFence();
+            reg.putBytes(HudPhaseCodec.MHB1_PAYLOAD_OFF, encoded104, 0, HudPhaseCodec.HUD_BARS_INFO_BYTES);
+            backend.releaseFence();
+            reg.putInt(HudPhaseCodec.MHB1_SEQ_OFF, even);
+            reg.putInt(HudPhaseCodec.MHB1_OFF, HudPhaseCodec.MHB1_MAGIC);
+            backend.releaseFence();
+            return true;
+        }
+    }
+
+    /**
+     * Zeroes {@code MHB1} and {@code MHC1} in {@value #CFG_HUD_STATE_REGION} and increments the
+     * host reset counter so native per-slot HUD suppress masks and insets reset on disconnect.
+     */
+    public void clearHudStateRegion() {
+        synchronized (hudMsgSeqLock) {
+            OffHeapRegion reg = hudStateRegion.current();
+            if (reg == null) {
+                return;
+            }
+            reg.putInt(HudPhaseCodec.MHB1_OFF, 0);
+            reg.putInt(HudPhaseCodec.MHB1_SEQ_OFF, 0);
+            reg.fillZero(HudPhaseCodec.MHB1_PAYLOAD_OFF, HudPhaseCodec.HUD_BARS_INFO_BYTES);
+            reg.fillZero(HudPhaseCodec.MHC1_OFF, HudPhaseCodec.MHC1_BYTES);
+            hudBarsSeq = 0;
+            hudStateResetSeq++;
+            if (hudStateResetSeq == 0) {
+                hudStateResetSeq = 1;
+            }
+            reg.putInt(HudPhaseCodec.MHB1_RESET_SEQ_OFF, hudStateResetSeq);
+            backend.releaseFence();
+        }
+    }
+
+    /**
+     * Returns the combined {@code HUD_SUPPRESS_*} bitmask published by active non-quarantined mods,
+     * or {@code 0} on dedicated servers, when no mod holds {@code CAP_HUD}, or after shutdown.
+     */
+    public int hudSuppressMask() {
+        if (shutdownDone || !isHudMirrorActive()) {
+            return 0;
+        }
+        OffHeapRegion reg = hudStateRegion.current();
+        if (reg == null || reg.getInt(HudPhaseCodec.MHC1_OFF) != HudPhaseCodec.MHC1_MAGIC) {
+            return 0;
+        }
+        return reg.getInt(HudPhaseCodec.MHC1_SUPPRESS_OFF) & HudPhaseCodec.SUPPRESS_VALID_MASK;
+    }
+
+    /**
+     * Returns the combined (max across active non-quarantined mods) vertical HUD inset in logical
+     * GUI pixels ({@code 0..=2048}) for {@code target} ({@code HudPhaseCodec.INSET_*}).
+     */
+    public int hudInsetPx(int target) {
+        if (shutdownDone || !isHudMirrorActive() || target < 0 || target >= HudPhaseCodec.INSET_COUNT) {
+            return 0;
+        }
+        OffHeapRegion reg = hudStateRegion.current();
+        if (reg == null || reg.getInt(HudPhaseCodec.MHC1_OFF) != HudPhaseCodec.MHC1_MAGIC) {
+            return 0;
+        }
+        long off = HudPhaseCodec.MHC1_INSET_BOSSBAR_OFF + (long) target * 4L;
+        return HudPhaseCodec.clampInset(reg.getInt(off));
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_HUD_PHASE} using {@value #CFG_HUD_PHASE_REGION}
+     * and passes any emitted {@code MHP1} draw commands to {@code consumer} outside
+     * {@code eventContextLock}. Returns {@code 0} immediately when unsubscribed or re-entered.
+     */
+    public int dispatchHudPhase(byte[] ctx56, HudPhaseStreamConsumer consumer) {
+        if (shutdownDone || dedicatedServer || !initialized
+            || ctx56 == null || ctx56.length < HudPhaseCodec.HUD_PHASE_CONTEXT_BYTES
+            || (activeHooksMask & HostAbi.HOOK_HUD_PHASE) == 0L) {
+            return 0;
+        }
+        int[] depth = hudPhaseGuard.get();
+        if (depth[0] > 0) {
+            return 0;
+        }
+        depth[0]++;
+        try {
+            int outFlags;
+            int cmdCount = 0;
+            int cmdBytes = 0;
+            int dropped = 0;
+            byte[] scratch = null;
+            synchronized (eventContextLock) {
+                if (shutdownDone || !initialized || this.hostFrame == null
+                    || (activeHooksMask & HostAbi.HOOK_HUD_PHASE) == 0L) {
+                    return 0;
+                }
+                ensureHudStateRegion();
+                OffHeapRegion reg = ensureHudPhaseRegion();
+                if (reg == null) {
+                    return 0;
+                }
+                try {
+                    reg.putInt(4L, HudPhaseCodec.MHP1_VERSION);
+                    reg.putBytes(HudPhaseCodec.MHP1_CTX_OFF, ctx56, 0, HudPhaseCodec.HUD_PHASE_CONTEXT_BYTES);
+                    reg.fillZero(HudPhaseCodec.MHP1_STREAM_HDR_OFF, 16L);
+                    backend.releaseFence();
+                    reg.putInt(0L, HudPhaseCodec.MHP1_MAGIC);
+                    backend.releaseFence();
+                    if (clientDimensionSet) {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    outFlags = dispatchIfActive(HostAbi.HOOK_HUD_PHASE);
+                    cmdCount = reg.getInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF);
+                    cmdBytes = reg.getInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF + 4L);
+                    dropped = reg.getInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF + 8L);
+                    if (consumer != null && cmdBytes > 0 && cmdBytes <= HudPhaseCodec.MHP1_STREAM_CAP && cmdCount > 0) {
+                        if (hudPhaseStreamScratch == null) {
+                            hudPhaseStreamScratch = new byte[HudPhaseCodec.MHP1_STREAM_CAP];
+                        }
+                        reg.getBytes(HudPhaseCodec.MHP1_STREAM_DATA_OFF, hudPhaseStreamScratch, 0, cmdBytes);
+                        scratch = hudPhaseStreamScratch;
+                    }
+                } finally {
+                    reg.putInt(0L, 0);
+                    reg.fillZero(HudPhaseCodec.MHP1_STREAM_HDR_OFF, 16L);
+                    backend.releaseFence();
+                }
+            }
+            if (consumer != null && (scratch != null || dropped > 0 || cmdBytes < 0 || cmdBytes > HudPhaseCodec.MHP1_STREAM_CAP)) {
+                consumer.accept(scratch, cmdBytes, cmdCount, dropped);
+            }
+            return outFlags;
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    OffHeapRegion hudStateRegionForTest() {
+        return hudStateRegion.current();
+    }
+
+    OffHeapRegion hudPhaseRegionForTest() {
+        return hudPhaseRegion.current();
     }
 
     /**
@@ -11440,6 +11667,7 @@ public final class HostCoreRuntime {
      * marker when the HUD mirror ring has been allocated, keeping sequence numbers monotonic.
      */
     public void clearHudMirror() {
+        clearHudStateRegion();
         synchronized (hudMsgSeqLock) {
             if (!hudMirror.isAllocated()) {
                 return;

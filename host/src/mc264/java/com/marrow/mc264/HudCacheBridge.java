@@ -1116,7 +1116,7 @@ public final class HudCacheBridge {
      */
     public static boolean shouldSkipDebugOverlay(Hud hud, DebugScreenOverlay overlay) {
         if ((!enabled && !RenderAccelState.stateDedup) || RenderAccelState.DISABLE_DEBUG_OVERLAY
-            || hud == null || overlay == null) {
+            || hud == null || overlay == null || Mc264HudPhases.hasHudPhaseSubscriber()) {
             lastClearedDebugOverlay = null;
             return false;
         }

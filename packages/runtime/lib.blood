@@ -2545,7 +2545,7 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
-    } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE {
+    } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE {
         ctx.flags = 0u32
         ctx.hand = 0u8
         ctx.block_state_id = 0u32
@@ -2774,7 +2774,7 @@ priv fn rt_clear_screen_mouse_state() -> bool needs { sys.SysC, RtC } {
 
 priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC } {
     // HOOK_CLIENT_COMMAND and HOOK_SCREEN_MOUSE read their own off-heap mailboxes and never touch HF_STATUS_LEN.
-    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || frame_addr == 0u64 {
+    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || frame_addr == 0u64 {
         return 0u32
     }
     let cur: u32 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN)
@@ -5261,6 +5261,8 @@ priv fn drain_agent_actions(
                     rt_acts_cancel_slot(mut tb_sl35[0u64], slot)
                     rt_bulk_net_close_slot(mut tb_sl35[0u64], slot)
                     rt_world_query_close_slot(mut tb_sl35[0u64], slot)
+                    rt_hud_phase_clear_slot(mut tb_sl35[0u64], slot)
+                    rt_hud_ctrl_flush(mut tb_sl35[0u64])
                     rt_cache_drop_slot(slot)
                     let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl35[0u64])
                     let _af: u64 = rt_flush_pending_audio(mut tb_sl35[0u64])
@@ -5514,6 +5516,7 @@ priv fn flush_bridge_outputs(
             rt_acts_cancel_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_world_query_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            rt_hud_phase_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             job_pool_purge_slot(toggles[mti].0)
             rt_cache_drop_slot(toggles[mti].0)
         }
@@ -5522,6 +5525,8 @@ priv fn flush_bridge_outputs(
     if !b_sl37[0u64].is_server_hook && b_sl37[0u64].config.contains(CFG_MENU_ITEM_DETAILS_RING) {
         let _menu_sync: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl37[0u64])
     }
+    let _lmsg_n: u64 = rt_flush_pending_local_msgs(mut b_sl37[0u64])
+    rt_hud_ctrl_flush(mut b_sl37[0u64])
     let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
     let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
     let _gm_n: u32 = rt_drain_gpu_meta_if_bound(mut b_sl37[0u64])
@@ -5614,6 +5619,8 @@ priv fn flush_bridge_outputs(
                 rt_acts_cancel_slot(mut tb_sl38[0u64], s)
                 rt_bulk_net_close_slot(mut tb_sl38[0u64], s)
                 rt_world_query_close_slot(mut tb_sl38[0u64], s)
+                rt_hud_phase_clear_slot(mut tb_sl38[0u64], s)
+                rt_hud_ctrl_flush(mut tb_sl38[0u64])
                 rt_cache_drop_slot(s)
                 let _iw_ok: bool = rt_flush_pending_input_write(mut tb_sl38[0u64])
                 let _af: u64 = rt_flush_pending_audio(mut tb_sl38[0u64])
@@ -6293,6 +6300,9 @@ priv fn dispatch_dynamic_mods_mode(
             } else {
                 false
             }
+            if hook_bit == wire.HOOK_HUD_PHASE {
+                rt_hud_phase_enter_slot()
+            }
             trap_buf[0u64] = 0u8
             // Reuse the previous mod's end timestamp as the next mod's start (N+1 vs 2N reads).
             let t0: u64 = if has_t_prev { t_prev } else { std.sys.Clock.now() }
@@ -6313,6 +6323,9 @@ priv fn dispatch_dynamic_mods_mode(
                 dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
             }
             let trapped: bool = trap_buf[0u64] != 0u8
+            if hook_bit == wire.HOOK_HUD_PHASE {
+                rt_hud_phase_leave_slot(trapped)
+            }
             rt_leave_dynamic_mod_context_cached_ex(mut core, ai, slot_u, swapped, hook_bit, clip_scope, trapped, is_hud_2d, pop_before, nodes_before)
             let dur: u64 = elapsed_us(t0, t1)
             let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
@@ -9321,6 +9334,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_pending_chats_clear(mut b_sl62[0u64])
     rt_menu_close_local(mut b_sl62[0u64])
     rt_hud_clear_local(mut b_sl62[0u64])
+    rt_hud_phase_reset_shutdown(mut b_sl62[0u64])
     rt_recipes_reset_shutdown(mut b_sl62[0u64])
     rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
     rt_host_assets_reset_shutdown(mut b_sl62[0u64])
@@ -10419,6 +10433,26 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
                 }
             } else {
                 let _ = rt_clear_screen_mouse_state()
+            }
+        }
+        dyn_dispatched = true
+    } else if hook_bit == wire.HOOK_HUD_PHASE {
+        if ((core.host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
+            let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+            let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
+            if has_subscribed_dyn_mods_with(core, hook_bit) {
+                sync_bridge_from_core(mut core, false, false, frame_addr)
+                let hp_opt: Option<marrow.HudPhaseContext> = rt_begin_hud_phase()
+                if hp_opt is .Some(hpc) {
+                    ev_ctx.flags = hpc.phase.to_u32()
+                    rt_set_bridge_current_event(ev_ctx)
+                    out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+                    rt_set_bridge_current_event(marrow.event_context_empty())
+                }
+                rt_end_hud_phase()
+                out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
+            } else {
+                rt_end_hud_phase()
             }
         }
         dyn_dispatched = true
@@ -11766,6 +11800,10 @@ priv fn apply_config_inner(
         return if rt_apply_client_command_region(core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_SCREEN_MOUSE_REGION {
         return if rt_apply_screen_mouse_region(core, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_HUD_STATE_REGION {
+        return if rt_apply_hud_region(core, val, false) { 0i32 } else { -2i32 }
+    } else if key == CFG_HUD_PHASE_REGION {
+        return if rt_apply_hud_region(core, val, true) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_STATIC_REGION {
         return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {

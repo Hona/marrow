@@ -61,7 +61,7 @@ pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64
 /// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
 pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
 
-/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..46`).
+/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..47`).
 pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
 
 /// Packs a tagged `BMOD_OP_DISPATCH` `a1` argument restricting execution to `slot_offset`
