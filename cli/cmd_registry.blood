@@ -1208,23 +1208,30 @@ priv fn pick_mod_version(m: RegMod, wanted: str) -> Result<RegModVersion, str> {
         }
         return .Err("mod '${m.id}' has no version '${wanted}'")
     }
-    let idx: u64 = m.versions.len()
-    while idx > 0u64 {
-        idx -= 1u64
-        if !m.versions[idx].yanked {
-            return .Ok(RegModVersion {
-                version: m.versions[idx].version.clone()
-                mc: m.versions[idx].mc.clone()
-                yanked: false
-                needs_pc_access: m.versions[idx].needs_pc_access
-                caps: reg_clone_strs(m.versions[idx].caps.view_of())
-                caps_declared: m.versions[idx].caps_declared
-                sdk_schema_hash: m.versions[idx].sdk_schema_hash.clone()
-                layers: clone_reg_layers(m.versions[idx].layers.view_of())
-            })
+    // The newest release for this game, else the newest for another one, so the caller can name its game.
+    let found: Option<u64> = .None
+    let i: u64 = m.versions.len()
+    while i > 0u64 {
+        i -= 1u64
+        let fits: bool = m.versions[i].mc == PLAY_SUPPORTED_MC
+        if !m.versions[i].yanked && (fits || found is .None) {
+            found = .Some(i)
+            if fits { break }
         }
     }
-    .Err("all published versions of '${m.id}' are yanked")
+    let .Some(idx) = found else {
+        return .Err("all published versions of '${m.id}' are yanked")
+    }
+    .Ok(RegModVersion {
+        version: m.versions[idx].version.clone()
+        mc: m.versions[idx].mc.clone()
+        yanked: false
+        needs_pc_access: m.versions[idx].needs_pc_access
+        caps: reg_clone_strs(m.versions[idx].caps.view_of())
+        caps_declared: m.versions[idx].caps_declared
+        sdk_schema_hash: m.versions[idx].sdk_schema_hash.clone()
+        layers: clone_reg_layers(m.versions[idx].layers.view_of())
+    })
 }
 
 priv fn pick_pack_version(p: RegPack, wanted: str) -> Result<RegPackVersion, str> {
@@ -1781,6 +1788,12 @@ priv fn resolve_mod_spec_inner(
     let v: RegModVersion = match pick_mod_version(m, wanted_ver) {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
+    }
+    if v.yanked {
+        return .Err("mod '${id}@${v.version}' is yanked; choose another version")
+    }
+    if v.mc != PLAY_SUPPORTED_MC {
+        return .Err("mod '${id}@${v.version}' is made for Minecraft '${v.mc}', not '${PLAY_SUPPORTED_MC}'")
     }
     let host_kind: Option<str> = host_clot_layer_kind_for(host_os(), host_cpu())
     let selected: Vec<RegLayer> = if for_play {

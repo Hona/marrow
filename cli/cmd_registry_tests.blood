@@ -1000,3 +1000,39 @@ test "registry_play_staging_and_prism_e2e_local" {
         }
     }
 }
+
+test "a mod release that is yanked or made for another Minecraft is never picked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-reg-pick") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+        let home: str = pjoin_os(root, "home")
+        let mods: str = pjoin_os(root, "mods")
+        assert fs_mkdir_all(mods)
+        let layers: str = "\"layers\":[{\"kind\":\"code\",\"blake3\":\"${"ab".repeat(32u64)}\",\"size\":1,\"urls\":[\"files/a.zip\"]}]"
+        let yanked: str = "{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"yanked\":true,${layers}}"
+        let good: str = "{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",${layers}}"
+        let other: str = "{\"version\":\"0.3.0\",\"mc\":\"26.3\",${layers}}"
+        assert fs_write_text(pjoin_os(mods, "demo.json"), "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"needs_pc_access\":false,\"versions\":[${yanked},${good},${other}]}")
+        assert fs_write_text(pjoin_os(mods, "late.json"), "{\"schema\":1,\"id\":\"late\",\"name\":\"Late\",\"needs_pc_access\":false,\"versions\":[${yanked},${other}]}")
+
+        let picked: Vec<str> = Vec.new<str>()
+        let specs: [(str, str); 5] = [("demo", ""), ("demo", "0.2.0"), ("demo", "0.1.0"), ("demo", "0.3.0"), ("late", "")]
+        let i: u64 = 0u64
+        while i < specs.len() {
+            picked.push(match resolve_mod_spec(home, root, specs[i].0, specs[i].1, false) {
+                .Ok { value } => value.version.clone(),
+                .Err { error } => move error,
+            })
+            i += 1u64
+        }
+        assert picked[0u64] == "0.2.0"
+        assert picked[1u64] == "0.2.0"
+        assert picked[2u64] == "mod 'demo@0.1.0' is yanked; choose another version"
+        assert picked[3u64] == "mod 'demo@0.3.0' is made for Minecraft '26.3', not '26.4.1'"
+        assert picked[4u64] == "mod 'late@0.3.0' is made for Minecraft '26.3', not '26.4.1'"
+    }
+}
