@@ -49,7 +49,7 @@ pub fn rtw_death_event_text(b: HostBridge, kind: u8, mut out: [u8]) -> i64 needs
         let need: u64 = 12u64 + want
         if want <= 512u64 {
             let resp: [u8; 524] = [0u8; 524]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_DEATH_EVENT_TEXT, req, mut resp[0u64..need])
+            let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_DEATH_EVENT_TEXT, req, mut resp[0u64..need])
             if rc < 12i32 { return -2i64 }
             let total: i64 = wire.get_i64_le(resp, 0u64)
             let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
@@ -61,7 +61,7 @@ pub fn rtw_death_event_text(b: HostBridge, kind: u8, mut out: [u8]) -> i64 needs
             return total
         }
         let rv: Vec<u8> = Vec.filled<u8>(need, 0u8)
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_DEATH_EVENT_TEXT, req, mut rv.view_of_mut())
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_DEATH_EVENT_TEXT, req, mut rv.view_of_mut())
         if rc < 12i32 { return -2i64 }
         let rs: [u8] = rv.view_of()
         let total: i64 = wire.get_i64_le(rs, 0u64)
@@ -85,7 +85,7 @@ pub fn rtw_world_border(b: HostBridge, dim: i32) -> Option<marrow.WorldBorderInf
         let req: [u8; 4] = [0u8; 4]
         wire.put_i32_le(mut req, 0u64, dim)
         let resp: [u8; 81] = [0u8; 81]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_WORLD_BORDER, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_WORLD_BORDER, req, mut resp)
         if rc < 81i32 || resp[0u64] != 1u8 {
             return .None
         }
@@ -111,7 +111,7 @@ pub fn rtw_player_item_cooldown(mut b: HostBridge, player_id: u32, item_hash: u6
         wire.put_u32_le(mut req, 4u64, 0u32)
         wire.put_u64_le(mut req, 8u64, item_hash)
         let resp: [u8; 4] = [0u8; 4]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_PLAYER_ITEM_COOLDOWN, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_PLAYER_ITEM_COOLDOWN, req, mut resp)
         if rc != 4i32 {
             return 0.0f32
         }
@@ -179,7 +179,7 @@ pub fn rtw_component_intern_snbt(
         return marrow.META_ID_INVALID
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return marrow.META_ID_INVALID
         }
         let sb: [u8] = snbt
@@ -191,7 +191,7 @@ pub fn rtw_component_intern_snbt(
         wire.put_u32_le(mut bm, 8u64, sb.len().to_u32())
         rtx_copy_bytes(sb, mut bm, 12u64)
         let resp: [u8; 4] = [0u8; 4]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_COMPONENT_INTERN_SNBT, buf.view_of(), mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_COMPONENT_INTERN_SNBT, buf.view_of(), mut resp)
         if rc != 4i32 {
             return marrow.META_ID_INVALID
         }
@@ -242,7 +242,7 @@ pub fn rtw_item_set_runtime_props(
         return false
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let req: [u8; 16] = [0u8; 16]
@@ -251,7 +251,7 @@ pub fn rtw_item_set_runtime_props(
         req[12u64] = mask
         req[13u64] = if enabled { 1u8 } else { 0u8 }
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ITEM_SET_RUNTIME_PROPS, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ITEM_SET_RUNTIME_PROPS, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_item_set_runtime_props_locked(mut b.sim, item_hash, mask, use_duration_ticks, enabled)
@@ -263,13 +263,13 @@ pub fn rtw_item_crafted_set_meta(mut b: HostBridge, meta_id: u32) -> bool needs 
         return false
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let req: [u8; 4] = [0u8; 4]
         wire.put_u32_le(mut req, 0u64, meta_id)
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ITEM_CRAFTED_SET_META, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ITEM_CRAFTED_SET_META, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_item_crafted_set_meta_locked(mut b.sim, meta_id)
@@ -289,7 +289,7 @@ pub fn rtw_item_set_default_components(
         return false
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let req: [u8; 20] = [0u8; 20]
@@ -301,7 +301,7 @@ pub fn rtw_item_set_default_components(
         req[17u64] = max_stack_size
         req[18u64] = if can_always_eat { 1u8 } else { 0u8 }
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_item_set_default_components_locked(mut b.sim, item_hash, mask, max_stack_size, nutrition, saturation, can_always_eat)
@@ -317,7 +317,7 @@ pub fn rtw_block_set_shape_override(
         return false
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let total: u64 = 12u64 + boxes.len() * marrow.BLOCK_SHAPE_BOX_BYTES
@@ -332,7 +332,7 @@ pub fn rtw_block_set_shape_override(
             i += 1u64
         }
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE, req[0u64..total], mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE, req[0u64..total], mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_block_set_shape_override_locked(mut b.sim, block_hash, boxes)
@@ -436,7 +436,7 @@ pub fn rtw_player_team(b: HostBridge, uuid_hi: u64, uuid_lo: u64, mut out: [u8])
         wire.put_u64_le(mut req, 0u64, uuid_hi)
         wire.put_u64_le(mut req, 8u64, uuid_lo)
         let resp: [u8; 1024] = [0u8; 1024]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_PLAYER_TEAM, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_PLAYER_TEAM, req, mut resp)
         if rc < 0i32 {
             return -1i64
         }
@@ -464,7 +464,7 @@ pub fn rtw_open_vanilla_menu(mut b: HostBridge, player_id: u32, kind: u8) -> boo
         return false
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
@@ -474,7 +474,7 @@ pub fn rtw_open_vanilla_menu(mut b: HostBridge, player_id: u32, kind: u8) -> boo
         wire.put_u32_le(mut req, 0u64, mc_id)
         req[4u64] = kind
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_OPEN_VANILLA_MENU, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_OPEN_VANILLA_MENU, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_open_vanilla_menu_locked(mut b.sim, player_id, kind)
@@ -490,7 +490,7 @@ pub fn rtw_component_set_container(
         return marrow.META_ID_INVALID
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return marrow.META_ID_INVALID
         }
         let total: u64 = 8u64 + slots.len() * marrow.CONTAINER_SLOT_WIRE_BYTES
@@ -509,7 +509,7 @@ pub fn rtw_component_set_container(
             i += 1u64
         }
         let resp: [u8; 4] = [0u8; 4]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_COMPONENT_SET_CONTAINER, buf.view_of(), mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_COMPONENT_SET_CONTAINER, buf.view_of(), mut resp)
         if rc != 4i32 {
             return marrow.META_ID_INVALID
         }

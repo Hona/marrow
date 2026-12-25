@@ -129,15 +129,14 @@ pub fn rt_rwe_clear_all(mut b: HostBridge, notify_host: bool) {
 }
 
 priv fn rt_rwe_send_mode(mut b: HostBridge, owner_slot: u32, flags: u32) -> bool needs { sys.SysC } {
-    let fn_addr: u64 = b.host_sync_call_fn
-    if fn_addr == 0u64 {
+    if b.host_sync_call_fn == 0u64 {
         return true
     }
     let req: [u8; 8] = [0u8; 8]
     wire.put_u32_le(mut req, 0u64, owner_slot)
     wire.put_u32_le(mut req, 4u64, flags)
     let out: [u8; 16] = [0u8; 16]
-    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_SET_MODE, req, mut out)
+    let rc: i32 = rt_host_sync_call_mut(b, HC_REDSTONE_WIRE_SET_MODE, req, mut out)
     if rc < 16i32 {
         return false
     }
@@ -156,6 +155,9 @@ pub fn rt_rwe_flush_pending(mut b: HostBridge) needs { sys.SysC } {
     }
     if b.host_sync_call_fn == 0u64 {
         b.redstone_wire.pending_mode_sync = false
+        return
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
         return
     }
     let owner: u32 = b.redstone_wire.owner_slot
@@ -411,13 +413,12 @@ priv fn rt_rwe_ensure_buf_for_probe(mut b: HostBridge, dim: i32) -> u64 needs { 
     if b.redstone_wire.buf_addr != 0u64 {
         return b.redstone_wire.buf_addr
     }
-    let fn_addr: u64 = b.host_sync_call_fn
-    if fn_addr == 0u64 { return 0u64 }
+    if b.host_sync_call_fn == 0u64 { return 0u64 }
     let req: [u8; 8] = [0u8; 8]
     wire.put_i32_le(mut req, 0u64, dim)
     wire.put_u32_le(mut req, 4u64, 0u32)
     let out: [u8; 16] = [0u8; 16]
-    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut out)
+    let rc: i32 = rt_host_sync_call_read(b, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut out)
     if rc < 16i32 { return 0u64 }
     let addr: u64 = wire.get_u64_le(out, 8u64)
     if addr != 0u64 && (addr & 7u64) == 0u64 {
@@ -431,8 +432,16 @@ priv fn rtw_redstone_wire_set_handler(mut b: HostBridge, mod_slot: u32, flags: u
     if !marrow.rwe_mode_flags_valid(flags) || mod_slot >= MAX_MOD_SLOTS {
         return false
     }
-    if rt_bridge_uses_live_world(b) && (!b.is_server_hook || b.sim_cmd_mode != SIM_CMD_LIVE) {
-        return false
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook {
+            return false
+        }
+        if b.sim_cmd_mode != SIM_CMD_LIVE {
+            if b.host_sync_call_fn != 0u64 {
+                rt_sim_sink_note_suppressed(b.sim_sink_handle)
+            }
+            return false
+        }
     }
     let cur_owner: u32 = b.redstone_wire.owner_slot
     if flags == 0u32 {
@@ -528,7 +537,7 @@ priv fn rtw_redstone_wire_probe_box(
     wire.put_u16_le(mut req, 20u64, sz)
     wire.put_u16_le(mut req, 22u64, 0u16)
     let resp: [u8; 16] = [0u8; 16]
-    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
+    let rc: i32 = rt_host_sync_call_read(b, HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
     if rc < 16i32 { return -1i64 }
     let got: i64 = wire.get_i64_le(resp, 0u64)
     let addr: u64 = wire.get_u64_le(resp, 8u64)
@@ -574,7 +583,7 @@ priv fn rtw_redstone_wire_probe_batch(
     wire.put_i32_le(mut req, 0u64, dim)
     wire.put_u32_le(mut req, 4u64, count.to_u32())
     let resp: [u8; 16] = [0u8; 16]
-    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut resp)
+    let rc: i32 = rt_host_sync_call_read(b, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut resp)
     if rc < 16i32 { return -1i64 }
     let got: i64 = wire.get_i64_le(resp, 0u64)
     if got != count.to_i64() { return -1i64 }
@@ -675,7 +684,7 @@ priv fn rt_dispatch_wr_rwe_raw(
             return need.to_i32()
         }
         let resp: [u8; 16] = [0u8; 16]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
         if rc < 16i32 { return 0i32 }
         let got: i64 = wire.get_i64_le(resp, 0u64)
         let addr: u64 = wire.get_u64_le(resp, 8u64)
@@ -759,7 +768,7 @@ priv fn rt_dispatch_wr_rwe_raw(
         wire.put_i32_le(mut sreq, 0u64, dim)
         wire.put_u32_le(mut sreq, 4u64, total.to_u32())
         let resp: [u8; 16] = [0u8; 16]
-        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BATCH, sreq, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_REDSTONE_WIRE_PROBE_BATCH, sreq, mut resp)
         if rc < 16i32 { return 0i32 }
         let got: i64 = wire.get_i64_le(resp, 0u64)
         if got != total.to_i64() { return 0i32 }

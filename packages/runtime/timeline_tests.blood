@@ -1813,3 +1813,710 @@ test "timeline_compaction_sidebands_net_recv_and_guards" {
         assert sender == 77u32 && plen == 8u32
     }
 }
+
+priv const TLT_SYNC_SPY_SLOT: u32 = 15u32
+
+priv shareable extern service TltSyncSpySym {
+    @c_symbol("mrt_tlt_sync_spy")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Test-only C-ABI `CFG_HOST_SYNC_CALL` spy storing `(calls: u64, last_op: u32, last_in_len: u32)`
+/// in the 16-byte buffer pointed to by `TLT_SYNC_SPY_SLOT` (`15`, saved/restored by the test).
+@c_fn("mrt_tlt_sync_spy")
+priv fn mrt_tlt_sync_spy(op: i32, _in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC, RtC } {
+        let base: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        let op_u: u32 = if op >= 0i32 { op.to_u32() } else { 0xFFFF_FFFFu32 }
+        if base != 0u64 {
+            let hdr: [u8; 16] = [0u8; 16]
+            sys.SysC.msys_mem_copy(base, mut hdr)
+            let prev: u64 = wire.get_u64_le(hdr, 0u64)
+            wire.put_u64_le(mut hdr, 0u64, prev + 1u64)
+            wire.put_u32_le(mut hdr, 8u64, op_u)
+            let il: u32 = if in_len >= 0i32 { in_len.to_u32() } else { 0u32 }
+            wire.put_u32_le(mut hdr, 12u64, il)
+            sys.SysC.msys_mem_write(base, hdr)
+        }
+        if out_addr == 0u64 || out_cap <= 0i32 {
+            return 0i32
+        }
+        if op_u == HC_BLOCK_TOOL_CHECK && out_cap >= 4i32 {
+            let r: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut r, 0u64, 0x0Fu32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 4i32
+        }
+        if op_u == HC_BLOCK_PLACEMENT_STATE && out_cap >= 8i32 {
+            let r: [u8; 8] = [0u8; 8]
+            wire.put_u32_le(mut r, 0u64, 1u32)
+            wire.put_u32_le(mut r, 4u64, 42u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 8i32
+        }
+        if op_u == HC_BEACON_LEVEL && out_cap >= 4i32 {
+            let r: [u8; 4] = [0u8; 4]
+            wire.put_i32_le(mut r, 0u64, 3i32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 4i32
+        }
+        if op_u == HC_REDSTONE_SIGNAL && out_cap >= 2i32 {
+            let r: [u8; 2] = [7u8, 12u8]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 2i32
+        }
+        if op_u == HC_MATCH_CRAFTING && out_cap >= 168i32 {
+            let r: [u8; 168] = [0u8; 168]
+            r[0u64] = 1u8
+            wire.put_u64_le(mut r, 8u64, TLT_INGOT_HASH)
+            wire.put_u32_le(mut r, 16u64, 2u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 168i32
+        }
+        if op_u == SYNC_OP_XP_ORB_GET && out_cap >= 17i32 {
+            let r: [u8; 17] = [0u8; 17]
+            r[0u64] = 1u8
+            wire.put_i32_le(mut r, 1u64, 11i32)
+            wire.put_i32_le(mut r, 5u64, 2i32)
+            wire.put_i32_le(mut r, 9u64, 5i32)
+            wire.put_i32_le(mut r, 13u64, 5i32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 17i32
+        }
+        if op_u == SYNC_OP_ENTITY_DATA_GET && out_cap >= 12i32 {
+            let r: [u8; 12] = [0u8; 12]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 12i32
+        }
+        if op_u == SYNC_OP_ENDER_CHEST_SLOTS && out_cap >= 8i32 {
+            let r: [u8; 8] = [0u8; 8]
+            wire.put_u32_le(mut r, 0u64, 27u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 8i32
+        }
+        if op_u == SYNC_OP_PLAYER_ITEM_COOLDOWN && out_cap >= 4i32 {
+            let r: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut r, 0u64, 0.5f32.to_bits())
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 4i32
+        }
+        if op_u == SYNC_OP_PLAYER_TEAM || op_u == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT {
+            return 0i32
+        }
+        if op_u == SYNC_OP_ATTR_VALUE && out_cap >= 9i32 {
+            let r: [u8; 9] = [0u8; 9]
+            r[0u64] = 1u8
+            wire.put_u64_le(mut r, 1u64, 20.0f64.to_bits())
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 9i32
+        }
+        if op_u == SYNC_OP_ENTITY_EQUIP_MASK && out_cap >= 2i32 {
+            let r: [u8; 2] = [1u8, 0x3Fu8]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 2i32
+        }
+        if op_u == SYNC_OP_MENU_MOUNT_ENTITY && out_cap >= 9i32 {
+            let r: [u8; 9] = [0u8; 9]
+            r[0u64] = 1u8
+            wire.put_u64_le(mut r, 1u64, 99u64)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 9i32
+        }
+        if op_u == SYNC_OP_HEIGHTMAP_Y && out_cap >= 5i32 {
+            let r: [u8; 5] = [0u8; 5]
+            r[0u64] = 1u8
+            wire.put_i32_le(mut r, 1u64, 72i32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 5i32
+        }
+        if (op_u == SYNC_OP_CLIENT_DAMAGE_EVENTS || op_u == SYNC_OP_CLIENT_BLOCK_EVENTS) && out_cap >= 4i32 {
+            let r: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 4i32
+        }
+        if op_u == HC_REDSTONE_WIRE_SET_MODE && out_cap >= 16i32 {
+            let r: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut r, 0u64, 1u32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 16i32
+        }
+        if op_u == SYNC_OP_CLIENT_OPTION_INT_GET && out_cap >= 4i32 {
+            let r: [u8; 4] = [0u8; 4]
+            wire.put_i32_le(mut r, 0u64, 12i32)
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 4i32
+        }
+        let one: [u8; 1] = [1u8]
+        sys.SysC.msys_mem_write(out_addr, one)
+        1i32
+    }
+}
+
+priv fn tlt_spy_reset(base: u64) needs { sys.SysC } {
+    let z: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_write(base, z)
+}
+
+priv fn tlt_spy_read(base: u64) -> (u64, u32) needs { sys.SysC } {
+    let hdr: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(base, mut hdr)
+    (wire.get_u64_le(hdr, 0u64), wire.get_u32_le(hdr, 8u64))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlt_sync_call_mut_zero_alloc(b: HostBridge, op: u32, req: [u8], mut out: [u8]) -> i32 needs { sys.SysC } {
+    rt_host_sync_call_mut(b, op, req, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tlt_sync_call_read_zero_alloc(b: HostBridge, op: u32, req: [u8], mut out: [u8]) -> i32 needs { sys.SysC } {
+    rt_host_sync_call_read(b, op, req, mut out)
+}
+
+priv fn tlt_read_u8(addr: u64) -> u8 needs { sys.SysC } {
+    let b: [u8; 1] = [0u8]
+    sys.SysC.msys_mem_copy(addr, mut b)
+    b[0u64]
+}
+
+test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(spy_mem)
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let read_ops: [u32; 42] = [
+            SYNC_OP_ENDER_CHEST_SLOTS,
+            SYNC_OP_XP_ORB_GET,
+            SYNC_OP_ENTITY_DATA_GET,
+            SYNC_OP_ENTITY_DETAILS,
+            SYNC_OP_ENTITY_EFFECTS,
+            SYNC_OP_ENTITY_DISPLAY_NAME,
+            SYNC_OP_USERNAME_FOR_UUID,
+            SYNC_OP_BLOCK_SOUNDS,
+            SYNC_OP_BEEHIVE_INFO,
+            SYNC_OP_ENTITY_ANGER,
+            SYNC_OP_BEE_INFO,
+            SYNC_OP_DEATH_EVENT_TEXT,
+            SYNC_OP_WORLD_BORDER,
+            SYNC_OP_PLAYER_ITEM_COOLDOWN,
+            SYNC_OP_PLAYER_TEAM,
+            HC_BLOCK_PLACEMENT_STATE,
+            HC_BLOCK_TOOL_CHECK,
+            HC_PORT_INFO,
+            HC_CONTAINER_INFO,
+            HC_CONTAINER_SLOT_GET,
+            HC_CONTAINER_SLOT_NAME,
+            HC_BLOCK_ENTITY_INFO,
+            HC_BEACON_LEVEL,
+            HC_REDSTONE_SIGNAL,
+            HC_MATCH_CRAFTING,
+            HC_REDSTONE_WIRE_PROBE_BOX,
+            HC_REDSTONE_WIRE_PROBE_BATCH,
+            SYNC_OP_DEBUG_OVERLAY_STATE,
+            SYNC_OP_DEBUG_ENTRIES_SNAPSHOT,
+            SYNC_OP_DEBUG_TELEMETRY,
+            SYNC_OP_DEBUG_TARGET,
+            SYNC_OP_CLIENT_OPTION_INT_GET,
+            SYNC_OP_MENU_MOUNT_ENTITY,
+            SYNC_OP_ATTR_VALUE,
+            SYNC_OP_ENTITY_EQUIP_MASK,
+            SYNC_OP_BLOCK_TINT_AT,
+            SYNC_OP_CLIENT_DAMAGE_EVENTS,
+            SYNC_OP_CLIENT_BLOCK_EVENTS,
+            SYNC_OP_HEIGHTMAP_Y,
+            SYNC_OP_BIOME_CLIMATE_AT,
+            SYNC_OP_ENTITY_VISUAL_META,
+            SYNC_OP_ITEM_ATTRIBUTE_MODIFIER,
+        ]
+        let mut_ops: [u32; 51] = [
+            SYNC_OP_DAMAGE_PLAYER_ITEM,
+            SYNC_OP_XP_ORB_SET,
+            SYNC_OP_ENTITY_DATA_SET,
+            SYNC_OP_ENTITY_ITEM_TAKE,
+            SYNC_OP_ENTITY_MOVE_TO,
+            SYNC_OP_ENTITY_STOP_NAV,
+            SYNC_OP_ENTITY_LOOK_AT,
+            SYNC_OP_ENTITY_SET_ANGER,
+            SYNC_OP_COMPONENT_INTERN_SNBT,
+            SYNC_OP_ITEM_SET_RUNTIME_PROPS,
+            SYNC_OP_ITEM_CRAFTED_SET_META,
+            SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS,
+            SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE,
+            SYNC_OP_OPEN_VANILLA_MENU,
+            SYNC_OP_COMPONENT_SET_CONTAINER,
+            SYNC_OP_CONTAINER_PUBLISH_SLOT,
+            SYNC_OP_CONTAINER_UNPUBLISH,
+            SYNC_OP_CONTAINER_DRAIN_DELTAS,
+            SYNC_OP_CONTAINER_UNLOAD_OWNER,
+            SYNC_OP_CONTAINER_UNLOAD_ALL,
+            HC_PLACE_BLOCK_AS,
+            HC_STORAGE_TRANSFER_EX,
+            HC_REDSTONE_SET_SIDED,
+            HC_MOD_ITEM_PORT_MARK,
+            HC_APPLY_BONEMEAL,
+            HC_SET_BLOCK_MINING,
+            HC_SET_BLOCK_FLAGS,
+            HC_LEVEL_EVENT,
+            HC_SET_BLOCK_IMITATE,
+            HC_REDSTONE_WIRE_SET_MODE,
+            SYNC_OP_DEBUG_OVERLAY_CONTROL,
+            SYNC_OP_DEBUG_REGISTER_ENTRY,
+            SYNC_OP_DEBUG_SET_FACT,
+            SYNC_OP_DEBUG_CLEAR_ENTRY,
+            SYNC_OP_DEBUG_CLEAR_SLOT,
+            SYNC_OP_CLIENT_OPTION_INT_SET,
+            SYNC_OP_ATTACHMENTS_SET,
+            SYNC_OP_EQUIP_OVERRIDE,
+            SYNC_OP_ATTACHMENTS_CLEAR,
+            SYNC_OP_WEARABLES_CLEAR_SLOT,
+            SYNC_OP_ATTR_MOD_SET,
+            SYNC_OP_ATTR_MOD_REMOVE,
+            SYNC_OP_ENTITY_TRAITS_SET,
+            SYNC_OP_ENTITY_EQUIP_SET,
+            SYNC_OP_TRIGGER_CRITERION,
+            SYNC_OP_ATTRS_CLEAR_SLOT,
+            SYNC_OP_DISPENSE_SET_RESULT,
+            SYNC_OP_SPAWN_CLIENT_PARTICLE,
+            SYNC_OP_SET_PARTICLE_FILTER,
+            SYNC_OP_POLL_INTERCEPTED_PARTICLES,
+            SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT,
+        ]
+
+        // Classification is disjoint and unknown opcodes fail closed.
+        for i in 0u64..read_ops.len() {
+            assert rt_host_sync_op_is_read_only(read_ops[i])
+            assert !rt_host_sync_op_is_mutating(read_ops[i])
+        }
+        for i in 0u64..mut_ops.len() {
+            assert rt_host_sync_op_is_mutating(mut_ops[i])
+            assert !rt_host_sync_op_is_read_only(mut_ops[i])
+        }
+        let unknown_ops: [u32; 3] = [0u32, 49u32, 999u32]
+        for i in 0u64..unknown_ops.len() {
+            assert !rt_host_sync_op_is_read_only(unknown_ops[i])
+            assert !rt_host_sync_op_is_mutating(unknown_ops[i])
+        }
+
+        let b: HostBridge = HostBridge.new()
+        b.host_sync_call_fn = spy_fn
+        let req: [u8; 4] = [0u8; 4]
+        let out: [u8; 1] = [0u8; 1]
+
+        // Live mode: mutating call reaches the host without allocating SLOT_SIM_SINK,
+        // while misrouting a mutating or unknown opcode through _read still fails closed.
+        tlt_spy_reset(spy_mem)
+        assert tlt_sync_call_mut_zero_alloc(b, HC_PLACE_BLOCK_AS, req, mut out) == 1i32
+        assert tlt_spy_read(spy_mem) == (1u64, HC_PLACE_BLOCK_AS)
+        assert RtC.mrt_slot_get(SLOT_SIM_SINK) == 0u64
+        tlt_spy_reset(spy_mem)
+        assert tlt_sync_call_read_zero_alloc(b, HC_PLACE_BLOCK_AS, req, mut out) == -1i32
+        assert tlt_sync_call_read_zero_alloc(b, 999u32, req, mut out) == -1i32
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Forecast and Coalesce: all 51 mutating ops + unknown ops are blocked (0 host calls);
+        // all 42 read-only ops still reach the host with 0 suppressed-counter increments.
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            rt_sim_sink_enter(mut b, modes[mi])
+            tlt_spy_reset(spy_mem)
+
+            for i in 0u64..mut_ops.len() {
+                assert tlt_sync_call_mut_zero_alloc(b, mut_ops[i], req, mut out) == -1i32
+                assert tlt_sync_call_read_zero_alloc(b, mut_ops[i], req, mut out) == -1i32
+            }
+            for i in 0u64..unknown_ops.len() {
+                assert tlt_sync_call_mut_zero_alloc(b, unknown_ops[i], req, mut out) == -1i32
+                assert tlt_sync_call_read_zero_alloc(b, unknown_ops[i], req, mut out) == -1i32
+            }
+            assert tlt_spy_read(spy_mem).0 == 0u64
+            let expected_sup: u64 = (mut_ops.len() + unknown_ops.len()) * 2u64
+            let st_after_mut: SimSinkStats = rt_sim_sink_stats()
+            assert st_after_mut.suppressed == expected_sup
+            assert st_after_mut.intercepted == expected_sup
+
+            for i in 0u64..read_ops.len() {
+                let rc: i32 = tlt_sync_call_read_zero_alloc(b, read_ops[i], req, mut out)
+                assert rc >= 0i32
+                assert tlt_spy_read(spy_mem) == (i + 1u64, read_ops[i])
+            }
+            assert rt_sim_sink_stats().suppressed == expected_sup
+            rt_sim_sink_leave(mut b)
+        }
+    }
+}
+
+test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let in_mem: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_mem: u64 = RtC.mrt_alloc_zero(512u64)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(in_mem)
+        defer RtC.mrt_free(out_mem)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        defer { let _: bool = rt_slot_try_drop<HostBridge>(bh) }
+
+        let eid: ai.EntityId = ai.EntityId.from_parts(7u32, 1u32)
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 }
+        let mining_ov: marrow.BlockMiningOverride = marrow.BlockMiningOverride {
+            kind: marrow.MINING_KIND_POS,
+            flags: 0u8,
+            min_tool_tier: 0u8,
+            min_perm_level: 0u8,
+            value: 1.0f32,
+            block_hash: 0u64,
+            dim: 0i32,
+            x: 1i32,
+            y: 64i32,
+            z: 2i32,
+        }
+        let pub_spec: marrow.PublishedSlotSpec = marrow.PublishedSlotSpec {
+            slot: 0u16,
+            insert_mask: 0x3Fu8,
+            extract_mask: 0x3Fu8,
+            flags: 0u16,
+            count: 0u32,
+            limit: 64u32,
+            item_hash: 0u64,
+            meta_id: 0u32,
+            filter_item_hash: 0u64,
+            filter_meta_id: 0u32,
+            expected_seq: 0u64,
+        }
+
+        // Seed a live bridge with a mirrored player and staged pending clears/ops.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            let p: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(77u64, 1u64, 2u64, "Steve")
+            assert world_mirror.upsert_player(mut b_sl[0u64].world_mirror.players, p)
+            b_sl[0u64].wearables.pending_clear_server[0u64] = 1u64
+            b_sl[0u64].wearables.pending_clear_client[0u64] = 2u64
+            b_sl[0u64].client_vfx.pending_clear_filters[0u64] = 4u64
+            b_sl[0u64].debug_screen.pending_clear_slots[0u64] = 8u64
+            let pend_payload: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+            b_sl[0u64].debug_screen.pending_ops.push(PendingDebugSyncOp {
+                slot: 0u32,
+                sync_op: SYNC_OP_DEBUG_CLEAR_ENTRY,
+                payload: move pend_payload,
+            })
+            b_sl[0u64].container_slot_owners[0u64] = 0xCAFEu64
+            b_sl[0u64].pending_container_unloads[0u64] = 1u64
+            b_sl[0u64].redstone_wire.pending_mode_sync = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            let mode: u8 = modes[mi]
+            rt_sim_sink_begin()
+            tlt_spy_reset(spy_mem)
+
+            // 1. Server-hook mutating bridges (direct HostBridge helpers).
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                b_sl[0u64].host_sync_call_fn = spy_fn
+                rt_sim_sink_enter(mut b_sl[0u64], mode)
+
+                assert !rtw_place_block_as(mut b_sl[0u64], 77u32, 0i32, 1i32, 64i32, 2i32, 1u32, TLT_ORE_HASH)
+                assert !rtw_apply_bonemeal(b_sl[0u64], 0i32, 1i32, 64i32, 2i32)
+                assert !rtw_set_block_mining(b_sl[0u64], mining_ov)
+                assert !rtw_damage_player_item(mut b_sl[0u64], 77u32, 0u16, 1u32).applied
+                assert !rtw_xp_orb_set(mut b_sl[0u64], eid, 5i32, 1i32, 0i32, marrow.XP_ORB_SET_VALUE)
+                let small_data: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+                let big_data: Vec<u8> = Vec.filled<u8>(600u64, 7u8)
+                assert !rtw_entity_data_set(mut b_sl[0u64], TLT_MOD_ID, eid, small_data)
+                assert !rtw_entity_data_set(mut b_sl[0u64], TLT_MOD_ID, eid, big_data.view_of())
+                assert marrow.stack_handle_is_empty(rtw_entity_item_take(mut b_sl[0u64], eid, 4u32))
+                assert !rtw_entity_move_to(mut b_sl[0u64], eid, pos, 1.0f32)
+                assert !rtw_entity_stop_navigation(mut b_sl[0u64], eid)
+                assert !rtw_entity_look_at(mut b_sl[0u64], eid, pos)
+                assert !rtw_entity_set_anger(mut b_sl[0u64], eid, eid, 100i32)
+
+                // world_ops_bridge mutating sync ops.
+                assert rtw_component_intern_snbt(mut b_sl[0u64], 0u32, marrow.SNBT_ITEM_CUSTOM_DATA, "{a:1}") == marrow.META_ID_INVALID
+                assert !rtw_item_set_runtime_props(mut b_sl[0u64], TLT_ORE_HASH, 0u8, 0i32, false)
+                assert !rtw_item_crafted_set_meta(mut b_sl[0u64], 0u32)
+                assert !rtw_item_set_default_components(mut b_sl[0u64], TLT_ORE_HASH, 0u8, 64u8, 0i32, 0.0f32, false)
+                let no_boxes: [marrow.BlockShapeBox; 0] = []
+                assert !rtw_block_set_shape_override(mut b_sl[0u64], TLT_ORE_HASH, no_boxes)
+                assert !rtw_open_vanilla_menu(mut b_sl[0u64], 77u32, marrow.VANILLA_MENU_ENDER_CHEST)
+                let no_slots: [marrow.ContainerSlot; 0] = []
+                assert rtw_component_set_container(mut b_sl[0u64], 0u32, no_slots) == marrow.META_ID_INVALID
+
+                // container_bridge + port_be_bridge mutating sync ops.
+                assert rtw_container_publish_slot_for(mut b_sl[0u64], 0u32, 0i32, 1i32, 64i32, 2i32, pub_spec).status == marrow.PUBLISHED_SLOT_UNAVAILABLE
+                assert !rtw_container_unpublish_for(mut b_sl[0u64], 0u32, 0i32, 1i32, 64i32, 2i32, 0u16)
+                let deltas: [marrow.PublishedSlotDelta; 1] = [marrow.published_slot_delta_empty()]
+                assert rtw_container_drain_deltas_for(mut b_sl[0u64], 0u32, mut deltas) == 0u32
+                assert rtw_storage_transfer_ex(mut b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8, 0u16, TLT_ORE_HASH, 0u32, 1i64, 0u16, false).moved == 0i64
+                let rs6: [u8; 6] = [5u8; 6]
+                rtw_redstone_set_sided(mut b_sl[0u64], 0i32, 1i32, 64i32, 2i32, rs6, rs6)
+                rt_notify_mod_item_port(b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8, 1u8)
+                assert !rtw_redstone_wire_set_handler(mut b_sl[0u64], 0u32, marrow.RWE_MODE_ENABLED)
+
+                // Pending server flushes stay deferred without dropping queued bits.
+                assert rt_flush_pending_container_unloads(mut b_sl[0u64]) == 0u64
+                rt_wearables_flush_pending(mut b_sl[0u64])
+                rt_client_vfx_flush_pending(mut b_sl[0u64])
+                rt_rwe_flush_pending(mut b_sl[0u64])
+                assert b_sl[0u64].pending_container_unloads[0u64] == 1u64
+                assert b_sl[0u64].wearables.pending_clear_server[0u64] == 1u64
+                assert b_sl[0u64].client_vfx.pending_clear_filters[0u64] == 4u64
+                assert b_sl[0u64].redstone_wire.pending_mode_sync
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 2. RuntimeWorldWrite layer + vtable dispatchers (fluid_block_bridge & wearables_bridge).
+            provide { RuntimeWorldWrite(bh) } {
+                assert !marrow.WorldWrite.entity_attr_modifier_set(eid, 1u64, "tltmod:m", 1.0f64, 0u8, false)
+                assert !marrow.WorldWrite.entity_attr_modifier_remove(eid, 1u64, "tltmod:m")
+                assert !marrow.WorldWrite.entity_set_traits(eid, 0u32, 0u32, 0i16, 0i16)
+                assert !marrow.WorldWrite.entity_equip_set(eid, 0u8, TLT_ORE_HASH, 0u32, 1u32)
+                assert !marrow.WorldWrite.trigger_criterion(77u32, 1u64, 0u64, 0u32, "")
+                assert !marrow.WorldWrite.dispense_set_result(TLT_ORE_HASH, 0u32, 1u32)
+                assert !marrow.WorldWrite.set_block_flags(0i32, 1i32, 64i32, 2i32, 1u32, 0u32)
+                assert !marrow.WorldWrite.level_event(0i32, 2001u32, 1i32, 64i32, 2i32, 0u32)
+                assert !marrow.WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 2i32, 1u32, 0.0f32, 0u32)
+            }
+            let fb24: [u8; 24] = [0u8; 24]
+            assert rt_dispatch_ww_fluid_block(bh, marrow.OP_WW_SET_BLOCK_FLAGS, fb24, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            wire.put_u32_le(mut fb24, 4u64, 2001u32)
+            assert rt_dispatch_ww_fluid_block(bh, marrow.OP_WW_LEVEL_EVENT, fb24, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let fb28: [u8; 28] = [0u8; 28]
+            assert rt_dispatch_ww_fluid_block(bh, marrow.OP_WW_SET_BLOCK_IMITATE, fb28, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let am_set: [u8; 29] = [0u8; 29]
+            wire.put_u16_le(mut am_set, 26u64, 1u16)
+            am_set[28u64] = 97u8
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_ENTITY_ATTR_MOD_SET, am_set, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let am_rem: [u8; 19] = [0u8; 19]
+            wire.put_u16_le(mut am_rem, 16u64, 1u16)
+            am_rem[18u64] = 97u8
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_ENTITY_ATTR_MOD_REMOVE, am_rem, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let tr20: [u8; 20] = [0u8; 20]
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_ENTITY_SET_TRAITS, tr20, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let eq28: [u8; 28] = [0u8; 28]
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_ENTITY_EQUIP_SET, eq28, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let tc26: [u8; 26] = [0u8; 26]
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_TRIGGER_CRITERION, tc26, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let dp16: [u8; 16] = [0u8; 16]
+            assert rt_dispatch_ww_wearables(bh, 0u32, marrow.OP_WW_DISPENSE_SET_RESULT, dp16, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            // 3. Client-hook mutating bridges (wearables GPU, client_vfx, debug_screen) + pending flushes.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = false
+                rt_wearables_flush_pending(mut b_sl[0u64])
+                rt_debug_flush_pending(mut b_sl[0u64])
+                assert b_sl[0u64].wearables.pending_clear_client[0u64] == 2u64
+                assert b_sl[0u64].debug_screen.pending_clear_slots[0u64] == 8u64
+                assert b_sl[0u64].debug_screen.pending_ops.len() == 1u64
+                // Unbound dbg_queue_or_call must not queue deferred ops during Forecast/Coalesce.
+                b_sl[0u64].host_sync_call_fn = 0u64
+                let q_payload: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+                assert !dbg_queue_or_call(mut b_sl[0u64], 0u32, SYNC_OP_DEBUG_CLEAR_ENTRY, move q_payload)
+                assert b_sl[0u64].debug_screen.pending_ops.len() == 1u64
+                b_sl[0u64].host_sync_call_fn = spy_fn
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            let att12: [u8; 12] = [0u8; 12]
+            assert rt_dispatch_gpu_wearables(bh, 0u32, marrow.OP_GPU_ENTITY_ATTACHMENTS_SET, att12, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let eov24: [u8; 24] = [0u8; 24]
+            eov24[9u64] = 1u8
+            assert rt_dispatch_gpu_wearables(bh, 0u32, marrow.OP_GPU_ENTITY_EQUIP_OVERRIDE, eov24, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let acl8: [u8; 8] = [0u8; 8]
+            assert rt_dispatch_gpu_wearables(bh, 0u32, marrow.OP_GPU_ENTITY_ATTACHMENTS_CLEAR, acl8, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let sp72: [u8; 72] = [0u8; 72]
+            wire.put_u64_le(mut sp72, 0u64, 1u64)
+            assert rt_dispatch_gpu_client_vfx(bh, 0u32, marrow.OP_GPU_SPAWN_CLIENT_PARTICLE, sp72, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let pf16: [u8; 16] = [0u8; 16]
+            assert rt_dispatch_gpu_client_vfx(bh, 0u32, marrow.OP_GPU_SET_PARTICLE_FILTER, pf16, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+            let poll4: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+            assert rt_dispatch_gpu_client_vfx(bh, 0u32, marrow.OP_GPU_POLL_INTERCEPTED_PARTICLES, poll4, out_mem, 128u32) == 4i32
+            let poll_out: [u8; 4] = [0xFFu8; 4]
+            sys.SysC.msys_mem_copy(out_mem, mut poll_out)
+            assert wire.get_u32_le(poll_out, 0u64) == 0u32
+
+            let caps: u64 = abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ
+            let dctrl: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_write(in_mem, dctrl)
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_DEBUG_OVERLAY_CONTROL, in_mem, 8u32, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let rw: prim.ByteWriter = prim.ByteWriter.with_capacity(32u64)
+            rw.push_u8(0u8)
+            let reg_id: [u8] = "tltmod:probe"
+            let reg_grp: [u8] = "Group"
+            rw.push_u32_le(reg_id.len().to_u32())
+            rw.push_bytes(reg_id)
+            rw.push_u32_le(reg_grp.len().to_u32())
+            rw.push_bytes(reg_grp)
+            let reg_v: Vec<u8> = rw.into_vec()
+            sys.SysC.msys_mem_write(in_mem, reg_v.view_of())
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_DEBUG_REGISTER_ENTRY, in_mem, reg_v.len().to_u32(), out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let fw: prim.ByteWriter = prim.ByteWriter.with_capacity(32u64)
+            fw.push_u64_le(123u64)
+            let fl: [u8] = "k"
+            let fv: [u8] = "v"
+            fw.push_u32_le(fl.len().to_u32())
+            fw.push_bytes(fl)
+            fw.push_u32_le(fv.len().to_u32())
+            fw.push_bytes(fv)
+            let fact_v: Vec<u8> = fw.into_vec()
+            sys.SysC.msys_mem_write(in_mem, fact_v.view_of())
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_DEBUG_SET_FACT, in_mem, fact_v.len().to_u32(), out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let dclr: [u8; 8] = [0u8; 8]
+            wire.put_u64_le(mut dclr, 0u64, 123u64)
+            sys.SysC.msys_mem_write(in_mem, dclr)
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_DEBUG_CLEAR, in_mem, 8u32, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            let oset: [u8; 8] = [0u8; 8]
+            wire.put_u32_le(mut oset, 0u64, marrow.CLIENT_OPT_RENDER_DISTANCE)
+            wire.put_i32_le(mut oset, 4u64, 8i32)
+            sys.SysC.msys_mem_write(in_mem, oset)
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_CLIENT_OPTION_INT_SET, in_mem, 8u32, out_mem, 1u32) == 1i32
+            assert tlt_read_u8(out_mem) == 0u8
+
+            // Zero live host sync calls across every single mutating bridge and flush!
+            assert tlt_spy_read(spy_mem).0 == 0u64
+            let sup_before_reads: u64 = rt_sim_sink_stats().suppressed
+            assert sup_before_reads == 55u64
+
+            // 4. Read-only bridges still invoke the live host and decode responses cleanly.
+            let oget: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut oget, 0u64, marrow.CLIENT_OPT_RENDER_DISTANCE)
+            sys.SysC.msys_mem_write(in_mem, oget)
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_mem, 4u32, out_mem, 5u32) == 5i32
+            let oget_out: [u8; 5] = [0u8; 5]
+            sys.SysC.msys_mem_copy(out_mem, mut oget_out)
+            assert oget_out[0u64] == 1u8 && wire.get_i32_le(oget_out, 1u64) == 12i32
+
+            let snap8: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_write(in_mem, snap8)
+            assert rt_dispatch_ui_debug_svc(bh, caps, 0u32, marrow.OP_UI_DEBUG_ENTRIES_SNAPSHOT, in_mem, 8u32, out_mem, 64u32) >= 0i32
+            assert rt_dispatch_ui_wearables(bh, marrow.OP_UI_MENU_MOUNT_ENTITY, 0u64, 0u32, out_mem, 9u32) == 9i32
+            assert tlt_read_u8(out_mem) == 1u8
+
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let dmg_out: [marrow.ClientDamageEvent; 1] = [marrow.client_damage_event_empty()]
+                assert rtw_client_damage_events(b_sl[0u64], 0u64, mut dmg_out) == 0u32
+                // Switch back to server hook for server-side read-only bridges.
+                b_sl[0u64].is_server_hook = true
+                assert rtw_block_tool_check(mut b_sl[0u64], 77u32, 0u32, 1u32) == 0x0Fu32
+                assert rtw_block_placement_state(b_sl[0u64], 77u32, 0i32, 1i32, 64i32, 2i32, 1u8, 0.5f32, 0.5f32, 0.5f32, TLT_ORE_HASH) == .Some(42u32)
+                let grid: [marrow.StackHandle; 1] = [marrow.stack_handle_empty()]
+                let rems: [marrow.StackHandle; 1] = [marrow.stack_handle_empty()]
+                let crafted: marrow.StackHandle = rtw_match_crafting(b_sl[0u64], 0i32, 1u8, 1u8, grid, mut rems)
+                assert crafted.key.bits == TLT_INGOT_HASH && crafted.amount == 2i64
+                let ec_out: [marrow.ContainerSlot; 1] = [marrow.container_slot_empty()]
+                assert rtw_player_ender_chest_slots(mut b_sl[0u64], 77u32, mut ec_out) == 27u32
+                let .Some(orb) = rtw_xp_orb_get(b_sl[0u64], eid) else {
+                    rt_box_put<HostBridge>(bh, move b_bx)
+                    assert false
+                    return
+                }
+                assert orb.value == 11i32 && orb.count == 2i32
+                let ed_out: [u8; 8] = [0u8; 8]
+                assert rtw_entity_data_get(b_sl[0u64], TLT_MOD_ID, eid, mut ed_out) == 0i64
+                assert rtw_player_item_cooldown(mut b_sl[0u64], 77u32, TLT_ORE_HASH) == 0.5f32
+                let team_out: [u8; 16] = [0u8; 16]
+                assert rtw_player_team(b_sl[0u64], 1u64, 2u64, mut team_out) == 0i64
+                assert rtw_beacon_level(b_sl[0u64], 0i32, 1i32, 64i32, 2i32) == 3i32
+                assert rtw_redstone_signal(b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8) == (7u8, 12u8)
+                assert rtw_heightmap_y(b_sl[0u64], 0i32, 0u8, 1i32, 2i32) == .Some(72i32)
+                // Active slot masks were not polluted by suppressed writes, and pending debug ops stayed queued.
+                assert b_sl[0u64].wearables.active_server[0u64] == 0u64
+                assert b_sl[0u64].wearables.active_client[0u64] == 0u64
+                assert b_sl[0u64].debug_screen.active_entry_slots[0u64] == 0u64
+                assert b_sl[0u64].debug_screen.pending_ops.len() == 1u64
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            provide { RuntimeWorldRead(bh) } {
+                assert marrow.WorldRead.entity_attr_value(eid, 1u64) == .Some(20.0f64)
+                assert marrow.WorldRead.entity_equip_mask(eid) == .Some(0x3Fu8)
+            }
+            assert tlt_spy_read(spy_mem).0 == 17u64
+            assert rt_sim_sink_stats().suppressed == sup_before_reads
+
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            rt_sim_sink_leave(mut b_sl[0u64])
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 5. Back in SIM_CMD_LIVE, all preserved pending clears/ops flush and clear their queues.
+        tlt_spy_reset(spy_mem)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            assert rt_flush_pending_container_unloads(mut b_sl[0u64]) == 1u64
+            rt_wearables_flush_pending(mut b_sl[0u64])
+            rt_client_vfx_flush_pending(mut b_sl[0u64])
+            rt_rwe_flush_pending(mut b_sl[0u64])
+            b_sl[0u64].is_server_hook = false
+            rt_wearables_flush_pending(mut b_sl[0u64])
+            rt_debug_flush_pending(mut b_sl[0u64])
+            assert b_sl[0u64].pending_container_unloads[0u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_client[0u64] == 0u64
+            assert b_sl[0u64].client_vfx.pending_clear_filters[0u64] == 0u64
+            assert b_sl[0u64].debug_screen.pending_clear_slots[0u64] == 0u64
+            assert b_sl[0u64].debug_screen.pending_ops.len() == 0u64
+            assert !b_sl[0u64].redstone_wire.pending_mode_sync
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        // 1 container unload + 1 server attrs clear + 1 particle filter clear + 1 RWE mode sync
+        // + 1 client wearables clear + 1 debug slot clear + 1 deferred debug op = 7.
+        assert tlt_spy_read(spy_mem).0 == 7u64
+    }
+}

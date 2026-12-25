@@ -187,7 +187,7 @@ priv fn rt_notify_mod_item_port(b: HostBridge, dim: i32, x: i32, y: i32, z: i32,
     req[16u64] = face
     req[17u64] = op
     let resp: [u8; 1] = [0u8; 1]
-    let _rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_MOD_ITEM_PORT_MARK, req, mut resp)
+    let _rc: i32 = rt_host_sync_call_mut(b, HC_MOD_ITEM_PORT_MARK, req, mut resp)
 }
 
 priv fn rt_resolve_port_bus_endpoint(
@@ -773,7 +773,7 @@ priv fn rtw_port_info(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, face:
         wire.put_i32_le(mut req, 12u64, z)
         req[16u64] = face
         let resp: [u8; 24] = [0u8; 24]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_PORT_INFO, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, HC_PORT_INFO, req, mut resp)
         if rc < 24i32 { return .None }
         let .Some(info) = marrow.decode_port_info_reply(resp) else { return .None }
         let eff_face: u8 = rtw_resolve_port_face(b.world_mirror.ports, dim, x, y, z, face)
@@ -796,7 +796,7 @@ priv fn rtw_container_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, play
         let want: u64 = if loot_out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { loot_out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
         if want <= 240u64 {
             let resp: [u8; 256] = [0u8; 256]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_INFO, req, mut resp[0u64..(16u64 + want)])
+            let rc: i32 = rt_host_sync_call_read(b, HC_CONTAINER_INFO, req, mut resp[0u64..(16u64 + want)])
             if rc < 16i32 || resp[0u64] == 0u8 { return .None }
             let avail: u64 = rc.to_u64() - 16u64
             let cn: u64 = if avail < loot_out.len() { avail } else { loot_out.len() }
@@ -809,7 +809,7 @@ priv fn rtw_container_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, play
             })
         }
         let rv: Vec<u8> = Vec.filled<u8>(16u64 + want, 0u8)
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_INFO, req, mut rv.view_of_mut())
+        let rc: i32 = rt_host_sync_call_read(b, HC_CONTAINER_INFO, req, mut rv.view_of_mut())
         if rc < 16i32 || rv[0u64] == 0u8 { return .None }
         let avail: u64 = rc.to_u64() - 16u64
         let cn: u64 = if avail < loot_out.len() { avail } else { loot_out.len() }
@@ -834,7 +834,7 @@ priv fn rtw_container_slot_get(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, 
         wire.put_i32_le(mut req, 12u64, z)
         wire.put_u16_le(mut req, 16u64, slot)
         let resp: [u8; 24] = [0u8; 24]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_GET, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, HC_CONTAINER_SLOT_GET, req, mut resp)
         if rc < 24i32 { return marrow.stack_handle_empty() }
         return marrow.decode_stack_handle(resp) ?? marrow.stack_handle_empty()
     }
@@ -853,7 +853,7 @@ priv fn rtw_container_slot_name(b: HostBridge, dim: i32, x: i32, y: i32, z: i32,
         let want: u64 = if out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
         if want <= 252u64 {
             let resp: [u8; 256] = [0u8; 256]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_NAME, req, mut resp[0u64..(4u64 + want)])
+            let rc: i32 = rt_host_sync_call_read(b, HC_CONTAINER_SLOT_NAME, req, mut resp[0u64..(4u64 + want)])
             if rc < 4i32 { return -1i64 }
             let total: i32 = wire.get_i32_le(resp, 0u64)
             if total < 0i32 { return -1i64 }
@@ -864,7 +864,7 @@ priv fn rtw_container_slot_name(b: HostBridge, dim: i32, x: i32, y: i32, z: i32,
             return total.to_i64()
         }
         let rv: Vec<u8> = Vec.filled<u8>(4u64 + want, 0u8)
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_CONTAINER_SLOT_NAME, req, mut rv.view_of_mut())
+        let rc: i32 = rt_host_sync_call_read(b, HC_CONTAINER_SLOT_NAME, req, mut rv.view_of_mut())
         if rc < 4i32 { return -1i64 }
         let total: i32 = wire.get_i32_le(rv.view_of(), 0u64)
         if total < 0i32 { return -1i64 }
@@ -888,7 +888,7 @@ priv fn rtw_block_entity_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, m
         let want: u64 = if text_out.len() < marrow.PORT_BE_MAX_TEXT_BYTES { text_out.len() } else { marrow.PORT_BE_MAX_TEXT_BYTES }
         if want <= 184u64 {
             let resp: [u8; 256] = [0u8; 256]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_ENTITY_INFO, req, mut resp[0u64..(72u64 + want)])
+            let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITY_INFO, req, mut resp[0u64..(72u64 + want)])
             if rc < 72i32 || resp[0u64] == 0u8 { return .None }
             let .Some(info) = marrow.decode_block_entity_info(resp[8u64..72u64]) else { return .None }
             let avail: u64 = rc.to_u64() - 72u64
@@ -898,7 +898,7 @@ priv fn rtw_block_entity_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, m
             return .Some(info)
         }
         let rv: Vec<u8> = Vec.filled<u8>(72u64 + want, 0u8)
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_ENTITY_INFO, req, mut rv.view_of_mut())
+        let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITY_INFO, req, mut rv.view_of_mut())
         if rc < 72i32 || rv[0u64] == 0u8 { return .None }
         let .Some(info) = marrow.decode_block_entity_info(rv.view_of()[8u64..72u64]) else { return .None }
         let avail: u64 = rc.to_u64() - 72u64
@@ -919,7 +919,7 @@ priv fn rtw_beacon_level(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> i32
         wire.put_i32_le(mut req, 8u64, y)
         wire.put_i32_le(mut req, 12u64, z)
         let resp: [u8; 4] = [0u8; 4]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BEACON_LEVEL, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, HC_BEACON_LEVEL, req, mut resp)
         if rc < 4i32 { return -1i32 }
         return wire.get_i32_le(resp, 0u64)
     }
@@ -937,7 +937,7 @@ priv fn rtw_redstone_signal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, fac
         wire.put_i32_le(mut req, 12u64, z)
         req[16u64] = face
         let resp: [u8; 2] = [0u8; 2]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_SIGNAL, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, HC_REDSTONE_SIGNAL, req, mut resp)
         if rc < 2i32 { return (0u8, 0u8) }
         return (resp[0u64], resp[1u64])
     }
@@ -993,7 +993,7 @@ priv fn rtw_storage_transfer_ex(
         return fail
     }
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return fail
         }
         let req: [u8; 48] = [0u8; 48]
@@ -1001,7 +1001,7 @@ priv fn rtw_storage_transfer_ex(
             return fail
         }
         let resp: [u8; 8] = [0u8; 8]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_STORAGE_TRANSFER_EX, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, HC_STORAGE_TRANSFER_EX, req, mut resp)
         if rc < 8i32 { return fail }
         let moved: i64 = wire.get_i64_le(resp, 0u64)
         if !simulate && moved != 0i64 {
@@ -1015,7 +1015,13 @@ priv fn rtw_storage_transfer_ex(
 
 priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.sim_cmd_mode == SIM_CMD_FORECAST { return }
+        if !b.is_server_hook { return }
+        if b.sim_cmd_mode == SIM_CMD_FORECAST {
+            if b.host_sync_call_fn != 0u64 {
+                rt_sim_sink_note_suppressed(b.sim_sink_handle)
+            }
+            return
+        }
         let req: [u8; 28] = [0u8; 28]
         wire.put_i32_le(mut req, 0u64, dim)
         wire.put_i32_le(mut req, 4u64, x)
@@ -1033,9 +1039,9 @@ priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i
             f += 1u64
         }
         let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, mx)
-        if b.host_sync_call_fn != 0u64 && b.sim_cmd_mode == SIM_CMD_LIVE {
+        if b.host_sync_call_fn != 0u64 {
             let resp: [u8; 1] = [0u8; 1]
-            let _rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_SET_SIDED, req, mut resp)
+            let _rc: i32 = rt_host_sync_call_mut(b, HC_REDSTONE_SET_SIDED, req, mut resp)
         }
         return
     }

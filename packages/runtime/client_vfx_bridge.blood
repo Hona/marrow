@@ -69,8 +69,7 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
 /// Flushes pending quarantined/unloaded particle-filter clears (host handler is thread-safe).
 @budget(max_heap_allocs: 0)
 pub fn rt_client_vfx_flush_pending(mut b: HostBridge) needs { sys.SysC } {
-    let fn_addr: u64 = b.host_sync_call_fn
-    if fn_addr == 0u64 {
+    if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
         return
     }
     let req: [u8; 4] = [0u8; 4]
@@ -83,7 +82,7 @@ pub fn rt_client_vfx_flush_pending(mut b: HostBridge) needs { sys.SysC } {
             while k < 64u64 {
                 if (mask & (1u64 << k)) != 0u64 {
                     wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
-                    let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT, req, mut out)
+                    let _rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT, req, mut out)
                 }
                 k += 1u64
             }
@@ -118,7 +117,7 @@ pub fn rtw_heightmap_y(b: HostBridge, dim: i32, kind: u8, x: i32, z: i32) -> Opt
         wire.put_i32_le(mut req, 8u64, z)
         req[12u64] = kind
         let resp: [u8; 5] = [0u8; 5]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_HEIGHTMAP_Y, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_HEIGHTMAP_Y, req, mut resp)
         if rc == 5i32 && resp[0u64] == 1u8 {
             return .Some(wire.get_i32_le(resp, 1u64))
         }
@@ -137,7 +136,7 @@ pub fn rtw_biome_climate_at(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> 
         wire.put_i32_le(mut req, 8u64, y)
         wire.put_i32_le(mut req, 12u64, z)
         let resp: [u8; 41] = [0u8; 41]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BIOME_CLIMATE_AT, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BIOME_CLIMATE_AT, req, mut resp)
         if rc == 41i32 && resp[0u64] == 1u8 {
             return marrow.decode_biome_climate(resp[1u64..41u64])
         }
@@ -159,7 +158,7 @@ pub fn rtw_block_tint_at(b: HostBridge, dim: i32, state_id: u32, x: i32, y: i32,
         wire.put_i32_le(mut req, 16u64, z)
         req[20u64] = tint_index
         let resp: [u8; 5] = [0u8; 5]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BLOCK_TINT_AT, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BLOCK_TINT_AT, req, mut resp)
         if rc == 5i32 && resp[0u64] == 1u8 {
             return .Some(wire.get_u32_le(resp, 1u64))
         }
@@ -176,7 +175,7 @@ pub fn rtw_entity_visual_meta(b: HostBridge, entity: ai.EntityId) -> Option<marr
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 17] = [0u8; 17]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_VISUAL_META, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_VISUAL_META, req, mut resp)
         if rc == 17i32 && resp[0u64] == 1u8 {
             return marrow.decode_entity_visual_meta(resp[1u64..17u64])
         }
@@ -198,7 +197,7 @@ pub fn rtw_item_attribute_modifier(b: HostBridge, item_hash: u64, meta_id: u32, 
         req[12u64] = slot
         wire.put_u64_le(mut req, 16u64, attr_hash)
         let resp: [u8; 9] = [0u8; 9]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ITEM_ATTRIBUTE_MODIFIER, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ITEM_ATTRIBUTE_MODIFIER, req, mut resp)
         if rc == 9i32 && resp[0u64] == 1u8 {
             let v: f64 = f64.from_bits(wire.get_u64_le(resp, 1u64))
             if std.f64.is_finite(v) { return .Some(v) }
@@ -219,7 +218,7 @@ pub fn rtw_client_damage_events(b: HostBridge, after_seq: u64, mut out: [marrow.
         wire.put_u32_le(mut req, 8u64, want.to_u32())
         let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
         let bm: [u8] = buf.view_of_mut()
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
         if rc < 4i32 { return 0u32 }
         let cnt: u64 = wire.get_u32_le(buf.view_of(), 0u64).to_u64()
         let avail: u64 = (rc.to_u64() - 4u64) / marrow.CLIENT_DMG_EVENT_WIRE_BYTES
@@ -255,7 +254,7 @@ pub fn rtw_client_block_events(b: HostBridge, after_seq: u64, mut out: [marrow.C
         wire.put_u32_le(mut req, 8u64, want.to_u32())
         let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
         let bm: [u8] = buf.view_of_mut()
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
         if rc < 4i32 { return 0u32 }
         let cnt: u64 = wire.get_u32_le(buf.view_of(), 0u64).to_u64()
         let avail: u64 = (rc.to_u64() - 4u64) / marrow.CLIENT_BLK_EVENT_WIRE_BYTES
@@ -319,11 +318,11 @@ priv fn rt_dispatch_gpu_client_vfx(
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return abi_vtable.SVC_ERR_DENIED
             }
-            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
             rt_box_put<HostBridge>(bh, move b_bx)
-            if fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+            if ctx.fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
             let resp: [u8; 1] = [0u8; 1]
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_SPAWN_CLIENT_PARTICLE, in_bytes, mut resp)
+            let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_SPAWN_CLIENT_PARTICLE, in_bytes, mut resp)
             return svc_reply_bool(out_ptr, out_cap, rc == 1i32 && resp[0u64] == 1u8)
         }
         let ok: bool = marrow.sim_spawn_client_particle_locked(mut b_sl[0u64].sim, part_hash, pos, vel, extra, flags)
@@ -356,8 +355,7 @@ priv fn rt_dispatch_gpu_client_vfx(
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return abi_vtable.SVC_ERR_DENIED
             }
-            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
-            if fn_addr == 0u64 {
+            if !rt_host_sync_mut_allowed(b_sl[0u64]) {
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return svc_reply_bool(out_ptr, out_cap, false)
             }
@@ -366,7 +364,7 @@ priv fn rt_dispatch_gpu_client_vfx(
             wire.put_u32_le(mut rm, 0u64, mod_slot)
             rtx_copy_bytes(in_bytes, mut rm, 4u64)
             let resp: [u8; 1] = [0u8; 1]
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_SET_PARTICLE_FILTER, req.view_of(), mut resp)
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_PARTICLE_FILTER, req.view_of(), mut resp)
             let ok: bool = rc == 1i32 && resp[0u64] == 1u8
             if ok && mod_slot < CVFX_MAX_SLOTS {
                 let w: u64 = (mod_slot / 64u32).to_u64()
@@ -398,9 +396,14 @@ priv fn rt_dispatch_gpu_client_vfx(
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return abi_vtable.SVC_ERR_DENIED
             }
-            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
             rt_box_put<HostBridge>(bh, move b_bx)
-            if fn_addr == 0u64 || want == 0u64 {
+            if ctx.fn_addr == 0u64 || want == 0u64 {
+                let z: [u8; 4] = [0u8; 4]
+                return svc_reply_bytes(out_ptr, out_cap, z)
+            }
+            if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+                rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)
             }
@@ -409,7 +412,7 @@ priv fn rt_dispatch_gpu_client_vfx(
             wire.put_u32_le(mut req, 4u64, want.to_u32())
             let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.INTERCEPTED_PARTICLE_WIRE_BYTES, 0u8)
             let bm: [u8] = buf.view_of_mut()
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_POLL_INTERCEPTED_PARTICLES, req, mut bm)
+            let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_POLL_INTERCEPTED_PARTICLES, req, mut bm)
             if rc < 4i32 {
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)
@@ -583,9 +586,9 @@ priv fn rt_dispatch_wr_client_vfx(
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return abi_vtable.SVC_ERR_DENIED
             }
-            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
             rt_box_put<HostBridge>(bh, move b_bx)
-            if fn_addr == 0u64 || want == 0u64 {
+            if ctx.fn_addr == 0u64 || want == 0u64 {
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)
             }
@@ -594,7 +597,7 @@ priv fn rt_dispatch_wr_client_vfx(
             wire.put_u32_le(mut req, 8u64, want.to_u32())
             let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_DMG_EVENT_WIRE_BYTES, 0u8)
             let bm: [u8] = buf.view_of_mut()
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_CLIENT_DAMAGE_EVENTS, req, mut bm)
             if rc < 4i32 {
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)
@@ -629,9 +632,9 @@ priv fn rt_dispatch_wr_client_vfx(
                 rt_box_put<HostBridge>(bh, move b_bx)
                 return abi_vtable.SVC_ERR_DENIED
             }
-            let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+            let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
             rt_box_put<HostBridge>(bh, move b_bx)
-            if fn_addr == 0u64 || want == 0u64 {
+            if ctx.fn_addr == 0u64 || want == 0u64 {
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)
             }
@@ -640,7 +643,7 @@ priv fn rt_dispatch_wr_client_vfx(
             wire.put_u32_le(mut req, 8u64, want.to_u32())
             let buf: Vec<u8> = Vec.filled<u8>(4u64 + want * marrow.CLIENT_BLK_EVENT_WIRE_BYTES, 0u8)
             let bm: [u8] = buf.view_of_mut()
-            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
+            let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_CLIENT_BLOCK_EVENTS, req, mut bm)
             if rc < 4i32 {
                 let z: [u8; 4] = [0u8; 4]
                 return svc_reply_bytes(out_ptr, out_cap, z)

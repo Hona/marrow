@@ -257,7 +257,7 @@ priv fn rtw_block_tool_check(mut b: HostBridge, player_id: u32, slot: u32, state
             wire.put_u32_le(mut req, 4u64, slot)
             wire.put_u32_le(mut req, 8u64, state_id)
             let resp: [u8; 4] = [0u8; 4]
-            let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_TOOL_CHECK, req, mut resp)
+            let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_TOOL_CHECK, req, mut resp)
             if rc == 4i32 {
                 let hm: u32 = wire.get_u32_le(resp, 0u64)
                 if hm != 0u32 || mask == 0u32 {
@@ -323,7 +323,7 @@ priv fn rtw_block_placement_state(
         wire.put_f32_le(mut req, 32u64, hit_z)
         wire.put_u64_le(mut req, 40u64, item_hash)
         let resp: [u8; 8] = [0u8; 8]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_PLACEMENT_STATE, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_PLACEMENT_STATE, req, mut resp)
         if rc == 8i32 && wire.get_u32_le(resp, 0u64) != 0u32 {
             return .Some(wire.get_u32_le(resp, 4u64))
         }
@@ -393,7 +393,7 @@ priv fn rtw_place_block_as(
         wire.put_u32_le(mut req, 20u64, state_id)
         wire.put_u64_le(mut req, 24u64, item_hash)
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_PLACE_BLOCK_AS, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, HC_PLACE_BLOCK_AS, req, mut resp)
         return rc == 1i32 && resp[0u64] != 0u8
     }
     if rt_bridge_uses_live_world(b) {

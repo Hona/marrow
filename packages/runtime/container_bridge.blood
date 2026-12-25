@@ -131,8 +131,8 @@ pub fn rt_flush_pending_container_unloads(mut b: HostBridge) -> u64 needs { sys.
     let dummy_in: [u8; 1] = [0u8; 1]
     let dummy_out: [u8; 1] = [0u8; 1]
     if b.pending_container_unload_all {
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
             SYNC_OP_CONTAINER_UNLOAD_ALL,
             dummy_in[0u64..0u64],
             mut dummy_out[0u64..0u64],
@@ -160,8 +160,8 @@ pub fn rt_flush_pending_container_unloads(mut b: HostBridge) -> u64 needs { sys.
                         b.pending_container_unloads[w] = b.pending_container_unloads[w] & (~bit)
                     } else {
                         wire.put_u64_le(mut req, 0u64, owner)
-                        let rc: i32 = sys.SysC.msys_host_sync_call(
-                            b.host_sync_call_fn,
+                        let rc: i32 = rt_host_sync_call_mut(
+                            b,
                             SYNC_OP_CONTAINER_UNLOAD_OWNER,
                             req,
                             mut dummy_out[0u64..0u64],
@@ -232,7 +232,7 @@ pub fn rtw_container_publish_slot_for(
     }
     let owner: u64 = rt_container_owner_for_slot(b, mod_slot)
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return marrow.published_slot_result_status(marrow.PUBLISHED_SLOT_UNAVAILABLE)
         }
         let _fl: u64 = rt_flush_pending_container_unloads(mut b)
@@ -250,8 +250,8 @@ pub fn rtw_container_publish_slot_for(
         wire.put_i32_le(mut req, 20u64, z)
         let _enc: bool = marrow.encode_published_slot_spec(mut req[24u64..SYNC_CONTAINER_PUBLISH_REQ_BYTES], spec)
         let resp: [u8; 40] = [0u8; 40]
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
             SYNC_OP_CONTAINER_PUBLISH_SLOT,
             req,
             mut resp,
@@ -289,7 +289,7 @@ pub fn rtw_container_unpublish_for(
     }
     let owner: u64 = rt_container_owner_for_slot(b, mod_slot)
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             return false
         }
         let _fl: u64 = rt_flush_pending_container_unloads(mut b)
@@ -302,8 +302,8 @@ pub fn rtw_container_unpublish_for(
         wire.put_u16_le(mut req, 24u64, slot)
         wire.put_u16_le(mut req, 26u64, 0u16)
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
             SYNC_OP_CONTAINER_UNPUBLISH,
             req[0u64..SYNC_CONTAINER_UNPUBLISH_REQ_BYTES],
             mut resp,
@@ -329,7 +329,7 @@ priv fn rtc_drain_chunk_encoded(
     }
     let owner: u64 = rt_container_owner_for_slot(b, mod_slot)
     if rt_bridge_uses_live_world(b) {
-        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
             wire.put_u32_le(mut resp, 0u64, 0u32)
             wire.put_u32_le(mut resp, 4u64, 0u32)
             return marrow.PUBLISHED_DELTA_DRAIN_HDR_BYTES
@@ -338,8 +338,8 @@ priv fn rtc_drain_chunk_encoded(
         let req: [u8; 12] = [0u8; 12]
         wire.put_u64_le(mut req, 0u64, owner)
         wire.put_u32_le(mut req, 8u64, capped.to_u32())
-        let rc: i32 = sys.SysC.msys_host_sync_call(
-            b.host_sync_call_fn,
+        let rc: i32 = rt_host_sync_call_mut(
+            b,
             SYNC_OP_CONTAINER_DRAIN_DELTAS,
             req[0u64..SYNC_CONTAINER_DRAIN_REQ_BYTES],
             mut resp[0u64..need],
@@ -383,7 +383,7 @@ pub fn rtw_container_drain_deltas_for(
         let (written, _rem): (u32, u32) = marrow.sim_container_drain_deltas_locked(mut b.sim, owner, mut out)
         return written
     }
-    if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+    if !b.is_server_hook || !rt_host_sync_mut_allowed(b) {
         return 0u32
     }
     let total: u64 = 0u64

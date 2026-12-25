@@ -78,7 +78,7 @@ pub fn rtw_entity_details(b: HostBridge, entity: ai.EntityId) -> Option<marrow.E
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 73] = [0u8; 73]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_DETAILS, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_DETAILS, req, mut resp)
         if rc != 73i32 || resp[0u64] != 1u8 { return .None }
         return marrow.decode_entity_details(resp[1u64..73u64])
     }
@@ -97,7 +97,7 @@ pub fn rtw_entity_effects(b: HostBridge, entity: ai.EntityId, mut out: [marrow.E
         wire.put_u32_le(mut req, 8u64, want.to_u32())
         let resp: [u8; 1284] = [0u8; 1284]
         let cap: u64 = 4u64 + want * marrow.ENTITY_EFFECT_WIRE_BYTES
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_EFFECTS, req, mut resp[0u64..cap])
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_EFFECTS, req, mut resp[0u64..cap])
         if rc < 4i32 { return 0u32 }
         let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
         let avail: u64 = (rc.to_u64() - 4u64) / marrow.ENTITY_EFFECT_WIRE_BYTES
@@ -125,7 +125,7 @@ pub fn rtw_entity_display_name(b: HostBridge, entity: ai.EntityId, mut out: [u8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let want: u64 = if out.len() < marrow.ENTITY_DISPLAY_NAME_MAX_BYTES { out.len() } else { marrow.ENTITY_DISPLAY_NAME_MAX_BYTES }
         let resp: [u8; 524] = [0u8; 524]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_DISPLAY_NAME, req, mut resp[0u64..(12u64 + want)])
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_DISPLAY_NAME, req, mut resp[0u64..(12u64 + want)])
         if rc < 12i32 { return -2i64 }
         let total: i64 = wire.get_i64_le(resp, 0u64)
         let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
@@ -149,7 +149,7 @@ pub fn rtw_username_for_uuid(b: HostBridge, uuid_hi: u64, uuid_lo: u64, mut out:
         wire.put_u64_le(mut req, 8u64, uuid_lo)
         let want: u64 = if out.len() < marrow.USERNAME_MAX_BYTES { out.len() } else { marrow.USERNAME_MAX_BYTES }
         let resp: [u8; 76] = [0u8; 76]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_USERNAME_FOR_UUID, req, mut resp[0u64..(12u64 + want)])
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_USERNAME_FOR_UUID, req, mut resp[0u64..(12u64 + want)])
         if rc < 12i32 { return -2i64 }
         let total: i64 = wire.get_i64_le(resp, 0u64)
         let copied: u64 = wire.get_u32_le(resp, 8u64).to_u64()
@@ -179,7 +179,7 @@ pub fn rtw_block_sounds(b: HostBridge, state: u32) -> Option<marrow.BlockSounds>
         let req: [u8; 4] = [0u8; 4]
         wire.put_u32_le(mut req, 0u64, state)
         let resp: [u8; 49] = [0u8; 49]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BLOCK_SOUNDS, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BLOCK_SOUNDS, req, mut resp)
         if rc != 49i32 || resp[0u64] != 1u8 { return .None }
         return marrow.decode_block_sounds(resp[1u64..49u64])
     }
@@ -275,7 +275,7 @@ pub fn rtw_entity_item_take(mut b: HostBridge, entity: ai.EntityId, max_count: u
         wire.put_u64_le(mut req, 0u64, entity.bits)
         wire.put_u32_le(mut req, 8u64, max_count)
         let resp: [u8; 24] = [0u8; 24]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_ITEM_TAKE, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_ITEM_TAKE, req, mut resp)
         if rc != 24i32 { return marrow.stack_handle_empty() }
         let .Some(sh) = marrow.decode_stack_handle(resp) else { return marrow.stack_handle_empty() }
         return if marrow.stack_handle_is_empty(sh) { marrow.stack_handle_empty() } else { sh }
@@ -360,7 +360,7 @@ pub fn rtw_beehive_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> Opti
         wire.put_i32_le(mut req, 8u64, y)
         wire.put_i32_le(mut req, 12u64, z)
         let resp: [u8; 5] = [0u8; 5]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BEEHIVE_INFO, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BEEHIVE_INFO, req, mut resp)
         if rc != 5i32 || resp[0u64] != 1u8 { return .None }
         return marrow.decode_beehive_info(resp[1u64..5u64])
     }
@@ -375,7 +375,7 @@ pub fn rtw_entity_anger(b: HostBridge, entity: ai.EntityId) -> Option<marrow.Ang
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 17] = [0u8; 17]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_ANGER, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_ANGER, req, mut resp)
         if rc != 17i32 || resp[0u64] != 1u8 { return .None }
         return marrow.decode_anger_info(resp[1u64..17u64])
     }
@@ -390,7 +390,7 @@ pub fn rtw_bee_info(b: HostBridge, entity: ai.EntityId) -> Option<marrow.BeeInfo
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 29] = [0u8; 29]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_BEE_INFO, req, mut resp)
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_BEE_INFO, req, mut resp)
         if rc != 29i32 || resp[0u64] != 1u8 { return .None }
         return marrow.decode_bee_info(resp[1u64..29u64])
     }
@@ -411,7 +411,7 @@ pub fn rtw_entity_move_to(mut b: HostBridge, entity: ai.EntityId, pos: marrow.Ve
         wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
         wire.put_u32_le(mut req, 32u64, marrow.entity_nav_clamp_speed(speed).to_bits())
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_MOVE_TO, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_MOVE_TO, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_entity_move_to_locked(mut b.sim, entity, pos, speed)
@@ -425,7 +425,7 @@ pub fn rtw_entity_stop_navigation(mut b: HostBridge, entity: ai.EntityId) -> boo
         let req: [u8; 8] = [0u8; 8]
         wire.put_u64_le(mut req, 0u64, entity.bits)
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_STOP_NAV, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_STOP_NAV, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_entity_stop_navigation_locked(mut b.sim, entity)
@@ -442,7 +442,7 @@ pub fn rtw_entity_look_at(mut b: HostBridge, entity: ai.EntityId, pos: marrow.Ve
         wire.put_u64_le(mut req, 16u64, pos.y.to_bits())
         wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_LOOK_AT, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_LOOK_AT, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_entity_look_at_locked(mut b.sim, entity, pos)
@@ -458,7 +458,7 @@ pub fn rtw_entity_set_anger(mut b: HostBridge, entity: ai.EntityId, target: ai.E
         wire.put_u64_le(mut req, 8u64, target.bits)
         wire.put_i32_le(mut req, 16u64, ticks)
         let resp: [u8; 1] = [0u8; 1]
-        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_ENTITY_SET_ANGER, req, mut resp)
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ENTITY_SET_ANGER, req, mut resp)
         return rc == 1i32 && resp[0u64] == 1u8
     }
     marrow.sim_entity_set_anger_locked(mut b.sim, entity, target, ticks)

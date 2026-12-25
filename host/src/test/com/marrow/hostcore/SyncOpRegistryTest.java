@@ -10,8 +10,12 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -28,9 +32,21 @@ public final class SyncOpRegistryTest {
     private static final Pattern BLOOD_SYNC_CONST = Pattern.compile(
         "\\b(?:pub|priv)\\s+const\\s+(SYNC_OP_[A-Z0-9_]+|HC_[A-Z0-9_]+)\\s*:\\s*u32\\s*=\\s*(\\d+)u32\\b"
     );
-    private static final Pattern BLOOD_RAW_SYNC_CALL = Pattern.compile(
-        "msys_host_sync_call\\s*\\(\\s*[^,]+,\\s*(\\d+(?:u32)?)\\s*,"
+    private static final Pattern BLOOD_DIRECT_MSYS_SYNC_CALL = Pattern.compile(
+        "\\bmsys_host_sync_call\\s*\\("
     );
+    private static final Pattern BLOOD_RAW_SYNC_CALL = Pattern.compile(
+        "\\b(?:msys_host_sync_call|rt_host_sync_call_(?:read|mut)(?:_ctx)?)\\s*\\(\\s*[^,]+,\\s*(\\d+(?:u32)?)\\s*,"
+    );
+    private static final Pattern BLOOD_TYPED_SYNC_CALL = Pattern.compile(
+        "\\brt_host_sync_call_(read|mut)(?:_ctx)?\\s*\\(\\s*[^,]+,\\s*(SYNC_OP_[A-Z0-9_]+|HC_[A-Z0-9_]+)\\s*,"
+    );
+    private static final Pattern BLOOD_OP_EQ_CONST = Pattern.compile(
+        "\\bop\\s*==\\s*(SYNC_OP_[A-Z0-9_]+|HC_[A-Z0-9_]+)\\b"
+    );
+    private static final Pattern BLOOD_LINE_COMMENT = Pattern.compile("//[^\\r\\n]*");
+
+    private record TypedSyncCall(String file, String kind, String opName) {}
 
     private static int checks;
 
@@ -156,10 +172,42 @@ public final class SyncOpRegistryTest {
         });
     }
 
+    private static Set<String> parseSyncOpPredicate(String text, String fnName) {
+        String marker = "fn " + fnName + "(op: u32) -> bool {";
+        int start = text.indexOf(marker);
+        check(start >= 0, "missing " + fnName + " in packages/runtime/sim_sink.blood");
+        if (start < 0) {
+            return Set.of();
+        }
+        int bodyStart = start + marker.length();
+        int depth = 1;
+        int idx = bodyStart;
+        while (idx < text.length() && depth > 0) {
+            char c = text.charAt(idx++);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+            }
+        }
+        check(depth == 0, "unterminated body for " + fnName + " in sim_sink.blood");
+        String body = BLOOD_LINE_COMMENT.matcher(text.substring(bodyStart, idx - 1)).replaceAll("");
+        Set<String> ops = new LinkedHashSet<>();
+        Matcher m = BLOOD_OP_EQ_CONST.matcher(body);
+        while (m.find()) {
+            String name = m.group(1);
+            check(ops.add(name), "duplicate sync opcode " + name + " in " + fnName);
+        }
+        check(!ops.isEmpty(), "expected at least one sync opcode in " + fnName);
+        return ops;
+    }
+
     private static void scanBloodDir(
         Path dir,
         Map<Integer, String> byVal,
-        Map<String, Integer> byName
+        Map<String, Integer> byName,
+        List<TypedSyncCall> typedCalls,
+        int[] simSinkDirectCalls
     ) throws IOException {
         Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
             @Override
@@ -168,6 +216,7 @@ public final class SyncOpRegistryTest {
                 if (!fn.endsWith(".blood")) {
                     return FileVisitResult.CONTINUE;
                 }
+                String rel = dir.relativize(file).toString().replace('\\', '/');
                 String text = Files.readString(file, StandardCharsets.UTF_8);
                 Matcher m = BLOOD_SYNC_CONST.matcher(text);
                 while (m.find()) {
@@ -185,10 +234,25 @@ public final class SyncOpRegistryTest {
                     check(prevVal == null, "Duplicate Blood sync opcode name: " + name);
                 }
                 if (!fn.endsWith("_tests.blood") && !fn.endsWith("_test.blood")) {
-                    Matcher raw = BLOOD_RAW_SYNC_CALL.matcher(text);
+                    String code = BLOOD_LINE_COMMENT.matcher(text).replaceAll("");
+                    Matcher raw = BLOOD_RAW_SYNC_CALL.matcher(code);
                     while (raw.find()) {
-                        check(false, fn + " passes raw numeric literal " + raw.group(1)
-                            + " to msys_host_sync_call; use a named SYNC_OP_* or HC_* constant");
+                        check(false, rel + " passes raw numeric literal " + raw.group(1)
+                            + " to host sync call; use a named SYNC_OP_* or HC_* constant");
+                    }
+                    boolean allowDirect = "runtime/sim_sink.blood".equals(rel)
+                        || "engine/sys/lib.blood".equals(rel);
+                    Matcher direct = BLOOD_DIRECT_MSYS_SYNC_CALL.matcher(code);
+                    while (direct.find()) {
+                        if ("runtime/sim_sink.blood".equals(rel)) {
+                            simSinkDirectCalls[0]++;
+                        }
+                        check(allowDirect, rel + " calls msys_host_sync_call directly; route through "
+                            + "rt_host_sync_call_read / rt_host_sync_call_mut in sim_sink.blood");
+                    }
+                    Matcher typed = BLOOD_TYPED_SYNC_CALL.matcher(code);
+                    while (typed.find()) {
+                        typedCalls.add(new TypedSyncCall(rel, typed.group(1), typed.group(2)));
                     }
                 }
                 return FileVisitResult.CONTINUE;
@@ -246,7 +310,9 @@ public final class SyncOpRegistryTest {
 
         Map<Integer, String> bloodByVal = new TreeMap<>();
         Map<String, Integer> bloodByName = new LinkedHashMap<>();
-        scanBloodDir(repo.resolve("packages"), bloodByVal, bloodByName);
+        List<TypedSyncCall> typedCalls = new ArrayList<>();
+        int[] simSinkDirectCalls = new int[1];
+        scanBloodDir(repo.resolve("packages"), bloodByVal, bloodByName, typedCalls, simSinkDirectCalls);
 
         check(javaByVal.size() >= reflected.size(),
             "source scan found fewer Java sync ops (" + javaByVal.size() + ") than reflection (" + reflected.size() + ")");
@@ -261,7 +327,57 @@ public final class SyncOpRegistryTest {
             check(jv != null, "Blood sync opcode " + e.getKey() + "=" + e.getValue() + " missing in Java");
         }
 
+        // 5. Every sync opcode must be classified as read-only or mutating in sim_sink.blood,
+        // and all non-test Blood call sites must funnel through rt_host_sync_call_{read,mut}.
+        check(simSinkDirectCalls[0] == 2,
+            "expected exactly 2 direct msys_host_sync_call sites in sim_sink.blood, found "
+                + simSinkDirectCalls[0]);
+        String simSinkText = Files.readString(
+            repo.resolve("packages/runtime/sim_sink.blood"), StandardCharsets.UTF_8);
+        Set<String> readOnlyOps = parseSyncOpPredicate(simSinkText, "rt_host_sync_op_is_read_only");
+        Set<String> mutatingOps = parseSyncOpPredicate(simSinkText, "rt_host_sync_op_is_mutating");
+        for (String name : readOnlyOps) {
+            check(bloodByName.containsKey(name),
+                "unknown sync opcode in rt_host_sync_op_is_read_only: " + name);
+            check(!mutatingOps.contains(name),
+                "sync opcode listed as both read-only and mutating: " + name);
+        }
+        for (String name : mutatingOps) {
+            check(bloodByName.containsKey(name),
+                "unknown sync opcode in rt_host_sync_op_is_mutating: " + name);
+        }
+        for (Map.Entry<String, Integer> e : bloodByName.entrySet()) {
+            String name = e.getKey();
+            check(readOnlyOps.contains(name) || mutatingOps.contains(name),
+                "unclassified sync opcode " + name + "=" + e.getValue()
+                    + ": add to rt_host_sync_op_is_read_only or rt_host_sync_op_is_mutating in sim_sink.blood");
+        }
+        check(mutatingOps.contains("SYNC_OP_POLL_INTERCEPTED_PARTICLES"),
+            "SYNC_OP_POLL_INTERCEPTED_PARTICLES drains host queue and must be mutating");
+        check(mutatingOps.contains("SYNC_OP_CONTAINER_DRAIN_DELTAS"),
+            "SYNC_OP_CONTAINER_DRAIN_DELTAS drains host deltas and must be mutating");
+        check(mutatingOps.contains("SYNC_OP_DAMAGE_PLAYER_ITEM"), "damage_player_item must be mutating");
+        check(mutatingOps.contains("HC_PLACE_BLOCK_AS"), "place_block_as must be mutating");
+        check(mutatingOps.contains("HC_SET_BLOCK_FLAGS"), "set_block_flags must be mutating");
+        check(mutatingOps.contains("HC_LEVEL_EVENT"), "level_event must be mutating");
+        check(mutatingOps.contains("HC_SET_BLOCK_IMITATE"), "set_block_imitate must be mutating");
+        check(mutatingOps.contains("SYNC_OP_CLIENT_OPTION_INT_SET"), "client_option_int_set must be mutating");
+        check(readOnlyOps.contains("HC_MATCH_CRAFTING"), "match_crafting must stay read-only");
+        check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
+        check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");
+        check(!typedCalls.isEmpty(), "expected typed rt_host_sync_call_{read,mut} call sites");
+        for (TypedSyncCall tc : typedCalls) {
+            if ("read".equals(tc.kind())) {
+                check(readOnlyOps.contains(tc.opName()),
+                    tc.file() + " passes non-read-only opcode " + tc.opName() + " to rt_host_sync_call_read");
+            } else {
+                check(mutatingOps.contains(tc.opName()),
+                    tc.file() + " passes non-mutating opcode " + tc.opName() + " to rt_host_sync_call_mut");
+            }
+        }
+
         System.out.println("[SyncOpRegistryTest] PASS (" + checks + " checks, "
-            + javaByVal.size() + " sync ops matched Java<->Blood)");
+            + javaByVal.size() + " sync ops matched Java<->Blood, "
+            + readOnlyOps.size() + " read-only / " + mutatingOps.size() + " mutating)");
     }
 }

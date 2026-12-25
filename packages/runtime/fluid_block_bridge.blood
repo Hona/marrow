@@ -18,27 +18,27 @@ pub fn rt_is_ww_fluid_block_op(op: u32) -> bool {
     op >= marrow.OP_WW_SET_BLOCK_FLAGS && op <= marrow.OP_WW_SET_BLOCK_IMITATE
 }
 
-priv fn rtw_hc_bool(fn_addr: u64, hc_op: u32, req: [u8]) -> bool needs { sys.SysC } {
-    if fn_addr == 0u64 { return false }
+priv fn rtw_hc_bool(ctx: HostSyncCtx, hc_op: u32, req: [u8]) -> bool needs { sys.SysC } {
+    if ctx.fn_addr == 0u64 { return false }
     let out: [u8; 1] = [0u8; 1]
-    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, hc_op, req, mut out)
+    let rc: i32 = rt_host_sync_call_mut_ctx(ctx, hc_op, req, mut out)
     rc == 1i32 && out[0u64] == 1u8
 }
 
 priv fn rt_dispatch_ww_fluid_block(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
     if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
-    let fn_addr: u64 = wb_sync_fn(bh)
+    let ctx: HostSyncCtx = rt_host_sync_ctx_take(bh)
     if op == marrow.OP_WW_SET_BLOCK_FLAGS {
         if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let flags: u32 = wire.get_u32_le(in_bytes, 20u64)
         if (flags & (~marrow.SET_BLOCK_FLAGS_MASK)) != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
-        return svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(fn_addr, HC_SET_BLOCK_FLAGS, in_bytes))
+        return svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(ctx, HC_SET_BLOCK_FLAGS, in_bytes))
     }
     if op == marrow.OP_WW_LEVEL_EVENT {
         if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let ev_id: u32 = wire.get_u32_le(in_bytes, 4u64)
         if !marrow.is_allowed_level_event(ev_id) { return svc_reply_bool(out_ptr, out_cap, false) }
-        return svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(fn_addr, HC_LEVEL_EVENT, in_bytes))
+        return svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(ctx, HC_LEVEL_EVENT, in_bytes))
     }
     // OP_WW_SET_BLOCK_IMITATE
     if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -47,5 +47,5 @@ priv fn rt_dispatch_ww_fluid_block(bh: u64, op: u32, in_bytes: [u8], out_ptr: u6
     if !max_p.is_finite() || max_p < 0.0f32 || (flags & (~marrow.IMITATE_FLAGS_MASK)) != 0u32 {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
-    svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(fn_addr, HC_SET_BLOCK_IMITATE, in_bytes))
+    svc_reply_bool(out_ptr, out_cap, rtw_hc_bool(ctx, HC_SET_BLOCK_IMITATE, in_bytes))
 }
