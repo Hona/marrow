@@ -65,6 +65,8 @@ pub fn plan_flight(
 }
 ```
 
+`world.spawn` above inserts into a local `ai.EntityWorld`. To spawn a registered entity in a live Minecraft world from a server hook (requires `.WorldWrite`), use `marrow.WorldWrite.spawn_entity_nbt(dim, pos, type_hash, "")` for any summonable type (`content.ENT_SUMMONABLE` or vanilla) in a loaded chunk. If you call `marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp)` instead (for example, for a non-summonable Marrow entity), resolve `def_id` at runtime with `marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), id_hash)`. That index counts the merged `TBL_ENTITY` table across all loaded mods, so a hardcoded index shifts when another mod registers entities (use `marrow.sim_register_def` with a non-zero ID to test this in `SimHost`). On a live host, `half_w`, `height`, and `max_hp` are ignored and apply only in `SimHost`; the spawned entity always uses the `width`, `height`, and `max_hp` from its registered `content.EntityDef`.
+
 :::details Show bobbing Skeleton & AnimClip snippet
 ```blood title=ember/wisp_anim.blood
 namespace ember
