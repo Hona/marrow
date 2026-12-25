@@ -2709,6 +2709,9 @@ public final class VirtualPackV2 {
             if (mounted.length >= 2 && isClientLangJsonPath(path)) {
                 return lookupOrMergeClientLang(pub, namespace, path, primaryKey);
             }
+            if (mounted.length >= 2 && isClientAtlasJsonPath(path)) {
+                return lookupOrMergeClientAtlas(pub, namespace, path, primaryKey);
+            }
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
@@ -3183,6 +3186,8 @@ public final class VirtualPackV2 {
                 data = idx.mergedBlocksAtlas.clone();
             } else if (mounted.length >= 2 && isClientLangJsonPath(rel)) {
                 data = lookupOrMergeClientLang(pub, namespace, rel, dirPrefix + rel);
+            } else if (mounted.length >= 2 && isClientAtlasJsonPath(rel)) {
+                data = lookupOrMergeClientAtlas(pub, namespace, rel, dirPrefix + rel);
             } else if (legacyTex && isLegacyPluralTextureMcmeta(rel)) {
                 String basePngPath = rel.substring(0, rel.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
@@ -4723,13 +4728,13 @@ public final class VirtualPackV2 {
             byte[] mergedBlocksAtlas = null;
             if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
                 TreeSet<String> blockAtlasItems = collectBlockAtlasItemAliases(pub, mcVersion, clientMap);
-                List<byte[]> slotAtlases = collectCanonicalAcrossSlots(
-                    snap,
-                    mounted,
-                    PFX_ASSETS + NS_MINECRAFT + "/",
-                    PATH_ATLAS_BLOCKS
-                );
-                if (!blockAtlasItems.isEmpty() || slotAtlases.size() > 1) {
+                if (!blockAtlasItems.isEmpty()) {
+                    List<byte[]> slotAtlases = collectCanonicalAcrossSlots(
+                        snap,
+                        mounted,
+                        PFX_ASSETS + NS_MINECRAFT + "/",
+                        PATH_ATLAS_BLOCKS
+                    );
                     mergedBlocksAtlas = mergeBlocksAtlasSources(slotAtlases, blockAtlasItems);
                     clientNs.add(NS_MINECRAFT);
                     addPath(clientMap, NS_MINECRAFT, PATH_ATLAS_BLOCKS);
@@ -5873,6 +5878,36 @@ public final class VirtualPackV2 {
     }
 
     /**
+     * Returns {@code true} for {@code atlases/<path>.json} relative to {@code assets/<ns>/}
+     * (including nested atlas IDs, matching Minecraft 26.4.1's {@code SpriteSourceList}
+     * {@code FileToIdConverter("atlases", ".json")}), rejecting empty or {@code .}/{@code ..}
+     * path segments.
+     */
+    private static boolean isClientAtlasJsonPath(String path) {
+        if (path == null || path.length() <= 13 || !path.startsWith("atlases/") || !path.endsWith(SFX_JSON)) {
+            return false;
+        }
+        int end = path.length() - SFX_JSON.length();
+        int segStart = 8;
+        for (int i = 8; i <= end; i++) {
+            if (i == end || path.charAt(i) == '/') {
+                int segLen = i - segStart;
+                if (segLen == 0) {
+                    return false;
+                }
+                if (segLen == 1 && path.charAt(segStart) == '.') {
+                    return false;
+                }
+                if (segLen == 2 && path.charAt(segStart) == '.' && path.charAt(segStart + 1) == '.') {
+                    return false;
+                }
+                segStart = i + 1;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Resolves {@code assets/<namespace>/lang/<locale>.json} across mounted slots with slot-0
      * (first-wins) precedence. Keeps a zero-parse, zero-cache fast path when 0 or 1 mounted slot
      * supplies the file; merges and caches the deterministic sorted JSON string map on {@code pub}
@@ -5884,11 +5919,37 @@ public final class VirtualPackV2 {
         String path,
         String primaryKey
     ) {
-        if (!pub.mergedLangCache.isEmpty()) {
+        return lookupOrMergeClientJson(pub, namespace, path, primaryKey, false);
+    }
+
+    /**
+     * Resolves {@code assets/<namespace>/atlases/<path>.json} across mounted slots in ascending
+     * slot (load) order, keeping a zero-parse, zero-cache fast path when 0 or 1 mounted slot
+     * supplies the file and caching the merged JSON on {@code pub} when 2 or more slots collide.
+     */
+    private static byte[] lookupOrMergeClientAtlas(
+        PublishedSlots pub,
+        String namespace,
+        String path,
+        String primaryKey
+    ) {
+        return lookupOrMergeClientJson(pub, namespace, path, primaryKey, true);
+    }
+
+    private static byte[] lookupOrMergeClientJson(
+        PublishedSlots pub,
+        String namespace,
+        String path,
+        String primaryKey,
+        boolean isAtlas
+    ) {
+        ConcurrentHashMap<String, byte[]> cache = isAtlas ? pub.mergedAtlasCache : pub.mergedLangCache;
+        AtomicLong cacheBytes = isAtlas ? pub.mergedAtlasCacheBytes : pub.mergedLangCacheBytes;
+        if (!cache.isEmpty()) {
             if (primaryKey == null) {
                 primaryKey = PFX_ASSETS + namespace + "/" + path;
             }
-            byte[] cached = pub.mergedLangCache.get(primaryKey);
+            byte[] cached = cache.get(primaryKey);
             if (cached != null) {
                 return cached.clone();
             }
@@ -5959,19 +6020,19 @@ public final class VirtualPackV2 {
                                 if (primaryKey == null) {
                                     primaryKey = PFX_ASSETS + namespace + "/" + path;
                                 }
-                                warnMalformedLangMerge(primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                                warnMalformedClientJsonMerge(isAtlas, primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
                             }
                         }
                         if (slotHit.length > MAX_MERGED_LANG_SOURCE_BYTES) {
                             if (primaryKey == null) {
                                 primaryKey = PFX_ASSETS + namespace + "/" + path;
                             }
-                            warnMalformedLangMerge(primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                            warnMalformedClientJsonMerge(isAtlas, primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
                         } else if (collectedBytes + slotHit.length > MAX_MERGED_LANG_TOTAL_BYTES) {
                             if (primaryKey == null) {
                                 primaryKey = PFX_ASSETS + namespace + "/" + path;
                             }
-                            warnMalformedLangMerge(primaryKey, "combined sources exceed " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+                            warnMalformedClientJsonMerge(isAtlas, primaryKey, "combined sources exceed " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
                         } else {
                             hits.add(slotHit);
                             collectedBytes += slotHit.length;
@@ -5993,18 +6054,20 @@ public final class VirtualPackV2 {
         if (primaryKey == null) {
             primaryKey = PFX_ASSETS + namespace + "/" + path;
         }
-        byte[] merged = mergeLangJsonSources(primaryKey, hits);
+        byte[] merged = isAtlas
+            ? mergeAtlasJsonSources(primaryKey, hits)
+            : mergeLangJsonSources(primaryKey, hits);
         if (merged == null) {
             return firstHit;
         }
         if (merged.length <= MAX_MERGED_LANG_SOURCE_BYTES
-            && pub.mergedLangCache.size() < MAX_MERGED_LANG_CACHE_ENTRIES
-            && pub.mergedLangCacheBytes.get() + merged.length <= MAX_MERGED_LANG_CACHE_BYTES) {
-            byte[] prev = pub.mergedLangCache.putIfAbsent(primaryKey, merged);
+            && cache.size() < MAX_MERGED_LANG_CACHE_ENTRIES
+            && cacheBytes.get() + merged.length <= MAX_MERGED_LANG_CACHE_BYTES) {
+            byte[] prev = cache.putIfAbsent(primaryKey, merged);
             if (prev == null) {
-                long after = pub.mergedLangCacheBytes.addAndGet(merged.length);
-                if (after > MAX_MERGED_LANG_CACHE_BYTES && pub.mergedLangCache.remove(primaryKey, merged)) {
-                    pub.mergedLangCacheBytes.addAndGet(-merged.length);
+                long after = cacheBytes.addAndGet(merged.length);
+                if (after > MAX_MERGED_LANG_CACHE_BYTES && cache.remove(primaryKey, merged)) {
+                    cacheBytes.addAndGet(-merged.length);
                 }
             } else {
                 merged = prev;
@@ -6141,8 +6204,214 @@ public final class VirtualPackV2 {
         }
     }
 
+    private static void warnMalformedAtlasMerge(String atlasKey, String reason) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] VirtualPackV2: skipping malformed atlas source for " + atlasKey + ": " + reason);
+        }
+    }
+
+    private static void warnMalformedClientJsonMerge(boolean isAtlas, String key, String reason) {
+        if (isAtlas) {
+            warnMalformedAtlasMerge(key, reason);
+        } else {
+            warnMalformedLangMerge(key, reason);
+        }
+    }
+
+    private static boolean hasUnpairedSurrogateInJson(JsonVal val) {
+        if (val instanceof JsonStr) {
+            return hasUnpairedSurrogate(((JsonStr) val).value);
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (hasUnpairedSurrogateInJson(arr.items.get(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                if (hasUnpairedSurrogate(e.getKey()) || hasUnpairedSurrogateInJson(e.getValue())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static void writeCanonicalJson(StringBuilder sb, JsonVal val) {
+        if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            List<String> keys = new ArrayList<String>(obj.fields.keySet());
+            if (keys.size() > 1) {
+                Collections.sort(keys, new Comparator<String>() {
+                    @Override
+                    public int compare(String a, String b) {
+                        return compareUtf8CodePoints(a, b);
+                    }
+                });
+            }
+            sb.append('{');
+            for (int i = 0; i < keys.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                String k = keys.get(i);
+                sb.append('"');
+                appendJsonEscaped(sb, k);
+                sb.append("\":");
+                writeCanonicalJson(sb, obj.fields.get(k));
+            }
+            sb.append('}');
+        } else if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            sb.append('[');
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                writeCanonicalJson(sb, arr.items.get(i));
+            }
+            sb.append(']');
+        } else {
+            writeJson(sb, val);
+        }
+    }
+
+    private static String canonicalJsonString(JsonVal val) {
+        StringBuilder sb = new StringBuilder(128);
+        writeCanonicalJson(sb, val);
+        return sb.toString();
+    }
+
+    /**
+     * Parses and validates one {@code assets/<ns>/atlases/<path>.json} payload against Minecraft
+     * 26.4.1's {@code SpriteSources.FILE_CODEC} ({@code {"sources":[<object>, ...]}}). Returns the
+     * validated {@code sources} array, or {@code null} after logging a warning when malformed.
+     */
+    private static JsonArr parseAtlasSourcesPayload(String atlasKey, byte[] raw) {
+        if (raw == null || raw.length > MAX_MERGED_LANG_SOURCE_BYTES) {
+            warnMalformedAtlasMerge(atlasKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+            return null;
+        }
+        String text = decodeStrictUtf8(raw);
+        if (text == null) {
+            warnMalformedAtlasMerge(atlasKey, "empty or invalid UTF-8");
+            return null;
+        }
+        StrictJsonParser parser = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH);
+        JsonVal parsed = parser.parse();
+        if (!(parsed instanceof JsonObj)) {
+            warnMalformedAtlasMerge(atlasKey, parsed == null ? parser.describeError() : "root is not a JSON object");
+            return null;
+        }
+        JsonObj obj = (JsonObj) parsed;
+        if (hasUnpairedSurrogateInJson(obj)) {
+            warnMalformedAtlasMerge(atlasKey, "unpaired UTF-16 surrogate escape");
+            return null;
+        }
+        JsonVal sourcesVal = obj.fields.get("sources");
+        if (sourcesVal == null) {
+            warnMalformedAtlasMerge(atlasKey, "missing 'sources' array");
+            return null;
+        }
+        if (!(sourcesVal instanceof JsonArr)) {
+            warnMalformedAtlasMerge(atlasKey, "'sources' must be a JSON array");
+            return null;
+        }
+        JsonArr arr = (JsonArr) sourcesVal;
+        for (int i = 0; i < arr.items.size(); i++) {
+            if (!(arr.items.get(i) instanceof JsonObj)) {
+                warnMalformedAtlasMerge(atlasKey, "'sources' entry must be a JSON object");
+                return null;
+            }
+        }
+        JsonVal replaceVal = obj.fields.get("replace");
+        if (replaceVal instanceof JsonBool && ((JsonBool) replaceVal).value) {
+            PrintStream out = System.out;
+            if (out != null) {
+                out.println("[Marrow] [WARN] VirtualPackV2: ignoring unsupported 'replace': true in " + atlasKey);
+            }
+        }
+        return arr;
+    }
+
+    /**
+     * Merges {@code assets/<ns>/atlases/<path>.json} payloads in ascending slot (load) order,
+     * matching {@code importer.merge_atlas_json} and Minecraft 26.4.1's {@code SpriteSourceList}.
+     * Canonicalizes each source object and deduplicates exact duplicates by keeping their last
+     * occurrence so {@code minecraft:filter} removals and overlapping sprite overrides stay exact.
+     * Returns {@code null} when no source is valid.
+     */
+    private static byte[] mergeAtlasJsonSources(String atlasKey, List<byte[]> sourcesInLoadOrder) {
+        if (sourcesInLoadOrder == null || sourcesInLoadOrder.isEmpty()) {
+            return null;
+        }
+        List<String> all = new ArrayList<String>();
+        Map<String, Integer> lastPos = new HashMap<String, Integer>();
+        int validSources = 0;
+        long totalBytes = 0L;
+        int estChars = 14;
+        for (int i = 0; i < sourcesInLoadOrder.size(); i++) {
+            byte[] raw = sourcesInLoadOrder.get(i);
+            if (raw == null || raw.length > MAX_MERGED_LANG_SOURCE_BYTES) {
+                warnMalformedAtlasMerge(atlasKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                continue;
+            }
+            if (totalBytes + raw.length > MAX_MERGED_LANG_TOTAL_BYTES) {
+                warnMalformedAtlasMerge(atlasKey, "combined sources exceed " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+                continue;
+            }
+            JsonArr arr = parseAtlasSourcesPayload(atlasKey, raw);
+            if (arr == null) {
+                continue;
+            }
+            totalBytes += raw.length;
+            validSources++;
+            for (int ei = 0; ei < arr.items.size(); ei++) {
+                String canon = canonicalJsonString(arr.items.get(ei));
+                lastPos.put(canon, Integer.valueOf(all.size()));
+                all.add(canon);
+                estChars += canon.length() + 1;
+            }
+        }
+        if (validSources == 0) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(Math.min(estChars, 1 << 20));
+        sb.append("{\"sources\":[");
+        boolean first = true;
+        for (int i = 0; i < all.size(); i++) {
+            String canon = all.get(i);
+            Integer lp = lastPos.get(canon);
+            if (lp != null && lp.intValue() == i) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append(canon);
+            }
+        }
+        sb.append("]}");
+        byte[] out = sb.toString().getBytes(StandardCharsets.UTF_8);
+        if (out.length > MAX_MERGED_LANG_TOTAL_BYTES) {
+            warnMalformedAtlasMerge(atlasKey, "merged output exceeds " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+            return null;
+        }
+        return out;
+    }
+
     int mergedLangCacheSize() {
         return publishedSlots.mergedLangCache.size();
+    }
+
+    int mergedAtlasCacheSize() {
+        return publishedSlots.mergedAtlasCache.size();
     }
 
     private static boolean isMcIdentifierChar(char c) {
@@ -11770,6 +12039,8 @@ public final class VirtualPackV2 {
         final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> mergedLangCache = new ConcurrentHashMap<String, byte[]>();
         final AtomicLong mergedLangCacheBytes = new AtomicLong();
+        final ConcurrentHashMap<String, byte[]> mergedAtlasCache = new ConcurrentHashMap<String, byte[]>();
+        final AtomicLong mergedAtlasCacheBytes = new AtomicLong();
         final Object legacySoundsLock = new Object();
         volatile boolean legacySoundsReady;
         volatile boolean legacySoundsTruncated;
@@ -15980,41 +16251,33 @@ public final class VirtualPackV2 {
     }
 
     private static byte[] mergeBlocksAtlasSources(List<byte[]> slotAtlases, TreeSet<String> blockAtlasItems) {
-        JsonObj root = null;
-        JsonArr sources = null;
-        if (slotAtlases != null) {
+        String atlasKey = PFX_ASSETS + NS_MINECRAFT + "/" + PATH_ATLAS_BLOCKS;
+        JsonObj root = new JsonObj();
+        JsonArr sources = new JsonArr();
+        root.put("sources", sources);
+        if (slotAtlases != null && !slotAtlases.isEmpty()) {
+            List<JsonObj> rawEntries = new ArrayList<JsonObj>();
+            List<String> canonKeys = new ArrayList<String>();
+            Map<String, Integer> lastPos = new HashMap<String, Integer>();
             for (int si = 0; si < slotAtlases.size(); si++) {
-                byte[] existingAtlas = slotAtlases.get(si);
-                if (existingAtlas == null || existingAtlas.length == 0) {
-                    continue;
-                }
-                String text = decodeStrictUtf8(existingAtlas);
-                if (text == null) {
-                    continue;
-                }
-                JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
-                if (!(parsed instanceof JsonObj)) {
-                    continue;
-                }
-                JsonObj obj = (JsonObj) parsed;
-                JsonArr existingSources = obj.getArray("sources");
+                JsonArr existingSources = parseAtlasSourcesPayload(atlasKey, slotAtlases.get(si));
                 if (existingSources == null) {
                     continue;
                 }
-                if (root == null) {
-                    root = obj;
-                    sources = existingSources;
-                } else {
-                    for (int ei = 0; ei < existingSources.items.size(); ei++) {
-                        sources.add(existingSources.items.get(ei));
-                    }
+                for (int ei = 0; ei < existingSources.items.size(); ei++) {
+                    JsonObj entry = (JsonObj) existingSources.items.get(ei);
+                    String canon = canonicalJsonString(entry);
+                    lastPos.put(canon, Integer.valueOf(rawEntries.size()));
+                    rawEntries.add(entry);
+                    canonKeys.add(canon);
                 }
             }
-        }
-        if (root == null) {
-            root = new JsonObj();
-            sources = new JsonArr();
-            root.put("sources", sources);
+            for (int i = 0; i < rawEntries.size(); i++) {
+                Integer lp = lastPos.get(canonKeys.get(i));
+                if (lp != null && lp.intValue() == i) {
+                    sources.add(rawEntries.get(i));
+                }
+            }
         }
         Set<String> existingSprites = new HashSet<String>();
         for (int i = 0; i < sources.items.size(); i++) {

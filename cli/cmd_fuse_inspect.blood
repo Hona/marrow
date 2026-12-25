@@ -2676,6 +2676,13 @@ priv struct StagedLangVfs {
     pub sources: Vec<Vec<u8>>
 }
 
+/// Buffered sources for one canonical `assets/<ns>/atlases/<path>.json` VFS path,
+/// stored in deterministic ingestion order for `SpriteSourceList` `"sources"` merging.
+priv struct StagedAtlasVfs {
+    pub path: str
+    pub sources: Vec<Vec<u8>>
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2791,6 +2798,10 @@ priv struct FuseAssetStage {
     pub staged_langs: Vec<StagedLangVfs>
     /// Maps `xxh64(pack_path, 0)` to its bucket index in `staged_langs`.
     pub staged_lang_index: Map<u64, u64>
+    /// Buffered `assets/<ns>/atlases/<path>.json` entries merged deterministically at finalize time.
+    pub staged_atlases: Vec<StagedAtlasVfs>
+    /// Maps `xxh64(pack_path, 0)` to its bucket index in `staged_atlases`.
+    pub staged_atlas_index: Map<u64, u64>
     /// `true` once any staged `data/` entry defines `data/c/tags/` or references a `c:*` tag.
     pub saw_c_tag_ref: bool
     /// `true` when built-in conventional `c:*` tags must be seeded into `MTAG` and `SECT_ASSET_VFS`.
@@ -2889,6 +2900,8 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         staged_tag_order: Vec.new<(u64, u64)>()
         staged_langs: Vec.new<StagedLangVfs>()
         staged_lang_index: Map.new<u64, u64>()
+        staged_atlases: Vec.new<StagedAtlasVfs>()
+        staged_atlas_index: Map.new<u64, u64>()
         saw_c_tag_ref: false
         emit_c_tags: seed_c_tags
         staged_tag_checks: Vec.new<StagedTagCheck>()
@@ -3472,6 +3485,27 @@ priv fn fuse_stage_buffer_lang(mut st: FuseAssetStage, ns_path: str, data: [u8])
     }
 }
 
+priv fn fuse_stage_buffer_atlas(mut st: FuseAssetStage, ns_path: str, data: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(ns_path, 0u64)
+    let copy: Vec<u8> = fuse_clone_slice(data)
+    match st.staged_atlas_index.lookup(h) {
+        .Some(idx) => {
+            st.staged_atlases[idx].sources.push(move copy)
+            false
+        },
+        .None => {
+            let idx: u64 = st.staged_atlases.len()
+            let srcs: Vec<Vec<u8>> = [move copy]
+            st.staged_atlas_index.insert(h, idx)
+            st.staged_atlases.push(StagedAtlasVfs {
+                path: ns_path.clone()
+                sources: move srcs
+            })
+            true
+        },
+    }
+}
+
 priv const FUSE_DATA_LAYER_PREFIX: str = "marrow_layers/"
 priv const FUSE_BUILTIN_PACK_PREFIX: str = "marrow_packs/"
 priv const FUSE_MAX_BUILTIN_PACK_TITLE_BYTES: u64 = 256u64
@@ -3623,6 +3657,9 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
     if fuse_is_lang_json_pack_path(canon) {
         return fuse_stage_buffer_lang(mut st, canon, data)
     }
+    if fuse_is_atlas_json_pack_path(canon) {
+        return fuse_stage_buffer_atlas(mut st, canon, data)
+    }
     if fuse_stage_emit_vfs_raw(mut st, mut cb, canon, data) {
         return true
     }
@@ -3761,6 +3798,34 @@ priv fn fuse_stage_flush_langs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder,
                     si += 1u64
                 }
                 let merged: Vec<u8> = importer.merge_lang_json(b.sources.view_of(), paths.view_of(), mut item_warnings)
+                let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, merged.view_of())
+            }
+        }
+        bi += 1u64
+    }
+}
+
+/// Emits each unique buffered `assets/<ns>/atlases/<path>.json` path once into `SECT_ASSET_VFS`
+/// (byte-identical for single-source files, merged via `importer.merge_atlas_json` in load order
+/// matching Minecraft `26.4.1`'s `SpriteSourceList` when two or more sources collide).
+priv fn fuse_stage_flush_atlases(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, mut item_warnings: Vec<str>) {
+    let buckets: Vec<StagedAtlasVfs> = std.mem.replace(mut st.staged_atlases, Vec.new<StagedAtlasVfs>())
+    st.staged_atlas_index.clear()
+
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        if buckets.get_view(bi) is .Some(b) {
+            let src_n: u64 = b.sources.len()
+            if src_n == 1u64 {
+                let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, b.sources[0u64].view_of())
+            } else if src_n >= 2u64 {
+                let paths: Vec<str> = Vec.with_capacity<str>(src_n)
+                let si: u64 = 0u64
+                while si < src_n {
+                    paths.push(b.path.clone())
+                    si += 1u64
+                }
+                let merged: Vec<u8> = importer.merge_atlas_json(b.sources.view_of(), paths.view_of(), mut item_warnings)
                 let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, merged.view_of())
             }
         }
@@ -5377,6 +5442,7 @@ priv fn fuse_stage_finalize_sections(
     fuse_append_warnings(mut item_warnings, st.atlas_warnings)
     fuse_stage_flush_tags(mut st, mut cb, mut item_warnings)
     fuse_stage_flush_langs(mut st, mut cb, mut item_warnings)
+    fuse_stage_flush_atlases(mut st, mut cb, mut item_warnings)
     match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), st.seen_assets, mut item_warnings) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
@@ -14146,5 +14212,228 @@ test "cli_fuse_parallel_single_pass_parity_940" {
         )
         assert bad_par.summary.err.contains("mod 'alpha'")
         assert bad_par.summary.err.contains("resourcepacks/alt/evil.exe")
+    }
+}
+
+test "cli_fuse_merges_colliding_atlas_json_959" {
+    // Path classification for assets/<ns>/atlases/<path>.json (FileToIdConverter("atlases", ".json")).
+    assert fuse_is_atlas_json_pack_path("assets/minecraft/atlases/blocks.json")
+    assert fuse_is_atlas_json_pack_path("assets/minecraft/atlases/items.json")
+    assert fuse_is_atlas_json_pack_path("assets/minecraft/atlases/gui.json")
+    assert fuse_is_atlas_json_pack_path("assets/my-mod_1.0/atlases/custom.json")
+    assert fuse_is_atlas_json_pack_path("assets/demo/atlases/sub/nested.json")
+    assert !fuse_is_atlas_json_pack_path("assets//atlases/blocks.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/sub/.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases//blocks.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/./blocks.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/../blocks.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/blocks.png")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/atlases/blocks.json.mcmeta")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/sounds.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/models/block/a.json")
+    assert !fuse_is_atlas_json_pack_path("assets/minecraft/lang/en_us.json")
+    assert !fuse_is_atlas_json_pack_path("data/minecraft/atlases/blocks.json")
+    assert !fuse_is_atlas_json_pack_path("marrow/demo/atlas_manifest.json")
+    assert !fuse_is_atlas_json_pack_path("marrow_packs/alpha/alt/assets/minecraft/atlases/blocks.json")
+    assert !fuse_is_atlas_json_pack_path("marrow_layers/1/assets/minecraft/atlases/blocks.json")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-atlas-959-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mods_dir: str = pjoin(base, "mods")
+        let alpha: str = pjoin(mods_dir, "alpha")
+        let beta: str = pjoin(mods_dir, "beta")
+        let ext_dir: str = pjoin(base, "extra")
+
+        let solo_pretty: str = "{\n  \"sources\": [\n    {\n      \"type\": \"minecraft:single\",\n      \"resource\": \"alpha:particle/spark\"\n    }\n  ]\n}\n"
+        let sounds_alpha: str = "{\n  \"s.alpha\": {\"sounds\": []}\n}"
+        let rpack_atlas: str = "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"alpha:alt/only\"}]}"
+
+        // Mod alpha (plus >= 20 filler files so PoolTasks takes the parallel read path).
+        assert fs_write_text(
+            pjoin(alpha, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    name: \"Alpha\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(alpha, "assets/minecraft/atlases/blocks.json"),
+            "{\"sources\":[{\"type\":\"marrow:concentric_rings\",\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"alpha:block/oak_rings\",\"scale\":3,\"border\":0},{\"type\":\"minecraft:directory\",\"source\":\"slots\",\"prefix\":\"slots/\"}]}",
+        )
+        assert fs_write_text(
+            pjoin(alpha, "assets/minecraft/atlases/gui.json"),
+            "{\"sources\":[{\"type\":\"minecraft:directory\",\"source\":\"hud\",\"prefix\":\"hud/\"}]}",
+        )
+        assert fs_write_text(pjoin(alpha, "assets/minecraft/atlases/particles.json"), solo_pretty)
+        assert fs_write_text(pjoin(alpha, "assets/minecraft/atlases/chests.json"), "{not-json")
+        assert fs_write_text(pjoin(alpha, "assets/minecraft/atlases/paintings.json"), "{bad-alpha")
+        assert fs_write_text(
+            pjoin(alpha, "assets/demo/atlases/sub/custom.json"),
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"demo:sub/a\"}]}",
+        )
+        assert fs_write_text(pjoin(alpha, "assets/minecraft/sounds.json"), sounds_alpha)
+        assert fs_write_text(pjoin(alpha, "data/shared/loot_table/box.json"), "{\"layer\":\"alpha\"}")
+        assert fs_write_text(pjoin(alpha, "resourcepacks/alt/pack.mcmeta"), "{\"pack\":{\"description\":\"Alt\",\"pack_format\":48}}")
+        assert fs_write_text(pjoin(alpha, "resourcepacks/alt/assets/minecraft/atlases/blocks.json"), rpack_atlas)
+        let i: u64 = 0u64
+        while i < 20u64 {
+            assert fs_write_text(pjoin(alpha, "assets/alpha/models/item/p_${i}.json"), "{\"parent\":\"minecraft:item/generated\"}")
+            i += 1u64
+        }
+
+        // Mod beta: collides on blocks.json (duplicate directory w/ swapped key order + new single),
+        // gui.json (filter), chests.json (non-object entry skipped atomically), paintings.json (all-bad),
+        // nested custom atlas (with unsupported replace: true), sounds.json, and data/ loot_table.
+        assert fs_write_text(
+            pjoin(beta, "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"alpha\", req: \"^0.1.0\" }]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(beta, "assets/minecraft/atlases/blocks.json"),
+            "{\"sources\":[{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},{\"type\":\"minecraft:single\",\"resource\":\"beta:block/extra\"}]}",
+        )
+        assert fs_write_text(
+            pjoin(beta, "assets/minecraft/atlases/gui.json"),
+            "{\"sources\":[{\"type\":\"minecraft:filter\",\"pattern\":{\"path\":\"hud/old\"}}]}",
+        )
+        assert fs_write_text(
+            pjoin(beta, "assets/minecraft/atlases/chests.json"),
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"beta:leak\"},42]}",
+        )
+        assert fs_write_text(pjoin(beta, "assets/minecraft/atlases/paintings.json"), "{bad-beta")
+        assert fs_write_text(
+            pjoin(beta, "assets/demo/atlases/sub/custom.json"),
+            "{\"replace\":true,\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"demo:sub/b\"}]}",
+        )
+        assert fs_write_text(pjoin(beta, "assets/minecraft/sounds.json"), "{\"s.beta\":{\"sounds\":[]}}")
+        assert fs_write_text(pjoin(beta, "data/shared/loot_table/box.json"), "{\"layer\":\"beta\"}")
+
+        // --merge-clot input (also carrying a stacked marrow_layers/1/data/... entry).
+        let mc_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = mc_cb.add_mod("clotmod", "0.1.0", 2u8, 0u64, 0u64)
+        mc_cb.add_asset(
+            "assets/minecraft/atlases/blocks.json",
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"clot:block/from_clot\"}]}",
+        )
+        mc_cb.add_asset(
+            "assets/minecraft/atlases/chests.json",
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"clot:entity/chest\"}]}",
+        )
+        mc_cb.add_asset("marrow_layers/1/data/shared/loot_table/box.json", "{\"layer\":\"clot\"}")
+        let clot_path: str = pjoin(base, "extra.clot")
+        assert fs_write_bytes(clot_path, pack.ClotBuilder.finish(move mc_cb).view_of())
+
+        // --assets-dir input (re-adds hud/ after beta's filter to test last-seen dedup).
+        assert fs_write_text(
+            pjoin(ext_dir, "assets/minecraft/atlases/blocks.json"),
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"ext:block/from_dir\"}]}",
+        )
+        assert fs_write_text(
+            pjoin(ext_dir, "assets/minecraft/atlases/gui.json"),
+            "{\"sources\":[{\"prefix\":\"hud/\",\"type\":\"minecraft:directory\",\"source\":\"hud\"}]}",
+        )
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(clot_path)
+        extra.assets_dirs.push(ext_dir)
+
+        // PoolTasks vs Tasks.Deterministic byte-identity.
+        let par_run: FuseRunResult = fuse_mods_from_dir_with_outputs_tasks(
+            mods_dir, "", "26.4.1", false, false, extra, Vec.new<str>(),
+        )
+        let seq_run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mods_dir, "", "26.4.1", false, false, extra, Vec.new<str>(),
+        )
+        assert par_run.summary.err.len() == 0u64
+        assert seq_run.summary.err.len() == 0u64
+        assert par_run.summary.blake3_hex == seq_run.summary.blake3_hex
+        assert std.bytes.eq(par_run.summary.image.view_of(), seq_run.summary.image.view_of())
+        assert std.text.join(par_run.warnings, "\n") == std.text.join(seq_run.warnings, "\n")
+
+        let raw: [u8] = par_run.summary.image.view_of()
+        assert_vfs_hashes_strictly_sorted(raw)
+
+        // blocks.json merged across alpha -> beta -> --merge-clot -> --assets-dir, deduplicated.
+        assert pack.lookup_asset(raw, "assets/minecraft/atlases/blocks.json") is .Some(blk)
+            && std.bytes.eq(
+                blk,
+                "{\"sources\":[{\"border\":0,\"scale\":3,\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"alpha:block/oak_rings\",\"type\":\"marrow:concentric_rings\"},{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},{\"resource\":\"beta:block/extra\",\"type\":\"minecraft:single\"},{\"resource\":\"clot:block/from_clot\",\"type\":\"minecraft:single\"},{\"resource\":\"ext:block/from_dir\",\"type\":\"minecraft:single\"}]}",
+            )
+        // Never stacked under marrow_layers/<k>/; built-in resource pack stays isolated.
+        assert pack.lookup_asset(raw, "marrow_layers/1/assets/minecraft/atlases/blocks.json") is .None
+        assert pack.lookup_asset(raw, "marrow_packs/alpha/alt/assets/minecraft/atlases/blocks.json") is .Some(rp)
+            && std.bytes.eq(rp, rpack_atlas)
+        // Colliding data/ still stacks cleanly under marrow_layers/1 and marrow_layers/2.
+        assert pack.lookup_asset(raw, "data/shared/loot_table/box.json") is .Some(l0) && std.bytes.eq(l0, "{\"layer\":\"alpha\"}")
+        assert pack.lookup_asset(raw, "marrow_layers/1/data/shared/loot_table/box.json") is .Some(l1) && std.bytes.eq(l1, "{\"layer\":\"beta\"}")
+        assert pack.lookup_asset(raw, "marrow_layers/2/data/shared/loot_table/box.json") is .Some(l2) && std.bytes.eq(l2, "{\"layer\":\"clot\"}")
+
+        // gui.json keeps last-seen directory source after filter.
+        assert pack.lookup_asset(raw, "assets/minecraft/atlases/gui.json") is .Some(gui)
+            && std.bytes.eq(
+                gui,
+                "{\"sources\":[{\"pattern\":{\"path\":\"hud/old\"},\"type\":\"minecraft:filter\"},{\"prefix\":\"hud/\",\"source\":\"hud\",\"type\":\"minecraft:directory\"}]}",
+            )
+
+        // Single-source atlas remains byte-identical.
+        assert pack.lookup_asset(raw, "assets/minecraft/atlases/particles.json") is .Some(pt)
+            && std.bytes.eq(pt, solo_pretty)
+
+        // Nested custom atlas merges and ignores unsupported replace: true with warning.
+        assert pack.lookup_asset(raw, "assets/demo/atlases/sub/custom.json") is .Some(sub)
+            && std.bytes.eq(
+                sub,
+                "{\"sources\":[{\"resource\":\"demo:sub/a\",\"type\":\"minecraft:single\"},{\"resource\":\"demo:sub/b\",\"type\":\"minecraft:single\"}]}",
+            )
+
+        // Malformed chests.json sources skipped atomically; all-malformed paintings.json keeps first raw.
+        assert pack.lookup_asset(raw, "assets/minecraft/atlases/chests.json") is .Some(ch)
+            && std.bytes.eq(ch, "{\"sources\":[{\"resource\":\"clot:entity/chest\",\"type\":\"minecraft:single\"}]}")
+        assert pack.lookup_asset(raw, "assets/minecraft/atlases/paintings.json") is .Some(pa)
+            && std.bytes.eq(pa, "{bad-alpha")
+
+        let chest_w: u64 = 0u64
+        let paint_w: u64 = 0u64
+        let repl_w: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < par_run.warnings.len() {
+            let w: str = par_run.warnings[wi]
+            if w.contains("assets/minecraft/atlases/chests.json") { chest_w += 1u64 }
+            if w.contains("assets/minecraft/atlases/paintings.json") { paint_w += 1u64 }
+            if w.contains("assets/demo/atlases/sub/custom.json") && w.contains("replace") { repl_w += 1u64 }
+            wi += 1u64
+        }
+        assert chest_w == 2u64
+        assert paint_w == 2u64
+        assert repl_w == 1u64
+
+        // Non-atlas JSON stays first-wins unchanged.
+        assert pack.lookup_asset(raw, "assets/minecraft/sounds.json") is .Some(snd)
+            && std.bytes.eq(snd, sounds_alpha)
+
+        // Re-fusing the produced .clot via --merge-clot with another atlas stays associative and deduped.
+        let fused_path: str = pjoin(base, "fused.clot")
+        assert fs_write_bytes(fused_path, raw)
+        let gamma: str = pjoin(base, "gamma")
+        assert fs_write_text(
+            pjoin(gamma, "marrow.blood"),
+            "Mod {\n    id: \"gamma\"\n    name: \"Gamma\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(gamma, "assets/minecraft/atlases/blocks.json"),
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"gamma:block/head\"},{\"type\":\"minecraft:single\",\"resource\":\"ext:block/from_dir\"}]}",
+        )
+        let re_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        re_extra.merge_clots.push(fused_path)
+        let re_run: FuseRunResult = fuse_mods_from_dir_with_outputs_tasks(
+            gamma, "", "26.4.1", false, false, re_extra, Vec.new<str>(),
+        )
+        assert re_run.summary.err.len() == 0u64
+        assert pack.lookup_asset(re_run.summary.image.view_of(), "assets/minecraft/atlases/blocks.json") is .Some(rblk)
+            && std.bytes.eq(
+                rblk,
+                "{\"sources\":[{\"resource\":\"gamma:block/head\",\"type\":\"minecraft:single\"},{\"border\":0,\"scale\":3,\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"alpha:block/oak_rings\",\"type\":\"marrow:concentric_rings\"},{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},{\"resource\":\"beta:block/extra\",\"type\":\"minecraft:single\"},{\"resource\":\"clot:block/from_clot\",\"type\":\"minecraft:single\"},{\"resource\":\"ext:block/from_dir\",\"type\":\"minecraft:single\"}]}",
+            )
     }
 }

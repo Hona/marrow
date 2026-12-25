@@ -2350,6 +2350,122 @@ test "merge_lang_json merges first-wins, sorts keys, escapes utf8 and controls, 
     assert std.bytes.eq(merge_lang_json(all_bad.view_of(), ab_paths, mut ab_warns).view_of(), "{bad1")
     assert ab_warns.len() == 2u64
 }
+
+test "merge_atlas_json merges in load order, deduplicates last-seen, ignores replace, and skips bad json" {
+    let empty_files: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let empty_paths: [str; 0] = []
+    let ew: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(merge_atlas_json(empty_files.view_of(), empty_paths, mut ew).view_of(), "{\"sources\":[]}")
+    assert ew.len() == 0u64
+
+    // Load-order merge + canonical key-order dedup (including UTF-8 BOM and exact numbers).
+    let bom_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_a.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    bom_a.push_str("{\"sources\":[{\"type\":\"marrow:concentric_rings\",\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"dt:block/oak\",\"scale\":3,\"border\":0},{\"type\":\"minecraft:directory\",\"source\":\"slots\",\"prefix\":\"slots/\"}]}")
+    let f_b: Vec<u8> = std.bytes.of_str("{\"sources\":[{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},{\"type\":\"minecraft:single\",\"resource\":\"demo:entity/chest\"}]}")
+    let files: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move bom_a), move f_b]
+    let paths: [str; 2] = ["a.json", "b.json"]
+    let warns: Vec<str> = Vec.new<str>()
+    let merged: Vec<u8> = merge_atlas_json(files.view_of(), paths, mut warns)
+    assert warns.len() == 0u64
+    assert std.bytes.eq(
+        merged.view_of(),
+        "{\"sources\":[{\"border\":0,\"scale\":3,\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"dt:block/oak\",\"type\":\"marrow:concentric_rings\"},{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},{\"resource\":\"demo:entity/chest\",\"type\":\"minecraft:single\"}]}",
+    )
+
+    // Last-seen dedup preserves minecraft:filter re-add semantics and is associative.
+    let s1: Vec<u8> = std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:directory\",\"source\":\"foo\",\"prefix\":\"foo/\"}]}")
+    let s2: Vec<u8> = std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:filter\",\"pattern\":{\"path\":\"foo/bar\"}}]}")
+    let s3: Vec<u8> = std.bytes.of_str("{\"sources\":[{\"prefix\":\"foo/\",\"type\":\"minecraft:directory\",\"source\":\"foo\"}]}")
+    let fw: Vec<str> = Vec.new<str>()
+    let v_all: Vec<Vec<u8>> = [s1.clone(), s2.clone(), s3.clone()]
+    let v_12: Vec<Vec<u8>> = [s1.clone(), s2.clone()]
+    let v_23: Vec<Vec<u8>> = [s2, s3.clone()]
+    let all3: Vec<u8> = merge_atlas_json(v_all.view_of(), ["1", "2", "3"], mut fw)
+    let v_left: Vec<Vec<u8>> = [merge_atlas_json(v_12.view_of(), ["1", "2"], mut fw), s3]
+    let left: Vec<u8> = merge_atlas_json(v_left.view_of(), ["12", "3"], mut fw)
+    let v_right: Vec<Vec<u8>> = [s1, merge_atlas_json(v_23.view_of(), ["2", "3"], mut fw)]
+    let right: Vec<u8> = merge_atlas_json(v_right.view_of(), ["1", "23"], mut fw)
+    assert fw.len() == 0u64
+    assert std.bytes.eq(
+        all3.view_of(),
+        "{\"sources\":[{\"pattern\":{\"path\":\"foo/bar\"},\"type\":\"minecraft:filter\"},{\"prefix\":\"foo/\",\"source\":\"foo\",\"type\":\"minecraft:directory\"}]}",
+    )
+    assert std.bytes.eq(all3.view_of(), left.view_of())
+    assert std.bytes.eq(all3.view_of(), right.view_of())
+
+    // Unsupported "replace": true is ignored (does not clear earlier sources, not emitted) with a warning;
+    // "replace": false produces no warning; duplicate "sources" key in one file keeps the last array.
+    let r_files: Vec<Vec<u8>> = [
+        std.bytes.of_str("{\"replace\":false,\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"a:one\"}]}"),
+        std.bytes.of_str("{\"replace\":true,\"_comment\":\"ignored\",\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"b:old\"}],\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"b:two\"}]}"),
+    ]
+    let rw: Vec<str> = Vec.new<str>()
+    let rmerged: Vec<u8> = merge_atlas_json(r_files.view_of(), ["r1.json", "r2.json"], mut rw)
+    assert rw.len() == 1u64
+    assert rw[0u64].contains("r2.json") && rw[0u64].contains("replace")
+    assert std.bytes.eq(
+        rmerged.view_of(),
+        "{\"sources\":[{\"resource\":\"a:one\",\"type\":\"minecraft:single\"},{\"resource\":\"b:two\",\"type\":\"minecraft:single\"}]}",
+    )
+
+    // Malformed inputs are skipped atomically with clear warnings.
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    let deep_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep_b.push_str("{\"sources\":[")
+    let di: u64 = 0u64
+    while di < 70u64 {
+        deep_b.push_str("{\"a\":")
+        di += 1u64
+    }
+    deep_b.push_byte('1')
+    di = 0u64
+    while di < 70u64 {
+        deep_b.push_byte('}')
+        di += 1u64
+    }
+    deep_b.push_str("]}")
+    let mfiles: Vec<Vec<u8>> = [
+        std.bytes.of_str(""),
+        std.bytes.of_str("{bad"),
+        std.bytes.of_str("[]"),
+        std.bytes.of_str("{}"),
+        std.bytes.of_str("{\"sources\":\"nope\"}"),
+        std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"leak:x\"},\"not-obj\"]}"),
+        std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"leak:y\"}]} trailing"),
+        std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"\\uD800\"}]}"),
+        move bad_utf8,
+        std.bytes.Bytes.into_vec(move deep_b),
+        std.bytes.of_str("{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"ok:kept\"}]}"),
+    ]
+    let mpaths: [str; 11] = [
+        "empty.json", "syn.json", "arr.json", "missing.json", "nonarr.json",
+        "nonobj.json", "trail.json", "surr.json", "utf8.json", "deep.json", "good.json",
+    ]
+    let mw: Vec<str> = Vec.new<str>()
+    let mmerged: Vec<u8> = merge_atlas_json(mfiles.view_of(), mpaths, mut mw)
+    assert mw.len() == 10u64
+    assert mw[3u64].contains("missing.json") && mw[3u64].contains("sources")
+    assert mw[5u64].contains("nonobj.json")
+    assert std.bytes.eq(mmerged.view_of(), "{\"sources\":[{\"resource\":\"ok:kept\",\"type\":\"minecraft:single\"}]}")
+
+    // Empty valid {"sources":[]} wins over malformed sibling; all-malformed returns first input raw.
+    let em_files: Vec<Vec<u8>> = [std.bytes.of_str("{bad"), std.bytes.of_str("{\"sources\":[]}")]
+    let em_w: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(
+        merge_atlas_json(em_files.view_of(), ["b", "e"], mut em_w).view_of(),
+        "{\"sources\":[]}",
+    )
+    assert em_w.len() == 1u64
+    let ab_files: Vec<Vec<u8>> = [std.bytes.of_str("{bad1"), std.bytes.of_str("{bad2")]
+    let ab_w: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(
+        merge_atlas_json(ab_files.view_of(), ["b1", "b2"], mut ab_w).view_of(),
+        "{bad1",
+    )
+    assert ab_w.len() == 2u64
+}
+
 test "merge_tag_json deduplicates by id, prefers required true, honors replace, and skips bad json" {
     let f1: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[{\"id\":\"demo:opt_then_req\",\"required\":false},\"demo:req_then_opt\",{\"required\":false,\"id\":\"demo:stay_opt\"}]}")
     let f2: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[\"demo:opt_then_req\",{\"id\":\"demo:req_then_opt\",\"required\":false},{\"id\":\"demo:stay_opt\",\"required\":false},\"demo:tail\"]}")

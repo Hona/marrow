@@ -899,6 +899,217 @@ pub fn merge_lang_json(
     out.push_byte('}')
     std.bytes.Bytes.into_vec(move out)
 }
+
+priv fn parse_atlas_sources_file(
+    raw: [u8],
+    mut out_sources: Vec<str>,
+    mut saw_replace_true: bool,
+) -> Result<(), str> {
+    let body: [u8] = strip_utf8_bom(raw)
+    if !std.bytes.is_valid_utf8(body) {
+        return .Err("invalid UTF-8")
+    }
+    if !json_within_depth(body, MAX_JSON_MERGE_DEPTH) {
+        return .Err("empty, malformed, or exceeds max nesting depth")
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON"),
+    }
+    if !(root_kind is .Object) {
+        return .Err("root is not a JSON object")
+    }
+    let has_sources: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON"),
+        }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed JSON key"),
+                }
+                if std.bytes.eq(k, "sources") {
+                    let vk: std.json.Kind = try {
+                        f.value.kind()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err("malformed 'sources' field"),
+                    }
+                    if !(vk is .Array) {
+                        return .Err("'sources' must be a JSON array")
+                    }
+                    out_sources.clear()
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        let el_opt: Option<std.json.Cursor> = try {
+                            ait.next_elem()?
+                        } catch {
+                            std.json.Bad { .. } => return .Err("malformed 'sources' array"),
+                        }
+                        match el_opt {
+                            .None => break,
+                            .Some(el) => {
+                                let ek: std.json.Kind = try {
+                                    el.kind()?
+                                } catch {
+                                    std.json.Bad { .. } => return .Err("malformed 'sources' entry"),
+                                }
+                                if !(ek is .Object) {
+                                    return .Err("'sources' entry must be a JSON object")
+                                }
+                                let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                if !canonicalize_json(el, 2u64, mut eb) {
+                                    return .Err("malformed 'sources' entry")
+                                }
+                                out_sources.push(bytes_to_str_lossy(eb))
+                            },
+                        }
+                    }
+                    has_sources = true
+                } else {
+                    if std.bytes.eq(k, "replace") {
+                        let rk: std.json.Kind = try {
+                            f.value.kind()?
+                        } catch {
+                            std.json.Bad { .. } => return .Err("malformed JSON"),
+                        }
+                        if rk is .Bool {
+                            let rv: bool = try {
+                                f.value.as_bool()?
+                            } catch {
+                                std.json.Bad { .. } => return .Err("malformed JSON"),
+                            }
+                            if rv {
+                                saw_replace_true = true
+                            }
+                        } else {
+                            let sv: std.json.Cursor = f.value
+                            let skip_ok: bool = try {
+                                sv.skip_value()?
+                                true
+                            } catch {
+                                std.json.Bad { .. } => false,
+                            }
+                            if !skip_ok {
+                                return .Err("malformed JSON")
+                            }
+                        }
+                    } else {
+                        let sv: std.json.Cursor = f.value
+                        let skip_ok: bool = try {
+                            sv.skip_value()?
+                            true
+                        } catch {
+                            std.json.Bad { .. } => false,
+                        }
+                        if !skip_ok {
+                            return .Err("malformed JSON")
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if std.json.skip_ws(body, it.offset()) != body.len() {
+        return .Err("trailing tokens")
+    }
+    if !lang_json_escapes_valid(body) {
+        return .Err("unpaired UTF-16 surrogate escape")
+    }
+    if !has_sources {
+        return .Err("missing 'sources' array")
+    }
+    .Ok(())
+}
+
+/// Merges one or more Minecraft `assets/<ns>/atlases/**/*.json` sprite-source payloads in
+/// deterministic load order (index `0` lowest), matching Minecraft `26.4.1`'s
+/// `SpriteSourceList.load` and `SpriteSources.FILE_CODEC` (`{"sources":[...]}`).
+///
+/// `SpriteSourceList` has no `"replace"` field; if a valid input sets `"replace": true`, it is
+/// ignored and a warning is appended to `warnings`. Each source object is canonicalized (sorted
+/// UTF-8 keys, compact RFC-8259 escaping, exact raw numbers) and exact duplicates are deduplicated
+/// by keeping their last occurrence, preserving `SpriteSourceList` semantics across
+/// `minecraft:filter` removals and overlapping sprite overrides while staying associative across
+/// repeated merges.
+///
+/// Inputs with invalid UTF-8, malformed JSON, non-object roots, missing or non-array `"sources"`,
+/// non-object `"sources"` elements, unpaired UTF-16 surrogate escapes, trailing tokens, or nesting
+/// deeper than `64` are skipped atomically with a diagnostic appended to `warnings`. If every
+/// input is malformed, the first input's bytes are returned unchanged (or `{"sources":[]}` when
+/// `files` is empty).
+pub fn merge_atlas_json(
+    files: [Vec<u8>],
+    paths: [str],
+    mut warnings: Vec<str>,
+) -> Vec<u8> {
+    let all_sources: Vec<str> = Vec.new<str>()
+    let last_pos: Map<str, u64> = Map.new<str, u64>()
+    let parsed_any: bool = false
+    let est_bytes: u64 = 14u64
+
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let src_path: str = if fi < paths.len() { paths[fi] } else { "" }
+        let f_sources: Vec<str> = Vec.new<str>()
+        let saw_replace_true: bool = false
+        match parse_atlas_sources_file(files[fi].view_of(), mut f_sources, mut saw_replace_true) {
+            .Err { error } => {
+                warnings.push("skipped malformed duplicate atlas JSON: ${src_path} (${error})")
+            },
+            .Ok { .. } => {
+                if saw_replace_true {
+                    warnings.push("ignored unsupported 'replace': true in atlas JSON: ${src_path}")
+                }
+                parsed_any = true
+                let si: u64 = 0u64
+                while si < f_sources.len() {
+                    let s: str = std.mem.replace(mut f_sources[si], "")
+                    let pos: u64 = all_sources.len()
+                    est_bytes += s.len() + 1u64
+                    last_pos.insert(s.clone(), pos)
+                    all_sources.push(move s)
+                    si += 1u64
+                }
+            },
+        }
+        fi += 1u64
+    }
+
+    if !parsed_any {
+        if files.len() > 0u64 {
+            return clone_bytes_vec(files[0u64].view_of())
+        }
+        return std.bytes.of_str("{\"sources\":[]}")
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+    out.push_str("{\"sources\":[")
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < all_sources.len() {
+        let s: str = all_sources[i]
+        if last_pos.lookup(s) is .Some(lp) && lp == i {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            out.push_str(s)
+        }
+        i += 1u64
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Merges one or more Minecraft tag JSON payloads in precedence order (lowest to highest).
 ///
 /// Honors `"replace": true` by clearing earlier entries and keeping `"replace": true` in the
