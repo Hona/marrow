@@ -7663,9 +7663,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 .Some(ev) => ev.kind == SCREEN_EVENT_OPEN_CONFIG,
                 .None => false,
             }
+            let next_flags: u32 = if in_open_cfg { SCREEN_FLAG_NO_OVERLAYS } else { 0u32 }
             if in_open_cfg && st.gui_screen_id != 0u32 {
                 if st.screen_meta.screen_stack.len() >= MAX_SCREEN_STACK_DEPTH { return false }
+                let prev_flags: u32 = st.screen_meta.screen_flags
                 st.screen_meta.screen_stack.push(st.gui_screen_id)
+                st.screen_meta.screen_stack_flags.push(prev_flags)
+                next_flags = (prev_flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)) | SCREEN_FLAG_NO_OVERLAYS
                 st.focused_id = ""
                 st.ui_focused_id = 0u64
                 st.mouse_buttons = 0u32
@@ -7674,6 +7678,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
+            st.screen_meta.screen_flags = next_flags
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             st.cursor_grabbed = false
             true
         })
@@ -7687,8 +7694,19 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let n: u64 = st.screen_meta.screen_stack.len()
                 let top: u32 = st.screen_meta.screen_stack[n - 1u64]
                 st.screen_meta.screen_stack.truncate(n - 1u64)
+                let fn_len: u64 = st.screen_meta.screen_stack_flags.len()
+                let top_flags: u32 = if fn_len >= n {
+                    let f: u32 = st.screen_meta.screen_stack_flags[n - 1u64]
+                    st.screen_meta.screen_stack_flags.truncate(n - 1u64)
+                    f
+                } else {
+                    0u32
+                }
                 st.gui_screen_id = top
                 st.gui_screen_open = true
+                st.screen_meta.screen_flags = top_flags
+                st.screen_menu_flags = 0u32
+                st.screen_menu_carried = item_view_empty()
                 st.cursor_grabbed = false
                 st.focused_id = ""
                 st.ui_focused_id = 0u64
@@ -7700,6 +7718,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.screen_meta.suspended_for_vanilla_child = false
             st.screen_meta.accept_mod_drop = false
             st.screen_meta.screen_flags = 0u32
+            st.screen_meta.screen_stack_flags.clear()
             st.gui_screen_open = restore_parent
             st.gui_screen_id = 0u32
             st.cursor_grabbed = !restore_parent
@@ -8145,10 +8164,34 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn menu_screen_info() -> Option<MenuScreenInfo> {
         std.sync.Shared.with_mutex<SimState, Option<MenuScreenInfo>>(s, |mut st: SimState| -> Option<MenuScreenInfo> {
-            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 || st.menu_info.is_none() {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
                 return .None
             }
-            st.menu_screen_info
+            let is_builtin: bool = st.gui_screen_id >= 0xFF00u32
+            if st.menu_info.is_some() {
+                if st.menu_screen_info is .Some(si) {
+                    if (si.flags & MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32 {
+                        let out: MenuScreenInfo = si
+                        out.flags = out.flags | marrow_screen_menu_flags(st.screen_meta.screen_flags, is_builtin, st.screen_menu_flags)
+                        return .Some(out)
+                    }
+                    return .Some(si)
+                }
+                return .None
+            }
+            if st.gui_screen_open && st.gui_screen_id != 0u32 {
+                let extra: u32 = marrow_screen_menu_flags(st.screen_meta.screen_flags, is_builtin, st.screen_menu_flags)
+                let report_mask: u32 = MENU_SCREEN_FLAG_PAUSES
+                    | MENU_SCREEN_FLAG_NON_CONTAINER
+                    | MENU_SCREEN_FLAG_DISABLE_OVERLAYS
+                if (extra & report_mask) != 0u32 {
+                    let si: MenuScreenInfo = menu_screen_info_empty()
+                    si.container_id = marrow_screen_container_id(st.gui_screen_id)
+                    si.flags = MENU_SCREEN_FLAG_MARROW_SCREEN | extra
+                    return .Some(si)
+                }
+            }
+            .None
         })
     }
     fn menu_slot_meta(mut out: [MenuSlotMeta]) -> u32 {
@@ -9075,25 +9118,37 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 .Some(ev) => ev.kind == SCREEN_EVENT_OPEN_CONFIG,
                 .None => false,
             }
+            let stored_flags: u32 = flags
             if st.gui_screen_id != 0u32 {
                 if !in_open_cfg || st.screen_meta.screen_stack.len() >= MAX_SCREEN_STACK_DEPTH {
                     return false
                 }
+                let prev_flags: u32 = st.screen_meta.screen_flags
                 st.screen_meta.screen_stack.push(st.gui_screen_id)
+                st.screen_meta.screen_stack_flags.push(prev_flags)
+                let inherited: u32 = prev_flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)
+                stored_flags = flags | inherited | SCREEN_FLAG_NO_OVERLAYS
                 st.focused_id = ""
                 st.ui_focused_id = 0u64
                 st.mouse_buttons = 0u32
             } else if st.gui_screen_open {
-                let allow: bool = (flags & SCREEN_FLAG_ALLOW_OVER_MENU) != 0u32
+                let allow: bool = ((flags & SCREEN_FLAG_ALLOW_OVER_MENU) != 0u32 || in_open_cfg)
                     && is_menu_screen_kind_allowed_over(st.screen_meta.vanilla_parent_screen)
                 if !allow {
                     return false
                 }
                 st.screen_meta.has_parent_screen = true
+                if in_open_cfg || (flags & (SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG)) == 0u32 {
+                    stored_flags = stored_flags | SCREEN_FLAG_NO_OVERLAYS
+                }
+            } else if in_open_cfg {
+                stored_flags = stored_flags | SCREEN_FLAG_NO_OVERLAYS
             }
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
-            st.screen_meta.screen_flags = flags
+            st.screen_meta.screen_flags = stored_flags
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             st.cursor_grabbed = false
             true
         })
@@ -9116,10 +9171,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.screen_meta.replaced_screen_id = screen_id
             st.screen_meta.replaced_screen_flags = flags
+            st.screen_meta.screen_flags = flags
             st.screen_meta.has_parent_screen = (flags & SCREEN_REPLACE_RETURN_TO_PARENT) != 0u32
                 && (ev.flags & SCREEN_EV_HAS_PARENT) != 0u32
             st.gui_screen_open = true
             st.gui_screen_id = screen_id.to_u32()
+            st.screen_menu_flags = 0u32
+            st.screen_menu_carried = item_view_empty()
             st.cursor_grabbed = false
             true
         })

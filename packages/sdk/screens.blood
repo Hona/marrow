@@ -66,8 +66,14 @@ pub const SCREEN_FLAG_ALLOW_OVER_MENU: u32 = 1u32 << 0u32
 pub const SCREEN_FLAG_PAUSE: u32 = 1u32 << 1u32
 /// `Ui.open_local_screen_ex` flag: render vanilla's menu panorama/blur background behind `PIPE_UI48`.
 pub const SCREEN_FLAG_MENU_BG: u32 = 1u32 << 2u32
+/// `Ui.open_local_screen_ex` flag: mark the `MarrowScreen` as a non-container surface (such as a
+/// non-pausing config or guidebook screen) and suppress external container/recipe-viewer overlays.
+pub const SCREEN_FLAG_NO_OVERLAYS: u32 = 1u32 << 3u32
 /// Bitmask of all valid `Ui.open_local_screen_ex` flags.
-pub const SCREEN_FLAG_VALID_MASK: u32 = SCREEN_FLAG_ALLOW_OVER_MENU | SCREEN_FLAG_PAUSE | SCREEN_FLAG_MENU_BG
+pub const SCREEN_FLAG_VALID_MASK: u32 = SCREEN_FLAG_ALLOW_OVER_MENU
+    | SCREEN_FLAG_PAUSE
+    | SCREEN_FLAG_MENU_BG
+    | SCREEN_FLAG_NO_OVERLAYS
 
 /// `Ui.replace_opening_screen` flag: restore `OptionsSubScreen.lastScreen` (or prior `gui.screen()`) on close.
 pub const SCREEN_REPLACE_RETURN_TO_PARENT: u32 = 1u32 << 0u32
@@ -75,8 +81,14 @@ pub const SCREEN_REPLACE_RETURN_TO_PARENT: u32 = 1u32 << 0u32
 pub const SCREEN_REPLACE_PAUSE: u32 = 1u32 << 1u32
 /// `Ui.replace_opening_screen` flag: render vanilla's menu panorama/blur background behind `PIPE_UI48`.
 pub const SCREEN_REPLACE_MENU_BG: u32 = 1u32 << 2u32
+/// `Ui.replace_opening_screen` flag: mark the replacement `MarrowScreen` as a non-container surface
+/// and suppress external container/recipe-viewer overlays.
+pub const SCREEN_REPLACE_NO_OVERLAYS: u32 = 1u32 << 3u32
 /// Bitmask of all valid `Ui.replace_opening_screen` flags.
-pub const SCREEN_REPLACE_VALID_MASK: u32 = SCREEN_REPLACE_RETURN_TO_PARENT | SCREEN_REPLACE_PAUSE | SCREEN_REPLACE_MENU_BG
+pub const SCREEN_REPLACE_VALID_MASK: u32 = SCREEN_REPLACE_RETURN_TO_PARENT
+    | SCREEN_REPLACE_PAUSE
+    | SCREEN_REPLACE_MENU_BG
+    | SCREEN_REPLACE_NO_OVERLAYS
 
 /// Maximum depth of the nested local Marrow screen stack.
 pub const MAX_SCREEN_STACK_DEPTH: u64 = 8u64
@@ -585,12 +597,14 @@ pub struct SimScreenMetaState {
     pub replaced_screen_flags: u32
     /// `true` when a simulated vanilla parent screen will be restored on close.
     pub has_parent_screen: bool
-    /// Flags from the most recent `Ui.open_local_screen_ex`.
+    /// Effective `SCREEN_FLAG_*` bits of the active simulated local `MarrowScreen`.
     pub screen_flags: u32
     /// Active simulated vanilla menu screen kind (`0` none, `SCREEN_KIND_TITLE`/`PAUSE`/`OPTIONS`/`CONTROLS` allow `ALLOW_OVER_MENU`).
     pub vanilla_parent_screen: u32
     /// Simulated nested local screen stack of `screen_id` values.
     pub screen_stack: Vec<u32>
+    /// Saved `SCREEN_FLAG_*` bits aligned with `screen_stack` for restoring parent flags on pop.
+    pub screen_stack_flags: Vec<u32>
     /// `true` while suspended behind a simulated vanilla child screen.
     pub suspended_for_vanilla_child: bool
     /// Configured return codes for `Ui.open_mod_config(mod_id)`.
@@ -636,6 +650,7 @@ pub fn sim_screen_meta_state_new() -> SimScreenMetaState {
         screen_flags: 0u32,
         vanilla_parent_screen: 0u32,
         screen_stack: Vec.new<u32>(),
+        screen_stack_flags: Vec.new<u32>(),
         suspended_for_vanilla_child: false,
         config_open_results: Map.new<str, i32>(),
         config_open_requests: Vec.new<str>(),

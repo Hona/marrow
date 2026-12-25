@@ -3796,6 +3796,8 @@ pub fn rtw_show_screen_here(
     b.marrow_screen_open = true
     b.marrow_screen_host_acked = false
     b.screen_open = true
+    b.screen_meta.active_screen_flags = 0u16
+    rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
 }
@@ -4899,6 +4901,8 @@ priv fn rtw_open_local_screen_unchecked(mut b: HostBridge, screen_id: u16) -> bo
     b.marrow_screen_open = true
     b.marrow_screen_host_acked = false
     b.screen_open = true
+    b.screen_meta.active_screen_flags = 0u16
+    rt_virt_menu_clear(mut b.menu.virt)
     b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
 }

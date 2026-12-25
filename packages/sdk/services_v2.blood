@@ -1334,6 +1334,15 @@ pub shareable service Ui {
     /// container screen (vanilla `AbstractContainerScreen` or a `MarrowScreen` emitting `Ui.slot_ex`
     /// slots), or `.None` when closed or on a dedicated server.
     ///
+    /// When a non-container or overlay-suppressed `MarrowScreen` is open without a virtual container
+    /// menu (for example `SCREEN_FLAG_PAUSE`, `SCREEN_FLAG_MENU_BG`, `SCREEN_FLAG_NO_OVERLAYS`, a
+    /// `SCREEN_EVENT_OPEN_CONFIG` screen, a built-in `0xFF00+` modal, or a slotless screen that
+    /// called `set_screen_menu_meta` with `MENU_SCREEN_FLAG_DISABLE_OVERLAYS`), returns a zero-rect
+    /// snapshot with `screen_gen == 0`, `MENU_SCREEN_FLAG_MARROW_SCREEN`, and the matching
+    /// `MENU_SCREEN_FLAG_PAUSES` / `MENU_SCREEN_FLAG_NON_CONTAINER` /
+    /// `MENU_SCREEN_FLAG_DISABLE_OVERLAYS` bits while `Ui.menu_info()` stays `.None`. Container
+    /// overlays should check `menu_screen_allows_overlays(info)`.
+    ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn menu_screen_info() -> Option<MenuScreenInfo>
     /// Copies up to `out.len()` per-slot `MenuSlotMeta` entries (aligned `0..MenuInfo.slot_count`,
@@ -1357,9 +1366,9 @@ pub shareable service Ui {
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn menu_title_key(mut out: [u8]) -> u32
     /// Publishes opt-out flags (`MENU_SCREEN_META_OPT_MASK`: `MENU_SCREEN_FLAG_DISABLE_TWEAKS`,
-    /// `MENU_SCREEN_FLAG_DISABLE_WHEEL`) and the cursor-carried `ItemView` for the current
-    /// `MarrowScreen` during `HOOK_HUD_2D`. Fails with `SVC_ERR_BAD_ARG` when `flags` sets bits
-    /// outside `MENU_SCREEN_META_OPT_MASK`.
+    /// `MENU_SCREEN_FLAG_DISABLE_WHEEL`, `MENU_SCREEN_FLAG_DISABLE_OVERLAYS`) and the
+    /// cursor-carried `ItemView` for the current `MarrowScreen` during `HOOK_HUD_2D`. Fails with
+    /// `SVC_ERR_BAD_ARG` when `flags` sets bits outside `MENU_SCREEN_META_OPT_MASK`.
     ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn set_screen_menu_meta(flags: u32, carried: ItemView)

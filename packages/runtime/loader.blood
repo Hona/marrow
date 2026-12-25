@@ -10348,13 +10348,7 @@ priv fn svc_dispatch_ui_menu(
             .None
         } else {
             let _s: u32 = rt_sync_menu_mirror_from_bridge(mut b_sl[0u64])
-            if b_sl[0u64].menu.info.is_some() {
-                b_sl[0u64].menu.screen_info
-            } else if b_sl[0u64].menu.virt.info.is_some() {
-                b_sl[0u64].menu.virt.screen_info
-            } else {
-                .None
-            }
+            rt_active_menu_screen_info(b_sl[0u64])
         }
         rt_box_put<HostBridge>(bh, move b_bx)
         let out_buf: [u8; 65] = [0u8; 65]
