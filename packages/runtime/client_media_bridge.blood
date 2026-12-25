@@ -1,0 +1,330 @@
+namespace runtime
+
+// Runtime bridge for `ClientMediaCodec` sync ops (`600..699`):
+//   - `Ui.creative_tab_set_stacks` (`SYNC_OP_CREATIVE_TAB_SET_STACKS = 600`)
+//   - `Ui.play_client_sound_voice` (`SYNC_OP_CLIENT_SOUND_VOICE = 601`)
+//   - `InputWrite.local_player_set_velocity` (`SYNC_OP_LOCAL_PLAYER_SET_VELOCITY = 602`)
+//   - Automatic per-slot cleanup on disable/quarantine/unload (`SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT = 603`)
+
+/// Host sync opcode: replace, append, or clear component-bearing variant stacks and optional icon on an owned mod tab.
+pub const SYNC_OP_CREATIVE_TAB_SET_STACKS: u32 = 600u32
+/// Host sync opcode: start, modulate, or stop a per-mod-slot client `SoundEvent` voice.
+pub const SYNC_OP_CLIENT_SOUND_VOICE: u32 = 601u32
+/// Host sync opcode: apply bounded client-side `LocalPlayer` velocity prediction.
+pub const SYNC_OP_LOCAL_PLAYER_SET_VELOCITY: u32 = 602u32
+/// Host sync opcode: thread-safely clear one mod slot's creative-tab overrides and active client voices.
+pub const SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT: u32 = 603u32
+
+priv const CM_SLOT_WORDS: u64 = 16u64
+priv const CM_MAX_SLOTS: u32 = 1024u32
+priv const CM_TAB_SYNC_HDR_BYTES: u64 = 36u64
+priv const CM_MAX_NS_BYTES: u64 = 1024u64
+priv const CM_VOICE_SYNC_REQ_BYTES: u64 = 56u64
+
+/// Compact 1024-bit slot-ownership tracking for automatic creative-tab and client-voice cleanup.
+@derive(Copy, Eq)
+pub struct ClientMediaBridgeState {
+    /// 1024-bit mask of mod slots that registered a creative-tab override or client voice.
+    pub active_slots: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT`.
+    pub pending_clear_slots: [u64; 16]
+}
+
+/// Returns an empty `ClientMediaBridgeState`.
+@budget(max_heap_allocs: 0)
+pub fn client_media_bridge_state_new() -> ClientMediaBridgeState {
+    ClientMediaBridgeState {
+        active_slots: [0u64; 16],
+        pending_clear_slots: [0u64; 16],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cm_mark_slot_active(mut st: ClientMediaBridgeState, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= CM_MAX_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    st.active_slots[w] = st.active_slots[w] | bit
+}
+
+/// Schedules host-side cleanup of `slot`'s creative-tab overrides and active client voices on
+/// disable, quarantine, reload, or unload. Safe to call without `sys.SysC`.
+pub fn rt_client_media_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= CM_MAX_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if (b.client_media.active_slots[w] & bit) != 0u64 {
+        b.client_media.active_slots[w] = b.client_media.active_slots[w] & (~bit)
+        b.client_media.pending_clear_slots[w] = b.client_media.pending_clear_slots[w] | bit
+    }
+    if b.frame_addr == 0u64 {
+        marrow.sim_client_media_clear_slot_locked(mut b.sim.client_media, slot)
+    }
+}
+
+/// Flushes pending quarantined/disabled/unloaded slot clears to the host (host handler is thread-safe).
+@budget(max_heap_allocs: 0)
+pub fn rt_client_media_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+        return
+    }
+    let req: [u8; 4] = [0u8; 4]
+    let out: [u8; 1] = [0u8; 1]
+    let w: u64 = 0u64
+    while w < CM_SLOT_WORDS {
+        let mask: u64 = b.client_media.pending_clear_slots[w]
+        if mask != 0u64 {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                if (mask & (1u64 << k)) != 0u64 {
+                    wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
+                    let _rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT, req, mut out)
+                }
+                k += 1u64
+            }
+            b.client_media.pending_clear_slots[w] = 0u64
+        }
+        w += 1u64
+    }
+}
+
+priv fn cm_append_ns(mut dst: [u8; 1024], mut used: u64, ns: str) {
+    let raw: [u8] = ns
+    if raw.len() == 0u64 || ns == "minecraft" || ns == "marrow" {
+        return
+    }
+    if raw.len() + 1u64 > CM_MAX_NS_BYTES - used {
+        return
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < raw.len() {
+        dst[used + j] = raw[j]
+        j += 1u64
+    }
+    dst[used + raw.len()] = 0u8
+    used += raw.len() + 1u64
+}
+
+priv fn cm_collect_slot_namespaces(b: HostBridge, mod_slot: u32, mut dst: [u8; 1024]) -> u64 {
+    let mod_id: str = rt_slot_mod_id_get(b, mod_slot)
+    if mod_id.len() == 0u64 {
+        return 0u64
+    }
+    let used: u64 = 0u64
+    cm_append_ns(mut dst, mut used, mod_id)
+    let ri: u64 = 0u64
+    while ri < b.screen_meta.mcat.records.len() {
+        let rec: view manifest.CatalogRecord = b.screen_meta.mcat.records[ri]
+        if rec.id == mod_id {
+            let ni: u64 = 0u64
+            while ni < rec.namespaces.len() {
+                if rec.namespaces[ni] != mod_id {
+                    cm_append_ns(mut dst, mut used, rec.namespaces[ni])
+                }
+                ni += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    used
+}
+
+priv fn rt_ui_creative_tab_set_stacks(
+    mut b: HostBridge,
+    mod_slot: u32,
+    tab_hash: u64,
+    icon_item_hash: u64,
+    icon_meta_id: u32,
+    flags: u32,
+    count: u32,
+    raw_stacks: [u8],
+) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let clear: bool = (flags & marrow.CREATIVE_TAB_FLAG_CLEAR) != 0u32
+    if b.frame_addr == 0u64 && b.host_sync_call_fn == 0u64 {
+        let n: u64 = count.to_u64()
+        let vec: Vec<marrow.CreativeTabStack> = Vec.with_capacity<marrow.CreativeTabStack>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = i * marrow.CREATIVE_TAB_STACK_WIRE_BYTES
+            vec.push(marrow.CreativeTabStack {
+                item_hash: wire.get_u64_le(raw_stacks, off),
+                meta_id: wire.get_u32_le(raw_stacks, off + 8u64),
+                flags: wire.get_u32_le(raw_stacks, off + 12u64),
+            })
+            i += 1u64
+        }
+        let ok: bool = marrow.sim_creative_tab_set_stacks_locked(
+            mut b.sim.client_media, mod_slot, tab_hash, icon_item_hash, icon_meta_id, flags, vec.view_of(),
+        )
+        if ok && !clear {
+            cm_mark_slot_active(mut b.client_media, mod_slot)
+        }
+        return ok
+    }
+    if b.host_sync_call_fn == 0u64 {
+        return false
+    }
+    let ns_buf: [u8; 1024] = [0u8; 1024]
+    let ns_len: u64 = if clear && tab_hash == 0u64 { 0u64 } else { cm_collect_slot_namespaces(b, mod_slot, mut ns_buf) }
+    if !(clear && tab_hash == 0u64) && ns_len == 0u64 {
+        return false
+    }
+    let stacks_bytes: u64 = if clear { 0u64 } else { raw_stacks.len() }
+    let send_count: u32 = if clear { 0u32 } else { count }
+    let total: u64 = CM_TAB_SYNC_HDR_BYTES + ns_len + stacks_bytes
+    let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let rv: [u8] = req.view_of_mut()
+    wire.put_u32_le(mut rv, 0u64, mod_slot)
+    wire.put_u64_le(mut rv, 4u64, tab_hash)
+    wire.put_u64_le(mut rv, 12u64, icon_item_hash)
+    wire.put_u32_le(mut rv, 20u64, icon_meta_id)
+    wire.put_u32_le(mut rv, 24u64, flags)
+    wire.put_u32_le(mut rv, 28u64, send_count)
+    wire.put_u32_le(mut rv, 32u64, ns_len.to_u32())
+    let ni: u64 = 0u64
+    while ni < ns_len {
+        rv[CM_TAB_SYNC_HDR_BYTES + ni] = ns_buf[ni]
+        ni += 1u64
+    }
+    let si: u64 = 0u64
+    while si < stacks_bytes {
+        rv[CM_TAB_SYNC_HDR_BYTES + ns_len + si] = raw_stacks[si]
+        si += 1u64
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_CREATIVE_TAB_SET_STACKS, req.view_of(), mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && !clear {
+        cm_mark_slot_active(mut b.client_media, mod_slot)
+    }
+    ok
+}
+
+priv fn rt_ui_play_client_sound_voice(
+    mut b: HostBridge,
+    mod_slot: u32,
+    in_bytes: [u8],
+    sound_hash: u64,
+    voice_id: u64,
+    source: u8,
+    volume: f32,
+    pitch: f32,
+    flags: u16,
+    pos: marrow.Vec3d,
+) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let stop: bool = (flags & wire.SOUND_STOP) != 0u16
+    if b.frame_addr == 0u64 && b.host_sync_call_fn == 0u64 {
+        let ok: bool = marrow.sim_play_client_sound_voice_locked(
+            mut b.sim.client_media, mut b.sim.sounds, mod_slot,
+            sound_hash, voice_id, source, volume, pitch, flags, pos,
+        )
+        if ok && !stop {
+            cm_mark_slot_active(mut b.client_media, mod_slot)
+        }
+        return ok
+    }
+    if b.host_sync_call_fn == 0u64 {
+        return false
+    }
+    let req: [u8; 56] = [0u8; 56]
+    wire.put_u32_le(mut req, 0u64, mod_slot)
+    let i: u64 = 0u64
+    while i < marrow.UI_PLAY_CLIENT_SOUND_VOICE_REQ_WIRE_BYTES {
+        req[4u64 + i] = in_bytes[i]
+        i += 1u64
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_CLIENT_SOUND_VOICE, req[0u64..CM_VOICE_SYNC_REQ_BYTES], mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && !stop {
+        cm_mark_slot_active(mut b.client_media, mod_slot)
+    }
+    ok
+}
+
+/// Applies `InputWrite.local_player_set_velocity` via `SYNC_OP_LOCAL_PLAYER_SET_VELOCITY` (or offline `SimState`).
+@budget(max_heap_allocs: 0)
+pub fn rt_input_write_local_player_set_velocity(
+    mut b: HostBridge,
+    in_bytes: [u8],
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    if b.frame_addr == 0u64 && b.host_sync_call_fn == 0u64 {
+        return marrow.sim_local_player_set_velocity_locked(mut b.sim.client_media, vx, vy, vz, flags)
+    }
+    if b.host_sync_call_fn == 0u64 {
+        return false
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_LOCAL_PLAYER_SET_VELOCITY, in_bytes, mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+/// Returns `true` when `op` is a non-`UiContext` `SVC_UI` opcode handled by `svc_dispatch_ui_client_media`.
+@budget(max_heap_allocs: 0)
+pub fn is_ui_client_media_op(op: u32) -> bool {
+    op == marrow.OP_UI_CREATIVE_TAB_SET_STACKS || op == marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE
+}
+
+/// Dispatches `OP_UI_CREATIVE_TAB_SET_STACKS` and `OP_UI_PLAY_CLIENT_SOUND_VOICE`.
+pub fn svc_dispatch_ui_client_media(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_UI_CREATIVE_TAB_SET_STACKS {
+        let .Some((tab_hash, icon_item_hash, icon_meta_id, flags, count)) = marrow.decode_creative_tab_set_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let raw_stacks: [u8] = in_bytes[marrow.CREATIVE_TAB_SET_HDR_WIRE_BYTES..in_bytes.len()]
+        let ok: bool = rt_ui_creative_tab_set_stacks(
+            mut b_sl[0u64], mod_slot, tab_hash, icon_item_hash, icon_meta_id, flags, count, raw_stacks,
+        )
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE {
+        let .Some((sound_hash, voice_id, source, volume, pitch, flags, pos)) = marrow.decode_ui_play_client_sound_voice_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let ok: bool = rt_ui_play_client_sound_voice(
+            mut b_sl[0u64], mod_slot, in_bytes, sound_hash, voice_id, source, volume, pitch, flags, pos,
+        )
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

@@ -1592,6 +1592,21 @@ pub shareable service Ui {
     /// Outside `HOOK_HUD_PHASE`, falls back to `Ui.item` when a `UiContext` is active and alpha is
     /// non-zero. Client-only; denied on `.Server` hooks.
     fn item_ex(id: str, stack: ItemView, r: Rect, tint_rgba: u32, flags: u8)
+    /// Replaces, appends, or clears component-bearing variant `ItemStack`s and an optional dynamic
+    /// icon on a Marrow-registered `CreativeModeTab` owned by the calling mod (matching `mod_id` or
+    /// a declared `MCAT` namespace; never `minecraft` or `marrow`). Preserves exact caller order,
+    /// snapshots `MCP1` data against later LRU eviction, deduplicates via `ItemStackLinkedSet`, and
+    /// resets the creative-tab cache so open and future screens rebuild. `icon_item_hash == 0` keeps
+    /// the static `MCNT` icon. Capped at `MAX_CREATIVE_TAB_STACKS` (`1024`). Auto-cleared on disable,
+    /// quarantine, reload, unload, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
+    fn creative_tab_set_stacks(tab_hash: u64, icon_item_hash: u64, icon_meta_id: u32, flags: u32, stacks: [CreativeTabStack]) -> bool
+    /// Starts, modulates, or stops a per-mod-slot client-side `SoundEvent` voice handle without
+    /// requiring `.WorldWrite`. `voice_id` is strictly namespaced by calling mod slot and capped at
+    /// `CLIENT_VOICE_MAX_PER_SLOT` (`32`) concurrent active voices. Supports `wire.SOUND_LOOP`,
+    /// `wire.SOUND_UPDATE`, `wire.SOUND_STOP` (`voice_id == 0` stops all caller voices), and
+    /// `wire.SOUND_UI_2D`. Looping and 3D voices auto-stop on pause; all voices auto-stop on
+    /// disable, quarantine, unload, world swap, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
+    fn play_client_sound_voice(sound_hash: u64, voice_id: u64, source: u8, volume: f32, pitch: f32, flags: u16, pos: Vec3d) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -5173,6 +5188,13 @@ pub shareable service InputWrite {
     /// reload, unload, quarantine, disconnect, level change, and shutdown. Never spoofs server-side
     /// player position or blocks server-authoritative `handleMovePlayer` teleports.
     fn set_player_input_capture(flags: u32) -> bool
+    /// Applies bounded client-side `LocalPlayer` velocity prediction for responsive 0-RTT flight,
+    /// dash, or impulse feel on remote servers (`LOCAL_VEL_SET`, `LOCAL_VEL_ADD`,
+    /// `LOCAL_VEL_STOP_FALL_FLYING`, `LOCAL_VEL_RESET_FALL_DISTANCE`). Each axis (and the resulting
+    /// velocity on `ADD`) is clamped to `[-3.9, 3.9]` blocks/tick. Returns `false` when paused or
+    /// when no local player is present. Never spoofs position packets; the server stays authoritative
+    /// via `ServerGamePacketListenerImpl.handleMovePlayer`. Client-only; denied on `.Server` hooks.
+    fn local_player_set_velocity(vx: f32, vy: f32, vz: f32, flags: u32) -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like

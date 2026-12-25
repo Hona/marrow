@@ -21,7 +21,11 @@ import java.util.Optional;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.gui.GuiPipeline;
+import net.minecraft.client.gui.render.GuiRenderer;
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.state.gui.GuiRenderState;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.components.inventory.SlotWidget;
 import net.minecraft.client.gui.screens.Screen;
@@ -107,8 +111,12 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
     private boolean lockUseSlotRect;
     private WeakReference<Screen> lockScreen;
 
-    // One-shot Ui.tooltip_show_item request for the next screen extraction pass.
+    // One-shot Ui.tooltip_show_item request for the next screen extraction pass (or post-GUI over MarrowScreen).
     private ShowItemReq pendingShowItem;
+    private boolean inPostGuiFlush;
+    private GuiRenderState postGuiState;
+    private GuiRenderer postGuiRenderer;
+    private FeatureRenderDispatcher postGuiBoundFrd;
 
     // Per-frame dynamic item-name cache (cleared in endGuiFrame and reset).
     private final LinkedHashMap<NameKey, Component> nameCache =
@@ -651,7 +659,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
     /** Head hook on {@code GuiGraphicsExtractor.extractDeferredElements()}. */
     public static void onBeforeExtractDeferredElements(GuiGraphicsExtractor gge) {
         Mc264TooltipBridge b = activeInstance;
-        if (b == null || gge == null) {
+        if (b == null || gge == null || b.inPostGuiFlush) {
             return;
         }
         if (b.lockActive && b.lockActiveAtFrameStart && !b.lockedSlotEmittedThisFrame) {
@@ -660,13 +668,17 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
             }
             b.clearLock();
         }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.gui != null && MarrowScreen.isInstance(mc.gui.screen())) {
+            // Defer to flushPostGuiShowItem so the tooltip renders above MRHI MarrowScreen panels.
+            return;
+        }
         ShowItemReq req = b.pendingShowItem;
         b.pendingShowItem = null;
         if (req != null && !b.lockActive) {
             boolean hasDeferred = (gge instanceof GuiGraphicsTooltipAccess acc)
                 && acc.marrow$getDeferredTooltip() != null;
             if (!hasDeferred) {
-                Minecraft mc = Minecraft.getInstance();
                 ItemStack stack = b.itemComponents.resolveStack(req.itemHash(), req.metaId());
                 if (mc != null && mc.font != null && stack != null && !stack.isEmpty()) {
                     stack.setCount(Math.max(1, Math.min(req.count(), stack.getMaxStackSize())));
@@ -680,6 +692,80 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
                 }
             }
         }
+    }
+
+    /** Returns {@code true} when a {@code Ui.tooltip_show_item} request awaits post-GUI rendering over {@link MarrowScreen}. */
+    static boolean hasPendingPostGuiShowItem(Minecraft mc) {
+        Mc264TooltipBridge b = activeInstance;
+        return b != null && b.pendingShowItem != null && !b.lockActive
+            && mc != null && mc.gui != null && MarrowScreen.isInstance(mc.gui.screen());
+    }
+
+    /**
+     * Renders a queued {@code Ui.tooltip_show_item} tooltip after MRHI {@link MarrowScreen} UI
+     * streams (and before {@code /screenshot} readback) so it draws on top of active mod screens.
+     */
+    static void flushPostGuiShowItem(Minecraft mc) {
+        Mc264TooltipBridge b = activeInstance;
+        if (b == null || mc == null || mc.gui == null || !MarrowScreen.isInstance(mc.gui.screen())) {
+            return;
+        }
+        ShowItemReq req = b.pendingShowItem;
+        b.pendingShowItem = null;
+        if (req == null || b.lockActive || mc.font == null || mc.gameRenderer == null) {
+            return;
+        }
+        FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
+        if (frd == null) {
+            return;
+        }
+        ItemStack stack = b.itemComponents.resolveStack(req.itemHash(), req.metaId());
+        if (stack == null || stack.isEmpty()) {
+            return;
+        }
+        stack.setCount(Math.max(1, Math.min(req.count(), stack.getMaxStackSize())));
+        if (b.postGuiRenderer == null || b.postGuiBoundFrd != frd) {
+            if (b.postGuiRenderer != null) {
+                b.postGuiRenderer.close();
+            }
+            b.postGuiState = new GuiRenderState();
+            b.postGuiRenderer = new GuiRenderer(b.postGuiState, frd, List.of());
+            b.postGuiBoundFrd = frd;
+        }
+        RenderSystem.backupProjectionMatrix();
+        b.inPostGuiFlush = true;
+        b.emittingShowItem = true;
+        try {
+            b.postGuiState.reset();
+            GuiGraphicsExtractor gge = new GuiGraphicsExtractor(mc, b.postGuiState, req.x(), req.y());
+            gge.setTooltipForNextFrame(mc.font, stack, req.x(), req.y());
+            gge.extractDeferredElements();
+            b.postGuiRenderer.render();
+            b.postGuiRenderer.endFrame();
+        } catch (RuntimeException ex) {
+            if (b.postGuiState != null) {
+                b.postGuiState.reset();
+            }
+        } finally {
+            b.emittingShowItem = false;
+            b.inPostGuiFlush = false;
+            b.pendingSession = null;
+            RenderSystem.restoreProjectionMatrix();
+        }
+    }
+
+    /** Releases the lazily allocated post-GUI tooltip {@link GuiRenderer} on shutdown. */
+    static void closePostGuiRenderer() {
+        Mc264TooltipBridge b = activeInstance;
+        if (b == null) {
+            return;
+        }
+        if (b.postGuiRenderer != null) {
+            b.postGuiRenderer.close();
+            b.postGuiRenderer = null;
+        }
+        b.postGuiState = null;
+        b.postGuiBoundFrd = null;
     }
 
     /**

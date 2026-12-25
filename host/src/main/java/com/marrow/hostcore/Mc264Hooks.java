@@ -74,6 +74,7 @@ public final class Mc264Hooks {
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
     public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
+    public static final String CREATIVE_VARIANTS = "com/marrow/mc264/Mc264CreativeVariants";
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
     public static final String ENTITY_TRAITS = "com/marrow/mc264/Mc264EntityTraits";
     public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
@@ -1639,6 +1640,12 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
+            Hook.headOverrideRef(
+                "getIconItem",
+                "()Lnet/minecraft/world/item/ItemStack;",
+                CREATIVE_VARIANTS, "overrideIconItem",
+                "(Lnet/minecraft/world/item/CreativeModeTab;)Lnet/minecraft/world/item/ItemStack;",
+                Arg.THIS),
             Hook.tail(
                 "buildContents",
                 "(Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V",

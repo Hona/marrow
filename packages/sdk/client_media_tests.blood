@@ -1,0 +1,139 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn cm_codec_zero_alloc_check() -> bool {
+    let stacks: [CreativeTabStack; 2] = [
+        CreativeTabStack { item_hash: 0x1111u64, meta_id: 7u32, flags: 0u32 },
+        CreativeTabStack { item_hash: 0x2222u64, meta_id: 0x8000_0001u32, flags: CREATIVE_TAB_STACK_PARENT_ONLY },
+    ]
+    let cbuf: [u8; 60] = [0u8; 60]
+    if !encode_creative_tab_set_req(mut cbuf, 0xAAAAu64, 0x1111u64, 7u32, CREATIVE_TAB_FLAG_REPLACE, stacks) {
+        return false
+    }
+    let .Some((th, ih, im, fl, cnt)) = decode_creative_tab_set_hdr(cbuf) else { return false }
+    if th != 0xAAAAu64 || ih != 0x1111u64 || im != 7u32 || fl != CREATIVE_TAB_FLAG_REPLACE || cnt != 2u32 {
+        return false
+    }
+
+    let vbuf: [u8; 52] = [0u8; 52]
+    let pos: Vec3d = Vec3d { x: 10.5f64, y: 64.25f64, z: -3.75f64 }
+    let vf: u16 = wire.SOUND_LOOP | wire.SOUND_UPDATE
+    if !encode_ui_play_client_sound_voice_req(mut vbuf, 0xBEEFu64, 42u64, SOUND_SOURCE_PLAYERS, 0.5f32, 1.25f32, vf, pos) {
+        return false
+    }
+    let .Some((sh, vid, src, vol, pit, dfl, dp)) = decode_ui_play_client_sound_voice_req(vbuf) else { return false }
+    if sh != 0xBEEFu64 || vid != 42u64 || src != SOUND_SOURCE_PLAYERS || vol != 0.5f32 || pit != 1.25f32 || dfl != vf {
+        return false
+    }
+    if dp.x != 10.5f64 || dp.y != 64.25f64 || dp.z != -3.75f64 {
+        return false
+    }
+
+    let lbuf: [u8; 16] = [0u8; 16]
+    if !encode_local_player_vel_req(mut lbuf, 0.5f32, 1.2f32, -0.25f32, LOCAL_VEL_SET | LOCAL_VEL_STOP_FALL_FLYING) {
+        return false
+    }
+    let .Some((vx, vy, vz, lf)) = decode_local_player_vel_req(lbuf) else { return false }
+    vx == 0.5f32 && vy == 1.2f32 && vz == -0.25f32 && lf == (LOCAL_VEL_SET | LOCAL_VEL_STOP_FALL_FLYING)
+}
+
+test "client_media_codecs_zero_alloc_and_validation" {
+    assert cm_codec_zero_alloc_check()
+
+    // MOVE_* additive flags are disjoint and in bits 6..8.
+    let prev_move: u32 = MOVE_ALLOW_FLIGHT | MOVE_FLYING | MOVE_SET_THRUST | MOVE_NO_FALL_DAMAGE | MOVE_ADD_IMPULSE | MOVE_UPDATE_FLIGHT
+    assert MOVE_RESET_FLY_TICKS == (1u32 << 6u32)
+    assert MOVE_STOP_FALL_FLYING == (1u32 << 7u32)
+    assert MOVE_NO_SYNC_VELOCITY == (1u32 << 8u32)
+    assert (prev_move & (MOVE_RESET_FLY_TICKS | MOVE_STOP_FALL_FLYING | MOVE_NO_SYNC_VELOCITY)) == 0u32
+
+    // Creative tab validation edge cases.
+    let empty: [CreativeTabStack; 0] = []
+    let buf: [u8; 60] = [0u8; 60]
+    assert !encode_creative_tab_set_req(mut buf, 0u64, 0u64, 0u32, CREATIVE_TAB_FLAG_REPLACE, empty)
+    assert encode_creative_tab_set_req(mut buf, 0u64, 0u64, 0u32, CREATIVE_TAB_FLAG_CLEAR, empty)
+    assert !encode_creative_tab_set_req(mut buf, 1u64, 2u64, META_ID_INVALID, 0u32, empty)
+    assert !encode_creative_tab_set_req(mut buf, 1u64, 0u64, 0u32, 4u32, empty)
+    let bad_both: [CreativeTabStack; 1] = [CreativeTabStack { item_hash: 1u64, meta_id: 0u32, flags: CREATIVE_TAB_STACK_PARENT_ONLY | CREATIVE_TAB_STACK_SEARCH_ONLY }]
+    assert !encode_creative_tab_set_req(mut buf, 1u64, 0u64, 0u32, 0u32, bad_both)
+    let bad_meta: [CreativeTabStack; 1] = [CreativeTabStack { item_hash: 1u64, meta_id: META_ID_INVALID, flags: 0u32 }]
+    assert !encode_creative_tab_set_req(mut buf, 1u64, 0u64, 0u32, 0u32, bad_meta)
+    assert !creative_tab_set_hdr_valid(1u64, 0u64, 0u32, 0u32, MAX_CREATIVE_TAB_STACKS.to_u64() + 1u64)
+
+    // Client voice validation edge cases.
+    let vbuf: [u8; 52] = [0u8; 52]
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    assert !encode_ui_play_client_sound_voice_req(mut vbuf, 1u64, 1u64, SOUND_SOURCE_COUNT, 1.0f32, 1.0f32, 0u16, z)
+    assert !encode_ui_play_client_sound_voice_req(mut vbuf, 1u64, 1u64, SOUND_SOURCE_UI, -0.1f32, 1.0f32, 0u16, z)
+    assert !encode_ui_play_client_sound_voice_req(mut vbuf, 1u64, 1u64, SOUND_SOURCE_UI, 1.0f32, std.f32.NAN, 0u16, z)
+    assert !encode_ui_play_client_sound_voice_req(mut vbuf, 1u64, 1u64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, 0x0010u16, z)
+    assert encode_ui_play_client_sound_voice_req(mut vbuf, 0u64, 1u64, SOUND_SOURCE_PLAYERS, 0.0f32, 1.0f32, wire.SOUND_STOP, z)
+    vbuf[49u64] = 1u8
+    assert decode_ui_play_client_sound_voice_req(vbuf) is .None
+
+    // Local velocity validation edge cases.
+    let lbuf: [u8; 16] = [0u8; 16]
+    assert !encode_local_player_vel_req(mut lbuf, 0.0f32, 0.0f32, 0.0f32, 0u32)
+    assert !encode_local_player_vel_req(mut lbuf, 0.0f32, 0.0f32, 0.0f32, LOCAL_VEL_SET | LOCAL_VEL_ADD)
+    assert !encode_local_player_vel_req(mut lbuf, std.f32.INFINITY, 0.0f32, 0.0f32, LOCAL_VEL_SET)
+    assert !encode_local_player_vel_req(mut lbuf, 0.0f32, 0.0f32, 0.0f32, 1u32 << 4u32)
+    assert clamp_local_velocity(9.0f32) == 3.9f32
+    assert clamp_local_velocity(-9.0f32) == -3.9f32
+}
+
+test "client_media_sim_host_tabs_voices_and_velocity" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let z: Vec3d = Vec3d { x: 1.0f64, y: 2.0f64, z: 3.0f64 }
+    let stacks: [CreativeTabStack; 2] = [
+        CreativeTabStack { item_hash: 10u64, meta_id: 1u32, flags: 0u32 },
+        CreativeTabStack { item_hash: 10u64, meta_id: 2u32, flags: CREATIVE_TAB_STACK_SEARCH_ONLY },
+    ]
+    provide { SimHost(s) } {
+        assert Ui.creative_tab_set_stacks(0x99u64, 10u64, 1u32, CREATIVE_TAB_FLAG_REPLACE, stacks)
+        assert Ui.play_client_sound_voice(0x55u64, 1u64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, z)
+        assert Ui.play_client_sound_voice(0u64, 1u64, SOUND_SOURCE_PLAYERS, 0.5f32, 1.5f32, wire.SOUND_UPDATE, z)
+        assert !Ui.play_client_sound_voice(0u64, 999u64, SOUND_SOURCE_PLAYERS, 0.5f32, 1.0f32, wire.SOUND_UPDATE, z)
+        assert !Ui.play_client_sound_voice(0x55u64, 0u64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, z)
+        assert InputWrite.local_player_set_velocity(10.0f32, 0.5f32, -10.0f32, LOCAL_VEL_SET | LOCAL_VEL_STOP_FALL_FLYING)
+        assert InputWrite.local_player_set_velocity(1.0f32, 0.5f32, 0.0f32, LOCAL_VEL_ADD | LOCAL_VEL_RESET_FALL_DISTANCE)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.client_media.creative_tabs.len() == 1u64
+        assert st.client_media.creative_tabs[0u64].stacks.len() == 2u64
+        assert st.client_media.voices.len() == 1u64
+        assert st.client_media.voices[0u64].volume == 0.5f32
+        assert st.client_media.local_vel == (3.9f32, 1.0f32, -3.9f32)
+        assert st.client_media.stop_fall_flying_count == 1u64
+        assert st.client_media.reset_fall_distance_count == 1u64
+
+        // Slot isolation: slot 2 cannot overwrite slot 0's tab or stop slot 0's voice.
+        let empty: [CreativeTabStack; 0] = []
+        assert !sim_creative_tab_set_stacks_locked(mut st.client_media, 2u32, 0x99u64, 0u64, 0u32, CREATIVE_TAB_FLAG_REPLACE, empty)
+        assert sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 2u32, 0u64, 1u64, SOUND_SOURCE_PLAYERS, 0.0f32, 1.0f32, wire.SOUND_STOP, z)
+        assert st.client_media.voices.len() == 1u64
+
+        // 32-voice per-slot cap.
+        let k: u64 = 1u64
+        while k <= CLIENT_VOICE_MAX_PER_SLOT.to_u64() {
+            assert sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 2u32, 0x55u64, k, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, z)
+            k += 1u64
+        }
+        assert !sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 2u32, 0x55u64, 33u64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, z)
+        // Replacing existing voice_id succeeds at cap.
+        assert sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 2u32, 0x55u64, 32u64, SOUND_SOURCE_PLAYERS, 0.8f32, 1.0f32, wire.SOUND_LOOP, z)
+
+        // Pause rejects looping/3D and velocity, allows UI 2D one-shot and stop.
+        st.client_media.paused = true
+        assert !sim_local_player_set_velocity_locked(mut st.client_media, 0.0f32, 1.0f32, 0.0f32, LOCAL_VEL_SET)
+        assert !sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 3u32, 0x55u64, 1u64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, z)
+        assert sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, 3u32, 0x55u64, 1u64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, wire.SOUND_UI_2D, z)
+
+        // Clear slot 2 leaves slot 0 and slot 3 intact.
+        sim_client_media_clear_slot_locked(mut st.client_media, 2u32)
+        assert st.client_media.voices.len() == 2u64
+        sim_client_media_clear_slot_locked(mut st.client_media, 0u32)
+        assert st.client_media.creative_tabs.len() == 0u64
+        assert st.client_media.voices.len() == 1u64
+    })
+}

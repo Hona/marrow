@@ -117,6 +117,8 @@ public final class HostQueryCodec {
     public static final int OP_PLAYER_MENU_MOVE = 36;
     /** Client: apply snapshot-copied {@code CreativeSlotOp} entries while {@code CreativeModeInventoryScreen} is open. */
     public static final int OP_MENU_CREATIVE_APPLY = 37;
+    /** Server: synchronously insert a Blood-range {@code (meta_id, MCP1)} entry into {@link ComponentInternBridge} (1-byte bool result). */
+    public static final int OP_COMPONENT_INTERN_BLOOD = 38;
 
     /** Extended menu and server-menu wire sizes, flags, and error codes matching {@code packages/sdk/menu_ex.blood}. */
     public static final int MENU_SLOT_META_EX_BYTES = 16;

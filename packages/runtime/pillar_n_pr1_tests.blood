@@ -1,0 +1,102 @@
+namespace runtime
+
+test "pillar_n_pr1_client_media_dispatch_denial_and_slot_clear" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        let stacks: [marrow.CreativeTabStack; 1] = [
+            marrow.CreativeTabStack { item_hash: 0x1234u64, meta_id: 5u32, flags: 0u32 },
+        ]
+        let creq: [u8; 44] = [0u8; 44]
+        assert marrow.encode_creative_tab_set_req(mut creq, 0xABCDu64, 0x1234u64, 5u32, marrow.CREATIVE_TAB_FLAG_REPLACE, stacks)
+
+        let vreq: [u8; 52] = [0u8; 52]
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+        assert marrow.encode_ui_play_client_sound_voice_req(mut vreq, 0x7777u64, 9u64, marrow.SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, wire.SOUND_LOOP, pos)
+
+        let lreq: [u8; 16] = [0u8; 16]
+        assert marrow.encode_local_player_vel_req(mut lreq, 0.2f32, 0.8f32, -0.1f32, marrow.LOCAL_VEL_SET | marrow.LOCAL_VEL_STOP_FALL_FLYING)
+
+        // Capability denial.
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 5u32, marrow.OP_UI_CREATIVE_TAB_SET_STACKS, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, vreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 5u32, marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE, in_addr, 52u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, lreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, 0u64, fl, 0u64, 5u32, marrow.OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Valid offline dispatch records ownership bit and SimState.
+        let one: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_CREATIVE_TAB_SET_STACKS, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 1u8
+
+        sys.SysC.msys_mem_write(in_addr, vreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE, in_addr, 52u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 1u8
+
+        sys.SysC.msys_mem_write(in_addr, lreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_BIT_INPUT_WRITE, fl, 0u64, 5u32, marrow.OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 1u8
+
+        // Bad-arg rejections.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_CREATIVE_TAB_SET_STACKS, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        wire.put_u32_le(mut lreq, 12u64, marrow.LOCAL_VEL_SET | marrow.LOCAL_VEL_ADD)
+        sys.SysC.msys_mem_write(in_addr, lreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_BIT_INPUT_WRITE, fl, 0u64, 5u32, marrow.OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Slot clear via rt_lod_clear_slot clears offline state and schedules SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT.
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        assert (sl[0u64].client_media.active_slots[0u64] & (1u64 << 5u64)) != 0u64
+        assert sl[0u64].sim.client_media.creative_tabs.len() == 1u64
+        assert sl[0u64].sim.client_media.voices.len() == 1u64
+        let _d: u32 = rt_lod_clear_slot(mut sl[0u64], 5u32)
+        assert (sl[0u64].client_media.active_slots[0u64] & (1u64 << 5u64)) == 0u64
+        assert (sl[0u64].client_media.pending_clear_slots[0u64] & (1u64 << 5u64)) != 0u64
+        assert sl[0u64].sim.client_media.creative_tabs.len() == 0u64
+        assert sl[0u64].sim.client_media.voices.len() == 0u64
+
+        // Namespace collection includes mod_id and MCAT extra namespaces, skipping minecraft/marrow.
+        rt_slot_mod_id_set(mut sl[0u64], 5u32, "tinkersconstruct")
+        let rec: manifest.CatalogRecord = manifest.catalog_record_minimal("tinkersconstruct", "Tinkers Construct", "0.0.1")
+        rec.namespaces.push("tconstruct")
+        rec.namespaces.push("minecraft")
+        rec.namespaces.push("marrow")
+        sl[0u64].screen_meta.mcat.records.push(move rec)
+        let ns_buf: [u8; 1024] = [0u8; 1024]
+        let ns_len: u64 = cm_collect_slot_namespaces(sl[0u64], 5u32, mut ns_buf)
+        assert ns_len == 17u64 + 11u64
+        assert std.bytes.eq(ns_buf[0u64..16u64], "tinkersconstruct")
+        assert ns_buf[16u64] == 0u8
+        assert std.bytes.eq(ns_buf[17u64..27u64], "tconstruct")
+        assert ns_buf[27u64] == 0u8
+
+        // Server-hook denial.
+        sl[0u64].is_server_hook = true
+        sl[0u64].frame_addr = 0x1000u64
+        rt_box_put<HostBridge>(bh, move bx)
+
+        sys.SysC.msys_mem_write(in_addr, creq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_CREATIVE_TAB_SET_STACKS, in_addr, 44u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, vreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 5u32, marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE, in_addr, 52u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert marrow.encode_local_player_vel_req(mut lreq, 0.0f32, 0.5f32, 0.0f32, marrow.LOCAL_VEL_SET)
+        sys.SysC.msys_mem_write(in_addr, lreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_INPUT_WRITE, abi_vtable.SVC_BIT_INPUT_WRITE, fl, 0u64, 5u32, marrow.OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

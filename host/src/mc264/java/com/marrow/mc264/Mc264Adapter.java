@@ -388,6 +388,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final int MOVE_NO_FALL_DAMAGE = 1 << 3;
     private static final int MOVE_ADD_IMPULSE = 1 << 4;
     private static final int MOVE_UPDATE_FLIGHT = 1 << 5;
+    static final int MOVE_RESET_FLY_TICKS = 1 << 6;
+    static final int MOVE_STOP_FALL_FLYING = 1 << 7;
+    static final int MOVE_NO_SYNC_VELOCITY = 1 << 8;
     private static final float DEFAULT_WALKING_SPEED = 0.1f;
     private static final long TRANSIENT_ENTITY_GEN = 0x8000_0000L;
     private static final long GENERIC_DAMAGE_HASH = Xxh64.hash("minecraft:generic");
@@ -1061,6 +1064,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+            if (com.marrow.hostcore.ClientMediaCodec.isClientSyncOp(op)) {
+                return runtime.isDedicatedServer()
+                    ? -1
+                    : Mc264ClientVoices.handleSyncCall(this, op, in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.CombatEntityCodec.isCombatEntitySyncOp(op)) {
                 return Mc264EntityCombat.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
             }
@@ -1306,7 +1314,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Wearables.reset();
             Mc264ClientParticles.reset();
             Mc264Clipboard.reset();
+            Mc264ClientVoices.reset();
         }
+        Mc264CreativeVariants.reset();
         Mc264RedstoneWire.reset();
         Mc264BlockEntityNbt.reset();
         runtime.clearMenuActionRing();
@@ -2294,13 +2304,25 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if ((moveFlags & MOVE_NO_FALL_DAMAGE) != 0) {
                 player.resetFallDistance();
             }
+            if ((moveFlags & MOVE_RESET_FLY_TICKS) != 0
+                && player instanceof ServerPlayer sp && sp.connection != null) {
+                sp.connection.resetFlyingTicks();
+            }
+            if ((moveFlags & MOVE_STOP_FALL_FLYING) != 0 && player.isFallFlying()) {
+                player.stopFallFlying();
+            }
         }
+        boolean syncVel = (moveFlags & MOVE_NO_SYNC_VELOCITY) == 0;
         if ((moveFlags & MOVE_SET_THRUST) != 0) {
             target.setDeltaMovement(vx, vy, vz);
-            target.syncVelocity = true;
+            if (syncVel) {
+                target.syncVelocity = true;
+            }
         } else if ((moveFlags & MOVE_ADD_IMPULSE) != 0) {
             target.push(vx, vy, vz);
-            target.syncVelocity = true;
+            if (syncVel) {
+                target.syncVelocity = true;
+            }
         }
     }
 
@@ -6975,6 +6997,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         creativeTabItems.clear();
         vanillaCreativeTabItems.clear();
         creativeTabPlacements.clear();
+        Mc264CreativeVariants.reset();
         hasAnyMarrowAir = false;
         Mc264ThrownItem.reset();
         Mc264SpawnHooks.resetCache();
@@ -7640,12 +7663,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad == null || tab == null || params == null) {
             return;
         }
-        List<Item> items = ad.creativeTabItems.get(tab);
+        boolean hasVariantOverride = Mc264CreativeVariants.hasOverride(tab);
+        List<Item> items = (hasVariantOverride && Mc264CreativeVariants.shouldReplaceBase(tab))
+            ? null
+            : ad.creativeTabItems.get(tab);
         boolean needKey = !ad.vanillaCreativeTabItems.isEmpty() || !ad.creativeTabPlacements.isEmpty();
         Identifier tabKey = needKey ? BuiltInRegistries.CREATIVE_MODE_TAB.getKey(tab) : null;
         List<Item> appended = tabKey != null ? ad.vanillaCreativeTabItems.get(tabKey) : null;
         List<Mc264ItemDisplay.PlacedItem> placed = tabKey != null ? ad.creativeTabPlacements.get(tabKey) : null;
-        if ((items == null || items.isEmpty())
+        if (!hasVariantOverride
+            && (items == null || items.isEmpty())
             && (appended == null || appended.isEmpty())
             && (placed == null || placed.isEmpty())) {
             return;
@@ -7664,6 +7691,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     search.add(stack.copy());
                 }
             }
+        }
+        if (hasVariantOverride) {
+            Mc264CreativeVariants.applyToTab(ad, tab, params, display, search);
         }
         if (placed != null && !placed.isEmpty()) {
             Mc264ItemDisplay.applyTabPlacements(display, search, placed, params.enabledFeatures());
@@ -8010,6 +8040,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.client = mc;
         Mc264ClientParticles.onClientTick();
+        Mc264ClientVoices.onClientTick(mc);
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
@@ -9584,6 +9615,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264EntityPose.reset();
             Mc264Wearables.reset();
         Mc264ClientParticles.reset();
+        Mc264ClientVoices.reset();
+        Mc264CreativeVariants.reset();
+        ad.stopActiveSoundVoices();
         Mc264MimicModels.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
@@ -9699,6 +9733,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         TerrainStrandSubdivider.reset();
             Mc264Wearables.reset();
         Mc264ClientParticles.reset();
+        Mc264ClientVoices.reset();
+        Mc264CreativeVariants.reset();
+        ad.stopActiveSoundVoices();
         ad.closeWorldItemText();
         ad.closeCameraOps(mc);
         ad.closeAtmosphere();
@@ -11795,6 +11832,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264EntityPose.reset();
             Mc264Wearables.reset();
+            Mc264ClientVoices.reset();
             if (newLevel == null) {
                 Mc264ClientParticles.reset();
             } else {

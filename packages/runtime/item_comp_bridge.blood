@@ -42,6 +42,8 @@ pub const HQ_COMPONENT_INTERN_CLIENT: u32 = 11u32
 pub const HQ_COMPONENT_MERGE: u32 = 12u32
 /// Synchronous host-query opcode: atomic player-slot container/bundle extraction.
 pub const HQ_PLAYER_SLOT_CONTAINER_EXTRACT: u32 = 13u32
+/// Synchronous host-query opcode: import a Blood-range `(meta_id, MCP1)` entry immediately.
+pub const HQ_COMPONENT_INTERN_BLOOD: u32 = 38u32
 
 priv const RT_COMP_DELTA_DRAIN_MAX: u32 = 16384u32
 priv const RT_COMP_DELTA_MAX_FRAME: u64 = component.DELTA_HEADER_BYTES + component.DELTA_MAX_PAYLOAD_BYTES
@@ -645,6 +647,29 @@ priv fn rtw_item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mu
     let i: u64 = 0u64
     while i < cn { out[i] = resp[8u64 + i]; i += 1u64 }
     total
+}
+
+/// Synchronously imports a Blood-range `(meta_id, payload)` into the host `ComponentInternBridge`.
+/// Returns `.Some(true/false)` when the host handled `HQ_COMPONENT_INTERN_BLOOD`, or `.None` when
+/// the bound query stub does not handle it (caller falls back to `CMD_COMPONENT_INTERN`).
+pub fn ic_call_hq_intern_blood(meta_id: u32, payload: [u8]) -> Option<bool> needs { sys.SysC } {
+    let n: u64 = payload.len()
+    let resp: [u8; 1] = [0u8; 1]
+    if n <= 252u64 {
+        let req: [u8; 256] = [0u8; 256]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        let i: u64 = 0u64
+        while i < n { req[4u64 + i] = payload[i]; i += 1u64 }
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_INTERN_BLOOD, req[0u64..(4u64 + n)], mut resp)
+        return if rc == 1i64 { .Some(resp[0u64] == 1u8) } else { .None }
+    }
+    let req: Vec<u8> = Vec.filled<u8>(4u64 + n, 0u8)
+    let rv: [u8] = req.view_of_mut()
+    wire.put_u32_le(mut rv, 0u64, meta_id)
+    let i: u64 = 0u64
+    while i < n { rv[4u64 + i] = payload[i]; i += 1u64 }
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_INTERN_BLOOD, req.view_of(), mut resp)
+    if rc == 1i64 { .Some(resp[0u64] == 1u8) } else { .None }
 }
 
 priv fn ic_call_hq_merge(base_meta_id: u32, overlay: [u8]) -> u32 needs { sys.SysC } {

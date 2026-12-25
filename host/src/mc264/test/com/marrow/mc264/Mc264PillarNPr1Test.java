@@ -1,0 +1,406 @@
+package com.marrow.mc264;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import com.marrow.bridge.MarrowCreativeReset;
+import com.marrow.hostcore.ClientMediaCodec;
+import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostQueryCodec;
+import com.marrow.hostcore.NativeBackend;
+import com.mojang.serialization.JsonOps;
+import io.netty.buffer.Unpooled;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.item.CreativeModeTab;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemStackLinkedSet;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.DyedItemColor;
+import net.minecraft.world.item.crafting.display.ShapedCraftingRecipeDisplay;
+import net.minecraft.world.item.crafting.display.SlotDisplay;
+
+/**
+ * Unit tests for Pillar N PR 1 (GAP-IJ-01..05): {@link ClientMediaCodec},
+ * {@link Mc264CreativeVariants}, {@link Mc264ClientVoices}, {@link MarrowCustomRecipe}
+ * {@code display_key} + {@code require_non_empty_tags} + {@code STREAM_CODEC},
+ * {@link HostQueryCodec#OP_COMPONENT_INTERN_BLOOD}, and additive {@code MOVE_*} flags.
+ */
+public final class Mc264PillarNPr1Test {
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class",
+        "io/netty/handler/codec/EncoderException.class"
+    };
+
+    private static int checks;
+
+    private Mc264PillarNPr1Test() {}
+
+    private static void check(boolean cond, String msg) {
+        checks++;
+        if (!cond) {
+            throw new AssertionError("[Mc264PillarNPr1Test] FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        checks++;
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError("[Mc264PillarNPr1Test] FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264PillarNPr1Test.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static void main(String[] args) throws Exception {
+        testCodecAndMoveFlags();
+        testNamespaces();
+        testSyncComponentInternBlood();
+        if (hasBootstrapRuntimeDeps()) {
+            BootstrapRunner.run();
+            testShrinkPattern();
+            testClientVoicesPool();
+        } else {
+            System.out.println("[Mc264PillarNPr1Test] NOTE: skipped Bootstrap-dependent checks (compile-only CP)");
+        }
+        System.out.println("[Mc264PillarNPr1Test] PASS (" + checks + " checks)");
+    }
+
+    private static void testCodecAndMoveFlags() {
+        check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CREATIVE_TAB_SET_STACKS), "600 is client sync op");
+        check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT), "603 is client sync op");
+        check(!ClientMediaCodec.isClientSyncOp(599), "599 outside");
+        check(!ClientMediaCodec.isClientSyncOp(604), "604 unassigned");
+
+        check(ClientMediaCodec.isValidStackFlags(0), "stack flags 0");
+        check(ClientMediaCodec.isValidStackFlags(ClientMediaCodec.CREATIVE_TAB_STACK_PARENT_ONLY), "parent only");
+        check(ClientMediaCodec.isValidStackFlags(ClientMediaCodec.CREATIVE_TAB_STACK_SEARCH_ONLY), "search only");
+        check(!ClientMediaCodec.isValidStackFlags(3), "both parent+search rejected");
+        check(!ClientMediaCodec.isValidStackFlags(4), "unknown stack flag rejected");
+
+        check(!ClientMediaCodec.isValidLocalVelFlags(0), "vel flags 0 rejected");
+        check(ClientMediaCodec.isValidLocalVelFlags(ClientMediaCodec.LOCAL_VEL_SET), "vel SET");
+        check(ClientMediaCodec.isValidLocalVelFlags(ClientMediaCodec.LOCAL_VEL_ADD | ClientMediaCodec.LOCAL_VEL_STOP_FALL_FLYING), "vel ADD+STOP");
+        check(!ClientMediaCodec.isValidLocalVelFlags(ClientMediaCodec.LOCAL_VEL_SET | ClientMediaCodec.LOCAL_VEL_ADD), "vel SET+ADD rejected");
+        check(!ClientMediaCodec.isValidLocalVelFlags(1 << 4), "vel unknown flag rejected");
+        checkEq(3.9d, ClientMediaCodec.clampVelocity(100.0d), "clamp +");
+        checkEq(-3.9d, ClientMediaCodec.clampVelocity(-100.0d), "clamp -");
+        checkEq(0.5d, ClientMediaCodec.clampVelocity(0.5d), "clamp mid");
+
+        checkEq(1 << 6, Mc264Adapter.MOVE_RESET_FLY_TICKS, "MOVE_RESET_FLY_TICKS bit 6");
+        checkEq(1 << 7, Mc264Adapter.MOVE_STOP_FALL_FLYING, "MOVE_STOP_FALL_FLYING bit 7");
+        checkEq(1 << 8, Mc264Adapter.MOVE_NO_SYNC_VELOCITY, "MOVE_NO_SYNC_VELOCITY bit 8");
+        checkEq(38, HostQueryCodec.OP_COMPONENT_INTERN_BLOOD, "OP_COMPONENT_INTERN_BLOOD = 38");
+    }
+
+    private static void testNamespaces() {
+        byte[] raw = "tinkersconstruct\0tconstruct\0minecraft\0marrow\0".getBytes(StandardCharsets.UTF_8);
+        Set<String> parsed = Mc264CreativeVariants.parseNamespaces(raw, 0, raw.length);
+        checkEq(2, parsed.size(), "parsed namespaces strips minecraft/marrow");
+        check(Mc264CreativeVariants.isNamespaceAllowed("tinkersconstruct", parsed), "mod_id allowed");
+        check(Mc264CreativeVariants.isNamespaceAllowed("tconstruct", parsed), "extra MCAT ns allowed");
+        check(!Mc264CreativeVariants.isNamespaceAllowed("minecraft", parsed), "minecraft denied");
+        check(!Mc264CreativeVariants.isNamespaceAllowed("marrow", parsed), "marrow denied");
+        check(!Mc264CreativeVariants.isNamespaceAllowed("other", parsed), "other mod ns denied");
+    }
+
+    private static void testShrinkPattern() {
+        String[] shrunk = MarrowCustomRecipe.shrinkPattern(List.of("   ", " AB", "  C", "   "));
+        check(Arrays.equals(new String[] { "AB", " C" }, shrunk), "shrinkPattern trims blank rows and cols");
+        checkEq(0, MarrowCustomRecipe.shrinkPattern(List.of("  ", "  ")).length, "shrinkPattern all blank");
+    }
+
+    private static void testClientVoicesPool() {
+        Mc264ClientVoices.reset();
+        Set<Mc264ClientVoices.ModClientVoice> playing = new HashSet<>();
+        AtomicInteger playCount = new AtomicInteger();
+        AtomicInteger stopCount = new AtomicInteger();
+        Mc264ClientVoices.VoiceSink sink = new Mc264ClientVoices.VoiceSink() {
+            @Override
+            public void play(Mc264ClientVoices.ModClientVoice voice) {
+                playing.add(voice);
+                playCount.incrementAndGet();
+            }
+
+            @Override
+            public void stop(Mc264ClientVoices.ModClientVoice voice) {
+                playing.remove(voice);
+                stopCount.incrementAndGet();
+            }
+
+            @Override
+            public boolean isActive(Mc264ClientVoices.ModClientVoice voice) {
+                return playing.contains(voice) && !voice.isStopped();
+            }
+        };
+        SoundEvent ev = SoundEvent.createVariableRangeEvent(Identifier.fromNamespaceAndPath("ironjetpacks", "jetpack"));
+
+        // Start looping voice on slot 1, update it, verify slot 2 cannot stop it.
+        check(Mc264ClientVoices.applyVoiceCommand(1, 7L, 0x11L, () -> ev, SoundSource.PLAYERS, 1.0f, 1.0f,
+            HostAbi.SOUND_LOOP, 1.0, 64.0, 2.0, false, sink), "start loop");
+        checkEq(1, Mc264ClientVoices.activeCountForSlot(1), "slot 1 count 1");
+        check(Mc264ClientVoices.applyVoiceCommand(1, 7L, 0L, () -> ev, SoundSource.PLAYERS, 0.5f, 1.5f,
+            HostAbi.SOUND_UPDATE, 3.0, 70.0, 4.0, false, sink), "update loop");
+        checkEq(1, playCount.get(), "update does not restart voice");
+        Mc264ClientVoices.ModClientVoice v1 = playing.iterator().next();
+        checkEq(3.0d, v1.getX(), "updated x");
+        checkEq(70.0d, v1.getY(), "updated y");
+
+        // Slot 2 stop of same voiceId 7 leaves slot 1 untouched.
+        check(Mc264ClientVoices.applyVoiceCommand(2, 7L, 0L, () -> ev, SoundSource.PLAYERS, 0f, 1f,
+            HostAbi.SOUND_STOP, 0, 0, 0, false, sink), "slot 2 stop ok");
+        checkEq(1, Mc264ClientVoices.activeCountForSlot(1), "slot 1 isolated from slot 2");
+        check(!v1.isStopped(), "slot 1 voice still running");
+
+        // Non-looping update (pingwheel GAP-PW-08b) and replace-without-overlap (clientsort).
+        check(Mc264ClientVoices.applyVoiceCommand(2, 1L, 0x22L, () -> ev, SoundSource.UI, 1.0f, 1.0f,
+            HostAbi.SOUND_UI_2D, 9.0, 9.0, 9.0, false, sink), "start ui2d one-shot");
+        check(Mc264ClientVoices.applyVoiceCommand(2, 1L, 0x22L, () -> ev, SoundSource.UI, 0.8f, 1.2f,
+            HostAbi.SOUND_UI_2D, 0, 0, 0, false, sink), "replace ui2d one-shot stops previous");
+        checkEq(1, stopCount.get(), "replaced voice stopped");
+        checkEq(1, Mc264ClientVoices.activeCountForSlot(2), "slot 2 still 1 voice");
+
+        // Non-looping 3D voice can be modulated, and update of missing non-looping returns false.
+        check(Mc264ClientVoices.applyVoiceCommand(2, 2L, 0x33L, () -> ev, SoundSource.PLAYERS, 1.0f, 1.0f,
+            0, 5.0, 64.0, 5.0, false, sink), "start 3d one-shot");
+        check(Mc264ClientVoices.applyVoiceCommand(2, 2L, 0L, () -> ev, SoundSource.PLAYERS, 0.7f, 1.0f,
+            HostAbi.SOUND_UPDATE, 8.0, 64.0, 5.0, false, sink), "update 3d one-shot");
+        check(!Mc264ClientVoices.applyVoiceCommand(2, 999L, 0L, () -> ev, SoundSource.PLAYERS, 0.7f, 1.0f,
+            HostAbi.SOUND_UPDATE, 0, 0, 0, false, sink), "update missing returns false");
+
+        // Pause stops looping and 3D voices, preserves UI 2D one-shot.
+        Mc264ClientVoices.tickVoices(true, sink);
+        checkEq(0, Mc264ClientVoices.activeCountForSlot(1), "pause stops looping voice");
+        checkEq(1, Mc264ClientVoices.activeCountForSlot(2), "pause stops 3d one-shot, keeps ui2d");
+        check(!Mc264ClientVoices.applyVoiceCommand(1, 7L, 0x11L, () -> ev, SoundSource.PLAYERS, 1f, 1f,
+            HostAbi.SOUND_LOOP, 0, 0, 0, true, sink), "cannot start loop while paused");
+
+        // 32-voice cap per slot + pruning finished voices + voiceId == 0 stop-all.
+        for (long id = 1; id <= ClientMediaCodec.CLIENT_VOICE_MAX_PER_SLOT; id++) {
+            check(Mc264ClientVoices.applyVoiceCommand(3, id, 0x11L, () -> ev, SoundSource.PLAYERS, 1f, 1f,
+                HostAbi.SOUND_LOOP, 0, 0, 0, false, sink), "slot 3 start " + id);
+        }
+        check(!Mc264ClientVoices.applyVoiceCommand(3, 33L, 0x11L, () -> ev, SoundSource.PLAYERS, 1f, 1f,
+            HostAbi.SOUND_LOOP, 0, 0, 0, false, sink), "slot 3 33rd voice rejected");
+        check(Mc264ClientVoices.applyVoiceCommand(3, 0L, 0L, () -> ev, SoundSource.PLAYERS, 0f, 1f,
+            HostAbi.SOUND_STOP, 0, 0, 0, false, sink), "slot 3 stop-all");
+        checkEq(0, Mc264ClientVoices.activeCountForSlot(3), "slot 3 cleared");
+
+        // Thread-safe clearSlot queues stops when no Minecraft instance exists.
+        Mc264ClientVoices.clearSlot(2);
+        checkEq(0, Mc264ClientVoices.activeCountForSlot(2), "clearSlot removes slot 2");
+        check(Mc264ClientVoices.pendingStopCount() >= 1, "clearSlot queues deferred stop");
+        Mc264ClientVoices.reset();
+        checkEq(0, Mc264ClientVoices.pendingStopCount(), "reset clears pending stops");
+    }
+
+    private static void testSyncComponentInternBlood() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-pn1-ci-");
+        HostCoreRuntime rt = new HostCoreRuntime(NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false);
+        try {
+            byte[] patch = ComponentInternBridge.encodePatchChecked(
+                List.of(ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_BAR,
+                    new byte[] { 7, (byte) 0xFF, 0x00, 0x00, 0x00 }
+                ))
+            );
+            check(patch != null && patch.length > 12, "encoded canonical MCP1 patch");
+            int bloodId = 0x8000_1234;
+            byte[] req = new byte[4 + patch.length];
+            ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN).putInt(0, bloodId);
+            System.arraycopy(patch, 0, req, 4, patch.length);
+            byte[] out = new byte[1];
+            checkEq(1L, rt.handleComponentInternBloodQuery(req, out), "sync intern rc=1");
+            checkEq((byte) 1, out[0], "sync intern accepted");
+            check(Arrays.equals(patch, rt.componentBridge().lookupBytes(bloodId)),
+                "sync intern immediately visible in lookupBytes");
+
+            // Reject JVM-range and META_ID_INVALID and corrupt payload.
+            ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN).putInt(0, 42);
+            checkEq(1L, rt.handleComponentInternBloodQuery(req, out), "jvm id rc=1");
+            checkEq((byte) 0, out[0], "jvm id rejected");
+
+            ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN).putInt(0, ComponentInternBridge.META_ID_INVALID);
+            checkEq(1L, rt.handleComponentInternBloodQuery(req, out), "invalid id rc=1");
+            checkEq((byte) 0, out[0], "invalid id rejected");
+
+            byte[] bad = new byte[] { 1, 0, 0, (byte) 0x80, 9, 9, 9 };
+            checkEq(1L, rt.handleComponentInternBloodQuery(bad, out), "corrupt rc=1");
+            checkEq((byte) 0, out[0], "corrupt rejected");
+        } finally {
+            rt.shutdown();
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static final class BootstrapRunner {
+        static void run() {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+            HolderLookup.Provider worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadable = net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+            for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> p
+                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                p.apply();
+            }
+            RegistryAccess.Frozen regs = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+            HolderLookup.Provider lookup = regs;
+            RegistryOps<JsonElement> jsonOps = RegistryOps.create(JsonOps.INSTANCE, lookup);
+
+            // 1. Mc264CreativeVariants ordering, visibility flags, dynamic icon, ownership, clearSlot, reset.
+            Mc264CreativeVariants.reset();
+            CreativeModeTab tab = CreativeModeTab.builder(CreativeModeTab.Row.TOP, 7)
+                .title(Component.literal("Test Tab"))
+                .icon(() -> new ItemStack(Items.STICK))
+                .build();
+            ItemStack red = new ItemStack(Items.LEATHER_CHESTPLATE);
+            red.set(DataComponents.DYED_COLOR, new DyedItemColor(0xFF0000));
+            ItemStack blue = new ItemStack(Items.LEATHER_CHESTPLATE);
+            blue.set(DataComponents.DYED_COLOR, new DyedItemColor(0x0000FF));
+            ItemStack green = new ItemStack(Items.LEATHER_CHESTPLATE);
+            green.set(DataComponents.DYED_COLOR, new DyedItemColor(0x00FF00));
+
+            long epochBefore = MarrowCreativeReset.tabsResetEpoch();
+            var iconEntry = new Mc264CreativeVariants.StackEntry(Items.LEATHER_CHESTPLATE, 1L, 0, null, 0, red.copy());
+            var entries = List.of(
+                new Mc264CreativeVariants.StackEntry(Items.LEATHER_CHESTPLATE, 1L, 0, null, 0, blue.copy()),
+                new Mc264CreativeVariants.StackEntry(Items.LEATHER_CHESTPLATE, 1L, 0, null, 0, blue.copy()), // dup
+                new Mc264CreativeVariants.StackEntry(Items.LEATHER_CHESTPLATE, 1L, 0, null,
+                    ClientMediaCodec.CREATIVE_TAB_STACK_PARENT_ONLY, red.copy()),
+                new Mc264CreativeVariants.StackEntry(Items.LEATHER_CHESTPLATE, 1L, 0, null,
+                    ClientMediaCodec.CREATIVE_TAB_STACK_SEARCH_ONLY, green.copy())
+            );
+            check(Mc264CreativeVariants.installOverride(tab,
+                new Mc264CreativeVariants.TabOverride(4, 0x99L, true, iconEntry, entries)), "install override");
+            check(MarrowCreativeReset.tabsResetEpoch() > epochBefore, "install bumps tabsResetEpoch");
+            check(!Mc264CreativeVariants.installOverride(tab,
+                new Mc264CreativeVariants.TabOverride(5, 0x99L, true, null, List.of())), "other slot cannot hijack");
+            check(Mc264CreativeVariants.shouldReplaceBase(tab), "shouldReplaceBase true");
+            ItemStack ovIcon = Mc264CreativeVariants.overrideIconItem(tab);
+            check(ovIcon != null && ovIcon.get(DataComponents.DYED_COLOR).rgb() == 0xFF0000, "dynamic icon tinted red");
+
+            Set<ItemStack> display = ItemStackLinkedSet.createTypeAndComponentsSet();
+            Set<ItemStack> search = ItemStackLinkedSet.createTypeAndComponentsSet();
+            var params = new CreativeModeTab.ItemDisplayParameters(FeatureFlags.DEFAULT_FLAGS, false, lookup);
+            Mc264CreativeVariants.applyToTab(null, tab, params, display, search);
+            List<ItemStack> dList = new ArrayList<>(display);
+            List<ItemStack> sList = new ArrayList<>(search);
+            checkEq(2, dList.size(), "display dedups blue and omits search-only green");
+            checkEq(0x0000FF, dList.get(0).get(DataComponents.DYED_COLOR).rgb(), "display preserves caller order [0]=blue");
+            checkEq(0xFF0000, dList.get(1).get(DataComponents.DYED_COLOR).rgb(), "display preserves caller order [1]=red");
+            checkEq(2, sList.size(), "search omits parent-only red and includes green");
+            checkEq(0x00FF00, sList.get(1).get(DataComponents.DYED_COLOR).rgb(), "search [1]=green");
+
+            Mc264CreativeVariants.clearSlot(5);
+            check(Mc264CreativeVariants.hasOverride(tab), "clearSlot(5) keeps slot 4");
+            Mc264CreativeVariants.clearSlot(4);
+            check(!Mc264CreativeVariants.hasOverride(tab), "clearSlot(4) removes override");
+            check(Mc264CreativeVariants.overrideIconItem(tab) == null, "icon reverts after clearSlot");
+
+            // 2. MarrowCustomRecipe display_key (single + list + shrunk pattern) + MAP_CODEC & STREAM_CODEC round-trip.
+            JsonElement dkJson = JsonParser.parseString(
+                "{\"id\":\"ironjetpacks:wood_jetpack\",\"category\":\"equipment\","
+                    + "\"pattern\":[\"   \",\" CT\",\"   \"],"
+                    + "\"key\":{\"C\":\"minecraft:leather_chestplate\",\"T\":\"minecraft:leather_boots\"},"
+                    + "\"display_key\":{"
+                    + "\"C\":{\"id\":\"minecraft:leather_chestplate\",\"components\":{\"minecraft:dyed_color\":16711680}},"
+                    + "\"T\":["
+                    + "{\"id\":\"minecraft:leather_boots\",\"components\":{\"minecraft:dyed_color\":255}},"
+                    + "{\"id\":\"minecraft:leather_boots\",\"components\":{\"minecraft:dyed_color\":65280}}"
+                    + "]},"
+                    + "\"result\":{\"id\":\"minecraft:leather_chestplate\",\"components\":{\"minecraft:dyed_color\":16711680}}}");
+            MarrowCustomRecipe rec = MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, dkJson).getOrThrow();
+            check(rec.hasShapedDisplay() && !rec.isSpecial(), "display_key recipe active");
+            checkEq(2, rec.displayWidth(), "shrunk width 2");
+            checkEq(1, rec.displayHeight(), "shrunk height 1");
+            ShapedCraftingRecipeDisplay disp = (ShapedCraftingRecipeDisplay) rec.display().getFirst();
+            check(disp.ingredients().get(0) instanceof SlotDisplay.ItemStackSlotDisplay, "slot 0 single ItemStackSlotDisplay");
+            SlotDisplay.ItemStackSlotDisplay s0 = (SlotDisplay.ItemStackSlotDisplay) disp.ingredients().get(0);
+            checkEq(0xFF0000, s0.stack().create().get(DataComponents.DYED_COLOR).rgb(), "slot 0 carries dyed_color");
+            check(disp.ingredients().get(1) instanceof SlotDisplay.Composite, "slot 1 Composite");
+            checkEq(2, ((SlotDisplay.Composite) disp.ingredients().get(1)).contents().size(), "slot 1 has 2 alts");
+
+            // MAP_CODEC round-trip.
+            JsonElement encoded = MarrowCustomRecipe.MAP_CODEC.codec().encodeStart(jsonOps, rec).getOrThrow();
+            MarrowCustomRecipe redecoded = MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, encoded).getOrThrow();
+            check(((ShapedCraftingRecipeDisplay) redecoded.display().getFirst()).ingredients().get(1) instanceof SlotDisplay.Composite,
+                "MAP_CODEC round-trip keeps display_key");
+
+            // STREAM_CODEC round-trip.
+            RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), regs);
+            try {
+                MarrowCustomRecipe.STREAM_CODEC.encode(buf, rec);
+                MarrowCustomRecipe netRec = MarrowCustomRecipe.STREAM_CODEC.decode(buf);
+                ShapedCraftingRecipeDisplay netDisp = (ShapedCraftingRecipeDisplay) netRec.display().getFirst();
+                check(netDisp.ingredients().get(0) instanceof SlotDisplay.ItemStackSlotDisplay, "STREAM_CODEC slot 0");
+                check(netDisp.ingredients().get(1) instanceof SlotDisplay.Composite, "STREAM_CODEC slot 1");
+            } finally {
+                buf.release();
+            }
+
+            // Invalid display_key symbol and display_key without pattern rejected.
+            JsonElement badSym = JsonParser.parseString(
+                "{\"id\":\"t:bad\",\"pattern\":[\"I\"],\"key\":{\"I\":\"minecraft:stick\"},"
+                    + "\"display_key\":{\"Z\":{\"id\":\"minecraft:stick\"}},\"result\":{\"id\":\"minecraft:stick\"}}");
+            check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, badSym).isError(), "unknown display_key symbol rejected");
+            JsonElement noPat = JsonParser.parseString(
+                "{\"id\":\"t:bad2\",\"display_key\":{\"I\":{\"id\":\"minecraft:stick\"}}}");
+            check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, noPat).isError(), "display_key without pattern rejected");
+
+            // 3. require_non_empty_tags cleanly skips missing/empty tag without parse error.
+            JsonElement emptyTag = JsonParser.parseString(
+                "{\"id\":\"ironjetpacks:bronze_jetpack\",\"require_non_empty_tags\":true,"
+                    + "\"pattern\":[\"I\"],\"key\":{\"I\":\"#c:ingots/definitely_missing_bronze\"},"
+                    + "\"result\":{\"id\":\"minecraft:stick\"}}");
+            MarrowCustomRecipe skipped = MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, emptyTag).getOrThrow();
+            check(skipped.isDisabledByEmptyTag() && skipped.isSpecial() && !skipped.hasShapedDisplay(),
+                "missing tag skipped cleanly when require_non_empty_tags=true");
+            check(skipped.display().isEmpty(), "skipped recipe has empty display()");
+            check(skipped.placementInfo().isImpossibleToPlace(), "skipped recipe not placeable");
+
+            // Without require_non_empty_tags, missing tag still fails.
+            JsonElement strictTag = JsonParser.parseString(
+                "{\"id\":\"ironjetpacks:bronze_strict\","
+                    + "\"pattern\":[\"I\"],\"key\":{\"I\":\"#c:ingots/definitely_missing_bronze\"},"
+                    + "\"result\":{\"id\":\"minecraft:stick\"}}");
+            check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, strictTag).isError(),
+                "missing tag still fails when require_non_empty_tags=false");
+        }
+    }
+}

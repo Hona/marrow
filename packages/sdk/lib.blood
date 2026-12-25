@@ -70,6 +70,12 @@ pub const MOVE_NO_FALL_DAMAGE: u32 = 1u32 << 3u32
 pub const MOVE_ADD_IMPULSE: u32 = 1u32 << 4u32
 /// `World.player_set_move` flag updating `mayfly`/`flying` even when disabling flight with `0` bits, so pure velocity or impulse calls never strip creative flight.
 pub const MOVE_UPDATE_FLIGHT: u32 = 1u32 << 5u32
+/// `WorldWrite.player_set_move` flag resetting `ServerGamePacketListenerImpl` floating/fly-kick ticks without granting `mayfly`.
+pub const MOVE_RESET_FLY_TICKS: u32 = 1u32 << 6u32
+/// `WorldWrite.player_set_move` flag stopping active elytra fall-flying (`LivingEntity.stopFallFlying`).
+pub const MOVE_STOP_FALL_FLYING: u32 = 1u32 << 7u32
+/// `WorldWrite.player_set_move` flag skipping `Entity.syncVelocity = true` when paired with client-side velocity prediction.
+pub const MOVE_NO_SYNC_VELOCITY: u32 = 1u32 << 8u32
 
 // ---------------------------------------------------------------------------
 // Core orthogonal value types

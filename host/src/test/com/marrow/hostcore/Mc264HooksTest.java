@@ -8880,6 +8880,14 @@ public final class Mc264HooksTest {
                             "patched StatType.marrow$pruneUnregistered delegates to pruneStatTypeMap");
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "StatType patch is idempotent");
+                    } else if (Mc264Hooks.CLS_CREATIVE_MODE_TAB.equals(internal)) {
+                        check(methodInvokes(patched, "getIconItem", "()Lnet/minecraft/world/item/ItemStack;")
+                                .contains(Mc264Hooks.CREATIVE_VARIANTS + ".overrideIconItem"),
+                            "patched CreativeModeTab.getIconItem hooks Mc264CreativeVariants.overrideIconItem");
+                        check(methodInvokes(patched, "buildContents",
+                                "(Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".onBuildCreativeTabContents"),
+                            "patched CreativeModeTab.buildContents hooks Mc264Adapter.onBuildCreativeTabContents");
                     } else if (Mc264Hooks.CLS_CREATIVE_MODE_TABS.equals(internal)) {
                         ClassModel cm = ClassFile.of().parse(patched);
                         check(cm.methods().stream().anyMatch(mm ->
