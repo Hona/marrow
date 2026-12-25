@@ -158,6 +158,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_SET_BLOCK_FLAG_OVERRIDE -> Mc264BlockLifecycle.hcSetBlockFlagOverride(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_SHAPE -> Mc264DynamicShapes.handleSetBlockShape(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_ENTITY_SET_CARRIER -> Mc264EntityCarrier.hcEntitySetCarrier(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_ENTITY_BIND_HOME -> Mc264CreakingHeart.hcEntityBindHome(ad, in, inLen, out, outCap);
             default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
@@ -377,6 +378,7 @@ public final class Mc264CollisionPolicy {
         if (Mc264BlockLifecycle.clearFlagOverridesBySlot(slot)) {
             changed = true;
         }
+        Mc264CreakingHeart.clearSlot(slot);
         if (Mc264DynamicShapes.clearSlot(slot)) {
             changed = true;
         }

@@ -1,0 +1,79 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pr3_helpers_zero_alloc() -> bool {
+    let ev: BlockHookEvent = block_hook_event_empty()
+    ev.kind = BEV_CREAKING_HURT
+    ev.aux = 1u8
+    ev.item.key = resource.key_from_bits((1u64 << 32u64) | 77u64)
+    ev.item.amount = 1i64
+    let buf: [u8; 96] = [0u8; 96]
+    if !encode_block_hook_event(mut buf, ev) { return false }
+    let .Some(dev) = decode_block_hook_event(buf) else { return false }
+    if dev.kind != BEV_CREAKING_HURT || dev.aux != 1u8 { return false }
+    let a: ai.EntityId = block_event_creaking_attacker(dev)
+    if a.bits != ((1u64 << 32u64) | 77u64) { return false }
+    ev.aux = 0u8
+    if block_event_creaking_attacker(ev).bits != 0u64 { return false }
+    ev.aux = 1u8
+    ev.item.amount = 0i64
+    block_event_creaking_attacker(ev).bits == 0u64
+}
+
+test "pillar_r_pr3_layer_tints_creaking_bind_and_bev" {
+    assert OP_GPU_SET_BLOCK_TINT_LAYER_BATCH == 0x0656u32
+    assert OP_WW_ENTITY_BIND_HOME == 0x089Fu32
+    assert BEV_CREAKING_HURT == 12u8
+    assert BLOCK_TINT_LAYER_MAX == 7u8
+    assert BLOCK_TINT_LAYER_ALL == 0xFFu8
+    assert ENTITY_HOME_BIND_MAX_ENTRIES == 4096u64
+    assert pr3_helpers_zero_alloc()
+
+    let s = sim_new()
+    let creak: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 101u64 }
+    let null_e: ai.EntityId = ai.EntityId { bits: 0u64 }
+    let pos: [i32; 3] = [10i32, 64i32, -5i32]
+    let empty: [i32; 0] = []
+
+    provide { SimHost(s) } {
+        // Per-layer block tint overrides
+        assert Gpu.set_block_tint_layer_batch(0i32, 8u8, 0x977949FFu32, pos) == 0u32
+        assert Gpu.set_block_tint_layer_batch(0i32, 1u8, 0x977949FFu32, pos) == 1u32
+        assert Gpu.set_block_tint_layer_batch(0i32, 2u8, 0x6D5532FFu32, pos) == 1u32
+        assert Gpu.set_block_tint_layer_batch(0i32, BLOCK_TINT_LAYER_ALL, 0x808080FFu32, pos) == 1u32
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 0u8).is_none()
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 1u8) == .Some(0x977949FFu32)
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 2u8) == .Some(0x6D5532FFu32)
+
+        // Clear only layer 1 via empty coords
+        assert Gpu.set_block_tint_layer_batch(0i32, 1u8, 0u32, empty) == 1u32
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 1u8).is_none()
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 2u8) == .Some(0x6D5532FFu32)
+
+        // Clear all layers + 0xFF via BLOCK_TINT_LAYER_ALL
+        assert Gpu.set_block_tint_layer_batch(0i32, BLOCK_TINT_LAYER_ALL, 0u32, empty) == 2u32
+        assert sim_block_tint_layer_at(s, 0i32, 10i32, 64i32, -5i32, 2u8).is_none()
+
+        // Creaking home-block binding
+        assert !WorldWrite.entity_bind_home(null_e, 0i32, 1i32, 2i32, 3i32, true)
+        assert !WorldWrite.entity_bind_home(creak, 0i32, 1i32, 2i32, 3i32, false)
+        assert WorldWrite.entity_bind_home(creak, 0i32, 1i32, 2i32, 3i32, true)
+        assert sim_entity_home_of(s, creak) == .Some((0i32, 1i32, 2i32, 3i32))
+        // Mismatched coordinates refuse unbind
+        assert !WorldWrite.entity_bind_home(creak, 0i32, 9i32, 2i32, 3i32, false)
+        assert WorldWrite.entity_bind_home(creak, 0i32, 1i32, 2i32, 3i32, false)
+        assert sim_entity_home_of(s, creak).is_none()
+
+        // Slot clear removes home bindings
+        assert WorldWrite.entity_bind_home(creak, 0i32, 4i32, 5i32, 6i32, true)
+    }
+
+    let cleared: u32 = std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        // Cross-slot steal rejected
+        assert !sim_entity_bind_home_locked(mut st.block_policy, 7u32, creak.bits, 0i32, 4i32, 5i32, 6i32, true)
+        sim_block_policy_clear_slot_locked(mut st.block_policy, 0u32)
+    })
+    assert cleared == 1u32
+    assert sim_entity_home_of(s, creak).is_none()
+    sim_close(move s)
+}

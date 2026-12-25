@@ -79,6 +79,10 @@ public final class ClientVfxCodec {
     public static final int BLOCK_TINT_BATCH_MAX = 4096;
     /** Maximum active client-side per-position block-tint overrides across all slots. */
     public static final int BLOCK_TINT_MAX_ENTRIES = 65_536;
+    /** Highest valid per-layer {@code tint_index} accepted by {@link #SYNC_OP_SET_BLOCK_TINT_BATCH}. */
+    public static final int BLOCK_TINT_LAYER_MAX = 7;
+    /** Sentinel {@code tint_index} meaning multiply all quads (legacy {@code Gpu.set_block_tint_batch}). */
+    public static final int BLOCK_TINT_LAYER_ALL = 0xFF;
 
     /** Fixed wire byte size of one {@code WorldEntityInstance} record. */
     public static final int WORLD_ENTITY_INSTANCE_BYTES = 48;

@@ -136,6 +136,10 @@ public final class HostCallCodec {
     public static final int HC_FLUID_INFO = 163;
     public static final int HC_ENTITY_SET_CARRIER = 164;
     public static final int HC_BLOCK_ENTITIES = 169;
+    /** Bind or unbind a vanilla {@code Creaking} to an {@code MBLX_HI_CREAKING_HEART} {@code MarrowBlock}. */
+    public static final int HC_ENTITY_BIND_HOME = 170;
+    /** Maximum total active {@link #HC_ENTITY_BIND_HOME} bindings across all mod slots. */
+    public static final int ENTITY_HOME_BIND_MAX_ENTRIES = 4096;
     public static final int ENTITY_CONTAINER_MAX_PAGE = 64;
     public static final int WORLD_TELEMETRY_NAME_MAX_BYTES = 256;
     public static final int ITEM_COMPONENTS_SNBT_MAX_BYTES = 65_536;
@@ -417,6 +421,7 @@ public final class HostCallCodec {
     public static final int BEV_NEIGHBOR_CHANGED = 9;
     public static final int BEV_NOTE_BLOCK_PLAY = 10;
     public static final int BEV_FALL_ON = 11;
+    public static final int BEV_CREAKING_HURT = 12;
     public static final int BEV_FLAG_SNEAKING = 1 << 0;
     public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
     public static final int BEV_FLAG_LIVING = 1 << 2;

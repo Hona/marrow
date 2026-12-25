@@ -151,6 +151,7 @@ public final class Mc264BlockExtras {
         Mc264FakePlayer.reset();
         Mc264VirtualRedstone.reset();
         Mc264BlockLifecycle.reset();
+        Mc264CreakingHeart.reset();
     }
 
     static void resetRemoteClient() {
@@ -266,6 +267,7 @@ public final class Mc264BlockExtras {
         burningCount = BURNING_PATH_BLOCKS.size();
         extinguishCount = WATER_EXTINGUISH_BLOCKS.size();
         Mc264BlockLifecycle.registerBlockFlags(blk, ex);
+        Mc264CreakingHeart.registerBlockFlags(blk, ex);
     }
 
     /** Registers or clears a block's {@code MEXT}/{@code MBX2} piston stickiness mode ({@code STICKY_*}). */

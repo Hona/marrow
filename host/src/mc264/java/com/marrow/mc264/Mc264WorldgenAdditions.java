@@ -271,12 +271,33 @@ public final class Mc264WorldgenAdditions {
         return true;
     }
 
+    private static volatile IdentityHashMap<StructureTemplatePool, List<StructurePoolElement>> savedPoolOriginals;
+
     /** Clears active return-filter snapshots and per-structure group caps on server stop. */
     public static void reset() {
+        restoreSavedPoolOriginals();
         activeSnapshot = null;
         lastAppliedAccess = new WeakReference<>(null);
         RUNTIME_ADDITIONS.clear();
         ACTIVE_ROLLS.remove();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void restoreSavedPoolOriginals() {
+        IdentityHashMap<StructureTemplatePool, List<StructurePoolElement>> saved = savedPoolOriginals;
+        savedPoolOriginals = null;
+        if (saved == null || saved.isEmpty() || VH_POOL_TEMPLATES == null || VH_POOL_MAX_SIZE == null) {
+            return;
+        }
+        for (Map.Entry<StructureTemplatePool, List<StructurePoolElement>> e : saved.entrySet()) {
+            ObjectArrayList<StructurePoolElement> templates =
+                (ObjectArrayList<StructurePoolElement>) VH_POOL_TEMPLATES.get(e.getKey());
+            if (templates != null) {
+                templates.clear();
+                templates.addAll(e.getValue());
+                VH_POOL_MAX_SIZE.set(e.getKey(), POOL_SIZE_UNSET);
+            }
+        }
     }
 
     /**
@@ -313,6 +334,7 @@ public final class Mc264WorldgenAdditions {
             return new ApplyResult(0, 0, 0, 0);
         }
         // Clear any prior server's snapshot before reading base getTemplates()/list() views.
+        restoreSavedPoolOriginals();
         activeSnapshot = null;
         ACTIVE_ROLLS.remove();
 
@@ -347,6 +369,13 @@ public final class Mc264WorldgenAdditions {
                 }
                 applyProcessorFile(ns, procBytes, procReg, regOps, cfg, procMut, counts, diag);
             }
+        }
+        IdentityHashMap<StructureTemplatePool, List<StructurePoolElement>> savedOriginals =
+            new IdentityHashMap<>();
+        Mc264WorldgenRemovals.applyPoolRemovals(
+            namespaces, vpack, poolReg, cfg, rawMut, savedOriginals, counts, diag);
+        if (!savedOriginals.isEmpty()) {
+            savedPoolOriginals = savedOriginals;
         }
         for (String ns : namespaces) {
             byte[] poolBytes = vpack.getResource(true, ns, POOL_ADDITIONS_PATH);
@@ -414,6 +443,40 @@ public final class Mc264WorldgenAdditions {
         }
         for (int i = 0; i < weight; i++) {
             templates.add(element);
+        }
+        VH_POOL_MAX_SIZE.set(pool, POOL_SIZE_UNSET);
+        return true;
+    }
+
+    /**
+     * Removes or replaces matching elements in {@code pool}'s live {@code templates} list with
+     * {@code EmptyPoolElement.INSTANCE}, saving the pre-mutation list in {@code savedOriginals}
+     * (when non-null) and invalidating {@code maxSize}.
+     */
+    @SuppressWarnings("unchecked")
+    static boolean removeOrReplacePoolElements(
+        StructureTemplatePool pool,
+        Set<StructurePoolElement> matched,
+        boolean replaceWithEmpty,
+        IdentityHashMap<StructureTemplatePool, List<StructurePoolElement>> savedOriginals
+    ) {
+        if (pool == null || matched == null || matched.isEmpty()) return false;
+        if (VH_POOL_TEMPLATES == null || VH_POOL_MAX_SIZE == null) return false;
+        ObjectArrayList<StructurePoolElement> templates =
+            (ObjectArrayList<StructurePoolElement>) VH_POOL_TEMPLATES.get(pool);
+        if (templates == null) return false;
+        if (savedOriginals != null && !savedOriginals.containsKey(pool)) {
+            savedOriginals.put(pool, new ArrayList<>(templates));
+        }
+        if (replaceWithEmpty) {
+            StructurePoolElement empty = net.minecraft.world.level.levelgen.structure.pools.EmptyPoolElement.INSTANCE;
+            for (int i = 0; i < templates.size(); i++) {
+                if (matched.contains(templates.get(i))) {
+                    templates.set(i, empty);
+                }
+            }
+        } else {
+            templates.removeIf(matched::contains);
         }
         VH_POOL_MAX_SIZE.set(pool, POOL_SIZE_UNSET);
         return true;

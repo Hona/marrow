@@ -839,7 +839,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     volatile boolean clientHadSession;
     private volatile boolean warnedChunkQueueOverflow;
     private static final int MAX_PENDING_CHUNK_GEN = 8_192;
-    private static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 65_536;
+    static final int MAX_DEFERRED_CHUNK_GEN_WRITES = 524_288;
+    static final int DEFERRED_CHUNK_GEN_HIGH_WATER = 393_216;
+    private boolean drainingDeferredChunkGenWrites;
     private static final int MAX_STOP_COMMANDS = 65_536;
     private record DeferredBlockWrite(int x, int y, int z, BlockState state) {}
     // Server-thread-only state for HOOK_CHUNK_GEN promotion tracking and deadlock-free writes.
@@ -11090,6 +11092,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BiomeRegions.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264MaterialRules.apply(wgRegs, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264BiomeModifiers.apply(wgRegs, wgSeed, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
+            Mc264WorldgenRemovals.apply(wgRegs, ad.runtime.getVirtualPack(), wgCfg, ad.runtime.diagnostics());
             Mc264BlockPolish.loadRegistryAliases(ad.runtime.getVirtualPack(), ad.runtime.diagnostics());
         }
         ad.runtime.onBeforeWorldLoad();
@@ -11300,7 +11303,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void enqueueDeferredChunkGenWrite(int dim, int x, int y, int z, BlockState state) {
-        // FIFO-evict the oldest queued write when full so never-loaded edge chunks cannot starve new writes.
+        if (deferredChunkGenWriteCount >= MAX_DEFERRED_CHUNK_GEN_WRITES && !drainingDeferredChunkGenWrites) {
+            drainingDeferredChunkGenWrites = true;
+            try {
+                drainDeferredChunkGenWrites(activeChunkGenNotifyClients);
+            } finally {
+                drainingDeferredChunkGenWrites = false;
+            }
+        }
+        // FIFO-evict the oldest queued write when still full so never-loaded edge chunks cannot starve new writes.
         while (deferredChunkGenWriteCount >= MAX_DEFERRED_CHUNK_GEN_WRITES && !deferredChunkGenWrites.isEmpty()) {
             java.util.Iterator<Map.Entry<ChunkIngestQueue.ColumnKey, java.util.ArrayDeque<DeferredBlockWrite>>> it =
                 deferredChunkGenWrites.entrySet().iterator();
@@ -11576,7 +11587,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (waitForCommands) {
                 runtime.drainServerCommands();
             }
+            if (deferredChunkGenWriteCount >= DEFERRED_CHUNK_GEN_HIGH_WATER && !drainingDeferredChunkGenWrites) {
+                drainingDeferredChunkGenWrites = true;
+                try {
+                    drainDeferredChunkGenWrites(notifyClients);
+                } finally {
+                    drainingDeferredChunkGenWrites = false;
+                }
+            }
             if ((waitForCommands && runtime.hasPendingServerCommands())
+                || (waitForCommands && i > 0 && deferredChunkGenWriteCount >= DEFERRED_CHUNK_GEN_HIGH_WATER)
                 || (!waitForCommands && runtime.appliedServerCommands() >= stopAtApplied)
                 || !runChunkGen(sl, chunk, notifyClients)) {
                 enqueuePendingChunkGen(this.deferredChunkGen, chunk);
@@ -13768,6 +13788,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264BiomeRegions.reset();
             Mc264MaterialRules.reset();
             Mc264BiomeModifiers.reset();
+            Mc264WorldgenRemovals.reset();
             Mc264CustomFeatures.reset();
             ad.playerOps.onServerStop();
             ad.attributes.reset();

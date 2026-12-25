@@ -45,6 +45,8 @@ public final class Mc264Hooks {
     public static final String BLOCK_LIFECYCLE = "com/marrow/mc264/Mc264BlockLifecycle";
     public static final String ENTITY_CARRIER = "com/marrow/mc264/Mc264EntityCarrier";
     public static final String ENTITY_CARRIER_CLIENT = "com/marrow/mc264/Mc264EntityCarrierClient";
+    public static final String CREAKING_HEART = "com/marrow/mc264/Mc264CreakingHeart";
+    public static final String CONCENTRIC_RINGS_SOURCE = "com/marrow/mc264/MarrowConcentricRingsSource";
     public static final String BLOCK_TINTS_CLIENT = "com/marrow/mc264/Mc264BlockTintsClient";
     public static final String REDSTONE_WIRE = "com/marrow/mc264/Mc264RedstoneWire";
     public static final String BLOCK_ENTITY_NBT = "com/marrow/mc264/Mc264BlockEntityNbt";
@@ -74,6 +76,7 @@ public final class Mc264Hooks {
     public static final String BLOCK_POLISH = "com/marrow/mc264/Mc264BlockPolish";
     public static final String STAGED_CHUNK_GEN = "com/marrow/mc264/Mc264StagedChunkGen";
     public static final String WORLD_SPAWN = "com/marrow/mc264/Mc264WorldSpawn";
+    public static final String WORLDGEN_REMOVALS = "com/marrow/mc264/Mc264WorldgenRemovals";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
@@ -160,6 +163,7 @@ public final class Mc264Hooks {
     public static final String CLS_MODEL_BLOCK_RENDERER = "net/minecraft/client/renderer/block/ModelBlockRenderer";
     public static final String CLS_SECTION_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/SectionBufferBuilder";
     public static final String CLS_ITEM_MODELS = "net/minecraft/client/renderer/item/ItemModels";
+    public static final String CLS_SPRITE_SOURCES = "net/minecraft/client/renderer/texture/atlas/SpriteSources";
     public static final String CLS_EQUIPMENT_LAYER_RENDERER =
         "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer";
     public static final String CLS_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
@@ -171,6 +175,9 @@ public final class Mc264Hooks {
     public static final String CLS_NOTE_BLOCK = "net/minecraft/world/level/block/NoteBlock";
     public static final String CLS_BLOCK_STATE_BASE = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
     public static final String CLS_VEGETATION_BLOCK = "net/minecraft/world/level/block/VegetationBlock";
+    public static final String CLS_CREAKING = "net/minecraft/world/entity/monster/creaking/Creaking";
+    public static final String CLS_SIMPLE_BLOCK_FEATURE = "net/minecraft/world/level/levelgen/feature/SimpleBlockFeature";
+    public static final String CLS_FEATURE_PLACER = "net/minecraft/world/level/levelgen/placement/FeaturePlacer";
     public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
     public static final String CLS_HUD = "net/minecraft/client/gui/Hud";
     public static final String CLS_CHAT_COMPONENT = "net/minecraft/client/gui/components/ChatComponent";
@@ -1403,6 +1410,37 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/concurrent/CompletableFuture;",
                 Arg.aload(0), Arg.aload(1))
         )),
+        Map.entry(CLS_FEATURE_PLACER, List.of(
+            Hook.headVeto(
+                "placeWithBiomeCheck",
+                "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z",
+                WORLDGEN_REMOVALS, "beginPlaceWithBiomeCheck",
+                "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;"
+                    + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/WorldGenLevel;)Z",
+                Arg.aload(1), Arg.aload(3),
+                Arg.field(CLS_FEATURE_PLACER, "level", "Lnet/minecraft/world/level/WorldGenLevel;")),
+            Hook.tail(
+                "placeWithBiomeCheck",
+                "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z",
+                WORLDGEN_REMOVALS, "endPlaceWithBiomeCheck",
+                "()V")
+        )),
+        Map.entry(CLS_SIMPLE_BLOCK_FEATURE, List.of(
+            Hook.redirectInvoke(
+                "place",
+                "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/levelgen/feature/stateproviders/BlockStateProvider",
+                    "getOptionalState",
+                    "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"),
+                WORLDGEN_REMOVALS, "onSimpleBlockState",
+                "(Lnet/minecraft/world/level/levelgen/feature/stateproviders/BlockStateProvider;"
+                    + "Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/util/RandomSource;"
+                    + "Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/levelgen/feature/SimpleBlockFeature;)"
+                    + "Lnet/minecraft/world/level/block/state/BlockState;",
+                Arg.aload(0))
+        )),
         Map.entry(CLS_SEQUENCE_RULE, List.of(
             Hook.headOverrideRef(
                 "compile",
@@ -2361,6 +2399,25 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)V",
                 Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.aload(4))
         )),
+        Map.entry(CLS_CREAKING, List.of(
+            Hook.redirectInvoke(
+                "tick",
+                "()V",
+                InvokeMatch.first(CLS_CREAKING, "setHealth", "(F)V"),
+                CREAKING_HEART, "onTickSetHealth",
+                "(Lnet/minecraft/world/entity/monster/creaking/Creaking;F)V"),
+            Hook.afterInvoke(
+                "hurtServer",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                InvokeMatch.first(CLS_CREAKING, "gameEvent", "(Lnet/minecraft/core/Holder;)V"),
+                CREAKING_HEART, "onHurtServer",
+                "(Lnet/minecraft/world/entity/monster/creaking/Creaking;"
+                    + "Lnet/minecraft/server/level/ServerLevel;"
+                    + "Lnet/minecraft/world/damagesource/DamageSource;"
+                    + "Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/entity/player/Player;)V",
+                Arg.aload(0), Arg.aload(1), Arg.aload(2), Arg.aload(4), Arg.aload(5))
+        )),
         Map.entry(CLS_BLOCK_STATE_BASE, List.of(
             Hook.tailFilterReturn(
                 "getSignal",
@@ -3175,6 +3232,14 @@ public final class Mc264Hooks {
                 "bootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 MIMIC_MODELS, "onItemModelsBootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_SPRITE_SOURCES, List.of(
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                CONCENTRIC_RINGS_SOURCE, "onSpriteSourcesBootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
         )),

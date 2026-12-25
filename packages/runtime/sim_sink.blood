@@ -1446,6 +1446,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_ENTITY_SET_CARRIER
         || op == HC_ANIMAL_SET_IN_LOVE
         || op == HC_EXPLOSION_REMOVE
+        || op == HC_ENTITY_BIND_HOME
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY
