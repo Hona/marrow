@@ -65,40 +65,10 @@ priv struct SiphonForeignBox {
     pub sentinel: u64
 }
 
-priv layer SiphonDropHandleCore: marrow.Core {
-    fn tick() -> u64 { 0u64 }
-    fn dt() -> f32 { 0.05f32 }
-    fn wall_time_ns() -> u64 { 0u64 }
-    fn mc_code() -> u32 { 12101u32 }
-    fn host_caps_mask() -> u64 { 0u64 }
-    fn log(_level: marrow.LogLevel, _msg: str) {}
-    fn mod_meta(_slot: u32) -> marrow.ModInfo {
-        marrow.ModInfo {
-            slot: 0u32
-            enabled: false
-            caps_mask: 0u64
-            hooks_mask: 0u64
-            traps: 0u32
-            last_us: 0u32
-        }
-    }
-    fn rng_seed() -> u64 { 0u64 }
-    fn cfg_get_str(_key: str, default_val: str) -> str { default_val.clone() }
+priv layer SiphonDropHandleCore: marrow.Core needs { marrow.Core } {
     fn state_handle_get() -> u64 { 0u64 }
     fn state_handle_set(_handle: u64) {}
-    fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
-    fn monotonic_ns() -> u64 { 0u64 }
-    fn command_text() -> str { "" }
-    fn cancel_event() {}
-    fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
-    fn suppress_vanilla_drops() {}
-    fn job_submit(_kind: u32, _priority: u8, _flags: u32, _input: [u8]) -> u64 { 0u64 }
-    fn job_cancel(_id: u64) -> bool { false }
-    fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
-    fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
-    fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
-    fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
-    fn event_hit() -> Option<marrow.EventHit> { .None }
+    ..
 }
 
 test "siphon_v2_hopper_transfers_with_chunk_and_redstone_guards" {
@@ -552,11 +522,9 @@ test "siphon_v2_core_state_handle_stability_foreign_safety_and_reset" {
     }
 
     // Stub Core dropping state_handle_set falls back cleanly via try_box_into_inner.
-    provide { marrow.SimHost(sim) } {
-        provide { SiphonDropHandleCore } {
-            assert !on_client_tick_v2()
-            assert marrow.Core.state_handle_get() == 0u64
-        }
+    provide { marrow.SimHost(sim), SiphonDropHandleCore } {
+        assert !on_client_tick_v2()
+        assert marrow.Core.state_handle_get() == 0u64
     }
 }
 

@@ -1372,52 +1372,13 @@ test "command text, event cancelling and damage override reach the simulation" {
     }
 }
 
-priv layer MinimalGpuV2Compat: Gpu {
-    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
-    fn mesh_draw_instanced(_mesh_id: u32, _instances: [MeshInstance]) {}
-    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
-    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
-    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
-    fn set_fov(_scale: f32) {}
+priv layer MinimalGpuV2Compat: Gpu needs { Gpu } {
     fn tex_destroy(_tex_id: u32) -> bool { false }
-    fn line_draw(_segments: [BeamSegment], _additive: bool) {}
-    fn beam_draw(_segments: [BeamSegment], _additive: bool) {}
-    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
-    fn mesh_unregister(_mesh_id: u32) -> bool { false }
     fn texture_upload_rgba8(_width: u32, _height: u32, _rgba: [u8], _flags: u32) -> u32 { 0u32 }
     fn mesh_set_texture(_mesh_id: u32, _tex_id: u32) -> bool { false }
     fn terrain_region_submit(_pass_id: u8, _batch_bytes: [u8]) -> u32 { 0u32 }
     fn terrain_host_pass(_pass_id: u8) -> u32 { 0u32 }
-    fn camera_pose() -> CameraPose { camera_pose_empty() }
-    fn bone_palette_alloc(_count: u16) -> u64 { 0u64 }
-    fn bone_palette_free(_handle: u64) -> bool { false }
-    fn camera_impulse(_trauma: f32, _fov_kick: f32, _roll_kick_deg_s: f32, _hitstop_s: f32) -> bool { false }
-    fn material_create(_desc_16b: [u8], _vert_spv: [u8], _frag_spv: [u8]) -> u32 { 0u32 }
-    fn vfx_draw(_material_id: u32, _tex_id: u32, _verts_24b: [u8], _indices: [u32]) -> bool { false }
-    fn decal_draw(_material_id: u32, _decals_64b: [u8]) -> bool { false }
-    fn light_emit(_lights_32b: [u8]) -> bool { false }
-    fn light_draw(_lights: [Light]) {}
-    fn post_pass(_priority: i32, _blend: u8, _reads_depth: bool, _frag_spv: [u8], _push_bytes: [u8]) -> u32 { 0u32 }
-    fn lod_upsert(_desc: LodRegionDesc, _verts_16b: [u8]) -> u32 { LOD_DENIED }
-    fn lod_remove(_id: u64) -> bool { false }
-    fn lod_set_visible(_id: u64, _visible: bool, _fade: f32) -> bool { false }
-    fn lod_clear() -> bool { false }
-    fn memory_info() -> GpuMemoryInfo { gpu_memory_info_empty() }
-    fn set_far_plane(_far_blocks: f32) -> bool { false }
-    fn atmosphere_info() -> AtmosphereInfo { atmosphere_info_empty() }
-    fn set_fog_override(_ov: FogOverride) -> bool { false }
-    fn set_cloud_range(_chunks: u32) -> bool { false }
-    fn rendered_sections(_origin_cx: i32, _origin_cz: i32, _sx: u32, _sz: u32, mut _out: [u64]) -> RenderedSectionsMeta { rendered_sections_meta_empty() }
-    fn camera_state() -> CameraState { camera_state_empty() }
-    fn set_smooth_camera_override(_mode: u8) -> bool { false }
-    fn set_hand_hidden(_hidden: bool) -> bool { false }
-    fn set_block_outline_hidden(_hidden: bool) -> bool { false }
-    fn world_item_draw(_instances: [WorldItemInstance]) -> u32 { 0u32 }
-    fn world_text_draw(_cmds: [WorldTextCmd], _utf8_pool: [u8]) -> u32 { 0u32 }
-    fn entity_pose_offset(_entity: ai.EntityId, _part: u32, _rot_rad: [f32; 3], _pos_off: [f32; 3]) -> bool { false }
-    fn set_block_mimic(_dim: i32, _x: i32, _y: i32, _z: i32, _mimic_state_id: u32) -> bool { false }
-    fn set_block_materials(_dim: i32, _x: i32, _y: i32, _z: i32, _slots: [BlockMaterialSlot], _flags: u32) -> bool { false }
-    fn clear_block_mimics() -> bool { false }
+    ..
 }
 
 priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
@@ -1436,17 +1397,17 @@ priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
 test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
     let pal: [u8; 32] = v2t_demo_palette_atlas_rgba8()
 
-    // External mock Gpu layer without the 5 additive methods compiles and returns safe defaults.
-    provide { MinimalGpuV2Compat } {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Mock Gpu layer overriding the 5 texture/terrain ops returns safe defaults and forwards the rest.
+    provide { SimHost(s), MinimalGpuV2Compat } {
         assert Gpu.texture_upload_rgba8(8u32, 1u32, pal, TEX_FLAG_NEAREST) == 0u32
         assert !Gpu.mesh_set_texture(1u32, 1u32)
         assert Gpu.terrain_region_submit(0u8, pal) == 0u32
         assert Gpu.terrain_host_pass(0u8) == 0u32
         assert !Gpu.tex_destroy(1u32)
     }
-
-    let s = sim_new()
-    defer sim_close(move s)
 
     // Invalid upload dimensions and mismatched byte lengths are rejected cleanly.
     provide { SimHost(s) } {

@@ -1033,7 +1033,7 @@ priv struct V2tCountingCoreState {
 
 priv layer V2tCountingCore(
     st: std.sync.Shared<std.sync.Mutex<V2tCountingCoreState>>,
-): marrow.Core {
+): marrow.Core needs { marrow.Core } {
     fn tick() -> u64 { 1u64 }
     fn dt() -> f32 {
         std.sync.Shared.with_mutex<V2tCountingCoreState, ()>(st, |mut s: V2tCountingCoreState| {
@@ -1042,16 +1042,12 @@ priv layer V2tCountingCore(
         1.0f32 / 120.0f32
     }
     fn wall_time_ns() -> u64 { 0u64 }
-    fn mc_code() -> u32 { 12101u32 }
-    fn host_caps_mask() -> u64 { 1u64 }
-    fn log(_level: marrow.LogLevel, _msg: str) {}
     fn mod_meta(slot: u32) -> marrow.ModInfo {
         std.sync.Shared.with_mutex<V2tCountingCoreState, ()>(st, |mut s: V2tCountingCoreState| {
             s.mod_meta_calls += 1u32
         })
         marrow.ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
     }
-    fn rng_seed() -> u64 { 0u64 }
     fn cfg_get_str(key: str, default_val: str) -> str {
         std.sync.Shared.with_mutex<V2tCountingCoreState, str>(st, |mut s: V2tCountingCoreState| -> str {
             s.cfg_calls += 1u32
@@ -1087,19 +1083,7 @@ priv layer V2tCountingCore(
             s.handle = handle
         })
     }
-    fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
-    fn monotonic_ns() -> u64 { 0u64 }
-    fn command_text() -> str { "" }
-    fn cancel_event() {}
-    fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
-    fn suppress_vanilla_drops() {}
-    fn job_submit(_kind: u32, _priority: u8, _flags: u32, _input: [u8]) -> u64 { 0u64 }
-    fn job_cancel(_id: u64) -> bool { false }
-    fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
-    fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
-    fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
-    fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
-    fn event_hit() -> Option<marrow.EventHit> { .None }
+    ..
 }
 
 priv fn v2t_region_rect(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> Option<marrow.Rect> {
@@ -1131,12 +1115,12 @@ test "vitals_v2_config_cached_zero_cfg_reads_on_hud_2d" {
         pos_code: 0u8,
     })
     defer {
-        provide { marrow.Core = V2tCountingCore(cst) } { on_shutdown() }
+        provide { marrow.SimHost(sim), V2tCountingCore(cst) } { on_shutdown() }
         std.sync.Shared.release_mutex<V2tCountingCoreState>(move cst)
     }
 
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Core = V2tCountingCore(cst) } {
+        provide { V2tCountingCore(cst) } {
             on_init()
             let after_init_cfg: u32 = std.sync.Shared.with_mutex<V2tCountingCoreState, u32>(cst, |mut s: V2tCountingCoreState| -> u32 {
                 let c: u32 = s.cfg_calls

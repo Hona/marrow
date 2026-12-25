@@ -775,7 +775,7 @@ test "ember_forge_player_leave_and_world_save_preserve_or_defer_meta_id" {
             }
             _ => assert false,
         }
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_world_save()
         }
     }

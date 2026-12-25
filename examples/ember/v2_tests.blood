@@ -43,40 +43,10 @@ priv struct EmberForeignBox {
     pub tag: u64
 }
 
-priv layer EmberDropHandleCore: marrow.Core {
-    fn tick() -> u64 { 0u64 }
-    fn dt() -> f32 { 0.05f32 }
-    fn wall_time_ns() -> u64 { 0u64 }
-    fn mc_code() -> u32 { 12101u32 }
-    fn host_caps_mask() -> u64 { 0u64 }
-    fn log(_level: marrow.LogLevel, _msg: str) {}
-    fn mod_meta(_slot: u32) -> marrow.ModInfo {
-        marrow.ModInfo {
-            slot: 0u32
-            enabled: false
-            caps_mask: 0u64
-            hooks_mask: 0u64
-            traps: 0u32
-            last_us: 0u32
-        }
-    }
-    fn rng_seed() -> u64 { 0u64 }
-    fn cfg_get_str(_key: str, default_val: str) -> str { default_val.clone() }
+priv layer EmberDropHandleCore: marrow.Core needs { marrow.Core } {
     fn state_handle_get() -> u64 { 0u64 }
     fn state_handle_set(_handle: u64) {}
-    fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
-    fn monotonic_ns() -> u64 { 0u64 }
-    fn command_text() -> str { "" }
-    fn cancel_event() {}
-    fn combat_info() -> marrow.CombatEventInfo { marrow.combat_event_info_empty() }
-    fn suppress_vanilla_drops() {}
-    fn job_submit(_kind: u32, _priority: u8, _flags: u32, _input: [u8]) -> u64 { 0u64 }
-    fn job_cancel(_id: u64) -> bool { false }
-    fn job_poll(mut _out: [marrow.JobDone]) -> u32 { 0u32 }
-    fn job_take(_id: u64, mut _out: [u8]) -> i64 { -1i64 }
-    fn job_stats() -> marrow.JobStats { marrow.job_stats_empty() }
-    fn terrain_preview_config(_flags: u32, _replace_dims: [i32], _cfg: [u8]) -> bool { false }
-    fn event_hit() -> Option<marrow.EventHit> { .None }
+    ..
 }
 
 test "ember_v2_color_command_parser_and_save_persistence" {
@@ -763,11 +733,9 @@ test "ember_v2_core_state_handle_stability_foreign_safety_and_break" {
     }
 
     // Stub Core dropping state_handle_set falls back cleanly via try_box_into_inner.
-    provide { marrow.SimHost(sim) } {
-        provide { EmberDropHandleCore } {
-            assert !on_client_tick_v2()
-            assert marrow.Core.state_handle_get() == 0u64
-        }
+    provide { marrow.SimHost(sim), EmberDropHandleCore } {
+        assert !on_client_tick_v2()
+        assert marrow.Core.state_handle_get() == 0u64
     }
 }
 
@@ -3237,24 +3205,8 @@ priv struct V2tCloseGate {
 }
 
 priv layer V2tGatedCloseWorldWrite(
-    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     gate: std.sync.Shared<std.sync.Mutex<V2tCloseGate>>,
-): marrow.WorldWrite {
-    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
-    }
-    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
-    }
-    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
-    }
-    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
-    }
-    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
-    }
+): marrow.WorldWrite needs { marrow.WorldWrite } {
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
         let should_reject: bool = std.sync.Shared.with_mutex<V2tCloseGate, bool>(gate, |mut g: V2tCloseGate| -> bool {
             let idx: u64 = g.set_player_slot_calls
@@ -3266,10 +3218,7 @@ priv layer V2tGatedCloseWorldWrite(
         if should_reject {
             return false
         }
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
-    }
-    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+        marrow.WorldWrite.set_player_slot(player_id, slot, stack)
     }
     fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
         let (should_reject, should_transient, call_idx): (bool, bool, u32) = std.sync.Shared.with_mutex<V2tCloseGate, (bool, bool, u32)>(
@@ -3285,46 +3234,7 @@ priv layer V2tGatedCloseWorldWrite(
         if should_transient {
             return ai.EntityId.from_parts(if call_idx == 0u32 { 1u32 } else { call_idx }, 0x8000_0000u32)
         }
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
-    }
-    fn storage_transfer(
-        dim: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        face: u8,
-        key: resource.ResourceKey,
-        signed_delta: i64,
-        simulate: bool,
-    ) -> marrow.TransferResult {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate) }
-    }
-    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
-    }
-    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
-    }
-    fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, access: u8, capacity: i64) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
-    }
-    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
-    }
-    fn port_insert(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, rh: u64, mid: u32, amt: i64, sim_only: bool) -> i64 {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, rh, mid, amt, sim_only) }
-    }
-    fn port_extract(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, rh: u64, mid: u32, max_amt: i64, sim_only: bool) -> i64 {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, rh, mid, max_amt, sim_only) }
-    }
-    fn port_transfer(sd: i32, sx: i32, sy: i32, sz: i32, sf: u8, dd: i32, dx: i32, dy: i32, dz: i32, df: u8, dom: u64, rh: u64, mid: u32, max_amt: i64) -> i64 {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_transfer(sd, sx, sy, sz, sf, dd, dx, dy, dz, df, dom, rh, mid, max_amt) }
-    }
-    fn player_effect(pid: u64, eh: u64, dur: i32, amp: u8, amb: bool, show: bool) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.player_effect(pid, eh, dur, amp, amb, show) }
-    }
-    fn port_sync_state(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, rh: u64, mid: u32, amt: i64) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, rh, mid, amt) }
+        marrow.WorldWrite.drop_item(dim, pos, stack)
     }
     fn close_screen(_player_id: u32) -> bool {
         let should_reject: bool = std.sync.Shared.with_mutex<V2tCloseGate, bool>(gate, |mut g: V2tCloseGate| -> bool {
@@ -3334,54 +3244,9 @@ priv layer V2tGatedCloseWorldWrite(
         if should_reject {
             return false
         }
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.close_screen(0u32) }
+        marrow.WorldWrite.close_screen(0u32)
     }
-    fn set_damage_out(amount: f32) { provide { marrow.SimHost(s) } { marrow.WorldWrite.set_damage_out(amount) } }
-    fn chunk_force(dim: i32, cx: i32, cz: i32, force: bool) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.chunk_force(dim, cx, cz, force) } }
-    fn component_intern(meta_id: u32, payload: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.component_intern(meta_id, payload) } }
-    fn player_add_xp(player_id: u32, delta_points: i32) -> i32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_xp(player_id, delta_points) } }
-    fn player_teleport(player_id: u32, dim: i32, pos: marrow.Vec3d, yaw: f32, pitch: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_teleport(player_id, dim, pos, yaw, pitch) } }
-    fn player_set_move(player_id: u32, flags: u32, fly_speed: f32, walk_mult: f32, step_h: f32, vx: f32, vy: f32, vz: f32) -> bool {
-        provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_move(player_id, flags, fly_speed, walk_mult, step_h, vx, vy, vz) }
-    }
-    fn entity_despawn(id: ai.EntityId) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_despawn(id) } }
-    fn redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) { provide { marrow.SimHost(s) } { marrow.WorldWrite.redstone_set(dim, x, y, z, power) } }
-    fn entity_mount(rider: ai.EntityId, vehicle: ai.EntityId, seat: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_mount(rider, vehicle, seat) } }
-    fn entity_dismount(rider: ai.EntityId) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_dismount(rider) } }
-    fn entity_set_pose(entity: ai.EntityId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_pose(entity, x, y, z, yaw, pitch) } }
-    fn act(player_id: u32, a: marrow.Act) -> marrow.ActReply { provide { marrow.SimHost(s) } { marrow.WorldWrite.act(player_id, a) } }
-    fn entity_set_velocity(entity: ai.EntityId, vx: f32, vy: f32, vz: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_set_velocity(entity, vx, vy, vz) } }
-    fn player_add_exhaustion(player_id: u32, amount: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_exhaustion(player_id, amount) } }
-    fn player_set_food(player_id: u32, food: i32, saturation: f32, exhaustion: f32, mask: u8) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_food(player_id, food, saturation, exhaustion, mask) } }
-    fn player_heal(player_id: u32, amount: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_heal(player_id, amount) } }
-    fn player_set_health(player_id: u32, health: f32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_health(player_id, health) } }
-    fn player_clear_effects(player_id: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_clear_effects(player_id) } }
-    fn player_clear_fire(player_id: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_clear_fire(player_id) } }
-    fn damage_player_item(player_id: u32, slot: u16, amount: u32) -> marrow.ItemDamageResult { provide { marrow.SimHost(s) } { marrow.WorldWrite.damage_player_item(player_id, slot, amount) } }
-    fn player_swing(player_id: u32, hand: u8) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_swing(player_id, hand) } }
-    fn player_award_stat(player_id: u32, stat_type: u8, target_hash: u64, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_award_stat(player_id, stat_type, target_hash, amount) } }
-    fn send_player_message(player_id: u32, kind: u8, text: str) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.send_player_message(player_id, kind, text) } }
-    fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.grant_advancement(player_id, adv_id, criterion) } }
-    fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.component_merge(base_meta_id, overlay_mcp1) } }
-    fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_slot_container_extract(player_id, slot, item_hash, meta_id, max_count) } }
-    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.xp_orb_set(entity, value, count, age, mask) } }
-    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_take_entity(player_id, entity, amount) } }
-    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_xp_delay(player_id, ticks) } }
-    fn player_absorb_xp_batch(player_id: u32, buckets: [marrow.XpAbsorbBucket], direct_xp: u64) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_absorb_xp_batch(player_id, buckets, direct_xp) } }
-    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_data_set(entity, data) } }
-    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_xp_levels(player_id, delta_levels) } }
-    fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.spawn_xp_orb(dim, pos, amount) } }
-    fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.drop_block_loot(dim, x, y, z, state_id, player_id, tool_slot, subtract_item_hash, subtract_count, flags) } }
-    fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.place_block_as(player_id, dim, x, y, z, state_id, item_hash) } }
-    fn loot_info() -> Option<marrow.LootContextInfo> { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_info() } }
-    fn loot_stacks(mut out: [marrow.LootStack]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_stacks(mut out) } }
-    fn loot_edit(edit: marrow.LootEdit) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.loot_edit(edit) } }
-    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8) { provide { marrow.SimHost(s) } { marrow.WorldWrite.comparator_set(dim, x, y, z, level) } }
-    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: marrow.PublishedSlotSpec) -> marrow.PublishedSlotResult { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_publish_slot(dim, x, y, z, spec) } }
-    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_unpublish(dim, x, y, z, slot) } }
-    fn container_drain_deltas(mut out: [marrow.PublishedSlotDelta]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.container_drain_deltas(mut out) } }
-    fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> { provide { marrow.SimHost(s) } { marrow.WorldWrite.item_stack_click_context() } }
-    fn item_stack_click_set_result(self_item_hash: u64, self_meta_id: u32, self_count: u32, other_item_hash: u64, other_meta_id: u32, other_count: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.item_stack_click_set_result(self_item_hash, self_meta_id, self_count, other_item_hash, other_meta_id, other_count) } }
+    ..
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {
@@ -3913,7 +3778,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     marrow.sim_set_gui_screen(sim, true, 99u32)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.cursor_grabbed = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: bool = on_client_tick()
         }
     }
@@ -3934,7 +3799,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     marrow.sim_set_gui_screen(sim, true, 0u32)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.cursor_grabbed = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: bool = on_client_tick()
         }
     }
@@ -3992,7 +3857,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.cursor_grabbed = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
             assert on_world_load()
             assert !live_state_snapshot().forge_screen_open
@@ -4009,7 +3874,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
 
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_close = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: bool = on_client_tick()
             let _ = on_server_tick()
         }
@@ -4027,7 +3892,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.cursor_grabbed = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
             assert on_world_load()
         }
@@ -4036,7 +3901,7 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.cursor_grabbed = false })
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_close = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: bool = on_client_tick()
         }
     }
@@ -4480,7 +4345,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
         g.drop_calls = 0u64
     })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             on_shutdown()
         }
         assert marrow.Core.state_handle_get() != 0u64
@@ -4488,7 +4353,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
     assert v2t_count_dropped_item(sim, ing_bits) == 0i64
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             on_shutdown()
         }
         assert marrow.Core.state_handle_get() == 0u64
@@ -4563,7 +4428,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
     }
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
             // Repeated open by B still keeps the undropped stack under owner 1.
             assert on_block_interact()
@@ -4587,7 +4452,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
     // Once drop_item accepts again, on_server_tick flushes the 3 ore once and never duplicates them on reopen.
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: u64 = on_server_tick()
         }
     }
@@ -4612,13 +4477,13 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = true })
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
         }
     }
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
         }
         match ehk_try_claim_existing() {
@@ -4667,7 +4532,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
     }
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert !on_block_interact()
         }
         match ehk_try_claim_existing() {
@@ -4923,38 +4788,13 @@ priv struct V2tTexGate {
 }
 
 priv layer V2tCountingGpu(
-    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     gate: std.sync.Shared<std.sync.Mutex<V2tTexGate>>,
-): marrow.Gpu {
-    fn mesh_register(asset_hash: u64) -> u32 {
-        provide { marrow.SimHost(s) } { marrow.Gpu.mesh_register(asset_hash) }
-    }
-    fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
-        provide { marrow.SimHost(s) } { marrow.Gpu.mesh_draw_instanced(mesh_id, instances) }
-    }
-    fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.bones_upload(first_bone, mats_3x4) }
-    }
-    fn particles_draw(blend: u8, instances_32b: [u8]) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.particles_draw(blend, instances_32b) }
-    }
-    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
-        provide { marrow.SimHost(s) } { marrow.Gpu.set_camera(active, x, y, z, yaw, pitch) }
-    }
-    fn set_fov(scale: f32) {
-        provide { marrow.SimHost(s) } { marrow.Gpu.set_fov(scale) }
-    }
+): marrow.Gpu needs { marrow.Gpu } {
     fn tex_destroy(tex_id: u32) -> bool {
         std.sync.Shared.with_mutex<V2tTexGate, ()>(gate, |mut g: V2tTexGate| {
             g.delete_calls += 1u32
         })
-        provide { marrow.SimHost(s) } { marrow.Gpu.tex_destroy(tex_id) }
-    }
-    fn line_draw(segments: [marrow.BeamSegment], additive: bool) {
-        provide { marrow.SimHost(s) } { marrow.Gpu.line_draw(segments, additive) }
-    }
-    fn beam_draw(segments: [marrow.BeamSegment], additive: bool) {
-        provide { marrow.SimHost(s) } { marrow.Gpu.beam_draw(segments, additive) }
+        marrow.Gpu.tex_destroy(tex_id)
     }
     fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32 {
         let reject: bool = std.sync.Shared.with_mutex<V2tTexGate, bool>(gate, |mut g: V2tTexGate| -> bool {
@@ -4963,10 +4803,7 @@ priv layer V2tCountingGpu(
         if reject {
             return 0u32
         }
-        provide { marrow.SimHost(s) } { marrow.Gpu.mesh_upload_v32(asset_hash, verts_32b, indices, flags) }
-    }
-    fn mesh_unregister(mesh_id: u32) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.mesh_unregister(mesh_id) }
+        marrow.Gpu.mesh_upload_v32(asset_hash, verts_32b, indices, flags)
     }
     fn texture_upload_rgba8(width: u32, height: u32, rgba: [u8], flags: u32) -> u32 {
         let reject: bool = std.sync.Shared.with_mutex<V2tTexGate, bool>(gate, |mut g: V2tTexGate| -> bool {
@@ -4979,58 +4816,15 @@ priv layer V2tCountingGpu(
         if reject {
             return 0u32
         }
-        provide { marrow.SimHost(s) } { marrow.Gpu.texture_upload_rgba8(width, height, rgba, flags) }
+        marrow.Gpu.texture_upload_rgba8(width, height, rgba, flags)
     }
     fn mesh_set_texture(mesh_id: u32, tex_id: u32) -> bool {
         std.sync.Shared.with_mutex<V2tTexGate, ()>(gate, |mut g: V2tTexGate| {
             g.bind_calls += 1u32
         })
-        provide { marrow.SimHost(s) } { marrow.Gpu.mesh_set_texture(mesh_id, tex_id) }
+        marrow.Gpu.mesh_set_texture(mesh_id, tex_id)
     }
-    fn terrain_region_submit(pass_id: u8, batch_bytes: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.terrain_region_submit(pass_id, batch_bytes) } }
-    fn terrain_host_pass(pass_id: u8) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.terrain_host_pass(pass_id) } }
-    fn camera_pose() -> marrow.CameraPose { provide { marrow.SimHost(s) } { marrow.Gpu.camera_pose() } }
-    fn bone_palette_alloc(count: u16) -> u64 { provide { marrow.SimHost(s) } { marrow.Gpu.bone_palette_alloc(count) } }
-    fn bone_palette_free(handle: u64) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.bone_palette_free(handle) } }
-    fn camera_impulse(trauma: f32, fov_kick: f32, roll_kick_deg_s: f32, hitstop_s: f32) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.camera_impulse(trauma, fov_kick, roll_kick_deg_s, hitstop_s) }
-    }
-    fn material_create(desc_16b: [u8], vert_spv: [u8], frag_spv: [u8]) -> u32 {
-        provide { marrow.SimHost(s) } { marrow.Gpu.material_create(desc_16b, vert_spv, frag_spv) }
-    }
-    fn vfx_draw(material_id: u32, tex_id: u32, verts_24b: [u8], indices: [u32]) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.vfx_draw(material_id, tex_id, verts_24b, indices) }
-    }
-    fn decal_draw(material_id: u32, decals_64b: [u8]) -> bool {
-        provide { marrow.SimHost(s) } { marrow.Gpu.decal_draw(material_id, decals_64b) }
-    }
-    fn light_emit(lights_32b: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.light_emit(lights_32b) } }
-    fn light_draw(lights: [marrow.Light]) { provide { marrow.SimHost(s) } { marrow.Gpu.light_draw(lights) } }
-    fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
-        provide { marrow.SimHost(s) } { marrow.Gpu.post_pass(priority, blend, reads_depth, frag_spv, push_bytes) }
-    }
-    fn lod_upsert(desc: marrow.LodRegionDesc, verts_16b: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.lod_upsert(desc, verts_16b) } }
-    fn lod_remove(id: u64) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_remove(id) } }
-    fn lod_set_visible(id: u64, visible: bool, fade: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_set_visible(id, visible, fade) } }
-    fn lod_clear() -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.lod_clear() } }
-    fn memory_info() -> marrow.GpuMemoryInfo { provide { marrow.SimHost(s) } { marrow.Gpu.memory_info() } }
-    fn set_far_plane(far_blocks: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_far_plane(far_blocks) } }
-    fn atmosphere_info() -> marrow.AtmosphereInfo { provide { marrow.SimHost(s) } { marrow.Gpu.atmosphere_info() } }
-    fn set_fog_override(ov: marrow.FogOverride) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_fog_override(ov) } }
-    fn set_cloud_range(chunks: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_cloud_range(chunks) } }
-    fn rendered_sections(origin_cx: i32, origin_cz: i32, sx: u32, sz: u32, mut out: [u64]) -> marrow.RenderedSectionsMeta {
-        provide { marrow.SimHost(s) } { marrow.Gpu.rendered_sections(origin_cx, origin_cz, sx, sz, mut out) }
-    }
-    fn camera_state() -> marrow.CameraState { provide { marrow.SimHost(s) } { marrow.Gpu.camera_state() } }
-    fn set_smooth_camera_override(mode: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_smooth_camera_override(mode) } }
-    fn set_hand_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_hand_hidden(hidden) } }
-    fn set_block_outline_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_outline_hidden(hidden) } }
-    fn world_item_draw(instances: [marrow.WorldItemInstance]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_item_draw(instances) } }
-    fn world_text_draw(cmds: [marrow.WorldTextCmd], utf8_pool: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_text_draw(cmds, utf8_pool) } }
-    fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.entity_pose_offset(entity, part, rot_rad, pos_off) } }
-    fn set_block_mimic(dim: i32, x: i32, y: i32, z: i32, mimic_state_id: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_mimic(dim, x, y, z, mimic_state_id) } }
-    fn set_block_materials(dim: i32, x: i32, y: i32, z: i32, slots: [marrow.BlockMaterialSlot], flags: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_materials(dim, x, y, z, slots, flags) } }
-    fn clear_block_mimics() -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.clear_block_mimics() } }
+    ..
 }
 
 @budget(max_heap_allocs: 0)
@@ -5103,7 +4897,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
 
     // Lazy upload: on_init leaves the palette texture unset.
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             on_init()
         }
         assert v2t_read_box_palette_tex() == 0u32
@@ -5114,7 +4908,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
 
     // First render uploads forge + pedestal and uploads the 8x1 palette atlas once (flags 0).
     let (forge_mid, ped_mid, tex_id): (u32, u32, u32) = provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 0u32
         }
         let snap: EmberLiveSnapshot = live_state_snapshot()
@@ -5149,7 +4943,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
         match ehk_try_claim_existing() {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
-                let cached: u32 = provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+                let cached: u32 = provide { V2tCountingGpu(gate) } {
                     v2t_budget_ensure_palette_tex(mut box_val)
                 }
                 assert cached == tex_id
@@ -5166,7 +4960,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
         let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
     })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 1u32
         }
     }
@@ -5183,7 +4977,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
         let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "wisp")
     })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 1u32
         }
     }
@@ -5209,7 +5003,7 @@ test "ember_v2_palette_atlas_upload_bind_world_load_and_shutdown" {
 
     // on_shutdown deletes the palette texture once; a repeat shutdown is a no-op.
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             on_shutdown()
             on_shutdown()
         }
@@ -5240,7 +5034,7 @@ test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
     // When texture_upload_rgba8 returns 0, meshes stay valid and unbound with palette_tex_id == 0.
     let (forge_mid, ped_mid): (u32, u32) = provide { marrow.SimHost(sim) } {
         on_init()
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 0u32
             assert v2t_budget_on_world_render_idle() == 0u32
         }
@@ -5264,7 +5058,7 @@ test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
         let _ = st.config.insert(EMBER_SCENE_CFG_KEY.clone(), "relic")
     })
     let tex_id: u32 = provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 1u32
         }
         v2t_read_box_palette_tex()
@@ -5281,7 +5075,7 @@ test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
     assert up1 == 3u32 && bn1 == 3u32 && dl1 == 0u32
 
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             on_shutdown()
         }
     }
@@ -5294,7 +5088,7 @@ test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
     defer std.sync.Shared.release_mutex(move gate_zero)
     provide { marrow.SimHost(sim) } {
         on_init()
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate_zero) } {
+        provide { V2tCountingGpu(gate_zero) } {
             assert on_world_render_instanced() == 1u32
             assert v2t_read_box_palette_tex() == 0u32
             on_shutdown()
@@ -5308,7 +5102,7 @@ test "ember_v2_palette_atlas_zero_upload_retry_and_safe_shutdown" {
     defer std.sync.Shared.release_mutex(move gate_nomesh)
     provide { marrow.SimHost(sim) } {
         on_init()
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate_nomesh) } {
+        provide { V2tCountingGpu(gate_nomesh) } {
             assert on_world_render_instanced() == 0u32
             on_shutdown()
         }
@@ -5620,13 +5414,13 @@ test "ember_v2_break_relocate_and_shutdown_preserve_fuel_coal" {
     }
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = true })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
         assert marrow.Core.state_handle_get() != 0u64
     }
     assert v2t_count_dropped_item(sim, coal_drop_bits) == 0i64
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
         assert marrow.Core.state_handle_get() == 0u64
     }
     assert v2t_count_dropped_item(sim, coal_drop_bits) == 2i64
@@ -5643,7 +5437,7 @@ test "ember_v2_break_relocate_and_shutdown_preserve_fuel_coal" {
     v2t_fill_pending_distinct(mut ds, stone_hash, EHK_PENDING_RETURNS_MAX)
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = true })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert !open_ember_forge_screen(mut ds, df, 2u32, 0i32, 9i32, 64i32, 9i32)
         }
     }
@@ -5721,14 +5515,14 @@ test "ember_v2_explicit_slot_drop_queues_reserves_and_flushes_once" {
     }
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert on_block_interact()
         }
     }
     assert v2t_count_dropped_item(sim, ing_bits) == 0i64
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: u64 = on_server_tick()
             let _: u64 = on_server_tick()
         }
@@ -5898,7 +5692,7 @@ test "ember_v2_overflow_drop_preserves_metadata_and_retains_unconvertible" {
         }
         marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
         provide { marrow.SimHost(sim) } {
-            provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            provide { V2tGatedCloseWorldWrite(gate) } {
                 assert on_block_interact()
                 let _: u64 = on_server_tick()
             }
@@ -6039,7 +5833,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
             }
             _ => assert false,
         }
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim1, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
     }
     let (tr_calls, tr_dirty): (u64, bool) = (
         std.sync.Shared.with_mutex<V2tCloseGate, u64>(gate, |mut g: V2tCloseGate| -> u64 { g.drop_calls }),
@@ -6064,7 +5858,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
     provide { marrow.SimHost(sim2) } { assert on_block_place() }
     marrow.sim_set_event_context(sim2, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim2) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } { assert on_block_interact() }
+        provide { V2tGatedCloseWorldWrite(gate) } { assert on_block_interact() }
         match ehk_try_claim_existing() {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
@@ -6077,7 +5871,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
     }
     marrow.sim_set_event_context(sim2, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim2) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } { assert on_block_interact() }
+        provide { V2tGatedCloseWorldWrite(gate) } { assert on_block_interact() }
         match ehk_try_claim_existing() {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
@@ -6150,7 +5944,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
             }
             _ => assert false,
         }
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim4, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
     }
     assert v2t_copy_save_blob(sim4, sim5, EMBER_PENDING_RETURNS_SAVE_KEY)
     provide { marrow.SimHost(sim5) } {
@@ -6202,7 +5996,7 @@ test "ember_v2_palette_atlas_recovers_in_unchanged_scene_after_cooldown" {
     marrow.sim_set_event_context(sim, ev_ped)
     let (forge_mid, ped_mid): (u32, u32) = provide { marrow.SimHost(sim) } {
         assert on_block_place()
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 1u32
         }
         assert v2t_read_box_palette_tex() == 0u32
@@ -6223,7 +6017,7 @@ test "ember_v2_palette_atlas_recovers_in_unchanged_scene_after_cooldown" {
     while fi < EHK_PALETTE_RETRY_INTERVAL {
         marrow.sim_advance_frame(sim)
         provide { marrow.SimHost(sim) } {
-            provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+            provide { V2tCountingGpu(gate) } {
                 assert on_world_render_instanced() == 1u32
             }
         }
@@ -6235,7 +6029,7 @@ test "ember_v2_palette_atlas_recovers_in_unchanged_scene_after_cooldown" {
     // The frame after cooldown expires retries once and backfills relic, forge, and pedestal meshes.
     marrow.sim_advance_frame(sim)
     let tex_id: u32 = provide { marrow.SimHost(sim) } {
-        provide { marrow.Gpu = V2tCountingGpu(sim, gate) } {
+        provide { V2tCountingGpu(gate) } {
             assert on_world_render_instanced() == 1u32
             assert on_world_render_instanced() == 1u32
         }
@@ -6386,9 +6180,8 @@ priv struct V2tSaveGate {
 }
 
 priv layer V2tGatedSave(
-    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     gate: std.sync.Shared<std.sync.Mutex<V2tSaveGate>>,
-): marrow.Save {
+): marrow.Save needs { marrow.Save } {
     fn save_blob(key: u64, data: [u8]) -> bool {
         let should_reject: bool = std.sync.Shared.with_mutex<V2tSaveGate, bool>(gate, |mut g: V2tSaveGate| -> bool {
             g.save_calls += 1u64
@@ -6397,20 +6190,9 @@ priv layer V2tGatedSave(
         if should_reject {
             return false
         }
-        provide { marrow.SimHost(sim) } { marrow.Save.save_blob(key, data) }
+        marrow.Save.save_blob(key, data)
     }
-    fn load_blob(key: u64, mut out: [u8]) -> i64 {
-        provide { marrow.SimHost(sim) } { marrow.Save.load_blob(key, mut out) }
-    }
-    fn mark_dirty() {
-        provide { marrow.SimHost(sim) } { marrow.Save.mark_dirty() }
-    }
-    fn cfg_get(key: str, fallback: str) -> str {
-        provide { marrow.SimHost(sim) } { marrow.Save.cfg_get(key, fallback) }
-    }
-    fn cfg_set(key: str, val: str) {
-        provide { marrow.SimHost(sim) } { marrow.Save.cfg_set(key, val) }
-    }
+    ..
 }
 
 test "ember_v2_inspector_sync_out_of_range_and_default" {
@@ -6603,7 +6385,7 @@ test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
             }
             _ => assert false,
         }
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim1, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
     }
     let disk_a0: Option<Vec<u8>> = v2t_take_save_blob(sim1, EMBER_PENDING_RETURNS_SAVE_KEY)
     assert disk_a0.is_some()
@@ -6618,7 +6400,7 @@ test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
         assert on_world_load()
         assert on_world_load()
         // Failed drops leave the blob intact without dirtying the save store.
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _: u64 = on_server_tick()
         }
         match ehk_try_claim_existing() {
@@ -6753,7 +6535,7 @@ test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
             }
             _ => assert false,
         }
-        provide { marrow.Save = V2tGatedSave(sim2, sgate) } {
+        provide { V2tGatedSave(sgate) } {
             match ehk_try_claim_existing() {
                 .Ready { handle, persisted, slot } => {
                     let box_val: EmberLiveBox = move slot
@@ -6864,7 +6646,7 @@ test "ember_v2_pending_returns_defer_persisted_nonzero_meta_id_across_restart" {
             }
             _ => assert false,
         }
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim1, gate) } { on_shutdown() }
+        provide { V2tGatedCloseWorldWrite(gate) } { on_shutdown() }
     }
     assert v2t_copy_save_blob(sim1, sim2, EMBER_PENDING_RETURNS_SAVE_KEY)
 
@@ -6917,7 +6699,7 @@ test "ember_v2_pending_returns_defer_persisted_nonzero_meta_id_across_restart" {
     }
     marrow.sim_set_event_context(sim2, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim2) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } { assert on_block_interact() }
+        provide { V2tGatedCloseWorldWrite(gate) } { assert on_block_interact() }
         match ehk_try_claim_existing() {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
@@ -7331,7 +7113,7 @@ test "ember_v2_live_player_inventory_sync_smelt_toast_and_rollback" {
     marrow.sim_set_slot_action(sim2, "ember.forge.slot_input", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim2) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -7369,7 +7151,7 @@ test "ember_v2_live_player_inventory_sync_smelt_toast_and_rollback" {
     marrow.sim_set_slot_action(sim2, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim2) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_server_tick()
         }
         assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 8i64
@@ -7408,7 +7190,7 @@ test "ember_v2_live_player_inventory_sync_smelt_toast_and_rollback" {
     marrow.sim_set_slot_action(sim2, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim2) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim2, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -7480,7 +7262,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
         g.save_calls = 0u64
     })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Save = V2tGatedSave(sim, sgate) } {
+        provide { V2tGatedSave(sgate) } {
             let _ = on_server_tick()
             match ehk_try_claim_existing() {
                 .Ready { handle, persisted, slot } => {
@@ -7559,7 +7341,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
     provide { marrow.SimHost(sim) } { assert on_world_load() }
     std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| { g.reject_save = true })
     provide { marrow.SimHost(sim) } {
-        provide { marrow.Save = V2tGatedSave(sim, sgate) } {
+        provide { V2tGatedSave(sgate) } {
             let _ = on_server_tick()
             assert v2t_count_dropped_item(sim, ing_bits) == 3i64
             v2t_clear_dropped(sim)
@@ -8091,7 +7873,7 @@ test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
     marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -8128,7 +7910,7 @@ test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
     marrow.sim_set_slot_action(sim, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -8208,7 +7990,7 @@ test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
     marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -8231,7 +8013,7 @@ test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
     marrow.sim_set_slot_action(sim, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             let _ = on_client_tick()
             v2t_flush_server_inv_and_close()
         }
@@ -8336,7 +8118,7 @@ test "ember_v2_same_world_reload_preserves_flushed_debit_before_save" {
     marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        provide { marrow.Save = V2tGatedSave(sim, sgate) } {
+        provide { V2tGatedSave(sgate) } {
             assert on_world_load()
         }
         match ehk_try_claim_existing() {
@@ -8578,7 +8360,7 @@ test "ember_v2_escape_short_tap_closes_forge_and_guards_hold_release" {
     }
     marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert !on_client_tick()
             let _ = on_server_tick()
             assert !live_state_snapshot().forge_screen_open
@@ -8591,7 +8373,7 @@ test "ember_v2_escape_short_tap_closes_forge_and_guards_hold_release" {
     marrow.sim_advance_frame(sim)
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate) { mut g => g.reject_close = false }
     provide { marrow.SimHost(sim) } {
-        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+        provide { V2tGatedCloseWorldWrite(gate) } {
             assert !on_client_tick()
             let _ = on_server_tick()
         }
