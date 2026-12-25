@@ -79,7 +79,7 @@ priv struct StagedRecipeCheck {
     pub is_target: bool
 }
 
-/// One staged tag file awaiting validation against the merged `MCNT` registry table.
+/// One staged tag file awaiting validation against the merged `MCNT` table or staged data-driven registry JSONs.
 priv struct StagedTagCheck {
     /// Canonical pack-relative path (`data/<ns>/tags/<rest>.json`).
     pub path: str
@@ -181,34 +181,178 @@ priv fn fuse_is_tag_pack_path(pack_path: str) -> bool {
     std.bytes.starts_with(tail, "tags/") && tail.len() > 5u64
 }
 
-/// Returns `true` when `pack_path` is a tag for a data-driven registry that has no
-/// `MCNT` table (such as Minecraft 26.4.1 `data/<ns>/tags/villager_trade/**/*.json`),
-/// so JSON structure is still checked without emitting false missing-`MCNT` warnings.
-priv fn fuse_tag_has_no_mcnt_table(pack_path: str) -> bool {
+/// Returns `true` when `reg` (with trailing `/`) is one of Minecraft `26.4.1`'s
+/// `RegistryDataLoader` directories, matching `VirtualPackV2.REGISTRY_DATA_DIRS_264`.
+priv fn fuse_is_data_registry_dir_264(reg: [u8]) -> bool {
+    if std.bytes.starts_with(reg, "worldgen/") {
+        let sub: [u8] = reg[9u64..reg.len()]
+        return std.bytes.eq(sub, "biome/")
+            || std.bytes.eq(sub, "block_state_provider/")
+            || std.bytes.eq(sub, "carver/")
+            || std.bytes.eq(sub, "density_function/")
+            || std.bytes.eq(sub, "feature/")
+            || std.bytes.eq(sub, "flat_level_generator_preset/")
+            || std.bytes.eq(sub, "material_condition/")
+            || std.bytes.eq(sub, "material_rule/")
+            || std.bytes.eq(sub, "multi_noise_biome_source_parameter_list/")
+            || std.bytes.eq(sub, "noise/")
+            || std.bytes.eq(sub, "noise_settings/")
+            || std.bytes.eq(sub, "placed_feature/")
+            || std.bytes.eq(sub, "processor_list/")
+            || std.bytes.eq(sub, "structure/")
+            || std.bytes.eq(sub, "structure_set/")
+            || std.bytes.eq(sub, "template_pool/")
+            || std.bytes.eq(sub, "world_preset/")
+    }
+    std.bytes.eq(reg, "banner_pattern/")
+        || std.bytes.eq(reg, "block_sound_set/")
+        || std.bytes.eq(reg, "block_transformer/")
+        || std.bytes.eq(reg, "cat_sound_variant/")
+        || std.bytes.eq(reg, "cat_variant/")
+        || std.bytes.eq(reg, "chat_type/")
+        || std.bytes.eq(reg, "chicken_sound_variant/")
+        || std.bytes.eq(reg, "chicken_variant/")
+        || std.bytes.eq(reg, "context_float_provider/")
+        || std.bytes.eq(reg, "context_int_provider/")
+        || std.bytes.eq(reg, "cow_sound_variant/")
+        || std.bytes.eq(reg, "cow_variant/")
+        || std.bytes.eq(reg, "damage_type/")
+        || std.bytes.eq(reg, "decorated_pot_pattern/")
+        || std.bytes.eq(reg, "dialog/")
+        || std.bytes.eq(reg, "dimension/")
+        || std.bytes.eq(reg, "dimension_type/")
+        || std.bytes.eq(reg, "dispense_behavior/")
+        || std.bytes.eq(reg, "enchantment/")
+        || std.bytes.eq(reg, "enchantment_provider/")
+        || std.bytes.eq(reg, "frog_variant/")
+        || std.bytes.eq(reg, "instrument/")
+        || std.bytes.eq(reg, "item_modifier/")
+        || std.bytes.eq(reg, "jukebox_song/")
+        || std.bytes.eq(reg, "painting_variant/")
+        || std.bytes.eq(reg, "pig_sound_variant/")
+        || std.bytes.eq(reg, "pig_variant/")
+        || std.bytes.eq(reg, "predicate/")
+        || std.bytes.eq(reg, "slot_source/")
+        || std.bytes.eq(reg, "sulfur_cube_archetype/")
+        || std.bytes.eq(reg, "test_environment/")
+        || std.bytes.eq(reg, "test_instance/")
+        || std.bytes.eq(reg, "timeline/")
+        || std.bytes.eq(reg, "trade_set/")
+        || std.bytes.eq(reg, "trial_spawner/")
+        || std.bytes.eq(reg, "trim_material/")
+        || std.bytes.eq(reg, "trim_pattern/")
+        || std.bytes.eq(reg, "villager_trade/")
+        || std.bytes.eq(reg, "wolf_sound_variant/")
+        || std.bytes.eq(reg, "wolf_variant/")
+        || std.bytes.eq(reg, "world_clock/")
+        || std.bytes.eq(reg, "zombie_nautilus_variant/")
+}
+
+/// Returns the data-driven registry directory prefix (with trailing `/`, such as
+/// `"worldgen/biome/"` or `"damage_type/"`) when `pack_path` is a tag JSON for a
+/// Minecraft `26.4.1` `RegistryDataLoader` registry.
+priv fn fuse_tag_data_registry_dir(pack_path: str) -> Option<str> {
     if !pack_path.starts_with("data/") || !pack_path.ends_with(".json") {
-        return false
+        return .None
     }
     let n: u64 = pack_path.len()
     let sep: u64 = 5u64
     while sep < n && pack_path.byte(sep) != '/' {
         sep += 1u64
     }
-    if sep <= 5u64 || sep + 1u64 >= n - 5u64 {
+    let end: u64 = n - 5u64
+    if sep <= 5u64 || sep + 1u64 >= end {
+        return .None
+    }
+    let raw: [u8] = pack_path
+    let tail: [u8] = raw[(sep + 1u64)..end]
+    if !std.bytes.starts_with(tail, "tags/") || tail.len() <= 5u64 {
+        return .None
+    }
+    let sub: [u8] = tail[5u64..tail.len()]
+    let s1: u64 = 0u64
+    while s1 < sub.len() && sub[s1] != '/' {
+        s1 += 1u64
+    }
+    if s1 == 0u64 || s1 + 1u64 >= sub.len() {
+        return .None
+    }
+    let reg_end: u64 = if std.bytes.eq(sub[0u64..s1], "worldgen") {
+        let s2: u64 = s1 + 1u64
+        while s2 < sub.len() && sub[s2] != '/' {
+            s2 += 1u64
+        }
+        if s2 == s1 + 1u64 || s2 + 1u64 >= sub.len() {
+            return .None
+        }
+        s2 + 1u64
+    } else {
+        s1 + 1u64
+    }
+    let reg: [u8] = sub[0u64..reg_end]
+    if !fuse_is_data_registry_dir_264(reg) {
+        return .None
+    }
+    let abs_start: u64 = sep + 6u64
+    .Some(pack_path[abs_start..(abs_start + reg_end)].clone())
+}
+
+priv fn fuse_is_valid_id_path(path: [u8]) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
         return false
     }
-    let tail: [u8] = pack_path[(sep + 1u64)..(n - 5u64)]
-    (std.bytes.starts_with(tail, "tags/villager_trade/") && tail.len() > 20u64)
-        || (std.bytes.starts_with(tail, "tags/damage_type/") && tail.len() > 17u64)
-        || (std.bytes.starts_with(tail, "tags/enchantment/") && tail.len() > 17u64)
-        || (std.bytes.starts_with(tail, "tags/banner_pattern/") && tail.len() > 20u64)
-        || (std.bytes.starts_with(tail, "tags/painting_variant/") && tail.len() > 22u64)
-        || (std.bytes.starts_with(tail, "tags/instrument/") && tail.len() > 16u64)
-        || (std.bytes.starts_with(tail, "tags/jukebox_song/") && tail.len() > 18u64)
-        || (std.bytes.starts_with(tail, "tags/trim_material/") && tail.len() > 19u64)
-        || (std.bytes.starts_with(tail, "tags/trim_pattern/") && tail.len() > 18u64)
-        || (std.bytes.starts_with(tail, "tags/worldgen/") && tail.len() > 14u64)
-        || (std.bytes.starts_with(tail, "tags/dialog/") && tail.len() > 12u64)
-        || (std.bytes.starts_with(tail, "tags/timeline/") && tail.len() > 14u64)
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || path[i] == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && path[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && path[seg_start] == '.' && path[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        } else if !fuse_is_ns_char(path[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Maps a `ns:path` identifier and a data-driven registry directory (with trailing `/`)
+/// to its canonical VFS path `data/<ns>/<reg_dir><path>.json`, or `.None` if `id` is invalid.
+priv fn fuse_data_registry_vfs_path(reg_dir: str, id: str) -> Option<str> {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    let colon: u64 = 0u64
+    while colon < n && raw[colon] != ':' {
+        if !fuse_is_ns_char(raw[colon]) {
+            return .None
+        }
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return .None
+    }
+    let ns: [u8] = raw[0u64..colon]
+    let rel: [u8] = raw[(colon + 1u64)..n]
+    if !fuse_is_valid_id_path(rel) {
+        return .None
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11u64 + ns.len() + reg_dir.len() + rel.len())
+    b.push_str("data/")
+    b.push_bytes(ns)
+    b.push_byte('/')
+    b.push_str(reg_dir)
+    b.push_bytes(rel)
+    b.push_str(".json")
+    .Some(bytes_to_str_lossy(b))
 }
 
 /// Returns `true` strictly for `assets/<ns>/lang/<locale>.json` (excluding nested paths and
@@ -621,14 +765,39 @@ priv fn fuse_collect_mcnt_ids(mcnt_bytes: [u8]) -> Map<str, bool> {
     out
 }
 
-/// Validates one `data/<ns>/tags/<path>.json` payload. When `check_mcnt` is `true`,
+/// Collects `ns:id` identifiers from `MCNT` `TBL_ENCHANTMENT`, which `VirtualPackV2`
+/// synthesizes into `data/<ns>/enchantment/<path>.json` at runtime.
+priv fn fuse_collect_mcnt_enchantment_ids(mcnt_bytes: [u8]) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new<str, bool>()
+    if mcnt_bytes.len() == 0u64 {
+        return out
+    }
+    let .Ok { value: view } = content.ContentPackView.open(mcnt_bytes) else {
+        return out
+    }
+    let i: u32 = 0u32
+    let n_enc: u32 = content.ContentPackView.count(view, content.TBL_ENCHANTMENT)
+    while i < n_enc {
+        if content.enchantment_at(mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut out)
+        }
+        i += 1u32
+    }
+    out
+}
+
+/// Validates one `data/<ns>/tags/<path>.json` payload. When `check_entries` is `true`,
 /// warns on every required (non-`required: false`) non-`minecraft:` non-`#` entry
-/// whose ID is absent from `known_ids`.
+/// whose backing `data/<ns>/<registry>/<path>.json` is absent from `seen_vfs` (for
+/// Minecraft `26.4.1` data-driven registries, also accepting `mcnt_enchantments` for
+/// `enchantment/`), or whose ID is absent from `known_ids` for `MCNT`-backed registries.
 priv fn fuse_validate_tag_json(
     pack_path: str,
     raw: [u8],
     known_ids: Map<str, bool>,
-    check_mcnt: bool,
+    mcnt_enchantments: Map<str, bool>,
+    seen_vfs: Map<u64, bool>,
+    check_entries: bool,
     mut warnings: Vec<str>,
 ) {
     let body: [u8] = fuse_strip_bom_bytes(raw)
@@ -649,7 +818,7 @@ priv fn fuse_validate_tag_json(
         warnings.push("${pack_path}: invalid tag JSON (expected a JSON object)")
         return
     }
-    if !check_mcnt {
+    if !check_entries {
         return
     }
     let .Some(vals) = root.get("values") else {
@@ -659,9 +828,9 @@ priv fn fuse_validate_tag_json(
         warnings.push("${pack_path}: 'values' must be a JSON array")
         return
     }
-    if fuse_tag_has_no_mcnt_table(pack_path) {
-        return
-    }
+    let data_reg: str = fuse_tag_data_registry_dir(pack_path) ?? ""
+    let is_data_reg: bool = data_reg.len() > 0u64
+    let is_ench_reg: bool = is_data_reg && data_reg == "enchantment/"
     let n: u64 = vals.len()
     let i: u64 = 0u64
     while i < n {
@@ -685,7 +854,21 @@ priv fn fuse_validate_tag_json(
                 }
             }
             if required && id.len() > 0u64 && !id.starts_with("#") && fuse_is_non_minecraft_id(id) {
-                if !known_ids.contains(id) {
+                if is_data_reg {
+                    if !(is_ench_reg && mcnt_enchantments.contains(id)) {
+                        if fuse_data_registry_vfs_path(data_reg, id) is .Some(vfs_path) {
+                            if !seen_vfs.contains(std.hash.xxh64(vfs_path, 0u64)) {
+                                if is_ench_reg {
+                                    warnings.push("${pack_path}: required tag entry '${id}' has no '${vfs_path}' (or MCNT enchantment) in this pack; use {\"id\": \"${id}\", \"required\": false} if optional")
+                                } else {
+                                    warnings.push("${pack_path}: required tag entry '${id}' has no '${vfs_path}' in this pack; use {\"id\": \"${id}\", \"required\": false} if optional")
+                                }
+                            }
+                        } else {
+                            warnings.push("${pack_path}: required tag entry '${id}' has no valid 'data/<ns>/${data_reg}<path>.json' in this pack; use {\"id\": \"${id}\", \"required\": false} if optional")
+                        }
+                    }
+                } else if !known_ids.contains(id) {
                     warnings.push("${pack_path}: required tag entry '${id}' is not registered in this pack's MCNT; use {\"id\": \"${id}\", \"required\": false} if optional")
                 }
             }
@@ -720,13 +903,15 @@ priv fn fuse_validate_mcnt_items(mcnt_bytes: [u8], mut warnings: Vec<str>) {
     }
 }
 
-/// Evaluates staged recipe, tag, and `MCNT` item checks against `mc_code` and the merged `mcnt_bytes`.
+/// Evaluates staged recipe, tag, and `MCNT` item checks against `mc_code`, the merged `mcnt_bytes`,
+/// and the staged VFS path-hash set `seen_vfs` (`xxh64(pack_path, 0)`).
 /// Returns `.Err(message)` listing all target-mod recipe errors when any are present.
 priv fn fuse_run_staged_data_checks(
     recipes: Vec<StagedRecipeCheck>,
     tags: Vec<StagedTagCheck>,
     mc_code: u32,
     mcnt_bytes: [u8],
+    seen_vfs: Map<u64, bool>,
     mut warnings: Vec<str>,
 ) -> Result<(), str> {
     fuse_validate_mcnt_items(mcnt_bytes, mut warnings)
@@ -748,9 +933,10 @@ priv fn fuse_run_staged_data_checks(
     }
     if tags.len() > 0u64 {
         let known_ids: Map<str, bool> = fuse_collect_mcnt_ids(mcnt_bytes)
+        let mcnt_enchantments: Map<str, bool> = fuse_collect_mcnt_enchantment_ids(mcnt_bytes)
         let ti: u64 = 0u64
         while ti < tags.len() {
-            fuse_validate_tag_json(tags[ti].path, tags[ti].raw.view_of(), known_ids, true, mut warnings)
+            fuse_validate_tag_json(tags[ti].path, tags[ti].raw.view_of(), known_ids, mcnt_enchantments, seen_vfs, true, mut warnings)
             ti += 1u64
         }
     }
@@ -789,6 +975,7 @@ priv fn fuse_validate_mod_dir_data(
     let rels: Vec<str> = Vec.new<str>()
     collect_files_rec(ddir, "", mut rels)
     let empty_ids: Map<str, bool> = Map.new<str, bool>()
+    let empty_vfs: Map<u64, bool> = Map.new<u64, bool>()
     let i: u64 = 0u64
     while i < rels.len() {
         let pack_path: str = pjoin("data", rels[i])
@@ -808,7 +995,7 @@ priv fn fuse_validate_mod_dir_data(
             }
         } else if fuse_is_tag_pack_path(pack_path) {
             if fs_read_bytes(pjoin(ddir, rels[i])) is .Some(raw) {
-                fuse_validate_tag_json(pack_path, raw.view_of(), empty_ids, false, mut warnings)
+                fuse_validate_tag_json(pack_path, raw.view_of(), empty_ids, empty_ids, empty_vfs, false, mut warnings)
             }
         }
         i += 1u64
@@ -1686,25 +1873,32 @@ test "cli_fuse_recipe_and_tag_validation_164" {
     cp.add_item("demo", "known_gem", fuse_test_item_def(64u16))
     let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move cp)
     let known: Map<str, bool> = fuse_collect_mcnt_ids(mcnt.view_of())
+    let empty_ench: Map<str, bool> = Map.new<str, bool>()
+    let empty_vfs: Map<u64, bool> = Map.new<u64, bool>()
     let tag_json: str = "{\"replace\":false,\"values\":[\"minecraft:stone\",\"#c:gems\",\"demo:known_gem\",\"demo:missing_gem\",{\"id\":\"other:opt\",\"required\":false},{\"id\":\"other:req\",\"required\":true}]}"
     let tw: Vec<str> = Vec.new<str>()
-    fuse_validate_tag_json("data/demo/tags/item/gems.json", tag_json, known, true, mut tw)
+    fuse_validate_tag_json("data/demo/tags/item/gems.json", tag_json, known, empty_ench, empty_vfs, true, mut tw)
     assert tw.len() == 2u64
     assert tw[0u64].contains("demo:missing_gem") && tw[0u64].contains("\"required\": false")
     assert tw[1u64].contains("other:req") && tw[1u64].contains("\"required\": false")
 
-    // Data-driven 26.4.1 villager_trade tags have no MCNT table: skip missing-MCNT warnings,
-    // while still flagging invalid JSON and non-array `values`.
+    // Data-driven 26.4.1 villager_trade tags check staged VFS JSONs instead of MCNT,
+    // while still flagging missing required entries, invalid JSON, and non-array `values`.
+    let vt_vfs: Map<u64, bool> = Map.new<u64, bool>()
+    vt_vfs.insert(std.hash.xxh64("data/demo/villager_trade/emerald_for_cabbage.json", 0u64), true)
+    vt_vfs.insert(std.hash.xxh64("data/demo/villager_trade/cabbage_for_emerald.json", 0u64), true)
     let vt_ok: str = "{\"replace\":false,\"values\":[\"demo:emerald_for_cabbage\",{\"id\":\"demo:cabbage_for_emerald\",\"required\":true}]}"
     let vtw: Vec<str> = Vec.new<str>()
-    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/level_1.json", vt_ok, known, true, mut vtw)
-    fuse_validate_tag_json("data/demo/tags/villager_trade/custom.json", vt_ok, known, true, mut vtw)
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/level_1.json", vt_ok, known, empty_ench, vt_vfs, true, mut vtw)
+    fuse_validate_tag_json("data/demo/tags/villager_trade/custom.json", vt_ok, known, empty_ench, vt_vfs, true, mut vtw)
     assert vtw.len() == 0u64
-    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_vals.json", "{\"values\":\"nope\"}", known, true, mut vtw)
-    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_json.json", "{", known, true, mut vtw)
-    assert vtw.len() == 2u64
-    assert vtw[0u64].contains("'values' must be a JSON array")
-    assert vtw[1u64].contains("invalid tag JSON")
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/missing.json", "{\"values\":[\"demo:missing_trade\"]}", known, empty_ench, vt_vfs, true, mut vtw)
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_vals.json", "{\"values\":\"nope\"}", known, empty_ench, vt_vfs, true, mut vtw)
+    fuse_validate_tag_json("data/minecraft/tags/villager_trade/farmer/bad_json.json", "{", known, empty_ench, vt_vfs, true, mut vtw)
+    assert vtw.len() == 3u64
+    assert vtw[0u64].contains("data/demo/villager_trade/missing_trade.json") && !vtw[0u64].contains("MCNT")
+    assert vtw[1u64].contains("'values' must be a JSON array")
+    assert vtw[2u64].contains("invalid tag JSON")
 
     // ItemDef with both durability > 0 and max_stack > 1 emits a preflight warning.
     let cp2: content.ContentPackBuilder = content.ContentPackBuilder.new()
@@ -1717,7 +1911,7 @@ test "cli_fuse_recipe_and_tag_validation_164" {
     cp2.add_item("demo", "ingot", fuse_test_item_def(64u16))
     let mcnt2: Vec<u8> = content.ContentPackBuilder.finish(move cp2)
     let iw: Vec<str> = Vec.new<str>()
-    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), Vec.new<StagedTagCheck>(), wire.MC_26_4_1, mcnt2.view_of(), mut iw) is .Ok { .. }
+    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), Vec.new<StagedTagCheck>(), wire.MC_26_4_1, mcnt2.view_of(), empty_vfs, mut iw) is .Ok { .. }
     assert iw.len() == 1u64
     assert iw[0u64].contains("demo:grinding_ball")
     assert iw[0u64].contains("durability=24000")
@@ -1869,7 +2063,8 @@ test "cli_fuse_mgev_game_event_tag_validation_785" {
         },
     ]
     let warns: Vec<str> = Vec.new<str>()
-    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), staged, wire.MC_26_4_1, mcnt.view_of(), mut warns) is .Ok { .. }
+    let empty_vfs: Map<u64, bool> = Map.new<u64, bool>()
+    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), staged, wire.MC_26_4_1, mcnt.view_of(), empty_vfs, mut warns) is .Ok { .. }
     assert warns.len() == 3u64
     assert warns[0u64].contains("warden_can_listen.json") && warns[0u64].contains("artifacts:missing_event") && warns[0u64].contains("\"required\": false")
     assert warns[1u64].contains("warden_can_listen.json") && warns[1u64].contains("other:req_missing") && warns[1u64].contains("\"required\": false")
@@ -1930,5 +2125,188 @@ test "cli_fuse_mgev_game_event_tag_validation_785" {
         assert run.warnings[0u64].contains("artifacts:typo")
         assert !run.warnings[0u64].contains("artifacts:fart")
         assert !run.warnings[0u64].contains("other:chime")
+    }
+}
+
+test "cli_fuse_data_driven_biome_and_registry_tag_validation_816" {
+    // 1. Registry-directory parser covers 1-segment and worldgen/* 26.4.1 data-driven registries
+    //    without matching MCNT-backed tags or malformed paths.
+    assert fuse_tag_data_registry_dir("data/c/tags/worldgen/biome/is_cave.json") == .Some("worldgen/biome/")
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/worldgen/biome/sub/is_overworld.json") == .Some("worldgen/biome/")
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/worldgen/structure/village.json") == .Some("worldgen/structure/")
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/worldgen/structure_set/villages.json") == .Some("worldgen/structure_set/")
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/damage_type/bypasses_armor.json") == .Some("damage_type/")
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/enchantment/in_enchanting_table.json") == .Some("enchantment/")
+    assert fuse_tag_data_registry_dir("data/demo/tags/dimension_type/sky.json") == .Some("dimension_type/")
+    assert fuse_tag_data_registry_dir("data/demo/tags/item/gems.json") is .None
+    assert fuse_tag_data_registry_dir("data/minecraft/tags/game_event/vibrations.json") is .None
+    assert fuse_tag_data_registry_dir("data/demo/tags/worldgen/foo.json") is .None
+    assert fuse_tag_data_registry_dir("data/demo/tags/worldgen/biome/.json") is .None
+    assert fuse_tag_data_registry_dir("data/demo/tags/worldgen/biome_colors/x.json") is .None
+
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "regions_unexplored:silver_birch_forest") == .Some("data/regions_unexplored/worldgen/biome/silver_birch_forest.json")
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "regions_unexplored:sub/inferno") == .Some("data/regions_unexplored/worldgen/biome/sub/inferno.json")
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "demo:BadUpper") is .None
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "demo:../escape") is .None
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "demo:a//b") is .None
+    assert fuse_data_registry_vfs_path("worldgen/biome/", "demo:") is .None
+
+    // 2. Unit check: staged VFS JSONs and MCNT TBL_ENCHANTMENT satisfy their own registry only;
+    //    cross-registry names, typos, invalid IDs, and malformed tag JSON still warn.
+    let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    cp.add_item("demo", "ash", fuse_test_item_def(64u16))
+    cp.add_enchantment("demo", "smelting", content.EnchantmentDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        min_level: 1u8, max_level: 3u8, weight: 5u16,
+        min_cost_base: 10u16, min_cost_per_lvl: 8u16,
+        max_cost_base: 30u16, max_cost_per_lvl: 12u16,
+        anvil_cost: 4u16, target_mask: content.TOOL_PICKAXE, flags: 1u32, exclusive_group: 0u32,
+    })
+    let .Ok { value: mcnt } = content.ContentPackBuilder.finish_checked(move cp) else {
+        assert false
+        return
+    }
+    let vfs: Map<u64, bool> = Map.new<u64, bool>()
+    vfs.insert(std.hash.xxh64("data/demo/worldgen/biome/silver_birch_forest.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/worldgen/biome/sub/inferno.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/worldgen/biome/BadUpper.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/worldgen/structure/camp.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/damage_type/radiation.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/enchantment/frost.json", 0u64), true)
+    vfs.insert(std.hash.xxh64("data/demo/dimension_type/skylands.json", 0u64), true)
+
+    let staged: Vec<StagedTagCheck> = [
+        StagedTagCheck {
+            path: "data/c/tags/worldgen/biome/is_birch_forest.json"
+            raw: std.bytes.of_str("{\"replace\":false,\"values\":[\"minecraft:birch_forest\",\"#minecraft:is_forest\",\"demo:silver_birch_forest\",{\"id\":\"demo:sub/inferno\",\"required\":true},{\"id\":\"other:opt_biome\",\"required\":false}]}")
+        },
+        StagedTagCheck {
+            path: "data/minecraft/tags/worldgen/biome/is_overworld.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:silver_birch_forest\",\"demo:silver_birch_forst\",\"demo:ash\",\"demo:BadUpper\"]}")
+        },
+        StagedTagCheck {
+            path: "data/minecraft/tags/worldgen/structure/on_map.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:camp\",\"demo:silver_birch_forest\"]}")
+        },
+        StagedTagCheck {
+            path: "data/minecraft/tags/damage_type/bypasses_armor.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:radiation\",\"demo:missing_dmg\"]}")
+        },
+        StagedTagCheck {
+            path: "data/minecraft/tags/enchantment/in_enchanting_table.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:smelting\",\"demo:frost\",\"demo:ash\",\"demo:missing_ench\"]}")
+        },
+        StagedTagCheck {
+            path: "data/demo/tags/dimension_type/sky.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:skylands\"]}")
+        },
+        StagedTagCheck {
+            path: "data/demo/tags/item/not_a_biome.json"
+            raw: std.bytes.of_str("{\"values\":[\"demo:ash\",\"demo:silver_birch_forest\"]}")
+        },
+        StagedTagCheck {
+            path: "data/demo/tags/worldgen/biome/bad_vals.json"
+            raw: std.bytes.of_str("{\"values\":\"nope\"}")
+        },
+    ]
+    let warns: Vec<str> = Vec.new<str>()
+    assert fuse_run_staged_data_checks(Vec.new<StagedRecipeCheck>(), staged, wire.MC_26_4_1, mcnt.view_of(), vfs, mut warns) is .Ok { .. }
+    assert warns.len() == 9u64
+    assert warns[0u64].contains("is_overworld.json") && warns[0u64].contains("data/demo/worldgen/biome/silver_birch_forst.json") && warns[0u64].contains("\"required\": false") && !warns[0u64].contains("MCNT")
+    assert warns[1u64].contains("is_overworld.json") && warns[1u64].contains("data/demo/worldgen/biome/ash.json")
+    assert warns[2u64].contains("is_overworld.json") && warns[2u64].contains("demo:BadUpper")
+    assert warns[3u64].contains("on_map.json") && warns[3u64].contains("data/demo/worldgen/structure/silver_birch_forest.json")
+    assert warns[4u64].contains("bypasses_armor.json") && warns[4u64].contains("data/demo/damage_type/missing_dmg.json")
+    assert warns[5u64].contains("in_enchanting_table.json") && warns[5u64].contains("data/demo/enchantment/ash.json") && warns[5u64].contains("MCNT enchantment")
+    assert warns[6u64].contains("in_enchanting_table.json") && warns[6u64].contains("data/demo/enchantment/missing_ench.json")
+    assert warns[7u64].contains("not_a_biome.json") && warns[7u64].contains("demo:silver_birch_forest") && warns[7u64].contains("MCNT")
+    assert warns[8u64].contains("bad_vals.json") && warns[8u64].contains("'values' must be a JSON array")
+
+    // 3. Full fuse path: single-mod with --include-c-tags (0 warnings when all biome JSONs exist),
+    //    plus --merge-clot (including marrow_layers/<k>/ unwrapped entries and cross-clot tags)
+    //    and --assets-dir while still warning on a genuinely missing/typoed required biome entry.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-816-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+        defer fs_remove_tree_quiet(base)
+
+        let mod_dir: str = pjoin(base, "regionsunexplored")
+        assert fs_mkdir_all(pjoin(mod_dir, "data/regions_unexplored/worldgen/biome/sub"))
+        assert fs_mkdir_all(pjoin(mod_dir, "data/c/tags/worldgen/biome"))
+        assert fs_mkdir_all(pjoin(mod_dir, "data/minecraft/tags/worldgen/biome"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"regionsunexplored\"\n    version: \"0.0.1\"\n    mc: [\"26.4.1\"]\n    side: .Both\n    caps: []\n    hooks: []\n}\n",
+        )
+        assert fs_write_text(pjoin(mod_dir, "data/regions_unexplored/worldgen/biome/silver_birch_forest.json"), "{}")
+        assert fs_write_text(pjoin(mod_dir, "data/regions_unexplored/worldgen/biome/sub/inferno.json"), "{}")
+        assert fs_write_text(
+            pjoin(mod_dir, "data/c/tags/worldgen/biome/in_overworld.json"),
+            "{\"replace\":false,\"values\":[\"regions_unexplored:silver_birch_forest\"]}",
+        )
+        assert fs_write_text(
+            pjoin(mod_dir, "data/c/tags/worldgen/biome/is_cave.json"),
+            "{\"replace\":false,\"values\":[\"regions_unexplored:sub/inferno\",{\"id\":\"other:optional_cave\",\"required\":false}]}",
+        )
+        assert fs_write_text(
+            pjoin(mod_dir, "data/minecraft/tags/worldgen/biome/is_overworld.json"),
+            "{\"replace\":false,\"values\":[\"regions_unexplored:silver_birch_forest\",\"#minecraft:is_forest\"]}",
+        )
+
+        let clean_run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mod_dir, "", "26.4.1", false, true, fuse_extra_opts_empty(), Vec.new<str>(),
+        )
+        assert clean_run.summary.err.len() == 0u64
+        assert clean_run.warnings.len() == 0u64
+
+        // Add references satisfied by --merge-clot (base + marrow_layers/1/) and --assets-dir,
+        // plus one typoed required biome entry in the mod and one in a merged .clot tag.
+        assert fs_write_text(
+            pjoin(mod_dir, "data/c/tags/worldgen/biome/is_birch_forest.json"),
+            "{\"replace\":false,\"values\":[\"regions_unexplored:silver_birch_forest\",\"other:misty_grove\",\"other:layered_grove\",\"ext:amber_dune\",\"regions_unexplored:typo_biome\"]}",
+        )
+
+        let topo: [u16; 1] = [0u16]
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _: u32 = cb.add_mod("other", "0.0.1", 2u8, 0u64, 0u64)
+        cb.set_topo_order(topo)
+        cb.add_asset("data/other/worldgen/biome/misty_grove.json", "{}")
+        cb.add_asset("marrow_layers/1/data/other/worldgen/biome/layered_grove.json", "{}")
+        cb.add_asset(
+            "data/other/tags/worldgen/biome/shared.json",
+            "{\"values\":[\"regions_unexplored:silver_birch_forest\",\"other:missing_from_clot\"]}",
+        )
+        let clot_path: str = pjoin(base, "other.clot")
+        assert fs_write_bytes(clot_path, pack.ClotBuilder.finish(move cb).view_of())
+
+        let ext_dir: str = pjoin(base, "ext")
+        assert fs_mkdir_all(pjoin(ext_dir, "data/ext/worldgen/biome"))
+        assert fs_write_text(pjoin(ext_dir, "data/ext/worldgen/biome/amber_dune.json"), "{}")
+
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(clot_path)
+        extra.assets_dirs.push(ext_dir)
+        let merged_run: FuseRunResult = fuse_mods_from_dir_with_outputs(
+            mod_dir, "", "26.4.1", false, true, extra, Vec.new<str>(),
+        )
+        assert merged_run.summary.err.len() == 0u64
+        assert merged_run.warnings.len() == 2u64
+        let saw_mod_typo: bool = false
+        let saw_clot_typo: bool = false
+        let wi: u64 = 0u64
+        while wi < merged_run.warnings.len() {
+            let w: str = merged_run.warnings[wi]
+            assert !w.contains("silver_birch_forest")
+            assert !w.contains("misty_grove")
+            assert !w.contains("layered_grove")
+            assert !w.contains("amber_dune")
+            if w.contains("is_birch_forest.json") && w.contains("data/regions_unexplored/worldgen/biome/typo_biome.json") {
+                saw_mod_typo = true
+            }
+            if w.contains("shared.json") && w.contains("data/other/worldgen/biome/missing_from_clot.json") {
+                saw_clot_typo = true
+            }
+            wi += 1u64
+        }
+        assert saw_mod_typo && saw_clot_typo
     }
 }
