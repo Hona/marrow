@@ -44,6 +44,9 @@ public final class HostCallCodec {
     public static final int HC_MATCH_CRAFTING = 114;
     public static final int HC_APPLY_BONEMEAL = 115;
     public static final int HC_SET_BLOCK_MINING = 116;
+    public static final int HC_SET_BLOCK_FLAGS = 117;
+    public static final int HC_LEVEL_EVENT = 118;
+    public static final int HC_SET_BLOCK_IMITATE = 119;
 
     /** Little-endian {@code "CRF1"} magic for the 512-byte {@code .CraftEval} off-heap mailbox. */
     public static final int CRAFT_EVAL_MAILBOX_MAGIC = 0x3146_5243;
@@ -67,11 +70,16 @@ public final class HostCallCodec {
     public static final int BEV_BONEMEAL_APPLY = 4;
     public static final int BEV_PLACE_CHECK = 5;
     public static final int BEV_DISPENSE = 6;
+    public static final int BEV_ENTITY_INSIDE = 7;
+    public static final int BEV_PROJECTILE_HIT = 8;
+    public static final int BEV_NEIGHBOR_CHANGED = 9;
     public static final int BEV_FLAG_SNEAKING = 1 << 0;
     public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
     public static final int BEV_FLAG_LIVING = 1 << 2;
     public static final int BEV_FLAG_PLAYER = 1 << 3;
     public static final int BEV_FLAG_STEPPING_CAREFULLY = 1 << 4;
+    public static final int BEV_FLAG_FROST_WALKER = 1 << 5;
+    public static final int BEV_FLAG_ON_FIRE = 1 << 6;
     public static final int BEV_REPLY_PASS = 0;
     public static final int BEV_REPLY_CANCEL = 1 << 0;
     public static final int BEV_REPLY_SILENT = 1 << 1;
@@ -157,6 +165,9 @@ public final class HostCallCodec {
     public static final int TOOL_CHECK_CAN_HARVEST = 2;
     public static final int TOOL_CHECK_ITEM_CORRECT = 4;
     public static final int TOOL_CHECK_NEEDS_TOOL = 8;
+    public static final int TOOL_CHECK_FAST_TOOL = 16;
+    public static final int TOOL_CHECK_DAMAGE_SHIFT = 8;
+    public static final int TOOL_CHECK_DAMAGE_MASK = 0xFF00;
 
     // --- EventHit mailbox (16 B) ---
     public static final int EVENT_HIT_MAILBOX_BYTES = 16;

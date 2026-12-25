@@ -1788,7 +1788,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 8u64
+pub const EXT_HOOK_COUNT: u64 = 9u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1814,6 +1814,9 @@ pub const EXT_HOOK_ID_BLOCK_EVENT: u32 = 7u32
 /// 1-based extended hook ID for server-side `.Dispense` (`on_dispense`).
 pub const EXT_HOOK_ID_DISPENSE: u32 = 8u32
 
+/// 1-based extended hook ID for client-side `.ClientBlockBreak` (`on_client_block_break`).
+pub const EXT_HOOK_ID_CLIENT_BLOCK_BREAK: u32 = 9u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1837,6 +1840,9 @@ pub const EXT_HOOK_BLOCK_EVENT: u64 = 1u64 << 6u64
 
 /// Extended hook subscription bit (`7`) for server-side `.Dispense` (`on_dispense`).
 pub const EXT_HOOK_DISPENSE: u64 = 1u64 << 7u64
+
+/// Extended hook subscription bit (`8`) for client-side `.ClientBlockBreak` (`on_client_block_break`).
+pub const EXT_HOOK_CLIENT_BLOCK_BREAK: u64 = 1u64 << 8u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -1907,6 +1913,24 @@ pub const DISPENSE_FLAG_DROPPER: u32 = 1u32 << 0u32
 
 /// Bitmask of all valid `MDS1` `Dispense` flag bits.
 pub const DISPENSE_FLAG_MASK: u32 = DISPENSE_FLAG_DROPPER
+
+/// Little-endian FourCC magic (`"MCB1"`) for client block-break prediction mailbox payloads.
+pub const CLIENT_BLOCK_BREAK_MAGIC: u32 = 0x3142_434Du32
+
+/// Wire format version for `MCB1` client block-break prediction mailbox payloads.
+pub const CLIENT_BLOCK_BREAK_VERSION: u16 = 1u16
+
+/// Fixed little-endian byte size of one `MCB1` payload (`<= HF_COMBAT_LOOT_MAILBOX_BYTES`).
+pub const CLIENT_BLOCK_BREAK_BYTES: u64 = 72u64
+
+/// `MCB1` flag bit 0: local player is sneaking.
+pub const CLIENT_BLOCK_BREAK_FLAG_SNEAKING: u32 = 1u32 << 0u32
+
+/// `MCB1` flag bit 1: local player has `instabuild` (Creative mode).
+pub const CLIENT_BLOCK_BREAK_FLAG_CREATIVE: u32 = 1u32 << 1u32
+
+/// Bitmask of all valid `MCB1` flag bits.
+pub const CLIENT_BLOCK_BREAK_FLAG_MASK: u32 = CLIENT_BLOCK_BREAK_FLAG_SNEAKING | CLIENT_BLOCK_BREAK_FLAG_CREATIVE
 
 /// Base added to a 1-based `ext_hook_id` when populating `EventContext.hook_id` (disjoint from `0..63`).
 pub const EXT_HOOK_EVENT_ID_BASE: u16 = 1000u16

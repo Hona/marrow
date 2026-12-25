@@ -30,7 +30,7 @@ import net.minecraft.world.phys.Vec3;
  * <p>Persists its Marrow definition index and spawn-time transient handle via {@link ValueOutput}
  * and {@link ValueInput} with zero reflection or runtime bytecode generation.
  */
-public final class MarrowEntity extends PathfinderMob {
+public final class MarrowEntity extends PathfinderMob implements MarrowSeatedEntity {
     private static final String KEY_DEF_ID = "marrow_def_id";
     private static final String KEY_TRANSIENT_ID = "marrow_transient_id";
     private static final String KEY_SAVED_SEATS = "marrow_saved_seats";
@@ -157,7 +157,8 @@ public final class MarrowEntity extends PathfinderMob {
     }
 
     /** Returns a concise diagnostic reason after {@link #mountInSeat(Entity, int)} returns {@code false}. */
-    String describeMountFailure(Entity rider, int seat) {
+    @Override
+    public String describeMountFailure(Entity rider, int seat) {
         if (rider == null) {
             return "null rider";
         }
@@ -307,7 +308,8 @@ public final class MarrowEntity extends PathfinderMob {
     }
 
     /** Returns the Minecraft entity ID occupying {@code seat}, or {@code -1} when empty/out of range. */
-    int seatOccupantId(int seat) {
+    @Override
+    public int seatOccupantId(int seat) {
         if (seat < 0 || seat >= seats.size()) {
             return EMPTY_SEAT;
         }

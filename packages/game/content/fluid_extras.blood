@@ -1,0 +1,427 @@
+namespace content
+
+// Optional trailing `MFLX` v1 sparse fluid-extras table inside `MCNT` v1.
+// Stored at the 8-byte-aligned offset written to `TBL_SOUND` directory entry `+12` (`0x0CC`)
+// when `CONTENT_FLAG_FLUID_EXTRAS` (`1 << 15`) is set. Keeps `STRIDE_FLUID = 56` unchanged and
+// emits zero bytes when no fluid declares extras. Keyed by `fluid_hash = xxh64("ns:path", 0)`
+// sorted strictly ascending so multi-mod merges never shift indices.
+
+/// Byte offset of the `MFLX` extension offset field inside `MCNT` (`TBL_SOUND` dir `+12`, `0x0CC`).
+priv const MCNT_MFLX_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_SOUND * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// `MFLX` flag bit 0: `FlowingFluid.canConvertToSource` returns `true` (like water).
+pub const MFLX_CAN_CONVERT_SOURCE: u32 = 1u32 << 0u32
+/// `MFLX` flag bit 1: `FlowingFluid.canBeReplacedWith` returns `true` for other fluids.
+pub const MFLX_REPLACEABLE: u32 = 1u32 << 1u32
+/// `MFLX` flag bit 2: enable `Fluid.Properties.randomTicking()`.
+pub const MFLX_RANDOM_TICK: u32 = 1u32 << 2u32
+/// `MFLX` flag bit 3: `LiquidBlock.pickupBlock` returns `ItemStack.EMPTY` (no bucket pickup).
+pub const MFLX_NO_BUCKET_PICKUP: u32 = 1u32 << 3u32
+/// `MFLX` flag bit 4: only spread `DOWN` when a horizontal neighbor has a sturdy face toward the
+/// target AND a non-empty `FluidState` directly above that neighbor (roof-draping thatch).
+pub const MFLX_DRAPE_DOWN_ONLY: u32 = 1u32 << 4u32
+/// `MFLX` flag bit 5: render fluid sprites untinted (ignore `FluidDef.color_rgba` for `BlockTintSource`).
+pub const MFLX_NO_TINT: u32 = 1u32 << 5u32
+/// `MFLX` flag bit 6: `Fluid.getFlow` returns `Vec3.ZERO` and `getFlowScale` returns `0.0` (no entity push).
+pub const MFLX_NO_PUSH: u32 = 1u32 << 6u32
+/// `MFLX` flag bit 7: dispatch `.BlockEvent` (`BEV_ENTITY_INSIDE`) when an entity moves inside the `LiquidBlock`.
+pub const MFLX_ENTITY_INSIDE_EVENT: u32 = 1u32 << 7u32
+/// `MFLX` flag bit 8: register only in `BuiltInRegistries.FLUID` without auto-registering a `LiquidBlock`.
+pub const MFLX_NO_BLOCK: u32 = 1u32 << 8u32
+/// `MFLX` flag bit 9: force translucent `Material` layer on the baked `FluidModel`.
+pub const MFLX_TRANSLUCENT: u32 = 1u32 << 9u32
+/// `MFLX` flag bit 10: mark `Fluid.Properties.pathfindable()`.
+pub const MFLX_PATHFINDABLE: u32 = 1u32 << 10u32
+/// Bitmask of all defined `MFLX_*` flags.
+pub const MFLX_FLAGS_MASK: u32 = (1u32 << 11u32) - 1u32
+
+/// Optional declarative flow, rendering, fog, flammability, and block-linking extras for a `TBL_FLUID` entry.
+pub struct FluidExtras {
+    /// Linked `LiquidBlock` ID hash (`0` auto-registers under the fluid's own `"ns:path"`).
+    pub block_hash: u64
+    /// Linked bucket item ID hash (`0` disables bucket pickup).
+    pub bucket_hash: u64
+    /// Still sprite ID (for example `"decorative_blocks:block/thatch_still"`; `""` defaults to `"<ns>:block/<path>_still"`).
+    pub still_tex: str
+    /// Flowing sprite ID (for example `"decorative_blocks:block/thatch_flowing"`; `""` defaults to `"<ns>:block/<path>_flowing"`).
+    pub flow_tex: str
+    /// Optional overlay sprite ID (`""` for none).
+    pub overlay_tex: str
+    /// Bitmask of `MFLX_*` flags.
+    pub flags: u32
+    /// `FlowingFluid.getSlopeFindDistance` (`1..=8`, default `4`).
+    pub slope_find_dist: u8
+    /// `FlowingFluid.getDropOff` (`1..=8`, default `1`).
+    pub drop_off: u8
+    /// `FlowingFluid.getTickDelay` (`1..=1200`, default `5`).
+    pub tick_delay: u16
+    /// `Fluid.Properties.explosionResistance` (finite `>= 0.0`, default `100.0`).
+    pub explosion_res: f32
+    /// `Fluid.Properties.fallDistanceMultiplier` (finite `>= 0.0`, default `1.0`; `0.2` for thatch).
+    pub fall_dist_mult: f32
+    /// Submerged camera fog color in `0xRRGGBBAA` (`alpha == 0` disables custom fog).
+    pub fog_rgba: u32
+    /// Submerged camera fog start distance in blocks (finite).
+    pub fog_start: f32
+    /// Submerged camera fog end distance in blocks (finite, `>= fog_start`).
+    pub fog_end: f32
+    /// `FireBlock` ignite odds on the linked `LiquidBlock` (`0` = not flammable).
+    pub fire_ignite: u16
+    /// `FireBlock` burn odds on the linked `LiquidBlock` (`0` = not flammable).
+    pub fire_burn: u16
+}
+
+/// Returns a default `FluidExtras` matching standard water-like flow timing and no custom fog.
+pub fn fluid_extras_default() -> FluidExtras {
+    FluidExtras {
+        block_hash: 0u64,
+        bucket_hash: 0u64,
+        still_tex: "",
+        flow_tex: "",
+        overlay_tex: "",
+        flags: 0u32,
+        slope_find_dist: 4u8,
+        drop_off: 1u8,
+        tick_delay: 5u16,
+        explosion_res: 100.0f32,
+        fall_dist_mult: 1.0f32,
+        fog_rgba: 0u32,
+        fog_start: 0.25f32,
+        fog_end: 1.0f32,
+        fire_ignite: 0u16,
+        fire_burn: 0u16,
+    }
+}
+
+/// Decoded 80-byte `MFLX` v1 record pointing into an `MCNT` UTF-8 string pool.
+@derive(Copy, Eq)
+pub struct FluidExtrasEntry {
+    /// `xxh64("ns:path", 0)` of the target `TBL_FLUID` entry.
+    pub fluid_hash: u64
+    /// Linked `LiquidBlock` ID hash (`0` = fluid's own `"ns:path"`).
+    pub block_hash: u64
+    /// Linked bucket item ID hash (`0` = none).
+    pub bucket_hash: u64
+    /// String-pool offset of `still_tex`.
+    pub still_off: u32
+    /// String-pool length of `still_tex`.
+    pub still_len: u32
+    /// String-pool offset of `flow_tex`.
+    pub flow_off: u32
+    /// String-pool length of `flow_tex`.
+    pub flow_len: u32
+    /// String-pool offset of `overlay_tex`.
+    pub overlay_off: u32
+    /// String-pool length of `overlay_tex`.
+    pub overlay_len: u32
+    /// Bitmask of `MFLX_*` flags.
+    pub flags: u32
+    /// `FlowingFluid.getSlopeFindDistance` (`1..=8`).
+    pub slope_find_dist: u8
+    /// `FlowingFluid.getDropOff` (`1..=8`).
+    pub drop_off: u8
+    /// `FlowingFluid.getTickDelay` (`1..=1200`).
+    pub tick_delay: u16
+    /// Explosion resistance.
+    pub explosion_res: f32
+    /// Fall distance multiplier.
+    pub fall_dist_mult: f32
+    /// Submerged fog `0xRRGGBBAA` (`alpha == 0` disables).
+    pub fog_rgba: u32
+    /// Submerged fog start distance.
+    pub fog_start: f32
+    /// Submerged fog end distance.
+    pub fog_end: f32
+    /// `FireBlock` ignite odds.
+    pub fire_ignite: u16
+    /// `FireBlock` burn odds.
+    pub fire_burn: u16
+}
+
+@derive(Copy)
+priv struct FluidExtrasStaged {
+    pub seq: u64
+    pub def: FluidExtrasEntry
+}
+
+priv fn mflx_fields_valid(d: FluidExtrasEntry) -> bool {
+    if (d.flags & (~MFLX_FLAGS_MASK)) != 0u32 { return false }
+    if d.slope_find_dist == 0u8 || d.slope_find_dist > 8u8 { return false }
+    if d.drop_off == 0u8 || d.drop_off > 8u8 { return false }
+    if d.tick_delay == 0u16 || d.tick_delay > 1200u16 { return false }
+    if !d.explosion_res.is_finite() || d.explosion_res < 0.0f32 { return false }
+    if !d.fall_dist_mult.is_finite() || d.fall_dist_mult < 0.0f32 { return false }
+    if !d.fog_start.is_finite() || !d.fog_end.is_finite() || d.fog_end < d.fog_start { return false }
+    true
+}
+
+/// Attaches optional `MFLX` v1 flow, texture, fog, and flammability extras to fluid `ns:path`.
+pub fn ContentPackBuilder.set_fluid_extras(mut b: ContentPackBuilder, ns: str, path: str, ex: FluidExtras) {
+    let fh: u64 = id_hash(ns, path)
+    let still_sid: u32 = if ex.still_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.still_tex) } else { 0xFFFF_FFFFu32 }
+    let flow_sid: u32 = if ex.flow_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.flow_tex) } else { 0xFFFF_FFFFu32 }
+    let ov_sid: u32 = if ex.overlay_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.overlay_tex) } else { 0xFFFF_FFFFu32 }
+    let d: FluidExtrasEntry = FluidExtrasEntry {
+        fluid_hash: fh,
+        block_hash: ex.block_hash,
+        bucket_hash: ex.bucket_hash,
+        still_off: still_sid,
+        still_len: 0u32,
+        flow_off: flow_sid,
+        flow_len: 0u32,
+        overlay_off: ov_sid,
+        overlay_len: 0u32,
+        flags: ex.flags,
+        slope_find_dist: ex.slope_find_dist,
+        drop_off: ex.drop_off,
+        tick_delay: ex.tick_delay,
+        explosion_res: ex.explosion_res,
+        fall_dist_mult: ex.fall_dist_mult,
+        fog_rgba: ex.fog_rgba,
+        fog_start: ex.fog_start,
+        fog_end: ex.fog_end,
+        fire_ignite: ex.fire_ignite,
+        fire_burn: ex.fire_burn,
+    }
+    b.fluid_extras.push(FluidExtrasStaged { seq: b.fluid_extras.len(), def: d })
+}
+
+priv fn add_fluid_extras_by_hash(
+    mut b: ContentPackBuilder,
+    fluid_hash: u64,
+    ex: FluidExtras,
+) {
+    let still_sid: u32 = if ex.still_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.still_tex) } else { 0xFFFF_FFFFu32 }
+    let flow_sid: u32 = if ex.flow_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.flow_tex) } else { 0xFFFF_FFFFu32 }
+    let ov_sid: u32 = if ex.overlay_tex.len() > 0u64 { intern_string(mut b.pool_strs, mut b.pool_map, ex.overlay_tex) } else { 0xFFFF_FFFFu32 }
+    let d: FluidExtrasEntry = FluidExtrasEntry {
+        fluid_hash: fluid_hash,
+        block_hash: ex.block_hash,
+        bucket_hash: ex.bucket_hash,
+        still_off: still_sid, still_len: 0u32,
+        flow_off: flow_sid, flow_len: 0u32,
+        overlay_off: ov_sid, overlay_len: 0u32,
+        flags: ex.flags,
+        slope_find_dist: ex.slope_find_dist,
+        drop_off: ex.drop_off,
+        tick_delay: ex.tick_delay,
+        explosion_res: ex.explosion_res,
+        fall_dist_mult: ex.fall_dist_mult,
+        fog_rgba: ex.fog_rgba,
+        fog_start: ex.fog_start,
+        fog_end: ex.fog_end,
+        fire_ignite: ex.fire_ignite,
+        fire_burn: ex.fire_burn,
+    }
+    b.fluid_extras.push(FluidExtrasStaged { seq: b.fluid_extras.len(), def: d })
+}
+
+priv fn append_mflx_table(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let n: u64 = b.fluid_extras.len()
+    if n == 0u64 { return .Ok(0u32) }
+    if n > FLUID_EXTRAS_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: FluidExtrasEntry = b.fluid_extras[i].def
+        if !mflx_fields_valid(d) { return .Err(.MalformedPacket) }
+        if d.still_off != 0xFFFF_FFFFu32 {
+            let sp: StrSpan = resolve_span(spans, d.still_off)
+            d.still_off = sp.off; d.still_len = sp.len
+        } else { d.still_off = 0u32; d.still_len = 0u32 }
+        if d.flow_off != 0xFFFF_FFFFu32 {
+            let sp: StrSpan = resolve_span(spans, d.flow_off)
+            d.flow_off = sp.off; d.flow_len = sp.len
+        } else { d.flow_off = 0u32; d.flow_len = 0u32 }
+        if d.overlay_off != 0xFFFF_FFFFu32 {
+            let sp: StrSpan = resolve_span(spans, d.overlay_off)
+            d.overlay_off = sp.off; d.overlay_len = sp.len
+        } else { d.overlay_off = 0u32; d.overlay_len = 0u32 }
+        b.fluid_extras[i].def = d
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.fluid_extras.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: FluidExtrasStaged, c: FluidExtrasStaged| -> Ordering {
+            if a.def.fluid_hash < c.def.fluid_hash { .Less }
+            else if a.def.fluid_hash > c.def.fluid_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    // Last call for the same fluid_hash wins (matches set_block_extras semantics).
+    let uniq: Vec<FluidExtrasEntry> = Vec.with_capacity<FluidExtrasEntry>(n)
+    i = 0u64
+    while i < n {
+        let d: FluidExtrasEntry = b.fluid_extras[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].fluid_hash == d.fluid_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    let off: u32 = out.len().to_u32()
+    out.push_u32_le(FLUID_EXTRAS_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_FLUID_EXTRAS)
+    out.push_u32_le(FLUID_EXTRAS_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: FluidExtrasEntry = uniq[i]
+        out.push_u64_le(d.fluid_hash)
+        out.push_u64_le(d.block_hash)
+        out.push_u64_le(d.bucket_hash)
+        out.push_u32_le(d.still_off)
+        out.push_u32_le(d.still_len)
+        out.push_u32_le(d.flow_off)
+        out.push_u32_le(d.flow_len)
+        out.push_u32_le(d.overlay_off)
+        out.push_u32_le(d.overlay_len)
+        out.push_u32_le(d.flags)
+        out.push_byte(d.slope_find_dist)
+        out.push_byte(d.drop_off)
+        out.push_u16_le(d.tick_delay)
+        out.push_u32_le(d.explosion_res.to_bits())
+        out.push_u32_le(d.fall_dist_mult.to_bits())
+        out.push_u32_le(d.fog_rgba)
+        out.push_u32_le(d.fog_start.to_bits())
+        out.push_u32_le(d.fog_end.to_bits())
+        out.push_u16_le(d.fire_ignite)
+        out.push_u16_le(d.fire_burn)
+        i += 1u64
+    }
+    .Ok(off)
+}
+
+priv fn decode_mflx_at(raw: [u8], at: u64) -> FluidExtrasEntry {
+    FluidExtrasEntry {
+        fluid_hash: wire.get_u64_le(raw, at),
+        block_hash: wire.get_u64_le(raw, at + 8u64),
+        bucket_hash: wire.get_u64_le(raw, at + 16u64),
+        still_off: wire.get_u32_le(raw, at + 24u64),
+        still_len: wire.get_u32_le(raw, at + 28u64),
+        flow_off: wire.get_u32_le(raw, at + 32u64),
+        flow_len: wire.get_u32_le(raw, at + 36u64),
+        overlay_off: wire.get_u32_le(raw, at + 40u64),
+        overlay_len: wire.get_u32_le(raw, at + 44u64),
+        flags: wire.get_u32_le(raw, at + 48u64),
+        slope_find_dist: raw[at + 52u64],
+        drop_off: raw[at + 53u64],
+        tick_delay: wire.get_u16_le(raw, at + 54u64),
+        explosion_res: f32.from_bits(wire.get_u32_le(raw, at + 56u64)),
+        fall_dist_mult: f32.from_bits(wire.get_u32_le(raw, at + 60u64)),
+        fog_rgba: wire.get_u32_le(raw, at + 64u64),
+        fog_start: f32.from_bits(wire.get_u32_le(raw, at + 68u64)),
+        fog_end: f32.from_bits(wire.get_u32_le(raw, at + 72u64)),
+        fire_ignite: wire.get_u16_le(raw, at + 76u64),
+        fire_burn: wire.get_u16_le(raw, at + 78u64),
+    }
+}
+
+priv fn validate_mflx_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MFLX_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || FLUID_EXTRAS_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != FLUID_EXTRAS_MAGIC { return .Err(.BadMagic) }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if stride != STRIDE_FLUID_EXTRAS { return .Err(.BadStride) }
+    if version != FLUID_EXTRAS_VERSION { return .Err(.BadVersion) }
+    let s64: u64 = STRIDE_FLUID_EXTRAS.to_u64()
+    let rem: u64 = layout.total - ext_off - FLUID_EXTRAS_HEADER_BYTES
+    if entry_count > FLUID_EXTRAS_MAX_COUNT || entry_count > rem / s64 { return .Err(.TableOutOfBounds) }
+    let entries_off: u64 = ext_off + FLUID_EXTRAS_HEADER_BYTES
+    .Ok((ext_off, entries_off + entry_count * s64, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
+priv fn validate_mflx_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let d: FluidExtrasEntry = decode_mflx_at(raw, span.off + i * span.stride)
+        if i > 0u64 && d.fluid_hash <= prev_hash { return .Err(.TableOutOfBounds) }
+        if !mflx_fields_valid(d) { return .Err(.MalformedPacket) }
+        if d.still_len > 0u32 {
+            if check_pool_span(raw, po, pl, d.still_off.to_u64(), d.still_len.to_u64()) is .Err(e) { return .Err(e) }
+        }
+        if d.flow_len > 0u32 {
+            if check_pool_span(raw, po, pl, d.flow_off.to_u64(), d.flow_len.to_u64()) is .Err(e) { return .Err(e) }
+        }
+        if d.overlay_len > 0u32 {
+            if check_pool_span(raw, po, pl, d.overlay_off.to_u64(), d.overlay_len.to_u64()) is .Err(e) { return .Err(e) }
+        }
+        prev_hash = d.fluid_hash
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns the number of `MFLX` fluid-extras records stored in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.fluid_extras_count(v: ContentPackView) -> u32 {
+    v.fluid_extras.count.to_u32()
+}
+
+/// Returns the `FluidExtrasEntry` at sorted index `idx` from this view's optional trailing `MFLX` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.fluid_extras_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<FluidExtrasEntry> {
+    let i: u64 = idx.to_u64()
+    if i >= v.fluid_extras.count || raw.len() < v.total_bytes { return .None }
+    .Some(decode_mflx_at(raw, v.fluid_extras.off + i * v.fluid_extras.stride))
+}
+
+test "mflx_fluid_extras_roundtrip_and_merge" {
+    assert MCNT_MFLX_DIR_EXT_OFF == 0x0CCu64
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    let ex: FluidExtras = fluid_extras_default()
+    ex.still_tex = "decorative_blocks:block/thatch_still"
+    ex.flow_tex = "decorative_blocks:block/thatch_flowing"
+    ex.flags = MFLX_NO_BUCKET_PICKUP | MFLX_DRAPE_DOWN_ONLY | MFLX_NO_TINT | MFLX_NO_PUSH | MFLX_RANDOM_TICK
+    ex.slope_find_dist = 2u8
+    ex.drop_off = 4u8
+    ex.tick_delay = 8u16
+    ex.fall_dist_mult = 0.2f32
+    ex.fog_rgba = 0xAC8D_08FFu32
+    ex.fog_start = 0.25f32
+    ex.fog_end = 1.0f32
+    ex.fire_ignite = 60u16
+    ex.fire_burn = 80u16
+    b1.set_fluid_extras("decorative_blocks", "thatch", ex)
+    let .Ok(raw1) = ContentPackBuilder.finish_checked(move b1) else { assert false; return }
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_FLUID_EXTRAS) != 0u32
+    let .Ok(v1) = ContentPackView.open(raw1.view_of()) else { assert false; return }
+    assert v1.fluid_extras_count() == 1u32
+    let .Some(got) = v1.fluid_extras_at(raw1.view_of(), 0u32) else { assert false; return }
+    assert got.fluid_hash == id_hash("decorative_blocks", "thatch")
+    assert got.slope_find_dist == 2u8 && got.drop_off == 4u8 && got.tick_delay == 8u16
+    assert got.fire_ignite == 60u16 && got.fire_burn == 80u16 && got.fog_rgba == 0xAC8D_08FFu32
+    assert std.bytes.eq(v1.read_str(raw1.view_of(), got.still_off, got.still_len), "decorative_blocks:block/thatch_still")
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_fluid_extras("demo", "oil", fluid_extras_default())
+    let .Ok(raw2) = ContentPackBuilder.finish_checked(move b2) else { assert false; return }
+    let .Ok(merged) = merge_content_packs_strict([move raw1, move raw2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.fluid_extras_count() == 2u32
+
+    let bad: ContentPackBuilder = ContentPackBuilder.new()
+    let bex: FluidExtras = fluid_extras_default()
+    bex.drop_off = 0u8
+    bad.set_fluid_extras("demo", "bad", bex)
+    assert ContentPackBuilder.finish_checked(move bad) is .Err(_)
+}

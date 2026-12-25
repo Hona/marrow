@@ -1327,10 +1327,20 @@ public final class Mc264BlockOps {
         float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         boolean breakable = Float.isFinite(hardness) && hardness >= 0.0f;
         boolean canHarvest = breakable && (!needs || correct);
+        boolean fast = stack != null && !stack.isEmpty() && stack.getDestroySpeed(state) > 1.0f;
+        int dmgPerBlock = 0;
+        if (stack != null && !stack.isEmpty()) {
+            net.minecraft.world.item.component.Tool tool = stack.get(net.minecraft.core.component.DataComponents.TOOL);
+            if (tool != null && tool.damagePerBlock() > 0) {
+                dmgPerBlock = Math.min(255, tool.damagePerBlock());
+            }
+        }
         int mask = HostCallCodec.TOOL_CHECK_KNOWN
             | (canHarvest ? HostCallCodec.TOOL_CHECK_CAN_HARVEST : 0)
             | (correct ? HostCallCodec.TOOL_CHECK_ITEM_CORRECT : 0)
-            | (needs ? HostCallCodec.TOOL_CHECK_NEEDS_TOOL : 0);
+            | (needs ? HostCallCodec.TOOL_CHECK_NEEDS_TOOL : 0)
+            | (fast ? HostCallCodec.TOOL_CHECK_FAST_TOOL : 0)
+            | (dmgPerBlock << HostCallCodec.TOOL_CHECK_DAMAGE_SHIFT);
         HostCallCodec.putLe32(out, 0, mask);
         return 4;
     }

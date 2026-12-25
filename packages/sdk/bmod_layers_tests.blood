@@ -4687,7 +4687,7 @@ test "issue_338_bmod_raycast_shapes_wire_and_zero_alloc" {
         assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.last_flags }) == RAYCAST_OUTLINE
         provide { WorldRead = BmodWorldReadLayer(ctx) } {
             // Invalid flags short-circuit without calling host.
-            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 4u32) is .None
+            assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 8u32) is .None
             assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 0x8000_0000u32) is .None
             assert std.sync.Shared.with_mutex<Rc338MockState, u32>(ms, |mut st: Rc338MockState| -> u32 { st.calls }) == 1u32
             // Miss (1 byte) and truncated hit (12 bytes) both return .None.

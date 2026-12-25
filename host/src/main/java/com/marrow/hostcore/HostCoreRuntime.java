@@ -628,6 +628,19 @@ public final class HostCoreRuntime {
     public static final int DISPENSE_FLAG_DROPPER = 1 << 0;
     private static final int DISPENSE_FLAG_MASK = DISPENSE_FLAG_DROPPER;
 
+    /** 1-based extended hook ID for client-side {@code .ClientBlockBreak} ({@code on_client_block_break}). */
+    public static final int EXT_HOOK_ID_CLIENT_BLOCK_BREAK = 9;
+    /** Little-endian FourCC magic ({@code "MCB1"}) for client block-break prediction mailbox records. */
+    public static final int CLIENT_BLOCK_BREAK_MAGIC = 0x3142434D;
+    /** Wire format version for {@code MCB1} records. */
+    public static final int CLIENT_BLOCK_BREAK_VERSION = 1;
+    /** {@code MCB1} flag bit 0: local player is sneaking. */
+    public static final int CLIENT_BLOCK_BREAK_FLAG_SNEAKING = 1 << 0;
+    /** {@code MCB1} flag bit 1: local player has {@code instabuild} (Creative mode). */
+    public static final int CLIENT_BLOCK_BREAK_FLAG_CREATIVE = 1 << 1;
+    private static final int CLIENT_BLOCK_BREAK_FLAG_MASK =
+        CLIENT_BLOCK_BREAK_FLAG_SNEAKING | CLIENT_BLOCK_BREAK_FLAG_CREATIVE;
+
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
 
@@ -1764,6 +1777,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.CustomStatDef[] customStatDefs = new McntDefs.CustomStatDef[0];
     private volatile McntDefs.GameRuleDef[] gameRuleDefs = new McntDefs.GameRuleDef[0];
     private volatile McntDefs.CriterionTriggerDef[] criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+    private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
@@ -5517,6 +5531,7 @@ public final class HostCoreRuntime {
             this.customStatDefs = new McntDefs.CustomStatDef[0];
             this.gameRuleDefs = new McntDefs.GameRuleDef[0];
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+        this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
@@ -5655,6 +5670,19 @@ public final class HostCoreRuntime {
             diagRing.warn("MCNT_STAT_PARSE_FAIL", "Failed parsing MCNT custom stat table: " + e.getMessage());
         }
         try {
+            McntDefs.FluidDef[] prevFluids = this.fluidDefs;
+            McntDefs.FluidDef[] decodedFluids = McntDefs.parseFluids(mcntRaw, prevFluids.length);
+            if (prevFluids.length == 0) {
+                this.fluidDefs = decodedFluids;
+            } else if (decodedFluids.length > 0) {
+                McntDefs.FluidDef[] merged = java.util.Arrays.copyOf(prevFluids, prevFluids.length + decodedFluids.length);
+                System.arraycopy(decodedFluids, 0, merged, prevFluids.length, decodedFluids.length);
+                this.fluidDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_FLUID_PARSE_FAIL", "Failed parsing MCNT fluid/MFLX table: " + e.getMessage());
+        }
+        try {
             McntDefs.CriterionTriggerDef[] prevTrig = this.criterionTriggerDefs;
             McntDefs.CriterionTriggerDef[] decodedTrig = McntDefs.parseCriterionTriggers(mcntRaw);
             if (prevTrig.length == 0) {
@@ -5759,6 +5787,7 @@ public final class HostCoreRuntime {
         this.customStatDefs = new McntDefs.CustomStatDef[0];
         this.gameRuleDefs = new McntDefs.GameRuleDef[0];
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
+        this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
@@ -8170,6 +8199,8 @@ public final class HostCoreRuntime {
     public static final int COMBAT_FLAG_IS_FALL = 1 << 6;
     /** {@code CombatEventInfo.flags} bit 7: {@code DamageTypeTags.IS_EXPLOSION}. */
     public static final int COMBAT_FLAG_IS_EXPLOSION = 1 << 7;
+    /** {@code CombatEventInfo.flags} bit 8: victim is an {@code ItemEntity} ({@code ItemEntity.hurtServer}). */
+    public static final int COMBAT_FLAG_ITEM_ENTITY = 1 << 8;
 
     /**
      * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} and returns the modified non-negative damage
@@ -8207,6 +8238,7 @@ public final class HostCoreRuntime {
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) ((flags >>> 8) & 0xFFFF));
                 out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
                 if (out >= 0) {
                     float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
@@ -8215,6 +8247,8 @@ public final class HostCoreRuntime {
             } finally {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0);
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0);
             }
         }
         drainServerCommandsForActor(attackerId);
@@ -8669,6 +8703,121 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Dispatches {@code ItemEntity.hurtServer} through {@link HostAbi#HOOK_COMBAT_DAMAGE} with
+     * {@link #COMBAT_FLAG_ITEM_ENTITY}, returning the filtered damage or {@code -1.0f} when cancelled.
+     */
+    public float dispatchItemEntityHurt(
+        long attackerId, long victimId, long damageTypeHash, long itemHash,
+        int dim, int x, int y, int z, float amount, int flags
+    ) {
+        float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        if (shutdownDone || skipIfInNativeDispatch("HOOK_COMBAT_DAMAGE", HostAbi.HOOK_COMBAT_DAMAGE)) {
+            return safeAmount;
+        }
+        if ((activeHooksMask & HostAbi.HOOK_COMBAT_DAMAGE) == 0L) {
+            return safeAmount;
+        }
+        int allFlags = flags | COMBAT_FLAG_ITEM_ENTITY;
+        int out;
+        float outAmt = safeAmount;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null) return safeAmount;
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            long prevPos = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+            byte prevCnt = frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT);
+            long prevDrop0 = frame.getLong(HostAbi.HF_COMBAT_LOOT_DROPS);
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dim);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, damageTypeHash);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, WorldEventGate.packBlockPos(x, y, z));
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (allFlags & 0xFF));
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) ((allFlags >>> 8) & 0xFFFF));
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 1);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, itemHash);
+                out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+                if (out >= 0) {
+                    float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+                    outAmt = Float.isFinite(rawOut) && rawOut > 0.0f ? rawOut : 0.0f;
+                }
+            } finally {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0);
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, prevCnt);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, prevDrop0);
+            }
+        }
+        drainServerCommandsForActor(attackerId);
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0 ? -1.0f : outAmt;
+    }
+
+    /**
+     * Dispatches the client-side {@code .ClientBlockBreak} extended hook
+     * ({@link #EXT_HOOK_ID_CLIENT_BLOCK_BREAK}) at {@code HEAD} of {@code MultiPlayerGameMode.destroyBlock}.
+     */
+    public int dispatchClientBlockBreak(
+        int dim, int x, int y, int z, int blockStateId, long blockHash, long itemHash, int flags
+    ) {
+        if (dedicatedServer || shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_CLIENT_BLOCK_BREAK", EXT_HOOK_ACTIVE_BIT)) {
+            return 0;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            long s8 = frame.getLong(base + 64L);
+            try {
+                frame.putInt(base, CLIENT_BLOCK_BREAK_MAGIC);
+                frame.putShort(base + 4L, (short) CLIENT_BLOCK_BREAK_VERSION);
+                frame.putShort(base + 6L, (short) 0);
+                frame.putInt(base + 8L, flags & CLIENT_BLOCK_BREAK_FLAG_MASK);
+                frame.putInt(base + 12L, dim);
+                frame.putInt(base + 16L, x);
+                frame.putInt(base + 20L, y);
+                frame.putInt(base + 24L, z);
+                frame.putInt(base + 28L, blockStateId);
+                frame.putLong(base + 32L, blockHash);
+                frame.putLong(base + 40L, itemHash);
+                frame.putLong(base + 48L, 0L);
+                frame.putLong(base + 56L, 0L);
+                frame.putLong(base + 64L, 0L);
+                return dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_CLIENT_BLOCK_BREAK));
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                frame.putLong(base + 64L, s8);
+            }
+        }
+    }
+
+    /**
      * Dispatches the server-side {@code .Dispense} extended hook ({@link #EXT_HOOK_ID_DISPENSE})
      * right before {@code DispenserBlock.dispenseFrom} invokes {@code DispenseBehavior.dispense}.
      */
@@ -8842,10 +8991,13 @@ public final class HostCoreRuntime {
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) ((flags >>> 8) & 0xFFFF));
                 out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
             } finally {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0);
+                frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0);
             }
         }
         drainServerCommandsForActor(attackerId);
@@ -13262,6 +13414,8 @@ public final class HostCoreRuntime {
     public McntDefs.GameRuleDef[] gameRuleDefs() { return gameRuleDefs.clone(); }
     /** Returns a defensive copy of loaded {@code MCRT} custom criterion-trigger definitions. */
     public McntDefs.CriterionTriggerDef[] criterionTriggerDefs() { return criterionTriggerDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code TBL_FLUID} (+ {@code MFLX}) fluid definitions. */
+    public McntDefs.FluidDef[] fluidDefs() { return fluidDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }

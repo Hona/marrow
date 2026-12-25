@@ -1228,6 +1228,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         xpOrbBridge.reset();
         entityInspect.reset();
         attributes.reset();
+        Mc264BlockExtras.reset();
         pendingItemActivation.set(null);
         runtime.setServerCommandListener(null);
         Mc264BlockOps.setClientLookup(null);
@@ -2252,7 +2253,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 continue;
             }
             long vid = liveEntityId(e.getId());
-            if (e instanceof MarrowEntity me && !me.seats().isEmpty()) {
+            if (e instanceof MarrowSeatedEntity me && !me.seats().isEmpty()) {
                 int seatCount = me.seats().size();
                 for (int s = 0; s < seatCount; s++) {
                     int occ = me.seatOccupantId(s);
@@ -2755,7 +2756,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     | (jumping ? PlayerInvSync.PLAYER_FLAG_JUMPING : 0)
                     | (abilities != null && abilities.invulnerable ? PlayerInvSync.PLAYER_FLAG_INVULNERABLE : 0)
                     | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0)
-                    | (p.isFallFlying() ? PlayerInvSync.PLAYER_FLAG_FALL_FLYING : 0);
+                    | (p.isFallFlying() ? PlayerInvSync.PLAYER_FLAG_FALL_FLYING : 0)
+                    | (p.getMainArm() == net.minecraft.world.entity.HumanoidArm.LEFT ? PlayerInvSync.PLAYER_FLAG_LEFT_HANDED : 0);
                 GameType gm;
                 if (p instanceof ServerPlayer sp && sp.gameMode != null) {
                     gm = sp.gameMode.getGameModeForPlayer();
@@ -3217,6 +3219,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 int defId = wireDefId - 1;
                 EntityType<MarrowEntity> type = registeredEntitiesByDefId.get(defId);
                 if (type == null) {
+                    if (Mc264BlockExtras.hasPlainEntities()) {
+                        MarrowPlainEntity plain = MarrowPlainEntity.spawnAt(lvl, defId, x, y, z, transientId);
+                        if (plain != null) {
+                            if (transientId != 0L) bindTransientEntity(srv, transientId, plain.getId());
+                            yield true;
+                        }
+                    }
                     yield Mc264ThrownItem.spawnAt(lvl, defId, x, y, z);
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
@@ -3266,12 +3275,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                                 + ", seat=" + seat + "): " + reason);
                         yield true;
                     }
-                    if (vehicle instanceof MarrowEntity me) {
+                    if (vehicle instanceof MarrowSeatedEntity me) {
                         boolean mounted = me.mountInSeat(rider, seat);
                         if (!mounted) {
                             runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
                                 "mountInSeat failed for rider=" + rider.getId()
-                                    + " vehicle=" + me.getId()
+                                    + " vehicle=" + vehicle.getId()
                                     + " defId=" + me.marrowDefId()
                                     + " seat=" + seat + "/" + me.seats().size()
                                     + " saveable=" + me.isSaveable()
@@ -6908,7 +6917,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         nextItemDefId = Math.max(nextItemDefId, items.length);
         HashMap<String, Block> byId = new HashMap<>(Math.max(16, blocks.length * 2));
         HashMap<Integer, Block> byDefId = new HashMap<>(Math.max(16, blocks.length * 2));
-        int registered = 0;
+        int registered = Mc264Fluids.registerLoadedFluids(
+            runtime, runtime.fluidDefs(), blocks, items, byId, registeredBlocksByHash);
         // Register non-stair blocks first so Stairs.of resolves regardless of declaration order.
         for (int pass = 0; pass < 2; pass++) {
             boolean stairsPass = pass == 1;
@@ -6992,6 +7002,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ed.base != null && ed.base.isThrownItem()) {
                 Mc264ThrownItem.register(ed, parsed);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
+                MarrowPlainEntity.register(ed, parsed);
+                Mc264BlockExtras.markPlainEntityRegistered();
                 nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
             } else {
                 registerEntityDef(ed, parsed);
@@ -7584,6 +7598,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
+        Mc264FluidsClient.registerPlainEntityRenderers(registry);
         if (registeredEntitiesByDefId.isEmpty()) {
             return;
         }
@@ -7636,6 +7651,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
+        Mc264FluidsClient.registerPlainEntityRenderers(registry);
     }
 
     /** Tail hook for {@code Bootstrap.wrapStreams()} flushing buffered pre-bootstrap logs into {@code latest.log}. */
@@ -9841,6 +9857,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Adapter ad = active;
         if (ad == null || ad.runtime.isDedicatedServer() || fogData == null) {
             return;
+        }
+        if (Mc264Fluids.hasFogFluids()) {
+            Mc264FluidsClient.applyFluidFog(ad.client, fogData);
         }
         Mc264Atmosphere at = ad.atmosphere;
         if (!ad.runtime.isRenderCapActive() && (at == null || !at.hasAnyOverrideOrAppliedCloud())) {
@@ -12933,6 +12952,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264WorldgenAdditions.reset();
             ad.playerOps.onServerStop();
             ad.attributes.reset();
+            Mc264BlockExtras.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();
@@ -13069,7 +13089,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (type != null && type.canSerialize()) {
             return true;
         }
-        return vehicle instanceof MarrowEntity me && !me.seats().isEmpty();
+        return vehicle instanceof MarrowSeatedEntity me && !me.seats().isEmpty();
     }
 
     /**
@@ -13106,7 +13126,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private static boolean isNonSaveableMarrowEntity(Entity entity) {
-        return entity instanceof MarrowEntity me && !me.isSaveable();
+        return entity instanceof MarrowSeatedEntity me && !me.isSaveable();
     }
 
     /** Returns {@code true} when any ancestor vehicle of {@code entity} is a non-saveable {@link MarrowEntity}. */
@@ -13149,7 +13169,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     /** Head-veto target for {@link Player#wantsToStopRiding()} honoring {@code no_sneak_dismount}. */
     public static boolean shouldPreventSneakDismount(Player player) {
-        return player != null && player.getVehicle() instanceof MarrowEntity me && me.noSneakDismount();
+        return player != null && player.getVehicle() instanceof MarrowSeatedEntity me && me.noSneakDismount();
     }
 
     /** Dispatches a cancellable server-side player interaction on a {@link MarrowEntity}. */
@@ -13339,7 +13359,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return dtKey.isPresent() ? Xxh64.hash(dtKey.get().identifier().toString()) : 0L;
     }
 
-    private static int combatFlagsFor(DamageSource source, Entity attacker) {
+    static int combatFlagsFor(DamageSource source, Entity attacker) {
         if (source == null) {
             return 0;
         }

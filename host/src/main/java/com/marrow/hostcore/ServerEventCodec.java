@@ -193,8 +193,10 @@ public final class ServerEventCodec {
     public static final int PARTICLE_FLAG_ITEM = 1;
     /** {@code spawn_particle} flag bit 1: set {@code overrideLimiter} and {@code alwaysShow}. */
     public static final int PARTICLE_FLAG_FORCE = 1 << 1;
+    /** {@code spawn_particle} flag bit 2: emit {@code BlockParticleOption(ParticleTypes.BLOCK, state)} with {@code extra = state_id}. */
+    public static final int PARTICLE_FLAG_BLOCK = 1 << 2;
     /** Bitmask of all valid {@code PARTICLE_FLAG_*} bits. */
-    public static final int PARTICLE_FLAG_MASK = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE;
+    public static final int PARTICLE_FLAG_MASK = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE | PARTICLE_FLAG_BLOCK;
 
     /** Exact wire size of one {@code XpOrbEvent} payload ({@code 88 B}). */
     public static final int XP_ORB_EVENT_BYTES = 88;

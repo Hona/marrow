@@ -64,7 +64,7 @@ public final class Mc264BlockOpsClient {
         }
         LocalPlayer player = mc.player;
         ClientLevel level = mc.level;
-        if (player == null || level == null || !player.getAbilities().instabuild) {
+        if (player == null || level == null) {
             return false;
         }
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
@@ -73,6 +73,29 @@ public final class Mc264BlockOpsClient {
         }
         BlockState state = level.getBlockState(pos);
         Block block = state.getBlock();
+        boolean creative = player.getAbilities().instabuild;
+        if (ad.runtime().hasActiveExtHooks() && !state.isAir()) {
+            net.minecraft.resources.Identifier bid = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block);
+            long bHash = bid != null ? com.marrow.hostcore.Xxh64.hash(bid.toString()) : 0L;
+            net.minecraft.world.item.ItemStack held = player.getMainHandItem();
+            long iHash = 0L;
+            if (held != null && !held.isEmpty()) {
+                net.minecraft.resources.Identifier iid = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(held.getItem());
+                if (iid != null) iHash = com.marrow.hostcore.Xxh64.hash(iid.toString());
+            }
+            int fl = (player.isShiftKeyDown() ? com.marrow.hostcore.HostCoreRuntime.CLIENT_BLOCK_BREAK_FLAG_SNEAKING : 0)
+                | (creative ? com.marrow.hostcore.HostCoreRuntime.CLIENT_BLOCK_BREAK_FLAG_CREATIVE : 0);
+            int rc = ad.runtime().dispatchClientBlockBreak(
+                Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+                Block.getId(state), bHash, iHash, fl
+            );
+            if ((rc & HostAbi.OUT_CANCEL_EVENT) != 0) {
+                return true;
+            }
+        }
+        if (!creative) {
+            return false;
+        }
         if (!(block instanceof MarrowBlockBases.MarrowBlockRef)) {
             return false;
         }

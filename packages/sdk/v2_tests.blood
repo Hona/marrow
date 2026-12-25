@@ -3958,7 +3958,7 @@ priv fn i338_sim_zero_alloc_probe(st: SimState) -> bool {
     let fwd: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
     let c: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, RAYCAST_COLLISION)
     let o: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, RAYCAST_OUTLINE)
-    let bad: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, 4u32)
+    let bad: Option<BlockHit> = sim_raycast_shapes_locked(st, 0i32, eye, fwd, 8.0f32, 8u32)
     (c is .Some(hc) && hc.z == 13i32) && (o is .Some(ho) && ho.z == 12i32) && bad.is_none()
 }
 
@@ -3966,7 +3966,8 @@ test "issue_338_sim_host_raycast_shapes" {
     assert RAYCAST_COLLISION == 0u32
     assert RAYCAST_OUTLINE == 1u32
     assert RAYCAST_HIT_FLUIDS == 2u32
-    assert RAYCAST_VALID_MASK == 3u32
+    assert RAYCAST_FLUID_SOURCE_ONLY == 4u32
+    assert RAYCAST_VALID_MASK == 7u32
     assert RAYCAST_SHAPES_REQ_WIRE_BYTES == 60u64
 
     let s = sim_new()
@@ -4054,7 +4055,7 @@ test "issue_338_sim_host_raycast_shapes" {
         let nand: f64 = z0 / z0
         let zf: f32 = 0.0f32
         let nanf: f32 = zf / zf
-        assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 4u32) is .None
+        assert WorldRead.raycast_shapes(0i32, eye, fwd, 8.0f32, 8u32) is .None
         assert WorldRead.raycast_shapes(0i32, eye, fwd, 0.0f32, RAYCAST_COLLISION) is .None
         assert WorldRead.raycast_shapes(0i32, eye, fwd, -1.0f32, RAYCAST_COLLISION) is .None
         assert WorldRead.raycast_shapes(0i32, eye, fwd, nanf, RAYCAST_COLLISION) is .None
@@ -4332,7 +4333,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 542u32
+    assert SDK_OP_COUNT == 545u32
+    assert is_compatible_sdk_schema_hash(0x64A2ADAA27C2D0CBu64)
     assert is_compatible_sdk_schema_hash(0xB6001830617CADF7u64)
     assert is_compatible_sdk_schema_hash(0xFE9275D4853AB411u64)
     assert is_compatible_sdk_schema_hash(0x820F30BED43AFD52u64)

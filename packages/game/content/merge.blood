@@ -363,6 +363,31 @@ priv fn merge_blob(
         }
         cti += 1u32
     }
+    let fx_count: u32 = view.fluid_extras_count()
+    let fxi: u32 = 0u32
+    while fxi < fx_count {
+        if view.fluid_extras_at(raw, fxi) is .Some(fe) {
+            let st_s: str = if fe.still_len > 0u32 {
+                try { std.text.from_utf8_slice(view.read_str(raw, fe.still_off, fe.still_len))? } catch { std.Malformed { .. } => "" }
+            } else { "" }
+            let fl_s: str = if fe.flow_len > 0u32 {
+                try { std.text.from_utf8_slice(view.read_str(raw, fe.flow_off, fe.flow_len))? } catch { std.Malformed { .. } => "" }
+            } else { "" }
+            let ov_s: str = if fe.overlay_len > 0u32 {
+                try { std.text.from_utf8_slice(view.read_str(raw, fe.overlay_off, fe.overlay_len))? } catch { std.Malformed { .. } => "" }
+            } else { "" }
+            add_fluid_extras_by_hash(mut b, fe.fluid_hash, FluidExtras {
+                block_hash: fe.block_hash, bucket_hash: fe.bucket_hash,
+                still_tex: st_s, flow_tex: fl_s, overlay_tex: ov_s,
+                flags: fe.flags, slope_find_dist: fe.slope_find_dist,
+                drop_off: fe.drop_off, tick_delay: fe.tick_delay,
+                explosion_res: fe.explosion_res, fall_dist_mult: fe.fall_dist_mult,
+                fog_rgba: fe.fog_rgba, fog_start: fe.fog_start, fog_end: fe.fog_end,
+                fire_ignite: fe.fire_ignite, fire_burn: fe.fire_burn,
+            })
+        }
+        fxi += 1u32
+    }
     copy_multi_box_shapes(raw, kept_blocks, mut b)
     .Ok(())
 }

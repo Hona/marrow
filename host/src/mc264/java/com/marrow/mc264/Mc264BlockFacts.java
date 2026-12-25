@@ -310,6 +310,21 @@ final class Mc264BlockFacts {
             if (state.canOcclude()) {
                 flags |= BlockFactsCodec.BLOCK_OCCLUDES;
             }
+            if (Block.isExceptionForConnection(state)) {
+                flags |= BlockFactsCodec.BLOCK_CONNECT_EXCEPTION;
+            }
+            try {
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.DOWN)) flags |= BlockFactsCodec.BLOCK_STURDY_DOWN;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.UP)) flags |= BlockFactsCodec.BLOCK_STURDY_UP;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.NORTH)) flags |= BlockFactsCodec.BLOCK_STURDY_NORTH;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.SOUTH)) flags |= BlockFactsCodec.BLOCK_STURDY_SOUTH;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.WEST)) flags |= BlockFactsCodec.BLOCK_STURDY_WEST;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.EAST)) flags |= BlockFactsCodec.BLOCK_STURDY_EAST;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.DOWN, net.minecraft.world.level.block.SupportType.CENTER)) flags |= BlockFactsCodec.BLOCK_SUPPORT_CENTER_DOWN;
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, net.minecraft.core.Direction.UP, net.minecraft.world.level.block.SupportType.CENTER)) flags |= BlockFactsCodec.BLOCK_SUPPORT_CENTER_UP;
+            } catch (RuntimeException ignored) {
+                // Context-dependent support shape; leave static sturdy bits clear.
+            }
 
             float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
             if (!Float.isFinite(hardness)) {

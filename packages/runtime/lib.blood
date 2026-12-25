@@ -2711,7 +2711,16 @@ priv fn rt_event_from_frame(
             ctx.cz = mz >> 4i32
         }
         let mb_flags: u32 = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
-        if ctx.flags == 0u32 && mb_flags != 0u32 {
+            | (if hook_bit == wire.HOOK_COMBAT_DAMAGE { wire.get_u16_le(frame_bytes, wire.HF_COMBAT_LOOT_TICKS_HELD).to_u32() << 8u32 } else { 0u32 })
+        if hook_bit == wire.HOOK_COMBAT_DAMAGE && (mb_flags & marrow.COMBAT_FLAG_ITEM_ENTITY) != 0u32 {
+            ctx.flags = mb_flags
+            ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
+            if frame_bytes.len() >= wire.HF_COMBAT_LOOT_DROPS + 8u64 && frame_bytes[wire.HF_COMBAT_LOOT_DROP_COUNT] != 0u8 {
+                ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_DROPS)
+            }
+            let (ix, iy, iz): (i32, i32, i32) = rt_unpack_pos64(mb_pos64)
+            ctx.x = ix; ctx.y = iy; ctx.z = iz; ctx.cx = ix >> 4i32; ctx.cz = iz >> 4i32
+        } else if ctx.flags == 0u32 && mb_flags != 0u32 {
             ctx.flags = mb_flags
         }
     } else if hook_bit == wire.HOOK_CHUNK_GEN {
@@ -3126,7 +3135,8 @@ priv fn rt_decode_combat_info_from_frame(frame_bytes: [u8]) -> marrow.CombatEven
         target_id: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET),
         weapon_hash: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH),
         damage_in: if std.f32.is_finite(raw_dmg) { raw_dmg } else { 0.0f32 },
-        flags: frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32(),
+        flags: frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
+            | (if frame_bytes.len() >= wire.HF_COMBAT_LOOT_TICKS_HELD + 2u64 { wire.get_u16_le(frame_bytes, wire.HF_COMBAT_LOOT_TICKS_HELD).to_u32() << 8u32 } else { 0u32 }),
     }
 }
 
@@ -7982,6 +7992,11 @@ priv fn rt_dispatch_ext_hook_with_core(
     } else if ext_id == wire.EXT_HOOK_ID_DISPENSE {
         match marrow.decode_dispense_event(mbox) {
             .Some(ev) => .Some(marrow.dispense_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_CLIENT_BLOCK_BREAK {
+        match marrow.decode_client_block_break_event(mbox) {
+            .Some(ev) => .Some(marrow.client_block_break_event_context(ev)),
             .None => .None,
         }
     } else {

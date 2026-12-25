@@ -199,7 +199,19 @@ public final class McntDefs {
     public static final int MBLX_PLACE_CHECK = 1 << 3;
     public static final int MBLX_BOUNCE_SUPPRESS_FALL = 1 << 4;
     public static final int MBLX_CAMPFIRE_SIGNAL_SMOKE = 1 << 5;
-    public static final int MBLX_FLAGS_MASK = (1 << 6) - 1;
+    public static final int MBLX_DEFAULT_LIT = 1 << 6;
+    public static final int MBLX_IGNITED_BY_LAVA = 1 << 7;
+    public static final int MBLX_BLOCK_SET_IRON = 1 << 8;
+    public static final int MBLX_NOT_PATHFINDABLE = 1 << 9;
+    public static final int MBLX_PROPAGATES_SKYLIGHT = 1 << 10;
+    public static final int MBLX_BURNING_PATH = 1 << 11;
+    public static final int MBLX_ENTITY_INSIDE_EVENT = 1 << 12;
+    public static final int MBLX_WATER_EXTINGUISHES = 1 << 13;
+    public static final int MBLX_PROJECTILE_RELIGHT = 1 << 14;
+    public static final int MBLX_PROJECTILE_HIT_EVENT = 1 << 15;
+    public static final int MBLX_NEIGHBOR_EVENT = 1 << 16;
+    public static final int MBLX_INSTRUMENT_BASS = 1 << 17;
+    public static final int MBLX_FLAGS_MASK = (1 << 18) - 1;
     public static final int PUSH_DEFAULT = 0;
     public static final int PUSH_PULL = 1;
     public static final int PUSH_POPPED = 2;
@@ -1633,6 +1645,12 @@ public final class McntDefs {
     public static final int ENT_NO_SNEAK_DISMOUNT = 1 << 5;
     /** {@code EntityDef.flags}: gravity does not pull this entity down. */
     public static final int ENT_NO_GRAVITY = 1 << 6;
+    /** {@code EntityDef.flags}: instantiate non-living {@code MarrowPlainEntity extends Entity}. */
+    public static final int ENT_NON_LIVING = 1 << 7;
+    /** {@code EntityDef.flags}: disable physics, gravity, and picking on {@code MarrowPlainEntity}. */
+    public static final int ENT_NO_PHYSICS = 1 << 8;
+    /** {@code EntityDef.flags}: ignore all {@code hurtServer} damage on {@code MarrowPlainEntity}. */
+    public static final int ENT_INVULNERABLE = 1 << 9;
 
     /** MCNT v1 header flag bit indicating an optional trailing {@code MSET} entity seat table is present. */
     public static final int MCNT_FLAG_ENTITY_SEATS = 1 << 5;
@@ -1785,6 +1803,187 @@ public final class McntDefs {
             String id = readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, nOff, nLen);
             out[i] = new CustomStatDef(id, h, fmt);
             prevHash = h;
+        }
+        return out;
+    }
+
+    /** Fixed byte stride of one {@code MCNT} {@code TBL_FLUID} record ({@code 56}). */
+    public static final int STRIDE_FLUID = 56;
+    /** {@code MCNT} header flag indicating an optional trailing {@code MFLX} fluid-extras table. */
+    public static final int MCNT_FLAG_FLUID_EXTRAS = 1 << 15;
+    /** Little-endian {@code "MFLX"} magic word ({@code 0x584C464D}). */
+    public static final int MFLX_MAGIC = 0x584C464D;
+    /** {@code MFLX} format version ({@code 1}). */
+    public static final int MFLX_VERSION = 1;
+    /** Fixed {@code MFLX} header size in bytes ({@code 16}). */
+    public static final int MFLX_HEADER_BYTES = 16;
+    /** Fixed {@code MFLX} record stride in bytes ({@code 80}). */
+    public static final int STRIDE_FLUID_EXTRAS = 80;
+    /** Maximum {@code MFLX} records allowed in one table ({@code 4096}). */
+    public static final int FLUID_EXTRAS_MAX_COUNT = 4096;
+    /** Byte offset of the {@code MFLX} extension offset field inside {@code MCNT} ({@code 0x0CC}, {@code TBL_SOUND} dir {@code +12}). */
+    public static final int MCNT_MFLX_DIR_EXT_OFF =
+        ItemDef88.MCNT_HEADER_BYTES + TBL_SOUND * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
+
+    public static final int MFLX_CAN_CONVERT_SOURCE = 1 << 0;
+    public static final int MFLX_REPLACEABLE = 1 << 1;
+    public static final int MFLX_RANDOM_TICK = 1 << 2;
+    public static final int MFLX_NO_BUCKET_PICKUP = 1 << 3;
+    public static final int MFLX_DRAPE_DOWN_ONLY = 1 << 4;
+    public static final int MFLX_NO_TINT = 1 << 5;
+    public static final int MFLX_NO_PUSH = 1 << 6;
+    public static final int MFLX_ENTITY_INSIDE_EVENT = 1 << 7;
+    public static final int MFLX_NO_BLOCK = 1 << 8;
+    public static final int MFLX_TRANSLUCENT = 1 << 9;
+    public static final int MFLX_PATHFINDABLE = 1 << 10;
+    public static final int MFLX_FLAGS_MASK = (1 << 11) - 1;
+
+    /** Decoded 80-byte {@code MFLX} v1 fluid-extras record. */
+    public record FluidExtras(
+        long fluidHash,
+        long blockHash,
+        long bucketHash,
+        String stillTex,
+        String flowTex,
+        String overlayTex,
+        int flags,
+        int slopeFindDist,
+        int dropOff,
+        int tickDelay,
+        float explosionRes,
+        float fallDistMult,
+        int fogRgba,
+        float fogStart,
+        float fogEnd,
+        int fireIgnite,
+        int fireBurn
+    ) {
+        /** Default fluid extras when no {@code MFLX} record is attached. */
+        public static final FluidExtras DEFAULT = new FluidExtras(
+            0L, 0L, 0L, "", "", "", 0, 4, 1, 5, 100.0f, 1.0f, 0, 0.25f, 1.0f, 0, 0
+        );
+
+        /** Returns {@code true} when {@code bit} is set in {@link #flags()}. */
+        public boolean hasFlag(int bit) {
+            return (flags & bit) != 0;
+        }
+    }
+
+    /** Decoded 56-byte {@code MCNT} {@code TBL_FLUID} record paired with optional {@link FluidExtras}. */
+    public record FluidDef(
+        int defId,
+        String id,
+        long idHash,
+        int colorRgba,
+        int density,
+        int viscosity,
+        int tempMk,
+        int luminosity,
+        boolean isGas,
+        int flags,
+        FluidExtras extras
+    ) {}
+
+    /** Parses optional trailing {@code MFLX} v1 records keyed by {@code fluid_hash}. */
+    public static java.util.Map<Long, FluidExtras> parseFluidExtras(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            return java.util.Map.of();
+        }
+        if ((Xxh64.le32(mcnt, 8) & MCNT_FLAG_FLUID_EXTRAS) == 0) {
+            return java.util.Map.of();
+        }
+        long total = le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            throw new IllegalArgumentException("MCNT total_bytes out of bounds for MFLX");
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        long extOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, MCNT_MFLX_DIR_EXT_OFF));
+        if (extOff < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || (extOff & 7L) != 0L
+            || extOff > total || MFLX_HEADER_BYTES > total - extOff) {
+            throw new IllegalArgumentException("MFLX offset out of bounds or unaligned: " + extOff);
+        }
+        int eo = (int) extOff;
+        if (Xxh64.le32(mcnt, eo) != MFLX_MAGIC) throw new IllegalArgumentException("bad MFLX magic");
+        long cntL = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
+        if (Xxh64.le32(mcnt, eo + 8) != STRIDE_FLUID_EXTRAS) throw new IllegalArgumentException("bad MFLX stride");
+        if (Xxh64.le32(mcnt, eo + 12) != MFLX_VERSION) throw new IllegalArgumentException("bad MFLX version");
+        long rem = total - extOff - MFLX_HEADER_BYTES;
+        if (cntL > FLUID_EXTRAS_MAX_COUNT || cntL > rem / STRIDE_FLUID_EXTRAS) {
+            throw new IllegalArgumentException("MFLX count out of bounds: " + cntL);
+        }
+        int cnt = (int) cntL;
+        java.util.HashMap<Long, FluidExtras> map = new java.util.HashMap<>(Math.max(4, cnt * 2));
+        long prev = 0L;
+        int base = eo + MFLX_HEADER_BYTES;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_FLUID_EXTRAS;
+            long fh = le64(mcnt, at);
+            if (i > 0 && Long.compareUnsigned(fh, prev) <= 0) {
+                throw new IllegalArgumentException("MFLX unsorted or duplicate fluid_hash at " + i);
+            }
+            long bh = le64(mcnt, at + 8);
+            long bkh = le64(mcnt, at + 16);
+            int sOff = le32(mcnt, at + 24), sLen = le32(mcnt, at + 28);
+            int fOff = le32(mcnt, at + 32), fLen = le32(mcnt, at + 36);
+            int oOff = le32(mcnt, at + 40), oLen = le32(mcnt, at + 44);
+            int fl = le32(mcnt, at + 48);
+            int slope = mcnt[at + 52] & 0xFF;
+            int drop = mcnt[at + 53] & 0xFF;
+            int delay = (mcnt[at + 54] & 0xFF) | ((mcnt[at + 55] & 0xFF) << 8);
+            float expRes = Float.intBitsToFloat(le32(mcnt, at + 56));
+            float fallMult = Float.intBitsToFloat(le32(mcnt, at + 60));
+            int fogRgba = le32(mcnt, at + 64);
+            float fogStart = Float.intBitsToFloat(le32(mcnt, at + 68));
+            float fogEnd = Float.intBitsToFloat(le32(mcnt, at + 72));
+            int fi = (mcnt[at + 76] & 0xFF) | ((mcnt[at + 77] & 0xFF) << 8);
+            int fb = (mcnt[at + 78] & 0xFF) | ((mcnt[at + 79] & 0xFF) << 8);
+            if ((fl & ~MFLX_FLAGS_MASK) != 0 || slope < 1 || slope > 8 || drop < 1 || drop > 8
+                || delay < 1 || delay > 1200 || !Float.isFinite(expRes) || expRes < 0.0f
+                || !Float.isFinite(fallMult) || fallMult < 0.0f
+                || !Float.isFinite(fogStart) || !Float.isFinite(fogEnd) || fogEnd < fogStart) {
+                throw new IllegalArgumentException("MFLX invalid fields at " + i);
+            }
+            String st = sLen == 0 ? "" : readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, sOff, sLen);
+            String ft = fLen == 0 ? "" : readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, fOff, fLen);
+            String ot = oLen == 0 ? "" : readUtf8Checked(mcnt, (int) poolOff, (int) poolLen, oOff, oLen);
+            map.put(Long.valueOf(fh), new FluidExtras(fh, bh, bkh, st, ft, ot, fl, slope, drop, delay, expRes, fallMult, fogRgba, fogStart, fogEnd, fi, fb));
+            prev = fh;
+        }
+        return map;
+    }
+
+    /** Parses {@code TBL_FLUID} (table 2, stride 56) paired with optional {@code MFLX} extras. */
+    public static FluidDef[] parseFluids(byte[] mcntRaw, int baseDefIndex) {
+        if (mcntRaw == null || mcntRaw.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            return new FluidDef[0];
+        }
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + TBL_FLUID * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        if (Xxh64.le32(mcntRaw, dirBase + 4) == 0 && Xxh64.le32(mcntRaw, dirBase + 8) == 0) {
+            return new FluidDef[0];
+        }
+        TableSlice slice = resolveTable(mcntRaw, TBL_FLUID, STRIDE_FLUID, "TBL_FLUID", baseDefIndex);
+        if (slice.count == 0) {
+            return new FluidDef[0];
+        }
+        java.util.Map<Long, FluidExtras> extras = parseFluidExtras(mcntRaw);
+        FluidDef[] out = new FluidDef[slice.count];
+        for (int i = 0; i < slice.count; i++) {
+            int at = slice.offset + i * STRIDE_FLUID;
+            long idHash = le64(mcntRaw, at);
+            int nOff = le32(mcntRaw, at + 8);
+            int nLen = le32(mcntRaw, at + 12);
+            String id = readUtf8Checked(mcntRaw, slice.poolOffset, slice.poolLength, nOff, nLen);
+            int colorRgba = le32(mcntRaw, at + 16);
+            int density = le32(mcntRaw, at + 20);
+            int viscosity = le32(mcntRaw, at + 24);
+            int tempMk = le32(mcntRaw, at + 28);
+            int lum = mcntRaw[at + 32] & 0xFF;
+            boolean isGas = mcntRaw[at + 33] != 0;
+            int flags = le32(mcntRaw, at + 36);
+            long lookupHash = idHash != 0L ? idHash : Xxh64.hash(id);
+            FluidExtras ex = extras.getOrDefault(Long.valueOf(lookupHash), FluidExtras.DEFAULT);
+            out[i] = new FluidDef(baseDefIndex + i, id, idHash, colorRgba, density, viscosity, tempMk, lum, isGas, flags, ex);
         }
         return out;
     }

@@ -1094,8 +1094,15 @@ public final class Mc264EntityInspect {
         }
         ParticleOptions opts;
         boolean wantItem = (flags & ServerEventCodec.PARTICLE_FLAG_ITEM) != 0;
+        boolean wantBlock = (flags & ServerEventCodec.PARTICLE_FLAG_BLOCK) != 0;
         ParticleType<?> type = partHash != 0L ? resolveParticleByHash64(partHash) : null;
-        if (wantItem || type == ParticleTypes.ITEM) {
+        if (wantBlock || type == ParticleTypes.BLOCK) {
+            net.minecraft.world.level.block.state.BlockState bs = adapter.resolveBlockState((int) extra, "spawn_particle_block");
+            if (bs == null || bs.isAir()) {
+                return true;
+            }
+            opts = new net.minecraft.core.particles.BlockParticleOption(ParticleTypes.BLOCK, bs);
+        } else if (wantItem || type == ParticleTypes.ITEM) {
             Item item = adapter.resolveItemByHash(extra);
             if (item == null || item == Items.AIR) {
                 return true;

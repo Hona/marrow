@@ -2916,10 +2916,10 @@ public final class Mc264HooksTest {
         // #265: non-ENT_SAVEABLE seated entities stay noSave() and fail loudly on mount rejection.
         check(allRefs.contains("net/minecraft/world/entity/EntityType$Builder.noSave"),
             "Mc264Adapter keeps EntityType.Builder.noSave() for non-ENT_SAVEABLE entities");
-        check(allRefs.contains("com/marrow/mc264/MarrowEntity.isSaveable"),
-            "Mc264Adapter checks MarrowEntity.isSaveable");
-        check(allRefs.contains("com/marrow/mc264/MarrowEntity.describeMountFailure"),
-            "Mc264Adapter logs MarrowEntity.describeMountFailure on rejected mount");
+        check(allRefs.contains("com/marrow/mc264/MarrowSeatedEntity.isSaveable"),
+            "Mc264Adapter checks MarrowSeatedEntity.isSaveable");
+        check(allRefs.contains("com/marrow/mc264/MarrowSeatedEntity.describeMountFailure"),
+            "Mc264Adapter logs MarrowSeatedEntity.describeMountFailure on rejected mount");
         check(allRefs.contains("net/minecraft/world/entity/Entity.saveAsPassenger"),
             "Mc264Adapter preserves saveable passengers via Entity.saveAsPassenger");
         boolean sawMountFailDiag = false;
@@ -3287,6 +3287,12 @@ public final class Mc264HooksTest {
                 Class<?> loaded = findLoadedClass(name);
                 if (loaded == null) {
                     byte[] raw = classes.get(name);
+                    if (raw == null && "com.marrow.mc264.MarrowSeatedEntity".equals(name)
+                        && classes.containsKey("com.marrow.mc264.MarrowEntity")) {
+                        try (var in = getParent().getResourceAsStream("com/marrow/mc264/MarrowSeatedEntity.class")) {
+                            if (in != null) raw = in.readAllBytes();
+                        } catch (java.io.IOException ignored) {}
+                    }
                     if (raw != null) {
                         loaded = defineClass(name, raw, 0, raw.length);
                     } else {
@@ -6742,14 +6748,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 71, "expected 71 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 135,
-            "expected 135 base client target classes when agent=false, got "
+        check(serverTargets.size() == 74, "expected 74 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 139,
+            "expected 139 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 136,
-            "expected 136 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 140,
+            "expected 140 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 137, "expected 137 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 141, "expected 141 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6856,6 +6862,9 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_BLOCK_ITEM,
             Mc264Hooks.CLS_PIGLIN_AI,
             Mc264Hooks.CLS_POWDER_SNOW_BLOCK,
+            Mc264Hooks.CLS_ITEM_ENTITY,
+            Mc264Hooks.CLS_NODE_EVALUATOR,
+            Mc264Hooks.CLS_ABSTRACT_THROWN_POTION,
             Mc264Hooks.CLS_APPLY_BONUS_COUNT,
             Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE,
             Mc264Hooks.CLS_DISPENSER_BLOCK,
@@ -6883,6 +6892,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE,
             Mc264Hooks.CLS_LIVING_ENTITY_RENDERER,
             Mc264Hooks.CLS_AVATAR_RENDERER,
+            Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
         )) {
@@ -7030,6 +7040,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264DebugScreen: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.WEARABLES.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264Wearables: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.FLUIDS_CLIENT.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264FluidsClient: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),
@@ -8448,6 +8460,9 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS.equals(internal)
                         || Mc264Hooks.CLS_PIGLIN_AI.equals(internal)
                         || Mc264Hooks.CLS_POWDER_SNOW_BLOCK.equals(internal)
+                        || Mc264Hooks.CLS_ITEM_ENTITY.equals(internal)
+                        || Mc264Hooks.CLS_NODE_EVALUATOR.equals(internal)
+                        || Mc264Hooks.CLS_ABSTRACT_THROWN_POTION.equals(internal)
                         || Mc264Hooks.CLS_APPLY_BONUS_COUNT.equals(internal)
                         || Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE.equals(internal)
                         || Mc264Hooks.CLS_DISPENSER_BLOCK.equals(internal)

@@ -210,6 +210,24 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         }
 
         @Override
+        public boolean placeLiquid(LevelAccessor level, BlockPos pos, BlockState state, FluidState fluid) {
+            if (hasExtrasFlag(McntDefs.MBLX_WATER_EXTINGUISHES) && fluid.getType() == Fluids.WATER
+                && !state.getValue(BlockStateProperties.WATERLOGGED)) {
+                if (state.hasProperty(BlockStateProperties.LIT) && Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT))) {
+                    if (!level.isClientSide()) {
+                        level.setBlock(pos, state.setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE)
+                            .setValue(BlockStateProperties.LIT, Boolean.FALSE), 3);
+                        level.scheduleTick(pos, fluid.getType(), fluid.getType().getTickDelay(level));
+                        level.playSound(null, pos, net.minecraft.sounds.SoundEvents.GENERIC_EXTINGUISH_FIRE,
+                            net.minecraft.sounds.SoundSource.BLOCKS, 1.0f, 1.0f);
+                    }
+                    return true;
+                }
+            }
+            return SimpleWaterloggedBlock.super.placeLiquid(level, pos, state, fluid);
+        }
+
+        @Override
         public ItemStack pickupBlock(LivingEntity entity, LevelAccessor level, BlockPos pos, BlockState state) {
             if (isAlwaysWaterlogged()) return ItemStack.EMPTY;
             return SimpleWaterloggedBlock.super.pickupBlock(entity, level, pos, state);
@@ -501,6 +519,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             this.registerDefaultState(this.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE));
         }
         this.extras = ex != null ? ex : McntDefs.BlockExtras.NONE;
+        if (this.extras.hasFlag(McntDefs.MBLX_DEFAULT_LIT) && (this.stateBits & McntDefs.STATE_LIT) != 0) {
+            boolean lit = !(this.alwaysWaterlogged && this.extras.hasFlag(McntDefs.MBLX_WATER_EXTINGUISHES));
+            this.registerDefaultState(this.defaultBlockState().setValue(BlockStateProperties.LIT, Boolean.valueOf(lit)));
+        }
         if (!this.extras.supportTag().isEmpty()) {
             Identifier tid = Identifier.tryParse(this.extras.supportTag());
             this.supportTagKey = tid != null ? TagKey.create(Registries.BLOCK, tid) : null;
@@ -511,6 +533,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     boolean isAlwaysWaterlogged() {
         return alwaysWaterlogged;
+    }
+
+    boolean hasExtrasFlag(int bit) {
+        return this.extras != null && this.extras.hasFlag(bit);
     }
 
     public MarrowBlock(
@@ -767,7 +793,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 if (alwaysWaterlogged && !isWater) {
                     return null;
                 }
-                state = state.setValue(BlockStateProperties.WATERLOGGED, alwaysWaterlogged || isWater);
+                boolean wl = alwaysWaterlogged || isWater;
+                state = state.setValue(BlockStateProperties.WATERLOGGED, wl);
+                if (wl && (stateBits & McntDefs.STATE_LIT) != 0 && this.extras.hasFlag(McntDefs.MBLX_WATER_EXTINGUISHES)) {
+                    state = state.setValue(BlockStateProperties.LIT, Boolean.FALSE);
+                }
             }
         }
         McntDefs.BlockExtras ex = this.extras;
@@ -858,7 +888,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 }
             }
         }
-        return state;
+        return Mc264BlockExtras.rotateFourWay(state, rotation);
     }
 
     @Override
@@ -884,7 +914,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 state = state.setValue(dp, mirror.mirror(state.getValue(dp)));
             }
         }
-        return state;
+        return Mc264BlockExtras.mirrorFourWay(state, mirror);
     }
 
     /** Zero-based Marrow content definition ID. */
@@ -1147,7 +1177,18 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected boolean propagatesSkylightDown(BlockState state) {
-        return airLike ? state.getFluidState().isEmpty() : super.propagatesSkylightDown(state);
+        if (airLike || (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_PROPAGATES_SKYLIGHT))) {
+            return state.getFluidState().isEmpty();
+        }
+        return super.propagatesSkylightDown(state);
+    }
+
+    @Override
+    protected boolean isPathfindable(BlockState state, net.minecraft.world.level.pathfinder.PathComputationType type) {
+        if (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_NOT_PATHFINDABLE)) {
+            return false;
+        }
+        return super.isPathfindable(state, type);
     }
 
     @Override
@@ -1462,6 +1503,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 level.updateNeighbourForOutputSignal(pos, this);
             }
             runtime.setPosMiningOverride(dim, pos.getX(), pos.getY(), pos.getZ(), null);
+            Mc264BlockExtras.clearImitate(dim, pos);
             Mc264Adapter.onMarrowBlockRemoved(level, pos);
             runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
             runtime.onBlockEvent(
@@ -1496,6 +1538,15 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             runtime.publishRedstoneSignal(
                 dim, pos.getX(), pos.getY(), pos.getZ(), level.getBestOwnOrNeighbourSignal(pos)
             );
+            if (this.extras.hasFlag(McntDefs.MBLX_NEIGHBOR_EVENT) && level instanceof ServerLevel && runtime.hasActiveExtHooks()) {
+                runtime.invokeBlockEvent(
+                    HostCallCodec.BEV_NEIGHBOR_CHANGED, 255, 0, neighborSig & 0x0F, 0,
+                    dim, pos.getX(), pos.getY(), pos.getZ(),
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    this.defId, Block.getId(state), this.blockHash,
+                    0L, 0L, 0, 0
+                );
+            }
             runtime.onBlockEvent(
                 false,
                 false,
@@ -1610,7 +1661,51 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     }
 
     @Override
+    protected void entityInside(
+        BlockState state, Level level, BlockPos pos, Entity entity,
+        net.minecraft.world.entity.InsideBlockEffectApplier applier, boolean intersects
+    ) {
+        super.entityInside(state, level, pos, entity, applier, intersects);
+        if (runtime != null && entity != null && this.extras.hasFlag(McntDefs.MBLX_ENTITY_INSIDE_EVENT)
+            && level instanceof ServerLevel sl && runtime.hasActiveExtHooks()) {
+            runtime.invokeBlockEvent(
+                HostCallCodec.BEV_ENTITY_INSIDE, 255, 0, 0, Mc264CraftBlockOps.entityFlags(entity),
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                pos.getX(), pos.getY(), pos.getZ(),
+                this.defId, Block.getId(state), this.blockHash,
+                Mc264Adapter.liveEntityId(entity.getId()), 0L, 0, 0
+            );
+        }
+    }
+
+    @Override
+    protected void onProjectileHit(
+        Level level, BlockState state, net.minecraft.world.phys.BlockHitResult hit,
+        net.minecraft.world.entity.projectile.Projectile projectile
+    ) {
+        super.onProjectileHit(level, state, hit, projectile);
+        if (!(level instanceof ServerLevel sl) || hit == null) return;
+        BlockPos pos = hit.getBlockPos();
+        if (this.extras.hasFlag(McntDefs.MBLX_PROJECTILE_RELIGHT)) {
+            Mc264BlockExtras.tryProjectileRelight(sl, pos, state, projectile);
+        }
+        if (runtime != null && this.extras.hasFlag(McntDefs.MBLX_PROJECTILE_HIT_EVENT) && runtime.hasActiveExtHooks()) {
+            runtime.invokeBlockEvent(
+                HostCallCodec.BEV_PROJECTILE_HIT, hit.getDirection().get3DDataValue(), 0, 0,
+                Mc264CraftBlockOps.entityFlags(projectile),
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                pos.getX(), pos.getY(), pos.getZ(),
+                this.defId, Block.getId(state), this.blockHash,
+                projectile != null ? Mc264Adapter.liveEntityId(projectile.getId()) : 0L,
+                0L, 0, 0
+            );
+        }
+    }
+
+    @Override
     protected ItemStack getCloneItemStack(LevelReader level, BlockPos pos, BlockState state, boolean includeData) {
+        ItemStack imitated = Mc264BlockExtras.resolveImitateClone(level, pos, includeData);
+        if (imitated != null && !imitated.isEmpty()) return imitated;
         long ch = this.extras.cloneItemHash();
         if (ch != 0L) {
             ItemStack cloned = Mc264CraftBlockOps.resolveCloneItem(ch);
@@ -1625,7 +1720,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             && state != null && state.getValue(ACTIVE)) {
             return 0.0f;
         }
-        float base = super.getDestroyProgress(state, player, level, pos);
+        float base = Mc264BlockExtras.applyImitateDestroyProgress(
+            level, pos, player, super.getDestroyProgress(state, player, level, pos));
         return Mc264CraftBlockOps.computeDestroyProgress(runtime, this.blockHash, state, player, level, pos, base);
     }
 

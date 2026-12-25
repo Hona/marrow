@@ -248,8 +248,10 @@ priv fn rtw_block_tool_check(mut b: HostBridge, player_id: u32, slot: u32, state
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
         let eid: u64 = rt_resolve_player_entity_id(b, player_id)
         let (mask, meta_id): (u32, u32) = world_mirror.get_player_block_tool_check(b.world_mirror, eid, slot, state_id)
-        // Stacks with a component patch may override DataComponents.TOOL; ask the live host if available.
-        if (meta_id != 0u32 || mask == 0u32) && b.host_sync_call_fn != 0u64 {
+        // Query the live host when bound so TOOL_CHECK_FAST_TOOL, DataComponents.TOOL.damagePerBlock(),
+        // and component-patched tool overrides are exact (MTL1 only caches harvestability bits 0..3).
+        let _mid: u32 = meta_id
+        if b.host_sync_call_fn != 0u64 {
             let req: [u8; 12] = [0u8; 12]
             wire.put_u32_le(mut req, 0u64, player_id)
             wire.put_u32_le(mut req, 4u64, slot)
@@ -257,7 +259,10 @@ priv fn rtw_block_tool_check(mut b: HostBridge, player_id: u32, slot: u32, state
             let resp: [u8; 4] = [0u8; 4]
             let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_BLOCK_TOOL_CHECK, req, mut resp)
             if rc == 4i32 {
-                return wire.get_u32_le(resp, 0u64)
+                let hm: u32 = wire.get_u32_le(resp, 0u64)
+                if hm != 0u32 || mask == 0u32 {
+                    return hm
+                }
             }
         }
         return mask

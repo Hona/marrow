@@ -91,6 +91,9 @@ public final class MarrowBlockBases {
 
     /** Picks a vanilla {@link BlockSetType} from the block's tool mask and minimum tool tier. */
     static BlockSetType blockSetTypeFor(McntDefs.BlockDef bd) {
+        if (bd.extras() != null && bd.extras().hasFlag(McntDefs.MBLX_BLOCK_SET_IRON)) {
+            return BlockSetType.IRON;
+        }
         if (bd.isWoodLike()) {
             return BlockSetType.DEFAULT_WOOD;
         }

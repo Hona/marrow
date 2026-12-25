@@ -285,6 +285,12 @@ pub const ENT_SAVEABLE: u32 = 1u32 << 4u32
 pub const ENT_NO_SNEAK_DISMOUNT: u32 = 1u32 << 5u32
 /// `EntityDef.flags`: gravity does not pull this entity down.
 pub const ENT_NO_GRAVITY: u32 = 1u32 << 6u32
+/// `EntityDef.flags`: instantiate non-living `MarrowPlainEntity extends Entity` (no AI, no `DefaultAttributes`, `showVehicleHealth() == false`).
+pub const ENT_NON_LIVING: u32 = 1u32 << 7u32
+/// `EntityDef.flags`: disable physics, collision, gravity, and picking (`noPhysics = true`, `isPickable() == false`) on `MarrowPlainEntity`.
+pub const ENT_NO_PHYSICS: u32 = 1u32 << 8u32
+/// `EntityDef.flags`: ignore all `hurtServer` damage on `MarrowPlainEntity`.
+pub const ENT_INVULNERABLE: u32 = 1u32 << 9u32
 
 /// Local-space passenger seat offset in blocks, rotated by entity yaw when attaching riders.
 @derive(Copy, Eq)
