@@ -1,0 +1,379 @@
+namespace marrow
+
+// Client-only, per-frame block entity pose offsets (`Gpu.block_entity_pose_offset`,
+// `OP_GPU_BLOCK_ENTITY_POSE_OFFSET`).
+//
+// In Minecraft 26.4.1, `BlockEntityRenderDispatcher.submit` wraps the matched
+// `BlockEntityRenderer.submit` call with `pushPose()`, `translate(pos_off + pivot)`,
+// `rotate(rot)`, `translate(-pivot)`, and `popPose()` in `try/finally`. This lets
+// mods move block-entity-rendered parts (such as hanging sign text drawn by
+// `AbstractSignRenderer`) in lockstep with chunk-mesh transforms from terrain hooks.
+
+/// Maximum distinct `(dim, x, y, z)` block entities posed in a single frame.
+pub const BE_POSE_MAX: u32 = 256u32
+/// Maximum absolute `pivot` component per axis in blocks (from the block's lower corner).
+pub const BE_POSE_PIVOT_MAX_BLOCKS: f32 = 16.0f32
+/// Maximum absolute `pos_off` translation component per axis in blocks (along world axes).
+pub const BE_POSE_POS_MAX_BLOCKS: f32 = 16.0f32
+/// Maximum allowed `|len^2 - 1.0|` tolerance for the unit quaternion `rot` (`[x, y, z, w]`).
+pub const BE_POSE_QUAT_LEN_SQ_TOL: f32 = 1.0e-3f32
+
+/// Exact little-endian wire size for one `OP_GPU_BLOCK_ENTITY_POSE_OFFSET` request or
+/// `MRHI_RES_BLOCK_ENTITY_POSE` entry (`4 * 4 + 10 * 4 = 56` bytes).
+pub const BLOCK_ENTITY_POSE_REQ_WIRE_BYTES: u64 = 56u64
+
+/// Per-frame rotation and translation pose offset applied to one block entity.
+@repr(C)
+@derive(Copy, Eq)
+pub struct BlockEntityPoseOffset {
+    /// Rotation pivot `[x, y, z]` in blocks from the block's lower corner (`[-16.0, 16.0]`).
+    pub pivot: [f32; 3]
+    /// Normalized unit quaternion `[x, y, z, w]` applied around `pivot`.
+    pub rot: [f32; 4]
+    /// World-axis translation `[x, y, z]` in blocks (`[-16.0, 16.0]`).
+    pub pos_off: [f32; 3]
+}
+
+/// Decoded 56-byte `OP_GPU_BLOCK_ENTITY_POSE_OFFSET` request / `MRHI_RES_BLOCK_ENTITY_POSE` entry.
+@repr(C)
+@derive(Copy, Eq)
+pub struct BlockEntityPoseReq {
+    /// Target dimension ID (must match the active client dimension on a live host).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Rotation pivot `[x, y, z]` in blocks from the block's lower corner (`[-16.0, 16.0]`).
+    pub pivot: [f32; 3]
+    /// Normalized unit quaternion `[x, y, z, w]` applied around `pivot`.
+    pub rot: [f32; 4]
+    /// World-axis translation `[x, y, z]` in blocks (`[-16.0, 16.0]`).
+    pub pos_off: [f32; 3]
+}
+
+/// One active block entity pose entry stored in `SimBlockEntityPoseTable`.
+@derive(Copy, Eq)
+pub struct SimBlockEntityPoseEntry {
+    /// Validated pose request (with normalized `rot`).
+    pub req: BlockEntityPoseReq
+    /// Mod slot that last wrote this `(dim, x, y, z)` in the current frame.
+    pub owner_slot: u32
+    /// `true` when this entry has not yet been flushed to the host in the current frame.
+    pub dirty: bool
+}
+
+/// Bounded per-frame block entity pose table shared by `SimHost` and the live runtime.
+/// Starts empty with zero heap allocations and retains its buffer across `clear()` calls.
+pub struct SimBlockEntityPoseTable {
+    /// Active block entity entries for the current frame (at most `BE_POSE_MAX`).
+    pub entries: Vec<SimBlockEntityPoseEntry>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn be_pose_in_bound(v: f32, max_abs: f32) -> bool {
+    std.f32.is_finite(v) && v >= -max_abs && v <= max_abs
+}
+
+/// Returns `true` when all 4 components of `rot` (`[x, y, z, w]`) are finite and
+/// `|len^2 - 1.0| <= BE_POSE_QUAT_LEN_SQ_TOL` (evaluated in `f64` to avoid overflow).
+@budget(max_heap_allocs: 0)
+pub fn block_entity_pose_quat_valid(rot: [f32; 4]) -> bool {
+    if !std.f32.is_finite(rot[0u64])
+        || !std.f32.is_finite(rot[1u64])
+        || !std.f32.is_finite(rot[2u64])
+        || !std.f32.is_finite(rot[3u64])
+    {
+        return false
+    }
+    let rx: f64 = rot[0u64].to_f64()
+    let ry: f64 = rot[1u64].to_f64()
+    let rz: f64 = rot[2u64].to_f64()
+    let rw: f64 = rot[3u64].to_f64()
+    let len_sq: f64 = rx * rx + ry * ry + rz * rz + rw * rw
+    std.f64.is_finite(len_sq) && std.f64.abs(len_sq - 1.0f64) <= BE_POSE_QUAT_LEN_SQ_TOL.to_f64()
+}
+
+/// Normalizes a quaternion `rot` (`[x, y, z, w]`) in `f64` precision.
+/// Returns the identity quaternion `[0, 0, 0, 1]` when `rot` is non-finite or zero-length.
+@budget(max_heap_allocs: 0)
+pub fn block_entity_pose_normalize_quat(rot: [f32; 4]) -> [f32; 4] {
+    if !std.f32.is_finite(rot[0u64])
+        || !std.f32.is_finite(rot[1u64])
+        || !std.f32.is_finite(rot[2u64])
+        || !std.f32.is_finite(rot[3u64])
+    {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let rx: f64 = rot[0u64].to_f64()
+    let ry: f64 = rot[1u64].to_f64()
+    let rz: f64 = rot[2u64].to_f64()
+    let rw: f64 = rot[3u64].to_f64()
+    let len_sq: f64 = rx * rx + ry * ry + rz * rz + rw * rw
+    if !std.f64.is_finite(len_sq) || len_sq <= 0.0f64 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    [
+        (rx * inv).to_f32(),
+        (ry * inv).to_f32(),
+        (rz * inv).to_f32(),
+        (rw * inv).to_f32(),
+    ]
+}
+
+/// Returns `true` when `pivot` is within `+-BE_POSE_PIVOT_MAX_BLOCKS`, `pos_off` is within
+/// `+-BE_POSE_POS_MAX_BLOCKS`, all 10 floats are finite, and `rot` is a unit quaternion within
+/// `BE_POSE_QUAT_LEN_SQ_TOL`.
+@budget(max_heap_allocs: 0)
+pub fn block_entity_pose_args_valid(pivot: [f32; 3], rot: [f32; 4], pos_off: [f32; 3]) -> bool {
+    be_pose_in_bound(pivot[0u64], BE_POSE_PIVOT_MAX_BLOCKS)
+        && be_pose_in_bound(pivot[1u64], BE_POSE_PIVOT_MAX_BLOCKS)
+        && be_pose_in_bound(pivot[2u64], BE_POSE_PIVOT_MAX_BLOCKS)
+        && be_pose_in_bound(pos_off[0u64], BE_POSE_POS_MAX_BLOCKS)
+        && be_pose_in_bound(pos_off[1u64], BE_POSE_POS_MAX_BLOCKS)
+        && be_pose_in_bound(pos_off[2u64], BE_POSE_POS_MAX_BLOCKS)
+        && block_entity_pose_quat_valid(rot)
+}
+
+/// Encodes one 56-byte little-endian `BlockEntityPoseReq` into `out[off..off+56]`, normalizing `rot`.
+/// Rejects short buffers, non-finite values, out-of-bounds `pivot`/`pos_off`, and non-unit `rot`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_entity_pose_entry(mut out: [u8], off: u64, req: BlockEntityPoseReq) -> bool {
+    if out.len() < BLOCK_ENTITY_POSE_REQ_WIRE_BYTES
+        || off > out.len() - BLOCK_ENTITY_POSE_REQ_WIRE_BYTES
+        || !block_entity_pose_args_valid(req.pivot, req.rot, req.pos_off)
+    {
+        return false
+    }
+    let q: [f32; 4] = block_entity_pose_normalize_quat(req.rot)
+    wire.put_i32_le(mut out, off, req.dim)
+    wire.put_i32_le(mut out, off + 4u64, req.x)
+    wire.put_i32_le(mut out, off + 8u64, req.y)
+    wire.put_i32_le(mut out, off + 12u64, req.z)
+    wire.put_f32_le(mut out, off + 16u64, req.pivot[0u64])
+    wire.put_f32_le(mut out, off + 20u64, req.pivot[1u64])
+    wire.put_f32_le(mut out, off + 24u64, req.pivot[2u64])
+    wire.put_f32_le(mut out, off + 28u64, q[0u64])
+    wire.put_f32_le(mut out, off + 32u64, q[1u64])
+    wire.put_f32_le(mut out, off + 36u64, q[2u64])
+    wire.put_f32_le(mut out, off + 40u64, q[3u64])
+    wire.put_f32_le(mut out, off + 44u64, req.pos_off[0u64])
+    wire.put_f32_le(mut out, off + 48u64, req.pos_off[1u64])
+    wire.put_f32_le(mut out, off + 52u64, req.pos_off[2u64])
+    true
+}
+
+/// Decodes one 56-byte little-endian `BlockEntityPoseReq` from `src[off..off+56]`, normalizing `rot`.
+/// Rejects short buffers, non-finite values, out-of-bounds `pivot`/`pos_off`, and non-unit `rot`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_entity_pose_entry(src: [u8], off: u64) -> Option<BlockEntityPoseReq> {
+    if src.len() < BLOCK_ENTITY_POSE_REQ_WIRE_BYTES
+        || off > src.len() - BLOCK_ENTITY_POSE_REQ_WIRE_BYTES
+    {
+        return .None
+    }
+    let pivot: [f32; 3] = [
+        wire.get_f32_le(src, off + 16u64),
+        wire.get_f32_le(src, off + 20u64),
+        wire.get_f32_le(src, off + 24u64),
+    ]
+    let rot: [f32; 4] = [
+        wire.get_f32_le(src, off + 28u64),
+        wire.get_f32_le(src, off + 32u64),
+        wire.get_f32_le(src, off + 36u64),
+        wire.get_f32_le(src, off + 40u64),
+    ]
+    let pos_off: [f32; 3] = [
+        wire.get_f32_le(src, off + 44u64),
+        wire.get_f32_le(src, off + 48u64),
+        wire.get_f32_le(src, off + 52u64),
+    ]
+    if !block_entity_pose_args_valid(pivot, rot, pos_off) {
+        return .None
+    }
+    .Some(BlockEntityPoseReq {
+        dim: wire.get_i32_le(src, off),
+        x: wire.get_i32_le(src, off + 4u64),
+        y: wire.get_i32_le(src, off + 8u64),
+        z: wire.get_i32_le(src, off + 12u64),
+        pivot: pivot,
+        rot: block_entity_pose_normalize_quat(rot),
+        pos_off: pos_off,
+    })
+}
+
+/// Encodes a 56-byte little-endian `OP_GPU_BLOCK_ENTITY_POSE_OFFSET` request into `out[0..56]`.
+/// Rejects short buffers, non-finite values, out-of-bounds `pivot`/`pos_off`, and non-unit `rot`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_entity_pose_req(
+    mut out: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pivot: [f32; 3],
+    rot: [f32; 4],
+    pos_off: [f32; 3],
+) -> bool {
+    encode_block_entity_pose_entry(mut out, 0u64, BlockEntityPoseReq {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        pivot: pivot,
+        rot: rot,
+        pos_off: pos_off,
+    })
+}
+
+/// Decodes an exact 56-byte little-endian `OP_GPU_BLOCK_ENTITY_POSE_OFFSET` request.
+/// Rejects wrong lengths, non-finite values, out-of-bounds `pivot`/`pos_off`, and non-unit `rot`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_entity_pose_req(src: [u8]) -> Option<BlockEntityPoseReq> {
+    if src.len() != BLOCK_ENTITY_POSE_REQ_WIRE_BYTES {
+        return .None
+    }
+    decode_block_entity_pose_entry(src, 0u64)
+}
+
+/// Creates an empty `SimBlockEntityPoseTable` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_entity_pose_table_new() -> SimBlockEntityPoseTable {
+    SimBlockEntityPoseTable {
+        entries: Vec.new<SimBlockEntityPoseEntry>(),
+    }
+}
+
+/// Clears all per-frame block entity pose entries while keeping reserved capacity.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_entity_pose_table_clear(mut t: SimBlockEntityPoseTable) {
+    if !t.entries.is_empty() {
+        t.entries.clear()
+    }
+}
+
+/// Returns the number of distinct `(dim, x, y, z)` block entities currently stored in `t`.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_entity_pose_table_len(t: SimBlockEntityPoseTable) -> u32 {
+    t.entries.len().to_u32()
+}
+
+/// Inserts or overwrites the pose offset for `(req.dim, req.x, req.y, req.z)` in `t`, normalizing `rot`.
+///
+/// Later writes win on the same `(dim, x, y, z)`, including identity poses and overwrites when the
+/// table already holds `BE_POSE_MAX` (`256`) entries. Returns `false` for invalid arguments or when
+/// adding a new distinct position would exceed `BE_POSE_MAX`.
+pub fn sim_block_entity_pose_table_set(
+    mut t: SimBlockEntityPoseTable,
+    req: BlockEntityPoseReq,
+    owner_slot: u32,
+) -> bool {
+    if !block_entity_pose_args_valid(req.pivot, req.rot, req.pos_off) {
+        return false
+    }
+    let norm_req: BlockEntityPoseReq = BlockEntityPoseReq {
+        dim: req.dim,
+        x: req.x,
+        y: req.y,
+        z: req.z,
+        pivot: req.pivot,
+        rot: block_entity_pose_normalize_quat(req.rot),
+        pos_off: req.pos_off,
+    }
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cur: BlockEntityPoseReq = t.entries[i].req
+        if cur.dim == norm_req.dim && cur.x == norm_req.x && cur.y == norm_req.y && cur.z == norm_req.z {
+            t.entries[i].req = norm_req
+            t.entries[i].owner_slot = owner_slot
+            t.entries[i].dirty = true
+            return true
+        }
+        i += 1u64
+    }
+    if n >= BE_POSE_MAX.to_u64() {
+        return false
+    }
+    t.entries.push(SimBlockEntityPoseEntry {
+        req: norm_req,
+        owner_slot: owner_slot,
+        dirty: true,
+    })
+    true
+}
+
+/// Removes all entries in `t` currently owned by `owner_slot`, returning how many were removed.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_entity_pose_table_remove_slot(mut t: SimBlockEntityPoseTable, owner_slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].owner_slot == owner_slot {
+            let _: Option<SimBlockEntityPoseEntry> = try {
+                .Some(t.entries.swap_remove(i)?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the `BlockEntityPoseOffset` stored for `(dim, x, y, z)` in `t`, or `.None` if unset.
+@budget(max_heap_allocs: 0)
+pub fn sim_block_entity_pose_table_get(
+    t: SimBlockEntityPoseTable,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<BlockEntityPoseOffset> {
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cur: BlockEntityPoseReq = t.entries[i].req
+        if cur.dim == dim && cur.x == x && cur.y == y && cur.z == z {
+            return .Some(BlockEntityPoseOffset {
+                pivot: cur.pivot,
+                rot: cur.rot,
+                pos_off: cur.pos_off,
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the `BlockEntityPoseOffset` recorded in `SimHost` for `(dim, x, y, z)` this frame, or `.None`.
+pub fn sim_block_entity_pose_offset(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<BlockEntityPoseOffset> {
+    std.sync.Shared.with_mutex<SimState, Option<BlockEntityPoseOffset>>(s, |mut st: SimState| -> Option<BlockEntityPoseOffset> {
+        sim_block_entity_pose_table_get(st.block_entity_pose_offsets, dim, x, y, z)
+    })
+}
+
+/// Returns the number of distinct block entities posed in `SimHost` this frame.
+pub fn sim_block_entity_pose_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_block_entity_pose_table_len(st.block_entity_pose_offsets)
+    })
+}
+
+/// Clears all per-frame block entity pose offsets recorded in `SimHost`.
+pub fn sim_clear_block_entity_poses(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_block_entity_pose_table_clear(mut st.block_entity_pose_offsets)
+    })
+}

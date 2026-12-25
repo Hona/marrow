@@ -1,0 +1,291 @@
+namespace runtime
+
+@budget(max_heap_allocs: 0)
+priv fn bepb_t_idle_flush_zero_alloc(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    rt_flush_pending_be_pose(mut b)
+}
+
+priv fn bepb_t_req(dim: i32, x: i32, y: i32, z: i32, ox: f32) -> marrow.BlockEntityPoseReq {
+    marrow.BlockEntityPoseReq {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        pivot: [0.5f32, 1.0f32, 0.5f32],
+        rot: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        pos_off: [ox, 0.0f32, 0.0f32],
+    }
+}
+
+test "block_entity_pose_bridge validates dim/chunk, batches, overwrites, caps at 256, and clears on lifecycle" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 16384u64
+        let cc_len: u64 = dual_ring_total_bytes(cc_cap)
+        let cc: u64 = RtC.mrt_alloc_zero(cc_len)
+        assert cc != 0u64
+        defer RtC.mrt_free(cc)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = false
+        b.ring_routes.is_dual = true
+        b.ring_routes.client_cmd = cc
+        b.dim = 0i32
+        b.world_mirror = world_mirror.WorldMirror.with_section_capacity(16u64)
+
+        // Idle fast path emits nothing and allocates nothing.
+        assert bepb_t_idle_flush_zero_alloc(mut b) == 0u64
+
+        // Unloaded chunk rejected in live mode.
+        assert !rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, 1i32, 64i32, 1i32, 0.5f32))
+
+        // Load chunk (0, 0) and (-1, -2) in dim 0, plus (0, 0) in dim -1.
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, 0i32, -1i32, 4i32, -2i32, 15u8)
+        assert world_mirror.load_section_empty(mut b.world_mirror.chunks, -1i32, 0i32, 4i32, 0i32, 15u8)
+
+        // Wrong dim (even though mirrored), unloaded chunk, bad slot, and invalid args rejected.
+        assert !rt_be_pose_set(mut b, 1u32, bepb_t_req(-1i32, 1i32, 64i32, 1i32, 0.5f32))
+        assert !rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, 32i32, 64i32, 0i32, 0.5f32))
+        assert !rt_be_pose_set(mut b, MAX_MOD_SLOTS, bepb_t_req(0i32, 1i32, 64i32, 1i32, 0.5f32))
+        let bad_q: marrow.BlockEntityPoseReq = bepb_t_req(0i32, 1i32, 64i32, 1i32, 0.0f32)
+        bad_q.rot = [0.0f32, 0.0f32, 0.0f32, 1.5f32]
+        assert !rt_be_pose_set(mut b, 1u32, bad_q)
+        assert !rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, 1i32, 64i32, 1i32, 16.5f32))
+        assert rt_flush_pending_lod(mut b) == 0u64
+
+        // Later mod in load order wins on same (dim, x, y, z); coalesced into 2 entries.
+        let r1: marrow.BlockEntityPoseReq = bepb_t_req(0i32, 1i32, 64i32, 2i32, 0.5f32)
+        let r1_mod2: marrow.BlockEntityPoseReq = bepb_t_req(0i32, 1i32, 64i32, 2i32, 1.75f32)
+        r1_mod2.rot = [0.0f32, 0.0f32, 0.0f32, 1.0003f32]
+        let r2: marrow.BlockEntityPoseReq = bepb_t_req(0i32, -1i32, 70i32, -20i32, -0.25f32)
+        assert rt_be_pose_set(mut b, 1u32, r1)
+        assert rt_be_pose_set(mut b, 1u32, r2)
+        assert rt_be_pose_set(mut b, 2u32, r1_mod2)
+        assert rt_flush_pending_lod(mut b) == 1u64
+
+        let out: [u8; 1808] = [0u8; 1808]
+        let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == (16u32 + 2u32 * 56u32)
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BLOCK_ENTITY_POSE
+        assert wire.get_u32_le(out, 4u64) == 0u32
+        assert wire.get_u32_le(out, 8u64) == 2u32
+        assert wire.get_u32_le(out, 12u64) == 0u32
+        assert wire.get_i32_le(out, 16u64) == 0i32
+        assert wire.get_i32_le(out, 20u64) == 1i32
+        assert wire.get_i32_le(out, 24u64) == 64i32
+        assert wire.get_i32_le(out, 28u64) == 2i32
+        assert std.f32.abs(wire.get_f32_le(out, 16u64 + 40u64) - 1.0f32) < 1.0e-6f32
+        assert wire.get_f32_le(out, 16u64 + 44u64) == 1.75f32
+        assert wire.get_i32_le(out, 72u64 + 4u64) == -1i32
+        assert wire.get_i32_le(out, 72u64 + 12u64) == -20i32
+        assert wire.get_f32_le(out, 72u64 + 44u64) == -0.25f32
+
+        // Second flush is empty (no double-send, zero-alloc).
+        assert bepb_t_idle_flush_zero_alloc(mut b) == 0u64
+
+        // Quarantining slot 1 drops r2 and re-sends FLAG_CLEAR + surviving r1_mod2 (owned by 2).
+        reset_bridge_slot_in(mut b, 1u32)
+        assert rt_flush_pending_lod(mut b) == 1u64
+        let .Some((opq, _, lq)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert opq == wire.CMD_MRHI_RESOURCE && lq == (16u32 + 56u32)
+        assert wire.get_u32_le(out, 4u64) == BE_POSE_FLAG_CLEAR
+        assert wire.get_u32_le(out, 8u64) == 1u32
+        assert wire.get_i32_le(out, 20u64) == 1i32
+        assert wire.get_f32_le(out, 16u64 + 44u64) == 1.75f32
+
+        // Resetting slot 2 (last contributor) emits a bare 16-byte FLAG_CLEAR.
+        reset_bridge_slot_in(mut b, 2u32)
+        assert rt_flush_pending_lod(mut b) == 1u64
+        let .Some((opc, _, lc)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert opc == wire.CMD_MRHI_RESOURCE && lc == 16u32
+        assert wire.get_u32_le(out, 0u64) == MRHI_RES_BLOCK_ENTITY_POSE
+        assert wire.get_u32_le(out, 4u64) == BE_POSE_FLAG_CLEAR
+        assert wire.get_u32_le(out, 8u64) == 0u32
+
+        // 35 distinct poses split into 2 batches (32 + 3).
+        let i: i32 = 0i32
+        while i < 35i32 {
+            assert rt_be_pose_set(mut b, 3u32, bepb_t_req(0i32, i & 15i32, 64i32, i >> 4i32, 0.0f32))
+            i += 1i32
+        }
+        assert rt_flush_pending_be_pose(mut b) == 2u64
+        let .Some((_, _, lb1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lb1 == 1808u32 && wire.get_u32_le(out, 8u64) == 32u32
+        let .Some((_, _, lb2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lb2 == (16u32 + 3u32 * 56u32) && wire.get_u32_le(out, 8u64) == 3u32
+
+        // Disconnect (MGM1_OP_CAMERA_STATE in_world: true -> false) drops entries and emits FLAG_CLEAR.
+        let rec: [u8; 24] = [0u8; 24]
+        let in_w: marrow.CameraState = marrow.CameraState {
+            fov_deg: 70.0f32, option_fov_deg: 70.0f32, hud_fov_deg: 70.0f32,
+            camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+            flags: marrow.CAMERA_FLAG_INITIALIZED | marrow.CAMERA_FLAG_IN_WORLD,
+            pad: 0u16,
+        }
+        assert rt_mgm1_encode_camera_state(mut rec, in_w)
+        assert rt_gpu_meta_apply_record(mut b.lod, rec)
+        let out_w: marrow.CameraState = marrow.CameraState {
+            fov_deg: 70.0f32, option_fov_deg: 70.0f32, hud_fov_deg: 70.0f32,
+            camera_type: marrow.CAMERA_TYPE_FIRST_PERSON,
+            flags: marrow.CAMERA_FLAG_INITIALIZED,
+            pad: 0u16,
+        }
+        assert rt_mgm1_encode_camera_state(mut rec, out_w)
+        assert rt_gpu_meta_apply_record(mut b.lod, rec)
+        assert marrow.sim_block_entity_pose_table_len(b.lod.be_pose.table) == 0u32
+        assert rt_flush_pending_be_pose(mut b) == 1u64
+        let .Some((_, _, ld)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert ld == 16u32 && wire.get_u32_le(out, 4u64) == BE_POSE_FLAG_CLEAR
+
+        // While disconnected (IN_WORLD clear), new poses are rejected.
+        assert !rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, 0i32, 64i32, 0i32, 0.0f32))
+
+        // Re-enter world; 256 cap holds across an intermediate flush, overwrite still succeeds.
+        assert rt_mgm1_encode_camera_state(mut rec, in_w)
+        assert rt_gpu_meta_apply_record(mut b.lod, rec)
+        assert rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, 0i32, 64i32, 0i32, 0.0f32))
+        assert rt_flush_pending_be_pose(mut b) == 1u64
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        i = 1i32
+        while i < 256i32 {
+            assert rt_be_pose_set(mut b, 1u32, bepb_t_req(0i32, i & 15i32, 64i32, i >> 4i32, 0.0f32))
+            i += 1i32
+        }
+        assert !rt_be_pose_set(mut b, 2u32, bepb_t_req(0i32, 0i32, 65i32, 0i32, 0.0f32))
+        assert rt_be_pose_set(mut b, 2u32, bepb_t_req(0i32, 0i32, 64i32, 0i32, 2.5f32))
+
+        // Advancing frame_index without HOOK_FRAME_END clears stale entries and resets the cap.
+        b.frame_index = 2u64
+        assert rt_flush_pending_be_pose(mut b) == 0u64
+        assert marrow.sim_block_entity_pose_table_len(b.lod.be_pose.table) == 0u32
+        assert rt_be_pose_set(mut b, 2u32, bepb_t_req(0i32, 0i32, 65i32, 0i32, 0.0f32))
+
+        // Pack-swap / shutdown rt_lod_clear_all(true) emits FLAG_CLEAR after send.
+        assert rt_flush_pending_be_pose(mut b) == 1u64
+        let .Some((_, _, _)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        rt_lod_clear_all(mut b, true)
+        assert rt_flush_pending_be_pose(mut b) == 1u64
+        let .Some((_, _, lps)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert lps == 16u32 && wire.get_u32_le(out, 4u64) == BE_POSE_FLAG_CLEAR
+
+        // Explicit rt_be_pose_end_frame clears local entries.
+        assert rt_be_pose_set(mut b, 1u32, r1)
+        rt_be_pose_end_frame(mut b.lod.be_pose)
+        assert marrow.sim_block_entity_pose_table_len(b.lod.be_pose.table) == 0u32
+    }
+}
+
+test "block_entity_pose_bridge vtable dispatch enforces CAP_RENDER, client side, audio/job denial, and framing" {
+    assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_GPU, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET)
+
+    provide { sys.SysC, RtC } {
+        let p_in: u64 = RtC.mrt_alloc_zero(128u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_server_hook = true
+        b0.dim = 0i32
+        marrow.sim_set_chunk_loaded_locked(mut b0.sim, 0i32, 0i32, -1i32, true)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let req: [u8; 56] = [0u8; 56]
+        assert marrow.encode_block_entity_pose_req(
+            mut req, 0i32, 4i32, 65i32, -8i32,
+            [0.5f32, 1.0f32, 0.5f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            [0.25f32, 0.0f32, 0.0f32],
+        )
+        sys.SysC.msys_mem_write(p_in, req)
+
+        // Missing CAP_RENDER -> DENIED.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        // Server hook -> DENIED.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Dedicated server flag -> DENIED.
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            bs.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            0u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Client hook.
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        // Job worker TLS -> DENIED via mrt_svc_dispatch.
+        RtC.mrt_slot_caps_set(2u32, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_set_in_job_worker(1i32)
+        let jrc: i32 = mrt_svc_dispatch(
+            abi_vtable.SVC_GPU, 0u64, 2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32
+        )
+        RtC.mrt_set_in_job_worker(0i32)
+        assert jrc == abi_vtable.SVC_ERR_DENIED
+
+        // Malformed lengths and small/null output rejected.
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 55u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 57u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 0u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, 0u64, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Valid request on loaded chunk (0, -1) -> true (1).
+        let rc: i32 = svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        )
+        assert rc == 1i32
+        let resp: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(p_out, mut resp)
+        assert resp[0u64] == 1u8
+
+        // Valid request on unloaded chunk (5, 0) -> false (0).
+        wire.put_i32_le(mut req, 4u64, 80i32)
+        wire.put_i32_le(mut req, 12u64, 0i32)
+        sys.SysC.msys_mem_write(p_in, req)
+        let rc_u: i32 = svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        )
+        assert rc_u == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut resp)
+        assert resp[0u64] == 0u8
+
+        // Non-unit quaternion -> BAD_ARG.
+        wire.put_f32_le(mut req, 40u64, 2.0f32)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET, p_in, 56u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_BAD_ARG
+    }
+}

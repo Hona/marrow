@@ -5263,6 +5263,12 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         if !encode_entity_pose_req(mut req, entity, part, rot_rad, pos_off) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_ENTITY_POSE_OFFSET, req)
     }
+    fn block_entity_pose_offset(dim: i32, x: i32, y: i32, z: i32, pivot: [f32; 3], rot: [f32; 4], pos_off: [f32; 3]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 56] = [0u8; 56]
+        if !encode_block_entity_pose_req(mut req, dim, x, y, z, pivot, rot, pos_off) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_BLOCK_ENTITY_POSE_OFFSET, req)
+    }
     fn banner_cloth_set(banners: [BannerCloth]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || banners.is_empty() { return 0u32 }
         let req: [u8; 2068] = [0u8; 2068]

@@ -10480,6 +10480,34 @@ public final class HostCoreRuntimeTest {
         check(ClientVfxCodec.isValidParticleWindField(0, 0, 0, new float[0]), "i766: empty clear ok");
         check(!ClientVfxCodec.isValidParticleWindField(4, 33, 1, new float[66]), "i766: dim > 32 rejected");
         check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { 4.1f, 0f }), "i766: flow > 4 rejected");
+        // #761 MRHI_RES_BLOCK_ENTITY_POSE (37, 16 B hdr + 56 B * count, max 32 = 1808 B) codec.
+        checkEq(37, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE, "i761: subop 37");
+        checkEq(16, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE_HDR_BYTES, "i761: hdr 16 B");
+        checkEq(56, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE_ENTRY_BYTES, "i761: entry 56 B");
+        checkEq(1808, LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE_MAX_BYTES, "i761: max 1808 B");
+        check(LodBridgeCodec.isValidBlockEntityPoseHeader(37, LodBridgeCodec.BE_POSE_FLAG_CLEAR, 0, 0, 16), "i761: clear hdr ok");
+        check(!LodBridgeCodec.isValidBlockEntityPoseHeader(37, 2, 0, 0, 16), "i761: bad flag");
+        check(!LodBridgeCodec.isValidBlockEntityPoseHeader(37, 0, 1, 1, 72), "i761: bad reserved");
+        check(!LodBridgeCodec.isValidBlockEntityPoseHeader(37, 0, 1, 0, 71), "i761: bad len");
+        check(!LodBridgeCodec.isValidBlockEntityPoseHeader(37, 0, 33, 0, 16 + 33 * 56), "i761: batch > 32");
+        byte[] bepBuf = new byte[72];
+        checkEq(16, LodBridgeCodec.encodeBlockEntityPoseHeader(bepBuf, 0, 0, 1), "i761: encode hdr");
+        checkEq(56, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, -1, -12, 64, 34, 0.5f, 16.0f, -16.0f, 0f, 0f, 0f, 1.0003f, 16.0f, -0.5f, 0.25f), "i761: encode entry");
+        LodBridgeCodec.BlockEntityPoseEntry bepDec = LodBridgeCodec.decodeBlockEntityPoseEntry(bepBuf, 16);
+        check(bepDec != null && bepDec.dim() == -1 && bepDec.x() == -12 && bepDec.y() == 64 && bepDec.z() == 34
+            && bepDec.pivotY() == 16.0f && Math.abs(bepDec.rotW() - 1.0f) < 1.0e-6f && bepDec.offX() == 16.0f,
+            "i761: decode normalized entry");
+        checkEq(-1, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, 0, 0, 0, 0, 16.01f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f), "i761: reject pivot > 16");
+        checkEq(-1, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, 0, 0, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, -16.01f, 0f), "i761: reject off < -16");
+        checkEq(-1, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, 0, 0, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 1.001f, 0f, 0f, 0f), "i761: reject non-unit quat");
+        checkEq(-1, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, 0, 0, 0, 0, 0f, 0f, 0f, 1.0e30f, 0f, 0f, 1f, 0f, 0f, 0f), "i761: reject huge quat");
+        checkEq(-1, LodBridgeCodec.encodeBlockEntityPoseEntry(
+            bepBuf, 16, 0, 0, 0, 0, Float.NaN, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f), "i761: reject NaN");
         // #640 MRHI_RES_TERRAIN_SUBDIV (33, 16 B) codec.
         checkEq(33, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV, "i640: subop 33");
         checkEq(16, LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV_BYTES, "i640: bytes 16");

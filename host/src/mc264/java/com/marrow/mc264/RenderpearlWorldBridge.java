@@ -283,6 +283,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_TERRAIN_SUBDIV = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_TERRAIN_SUBDIV;
     /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame placed banner cloth shapes. */
     public static final int RES_BANNER_CLOTH = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_BANNER_CLOTH;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame block entity pose offsets. */
+    public static final int RES_BLOCK_ENTITY_POSE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_BLOCK_ENTITY_POSE;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -341,6 +343,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private volatile java.util.function.Consumer<ByteBuffer> worldRenderSink;
     private volatile java.util.function.Consumer<ByteBuffer> entityPoseSink;
     private volatile java.util.function.Consumer<ByteBuffer> bannerClothSink;
+    private volatile java.util.function.Consumer<ByteBuffer> blockEntityPoseSink;
     private volatile java.util.function.Consumer<ByteBuffer> mimicSink;
     private volatile java.util.function.Consumer<ByteBuffer> terrainSubdivSink;
     private volatile java.util.function.BooleanSupplier postGuiOverlayPending;
@@ -467,6 +470,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_BANNER_CLOTH}. */
     public void setBannerClothSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.bannerClothSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_BLOCK_ENTITY_POSE}. */
+    public void setBlockEntityPoseSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.blockEntityPoseSink = sink;
     }
 
     /** Installs the immediate sink for {@link #RES_BLOCK_MIMIC}, {@link #RES_BLOCK_MATERIALS}, and {@link #RES_BLOCK_MIMIC_CLEAR}. */
@@ -1088,6 +1096,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             if (subAtmo == RES_BANNER_CLOTH) {
                 java.util.function.Consumer<ByteBuffer> sink = this.bannerClothSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (subAtmo == RES_BLOCK_ENTITY_POSE) {
+                java.util.function.Consumer<ByteBuffer> sink = this.blockEntityPoseSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);
                 }
