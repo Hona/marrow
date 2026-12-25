@@ -643,8 +643,17 @@ async function findDocsRouteHeadTags(template: string): Promise<string> {
   return tags.join("\n    ");
 }
 
+const MOJANGLES_URL_RE = /url\((["']?)\/fonts\/minecraft\.otf\1\)\s*format\((["']?)opentype\2\)/g;
+const MOJANGLES_PRELOAD_RE = /\s*<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bhref=["']\/fonts\/minecraft\.otf["'])[^>]*\/?>/gi;
+
+async function loadMojanglesDataUri(): Promise<string | null> {
+  const f = Bun.file(join(DIST_DIR, "fonts", "minecraft-v1.woff2"));
+  if (!(await f.exists())) return null;
+  const b64 = Buffer.from(await f.arrayBuffer()).toString("base64");
+  return `url("data:font/woff2;base64,${b64}") format("woff2")`;
+}
+
 const DOCS_FONT_PRELOADS =
-  '<link rel="preload" href="/fonts/minecraft.otf" as="font" type="font/otf" crossorigin>' +
   '<link rel="preload" href="/fonts/geist-latin-v1.woff2" as="font" type="font/woff2" crossorigin>';
 const DOCS_MONO_PRELOAD =
   '<link rel="preload" href="/fonts/geist-mono-latin-v1.woff2" as="font" type="font/woff2" crossorigin>';
@@ -735,10 +744,14 @@ async function injectDocsTopNav(docsDir: string, renderTopNav: (url: string) => 
   // Prepare minified inline CSS for Bloodline's app.*.css and marrow.css so /docs/* has
   // zero render-blocking stylesheet round trips (and zero max-age=0 revalidation on marrow.css).
   // A disabled marker <link rel="stylesheet"> keeps Bloodline's SPA version check intact without fetching.
+  const mojanglesSrc = await loadMojanglesDataUri();
   const marrowCssFile = Bun.file(join(docsDir, "marrow.css"));
-  const marrowCssMin = (await marrowCssFile.exists())
+  const marrowCssRawMin = (await marrowCssFile.exists())
     ? minifyCss("marrow.css", await marrowCssFile.text())
     : "";
+  const marrowCssMin = mojanglesSrc
+    ? marrowCssRawMin.replace(MOJANGLES_URL_RE, () => mojanglesSrc)
+    : marrowCssRawMin;
   const appCssCache = new Map<string, { markerHref: string; inlineHtml: string }>();
   const getInlineDocsCss = async (appHref: string): Promise<{ markerHref: string; inlineHtml: string } | null> => {
     const cached = appCssCache.get(appHref);
@@ -855,7 +868,13 @@ async function main() {
   const mainCssMatch = /<link\b(?=[^>]*\brel=["']stylesheet["'])[^>]*\bhref=["'](\/assets\/index-[^"']+\.css)["'][^>]*>/i.exec(template);
   if (mainCssMatch) {
     const mainCssPath = join(DIST_DIR, mainCssMatch[1].slice(1));
-    const mainCss = await Bun.file(mainCssPath).text();
+    const mojanglesSrc = await loadMojanglesDataUri();
+    let mainCss = await Bun.file(mainCssPath).text();
+    if (mojanglesSrc && MOJANGLES_URL_RE.test(mainCss)) {
+      MOJANGLES_URL_RE.lastIndex = 0;
+      mainCss = mainCss.replace(MOJANGLES_URL_RE, () => mojanglesSrc);
+      template = template.replace(MOJANGLES_PRELOAD_RE, "");
+    }
     if (!/<\/style/i.test(mainCss)) {
       template = template.replace(mainCssMatch[0], () => `<style>${mainCss}</style>`);
     }
