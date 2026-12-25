@@ -118,6 +118,7 @@ public final class HostCoreRuntimeTest {
             testIssue733ServerDrainActionsOrderingCapAndReset(tmp);
             testIssue855DeferRingPublishDuringDispatchAndHostCall(tmp);
             testIssue901AnvilEvalVetoAndPrecedence(tmp);
+            testIssue903DeferredPostDispatchIterativeAndUnlocked(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -15018,6 +15019,263 @@ public final class HostCoreRuntimeTest {
         }
         checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH,
             "i901: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static int countStackFrames(String methodName) {
+        int count = 0;
+        for (StackTraceElement el : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(el.getMethodName())
+                && HostCoreRuntime.class.getName().equals(el.getClassName())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Regression test for #903: back-to-back {@code marrow:feature} placements on a live
+     * {@code ServerLevel} defer one {@code EV_BLOCK_PLACE} per placed {@code MarrowBlock} via
+     * {@code deferPostDispatch}. Draining those tasks must stay strictly iterative (O(1) stack
+     * depth, at most one {@code drainDeferredPostDispatch} frame), preserve FIFO ordering,
+     * enforce the 256-task per-drain cap, run outside {@code eventContextLock} (after outer hook
+     * mailbox reads/restores), drain on {@code onServerTick} even without {@code HOOK_SERVER_TICK},
+     * and recover cleanly from throwing or self-re-enqueueing tasks.
+     */
+    private static void testIssue903DeferredPostDispatchIterativeAndUnlocked(Path tmp) throws Exception {
+        final long featureWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG
+            | Integer.toUnsignedLong(HostCoreRuntime.EXT_HOOK_ID_FEATURE_PLACE);
+        final long featureHash = Xxh64.hash("test:feature");
+
+        // 1. Three back-to-back dispatchFeaturePlace calls each queuing 150 EV_BLOCK_PLACE events
+        //    from inside HC_FEATURE_SET_BLOCK (450 total) drain iteratively in FIFO order, capped
+        //    at 256 per drain, with zero nested drainDeferredPostDispatch frames and O(1) stack.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i903-burst"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT
+                | HostAbi.HOOK_BLOCK_PLACE
+                | HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i903/burst: init");
+                OffHeapRegion frame = rt.hostFrame();
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+                rt.syncHooksMask();
+                rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                    @Override public int resolveDefId(Object obj) { return 7; }
+                    @Override public int resolveStateMeta(Object obj) { return 1; }
+                });
+                AtomicInteger nextX = new AtomicInteger(0);
+                AtomicInteger featureCalls = new AtomicInteger(0);
+                AtomicInteger maxDrainFrames = new AtomicInteger(0);
+                AtomicInteger firstDepth = new AtomicInteger(-1);
+                AtomicInteger maxDepth = new AtomicInteger(0);
+                AtomicInteger sawNestedFeature = new AtomicInteger(0);
+                List<Long> seenPositions = new ArrayList<>();
+
+                rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    check(rt.isInHostCall() && rt.isInNativeDispatch(), "i903/burst: in host call + dispatch");
+                    // Re-entrant dispatchFeaturePlace inside a host call must fail closed.
+                    if (rt.dispatchFeaturePlace(featureHash, 0, 0, 64, 0, 1L, -64, 319, 1, 0, 0L, null) != 0) {
+                        sawNestedFeature.incrementAndGet();
+                    }
+                    int x = nextX.getAndIncrement();
+                    rt.onBlockEvent(
+                        false, false, HostAbi.EV_BLOCK_PLACE, 0L, 0,
+                        x, 64, 7, 1, "blk", 0, false, null, 0
+                    );
+                    out[0] = 1;
+                    return 1;
+                });
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == featureWord) {
+                        featureCalls.incrementAndGet();
+                        byte[] req = new byte[20];
+                        byte[] resp = new byte[1];
+                        for (int i = 0; i < 150; i++) {
+                            checkEq(1, be.boundSyncHandler.onHostSyncCall(
+                                HostCallCodec.HC_FEATURE_SET_BLOCK, req, req.length, resp, resp.length),
+                                "i903/burst: HC_FEATURE_SET_BLOCK ok");
+                        }
+                    } else if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                        seenPositions.add(Long.valueOf(frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64)));
+                        int frames = countStackFrames("drainDeferredPostDispatch");
+                        maxDrainFrames.accumulateAndGet(frames, Math::max);
+                        int depth = Thread.currentThread().getStackTrace().length;
+                        firstDepth.compareAndSet(-1, depth);
+                        maxDepth.accumulateAndGet(depth, Math::max);
+                    }
+                    return 0;
+                };
+
+                for (int f = 0; f < 3; f++) {
+                    rt.dispatchFeaturePlace(featureHash, 0, f * 10, 64, 7, 100L + f, -64, 319, f + 1, 0, 0L, null);
+                }
+                checkEq(3, featureCalls.get(), "i903/burst: 3 features dispatched");
+                checkEq(0, sawNestedFeature.get(), "i903/burst: nested feature skipped");
+                checkEq(450, nextX.get(), "i903/burst: 450 block writes deferred");
+                checkEq(0, seenPositions.size(), "i903/burst: not drained mid-feature");
+
+                // First unlocked dispatchIfActive drains exactly 256 tasks (cap honored, not bypassed).
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                checkEq(256, seenPositions.size(), "i903/burst: first drain capped at 256");
+                checkEq(1, maxDrainFrames.get(), "i903/burst: max 1 drainDeferredPostDispatch frame");
+                checkEq(firstDepth.get(), maxDepth.get(), "i903/burst: constant O(1) stack depth across 256 events");
+
+                // Second unlocked dispatchIfActive drains the remaining 194 tasks in FIFO order.
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                checkEq(450, seenPositions.size(), "i903/burst: second drain completes all 450");
+                checkEq(1, maxDrainFrames.get(), "i903/burst: still max 1 drainDeferredPostDispatch frame");
+                for (int i = 0; i < 450; i++) {
+                    checkEq(WorldEventGate.packBlockPos(i, 64, 7), seenPositions.get(i).longValue(),
+                        "i903/burst: FIFO order at index " + i);
+                }
+                checkEq(0L, countDiagCode(rt, "DEFERRED_EVENT_FAIL"), "i903/burst: zero DEFERRED_EVENT_FAIL");
+                checkEq(0L, countDiagCode(rt, HostCoreRuntime.DIAG_HOOK_REENTRY_SKIPPED),
+                    "i903/burst: zero HOOK_REENTRY_SKIPPED");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        // 2. Standalone host_call (without native dispatch) also rejects dispatchFeaturePlace, and
+        //    onServerTick drains deferred tasks even when HOOK_SERVER_TICK is not subscribed.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i903-no-tick-hook"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT | HostAbi.HOOK_BLOCK_PLACE;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i903/notick: init");
+                rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+                rt.syncHooksMask();
+                AtomicInteger featCount = new AtomicInteger(0);
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == featureWord) featCount.incrementAndGet();
+                    return 0;
+                };
+                rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    checkEq(0, rt.dispatchFeaturePlace(featureHash, 0, 0, 64, 0, 1L, -64, 319, 0, 0, 0L, null),
+                        "i903/notick: standalone host call skips dispatchFeaturePlace");
+                    return 0;
+                });
+                checkEq(0, be.boundSyncHandler.onHostSyncCall(
+                    HostCallCodec.HC_FEATURE_SET_BLOCK, new byte[0], 0, new byte[1], 1),
+                    "i903/notick: host call ok");
+                checkEq(0, featCount.get(), "i903/notick: feature not dispatched during host call");
+
+                AtomicInteger ran = new AtomicInteger(0);
+                for (int i = 0; i < 300; i++) {
+                    rt.deferPostDispatch(ran::incrementAndGet);
+                }
+                rt.onServerTick(null);
+                checkEq(256, ran.get(), "i903/notick: tick 1 drains 256 without HOOK_SERVER_TICK");
+                rt.onServerTick(null);
+                checkEq(300, ran.get(), "i903/notick: tick 2 drains remaining 44");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        // 3. Deferred tasks run strictly outside eventContextLock and after outer hook mailboxes
+        //    are read and restored (dispatchCommandExec and dispatchCombatDamageAmount), including
+        //    a deferred EV_BLOCK_PLACE that triggers drainServerCommandsForActor.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i903-unlocked"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_COMBAT_DAMAGE | HostAbi.HOOK_BLOCK_PLACE;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i903/unlocked: init");
+                OffHeapRegion frame = rt.hostFrame();
+                AtomicBoolean heldInCmdDeferred = new AtomicBoolean(true);
+                AtomicInteger statusLenInCmdDeferred = new AtomicInteger(-1);
+                AtomicBoolean heldInCombatDeferred = new AtomicBoolean(true);
+                AtomicBoolean heldInCmdListener = new AtomicBoolean(true);
+                AtomicInteger cmdListenerCalls = new AtomicInteger(0);
+                rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                    @Override public int resolveDefId(Object obj) { return 7; }
+                    @Override public int resolveStateMeta(Object obj) { return 0; }
+                });
+                rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                    @Override
+                    public boolean onServerCommand(int opcode, int flags, byte[] payload, int off, int len) {
+                        heldInCmdListener.set(rt.holdsEventContextLockForTest());
+                        cmdListenerCalls.incrementAndGet();
+                        return true;
+                    }
+                });
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_COMMAND_EXEC) {
+                        rt.deferPostDispatch(() -> {
+                            heldInCmdDeferred.set(rt.holdsEventContextLockForTest());
+                            statusLenInCmdDeferred.set(frame.getInt(HostAbi.HF_STATUS_LEN));
+                        });
+                        rt.deferPostDispatch(() -> rt.onBlockEvent(
+                            false, false, HostAbi.EV_BLOCK_PLACE, 0L, 0, 1, 64, 1, 1, "blk", 0, false, null, 0));
+                    } else if (hb == HostAbi.HOOK_COMBAT_DAMAGE) {
+                        frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 12.5f);
+                        rt.deferPostDispatch(() -> {
+                            heldInCombatDeferred.set(rt.holdsEventContextLockForTest());
+                            // Would clobber dispatchCombatDamageAmount's return value if drained under the lock.
+                            frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, 99.0f);
+                        });
+                    } else if (hb == HostAbi.HOOK_BLOCK_PLACE) {
+                        // Queue a server command handled by drainServerCommandsForActor after onBlockEvent.
+                        byte[] cmd = new byte[] { 's', 'a', 'y', '!' };
+                        check(rt.rings().serverCmd.tryPush(
+                            HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EXEC, 0, cmd, 0, cmd.length)),
+                            "i903/unlocked: push CMD_EXEC");
+                    }
+                    return 0;
+                };
+
+                rt.dispatchCommandExec(1L, 4, "place feature test:tree");
+                check(!heldInCmdDeferred.get(), "i903/unlocked: cmd deferred task outside eventContextLock");
+                checkEq(0, statusLenInCmdDeferred.get(), "i903/unlocked: HF_STATUS_LEN restored before drain");
+                checkEq(1, cmdListenerCalls.get(), "i903/unlocked: server cmd from deferred block event ran");
+                check(!heldInCmdListener.get(), "i903/unlocked: server cmd listener outside eventContextLock");
+
+                float dmg = rt.dispatchCombatDamageAmount(1L, 2L, 0x10L, 5.0f, 0);
+                check(dmg == 12.5f, "i903/unlocked: combat outAmt read before deferred task (got " + dmg + ")");
+                check(!heldInCombatDeferred.get(), "i903/unlocked: combat deferred task outside eventContextLock");
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        // 4. Throwing task logs DEFERRED_EVENT_FAIL without wedging the guard; self-re-enqueueing
+        //    task stops at 256; shutdown clears remaining queued tasks.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i903-fault-and-loop"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i903/fault: init");
+                AtomicInteger afterThrow = new AtomicInteger(0);
+                rt.deferPostDispatch(() -> {
+                    rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                    throw new IllegalStateException("boom");
+                });
+                rt.deferPostDispatch(afterThrow::incrementAndGet);
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                checkEq(1L, countDiagCode(rt, "DEFERRED_EVENT_FAIL"), "i903/fault: logged DEFERRED_EVENT_FAIL");
+                checkEq(1, afterThrow.get(), "i903/fault: subsequent task still ran");
+
+                AtomicInteger selfRuns = new AtomicInteger(0);
+                Runnable[] self = new Runnable[1];
+                self[0] = () -> {
+                    selfRuns.incrementAndGet();
+                    rt.deferPostDispatch(self[0]);
+                };
+                rt.deferPostDispatch(self[0]);
+                rt.dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+                checkEq(256, selfRuns.get(), "i903/fault: self-re-enqueueing task capped at 256");
+            } finally {
+                rt.shutdown();
+            }
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

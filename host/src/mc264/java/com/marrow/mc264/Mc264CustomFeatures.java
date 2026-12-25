@@ -202,7 +202,7 @@ public final class Mc264CustomFeatures {
             Mc264Adapter ad = Mc264Adapter.activeAdapter();
             if (ad == null) return false;
             HostCoreRuntime rt = ad.runtime();
-            if (rt == null || !rt.hasActiveExtHooks() || rt.isInNativeDispatch()) {
+            if (rt == null || !rt.hasActiveExtHooks() || rt.isInNativeDispatch() || rt.isInHostCall()) {
                 return false;
             }
             ServerLevel srvLevel = level.getLevel();

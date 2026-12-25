@@ -1355,8 +1355,10 @@ public final class HostCoreRuntime {
     private volatile Runnable redstoneWireResetHook;
     private final ThreadLocal<EventHitSnapshot> pendingEventHit = new ThreadLocal<>();
     private final ThreadLocal<Boolean> inHostCall = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final int MAX_DEFERRED_POST_DISPATCH_PER_DRAIN = 256;
     private final ThreadLocal<java.util.ArrayDeque<Runnable>> deferredPostDispatch =
         ThreadLocal.withInitial(java.util.ArrayDeque::new);
+    private final ThreadLocal<int[]> deferredPostDispatchGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion blockAppearanceRegion = new RetainedRegion(CFG_BLOCK_APPEARANCE_REGION, "BLOCK_APPEARANCE");
     private final RetainedRegion biomeTintsRegion = new RetainedRegion(CFG_BIOME_TINTS_REGION, "BIOME_TINTS");
     private final RetainedRegion toolTableRegion = new RetainedRegion(CFG_TOOL_TABLE_REGION, "TOOL_TABLE");
@@ -2294,6 +2296,7 @@ public final class HostCoreRuntime {
                         }
                     }
                 }
+                drainDeferredPostDispatch();
                 if (eventKind == HostAbi.EV_BLOCK_BREAK) {
                     lastBlockBreakSuppressVanillaDrops.set((out & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0);
                 }
@@ -6605,12 +6608,15 @@ public final class HostCoreRuntime {
             warnReentrySkipped("hook:0x" + Long.toHexString(hookBit));
             return 0;
         }
+        int out;
         synchronized (eventContextLock) {
             if (clientDimensionSet) {
                 hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
             }
-            return dispatchIfActive(hookBit);
+            out = dispatchIfActive(hookBit);
         }
+        drainDeferredPostDispatch();
+        return out;
     }
 
     /** Runs one fixed-rate client game tick on the client thread. */
@@ -6686,6 +6692,7 @@ public final class HostCoreRuntime {
         syncS2cReadLimitForServer();
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
+        drainDeferredPostDispatch();
         if ((activeHooksMask & HostAbi.HOOK_ENTITY_TICK) != 0L) {
             synchronized (eventContextLock) {
                 OffHeapRegion frame = this.hostFrame;
@@ -6711,6 +6718,7 @@ public final class HostCoreRuntime {
                     }
                 }
             }
+            drainDeferredPostDispatch();
             drainServerCommands();
         }
         drainPendingNetC2s();
@@ -6840,6 +6848,7 @@ public final class HostCoreRuntime {
             hudDispatched = initialized && (activeHooksMask & HostAbi.HOOK_HUD_2D) != 0L;
             out = dispatchIfActive(HostAbi.HOOK_HUD_2D);
         }
+        drainDeferredPostDispatch();
         if (hudDispatched) {
             lastHudPollNanos = System.nanoTime();
             hudActive = true;
@@ -7532,6 +7541,7 @@ public final class HostCoreRuntime {
         destroyDropGuard.remove();
         clearAllHandledItemUseOn();
         activeServerCommandActor.remove();
+        deferredPostDispatch.get().clear();
         registeredNetChannels.clear();
         pendingItemActionSnapshot.remove();
         this.lastNativeShaderSyncFrame = Long.MIN_VALUE;
@@ -8195,6 +8205,7 @@ public final class HostCoreRuntime {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(senderEntityId);
         return out;
     }
@@ -8303,6 +8314,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -8387,6 +8399,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -8605,6 +8618,7 @@ public final class HostCoreRuntime {
             return outFlags;
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -8681,6 +8695,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -8760,6 +8775,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -8893,6 +8909,7 @@ public final class HostCoreRuntime {
                 frame.putFloat(HostAbi.HF_COMBAT_LOOT_DROPS + 16L, prevAp);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(attackerId);
         if (out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0) {
             return -1.0f;
@@ -9193,6 +9210,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(entityId);
         return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
@@ -9416,6 +9434,7 @@ public final class HostCoreRuntime {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, prevDrop0);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(attackerId);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0 ? -1.0f : outAmt;
     }
@@ -9821,7 +9840,7 @@ public final class HostCoreRuntime {
             || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
             return 0;
         }
-        if (skipIfInNativeDispatch("EXT_HOOK_FEATURE_PLACE", EXT_HOOK_ACTIVE_BIT)) {
+        if (isInHostCall() || skipIfInNativeDispatch("EXT_HOOK_FEATURE_PLACE", EXT_HOOK_ACTIVE_BIT)) {
             return 0;
         }
         int plen = (paramsUtf8 != null && paramsUtf8.length > 0)
@@ -10188,6 +10207,7 @@ public final class HostCoreRuntime {
                 frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(attackerId);
         return out;
     }
@@ -10323,6 +10343,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommands();
     }
 
@@ -10371,6 +10392,7 @@ public final class HostCoreRuntime {
         } else {
             out = dispatchChunkGenOnPrimaryFrame(dimId, packedChunkPos);
         }
+        drainDeferredPostDispatch();
         drainServerCommands();
         return out;
     }
@@ -10430,6 +10452,7 @@ public final class HostCoreRuntime {
             }
         }
         if (drainCommands) {
+            drainDeferredPostDispatch();
             drainServerCommands();
         }
         return out;
@@ -10654,6 +10677,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, prevZ);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(playerEntityId);
         return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
     }
@@ -10739,6 +10763,7 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, prevZ);
             }
         }
+        drainDeferredPostDispatch();
         drainServerCommandsForActor(playerEntityId);
         return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
     }
@@ -10792,6 +10817,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
@@ -18788,22 +18814,53 @@ public final class HostCoreRuntime {
         }
     }
 
+    boolean holdsEventContextLockForTest() {
+        return Thread.holdsLock(eventContextLock);
+    }
+
+    /**
+     * Iteratively drains up to {@link #MAX_DEFERRED_POST_DISPATCH_PER_DRAIN} queued tasks on the
+     * calling thread in FIFO order. Returns immediately when called inside a host call, native
+     * dispatch, {@code chunkIngestConsumerLock} write lock, {@code eventContextLock}, or an
+     * already-active drain so deferred tasks that call {@link #dispatchIfActive} (such as
+     * {@code EV_BLOCK_PLACE} bursts from {@code marrow:feature}) never recurse on the stack,
+     * bypass the per-drain cap, or run with an outer hook's mailbox lock still held.
+     */
     private void drainDeferredPostDispatch() {
-        if (isInHostCall() || isInNativeDispatch() || chunkIngestConsumerLock.isWriteLockedByCurrentThread()) {
-            return;
-        }
         java.util.ArrayDeque<Runnable> q = deferredPostDispatch.get();
         if (q.isEmpty()) {
             return;
         }
-        int guard = 0;
-        while (!q.isEmpty() && guard++ < 256 && !shutdownDone) {
-            Runnable r = q.pollFirst();
-            try {
-                r.run();
-            } catch (Throwable t) {
-                diagRing.warn("DEFERRED_EVENT_FAIL", "Deferred post-dispatch task threw: " + t);
+        if (shutdownDone) {
+            q.clear();
+            return;
+        }
+        if (isInHostCall()
+            || isInNativeDispatch()
+            || chunkIngestConsumerLock.isWriteLockedByCurrentThread()
+            || Thread.holdsLock(eventContextLock)) {
+            return;
+        }
+        int[] draining = deferredPostDispatchGuard.get();
+        if (draining[0] > 0) {
+            return;
+        }
+        draining[0]++;
+        try {
+            int guard = 0;
+            while (!q.isEmpty() && guard++ < MAX_DEFERRED_POST_DISPATCH_PER_DRAIN && !shutdownDone) {
+                Runnable r = q.pollFirst();
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    diagRing.warn("DEFERRED_EVENT_FAIL", "Deferred post-dispatch task threw: " + t);
+                }
             }
+            if (shutdownDone) {
+                q.clear();
+            }
+        } finally {
+            draining[0]--;
         }
     }
 
@@ -18833,6 +18890,7 @@ public final class HostCoreRuntime {
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
+        List<HostCallCodec.LootEditEntry> edits;
         synchronized (eventContextLock) {
             OffHeapRegion reg = lootMailboxRegion.current();
             if (reg == null) {
@@ -18851,7 +18909,7 @@ public final class HostCoreRuntime {
             HostCallCodec.writeLootMailbox(reg, hdr, stacks, thisEntityId, attackerEntityId);
             try {
                 dispatchIfActive(HostAbi.HOOK_LOOT_MODIFY);
-                return HostCallCodec.readLootEdits(reg);
+                edits = HostCallCodec.readLootEdits(reg);
             } finally {
                 reg.putInt(0L, 0);
                 reg.putInt(HostCallCodec.MLM1_EDIT_COUNT_OFF, 0);
@@ -18859,6 +18917,8 @@ public final class HostCoreRuntime {
                 reg.putLong(HostCallCodec.MLM1_ATTACKER_ENTITY_OFF, 0L);
             }
         }
+        drainDeferredPostDispatch();
+        return edits;
     }
 
     /**
@@ -19076,6 +19136,7 @@ public final class HostCoreRuntime {
             }
         } finally {
             depth[0]--;
+            drainDeferredPostDispatch();
         }
     }
 
