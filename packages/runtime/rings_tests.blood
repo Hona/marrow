@@ -720,7 +720,7 @@ test "RuntimeWorld, RuntimeWorldRead, RuntimeWorldWrite, and RuntimeSave back on
 }
 
 test "offline HostBridge with frame_addr=0 retains explicit b.sim fallback" {
-    provide { sys.SysC } {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live } {
         let b: HostBridge = HostBridge.new()
         assert b.frame_addr == 0u64 && b.is_headless_sim
         let bh: u64 = rt_slot_new<HostBridge>(move b)

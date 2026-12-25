@@ -665,3 +665,439 @@ test "mod_cfg_ephemeral_dunder_keys_session_only" {
         rt_slot_put<HostBridge>(live_bh, move bd_after)
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn cpt_flush_one_zero_alloc(game_dir: str, mut b: HostBridge, mod_id: str, now_ns: u64) -> bool needs { std.sys.Fs } {
+    flush_one_mod_config(game_dir, mut b, mod_id, now_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cpt_rtw_flush_zero_alloc(mut b: HostBridge, mod_id: str, now_ns: u64) -> bool needs { std.sys.Fs } {
+    rtw_save_cfg_flush(mut b, mod_id, now_ns)
+}
+
+test "mod_cfg_flush_one_isolation_noop_rate_limit_and_errors" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-flush-one")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let cfg_dir: str = path_join(dir, "config")
+        let .Some(alpha_path) = mod_bcfg_path(dir, "alpha") else { assert false; return }
+        let .Some(beta_path) = mod_bcfg_path(dir, "beta") else { assert false; return }
+        let t0: u64 = 10_000_000_000u64
+
+        let b: HostBridge = HostBridge.new()
+        b.game_dir = dir.clone()
+
+        // Invalid/unscoped mod IDs fail closed without allocating or touching disk.
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "", t0)
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "marrow", t0)
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "../evil", t0)
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "con", t0)
+        assert !cpt_exists(cfg_dir)
+
+        // Clean mod (no bucket) is a zero-alloc no-op returning true without creating config/.
+        assert cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0)
+        assert cpt_rtw_flush_zero_alloc(mut b, "alpha", t0)
+        assert b.game_dir == dir
+        assert !cpt_exists(cfg_dir)
+
+        // Ephemeral "__*" keys never dirty a bucket or create a file on flush.
+        rtw_save_cfg_set(mut b, "alpha", "__session_only", "1")
+        assert cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0)
+        assert !cpt_exists(cfg_dir)
+
+        // Dirty alpha and beta; empty game_dir returns false without clearing dirty or consuming cooldown.
+        rtw_save_cfg_set(mut b, "alpha", "fewer_flashes", "true")
+        rtw_save_cfg_set(mut b, "beta", "theme", "dark")
+        assert !cpt_flush_one_zero_alloc("", mut b, "alpha", t0)
+        assert b.mod_cfg.any_dirty
+        assert !cpt_exists(alpha_path)
+
+        // SIM_CMD_FORECAST and SIM_CMD_COALESCE never write to disk or consume cooldown.
+        b.sim_cmd_mode = SIM_CMD_FORECAST
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0)
+        assert flush_mod_configs(dir, mut b) == 0u32
+        assert maybe_flush_mod_configs(dir, mut b, t0 + MOD_CFG_AUTOSAVE_NS * 2u64) == 0u32
+        assert !cpt_exists(alpha_path)
+        assert !cpt_exists(beta_path)
+        b.sim_cmd_mode = SIM_CMD_COALESCE
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0)
+        assert !cpt_exists(alpha_path)
+        b.sim_cmd_mode = SIM_CMD_LIVE
+
+        // Flushing alpha writes ONLY alpha.bcfg; beta remains dirty and preserves dirty_since_ns.
+        b.mod_cfg.dirty_since_ns = t0 - 500u64
+        assert flush_one_mod_config(dir, mut b, "alpha", t0)
+        assert cpt_exists(alpha_path)
+        assert !cpt_exists(beta_path)
+        assert std.sys.Fs.read_text(alpha_path)?.contains("fewer_flashes = true")
+        assert b.mod_cfg.any_dirty
+        assert b.mod_cfg.dirty_since_ns == t0 - 500u64
+
+        // Clean alpha (and same-value cfg_set) is a zero-alloc no-op returning true even inside cooldown.
+        assert cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0 + 1u64)
+        rtw_save_cfg_set(mut b, "alpha", "fewer_flashes", "true")
+        assert cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0 + 2u64)
+
+        // Beta's cooldown is independent of alpha's; flushing beta clears any_dirty and dirty_since_ns.
+        assert flush_one_mod_config(dir, mut b, "beta", t0 + 10u64)
+        assert cpt_exists(beta_path)
+        assert std.sys.Fs.read_text(beta_path)?.contains("theme = dark")
+        assert !b.mod_cfg.any_dirty
+        assert b.mod_cfg.dirty_since_ns == 0u64
+
+        // Rate limit: second dirty flush for alpha within MOD_CFG_FLUSH_MIN_INTERVAL_NS returns false,
+        // allocates zero heap bytes, arms dirty_since_ns, and keeps the bucket dirty.
+        rtw_save_cfg_set(mut b, "alpha", "fewer_flashes", "false")
+        let t_early: u64 = t0 + MOD_CFG_FLUSH_MIN_INTERVAL_NS - 1u64
+        assert !cpt_rtw_flush_zero_alloc(mut b, "alpha", t_early)
+        assert b.game_dir == dir
+        assert !cpt_flush_one_zero_alloc(dir, mut b, "alpha", t0 - 1u64)
+        assert b.mod_cfg.any_dirty
+        assert b.mod_cfg.dirty_since_ns == t_early
+        assert std.sys.Fs.read_text(alpha_path)?.contains("fewer_flashes = true")
+
+        // At exact cooldown boundary, flush succeeds and persists the new value.
+        let t_ok: u64 = t0 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        assert flush_one_mod_config(dir, mut b, "alpha", t_ok)
+        assert !b.mod_cfg.any_dirty
+        assert b.mod_cfg.dirty_since_ns == 0u64
+        assert std.sys.Fs.read_text(alpha_path)?.contains("fewer_flashes = false")
+
+        // Failed I/O attempt (config path blocked by a regular file) returns false, keeps dirty,
+        // and still consumes the 1-second cooldown to prevent syscall thrashing.
+        let bad_dir: str = path_join(dir, "blocked")
+        std.sys.Fs.make_dir_all(bad_dir)?
+        let blocker: str = path_join(bad_dir, "config")
+        std.sys.Fs.write_atomic(blocker, "not-a-dir")?
+        let t_fail: u64 = t_ok + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        rtw_save_cfg_set(mut b, "alpha", "fewer_flashes", "true")
+        assert !flush_one_mod_config(bad_dir, mut b, "alpha", t_fail)
+        assert b.mod_cfg.any_dirty
+        assert !flush_one_mod_config(dir, mut b, "alpha", t_fail + 100u64)
+        assert b.mod_cfg.any_dirty
+        assert flush_one_mod_config(dir, mut b, "alpha", t_fail + MOD_CFG_FLUSH_MIN_INTERVAL_NS)
+        assert !b.mod_cfg.any_dirty
+        assert std.sys.Fs.read_text(alpha_path)?.contains("fewer_flashes = true")
+
+        // Oversized (> 1 MiB) encoded .bcfg returns false instead of silently reporting success.
+        let b_big: HostBridge = HostBridge.new()
+        let chunk: str = cpt_repeat_ascii('x', MOD_CFG_MAX_VAL_BYTES)
+        let ki: u64 = 0u64
+        while ki < 17u64 {
+            rtw_save_cfg_set(mut b_big, "huge", "k${ki}", chunk)
+            ki += 1u64
+        }
+        assert !flush_one_mod_config(dir, mut b_big, "huge", t0)
+        let .Some(huge_path) = mod_bcfg_path(dir, "huge") else { assert false; return }
+        assert !cpt_exists(huge_path)
+    }
+}
+
+test "mod_cfg_flush_one_remote_isolation_and_client_config" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-flush-remote")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let local_cfg: str = path_join(dir, "config")
+        let rcfg: str = path_join(dir, "remote_cfg")
+        std.sys.Fs.make_dir_all(local_cfg)?
+        std.sys.Fs.make_dir_all(rcfg)?
+
+        let .Some(pushed_local) = mod_bcfg_path(dir, "pushed") else { assert false; return }
+        let pushed_remote: str = path_join(rcfg, "pushed.bcfg")
+        let .Some(split_local) = mod_bcfg_path(dir, "earshot") else { assert false; return }
+        let split_remote: str = path_join(rcfg, "earshot.bcfg")
+        let .Some(local_only_path) = mod_bcfg_path(dir, "hudmod") else { assert false; return }
+
+        // Seed pre-existing singleplayer config for locally installed split mod.
+        std.sys.Fs.write_atomic(split_local, "sp_only = keep\nfewer_flashes = false\n")?
+
+        let b: HostBridge = HostBridge.new()
+        b.game_dir = dir.clone()
+        b.mod_cfg.remote_session = true
+        b.mod_cfg.remote_cfg_dir = rcfg.clone()
+        let _s1: bool = b.mod_cfg.server_mod_ids.insert("pushed")
+        let _s2: bool = b.mod_cfg.server_mod_ids.insert("earshot")
+        // Only "earshot" is verified locally installed; "pushed" is server-pushed/mismatched.
+        let _l1: bool = b.mod_cfg.local_mod_ids.insert("earshot")
+        b.mod_cfg.client_cfg_keys.insert("pushed.fewer_flashes", true)
+        let _c1: bool = b.mod_cfg.client_cfg_mods.insert("pushed")
+        b.mod_cfg.client_cfg_keys.insert("earshot.fewer_flashes", true)
+        let _c2: bool = b.mod_cfg.client_cfg_mods.insert("earshot")
+
+        let t0: u64 = 20_000_000_000u64
+
+        // 1. Server-pushed mod NEVER writes local config/pushed.bcfg, even for client_config keys.
+        rtw_save_cfg_set(mut b, "pushed", "fewer_flashes", "true")
+        rtw_save_cfg_set(mut b, "pushed", "rate", "5")
+        // Empty remote_cfg_dir fails closed without touching local config/.
+        b.mod_cfg.remote_cfg_dir = ""
+        assert !flush_one_mod_config(dir, mut b, "pushed", t0)
+        assert !cpt_exists(pushed_local)
+        assert !cpt_exists(pushed_remote)
+        // With remote_cfg_dir set, writes strictly to remote_cfg_dir.
+        b.mod_cfg.remote_cfg_dir = rcfg.clone()
+        assert flush_one_mod_config(dir, mut b, "pushed", t0)
+        assert !cpt_exists(pushed_local)
+        assert cpt_exists(pushed_remote)
+        let pr_txt: str = std.sys.Fs.read_text(pushed_remote)?
+        assert pr_txt.contains("fewer_flashes = true")
+        assert pr_txt.contains("rate = 5")
+
+        // 2. Locally installed split mod routes client_config to local (merging) and other keys to remote.
+        rtw_save_cfg_set(mut b, "earshot", "fewer_flashes", "true")
+        rtw_save_cfg_set(mut b, "earshot", "rate", "9")
+        assert flush_one_mod_config(dir, mut b, "earshot", t0)
+        let sl_txt: str = std.sys.Fs.read_text(split_local)?
+        assert sl_txt.contains("sp_only = keep")
+        assert sl_txt.contains("fewer_flashes = true")
+        assert !sl_txt.contains("rate = 9")
+        let sr_txt: str = std.sys.Fs.read_text(split_remote)?
+        assert sr_txt.contains("rate = 9")
+        assert !sr_txt.contains("fewer_flashes")
+        assert !sr_txt.contains("sp_only")
+
+        // 3. Server-domain caller during a remote session never flushes or leaks local client_config.
+        let t1: u64 = t0 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        rtw_save_cfg_set(mut b, "earshot", "fewer_flashes", "false")
+        b.is_server_hook = true
+        assert flush_one_mod_config(dir, mut b, "earshot", t1)
+        assert std.sys.Fs.read_text(split_local)?.contains("fewer_flashes = true")
+        assert b.mod_cfg.any_dirty
+
+        // When both client and remote halves are dirty, server domain flushes only the remote half.
+        rtw_save_cfg_set(mut b, "earshot", "rate", "12")
+        assert flush_one_mod_config(dir, mut b, "earshot", t1)
+        assert std.sys.Fs.read_text(split_remote)?.contains("rate = 12")
+        assert std.sys.Fs.read_text(split_local)?.contains("fewer_flashes = true")
+        assert b.mod_cfg.any_dirty
+
+        // Server domain cannot flush a non-server-pack local mod during a remote session.
+        b.is_server_hook = false
+        rtw_save_cfg_set(mut b, "hudmod", "scale", "2")
+        b.is_server_hook = true
+        assert !flush_one_mod_config(dir, mut b, "hudmod", t1)
+        assert !cpt_exists(local_only_path)
+
+        // Back on client domain, after cooldown, earshot's pending client_config flushes cleanly.
+        b.is_server_hook = false
+        let t2: u64 = t1 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        assert flush_one_mod_config(dir, mut b, "earshot", t2)
+        assert std.sys.Fs.read_text(split_local)?.contains("fewer_flashes = false")
+        assert flush_one_mod_config(dir, mut b, "hudmod", t2)
+        assert cpt_exists(local_only_path)
+        assert !b.mod_cfg.any_dirty
+
+        // 4. Split mod with missing remote_cfg_dir returns false when a remote key is dirty.
+        let t3: u64 = t2 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        rtw_save_cfg_set(mut b, "earshot", "fewer_flashes", "true")
+        rtw_save_cfg_set(mut b, "earshot", "rate", "15")
+        b.mod_cfg.remote_cfg_dir = ""
+        assert !flush_one_mod_config(dir, mut b, "earshot", t3)
+        assert std.sys.Fs.read_text(split_local)?.contains("fewer_flashes = true")
+        assert b.mod_cfg.any_dirty
+        b.mod_cfg.remote_cfg_dir = rcfg.clone()
+        let t4: u64 = t3 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        assert flush_one_mod_config(dir, mut b, "earshot", t4)
+        assert std.sys.Fs.read_text(split_remote)?.contains("rate = 15")
+
+        // 5. Unwritable local target (directory at config/earshot.bcfg) returns false.
+        std.sys.Fs.remove(split_local)?
+        std.sys.Fs.make_dir_all(split_local)?
+        rtw_save_cfg_set(mut b, "earshot", "fewer_flashes", "false")
+        let t5: u64 = t4 + MOD_CFG_FLUSH_MIN_INTERVAL_NS
+        assert !flush_one_mod_config(dir, mut b, "earshot", t5)
+    }
+}
+
+// Invokes the runtime's `mrt_svc_dispatch` helpers with explicit `Fs` and `Clock` so
+// `OP_SAVE_CFG_FLUSH` runs through the full lock, domain-mount, and validation path.
+priv layer CptMrtDispatchInvoker: marrow.VtableInvoker needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    fn on_error(_ctx: marrow.VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let in_addr: u64 = if in_bytes.len() > 0u64 {
+            let p: u64 = RtC.mrt_alloc_zero(in_bytes.len())
+            sys.SysC.msys_mem_write(p, in_bytes)
+            p
+        } else {
+            0u64
+        }
+        defer RtC.mrt_free(in_addr)
+        let out_addr: u64 = if out_buf.len() > 0u64 {
+            RtC.mrt_alloc_zero(out_buf.len())
+        } else {
+            0u64
+        }
+        defer RtC.mrt_free(out_addr)
+        let rc: i32 = if svc_id == abi_vtable.SVC_SAVE && op == marrow.OP_SAVE_CFG_FLUSH {
+            mrt_svc_dispatch_save_cfg_flush(
+                ctx.mod_slot,
+                in_addr,
+                in_bytes.len().to_u32(),
+                out_addr,
+                out_buf.len().to_u32(),
+            )
+        } else {
+            mrt_svc_dispatch_inner(
+                svc_id,
+                ctx.host_ctx,
+                ctx.mod_slot,
+                op,
+                in_addr,
+                in_bytes.len().to_u32(),
+                out_addr,
+                out_buf.len().to_u32(),
+            )
+        }
+        assert rc != abi_vtable.SVC_ERR_UNKNOWN_OP
+        assert rc != abi_vtable.SVC_ERR_UNSUPPORTED
+        assert rc != abi_vtable.SVC_ERR_BAD_ARG
+        if rc > 0i32 && out_addr != 0u64 {
+            let n: u64 = rc.to_u64()
+            if n <= out_buf.len() {
+                sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..n])
+            }
+        }
+        rc
+    }
+}
+test "mod_cfg_flush_runtime_save_and_vtable_e2e" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-cfg-flush-e2e")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let in_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = bridge_handle()
+        let .Some(alpha_path) = mod_bcfg_path(dir, "alpha") else { assert false; return }
+        let .Some(beta_path) = mod_bcfg_path(dir, "beta") else { assert false; return }
+        let .Some(gamma_path) = mod_bcfg_path(dir, "gamma") else { assert false; return }
+
+        // Unscoped RuntimeSave.cfg_flush fails closed; scoped alpha flushes immediately before shutdown.
+        cpt_set_active(bh, "runtime", NO_ACTIVE_MOD_SLOT)
+        provide { RuntimeSave(bh) } {
+            assert !marrow.Save.cfg_flush()
+        }
+        cpt_set_active(bh, "alpha", 6u32)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.cfg_flush()
+            marrow.Save.cfg_set("fewer_flashes", "true")
+            assert marrow.Save.cfg_flush()
+        }
+        assert cpt_exists(alpha_path)
+        assert std.sys.Fs.read_text(alpha_path)?.contains("fewer_flashes = true")
+
+        // Vtable BmodSaveLayer -> mrt_svc_dispatch (OP_SAVE_CFG_FLUSH) on client and server hooks.
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 17u32
+        let slot_g: u32 = BUILTIN_MOD_COUNT + 18u32
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        rt_slot_mod_id_set(mut b0, slot_b, "beta")
+        rt_slot_mod_id_set(mut b0, slot_g, "gamma")
+        rt_slot_put<HostBridge>(bh, move b0)
+
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_SAVE
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_g, caps, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_g, 0u64, 0u32)
+        }
+
+        let ctx_b: marrow.VtableCallCtx = lt_mock_vctx(slot_b, caps)
+        let ctx_g: marrow.VtableCallCtx = lt_mock_vctx(slot_g, caps)
+
+        provide { CptMrtDispatchInvoker } {
+            provide { marrow.BmodSaveLayer(ctx_g) } {
+                marrow.Save.cfg_set("pending", "1")
+            }
+            provide { marrow.BmodSaveLayer(ctx_b) } {
+                marrow.Save.cfg_set("fewer_flashes", "true")
+            }
+        }
+
+        // Validation and capability error paths never write beta.bcfg or consume cooldown.
+        assert mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, in_addr, 1u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, out_addr, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, 0u64, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        RtC.mrt_slot_caps_set(slot_b, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
+        assert mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+        RtC.mrt_set_in_job_worker(1i32)
+        RtC.mrt_set_job_worker_ctx(1i32, slot_b, wire.BMOD_OP_JOB, 0u32)
+        let jrc: i32 = mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_b, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, out_addr, 1u32)
+        RtC.mrt_set_in_job_worker(0i32)
+        assert jrc == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot_b, caps, BMOD_SLOT_FLAG_ACTIVE)
+        assert !cpt_exists(beta_path)
+
+        // SIM_CMD_FORECAST blocks OP_SAVE_CFG_FLUSH and returns false without writing.
+        let bf: HostBridge = rt_slot_take<HostBridge>(bh)
+        bf.sim_cmd_mode = SIM_CMD_FORECAST
+        rt_slot_put<HostBridge>(bh, move bf)
+        provide { CptMrtDispatchInvoker } {
+            provide { marrow.BmodSaveLayer(ctx_b) } {
+                assert !marrow.Save.cfg_flush()
+            }
+        }
+        assert !cpt_exists(beta_path)
+        let bf2: HostBridge = rt_slot_take<HostBridge>(bh)
+        bf2.sim_cmd_mode = SIM_CMD_LIVE
+        rt_slot_put<HostBridge>(bh, move bf2)
+
+        // Live client flush writes beta.bcfg immediately and leaves gamma.bcfg unwritten.
+        let t_before: u64 = std.sys.Clock.now()
+        let flushed_again: bool = provide { CptMrtDispatchInvoker } {
+            provide { marrow.BmodSaveLayer(ctx_b) } {
+                assert marrow.Save.cfg_flush()
+                marrow.Save.cfg_set("fewer_flashes", "false")
+                marrow.Save.cfg_flush()
+            }
+        }
+        let t_after: u64 = std.sys.Clock.now()
+        assert cpt_exists(beta_path)
+        assert !cpt_exists(gamma_path)
+        if t_after >= t_before && (t_after - t_before) < MOD_CFG_FLUSH_MIN_INTERVAL_NS {
+            assert !flushed_again
+            assert std.sys.Fs.read_text(beta_path)?.contains("fewer_flashes = true")
+        }
+
+        // Server-side hook (non-remote) can also flush gamma directly through @export mrt_svc_dispatch.
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move bs)
+        let grc: i32 = mrt_svc_dispatch(abi_vtable.SVC_SAVE, 0u64, slot_g, marrow.OP_SAVE_CFG_FLUSH, 0u64, 0u32, out_addr, 1u32)
+        assert grc == 1i32
+        let gout: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut gout)
+        assert gout[0u64] == 1u8
+        let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs2.is_server_hook = false
+        assert bs2.game_dir == dir
+        rt_slot_put<HostBridge>(bh, move bs2)
+        assert cpt_exists(gamma_path)
+        assert std.sys.Fs.read_text(gamma_path)?.contains("pending = 1")
+
+        // Shutdown still writes beta's rate-limited pending edit so no change is lost.
+        rt_shutdown()
+        assert std.sys.Fs.read_text(beta_path)?.contains("fewer_flashes = false")
+    }
+}

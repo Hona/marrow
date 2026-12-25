@@ -6973,7 +6973,7 @@ priv fn w7_file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv layer W7MockSaveDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Fs } {
+priv layer W7MockSaveDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
     fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
     fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         mock_write_trap(mut trap_out, "")

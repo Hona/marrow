@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 723u32
+        assert total_ops == 724u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -1174,6 +1174,16 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_PLAYER_SPIN_ATTACK) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_BLOCK_TYPE_COLLISION_POLICY) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x08A6u32) == 0u64
+
+        // Contiguous Save opcodes through OP_SAVE_CFG_FLUSH (0x0906) and bounds check at 0x0907.
+        let save_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_SAVE)
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_SAVE_BLOB) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_LOAD_BLOB) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_MARK_DIRTY) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_CFG_GET) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_CFG_SET) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, marrow.OP_SAVE_CFG_FLUSH) == save_bit
+        assert required_cap_for_op(abi_vtable.SVC_SAVE, 0x0907u32) == 0u64
 
         // Contiguous Files opcodes through OP_FILES_WRITE_CONFIG (0x0F06) and bounds check at 0x0F07.
         let files_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_FILES)
@@ -4200,7 +4210,7 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
 
 // A pack of two mods, "owner" in slot 8 and "mate" in slot 9. INIT reaches for everything a mod can
 // touch and SHUTDOWN takes down what can be taken down.
-priv layer MockOwnerDyn(h: u64): LoaderDyn needs { sys.SysC, RtC } {
+priv layer MockOwnerDyn(h: u64): LoaderDyn needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
     fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
         let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
         st.loaded[dyn_slot.to_u64()] = bytes_to_str(path_bytes)
@@ -4256,7 +4266,7 @@ priv fn mock_owner_register(x: i32) needs { marrow.WorldWrite } {
     )
 }
 
-priv fn mock_owner_set_up(path: str) -> str needs { sys.SysC, RtC } {
+priv fn mock_owner_set_up(path: str) -> str needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
     set_active_mod_slot_and_id(8u32, "owner")
     let bh: u64 = bridge_handle()
     let found: str = provide { RuntimeHost(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
@@ -4304,7 +4314,7 @@ priv fn mock_owner_set_up(path: str) -> str needs { sys.SysC, RtC } {
     "${path} found ${found}, gl=${b.gl_ready}"
 }
 
-priv fn mock_owner_take_down(path: str) needs { sys.SysC, RtC } {
+priv fn mock_owner_take_down(path: str) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
     set_active_mod_slot_and_id(8u32, "owner")
     let bh: u64 = bridge_handle()
     provide { RuntimeHost(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
@@ -4394,7 +4404,7 @@ priv fn mock_count_logs(core: RuntimeCore, text: str) -> u64 {
 }
 
 test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_set_up" {
-    provide { sys.SysC, RtC } {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
         assert RtC.mrt_try_enter() == 1i32
         defer RtC.mrt_leave()
         ensure_slots()
@@ -13383,6 +13393,7 @@ test "cap_save_grants_save_only_and_denies_world_write" {
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_SAVE_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_LOAD_BLOB, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
         assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_MARK_DIRTY, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_SAVE, s_hud, marrow.OP_SAVE_CFG_FLUSH, e_in, mut e_out) == abi_vtable.SVC_ERR_DENIED
     }
 }
 

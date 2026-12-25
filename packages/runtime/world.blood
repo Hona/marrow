@@ -8908,17 +8908,33 @@ priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     b.config.insert(move scoped, val.clone())
 }
 
-/// Live capability-split implementation of `marrow.Save` (`SVC_SAVE`, 5 methods).
-///
-/// Writes and reads opaque per-mod blobs directly against `WorldSaveBlobs` and
-/// `save.DirtySaveTracker` when live world backing is active, so `rt_save_world_blobs`
-/// flushes them atomically into `<world_dir>/data/marrow/<mod_id>.msav`.
+priv fn rtw_save_cfg_flush(mut b: HostBridge, mod_id: str, now_ns: u64) -> bool needs { std.sys.Fs } {
+    // Move `game_dir` out temporarily so `flush_one_mod_config` borrows it without cloning.
+    let game_dir: str = std.mem.replace<str>(mut b.game_dir, "")
+    let ok: bool = flush_one_mod_config(game_dir, mut b, mod_id, now_ns)
+    b.game_dir = move game_dir
+    ok
+}
+
 @inline
 priv fn rt_save_mark_dirty_bridge(mut b: HostBridge, slot: u32, mod_id: str) -> bool {
     rt_save_mark_dirty_store(mut b.save_blobs, mut b.dirty_saves, slot, mod_id)
 }
 
-pub layer RuntimeSave(h: u64): marrow.Save {
+priv fn rtw_save_mark_dirty(mut b: HostBridge) {
+    if rt_bridge_uses_live_world(b) {
+        if rt_resolve_active_save_slot(b) is .Some((slot, mod_id)) {
+            let _ok: bool = rt_save_mark_dirty_bridge(mut b, slot, mod_id)
+        }
+    }
+}
+
+/// Live capability-split implementation of `marrow.Save` (`SVC_SAVE`, 6 methods).
+///
+/// Writes and reads opaque per-mod blobs directly against `WorldSaveBlobs` and
+/// `save.DirtySaveTracker` when live world backing is active, so `rt_save_world_blobs`
+/// flushes them atomically into `<world_dir>/data/marrow/<mod_id>.msav`.
+pub layer RuntimeSave(h: u64): marrow.Save needs { std.sys.Fs, std.sys.Clock } {
     fn save_blob(key: u64, data: [u8]) -> bool {
         let b_bx79: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx79)
@@ -8935,11 +8951,7 @@ pub layer RuntimeSave(h: u64): marrow.Save {
         let b_bx81: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx81)
         let b_sl81: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx81)
-        if rt_bridge_uses_live_world(b_sl81[0u64]) {
-            if rt_resolve_active_save_slot(b_sl81[0u64]) is .Some((slot, mod_id)) {
-                let _ok: bool = rt_save_mark_dirty_bridge(mut b_sl81[0u64], slot, mod_id)
-            }
-        }
+        rtw_save_mark_dirty(mut b_sl81[0u64])
     }
     fn cfg_get(key: str, fallback: str) -> str {
         let b_bx82: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -8961,6 +8973,17 @@ pub layer RuntimeSave(h: u64): marrow.Save {
             b_sl83[0u64].active_mod_id.clone()
         }
         rtw_save_cfg_set(mut b_sl83[0u64], owner_id, key, val)
+    }
+    fn cfg_flush() -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let owner_id: str = if rtw_is_unscoped_cfg_mod_id(b_sl[0u64].active_mod_id, b_sl[0u64].active_mod_slot) {
+            ""
+        } else {
+            b_sl[0u64].active_mod_id.clone()
+        }
+        rtw_save_cfg_flush(mut b_sl[0u64], owner_id, std.sys.Clock.now())
     }
 }
 

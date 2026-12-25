@@ -10043,6 +10043,9 @@ pub fn save_bcfg(game_dir: str, mut sh: gpu.ShaderHostState) needs { std.sys.Fs 
 /// Debounce window (2 seconds in nanoseconds) before dirty per-mod `.bcfg` files flush on tick or frame end.
 pub const MOD_CFG_AUTOSAVE_NS: u64 = 2_000_000_000u64
 
+/// Minimum interval (1 second in nanoseconds) between explicit `Save.cfg_flush` I/O attempts per mod.
+pub const MOD_CFG_FLUSH_MIN_INTERVAL_NS: u64 = 1_000_000_000u64
+
 /// Maximum byte length for an unprefixed persisted mod config key.
 pub const MOD_CFG_MAX_KEY_BYTES: u64 = 1024u64
 
@@ -10075,6 +10078,8 @@ pub struct ModCfgBucket {
     pub remote_dirty: bool
     /// `true` once `<game_dir>/config/<mod_id>.bcfg` has been loaded in this session.
     pub loaded: bool
+    /// Monotonic nanosecond timestamp of the last explicit `Save.cfg_flush` I/O attempt (`0` if never).
+    pub last_flush_ns: u64
 }
 
 /// Per-mod persistent configuration store backing `Save.cfg_set` and `Save.cfg_get`.
@@ -10234,6 +10239,7 @@ priv fn mod_cfg_find_or_add_bucket(mut store: ModCfgStore, mod_id: str) -> Optio
         client_dirty: false,
         remote_dirty: false,
         loaded: false,
+        last_flush_ns: 0u64,
     })
     .Some(idx)
 }
@@ -10578,9 +10584,17 @@ priv fn mod_cfg_write_encoded(dir: str, path: str, encoded: str) -> (bool, bool)
     if ok { (true, false) } else { (false, true) }
 }
 
+@derive(Copy, Eq)
+priv struct ModCfgFlushOutcome {
+    pub written: u32
+    pub ok: bool
+    pub attempted_io: bool
+}
+
 /// Split-flushes a locally installed remote-session mod that declares `client_config` keys:
-/// - Declared `client_config` keys merge into `<game_dir>/config/<mod_id>.bcfg`, preserving all
-///   existing non-`client_config` keys (and untouched `client_config` keys) from singleplayer.
+/// - Declared `client_config` keys merge into `<game_dir>/config/<mod_id>.bcfg` (when
+///   `allow_client` is `true`), preserving all existing non-`client_config` keys (and untouched
+///   `client_config` keys) from singleplayer.
 /// - Non-`client_config` keys write strictly to `<remote_cfg_dir>/<mod_id>.bcfg`, never leaking
 ///   `client_config` keys into the per-server directory or non-client keys into local `config/`.
 priv fn mod_cfg_flush_split_remote_bucket(
@@ -10588,15 +10602,26 @@ priv fn mod_cfg_flush_split_remote_bucket(
     mut store: ModCfgStore,
     idx: u64,
     mod_id: str,
-) -> u32 needs { std.sys.Fs } {
+    allow_client: bool,
+    keep_dirty_on_missing_dir: bool,
+) -> ModCfgFlushOutcome needs { std.sys.Fs } {
     let written: u32 = 0u32
+    let ok: bool = true
+    let attempted_io: bool = false
     let need_client: bool = store.buckets[idx].client_dirty
     let need_remote: bool = store.buckets[idx].remote_dirty
         || (store.buckets[idx].dirty && !store.buckets[idx].client_dirty)
     let keep_client_dirty: bool = false
     let keep_remote_dirty: bool = false
 
-    if need_client && game_dir.len() > 0u64 {
+    if need_client && !allow_client {
+        // Server-domain callers during a remote session must never flush or probe local client_config.
+        keep_client_dirty = true
+    } else if need_client && game_dir.len() == 0u64 {
+        ok = false
+        keep_client_dirty = keep_dirty_on_missing_dir
+    } else if need_client {
+        attempted_io = true
         let local_dir: str = path_join(game_dir, "config")
         let local_path: str = path_join(local_dir, "${mod_id}.bcfg")
         let merged: Map<str, str> = Map.new<str, str>()
@@ -10606,10 +10631,12 @@ priv fn mod_cfg_flush_split_remote_bucket(
             .RetryIo => {
                 can_write = false
                 keep_client_dirty = true
+                ok = false
             },
             .Unwritable => {
                 can_write = false
                 keep_client_dirty = false
+                ok = false
             },
             .Ok(prev_doc) => {
                 let pi: u64 = 0u64
@@ -10640,6 +10667,8 @@ priv fn mod_cfg_flush_split_remote_bucket(
                     if merged.contains(keys[ki]) || merged.len() < MOD_CFG_MAX_ENTRIES_PER_MOD {
                         merged.insert(keys[ki].clone(), vals[ki].clone())
                         has_client_entry = true
+                    } else {
+                        ok = false
                     }
                 }
                 ki += 1u64
@@ -10649,13 +10678,19 @@ priv fn mod_cfg_flush_split_remote_bucket(
                 let (did_write, retry): (bool, bool) = mod_cfg_write_encoded(local_dir, local_path, encoded)
                 if did_write {
                     written += 1u32
+                } else {
+                    ok = false
                 }
                 keep_client_dirty = retry
             }
         }
     }
 
-    if need_remote && store.remote_cfg_dir.len() > 0u64 {
+    if need_remote && store.remote_cfg_dir.len() == 0u64 {
+        ok = false
+        keep_remote_dirty = keep_dirty_on_missing_dir
+    } else if need_remote {
+        attempted_io = true
         let remote_dir: str = store.remote_cfg_dir.clone()
         let remote_path: str = path_join(remote_dir, "${mod_id}.bcfg")
         let rmap: Map<str, str> = Map.new<str, str>()
@@ -10687,6 +10722,8 @@ priv fn mod_cfg_flush_split_remote_bucket(
             if !rt_cfg_is_declared_client_subkey(store, mod_id, keys[ki]) {
                 if rmap.contains(keys[ki]) || rmap.len() < MOD_CFG_MAX_ENTRIES_PER_MOD {
                     rmap.insert(keys[ki].clone(), vals[ki].clone())
+                } else {
+                    ok = false
                 }
             }
             ki += 1u64
@@ -10701,6 +10738,8 @@ priv fn mod_cfg_flush_split_remote_bucket(
             let (did_write, retry): (bool, bool) = mod_cfg_write_encoded(remote_dir, remote_path, encoded)
             if did_write {
                 written += 1u32
+            } else {
+                ok = false
             }
             keep_remote_dirty = retry
         }
@@ -10709,17 +10748,173 @@ priv fn mod_cfg_flush_split_remote_bucket(
     store.buckets[idx].client_dirty = keep_client_dirty
     store.buckets[idx].remote_dirty = keep_remote_dirty
     store.buckets[idx].dirty = keep_client_dirty || keep_remote_dirty
-    written
+    ModCfgFlushOutcome { written: written, ok: ok, attempted_io: attempted_io }
+}
+
+priv fn mod_cfg_flush_bucket(
+    game_dir: str,
+    mut store: ModCfgStore,
+    idx: u64,
+    allow_client: bool,
+    keep_dirty_on_missing_dir: bool,
+) -> ModCfgFlushOutcome needs { std.sys.Fs } {
+    let mod_id: str = store.buckets[idx].mod_id.clone()
+    if rt_cfg_is_split_remote_mod(store, mod_id) {
+        return mod_cfg_flush_split_remote_bucket(
+            game_dir,
+            mut store,
+            idx,
+            mod_id,
+            allow_client,
+            keep_dirty_on_missing_dir,
+        )
+    }
+    let .Some((target_dir, path)) = rt_cfg_effective_bcfg_dir_and_path(game_dir, store, mod_id) else {
+        if !keep_dirty_on_missing_dir {
+            store.buckets[idx].dirty = false
+            store.buckets[idx].client_dirty = false
+            store.buckets[idx].remote_dirty = false
+        }
+        return ModCfgFlushOutcome { written: 0u32, ok: false, attempted_io: false }
+    }
+    let dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(target_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return ModCfgFlushOutcome { written: 0u32, ok: false, attempted_io: true }
+    }
+    if !store.buckets[idx].loaded {
+        if mod_cfg_read_doc(path) is .Some(prev_doc) {
+            let pi: u64 = 0u64
+            while pi < prev_doc.entries.len() {
+                let pk: str = prev_doc.entries[pi].key.clone()
+                let pv: str = prev_doc.entries[pi].value.clone()
+                if !rt_is_ephemeral_mod_cfg_subkey(pk)
+                    && is_valid_mod_cfg_key(pk)
+                    && is_valid_mod_cfg_val(pv)
+                    && !store.buckets[idx].entries.contains(pk)
+                    && store.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
+                {
+                    store.buckets[idx].entries.insert(move pk, move pv)
+                }
+                pi += 1u64
+            }
+        }
+        store.buckets[idx].loaded = true
+    }
+    let encoded: str = mod_cfg_encode_bucket(store.buckets[idx])
+    if encoded.len() > MOD_CFG_MAX_FILE_BYTES {
+        store.buckets[idx].dirty = false
+        store.buckets[idx].client_dirty = false
+        store.buckets[idx].remote_dirty = false
+        return ModCfgFlushOutcome { written: 0u32, ok: false, attempted_io: true }
+    }
+    let raw: [u8] = encoded
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(path, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        store.buckets[idx].dirty = false
+        store.buckets[idx].client_dirty = false
+        store.buckets[idx].remote_dirty = false
+        ModCfgFlushOutcome { written: 1u32, ok: true, attempted_io: true }
+    } else {
+        ModCfgFlushOutcome { written: 0u32, ok: false, attempted_io: true }
+    }
+}
+
+/// Atomically flushes only `mod_id`'s dirty config bucket to its effective `.bcfg` file,
+/// enforcing a per-mod cooldown of `MOD_CFG_FLUSH_MIN_INTERVAL_NS` (1 second) between
+/// explicit filesystem I/O attempts.
+///
+/// Preserves remote-session `remote_cfg_dir` isolation and `client_config` split routing:
+/// server-pushed or hash-mismatched mods never write `<game_dir>/config/<mod_id>.bcfg`, and
+/// server-domain callers during a remote session cannot flush local `config/` files. Returns
+/// `true` without touching the filesystem or consuming the cooldown when `mod_id` has no
+/// unsaved changes in its allowed scope. Returns `false` without writing for invalid or
+/// unscoped `mod_id`, outside `SIM_CMD_LIVE` (`SIM_CMD_FORECAST` and `SIM_CMD_COALESCE`),
+/// when no target directory is configured, or while rate-limited (leaving the bucket dirty
+/// for autosave, shutdown, or a later flush), and returns `false` when a write fails or
+/// exceeds `MOD_CFG_MAX_FILE_BYTES`.
+pub fn flush_one_mod_config(
+    game_dir: str,
+    mut b: HostBridge,
+    mod_id: str,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_mod_cfg_id(mod_id) {
+        return false
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return false
+    }
+    let .Some(idx) = mod_cfg_find_bucket(b.mod_cfg, mod_id) else {
+        return true
+    }
+    if !b.mod_cfg.buckets[idx].dirty {
+        return true
+    }
+    let allow_client: bool = !rt_cfg_client_key_blocked_in_domain(b)
+    let is_split: bool = rt_cfg_is_split_remote_mod(b.mod_cfg, mod_id)
+    if !allow_client {
+        if is_split {
+            let need_remote: bool = b.mod_cfg.buckets[idx].remote_dirty
+                || (b.mod_cfg.buckets[idx].dirty && !b.mod_cfg.buckets[idx].client_dirty)
+            if !need_remote {
+                return true
+            }
+        } else if !b.mod_cfg.server_mod_ids.contains(mod_id) {
+            return false
+        }
+    }
+    let has_target_dir: bool = if is_split {
+        let need_client: bool = allow_client && b.mod_cfg.buckets[idx].client_dirty
+        let need_remote: bool = b.mod_cfg.buckets[idx].remote_dirty
+            || (b.mod_cfg.buckets[idx].dirty && !b.mod_cfg.buckets[idx].client_dirty)
+        (need_client && game_dir.len() > 0u64)
+            || (need_remote && b.mod_cfg.remote_cfg_dir.len() > 0u64)
+    } else if b.mod_cfg.remote_session && b.mod_cfg.server_mod_ids.contains(mod_id) {
+        b.mod_cfg.remote_cfg_dir.len() > 0u64
+    } else {
+        game_dir.len() > 0u64
+    }
+    if !has_target_dir {
+        return false
+    }
+    let stamp: u64 = if now_ns == 0u64 { 1u64 } else { now_ns }
+    let last: u64 = b.mod_cfg.buckets[idx].last_flush_ns
+    if last != 0u64 && (stamp < last || (stamp - last) < MOD_CFG_FLUSH_MIN_INTERVAL_NS) {
+        if b.mod_cfg.dirty_since_ns == 0u64 {
+            b.mod_cfg.dirty_since_ns = stamp
+        }
+        return false
+    }
+    let out: ModCfgFlushOutcome = mod_cfg_flush_bucket(game_dir, mut b.mod_cfg, idx, allow_client, true)
+    if out.attempted_io {
+        b.mod_cfg.buckets[idx].last_flush_ns = stamp
+    }
+    cfg_recompute_any_dirty(mut b.mod_cfg)
+    out.ok
 }
 
 /// Atomically flushes every dirty per-mod config bucket in `b` to its effective `.bcfg` file
 /// (`<game_dir>/config/<mod_id>.bcfg`, `<remote_cfg_dir>/<mod_id>.bcfg`, or split across both for
 /// locally installed remote-session mods that declare `client_config` keys).
 ///
-/// Returns the number of files written. Does nothing and touches no filesystem when neither
-/// `game_dir` nor an active `remote_cfg_dir` is set, or when no bucket is dirty. Buckets whose
-/// write fails with an I/O error stay dirty for retry.
+/// Returns the number of files written. Does nothing and touches no filesystem during
+/// `SIM_CMD_FORECAST`, when neither `game_dir` nor an active `remote_cfg_dir` is set, or when
+/// no bucket is dirty. Buckets whose write fails with an I/O error stay dirty for retry.
 pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    if b.sim_cmd_mode == SIM_CMD_FORECAST {
+        return 0u32
+    }
     let has_remote_dir: bool = b.mod_cfg.remote_session && b.mod_cfg.remote_cfg_dir.len() > 0u64
     if !b.mod_cfg.any_dirty || (game_dir.len() == 0u64 && !has_remote_dir) {
         return 0u32
@@ -10729,69 +10924,10 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
     let i: u64 = 0u64
     while i < b.mod_cfg.buckets.len() {
         if b.mod_cfg.buckets[i].dirty {
-            let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
-            if rt_cfg_is_split_remote_mod(b.mod_cfg, mod_id) {
-                written += mod_cfg_flush_split_remote_bucket(game_dir, mut b.mod_cfg, i, mod_id)
-                if b.mod_cfg.buckets[i].dirty {
-                    still_dirty = true
-                }
-            } else if rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) is .Some((target_dir, path)) {
-                let dir_ok: bool = try {
-                    std.sys.Fs.make_dir_all(target_dir)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if !dir_ok {
-                    still_dirty = true
-                    i += 1u64
-                    continue
-                }
-                if !b.mod_cfg.buckets[i].loaded {
-                    if mod_cfg_read_doc(path) is .Some(prev_doc) {
-                        let pi: u64 = 0u64
-                        while pi < prev_doc.entries.len() {
-                            let pk: str = prev_doc.entries[pi].key.clone()
-                            let pv: str = prev_doc.entries[pi].value.clone()
-                            if !rt_is_ephemeral_mod_cfg_subkey(pk)
-                                && is_valid_mod_cfg_key(pk)
-                                && is_valid_mod_cfg_val(pv)
-                                && !b.mod_cfg.buckets[i].entries.contains(pk)
-                                && b.mod_cfg.buckets[i].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
-                            {
-                                b.mod_cfg.buckets[i].entries.insert(move pk, move pv)
-                            }
-                            pi += 1u64
-                        }
-                    }
-                    b.mod_cfg.buckets[i].loaded = true
-                }
-                let encoded: str = mod_cfg_encode_bucket(b.mod_cfg.buckets[i])
-                if encoded.len() > MOD_CFG_MAX_FILE_BYTES {
-                    b.mod_cfg.buckets[i].dirty = false
-                    b.mod_cfg.buckets[i].client_dirty = false
-                    b.mod_cfg.buckets[i].remote_dirty = false
-                } else {
-                    let raw: [u8] = encoded
-                    let ok: bool = try {
-                        std.sys.Fs.write_atomic(path, raw)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if ok {
-                        b.mod_cfg.buckets[i].dirty = false
-                        b.mod_cfg.buckets[i].client_dirty = false
-                        b.mod_cfg.buckets[i].remote_dirty = false
-                        written += 1u32
-                    } else {
-                        still_dirty = true
-                    }
-                }
-            } else {
-                b.mod_cfg.buckets[i].dirty = false
-                b.mod_cfg.buckets[i].client_dirty = false
-                b.mod_cfg.buckets[i].remote_dirty = false
+            let out: ModCfgFlushOutcome = mod_cfg_flush_bucket(game_dir, mut b.mod_cfg, i, true, false)
+            written += out.written
+            if b.mod_cfg.buckets[i].dirty {
+                still_dirty = true
             }
         }
         i += 1u64
@@ -10806,7 +10942,11 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
 /// Flushes dirty per-mod config buckets once `MOD_CFG_AUTOSAVE_NS` has elapsed since first dirty mark.
 ///
 /// Resets the deadline to `now_ns` when a write fails so transient I/O errors back off cleanly.
+/// Never writes during `SIM_CMD_FORECAST`.
 pub fn maybe_flush_mod_configs(game_dir: str, mut b: HostBridge, now_ns: u64) -> u32 needs { std.sys.Fs } {
+    if b.sim_cmd_mode == SIM_CMD_FORECAST {
+        return 0u32
+    }
     if game_dir.len() == 0u64 || !b.mod_cfg.any_dirty {
         b.mod_cfg.dirty_since_ns = 0u64
         return 0u32
