@@ -7473,6 +7473,23 @@ public final class HostCoreRuntimeTest {
         checkEq(22, LodBridgeCodec.MRHI_RES_FAR_PLANE, "i360: subop 22");
         checkEq(23, LodBridgeCodec.MRHI_RES_FOG_OVERRIDE, "i360: subop 23");
         checkEq(24, LodBridgeCodec.MRHI_RES_CLOUD_RANGE, "i360: subop 24");
+        checkEq(29, LodBridgeCodec.MRHI_RES_ENTITY_POSE, "i456: subop 29");
+        checkEq(16, LodBridgeCodec.MRHI_RES_ENTITY_POSE_HDR_BYTES, "i456: pose hdr 16 B");
+        checkEq(32, LodBridgeCodec.MRHI_RES_ENTITY_POSE_ENTRY_BYTES, "i456: pose entry 32 B");
+        checkEq(2064, LodBridgeCodec.MRHI_RES_ENTITY_POSE_MAX_BYTES, "i456: pose max 2064 B");
+        check(LodBridgeCodec.isValidEntityPoseHeader(29, LodBridgeCodec.ENTITY_POSE_FLAG_CLEAR, 0, 0, 16), "i456: clear hdr ok");
+        check(!LodBridgeCodec.isValidEntityPoseHeader(29, 2, 0, 0, 16), "i456: bad flag");
+        check(!LodBridgeCodec.isValidEntityPoseHeader(29, 0, 1, 1, 48), "i456: bad reserved");
+        check(!LodBridgeCodec.isValidEntityPoseHeader(29, 0, 1, 0, 47), "i456: bad len");
+        check(!LodBridgeCodec.isValidEntityPoseHeader(29, 0, 65, 0, 16 + 65 * 32), "i456: batch > 64");
+        byte[] epBuf = new byte[48];
+        checkEq(16, LodBridgeCodec.encodeEntityPoseHeader(epBuf, 0, 0, 1), "i456: encode hdr");
+        checkEq(32, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, LodBridgeCodec.POSE_PART_HEAD, 0.5f, 99f, -0.25f, 0.125f, -9f, 0f), "i456: encode entry");
+        LodBridgeCodec.EntityPoseEntry ep = LodBridgeCodec.decodeEntityPoseEntry(epBuf, 16);
+        check(ep != null && ep.entityId() == 42 && ep.part() == 0 && ep.rotY() == LodBridgeCodec.POSE_ROT_MAX_RAD && ep.posY() == -LodBridgeCodec.POSE_POS_MAX_BLOCKS, "i456: decode clamped");
+        checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject id 0");
+        checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, 6, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject part 6");
+        checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, 0, Float.NaN, 0f, 0f, 0f, 0f, 0f), "i456: reject NaN");
 
         // 1. Validation & clamping.
         check(LodBridgeCodec.isValidFarPlane(0.0f) && LodBridgeCodec.isValidFarPlane(32768.0f), "i360: far bounds ok");

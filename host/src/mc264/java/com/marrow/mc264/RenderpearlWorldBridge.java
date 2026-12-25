@@ -190,6 +190,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_WORLD_TEXT = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_WORLD_TEXT;
     /** {@code CMD_MRHI_RESOURCE} sub-op: {@code Ui.entity} 3D entity preview ({@code 72} B). */
     public static final int RES_UI_ENTITY = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_UI_ENTITY;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame additive entity pose offsets. */
+    public static final int RES_ENTITY_POSE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_ENTITY_POSE;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -244,6 +246,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private volatile java.util.function.Consumer<ByteBuffer> atmosphereSink;
     private volatile java.util.function.Consumer<ByteBuffer> cameraSink;
     private volatile java.util.function.Consumer<ByteBuffer> worldRenderSink;
+    private volatile java.util.function.Consumer<ByteBuffer> entityPoseSink;
     private volatile java.util.function.BooleanSupplier postGuiOverlayPending;
     private volatile java.util.function.BiConsumer<Minecraft, HostCoreRuntime> postGuiOverlay;
     private float worldSkyDarken;
@@ -320,6 +323,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_WORLD_ITEMS}, {@link #RES_WORLD_TEXT}, and {@link #RES_UI_ENTITY}. */
     public void setWorldRenderSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.worldRenderSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_ENTITY_POSE}. */
+    public void setEntityPoseSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.entityPoseSink = sink;
     }
 
     /** Installs a callback invoked after {@code ui48} replay and before {@code /screenshot} readback. */
@@ -803,6 +811,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             if (subAtmo == RES_WORLD_ITEMS || subAtmo == RES_WORLD_TEXT || subAtmo == RES_UI_ENTITY) {
                 java.util.function.Consumer<ByteBuffer> sink = this.worldRenderSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (subAtmo == RES_ENTITY_POSE) {
+                java.util.function.Consumer<ByteBuffer> sink = this.entityPoseSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);
                 }

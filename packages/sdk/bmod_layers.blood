@@ -3736,6 +3736,12 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_WORLD_TEXT_DRAW, req.view_of())
     }
+    fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let req: [u8; 36] = [0u8; 36]
+        if !encode_entity_pose_req(mut req, entity, part, rot_rad, pos_off) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_ENTITY_POSE_OFFSET, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

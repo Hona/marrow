@@ -5008,6 +5008,7 @@ priv layer V2tCountingGpu(
     fn set_block_outline_hidden(hidden: bool) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.set_block_outline_hidden(hidden) } }
     fn world_item_draw(instances: [marrow.WorldItemInstance]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_item_draw(instances) } }
     fn world_text_draw(cmds: [marrow.WorldTextCmd], utf8_pool: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Gpu.world_text_draw(cmds, utf8_pool) } }
+    fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool { provide { marrow.SimHost(s) } { marrow.Gpu.entity_pose_offset(entity, part, rot_rad, pos_off) } }
 }
 
 @budget(max_heap_allocs: 0)

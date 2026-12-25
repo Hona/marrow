@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 344 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 345 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(344u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(345u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 23u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -191,7 +191,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 71u32, name: "OP_UI_SET_HUD_INSET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 72u32, name: "OP_UI_PLAY_CLIENT_SOUND", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 73u32, name: "OP_UI_ADD_CLIENT_MESSAGE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 41u32 })
+    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 42u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD", wire_rev: 1u32 })
@@ -233,6 +233,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 39u32, name: "OP_GPU_SET_BLOCK_OUTLINE_HIDDEN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 40u32, name: "OP_GPU_WORLD_ITEM_DRAW", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 41u32, name: "OP_GPU_WORLD_TEXT_DRAW", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 42u32, name: "OP_GPU_ENTITY_POSE_OFFSET", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 79u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
@@ -601,6 +602,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 344-opcode ABI v4 snapshot (17 services, #498 server-only WorldRead.entity_target).
+    let p344_counts: [u32; 17] = [23u32, 13u32, 3u32, 14u32, 4u32, 73u32, 41u32, 79u32, 45u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p344_counts) is .Some(h344) {
+        if !out.contains(h344) {
+            out.push(h344)
+        }
     }
     // 343-opcode ABI v4 snapshot (17 services, #499 HUD phase strata, bars, sprite rotation, client sound/messages).
     let p343_counts: [u32; 17] = [23u32, 13u32, 3u32, 14u32, 4u32, 73u32, 41u32, 78u32, 45u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
@@ -987,7 +995,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(344u32)
+    assert validate_sdk_schema(schema) == .Ok(345u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1164,6 +1172,7 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_GPU_SET_BLOCK_OUTLINE_HIDDEN: u32 = 0x0627u32")
     assert emitted.contains("pub const OP_GPU_WORLD_ITEM_DRAW: u32 = 0x0628u32")
     assert emitted.contains("pub const OP_GPU_WORLD_TEXT_DRAW: u32 = 0x0629u32")
+    assert emitted.contains("pub const OP_GPU_ENTITY_POSE_OFFSET: u32 = 0x062Au32")
     assert emitted.contains("pub const OP_CACHE_GET: u32 = 0x1001u32")
     assert emitted.contains("pub const OP_CACHE_PUT: u32 = 0x1002u32")
     assert emitted.contains("pub const OP_CACHE_DELETE: u32 = 0x1003u32")
@@ -1172,7 +1181,8 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_CACHE_STATS: u32 = 0x1006u32")
     assert emitted.contains("pub const OP_CACHE_CLEAR: u32 = 0x1007u32")
     assert emitted.contains("pub const OP_CACHE_FLUSH: u32 = 0x1008u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 344u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 345u32")
+    assert emitted.contains("0x25691876300EC79Du64 => true,")
     assert emitted.contains("0xA8CDE4E180470A45u64 => true,")
     assert emitted.contains("0x5B10CFC87C3EC92Au64 => true,")
     assert emitted.contains("0xE9B187D02C71154Au64 => true,")
@@ -1413,6 +1423,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p343) == .Some(0xA8CD_E4E1_8047_0A45u64)
     assert sdk_schema_is_compat_prefix_63(schema, p343, 0xA8CD_E4E1_8047_0A45u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p343, 0xA8CD_E4E1_8047_0A45u64)
+    let p344: [u32; 17] = [23u32, 13u32, 3u32, 14u32, 4u32, 73u32, 41u32, 79u32, 45u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    assert sdk_schema_hash_prefix(schema, p344) == .Some(0x2569_1876_300E_C79Du64)
+    assert sdk_schema_is_compat_prefix_63(schema, p344, 0x2569_1876_300E_C79Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p344, 0x2569_1876_300E_C79Du64)
     let p171: [u32; 13] = [17u32, 12u32, 3u32, 4u32, 4u32, 43u32, 24u32, 20u32, 27u32, 5u32, 5u32, 3u32, 4u32]
     let .Some(h171) = sdk_schema_hash_prefix(schema, p171) else { assert false; return }
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p171, h171)

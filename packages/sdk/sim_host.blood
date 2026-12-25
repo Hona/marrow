@@ -1744,6 +1744,8 @@ pub struct SimState {
     pub block_outline_hidden: bool
     /// Per-slot camera override accumulator backing `SimHost`'s `Gpu` camera controls.
     pub cam_ctrl: SimCameraCtrl
+    /// Per-frame additive entity body-part pose offsets recorded via `Gpu.entity_pose_offset`.
+    pub entity_pose_offsets: SimEntityPoseTable
     /// Whether detached camera override is currently active.
     pub camera_active: bool
     /// Last detached camera world-space position set via `Gpu.set_camera`.
@@ -2476,6 +2478,7 @@ pub fn SimState.new() -> SimState {
         hand_hidden: false
         block_outline_hidden: false
         cam_ctrl: sim_camera_ctrl_new()
+        entity_pose_offsets: sim_entity_pose_table_new()
         camera_active: false
         camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         camera_yaw: 0.0f32
@@ -5046,6 +5049,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.light_draws.clear()
         st.volumetric_beams.clear()
         SimGpuVfxState.clear_frame(mut st.vfx)
+        sim_entity_pose_table_clear(mut st.entity_pose_offsets)
         st.terrain_host_pass_mask = 0u8
         st.terrain_host_pass_calls = 0u32
         st.last_terrain_host_pass = 0xFFu8

@@ -3854,6 +3854,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             added
         })
     }
+    fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool {
+        if !entity_pose_args_valid(entity, part, rot_rad, pos_off) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_pose_table_add(mut st.entity_pose_offsets, entity, part, rot_rad, pos_off)
+        })
+    }
 
     // --- 7: WorldRead ---
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
