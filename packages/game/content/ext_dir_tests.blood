@@ -213,6 +213,19 @@ test "MEXT MSKL, MSMT, BLOCK_BASE_SKULL/WALL_SKULL, and EFF_FLAG_PREVENT_TELEPOR
     let .Ok(rm) = merge_content_packs_strict([raw, r2]) else { assert false; return }
     let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
     assert vm.skull_count() == 2u32 && vm.smithing_template_count() == 1u32
+
+    assert SKULL_PRESET_SPIDER == 6u8 && SKULL_PRESET_MAX == 6u8
+    let bs: ContentPackBuilder = ContentPackBuilder.new()
+    bs.set_block_skull("sw", "spider_head", "minecraft:textures/entity/spider/spider.png", "minecraft:textures/entity/spider/spider_eyes.png", SKULL_PRESET_SPIDER, SKULL_FLAG_OVERLAY_EMISSIVE, 64u16, 32u16, "minecraft:entity.spider.ambient")
+    let .Ok(rs) = bs.finish_checked() else { assert false; return }
+    let .Ok(vs) = ContentPackView.open(rs.view_of()) else { assert false; return }
+    assert vs.skull_count() == 1u32
+    let .Some(ssk) = vs.skull_at(rs.view_of(), 0u32) else { assert false; return }
+    assert ssk.preset == SKULL_PRESET_SPIDER && ssk.flags == SKULL_FLAG_OVERLAY_EMISSIVE && ssk.tex_w == 64u16 && ssk.tex_h == 32u16
+
+    let bad_sk: ContentPackBuilder = ContentPackBuilder.new()
+    bad_sk.set_block_skull("sw", "bad_head", "minecraft:textures/entity/spider/spider.png", "", SKULL_PRESET_MAX + 1u8, 0u8, 0u16, 0u16, "")
+    assert bad_sk.finish_checked() is .Err(.MalformedPacket)
 }
 
 test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {

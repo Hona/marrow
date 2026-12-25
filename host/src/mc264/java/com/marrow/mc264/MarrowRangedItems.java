@@ -190,11 +190,11 @@ public final class MarrowRangedItems {
 
         @Override
         public void onUseTick(Level level, LivingEntity entity, ItemStack stack, int remaining) {
-            super.onUseTick(level, entity, stack, remaining);
-            if (runtime != null) {
-                Mc264ItemComponents.dispatchUseLifecycle(
-                    runtime, level, entity, stack, itemHash, HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remaining);
+            if (runtime != null && Mc264ItemComponents.dispatchUseLifecycle(
+                runtime, level, entity, stack, itemHash, HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remaining)) {
+                return;
             }
+            super.onUseTick(level, entity, stack, remaining);
         }
 
         @Override
@@ -300,11 +300,11 @@ public final class MarrowRangedItems {
 
         @Override
         public void onUseTick(Level level, LivingEntity entity, ItemStack stack, int remaining) {
-            super.onUseTick(level, entity, stack, remaining);
-            if (runtime != null) {
-                Mc264ItemComponents.dispatchUseLifecycle(
-                    runtime, level, entity, stack, itemHash, HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remaining);
+            if (runtime != null && Mc264ItemComponents.dispatchUseLifecycle(
+                runtime, level, entity, stack, itemHash, HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, remaining)) {
+                return;
             }
+            super.onUseTick(level, entity, stack, remaining);
         }
 
         @Override

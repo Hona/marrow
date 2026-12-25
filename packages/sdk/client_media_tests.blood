@@ -137,3 +137,15 @@ test "client_media_sim_host_tabs_voices_and_velocity" {
         assert st.client_media.voices.len() == 1u64
     })
 }
+
+test "sdk_reexports_wire_sound_flags" {
+    assert SOUND_LOOP == wire.SOUND_LOOP
+    assert SOUND_UPDATE == wire.SOUND_UPDATE
+    assert SOUND_STOP == wire.SOUND_STOP
+    assert SOUND_UI_2D == wire.SOUND_UI_2D
+    assert SOUND_SRC_PLAYERS == wire.SOUND_SRC_PLAYERS
+    assert CLIENT_VOICE_FLAG_MASK == (SOUND_LOOP | SOUND_UPDATE | SOUND_STOP | SOUND_UI_2D)
+    let vbuf: [u8; 52] = [0u8; 52]
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    assert encode_ui_play_client_sound_voice_req(mut vbuf, 0x55u64, 1u64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, SOUND_UI_2D, z)
+}
