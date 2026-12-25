@@ -171,7 +171,10 @@ public final class RenderpearlMrhiReplayer {
                         long off = stream.get(I64_LE, p + 8L);
                         long slen = stream.get(I64_LE, p + 16L);
                         long dlen = plen - 24L;
-                        if (off < 0L || slen < 0L || dlen > slen) throw new MrhiException("CMD_WRITE_BUFFER out of bounds", seen);
+                        long bufLen = buf.size();
+                        if (off < 0L || slen < 0L || dlen > slen || off > bufLen || dlen > bufLen - off) {
+                            throw new MrhiException("CMD_WRITE_BUFFER out of bounds", seen);
+                        }
                         ByteBuffer data = ensureDirect(stream.asSlice(p + 24L, dlen).asByteBuffer());
                         encoder.writeToBuffer(new GpuBufferSlice(buf, off, dlen), data);
                     }

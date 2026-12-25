@@ -5,6 +5,7 @@ import com.marrow.mc264.bloodstream.BloodstreamSpirv;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.textures.AddressMode;
@@ -14,6 +15,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.reflect.Proxy;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -112,6 +114,37 @@ public final class RenderpearlWorldBridgeTest {
 
         @Override public boolean isClosed() { return closed; }
         @Override public void close() { closed = true; closeCount++; }
+    }
+
+    /** Replays one buffer write of {@code len} bytes into a 64-byte buffer and returns how many writes reached the encoder. */
+    private static int replayWrite(long offset, int len) {
+        ByteBuffer bb = ByteBuffer.allocate(48 + ((len + 7) & ~7)).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(RenderpearlMrhiReplayer.MRHI_MAGIC).putShort((short) RenderpearlMrhiReplayer.MRHI_VERSION).putShort((short) 0);
+        bb.putInt(1).putInt(bb.capacity());
+        bb.putShort((short) RenderpearlMrhiReplayer.CMD_WRITE_BUFFER).putShort((short) 0).putInt(24 + len);
+        bb.putLong(7L).putLong(offset).putLong(len);
+        FakeBuffer target = new FakeBuffer(64L);
+        int[] writes = {0};
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        CommandEncoder encoder = (CommandEncoder) Proxy.newProxyInstance(cl, new Class<?>[] {CommandEncoder.class},
+            (p, m, a) -> { if (m.getName().equals("writeToBuffer")) writes[0]++; return null; });
+        var resources = (RenderpearlMrhiReplayer.ResourceTable) Proxy.newProxyInstance(cl,
+            new Class<?>[] {RenderpearlMrhiReplayer.ResourceTable.class},
+            (p, m, a) -> m.getName().equals("buffer") ? target : null);
+        try {
+            RenderpearlMrhiReplayer.replay(MemorySegment.ofArray(bb.array()), encoder, resources);
+        } catch (RenderpearlMrhiReplayer.MrhiException refused) {
+            check(writes[0] == 0, "a refused write must not reach the encoder");
+        }
+        return writes[0];
+    }
+
+    private static void testBufferWritesStayInsideTheBuffer() {
+        check(replayWrite(16L, 48) == 1, "a write that ends at the end of the buffer is replayed");
+        check(replayWrite(16L, 49) == 0, "a write one byte past the end is refused");
+        check(replayWrite(60L, 8) == 0, "a write starting near the end and running past the buffer is refused");
+        check(replayWrite(Long.MAX_VALUE - 3L, 8) == 0, "an offset that overflows with the length is refused");
+        check(RenderpearlWorldBridge.DYN_IBO_BYTES >= 66_000 * 4, "a draw with 66,000 indices fits");
     }
 
     private static byte[] arenaDesc(int slot, int offset, int len) {
@@ -792,6 +825,7 @@ public final class RenderpearlWorldBridgeTest {
     }
 
     public static void main(String[] args) throws Exception {
+        testBufferWritesStayInsideTheBuffer();
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();

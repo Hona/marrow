@@ -52,7 +52,7 @@ pub const MRHI_HANDLE_PIPE_DECAL_ALPHA: u64 = 9u64
 pub const MRHI_HANDLE_TEX_WHITE: u64 = 10u64
 /// Reserved `MRHI` buffer handle for the ring-buffered 1 MiB dynamic vertex buffer.
 pub const MRHI_HANDLE_DYN_VBO: u64 = 11u64
-/// Reserved `MRHI` buffer handle for the ring-buffered 256 KiB dynamic index buffer.
+/// Reserved `MRHI` buffer handle for the ring-buffered 1 MiB dynamic index buffer.
 pub const MRHI_HANDLE_DYN_IBO: u64 = 12u64
 /// Reserved `MRHI` uniform-buffer handle for 16 dynamic point lights (528 B `std140`).
 pub const MRHI_HANDLE_LIGHTS_UBO: u64 = 13u64

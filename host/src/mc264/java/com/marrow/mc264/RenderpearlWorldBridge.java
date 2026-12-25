@@ -131,8 +131,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int BONES_UBO_BYTES = 12_288;
     /** Per-slot capacity of {@link #HANDLE_DYN_VBO} (1 MiB). */
     public static final int DYN_VBO_BYTES = 1024 * 1024;
-    /** Per-slot capacity of {@link #HANDLE_DYN_IBO} (256 KiB). */
-    public static final int DYN_IBO_BYTES = 256 * 1024;
+    /** Per-slot capacity of {@link #HANDLE_DYN_IBO} (1 MiB). */
+    public static final int DYN_IBO_BYTES = 1024 * 1024;
     /** Ring-buffer depth eliminating write-after-read hazards across in-flight frames. */
     private static final int RING_FRAMES = 3;
     /** SPIR-V little-endian magic word. */
