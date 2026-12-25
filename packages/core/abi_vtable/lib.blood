@@ -71,7 +71,7 @@ pub const BMOD_DISPATCH_LOW_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
 /// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
 pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
 
-/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..49`).
+/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..52`).
 pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
 
 /// Packs a tagged `BMOD_OP_DISPATCH` `a1` argument restricting execution to `slot_offset`
@@ -89,7 +89,7 @@ pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
     }
     if (masked & (masked - 1u64)) == 0u64 {
         let idx: u64 = 48u64
-        while idx < 63u64 {
+        while idx < 62u64 {
             if masked == (1u64 << idx) {
                 return base | BMOD_DISPATCH_INDEX_TAG | idx
             }

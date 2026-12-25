@@ -2234,6 +2234,8 @@ priv fn rt_is_server_hook(hook_bit: u64) -> bool {
         || hook_bit == wire.HOOK_LOOT_MODIFY
         || hook_bit == wire.HOOK_EFFECT_TICK
         || hook_bit == wire.HOOK_XP_ORB
+        || hook_bit == wire.HOOK_LIVING_DEATH
+        || hook_bit == wire.HOOK_ENTITY_INTERACT
 }
 
 priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
@@ -2265,6 +2267,8 @@ priv fn rt_is_frame_event_hook(hook_bit: u64) -> bool {
         || hook_bit == wire.HOOK_EFFECT_TICK
         || hook_bit == wire.HOOK_COMMAND_EXEC
         || hook_bit == wire.HOOK_XP_ORB
+        || hook_bit == wire.HOOK_LIVING_DEATH
+        || hook_bit == wire.HOOK_ENTITY_INTERACT
 }
 
 priv fn rt_i32_pair_to_u64(lo: i32, hi: i32) -> u64 {
@@ -2907,6 +2911,68 @@ priv fn rt_set_bridge_xp_orb_event(ev: Option<marrow.XpOrbEvent>) needs { RtC } 
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
     b_sl[0u64].current_xp_orb_event = ev
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_decode_living_death_event() -> Option<marrow.LivingDeathEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return .None }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].server_event_mailbox_addr
+    let cap: u64 = b_sl[0u64].server_event_mailbox_len
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if addr == 0u64 || cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.LIVING_DEATH_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let buf: [u8; 104] = [0u8; 104]
+    sys.SysC.msys_mem_copy(addr, mut buf)
+    if wire.get_u32_le(buf, 0u64) != MSE1_MAGIC
+        || wire.get_u32_le(buf, 4u64) != MSE1_KIND_LIVING_DEATH
+        || wire.get_u32_le(buf, 8u64).to_u64() != marrow.LIVING_DEATH_EVENT_WIRE_BYTES
+    {
+        return .None
+    }
+    marrow.decode_living_death_event(buf[16u64..104u64])
+}
+
+priv fn rt_decode_entity_interact_event() -> Option<marrow.EntityInteractEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return .None }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].server_event_mailbox_addr
+    let cap: u64 = b_sl[0u64].server_event_mailbox_len
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if addr == 0u64 || cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.ENTITY_INTERACT_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let buf: [u8; 88] = [0u8; 88]
+    sys.SysC.msys_mem_copy(addr, mut buf)
+    if wire.get_u32_le(buf, 0u64) != MSE1_MAGIC
+        || wire.get_u32_le(buf, 4u64) != MSE1_KIND_ENTITY_INTERACT
+        || wire.get_u32_le(buf, 8u64).to_u64() != marrow.ENTITY_INTERACT_EVENT_WIRE_BYTES
+    {
+        return .None
+    }
+    marrow.decode_entity_interact_event(buf[16u64..88u64])
+}
+
+priv fn rt_set_bridge_living_death_event(ev: Option<marrow.LivingDeathEvent>) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].current_living_death_event = ev
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn rt_set_bridge_entity_interact_event(ev: Option<marrow.EntityInteractEvent>) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].current_entity_interact_event = ev
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
@@ -10709,6 +10775,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].screen_mouse_mailbox_addr = 0u64
     b_sl62[0u64].screen_mouse_mailbox_len = 0u64
     b_sl62[0u64].current_xp_orb_event = .None
+    b_sl62[0u64].current_living_death_event = .None
+    b_sl62[0u64].current_entity_interact_event = .None
     b_sl62[0u64].server_event_mailbox_addr = 0u64
     b_sl62[0u64].server_event_mailbox_len = 0u64
     b_sl62[0u64].menu_continue_requested = false
@@ -12426,6 +12494,8 @@ priv fn rt_dispatch_boxed(
         let is_combat_damage: bool = hook_bit == wire.HOOK_COMBAT_DAMAGE
         let is_cmd_exec: bool = hook_bit == wire.HOOK_COMMAND_EXEC
         let is_xp_orb: bool = hook_bit == wire.HOOK_XP_ORB
+        let is_living_death: bool = hook_bit == wire.HOOK_LIVING_DEATH
+        let is_entity_interact: bool = hook_bit == wire.HOOK_ENTITY_INTERACT
         let want_dyn: bool = {
             let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
             defer rt_box_put<RuntimeCore>(ch, move core_bx)
@@ -12444,6 +12514,12 @@ priv fn rt_dispatch_boxed(
                 if is_xp_orb {
                     rt_set_bridge_xp_orb_event(rt_decode_xp_orb_event())
                 }
+                if is_living_death {
+                    rt_set_bridge_living_death_event(rt_decode_living_death_event())
+                }
+                if is_entity_interact {
+                    rt_set_bridge_entity_interact_event(rt_decode_entity_interact_event())
+                }
                 rt_load_bridge_event_hit(hook_bit, ev_ctx)
                 true
             } else {
@@ -12456,6 +12532,12 @@ priv fn rt_dispatch_boxed(
                 }
                 if is_xp_orb {
                     rt_set_bridge_xp_orb_event(.None)
+                }
+                if is_living_death {
+                    rt_set_bridge_living_death_event(.None)
+                }
+                if is_entity_interact {
+                    rt_set_bridge_entity_interact_event(.None)
                 }
                 rt_set_bridge_current_event(marrow.event_context_empty())
                 false
@@ -12473,6 +12555,12 @@ priv fn rt_dispatch_boxed(
             }
             if is_xp_orb {
                 rt_set_bridge_xp_orb_event(.None)
+            }
+            if is_living_death {
+                rt_set_bridge_living_death_event(.None)
+            }
+            if is_entity_interact {
+                rt_set_bridge_entity_interact_event(.None)
             }
             rt_clear_bridge_event_hit()
             rt_set_bridge_current_event(marrow.event_context_empty())
@@ -13564,6 +13652,8 @@ priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
             b_sl[0u64].server_event_mailbox_len = 0u64
             b_sl[0u64].current_xp_orb_event = .None
             b_sl[0u64].alt_ctx.current_xp_orb_event = .None
+            b_sl[0u64].current_living_death_event = .None
+            b_sl[0u64].current_entity_interact_event = .None
         }
         return true
     }

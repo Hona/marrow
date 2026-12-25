@@ -114,11 +114,26 @@ public final class PlayerInvSync {
         int permLevel,
         int flags
     ) {
+        return encodePlayerExtRecord(dst, off, entityId, exhaustion, eyeHeight, permLevel, flags, 0.0f);
+    }
+
+    /** Encodes one 24-byte little-endian {@code MirroredPlayerExt} record including {@code fallDistance} at {@code +20}. */
+    public static int encodePlayerExtRecord(
+        byte[] dst,
+        int off,
+        long entityId,
+        float exhaustion,
+        float eyeHeight,
+        int permLevel,
+        int flags,
+        float fallDistance
+    ) {
         if (dst == null || off < 0 || dst.length - off < PLAYER_EXT_RECORD_BYTES || entityId == 0L) {
             return 0;
         }
         float cleanExh = Float.isFinite(exhaustion) && exhaustion >= 0.0f ? exhaustion : 0.0f;
         float cleanEye = Float.isFinite(eyeHeight) && eyeHeight >= 0.0f ? eyeHeight : 0.0f;
+        float cleanFall = Float.isFinite(fallDistance) && fallDistance >= 0.0f ? fallDistance : 0.0f;
         int cleanPerm = Math.max(0, Math.min(4, permLevel));
         PlayerOpsCodec.putLe64(dst, off, entityId);
         PlayerOpsCodec.putLe32(dst, off + 8, Float.floatToRawIntBits(cleanExh));
@@ -126,7 +141,7 @@ public final class PlayerInvSync {
         dst[off + 16] = (byte) cleanPerm;
         dst[off + 17] = (byte) (flags & PLAYER_EXT_FLAG_MASK);
         PlayerOpsCodec.putLe16(dst, off + 18, 0);
-        PlayerOpsCodec.putLe32(dst, off + 20, 0);
+        PlayerOpsCodec.putLe32(dst, off + 20, Float.floatToRawIntBits(cleanFall));
         return PLAYER_EXT_RECORD_BYTES;
     }
 

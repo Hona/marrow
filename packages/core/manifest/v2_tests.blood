@@ -106,7 +106,9 @@ test "hook_required_caps covers all 50 hooks and matches canonical Cap Gate" {
     assert hook_required_caps(48u32) == CAP_WORLD_READ
     assert hook_required_caps(49u32) == CAP_WORLD_READ
     assert hook_required_caps(50u32) == CAP_HUD
-    assert hook_required_caps(51u32) == 0u64
+    assert hook_required_caps(51u32) == CAP_WORLD_READ
+    assert hook_required_caps(52u32) == CAP_WORLD_READ
+    assert hook_required_caps(53u32) == 0u64
     assert hook_required_caps(99u32) == 0u64
     let bit: u32 = 0u32
     while bit < HOOK_COUNT {
@@ -715,7 +717,7 @@ test "solve_pack_v2 edge cases: mc ranges, multi-cap gate, unknown bits, ordered
         .Ok { .. } => assert false,
         .Err { error } => assert error is SolveError.UnknownCap { .. },
     }
-    let unk_hook: Vec<ModManifest> = [mk_v2("u2", "1.0.0", ["1.21.1"], 0u64, 1u64 << 51u32, [])]
+    let unk_hook: Vec<ModManifest> = [mk_v2("u2", "1.0.0", ["1.21.1"], 0u64, 1u64 << 60u32, [])]
     match solve_pack_v2(unk_hook, "1.21.1", 0u64) {
         .Ok { .. } => assert false,
         .Err { error } => assert error is SolveError.InvalidManifest { .. },
@@ -1442,6 +1444,8 @@ test "host_dispatched_and_unwired_hooks_masks" {
         | HOOK_XP_ORB
         | HOOK_BLOCK_ATTACK
         | HOOK_ITEM_TOOLTIP
+        | HOOK_LIVING_DEATH
+        | HOOK_ENTITY_INTERACT
 
     // 1.21.1 and 26.1.2 share the exact same 31 dispatched / 17 unwired hook set.
     let m21: u64 = host_dispatched_hooks_mask(wire.MC_1_21_1)
@@ -1469,7 +1473,7 @@ test "host_dispatched_and_unwired_hooks_masks" {
         bit += 1u32
     }
     assert disp_21 == 31u32
-    assert unw_21 == 20u32
+    assert unw_21 == 22u32
 
     // 1.7.10 also maps ChunkDecorate and VesselTerrainRebuild (plus CombatDamage and CommandExec): 33 dispatched / 17 unwired.
     let legacy_unwired: u64 = modern_unwired & (~(HOOK_CHUNK_DECORATE | HOOK_VESSEL_TERRAIN_REBUILD))
@@ -1501,6 +1505,8 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert (m264 & HOOK_XP_ORB) == HOOK_XP_ORB
     assert (m264 & HOOK_BLOCK_ATTACK) == HOOK_BLOCK_ATTACK
     assert (m264 & HOOK_ITEM_TOOLTIP) == HOOK_ITEM_TOOLTIP
+    assert (m264 & HOOK_LIVING_DEATH) == HOOK_LIVING_DEATH
+    assert (m264 & HOOK_ENTITY_INTERACT) == HOOK_ENTITY_INTERACT
     assert (m264 & HOOK_LOOT_MODIFY) == HOOK_LOOT_MODIFY
     assert (m264 & HOOK_CHUNK_DECORATE) == 0u64
     assert (m264 & HOOK_EFFECT_TICK) == HOOK_EFFECT_TICK
@@ -1508,7 +1514,7 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_CHUNK_DECORATE | HOOK_ENTITY_TICK | HOOK_EFFECT_TICK, wire.MC_26_4_1)) == "[.ChunkDecorate]"
 
     // Unassigned high bits are masked off, and unknown/future MC codes fail closed.
-    let high_bits: u64 = (1u64 << 51u64) | (1u64 << 63u64)
+    let high_bits: u64 = (1u64 << 53u64) | (1u64 << 63u64)
     assert unwired_host_hooks(high_bits | HOOK_INIT, wire.MC_1_21_1) == 0u64
     assert unwired_host_hooks(high_bits | HOOK_CHUNK_GEN, wire.MC_1_21_1) == HOOK_CHUNK_GEN
     assert !has_host_hook_table(260500u32)
@@ -1540,8 +1546,8 @@ test "emit_fused_bmod_shim_checked emits per-slot dispatch and state filtering w
     assert fused.contains("let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
     assert fused.contains("let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64")
     assert fused.contains("pub const BMOD_DISPATCH_INDEX_TAG: u64 = 0x4000_0000_0000_0000u64")
-    assert fused.contains("let hook_bit: u64 = raw_hook & 0x0007ffffffffffffu64")
-        || fused.contains("let hook_bit: u64 = raw_hook & 0x0007FFFFFFFFFFFFu64")
+    assert fused.contains("let hook_bit: u64 = raw_hook & 0x001fffffffffffffu64")
+        || fused.contains("let hook_bit: u64 = raw_hook & 0x001FFFFFFFFFFFFFu64")
     assert fused.contains("if !filter_slot || target_slot == 0u64 {")
     assert fused.contains("if !filter_slot || target_slot == 1u64 {")
     // Unfiltered BMOD_OP_INIT continues to invoke all subscribed children.

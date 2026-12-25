@@ -1,0 +1,154 @@
+namespace marrow
+
+test "entity_inspect_codecs_and_flags" {
+    assert COMBAT_FLAG_BYPASSES_INVULN == (1u32 << 3u32)
+    assert COMBAT_FLAG_BYPASSES_ARMOR == (1u32 << 4u32)
+    assert COMBAT_FLAG_IS_FIRE == (1u32 << 5u32)
+    assert COMBAT_FLAG_IS_FALL == (1u32 << 6u32)
+    assert COMBAT_FLAG_IS_EXPLOSION == (1u32 << 7u32)
+    assert ENTITY_FLAG_LIVING == (1u32 << 11u32)
+    assert ENTITY_FLAG_SPECTATOR == (1u32 << 12u32)
+    assert ENTITY_FLAG_MOB == (1u32 << 13u32)
+    assert ENTITY_FLAG_TAMABLE == (1u32 << 14u32)
+    assert ENTITY_FLAG_AGEABLE == (1u32 << 15u32)
+
+    let ld: LivingDeathEvent = LivingDeathEvent {
+        kind: LIVING_DEATH_EV_TOTEM_CHECK,
+        flags: LIVING_DEATH_FLAG_IS_PLAYER | LIVING_DEATH_FLAG_BYPASSES_INVULN | 0xF000u32,
+        dim: -1i32,
+        from_dim: -1i32,
+        player_id: 7u32,
+        old_player_id: 0u32,
+        entity_id: ai.EntityId { bits: (1u64 << 32u64) | 7u64 },
+        attacker_id: ai.ENTITY_NULL,
+        direct_id: ai.ENTITY_NULL,
+        damage_type_hash: 0x1234u64,
+        entity_type_hash: 0x5678u64,
+        pos: Vec3d { x: 1.0f64, y: -70.5f64, z: 2.0f64 },
+    }
+    let ldb: [u8; 88] = [0u8; 88]
+    assert encode_living_death_event(ld, mut ldb)
+    match decode_living_death_event(ldb) {
+        .Some(g) => {
+            assert g.kind == LIVING_DEATH_EV_TOTEM_CHECK
+            assert g.flags == (LIVING_DEATH_FLAG_IS_PLAYER | LIVING_DEATH_FLAG_BYPASSES_INVULN)
+            assert g.dim == -1i32 && g.player_id == 7u32 && g.pos.y == -70.5f64
+        },
+        .None => { assert false },
+    }
+    ldb[0u64] = 4u8
+    assert decode_living_death_event(ldb) is .None
+
+    let ei: EntityInteractEvent = EntityInteractEvent {
+        kind: ENTITY_INTERACT_EV_INTERACT_ON,
+        hand: 1u8,
+        flags: ENTITY_INTERACT_FLAG_TARGET_LIVING | ENTITY_INTERACT_FLAG_TARGET_TAMED | ENTITY_INTERACT_FLAG_HAS_HIT_POS,
+        dim: 0i32,
+        player_id: 3u32,
+        target_id: ai.EntityId { bits: 99u64 },
+        target_type_hash: 0xAAu64,
+        item_hash: 0xBBu64,
+        item_meta_id: 5u32,
+        item_count: 2i32,
+        hit_pos: Vec3d { x: 0.25f64, y: 0.5f64, z: 0.75f64 },
+    }
+    let eib: [u8; 72] = [0u8; 72]
+    assert encode_entity_interact_event(ei, mut eib)
+    match decode_entity_interact_event(eib) {
+        .Some(g) => {
+            assert g.kind == 1u8 && g.hand == 1u8 && g.item_meta_id == 5u32 && g.hit_pos.z == 0.75f64
+        },
+        .None => { assert false },
+    }
+
+    let d: EntityDetails = entity_details_empty()
+    d.flags = ED_FLAG_LIVING | ED_FLAG_MOB | ED_FLAG_TAMABLE | ED_FLAG_TAMED | ED_FLAG_HAS_COLLAR | ED_FLAG_HAS_OWNER
+    d.health = 18.0f32
+    d.max_health = 40.0f32
+    d.armor = 6u32
+    d.age = -1200i32
+    d.attr_speed = 0.3f64
+    d.jump_strength = 0.75f64
+    d.owner_uuid_hi = 11u64
+    d.owner_uuid_lo = 22u64
+    d.collar_color = 14u8
+    let db: [u8; 72] = [0u8; 72]
+    assert encode_entity_details(d, mut db)
+    match decode_entity_details(db) {
+        .Some(g) => {
+            assert g.health == 18.0f32 && g.max_health == 40.0f32 && g.armor == 6u32
+            assert g.age == -1200i32 && g.collar_color == 14u8 && g.item_rotation == ED_NONE_U8
+            assert g.owner_uuid_hi == 11u64 && g.owner_uuid_lo == 22u64
+        },
+        .None => { assert false },
+    }
+
+    let bs: BlockSounds = BlockSounds {
+        place_hash: 1u64, break_hash: 2u64, step_hash: 3u64, hit_hash: 4u64, fall_hash: 5u64,
+        volume: 1.0f32, pitch: 0.8f32,
+    }
+    let bsb: [u8; 48] = [0u8; 48]
+    assert encode_block_sounds(bs, mut bsb)
+    match decode_block_sounds(bsb) {
+        .Some(g) => { assert g.place_hash == 1u64 && g.fall_hash == 5u64 && g.pitch == 0.8f32 },
+        .None => { assert false },
+    }
+}
+
+test "sim_host_entity_inspect_particles_drops_take_and_activation" {
+    let s = sim_new()
+    let pid: u32 = 1u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let wolf: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 10u64 }
+    let item_e: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 11u64 }
+    let wd: EntityDetails = entity_details_empty()
+    wd.flags = ED_FLAG_LIVING | ED_FLAG_TAMED
+    wd.health = 10.0f32
+    wd.max_health = 40.0f32
+    sim_set_entity_details(s, wolf, .Some(wd))
+    sim_set_entity_effects(s, wolf, [EntityEffect { effect_hash: 0xEEu64, amplifier: 1i32, duration_ticks: 200i32, flags: ENTITY_EFFECT_FLAG_BENEFICIAL }])
+    sim_set_entity_display_name(s, wolf, "Wolf")
+    sim_set_username_for_uuid(s, 0x11u64, 0x22u64, "MarrowE2E")
+    sim_set_player_fall_distance(s, pid, 12.5f32)
+    sim_set_block_sounds(s, 1u32, .Some(BlockSounds { place_hash: 9u64, break_hash: 8u64, step_hash: 7u64, hit_hash: 6u64, fall_hash: 5u64, volume: 1.0f32, pitch: 1.0f32 }))
+    let apple: StackHandle = StackHandle { key: resource.key_from_bits(0x777u64), amount: 5i64, aux_val: 3u64 }
+    sim_set_entity_item(s, item_e, ENTITY_HAND_MAIN, apple)
+
+    provide { SimHost(s) } {
+        assert WorldRead.player_fall_distance(pid) == 12.5f32
+        assert WorldRead.block_sounds(1u32).is_some()
+        let effs: [EntityEffect; 4] = [entity_effect_empty(); 4]
+        assert WorldRead.entity_effects(wolf, mut effs) == 1u32
+        assert (effs[0u64].flags & ENTITY_EFFECT_FLAG_BENEFICIAL) != 0u32
+        let nb: [u8; 16] = [0u8; 16]
+        assert WorldRead.entity_display_name(wolf, mut nb) == 4i64
+        assert WorldRead.username_for_uuid(0x11u64, 0x22u64, mut nb) == 9i64
+        assert WorldRead.username_for_uuid(0x99u64, 0x99u64, mut nb) == -1i64
+
+        // Atomic partial take: 5 -> take 2 -> take 10 (gets 3) -> take 1 (empty).
+        let t1: StackHandle = WorldWrite.entity_item_take(item_e, 2u32)
+        assert t1.amount == 2i64 && t1.aux_val == 3u64
+        let t2: StackHandle = WorldWrite.entity_item_take(item_e, 10u32)
+        assert t2.amount == 3i64
+        let t3: StackHandle = WorldWrite.entity_item_take(item_e, 1u32)
+        assert stack_handle_is_empty(t3)
+
+        assert WorldWrite.entity_heal(wolf, 100.0f32)
+        match WorldRead.entity_details(wolf) {
+            .Some(after) => { assert after.health == 40.0f32 },
+            .None => { assert false },
+        }
+        assert WorldWrite.entity_set_fire(wolf, 60i32)
+        assert WorldWrite.entity_set_fire(wolf, 0i32)
+        assert WorldWrite.entity_knockback(wolf, 0.4f32, 1.0f64, 0.0f64)
+        assert WorldWrite.spawn_particle(0i32, 0u64, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, Vec3d { x: 0.1f64, y: 0.2f64, z: 0.1f64 }, 0.05f32, 8u32, 0x777u64, PARTICLE_FLAG_ITEM)
+        assert !WorldWrite.spawn_particle(0i32, 0x1u64, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.0f32, 2000u32, 0u64, 0u32)
+        assert WorldWrite.drop_item_ex(0i32, Vec3d { x: 1.5f64, y: 64.0f64, z: 1.5f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, apple, 0i32)
+        assert Ui.display_item_activation(0x777u64, 0u32)
+        assert !Ui.display_item_activation(0u64, 0u32)
+    }
+    assert sim_spawned_particles(s).len() == 1u64
+    assert sim_dropped_items_ex(s).len() == 1u64
+    assert sim_item_activations(s).len() == 1u64
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

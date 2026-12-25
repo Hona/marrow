@@ -684,7 +684,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0xDB550342981E9415L;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0xE88039713AC2C40FL;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -708,10 +708,12 @@ public final class HostCoreRuntime {
     public static final int OPEN_SCREEN_FLAG_LEAVE_BED = 1 << 3;
     /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: queued vanilla sign/book editor text action. */
     public static final int OPEN_SCREEN_FLAG_TEXT = 1 << 4;
+    /** Flag bit on a {@link HostAbi#CMD_OPEN_SCREEN} without the open bit: trigger {@code LocalPlayer.displayItemActivation}. */
+    public static final int OPEN_SCREEN_FLAG_ITEM_ACTIVATION = 1 << 5;
 
     /** Returns the screen button flags a {@link HostAbi#CMD_OPEN_SCREEN} asks to press, or {@code 0}. */
     public static int pressedScreenButtons(int flags) {
-        if ((flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_TEXT)) != 0) {
+        if ((flags & (OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_TEXT | OPEN_SCREEN_FLAG_ITEM_ACTIVATION)) != 0) {
             return 0;
         }
         return flags & (OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED);
@@ -720,8 +722,17 @@ public final class HostCoreRuntime {
     /** Returns {@code true} when a {@link HostAbi#CMD_OPEN_SCREEN} carries a sign/book editor text action. */
     public static boolean isScreenTextCommand(int flags) {
         int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
-            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED | OPEN_SCREEN_FLAG_TEXT;
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED
+            | OPEN_SCREEN_FLAG_TEXT | OPEN_SCREEN_FLAG_ITEM_ACTIVATION;
         return (flags & mask) == OPEN_SCREEN_FLAG_TEXT;
+    }
+
+    /** Returns {@code true} when a {@link HostAbi#CMD_OPEN_SCREEN} triggers {@code LocalPlayer.displayItemActivation}. */
+    public static boolean isItemActivationCommand(int flags) {
+        int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED
+            | OPEN_SCREEN_FLAG_TEXT | OPEN_SCREEN_FLAG_ITEM_ACTIVATION;
+        return (flags & mask) == OPEN_SCREEN_FLAG_ITEM_ACTIVATION;
     }
 
     /** Returns {@link HostAbi#HF_MC_SCREEN_OPEN} bit 3 (active respawn button) and bit 4 (active Leave Bed button). */
@@ -732,7 +743,8 @@ public final class HostCoreRuntime {
     /** Whether a {@link HostAbi#CMD_OPEN_SCREEN} with these flags asks to close the vanilla container screen. */
     public static boolean closesContainerScreen(int flags) {
         int mask = OPEN_SCREEN_FLAG_OPEN | OPEN_SCREEN_FLAG_CLOSE_CONTAINER
-            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED | OPEN_SCREEN_FLAG_TEXT;
+            | OPEN_SCREEN_FLAG_RESPAWN | OPEN_SCREEN_FLAG_LEAVE_BED
+            | OPEN_SCREEN_FLAG_TEXT | OPEN_SCREEN_FLAG_ITEM_ACTIVATION;
         return (flags & mask) == OPEN_SCREEN_FLAG_CLOSE_CONTAINER;
     }
 
@@ -7549,6 +7561,16 @@ public final class HostCoreRuntime {
     public static final int COMBAT_FLAG_PROJECTILE = 1 << 1;
     /** {@code HF_COMBAT_LOOT_FLAGS} bit: direct player attack had pre-reset strength scale {@code > 0.8f}. */
     public static final int COMBAT_FLAG_FULL_STRENGTH = 1 << 2;
+    /** {@code CombatEventInfo.flags} bit 3: {@code DamageTypeTags.BYPASSES_INVULNERABILITY}. */
+    public static final int COMBAT_FLAG_BYPASSES_INVULN = 1 << 3;
+    /** {@code CombatEventInfo.flags} bit 4: {@code DamageTypeTags.BYPASSES_ARMOR}. */
+    public static final int COMBAT_FLAG_BYPASSES_ARMOR = 1 << 4;
+    /** {@code CombatEventInfo.flags} bit 5: {@code DamageTypeTags.IS_FIRE}. */
+    public static final int COMBAT_FLAG_IS_FIRE = 1 << 5;
+    /** {@code CombatEventInfo.flags} bit 6: {@code DamageTypeTags.IS_FALL}. */
+    public static final int COMBAT_FLAG_IS_FALL = 1 << 6;
+    /** {@code CombatEventInfo.flags} bit 7: {@code DamageTypeTags.IS_EXPLOSION}. */
+    public static final int COMBAT_FLAG_IS_EXPLOSION = 1 << 7;
 
     /**
      * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} and returns the modified non-negative damage
@@ -9429,6 +9451,17 @@ public final class HostCoreRuntime {
             ClientCommandListener textListener = clientCommandListener;
             if (textListener != null) {
                 textListener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
+            }
+            return;
+        }
+        if ((flags & OPEN_SCREEN_FLAG_ITEM_ACTIVATION) != 0 && (flags & OPEN_SCREEN_FLAG_OPEN) == 0) {
+            if (!isItemActivationCommand(flags)) {
+                diagRing.warn("CMD_BAD_FLAGS", "Dropped CMD_OPEN_SCREEN with conflicting item-activation flags=" + flags);
+                return;
+            }
+            ClientCommandListener actListener = clientCommandListener;
+            if (actListener != null) {
+                actListener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
             }
             return;
         }

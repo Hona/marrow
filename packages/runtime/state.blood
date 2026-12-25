@@ -120,6 +120,10 @@ pub const SERVER_EVENT_MAILBOX_HEADER_BYTES: u64 = 16u64
 pub const SERVER_EVENT_MAILBOX_BYTES: u64 = 256u64
 /// `MSE1` payload kind: `XpOrbEvent` (`88 B`).
 pub const MSE1_KIND_XP_ORB: u32 = 1u32
+/// `MSE1` payload kind: `LivingDeathEvent` (`88 B`).
+pub const MSE1_KIND_LIVING_DEATH: u32 = 2u32
+/// `MSE1` payload kind: `EntityInteractEvent` (`72 B`).
+pub const MSE1_KIND_ENTITY_INTERACT: u32 = 3u32
 
 /// Config key carrying the host-published retained off-heap static built-in registry ID
 /// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
@@ -935,6 +939,10 @@ pub struct HostBridge {
     pub screen_mouse_mailbox_len: u64
     /// Active `XpOrbEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_XP_ORB` (`.None` otherwise).
     pub current_xp_orb_event: Option<marrow.XpOrbEvent>
+    /// Active `LivingDeathEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_LIVING_DEATH`.
+    pub current_living_death_event: Option<marrow.LivingDeathEvent>
+    /// Active `EntityInteractEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_ENTITY_INTERACT`.
+    pub current_entity_interact_event: Option<marrow.EntityInteractEvent>
     /// Cached off-heap address of the reusable `MSE1` server-event mailbox (`0` when unset).
     pub server_event_mailbox_addr: u64
     /// Cached byte length of the reusable `MSE1` server-event mailbox (`0` when unset).
@@ -1853,6 +1861,8 @@ pub fn HostBridge.new() -> HostBridge {
         screen_mouse_mailbox_addr: 0u64,
         screen_mouse_mailbox_len: 0u64,
         current_xp_orb_event: .None,
+        current_living_death_event: .None,
+        current_entity_interact_event: .None,
         server_event_mailbox_addr: 0u64,
         server_event_mailbox_len: 0u64,
         menu_continue_requested: false,

@@ -72,9 +72,9 @@ pub const CAP_WORKBENCH_DEFAULT_MASK: u64 = CAP_RENDER
     | CAP_CACHE
 
 /// Number of canonical lifecycle and frame hook bits (`0..49`).
-pub const HOOK_COUNT: u32 = 51u32
+pub const HOOK_COUNT: u32 = 53u32
 /// Bitmask covering all assigned lifecycle and frame hook bits (`0..49`).
-pub const HOOK_VALID_MASK: u64 = 0x0007_FFFF_FFFF_FFFFu64
+pub const HOOK_VALID_MASK: u64 = 0x001F_FFFF_FFFF_FFFFu64
 
 /// Hook bit: one-time mod initialization.
 pub const HOOK_INIT: u64 = 1u64 << 0u32
@@ -179,6 +179,10 @@ pub const HOOK_XP_ORB: u64 = 1u64 << 48u64
 pub const HOOK_BLOCK_ATTACK: u64 = 1u64 << 49u64
 /// Hook bit: client-only callback when building a visible vanilla item tooltip or resolving a dynamic Marrow item name.
 pub const HOOK_ITEM_TOOLTIP: u64 = 1u64 << 50u64
+/// Hook bit: server-only callback on `LivingEntity` totem check, death, and player respawn.
+pub const HOOK_LIVING_DEATH: u64 = 1u64 << 51u64
+/// Hook bit: server-only callback on `Player.interactOn` and `MarrowItem.interactLivingEntity`.
+pub const HOOK_ENTITY_INTERACT: u64 = 1u64 << 52u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
 pub const EXT_HOOK_COUNT: u32 = 3u32
@@ -506,6 +510,10 @@ pub fn hook_from_name(name: str) -> Option<u64> {
         .Some(HOOK_BLOCK_ATTACK)
     } else if bytes_eq(key, "ItemTooltip") {
         .Some(HOOK_ITEM_TOOLTIP)
+    } else if bytes_eq(key, "LivingDeath") {
+        .Some(HOOK_LIVING_DEATH)
+    } else if bytes_eq(key, "EntityInteract") {
+        .Some(HOOK_ENTITY_INTERACT)
     } else {
         .None
     }
@@ -565,6 +573,8 @@ pub fn hook_name(bit: u32) -> str {
         48u32 => "XpOrb",
         49u32 => "BlockAttack",
         50u32 => "ItemTooltip",
+        51u32 => "LivingDeath",
+        52u32 => "EntityInteract",
         _ => "",
     }
 }
@@ -623,6 +633,8 @@ pub fn hook_fn_name(bit: u32) -> str {
         48u32 => "on_xp_orb",
         49u32 => "on_block_attack",
         50u32 => "on_item_tooltip",
+        51u32 => "on_living_death",
+        52u32 => "on_entity_interact",
         _ => "",
     }
 }
@@ -681,6 +693,8 @@ pub fn hook_const_name(bit: u32) -> str {
         48u32 => "HOOK_XP_ORB",
         49u32 => "HOOK_BLOCK_ATTACK",
         50u32 => "HOOK_ITEM_TOOLTIP",
+        51u32 => "HOOK_LIVING_DEATH",
+        52u32 => "HOOK_ENTITY_INTERACT",
         _ => "",
     }
 }
@@ -742,6 +756,8 @@ priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_XP_ORB
     | HOOK_BLOCK_ATTACK
     | HOOK_ITEM_TOOLTIP
+    | HOOK_LIVING_DEATH
+    | HOOK_ENTITY_INTERACT
 
 /// Canonical hook bits (`0..49`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
 ///
@@ -849,6 +865,8 @@ pub fn hook_required_caps(hook_bit: u32) -> u64 {
         48u32 => CAP_WORLD_READ,
         49u32 => CAP_WORLD_READ,
         50u32 => CAP_HUD,
+        51u32 => CAP_WORLD_READ,
+        52u32 => CAP_WORLD_READ,
         _ => 0u64,
     }
 }

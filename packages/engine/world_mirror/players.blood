@@ -233,6 +233,8 @@ pub struct MirroredPlayerExt {
     pub perm_level: u8
     /// Bitmask of `PLAYER_EXT_FLAG_*`.
     pub flags: u8
+    /// Accumulated fall distance in blocks (`Entity.fallDistance`, sanitized to finite `>= 0.0`).
+    pub fall_distance: f32
 }
 
 /// Returns a zero-initialized `MirroredPlayerExt`.
@@ -243,6 +245,7 @@ pub fn mirrored_player_ext_empty() -> MirroredPlayerExt {
         eye_height: 0.0f32,
         perm_level: 0u8,
         flags: 0u8,
+        fall_distance: 0.0f32,
     }
 }
 
@@ -1753,12 +1756,14 @@ pub fn get_player_vitals(pm: PlayerMirror, entity_id: u64) -> Option<MirroredPla
 priv fn player_ext_normalized(e: MirroredPlayerExt) -> MirroredPlayerExt {
     let exh: f32 = if std.f32.is_finite(e.exhaustion) && e.exhaustion >= 0.0f32 { e.exhaustion } else { 0.0f32 }
     let eye: f32 = if std.f32.is_finite(e.eye_height) && e.eye_height >= 0.0f32 { e.eye_height } else { 0.0f32 }
+    let fall: f32 = if std.f32.is_finite(e.fall_distance) && e.fall_distance >= 0.0f32 { e.fall_distance } else { 0.0f32 }
     let perm: u8 = if e.perm_level > 4u8 { 4u8 } else { e.perm_level }
     MirroredPlayerExt {
         exhaustion: exh,
         eye_height: eye,
         perm_level: perm,
         flags: e.flags & PLAYER_EXT_FLAG_MASK,
+        fall_distance: fall,
     }
 }
 

@@ -196,7 +196,7 @@ test "a mod without a dispatch address is refused" {
     assert (tagged_hi & 0x3Fu64) == 48u64
     assert decode_per_slot_dispatch_hook(tagged_hi) == hi_bit
     assert decode_per_slot_dispatch_hook(hi_bit) == hi_bit
-    assert (VALID_HOOKS_MASK & BMOD_DISPATCH_SLOT_TAG) == 0u64
+    assert (VALID_HOOKS_MASK & (BMOD_DISPATCH_SLOT_TAG | wire.EXT_HOOK_ACTIVE_BIT)) == 0u64
     hdr.fn_dispatch = 0x1000u64
     assert check_bmod_load(hdr, 0u64, 0u64) == .Ok
     assert !bmod_dispatch_uses_entry(hdr)

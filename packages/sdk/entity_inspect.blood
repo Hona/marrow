@@ -1,0 +1,844 @@
+namespace marrow
+
+// `HOOK_LIVING_DEATH` (totem check / death / respawn), `HOOK_ENTITY_INTERACT`
+// (`Player.interactOn` / `MarrowItem.interactLivingEntity`), extended entity
+// inspection (`EntityDetails`, `EntityEffect`, display name, UUID username),
+// `player_fall_distance`, `BlockSounds`, `spawn_particle`, `drop_item_ex`,
+// atomic `entity_item_take`, `entity_heal`, `entity_set_fire`, `entity_knockback`,
+// and `Ui.display_item_activation` types, codecs, and `SimHost` helpers.
+
+/// `LivingDeathEvent.kind`: `LivingEntity.checkTotemDeathProtection` (cancel to save the entity;
+/// set health via `player_set_health` or `entity_heal` before returning).
+pub const LIVING_DEATH_EV_TOTEM_CHECK: u8 = 1u8
+/// `LivingDeathEvent.kind`: `LivingEntity.die` or `ServerPlayer.die` (before `dropAllDeathLoot`).
+pub const LIVING_DEATH_EV_DEATH: u8 = 2u8
+/// `LivingDeathEvent.kind`: `PlayerList.respawn` (after spawning the new `ServerPlayer`).
+pub const LIVING_DEATH_EV_RESPAWN: u8 = 3u8
+
+/// `LivingDeathEvent.flags` bit 0: subject is a `ServerPlayer`.
+pub const LIVING_DEATH_FLAG_IS_PLAYER: u32 = 1u32 << 0u32
+/// `LivingDeathEvent.flags` bit 1: `DamageSource.isDirect()`.
+pub const LIVING_DEATH_FLAG_DIRECT: u32 = 1u32 << 1u32
+/// `LivingDeathEvent.flags` bit 2: `#minecraft:is_projectile`.
+pub const LIVING_DEATH_FLAG_PROJECTILE: u32 = 1u32 << 2u32
+/// `LivingDeathEvent.flags` bit 3: `#minecraft:bypasses_invulnerability` (for example void damage).
+pub const LIVING_DEATH_FLAG_BYPASSES_INVULN: u32 = 1u32 << 3u32
+/// `LivingDeathEvent.flags` bit 4: `#minecraft:bypasses_armor`.
+pub const LIVING_DEATH_FLAG_BYPASSES_ARMOR: u32 = 1u32 << 4u32
+/// `LivingDeathEvent.flags` bit 5: `#minecraft:is_fire`.
+pub const LIVING_DEATH_FLAG_IS_FIRE: u32 = 1u32 << 5u32
+/// `LivingDeathEvent.flags` bit 6: `#minecraft:is_fall`.
+pub const LIVING_DEATH_FLAG_IS_FALL: u32 = 1u32 << 6u32
+/// `LivingDeathEvent.flags` bit 7: `#minecraft:is_explosion`.
+pub const LIVING_DEATH_FLAG_IS_EXPLOSION: u32 = 1u32 << 7u32
+/// `LivingDeathEvent.flags` bit 8: `keepInventory` game rule, spectator, or `keepEverything` respawn.
+pub const LIVING_DEATH_FLAG_KEEP_INVENTORY: u32 = 1u32 << 8u32
+/// `LivingDeathEvent.flags` bit 9: respawn kept everything (End portal return while alive).
+pub const LIVING_DEATH_FLAG_RESPAWN_ALIVE: u32 = 1u32 << 9u32
+/// Bitmask of all defined `LIVING_DEATH_FLAG_*` bits.
+pub const LIVING_DEATH_FLAG_MASK: u32 = 0x03FFu32
+
+/// Fixed little-endian wire size of one `LivingDeathEvent` (`88` bytes).
+pub const LIVING_DEATH_EVENT_WIRE_BYTES: u64 = 88u64
+
+/// `EntityInteractEvent.kind`: `Player.interactOn` (cancel to return `InteractionResult.SUCCESS`).
+pub const ENTITY_INTERACT_EV_INTERACT_ON: u8 = 1u8
+/// `EntityInteractEvent.kind`: `MarrowItem.interactLivingEntity` (cancel to return `InteractionResult.SUCCESS`).
+pub const ENTITY_INTERACT_EV_ITEM_LIVING: u8 = 2u8
+
+/// `EntityInteractEvent.flags` bit 0: player is sneaking (`isShiftKeyDown`).
+pub const ENTITY_INTERACT_FLAG_SNEAKING: u32 = 1u32 << 0u32
+/// `EntityInteractEvent.flags` bit 1: player has `instabuild` (Creative mode).
+pub const ENTITY_INTERACT_FLAG_CREATIVE: u32 = 1u32 << 1u32
+/// `EntityInteractEvent.flags` bit 2: target is a `Player`.
+pub const ENTITY_INTERACT_FLAG_TARGET_PLAYER: u32 = 1u32 << 2u32
+/// `EntityInteractEvent.flags` bit 3: target is a `LivingEntity`.
+pub const ENTITY_INTERACT_FLAG_TARGET_LIVING: u32 = 1u32 << 3u32
+/// `EntityInteractEvent.flags` bit 4: target is tamed (`TamableAnimal`, `AbstractHorse`, or owned).
+pub const ENTITY_INTERACT_FLAG_TARGET_TAMED: u32 = 1u32 << 4u32
+/// `EntityInteractEvent.flags` bit 5: `hit_pos` is populated (`INTERACT_ON`).
+pub const ENTITY_INTERACT_FLAG_HAS_HIT_POS: u32 = 1u32 << 5u32
+/// Bitmask of all defined `ENTITY_INTERACT_FLAG_*` bits.
+pub const ENTITY_INTERACT_FLAG_MASK: u32 = 0x3Fu32
+
+/// Fixed little-endian wire size of one `EntityInteractEvent` (`72` bytes).
+pub const ENTITY_INTERACT_EVENT_WIRE_BYTES: u64 = 72u64
+
+/// `EntityDetails.flags` bit 0: entity is a `LivingEntity`.
+pub const ED_FLAG_LIVING: u32 = 1u32 << 0u32
+/// `EntityDetails.flags` bit 1: entity is a `Mob`.
+pub const ED_FLAG_MOB: u32 = 1u32 << 1u32
+/// `EntityDetails.flags` bit 2: entity is a `TamableAnimal` or `AbstractHorse`.
+pub const ED_FLAG_TAMABLE: u32 = 1u32 << 2u32
+/// `EntityDetails.flags` bit 3: entity is currently tamed.
+pub const ED_FLAG_TAMED: u32 = 1u32 << 3u32
+/// `EntityDetails.flags` bit 4: entity is an `AgeableMob` (`age` populated).
+pub const ED_FLAG_AGEABLE: u32 = 1u32 << 4u32
+/// `EntityDetails.flags` bit 5: entity is a baby (`LivingEntity.isBaby()`).
+pub const ED_FLAG_BABY: u32 = 1u32 << 5u32
+/// `EntityDetails.flags` bit 6: `owner_uuid_hi`/`owner_uuid_lo` are populated.
+pub const ED_FLAG_HAS_OWNER: u32 = 1u32 << 6u32
+/// `EntityDetails.flags` bit 7: entity is an `AbstractHorse` (`attr_speed` and `jump_strength` apply).
+pub const ED_FLAG_HAS_HORSE_STATS: u32 = 1u32 << 7u32
+/// `EntityDetails.flags` bit 8: entity is an `ItemFrame` (`item_rotation` `0..=7` populated).
+pub const ED_FLAG_IS_ITEM_FRAME: u32 = 1u32 << 8u32
+/// `EntityDetails.flags` bit 9: `collar_color` (`DyeColor` ordinal `0..=15`) is populated.
+pub const ED_FLAG_HAS_COLLAR: u32 = 1u32 << 9u32
+/// `EntityDetails.flags` bit 10: entity is a `Player`.
+pub const ED_FLAG_IS_PLAYER: u32 = 1u32 << 10u32
+/// `EntityDetails.flags` bit 11: entity is in spectator mode.
+pub const ED_FLAG_SPECTATOR: u32 = 1u32 << 11u32
+/// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
+pub const ED_NONE_U8: u8 = 0xFFu8
+/// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).
+pub const ENTITY_DETAILS_WIRE_BYTES: u64 = 72u64
+
+/// `EntityEffect.flags` bit 0: `MobEffect.isBeneficial()`.
+pub const ENTITY_EFFECT_FLAG_BENEFICIAL: u32 = 1u32 << 0u32
+/// `EntityEffect.flags` bit 1: `MobEffectInstance.isAmbient()`.
+pub const ENTITY_EFFECT_FLAG_AMBIENT: u32 = 1u32 << 1u32
+/// `EntityEffect.flags` bit 2: `MobEffectInstance.isVisible()`.
+pub const ENTITY_EFFECT_FLAG_VISIBLE: u32 = 1u32 << 2u32
+/// `EntityEffect.flags` bit 3: `MobEffectInstance.showIcon()`.
+pub const ENTITY_EFFECT_FLAG_SHOW_ICON: u32 = 1u32 << 3u32
+/// Fixed little-endian wire size of one `EntityEffect` (`20` bytes).
+pub const ENTITY_EFFECT_WIRE_BYTES: u64 = 20u64
+/// Maximum active effects returned by `WorldRead.entity_effects` (`64`).
+pub const ENTITY_MAX_EFFECTS: u32 = 64u32
+
+/// Fixed little-endian wire size of one `BlockSounds` (`48` bytes).
+pub const BLOCK_SOUNDS_WIRE_BYTES: u64 = 48u64
+/// Maximum UTF-8 bytes returned by `WorldRead.entity_display_name` (`512`).
+pub const ENTITY_DISPLAY_NAME_MAX_BYTES: u64 = 512u64
+/// Maximum UTF-8 bytes returned by `WorldRead.username_for_uuid` (`64`).
+pub const USERNAME_MAX_BYTES: u64 = 64u64
+
+/// Maximum particle count per `WorldWrite.spawn_particle` call (`1024`).
+pub const PARTICLE_MAX_COUNT: u32 = 1024u32
+/// `WorldWrite.spawn_particle` flag bit 0: emit `ItemParticleOption` using `extra` as `item_hash`.
+pub const PARTICLE_FLAG_ITEM: u32 = 1u32 << 0u32
+/// `WorldWrite.spawn_particle` flag bit 1: set `overrideLimiter` and `alwaysShow`.
+pub const PARTICLE_FLAG_FORCE: u32 = 1u32 << 1u32
+/// Bitmask of all valid `PARTICLE_FLAG_*` bits.
+pub const PARTICLE_FLAG_MASK: u32 = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE
+
+/// Active `HOOK_LIVING_DEATH` event payload returned by `WorldRead.living_death_event`.
+@derive(Copy)
+pub struct LivingDeathEvent {
+    /// Sub-event discriminant (`LIVING_DEATH_EV_*`).
+    pub kind: u8
+    /// Bitmask of `LIVING_DEATH_FLAG_*` bits.
+    pub flags: u32
+    /// Current dimension ID.
+    pub dim: i32
+    /// Previous dimension ID (`RESPAWN`; equals `dim` otherwise).
+    pub from_dim: i32
+    /// `ServerPlayer` entity ID (`0` for non-players).
+    pub player_id: u32
+    /// Previous `ServerPlayer` entity ID (`RESPAWN`; `0` otherwise).
+    pub old_player_id: u32
+    /// Subject `LivingEntity` ID.
+    pub entity_id: ai.EntityId
+    /// Causing attacker entity ID (`DamageSource.getEntity()`, null when absent).
+    pub attacker_id: ai.EntityId
+    /// Direct inflicting entity ID (`DamageSource.getDirectEntity()`, null when absent).
+    pub direct_id: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the `DamageType` registry key (`0` when absent).
+    pub damage_type_hash: u64
+    /// `xxh64("ns:path", 0)` of the subject's `EntityType` registry key.
+    pub entity_type_hash: u64
+    /// Subject world position.
+    pub pos: Vec3d
+}
+
+/// Active `HOOK_ENTITY_INTERACT` event payload returned by `WorldRead.entity_interact_event`.
+@derive(Copy)
+pub struct EntityInteractEvent {
+    /// Sub-event discriminant (`ENTITY_INTERACT_EV_*`).
+    pub kind: u8
+    /// Interacting hand (`0` = main hand, `1` = offhand).
+    pub hand: u8
+    /// Bitmask of `ENTITY_INTERACT_FLAG_*` bits.
+    pub flags: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Interacting `ServerPlayer` entity ID.
+    pub player_id: u32
+    /// Target entity ID.
+    pub target_id: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the target's `EntityType` registry key.
+    pub target_type_hash: u64
+    /// `xxh64("ns:path", 0)` of the held item (`0` when empty).
+    pub item_hash: u64
+    /// Interned `meta_id` of the held item (`0` when empty/unpatched).
+    pub item_meta_id: u32
+    /// Held stack count (`0` when empty).
+    pub item_count: i32
+    /// Local/world interaction hit vector from `Player.interactOn` (zero when absent).
+    pub hit_pos: Vec3d
+}
+
+/// Extended server-side entity inspection snapshot returned by `WorldRead.entity_details`.
+@derive(Copy)
+pub struct EntityDetails {
+    /// Bitmask of `ED_FLAG_*` bits.
+    pub flags: u32
+    /// Current health (`LivingEntity.getHealth()`, `0.0` for non-living).
+    pub health: f32
+    /// Maximum health (`LivingEntity.getMaxHealth()`, `0.0` for non-living).
+    pub max_health: f32
+    /// Absorption health (`LivingEntity.getAbsorptionAmount()`).
+    pub absorption: f32
+    /// Armor points (`LivingEntity.getArmorValue()`).
+    pub armor: u32
+    /// Growing/breeding age in ticks (`AgeableMob.getAge()`, negative for babies).
+    pub age: i32
+    /// Idle ticks (`LivingEntity.getNoActionTime()`).
+    pub no_action_time: i32
+    /// Last-hurt-by-mob timestamp (`LivingEntity.getLastHurtByMobTimestamp()`).
+    pub revenge_timer: i32
+    /// AI move speed (`LivingEntity.getSpeed()`).
+    pub move_speed: f32
+    /// Effective `Attributes.MOVEMENT_SPEED` attribute value.
+    pub attr_speed: f64
+    /// Effective `Attributes.JUMP_STRENGTH` attribute value.
+    pub jump_strength: f64
+    /// High 64 bits of owner UUID (`ED_FLAG_HAS_OWNER`).
+    pub owner_uuid_hi: u64
+    /// Low 64 bits of owner UUID (`ED_FLAG_HAS_OWNER`).
+    pub owner_uuid_lo: u64
+    /// Tamed wolf/cat `DyeColor` ordinal (`0..=15`), or `ED_NONE_U8` (`0xFF`).
+    pub collar_color: u8
+    /// `ItemFrame` rotation (`0..=7`), or `ED_NONE_U8` (`0xFF`).
+    pub item_rotation: u8
+}
+
+/// Returns a zeroed `EntityDetails` with `collar_color` and `item_rotation` set to `ED_NONE_U8`.
+@budget(max_heap_allocs: 0)
+pub fn entity_details_empty() -> EntityDetails {
+    EntityDetails {
+        flags: 0u32,
+        health: 0.0f32,
+        max_health: 0.0f32,
+        absorption: 0.0f32,
+        armor: 0u32,
+        age: 0i32,
+        no_action_time: 0i32,
+        revenge_timer: 0i32,
+        move_speed: 0.0f32,
+        attr_speed: 0.0f64,
+        jump_strength: 0.0f64,
+        owner_uuid_hi: 0u64,
+        owner_uuid_lo: 0u64,
+        collar_color: ED_NONE_U8,
+        item_rotation: ED_NONE_U8,
+    }
+}
+
+/// One active `MobEffectInstance` returned by `WorldRead.entity_effects`.
+@derive(Copy, Eq)
+pub struct EntityEffect {
+    /// `xxh64("ns:path", 0)` of the `MobEffect` registry key.
+    pub effect_hash: u64
+    /// Zero-based amplifier (`0` = level I).
+    pub amplifier: i32
+    /// Remaining duration in ticks (`-1` = infinite).
+    pub duration_ticks: i32
+    /// Bitmask of `ENTITY_EFFECT_FLAG_*` bits.
+    pub flags: u32
+}
+
+/// Returns a zeroed `EntityEffect`.
+@budget(max_heap_allocs: 0)
+pub fn entity_effect_empty() -> EntityEffect {
+    EntityEffect { effect_hash: 0u64, amplifier: 0i32, duration_ticks: 0i32, flags: 0u32 }
+}
+
+/// Per-block-state `BlockSoundSet` returned by `WorldRead.block_sounds`.
+@derive(Copy)
+pub struct BlockSounds {
+    /// `xxh64("ns:path", 0)` of `placeSound` (`0` when absent).
+    pub place_hash: u64
+    /// `xxh64("ns:path", 0)` of `breakSound` (`0` when absent).
+    pub break_hash: u64
+    /// `xxh64("ns:path", 0)` of `stepSound` (`0` when absent).
+    pub step_hash: u64
+    /// `xxh64("ns:path", 0)` of `hitSound` (`0` when absent).
+    pub hit_hash: u64
+    /// `xxh64("ns:path", 0)` of `fallSound` (`0` when absent).
+    pub fall_hash: u64
+    /// Base volume from `BlockSoundSet.volume()`.
+    pub volume: f32
+    /// Base pitch from `BlockSoundSet.pitch()`.
+    pub pitch: f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ei_safe_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ei_safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+/// Encodes `ev` into `dst[0..88]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_living_death_event(ev: LivingDeathEvent, mut dst: [u8]) -> bool {
+    if dst.len() < LIVING_DEATH_EVENT_WIRE_BYTES
+        || ev.kind < LIVING_DEATH_EV_TOTEM_CHECK
+        || ev.kind > LIVING_DEATH_EV_RESPAWN
+    {
+        return false
+    }
+    dst[0u64] = ev.kind
+    dst[1u64] = 0u8
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u32_le(mut dst, 4u64, ev.flags & LIVING_DEATH_FLAG_MASK)
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_i32_le(mut dst, 12u64, ev.from_dim)
+    wire.put_u32_le(mut dst, 16u64, ev.player_id)
+    wire.put_u32_le(mut dst, 20u64, ev.old_player_id)
+    wire.put_u64_le(mut dst, 24u64, ev.entity_id.bits)
+    wire.put_u64_le(mut dst, 32u64, ev.attacker_id.bits)
+    wire.put_u64_le(mut dst, 40u64, ev.direct_id.bits)
+    wire.put_u64_le(mut dst, 48u64, ev.damage_type_hash)
+    wire.put_u64_le(mut dst, 56u64, ev.entity_type_hash)
+    wire.put_u64_le(mut dst, 64u64, ei_safe_f64(ev.pos.x).to_bits())
+    wire.put_u64_le(mut dst, 72u64, ei_safe_f64(ev.pos.y).to_bits())
+    wire.put_u64_le(mut dst, 80u64, ei_safe_f64(ev.pos.z).to_bits())
+    true
+}
+
+/// Decodes one 88-byte little-endian `LivingDeathEvent` from `src[0..88]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_living_death_event(src: [u8]) -> Option<LivingDeathEvent> {
+    if src.len() < LIVING_DEATH_EVENT_WIRE_BYTES { return .None }
+    let kind: u8 = src[0u64]
+    if kind < LIVING_DEATH_EV_TOTEM_CHECK || kind > LIVING_DEATH_EV_RESPAWN { return .None }
+    .Some(LivingDeathEvent {
+        kind,
+        flags: wire.get_u32_le(src, 4u64) & LIVING_DEATH_FLAG_MASK,
+        dim: wire.get_i32_le(src, 8u64),
+        from_dim: wire.get_i32_le(src, 12u64),
+        player_id: wire.get_u32_le(src, 16u64),
+        old_player_id: wire.get_u32_le(src, 20u64),
+        entity_id: ai.EntityId { bits: wire.get_u64_le(src, 24u64) },
+        attacker_id: ai.EntityId { bits: wire.get_u64_le(src, 32u64) },
+        direct_id: ai.EntityId { bits: wire.get_u64_le(src, 40u64) },
+        damage_type_hash: wire.get_u64_le(src, 48u64),
+        entity_type_hash: wire.get_u64_le(src, 56u64),
+        pos: Vec3d {
+            x: ei_safe_f64(wire.get_f64_le(src, 64u64)),
+            y: ei_safe_f64(wire.get_f64_le(src, 72u64)),
+            z: ei_safe_f64(wire.get_f64_le(src, 80u64)),
+        },
+    })
+}
+
+/// Encodes `ev` into `dst[0..72]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_interact_event(ev: EntityInteractEvent, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_INTERACT_EVENT_WIRE_BYTES
+        || ev.kind < ENTITY_INTERACT_EV_INTERACT_ON
+        || ev.kind > ENTITY_INTERACT_EV_ITEM_LIVING
+    {
+        return false
+    }
+    dst[0u64] = ev.kind
+    dst[1u64] = if ev.hand == 1u8 { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u32_le(mut dst, 4u64, ev.flags & ENTITY_INTERACT_FLAG_MASK)
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_u32_le(mut dst, 12u64, ev.player_id)
+    wire.put_u64_le(mut dst, 16u64, ev.target_id.bits)
+    wire.put_u64_le(mut dst, 24u64, ev.target_type_hash)
+    wire.put_u64_le(mut dst, 32u64, ev.item_hash)
+    wire.put_u32_le(mut dst, 40u64, ev.item_meta_id)
+    wire.put_i32_le(mut dst, 44u64, ev.item_count)
+    wire.put_u64_le(mut dst, 48u64, ei_safe_f64(ev.hit_pos.x).to_bits())
+    wire.put_u64_le(mut dst, 56u64, ei_safe_f64(ev.hit_pos.y).to_bits())
+    wire.put_u64_le(mut dst, 64u64, ei_safe_f64(ev.hit_pos.z).to_bits())
+    true
+}
+
+/// Decodes one 72-byte little-endian `EntityInteractEvent` from `src[0..72]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_interact_event(src: [u8]) -> Option<EntityInteractEvent> {
+    if src.len() < ENTITY_INTERACT_EVENT_WIRE_BYTES { return .None }
+    let kind: u8 = src[0u64]
+    if kind < ENTITY_INTERACT_EV_INTERACT_ON || kind > ENTITY_INTERACT_EV_ITEM_LIVING { return .None }
+    .Some(EntityInteractEvent {
+        kind,
+        hand: if src[1u64] == 1u8 { 1u8 } else { 0u8 },
+        flags: wire.get_u32_le(src, 4u64) & ENTITY_INTERACT_FLAG_MASK,
+        dim: wire.get_i32_le(src, 8u64),
+        player_id: wire.get_u32_le(src, 12u64),
+        target_id: ai.EntityId { bits: wire.get_u64_le(src, 16u64) },
+        target_type_hash: wire.get_u64_le(src, 24u64),
+        item_hash: wire.get_u64_le(src, 32u64),
+        item_meta_id: wire.get_u32_le(src, 40u64),
+        item_count: wire.get_i32_le(src, 44u64),
+        hit_pos: Vec3d {
+            x: ei_safe_f64(wire.get_f64_le(src, 48u64)),
+            y: ei_safe_f64(wire.get_f64_le(src, 56u64)),
+            z: ei_safe_f64(wire.get_f64_le(src, 64u64)),
+        },
+    })
+}
+
+/// Encodes `d` into `dst[0..72]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_details(d: EntityDetails, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_DETAILS_WIRE_BYTES { return false }
+    wire.put_u32_le(mut dst, 0u64, d.flags)
+    wire.put_u32_le(mut dst, 4u64, ei_safe_f32(d.max_health).to_bits())
+    wire.put_u32_le(mut dst, 8u64, ei_safe_f32(d.absorption).to_bits())
+    wire.put_u32_le(mut dst, 12u64, d.armor)
+    wire.put_i32_le(mut dst, 16u64, d.age)
+    wire.put_i32_le(mut dst, 20u64, d.no_action_time)
+    wire.put_i32_le(mut dst, 24u64, d.revenge_timer)
+    wire.put_u32_le(mut dst, 28u64, ei_safe_f32(d.move_speed).to_bits())
+    wire.put_u64_le(mut dst, 32u64, ei_safe_f64(d.attr_speed).to_bits())
+    wire.put_u64_le(mut dst, 40u64, ei_safe_f64(d.jump_strength).to_bits())
+    wire.put_u64_le(mut dst, 48u64, d.owner_uuid_hi)
+    wire.put_u64_le(mut dst, 56u64, d.owner_uuid_lo)
+    dst[64u64] = d.collar_color
+    dst[65u64] = d.item_rotation
+    wire.put_u16_le(mut dst, 66u64, 0u16)
+    wire.put_u32_le(mut dst, 68u64, ei_safe_f32(d.health).to_bits())
+    true
+}
+
+/// Decodes one 72-byte little-endian `EntityDetails` from `src[0..72]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_details(src: [u8]) -> Option<EntityDetails> {
+    if src.len() < ENTITY_DETAILS_WIRE_BYTES { return .None }
+    .Some(EntityDetails {
+        flags: wire.get_u32_le(src, 0u64),
+        max_health: ei_safe_f32(wire.get_f32_le(src, 4u64)),
+        absorption: ei_safe_f32(wire.get_f32_le(src, 8u64)),
+        armor: wire.get_u32_le(src, 12u64),
+        age: wire.get_i32_le(src, 16u64),
+        no_action_time: wire.get_i32_le(src, 20u64),
+        revenge_timer: wire.get_i32_le(src, 24u64),
+        move_speed: ei_safe_f32(wire.get_f32_le(src, 28u64)),
+        attr_speed: ei_safe_f64(wire.get_f64_le(src, 32u64)),
+        jump_strength: ei_safe_f64(wire.get_f64_le(src, 40u64)),
+        owner_uuid_hi: wire.get_u64_le(src, 48u64),
+        owner_uuid_lo: wire.get_u64_le(src, 56u64),
+        collar_color: src[64u64],
+        item_rotation: src[65u64],
+        health: ei_safe_f32(wire.get_f32_le(src, 68u64)),
+    })
+}
+
+/// Encodes `e` into `dst[0..20]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_effect(e: EntityEffect, mut dst: [u8]) -> bool {
+    if dst.len() < ENTITY_EFFECT_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, e.effect_hash)
+    wire.put_i32_le(mut dst, 8u64, e.amplifier)
+    wire.put_i32_le(mut dst, 12u64, e.duration_ticks)
+    wire.put_u32_le(mut dst, 16u64, e.flags)
+    true
+}
+
+/// Decodes one 20-byte little-endian `EntityEffect` from `src[0..20]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_effect(src: [u8]) -> Option<EntityEffect> {
+    if src.len() < ENTITY_EFFECT_WIRE_BYTES { return .None }
+    .Some(EntityEffect {
+        effect_hash: wire.get_u64_le(src, 0u64),
+        amplifier: wire.get_i32_le(src, 8u64),
+        duration_ticks: wire.get_i32_le(src, 12u64),
+        flags: wire.get_u32_le(src, 16u64),
+    })
+}
+
+/// Encodes `bs` into `dst[0..48]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_sounds(bs: BlockSounds, mut dst: [u8]) -> bool {
+    if dst.len() < BLOCK_SOUNDS_WIRE_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, bs.place_hash)
+    wire.put_u64_le(mut dst, 8u64, bs.break_hash)
+    wire.put_u64_le(mut dst, 16u64, bs.step_hash)
+    wire.put_u64_le(mut dst, 24u64, bs.hit_hash)
+    wire.put_u64_le(mut dst, 32u64, bs.fall_hash)
+    wire.put_u32_le(mut dst, 40u64, ei_safe_f32(bs.volume).to_bits())
+    wire.put_u32_le(mut dst, 44u64, ei_safe_f32(bs.pitch).to_bits())
+    true
+}
+
+/// Decodes one 48-byte little-endian `BlockSounds` from `src[0..48]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_sounds(src: [u8]) -> Option<BlockSounds> {
+    if src.len() < BLOCK_SOUNDS_WIRE_BYTES { return .None }
+    .Some(BlockSounds {
+        place_hash: wire.get_u64_le(src, 0u64),
+        break_hash: wire.get_u64_le(src, 8u64),
+        step_hash: wire.get_u64_le(src, 16u64),
+        hit_hash: wire.get_u64_le(src, 24u64),
+        fall_hash: wire.get_u64_le(src, 32u64),
+        volume: ei_safe_f32(wire.get_f32_le(src, 40u64)),
+        pitch: ei_safe_f32(wire.get_f32_le(src, 44u64)),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// Recorded `WorldWrite.spawn_particle` call in `SimHost`.
+@derive(Copy)
+pub struct SimSpawnedParticle {
+    /// Dimension ID.
+    pub dim: i32
+    /// Particle registry `xxh64` hash.
+    pub particle_hash: u64
+    /// Spawn position.
+    pub pos: Vec3d
+    /// Spread (`count > 0`) or velocity direction (`count == 0`).
+    pub delta: Vec3d
+    /// Speed scalar.
+    pub speed: f32
+    /// Particle count (`0..=PARTICLE_MAX_COUNT`).
+    pub count: u32
+    /// RGBA color (low 32 bits) or `item_hash` (`PARTICLE_FLAG_ITEM`).
+    pub extra: u64
+    /// `PARTICLE_FLAG_*` mask.
+    pub flags: u32
+}
+
+/// Recorded `WorldWrite.drop_item_ex` call in `SimHost`.
+@derive(Copy)
+pub struct SimDroppedItemEx {
+    /// Dimension ID.
+    pub dim: i32
+    /// Spawn position.
+    pub pos: Vec3d
+    /// Initial velocity.
+    pub vel: Vec3d
+    /// Dropped stack.
+    pub stack: StackHandle
+    /// Pickup delay in ticks (`< 0` for vanilla default).
+    pub pickup_delay: i32
+}
+
+/// Recorded `Ui.display_item_activation` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimItemActivation {
+    /// Item `xxh64` hash.
+    pub item_hash: u64
+    /// Interned `meta_id`.
+    pub meta_id: u32
+}
+
+/// Simulated UUID-to-username entry.
+pub struct SimUsernameEntry {
+    /// High 64 bits of UUID.
+    pub hi: u64
+    /// Low 64 bits of UUID.
+    pub lo: u64
+    /// Username string.
+    pub name: str
+}
+
+/// Grouped `SimHost` state for PR 3 entity inspection, lifecycle hooks, particles, and item-entity ops.
+pub struct SimEntityInspectState {
+    /// Active simulated `HOOK_LIVING_DEATH` event.
+    pub current_death_event: Option<LivingDeathEvent>
+    /// Active simulated `HOOK_ENTITY_INTERACT` event.
+    pub current_interact_event: Option<EntityInteractEvent>
+    /// Simulated `EntityDetails` keyed by `EntityId.bits`.
+    pub details: Map<u64, EntityDetails>
+    /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
+    pub effects: Map<u64, Vec<EntityEffect>>
+    /// Simulated display names keyed by `EntityId.bits`.
+    pub display_names: Map<u64, str>
+    /// Simulated UUID-to-username cache.
+    pub usernames: Vec<SimUsernameEntry>
+    /// Simulated player `fallDistance` keyed by `player_id`.
+    pub fall_distances: Map<u32, f32>
+    /// Simulated `BlockSounds` keyed by block state ID.
+    pub block_sounds: Map<u32, BlockSounds>
+    /// Simulated entity fire ticks keyed by `EntityId.bits`.
+    pub fire_ticks: Map<u64, i32>
+    /// Recorded `WorldWrite.spawn_particle` calls.
+    pub particles: Vec<SimSpawnedParticle>
+    /// Recorded `WorldWrite.drop_item_ex` calls.
+    pub drops: Vec<SimDroppedItemEx>
+    /// Recorded `Ui.display_item_activation` calls.
+    pub activations: Vec<SimItemActivation>
+    /// Recorded `(entity_bits, amount)` `entity_heal` calls.
+    pub heals: Vec<(u64, f32)>
+    /// Recorded `(entity_bits, strength, x, z)` `entity_knockback` calls.
+    pub knockbacks: Vec<(u64, f32, f64, f64)>
+}
+
+/// Creates an empty `SimEntityInspectState`.
+pub fn SimEntityInspectState.new() -> SimEntityInspectState {
+    SimEntityInspectState {
+        current_death_event: .None,
+        current_interact_event: .None,
+        details: Map.new<u64, EntityDetails>(),
+        effects: Map.new<u64, Vec<EntityEffect>>(),
+        display_names: Map.new<u64, str>(),
+        usernames: Vec.new<SimUsernameEntry>(),
+        fall_distances: Map.new<u32, f32>(),
+        block_sounds: Map.new<u32, BlockSounds>(),
+        fire_ticks: Map.new<u64, i32>(),
+        particles: Vec.new<SimSpawnedParticle>(),
+        drops: Vec.new<SimDroppedItemEx>(),
+        activations: Vec.new<SimItemActivation>(),
+        heals: Vec.new<(u64, f32)>(),
+        knockbacks: Vec.new<(u64, f32, f64, f64)>(),
+    }
+}
+
+priv fn ei_copy_str_i64(s: str, max_total: u64, mut out: [u8]) -> i64 {
+    let raw: [u8] = s
+    let total: u64 = if raw.len() < max_total { raw.len() } else { max_total }
+    let n: u64 = if out.len() < total { out.len() } else { total }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+/// Reads simulated `EntityEffect`s for `entity` from a locked `SimState`.
+pub fn sim_entity_effects_locked(st: SimState, entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
+    if ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
+    let .Some(list) = st.ei.effects.get_view(entity.bits) else { return 0u32 }
+    let cap: u64 = if out.len() < ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { ENTITY_MAX_EFFECTS.to_u64() }
+    let n: u64 = if list.len() < cap { list.len() } else { cap }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = list[i]
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+/// Reads simulated `Entity.getName()` for `entity` from a locked `SimState`.
+pub fn sim_entity_display_name_locked(st: SimState, entity: ai.EntityId, mut out: [u8]) -> i64 {
+    if ai.EntityId.is_null(entity) { return -1i64 }
+    let .Some(name) = st.ei.display_names.get_view(entity.bits) else { return -1i64 }
+    ei_copy_str_i64(name, ENTITY_DISPLAY_NAME_MAX_BYTES, mut out)
+}
+
+/// Resolves a simulated username for `(uuid_hi, uuid_lo)` from a locked `SimState`.
+pub fn sim_username_for_uuid_locked(st: SimState, uuid_hi: u64, uuid_lo: u64, mut out: [u8]) -> i64 {
+    if uuid_hi == 0u64 && uuid_lo == 0u64 { return -1i64 }
+    let i: u64 = 0u64
+    while i < st.ei.usernames.len() {
+        if st.ei.usernames[i].hi == uuid_hi && st.ei.usernames[i].lo == uuid_lo {
+            return ei_copy_str_i64(st.ei.usernames[i].name, USERNAME_MAX_BYTES, mut out)
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Atomically splits up to `max_count` items from `entity`'s simulated `ENTITY_HAND_MAIN` stack.
+pub fn sim_entity_item_take_locked(mut st: SimState, entity: ai.EntityId, max_count: u32) -> StackHandle {
+    if ai.EntityId.is_null(entity) || max_count == 0u32 {
+        return stack_handle_empty()
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 { return stack_handle_empty() }
+    let cur: StackHandle = match st.entity_extras.get_view(resolved.bits) {
+        .Some(ex) => ex.items[0u64],
+        .None => stack_handle_empty(),
+    }
+    if stack_handle_is_empty(cur) { return stack_handle_empty() }
+    let want: i64 = max_count.to_i64()
+    let take: i64 = if want < cur.amount { want } else { cur.amount }
+    let rem: i64 = cur.amount - take
+    let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, resolved.bits)
+    if rem <= 0i64 {
+        ex.items[0u64] = stack_handle_empty()
+        ex.details[0u64] = .None
+    } else {
+        ex.items[0u64] = StackHandle { key: cur.key, amount: rem, aux_val: cur.aux_val }
+    }
+    if !sim_entity_extras_is_empty(ex) {
+        st.entity_extras.insert(resolved.bits, move ex)
+    }
+    StackHandle { key: cur.key, amount: take, aux_val: cur.aux_val }
+}
+
+/// Validates and records simulated `WorldWrite.spawn_particle`.
+pub fn sim_spawn_particle_locked(
+    mut st: SimState,
+    dim: i32,
+    particle_hash: u64,
+    pos: Vec3d,
+    delta: Vec3d,
+    speed: f32,
+    count: u32,
+    extra: u64,
+    flags: u32,
+) -> bool {
+    if count > PARTICLE_MAX_COUNT
+        || (flags & (~PARTICLE_FLAG_MASK)) != 0u32
+        || (particle_hash == 0u64 && (flags & PARTICLE_FLAG_ITEM) == 0u32)
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !std.f64.is_finite(delta.x) || !std.f64.is_finite(delta.y) || !std.f64.is_finite(delta.z)
+        || !std.f32.is_finite(speed)
+    {
+        return false
+    }
+    st.ei.particles.push(SimSpawnedParticle { dim, particle_hash, pos, delta, speed, count, extra, flags })
+    true
+}
+
+/// Validates and records simulated `WorldWrite.drop_item_ex`.
+pub fn sim_drop_item_ex_locked(
+    mut st: SimState,
+    dim: i32,
+    pos: Vec3d,
+    vel: Vec3d,
+    stack: StackHandle,
+    pickup_delay: i32,
+) -> bool {
+    if stack_handle_is_empty(stack)
+        || stack.amount > 2147483647i64
+        || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
+    {
+        return false
+    }
+    st.ei.drops.push(SimDroppedItemEx { dim, pos, vel, stack, pickup_delay })
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_heal`.
+pub fn sim_entity_heal_locked(mut st: SimState, entity: ai.EntityId, amount: f32) -> bool {
+    if ai.EntityId.is_null(entity) || !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    if st.ei.details.lookup(entity.bits) is .Some(d0) {
+        let d: EntityDetails = d0
+        let nh: f32 = d.health + amount
+        d.health = if d.max_health > 0.0f32 && nh > d.max_health { d.max_health } else { nh }
+        st.ei.details.insert(entity.bits, d)
+    }
+    st.ei.heals.push((entity.bits, amount))
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_set_fire`.
+pub fn sim_entity_set_fire_locked(mut st: SimState, entity: ai.EntityId, ticks: i32) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let clean: i32 = if ticks <= 0i32 { 0i32 } else { ticks }
+    st.ei.fire_ticks.insert(entity.bits, clean)
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_knockback`.
+pub fn sim_entity_knockback_locked(mut st: SimState, entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool {
+    if ai.EntityId.is_null(entity) || !std.f32.is_finite(strength) || strength < 0.0f32
+        || !std.f64.is_finite(x) || !std.f64.is_finite(z)
+    {
+        return false
+    }
+    st.ei.knockbacks.push((entity.bits, strength, x, z))
+    true
+}
+
+/// Sets or clears the active simulated `HOOK_LIVING_DEATH` event on `s`.
+pub fn sim_set_living_death_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<LivingDeathEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.ei.current_death_event = ev })
+}
+
+/// Sets or clears the active simulated `HOOK_ENTITY_INTERACT` event on `s`.
+pub fn sim_set_entity_interact_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<EntityInteractEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.ei.current_interact_event = ev })
+}
+
+/// Sets or clears simulated `EntityDetails` for `entity` on `s`.
+pub fn sim_set_entity_details(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, d: Option<EntityDetails>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match d {
+            .Some(v) => { st.ei.details.insert(entity.bits, v) },
+            .None => { let _ = st.ei.details.remove(entity.bits) },
+        }
+    })
+}
+
+/// Sets simulated `EntityEffect`s for `entity` on `s`.
+pub fn sim_set_entity_effects(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, effects: [EntityEffect]) {
+    let v: Vec<EntityEffect> = Vec.with_capacity<EntityEffect>(effects.len())
+    let i: u64 = 0u64
+    while i < effects.len() { v.push(effects[i]); i += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.ei.effects.insert(entity.bits, move v)
+    })
+}
+
+/// Sets simulated plain display name for `entity` on `s`.
+pub fn sim_set_entity_display_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, name: str) {
+    let owned: str = name.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.ei.display_names.insert(entity.bits, move owned)
+    })
+}
+
+/// Inserts or updates a simulated UUID-to-username entry on `s`.
+pub fn sim_set_username_for_uuid(s: std.sync.Shared<std.sync.Mutex<SimState>>, hi: u64, lo: u64, name: str) {
+    let owned: str = name.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.ei.usernames.len() {
+            if st.ei.usernames[i].hi == hi && st.ei.usernames[i].lo == lo {
+                st.ei.usernames[i].name = move owned
+                return
+            }
+            i += 1u64
+        }
+        st.ei.usernames.push(SimUsernameEntry { hi, lo, name: move owned })
+    })
+}
+
+/// Sets simulated `fallDistance` for `player_id` on `s`.
+pub fn sim_set_player_fall_distance(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dist: f32) {
+    let clean: f32 = if std.f32.is_finite(dist) && dist >= 0.0f32 { dist } else { 0.0f32 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.ei.fall_distances.insert(player_id, clean)
+    })
+}
+
+/// Sets or clears simulated `BlockSounds` for block `state` on `s`.
+pub fn sim_set_block_sounds(s: std.sync.Shared<std.sync.Mutex<SimState>>, state: u32, bs: Option<BlockSounds>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match bs {
+            .Some(v) => { st.ei.block_sounds.insert(state, v) },
+            .None => { let _ = st.ei.block_sounds.remove(state) },
+        }
+    })
+}
+
+/// Returns recorded `WorldWrite.spawn_particle` calls on `s`.
+pub fn sim_spawned_particles(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimSpawnedParticle> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimSpawnedParticle>>(s, |mut st: SimState| -> Vec<SimSpawnedParticle> {
+        st.ei.particles.clone()
+    })
+}
+
+/// Returns recorded `WorldWrite.drop_item_ex` calls on `s`.
+pub fn sim_dropped_items_ex(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimDroppedItemEx> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimDroppedItemEx>>(s, |mut st: SimState| -> Vec<SimDroppedItemEx> {
+        st.ei.drops.clone()
+    })
+}
+
+/// Returns recorded `Ui.display_item_activation` calls on `s`.
+pub fn sim_item_activations(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimItemActivation> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimItemActivation>>(s, |mut st: SimState| -> Vec<SimItemActivation> {
+        st.ei.activations.clone()
+    })
+}
