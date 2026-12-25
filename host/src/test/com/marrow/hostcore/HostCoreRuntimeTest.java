@@ -5459,6 +5459,29 @@ public final class HostCoreRuntimeTest {
             String hex = srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_TAGS_MTAG_HEX);
             check(hex != null && hex.length() == mtag.length * 2, "published MTAG hex length matches");
             check(!srvRt.publishVanillaTagsMtag(new byte[8]), "truncated MTAG rejected");
+            srvRt.clearVanillaTagsMtag();
+            checkEq("", srvBackend.configs.get(HostCoreRuntime.CFG_VANILLA_TAGS_MTAG_HEX), "vanilla tags emptied");
+            long structRegH = Xxh64.hash("minecraft:worldgen/structure");
+            long enchRegH = Xxh64.hash("minecraft:enchantment");
+            long villageH = Xxh64.hash("minecraft:village");
+            long villageCkey = HostCoreRuntime.mtagCustomTagKey(structRegH, villageH);
+            long enchTagH = Xxh64.hash("minecraft:in_enchanting_table");
+            byte[] customNamedMtag = HostCoreRuntime.encodeMtagV1Named(
+                null, null, null, null, null,
+                Map.of(Long.valueOf(villageCkey), "minecraft:village"),
+                Map.of(
+                    Long.valueOf(structRegH), Map.of(Long.valueOf(villageH), new long[] {
+                        Xxh64.hash("minecraft:village_plains"), Xxh64.hash("minecraft:village_desert")
+                    }),
+                    Long.valueOf(enchRegH), Map.of(Long.valueOf(enchTagH), new long[] {
+                        Xxh64.hash("minecraft:mending")
+                    })
+                )
+            );
+            check(HostCoreRuntime.isValidMtagV1(customNamedMtag), "named custom structure+enchantment MTAG valid");
+            checkEq((1 << 2) | HostCoreRuntime.MTAG_FLAG_NAMES, HostCallCodec.getLe32(customNamedMtag, 40),
+                "MTAG_FLAG_CUSTOM | MTAG_FLAG_NAMES set");
+            check(srvRt.publishVanillaTagsMtag(customNamedMtag), "publishVanillaTagsMtag accepts custom named MTAG");
 
             // 4. Recipes are those of one world: stopping the local server empties the setting.
             byte[] mrc2 = new byte[72];

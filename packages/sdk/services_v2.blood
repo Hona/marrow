@@ -3675,7 +3675,8 @@ pub shareable service WorldRead {
     /// Writes sorted, deduplicated `Registries.STRUCTURE` ID hashes (`xxh64("ns:path", 0)`) for every non-empty
     /// entry in `ChunkAccess.getAllReferences()` for chunk `(dim, cx, cz)`, up to `min(out_hashes.len(), 256)`.
     /// Reads the active `HOOK_CHUNK_DECORATE` `WorldGenRegion`, active `HOOK_CHUNK_GEN` chunk, or already-loaded
-    /// `LevelChunk` without forcing chunk generation. Returns the count written. Server-only.
+    /// `LevelChunk` without forcing chunk generation. Match returned hashes against structure tags
+    /// with `Data.tag_entries(TAG_KIND_STRUCTURE, ...)` or `Data.tag_has`. Returns the count written. Server-only.
     fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
@@ -5689,7 +5690,8 @@ pub shareable service Data {
     /// (`prim.id_hash_full("namespace:path")`, without a leading `'#'`).
     ///
     /// Accepts both live 64-bit `xxh64("namespace:path", 0)` keys (wrapped via
-    /// `resource.key_from_bits`, checked across all five standard `MTAG` registries) and packed
+    /// `resource.key_from_bits`, checked across all five standard `MTAG` registries plus
+    /// `minecraft:enchantment` and `minecraft:worldgen/structure` custom `MTAG` entries) and packed
     /// `resource.key_new` keys (resolved through `canonical_hashes` and `MCNT` for items, blocks,
     /// and fluids). Searches mounted `.clot` `MTAG` tables and the host-published vanilla `MTAG`
     /// table on live runs, or `sim_add_tag` entries on `SimHost`. Prefer `stack_has_tag` when
@@ -5729,7 +5731,7 @@ pub shareable service Data {
     /// partial bytes).
     fn registry_ids(registry_hash: u64, mut out: [u8]) -> i64
     /// Copies sorted, deduplicated UTF-8 `"ns:path\n"` tag identifiers for standard registry
-    /// `kind` (`TAG_KIND_*`, `0..=4`) into `out` and returns the total byte length, or `-1` on error.
+    /// `kind` (`TAG_KIND_*`, `0..=5`) into `out` and returns the total byte length, or `-1` on error.
     fn tag_ids(kind: u8, mut out: [u8]) -> i64
     /// Copies the UTF-8 `"ns:path"` name of `(kind, tag_hash)` into `out` and returns the
     /// full byte length, or `-1` when unknown or unnamed.
@@ -5738,13 +5740,15 @@ pub shareable service Data {
     /// containing `entry_hash` into `out` and returns the total byte length, or `-1` on error.
     fn entry_tags(kind: u8, entry_hash: u64, mut out: [u8]) -> i64
     /// Copies canonical `xxh64("ns:path", 0)` member hashes for `(kind, tag_hash)`
-    /// (`TAG_KIND_*`, `0..=4`) into `out` in strictly ascending unsigned `u64` order, merged and
+    /// (`TAG_KIND_*`, `0..=5`) into `out` in strictly ascending unsigned `u64` order, merged and
     /// deduplicated across mounted `.clot` `MTAG` tables (named and unnamed) and the
     /// host-published vanilla `MTAG` table on live runs, or `sim_add_named_tag` and kind-less
     /// `sim_add_tag` entries on `SimHost`.
     ///
     /// Copies up to `out.len()` entries and returns the total unique member count (`0` for an
-    /// empty or absent tag). Passing an empty `out` acts as a zero-allocation sizing and
+    /// empty or absent tag, including `TAG_KIND_BIOME` and `TAG_KIND_STRUCTURE` when no world
+    /// snapshot is loaded or on a remote client where `Registries.STRUCTURE` is not synced and no
+    /// mounted `.clot` `MTAG` defines the tag). Passing an empty `out` acts as a zero-allocation sizing and
     /// non-empty probe. Over the `.bmod` vtable, large tags transfer in bounded stack-buffered
     /// chunks with a snapshot stamp check and one automatic retry from offset `0`. Returns `-1`
     /// (`REGISTRY_IDS_ERR_NOT_FOUND`) when `kind >= TAG_KIND_COUNT`, `tag_hash == 0`, access is

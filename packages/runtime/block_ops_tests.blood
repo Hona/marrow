@@ -366,3 +366,272 @@ test "issue_784_data_tag_entries_mtag_vanilla_hex_merge_and_zero_alloc" {
         }
     }
 }
+
+priv struct BotCustomTagSpec {
+    priv ckey: u64
+    priv name: str
+    priv members: Vec<u64>
+}
+
+priv fn bot_build_custom_mtag(mut specs: Vec<BotCustomTagSpec>, with_names: bool) -> Vec<u8> {
+    // Insertion-sort by unsigned composite custom key to match MTAG v1 CSR order.
+    let n: u64 = specs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && specs[j].ckey < specs[j - 1u64].ckey {
+            let tmp_k: u64 = specs[j].ckey
+            let tmp_n: str = specs[j].name.clone()
+            let tmp_m: Vec<u64> = specs[j].members.clone()
+            specs[j].ckey = specs[j - 1u64].ckey
+            specs[j].name = specs[j - 1u64].name.clone()
+            specs[j].members = specs[j - 1u64].members.clone()
+            specs[j - 1u64].ckey = tmp_k
+            specs[j - 1u64].name = move tmp_n
+            specs[j - 1u64].members = move tmp_m
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let mem_total: u64 = 0u64
+    let si: u64 = 0u64
+    while si < n {
+        mem_total += specs[si].members.len()
+        si += 1u64
+    }
+    let flags: u32 = RT_MTAG_FLAG_CUSTOM | (if with_names { RT_MTAG_FLAG_NAMES } else { 0u32 })
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(RT_MTAG_MAGIC)
+    out.push_u32_le(RT_MTAG_VERSION)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(mem_total.to_u32())
+    let k: u64 = 0u64
+    while k < 6u64 {
+        out.push_u32_le(0u32)
+        k += 1u64
+    }
+    out.push_u32_le(flags)
+    out.push_u32_le(n.to_u32())
+    let moff: u64 = 0u64
+    let di: u64 = 0u64
+    while di < n {
+        let ml: u64 = specs[di].members.len()
+        out.push_u64_le(specs[di].ckey)
+        out.push_u32_le(moff.to_u32())
+        out.push_u32_le(ml.to_u32())
+        moff += ml
+        di += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < n {
+        let j: u64 = 0u64
+        while j < specs[mi].members.len() {
+            out.push_u64_le(specs[mi].members[j])
+            j += 1u64
+        }
+        mi += 1u64
+    }
+    if with_names {
+        let noff: u64 = 0u64
+        let ni: u64 = 0u64
+        while ni < n {
+            let nl: u64 = specs[ni].name.len()
+            out.push_u32_le(noff.to_u32())
+            out.push_u32_le(nl.to_u32())
+            noff += nl
+            ni += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < n {
+            out.push_str(specs[pi].name)
+            pi += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "issue_931_tag_kind_structure_mtag_custom_and_names" {
+    assert marrow.TAG_KIND_STRUCTURE == 5u8
+    assert marrow.TAG_KIND_COUNT == 6u8
+
+    let struct_reg: u64 = std.hash.xxh64("minecraft:worldgen/structure", 0u64)
+    let ench_reg: u64 = std.hash.xxh64("minecraft:enchantment", 0u64)
+    let tag_village: u64 = content.id_hash_full("minecraft:village")
+    let tag_shared: u64 = content.id_hash_full("demo:shared")
+    let tag_empty: u64 = content.id_hash_full("demo:empty_struct")
+    let tag_absent: u64 = content.id_hash_full("demo:missing_struct")
+    let tag_ench_only: u64 = content.id_hash_full("minecraft:in_enchanting_table")
+
+    let s_lo: u64 = 0x0000_0000_0000_0021u64
+    let s_mid: u64 = 0x7FFF_FFFF_FFFF_0001u64
+    let s_hi: u64 = 0xC000_0000_0000_0009u64
+    let e_only: u64 = 0x0000_0000_0000_00EEu64
+
+    // Standard-only MTAG without RT_MTAG_FLAG_CUSTOM never matches TAG_KIND_STRUCTURE, and kind 6 is rejected.
+    let std_only: Vec<u8> = bot_build_mtag_raw(4u64, tag_village, [s_lo])
+    assert rt_mtag_find_member_span(std_only.view_of(), marrow.TAG_KIND_STRUCTURE.to_u64(), tag_village).is_none()
+    assert rt_mtag_find_member_span(std_only.view_of(), marrow.TAG_KIND_COUNT.to_u64(), tag_village).is_none()
+
+    // Host-published named MTAG containing structure tags + named and unnamed enchantment tags.
+    let van_specs: Vec<BotCustomTagSpec> = Vec.new<BotCustomTagSpec>()
+    let vm_vil: Vec<u64> = Vec.new<u64>()
+    vm_vil.push(s_lo)
+    vm_vil.push(s_hi)
+    van_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(struct_reg, tag_village), name: "minecraft:village", members: move vm_vil })
+    let vm_sh_s: Vec<u64> = Vec.new<u64>()
+    vm_sh_s.push(s_mid)
+    van_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(struct_reg, tag_shared), name: "demo:shared", members: move vm_sh_s })
+    van_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(struct_reg, tag_empty), name: "demo:empty_struct", members: Vec.new<u64>() })
+    let vm_sh_e: Vec<u64> = Vec.new<u64>()
+    vm_sh_e.push(e_only)
+    van_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(ench_reg, tag_shared), name: "demo:shared", members: move vm_sh_e })
+    let vm_eo: Vec<u64> = Vec.new<u64>()
+    vm_eo.push(e_only)
+    van_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(ench_reg, tag_ench_only), name: "minecraft:in_enchanting_table", members: move vm_eo })
+    let mt_van: Vec<u8> = bot_build_custom_mtag(mut van_specs, true)
+    assert rt_mtag_find_member_span(mt_van.view_of(), marrow.TAG_KIND_COUNT.to_u64(), tag_village).is_none()
+
+    // Mounted .clot unnamed custom MTAG adding s_mid (plus overlapping s_lo) to minecraft:village.
+    let clot_specs: Vec<BotCustomTagSpec> = Vec.new<BotCustomTagSpec>()
+    let cm_vil: Vec<u64> = Vec.new<u64>()
+    cm_vil.push(s_lo)
+    cm_vil.push(s_mid)
+    clot_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(struct_reg, tag_village), name: "", members: move cm_vil })
+    let mt_clot: Vec<u8> = bot_build_custom_mtag(mut clot_specs, false)
+
+    // Remote-client-shaped MTAG: only enchantment custom tag, no minecraft:worldgen/structure.
+    let rc_specs: Vec<BotCustomTagSpec> = Vec.new<BotCustomTagSpec>()
+    let rm_e: Vec<u64> = Vec.new<u64>()
+    rm_e.push(e_only)
+    rc_specs.push(BotCustomTagSpec { ckey: rt_mtag_custom_key(ench_reg, tag_shared), name: "demo:shared", members: move rm_e })
+    let mt_remote: Vec<u8> = bot_build_custom_mtag(mut rc_specs, true)
+
+    provide { sys.SysC, RtC } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_ok: u32 = 14u32
+        let caps_ok: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA
+        RtC.mrt_slot_caps_set(slot_ok, caps_ok, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot_ok, 0u64, 0u32)
+        let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64,
+            host_ctx: 0u64,
+            mod_slot: slot_ok,
+            granted_caps: caps_ok,
+        }
+
+        let c0: Vec<u8> = lt_build_bin_tables_clot(RT_MTAG_MAGIC, mt_clot.view_of(), 0u32, "")
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        defer RtC.mrt_free(a0)
+
+        let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs.clot_addrs[0u64] = a0
+        bs.clot_lens[0u64] = c0.len()
+        bs.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), lst_to_lower_hex(mt_van.view_of()))
+        bs.is_server_hook = true
+        bs.host_flags = wire.HOST_FLAG_SERVER
+        rt_slot_put<HostBridge>(bh, move bs)
+
+        // Server / dedicated-server hook: merged sorted unsigned entries, isolation from enchantment & biome,
+        // tag_has, tag_ids, tag_name, entry_tags, and invalid kind/hash rejection.
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u64; 0] = []
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_village, mut probe) == 3i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_empty, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_absent, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_ench_only, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_BIOME, tag_village, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_COUNT, tag_village, mut probe) == -1i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, 0u64, mut probe) == -1i64
+
+                let got: [u64; 4] = [0u64; 4]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_village, mut got) == 3i64
+                assert got[0u64] == s_lo && got[1u64] == s_mid && got[2u64] == s_hi
+
+                let sh: [u64; 4] = [0u64; 4]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_shared, mut sh) == 1i64
+                assert sh[0u64] == s_mid
+
+                assert marrow.Data.tag_has(tag_village, resource.key_from_bits(s_lo))
+                assert marrow.Data.tag_has(tag_village, resource.key_from_bits(s_hi))
+                assert !marrow.Data.tag_has(tag_village, resource.key_from_bits(e_only))
+                assert marrow.Data.tag_has(tag_ench_only, resource.key_from_bits(e_only))
+
+                let tb: [u8; 256] = [0u8; 256]
+                let tn: i64 = marrow.Data.tag_ids(marrow.TAG_KIND_STRUCTURE, mut tb)
+                assert tn > 0i64
+                assert std.bytes.eq(tb[0u64..tn.to_u64()], "demo:empty_struct\ndemo:shared\nminecraft:village\n")
+                let nm: i64 = marrow.Data.tag_name(marrow.TAG_KIND_STRUCTURE, tag_village, mut tb)
+                assert nm > 0i64 && std.bytes.eq(tb[0u64..nm.to_u64()], "minecraft:village")
+                assert marrow.Data.tag_name(marrow.TAG_KIND_STRUCTURE, tag_ench_only, mut tb) == -1i64
+                let ets: i64 = marrow.Data.entry_tags(marrow.TAG_KIND_STRUCTURE, s_mid, mut tb)
+                assert ets > 0i64 && std.bytes.eq(tb[0u64..ets.to_u64()], "demo:shared\n")
+                assert marrow.Data.entry_tags(marrow.TAG_KIND_STRUCTURE, e_only, mut tb) == 0i64
+                assert marrow.Data.tag_ids(marrow.TAG_KIND_COUNT, mut tb) == -1i64
+            }
+        }
+
+        // Steady-state zero-alloc check for TAG_KIND_STRUCTURE probe, single-source, and merged k-way lookup.
+        let raw_out: u64 = RtC.mrt_alloc_zero(128u64)
+        assert raw_out != 0u64
+        defer RtC.mrt_free(raw_out)
+        let req_p: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_p, marrow.TAG_KIND_STRUCTURE, 0u32, 0u32, tag_village)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_p, raw_out, 20u32) == 20i32
+        let req_m: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_m, marrow.TAG_KIND_STRUCTURE, 0u32, 4u32, tag_village)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_m, raw_out, 128u32) == 44i32
+        let req_s: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_s, marrow.TAG_KIND_STRUCTURE, 0u32, 4u32, tag_shared)
+        assert bot_svc_tag_entries_zero_alloc(bh, req_s, raw_out, 128u32) == 28i32
+
+        // Raw invalid kind 6 returns -1.
+        let req_bad: [u8; 24] = [0u8; 24]
+        assert marrow.encode_tag_entries_req(mut req_bad, 6u8, 0u32, 0u32, tag_village)
+        let hdr_bad: [u8; 20] = [0u8; 20]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_ok, marrow.OP_DATA_TAG_ENTRIES, req_bad, mut hdr_bad) == 20i32
+        assert wire.get_i64_le(hdr_bad, 0u64) == -1i64
+
+        // Client hook with remote-client MTAG (no Registries.STRUCTURE): no enchantment leak, .clot tag remains,
+        // then clearing ui.vanilla_tags_mtag_hex (world unload) leaves 0 for host-only tags.
+        let bs2: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs2.is_server_hook = false
+        bs2.host_flags = 0u32
+        bs2.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), lst_to_lower_hex(mt_remote.view_of()))
+        rt_slot_put<HostBridge>(bh, move bs2)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u64; 0] = []
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_shared, mut probe) == 0i64
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_village, mut probe) == 2i64
+            }
+        }
+
+        let bs3: HostBridge = rt_slot_take<HostBridge>(bh)
+        bs3.config.insert(CFG_VANILLA_TAGS_MTAG_HEX.clone(), "")
+        let sim_m: Vec<u64> = Vec.new<u64>()
+        sim_m.push(s_hi)
+        bs3.sim.block_ops.named_tags.push(marrow.SimNamedTag {
+            kind: marrow.TAG_KIND_STRUCTURE, tag_hash: tag_absent, name: "demo:missing_struct", members: move sim_m,
+        })
+        rt_slot_put<HostBridge>(bh, move bs3)
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.Data = marrow.BmodDataLayer(ctx) } {
+                let probe: [u64; 0] = []
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_shared, mut probe) == 0i64
+                let sg: [u64; 2] = [0u64; 2]
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_STRUCTURE, tag_absent, mut sg) == 1i64
+                assert sg[0u64] == s_hi
+                assert marrow.Data.tag_entries(marrow.TAG_KIND_BIOME, tag_absent, mut probe) == 0i64
+            }
+        }
+    }
+}

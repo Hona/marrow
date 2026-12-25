@@ -518,19 +518,31 @@ priv fn rt_mtag_member_contains(raw: [u8], mem_base: u64, m_off: u64, m_len: u64
     false
 }
 
+priv fn rt_mtag_kind_def_range(raw: [u8], tag_n: u64, kind_code: u64) -> Option<(u64, u64, Option<u64>)> {
+    if kind_code < RT_MTAG_KIND_COUNT {
+        let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
+        let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
+        if start > end || end > tag_n { return .None }
+        return .Some((start, end, .None))
+    }
+    let .Some(reg_h) = rt_mtag_custom_reg_for_kind(kind_code) else { return .None }
+    if (std.bytes.load_u32_le(raw, 40u64) & RT_MTAG_FLAG_CUSTOM) == 0u32 { return .None }
+    let start: u64 = std.bytes.load_u32_le(raw, 36u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+    if start > end || end > tag_n { return .None }
+    .Some((start, end, .Some(reg_h)))
+}
+
 priv fn rt_mtag_collect_names(raw: [u8], kind_code: u64, filter_entry: Option<u64>, mut out: Vec<str>) {
-    if kind_code >= RT_MTAG_KIND_COUNT { return }
     let .Some((tag_n, mem_n, mem_base, spans_base, pool_base)) = rt_mtag_names_layout(raw) else { return }
-    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
-    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
-    if start > end || end > tag_n { return }
+    let .Some((start, end, custom_reg)) = rt_mtag_kind_def_range(raw, tag_n, kind_code) else { return }
     let pool_len: u64 = raw.len() - pool_base
     let i: u64 = start
     while i < end {
+        let doff: u64 = RT_MTAG_HEADER_BYTES + i * RT_MTAG_DEF_BYTES
         let keep: bool = match filter_entry {
             .None => true,
             .Some(eh) => {
-                let doff: u64 = RT_MTAG_HEADER_BYTES + i * RT_MTAG_DEF_BYTES
                 let m_off: u64 = std.bytes.load_u32_le(raw, doff + 8u64).to_u64()
                 let m_len: u64 = std.bytes.load_u32_le(raw, doff + 12u64).to_u64()
                 m_off <= mem_n && m_len <= mem_n - m_off && rt_mtag_member_contains(raw, mem_base, m_off, m_len, eh)
@@ -542,9 +554,20 @@ priv fn rt_mtag_collect_names(raw: [u8], kind_code: u64, filter_entry: Option<u6
             let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
             if nlen > 0u64 && noff <= pool_len && nlen <= pool_len - noff {
                 let sl: [u8] = raw[(pool_base + noff)..(pool_base + noff + nlen)]
-                let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(sl)?) } catch { std.Malformed { .. } => .None }
-                if s_opt is .Some(s) {
-                    out.push(move s)
+                // Custom registries share [kind_offs[5], custom_end); verify the stored composite key
+                // belongs to `reg_h` so named tags from other custom registries never leak in.
+                let reg_ok: bool = match custom_reg {
+                    .None => true,
+                    .Some(reg_h) => {
+                        let stored_h: u64 = std.bytes.load_u64_le(raw, doff)
+                        stored_h == rt_mtag_custom_key(reg_h, std.hash.xxh64(sl, 0u64))
+                    },
+                }
+                if reg_ok {
+                    let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(sl)?) } catch { std.Malformed { .. } => .None }
+                    if s_opt is .Some(s) {
+                        out.push(move s)
+                    }
                 }
             }
         }
@@ -553,20 +576,22 @@ priv fn rt_mtag_collect_names(raw: [u8], kind_code: u64, filter_entry: Option<u6
 }
 
 priv fn rt_mtag_lookup_name(raw: [u8], kind_code: u64, tag_hash: u64) -> Option<str> {
-    if kind_code >= RT_MTAG_KIND_COUNT || tag_hash == 0u64 { return .None }
+    if tag_hash == 0u64 { return .None }
     let .Some((tag_n, _mem_n, _mem_base, spans_base, pool_base)) = rt_mtag_names_layout(raw) else { return .None }
-    let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
-    let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
-    if start > end || end > tag_n { return .None }
+    let .Some((start, end, custom_reg)) = rt_mtag_kind_def_range(raw, tag_n, kind_code) else { return .None }
+    let needle: u64 = match custom_reg {
+        .None => tag_hash,
+        .Some(reg_h) => rt_mtag_custom_key(reg_h, tag_hash),
+    }
     let pool_len: u64 = raw.len() - pool_base
     let lo: u64 = start
     let hi: u64 = end
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1u64)
         let h: u64 = std.bytes.load_u64_le(raw, RT_MTAG_HEADER_BYTES + mid * RT_MTAG_DEF_BYTES)
-        if h < tag_hash {
+        if h < needle {
             lo = mid + 1u64
-        } else if h > tag_hash {
+        } else if h > needle {
             hi = mid
         } else {
             let so: u64 = spans_base + mid * 8u64

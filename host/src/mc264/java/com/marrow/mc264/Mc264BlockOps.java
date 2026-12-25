@@ -853,38 +853,143 @@ public final class Mc264BlockOps {
     // Named MTAG v1 collection
     // -----------------------------------------------------------------------
 
+    /** Canonical registry ID for {@link Registries#ENCHANTMENT} in {@code MTAG_FLAG_CUSTOM}. */
+    static final String MTAG_REG_ENCHANTMENT = "minecraft:enchantment";
+    /** Canonical registry ID for {@link Registries#STRUCTURE} in {@code MTAG_FLAG_CUSTOM}. */
+    static final String MTAG_REG_STRUCTURE = "minecraft:worldgen/structure";
+
+    /**
+     * Returns {@code true} when {@code reg} has bound tags and contains at least one tag.
+     * Returns {@code false} when {@code reg} is {@code null}, empty, or still unbound before
+     * {@code PendingTags.apply()} (where {@code MappedRegistry.getTags()} throws
+     * {@link IllegalStateException}).
+     */
+    static boolean hasBoundTags(Registry<?> reg) {
+        if (reg == null) {
+            return false;
+        }
+        try (java.util.stream.Stream<? extends HolderSet.Named<?>> stream = reg.getTags()) {
+            return stream.findAny().isPresent();
+        } catch (IllegalStateException unbound) {
+            return false;
+        }
+    }
+
+    /**
+     * Collects bound tags of {@code reg} as {@code tagHash -> memberHashes}, recording names under
+     * bare {@code tagHash}. Returns {@code null} if {@code reg}'s tags are not yet bound.
+     */
     static <T> Map<Long, long[]> collectRegistryTags(Registry<T> reg, Map<Long, String> namesOut) {
+        return collectRegistryTags(reg, namesOut, 0L);
+    }
+
+    /**
+     * Collects bound tags of {@code reg} as {@code tagHash -> memberHashes}. When
+     * {@code namesOut} is non-null, records each {@code "ns:path"} tag name under {@code tagHash}
+     * (when {@code customRegistryHash == 0L}) or
+     * {@link HostCoreRuntime#mtagCustomTagKey(long, long)} (when {@code customRegistryHash != 0L}).
+     *
+     * <p>Returns an empty map when {@code reg} is {@code null} or bound with zero tags, and returns
+     * {@code null} (without modifying {@code namesOut}) when {@code reg}'s tags are not yet bound
+     * before {@code PendingTags.apply()} so callers can defer publishing and retry later.
+     */
+    static <T> Map<Long, long[]> collectRegistryTags(
+        Registry<T> reg,
+        Map<Long, String> namesOut,
+        long customRegistryHash
+    ) {
         Map<Long, long[]> out = new HashMap<>();
         if (reg == null) {
             return out;
         }
-        reg.getTags().forEach((HolderSet.Named<T> named) -> {
-            String tagStr = named.key().location().toString();
-            long tagHash = Xxh64.hash(tagStr);
-            if (namesOut != null && tagHash != 0L) {
-                namesOut.putIfAbsent(Long.valueOf(tagHash), tagStr);
-            }
-            int sz = named.size();
-            long[] members = new long[sz];
-            int n = 0;
-            for (int i = 0; i < sz; i++) {
-                Holder<T> h = named.get(i);
-                Optional<ResourceKey<T>> rk = h.unwrapKey();
-                if (rk.isPresent()) {
-                    members[n++] = Xxh64.hash(rk.get().identifier().toString());
-                } else {
-                    Identifier key = reg.getKey(h.value());
-                    if (key != null) {
-                        members[n++] = Xxh64.hash(key.toString());
+        Map<Long, String> stagedNames = namesOut != null ? new HashMap<>() : null;
+        try (java.util.stream.Stream<HolderSet.Named<T>> stream = reg.getTags()) {
+            java.util.Iterator<HolderSet.Named<T>> it = stream.iterator();
+            while (it.hasNext()) {
+                HolderSet.Named<T> named = it.next();
+                if (named == null || !named.isBound()) {
+                    continue;
+                }
+                String tagStr = named.key().location().toString();
+                long tagHash = Xxh64.hash(tagStr);
+                if (tagHash == 0L) {
+                    continue;
+                }
+                int sz = named.size();
+                long[] members = new long[sz];
+                int n = 0;
+                for (int i = 0; i < sz; i++) {
+                    Holder<T> h = named.get(i);
+                    Optional<ResourceKey<T>> rk = h.unwrapKey();
+                    if (rk.isPresent()) {
+                        members[n++] = Xxh64.hash(rk.get().identifier().toString());
+                    } else if (h.isBound()) {
+                        Identifier key = reg.getKey(h.value());
+                        if (key != null) {
+                            members[n++] = Xxh64.hash(key.toString());
+                        }
                     }
                 }
+                if (n < members.length) {
+                    members = java.util.Arrays.copyOf(members, n);
+                }
+                out.put(Long.valueOf(tagHash), members);
+                if (stagedNames != null) {
+                    long nameKey = customRegistryHash != 0L
+                        ? HostCoreRuntime.mtagCustomTagKey(customRegistryHash, tagHash)
+                        : tagHash;
+                    stagedNames.putIfAbsent(Long.valueOf(nameKey), tagStr);
+                }
             }
-            if (n < members.length) {
-                members = java.util.Arrays.copyOf(members, n);
+        } catch (IllegalStateException unbound) {
+            // MappedRegistry throws "Tags not bound" before PendingTags.apply() / bindTags().
+            return null;
+        }
+        if (namesOut != null && stagedNames != null) {
+            for (Map.Entry<Long, String> e : stagedNames.entrySet()) {
+                namesOut.putIfAbsent(e.getKey(), e.getValue());
             }
-            out.put(Long.valueOf(tagHash), members);
-        });
+        }
         return out;
+    }
+
+    /**
+     * Collects dynamic {@code MTAG_FLAG_CUSTOM} registries ({@link Registries#ENCHANTMENT} and
+     * {@link Registries#STRUCTURE}) present in {@code access}. Absent registries (such as
+     * {@code Registries.STRUCTURE} on a remote client, which is not in
+     * {@code RegistryDataLoader.SYNCHRONIZED_REGISTRIES}) are skipped cleanly. Returns {@code null}
+     * if a present registry has unbound tags so the caller defers publishing and retries.
+     */
+    static Map<Long, Map<Long, long[]>> collectCustomRegistryTags(
+        RegistryAccess access,
+        Map<Long, String> tagNames
+    ) {
+        Map<Long, Map<Long, long[]>> custom = new HashMap<>();
+        if (access == null) {
+            return custom;
+        }
+        Registry<?> enchReg = access.lookup(Registries.ENCHANTMENT).orElse(null);
+        if (enchReg != null) {
+            Map<Long, long[]> enchantments = collectRegistryTags(enchReg, null);
+            if (enchantments == null) {
+                return null;
+            }
+            if (!enchantments.isEmpty()) {
+                custom.put(Long.valueOf(Xxh64.hash(MTAG_REG_ENCHANTMENT)), enchantments);
+            }
+        }
+        Registry<?> structReg = access.lookup(Registries.STRUCTURE).orElse(null);
+        if (structReg != null) {
+            long structRegHash = Xxh64.hash(MTAG_REG_STRUCTURE);
+            Map<Long, long[]> structures = collectRegistryTags(structReg, tagNames, structRegHash);
+            if (structures == null) {
+                return null;
+            }
+            if (!structures.isEmpty()) {
+                custom.put(Long.valueOf(structRegHash), structures);
+            }
+        }
+        return custom;
     }
 
     // -----------------------------------------------------------------------

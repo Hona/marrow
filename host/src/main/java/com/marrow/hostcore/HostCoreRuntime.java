@@ -18232,6 +18232,17 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Empties {@value #CFG_VANILLA_TAGS_MTAG_HEX} when a local server stops or a remote client
+     * disconnects, so dynamic-registry tags (such as biomes and structures) from the previous world
+     * do not linger or leak into the next session.
+     */
+    public void clearVanillaTagsMtag() {
+        if (!shutdownDone && backend.isBound()) {
+            setConfig(0L, CFG_VANILLA_TAGS_MTAG_HEX, "");
+        }
+    }
+
+    /**
      * Publishes a {@code VCAT} v1 vanilla registry catalog to {@value #CFG_VANILLA_CATALOG_VCAT_HEX},
      * deduplicating identical payloads across client and integrated-server startup.
      */
