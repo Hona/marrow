@@ -303,6 +303,7 @@ public final class HostCoreIntegrationTest {
         }
         check(!hasDiagCode(hostOnlyRt.diagnostics(), "IGNORED_PROPERTY"), "known host-only props stay quiet");
         check(!hoErr.toString(StandardCharsets.UTF_8).contains("[Marrow] WARN:"), "no stderr warn for known host-only props");
+        check("warn".equals(hostOnlyBackend.configs.get("log.level")), "marrow.log.level forwarded to backend");
         hostOnlyRt.shutdown();
 
         // marrow.cache.max_mb and marrow.cache.mod.<id>.max_mb forward cleanly; invalid/unknown cache.* stay blocked.

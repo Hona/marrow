@@ -5342,12 +5342,12 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 35, "expected 35 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 69,
-            "expected 69 base client target classes when agent=false");
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 70,
-            "expected 70 client target classes when agent=true, headless=false");
-        check(clientTargets.size() == 71, "expected 71 client target classes, got " + clientTargets.size());
+        check(serverTargets.size() == 36, "expected 36 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 70,
+            "expected 70 base client target classes when agent=false");
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 71,
+            "expected 71 client target classes when agent=true, headless=false");
+        check(clientTargets.size() == 72, "expected 72 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
@@ -5357,6 +5357,7 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, false), "client targets FogRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOG_RENDERER, true), "dedicated server skips FogRenderer");
         for (String cls : List.of(
+            Mc264Hooks.CLS_BOOTSTRAP,
             Mc264Hooks.CLS_ENTITY,
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
@@ -5939,6 +5940,29 @@ public final class Mc264HooksTest {
                         check(srvPatched != null
                             && methodInvokes(srvPatched, "<init>", cmDesc).contains(Mc264Hooks.WORLD_QUERY + ".onChunkMapInit"),
                             "dedicated server patches 26.4.1 ChunkMap.<init> with onChunkMapInit");
+                    } else if (Mc264Hooks.CLS_BOOTSTRAP.equals(internal)) {
+                        List<String> bsOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                            if ("wrapStreams".equals(mm.methodName().stringValue())
+                                && "()V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        bsOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int lastSetOut = bsOrder.lastIndexOf("java/lang/System.setOut");
+                        int lastSetErr = bsOrder.lastIndexOf("java/lang/System.setErr");
+                        int hookIdx = bsOrder.lastIndexOf(Mc264Hooks.ADAPTER + ".onBootstrapStreamsWrapped");
+                        check(lastSetOut >= 0 && lastSetErr >= 0 && hookIdx > lastSetOut && hookIdx > lastSetErr,
+                            "patched 26.4.1 Bootstrap.wrapStreams calls onBootstrapStreamsWrapped after setErr/setOut");
+                        byte[] srvPatched = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvPatched != null
+                            && methodInvokes(srvPatched, "wrapStreams", "()V")
+                                .contains(Mc264Hooks.ADAPTER + ".onBootstrapStreamsWrapped"),
+                            "dedicated server patches 26.4.1 Bootstrap.wrapStreams with onBootstrapStreamsWrapped");
                     } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
                         check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
                                 .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),

@@ -34,6 +34,7 @@ public final class Mc264Hooks {
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
     public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
 
+    public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
@@ -194,6 +195,10 @@ public final class Mc264Hooks {
     }
 
     private static final Map<String, List<Hook>> COMMON_HOOKS = Map.ofEntries(
+        Map.entry(CLS_BOOTSTRAP, List.of(
+            Hook.tail("wrapStreams", "()V",
+                ADAPTER, "onBootstrapStreamsWrapped", "()V")
+        )),
         Map.entry(CLS_REGISTRY_BUILDER, List.of(
             Hook.beforeInvoke(
                 "bootStrap", "()V",

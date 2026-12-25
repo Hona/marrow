@@ -128,6 +128,7 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.LoggedPrintStream;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.util.ProblemReporter;
@@ -716,6 +717,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     @Override
     public void install() {
+        if (System.out instanceof LoggedPrintStream && System.err instanceof LoggedPrintStream) {
+            runtime.flushPreBootstrapLogs();
+        } else {
+            runtime.beginPreBootstrapLogBuffering();
+        }
         runtime.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
             @Override
             public int resolveDefId(Object obj) {
@@ -924,6 +930,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (active == this) {
             active = null;
         }
+        runtime.flushPreBootstrapLogs();
         transientToMcId.clear();
         menuDataSlots.clear();
         lastMenuOpen = false;
@@ -5708,6 +5715,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (key != null && !registry.containsKey(key)) {
                 Registry.register(registry, key, newNoopEntityRendererProvider());
             }
+        }
+    }
+
+    /** Tail hook for {@code Bootstrap.wrapStreams()} flushing buffered pre-bootstrap logs into {@code latest.log}. */
+    public static void onBootstrapStreamsWrapped() {
+        Mc264Adapter ad = active;
+        if (ad != null) {
+            ad.runtime.flushPreBootstrapLogs();
         }
     }
 

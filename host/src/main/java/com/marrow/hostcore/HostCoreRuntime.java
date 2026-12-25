@@ -2369,6 +2369,13 @@ public final class HostCoreRuntime {
         publishBridgeAddresses();
         publishHostServiceCapsMask(computeHostServiceCapsMask(dedicatedServer, true));
         publishDevFlags();
+        if (!logLevelForwarded) {
+            String rawLogLevel = System.getProperty(HostDiagRing.PROP_LOG_LEVEL);
+            if (rawLogLevel != null
+                    && sendConfig(0L, CFG_LOG_LEVEL, HostDiagRing.canonicalLogLevelName(rawLogLevel))) {
+                logLevelForwarded = true;
+            }
+        }
 
         int rc = backend.init(hostFrame.address(), glLoaderAddr);
         if (rc != 0) {
@@ -2465,6 +2472,10 @@ public final class HostCoreRuntime {
         return true;
     }
 
+    /** Native config key receiving the normalized {@value HostDiagRing#PROP_LOG_LEVEL} setting. */
+    static final String CFG_LOG_LEVEL = "log.level";
+    private boolean logLevelForwarded;
+
     private static final Set<String> KNOWN_HOST_ONLY_PROPERTIES = Set.of(
         "marrow.abi.strict",
         "marrow.allow-source-mods",
@@ -2480,7 +2491,6 @@ public final class HostCoreRuntime {
         "marrow.home",
         LodBridgeCodec.PROP_MAX_VRAM_MB,
         LodBridgeCodec.PROP_UPLOAD_BUDGET_MB,
-        "marrow.log.level",
         "marrow.mc",
         "marrow.mcpt",
         "marrow.metal",
@@ -2499,7 +2509,7 @@ public final class HostCoreRuntime {
      * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.cache.max_mb},
      * {@code marrow.cache.mod.<id>.max_mb}, {@code marrow.agent},
      * {@code marrow.agent.port} as {@code agent_port}, {@code marrow.headless},
-     * {@code marrow.world_dir}) to {@code backend.setConfig}.
+     * {@code marrow.log.level}, {@code marrow.world_dir}) to {@code backend.setConfig}.
      *
      * @return number of configuration entries forwarded to the backend.
      */
@@ -2583,10 +2593,16 @@ public final class HostCoreRuntime {
                 }
                 configKey = "agent_port";
                 configVal = Integer.toString(validatedAgentPort);
+            } else if (HostDiagRing.PROP_LOG_LEVEL.equals(propName)) {
+                configKey = CFG_LOG_LEVEL;
+                configVal = HostDiagRing.canonicalLogLevelName(val);
             } else {
                 configKey = propName.substring("marrow.".length());
             }
             if (sendConfig(0L, configKey, configVal)) {
+                if (CFG_LOG_LEVEL.equals(configKey)) {
+                    this.logLevelForwarded = true;
+                }
                 sent++;
             }
         }
@@ -2620,6 +2636,7 @@ public final class HostCoreRuntime {
         if ("marrow.agent".equals(name)
             || "marrow.agent.port".equals(name)
             || "marrow.headless".equals(name)
+            || HostDiagRing.PROP_LOG_LEVEL.equals(name)
             || "marrow.world_dir".equals(name)
             || isCacheQuotaProperty(name)) {
             return true;
@@ -5243,14 +5260,18 @@ public final class HostCoreRuntime {
             uninstallFromBridge();
         }
         try {
-            backend.shutdown();
-        } catch (Throwable t) {
-            diagRing.error("BACKEND_SHUTDOWN_FAIL", "Backend shutdown threw: " + t);
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
+            try {
+                backend.shutdown();
+            } catch (Throwable t) {
+                diagRing.error("BACKEND_SHUTDOWN_FAIL", "Backend shutdown threw: " + t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
             }
+            drainNativeDiag();
+        } finally {
+            diagRing.flushPreBootstrapLogs();
         }
-        drainNativeDiag();
     }
 
     /** Dispatches one hook bit directly if the runtime is initialized. */
@@ -6858,7 +6879,7 @@ public final class HostCoreRuntime {
      * {@code Bootstrap.wrapStreams()} {@code LoggedPrintStream} writes it to {@code logs/latest.log}
      * and console output without occupying or evicting {@link #diagnostics()} slots.
      */
-    private static void emitModLog(HostDiagRing.Severity sev, String payload) {
+    private void emitModLog(HostDiagRing.Severity sev, String payload) {
         if (sev.level() < HostDiagRing.configuredLogLevel()) {
             return;
         }
@@ -6869,10 +6890,20 @@ public final class HostCoreRuntime {
         if (body.isEmpty()) {
             return;
         }
-        java.io.PrintStream target = sev == HostDiagRing.Severity.INFO ? System.out : System.err;
-        if (target != null) {
-            target.println("[Marrow/" + modId + " " + sev.name() + "] " + body);
-        }
+        diagRing.emitLogLine(sev != HostDiagRing.Severity.INFO, "[Marrow/" + modId + " " + sev.name() + "] " + body);
+    }
+
+    /**
+     * Buffers {@code MOD_LOG} and echoed host {@code WARN} lines until Minecraft's
+     * {@code Bootstrap.wrapStreams()} finishes or {@link #flushPreBootstrapLogs()} / {@link #shutdown()} runs.
+     */
+    public void beginPreBootstrapLogBuffering() {
+        diagRing.beginPreBootstrapLogBuffering();
+    }
+
+    /** Flushes any buffered pre-bootstrap log lines to the current {@code System.out}/{@code System.err}. */
+    public void flushPreBootstrapLogs() {
+        diagRing.flushPreBootstrapLogs();
     }
 
     private void recordShaderZipError(int modSlot, String message) {
@@ -6948,6 +6979,7 @@ public final class HostCoreRuntime {
 
     /** Drains structured diagnostic records emitted by native code into {@link #diagnostics()}. */
     public int drainNativeDiag() {
+        diagRing.flushPreBootstrapLogsIfStreamsWrapped();
         synchronized (diagDrainLock) {
             int count = 0;
             while (count < MAX_DRAIN_PER_CALL) {

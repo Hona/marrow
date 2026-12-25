@@ -500,6 +500,10 @@ pub const MOD_LOG_MAX_ID_BYTES: u64 = 64u64
 pub const MOD_LOG_MAX_MSG_BYTES: u64 = 1024u64
 /// Free-space headroom reserved in `HF_DIAG_RING_ADDR` for non-`MOD_LOG` diagnostics (capped at `cap / 2`).
 pub const MOD_LOG_RING_RESERVE_BYTES: u64 = 4096u64
+/// Config key forwarded by the host from `-Dmarrow.log.level` (`info|warn|error|off`).
+pub const CFG_LOG_LEVEL: str = "log.level"
+/// Numeric `mod_log_min_level` threshold disabling all `MOD_LOG` forwarding (`off`).
+pub const MOD_LOG_LEVEL_OFF: u8 = 3u8
 
 /// Per-mod rate-limit window for forwarding `marrow.Core.log` lines to `HF_DIAG_RING_ADDR`.
 pub struct ModLogRateEntry {
@@ -1377,6 +1381,8 @@ pub struct RuntimeCore {
     pub mod_log_rates: Vec<ModLogRateEntry>
     /// `true` when at least one `mod_log_rates` entry has a non-zero `suppressed` count awaiting rollover.
     pub mod_log_has_suppressed: bool
+    /// Minimum severity forwarded as `MOD_LOG` (`0=info`, `1=warn`, `2=error`, `3=off`).
+    pub mod_log_min_level: u8
     /// Monotonic pack-swap epoch incremented across runtime pack rebuilds and live appends.
     pub pack_epoch: u64
     /// Currently open built-in `MarrowScreen` ID (`0`, `SCREEN_WORKBENCH`, or `SCREEN_TIMELINE`).
@@ -2576,6 +2582,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         shader_zip_last_err_msg: "",
         mod_log_rates: Vec.new<ModLogRateEntry>(),
         mod_log_has_suppressed: false,
+        mod_log_min_level: DIAG_SEV_INFO,
         pack_epoch: 0u64,
         builtin_screen: 0u16,
         pending_builtin_screen: 0u16,
