@@ -348,7 +348,7 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-17-service capability-split, side-scoped mod SDK v3 (627 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+17-service capability-split, side-scoped mod SDK v3 (628 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, and typed open-screen mouse events (\`screen_mouse_event\`).
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
@@ -362,7 +362,7 @@ function buildLlmsTxt(): string {
 11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
 12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks, local view turning, death/sleeping screen button presses, vanilla sign/book editor text input, and keybind rebind/reset/save (\`keybind_set\`, \`keybind_reset\`, \`keybind_reset_all\`, \`keybind_save\`).
 13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, merchant trade selection, anvil item renaming, quick-craft drag cancel, same-event continuation, and bundle item selection.
-14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and Voice/Speech sliders.
+14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and each stream's selected category slider (Voice/Speech by default).
 15. \`marrow.Mic\` (client-only): 48 kHz mono i16 PCM microphone capture with per-mod holds and independent read cursors.
 16. \`marrow.Files\` (client-only): stateless read-only listing and reading of player-edited files under \`<gameDir>/config/<mod_id>/\` (1 MiB file cap, 1,024-entry cap, no symlinks or junctions).
 17. \`marrow.Cache\`: async, rebuildable, CRC-32-checked 256-shard \`MCH1\` per-world disk cache under \`<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/\` (4 MiB entry cap, 1 GiB per mod/world and 4 GiB total defaults, 2 GiB free-disk floor, no symlinks or junctions).

@@ -128,6 +128,7 @@ public final class Mc264HostSpineTest {
     public static void main(String[] args) throws Exception {
         TerrainMaterialPureChecks.runAll();
         TerrainSubdivPureChecks.runAll();
+        AudioCategoryPureChecks.runAll();
         if (!hasRuntimeResources(REQUIRED_NET_RESOURCES)) {
             System.out.println(
                 "[Mc264HostSpineTest] SKIPPED runtime checks (" + passed + " pure checks passed): compile-only MARROW_MC264_CP (set MARROW_MC264_RUNTIME_CP for netty-codec/logging)"
@@ -3325,6 +3326,81 @@ public final class Mc264HostSpineTest {
                 new org.joml.Vector3f(x2, y2, z2),
                 new org.joml.Vector3f(x3, y3, z3),
                 0L, 0L, 0L, 0L, net.minecraft.core.Direction.UP, info);
+        }
+    }
+
+    /** Pure checks verifying {@link MarrowOpenAlAudio} category mapping and lifecycle on real 26.4.1 {@code SoundSource}. */
+    private static final class AudioCategoryPureChecks {
+        private AudioCategoryPureChecks() {}
+
+        static void runAll() {
+            net.minecraft.sounds.SoundSource[] expected = {
+                net.minecraft.sounds.SoundSource.VOICE,
+                net.minecraft.sounds.SoundSource.MUSIC,
+                net.minecraft.sounds.SoundSource.RECORDS,
+                net.minecraft.sounds.SoundSource.WEATHER,
+                net.minecraft.sounds.SoundSource.BLOCKS,
+                net.minecraft.sounds.SoundSource.HOSTILE,
+                net.minecraft.sounds.SoundSource.NEUTRAL,
+                net.minecraft.sounds.SoundSource.PLAYERS,
+                net.minecraft.sounds.SoundSource.AMBIENT,
+                net.minecraft.sounds.SoundSource.UI,
+            };
+            check(expected.length == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_COUNT,
+                "AUDIO_CAT_COUNT matches 10 non-MASTER SoundSource entries");
+            check(net.minecraft.sounds.SoundSource.values().length == expected.length + 1,
+                "26.4.1 SoundSource has MASTER plus 10 categories");
+            Set<net.minecraft.sounds.SoundSource> seen = new LinkedHashSet<>();
+            for (int i = 0; i < expected.length; i++) {
+                net.minecraft.sounds.SoundSource got = MarrowOpenAlAudio.soundSourceForCategory(i);
+                check(got == expected[i], "category " + i + " maps to " + expected[i]);
+                check(got != net.minecraft.sounds.SoundSource.MASTER, "category " + i + " is not MASTER");
+                check(seen.add(got), "category " + i + " is distinct");
+            }
+            check(MarrowOpenAlAudio.soundSourceForCategory(-1) == null, "category -1 is null");
+            check(MarrowOpenAlAudio.soundSourceForCategory(10) == null, "category 10 is null");
+            check(MarrowOpenAlAudio.soundSourceForCategory(255) == null, "category 255 is null");
+
+            // Stream open defaults to VOICE, tracks used-category mask, and resets to VOICE on close/reuse.
+            MarrowOpenAlAudio audio = new MarrowOpenAlAudio(null);
+            check(audio.usedCategoryMask() == 0, "no open streams -> empty category mask");
+            audio.handleStreamOpen(1, false, null);
+            audio.handleStreamOpen(2, false, null);
+            check(audio.streamCategory(1) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE,
+                "stream 1 defaults to VOICE");
+            check(audio.usedCategoryMask() == (1 << com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE),
+                "only VOICE bit set");
+
+            byte[] raw = new byte[16];
+            com.marrow.hostcore.AudioBridgeCodec.putLe32(raw, 0, com.marrow.hostcore.AudioBridgeCodec.MAU1_MAGIC);
+            com.marrow.hostcore.AudioBridgeCodec.putLe32(raw, 4, com.marrow.hostcore.AudioBridgeCodec.MAU1_OP_STREAM_CATEGORY);
+            com.marrow.hostcore.AudioBridgeCodec.putLe32(raw, 8, 1);
+            com.marrow.hostcore.AudioBridgeCodec.putLe32(raw, 12, com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_AMBIENT);
+            com.marrow.hostcore.AudioBridgeCodec.Command setAmbient =
+                com.marrow.hostcore.AudioBridgeCodec.decodeCommand(raw, 16);
+            check(setAmbient != null, "decoded AMBIENT command");
+            audio.handleStreamCategory(setAmbient, false, null);
+            check(audio.streamCategory(1) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_AMBIENT,
+                "stream 1 switched to AMBIENT");
+            check(audio.streamCategory(2) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE,
+                "stream 2 stayed VOICE");
+            int wantMask = (1 << com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE)
+                | (1 << com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_AMBIENT);
+            check(audio.usedCategoryMask() == wantMask, "used mask has VOICE and AMBIENT only");
+
+            // Unknown stream is ignored.
+            com.marrow.hostcore.AudioBridgeCodec.putLe32(raw, 8, 999);
+            audio.handleStreamCategory(com.marrow.hostcore.AudioBridgeCodec.decodeCommand(raw, 16), false, null);
+            check(audio.streamCategory(999) == -1, "unknown stream ignored");
+
+            // Close and reuse stream ID 1 resets category to VOICE.
+            audio.handleStreamClose(1, false);
+            check(audio.streamCategory(1) == -1, "closed stream removed");
+            check(audio.usedCategoryMask() == (1 << com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE),
+                "AMBIENT bit cleared on close");
+            audio.handleStreamOpen(1, false, null);
+            check(audio.streamCategory(1) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE,
+                "reused stream ID resets to VOICE");
         }
     }
 }

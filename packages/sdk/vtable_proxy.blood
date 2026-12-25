@@ -10278,6 +10278,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 gain: 1.0f32
                 relative: true
                 spread: 0.0f32
+                category: AUDIO_CAT_VOICE
                 queued: Vec.new<i16>()
             })
             id
@@ -10355,7 +10356,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             let _ = try { st.audio.streams.swap_remove(idx)? } catch { NotFound { .. } => SimAudioStream {
                 id: 0u32, owner_slot: 0u32, pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
-                gain: 0.0f32, relative: true, spread: 0.0f32, queued: Vec.new<i16>(),
+                gain: 0.0f32, relative: true, spread: 0.0f32, category: AUDIO_CAT_VOICE, queued: Vec.new<i16>(),
             } }
         })
     }
@@ -10374,6 +10375,25 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             let clamped: f32 = if degrees <= 0.0f32 { 0.0f32 } else if degrees > AUDIO_MAX_SPREAD { AUDIO_MAX_SPREAD } else { degrees }
             st.audio.streams[idx].spread = clamped
+            true
+        })
+    }
+    fn stream_category(stream: u32, category: u8) -> bool {
+        if stream == 0u32 || category >= AUDIO_CAT_COUNT {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_AUDIO) == 0u64 {
+                return false
+            }
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let .Some(idx) = sim_audio_find_stream(st.audio, stream) else {
+                return false
+            }
+            if st.audio.streams[idx].owner_slot != owner {
+                return false
+            }
+            st.audio.streams[idx].category = category
             true
         })
     }
@@ -11062,6 +11082,16 @@ pub fn sim_audio_stream_spread(s: std.sync.Shared<std.sync.Mutex<SimState>>, str
     })
 }
 
+/// Returns the `AUDIO_CAT_*` volume category of simulated stream `stream`, or `.None` if not open.
+pub fn sim_audio_stream_category(s: std.sync.Shared<std.sync.Mutex<SimState>>, stream: u32) -> Option<u8> {
+    std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
+        let .Some(idx) = sim_audio_find_stream(st.audio, stream) else {
+            return .None
+        }
+        .Some(st.audio.streams[idx].category)
+    })
+}
+
 /// Simulates playback consuming up to `samples` samples from the front of `stream`, returning
 /// the number of samples drained.
 pub fn sim_audio_drain_stream(
@@ -11153,7 +11183,7 @@ pub fn sim_audio_close_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_sl
             if st.audio.streams[i].owner_slot == mod_slot {
                 let _ = try { st.audio.streams.swap_remove(i)? } catch { NotFound { .. } => SimAudioStream {
                     id: 0u32, owner_slot: 0u32, pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
-                    gain: 0.0f32, relative: true, spread: 0.0f32, queued: Vec.new<i16>(),
+                    gain: 0.0f32, relative: true, spread: 0.0f32, category: AUDIO_CAT_VOICE, queued: Vec.new<i16>(),
                 } }
             } else {
                 i += 1u64

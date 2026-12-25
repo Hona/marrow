@@ -460,6 +460,7 @@ test "audio_tick_config_allowlist_and_zero_tax" {
     // Allowlist checks.
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_OPEN)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_WRITE)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_AUDIO, marrow.OP_AUDIO_STREAM_CATEGORY)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_MIC, marrow.OP_MIC_READ)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_SEND_SERVER)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_NET, marrow.OP_NET_RECV)
