@@ -1815,7 +1815,8 @@ public final class Mc264Hooks {
             }
         }
         if (!matched) {
-            return null;
+            throw new IllegalArgumentException(
+                "Required hook did not match " + CLS_PACK_REPOSITORY + ".<init>" + initDesc);
         }
         java.lang.constant.ClassDesc cdBridge = java.lang.constant.ClassDesc.ofInternalName(bridgeOwner);
         java.lang.constant.MethodTypeDesc mtdWrap = java.lang.constant.MethodTypeDesc.ofDescriptor(wrapDesc);
