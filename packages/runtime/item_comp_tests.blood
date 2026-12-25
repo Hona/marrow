@@ -198,6 +198,35 @@ test "item_comp_bridge_mcd1_drain_redaction_ctl_and_vtable_denial" {
         assert (ev.flags & marrow.EV_FLAG_ITEM_FINISH_USE) != 0u32
         assert ev.meta_id == 1234u32
         assert ev.face == 255u8
+
+        // HOOK_ITEM_ACTION decodes EV_FLAG_ITEM_CRAFTED item_hash, actor, meta_id, player pos, and count.
+        let cframe: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+        let cfv = cframe.view_of_mut()
+        let torch_h: u64 = std.hash.xxh64("minecraft:torch", 0u64)
+        wire.put_i32_le(mut cfv, wire.HF_DIMENSION_ID, -1i32)
+        wire.put_i32_le(mut cfv, wire.HF_PLAYER_BLOCK_POS, 12i32)
+        wire.put_i32_le(mut cfv, wire.HF_PLAYER_BLOCK_POS + 4u64, 65i32)
+        wire.put_i32_le(mut cfv, wire.HF_PLAYER_BLOCK_POS + 8u64, -8i32)
+        wire.put_u32_le(mut cfv, wire.HF_INTERACT_FLAGS, marrow.EV_FLAG_ITEM_CRAFTED | marrow.EV_FLAG_CREATIVE)
+        wire.put_i32_le(mut cfv, wire.HF_CLICKED_FACE, -1i32)
+        wire.put_u32_le(mut cfv, wire.HF_TARGET_BLOCK_ID, 16u32)
+        wire.put_u64_le(mut cfv, wire.HF_COMBAT_LOOT_ACTOR, 77u64)
+        wire.put_u64_le(mut cfv, wire.HF_COMBAT_LOOT_HASH, torch_h)
+        wire.put_u64_le(mut cfv, wire.HF_COMBAT_LOOT_TARGET, 0u64)
+        wire.put_u64_le(mut cfv, wire.HF_COMBAT_LOOT_POS64, 0u64)
+        wire.put_u64_le(mut cfv, wire.HF_HELD_STACK, torch_h)
+        wire.put_u32_le(mut cfv, wire.HF_HELD_STACK + 8u64, 16u32)
+        wire.put_u32_le(mut cfv, wire.HF_HELD_STACK + 12u64, 42u32)
+        let cev: marrow.EventContext = rt_event_from_frame(cframe.view_of(), wire.HOOK_ITEM_ACTION, 5u64)
+        assert cev.hook_id == 35u16
+        assert cev.dim == -1i32 && cev.x == 12i32 && cev.y == 65i32 && cev.z == -8i32
+        assert cev.face == 255u8 && cev.hand == 0u8
+        assert cev.player_id == 77u32
+        assert cev.item_hash == torch_h && cev.block_hash == 0u64
+        assert cev.meta_id == 42u32
+        assert cev.block_state_id == 16u32
+        assert marrow.event_crafted_count(cev) == 16u32
+        assert !marrow.event_is_plain_item_use(cev)
     }
 }
 

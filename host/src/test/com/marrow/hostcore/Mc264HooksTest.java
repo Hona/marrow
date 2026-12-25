@@ -8916,20 +8916,208 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void testItemCraftedHooksSynthetic() throws Exception {
+        ClassFile cf = ClassFile.of();
+        ClassDesc cdItem = ClassDesc.ofInternalName(Mc264Hooks.CLS_ITEM);
+        ClassDesc cdStack = ClassDesc.ofInternalName(Mc264Hooks.CLS_ITEM_STACK);
+        ClassDesc cdPlayer = ClassDesc.ofInternalName("net/minecraft/world/entity/player/Player");
+        ClassDesc cdSlot = ClassDesc.ofInternalName("net/minecraft/world/inventory/Slot");
+        ClassDesc cdMenu = ClassDesc.ofInternalName(Mc264Hooks.CLS_CRAFTING_MENU);
+        ClassDesc cdWorldOps = ClassDesc.ofInternalName(Mc264Hooks.WORLD_OPS);
+        ClassDesc cdConsumer = ClassDesc.ofInternalName("java/util/function/Consumer");
+
+        MethodTypeDesc mtdItemCrafted = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/player/Player;)V");
+        MethodTypeDesc mtdStackCrafted = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/player/Player;I)V");
+        MethodTypeDesc mtdHookCrafted = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/item/Item;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/player/Player;I)V");
+        MethodTypeDesc mtdQuickCraft = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)V");
+        MethodTypeDesc mtdHookQuickCraft = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/inventory/Slot;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)V");
+        MethodTypeDesc mtdQuickMove = MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;");
+
+        byte[] playerBytes = cf.build(cdPlayer, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_();
+            });
+        });
+        byte[] itemBytes = cf.build(cdItem, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("directCalls", ConstantDescs.CD_int, ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_();
+            });
+            cb.withMethodBody("onCraftedBy", mtdItemCrafted, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).dup().getfield(cdItem, "directCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdItem, "directCalls", ConstantDescs.CD_int).return_();
+            });
+        });
+        byte[] stackRaw = cf.build(cdStack, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            cb.withField("item", cdItem, ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(ConstantDescs.CD_void, cdItem), ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void)
+                    .aload(0).aload(1).putfield(cdStack, "item", cdItem).return_();
+            });
+            cb.withMethodBody("getItem", MethodTypeDesc.of(cdItem), ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).getfield(cdStack, "item", cdItem).areturn();
+            });
+            cb.withMethodBody("getUseDuration",
+                MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/entity/LivingEntity;)I"),
+                ClassFile.ACC_PUBLIC, code -> code.iconst_0().ireturn());
+            cb.withMethodBody("processDurabilityChange",
+                MethodTypeDesc.ofDescriptor("(ILnet/minecraft/server/level/ServerLevel;Lnet/minecraft/server/level/ServerPlayer;)I"),
+                ClassFile.ACC_PUBLIC, code -> code.iload(1).ireturn());
+            cb.withMethodBody("applyDamage",
+                MethodTypeDesc.ofDescriptor("(ILnet/minecraft/server/level/ServerPlayer;Ljava/util/function/Consumer;)V"),
+                ClassFile.ACC_PUBLIC, code -> {
+                    code.aload(0).astore(4).aload(3).aload(4)
+                        .invokeinterface(cdConsumer, "accept", MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)V"))
+                        .return_();
+                });
+            cb.withMethodBody("onCraftedBy", mtdStackCrafted, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokevirtual(cdStack, "getItem", MethodTypeDesc.of(cdItem))
+                    .aload(0).aload(1).invokevirtual(cdItem, "onCraftedBy", mtdItemCrafted).return_();
+            });
+        });
+        byte[] slotBytes = cf.build(cdSlot, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("directCalls", ConstantDescs.CD_int, ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_();
+            });
+            cb.withMethodBody("onQuickCraft", mtdQuickCraft, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).dup().getfield(cdSlot, "directCalls", ConstantDescs.CD_int)
+                    .iconst_1().iadd().putfield(cdSlot, "directCalls", ConstantDescs.CD_int).return_();
+            });
+        });
+        byte[] menuRaw = cf.build(cdMenu, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withField("slot", cdSlot, ClassFile.ACC_PUBLIC);
+            cb.withField("remaining", cdStack, ClassFile.ACC_PUBLIC);
+            cb.withField("original", cdStack, ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_();
+            });
+            cb.withMethodBody("quickMoveStack", mtdQuickMove, ClassFile.ACC_PUBLIC, code -> {
+                code.aload(0).getfield(cdMenu, "slot", cdSlot)
+                    .aload(0).getfield(cdMenu, "remaining", cdStack)
+                    .aload(0).getfield(cdMenu, "original", cdStack)
+                    .invokevirtual(cdSlot, "onQuickCraft", mtdQuickCraft)
+                    .aload(0).getfield(cdMenu, "original", cdStack)
+                    .areturn();
+            });
+        });
+        byte[] worldOpsStub = cf.build(cdWorldOps, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+            int ps = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+            cb.withField("calls", ConstantDescs.CD_int, ps);
+            cb.withField("lastItem", ConstantDescs.CD_Object, ps);
+            cb.withField("lastStack", ConstantDescs.CD_Object, ps);
+            cb.withField("lastPlayer", ConstantDescs.CD_Object, ps);
+            cb.withField("lastAmount", ConstantDescs.CD_int, ps);
+            cb.withField("qcCalls", ConstantDescs.CD_int, ps);
+            cb.withField("lastSlot", ConstantDescs.CD_Object, ps);
+            cb.withField("lastRemaining", ConstantDescs.CD_Object, ps);
+            cb.withField("lastOriginal", ConstantDescs.CD_Object, ps);
+            cb.withMethodBody("onItemStackCraftedBy", mtdHookCrafted, ps, code -> {
+                code.getstatic(cdWorldOps, "calls", ConstantDescs.CD_int).iconst_1().iadd()
+                    .putstatic(cdWorldOps, "calls", ConstantDescs.CD_int)
+                    .aload(0).putstatic(cdWorldOps, "lastItem", ConstantDescs.CD_Object)
+                    .aload(1).putstatic(cdWorldOps, "lastStack", ConstantDescs.CD_Object)
+                    .aload(2).putstatic(cdWorldOps, "lastPlayer", ConstantDescs.CD_Object)
+                    .iload(3).putstatic(cdWorldOps, "lastAmount", ConstantDescs.CD_int)
+                    .return_();
+            });
+            cb.withMethodBody("onCraftingMenuQuickCraft", mtdHookQuickCraft, ps, code -> {
+                code.getstatic(cdWorldOps, "qcCalls", ConstantDescs.CD_int).iconst_1().iadd()
+                    .putstatic(cdWorldOps, "qcCalls", ConstantDescs.CD_int)
+                    .aload(0).putstatic(cdWorldOps, "lastSlot", ConstantDescs.CD_Object)
+                    .aload(1).putstatic(cdWorldOps, "lastRemaining", ConstantDescs.CD_Object)
+                    .aload(2).putstatic(cdWorldOps, "lastOriginal", ConstantDescs.CD_Object)
+                    .return_();
+            });
+        });
+
+        ClassHierarchyResolver resolver = ClassHierarchyResolver.defaultResolver();
+        byte[] stackPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_ITEM_STACK, stackRaw, true, resolver);
+        byte[] menuPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_CRAFTING_MENU, menuRaw, true, resolver);
+        check(stackPatched != null, "synthetic ItemStack patched for onCraftedBy");
+        check(menuPatched != null, "synthetic CraftingMenu patched for quickMoveStack");
+        check(cf.verify(stackPatched).isEmpty(), "synthetic patched ItemStack verifies cleanly");
+        check(cf.verify(menuPatched).isEmpty(), "synthetic patched CraftingMenu verifies cleanly");
+
+        Map<String, byte[]> map = new HashMap<>();
+        for (String stub : new String[] {
+            "net/minecraft/world/entity/LivingEntity",
+            "net/minecraft/server/level/ServerLevel",
+            "net/minecraft/server/level/ServerPlayer"
+        }) {
+            map.put(stub.replace('/', '.'), cf.build(ClassDesc.ofInternalName(stub),
+                cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        }
+        map.put("net.minecraft.world.entity.player.Player", playerBytes);
+        map.put("net.minecraft.world.item.Item", itemBytes);
+        map.put("net.minecraft.world.item.ItemStack", stackPatched);
+        map.put("net.minecraft.world.inventory.Slot", slotBytes);
+        map.put("net.minecraft.world.inventory.CraftingMenu", menuPatched);
+        map.put("com.marrow.mc264.Mc264WorldOps", worldOpsStub);
+        ClassLoader cl = new ByteMapClassLoader(map, Mc264HooksTest.class.getClassLoader());
+
+        Class<?> cPlayer = cl.loadClass("net.minecraft.world.entity.player.Player");
+        Class<?> cItem = cl.loadClass("net.minecraft.world.item.Item");
+        Class<?> cStack = cl.loadClass("net.minecraft.world.item.ItemStack");
+        Class<?> cSlot = cl.loadClass("net.minecraft.world.inventory.Slot");
+        Class<?> cMenu = cl.loadClass("net.minecraft.world.inventory.CraftingMenu");
+        Class<?> cOps = cl.loadClass("com.marrow.mc264.Mc264WorldOps");
+
+        Object player = cPlayer.getDeclaredConstructor().newInstance();
+        Object item = cItem.getDeclaredConstructor().newInstance();
+        Object stack = cStack.getDeclaredConstructor(cItem).newInstance(item);
+        Object rem = cStack.getDeclaredConstructor(cItem).newInstance(item);
+        var mCraft = cStack.getMethod("onCraftedBy", cPlayer, int.class);
+        for (int amt : new int[] { 4, 16, 0 }) {
+            mCraft.invoke(stack, player, amt);
+            check(cOps.getField("lastItem").get(null) == item, "onItemStackCraftedBy receives item");
+            check(cOps.getField("lastStack").get(null) == stack, "onItemStackCraftedBy receives stack");
+            check(cOps.getField("lastPlayer").get(null) == player, "onItemStackCraftedBy receives player");
+            check(cOps.getField("lastAmount").getInt(null) == amt, "onItemStackCraftedBy receives amount " + amt);
+        }
+        check(cOps.getField("calls").getInt(null) == 3, "onItemStackCraftedBy invoked 3 times");
+        check(cItem.getField("directCalls").getInt(item) == 0, "Item.onCraftedBy replaced, not double-called");
+
+        Object slot = cSlot.getDeclaredConstructor().newInstance();
+        Object menu = cMenu.getDeclaredConstructor().newInstance();
+        cMenu.getField("slot").set(menu, slot);
+        cMenu.getField("remaining").set(menu, rem);
+        cMenu.getField("original").set(menu, stack);
+        Object ret = cMenu.getMethod("quickMoveStack", cPlayer, int.class).invoke(menu, player, 0);
+        check(ret == stack, "CraftingMenu.quickMoveStack returns original stack");
+        check(cOps.getField("qcCalls").getInt(null) == 1, "onCraftingMenuQuickCraft invoked once");
+        check(cOps.getField("lastSlot").get(null) == slot, "onCraftingMenuQuickCraft receives slot");
+        check(cOps.getField("lastRemaining").get(null) == rem, "onCraftingMenuQuickCraft receives remaining");
+        check(cOps.getField("lastOriginal").get(null) == stack, "onCraftingMenuQuickCraft receives original");
+        check(cSlot.getField("directCalls").getInt(slot) == 0, "Slot.onQuickCraft replaced, not double-called");
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 149, "expected 149 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 150, "expected 150 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 242,
-            "expected 242 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 243,
+            "expected 243 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 243,
-            "expected 243 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 244,
+            "expected 244 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 244, "expected 244 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 245, "expected 245 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9046,6 +9234,24 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, true).stream().noneMatch(h ->
             h.targetOwner().equals(Mc264Hooks.TOOLTIP_BRIDGE) || h.targetOwner().equals(Mc264Hooks.ITEM_TOOLTIPS)),
             "dedicated server ItemStack hooks omit client tooltip hooks");
+        for (boolean dedicated : new boolean[] { false, true }) {
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, dedicated, false, false).stream().anyMatch(h ->
+                h.methodName().equals("onCraftedBy")
+                    && h.methodDesc().equals("(Lnet/minecraft/world/entity/player/Player;I)V")
+                    && h.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                    && h.targetOwner().equals(Mc264Hooks.WORLD_OPS)
+                    && h.targetName().equals("onItemStackCraftedBy")),
+                "ItemStack.onCraftedBy redirects to onItemStackCraftedBy (dedicated=" + dedicated + ")");
+            check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CRAFTING_MENU, dedicated, false, false),
+                "targets CraftingMenu (dedicated=" + dedicated + ")");
+            check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CRAFTING_MENU, dedicated, false, false).stream().anyMatch(h ->
+                h.methodName().equals("quickMoveStack")
+                    && h.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                    && h.targetOwner().equals(Mc264Hooks.WORLD_OPS)
+                    && h.targetName().equals("onCraftingMenuQuickCraft")),
+                "CraftingMenu.quickMoveStack redirects to onCraftingMenuQuickCraft (dedicated=" + dedicated + ")");
+        }
+        testItemCraftedHooksSynthetic();
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ITEM_STACK, false, false, false).stream().anyMatch(h ->
             h.methodName().equals("addDetailsToTooltip")
                 && h.point() == ClassFileHooker.Point.AFTER_INVOKE
@@ -11509,6 +11715,27 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;")
                                 .contains(Mc264Hooks.TOOLTIP_BRIDGE + ".onGetTooltipLines"),
                             "server ItemStack omits client tooltip hook");
+                        for (byte[] bytes : new byte[][] { patched, srvStack }) {
+                            var craftInvs = methodInvokes(bytes, "onCraftedBy",
+                                "(Lnet/minecraft/world/entity/player/Player;I)V");
+                            check(craftInvs.contains(Mc264Hooks.WORLD_OPS + ".onItemStackCraftedBy"),
+                                "patched 26.4.1 ItemStack.onCraftedBy calls onItemStackCraftedBy");
+                            check(!craftInvs.contains(Mc264Hooks.CLS_ITEM + ".onCraftedBy"),
+                                "patched 26.4.1 ItemStack.onCraftedBy redirects Item.onCraftedBy");
+                        }
+                    } else if (Mc264Hooks.CLS_CRAFTING_MENU.equals(internal)) {
+                        String qmDesc = "(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;";
+                        byte[] srvMenu = Mc264Hooks.patchClass(internal, raw, true, resolver);
+                        check(srvMenu != null, "dedicated server patches 26.4.1 CraftingMenu");
+                        for (byte[] bytes : new byte[][] { patched, srvMenu }) {
+                            var qmInvs = methodInvokes(bytes, "quickMoveStack", qmDesc);
+                            check(qmInvs.contains(Mc264Hooks.WORLD_OPS + ".onCraftingMenuQuickCraft"),
+                                "patched 26.4.1 CraftingMenu.quickMoveStack calls onCraftingMenuQuickCraft");
+                            check(!qmInvs.contains("net/minecraft/world/inventory/Slot.onQuickCraft"),
+                                "patched 26.4.1 CraftingMenu.quickMoveStack redirects Slot.onQuickCraft");
+                            check(qmInvs.contains(Mc264Hooks.CLS_ITEM + ".onCraftedBy"),
+                                "patched 26.4.1 CraftingMenu.quickMoveStack keeps pre-move Item.onCraftedBy");
+                        }
                     }
                     List<String[]> containerSigs = CONTAINER_MIRROR_HOOKS.get(internal);
                     if (containerSigs != null) {

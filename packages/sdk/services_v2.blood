@@ -371,8 +371,13 @@ pub const EV_FLAG_ITEM_STACK_ON_ME: u32 = 1u32 << 11u32
 /// `EventContext.flags` bit 12: active `HOOK_ITEM_ACTION` fired when a player clicked a carried Marrow item or block item
 /// onto a container slot (`Item.overrideStackedOnOther`).
 pub const EV_FLAG_ITEM_STACK_ON_OTHER: u32 = 1u32 << 12u32
-/// `EventContext.flags` bit 13: `HOOK_ITEM_ACTION` fired from `Item.onCraftedBy` on a Marrow item (server-only).
-/// Call `WorldWrite.item_crafted_set_meta` during this callback to apply an interned component patch in place.
+/// `EventContext.flags` bit 13: `HOOK_ITEM_ACTION` fired when a player crafts an item (both vanilla
+/// and Marrow items, server-only, from `ItemStack.onCraftedBy` and Marrow `Item.onCraftedBy`).
+/// `block_state_id` (and `event_crafted_count(ev)`) holds the crafted output count, `item_hash` holds
+/// the output item ID hash, `meta_id` holds its interned component patch (`0` when bare), and
+/// `player_id` holds the crafting player's entity ID. Call `WorldWrite.item_crafted_set_meta` during
+/// this callback on a Marrow item to apply an interned component patch in place (returns `false` for
+/// vanilla items).
 pub const EV_FLAG_ITEM_CRAFTED: u32 = 1u32 << 13u32
 /// `EventContext.flags` bit 14: `HOOK_ITEM_ACTION` fired from `ItemStack.applyDamage` when a Marrow item
 /// breaks from durability loss (server-only; carries the pre-shrink copy's `meta_id`).
@@ -396,6 +401,19 @@ pub const EV_FLAG_ITEM_SUBEVENT_MASK: u32 =
 @budget(max_heap_allocs: 0)
 pub fn event_is_plain_item_use(ev: EventContext) -> bool {
     (ev.flags & EV_FLAG_ITEM_SUBEVENT_MASK) == 0u32
+}
+
+/// Returns the crafted output count stored in `ev.block_state_id` when `ev` is a
+/// `HOOK_ITEM_ACTION` (`hook_id` `35`, or `0` for synthetic `SimHost` contexts) with
+/// `EV_FLAG_ITEM_CRAFTED` set, or `0` otherwise. Rejects other hook IDs because bit 13 overlaps
+/// `EV_STATE_META_MASK` on block events.
+@budget(max_heap_allocs: 0)
+pub fn event_crafted_count(ev: EventContext) -> u32 {
+    if (ev.hook_id == 0u16 || ev.hook_id == 35u16) && (ev.flags & EV_FLAG_ITEM_CRAFTED) != 0u32 {
+        ev.block_state_id
+    } else {
+        0u32
+    }
 }
 
 /// Returns the target `ai.EntityId` when `ev` is an entity-interact `HOOK_ITEM_ACTION`
@@ -5217,8 +5235,9 @@ pub shareable service WorldWrite {
     /// and/or `Item.isEnabled` (`ITEM_RT_ENABLED`) on a Marrow-registered item. Pass `mask = 0` to reset.
     /// Automatically restored on server stop.
     fn item_set_runtime_props(item_hash: u64, mask: u8, use_duration_ticks: i32, enabled: bool) -> bool
-    /// Stages an interned `meta_id` component patch onto the freshly crafted `ItemStack` during
-    /// `HOOK_ITEM_ACTION` with `EV_FLAG_ITEM_CRAFTED`. Returns `false` outside that callback or if invalid.
+    /// Stages an interned `meta_id` component patch onto a freshly crafted Marrow `ItemStack` during
+    /// `HOOK_ITEM_ACTION` with `EV_FLAG_ITEM_CRAFTED`. Returns `false` for vanilla items, outside that
+    /// callback, or if invalid.
     fn item_crafted_set_meta(meta_id: u32) -> bool
     /// Reversibly overrides default `MAX_STACK_SIZE` (`ITEM_DEFAULT_MAX_STACK`, `1..=99`, rejected on
     /// damageable items when `> 1`) and/or `FOOD` (`ITEM_DEFAULT_FOOD`, where `saturation` is total

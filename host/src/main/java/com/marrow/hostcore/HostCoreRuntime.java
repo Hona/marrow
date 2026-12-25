@@ -2118,7 +2118,11 @@ public final class HostCoreRuntime {
     public static final int EV_FLAG_ITEM_STACK_ON_ME = 1 << 11;
     /** {@code EventContext.flags} bit 12 marking an {@code overrideStackedOnOther} {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ITEM_STACK_ON_OTHER = 1 << 12;
-    /** {@code EventContext.flags} bit 13 marking an {@code Item.onCraftedBy} {@link HostAbi#HOOK_ITEM_ACTION}. */
+    /**
+     * {@code EventContext.flags} bit 13 marking a server-side crafted-item {@link HostAbi#HOOK_ITEM_ACTION}
+     * (both vanilla and Marrow items, from {@code ItemStack.onCraftedBy} and Marrow {@code Item.onCraftedBy}).
+     * Crafted output count is staged in both {@code HF_HELD_STACK + 8} and {@code HF_TARGET_BLOCK_ID}.
+     */
     public static final int EV_FLAG_ITEM_CRAFTED = 1 << 13;
     /** {@code HOOK_ITEM_ACTION} sub-event fired from {@code ItemStack.applyDamage} when a Marrow item breaks (server-only). */
     public static final int EV_FLAG_ITEM_BROKEN = 1 << 14;
@@ -10846,9 +10850,11 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Dispatches a server-side item-use lifecycle event ({@link #EV_FLAG_ITEM_FINISH_USE},
-     * {@link #EV_FLAG_ITEM_USE_TICK}, or {@link #EV_FLAG_ITEM_RELEASE_USE}) on
-     * {@link HostAbi#HOOK_ITEM_ACTION}, storing {@code remainingTicks} in {@code block_state_id}.
+     * Dispatches a server-side item-use lifecycle or sub-event ({@link #EV_FLAG_ITEM_FINISH_USE},
+     * {@link #EV_FLAG_ITEM_USE_TICK}, {@link #EV_FLAG_ITEM_RELEASE_USE}, stack-click,
+     * {@link #EV_FLAG_ITEM_CRAFTED}, or {@link #EV_FLAG_ITEM_BROKEN}) on
+     * {@link HostAbi#HOOK_ITEM_ACTION}, storing {@code count} (for {@link #EV_FLAG_ITEM_CRAFTED})
+     * or {@code remainingTicks} in {@code block_state_id}.
      * {@code x}, {@code y} and {@code z} are the player's block position, as for a use in the air.
      */
     public boolean dispatchItemUseLifecycle(
@@ -10905,7 +10911,8 @@ public final class HostCoreRuntime {
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, y);
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, z);
                 frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
-                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, Math.max(0, remainingTicks));
+                int blockStatePayload = sub == EV_FLAG_ITEM_CRAFTED ? count : remainingTicks;
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, Math.max(0, blockStatePayload));
                 frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, (byte) 255);
                 writeUseOnTarget(playerEntityId, itemHash, 0L, -1, interactFlags, count, safeMeta, 0L);
                 out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);

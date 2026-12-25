@@ -8486,6 +8486,100 @@ public final class HostCoreRuntimeTest {
                     checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "item use " + use + " restores the position after a throw, axis " + k);
                 }
             }
+            // EV_FLAG_ITEM_CRAFTED stages count in both HF_HELD_STACK + 8 and HF_TARGET_BLOCK_ID
+            // (EventContext.block_state_id), maps META_ID_INVALID -> 0, preserves actor/flags/pos,
+            // restores prior frame slots on return and throw, and skips when unsubscribed.
+            {
+                long torchHash = Xxh64.hash("minecraft:torch");
+                Runnable savedCraftCb = b.onDispatch;
+                int prevTargetBlock = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+                long prevHeldStackHash = frame.getLong(HostAbi.HF_HELD_STACK);
+                int prevHeldStackCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
+                int prevHeldStackMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+                long prevMask = frame.getLong(HostAbi.HF_ACTIVE_HOOKS_MASK);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, 777);
+                frame.putLong(HostAbi.HF_HELD_STACK, 0xABC0L);
+                frame.putInt(HostAbi.HF_HELD_STACK + 8L, 9);
+                frame.putInt(HostAbi.HF_HELD_STACK + 12L, 33);
+                final int[] craftCalls = new int[1];
+                final long[] craftSeen = new long[9];
+                b.onDispatch = () -> {
+                    craftCalls[0]++;
+                    craftSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    craftSeen[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    craftSeen[2] = frame.getLong(HostAbi.HF_HELD_STACK);
+                    craftSeen[3] = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
+                    craftSeen[4] = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+                    craftSeen[5] = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+                    craftSeen[6] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                    craftSeen[7] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                    craftSeen[8] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                };
+                try {
+                    rt.dispatchItemUseLifecycle(
+                        88L, -1, 10, 64, -20, 0, true, true,
+                        torchHash, 16, 42, HostCoreRuntime.EV_FLAG_ITEM_CRAFTED, 0);
+                    checkEq(1, craftCalls[0], "crafted: dispatched once");
+                    checkEq(88L, craftSeen[0], "crafted: actor");
+                    checkEq(torchHash, craftSeen[1], "crafted: mailbox hash");
+                    checkEq(torchHash, craftSeen[2], "crafted: held stack hash");
+                    checkEq(16L, craftSeen[3], "crafted: HF_HELD_STACK count");
+                    checkEq(42L, craftSeen[4], "crafted: meta_id");
+                    checkEq(16L, craftSeen[5], "crafted: HF_TARGET_BLOCK_ID holds count even when remainingTicks=0");
+                    checkEq(HostCoreRuntime.EV_FLAG_ITEM_CRAFTED
+                        | WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_CREATIVE,
+                        craftSeen[6], "crafted: flags");
+                    checkEq(-1L, craftSeen[7], "crafted: face -1");
+                    checkEq(0L, craftSeen[8], "crafted: pos64 0");
+                    checkEq(777, frame.getInt(HostAbi.HF_TARGET_BLOCK_ID), "crafted: restores HF_TARGET_BLOCK_ID");
+                    checkEq(0xABC0L, frame.getLong(HostAbi.HF_HELD_STACK), "crafted: restores HF_HELD_STACK hash");
+                    checkEq(9, frame.getInt(HostAbi.HF_HELD_STACK + 8L), "crafted: restores HF_HELD_STACK count");
+                    checkEq(33, frame.getInt(HostAbi.HF_HELD_STACK + 12L), "crafted: restores HF_HELD_STACK meta");
+
+                    // META_ID_INVALID and negative count clamp to 0; count overrides remainingTicks.
+                    rt.dispatchItemUseLifecycle(
+                        88L, 0, 0, 64, 0, 0, false, false,
+                        torchHash, -3, ComponentInternBridge.META_ID_INVALID,
+                        HostCoreRuntime.EV_FLAG_ITEM_CRAFTED, 99);
+                    checkEq(0L, craftSeen[3], "crafted: negative count clamped in HF_HELD_STACK");
+                    checkEq(0L, craftSeen[5], "crafted: negative count clamped in HF_TARGET_BLOCK_ID");
+                    checkEq(ComponentInternBridge.META_ID_EMPTY, craftSeen[4], "crafted: META_ID_INVALID -> 0");
+
+                    // Frame slots restored after throw.
+                    b.dispatchThrow = new IllegalStateException("craft boom");
+                    try {
+                        rt.dispatchItemUseLifecycle(
+                            88L, 0, 1, 2, 3, 0, false, false,
+                            torchHash, 4, 7, HostCoreRuntime.EV_FLAG_ITEM_CRAFTED, 4);
+                    } catch (IllegalStateException expected) {
+                        // Frame restoration is checked below.
+                    } finally {
+                        b.dispatchThrow = null;
+                    }
+                    checkEq(777, frame.getInt(HostAbi.HF_TARGET_BLOCK_ID), "crafted: restores target block on throw");
+                    checkEq(9, frame.getInt(HostAbi.HF_HELD_STACK + 8L), "crafted: restores count on throw");
+                    checkEq(33, frame.getInt(HostAbi.HF_HELD_STACK + 12L), "crafted: restores meta on throw");
+
+                    // Unsubscribed HOOK_ITEM_ACTION performs zero dispatches.
+                    int beforeUnsub = craftCalls[0];
+                    frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, prevMask & ~HostAbi.HOOK_ITEM_ACTION);
+                    rt.syncHooksMask();
+                    check(!rt.dispatchItemUseLifecycle(
+                        88L, 0, 1, 2, 3, 0, false, false,
+                        torchHash, 4, 0, HostCoreRuntime.EV_FLAG_ITEM_CRAFTED, 4),
+                        "crafted: unsubscribed returns false");
+                    checkEq(beforeUnsub, craftCalls[0], "crafted: unsubscribed skips dispatch");
+                } finally {
+                    b.onDispatch = savedCraftCb;
+                    frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, prevMask);
+                    rt.syncHooksMask();
+                    frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
+                    frame.putLong(HostAbi.HF_HELD_STACK, prevHeldStackHash);
+                    frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldStackCount);
+                    frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldStackMeta);
+                }
+            }
+
             for (int k = 0; k < 3; k++) {
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k, 0);
             }

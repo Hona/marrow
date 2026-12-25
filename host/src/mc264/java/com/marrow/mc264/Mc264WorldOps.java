@@ -58,6 +58,7 @@ import net.minecraft.world.clock.WorldClock;
 import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.PlayerEnderChestContainer;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.component.DamageResistant;
 import net.minecraft.world.item.component.ItemContainerContents;
 import net.minecraft.world.item.crafting.Recipe;
@@ -136,6 +137,7 @@ public final class Mc264WorldOps {
 
     private static final ThreadLocal<DeathContext> ACTIVE_DEATH = new ThreadLocal<>();
     private static final ThreadLocal<CraftContext> ACTIVE_CRAFT = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> SUPPRESS_MARROW_CRAFT_DISPATCH = new ThreadLocal<>();
 
     private static final Object OVERRIDE_LOCK = new Object();
     private static final Map<Item, DataComponentMap> ORIGINAL_ITEM_COMPONENTS = new IdentityHashMap<>();
@@ -192,43 +194,237 @@ public final class Mc264WorldOps {
 
     // ---- onCraftedBy dispatch (EV_FLAG_ITEM_CRAFTED) ----
 
+    /** Returns {@code true} for Marrow item subclasses that override {@code Item.onCraftedBy}. */
+    static boolean isMarrowCraftedItem(Item item) {
+        return item instanceof MarrowItem
+            || item instanceof MarrowBlockItem
+            || item instanceof MarrowRangedItems.HashedMarrowItem;
+    }
+
+    /** Returns the cached registry hash for a Marrow item subclass, or {@code 0L} for other items. */
+    static long marrowItemHash(Item item) {
+        if (item instanceof MarrowItem mi) {
+            return mi.itemHash();
+        }
+        if (item instanceof MarrowBlockItem mbi) {
+            return mbi.itemHash();
+        }
+        if (item instanceof MarrowRangedItems.HashedMarrowItem hmi) {
+            return hmi.marrowItemHash();
+        }
+        return 0L;
+    }
+
+    static boolean isMarrowCraftDispatchSuppressed() {
+        return Boolean.TRUE.equals(SUPPRESS_MARROW_CRAFT_DISPATCH.get());
+    }
+
+    /**
+     * Called from {@link MarrowItem}, {@link MarrowBlockItem}, and {@link MarrowRangedItems}
+     * {@code onCraftedBy} overrides. Suppressed when entered through
+     * {@link #onItemStackCraftedBy} or {@link #onCraftingMenuQuickCraft} so each craft fires once
+     * with the exact crafted amount while direct pre-move calls (such as
+     * {@code CraftingMenu.quickMoveStack}) can still patch the live stack via
+     * {@code item_crafted_set_meta}.
+     */
     static void onItemCraftedBy(HostCoreRuntime runtime, ItemStack stack, Player player, long itemHash) {
-        if (runtime == null || stack == null || stack.isEmpty() || !(player instanceof ServerPlayer sp)) {
+        if (runtime == null || stack == null || stack.isEmpty() || itemHash == 0L
+            || !(player instanceof ServerPlayer sp)) {
             return;
         }
-        if (sp.level().isClientSide() || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+        if (sp.level().isClientSide() || runtime.isInNativeDispatch()
+            || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L
+            || isMarrowCraftDispatchSuppressed()) {
             return;
         }
         Mc264Adapter ad = Mc264Adapter.active();
         if (ad == null) {
             return;
         }
-        int metaId = ad.internItemStackMeta(stack);
+        dispatchItemCrafted(ad, runtime, stack, sp, itemHash, stack.getCount(), true);
+    }
+
+    /**
+     * {@code redirectInvoke} hook replacing {@code Item.onCraftedBy(ItemStack, Player)} inside
+     * {@code ItemStack.onCraftedBy(Player, int)}. Runs {@code item.onCraftedBy} first so
+     * {@code onCraftedPostProcess} (for example {@code MapItem}) completes before {@code meta_id}
+     * is interned, then dispatches {@link HostCoreRuntime#EV_FLAG_ITEM_CRAFTED} once with the exact
+     * {@code amount} for both vanilla and Marrow items (skipping {@code amount <= 0}, such as
+     * {@code FurnaceResultSlot}/{@code MerchantResultSlot} post-quick-move {@code onTake}).
+     * {@code item_crafted_set_meta} remains restricted to Marrow item subclasses.
+     */
+    public static void onItemStackCraftedBy(Item item, ItemStack stack, Player player, int amount) {
+        if (item == null) {
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        HostCoreRuntime runtime = ad != null ? ad.runtime() : null;
+        if (runtime == null || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L
+            || stack == null || stack.isEmpty() || !(player instanceof ServerPlayer sp)
+            || sp.level().isClientSide()) {
+            item.onCraftedBy(stack, player);
+            return;
+        }
+        if (isMarrowCraftedItem(item)) {
+            boolean alreadySuppressed = isMarrowCraftDispatchSuppressed();
+            if (!alreadySuppressed) {
+                SUPPRESS_MARROW_CRAFT_DISPATCH.set(Boolean.TRUE);
+            }
+            try {
+                item.onCraftedBy(stack, player);
+            } finally {
+                if (!alreadySuppressed) {
+                    SUPPRESS_MARROW_CRAFT_DISPATCH.remove();
+                }
+            }
+            if (alreadySuppressed || amount <= 0 || stack.isEmpty() || runtime.isInNativeDispatch()) {
+                return;
+            }
+            long itemHash = marrowItemHash(item);
+            if (itemHash == 0L) {
+                return;
+            }
+            dispatchItemCrafted(ad, runtime, stack, sp, itemHash, amount, true);
+            return;
+        }
+        item.onCraftedBy(stack, player);
+        if (amount <= 0 || stack.isEmpty() || runtime.isInNativeDispatch()) {
+            return;
+        }
+        long itemHash = Mc264PortBeOps.itemHashOf(item);
+        if (itemHash == 0L) {
+            return;
+        }
+        dispatchItemCrafted(ad, runtime, stack, sp, itemHash, amount, false);
+    }
+
+    /**
+     * {@code redirectInvoke} hook replacing {@code Slot.onQuickCraft(ItemStack, ItemStack)} inside
+     * {@code CraftingMenu.quickMoveStack}. Suppresses the duplicate Marrow-item
+     * {@link HostCoreRuntime#EV_FLAG_ITEM_CRAFTED} dispatch on the pre-move copy because
+     * {@code CraftingMenu.quickMoveStack} already invoked {@code Item.onCraftedBy} on the live
+     * stack before {@code moveItemStackTo}; vanilla items and {@code Stats.ITEM_CRAFTED} still run
+     * normally.
+     */
+    public static void onCraftingMenuQuickCraft(Slot slot, ItemStack remaining, ItemStack original) {
+        if (slot == null) {
+            return;
+        }
+        if (original == null || original.isEmpty() || !isMarrowCraftedItem(original.getItem())) {
+            slot.onQuickCraft(remaining, original);
+            return;
+        }
+        Mc264Adapter ad = Mc264Adapter.active();
+        onCraftingMenuQuickCraft(ad != null ? ad.runtime() : null, slot, remaining, original);
+    }
+
+    static void onCraftingMenuQuickCraft(
+        HostCoreRuntime runtime,
+        Slot slot,
+        ItemStack remaining,
+        ItemStack original
+    ) {
+        if (slot == null) {
+            return;
+        }
+        if (runtime == null || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L
+            || original == null || original.isEmpty() || !isMarrowCraftedItem(original.getItem())) {
+            slot.onQuickCraft(remaining, original);
+            return;
+        }
+        boolean alreadySuppressed = isMarrowCraftDispatchSuppressed();
+        if (!alreadySuppressed) {
+            SUPPRESS_MARROW_CRAFT_DISPATCH.set(Boolean.TRUE);
+        }
+        try {
+            slot.onQuickCraft(remaining, original);
+        } finally {
+            if (!alreadySuppressed) {
+                SUPPRESS_MARROW_CRAFT_DISPATCH.remove();
+            }
+        }
+    }
+
+    private static void dispatchItemCrafted(
+        Mc264Adapter ad,
+        HostCoreRuntime runtime,
+        ItemStack stack,
+        ServerPlayer sp,
+        long itemHash,
+        int count,
+        boolean allowSetMeta
+    ) {
+        if (count <= 0 || itemHash == 0L || runtime.isInNativeDispatch()) {
+            return;
+        }
+        int metaId = stack.getComponentsPatch().isEmpty()
+            ? ComponentInternBridge.META_ID_EMPTY
+            : ad.internItemStackMeta(stack);
         BlockPos pos = sp.blockPosition();
+        Mc264Adapter.refreshActingPlayer(sp);
+        dispatchItemCraftedRaw(
+            runtime,
+            stack,
+            sp.getId(),
+            Mc264Adapter.dimensionId(sp.level()),
+            pos.getX(), pos.getY(), pos.getZ(),
+            sp.isShiftKeyDown(),
+            sp.isCreative(),
+            itemHash,
+            count,
+            metaId,
+            allowSetMeta
+        );
+    }
+
+    static boolean dispatchItemCraftedRaw(
+        HostCoreRuntime runtime,
+        ItemStack stack,
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        boolean sneaking,
+        boolean creative,
+        long itemHash,
+        int count,
+        int metaId,
+        boolean allowSetMeta
+    ) {
+        if (runtime == null || itemHash == 0L || count <= 0 || runtime.isInNativeDispatch()
+            || (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return false;
+        }
         CraftContext prev = ACTIVE_CRAFT.get();
-        CraftContext ctx = new CraftContext(stack);
-        ACTIVE_CRAFT.set(ctx);
+        CraftContext ctx = (allowSetMeta && stack != null) ? new CraftContext(stack) : null;
+        if (ctx != null) {
+            ACTIVE_CRAFT.set(ctx);
+        } else if (prev != null) {
+            ACTIVE_CRAFT.remove();
+        }
         try {
             runtime.dispatchItemUseLifecycle(
-                sp.getId(),
-                Mc264Adapter.dimensionId(sp.level()),
-                pos.getX(), pos.getY(), pos.getZ(),
+                playerEntityId,
+                dimId,
+                x, y, z,
                 0,
-                sp.isShiftKeyDown(),
-                sp.isCreative(),
+                sneaking,
+                creative,
                 itemHash,
-                stack.getCount(),
+                count,
                 metaId,
                 HostCoreRuntime.EV_FLAG_ITEM_CRAFTED,
-                0
+                count
             );
-            if (ctx.stagedPatch != null) {
+            if (ctx != null && ctx.stagedPatch != null) {
                 stack.applyComponents(ctx.stagedPatch);
             }
+            return true;
         } finally {
             if (prev != null) {
                 ACTIVE_CRAFT.set(prev);
-            } else {
+            } else if (ctx != null) {
                 ACTIVE_CRAFT.remove();
             }
         }
@@ -243,17 +439,7 @@ public final class Mc264WorldOps {
         if (sp == null || brokenCopy == null || brokenCopy.isEmpty() || sp.level().isClientSide()) {
             return;
         }
-        Item item = brokenCopy.getItem();
-        long itemHash;
-        if (item instanceof MarrowItem mi) {
-            itemHash = mi.itemHash();
-        } else if (item instanceof MarrowBlockItem mbi) {
-            itemHash = mbi.itemHash();
-        } else if (item instanceof MarrowRangedItems.HashedMarrowItem hmi) {
-            itemHash = hmi.marrowItemHash();
-        } else {
-            return;
-        }
+        long itemHash = marrowItemHash(brokenCopy.getItem());
         if (itemHash == 0L) {
             return;
         }
@@ -666,6 +852,10 @@ public final class Mc264WorldOps {
         if (metaId == ComponentInternBridge.META_ID_EMPTY) {
             ctx.stagedPatch = DataComponentPatch.EMPTY;
             out[0] = 1;
+            return 1;
+        }
+        if (adapter == null || adapter.runtime() == null || adapter.stackSerializer() == null) {
+            out[0] = 0;
             return 1;
         }
         byte[] raw = adapter.runtime().componentBridge().lookupBytes(metaId);
