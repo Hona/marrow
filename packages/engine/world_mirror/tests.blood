@@ -3459,6 +3459,20 @@ test "mbf1_parse_lookup_mod_map_fluid_raycast_and_validation" {
     assert get_block_state_name(wm.block_facts, 5u32, mut full_buf) == -1i64
     assert get_block_state_name(wm.block_facts, 0xC000_0000u32, mut full_buf) == -1i64
 
+    // Block-state property lookup (full, short, empty, mod-tagged, absent, unknown, bit-31).
+    let pbuf: [u8; 16] = [0u8; 16]
+    let pshort: [u8; 3] = [0u8; 3]
+    assert get_block_state_prop(wm.block_facts, 4u32, "facing", 128u64, mut empty) == 5i32
+    assert get_block_state_prop(wm.block_facts, 4u32, "facing", 128u64, mut pshort) == 5i32
+    assert std.text.from_utf8_lossy(pshort) == "nor"
+    assert get_block_state_prop(wm.block_facts, MOD_BLOCK_STATE_BIT | 5u32, "half", 128u64, mut pbuf) == 6i32
+    assert std.text.from_utf8_lossy(pbuf[0u64..6u64]) == "bottom"
+    assert get_block_state_prop(wm.block_facts, 4u32, "waterlogged", 128u64, mut pbuf) == -1i32
+    assert get_block_state_prop(wm.block_facts, 4u32, "", 128u64, mut pbuf) == -1i32
+    assert get_block_state_prop(wm.block_facts, 1u32, "facing", 128u64, mut pbuf) == -1i32
+    assert get_block_state_prop(wm.block_facts, 5u32, "facing", 128u64, mut pbuf) == -1i32
+    assert get_block_state_prop(wm.block_facts, 0xC000_0000u32, "facing", 128u64, mut pbuf) == -1i32
+
     // Reverse lookup: bare default, sorted, unsorted, and malformed.
     assert find_block_state_id(wm.block_facts, "minecraft:stone") == .Some(1u32)
     assert find_block_state_id(wm.block_facts, "minecraft:water") == .Some(2u32)

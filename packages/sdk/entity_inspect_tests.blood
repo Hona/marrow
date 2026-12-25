@@ -152,3 +152,211 @@ test "sim_host_entity_inspect_particles_drops_take_and_activation" {
     assert sim_item_activations(s).len() == 1u64
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "beehive_anger_bee_codecs_and_block_state_prop_extract" {
+    // BeehiveInfo (4 B)
+    let bh: BeehiveInfo = BeehiveInfo { occupant_count: 3u8, honey_level: 5u8, is_sedated: true }
+    let bhb: [u8; 4] = [0u8; 4]
+    let short3: [u8; 3] = [0u8; 3]
+    assert !encode_beehive_info(bh, mut short3)
+    assert decode_beehive_info(short3) is .None
+    assert encode_beehive_info(bh, mut bhb)
+    assert decode_beehive_info(bhb) == .Some(bh)
+    assert bhb[3u64] == 0u8
+
+    // AngerInfo (16 B)
+    let tgt: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let ai_in: AngerInfo = AngerInfo { is_angry: true, remaining_ticks: 600i32, target: tgt }
+    let aib: [u8; 16] = [0u8; 16]
+    let short15: [u8; 15] = [0u8; 15]
+    assert !encode_anger_info(ai_in, mut short15)
+    assert decode_anger_info(short15) is .None
+    assert encode_anger_info(ai_in, mut aib)
+    assert decode_anger_info(aib) == .Some(ai_in)
+    let ai_neg: AngerInfo = AngerInfo { is_angry: false, remaining_ticks: -5i32, target: ai.ENTITY_NULL }
+    assert encode_anger_info(ai_neg, mut aib)
+    assert decode_anger_info(aib) == .Some(anger_info_empty())
+
+    // BeeInfo (28 B)
+    let bi: BeeInfo = BeeInfo {
+        has_nectar: true,
+        has_stung: false,
+        has_hive: true,
+        hive_pos: prim.BlockPos { x: -12i32, y: 70i32, z: 34i32 },
+        has_flower: false,
+        flower_pos: prim.BlockPos { x: 99i32, y: 99i32, z: 99i32 },
+    }
+    let bib: [u8; 28] = [0u8; 28]
+    let short27: [u8; 27] = [0u8; 27]
+    assert !encode_bee_info(bi, mut short27)
+    assert decode_bee_info(short27) is .None
+    assert encode_bee_info(bi, mut bib)
+    match decode_bee_info(bib) {
+        .Some(g) => {
+            assert g.has_nectar && !g.has_stung && g.has_hive && !g.has_flower
+            assert g.hive_pos == prim.BlockPos { x: -12i32, y: 70i32, z: 34i32 }
+            assert g.flower_pos == prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 }
+        },
+        .None => { assert false },
+    }
+
+    // extract_block_state_prop edge cases
+    let canon: str = "minecraft:beehive[facing=north,honey_level=5]"
+    let empty: [u8; 0] = []
+    assert extract_block_state_prop(canon, "facing", mut empty) == 5i32
+    assert extract_block_state_prop(canon, "honey_level", mut empty) == 1i32
+    let short2: [u8; 2] = [0u8; 2]
+    assert extract_block_state_prop(canon, "facing", mut short2) == 5i32
+    assert std.text.from_utf8_lossy(short2) == "no"
+    let buf: [u8; 16] = [0u8; 16]
+    assert extract_block_state_prop(canon, "honey_level", mut buf) == 1i32
+    assert buf[0u64] == '5'
+    assert extract_block_state_prop(canon, "lit", mut buf) == -1i32
+    assert extract_block_state_prop(canon, "honey", mut buf) == -1i32
+    assert extract_block_state_prop(canon, "", mut buf) == -1i32
+    assert extract_block_state_prop("minecraft:stone", "lit", mut buf) == -1i32
+    assert extract_block_state_prop("minecraft:bad[]", "lit", mut buf) == -1i32
+    assert extract_block_state_prop("minecraft:bad[lit=true", "lit", mut buf) == -1i32
+    let long_name: [u8; 65] = ['a'; 65]
+    assert extract_block_state_prop(canon, long_name, mut buf) == -1i32
+}
+
+test "sim_host_block_state_prop_beehive_mob_nav_and_anger" {
+    let s = sim_new()
+    let player_eid: ai.EntityId = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let bee: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 20u64 }
+    let cow: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 21u64 }
+    let item_e: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 22u64 }
+    let dead_bee: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 23u64 }
+    let missing: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 99u64 }
+
+    let no_boxes: [f32; 0] = []
+    sim_register_block_state(s, 100u32, "minecraft:campfire[facing=south,lit=true,signal_fire=false,waterlogged=false]", true, BLOCK_KNOWN, 2.0f32, no_boxes)
+    sim_set_block_state_prop(s, 101u32, "honey_level", .Some("4"))
+    sim_set_beehive_info(s, 0i32, 4i32, 65i32, -2i32, .Some(BeehiveInfo { occupant_count: 2u8, honey_level: 5u8, is_sedated: true }))
+
+    let binfo: BeeInfo = BeeInfo {
+        has_nectar: true,
+        has_stung: false,
+        has_hive: true,
+        hive_pos: prim.BlockPos { x: 4i32, y: 65i32, z: -2i32 },
+        has_flower: true,
+        flower_pos: prim.BlockPos { x: 8i32, y: 64i32, z: 1i32 },
+    }
+    sim_set_bee_info(s, bee, .Some(binfo))
+
+    let cow_d: EntityDetails = entity_details_empty()
+    cow_d.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    cow_d.health = 10.0f32
+    cow_d.max_health = 10.0f32
+    sim_set_entity_details(s, cow, .Some(cow_d))
+
+    let item_d: EntityDetails = entity_details_empty()
+    sim_set_entity_details(s, item_e, .Some(item_d))
+
+    let dead_d: EntityDetails = entity_details_empty()
+    dead_d.flags = ED_FLAG_LIVING | ED_FLAG_MOB
+    dead_d.health = 0.0f32
+    dead_d.max_health = 10.0f32
+    sim_set_entity_details(s, dead_bee, .Some(dead_d))
+    sim_set_bee_info(s, dead_bee, .Some(bee_info_empty()))
+
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let goal: Vec3d = Vec3d { x: 8.5f64, y: 65.0f64, z: 1.5f64 }
+
+    provide { SimHost(s) } {
+        // block_state_prop from registered canonical name and explicit override
+        let out: [u8; 16] = [0u8; 16]
+        let empty: [u8; 0] = []
+        assert WorldRead.block_state_prop(100u32, "lit", mut out) == 4i32
+        assert std.text.from_utf8_lossy(out[0u64..4u64]) == "true"
+        assert WorldRead.block_state_prop(100u32, "waterlogged", mut empty) == 5i32
+        let short2: [u8; 2] = [0u8; 2]
+        assert WorldRead.block_state_prop(100u32, "facing", mut short2) == 5i32
+        assert std.text.from_utf8_lossy(short2) == "so"
+        assert WorldRead.block_state_prop(100u32, "age", mut out) == -1i32
+        assert WorldRead.block_state_prop(101u32, "honey_level", mut out) == 1i32
+        assert out[0u64] == '4'
+        assert WorldRead.block_state_prop(999u32, "lit", mut out) == -1i32
+
+        // beehive_info
+        assert WorldRead.beehive_info(0i32, 4i32, 65i32, -2i32) == .Some(BeehiveInfo { occupant_count: 2u8, honey_level: 5u8, is_sedated: true })
+        assert WorldRead.beehive_info(-1i32, 4i32, 65i32, -2i32) is .None
+
+        // bee_info & entity_anger
+        assert WorldRead.bee_info(bee) == .Some(binfo)
+        assert WorldRead.bee_info(cow) is .None
+        assert WorldRead.bee_info(dead_bee) is .None
+        assert WorldRead.entity_anger(bee) == .Some(anger_info_empty())
+        assert WorldRead.entity_anger(cow) is .None
+        assert WorldRead.entity_anger(dead_bee) is .None
+
+        // entity_set_anger: clamp, reject self/non-living/non-neutral/dead, stop on 0 or ENTITY_NULL
+        assert !WorldWrite.entity_set_anger(cow, player_eid, 200i32)
+        assert !WorldWrite.entity_set_anger(missing, player_eid, 200i32)
+        assert !WorldWrite.entity_set_anger(dead_bee, player_eid, 200i32)
+        assert !WorldWrite.entity_set_anger(bee, bee, 200i32)
+        assert !WorldWrite.entity_set_anger(bee, item_e, 200i32)
+        assert WorldWrite.entity_set_anger(bee, player_eid, 999999i32)
+        assert WorldRead.entity_anger(bee) == .Some(AngerInfo { is_angry: true, remaining_ticks: ENTITY_ANGER_MAX_TICKS, target: player_eid })
+        assert WorldWrite.entity_set_anger(bee, player_eid, 0i32)
+        assert WorldRead.entity_anger(bee) == .Some(anger_info_empty())
+        assert WorldWrite.entity_set_anger(bee, player_eid, 300i32)
+        assert WorldWrite.entity_set_anger(bee, ai.ENTITY_NULL, 300i32)
+        assert WorldRead.entity_anger(bee) == .Some(anger_info_empty())
+
+        // entity_move_to / stop_navigation / look_at validation
+        assert !WorldWrite.entity_move_to(ai.ENTITY_NULL, goal, 1.0f32)
+        assert !WorldWrite.entity_move_to(missing, goal, 1.0f32)
+        assert !WorldWrite.entity_move_to(player_eid, goal, 1.0f32)
+        assert !WorldWrite.entity_move_to(item_e, goal, 1.0f32)
+        assert !WorldWrite.entity_move_to(dead_bee, goal, 1.0f32)
+        assert !WorldWrite.entity_move_to(bee, Vec3d { x: nan64, y: 64.0f64, z: 0.0f64 }, 1.0f32)
+        assert !WorldWrite.entity_move_to(bee, Vec3d { x: 30000001.0f64, y: 64.0f64, z: 0.0f64 }, 1.0f32)
+        assert !WorldWrite.entity_move_to(bee, goal, inf32)
+        assert WorldWrite.entity_move_to(bee, goal, 9.5f32)
+        assert WorldWrite.entity_look_at(bee, goal)
+        assert !WorldWrite.entity_look_at(bee, Vec3d { x: 0.0f64, y: nan64, z: 0.0f64 })
+        assert !WorldWrite.entity_look_at(item_e, goal)
+        assert !WorldWrite.entity_stop_navigation(item_e)
+    }
+
+    match sim_entity_nav_target(s, bee) {
+        .Some(nt) => { assert nt.speed == ENTITY_NAV_MAX_SPEED && nt.pos.x == 8.5f64 },
+        .None => { assert false },
+    }
+    assert sim_entity_look_target(s, bee).is_some()
+
+    // Stop navigation, NoAI, and per-tick budget (24 total; 1 already used above).
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_stop_navigation(bee)
+        let k: u32 = 1u32
+        while k < ENTITY_NAV_MAX_PATHS_PER_TICK {
+            assert WorldWrite.entity_move_to(cow, goal, -1.0f32)
+            k += 1u32
+        }
+        assert !WorldWrite.entity_move_to(cow, goal, 1.0f32)
+    }
+    assert sim_entity_nav_target(s, bee) is .None
+    match sim_entity_nav_target(s, cow) {
+        .Some(nt) => { assert nt.speed == 0.0f32 },
+        .None => { assert false },
+    }
+
+    sim_reset_entity_nav_budget(s)
+    sim_set_entity_no_ai(s, bee, true)
+    sim_set_block_state_prop(s, 101u32, "honey_level", .None)
+    sim_set_beehive_info(s, 0i32, 4i32, 65i32, -2i32, .None)
+    provide { SimHost(s) } {
+        assert !WorldWrite.entity_move_to(bee, goal, 1.0f32)
+        assert !WorldWrite.entity_stop_navigation(bee)
+        assert !WorldWrite.entity_look_at(bee, goal)
+        assert WorldWrite.entity_move_to(cow, goal, 1.2f32)
+        let out: [u8; 8] = [0u8; 8]
+        assert WorldRead.block_state_prop(101u32, "honey_level", mut out) == -1i32
+        assert WorldRead.beehive_info(0i32, 4i32, 65i32, -2i32) is .None
+    }
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

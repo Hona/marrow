@@ -204,6 +204,7 @@ public final class DedicatedServerTest {
             }
         }
         if (!serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE)
+            || !serverTargets.contains(Mc264Hooks.CLS_BLOCK_ITEM)
             || !serverTargets.contains(Mc264Hooks.CLS_SERVER_PLAYER)
             || !serverTargets.contains(Mc264Hooks.CLS_CONNECTION)
             || !serverTargets.contains(Mc264Hooks.CLS_SERVER_CONFIG_NET)

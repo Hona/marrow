@@ -6318,6 +6318,55 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         if n < 49u64 || resp[0u64] != 1u8 { return .None }
         decode_block_sounds(resp[1u64..49u64])
     }
+    fn block_state_prop(state_id: u32, prop_name: str, mut out: [u8]) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return -1i32 }
+        let raw_name: [u8] = prop_name
+        let nlen: u64 = raw_name.len()
+        if nlen == 0u64 || nlen > BLOCK_STATE_PROP_NAME_MAX_BYTES { return -1i32 }
+        let want: u64 = if out.len() < BLOCK_STATE_PROP_VALUE_MAX_BYTES { out.len() } else { BLOCK_STATE_PROP_VALUE_MAX_BYTES }
+        let req: [u8; 76] = [0u8; 76]
+        wire.put_u32_le(mut req, 0u64, state_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        wire.put_u32_le(mut req, 8u64, nlen.to_u32())
+        let _nw: u64 = copy_bytes_into(raw_name, mut req[12u64..(12u64 + nlen)])
+        let resp: [u8; 140] = [0u8; 140]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_STATE_PROP, req[0u64..(12u64 + nlen)], mut resp[0u64..(12u64 + want)]) else {
+            return -1i32
+        }
+        let r: i64 = bmod_decode_read_i64_slice(resp[0u64..n], mut out, want, -1i64, 0u64)
+        if r < 0i64 || r > BLOCK_STATE_PROP_VALUE_MAX_BYTES.to_i64() { -1i32 } else { r.to_i32() }
+    }
+    fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 5] = [0u8; 5]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BEEHIVE_INFO, req, mut resp) else { return .None }
+        if n < 5u64 || resp[0u64] != 1u8 { return .None }
+        decode_beehive_info(resp[1u64..5u64])
+    }
+    fn entity_anger(entity: ai.EntityId) -> Option<AngerInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ANGER, req, mut resp) else { return .None }
+        if n < 17u64 || resp[0u64] != 1u8 { return .None }
+        decode_anger_info(resp[1u64..17u64])
+    }
+    fn bee_info(entity: ai.EntityId) -> Option<BeeInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 29] = [0u8; 29]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BEE_INFO, req, mut resp) else { return .None }
+        if n < 29u64 || resp[0u64] != 1u8 { return .None }
+        decode_bee_info(resp[1u64..29u64])
+    }
 }
 
 priv fn bmod_call_block_class_name(ctx: VtableCallCtx, state_id: u32, mut out: [u8]) -> i64 needs { VtableInvoker } {
@@ -7881,6 +7930,47 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 12u64, x.to_bits())
         wire.put_u64_le(mut req, 20u64, z.to_bits())
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_KNOCKBACK, req)
+    }
+    fn entity_move_to(entity: ai.EntityId, pos: Vec3d, speed: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ai.EntityId.is_null(entity)
+            || !entity_nav_pos_valid(pos) || !std.f32.is_finite(speed)
+        {
+            return false
+        }
+        let req: [u8; 36] = [0u8; 36]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut req, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
+        wire.put_u32_le(mut req, 32u64, entity_nav_clamp_speed(speed).to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_MOVE_TO, req)
+    }
+    fn entity_stop_navigation(entity: ai.EntityId) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ai.EntityId.is_null(entity) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_STOP_NAVIGATION, req)
+    }
+    fn entity_look_at(entity: ai.EntityId, pos: Vec3d) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ai.EntityId.is_null(entity)
+            || !entity_nav_pos_valid(pos)
+        {
+            return false
+        }
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut req, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_LOOK_AT, req)
+    }
+    fn entity_set_anger(entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ai.EntityId.is_null(entity) { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, target.bits)
+        wire.put_i32_le(mut req, 16u64, ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_ANGER, req)
     }
     fn drop_block_loot(dim: i32, x: i32, y: i32, z: i32, state_id: u32, player_id: u32, tool_slot: u16, subtract_item_hash: u64, subtract_count: u32, flags: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }

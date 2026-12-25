@@ -82,3 +82,166 @@ test "entity_inspect MSE1 decode, fall_distance MEM1, and side gating" {
         assert rt_decode_entity_interact_event() is .None
     }
 }
+
+test "block_state_prop, beehive, mob_nav, anger vtable gating and vanilla EV_BLOCK_PLACE decode" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        assert f_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(f_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+
+        // Build a minimal 1-state MBF1 with "minecraft:beehive[facing=north,honey_level=5]".
+        let sname: [u8] = "minecraft:beehive[facing=north,honey_level=5]"
+        let nlen: u64 = sname.len()
+        let total: u64 = world_mirror.MBF1_HEADER_BYTES + 16u64 + 4u64 + 8u64 + nlen
+        let mbf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        {
+            let sl: [u8] = mbf.view_of_mut()
+            wire.put_u32_le(mut sl, 0u64, world_mirror.MBF1_MAGIC)
+            wire.put_u32_le(mut sl, 4u64, world_mirror.MBF1_VERSION)
+            wire.put_u32_le(mut sl, 8u64, total.to_u32())
+            wire.put_u32_le(mut sl, 12u64, 1u32)
+            wire.put_u32_le(mut sl, 16u64, 1u32)
+            wire.put_u32_le(mut sl, 32u64, nlen.to_u32())
+            let fo: u64 = world_mirror.MBF1_HEADER_BYTES
+            wire.put_u32_le(mut sl, fo, marrow.BLOCK_KNOWN)
+            let so: u64 = fo + 16u64 + 4u64
+            wire.put_u32_le(mut sl, so, 0u32)
+            wire.put_u32_le(mut sl, so + 4u64, nlen.to_u32())
+            let no: u64 = so + 8u64
+            let i: u64 = 0u64
+            while i < nlen {
+                sl[no + i] = sname[i]
+                i += 1u64
+            }
+        }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.world_borrowed = true
+        b0.is_headless_sim = false
+        b0.frame_addr = f_addr
+        b0.is_server_hook = false
+        assert world_mirror.apply_block_facts_mbf1(mut b0.world_mirror, move mbf)
+
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // block_state_prop is Common (readable on live client hook), bounded, safe on short/empty out.
+        let preq: [u8; 23] = [0u8; 23]
+        wire.put_u32_le(mut preq, 0u64, 0u32)
+        wire.put_u32_le(mut preq, 4u64, 16u32)
+        wire.put_u32_le(mut preq, 8u64, 11u32)
+        rtx_copy_bytes("honey_level", mut preq, 12u64)
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, preq, out_addr, 12u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, preq[0u64..22u64], out_addr, 64u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, preq, out_addr, 64u32) == 13i32
+        let pgot: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(out_addr, mut pgot[0u64..13u64])
+        assert wire.get_i64_le(pgot, 0u64) == 1i64 && wire.get_u32_le(pgot, 8u64) == 1u32 && pgot[12u64] == '5'
+
+        // Empty-out length query (want = 0) and short-out prefix query (want = 2) on "facing".
+        let freq: [u8; 18] = [0u8; 18]
+        wire.put_u32_le(mut freq, 0u64, 0u32)
+        wire.put_u32_le(mut freq, 4u64, 0u32)
+        wire.put_u32_le(mut freq, 8u64, 6u32)
+        rtx_copy_bytes("facing", mut freq, 12u64)
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, freq, out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut pgot[0u64..12u64])
+        assert wire.get_i64_le(pgot, 0u64) == 5i64 && wire.get_u32_le(pgot, 8u64) == 0u32
+        wire.put_u32_le(mut freq, 4u64, 2u32)
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, freq, out_addr, 14u32) == 14i32
+        sys.SysC.msys_mem_copy(out_addr, mut pgot[0u64..14u64])
+        assert wire.get_i64_le(pgot, 0u64) == 5i64 && wire.get_u32_le(pgot, 8u64) == 2u32 && pgot[12u64] == 'n' && pgot[13u64] == 'o'
+
+        // Unknown state returns total = -1, copied = 0.
+        wire.put_u32_le(mut freq, 0u64, 99u32)
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BLOCK_STATE_PROP, freq, out_addr, 14u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut pgot[0u64..12u64])
+        assert wire.get_i64_le(pgot, 0u64) == -1i64 && wire.get_u32_le(pgot, 8u64) == 0u32
+
+        // Server-only ops return SVC_ERR_DENIED on live client hook, and validate arg lengths.
+        let req8: [u8; 8] = [7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        let req16: [u8; 16] = [0u8; 16]
+        let req20: [u8; 20] = [0u8; 20]
+        let req32: [u8; 32] = [0u8; 32]
+        let req36: [u8; 36] = [0u8; 36]
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BEEHIVE_INFO, req16, out_addr, 16u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_ENTITY_ANGER, req8, out_addr, 32u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BEE_INFO, req8, out_addr, 32u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_MOVE_TO, req36, out_addr, 8u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_STOP_NAVIGATION, req8, out_addr, 8u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_LOOK_AT, req32, out_addr, 8u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_SET_ANGER, req20, out_addr, 8u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BEEHIVE_INFO, req8, out_addr, 16u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_MOVE_TO, req32, out_addr, 8u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_SET_ANGER, req16, out_addr, 8u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // On a live server hook with unbound host_sync_call_fn, ops fail closed honestly (.None / false).
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_wr_entity_inspect(bh, marrow.OP_WR_BEEHIVE_INFO, req16, out_addr, 16u32) == 1i32
+        assert svc_ww_entity_inspect(bh, marrow.OP_WW_ENTITY_STOP_NAVIGATION, req8, out_addr, 8u32) == 1i32
+        let one: [u8; 1] = [9u8]
+        sys.SysC.msys_mem_copy(out_addr, mut one)
+        assert one[0u64] == 0u8
+
+        // SYNC_OP_* IDs (13..19) stay inside PlayerOps 1..49, disjoint from 1..12, container 50..99, 100..199, and 200..299.
+        assert SYNC_OP_BEEHIVE_INFO == 13u32 && SYNC_OP_ENTITY_SET_ANGER == 19u32
+        assert SYNC_OP_BEEHIVE_INFO > SYNC_OP_ENTITY_ITEM_TAKE
+        assert SYNC_OP_ENTITY_SET_ANGER < SYNC_OP_CONTAINER_PUBLISH_SLOT
+        assert SYNC_OP_ENTITY_SET_ANGER < HC_BLOCK_TOOL_CHECK
+
+        // Vanilla EV_BLOCK_PLACE decodes explicit block_hash + block_state_id when wire defId == 0.
+        let frame: [u8; 4096] = [0u8; 4096]
+        let pos64: u64 = prim.BlockPos.pack_u64(prim.BlockPos { x: 10i32, y: 65i32, z: -4i32 })
+        let hive_hash: u64 = 0xBEE0_1234_5678_9ABCu64
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_ACTOR, 77u64)
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, pos64)
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_TARGET, hive_hash)
+        wire.put_u32_le(mut frame, wire.HF_COMBAT_LOOT_DROPS + 8u64, 18432u32)
+        let lo_u: u32 = (pos64 & 0xFFFF_FFFFu64).to_u32()
+        let hi_u: u32 = (pos64 >> 32u64).to_u32()
+        let ev_raw: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut ev_raw, 0u64, wire.EV_BLOCK_PLACE)
+        wire.put_u16_le(mut ev_raw, 2u64, 1u16)
+        wire.put_u32_le(mut ev_raw, 4u64, lo_u)
+        wire.put_u32_le(mut ev_raw, 8u64, hi_u)
+        wire.put_u32_le(mut ev_raw, 12u64, 0u32)
+        let ev: wire.EventRecord = wire.EventRecord {
+            kind: wire.EV_BLOCK_PLACE,
+            mods: 1u16,
+            a: wire.get_i32_le(ev_raw, 4u64),
+            b: wire.get_i32_le(ev_raw, 8u64),
+            c: 0u32,
+        }
+        let z256: [u64; 256] = [0u64; 256]
+        let (hb, ctx): (u64, marrow.EventContext) = rt_decode_server_event(ev, frame, 0u64, z256, z256, z256)
+        assert hb == wire.HOOK_BLOCK_PLACE
+        assert ctx.dim == -1i32 && ctx.x == 10i32 && ctx.y == 65i32 && ctx.z == -4i32
+        assert ctx.player_id == 77u32 && ctx.face == 1u8
+        assert ctx.block_hash == hive_hash && ctx.block_state_id == 18432u32
+
+        // Non-zero wire defId (Marrow block) keeps its wireDefId even if DROPS+8 is non-zero.
+        let ev_mod: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 0u16, a: ev.a, b: ev.b, c: 5u32 }
+        let ctx_mod: marrow.EventContext = rt_decode_server_event(ev_mod, frame, 0u64, z256, z256, z256).1
+        assert ctx_mod.block_state_id == 5u32
+
+        // Mismatched pos64 does not inherit staged block_hash or block_state_id.
+        wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, pos64 ^ 1u64)
+        let ctx_stale: marrow.EventContext = rt_decode_server_event(ev, frame, 0u64, z256, z256, z256).1
+        assert ctx_stale.block_hash == 0u64 && ctx_stale.block_state_id == 0u32
+    }
+}

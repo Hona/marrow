@@ -150,6 +150,43 @@ public final class ServerEventCodec {
     /** Maximum UTF-8 bytes returned by {@code WorldRead.username_for_uuid}. */
     public static final int USERNAME_MAX_BYTES = 64;
 
+    /** Maximum UTF-8 byte length of a {@code WorldRead.block_state_prop} property name. */
+    public static final int BLOCK_STATE_PROP_NAME_MAX_BYTES = 64;
+    /** Maximum UTF-8 byte length of a {@code WorldRead.block_state_prop} property value. */
+    public static final int BLOCK_STATE_PROP_VALUE_MAX_BYTES = 128;
+
+    /** Exact wire size of one {@code BeehiveInfo} payload ({@code 4 B}). */
+    public static final int BEEHIVE_INFO_BYTES = 4;
+    /** {@code BeehiveInfo} wire flag bit 0: {@code BeehiveBlockEntity.isSedated()}. */
+    public static final int BEEHIVE_FLAG_SEDATED = 1;
+
+    /** Exact wire size of one {@code AngerInfo} payload ({@code 16 B}). */
+    public static final int ANGER_INFO_BYTES = 16;
+    /** {@code AngerInfo} wire flag bit 0: {@code NeutralMob.isAngry()}. */
+    public static final int ANGER_FLAG_IS_ANGRY = 1;
+
+    /** Exact wire size of one {@code BeeInfo} payload ({@code 28 B}). */
+    public static final int BEE_INFO_BYTES = 28;
+    /** {@code BeeInfo} wire flag bit 0: {@code Bee.hasNectar()}. */
+    public static final int BEE_FLAG_HAS_NECTAR = 1;
+    /** {@code BeeInfo} wire flag bit 1: {@code Bee.hasStung()}. */
+    public static final int BEE_FLAG_HAS_STUNG = 1 << 1;
+    /** {@code BeeInfo} wire flag bit 2: {@code Bee.getHivePos()} is present. */
+    public static final int BEE_FLAG_HAS_HIVE = 1 << 2;
+    /** {@code BeeInfo} wire flag bit 3: {@code Bee.getSavedFlowerPos()} is present. */
+    public static final int BEE_FLAG_HAS_FLOWER = 1 << 3;
+
+    /** Maximum navigation speed modifier for {@code WorldWrite.entity_move_to}. */
+    public static final float ENTITY_NAV_MAX_SPEED = 4.0f;
+    /** Maximum {@code WorldWrite.entity_move_to} pathfinding calls accepted per server tick. */
+    public static final int ENTITY_NAV_MAX_PATHS_PER_TICK = 24;
+    /** Maximum absolute X/Z coordinate accepted by mob navigation and look ops. */
+    public static final double ENTITY_NAV_MAX_XZ = 30_000_000.0;
+    /** Maximum absolute Y coordinate accepted by mob navigation and look ops. */
+    public static final double ENTITY_NAV_MAX_Y = 20_000_000.0;
+    /** Maximum persistent anger duration in ticks for {@code WorldWrite.entity_set_anger} (1 hour at 20 TPS). */
+    public static final int ENTITY_ANGER_MAX_TICKS = 72_000;
+
     /** Maximum particle count per {@code WorldWrite.spawn_particle} call. */
     public static final int PARTICLE_MAX_COUNT = 1024;
     /** {@code spawn_particle} flag bit 0: emit {@code ItemParticleOption} using {@code extra} as {@code item_hash}. */
@@ -330,5 +367,97 @@ public final class ServerEventCodec {
         PlayerOpsCodec.putLe64(dst, off + 56, Double.doubleToRawLongBits(Double.isFinite(hitY) ? hitY : 0.0));
         PlayerOpsCodec.putLe64(dst, off + 64, Double.doubleToRawLongBits(Double.isFinite(hitZ) ? hitZ : 0.0));
         return ENTITY_INTERACT_EVENT_BYTES;
+    }
+
+    /** Returns {@code true} when {@code (x, y, z)} are finite and within bounded world coordinates. */
+    public static boolean isValidNavPos(double x, double y, double z) {
+        return Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)
+            && Math.abs(x) <= ENTITY_NAV_MAX_XZ
+            && Math.abs(z) <= ENTITY_NAV_MAX_XZ
+            && Math.abs(y) <= ENTITY_NAV_MAX_Y;
+    }
+
+    /** Clamps a finite navigation speed modifier to {@code [0.0f, ENTITY_NAV_MAX_SPEED]}. */
+    public static float clampNavSpeed(float speed) {
+        if (!Float.isFinite(speed) || speed <= 0.0f) {
+            return 0.0f;
+        }
+        return Math.min(speed, ENTITY_NAV_MAX_SPEED);
+    }
+
+    /** Clamps a positive anger duration in ticks to {@code [0, ENTITY_ANGER_MAX_TICKS]}. */
+    public static int clampAngerTicks(int ticks) {
+        if (ticks <= 0) {
+            return 0;
+        }
+        return Math.min(ticks, ENTITY_ANGER_MAX_TICKS);
+    }
+
+    /**
+     * Computes remaining {@code NeutralMob} anger ticks from {@code endTime} and {@code gameTime}
+     * without signed overflow, matching Minecraft {@code 26.4.1} {@code NeutralMob.isAngry()}.
+     */
+    public static int remainingAngerTicks(long endTime, long gameTime) {
+        if (endTime <= 0L || endTime <= gameTime) {
+            return 0;
+        }
+        long diff = endTime - gameTime;
+        return (diff < 0L || diff > Integer.MAX_VALUE) ? Integer.MAX_VALUE : (int) diff;
+    }
+
+    /** Encodes a 4-byte little-endian {@code BeehiveInfo} into {@code dst} at {@code off}. */
+    public static int encodeBeehiveInfo(byte[] dst, int off, int occupantCount, int honeyLevel, boolean sedated) {
+        if (dst == null || off < 0 || dst.length - off < BEEHIVE_INFO_BYTES) {
+            return 0;
+        }
+        dst[off] = (byte) Math.max(0, Math.min(255, occupantCount));
+        dst[off + 1] = (byte) Math.max(0, Math.min(255, honeyLevel));
+        dst[off + 2] = (byte) (sedated ? BEEHIVE_FLAG_SEDATED : 0);
+        dst[off + 3] = 0;
+        return BEEHIVE_INFO_BYTES;
+    }
+
+    /** Encodes a 16-byte little-endian {@code AngerInfo} into {@code dst} at {@code off}. */
+    public static int encodeAngerInfo(byte[] dst, int off, boolean angry, int remainingTicks, long targetBits) {
+        if (dst == null || off < 0 || dst.length - off < ANGER_INFO_BYTES) {
+            return 0;
+        }
+        PlayerOpsCodec.putLe32(dst, off, angry ? ANGER_FLAG_IS_ANGRY : 0);
+        PlayerOpsCodec.putLe32(dst, off + 4, Math.max(0, remainingTicks));
+        PlayerOpsCodec.putLe64(dst, off + 8, targetBits);
+        return ANGER_INFO_BYTES;
+    }
+
+    /** Encodes a 28-byte little-endian {@code BeeInfo} into {@code dst} at {@code off}. */
+    public static int encodeBeeInfo(
+        byte[] dst,
+        int off,
+        boolean hasNectar,
+        boolean hasStung,
+        boolean hasHive,
+        int hiveX,
+        int hiveY,
+        int hiveZ,
+        boolean hasFlower,
+        int flowerX,
+        int flowerY,
+        int flowerZ
+    ) {
+        if (dst == null || off < 0 || dst.length - off < BEE_INFO_BYTES) {
+            return 0;
+        }
+        int flags = 0;
+        if (hasNectar) flags |= BEE_FLAG_HAS_NECTAR;
+        if (hasStung) flags |= BEE_FLAG_HAS_STUNG;
+        if (hasHive) flags |= BEE_FLAG_HAS_HIVE;
+        if (hasFlower) flags |= BEE_FLAG_HAS_FLOWER;
+        PlayerOpsCodec.putLe32(dst, off, flags);
+        PlayerOpsCodec.putLe32(dst, off + 4, hasHive ? hiveX : 0);
+        PlayerOpsCodec.putLe32(dst, off + 8, hasHive ? hiveY : 0);
+        PlayerOpsCodec.putLe32(dst, off + 12, hasHive ? hiveZ : 0);
+        PlayerOpsCodec.putLe32(dst, off + 16, hasFlower ? flowerX : 0);
+        PlayerOpsCodec.putLe32(dst, off + 20, hasFlower ? flowerY : 0);
+        PlayerOpsCodec.putLe32(dst, off + 24, hasFlower ? flowerZ : 0);
+        return BEE_INFO_BYTES;
     }
 }

@@ -987,7 +987,14 @@ public final class Mc264PlayerOps {
                  PlayerOpsCodec.SYNC_OP_ENTITY_DISPLAY_NAME,
                  PlayerOpsCodec.SYNC_OP_USERNAME_FOR_UUID,
                  PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS,
-                 PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE ->
+                 PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE,
+                 PlayerOpsCodec.SYNC_OP_BEEHIVE_INFO,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_ANGER,
+                 PlayerOpsCodec.SYNC_OP_BEE_INFO,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_MOVE_TO,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_STOP_NAV,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_LOOK_AT,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_SET_ANGER ->
                 adapter.entityInspect().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };

@@ -6662,14 +6662,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 60, "expected 60 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 121,
-            "expected 121 base client target classes when agent=false, got "
+        check(serverTargets.size() == 61, "expected 61 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 122,
+            "expected 122 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 122,
-            "expected 122 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 123,
+            "expected 123 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 123, "expected 123 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 124, "expected 124 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6773,6 +6773,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_SERVER_PLAYER,
             Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE,
             Mc264Hooks.CLS_SERVER_ENTITY,
+            Mc264Hooks.CLS_BLOCK_ITEM,
             Mc264Hooks.CLS_ENTITY_STORAGE,
             Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
             Mc264Hooks.CLS_ORE_FEATURE,
@@ -7032,6 +7033,12 @@ public final class Mc264HooksTest {
                 && hook.point() == ClassFileHooker.Point.FINALLY
                 && hook.targetName().equals("onAfterDestroyBlock")),
             "server hooks ServerPlayerGameMode.destroyBlock exit (FINALLY)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BLOCK_ITEM, true).stream().anyMatch(hook ->
+            hook.methodName().equals("place")
+                && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
+                && hook.targetOwner().equals(Mc264Hooks.ADAPTER)
+                && hook.targetName().equals("onBlockItemSetPlacedBy")),
+            "server hooks BlockItem.place redirectInvoke on Block.setPlacedBy");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_PLAYER, true).stream().anyMatch(hook ->
             hook.methodName().equals("die")
                 && hook.point() == ClassFileHooker.Point.HEAD
@@ -7590,6 +7597,12 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;");
                         check(uiInv.contains(Mc264Hooks.ADAPTER + ".onBeforeUseItem"),
                             "patched 26.4.1 ServerPlayerGameMode.useItem calls onBeforeUseItem");
+                    } else if (Mc264Hooks.CLS_BLOCK_ITEM.equals(internal)) {
+                        Set<String> placeInv = methodInvokes(patched, "place",
+                            "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;");
+                        check(placeInv.contains(Mc264Hooks.ADAPTER + ".onBlockItemSetPlacedBy")
+                                && !placeInv.contains("net/minecraft/world/level/block/Block.setPlacedBy"),
+                            "patched 26.4.1 BlockItem.place redirects Block.setPlacedBy to onBlockItemSetPlacedBy");
                     } else if (Mc264Hooks.CLS_SERVER.equals(internal)) {
                         ClassModel sm = ClassFile.of().parse(patched);
                         int iBefore = -1, iSave = -1, iStop = -1, stopCalls = 0;
@@ -8284,6 +8297,7 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_ENTITY_TYPE.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLAYER_GAME_MODE.equals(internal)
+                        || Mc264Hooks.CLS_BLOCK_ITEM.equals(internal)
                         || Mc264Hooks.CLS_SERVER.equals(internal)
                         || Mc264Hooks.CLS_ENTITY_STORAGE.equals(internal)
                         || Mc264Hooks.CLS_LEVEL_CHUNK.equals(internal)

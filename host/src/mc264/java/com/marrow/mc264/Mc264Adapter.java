@@ -202,6 +202,7 @@ import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -12657,6 +12658,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             ad.drainServerChunkIngest(srv);
             ad.publishedContainers.onServerTickBefore();
+            ad.entityInspect.onServerTickBefore();
             ad.bulkNet.onServerTickBefore(srv);
             ad.lossyNet.onServerTickBefore(srv);
             ad.worldQuery.onServerTickBefore(srv);
@@ -14271,6 +14273,65 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad != null) {
             ad.runtime.exitPlayerDestroyScope();
         }
+    }
+
+    /**
+     * Redirect hook on {@code Block.setPlacedBy} inside {@code BlockItem.place(BlockPlaceContext)}.
+     * Invokes {@code block.setPlacedBy} first so {@link MarrowBlock} and {@link MarrowBlockBases}
+     * fire their own {@link HostAbi#EV_BLOCK_PLACE} (with {@code wireDefId >= 1}) and companion
+     * halves are placed, then dispatches {@link HostAbi#HOOK_BLOCK_PLACE} for vanilla blocks on the
+     * server thread (zero-tax gated on {@code activeHooksMask() & HOOK_BLOCK_PLACE}). Runs after
+     * {@code updateBlockStateFromTag} and {@code updateBlockEntityComponents} and before
+     * {@code ItemStack.consume}, keeping {@code defId == 0} in {@link WorldEventGate} while
+     * passing the explicit {@code blockHash} and numeric {@code Block.getId(state)}.
+     */
+    public static void onBlockItemSetPlacedBy(
+        Block block,
+        Level level,
+        BlockPos pos,
+        BlockState state,
+        LivingEntity placer,
+        ItemStack stack,
+        BlockPlaceContext ctx
+    ) {
+        block.setPlacedBy(level, pos, state, placer, stack);
+        if (!(level instanceof ServerLevel sl) || pos == null || state == null || state.isAir()) {
+            return;
+        }
+        Mc264Adapter ad = active;
+        if (ad == null || (ad.runtime.activeHooksMask() & HostAbi.HOOK_BLOCK_PLACE) == 0L) {
+            return;
+        }
+        if (block instanceof MarrowBlockBases.MarrowBlockRef) {
+            return;
+        }
+        if (!isOnServerThread(sl)) {
+            return;
+        }
+        Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+        long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
+        int stateId = Block.getId(state);
+        int face = (ctx != null && ctx.getClickedFace() != null)
+            ? ctx.getClickedFace().get3DDataValue()
+            : MarrowBlock.resolveStateFacing(state);
+        int handOrdinal = (ctx != null && ctx.getHand() != null) ? ctx.getHand().ordinal() : 0;
+        int flags = (placer instanceof Player p && p.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        ad.runtime.onBlockEvent(
+            false,
+            false,
+            HostAbi.EV_BLOCK_PLACE,
+            placer != null ? placer.getId() : 0L,
+            dimensionId(sl),
+            pos.getX(), pos.getY(), pos.getZ(),
+            face,
+            state,
+            handOrdinal,
+            placer != null && placer.isShiftKeyDown(),
+            stack != null ? stack : ItemStack.EMPTY,
+            flags,
+            blockHash,
+            stateId > 0 ? stateId : 0
+        );
     }
 
     /**

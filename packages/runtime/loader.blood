@@ -7440,7 +7440,9 @@ priv fn svc_dispatch_world_read(
         svc_wr_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_BLOCK_PLANT_INFO && op <= marrow.OP_WR_BLOCK_PLACEMENT_STATE {
         svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS {
+    } else if (op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS)
+        || (op >= marrow.OP_WR_BLOCK_STATE_PROP && op <= marrow.OP_WR_BEE_INFO)
+    {
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_ENTITY_SPAWN_EVENT {
         svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
@@ -8419,7 +8421,9 @@ priv fn svc_dispatch_world_write(
         svc_ww_container_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_ITEM_STACK_CLICK_CONTEXT || op == marrow.OP_WW_ITEM_STACK_CLICK_SET_RESULT {
         svc_ww_stack_click(bh, op, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WW_SPAWN_PARTICLE && op <= marrow.OP_WW_ENTITY_KNOCKBACK {
+    } else if (op >= marrow.OP_WW_SPAWN_PARTICLE && op <= marrow.OP_WW_ENTITY_KNOCKBACK)
+        || (op >= marrow.OP_WW_ENTITY_MOVE_TO && op <= marrow.OP_WW_ENTITY_SET_ANGER)
+    {
         svc_ww_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_SPAWN_PROJECTILE || op == marrow.OP_WW_JIGSAW_POOL_ADD {
         svc_ww_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)

@@ -624,6 +624,112 @@ pub fn get_block_state_name(tbl: BlockFactsTable, state: u32, mut out: [u8]) -> 
     nlen.to_i64()
 }
 
+/// Extracts the UTF-8 value of `prop_name` from a canonical block-state name
+/// (`ns:path` or `ns:path[k=v,...]`), copying up to `min(total, out.len())` bytes
+/// into `out` and returning `total` (capped at `max_val_bytes` on a UTF-8 boundary),
+/// or `-1` when `prop_name` is empty, absent, or the state has no properties.
+@budget(max_heap_allocs: 0)
+pub fn extract_block_state_prop(
+    canonical_name: [u8],
+    prop_name: [u8],
+    max_val_bytes: u64,
+    mut out: [u8],
+) -> i32 {
+    let n: u64 = canonical_name.len()
+    let plen: u64 = prop_name.len()
+    if n < 4u64 || plen == 0u64 || canonical_name[n - 1u64] != ']' {
+        return -1i32
+    }
+    let open: u64 = 0u64
+    let found_open: bool = false
+    while open < n {
+        if canonical_name[open] == '[' {
+            found_open = true
+            break
+        }
+        open += 1u64
+    }
+    if !found_open || open + 1u64 >= n - 1u64 {
+        return -1i32
+    }
+    let end: u64 = n - 1u64
+    let cur: u64 = open + 1u64
+    while cur < end {
+        let seg_end: u64 = cur
+        let eq_pos: u64 = end
+        while seg_end < end && canonical_name[seg_end] != ',' {
+            if canonical_name[seg_end] == '=' && eq_pos == end {
+                eq_pos = seg_end
+            }
+            seg_end += 1u64
+        }
+        if eq_pos < seg_end && eq_pos - cur == plen {
+            let same: bool = true
+            let k: u64 = 0u64
+            while k < plen {
+                if canonical_name[cur + k] != prop_name[k] {
+                    same = false
+                    break
+                }
+                k += 1u64
+            }
+            if same {
+                let vstart: u64 = eq_pos + 1u64
+                let vlen: u64 = seg_end - vstart
+                let total: u64 = if vlen < max_val_bytes { vlen } else { max_val_bytes }
+                while total > 0u64 && total < vlen && (canonical_name[vstart + total] & 0xC0u8) == 0x80u8 {
+                    total -= 1u64
+                }
+                if total > 2147483647u64 {
+                    return -1i32
+                }
+                let copy_n: u64 = if total < out.len() { total } else { out.len() }
+                let j: u64 = 0u64
+                while j < copy_n {
+                    out[j] = canonical_name[vstart + j]
+                    j += 1u64
+                }
+                return total.to_i32()
+            }
+        }
+        cur = seg_end + 1u64
+    }
+    -1i32
+}
+
+/// Copies up to `out.len()` UTF-8 bytes of property `prop_name`'s value on `state`
+/// from the mirrored `MBF1` canonical state name table and returns the full value
+/// byte length (capped at `max_val_bytes`), or `-1` when `state` is unknown or the
+/// property is absent. Resolves `MOD_BLOCK_STATE_BIT`. Safe on short or empty `out`.
+@budget(max_heap_allocs: 0)
+pub fn get_block_state_prop(
+    tbl: BlockFactsTable,
+    state: u32,
+    prop_name: [u8],
+    max_val_bytes: u64,
+    mut out: [u8],
+) -> i32 {
+    if prop_name.len() == 0u64 {
+        return -1i32
+    }
+    let .Some(sid) = resolve_block_state_id(tbl, state) else {
+        return -1i32
+    }
+    let view: [u8] = tbl.raw.view_of()
+    let fo: u64 = tbl.facts_off + sid.to_u64() * MBF1_FACT_BYTES
+    if (wire.get_u32_le(view, fo) & BLOCK_KNOWN) == 0u32 {
+        return -1i32
+    }
+    let so: u64 = tbl.spans_off + sid.to_u64() * MBF1_SPAN_BYTES
+    let noff: u64 = wire.get_u32_le(view, so).to_u64()
+    let nlen: u64 = wire.get_u32_le(view, so + 4u64).to_u64()
+    let src_base: u64 = tbl.names_off + noff
+    if nlen == 0u64 || src_base > view.len() || nlen > view.len() - src_base {
+        return -1i32
+    }
+    extract_block_state_prop(view[src_base..(src_base + nlen)], prop_name, max_val_bytes, mut out)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn mbf_lookup_exact(tbl: BlockFactsTable, key: [u8]) -> Option<u32> {
     if key.len() == 0u64 || tbl.index_cap == 0u32 {

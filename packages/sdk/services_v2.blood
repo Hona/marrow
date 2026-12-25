@@ -2851,6 +2851,22 @@ pub shareable service WorldRead {
     /// `min(out.len(), PORT_IO_MAX_SLOTS)` views and returning the total slot count (`0` when absent).
     /// Dispatches synchronously to `.PortIo` on server hooks when `PORT_FLAG_DYNAMIC` is set.
     fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [PortSlotView]) -> u32
+    /// Copies the UTF-8 value of block-state property `prop_name` (for example `"honey_level"`,
+    /// `"lit"`, `"facing"`, `"age"`, or `"waterlogged"`) on `state_id` into `out` and returns
+    /// the full value byte length (capped at `BLOCK_STATE_PROP_VALUE_MAX_BYTES`), or `-1` when
+    /// `state_id` is unknown or the property is absent. Safe on short or empty `out` (pass empty
+    /// `out` to query the length). Resolves `MOD_BLOCK_STATE_BIT`. Common (backed by `MBF1`).
+    fn block_state_prop(state_id: u32, prop_name: str, mut out: [u8]) -> i32
+    /// Reads `BeehiveBlockEntity` state (occupant count, `honey_level`, and campfire sedation)
+    /// at `(dim, x, y, z)` when the chunk is already loaded. Never forces a chunk load. Returns
+    /// `.None` if unloaded, out of build height, or not a beehive/bee nest. Server-only on live hosts.
+    fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo>
+    /// Reads persistent anger state for a live `NeutralMob` (such as a bee, wolf, or iron golem).
+    /// Returns `.None` for missing, dead, or non-`NeutralMob` entities. Server-only on live hosts.
+    fn entity_anger(entity: ai.EntityId) -> Option<AngerInfo>
+    /// Reads nectar, sting, hive, and saved-flower state for a live vanilla `Bee`.
+    /// Returns `.None` for missing, dead, or non-`Bee` entities. Server-only on live hosts.
+    fn bee_info(entity: ai.EntityId) -> Option<BeeInfo>
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -4219,6 +4235,24 @@ pub shareable service WorldWrite {
     /// Submits the reply for the active `.PortIo` (`on_port_io`) request (`moved` for insert/extract, or
     /// `total_slots` plus `slots` page for query). Clamped to the request bounds; returns `false` outside `on_port_io`.
     fn port_io_reply(amount_or_total: i64, slots: [PortSlotView]) -> bool
+    /// Steers a live `Mob` toward `pos` using `Mob.getNavigation().moveTo` with `speed` clamped
+    /// to `0.0..=ENTITY_NAV_MAX_SPEED` (`4.0`). Bounded to `ENTITY_NAV_MAX_PATHS_PER_TICK` (`24`)
+    /// pathfinding calls per server tick and requires both mob and target chunks to be loaded.
+    /// Returns `false` on non-finite/out-of-bounds input, missing/dead/NoAI/non-`Mob` entities,
+    /// unloaded chunks, exhausted budget, or when pathfinding refuses the move. Server-only.
+    fn entity_move_to(entity: ai.EntityId, pos: Vec3d, speed: f32) -> bool
+    /// Stops active pathfinding on a live `Mob` (`Mob.getNavigation().stop()`).
+    /// Returns `false` on missing, dead, NoAI, or non-`Mob` entities. Server-only.
+    fn entity_stop_navigation(entity: ai.EntityId) -> bool
+    /// Aims a live `Mob`'s head/body toward `pos` via `Mob.getLookControl().setLookAt`.
+    /// Returns `false` on non-finite/out-of-bounds `pos` or missing, dead, NoAI, or non-`Mob`
+    /// entities. Server-only.
+    fn entity_look_at(entity: ai.EntityId, pos: Vec3d) -> bool
+    /// Sets persistent anger on a live `NeutralMob` toward `target` for `ticks` (clamped to
+    /// `ENTITY_ANGER_MAX_TICKS`). When `ticks <= 0` or `target == ai.ENTITY_NULL`, calls
+    /// `stopBeingAngry()`. Returns `false` on missing, dead, or non-`NeutralMob` entities, or
+    /// when `target` is self, missing, dead, non-living, or in another dimension. Server-only.
+    fn entity_set_anger(entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

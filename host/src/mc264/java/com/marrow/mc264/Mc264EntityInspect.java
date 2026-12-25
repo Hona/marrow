@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.particles.ItemParticleOption;
 import net.minecraft.core.particles.ParticleOptions;
@@ -37,11 +38,16 @@ import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityReference;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.OwnableEntity;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.control.LookControl;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.entity.animal.bee.Bee;
 import net.minecraft.world.entity.animal.equine.AbstractHorse;
 import net.minecraft.world.entity.animal.feline.Cat;
 import net.minecraft.world.entity.animal.wolf.Wolf;
@@ -52,8 +58,12 @@ import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.BeehiveBlock;
+import net.minecraft.world.level.block.entity.BeehiveBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.sounds.BlockSoundSet;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.phys.Vec3;
 
@@ -81,14 +91,20 @@ public final class Mc264EntityInspect {
     private final byte[] interactScratch = new byte[ServerEventCodec.ENTITY_INTERACT_EVENT_BYTES];
     private Map<Long, ParticleType<?>> particleByHash64;
     private int particleRegistrySize = -1;
+    private int navPathsThisTick;
 
     Mc264EntityInspect(HostCoreRuntime runtime) {
         this.runtime = runtime;
     }
 
+    void onServerTickBefore() {
+        this.navPathsThisTick = 0;
+    }
+
     void reset() {
         this.particleByHash64 = null;
         this.particleRegistrySize = -1;
+        this.navPathsThisTick = 0;
     }
 
     /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..15} for {@code e}. */
@@ -464,8 +480,228 @@ public final class Mc264EntityInspect {
             case PlayerOpsCodec.SYNC_OP_USERNAME_FOR_UUID -> syncUsernameForUuid(srv, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_BLOCK_SOUNDS -> syncBlockSounds(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENTITY_ITEM_TAKE -> syncEntityItemTake(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_BEEHIVE_INFO -> syncBeehiveInfo(adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_ANGER -> syncEntityAnger(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_BEE_INFO -> syncBeeInfo(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_MOVE_TO -> syncEntityMoveTo(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_STOP_NAV -> syncEntityStopNav(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_LOOK_AT -> syncEntityLookAt(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_SET_ANGER -> syncEntitySetAnger(srv, adapter, in, inLen, out, outCap);
             default -> -1;
         };
+    }
+
+    private static Mob resolveLiveNavMob(MinecraftServer srv, Mc264Adapter adapter, long rawId) {
+        if (rawId == 0L) {
+            return null;
+        }
+        Entity e = adapter.resolveTargetEntity(srv, rawId, (int) rawId);
+        if (!(e instanceof Mob mob) || mob.isRemoved() || !mob.isAlive() || mob.isNoAi()) {
+            return null;
+        }
+        return mob;
+    }
+
+    private int syncBeehiveInfo(Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 16 || outCap < 1 + ServerEventCodec.BEEHIVE_INFO_BYTES) {
+            return -1;
+        }
+        int dim = PlayerOpsCodec.le32(in, 0);
+        int x = PlayerOpsCodec.le32(in, 4);
+        int y = PlayerOpsCodec.le32(in, 8);
+        int z = PlayerOpsCodec.le32(in, 12);
+        ServerLevel lvl = adapter.levelForDim(dim);
+        if (lvl == null || lvl.isOutsideBuildHeight(y)) {
+            out[0] = 0;
+            return 1;
+        }
+        LevelChunk chunk = lvl.getChunkSource().getChunkNow(x >> 4, z >> 4);
+        if (chunk == null || chunk.isEmpty()) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+        if (!(be instanceof BeehiveBlockEntity hive) || hive.isRemoved()) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        int honey = (state != null && state.hasProperty(BeehiveBlock.HONEY_LEVEL))
+            ? BeehiveBlockEntity.getHoneyLevel(state)
+            : 0;
+        boolean sedated = hive.getLevel() != null && hive.isSedated();
+        out[0] = 1;
+        ServerEventCodec.encodeBeehiveInfo(out, 1, hive.getOccupantCount(), honey, sedated);
+        return 1 + ServerEventCodec.BEEHIVE_INFO_BYTES;
+    }
+
+    private int syncEntityAnger(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 1 + ServerEventCodec.ANGER_INFO_BYTES) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        Entity e = rawId != 0L ? adapter.resolveTargetEntity(srv, rawId, (int) rawId) : null;
+        if (!(e instanceof NeutralMob nm) || e.isRemoved() || (e instanceof LivingEntity le && !le.isAlive())) {
+            out[0] = 0;
+            return 1;
+        }
+        boolean angry = nm.isAngry();
+        int remaining = ServerEventCodec.remainingAngerTicks(
+            nm.getPersistentAngerEndTime(),
+            e.level().getGameTime()
+        );
+        EntityReference<LivingEntity> ref = nm.getPersistentAngerTarget();
+        LivingEntity target = ref != null ? EntityReference.getLivingEntity(ref, e.level()) : null;
+        long targetBits = (target != null && !target.isRemoved())
+            ? Mc264Adapter.liveEntityId(target.getId())
+            : 0L;
+        out[0] = 1;
+        ServerEventCodec.encodeAngerInfo(out, 1, angry, remaining, targetBits);
+        return 1 + ServerEventCodec.ANGER_INFO_BYTES;
+    }
+
+    private int syncBeeInfo(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 1 + ServerEventCodec.BEE_INFO_BYTES) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        Entity e = rawId != 0L ? adapter.resolveTargetEntity(srv, rawId, (int) rawId) : null;
+        if (!(e instanceof Bee bee) || bee.isRemoved() || !bee.isAlive()) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockPos hive = bee.getHivePos();
+        BlockPos flower = bee.getSavedFlowerPos();
+        out[0] = 1;
+        ServerEventCodec.encodeBeeInfo(
+            out,
+            1,
+            bee.hasNectar(),
+            bee.hasStung(),
+            hive != null,
+            hive != null ? hive.getX() : 0,
+            hive != null ? hive.getY() : 0,
+            hive != null ? hive.getZ() : 0,
+            flower != null,
+            flower != null ? flower.getX() : 0,
+            flower != null ? flower.getY() : 0,
+            flower != null ? flower.getZ() : 0
+        );
+        return 1 + ServerEventCodec.BEE_INFO_BYTES;
+    }
+
+    private int syncEntityMoveTo(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 36 || outCap < 1) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 8));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 16));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 24));
+        float speed = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 32));
+        if (!ServerEventCodec.isValidNavPos(x, y, z) || !Float.isFinite(speed)) {
+            out[0] = 0;
+            return 1;
+        }
+        Mob mob = resolveLiveNavMob(srv, adapter, rawId);
+        if (mob == null || !(mob.level() instanceof ServerLevel sl)) {
+            out[0] = 0;
+            return 1;
+        }
+        BlockPos mobPos = mob.blockPosition();
+        if (sl.getChunkSource().getChunkNow(mobPos.getX() >> 4, mobPos.getZ() >> 4) == null
+            || sl.getChunkSource().getChunkNow(Mth.floor(x) >> 4, Mth.floor(z) >> 4) == null) {
+            out[0] = 0;
+            return 1;
+        }
+        PathNavigation nav = mob.getNavigation();
+        if (nav == null || navPathsThisTick >= ServerEventCodec.ENTITY_NAV_MAX_PATHS_PER_TICK) {
+            out[0] = 0;
+            return 1;
+        }
+        navPathsThisTick++;
+        float clamped = ServerEventCodec.clampNavSpeed(speed);
+        out[0] = nav.moveTo(x, y, z, clamped) ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    private int syncEntityStopNav(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 8 || outCap < 1) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        Mob mob = resolveLiveNavMob(srv, adapter, rawId);
+        if (mob == null) {
+            out[0] = 0;
+            return 1;
+        }
+        PathNavigation nav = mob.getNavigation();
+        if (nav == null) {
+            out[0] = 0;
+            return 1;
+        }
+        nav.stop();
+        out[0] = 1;
+        return 1;
+    }
+
+    private int syncEntityLookAt(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 32 || outCap < 1) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 8));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 16));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 24));
+        if (!ServerEventCodec.isValidNavPos(x, y, z)) {
+            out[0] = 0;
+            return 1;
+        }
+        Mob mob = resolveLiveNavMob(srv, adapter, rawId);
+        if (mob == null) {
+            out[0] = 0;
+            return 1;
+        }
+        LookControl look = mob.getLookControl();
+        if (look == null) {
+            out[0] = 0;
+            return 1;
+        }
+        look.setLookAt(x, y, z);
+        out[0] = 1;
+        return 1;
+    }
+
+    private int syncEntitySetAnger(MinecraftServer srv, Mc264Adapter adapter, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 20 || outCap < 1) {
+            return -1;
+        }
+        long rawId = PlayerOpsCodec.le64(in, 0);
+        long targetBits = PlayerOpsCodec.le64(in, 8);
+        int ticks = PlayerOpsCodec.le32(in, 16);
+        Entity e = rawId != 0L ? adapter.resolveTargetEntity(srv, rawId, (int) rawId) : null;
+        if (!(e instanceof NeutralMob nm) || e.isRemoved() || (e instanceof LivingEntity le && !le.isAlive())) {
+            out[0] = 0;
+            return 1;
+        }
+        if (ticks <= 0 || targetBits == 0L) {
+            nm.stopBeingAngry();
+            out[0] = 1;
+            return 1;
+        }
+        Entity te = adapter.resolveTargetEntity(srv, targetBits, (int) targetBits);
+        if (!(te instanceof LivingEntity targetLe) || te == e || targetLe.isRemoved()
+            || !targetLe.isAlive() || targetLe.level() != e.level()) {
+            out[0] = 0;
+            return 1;
+        }
+        int clamped = ServerEventCodec.clampAngerTicks(ticks);
+        nm.setPersistentAngerTarget(EntityReference.of(targetLe));
+        nm.setTarget(targetLe);
+        nm.setTimeToRemainAngry(clamped);
+        out[0] = 1;
+        return 1;
     }
 
     private static float safeF32(float v) {

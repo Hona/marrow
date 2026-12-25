@@ -1804,6 +1804,7 @@ public final class HostCoreRuntime {
     private static final int MAX_HANDLED_USE_ON_LATCHES = 256;
     private final ConcurrentHashMap<Long, Long> handledUseOnTicks = new ConcurrentHashMap<>();
     private final ThreadLocal<long[]> pendingBlockEventHash = ThreadLocal.withInitial(() -> new long[1]);
+    private final ThreadLocal<int[]> pendingBlockEventStateId = ThreadLocal.withInitial(() -> new int[1]);
     private final ThreadLocal<Long> activeServerCommandActor = new ThreadLocal<>();
 
     private volatile long lastHudPollNanos;
@@ -1993,7 +1994,9 @@ public final class HostCoreRuntime {
                     long prevHeldItemHash = carryStackMeta ? hostFrame.getLong(HostAbi.HF_HELD_ITEM_HASH) : 0L;
                     long prevActor = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR) : 0L;
                     long prevTarget = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET) : 0L;
+                    int prevExplicitStateId = carryStackMeta ? hostFrame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L) : 0;
                     long explicitBlockHash = carryStackMeta ? pendingBlockEventHash.get()[0] : 0L;
+                    int explicitBlockStateId = carryStackMeta ? pendingBlockEventStateId.get()[0] : 0;
                     serverDimensionDispatchActive = true;
                     try {
                         hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
@@ -2007,6 +2010,7 @@ public final class HostCoreRuntime {
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, stackMetaId != 0 ? (byte) 1 : (byte) 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, stackMetaId);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, stateMeta & 0x0FFF);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, explicitBlockStateId);
                         }
                         boolean wantHit = eventKind == HostAbi.EV_BLOCK_INTERACT || eventKind == HostAbi.EV_BLOCK_ATTACK;
                         byte[] prevHitBytes = wantHit ? writeEventHitMailboxLocked(pendingEventHit.get()) : null;
@@ -2022,6 +2026,7 @@ public final class HostCoreRuntime {
                             hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, 0);
                             hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, 0);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, prevExplicitStateId);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTarget);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
                             hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, prevActor);
@@ -6200,9 +6205,11 @@ public final class HostCoreRuntime {
     ) {
         if (!isClientSide && isInHostCall()) {
             final long explicitHash = pendingBlockEventHash.get()[0];
+            final int explicitStateId = pendingBlockEventStateId.get()[0];
             deferPostDispatch(() -> onBlockEvent(
                 false, fromPassiveRemoval, eventKind, playerEntityId, dimId,
-                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags, explicitHash
+                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags,
+                explicitHash, explicitStateId
             ));
             return 0;
         }
@@ -6259,6 +6266,43 @@ public final class HostCoreRuntime {
             );
         } finally {
             slot[0] = prev;
+        }
+    }
+
+    /**
+     * Overload of {@link #onBlockEvent} forwarding {@code extraFlags}, an explicit {@code xxh64}
+     * registry-ID {@code blockHash}, and an explicit numeric {@code blockStateId} (staged at
+     * {@code HF_COMBAT_LOOT_DROPS + 8} and restored after dispatch for vanilla {@code EV_BLOCK_PLACE}
+     * while keeping {@code defId == 0} in {@link WorldEventGate}).
+     */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        Object blockStateOrBlock,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack,
+        int extraFlags,
+        long blockHash,
+        int blockStateId
+    ) {
+        int[] stateSlot = pendingBlockEventStateId.get();
+        int prevState = stateSlot[0];
+        stateSlot[0] = blockStateId;
+        try {
+            return onBlockEvent(
+                isClientSide, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+                x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, extraFlags, blockHash
+            );
+        } finally {
+            stateSlot[0] = prevState;
         }
     }
 
