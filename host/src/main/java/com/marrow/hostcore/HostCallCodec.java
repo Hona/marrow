@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops; 114..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire; 123..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
     //   400..499 ClientVfxCodec     (400..406 client particles/filter/tint/events, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
@@ -48,6 +48,61 @@ public final class HostCallCodec {
     public static final int HC_SET_BLOCK_FLAGS = 117;
     public static final int HC_LEVEL_EVENT = 118;
     public static final int HC_SET_BLOCK_IMITATE = 119;
+    public static final int HC_REDSTONE_WIRE_PROBE_BOX = 120;
+    public static final int HC_REDSTONE_WIRE_PROBE_BATCH = 121;
+    public static final int HC_REDSTONE_WIRE_SET_MODE = 122;
+
+    // --- RWE1 v1 shared 256 KiB off-heap buffer (.RedstoneWire, EXT_HOOK_ID_REDSTONE_WIRE = 10) ---
+    /** Little-endian {@code "RWE1"} magic for the shared 256 KiB redstone wire buffer. */
+    public static final int RWE_MAGIC = 0x3145_5752;
+    public static final short RWE_VERSION = 1;
+    public static final int RWE_REGION_BYTES = 262_144;
+    public static final int RWE_HEADER_BYTES = 64;
+    public static final long RWE_PREFETCH_OFF = 0x0040L;
+    public static final int RWE_PREFETCH_SIDE = 5;
+    public static final int RWE_PREFETCH_CELLS = 125;
+    public static final long RWE_PROBE_OFF = 0x0800L;
+    public static final long RWE_PROBE_BATCH_OUT_OFF = 0x8800L;
+    public static final long RWE_OPS_OFF = 0x10800L;
+    public static final int RWE_CELL_BYTES = 8;
+    public static final int RWE_OP_BYTES = 24;
+    public static final int RWE_PROBE_BOX_MAX_CELLS = 8192;
+    public static final int RWE_PROBE_BATCH_MAX_CELLS = 4096;
+    public static final int RWE_MAX_OPS_PER_BATCH = 4096;
+    public static final long RWE_HDR_OUT_FLAGS_OFF = 44L;
+    public static final long RWE_HDR_OUT_OP_COUNT_OFF = 48L;
+    public static final int RWE_MODE_ENABLED = 1 << 0;
+    public static final int RWE_MODE_DETERMINISTIC_ORIENTATION = 1 << 1;
+    public static final int RWE_MODE_MASK = RWE_MODE_ENABLED | RWE_MODE_DETERMINISTIC_ORIENTATION;
+    public static final int RWE_EV_ADDED = 1;
+    public static final int RWE_EV_REMOVED = 2;
+    public static final int RWE_EV_UPDATED = 3;
+    public static final int RWE_EV_RESUME = 4;
+    public static final int RWE_EV_ABORT = 5;
+    public static final int RWE_EV_FLAG_NESTED = 1 << 0;
+    public static final int RWE_EV_FLAG_SET_NOOP = 1 << 1;
+    public static final int RWE_EV_FLAG_HAS_ORIENT = 1 << 2;
+    public static final int RWE_STOP_NONE = 0;
+    public static final int RWE_STOP_HAS_MORE = 1;
+    public static final int RWE_STOP_SET_NOOP = 2;
+    public static final int RWE_STOP_NESTED = 3;
+    public static final int RWE_STOP_THROWABLE = 4;
+    public static final int RWE_SUBMIT_HANDLED = 1 << 0;
+    public static final int RWE_SUBMIT_HAS_MORE = 1 << 1;
+    public static final int RWE_OUT_FLAG_RESET = 0x8000_0000;
+    public static final int RWE_CELL_WIRE = 1 << 0;
+    public static final int RWE_CELL_AIR = 1 << 1;
+    public static final int RWE_CELL_CONDUCTOR = 1 << 2;
+    public static final int RWE_CELL_SIGNAL_SOURCE = 1 << 3;
+    public static final int RWE_CELL_CAN_SURVIVE = 1 << 4;
+    public static final int RWE_CELL_IN_BOUNDS = 1 << 5;
+    public static final int RWE_CELL_UNLOADED = 1 << 6;
+    public static final int RWE_OP_SET_POWER = 1;
+    public static final int RWE_OP_BREAK_WIRE = 2;
+    public static final int RWE_OP_SHAPE_UPDATE = 3;
+    public static final int RWE_OP_NEIGHBOR_CHANGED = 4;
+    public static final int RWE_OP_FLAG_ADDED = 1 << 0;
+    public static final int RWE_OP_FLAG_STOP_ON_NOOP = 1 << 1;
 
     /** Little-endian {@code "CRF1"} magic for the 512-byte {@code .CraftEval} off-heap mailbox. */
     public static final int CRAFT_EVAL_MAILBOX_MAGIC = 0x3146_5243;

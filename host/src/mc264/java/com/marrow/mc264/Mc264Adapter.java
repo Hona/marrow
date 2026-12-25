@@ -1093,6 +1093,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.ensureContentLoaded();
             return MarrowPackResources.wrapSources(sources, runtime.getVirtualPack());
         });
+        runtime.setRedstoneWireResetHook(Mc264RedstoneWire::reset);
         runtime.installIntoBridge();
         active = this;
     }
@@ -1293,6 +1294,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Wearables.reset();
             Mc264ClientParticles.reset();
         }
+        Mc264RedstoneWire.reset();
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
         marrowScreenOpen = false;
@@ -13163,6 +13165,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.playerOps.onServerStop();
             ad.attributes.reset();
             Mc264BlockExtras.reset();
+            Mc264RedstoneWire.reset();
             EntityMoves.stop(srv);
             ad.serverPlayerInvHashes.clear();
             ad.serverPlayerInvGens.clear();

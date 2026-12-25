@@ -1359,6 +1359,15 @@ priv fn push_bmod_ext_hook_fns(
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")
     }
+    if (union_ext_hooks & EXT_HOOK_REDSTONE_WIRE) != 0u64 {
+        b.push_str("    if ext_id == 10u64 {\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 9u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
     b.push_str("    0i64\n")
     b.push_str("}\n\n")
 }

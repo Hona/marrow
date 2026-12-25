@@ -737,6 +737,7 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
                 rt_acts_cancel_slot(mut b_sl30[0u64], slot)
                 rt_hud_phase_clear_slot(mut b_sl30[0u64], slot)
                 rt_container_unload_slot(mut b_sl30[0u64], slot)
+                rt_rwe_clear_slot(mut b_sl30[0u64], slot)
                 rt_screen_meta_clear_slot(mut b_sl30[0u64], slot)
             }
             b_sl30[0u64].pending_toggles.push((slot, on))

@@ -5819,6 +5819,8 @@ priv fn drain_agent_actions(
                     rt_container_unload_slot(mut tb_sl35[0u64], slot)
                     rt_bulk_net_close_slot(mut tb_sl35[0u64], slot)
                     rt_world_query_close_slot(mut tb_sl35[0u64], slot)
+                    rt_rwe_clear_slot(mut tb_sl35[0u64], slot)
+                    rt_rwe_flush_pending(mut tb_sl35[0u64])
                     rt_hud_phase_clear_slot(mut tb_sl35[0u64], slot)
                     rt_hud_ctrl_flush(mut tb_sl35[0u64])
                     rt_screen_meta_clear_slot(mut tb_sl35[0u64], slot)
@@ -5908,6 +5910,7 @@ priv fn drain_agent_actions(
             && ck != CFG_PORT_IO_REGION
             && ck != CFG_CRAFT_EVAL_REGION
             && ck != CFG_BLOCK_EVENT_REGION
+            && ck != CFG_REDSTONE_WIRE_REGION
             && ck != CFG_BLOCK_APPEARANCE_REGION
             && ck != CFG_BIOME_TINTS_REGION
             && ck != CFG_TOOL_TABLE_REGION
@@ -6158,6 +6161,7 @@ priv fn flush_bridge_outputs(
             rt_container_unload_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_bulk_net_close_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_world_query_close_slot(mut b_sl37[0u64], toggles[mti].0)
+            rt_rwe_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_hud_phase_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             rt_screen_meta_clear_slot(mut b_sl37[0u64], toggles[mti].0)
             job_pool_purge_slot(toggles[mti].0)
@@ -6222,6 +6226,7 @@ priv fn flush_bridge_outputs(
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
     rt_wearables_flush_pending(mut b_sl37[0u64])
     rt_client_vfx_flush_pending(mut b_sl37[0u64])
+    rt_rwe_flush_pending(mut b_sl37[0u64])
     let sb_traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl37[0u64])
     let sb_now_ns: u64 = b_sl37[0u64].time_ns
     let bridge_dirty_saves: bool = b_sl37[0u64].world_borrowed
@@ -6301,6 +6306,8 @@ priv fn flush_bridge_outputs(
                 rt_container_unload_slot(mut tb_sl38[0u64], s)
                 rt_bulk_net_close_slot(mut tb_sl38[0u64], s)
                 rt_world_query_close_slot(mut tb_sl38[0u64], s)
+                rt_rwe_clear_slot(mut tb_sl38[0u64], s)
+                rt_rwe_flush_pending(mut tb_sl38[0u64])
                 rt_hud_phase_clear_slot(mut tb_sl38[0u64], s)
                 rt_hud_ctrl_flush(mut tb_sl38[0u64])
                 rt_screen_meta_clear_slot(mut tb_sl38[0u64], s)
@@ -6765,6 +6772,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_PORT_IO_REGION
         || key == CFG_CRAFT_EVAL_REGION
         || key == CFG_BLOCK_EVENT_REGION
+        || key == CFG_REDSTONE_WIRE_REGION
     {
         return false
     }
@@ -7780,6 +7788,7 @@ priv fn rt_sync_after_dyn_quarantine(mut core: RuntimeCore, frame_addr: u64) nee
                 raw_write_u32(core.frame_addr + wire.HF_DRAWER_OPEN, 0u32)
             }
         }
+        rt_rwe_flush_pending(mut b_sl49[0u64])
         core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl49[0u64])
         core.active_caps_mask = compute_active_caps(core, b_sl49[0u64].mods)
     }
@@ -7975,6 +7984,9 @@ priv fn rt_dispatch_ext_hook_with_core(
     }
     if ext_id == wire.EXT_HOOK_ID_BLOCK_EVENT {
         return rt_handle_host_block_event(mut core, frame_addr)
+    }
+    if ext_id == wire.EXT_HOOK_ID_REDSTONE_WIRE {
+        return rt_handle_host_redstone_wire(mut core, frame_addr)
     }
     if (core.loader.active_ext_hooks_mask & ext_bit) == 0u64 {
         return 0u32
@@ -10912,6 +10924,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_container_unload_all(mut b_sl62[0u64], true)
     let _cu_shut: u64 = rt_flush_pending_container_unloads(mut b_sl62[0u64])
     rt_container_unload_all(mut b_sl62[0u64], false)
+    rt_rwe_clear_all(mut b_sl62[0u64], true)
+    rt_rwe_flush_pending(mut b_sl62[0u64])
+    b_sl62[0u64].redstone_wire.buf_addr = 0u64
     marrow.sim_container_clear_all_locked(mut b_sl62[0u64].sim)
     world_mirror.sense_clear(mut b_sl62[0u64].world_mirror.senses)
     world_mirror.sense_clear(mut core_sl59[0u64].world_mirror.senses)
@@ -11264,7 +11279,7 @@ priv fn rt_dispatch_pre_core(
         let extra_bits: u64 = hook_bit & (~(wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_MASK))
         let ext_id: u32 = (hook_bit & wire.EXT_HOOK_ID_MASK).to_u32()
         let ext_bit: u64 = if extra_bits == 0u64 { wire.ext_hook_bit_for_id(ext_id) } else { 0u64 }
-        if ext_bit == 0u64 || (ext_id != wire.EXT_HOOK_ID_PORT_IO && (core.loader.active_ext_hooks_mask & ext_bit) == 0u64) {
+        if ext_bit == 0u64 || (ext_id != wire.EXT_HOOK_ID_PORT_IO && ext_id != wire.EXT_HOOK_ID_REDSTONE_WIRE && (core.loader.active_ext_hooks_mask & ext_bit) == 0u64) {
             early.early_flags = if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
             return early
         }
@@ -14637,6 +14652,8 @@ priv fn apply_config_inner(
         return if rt_apply_craft_eval_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOCK_EVENT_REGION {
         return if rt_apply_block_event_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_REDSTONE_WIRE_REGION {
+        return if rt_apply_redstone_wire_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_BLOCK_APPEARANCE_REGION {
         return if rt_apply_block_appearance_region(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_BIOME_TINTS_REGION {
@@ -15191,6 +15208,8 @@ priv fn apply_config_inner(
             rt_tp_flush_cancels(mut b_sl87[0u64], job_pool_handle())
             rt_item_comp_reset_world(mut b_sl87[0u64])
             rt_port_filter_reset_world(mut b_sl87[0u64])
+            rt_rwe_clear_all(mut b_sl87[0u64], true)
+            rt_rwe_flush_pending(mut b_sl87[0u64])
             let _wq_wd: u64 = rt_flush_pending_world_query(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
             core.shader_prev_drawer_open = false
@@ -15351,6 +15370,7 @@ priv fn rt_set_config_apply_locked(
         && key != CFG_PORT_IO_REGION
         && key != CFG_CRAFT_EVAL_REGION
         && key != CFG_BLOCK_EVENT_REGION
+        && key != CFG_REDSTONE_WIRE_REGION
         && key != CFG_BLOCK_APPEARANCE_REGION
         && key != CFG_BIOME_TINTS_REGION
         && key != CFG_TOOL_TABLE_REGION

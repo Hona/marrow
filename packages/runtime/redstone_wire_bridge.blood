@@ -1,0 +1,895 @@
+namespace runtime
+
+// Runtime bridge for `RWE1` v1 batched vanilla redstone wire evaluation:
+// - `.RedstoneWire` (`EXT_HOOK_ID_REDSTONE_WIRE = 10`) over 256 KiB `RWE1` off-heap region
+// - `WorldRead.redstone_wire_event` (`OP_WR_REDSTONE_WIRE_EVENT`)
+// - `WorldRead.redstone_wire_probe_box` (`OP_WR_REDSTONE_WIRE_PROBE_BOX`, `HC_REDSTONE_WIRE_PROBE_BOX = 120`)
+// - `WorldRead.redstone_wire_probe_batch` (`OP_WR_REDSTONE_WIRE_PROBE_BATCH`, `HC_REDSTONE_WIRE_PROBE_BATCH = 121`)
+// - `WorldWrite.redstone_wire_set_handler` (`OP_WW_REDSTONE_WIRE_SET_HANDLER`, `HC_REDSTONE_WIRE_SET_MODE = 122`)
+// - `WorldWrite.redstone_wire_submit_ops` (`OP_WW_REDSTONE_WIRE_SUBMIT_OPS`)
+
+/// Native config key carrying `"<addr>:<len>"` of the reusable 256 KiB `RWE1` v1 off-heap region.
+pub const CFG_REDSTONE_WIRE_REGION: str = "marrow.redstone_wire_region"
+
+/// Synchronous host-call opcode: `WorldRead.redstone_wire_probe_box` (24 B descriptor, payload in `RWE1`).
+pub const HC_REDSTONE_WIRE_PROBE_BOX: u32 = 120u32
+/// Synchronous host-call opcode: `WorldRead.redstone_wire_probe_batch` (8 B descriptor, payload in `RWE1`).
+pub const HC_REDSTONE_WIRE_PROBE_BATCH: u32 = 121u32
+/// Synchronous host-call opcode: mirror exclusive `(owner_slot, mode_flags)` to `Mc264RedstoneWire` (thread-safe).
+pub const HC_REDSTONE_WIRE_SET_MODE: u32 = 122u32
+
+/// Internal `RWE1` header `out_flags` bit telling Java to immediately clear `activeModeFlags` to `0`.
+priv const RWE_OUT_FLAG_RESET: u32 = 0x8000_0000u32
+/// Byte offset of `out_flags: u32` in the 64-byte `RWE1` header.
+priv const RWE_HDR_OUT_FLAGS_OFF: u64 = 44u64
+/// Byte offset of `out_op_count: u32` in the 64-byte `RWE1` header.
+priv const RWE_HDR_OUT_OP_COUNT_OFF: u64 = 48u64
+
+/// Runtime state for the exclusive `.RedstoneWire` handler slot and active `RWE1` dispatch.
+pub struct RedstoneWireRuntimeState {
+    /// Off-heap address of the 256 KiB `RWE1` region (`0` when unallocated/unbound).
+    pub buf_addr: u64
+    /// Exclusive owning mod slot (`NO_ACTIVE_MOD_SLOT` when unclaimed).
+    pub owner_slot: u32
+    /// Active `RWE_MODE_*` flags mirrored to the host (`0` when disabled).
+    pub mode_flags: u32
+    /// `true` when `(owner_slot, mode_flags)` changed in a non-`SysC` cleanup path and must be flushed to the host.
+    pub pending_mode_sync: bool
+    /// `true` while executing `on_redstone_wire()`.
+    pub active: bool
+    /// Decoded header of the active `on_redstone_wire()` dispatch.
+    pub cur_ev: marrow.RedstoneWireEvent
+    /// `true` once the owning slot called `redstone_wire_submit_ops` (all chunks) during the active dispatch.
+    pub submitted: bool
+    /// Committed `RWE_SUBMIT_*` flags for the active dispatch.
+    pub out_flags: u32
+    /// Committed `WireOp` count for the active dispatch (`0..=4096`).
+    pub out_op_count: u32
+    /// Number of `WireOp`s staged so far for a multi-chunk `submit_ops` call.
+    pub staged_op_count: u32
+    /// Expected total `WireOp`s for the in-progress multi-chunk `submit_ops` call.
+    pub staged_op_total: u32
+    /// Flags passed on chunk `0` of the in-progress multi-chunk `submit_ops` call.
+    pub staged_op_flags: u32
+    /// Number of `u64` keys staged so far for a multi-chunk `probe_batch` call.
+    pub staged_probe_count: u32
+    /// Expected total `u64` keys for the in-progress multi-chunk `probe_batch` call.
+    pub staged_probe_total: u32
+    /// Dimension ID passed on chunk `0` of the in-progress multi-chunk `probe_batch` call.
+    pub staged_probe_dim: i32
+}
+
+/// Creates a fresh idle `RedstoneWireRuntimeState`.
+pub fn redstone_wire_runtime_state_new() -> RedstoneWireRuntimeState {
+    RedstoneWireRuntimeState {
+        buf_addr: 0u64,
+        owner_slot: NO_ACTIVE_MOD_SLOT,
+        mode_flags: 0u32,
+        pending_mode_sync: false,
+        active: false,
+        cur_ev: marrow.redstone_wire_event_empty(),
+        submitted: false,
+        out_flags: 0u32,
+        out_op_count: 0u32,
+        staged_op_count: 0u32,
+        staged_op_total: 0u32,
+        staged_op_flags: 0u32,
+        staged_probe_count: 0u32,
+        staged_probe_total: 0u32,
+        staged_probe_dim: 0i32,
+    }
+}
+
+/// Returns `true` when `op` is one of the 3 `WorldRead` `RWE1` opcodes.
+pub fn rt_is_wr_rwe_op(op: u32) -> bool {
+    op == marrow.OP_WR_REDSTONE_WIRE_EVENT
+        || op == marrow.OP_WR_REDSTONE_WIRE_PROBE_BOX
+        || op == marrow.OP_WR_REDSTONE_WIRE_PROBE_BATCH
+}
+
+/// Returns `true` when `op` is one of the 2 `WorldWrite` `RWE1` opcodes.
+pub fn rt_is_ww_rwe_op(op: u32) -> bool {
+    op == marrow.OP_WW_REDSTONE_WIRE_SET_HANDLER
+        || op == marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS
+}
+
+/// Clears exclusive `.RedstoneWire` ownership if `slot` currently owns it, marking a pending host reset.
+pub fn rt_rwe_clear_slot(mut b: HostBridge, slot: u32) {
+    if b.redstone_wire.owner_slot == slot && slot != NO_ACTIVE_MOD_SLOT {
+        b.redstone_wire.owner_slot = NO_ACTIVE_MOD_SLOT
+        b.redstone_wire.mode_flags = 0u32
+        b.redstone_wire.pending_mode_sync = true
+        b.redstone_wire.submitted = false
+        b.redstone_wire.out_flags = 0u32
+        b.redstone_wire.out_op_count = 0u32
+        b.redstone_wire.staged_op_count = 0u32
+        b.redstone_wire.staged_op_total = 0u32
+        b.redstone_wire.staged_probe_count = 0u32
+        b.redstone_wire.staged_probe_total = 0u32
+    }
+}
+
+/// Clears exclusive `.RedstoneWire` ownership unconditionally (world unload, pack swap, shutdown).
+pub fn rt_rwe_clear_all(mut b: HostBridge, notify_host: bool) {
+    let had: bool = b.redstone_wire.owner_slot != NO_ACTIVE_MOD_SLOT || b.redstone_wire.mode_flags != 0u32
+    b.redstone_wire.owner_slot = NO_ACTIVE_MOD_SLOT
+    b.redstone_wire.mode_flags = 0u32
+    b.redstone_wire.submitted = false
+    b.redstone_wire.out_flags = 0u32
+    b.redstone_wire.out_op_count = 0u32
+    b.redstone_wire.staged_op_count = 0u32
+    b.redstone_wire.staged_op_total = 0u32
+    b.redstone_wire.staged_probe_count = 0u32
+    b.redstone_wire.staged_probe_total = 0u32
+    if notify_host && (had || b.redstone_wire.pending_mode_sync) {
+        b.redstone_wire.pending_mode_sync = true
+    } else if !notify_host {
+        b.redstone_wire.pending_mode_sync = false
+    }
+}
+
+priv fn rt_rwe_send_mode(mut b: HostBridge, owner_slot: u32, flags: u32) -> bool needs { sys.SysC } {
+    let fn_addr: u64 = b.host_sync_call_fn
+    if fn_addr == 0u64 {
+        return true
+    }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut req, 0u64, owner_slot)
+    wire.put_u32_le(mut req, 4u64, flags)
+    let out: [u8; 16] = [0u8; 16]
+    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_SET_MODE, req, mut out)
+    if rc < 16i32 {
+        return false
+    }
+    let ok: u32 = wire.get_u32_le(out, 0u64)
+    let addr: u64 = wire.get_u64_le(out, 8u64)
+    if addr != 0u64 && (addr & 7u64) == 0u64 {
+        b.redstone_wire.buf_addr = addr
+    }
+    ok != 0u32
+}
+
+/// Flushes a pending `(owner_slot, mode_flags)` reset to `Mc264RedstoneWire` via `HC_REDSTONE_WIRE_SET_MODE`.
+pub fn rt_rwe_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    if !b.redstone_wire.pending_mode_sync {
+        return
+    }
+    if b.host_sync_call_fn == 0u64 {
+        b.redstone_wire.pending_mode_sync = false
+        return
+    }
+    let owner: u32 = b.redstone_wire.owner_slot
+    let flags: u32 = b.redstone_wire.mode_flags
+    if rt_rwe_send_mode(mut b, owner, flags) {
+        b.redstone_wire.pending_mode_sync = false
+    }
+}
+
+priv fn rt_apply_redstone_wire_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].redstone_wire.buf_addr = 0u64
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 63u64) != 0u64 || len != marrow.RWE_REGION_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].redstone_wire.buf_addr = addr
+    true
+}
+
+priv fn rt_rwe_copy_addr(src_addr: u64, dst_addr: u64, total: u64) needs { sys.SysC } {
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let n: u64 = if rem < 4096u64 { rem } else { 4096u64 }
+        sys.SysC.msys_mem_copy(src_addr + off, mut scratch[0u64..n])
+        sys.SysC.msys_mem_write(dst_addr + off, scratch[0u64..n])
+        off += n
+    }
+}
+
+priv fn rt_rwe_write_header_out(buf_addr: u64, out_flags: u32, out_op_count: u32) needs { sys.SysC } {
+    let out: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut out, 0u64, out_flags)
+    wire.put_u32_le(mut out, 4u64, out_op_count)
+    sys.SysC.msys_mem_write(buf_addr + RWE_HDR_OUT_FLAGS_OFF, out)
+}
+
+priv fn rt_rwe_owner_slot_ready(core: RuntimeCore, owner: u32) -> bool {
+    if owner >= MAX_MOD_SLOTS { return false }
+    let li: u64 = owner.to_u64()
+    if li >= core.loader.slots.len() { return false }
+    core.loader.slots[li].active
+        && core.loader.slots[li].enabled
+        && !core.loader.slots[li].quarantined
+        && (core.loader.slots[li].ext_hooks_mask & wire.EXT_HOOK_REDSTONE_WIRE) != 0u64
+}
+
+priv fn rt_rwe_dispatch_owner_slot(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    owner: u32,
+) -> (u32, bool) needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    if frame_addr == 0u64 || !rt_rwe_owner_slot_ready(core, owner) {
+        return (0u32, true)
+    }
+    let ext_id: u32 = wire.EXT_HOOK_ID_REDSTONE_WIRE
+    let ext_bit: u64 = wire.EXT_HOOK_REDSTONE_WIRE
+    let hook_tag: u64 = wire.EXT_HOOK_DISPATCH_TAG | ext_id.to_u64()
+    let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_tag, frame_addr)
+    let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_tag)
+    defer {
+        if saved_combat.0 {
+            rt_set_bridge_combat_info(true, saved_combat.1)
+        }
+        if saved_status_len != 0u32 && frame_addr != 0u64 && raw_read_u32(frame_addr + wire.HF_STATUS_LEN) == 0u32 {
+            raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
+        }
+    }
+    clear_dynamic_mod_context(hook_tag)
+    rt_ensure_active_dyn_slots(mut core)
+    let ai_found: u64 = core.active_dyn_slots.len()
+    let ci: u64 = 0u64
+    while ci < core.active_dyn_slots.len() {
+        if core.active_dyn_slots[ci] == owner {
+            ai_found = ci
+            break
+        }
+        ci += 1u64
+    }
+    if ai_found >= core.active_dyn_slots.len() || ai_found >= core.active_dyn_labels.len() {
+        return (0u32, true)
+    }
+    let q_before: u32 = core.loader.quarantined_count
+    let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(ext_bit)
+    let payload_ptr: u64 = frame_addr + wire.HF_COMBAT_LOOT_MAILBOX
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let (dslot, dispatch_a1): (u32, u64) = loader_ext_dispatch_target(core.loader, owner, ext_id)
+    let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
+    let swapped: bool = rt_enter_dynamic_mod_context_cached(mut core, ai_found, owner, hook_tag)
+    let prev_caps: u64 = RtC.mrt_slot_caps_get(owner)
+    let side_caps: u64 = prev_caps & allowed_svc
+    if side_caps != prev_caps {
+        RtC.mrt_slot_caps_set(owner, side_caps, RtC.mrt_slot_flags_get(owner))
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let rc: i64 = LoaderDyn.call(
+        dslot,
+        wire.BMOD_OP_EXT_HOOK,
+        payload_ptr,
+        dispatch_a1,
+        mut trap_buf,
+    )
+    let t1: u64 = std.sys.Clock.now()
+    if side_caps != prev_caps {
+        RtC.mrt_slot_caps_set(owner, prev_caps, RtC.mrt_slot_flags_get(owner))
+    }
+    let trapped: bool = trap_buf[0u64] != 0u8
+    rt_leave_dynamic_mod_context_cached_ex(mut core, ai_found, owner, swapped, hook_tag, clip_scope, trapped, false, 0u64, 0u64)
+    let li: u64 = owner.to_u64()
+    if t1 > t0 {
+        rt_slow_frame_add_dyn(t1 - t0)
+    }
+    let dur: u64 = elapsed_us(t0, t1)
+    let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
+    let has_srv_tick_hook: bool = (core.loader.slots[li].hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+        && (core.host_svc_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+    if !has_srv_tick_hook {
+        core.loader.slots[li].last_us = dur_u32
+        if li < MAX_MOD_SLOTS.to_u64() {
+            core.agent.mod_last_us[li] = dur_u32
+        }
+    }
+    let out_flags: u32 = 0u32
+    let failed: bool = false
+    if trapped {
+        failed = true
+        let mid: str = resolve_dynamic_mod_label(core, owner)
+        let msg: str = cbuf_to_str(trap_buf)
+        core.last_error = msg.clone()
+        let was_q: bool = core.loader.slots[li].quarantined
+        let newly_q: bool = !was_q && record_slot_trap(mut core.loader, owner, t1, msg.clone())
+        agent.note_loader_trap(mut core.agent, owner, mid, msg, newly_q)
+        if newly_q {
+            let _d: bool = rt_emit_diag(
+                core,
+                DIAG_SEV_ERROR,
+                owner.to_i16(),
+                "MOD_QUARANTINED",
+                "${mid} quarantined after 3 traps in 60s: ${msg}",
+            )
+        }
+    } else if rc < 0i64 {
+        failed = true
+    } else if rc > 0i64 {
+        out_flags = (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+    }
+    if core.loader.quarantined_count != q_before {
+        rt_sync_after_dyn_quarantine(mut core, frame_addr)
+    }
+    (out_flags, failed)
+}
+
+priv fn rt_handle_host_redstone_wire(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) -> u32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return 0u32 }
+    let (buf_addr, owner, mode_flags): (u64, u32, u32) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        (b_sl[0u64].redstone_wire.buf_addr, b_sl[0u64].redstone_wire.owner_slot, b_sl[0u64].redstone_wire.mode_flags)
+    }
+    if buf_addr == 0u64 { return 0u32 }
+    if (mode_flags & marrow.RWE_MODE_ENABLED) == 0u32 || !rt_rwe_owner_slot_ready(core, owner) {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_rwe_clear_all(mut b_sl[0u64], true)
+        rt_rwe_flush_pending(mut b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        rt_rwe_write_header_out(buf_addr, RWE_OUT_FLAG_RESET, 0u32)
+        return 0u32
+    }
+    let hdr: [u8; 64] = [0u8; 64]
+    sys.SysC.msys_mem_copy(buf_addr, mut hdr)
+    let .Some(ev) = marrow.decode_redstone_wire_event(hdr) else {
+        rt_rwe_write_header_out(buf_addr, 0u32, 0u32)
+        return 0u32
+    }
+    sync_bridge_from_core(mut core, true, false, frame_addr)
+    rt_set_bridge_current_event(marrow.redstone_wire_event_context(ev))
+    {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].redstone_wire.active = true
+        b_sl[0u64].redstone_wire.cur_ev = ev
+        b_sl[0u64].redstone_wire.submitted = false
+        b_sl[0u64].redstone_wire.out_flags = 0u32
+        b_sl[0u64].redstone_wire.out_op_count = 0u32
+        b_sl[0u64].redstone_wire.staged_op_count = 0u32
+        b_sl[0u64].redstone_wire.staged_op_total = 0u32
+        b_sl[0u64].redstone_wire.staged_op_flags = 0u32
+        b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+        b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+    }
+    let (disp_flags, failed): (u32, bool) = rt_rwe_dispatch_owner_slot(mut core, frame_addr, owner)
+    let owner_ok: bool = !failed && rt_rwe_owner_slot_ready(core, owner)
+    let (sub, ofl, ocnt): (bool, u32, u32) = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let s: bool = b_sl[0u64].redstone_wire.submitted
+        let f: u32 = b_sl[0u64].redstone_wire.out_flags
+        let c: u32 = b_sl[0u64].redstone_wire.out_op_count
+        b_sl[0u64].redstone_wire.active = false
+        b_sl[0u64].redstone_wire.submitted = false
+        b_sl[0u64].redstone_wire.out_flags = 0u32
+        b_sl[0u64].redstone_wire.out_op_count = 0u32
+        b_sl[0u64].redstone_wire.staged_op_count = 0u32
+        b_sl[0u64].redstone_wire.staged_op_total = 0u32
+        b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+        b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+        if !owner_ok {
+            rt_rwe_clear_all(mut b_sl[0u64], true)
+            rt_rwe_flush_pending(mut b_sl[0u64])
+        }
+        (s, f, c)
+    }
+    if !owner_ok {
+        let mid: str = resolve_dynamic_mod_label(core, owner)
+        let _d: bool = rt_emit_diag(
+            core,
+            DIAG_SEV_WARN,
+            owner.to_i16(),
+            "REDSTONE_WIRE_HANDLER_RESET",
+            "${mid} failed during on_redstone_wire; reset redstone wire evaluator to vanilla",
+        )
+        rt_rwe_write_header_out(buf_addr, RWE_OUT_FLAG_RESET, 0u32)
+    } else if sub {
+        rt_rwe_write_header_out(buf_addr, ofl & marrow.RWE_SUBMIT_MASK, ocnt)
+    } else {
+        rt_rwe_write_header_out(buf_addr, 0u32, 0u32)
+    }
+    disp_flags | flush_bridge_outputs(mut core, frame_addr)
+}
+
+priv fn rt_rwe_ensure_buf_for_probe(mut b: HostBridge, dim: i32) -> u64 needs { sys.SysC } {
+    if b.redstone_wire.buf_addr != 0u64 {
+        return b.redstone_wire.buf_addr
+    }
+    let fn_addr: u64 = b.host_sync_call_fn
+    if fn_addr == 0u64 { return 0u64 }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_u32_le(mut req, 4u64, 0u32)
+    let out: [u8; 16] = [0u8; 16]
+    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut out)
+    if rc < 16i32 { return 0u64 }
+    let addr: u64 = wire.get_u64_le(out, 8u64)
+    if addr != 0u64 && (addr & 7u64) == 0u64 {
+        b.redstone_wire.buf_addr = addr
+        return addr
+    }
+    0u64
+}
+
+priv fn rtw_redstone_wire_set_handler(mut b: HostBridge, mod_slot: u32, flags: u32) -> bool needs { sys.SysC } {
+    if !marrow.rwe_mode_flags_valid(flags) || mod_slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) && (!b.is_server_hook || b.sim_cmd_mode != SIM_CMD_LIVE) {
+        return false
+    }
+    let cur_owner: u32 = b.redstone_wire.owner_slot
+    if flags == 0u32 {
+        if cur_owner == NO_ACTIVE_MOD_SLOT {
+            b.sim.redstone_wire.mode_flags = 0u32
+            return true
+        }
+        if cur_owner != mod_slot {
+            return false
+        }
+        b.redstone_wire.owner_slot = NO_ACTIVE_MOD_SLOT
+        b.redstone_wire.mode_flags = 0u32
+        b.sim.redstone_wire.mode_flags = 0u32
+        if !rt_rwe_send_mode(mut b, NO_ACTIVE_MOD_SLOT, 0u32) {
+            b.redstone_wire.pending_mode_sync = true
+        } else {
+            b.redstone_wire.pending_mode_sync = false
+        }
+        return true
+    }
+    if cur_owner != NO_ACTIVE_MOD_SLOT && cur_owner != mod_slot {
+        b.pending_logs.push(PendingLog {
+            level: 1u8,
+            mod_id: rt_slot_mod_id_get(b, mod_slot),
+            msg: "REDSTONE_WIRE_OWNER_CONFLICT: slot ${cur_owner} already owns the redstone wire handler",
+            diag_emitted: false,
+        })
+        return false
+    }
+    let prev_owner: u32 = b.redstone_wire.owner_slot
+    let prev_flags: u32 = b.redstone_wire.mode_flags
+    b.redstone_wire.owner_slot = mod_slot
+    b.redstone_wire.mode_flags = flags
+    if !rt_rwe_send_mode(mut b, mod_slot, flags) {
+        b.redstone_wire.owner_slot = prev_owner
+        b.redstone_wire.mode_flags = prev_flags
+        return false
+    }
+    b.redstone_wire.pending_mode_sync = false
+    b.sim.redstone_wire.mode_flags = flags
+    true
+}
+
+priv fn rtw_redstone_wire_event(b: HostBridge, mut prefetch_out: [u8]) -> Option<marrow.RedstoneWireEvent> needs { sys.SysC } {
+    if b.redstone_wire.active && b.redstone_wire.buf_addr != 0u64 {
+        let ev: marrow.RedstoneWireEvent = b.redstone_wire.cur_ev
+        let avail: u64 = ev.prefetch_count.to_u64() * marrow.RWE_CELL_BYTES
+        let n: u64 = if prefetch_out.len() < avail { prefetch_out.len() } else { avail }
+        if n > 0u64 {
+            sys.SysC.msys_mem_copy(b.redstone_wire.buf_addr + marrow.RWE_PREFETCH_OFF, mut prefetch_out[0u64..n])
+        }
+        return .Some(ev)
+    }
+    if !rt_bridge_uses_live_world(b) {
+        if b.sim.redstone_wire.active_event is .Some(ev) {
+            let avail: u64 = b.sim.redstone_wire.active_prefetch.len()
+            let n: u64 = if prefetch_out.len() < avail { prefetch_out.len() } else { avail }
+            let i: u64 = 0u64
+            while i < n { prefetch_out[i] = b.sim.redstone_wire.active_prefetch[i]; i += 1u64 }
+            return .Some(ev)
+        }
+    }
+    .None
+}
+
+priv fn rtw_redstone_wire_probe_box(
+    mut b: HostBridge,
+    dim: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    sx: u16,
+    sy: u16,
+    sz: u16,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    let count: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    if count == 0u64 { return 0i64 }
+    let need: u64 = count * marrow.RWE_CELL_BYTES
+    if count > marrow.RWE_PROBE_BOX_MAX_CELLS || out.len() < need { return -1i64 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return -1i64 }
+        return marrow.sim_rwe_probe_box_locked(b.sim.redstone_wire, dim, min_x, min_y, min_z, sx, sy, sz, mut out)
+    }
+    if !b.is_server_hook { return -1i64 }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, min_x)
+    wire.put_i32_le(mut req, 8u64, min_y)
+    wire.put_i32_le(mut req, 12u64, min_z)
+    wire.put_u16_le(mut req, 16u64, sx)
+    wire.put_u16_le(mut req, 18u64, sy)
+    wire.put_u16_le(mut req, 20u64, sz)
+    wire.put_u16_le(mut req, 22u64, 0u16)
+    let resp: [u8; 16] = [0u8; 16]
+    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
+    if rc < 16i32 { return -1i64 }
+    let got: i64 = wire.get_i64_le(resp, 0u64)
+    let addr: u64 = wire.get_u64_le(resp, 8u64)
+    if addr != 0u64 && (addr & 7u64) == 0u64 {
+        b.redstone_wire.buf_addr = addr
+    }
+    if got != count.to_i64() || b.redstone_wire.buf_addr == 0u64 { return -1i64 }
+    sys.SysC.msys_mem_copy(b.redstone_wire.buf_addr + marrow.RWE_PROBE_OFF, mut out[0u64..need])
+    got
+}
+
+priv fn rtw_redstone_wire_probe_batch(
+    mut b: HostBridge,
+    dim: i32,
+    packed_pos: [u64],
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    let count: u64 = packed_pos.len()
+    if count == 0u64 { return 0i64 }
+    let need: u64 = count * marrow.RWE_CELL_BYTES
+    if count > marrow.RWE_PROBE_BATCH_MAX_CELLS || out.len() < need { return -1i64 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return -1i64 }
+        return marrow.sim_rwe_probe_batch_locked(b.sim.redstone_wire, dim, packed_pos, mut out)
+    }
+    if !b.is_server_hook { return -1i64 }
+    let addr: u64 = rt_rwe_ensure_buf_for_probe(mut b, dim)
+    if addr == 0u64 { return -1i64 }
+    let scratch: [u8; 2048] = [0u8; 2048]
+    let start: u64 = 0u64
+    while start < count {
+        let rem: u64 = count - start
+        let chunk: u64 = if rem < 256u64 { rem } else { 256u64 }
+        let i: u64 = 0u64
+        while i < chunk {
+            wire.put_u64_le(mut scratch, i * 8u64, packed_pos[start + i])
+            i += 1u64
+        }
+        sys.SysC.msys_mem_write(addr + marrow.RWE_PROBE_OFF + start * 8u64, scratch[0u64..(chunk * 8u64)])
+        start += chunk
+    }
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_u32_le(mut req, 4u64, count.to_u32())
+    let resp: [u8; 16] = [0u8; 16]
+    let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, HC_REDSTONE_WIRE_PROBE_BATCH, req, mut resp)
+    if rc < 16i32 { return -1i64 }
+    let got: i64 = wire.get_i64_le(resp, 0u64)
+    if got != count.to_i64() { return -1i64 }
+    sys.SysC.msys_mem_copy(addr + marrow.RWE_PROBE_BATCH_OUT_OFF, mut out[0u64..need])
+    got
+}
+
+priv fn rtw_redstone_wire_submit_ops(mut b: HostBridge, mod_slot: u32, ops: [u8], flags: u32) -> bool needs { sys.SysC } {
+    if !marrow.rwe_submit_flags_valid(flags) || !marrow.rwe_validate_ops_bytes(ops) {
+        return false
+    }
+    if b.redstone_wire.active && b.redstone_wire.buf_addr != 0u64 {
+        if b.redstone_wire.owner_slot != mod_slot { return false }
+        if (b.redstone_wire.cur_ev.flags & marrow.RWE_EV_FLAG_NESTED) != 0u8
+            && (ops.len() > 0u64 || (flags & marrow.RWE_SUBMIT_HAS_MORE) != 0u32)
+        {
+            return false
+        }
+        if ops.len() > 0u64 {
+            sys.SysC.msys_mem_write(b.redstone_wire.buf_addr + marrow.RWE_OPS_OFF, ops)
+        }
+        b.redstone_wire.out_flags = flags
+        b.redstone_wire.out_op_count = (ops.len() / marrow.RWE_OP_BYTES).to_u32()
+        b.redstone_wire.submitted = true
+        return true
+    }
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_rwe_submit_ops_locked(mut b.sim.redstone_wire, ops, flags)
+    }
+    false
+}
+
+/// Zero-heap-allocation vtable dispatcher for `WorldRead` `RWE1` opcodes.
+priv fn rt_dispatch_wr_rwe_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WR_REDSTONE_WIRE_EVENT {
+        if in_len != 4u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < marrow.RWE_HEADER_BYTES.to_u32() { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let want_raw: u64 = wire.get_u32_le(req, 0u64).to_u64()
+        let want_cap: u64 = out_cap.to_u64() - marrow.RWE_HEADER_BYTES
+        let want0: u64 = if want_raw < marrow.RWE_PREFETCH_MAX_BYTES { want_raw } else { marrow.RWE_PREFETCH_MAX_BYTES }
+        let want: u64 = if want0 < want_cap { want0 } else { want_cap }
+        let pf: [u8; 1000] = [0u8; 1000]
+        let .Some(ev) = rtw_redstone_wire_event(b_sl[0u64], mut pf[0u64..want]) else {
+            return 0i32
+        }
+        let hdr: [u8; 64] = [0u8; 64]
+        if !marrow.encode_redstone_wire_event(ev, mut hdr) {
+            return 0i32
+        }
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        let avail: u64 = ev.prefetch_count.to_u64() * marrow.RWE_CELL_BYTES
+        let n: u64 = if want < avail { want } else { avail }
+        if n > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + marrow.RWE_HEADER_BYTES, pf[0u64..n])
+        }
+        return (marrow.RWE_HEADER_BYTES + n).to_i32()
+    }
+    if op == marrow.OP_WR_REDSTONE_WIRE_PROBE_BOX {
+        if in_len != 24u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let dim: i32 = wire.get_i32_le(req, 0u64)
+        let min_x: i32 = wire.get_i32_le(req, 4u64)
+        let min_y: i32 = wire.get_i32_le(req, 8u64)
+        let min_z: i32 = wire.get_i32_le(req, 12u64)
+        let sx: u16 = wire.get_u16_le(req, 16u64)
+        let sy: u16 = wire.get_u16_le(req, 18u64)
+        let sz: u16 = wire.get_u16_le(req, 20u64)
+        let count: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+        if count == 0u64 { return 0i32 }
+        if count > marrow.RWE_PROBE_BOX_MAX_CELLS { return abi_vtable.SVC_ERR_BAD_ARG }
+        let need: u64 = count * marrow.RWE_CELL_BYTES
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+        if fn_addr == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) { return 0i32 }
+            let tmp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let tm: [u8] = tmp.view_of_mut()
+            let r: i64 = marrow.sim_rwe_probe_box_locked(b_sl[0u64].sim.redstone_wire, dim, min_x, min_y, min_z, sx, sy, sz, mut tm)
+            if r != count.to_i64() { return 0i32 }
+            sys.SysC.msys_mem_write(out_ptr, tmp.view_of())
+            return need.to_i32()
+        }
+        let resp: [u8; 16] = [0u8; 16]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BOX, req, mut resp)
+        if rc < 16i32 { return 0i32 }
+        let got: i64 = wire.get_i64_le(resp, 0u64)
+        let addr: u64 = wire.get_u64_le(resp, 8u64)
+        if addr != 0u64 && (addr & 7u64) == 0u64 {
+            b_sl[0u64].redstone_wire.buf_addr = addr
+        }
+        if got != count.to_i64() || b_sl[0u64].redstone_wire.buf_addr == 0u64 { return 0i32 }
+        rt_rwe_copy_addr(b_sl[0u64].redstone_wire.buf_addr + marrow.RWE_PROBE_OFF, out_ptr, need)
+        return need.to_i32()
+    }
+    if op == marrow.OP_WR_REDSTONE_WIRE_PROBE_BATCH {
+        if in_len < 12u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let payload_len: u64 = (in_len - 12u32).to_u64()
+        if (payload_len % 8u64) != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let hdr: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let dim: i32 = wire.get_i32_le(hdr, 0u64)
+        let start: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+        let total: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+        let chunk: u64 = payload_len / 8u64
+        if total == 0u64 && start == 0u64 && chunk == 0u64 { return 0i32 }
+        if total == 0u64 || total > marrow.RWE_PROBE_BATCH_MAX_CELLS || chunk == 0u64 || start > total || chunk > total - start {
+            b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+            b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if start == 0u64 {
+            b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+            b_sl[0u64].redstone_wire.staged_probe_total = total.to_u32()
+            b_sl[0u64].redstone_wire.staged_probe_dim = dim
+        } else if start != b_sl[0u64].redstone_wire.staged_probe_count.to_u64()
+            || total != b_sl[0u64].redstone_wire.staged_probe_total.to_u64()
+            || dim != b_sl[0u64].redstone_wire.staged_probe_dim
+        {
+            b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+            b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let is_final: bool = start + chunk == total
+        let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+        if fn_addr == 0u64 {
+            b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+            b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+            if rt_bridge_uses_live_world(b_sl[0u64]) || !is_final || start != 0u64 {
+                return if is_final { 0i32 } else { svc_reply_bool(out_ptr, out_cap, false) }
+            }
+            let need: u64 = total * marrow.RWE_CELL_BYTES
+            if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+            let raw_in: Vec<u8> = Vec.filled<u8>(payload_len, 0u8)
+            let rim: [u8] = raw_in.view_of_mut()
+            sys.SysC.msys_mem_copy(in_ptr + 12u64, mut rim)
+            let keys: Vec<u64> = Vec.with_capacity<u64>(total)
+            let i: u64 = 0u64
+            while i < total {
+                keys.push(wire.get_u64_le(raw_in.view_of(), i * 8u64))
+                i += 1u64
+            }
+            let tmp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let tm: [u8] = tmp.view_of_mut()
+            let r: i64 = marrow.sim_rwe_probe_batch_locked(b_sl[0u64].sim.redstone_wire, dim, keys.view_of(), mut tm)
+            if r != total.to_i64() { return 0i32 }
+            sys.SysC.msys_mem_write(out_ptr, tmp.view_of())
+            return need.to_i32()
+        }
+        let addr: u64 = rt_rwe_ensure_buf_for_probe(mut b_sl[0u64], dim)
+        if addr == 0u64 {
+            b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+            b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+            return if is_final { 0i32 } else { svc_reply_bool(out_ptr, out_cap, false) }
+        }
+        rt_rwe_copy_addr(in_ptr + 12u64, addr + marrow.RWE_PROBE_OFF + start * 8u64, payload_len)
+        if !is_final {
+            b_sl[0u64].redstone_wire.staged_probe_count = (start + chunk).to_u32()
+            return svc_reply_bool(out_ptr, out_cap, true)
+        }
+        b_sl[0u64].redstone_wire.staged_probe_count = 0u32
+        b_sl[0u64].redstone_wire.staged_probe_total = 0u32
+        let need: u64 = total * marrow.RWE_CELL_BYTES
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let sreq: [u8; 8] = [0u8; 8]
+        wire.put_i32_le(mut sreq, 0u64, dim)
+        wire.put_u32_le(mut sreq, 4u64, total.to_u32())
+        let resp: [u8; 16] = [0u8; 16]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, HC_REDSTONE_WIRE_PROBE_BATCH, sreq, mut resp)
+        if rc < 16i32 { return 0i32 }
+        let got: i64 = wire.get_i64_le(resp, 0u64)
+        if got != total.to_i64() { return 0i32 }
+        rt_rwe_copy_addr(addr + marrow.RWE_PROBE_BATCH_OUT_OFF, out_ptr, need)
+        return need.to_i32()
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Zero-heap-allocation vtable dispatcher for `WorldWrite` `RWE1` opcodes.
+priv fn rt_dispatch_ww_rwe_raw(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_REDSTONE_WIRE_SET_HANDLER {
+        if in_len != 4u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let flags: u32 = wire.get_u32_le(req, 0u64)
+        if !marrow.rwe_mode_flags_valid(flags) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let ok: bool = rtw_redstone_wire_set_handler(mut b_sl[0u64], mod_slot, flags)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_REDSTONE_WIRE_SUBMIT_OPS {
+        if in_len < 12u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let payload_len: u64 = (in_len - 12u32).to_u64()
+        if (payload_len % marrow.RWE_OP_BYTES) != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let hdr: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+        let flags: u32 = wire.get_u32_le(hdr, 0u64)
+        let start: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+        let total: u64 = wire.get_u32_le(hdr, 8u64).to_u64()
+        let chunk: u64 = payload_len / marrow.RWE_OP_BYTES
+        if !marrow.rwe_submit_flags_valid(flags)
+            || total > marrow.RWE_MAX_OPS_PER_BATCH
+            || start > total
+            || chunk > total - start
+            || (total > 0u64 && chunk == 0u64)
+        {
+            b_sl[0u64].redstone_wire.staged_op_count = 0u32
+            b_sl[0u64].redstone_wire.staged_op_total = 0u32
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if !(b_sl[0u64].redstone_wire.active && b_sl[0u64].redstone_wire.buf_addr != 0u64) {
+            if !rt_bridge_uses_live_world(b_sl[0u64]) && start == 0u64 && chunk == total {
+                let raw: Vec<u8> = Vec.filled<u8>(payload_len, 0u8)
+                if payload_len > 0u64 {
+                    let rm: [u8] = raw.view_of_mut()
+                    sys.SysC.msys_mem_copy(in_ptr + 12u64, mut rm)
+                }
+                let ok: bool = marrow.sim_rwe_submit_ops_locked(mut b_sl[0u64].sim.redstone_wire, raw.view_of(), flags)
+                return svc_reply_bool(out_ptr, out_cap, ok)
+            }
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if b_sl[0u64].redstone_wire.owner_slot != mod_slot {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if (b_sl[0u64].redstone_wire.cur_ev.flags & marrow.RWE_EV_FLAG_NESTED) != 0u8
+            && (total > 0u64 || (flags & marrow.RWE_SUBMIT_HAS_MORE) != 0u32)
+        {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if total == 0u64 {
+            b_sl[0u64].redstone_wire.staged_op_count = 0u32
+            b_sl[0u64].redstone_wire.staged_op_total = 0u32
+            b_sl[0u64].redstone_wire.out_flags = flags
+            b_sl[0u64].redstone_wire.out_op_count = 0u32
+            b_sl[0u64].redstone_wire.submitted = true
+            return svc_reply_bool(out_ptr, out_cap, true)
+        }
+        if start == 0u64 {
+            b_sl[0u64].redstone_wire.staged_op_count = 0u32
+            b_sl[0u64].redstone_wire.staged_op_total = total.to_u32()
+            b_sl[0u64].redstone_wire.staged_op_flags = flags
+            b_sl[0u64].redstone_wire.submitted = false
+            b_sl[0u64].redstone_wire.out_flags = 0u32
+            b_sl[0u64].redstone_wire.out_op_count = 0u32
+        } else if start != b_sl[0u64].redstone_wire.staged_op_count.to_u64()
+            || total != b_sl[0u64].redstone_wire.staged_op_total.to_u64()
+            || flags != b_sl[0u64].redstone_wire.staged_op_flags
+        {
+            b_sl[0u64].redstone_wire.staged_op_count = 0u32
+            b_sl[0u64].redstone_wire.staged_op_total = 0u32
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        // Validate and stream in 128-op (3072 B) stack chunks straight into RWE1 + RWE_OPS_OFF.
+        let dst_base: u64 = b_sl[0u64].redstone_wire.buf_addr + marrow.RWE_OPS_OFF + start * marrow.RWE_OP_BYTES
+        let scratch: [u8; 3072] = [0u8; 3072]
+        let off: u64 = 0u64
+        while off < payload_len {
+            let rem: u64 = payload_len - off
+            let n: u64 = if rem < 3072u64 { rem } else { 3072u64 }
+            sys.SysC.msys_mem_copy(in_ptr + 12u64 + off, mut scratch[0u64..n])
+            if !marrow.rwe_validate_ops_bytes(scratch[0u64..n]) {
+                b_sl[0u64].redstone_wire.staged_op_count = 0u32
+                b_sl[0u64].redstone_wire.staged_op_total = 0u32
+                b_sl[0u64].redstone_wire.submitted = false
+                b_sl[0u64].redstone_wire.out_flags = 0u32
+                b_sl[0u64].redstone_wire.out_op_count = 0u32
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            sys.SysC.msys_mem_write(dst_base + off, scratch[0u64..n])
+            off += n
+        }
+        let next_cnt: u64 = start + chunk
+        if next_cnt == total {
+            b_sl[0u64].redstone_wire.staged_op_count = 0u32
+            b_sl[0u64].redstone_wire.staged_op_total = 0u32
+            b_sl[0u64].redstone_wire.out_flags = flags
+            b_sl[0u64].redstone_wire.out_op_count = total.to_u32()
+            b_sl[0u64].redstone_wire.submitted = true
+        } else {
+            b_sl[0u64].redstone_wire.staged_op_count = next_cnt.to_u32()
+        }
+        return svc_reply_bool(out_ptr, out_cap, true)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

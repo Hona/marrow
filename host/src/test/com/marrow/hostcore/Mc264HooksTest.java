@@ -7311,14 +7311,22 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 75, "expected 75 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 150,
-            "expected 150 base client target classes when agent=false, got "
+        check(serverTargets.size() == 77, "expected 77 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 152,
+            "expected 152 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 151,
-            "expected 151 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 153,
+            "expected 153 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 152, "expected 152 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 154, "expected 154 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, false), "client targets RedstoneWireBlock");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true).size() == 4,
+            "RedstoneWireBlock has 4 common hooks");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPERIMENTAL_REDSTONE_UTILS, true),
+            "server targets ExperimentalRedstoneUtils");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_EXPERIMENTAL_REDSTONE_UTILS, true).size() == 1,
+            "ExperimentalRedstoneUtils has 1 common hook");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDER_STATE, true),
             "dedicated server skips GuiRenderState");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDERER, true),

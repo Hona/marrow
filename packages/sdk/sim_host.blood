@@ -1674,6 +1674,8 @@ pub struct SimState {
     pub client_vfx: SimClientVfxState
     /// Deterministic in-memory `set_block_flags`, `level_event`, and `set_block_imitate` state.
     pub fluid_block: SimFluidBlockState
+    /// Deterministic in-memory `RWE1` batched redstone wire evaluator state.
+    pub redstone_wire: SimRedstoneWireState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2603,6 +2605,7 @@ pub fn SimState.new() -> SimState {
         wearables: sim_wearables_state_new()
         client_vfx: sim_client_vfx_state_new()
         fluid_block: sim_fluid_block_state_new()
+        redstone_wire: sim_redstone_wire_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32
