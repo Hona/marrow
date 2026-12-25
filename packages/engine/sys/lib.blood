@@ -719,6 +719,23 @@ pub shareable extern service SysC {
     /// Invokes the installed synchronous host-query upcall writing directly to `out_addr[0..out_cap)`.
     /// Returns `-1` when unbound, re-entered on the same thread, null with non-zero cap, or exceeding `16 MiB`.
     fn msys_host_query_call_raw(op: u32, in_bytes: [u8], out_addr: u64, out_cap: u32) -> i64 = "msys_host_query_call_raw"
+
+    /// Ensures at least 256 KiB of committed stack sits below the current stack pointer on Windows
+    /// (page-by-page read-only probe keeping `PAGE_GUARD` and `TEB.StackLimit` intact; mitigates JDK-8394484).
+    /// No-op on macOS and Linux.
+    fn msys_ensure_upcall_stack() = "msys_ensure_upcall_stack"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_test_ensure_upcall_stack_no_alloc() needs { SysC } {
+    SysC.msys_ensure_upcall_stack()
+}
+
+test "msys_ensure_upcall_stack is idempotent and does not allocate" {
+    provide { SysC } {
+        sys_test_ensure_upcall_stack_no_alloc()
+        sys_test_ensure_upcall_stack_no_alloc()
+    }
 }
 
 test "pid returns positive process id" {

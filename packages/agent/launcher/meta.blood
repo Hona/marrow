@@ -889,6 +889,11 @@ priv fn build_java_argv_for_os_inner(
         argv.push("-XstartOnFirstThread")
     }
     argv.push("-Xss8m")
+    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD).
+    if (os is .Windows) && !is_1710 {
+        argv.push("-XX:+UnlockDiagnosticVMOptions")
+        argv.push("-XX:+AlwaysPreTouchStacks")
+    }
     if agent_jar.len() > 0u64 {
         argv.push(prefixed_arg("-javaagent:", agent_jar))
     }

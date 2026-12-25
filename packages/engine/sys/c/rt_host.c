@@ -41,6 +41,8 @@ typedef HMODULE msys_rt_lib_t;
 typedef void *msys_rt_lib_t;
 #endif
 
+#include "stack_probe.h"
+
 /* Keep host-loader and allocator entry points out of shared-library dynamic
  * export tables on ELF and Mach-O (PE/COFF hides them by default). */
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
@@ -588,6 +590,7 @@ MSYS_RT_HIDDEN int64_t msys_host_query_call(
     if (!fn) return -1;
     uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
     uint64_t out_addr = out_len > 0u ? (uint64_t)(uintptr_t)out_ptr : 0u;
+    msys_stack_probe_upcall();
     g_msys_in_host_query = 1;
     int64_t rc = fn(op, in_addr, (uint32_t)in_len, out_addr, (uint32_t)out_len);
     g_msys_in_host_query = 0;
@@ -611,8 +614,15 @@ MSYS_RT_HIDDEN int64_t msys_host_query_call_raw(
     memcpy(&fn, &addr, sizeof(fn));
     if (!fn) return -1;
     uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
+    msys_stack_probe_upcall();
     g_msys_in_host_query = 1;
     int64_t rc = fn(op, in_addr, (uint32_t)in_len, out_addr, out_cap);
     g_msys_in_host_query = 0;
     return rc;
+}
+
+/* Pre-commits 256 KiB of stack headroom on Windows before entering JVM/FFM
+ * paths (no-op on macOS and Linux). Never exported as a marrow_* symbol. */
+MSYS_RT_HIDDEN void msys_ensure_upcall_stack(void) {
+    msys_stack_probe_upcall();
 }

@@ -374,6 +374,7 @@ test "parse_minecraft_and_lwjgl_meta_windows_x64" {
     let av: [str] = argv.view_of()
     assert t_argv_has(av, "--enable-native-access=ALL-UNNAMED")
     assert t_argv_has(av, "-Xss8m")
+    assert t_argv_has_pair(av, "-XX:+UnlockDiagnosticVMOptions", "-XX:+AlwaysPreTouchStacks")
     assert t_argv_has(av, "-javaagent:C:\\marrow-agent-core.jar")
     let ja_count: u64 = 0u64
     let xss_count: u64 = 0u64
@@ -439,6 +440,7 @@ test "parse_minecraft_and_lwjgl_meta_windows_x64" {
     )
     let mv: [str] = mac_argv.view_of()
     assert t_argv_has(mv, "-XstartOnFirstThread")
+    assert !t_argv_has(mv, "-XX:+AlwaysPreTouchStacks")
     assert !t_argv_has(mv, "-Dmarrow.headless=true")
     assert t_argv_has_pair(mv, "--quickPlaySingleplayer", "BenchWorld")
     assert t_argv_has_pair(mv, "--assetsDir", "/opt/prism/assets")
@@ -875,6 +877,7 @@ test "path_joining_and_empty_natives_dir_in_argv" {
     )
     let av: [str] = argv.view_of()
     assert t_argv_has(av, "-Xss8m")
+    assert !t_argv_has(av, "-XX:+AlwaysPreTouchStacks")
     for tok in av { assert !tok.starts_with("-javaagent:") }
     assert !t_argv_has(av, "-Djava.library.path=")
     assert !t_argv_has(av, "-Dorg.lwjgl.librarypath=")
@@ -1619,6 +1622,8 @@ test "parse_minecraft_1_7_10_and_lwjgl2_meta" {
     assert !t_argv_has(wav, "--enable-native-access=ALL-UNNAMED")
     assert !t_argv_has(wav, "-XstartOnFirstThread")
     assert t_argv_has(wav, "-Xss8m")
+    assert !t_argv_has(wav, "-XX:+AlwaysPreTouchStacks")
+    assert !t_argv_has(wav, "-XX:+UnlockDiagnosticVMOptions")
     assert t_argv_has(wav, "-javaagent:C:\\marrow-agent-core.jar")
     let w_ja: u64 = 0u64
     let w_xss: u64 = 0u64

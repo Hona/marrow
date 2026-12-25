@@ -764,6 +764,53 @@ priv fn check_java_version_support(line: str) -> (str, u32) {
     }
 }
 
+priv fn apply_pretouch_stacks_opt(cur: bool, opts: str) -> bool {
+    let enabled: bool = cur
+    let toks: Vec<str> = opts.split(" ")
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t: str = toks[i].trim()
+        if t == "-XX:+AlwaysPreTouchStacks" {
+            enabled = true
+        } else if t == "-XX:-AlwaysPreTouchStacks" {
+            enabled = false
+        }
+        i += 1u64
+    }
+    enabled
+}
+
+/// Returns `true` when standard JVM options environment variables enable
+/// `-XX:+AlwaysPreTouchStacks`, evaluated in HotSpot precedence order
+/// (`JAVA_TOOL_OPTIONS`, then `JDK_JAVA_OPTIONS`, then `_JAVA_OPTIONS`).
+priv fn java_opts_enable_pretouch_stacks(java_opts: str, tool_opts: str, jdk_opts: str) -> bool {
+    let enabled: bool = apply_pretouch_stacks_opt(false, tool_opts)
+    enabled = apply_pretouch_stacks_opt(enabled, jdk_opts)
+    apply_pretouch_stacks_opt(enabled, java_opts)
+}
+
+/// Returns `true` on Windows when running JDK 25 without `-XX:+AlwaysPreTouchStacks`.
+/// Upstream JDK-8394484 (C2 stack bang skipping Windows PAGE_GUARD) is fixed in JDK 28
+/// and not yet backported to OpenJDK 25u; `marrow.dll` probes 256 KiB before every FFM
+/// upcall, while `-XX:+AlwaysPreTouchStacks` adds defense-in-depth for pure-Java threads.
+priv fn check_win_java_stack_guard(on_windows: bool, major: u32, pretouch_enabled: bool) -> Option<(str, str, str)> {
+    if !on_windows || major != 25u32 {
+        return .None
+    }
+    if pretouch_enabled {
+        return .Some((
+            "ok",
+            "-XX:+AlwaysPreTouchStacks enabled in JVM options env (JDK-8394484 defense-in-depth; marrow.dll also probes 256 KiB before FFM upcalls)",
+            "",
+        ))
+    }
+    .Some((
+        "warn",
+        "Windows JDK 25 lacks the upstream JDK-8394484 stack-bang fix; marrow.dll probes 256 KiB before FFM upcalls, and marrow launcher/mc-driver pass -XX:+AlwaysPreTouchStacks",
+        "for third-party launchers, optionally add -XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks to protect pure-Java threads",
+    ))
+}
+
 priv fn find_java_exe() -> str needs { std.sys.Env, std.sys.Fs } {
     let bin_name: str = if is_win() { "java.exe" } else { "java" }
     let env_keys: [str; 2] = ["MARROW_JDK25_HOME", "JAVA_HOME"]
@@ -965,6 +1012,13 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
         let (jstatus, major): (str, u32) = check_java_version_support(jline)
         if jstatus == "ok" {
             push_doctor_check(mut checks, DoctorCheck { name: "java", status: "ok", detail: "${jline} (${java_exe})", fix: "" })
+            let jo: str = std.sys.Env.var("_JAVA_OPTIONS") ?? ""
+            let to: str = std.sys.Env.var("JAVA_TOOL_OPTIONS") ?? ""
+            let jko: str = std.sys.Env.var("JDK_JAVA_OPTIONS") ?? ""
+            let pt: bool = java_opts_enable_pretouch_stacks(jo, to, jko)
+            if check_win_java_stack_guard(is_win(), major, pt) is .Some((sg_status, sg_detail, sg_fix)) {
+                push_doctor_check(mut checks, DoctorCheck { name: "java_stack_guard", status: sg_status, detail: sg_detail, fix: sg_fix })
+            }
         } else {
             let reason: str = if major == 0u32 { "unrecognized version" } else { "major ${major}" }
             push_doctor_check(mut checks, DoctorCheck {
@@ -1785,6 +1839,17 @@ test "cmd_doctor_java_version_and_jdk25_home" {
     assert j0 == "warn" && m0 == 0u32
     let (je, me): (str, u32) = check_java_version_support("")
     assert je == "warn" && me == 0u32
+    assert !java_opts_enable_pretouch_stacks("", "", "")
+    assert java_opts_enable_pretouch_stacks("-XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks", "", "")
+    assert !java_opts_enable_pretouch_stacks("-XX:-AlwaysPreTouchStacks", "-XX:+AlwaysPreTouchStacks", "")
+    assert java_opts_enable_pretouch_stacks("-XX:+AlwaysPreTouchStacks", "", "-XX:-AlwaysPreTouchStacks")
+    assert java_opts_enable_pretouch_stacks("-XX:-AlwaysPreTouchStacks -XX:+AlwaysPreTouchStacks", "", "")
+    assert check_win_java_stack_guard(false, 25u32, false).is_none()
+    assert check_win_java_stack_guard(true, 21u32, false).is_none()
+    let .Some((sg_w, _, sg_fix)) = check_win_java_stack_guard(true, 25u32, false) else { assert false; return }
+    assert sg_w == "warn" && sg_fix.contains("-XX:+AlwaysPreTouchStacks")
+    let .Some((sg_ok, _, _)) = check_win_java_stack_guard(true, 25u32, true) else { assert false; return }
+    assert sg_ok == "ok"
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let base: str = temp_stage_dir("doctor-java", std.sys.Clock.now())

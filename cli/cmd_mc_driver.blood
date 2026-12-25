@@ -1053,6 +1053,11 @@ pub fn mc_driver_build_jvm_args(spec: McDriverJvmSpec) -> Vec<str> {
     jvm.push("-Xms1G")
     jvm.push("-Xmx4G")
     jvm.push(MC_DRIVER_DEFAULT_STACK_ARG.clone())
+    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD).
+    if (spec.os is .Windows) && !is_1710 {
+        jvm.push("-XX:+UnlockDiagnosticVMOptions")
+        jvm.push("-XX:+AlwaysPreTouchStacks")
+    }
     if spec.natives_dir.len() > 0u64 {
         jvm.push("-Djava.library.path=${spec.natives_dir}")
         jvm.push("-Dorg.lwjgl.librarypath=${spec.natives_dir}")
