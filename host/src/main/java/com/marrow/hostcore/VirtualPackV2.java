@@ -818,6 +818,21 @@ public final class VirtualPackV2 {
         ))
     );
 
+    // Exact Minecraft 26.4.1 RegistryDataLoader.RELOADABLE_REGISTRIES directory prefixes
+    // (verified 1:1 against live RegistryDataLoader.RELOADABLE_REGISTRIES in Mc264HostSpineTest).
+    private static final Set<String> RELOADABLE_REGISTRY_DIRS_264 = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "advancement/",
+            "context_float_provider/",
+            "context_int_provider/",
+            "item_modifier/",
+            "loot_table/",
+            "predicate/",
+            "recipe/",
+            "slot_source/"
+        ))
+    );
+
     private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
     private static final int CLOT_FORMAT_VERSION = 1;
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -858,9 +873,12 @@ public final class VirtualPackV2 {
 
     private volatile Map<String, byte[]> devOverrides = Collections.emptyMap();
     private long devOverrideBytes;
+    private volatile Map<String, byte[]> devDataOverrides = Collections.emptyMap();
+    private long devDataOverrideBytes;
     private volatile Slot[] slotsSnapshot = new Slot[MAX_SLOTS];
     private volatile int[] mountedSlots = EMPTY_INTS;
-    private volatile PublishedSlots publishedSlots = new PublishedSlots(slotsSnapshot, EMPTY_INTS, devOverrides);
+    private volatile PublishedSlots publishedSlots =
+        new PublishedSlots(slotsSnapshot, EMPTY_INTS, devOverrides, devDataOverrides);
     private volatile IndexSnapshot indexSnapshot;
 
     /** Creates an empty pack targeting Minecraft 1.21.1 with default description {@code "Marrow"}. */
@@ -1261,6 +1279,11 @@ public final class VirtualPackV2 {
         return REGISTRY_DATA_DIRS_264;
     }
 
+    /** Returns the default unmodifiable Minecraft {@code 26.4.1} {@code RegistryDataLoader.RELOADABLE_REGISTRIES} directory prefixes. */
+    public static Set<String> defaultReloadableRegistryDirs264() {
+        return RELOADABLE_REGISTRY_DIRS_264;
+    }
+
     /** Returns the default unmodifiable Minecraft {@code 26.4.1} {@code worldgen/feature_type} paths. */
     public static Set<String> defaultFeatureTypes264() {
         return VANILLA_26_4_1_FEATURE_TYPES;
@@ -1561,9 +1584,11 @@ public final class VirtualPackV2 {
             Slot[] empty = new Slot[MAX_SLOTS];
             devOverrides = Collections.emptyMap();
             devOverrideBytes = 0L;
+            devDataOverrides = Collections.emptyMap();
+            devDataOverrideBytes = 0L;
             slotsSnapshot = empty;
             mountedSlots = EMPTY_INTS;
-            publishedSlots = new PublishedSlots(empty, EMPTY_INTS, devOverrides);
+            publishedSlots = new PublishedSlots(empty, EMPTY_INTS, devOverrides, devDataOverrides);
             requiredPackHash = 0L;
             indexSnapshot = null;
             lastLoggedDeferredTotal = 0;
@@ -1624,13 +1649,96 @@ public final class VirtualPackV2 {
      * {@code LPT1..9}, {@code CONIN$}, {@code CONOUT$}, {@code CLOCK$}).
      */
     public static boolean isSafeDevAssetPath(String key) {
-        if (key == null || key.length() <= PFX_ASSETS.length() || key.length() > MAX_PATH_BYTES) {
+        return isSafeDevResourcePath(key, PFX_ASSETS);
+    }
+
+    /**
+     * Returns {@code true} when {@code key} is a strictly safe, forward-slash-only
+     * {@code data/<ns>/<rel>} path with the same traversal, namespace, control-character,
+     * surrogate, and Windows reserved-device-name checks as {@link #isSafeDevAssetPath(String)}.
+     */
+    public static boolean isSafeDevDataPath(String key) {
+        return isSafeDevResourcePath(key, PFX_DATA);
+    }
+
+    /**
+     * Returns {@code true} when {@code key} passes {@link #isSafeDevDataPath(String)}, is not an
+     * excluded loader-only path, and falls inside the strict allowlist of datapack resources that
+     * Minecraft {@code 26.4.1}'s {@code MinecraftServer.reloadResources} actually reloads live:
+     * {@code recipe/}, {@code advancement/}, {@code loot_table/}, {@code predicate/},
+     * {@code item_modifier/}, {@code slot_source/}, {@code context_float_provider/},
+     * {@code context_int_provider/} ({@code .json}), {@code tags/<registry>/...} ({@code .json}),
+     * {@code function/} ({@code .mcfunction}), and {@code structure/} ({@code .nbt}/{@code .snbt}).
+     *
+     * <p>World-load registries ({@code worldgen/}, {@code dimension/}, {@code dimension_type/},
+     * {@code enchantment/}, {@code damage_type/}, etc.), {@code marrow_worldgen/}, and unknown
+     * directories return {@code false} (fail closed).
+     */
+    public static boolean isReloadableDevDataPath(String key) {
+        return nonReloadableDevDataReason(key) == null;
+    }
+
+    /**
+     * Returns {@code null} when {@code key} is a safe, live-reloadable {@code data/<ns>/<rel>}
+     * path, or a plain single-line reason explaining why it cannot reload live.
+     */
+    public static String nonReloadableDevDataReason(String key) {
+        if (!isSafeDevDataPath(key)) {
+            return "invalid dev data path: " + key;
+        }
+        int nsStart = PFX_DATA.length();
+        int nsEnd = key.indexOf('/', nsStart);
+        String ns = key.substring(nsStart, nsEnd);
+        String rel = key.substring(nsEnd + 1);
+        String excl = unconditionalExcludeReason(ns, rel);
+        if (excl != null) {
+            return "data/ entry '" + key + "' cannot reload live (" + excl + ")";
+        }
+        if (rel.endsWith(SFX_JSON)) {
+            if (rel.startsWith(PFX_TAGS)) {
+                int sub = rel.indexOf('/', PFX_TAGS.length());
+                if (sub > PFX_TAGS.length() && rel.length() > sub + 1 + SFX_JSON.length()) {
+                    return null;
+                }
+            } else {
+                int slash = rel.indexOf('/');
+                if (slash > 0) {
+                    String dir = rel.substring(0, slash + 1);
+                    if (RELOADABLE_REGISTRY_DIRS_264.contains(dir)
+                        && rel.length() > dir.length() + SFX_JSON.length()) {
+                        return null;
+                    }
+                }
+            }
+        } else if (rel.startsWith("function/") && rel.endsWith(".mcfunction")
+            && rel.length() > "function/".length() + ".mcfunction".length()) {
+            return null;
+        } else if (rel.startsWith("structure/")) {
+            if ((rel.endsWith(".nbt") && rel.length() > "structure/".length() + 4)
+                || (rel.endsWith(".snbt") && rel.length() > "structure/".length() + 5)) {
+                return null;
+            }
+        }
+        if (rel.startsWith("worldgen/") || rel.startsWith("marrow_worldgen/")) {
+            return "worldgen data '" + key + "' cannot reload live; restart the game to apply";
+        }
+        if (rel.startsWith("dimension/") || rel.startsWith("dimension_type/")) {
+            return "dimension registry '" + key + "' cannot reload live; restart the game to apply";
+        }
+        if (matchRegistryDataDir264(rel, REGISTRY_DATA_DIRS_264) != null) {
+            return "world-load registry '" + key + "' cannot reload live; restart the game to apply";
+        }
+        return "data/ entry '" + key + "' is not a live-reloadable datapack resource; restart the game to apply";
+    }
+
+    private static boolean isSafeDevResourcePath(String key, String rootPrefix) {
+        if (key == null || key.length() <= rootPrefix.length() || key.length() > MAX_PATH_BYTES) {
             return false;
         }
-        if (!key.startsWith(PFX_ASSETS) || key.charAt(key.length() - 1) == '/') {
+        if (!key.startsWith(rootPrefix) || key.charAt(key.length() - 1) == '/') {
             return false;
         }
-        int nsStart = PFX_ASSETS.length();
+        int nsStart = rootPrefix.length();
         int nsEnd = key.indexOf('/', nsStart);
         if (nsEnd <= nsStart || nsEnd + 1 >= key.length()) {
             return false;
@@ -1745,6 +1853,68 @@ public final class VirtualPackV2 {
      */
     public static String validateDevAssetBytes(String key, byte[] data) {
         return inspectDevAsset(key, data).error;
+    }
+
+    /**
+     * Validates a staged live-reloadable {@code data/<ns>/<rel>} payload before installing it as a
+     * dev override. Returns {@code null} when valid, or a single-line error message when invalid.
+     */
+    public static String validateDevDataBytes(String key, byte[] data) {
+        String nonReload = nonReloadableDevDataReason(key);
+        if (nonReload != null) {
+            return nonReload;
+        }
+        if (data == null) {
+            return "null dev data payload in " + key;
+        }
+        int nsSlash = key.indexOf('/', PFX_DATA.length());
+        String rel = key.substring(nsSlash + 1);
+        for (int i = 0; i < rel.length(); i++) {
+            char ch = rel.charAt(i);
+            boolean ok = (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '_' || ch == '.' || ch == '-' || ch == '/';
+            if (!ok) {
+                return "invalid resource identifier path in " + key + ": must use only lowercase [a-z0-9_./-]";
+            }
+        }
+        if (rel.endsWith(SFX_JSON)) {
+            if (data.length == 0) {
+                return "invalid JSON in " + key + ": empty file";
+            }
+            String text = decodeStrictUtf8(data);
+            if (text == null) {
+                return "invalid JSON in " + key + ": invalid UTF-8";
+            }
+            StrictJsonParser parser = new StrictJsonParser(text, MAX_DEV_ASSET_JSON_DEPTH);
+            JsonVal val = parser.parse();
+            if (val == null) {
+                return "invalid JSON in " + key + ": " + parser.describeError();
+            }
+            boolean requireObj = rel.startsWith(PFX_RECIPE)
+                || rel.startsWith(PFX_ADVANCEMENT)
+                || rel.startsWith(PFX_LOOT_TABLE)
+                || rel.startsWith(PFX_TAGS);
+            if (requireObj && !(val instanceof JsonObj)) {
+                return "invalid JSON in " + key + ": expected a JSON object";
+            }
+            if (rel.startsWith(PFX_TAGS) && val instanceof JsonObj obj) {
+                if (!(obj.get("values") instanceof JsonArr)) {
+                    return "invalid JSON in " + key + ": tag 'values' must be a JSON array";
+                }
+            }
+            return null;
+        }
+        if (rel.endsWith(".mcfunction") || rel.endsWith(".snbt")) {
+            if (data.length > 0 && decodeStrictUtf8(data) == null) {
+                return "invalid UTF-8 in " + key;
+            }
+            return null;
+        }
+        if (rel.endsWith(".nbt") && data.length == 0) {
+            return "invalid NBT in " + key + ": empty file";
+        }
+        return null;
     }
 
     static DevAssetInspection inspectDevAsset(String key, byte[] data) {
@@ -2112,7 +2282,7 @@ public final class VirtualPackV2 {
                 : Collections.unmodifiableMap(next);
             this.devOverrides = frozen;
             this.devOverrideBytes = nextBytes;
-            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, frozen);
+            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, frozen, this.devDataOverrides);
             this.indexSnapshot = null;
         }
     }
@@ -2149,7 +2319,9 @@ public final class VirtualPackV2 {
             }
             this.devOverrides = Collections.emptyMap();
             this.devOverrideBytes = 0L;
-            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, this.devOverrides);
+            this.publishedSlots = new PublishedSlots(
+                this.slotsSnapshot, this.mountedSlots, this.devOverrides, this.devDataOverrides
+            );
             this.indexSnapshot = null;
         }
     }
@@ -2166,10 +2338,189 @@ public final class VirtualPackV2 {
         }
     }
 
+    /**
+     * Atomically applies a batch of live in-memory server-data ({@code data/<ns>/<rel>}) overrides
+     * and removals without modifying any mounted {@code .clot} file.
+     *
+     * <p>Only paths accepted by {@link #isReloadableDevDataPath(String)} are permitted. Removing a
+     * key deletes its dev override so any underlying {@code .clot} entry is served again, while a
+     * dev-only file disappears from lookups, listings, and namespace sets.
+     *
+     * @throws DevAssetLimitException if a file exceeds {@link #MAX_DEV_OVERRIDE_FILE_BYTES} or
+     *     total retained data overrides would exceed {@link #MAX_DEV_OVERRIDE_TOTAL_BYTES}
+     * @throws IllegalArgumentException if any key fails {@link #isReloadableDevDataPath(String)} or
+     *     any updated payload is {@code null}
+     */
+    public void applyDevDataOverrides(Map<String, byte[]> updated, Collection<String> deleted) {
+        if (deleted != null) {
+            for (String key : deleted) {
+                String err = nonReloadableDevDataReason(key);
+                if (err != null) {
+                    throw new IllegalArgumentException(err);
+                }
+            }
+        }
+        if (updated != null) {
+            for (Map.Entry<String, byte[]> e : updated.entrySet()) {
+                String key = e.getKey();
+                String err = nonReloadableDevDataReason(key);
+                if (err != null) {
+                    throw new IllegalArgumentException(err);
+                }
+                byte[] data = e.getValue();
+                if (data == null) {
+                    throw new IllegalArgumentException("null dev data payload for: " + key);
+                }
+                if (data.length > MAX_DEV_OVERRIDE_FILE_BYTES) {
+                    throw new DevAssetLimitException(
+                        "data file exceeds 16 MiB limit (" + data.length + " bytes): " + key
+                    );
+                }
+            }
+        }
+        synchronized (lock) {
+            Map<String, byte[]> cur = this.devDataOverrides;
+            Map<String, byte[]> next = new HashMap<String, byte[]>(cur);
+            long nextBytes = this.devDataOverrideBytes;
+            boolean changed = false;
+            if (deleted != null) {
+                for (String key : deleted) {
+                    byte[] prev = next.remove(key);
+                    if (prev != null) {
+                        nextBytes -= prev.length;
+                        changed = true;
+                    }
+                }
+            }
+            if (updated != null) {
+                for (Map.Entry<String, byte[]> e : updated.entrySet()) {
+                    String key = e.getKey();
+                    byte[] data = e.getValue();
+                    byte[] prev = next.get(key);
+                    if (prev != null) {
+                        nextBytes -= prev.length;
+                    }
+                    nextBytes += data.length;
+                    next.put(key, data);
+                    changed = true;
+                }
+            }
+            if (nextBytes > MAX_DEV_OVERRIDE_TOTAL_BYTES) {
+                throw new DevAssetLimitException(
+                    "dev data overrides exceed 64 MiB total limit (" + nextBytes + " bytes)"
+                );
+            }
+            if (!changed) {
+                return;
+            }
+            if (updated != null) {
+                for (Map.Entry<String, byte[]> e : updated.entrySet()) {
+                    next.put(e.getKey(), e.getValue().clone());
+                }
+            }
+            Map<String, byte[]> frozen = next.isEmpty()
+                ? Collections.<String, byte[]>emptyMap()
+                : Collections.unmodifiableMap(next);
+            this.devDataOverrides = frozen;
+            this.devDataOverrideBytes = nextBytes;
+            this.publishedSlots = new PublishedSlots(this.slotsSnapshot, this.mountedSlots, this.devOverrides, frozen);
+            this.indexSnapshot = null;
+        }
+    }
+
+    /** Installs or replaces a single live in-memory dev data override for a reloadable {@code data/<ns>/<rel>}. */
+    public void putDevDataOverride(String key, byte[] data) {
+        Map<String, byte[]> one = new HashMap<String, byte[]>(2);
+        one.put(key, data);
+        applyDevDataOverrides(one, null);
+    }
+
+    /**
+     * Removes a single live in-memory dev data override, restoring any underlying {@code .clot}
+     * entry or hiding a dev-only file. Returns {@code true} if an override was removed.
+     */
+    public boolean removeDevDataOverride(String key) {
+        String err = nonReloadableDevDataReason(key);
+        if (err != null) {
+            throw new IllegalArgumentException(err);
+        }
+        synchronized (lock) {
+            if (!this.devDataOverrides.containsKey(key)) {
+                return false;
+            }
+            applyDevDataOverrides(null, Collections.singletonList(key));
+            return true;
+        }
+    }
+
+    /**
+     * Captures prior live dev data override bytes for {@code keys} (mapping absent keys to
+     * {@code null}) so a failed {@code reloadResources} batch can roll back cleanly.
+     */
+    Map<String, byte[]> snapshotDevDataOverrides(Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, byte[]> cur = this.devDataOverrides;
+        Map<String, byte[]> out = new LinkedHashMap<String, byte[]>(keys.size() * 2);
+        for (String key : keys) {
+            byte[] prev = cur.get(key);
+            out.put(key, prev != null ? prev.clone() : null);
+        }
+        return out;
+    }
+
+    /**
+     * Restores live dev data overrides captured by {@link #snapshotDevDataOverrides(Collection)}
+     * (entries mapped to {@code null} are removed).
+     */
+    void restoreDevDataOverrides(Map<String, byte[]> snapshot) {
+        if (snapshot == null || snapshot.isEmpty()) {
+            return;
+        }
+        Map<String, byte[]> put = new LinkedHashMap<String, byte[]>();
+        List<String> del = new ArrayList<String>();
+        for (Map.Entry<String, byte[]> e : snapshot.entrySet()) {
+            if (e.getValue() == null) {
+                del.add(e.getKey());
+            } else {
+                put.put(e.getKey(), e.getValue());
+            }
+        }
+        applyDevDataOverrides(put, del);
+    }
+
+    /** Removes all live in-memory dev data overrides and restores mounted {@code .clot} data. */
+    public void clearDevDataOverrides() {
+        synchronized (lock) {
+            if (this.devDataOverrides.isEmpty()) {
+                return;
+            }
+            this.devDataOverrides = Collections.emptyMap();
+            this.devDataOverrideBytes = 0L;
+            this.publishedSlots = new PublishedSlots(
+                this.slotsSnapshot, this.mountedSlots, this.devOverrides, this.devDataOverrides
+            );
+            this.indexSnapshot = null;
+        }
+    }
+
+    /** Returns the number of active live in-memory dev data overrides. */
+    public int devDataOverrideCount() {
+        return this.devDataOverrides.size();
+    }
+
+    /** Returns the total retained payload bytes across active live in-memory dev data overrides. */
+    public long devDataOverrideBytes() {
+        synchronized (lock) {
+            return this.devDataOverrideBytes;
+        }
+    }
+
     /** Invalidates the lazily rebuilt namespace and prefix listing index. */
     public void invalidateIndex() {
         synchronized (lock) {
-            publishedSlots = new PublishedSlots(slotsSnapshot, mountedSlots, devOverrides);
+            publishedSlots = new PublishedSlots(slotsSnapshot, mountedSlots, devOverrides, devDataOverrides);
             indexSnapshot = null;
         }
     }
@@ -2270,6 +2621,12 @@ public final class VirtualPackV2 {
                 if (idx.excludedServerKeys.contains(primaryKey) || !isIndexedServerPath(idx, namespace, path)) {
                     return null;
                 }
+                if (!idx.published.devDataOverrides.isEmpty()) {
+                    byte[] override = idx.published.devDataOverrides.get(primaryKey);
+                    if (override != null) {
+                        return override.clone();
+                    }
+                }
                 snap = idx.slots;
                 mounted = idx.mountedSlots;
             } else if (isServerTagPath(path)) {
@@ -2279,10 +2636,23 @@ public final class VirtualPackV2 {
                 if (synth != null) {
                     return synth.clone();
                 }
+                if (!idx.published.devDataOverrides.isEmpty()) {
+                    byte[] override = idx.published.devDataOverrides.get(primaryKey);
+                    if (override != null) {
+                        return override.clone();
+                    }
+                }
                 snap = idx.slots;
                 mounted = idx.mountedSlots;
             } else {
                 PublishedSlots cur = publishedSlots;
+                if (!cur.devDataOverrides.isEmpty()) {
+                    primaryKey = prefix + namespace + "/" + path;
+                    byte[] override = cur.devDataOverrides.get(primaryKey);
+                    if (override != null) {
+                        return override.clone();
+                    }
+                }
                 snap = cur.slots;
                 mounted = cur.mountedSlots;
             }
@@ -2480,6 +2850,10 @@ public final class VirtualPackV2 {
                 if (idx.excludedServerKeys.contains(primaryKey) || !isIndexedServerPath(idx, namespace, path)) {
                     return false;
                 }
+                if (!idx.published.devDataOverrides.isEmpty()
+                    && idx.published.devDataOverrides.containsKey(primaryKey)) {
+                    return true;
+                }
                 snap = idx.slots;
                 mounted = idx.mountedSlots;
             } else if (isServerTagPath(path)) {
@@ -2488,10 +2862,20 @@ public final class VirtualPackV2 {
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
                 }
+                if (!idx.published.devDataOverrides.isEmpty()
+                    && idx.published.devDataOverrides.containsKey(primaryKey)) {
+                    return true;
+                }
                 snap = idx.slots;
                 mounted = idx.mountedSlots;
             } else {
                 PublishedSlots cur = publishedSlots;
+                if (!cur.devDataOverrides.isEmpty()) {
+                    primaryKey = prefix + namespace + "/" + path;
+                    if (cur.devDataOverrides.containsKey(primaryKey)) {
+                        return true;
+                    }
+                }
                 snap = cur.slots;
                 mounted = cur.mountedSlots;
             }
@@ -2732,8 +3116,18 @@ public final class VirtualPackV2 {
             String rel = matches.get(i);
             byte[] data;
             if (isServerData) {
-                byte[] synth = idx.synthesizedServerData.get(dirPrefix + rel);
-                data = synth != null ? synth.clone() : lookupCanonicalAcrossSlots(snap, mounted, dirPrefix, colonPrefix, rel);
+                String fullKey = dirPrefix + rel;
+                byte[] synth = idx.synthesizedServerData.get(fullKey);
+                if (synth != null) {
+                    data = synth.clone();
+                } else {
+                    byte[] override = idx.published.devDataOverrides.isEmpty()
+                        ? null
+                        : idx.published.devDataOverrides.get(fullKey);
+                    data = override != null
+                        ? override.clone()
+                        : lookupCanonicalAcrossSlots(snap, mounted, dirPrefix, colonPrefix, rel);
+                }
             } else if (!pub.devOverrides.isEmpty() && pub.devOverrides.containsKey(dirPrefix + rel)) {
                 byte[] override = pub.devOverrides.get(dirPrefix + rel);
                 data = maybeTransformClientAsset(pub, mcVersion, namespace, rel, override.clone());
@@ -3221,7 +3615,11 @@ public final class VirtualPackV2 {
             byte[] nsBytes = ns.getBytes(StandardCharsets.UTF_8);
             String dirPrefix = PFX_DATA + ns + "/";
             for (String rel : rels) {
-                byte[] data = idx.synthesizedServerData.get(dirPrefix + rel);
+                String fullKey = dirPrefix + rel;
+                byte[] data = idx.synthesizedServerData.get(fullKey);
+                if (data == null && !idx.published.devDataOverrides.isEmpty()) {
+                    data = idx.published.devDataOverrides.get(fullKey);
+                }
                 if (data == null) {
                     data = lookupCanonicalAcrossSlots(snap, idx.mountedSlots, dirPrefix, null, rel);
                 }
@@ -3288,7 +3686,7 @@ public final class VirtualPackV2 {
             int[] nextMounted = buildMountedSlots(next);
             slotsSnapshot = next;
             mountedSlots = nextMounted;
-            publishedSlots = new PublishedSlots(next, nextMounted, devOverrides);
+            publishedSlots = new PublishedSlots(next, nextMounted, devOverrides, devDataOverrides);
             indexSnapshot = null;
             if (prev != null && prev != mounted) {
                 prev.close();
@@ -3631,6 +4029,25 @@ public final class VirtualPackV2 {
             }
             pub.hasModelFallbacks = hasModelFallbacks ? 1 : -1;
 
+            // Overlay live in-memory dev data overrides onto layer-0 serverMap before registry
+            // validation, tag merging, vfsItemTags collection, and recipe/advancement/loot checks.
+            if (!pub.devDataOverrides.isEmpty()) {
+                for (String ovKey : pub.devDataOverrides.keySet()) {
+                    int slash = ovKey.indexOf('/', PFX_DATA.length());
+                    if (slash <= PFX_DATA.length() || slash + 1 >= ovKey.length()) {
+                        continue;
+                    }
+                    String ovNs = ovKey.substring(PFX_DATA.length(), slash);
+                    String ovRel = ovKey.substring(slash + 1);
+                    if (!isSafeNamespace(ovNs) || !isSafePath(ovRel)
+                        || isUnconditionallyExcludedServerData(ovNs, ovRel)
+                        || isNonMinecraftRegistryData(ovNs, ovRel, allowCustomEnchantments, mcVersion, regDirs264)) {
+                        continue;
+                    }
+                    addPath(serverMap, ovNs, ovRel);
+                }
+            }
+
             // Evaluate RegistryDataLoader JSON payloads against the winning slot (slot-0 precedence)
             // across layer 0 and stacked marrow_layers/<k> (in ascending pack order) before
             // synthesizing missing MCNT enchantments and generated item tags.
@@ -3679,7 +4096,12 @@ public final class VirtualPackV2 {
                             }
                             continue;
                         }
-                        byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        byte[] payload = (layer == 0 && !pub.devDataOverrides.isEmpty())
+                            ? pub.devDataOverrides.get(fullKey)
+                            : null;
+                        if (payload == null) {
+                            payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        }
                         RegistryJsonScan scan = scanRegistryJson(
                             payload, isEnchantment, wgKind, registryScanKind(rel), !NS_MINECRAFT.equals(ns),
                             mcVersion, knownBlockIds, knownEntityIds, featTypes264, pmTypes264
@@ -3891,7 +4313,8 @@ public final class VirtualPackV2 {
                         String tagRel = tagEntry.getKey();
                         String tagKey = PFX_DATA + NS_MINECRAFT + "/" + tagRel;
                         byte[] tagBytes = utf8(tagEntry.getValue());
-                        if (tagFirstSlot != null && tagFirstSlot.containsKey(tagKey)) {
+                        if ((tagFirstSlot != null && tagFirstSlot.containsKey(tagKey))
+                            || (!pub.devDataOverrides.isEmpty() && pub.devDataOverrides.containsKey(tagKey))) {
                             if (collidingSynthTags == null) {
                                 collidingSynthTags = new HashMap<String, byte[]>();
                             }
@@ -3926,14 +4349,19 @@ public final class VirtualPackV2 {
                     if (synthTag != null) {
                         sourcesLowToHigh.add(synthTag);
                     }
+                    byte[] devTag = pub.devDataOverrides.isEmpty() ? null : pub.devDataOverrides.get(tagKey);
                     List<Integer> slotList = tagMultiSlots != null ? tagMultiSlots.get(tagKey) : null;
                     if (slotList != null) {
                         for (int i = slotList.size() - 1; i >= 0; i--) {
-                            byte[] raw = lookupExactInSlot(snap[slotList.get(i).intValue()], tagKey);
+                            byte[] raw = (i == 0 && devTag != null)
+                                ? devTag
+                                : lookupExactInSlot(snap[slotList.get(i).intValue()], tagKey);
                             if (raw != null) {
                                 sourcesLowToHigh.add(raw);
                             }
                         }
+                    } else if (devTag != null) {
+                        sourcesLowToHigh.add(devTag);
                     } else if (tagFirstSlot != null) {
                         Integer onlySlot = tagFirstSlot.get(tagKey);
                         if (onlySlot != null) {
@@ -3993,7 +4421,12 @@ public final class VirtualPackV2 {
                             continue;
                         }
                         String fullKey = keyPrefix + ns + "/" + rel;
-                        byte[] payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        byte[] payload = (layer == 0 && !pub.devDataOverrides.isEmpty())
+                            ? pub.devDataOverrides.get(fullKey)
+                            : null;
+                        if (payload == null) {
+                            payload = lookupExactAcrossSlots(snap, mounted, fullKey);
+                        }
                         String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
                         byte[][] outRewritten =
                             (adapt264 && (kind == SD_KIND_ADVANCEMENT || kind == SD_KIND_LOOT_TABLE)) ? new byte[1][] : null;
@@ -10610,6 +11043,7 @@ public final class VirtualPackV2 {
         final Slot[] slots;
         final int[] mountedSlots;
         final Map<String, byte[]> devOverrides;
+        final Map<String, byte[]> devDataOverrides;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> blockstateCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
@@ -10627,10 +11061,16 @@ public final class VirtualPackV2 {
         final ReferenceQueue<ClassLoader> legacyLoaderQueue = new ReferenceQueue<ClassLoader>();
         final AtomicInteger legacyTextureResolves = new AtomicInteger();
 
-        PublishedSlots(Slot[] slots, int[] mountedSlots, Map<String, byte[]> devOverrides) {
+        PublishedSlots(
+            Slot[] slots,
+            int[] mountedSlots,
+            Map<String, byte[]> devOverrides,
+            Map<String, byte[]> devDataOverrides
+        ) {
             this.slots = slots;
             this.mountedSlots = mountedSlots != null ? mountedSlots : EMPTY_INTS;
             this.devOverrides = devOverrides != null ? devOverrides : Collections.<String, byte[]>emptyMap();
+            this.devDataOverrides = devDataOverrides != null ? devDataOverrides : Collections.<String, byte[]>emptyMap();
         }
     }
 

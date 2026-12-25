@@ -126,6 +126,8 @@ public final class Mc264PackLoadHost {
     private static CompletableFuture<Void> lingeringClientReload;
     private static CompletableFuture<Void> lingeringServerReload;
     private static IntegratedServer lingeringServer;
+    private static volatile CompletableFuture<Void> devDataReloadInFlight;
+    private static volatile IntegratedServer devDataReloadServer;
     private static boolean appendDefIdDesync;
 
     private Mc264PackLoadHost() {}
@@ -651,7 +653,160 @@ public final class Mc264PackLoadHost {
             lingeringServerReload = null;
             lingeringServer = null;
         }
-        return lingeringClientReload != null || lingeringServerReload != null;
+        CompletableFuture<Void> devFut = devDataReloadInFlight;
+        if (devFut != null && (devFut.isDone() || !isSameRunningServer(mc, devDataReloadServer))) {
+            devDataReloadInFlight = null;
+            devDataReloadServer = null;
+            devFut = null;
+        }
+        return lingeringClientReload != null || lingeringServerReload != null || devFut != null;
+    }
+
+    /**
+     * Pure gate evaluation for live {@code POST /data/reload}. Returns {@code null} when allowed,
+     * or a plain single-line denial reason (fail closed).
+     */
+    public static String evaluateDevDataReloadGate(
+        boolean devMode,
+        boolean dedicated,
+        boolean gameLoadFinished,
+        boolean hasLevel,
+        boolean localServer,
+        boolean hasSingleplayerServer,
+        boolean serverPresent,
+        boolean serverDedicated,
+        boolean serverPublished,
+        boolean serverRunning,
+        boolean reloadBusy
+    ) {
+        if (dedicated || serverDedicated) {
+            return "live data/ reload is disabled on dedicated servers; restart the server to apply";
+        }
+        if (!devMode) {
+            return "live data/ reload requires -Dmarrow.dev=true; restart the game to apply";
+        }
+        if (!gameLoadFinished) {
+            return "Minecraft client is not ready yet";
+        }
+        if (!hasLevel) {
+            return "live data/ reload requires an open unpublished local singleplayer world";
+        }
+        if (!localServer && !hasSingleplayerServer && !serverPresent) {
+            return "live data/ reload is disabled on remote servers; restart the game to apply";
+        }
+        if (serverPublished) {
+            return "live data/ reload is disabled on LAN-published worlds; restart the game to apply";
+        }
+        if (!localServer || !hasSingleplayerServer || !serverPresent || !serverRunning) {
+            return "live data/ reload requires a running unpublished local singleplayer world";
+        }
+        if (reloadBusy) {
+            return "server data reloader is not ready";
+        }
+        return null;
+    }
+
+    /**
+     * Evaluates whether live {@code POST /data/reload} may run right now on {@code mc}.
+     * Returns {@code null} when allowed, or a plain single-line denial reason.
+     */
+    public static String checkDevDataReloadGate(Minecraft mc, HostCoreRuntime runtime) {
+        if (runtime == null) {
+            return "server data reloader is not ready";
+        }
+        if (runtime.isDedicatedServer()) {
+            return "live data/ reload is disabled on dedicated servers; restart the server to apply";
+        }
+        if (!runtime.isDevMode()) {
+            return "live data/ reload requires -Dmarrow.dev=true; restart the game to apply";
+        }
+        if (mc == null || !mc.isGameLoadFinished()) {
+            return "Minecraft client is not ready yet";
+        }
+        IntegratedServer srv = mc.getSingleplayerServer();
+        boolean busy;
+        if (mc.isSameThread()) {
+            busy = inFlight != null || hasLingeringReload(mc);
+        } else {
+            CompletableFuture<Void> devFut = devDataReloadInFlight;
+            busy = inFlight != null || (devFut != null && !devFut.isDone());
+        }
+        return evaluateDevDataReloadGate(
+            runtime.isDevMode(),
+            runtime.isDedicatedServer(),
+            true,
+            mc.level != null,
+            mc.isLocalServer(),
+            mc.hasSingleplayerServer(),
+            srv != null,
+            srv != null && srv.isDedicatedServer(),
+            srv != null && srv.isPublished(),
+            srv != null && srv.isRunning(),
+            busy
+        );
+    }
+
+    /**
+     * Schedules an asynchronous {@code IntegratedServer.reloadResources(...)} followed by
+     * {@code Commands.sendCommands} for every online player, strictly gated on
+     * {@code -Dmarrow.dev=true} in an unpublished local singleplayer world. Never blocks the
+     * render thread.
+     */
+    public static CompletableFuture<Void> triggerDevDataReload(Minecraft mc, HostCoreRuntime runtime) {
+        if (mc == null || !mc.isGameLoadFinished()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Minecraft client is not ready yet"));
+        }
+        CompletableFuture<Void> out = new CompletableFuture<>();
+        try {
+            mc.execute(() -> {
+                try {
+                    String denial = checkDevDataReloadGate(mc, runtime);
+                    if (denial != null) {
+                        out.completeExceptionally(new IllegalStateException(denial));
+                        return;
+                    }
+                    if (!Mc264ClientCommands.isLocalDevAllowed(mc, runtime)) {
+                        out.completeExceptionally(new IllegalStateException(
+                            "live data/ reload requires -Dmarrow.dev=true in an unpublished local singleplayer world"
+                        ));
+                        return;
+                    }
+                    IntegratedServer srv = mc.getSingleplayerServer();
+                    if (srv == null || srv.isDedicatedServer() || srv.isPublished() || !srv.isRunning()) {
+                        out.completeExceptionally(new IllegalStateException(
+                            "live data/ reload requires a running unpublished local singleplayer world"
+                        ));
+                        return;
+                    }
+                    CompletableFuture<Void> fut = reloadServerResourcesAsync(srv);
+                    devDataReloadServer = srv;
+                    devDataReloadInFlight = fut;
+                    fut.whenComplete((ignored, err) -> {
+                        if (devDataReloadInFlight == fut) {
+                            devDataReloadInFlight = null;
+                            devDataReloadServer = null;
+                        }
+                        if (err != null) {
+                            out.completeExceptionally(err);
+                        } else {
+                            dispatchSendCommands(srv);
+                            out.complete(null);
+                        }
+                    });
+                } catch (Throwable t) {
+                    out.completeExceptionally(t);
+                }
+            });
+        } catch (Throwable t) {
+            out.completeExceptionally(t);
+        }
+        return out;
+    }
+
+    static CompletableFuture<Void> reloadServerResourcesAsync(IntegratedServer srv) {
+        return CompletableFuture
+            .supplyAsync(() -> List.copyOf(srv.getPackRepository().getSelectedIds()), srv)
+            .thenCompose(srv::reloadResources);
     }
 
     private static void scheduleReloadsOrFinish(
@@ -680,9 +835,7 @@ public final class Mc264PackLoadHost {
         }
         if (needServerReload) {
             try {
-                serverFut = CompletableFuture
-                    .supplyAsync(() -> List.copyOf(srv.getPackRepository().getSelectedIds()), srv)
-                    .thenCompose(srv::reloadResources);
+                serverFut = reloadServerResourcesAsync(srv);
             } catch (RuntimeException e) {
                 serverFut = CompletableFuture.failedFuture(e);
             }

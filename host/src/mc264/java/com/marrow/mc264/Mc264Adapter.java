@@ -1035,6 +1035,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             installClientCommandListener();
             runtime.setClientResourceReloader(this::triggerClientResourceReload);
+            runtime.setServerDataReloader(this::checkServerDataReloadGate, this::triggerServerDataReload);
         }
         runtime.setComponentSerializer(stackSerializer);
         if (tooltipBridge != null) {
@@ -1250,6 +1251,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHeldStackMetaResolver(null);
         clearPatchMetaCache();
         runtime.setClientResourceReloader(null);
+        runtime.setServerDataReloader(null, null);
         runtime.setHostSyncCallHandler(null);
         playerOps.onDetach();
         xpOrbBridge.reset();
@@ -1411,6 +1413,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             out.completeExceptionally(t);
         }
         return out;
+    }
+
+    private String checkServerDataReloadGate() {
+        return Mc264PackLoadHost.checkDevDataReloadGate(this.client, this.runtime);
+    }
+
+    private java.util.concurrent.CompletableFuture<Void> triggerServerDataReload() {
+        return Mc264PackLoadHost.triggerDevDataReload(this.client, this.runtime);
     }
 
     void openMarrowScreenFromMenuButton(Minecraft mc, int flags) {

@@ -371,3 +371,200 @@ test "issue_341_assets_reload_failed_and_partial_results" {
     assert rb3.contains("\"failed\":[\"assets/devprobe/models/block/cube.json\"]")
     assert srv.pending_asset_reloads.is_empty()
 }
+
+test "issue_684_data_reload_allowlist_gates_wire_and_fs" {
+    let ok_paths: Vec<str> = [
+        "data/ember/recipe/torch.json",
+        "data/ember/advancement/root.json",
+        "data/ember/loot_table/blocks/ore.json",
+        "data/ember/predicate/rain.json",
+        "data/ember/item_modifier/count.json",
+        "data/ember/slot_source/main.json",
+        "data/ember/context_float_provider/f.json",
+        "data/ember/context_int_provider/i.json",
+        "data/ember/tags/item/fuel.json",
+        "data/ember/tags/worldgen/biome/ash.json",
+        "data/ember/function/tick.mcfunction",
+        "data/ember/structure/hut.nbt",
+        "data/ember/structure/hut.snbt",
+    ]
+    let oi: u64 = 0u64
+    while oi < ok_paths.len() {
+        assert is_safe_dev_data_path(ok_paths[oi])
+        assert is_reloadable_dev_data_path(ok_paths[oi])
+        assert !is_safe_dev_asset_path(ok_paths[oi])
+        oi += 1u64
+    }
+    let bad_paths: Vec<str> = [
+        "assets/ember/lang/en_us.json",
+        "data/ember/../evil.json",
+        "data/ember\\recipe\\a.json",
+        "data/Ember/recipe/a.json",
+        "data/ember/recipe/CON.json",
+        "data/ember/worldgen/biome/ash.json",
+        "data/ember/marrow_worldgen/pool_additions.json",
+        "data/ember/dimension/ash.json",
+        "data/ember/dimension_type/ash.json",
+        "data/ember/enchantment/spark.json",
+        "data/ember/damage_type/burn.json",
+        "data/ember/tags/flat.json",
+        "data/ember/recipes/legacy.json",
+        "data/ember/custom/x.json",
+        "data/forge/tags/item/x.json",
+        "data/neoforge/recipe/x.json",
+        "data/c/data_maps/item/x.json",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_paths.len() {
+        assert !is_reloadable_dev_data_path(bad_paths[bi])
+        bi += 1u64
+    }
+
+    let port: u32 = 40684u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let ok_body: str = "{\"updated\":[\"data/ember/recipe/torch.json\"]}"
+
+    // Auth / Origin / method checks.
+    let bad_tok: Vec<u8> = make_req("POST", "/data/reload", port, "deadbeef", "", ok_body)
+    let .Some(r_401) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 10u64, bad_tok.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_401.view_of()).0 == 401u16
+    let bad_orig: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "Origin: http://evil.test\r\n", ok_body)
+    let .Some(r_403o) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 10u64, bad_orig.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r_403o.view_of()).0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/data/reload", 10u64, "").0 == 405u16
+
+    // Fail-closed gates: dedicated server, unsupported, !dev_mode, remote_session, !local_singleplayer.
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_SERVER
+    let (s_ds, b_ds) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, ok_body)
+    assert s_ds == 403u16 && b_ds.contains("dedicated_server_forbidden")
+
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_UNSUPPORTED
+    let (s_un, b_un) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, ok_body)
+    assert s_un == 200u16 && b_un.contains("\"reloaded\":false")
+
+    srv.host_asset_reload_mode = ASSET_RELOAD_MODE_CLIENT
+    srv.dev_mode = false
+    srv.local_singleplayer = true
+    srv.remote_session = false
+    let (s_nd, b_nd) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, ok_body)
+    assert s_nd == 403u16 && b_nd.contains("dev_mode_required")
+
+    srv.dev_mode = true
+    srv.remote_session = true
+    let (s_rm, b_rm) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, ok_body)
+    assert s_rm == 403u16 && b_rm.contains("remote_session_forbidden")
+
+    srv.remote_session = false
+    srv.local_singleplayer = false
+    let (s_lan, b_lan) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, ok_body)
+    assert s_lan == 403u16 && b_lan.contains("local_singleplayer_required")
+    assert srv.pending_asset_reloads.is_empty()
+
+    // Allowed: unpublished local singleplayer with dev_mode=true.
+    srv.local_singleplayer = true
+    let (s_wg, b_wg) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, "{\"updated\":[\"data/ember/worldgen/biome/ash.json\"]}")
+    assert s_wg == 400u16 && b_wg.contains("non_reloadable_data_path") && b_wg.contains("worldgen")
+    let (s_dim, b_dim) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, "{\"updated\":[\"data/ember/dimension/ash.json\"]}")
+    assert s_dim == 400u16 && b_dim.contains("non_reloadable_data_path") && b_dim.contains("dimension")
+    let (s_as, b_as) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/data/reload", 10u64, "{\"updated\":[\"assets/ember/lang/en_us.json\"]}")
+    assert s_as == 400u16 && b_as.contains("invalid_data_path")
+
+    // Park stage-only (flags=2) and reload (flags=3), verify wire encoding and result mapping.
+    let req1: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", "{\"updated\":[\"data/ember/tags/item/fuel.json\"],\"reload\":false}")
+    let req2: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", ok_body)
+    let req3: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", ok_body)
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 100u64, req1.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 22i32, 200u64, req2.view_of()) is .None
+    assert dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 33i32, 300u64, req3.view_of()) is .None
+
+    let n1: u64 = next_asset_reload_byte_len(srv)
+    let b1: Vec<u8> = Vec.filled<u8>(n1, 0u8)
+    assert take_next_asset_reload_bytes(mut srv, mut b1.view_of_mut()) == n1
+    assert std.bytes.load_u32_le(b1.view_of(), 4u64) == ASSET_RELOAD_FLAG_DATA
+
+    // Reject assets/ path in `failed` of a data reload result without dropping the request.
+    assert resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"failed\":[\"assets/ember/a.png\"]}",
+    ) is .Err
+    let .Ok { value: .Some((c1, resp1)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":1,\"status\":200,\"reloaded\":false,\"staged\":true,\"applied\":1,\"deleted\":0}",
+    ) else {
+        assert false
+        return
+    }
+    assert c1 == 11i32 && split_resp(resp1.view_of()).2.contains("\"staged\":true")
+
+    let n2: u64 = next_asset_reload_byte_len(srv)
+    let b2: Vec<u8> = Vec.filled<u8>(n2, 0u8)
+    assert take_next_asset_reload_bytes(mut srv, mut b2.view_of_mut()) == n2
+    assert std.bytes.load_u32_le(b2.view_of(), 4u64) == (ASSET_RELOAD_FLAG_DATA | ASSET_RELOAD_FLAG_RELOAD)
+
+    let .Ok { value: .Some((c2, resp2)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":2,\"status\":200,\"reloaded\":false,\"assets_reloaded\":true,\"ms\":12,\"applied\":1,\"deleted\":0,\"failed\":[\"data/ember/recipe/torch.json\"],\"reason\":\"bad recipe\"}",
+    ) else {
+        assert false
+        return
+    }
+    let (rc2, _, rb2) = split_resp(resp2.view_of())
+    assert c2 == 22i32 && rc2 == 200u16
+    assert rb2.contains("\"data_reloaded\":true") && !rb2.contains("\"assets_reloaded\"")
+    assert rb2.contains("\"failed\":[\"data/ember/recipe/torch.json\"]")
+
+    // Host-supplied error code on 403 is preserved.
+    let .Ok { value: .Some((c3, resp3)) } = resolve_asset_reload_result(
+        mut srv,
+        "{\"seq\":3,\"status\":403,\"reloaded\":false,\"error\":\"local_singleplayer_required\",\"reason\":\"LAN-published\"}",
+    ) else {
+        assert false
+        return
+    }
+    let (rc3, _, rb3) = split_resp(resp3.view_of())
+    assert c3 == 33i32 && rc3 == 403u16 && rb3.contains("\"error\":\"local_singleplayer_required\"")
+
+    // Filesystem staging checks under .marrow/dev/data/.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp: str = test_temp_dir("agent-data-684")
+        let dev_rec: str = join_path(tmp, ".marrow/dev/data/ember/recipe")
+        let mk: bool = try { std.sys.Fs.make_dir_all(dev_rec)?; true } catch { _ => false }
+        assert mk
+        let w: bool = try { std.sys.write_text(join_path(dev_rec, "torch.json"), "{}")?; true } catch { _ => false }
+        assert w
+        let mkd: bool = try { std.sys.Fs.make_dir_all(join_path(dev_rec, "dir.json"))?; true } catch { _ => false }
+        assert mkd
+
+        let fs_srv: AgentServer = new_offline(tmp, "26.4.1", TEST_TOKEN, port)
+        fs_srv.dev_mode = true
+        fs_srv.local_singleplayer = true
+        let r_miss: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", "{\"updated\":[\"data/ember/recipe/nope.json\"]}")
+        let .Some(rm) = dispatch_http_bytes(mut fs_srv, mut frame, mut ui_ctx, mut gpu_ctx, 1i32, r_miss.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(rm.view_of()).0 == 400u16
+
+        let r_dir: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", "{\"updated\":[\"data/ember/recipe/dir.json\"]}")
+        let .Some(rd) = dispatch_http_bytes(mut fs_srv, mut frame, mut ui_ctx, mut gpu_ctx, 2i32, r_dir.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(rd.view_of()).0 == 403u16
+
+        let r_ok: Vec<u8> = make_req("POST", "/data/reload", port, TEST_TOKEN, "", ok_body)
+        assert dispatch_http_bytes(mut fs_srv, mut frame, mut ui_ctx, mut gpu_ctx, 3i32, r_ok.view_of()) is .None
+        assert fs_srv.pending_asset_reloads.len() == 1u64 && fs_srv.pending_asset_reloads[0u64].is_data
+
+        try { std.sys.Fs.remove_tree(tmp)? } catch { _ => () }
+    }
+}

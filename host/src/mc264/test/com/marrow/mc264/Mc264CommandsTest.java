@@ -916,6 +916,38 @@ public final class Mc264CommandsTest {
             "hasMcntPayload unknown magic=true");
         check(Mc264RegistrySwap.parseMcnt(emptyMtag).isEmpty(), "empty MTAG parses as empty SlotContent");
         check(Mc264RegistrySwap.parseMcnt(oneTagMtag).isEmpty(), "non-empty MTAG parses as empty SlotContent");
+
+        // #684: evaluateDevDataReloadGate fail-closed matrix.
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, true, true, true, false, false, true, false) == null,
+            "i684 gate allows unpublished local SP with -Dmarrow.dev=true");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, true, true, true, true, true, true, false, false, true, false).contains("dedicated server"),
+            "i684 gate blocks dedicated runtime");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, true, true, true, true, false, true, false).contains("dedicated server"),
+            "i684 gate blocks dedicated server");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            false, false, true, true, true, true, true, false, false, true, false).contains("-Dmarrow.dev=true"),
+            "i684 gate blocks missing -Dmarrow.dev=true");
+        check("Minecraft client is not ready yet".equals(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, false, false, false, false, false, false, false, false, false)),
+            "i684 gate reports client not ready");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, false, false, false, false, false, false, false, false).contains("open unpublished"),
+            "i684 gate blocks title screen");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, false, false, false, false, false, false, false).contains("remote server"),
+            "i684 gate blocks remote server");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, true, true, true, false, true, true, false).contains("LAN-published"),
+            "i684 gate blocks LAN-published world");
+        check(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, true, true, true, false, false, false, false).contains("running unpublished"),
+            "i684 gate blocks stopped server");
+        check("server data reloader is not ready".equals(Mc264PackLoadHost.evaluateDevDataReloadGate(
+            true, false, true, true, true, true, true, false, false, true, true)),
+            "i684 gate reports busy reloader");
     }
 
     private static void testCommandTreeCodecAndBrigadier() {

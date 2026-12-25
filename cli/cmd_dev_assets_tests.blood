@@ -74,14 +74,20 @@ test "issue_294_dev_building_and_assets_event_formats" {
     let part_p: str = dev_format_assets_partial_plain(1u64, ["data/ember/recipe/x.json"], 18.25f64)
     assert !part_p.contains("\n") && part_p.contains("reloaded 1 asset file") && part_p.contains("needs a restart")
 
+    let ok_dp: str = dev_format_assets_ok_plain(["data/ember/recipe/x.json"], 12.0f64)
+    assert !ok_dp.contains("\n") && ok_dp.contains("reloaded 1 data file")
+    let ok_mp: str = dev_format_assets_ok_plain(["assets/ember/lang/en_us.json", "data/ember/recipe/x.json"], 15.0f64)
+    assert !ok_mp.contains("\n") && ok_mp.contains("reloaded 2 resource files")
+
     let fail_j: str = dev_format_assets_fail_json(
-        ["data/ember/recipe/x.json"],
-        ["data/ember/recipe/x.json"],
-        "data/ files cannot reload live yet; restart the game to apply",
+        ["data/ember/worldgen/biome/ash.json"],
+        ["data/ember/worldgen/biome/ash.json"],
+        dev_non_reloadable_data_reason(["data/ember/worldgen/biome/ash.json"]),
     )
     assert_valid_json_str(fail_j)
     assert fail_j.contains("\"event\":\"assets\"") && fail_j.contains("\"reloaded\":false")
-    assert fail_j.contains("\"needs_restart\":[\"data/ember/recipe/x.json\"]")
+    assert fail_j.contains("worldgen data") && fail_j.contains("restart the game to apply")
+    assert fail_j.contains("\"needs_restart\":[\"data/ember/worldgen/biome/ash.json\"]")
     let fail_p: str = dev_format_assets_fail_plain(["data/ember/recipe/x.json", "data/ember/recipe/y.json"], "restart required")
     assert !fail_p.contains("\n") && fail_p.contains("2 resource files not reloaded") && fail_p.contains("+1 more")
 }
@@ -396,6 +402,7 @@ test "a saved test file does not count as a change to the mod in marrow dev" {
 priv struct DevMockAssetReq {
     priv port: u32
     priv token: str
+    priv path: str
     priv body: str
     priv staged_probe: str
 }
@@ -451,6 +458,7 @@ priv fn dev_mock_take_reqs(
             out.push(DevMockAssetReq {
                 port: s.reqs[i].port,
                 token: s.reqs[i].token.clone(),
+                path: s.reqs[i].path.clone(),
                 body: s.reqs[i].body.clone(),
                 staged_probe: s.reqs[i].staged_probe.clone(),
             })
@@ -464,7 +472,7 @@ priv fn dev_mock_take_reqs(
 priv layer DevMockAssetHttp(
     st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>>,
 ): DevAssetHttp needs { std.sys.Fs } {
-    fn post_reload(port: u32, token: str, body: str) -> Result<HttpResp, str> {
+    fn post_reload(port: u32, token: str, path: str, body: str) -> Result<HttpResp, str> {
         let probe_path: str = std.sync.Shared.with_mutex(st) { mut s => s.probe_path.clone() }
         let staged_probe: str = if probe_path.len() > 0u64 {
             fs_read_text(probe_path) ?? ""
@@ -476,6 +484,7 @@ priv layer DevMockAssetHttp(
                 s.reqs.push(DevMockAssetReq {
                     port: port,
                     token: token.clone(),
+                    path: path.clone(),
                     body: body.clone(),
                     staged_probe: staged_probe.clone(),
                 })
@@ -668,7 +677,7 @@ test "issue_503_dev_assets_offline_edit_and_restart_replay" {
         defer { fs_remove_tree_quiet(root) }
 
         let tex_dir: str = pjoin(mod_dir, "assets/ember/textures/block")
-        let data_dir: str = pjoin(mod_dir, "data/ember/recipe")
+        let data_dir: str = pjoin(mod_dir, "data/ember/worldgen/biome")
         assert fs_mkdir_all(tex_dir)
         assert fs_mkdir_all(data_dir)
         assert fs_mkdir_all(game_dir)
@@ -687,7 +696,7 @@ test "issue_503_dev_assets_offline_edit_and_restart_replay" {
         let sync: DevAssetSync = dev_asset_sync_new(last_res)
         assert !dev_asset_sync_needs_poll(sync)
 
-        // data/-only edit while closed is reported once and does not arm asset polling or replay.
+        // Non-reloadable data/-only edit while closed is reported once and does not arm polling or replay.
         assert fs_write_text(rec_a, "{\"v\":22}")
         let r_data: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
         let d_data: DevResourceDiff = dev_diff_resources(last_res, r_data)
@@ -695,7 +704,7 @@ test "issue_503_dev_assets_offline_edit_and_restart_replay" {
         assert !dev_asset_sync_on_change_at(mut sync, last_res, d_data, game_dir, true, 1u64 * sec)
         assert !dev_asset_sync_needs_poll(sync)
         let out_data: str = install_capture_take(out_cap)
-        assert out_data.contains("data/ember/recipe/ember.json") && out_data.contains("\"reloaded\":false")
+        assert out_data.contains("data/ember/worldgen/biome/ember.json") && out_data.contains("\"reloaded\":false")
         assert dev_mock_take_reqs(http_st).is_empty()
 
         // (a) Edit while closed -> reported once, stays pending without log spam, sent once on game start.
@@ -739,7 +748,7 @@ test "issue_503_dev_assets_offline_edit_and_restart_replay" {
         assert !fs_exists(staged_a)
         let out_s1: str = install_capture_take(out_cap).trim()
         assert_valid_json_str(out_s1)
-        assert out_s1.contains("\"reloaded\":true") && !out_s1.contains("data/ember/recipe/ember.json")
+        assert out_s1.contains("\"reloaded\":true") && !out_s1.contains("data/ember/worldgen/biome/ember.json")
         dev_test_assert_no_tokens(out_s1, secrets)
 
         // Subsequent polls against the same session do nothing.
@@ -763,7 +772,7 @@ test "issue_503_dev_assets_offline_edit_and_restart_replay" {
         let out_inc: str = install_capture_take(out_cap).trim()
         assert_valid_json_str(out_inc)
         assert out_inc.contains("\"reloaded\":false") && out_inc.contains("\"assets_reloaded\":true")
-        assert out_inc.contains("data/ember/recipe/ember.json")
+        assert out_inc.contains("data/ember/worldgen/biome/ember.json")
         dev_test_assert_no_tokens(out_inc, secrets)
 
         // Restart with new port (atomic overwrite): replays full diff against base_res, excluding data/.
@@ -1168,6 +1177,239 @@ test "issue_503_dev_assets_revert_to_base_and_deletion_on_restart" {
         let q_rm2: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
         assert q_rm2.len() == 1u64 && q_rm2[0u64].body.contains("\"deleted\":[\"assets/ember/textures/block/ember.png\"]")
         let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+    }
+}
+
+test "issue_684_dev_data_allowlist_and_chunking" {
+    assert is_reloadable_dev_data_path("data/ember/recipe/torch.json")
+    assert is_reloadable_dev_data_path("data/ember/advancement/root.json")
+    assert is_reloadable_dev_data_path("data/ember/loot_table/blocks/ore.json")
+    assert is_reloadable_dev_data_path("data/ember/predicate/rain.json")
+    assert is_reloadable_dev_data_path("data/ember/item_modifier/count.json")
+    assert is_reloadable_dev_data_path("data/ember/slot_source/main.json")
+    assert is_reloadable_dev_data_path("data/ember/context_float_provider/f.json")
+    assert is_reloadable_dev_data_path("data/ember/context_int_provider/i.json")
+    assert is_reloadable_dev_data_path("data/ember/tags/item/fuel.json")
+    assert is_reloadable_dev_data_path("data/ember/function/tick.mcfunction")
+    assert is_reloadable_dev_data_path("data/ember/structure/hut.nbt")
+    assert is_reloadable_dev_data_path("data/ember/structure/hut.snbt")
+
+    assert !is_reloadable_dev_data_path("data/ember/worldgen/biome/ash.json")
+    assert !is_reloadable_dev_data_path("data/ember/marrow_worldgen/pool_additions.json")
+    assert !is_reloadable_dev_data_path("data/ember/dimension/ash.json")
+    assert !is_reloadable_dev_data_path("data/ember/dimension_type/ash.json")
+    assert !is_reloadable_dev_data_path("data/ember/enchantment/spark.json")
+    assert !is_reloadable_dev_data_path("data/ember/tags/flat.json")
+    assert !is_reloadable_dev_data_path("data/ember/recipes/legacy.json")
+    assert !is_reloadable_dev_data_path("data/forge/tags/item/x.json")
+    assert !is_reloadable_dev_data_path("data/neoforge/recipe/x.json")
+    assert !is_reloadable_dev_data_path("assets/ember/lang/en_us.json")
+    assert !is_reloadable_dev_data_path("data/ember/../evil.json")
+
+    assert build_dev_data_reload_chunks(["data/ember/worldgen/biome/ash.json"], []) is .Err
+    assert build_dev_data_reload_chunks(["assets/ember/lang/en_us.json"], []) is .Err
+    assert build_dev_data_reload_chunks([], ["data/ember/dimension/ash.json"]) is .Err
+
+    let many: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < 513u64 {
+        many.push("data/ember/recipe/r${i}.json")
+        i += 1u64
+    }
+    let .Ok { value: chunks } = build_dev_data_reload_chunks(many, ["data/ember/tags/item/old.json"]) else {
+        assert false
+        return
+    }
+    assert chunks.len() == 2u64
+    assert !chunks[0u64].1 && chunks[0u64].0.contains("\"reload\":false")
+    assert chunks[1u64].1 && chunks[1u64].0.contains("\"reload\":true")
+
+    assert dev_is_transient_asset_reply(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"server data reloader is not ready\"}")
+    assert !dev_is_transient_asset_reply(403u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"dev_mode_required\",\"reason\":\"live data/ reload requires -Dmarrow.dev=true\"}")
+}
+
+test "issue_684_dev_data_live_reload_gates_mixed_and_replay" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    let http_st: std.sync.Shared<std.sync.Mutex<DevMockAssetState>> =
+        std.sync.Shared.new_mutex<DevMockAssetState>(DevMockAssetState {
+            reqs: Vec.new<DevMockAssetReq>(),
+            replies: Vec.new<DevMockAssetReply>(),
+            next_idx: 0u64,
+            probe_path: "",
+        })
+    defer { std.sync.Shared.release_mutex(move http_st) }
+
+    let tok1: str = "secret-tok-684-one"
+    let tok2: str = "secret-tok-684-two"
+    let sec: u64 = 1_000_000_000u64
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+        DevMockAssetHttp(http_st),
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("dev-data-684")
+        let root: str = pjoin(std.sys.temp_dir(), "marrow-dev-data-684-${pid}-${nonce}")
+        let mod_dir: str = pjoin(root, "ember")
+        let game_dir: str = pjoin(root, "run")
+        defer { fs_remove_tree_quiet(root) }
+
+        let lang_dir: str = pjoin(mod_dir, "assets/ember/lang")
+        let rec_dir: str = pjoin(mod_dir, "data/ember/recipe")
+        let tag_dir: str = pjoin(mod_dir, "data/ember/tags/item")
+        let loot_dir: str = pjoin(mod_dir, "data/ember/loot_table/blocks")
+        let adv_dir: str = pjoin(mod_dir, "data/ember/advancement")
+        let wg_dir: str = pjoin(mod_dir, "data/ember/worldgen/biome")
+        assert fs_mkdir_all(lang_dir) && fs_mkdir_all(rec_dir) && fs_mkdir_all(tag_dir)
+        assert fs_mkdir_all(loot_dir) && fs_mkdir_all(adv_dir) && fs_mkdir_all(wg_dir) && fs_mkdir_all(game_dir)
+
+        let lang_f: str = pjoin(lang_dir, "en_us.json")
+        let rec_f: str = pjoin(rec_dir, "torch.json")
+        let tag_f: str = pjoin(tag_dir, "fuel.json")
+        let loot_f: str = pjoin(loot_dir, "ore.json")
+        let adv_f: str = pjoin(adv_dir, "root.json")
+        let wg_f: str = pjoin(wg_dir, "ash.json")
+        assert fs_write_text(lang_f, "{\"a\":\"1\"}")
+        assert fs_write_text(rec_f, "{\"v\":1}")
+        assert fs_write_text(wg_f, "{\"v\":1}")
+
+        // Staging rejects non-reloadable worldgen path directly.
+        let bb: u64 = 0u64
+        let wg_entry: DevResourceEntry = DevResourceEntry {
+            rel: "data/ember/worldgen/biome/ash.json",
+            src_path: wg_f.clone(),
+            len: 7u64,
+            mtime_ns: 1u64,
+        }
+        assert dev_stage_asset_file(game_dir, wg_entry, mut bb) is .Err
+
+        let staged_rec: str = pjoin(game_dir, ".marrow/dev/data/ember/recipe/torch.json")
+        std.sync.Shared.with_mutex(http_st) { mut s => s.probe_path = staged_rec.clone() }
+
+        let last_res: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let sync: DevAssetSync = dev_asset_sync_new(last_res)
+
+        // 1. Offline reloadable data/ edit arms polling and replays when game starts.
+        assert fs_write_text(rec_f, "{\"v\":22}")
+        let r1: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d1: DevResourceDiff = dev_diff_resources(last_res, r1)
+        last_res = move r1
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d1, game_dir, true, 1u64 * sec)
+        assert dev_asset_sync_needs_poll(sync)
+        assert !fs_exists(staged_rec)
+        let _ = install_capture_take(out_cap)
+
+        dev_test_write_control(game_dir, 46841u32, tok1, .Some(6841u64))
+        dev_test_poll_at(mut sync, game_dir, true, 2u64 * sec)
+        let q1: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q1.len() == 1u64 && q1[0u64].path == "/data/reload"
+        assert q1[0u64].body.contains("data/ember/recipe/torch.json")
+        assert q1[0u64].staged_probe == "{\"v\":22}"
+        assert !fs_exists(staged_rec)
+        let o1: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(o1)
+        assert o1.contains("\"reloaded\":true")
+
+        // 2. Live batch: tag + loot_table + advancement -> single POST /data/reload, plain output says "data".
+        assert fs_write_text(tag_f, "{\"values\":[]}")
+        assert fs_write_text(loot_f, "{\"pools\":[]}")
+        assert fs_write_text(adv_f, "{\"criteria\":{}}")
+        let r2: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d2: DevResourceDiff = dev_diff_resources(last_res, r2)
+        last_res = move r2
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d2, game_dir, false, 3u64 * sec)
+        let q2: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q2.len() == 1u64 && q2[0u64].path == "/data/reload"
+        assert q2[0u64].body.contains("data/ember/tags/item/fuel.json")
+        assert q2[0u64].body.contains("data/ember/loot_table/blocks/ore.json")
+        assert q2[0u64].body.contains("data/ember/advancement/root.json")
+        let o2: str = install_capture_take(out_cap).trim()
+        assert o2.contains("reloaded 3 data files")
+
+        // 3. Mixed assets/ + reloadable data/ + worldgen/ -> both endpoints called, worldgen in needs_restart.
+        assert fs_write_text(lang_f, "{\"a\":\"22\"}")
+        assert fs_write_text(rec_f, "{\"v\":333}")
+        assert fs_write_text(wg_f, "{\"v\":22}")
+        let r3: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d3: DevResourceDiff = dev_diff_resources(last_res, r3)
+        last_res = move r3
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d3, game_dir, true, 4u64 * sec)
+        let q3: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q3.len() == 2u64
+        assert q3[0u64].path == "/assets/reload" && q3[0u64].body.contains("en_us.json")
+        assert q3[1u64].path == "/data/reload" && q3[1u64].body.contains("torch.json")
+        assert !q3[1u64].body.contains("worldgen")
+        let o3: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(o3)
+        assert o3.contains("\"reloaded\":false") && o3.contains("\"assets_reloaded\":true") && o3.contains("\"data_reloaded\":true")
+        assert o3.contains("\"needs_restart\":[\"data/ember/worldgen/biome/ash.json\"]")
+        assert o3.contains("worldgen data")
+
+        // 4. Mixed assets/ + data/ when /data/reload returns 403 dev_mode_required:
+        //    assets reload, data goes to needs_restart, no poll spam, and data stays pending for next session.
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":2,\"applied\":1,\"deleted\":0}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(403u32, "{\"ok\":false,\"reloaded\":false,\"error\":\"dev_mode_required\",\"reason\":\"live data/ reload requires -Dmarrow.dev=true; restart the game to apply\"}"))
+        assert fs_write_text(lang_f, "{\"a\":\"333\"}")
+        assert fs_write_text(rec_f, "{\"v\":4444}")
+        let r4: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d4: DevResourceDiff = dev_diff_resources(last_res, r4)
+        last_res = move r4
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d4, game_dir, true, 5u64 * sec)
+        let q4: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q4.len() == 2u64
+        let o4: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(o4)
+        assert o4.contains("\"reloaded\":false") && o4.contains("\"assets_reloaded\":true") && o4.contains("\"data_reloaded\":false")
+        assert o4.contains("\"needs_restart\":[\"data/ember/recipe/torch.json\"]")
+        assert o4.contains("-Dmarrow.dev=true")
+        dev_test_poll_at(mut sync, game_dir, true, 6u64 * sec)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // 5. Broken data/ file returns failed:[...] with needs_restart:[].
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":false,\"reloaded\":false,\"data_reloaded\":false,\"ms\":1,\"applied\":0,\"deleted\":0,\"failed\":[\"data/ember/recipe/torch.json\"],\"reason\":\"invalid JSON\"}"))
+        assert fs_write_text(rec_f, "{\"v\":55555}")
+        let r5: Vec<DevResourceEntry> = dev_scan_resources(mod_dir)
+        let d5: DevResourceDiff = dev_diff_resources(last_res, r5)
+        last_res = move r5
+        assert dev_asset_sync_on_change_at(mut sync, last_res, d5, game_dir, true, 7u64 * sec)
+        let q5: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q5.len() == 1u64 && q5[0u64].path == "/data/reload"
+        let o5: str = install_capture_take(out_cap).trim()
+        assert_valid_json_str(o5)
+        assert o5.contains("\"failed\":[\"data/ember/recipe/torch.json\"]")
+        assert o5.contains("\"needs_restart\":[]")
+        assert o5.contains("\"data_reloaded\":false")
+
+        // 6. Restart with transient data not-ready: assets apply once, only data/ retries after cooldown.
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":2,\"applied\":1,\"deleted\":0}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":false,\"reloaded\":false,\"reason\":\"server data reloader is not ready\"}"))
+        dev_mock_push_reply(http_st, dev_mock_reply_ok(200u32, "{\"ok\":true,\"reloaded\":true,\"ms\":5,\"applied\":4,\"deleted\":0}"))
+        dev_test_write_control(game_dir, 46842u32, tok2, .Some(6842u64))
+        dev_test_poll_at(mut sync, game_dir, true, 8u64 * sec)
+        let q6a: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q6a.len() == 2u64 && q6a[0u64].path == "/assets/reload" && q6a[1u64].path == "/data/reload"
+        let _ = install_capture_take(out_cap)
+
+        // Before cooldown: nothing sent.
+        dev_test_poll_at(mut sync, game_dir, true, 8u64 * sec + 100_000_000u64)
+        assert dev_mock_take_reqs(http_st).is_empty()
+
+        // After cooldown: ONLY /data/reload is retried (not /assets/reload, and never worldgen/).
+        dev_test_poll_at(mut sync, game_dir, true, 9u64 * sec)
+        let q6b: Vec<DevMockAssetReq> = dev_mock_take_reqs(http_st)
+        assert q6b.len() == 1u64 && q6b[0u64].path == "/data/reload"
+        assert q6b[0u64].body.contains("torch.json") && !q6b[0u64].body.contains("worldgen")
+        let o6b: str = install_capture_take(out_cap).trim()
+        assert o6b.contains("\"reloaded\":true")
+        dev_test_assert_no_tokens(o6b, [tok1, tok2])
         let _ = install_capture_take(err_cap)
     }
 }

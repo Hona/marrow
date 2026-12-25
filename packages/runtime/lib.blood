@@ -90,7 +90,7 @@ pub const QUERY_AGENT_PROBE_BLOCKS: u64 = 19u64
 pub const QUERY_LIGHTS: u64 = 20u64
 
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_ASSET_RELOAD`) returning and claiming
-/// the next queued `POST /assets/reload` request, or `0` when none is ready.
+/// the next queued `POST /assets/reload` or `POST /data/reload` request, or `0` when none is ready.
 pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
 
 /// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_TOOLTIP_LINES`) returning the packed `MTL1`

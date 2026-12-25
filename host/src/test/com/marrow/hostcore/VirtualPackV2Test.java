@@ -87,6 +87,7 @@ public final class VirtualPackV2Test {
             testMc26CustomLoaderModelParentUnwrap();
             testDevAssetOverrides();
             testIssue341DevAssetValidation();
+            testIssue684DevDataOverrides();
             testMc264WorldgenAndDatapackSupport();
             testMc264ExtraDataLayerWorldgenFiltering();
             testMc264ExtraDataLayerAdvancementCascades();
@@ -7058,6 +7059,223 @@ public final class VirtualPackV2Test {
         return java.util.Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc4220AAAAASUVORK5CYII="
         );
+    }
+
+    private static void testIssue684DevDataOverrides() {
+        // 1. Strict path safety and Minecraft 26.4.1 live-reloadable data/ allowlist.
+        String[] reloadable = {
+            "data/ember/recipe/torch.json",
+            "data/ember/recipe/sub/torch.json",
+            "data/ember/advancement/root.json",
+            "data/ember/loot_table/blocks/ember_ore.json",
+            "data/ember/predicate/is_raining.json",
+            "data/ember/item_modifier/set_count.json",
+            "data/ember/slot_source/main.json",
+            "data/ember/context_float_provider/f.json",
+            "data/ember/context_int_provider/i.json",
+            "data/ember/tags/item/fuel.json",
+            "data/minecraft/tags/block/mineable/pickaxe.json",
+            "data/ember/tags/worldgen/biome/is_ash.json",
+            "data/ember/tags/function/tick.json",
+            "data/ember/function/init.mcfunction",
+            "data/ember/function/sub/loop.mcfunction",
+            "data/ember/structure/shrine.nbt",
+            "data/ember/structure/shrine.snbt",
+            "data/my-mod_1.0/recipe/a..b.json"
+        };
+        for (String ok : reloadable) {
+            check(VirtualPackV2.isSafeDevDataPath(ok), "i684 safe dev data path: " + ok);
+            check(VirtualPackV2.isReloadableDevDataPath(ok), "i684 reloadable dev data path: " + ok);
+            check(VirtualPackV2.nonReloadableDevDataReason(ok) == null, "i684 null reason: " + ok);
+            check(!VirtualPackV2.isSafeDevAssetPath(ok), "i684 asset validator still rejects data/: " + ok);
+        }
+        String[] unsafe = {
+            null, "", "data/", "data/ember", "data/ember/",
+            "assets/ember/lang/en_us.json", "pack.mcmeta", "/data/ember/recipe/a.json",
+            "data/ember/recipe/a.json/", "data/Ember/recipe/a.json", "data/.ember/recipe/a.json",
+            "data/ember./recipe/a.json", "data/../ember/recipe/a.json", "data/ember/../x/recipe/a.json",
+            "data/ember/recipe/.hidden.json", "data/ember//recipe/a.json", "data/ember\\recipe\\a.json",
+            "data/ember/C:/recipe/a.json", "data/ember/recipe/a:b.json", "data/ember/recipe/a\nb.json",
+            "data/ember/recipe/a\0b.json", "data/ember/recipe/a*.json", "data/ember/recipe/a ",
+            "data/ember/recipe/a.", "data/ember/recipe/CON.json", "data/ember/recipe/nul",
+            "data/ember/recipe/com1/a.json", "data/ember/recipe/LPT9.json", "data/ember/recipe/conin$.json",
+            "data/aux/recipe/a.json", "data/ember/recipe/bad\uD800.json",
+            "data/ember/recipe/" + "a".repeat(VirtualPackV2.MAX_PATH_BYTES)
+        };
+        for (String bad : unsafe) {
+            check(!VirtualPackV2.isSafeDevDataPath(bad), "i684 reject unsafe data path: " + bad);
+            check(!VirtualPackV2.isReloadableDevDataPath(bad), "i684 reject unsafe reloadable: " + bad);
+        }
+        String[] nonReloadable = {
+            "data/ember/worldgen/biome/ash.json",
+            "data/ember/worldgen/feature/ore.json",
+            "data/ember/worldgen/placed_feature/ore.json",
+            "data/ember/marrow_worldgen/pool_additions.json",
+            "data/ember/dimension/ashlands.json",
+            "data/ember/dimension_type/ashlands.json",
+            "data/ember/enchantment/spark.json",
+            "data/ember/damage_type/burn.json",
+            "data/ember/dialog/welcome.json",
+            "data/ember/recipes/legacy.json",
+            "data/ember/loot_tables/blocks/legacy.json",
+            "data/ember/advancements/legacy.json",
+            "data/ember/tags/flat.json",
+            "data/ember/recipe/note.txt",
+            "data/ember/function/bad.json",
+            "data/ember/structure/bad.json",
+            "data/ember/custom/anything.json",
+            "data/forge/tags/item/ingots.json",
+            "data/neoforge/recipe/x.json",
+            "data/c/data_maps/item/furnace_fuels.json",
+            "data/ember/neoforge/biome_modifier/x.json"
+        };
+        for (String nr : nonReloadable) {
+            check(VirtualPackV2.isSafeDevDataPath(nr), "i684 syntactically safe non-reloadable: " + nr);
+            check(!VirtualPackV2.isReloadableDevDataPath(nr), "i684 fail-closed non-reloadable: " + nr);
+            check(VirtualPackV2.nonReloadableDevDataReason(nr) != null, "i684 non-null reason: " + nr);
+        }
+        check(VirtualPackV2.nonReloadableDevDataReason("data/ember/worldgen/biome/ash.json").contains("worldgen"),
+            "i684 worldgen reason");
+        check(VirtualPackV2.nonReloadableDevDataReason("data/ember/dimension/ashlands.json").contains("dimension"),
+            "i684 dimension reason");
+        check(VirtualPackV2.nonReloadableDevDataReason("data/ember/enchantment/spark.json").contains("world-load registry"),
+            "i684 world-load registry reason");
+
+        // 2. Pre-apply payload validation.
+        String recV1 = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:torch\",\"count\":1}}";
+        String recV2 = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:torch\",\"count\":4}}";
+        check(VirtualPackV2.validateDevDataBytes("data/ember/recipe/torch.json", recV1.getBytes(StandardCharsets.UTF_8)) == null,
+            "i684 valid recipe json");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/tags/item/fuel.json", "{\"values\":[\"minecraft:coal\"]}".getBytes(StandardCharsets.UTF_8)) == null,
+            "i684 valid tag json");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/predicate/p.json", "[]".getBytes(StandardCharsets.UTF_8)) == null,
+            "i684 predicate array allowed");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/context_int_provider/c.json", "5".getBytes(StandardCharsets.UTF_8)) == null,
+            "i684 context_int_provider number allowed");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/function/a.mcfunction", "say hi\n".getBytes(StandardCharsets.UTF_8)) == null,
+            "i684 valid mcfunction");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/structure/s.nbt", new byte[] { 0x1F, (byte) 0x8B }) == null,
+            "i684 non-empty nbt");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/recipe/BadCase.json", recV1.getBytes(StandardCharsets.UTF_8)) != null,
+            "i684 uppercase identifier rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/recipe/empty.json", new byte[0]) != null,
+            "i684 empty json rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/recipe/utf8.json", new byte[] { (byte) 0xFF }) != null,
+            "i684 invalid utf8 json rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/recipe/arr.json", "[]".getBytes(StandardCharsets.UTF_8)) != null,
+            "i684 non-object recipe rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/tags/item/bad.json", "{\"replace\":false}".getBytes(StandardCharsets.UTF_8)) != null,
+            "i684 tag missing values array rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/function/bad.mcfunction", new byte[] { (byte) 0xFF }) != null,
+            "i684 invalid utf8 mcfunction rejected");
+        check(VirtualPackV2.validateDevDataBytes("data/ember/structure/empty.nbt", new byte[0]) != null,
+            "i684 empty nbt rejected");
+
+        // 3. Overlay semantics: replace, add dev-only ns, tag item removal, multi-slot tag merge,
+        //    digest change, snapshot/restore, remove, and isolation from client dev overrides.
+        String tagOrig = "{\"values\":[\"minecraft:coal\",\"minecraft:charcoal\"]}";
+        String tagEdit = "{\"values\":[\"minecraft:coal\"]}";
+        String shared0 = "{\"values\":[\"minecraft:iron_ingot\",\"minecraft:gold_ingot\"]}";
+        String shared1 = "{\"values\":[\"minecraft:copper_ingot\"]}";
+        VfsSection vfs0 = buildVfs(
+            entry("data/demo/recipe/torch.json", recV1),
+            entry("data/demo/tags/item/fuel.json", tagOrig),
+            entry("data/c/tags/item/ingots.json", shared0)
+        );
+        VfsSection vfs1 = buildVfs(
+            entry("data/c/tags/item/ingots.json", shared1)
+        );
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, buildClotImage(vfs0.vfs, vfs0.count, vfs0.arena), true);
+        vp.mountClotImage(1, buildClotImage(vfs1.vfs, vfs1.count, vfs1.arena), true);
+        String baseDigest = vp.serverDataDigestHex();
+        checkStr(recV1, vp.getResource(true, "demo", "recipe/torch.json"), "i684 base recipe");
+
+        byte[] inBuf = recV2.getBytes(StandardCharsets.UTF_8);
+        vp.putDevDataOverride("data/demo/recipe/torch.json", inBuf);
+        inBuf[0] = 'X';
+        byte[] got = vp.getResource(true, "demo", "recipe/torch.json");
+        checkStr(recV2, got, "i684 recipe override with defensive input copy");
+        got[0] = 'Y';
+        checkStr(recV2, vp.getResource(true, "demo", "recipe/torch.json"), "i684 defensive output copy");
+        checkStr(recV1, vp.getRaw("data/demo/recipe/torch.json"), "i684 underlying clot untouched");
+        check(!baseDigest.equals(vp.serverDataDigestHex()), "i684 serverDataDigestHex changes on override");
+
+        Map<String, byte[]> batch = new LinkedHashMap<String, byte[]>();
+        batch.put("data/demo/tags/item/fuel.json", tagEdit.getBytes(StandardCharsets.UTF_8));
+        batch.put("data/c/tags/item/ingots.json", "{\"values\":[\"minecraft:iron_ingot\"]}".getBytes(StandardCharsets.UTF_8));
+        batch.put("data/freshdata/function/ping.mcfunction", "say pong".getBytes(StandardCharsets.UTF_8));
+        batch.put("data/freshdata/tags/item/custom_fuel.json", "{\"values\":[\"minecraft:stick\"]}".getBytes(StandardCharsets.UTF_8));
+        batch.put("data/freshdata/recipe/from_tag.json",
+            "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#freshdata:custom_fuel\"],\"result\":{\"id\":\"minecraft:torch\",\"count\":2}}".getBytes(StandardCharsets.UTF_8));
+        vp.applyDevDataOverrides(batch, null);
+
+        checkStr(tagEdit, vp.getResource(true, "demo", "tags/item/fuel.json"),
+            "i684 single-slot tag override replaces old entries (charcoal removed)");
+        String mergedIngots = new String(vp.getResource(true, "c", "tags/item/ingots.json"), StandardCharsets.UTF_8);
+        check(mergedIngots.contains("minecraft:iron_ingot") && mergedIngots.contains("minecraft:copper_ingot")
+            && !mergedIngots.contains("minecraft:gold_ingot"),
+            "i684 multi-slot tag override replaces winning slot 0 while keeping slot 1: " + mergedIngots);
+        checkStr("say pong", vp.getResource(true, "freshdata", "function/ping.mcfunction"), "i684 dev-only function");
+        check(vp.resourceExists(true, "freshdata", "function/ping.mcfunction"), "i684 resourceExists function");
+        check(vp.resourceExists(true, "freshdata", "recipe/from_tag.json"), "i684 recipe referencing new dev tag kept");
+        check(vp.getNamespaces(true).contains("freshdata"), "i684 server ns includes dev-only ns");
+        check(!vp.getNamespaces(false).contains("freshdata"), "i684 client ns excludes data dev-only ns");
+        check(vp.listPaths(true, "freshdata", "function").contains("function/ping.mcfunction"), "i684 listPaths includes dev fn");
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "demo", "recipe", (rel, data) -> listed.put(rel, new String(data, StandardCharsets.UTF_8)));
+        checkEq(recV2, listed.get("recipe/torch.json"), "i684 listResources returns dev override");
+
+        // Snapshot and restore.
+        Map<String, byte[]> snap = vp.snapshotDevDataOverrides(Arrays.asList(
+            "data/demo/recipe/torch.json", "data/freshdata/function/extra.mcfunction"));
+        vp.putDevDataOverride("data/freshdata/function/extra.mcfunction", "say extra".getBytes(StandardCharsets.UTF_8));
+        vp.removeDevDataOverride("data/demo/recipe/torch.json");
+        checkStr(recV1, vp.getResource(true, "demo", "recipe/torch.json"), "i684 removed restores clot");
+        vp.restoreDevDataOverrides(snap);
+        checkStr(recV2, vp.getResource(true, "demo", "recipe/torch.json"), "i684 restore brings back prior override");
+        check(vp.getResource(true, "freshdata", "function/extra.mcfunction") == null, "i684 restore removes added key");
+
+        // Atomic rejection on non-reloadable path in batch.
+        Map<String, byte[]> badBatch = new LinkedHashMap<String, byte[]>();
+        badBatch.put("data/demo/recipe/torch.json", recV1.getBytes(StandardCharsets.UTF_8));
+        badBatch.put("data/demo/worldgen/biome/ash.json", "{}".getBytes(StandardCharsets.UTF_8));
+        expectIae(() -> vp.applyDevDataOverrides(badBatch, null), "i684 batch with worldgen rejected");
+        checkStr(recV2, vp.getResource(true, "demo", "recipe/torch.json"), "i684 failed batch leaves prior override");
+        expectIae(() -> vp.removeDevDataOverride("assets/demo/a.png"), "i684 removeDevDataOverride rejects assets/");
+
+        // clearDevDataOverrides preserves client asset overrides and restores base digest.
+        vp.putDevAssetOverride("assets/demo/lang/en_us.json", "{}".getBytes(StandardCharsets.UTF_8));
+        vp.clearDevDataOverrides();
+        checkEq(0, vp.devDataOverrideCount(), "i684 cleared data count 0");
+        checkEq(0L, vp.devDataOverrideBytes(), "i684 cleared data bytes 0");
+        checkEq(1, vp.devAssetOverrideCount(), "i684 client asset override preserved");
+        check(!vp.getNamespaces(true).contains("freshdata"), "i684 dev-only ns dropped");
+        checkEq(baseDigest, vp.serverDataDigestHex(), "i684 digest restored after clear");
+
+        // 4. Per-file (16 MiB) and total (64 MiB) caps + clear() drops both.
+        boolean fileCap = false;
+        try {
+            vp.putDevDataOverride("data/demo/structure/big.nbt", new byte[VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES + 1]);
+        } catch (VirtualPackV2.DevAssetLimitException expected) {
+            fileCap = true;
+        }
+        check(fileCap && vp.devDataOverrideCount() == 0, "i684 per-file 16 MiB cap");
+        byte[] chunk16 = new byte[VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES];
+        for (int i = 0; i < 4; i++) {
+            vp.putDevDataOverride("data/demo/structure/s" + i + ".nbt", chunk16);
+        }
+        boolean totalCap = false;
+        try {
+            vp.putDevDataOverride("data/demo/structure/s4.nbt", new byte[1]);
+        } catch (VirtualPackV2.DevAssetLimitException expected) {
+            totalCap = true;
+        }
+        check(totalCap && vp.devDataOverrideCount() == 4, "i684 total 64 MiB cap");
+        vp.clear();
+        checkEq(0, vp.devDataOverrideCount(), "i684 clear() drops data overrides");
+        checkEq(0L, vp.devDataOverrideBytes(), "i684 clear() resets data bytes");
+        checkEq(0, vp.devAssetOverrideCount(), "i684 clear() drops asset overrides");
     }
 
     private static void testIssue341DevAssetValidation() {
