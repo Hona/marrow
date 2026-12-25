@@ -247,6 +247,71 @@ public final class Mc264WorldOpsTest {
         checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("100000d"), "time day overflow rejected");
         checkEq(-1L, Mc264WorldOps.parseTimeSetTicks("t"), "bare suffix rejected");
 
+        // 11b. Issue #883: idempotent `/difficulty <level>` parser, matcher, and Mc264Adapter wiring
+        //      (pure on compile-only 18-JAR MARROW_MC264_CP; avoids Difficulty.<clinit> -> authlib).
+        checkEq(com.marrow.hostcore.WorldMetaCodec.DIFFICULTY_PEACEFUL,
+            Mc264WorldOps.parseDifficultySetId("/difficulty peaceful"), "parse /difficulty peaceful");
+        checkEq(com.marrow.hostcore.WorldMetaCodec.DIFFICULTY_EASY,
+            Mc264WorldOps.parseDifficultySetId("/difficulty easy"), "parse /difficulty easy");
+        checkEq(com.marrow.hostcore.WorldMetaCodec.DIFFICULTY_NORMAL,
+            Mc264WorldOps.parseDifficultySetId("/difficulty normal"), "parse /difficulty normal");
+        checkEq(com.marrow.hostcore.WorldMetaCodec.DIFFICULTY_HARD,
+            Mc264WorldOps.parseDifficultySetId("/difficulty hard"), "parse /difficulty hard");
+        checkEq(0, Mc264WorldOps.parseDifficultySetId("difficulty peaceful"), "parse bare difficulty peaceful");
+        checkEq(1, Mc264WorldOps.parseDifficultySetId("difficulty easy"), "parse bare difficulty easy");
+        checkEq(2, Mc264WorldOps.parseDifficultySetId("difficulty normal"), "parse bare difficulty normal");
+        checkEq(3, Mc264WorldOps.parseDifficultySetId("difficulty hard"), "parse bare difficulty hard");
+        String[] badDiffCmds = {
+            null, "", "/difficulty", "difficulty", "/difficulty ", "/difficulty  normal",
+            "/ difficulty normal", " /difficulty normal", "/difficulty normal ",
+            "/difficulty normal extra", "//difficulty normal", "/difficulty NORMAL",
+            "/difficulty hardcore", "/difficulty 2", "/difficulty\tnormal", "/time set 6000"
+        };
+        for (String bad : badDiffCmds) {
+            checkEq(-1, Mc264WorldOps.parseDifficultySetId(bad), "reject difficulty cmd: " + bad);
+            check(!Mc264WorldOps.isIdempotentDifficulty(2, bad), "not idempotent for bad cmd: " + bad);
+            check(!Mc264WorldOps.isIdempotentDifficulty(-1, bad), "not idempotent for -1 current: " + bad);
+        }
+        check(Mc264WorldOps.isIdempotentDifficulty(2, "/difficulty normal"), "normal matches normal");
+        check(Mc264WorldOps.isIdempotentDifficulty(0, "difficulty peaceful"), "peaceful matches peaceful");
+        check(!Mc264WorldOps.isIdempotentDifficulty(2, "/difficulty hard"), "normal != hard");
+        check(!Mc264WorldOps.isIdempotentDifficulty(3, "/difficulty normal"), "hard != normal");
+        check(!Mc264WorldOps.isIdempotentDifficulty(-1, "/difficulty normal"), "invalid current != normal");
+        check(!Mc264WorldOps.tryHandleIdempotentDifficulty(null, "/difficulty normal"), "null srv fails closed");
+        check(!Mc264WorldOps.tryHandleIdempotentDifficulty(null, null), "null srv+cmd fails closed");
+        try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream("Mc264Adapter.class")) {
+            check(is != null, "Mc264Adapter.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            int diffIdx = -1;
+            int execIdx = -1;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if (!mm.methodName().stringValue().equals("onServerCommand") || mm.code().isEmpty()) {
+                    continue;
+                }
+                int pos = 0;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        String desc = inv.type().stringValue();
+                        if (owner.equals("com/marrow/mc264/Mc264WorldOps")
+                            && name.equals("tryHandleIdempotentDifficulty")
+                            && desc.equals("(Lnet/minecraft/server/MinecraftServer;Ljava/lang/String;)Z")) {
+                            diffIdx = pos;
+                        } else if (owner.equals("net/minecraft/commands/Commands")
+                            && name.equals("performPrefixedCommand") && execIdx < 0) {
+                            execIdx = pos;
+                        }
+                    }
+                    pos++;
+                }
+            }
+            check(diffIdx >= 0, "onServerCommand invokes Mc264WorldOps.tryHandleIdempotentDifficulty");
+            check(execIdx > diffIdx, "tryHandleIdempotentDifficulty runs before Commands.performPrefixedCommand");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] failed reading Mc264Adapter.class", ioe);
+        }
+
         // Fail-closed sync calls with null server / bad padding.
         byte[] menuOut = new byte[1];
         checkEq(1, Mc264WorldOps.handleSyncCall(null, null, PlayerOpsCodec.SYNC_OP_OPEN_VANILLA_MENU,
@@ -435,6 +500,23 @@ public final class Mc264WorldOpsTest {
         static void run() {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
+
+            // Cross-check parseDifficultySetId and 26.4.1 LevelSettings.DifficultySettings.CODEC
+            // against every real vanilla Difficulty enum constant.
+            for (net.minecraft.world.Difficulty d : net.minecraft.world.Difficulty.values()) {
+                checkEq(d.getId(), Mc264WorldOps.parseDifficultySetId("/difficulty " + d.getSerializedName()),
+                    "vanilla Difficulty id matches " + d.getSerializedName());
+                CompoundTag ds = new CompoundTag();
+                ds.putString("difficulty", d.getSerializedName());
+                ds.putBoolean("hardcore", false);
+                ds.putBoolean("locked", false);
+                net.minecraft.world.level.LevelSettings.DifficultySettings parsed =
+                    net.minecraft.world.level.LevelSettings.DifficultySettings.CODEC
+                        .parse(net.minecraft.nbt.NbtOps.INSTANCE, ds)
+                        .getOrThrow();
+                check(parsed.difficulty() == d && !parsed.hardcore() && !parsed.locked(),
+                    "DifficultySettings.CODEC roundtrip " + d.getSerializedName());
+            }
 
             // Unbound MappedRegistry fails closed with null.
             MappedRegistry<Block> unbound = new MappedRegistry<>(Registries.BLOCK, Lifecycle.stable());

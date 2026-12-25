@@ -918,3 +918,88 @@ test "flatworld_26_4_1_default_and_deep_flat_presets" {
     assert fw_i64(dfs_wgs_doc, dfs_wgs, "generate_structures", nbt.TAG_BYTE) == 1i64
     fw_assert_deep_flat_dimensions(dfs_wgs_doc, dfs_wgs, "minecraft:plains", false)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fw_zero_alloc_difficulty_check() -> u64 {
+    let acc: u64 = 0u64
+    if ArenaDifficulty.parse("peaceful") == .Some(.Peaceful)
+        && ArenaDifficulty.id(.Peaceful) == 0i8
+        && bytes_eq(ArenaDifficulty.as_str(.Peaceful), "peaceful")
+    {
+        acc += 1u64
+    }
+    if ArenaDifficulty.parse("easy") == .Some(.Easy)
+        && ArenaDifficulty.id(.Easy) == 1i8
+        && bytes_eq(ArenaDifficulty.as_str(.Easy), "easy")
+    {
+        acc += 2u64
+    }
+    if ArenaDifficulty.parse("normal") == .Some(.Normal)
+        && ArenaDifficulty.id(.Normal) == 2i8
+        && bytes_eq(ArenaDifficulty.as_str(.Normal), "normal")
+    {
+        acc += 4u64
+    }
+    if ArenaDifficulty.parse("hard") == .Some(.Hard)
+        && ArenaDifficulty.id(.Hard) == 3i8
+        && bytes_eq(ArenaDifficulty.as_str(.Hard), "hard")
+    {
+        acc += 8u64
+    }
+    if ArenaDifficulty.parse("") is .None
+        && ArenaDifficulty.parse("NORMAL") is .None
+        && ArenaDifficulty.parse("hardcore") is .None
+        && ArenaDifficulty.parse("2") is .None
+        && ArenaDifficulty.parse("normal ") is .None
+    {
+        acc += 16u64
+    }
+    acc
+}
+
+test "flatworld_26_4_1_difficulty_encoding" {
+    assert fw_zero_alloc_difficulty_check() == 31u64
+
+    let cfg: ArenaConfig = ArenaConfig.default_26_4_1()
+    cfg.name = "diff_world"
+    let base: Vec<ArenaFile> = build_quiet_preset_world_files(cfg, .Superflat, false)
+    let norm: Vec<ArenaFile> = build_quiet_preset_world_files_with_difficulty(cfg, .Superflat, false, .Normal)
+    assert base.len() == 5u64 && norm.len() == 5u64
+    let fi: u64 = 0u64
+    while fi < base.len() {
+        assert base[fi].rel_path == norm[fi].rel_path
+        assert std.bytes.eq(base[fi].bytes.view_of(), norm[fi].bytes.view_of())
+        fi += 1u64
+    }
+
+    let diffs: [ArenaDifficulty; 4] = [.Peaceful, .Easy, .Normal, .Hard]
+    let want_ids: [i64; 4] = [0i64, 1i64, 2i64, 3i64]
+    let want_names: [str; 4] = ["peaceful", "easy", "normal", "hard"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let files: Vec<ArenaFile> = build_quiet_preset_world_files_with_difficulty(cfg, .Superflat, false, diffs[i])
+        assert files.len() == 5u64
+        let doc: nbt.NbtDoc = fw_decode(files[0u64].bytes.view_of())
+        let data: u32 = fw_field(doc, doc.root, "Data")
+        assert fw_i64(doc, data, "DataVersion", nbt.TAG_INT) == 5141i64
+        assert fw_i64(doc, data, "Difficulty", nbt.TAG_BYTE) == want_ids[i]
+        assert fw_i64(doc, data, "DifficultyLocked", nbt.TAG_BYTE) == 0i64
+        let ds: u32 = fw_field(doc, data, "difficulty_settings")
+        assert fw_str(doc, ds, "difficulty") == want_names[i]
+        assert fw_i64(doc, ds, "hardcore", nbt.TAG_BYTE) == 0i64
+        assert fw_i64(doc, ds, "locked", nbt.TAG_BYTE) == 0i64
+        if diffs[i] != .Normal {
+            assert !std.bytes.eq(files[0u64].bytes.view_of(), base[0u64].bytes.view_of())
+        }
+        i += 1u64
+    }
+
+    // Pre-split 1.21.1 writes Data.Difficulty without difficulty_settings.
+    let cfg121: ArenaConfig = ArenaConfig.default_1_21_1()
+    let f121: Vec<ArenaFile> = build_quiet_preset_world_files_with_difficulty(cfg121, .Superflat, false, .Hard)
+    assert f121.len() == 1u64
+    let d121: nbt.NbtDoc = fw_decode(f121[0u64].bytes.view_of())
+    let data121: u32 = fw_field(d121, d121.root, "Data")
+    assert fw_i64(d121, data121, "Difficulty", nbt.TAG_BYTE) == 3i64
+    assert nbt.NbtDoc.get_field(d121, data121, "difficulty_settings") is .None
+}

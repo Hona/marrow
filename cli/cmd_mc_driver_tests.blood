@@ -1528,7 +1528,7 @@ test "cli_mc_driver_scenario_world_parse_and_commands" {
 
     let ws_warns: Vec<str> = Vec.new<str>()
     provide { MdActMockRawHttp(mock) } {
-        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) is .Ok(_)
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "", "sc1", mut ws_warns) is .Ok(_)
     }
     assert ws_warns.len() == 0u64
     std.sync.Shared.with_mutex(mock) { mut s =>
@@ -1546,7 +1546,7 @@ test "cli_mc_driver_scenario_world_parse_and_commands" {
         s.fail_err_code = 0i32
     }
     provide { MdActMockRawHttp(mock) } {
-        match md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) {
+        match md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "", "sc1", mut ws_warns) {
             .Err(msg) => assert msg.contains("/weather rain") && msg.contains("500"),
             .Ok(_) => assert false,
         }
@@ -1559,7 +1559,7 @@ test "cli_mc_driver_scenario_world_parse_and_commands" {
         s.fail_err_code = -3i32
     }
     provide { MdActMockRawHttp(mock) } {
-        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "sc1", mut ws_warns) is .Err(_)
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "", "sc1", mut ws_warns) is .Err(_)
     }
     std.sync.Shared.with_mutex(mock) { mut s =>
         assert s.req_lines.len() == 1u64
@@ -1568,9 +1568,69 @@ test "cli_mc_driver_scenario_world_parse_and_commands" {
         s.fail_on_index = .None
     }
     provide { MdActMockRawHttp(mock) } {
-        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, false, "sc_noworld", mut ws_warns) is .Ok(_)
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, false, "", "sc_noworld", mut ws_warns) is .Ok(_)
     }
     assert ws_warns.len() == 1u64 && ws_warns[0u64].contains("sc_noworld")
+    assert std.sync.Shared.with_mutex(mock) { mut s => s.req_lines.len() } == 0u64
+
+    // Issue #883: skip redundant `/difficulty` when the freshly auto-staged world already matches,
+    // while keeping `/difficulty` for mismatched targets, `--world` saves, and later shared-JVM scenarios.
+    assert md_initial_staged_difficulty("", "w1", "") == "normal"
+    assert md_initial_staged_difficulty("", "w1", "normal") == "normal"
+    assert md_initial_staged_difficulty("", "w1", "peaceful") == "peaceful"
+    assert md_initial_staged_difficulty("", "w1", "hard") == "hard"
+    assert md_initial_staged_difficulty("existing_save", "w1", "normal") == ""
+    assert md_initial_staged_difficulty("", "", "normal") == ""
+    assert md_entry_known_difficulty("normal", 0u64) == "normal"
+    assert md_entry_known_difficulty("normal", 1u64) == ""
+    assert md_entry_known_difficulty("", 0u64) == ""
+
+    let .Ok(norm_only_ex) = mc_driver_parse_scenario_lifecycle(
+        "{\"world\":{\"name\":\"test_flat\",\"preset\":\"superflat\",\"mode\":\"creative\",\"cheats\":true,\"difficulty\":\"normal\"}}",
+        "",
+        0.015f64,
+        0.015f64,
+    ) else { assert false; return }
+    assert mc_driver_world_setup_commands(norm_only_ex).len() == 1u64
+    assert md_world_setup_commands_for_entry(norm_only_ex, "normal").len() == 0u64
+    assert md_world_setup_commands_for_entry(norm_only_ex, "hard").len() == 1u64
+    assert md_world_setup_commands_for_entry(norm_only_ex, "").len() == 1u64
+
+    let norm_warns: Vec<str> = Vec.new<str>()
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, norm_only_ex, true, "normal", "sc_norm", mut norm_warns) is .Ok(_)
+    }
+    assert norm_warns.len() == 0u64
+    assert std.sync.Shared.with_mutex(mock) { mut s => s.req_lines.len() } == 0u64
+
+    // Combined time/weather/difficulty skips only the matching `/difficulty`.
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "hard", "sc_hard_match", mut norm_warns) is .Ok(_)
+    }
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        assert s.req_bodies.len() == 2u64
+        assert s.req_bodies[0u64] == "{\"type\":\"cmd\",\"text\":\"/time set 6000\"}"
+        assert s.req_bodies[1u64] == "{\"type\":\"cmd\",\"text\":\"/weather rain\"}"
+        s.req_lines.clear()
+        s.req_bodies.clear()
+    }
+
+    // Mismatched staged difficulty still sends `/difficulty hard`.
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, full_ex, true, "normal", "sc_hard_diff", mut norm_warns) is .Ok(_)
+    }
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        assert s.req_bodies.len() == 3u64
+        assert s.req_bodies[2u64] == "{\"type\":\"cmd\",\"text\":\"/difficulty hard\"}"
+        s.req_lines.clear()
+        s.req_bodies.clear()
+    }
+
+    // No-world warning still fires for `world.difficulty: normal` even if known_difficulty is set.
+    provide { MdActMockRawHttp(mock) } {
+        assert md_apply_world_setup_with_http(ctrl, 5000u32, norm_only_ex, false, "normal", "sc_norm_noworld", mut norm_warns) is .Ok(_)
+    }
+    assert norm_warns.len() == 1u64 && norm_warns[0u64].contains("sc_norm_noworld")
     assert std.sync.Shared.with_mutex(mock) { mut s => s.req_lines.len() } == 0u64
 
     // End-to-end --dry-run planning, stderr warnings (keeping stdout valid JSON),
@@ -2483,6 +2543,7 @@ test "cli_mc_driver_world_presets_and_staging" {
             generate_structures: .None
             mode: ""
             cheats: .None
+            difficulty: ""
         }, mut st_w) is .Ok(_)
         let exp_sf_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
         exp_sf_cfg.name = "w_sf"
@@ -2501,6 +2562,7 @@ test "cli_mc_driver_world_presets_and_staging" {
             generate_structures: .None
             mode: "survival"
             cheats: .Some(false)
+            difficulty: ""
         }, mut st_w) is .Ok(_)
         let exp_def_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
         exp_def_cfg.name = "w_def"
@@ -2523,6 +2585,7 @@ test "cli_mc_driver_world_presets_and_staging" {
             generate_structures: .Some(false)
             mode: "survival"
             cheats: .Some(false)
+            difficulty: ""
         }, mut st_w) is .Ok(_)
         let exp_def_ns: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(exp_def_cfg, .Default, false)
         md_test_assert_staged_world_matches(pjoin(pjoin(gd_def_ns, "saves"), "w_def"), exp_def_ns.view_of())
@@ -2541,6 +2604,7 @@ test "cli_mc_driver_world_presets_and_staging" {
             generate_structures: .None
             mode: ""
             cheats: .None
+            difficulty: ""
         }, mut st_w) is .Ok(_)
         let exp_deep_cfg: launcher.ArenaConfig = launcher.ArenaConfig.default_26_4_1()
         exp_deep_cfg.name = "w_deep"
@@ -2562,6 +2626,7 @@ test "cli_mc_driver_world_presets_and_staging" {
             generate_structures: .Some(true)
             mode: ""
             cheats: .None
+            difficulty: ""
         }, mut st_w) is .Ok(_)
         let exp_deep_s: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files(exp_deep_cfg, .DeepFlat, true)
         md_test_assert_staged_world_matches(pjoin(pjoin(gd_deep_s, "saves"), "w_deep"), exp_deep_s.view_of())
@@ -2579,12 +2644,60 @@ test "cli_mc_driver_world_presets_and_staging" {
                 generate_structures: .None
                 mode: ""
                 cheats: .None
+                difficulty: ""
             }, mut st_w) {
                 .Err(msg) => assert msg.contains("superflat, default, normal, deep_flat"),
                 .Ok(_) => assert false,
             }
         }
         assert !fs_exists(gd_bad)
+
+        // Stage explicit world.difficulty values into level.dat; `normal` matches default byte-for-byte.
+        let diff_names: [str; 4] = ["peaceful", "easy", "normal", "hard"]
+        let diff_enums: [launcher.ArenaDifficulty; 4] = [.Peaceful, .Easy, .Normal, .Hard]
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let gd_d: str = pjoin(tmp, "gd_diff_${diff_names[di]}")
+            let p_d: McDriverLaunchSpec = base_plan
+            p_d.game_dir = gd_d.clone()
+            p_d.natives_dir = pjoin(gd_d, "natives")
+            assert md_stage_gamedir_with_world(p_d, o, MdWorldStageSpec {
+                name: "w_sf"
+                preset: "superflat"
+                seed: .None
+                generate_structures: .None
+                mode: ""
+                cheats: .None
+                difficulty: diff_names[di].clone()
+            }, mut st_w) is .Ok(_)
+            let exp_d_files: Vec<launcher.ArenaFile> = launcher.build_quiet_preset_world_files_with_difficulty(exp_sf_cfg, .Superflat, false, diff_enums[di])
+            md_test_assert_staged_world_matches(pjoin(pjoin(gd_d, "saves"), "w_sf"), exp_d_files.view_of())
+            if diff_enums[di] == .Normal {
+                md_test_assert_staged_world_matches(pjoin(pjoin(gd_d, "saves"), "w_sf"), exp_sf_files.view_of())
+            } else {
+                assert !std.bytes.eq(exp_d_files[0u64].bytes.view_of(), exp_sf_files[0u64].bytes.view_of())
+            }
+            di += 1u64
+        }
+
+        // Direct md_stage_gamedir_with_world fails closed on unknown difficulty before creating game_dir.
+        let gd_bad_d: str = pjoin(tmp, "gd_bad_diff")
+        let p_bad_d: McDriverLaunchSpec = base_plan
+        p_bad_d.game_dir = gd_bad_d.clone()
+        p_bad_d.natives_dir = pjoin(gd_bad_d, "natives")
+        match md_stage_gamedir_with_world(p_bad_d, o, MdWorldStageSpec {
+            name: "w_bad_d"
+            preset: "superflat"
+            seed: .None
+            generate_structures: .None
+            mode: ""
+            cheats: .None
+            difficulty: "hardcore"
+        }, mut st_w) {
+            .Err(msg) => assert msg.contains("peaceful, easy, normal, hard"),
+            .Ok(_) => assert false,
+        }
+        assert !fs_exists(gd_bad_d)
 
         // Multi-scenario conflict and --world override warnings.
         let o_multi: McDriverOptions = mc_driver_default_options()
