@@ -1,0 +1,1010 @@
+namespace cli
+
+priv fn rs_test_mmet(mc_code: u32, bmod_abi: u32, sdk_hash: u64, req_hash: u64) -> Vec<u8> {
+    let ver: [u8] = wire.MARROW_VERSION
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.MMET_HEADER_BYTES + ver.len())
+    out.push_u32_le(wire.FOURCC_MMET)
+    out.push_u32_le(wire.MMET_FORMAT_VERSION)
+    out.push_u32_le(mc_code)
+    out.push_u32_le(bmod_abi)
+    out.push_u32_le(marrow.SDK_VERSION)
+    out.push_u32_le(wire.NET_ABI_VERSION)
+    out.push_u64_le(sdk_hash)
+    out.push_u64_le(req_hash)
+    out.push_u32_le(5141u32)
+    out.push_u32_le(ver.len().to_u32())
+    out.push_bytes(ver)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rs_test_build_clot(
+    id: str,
+    ver: str,
+    caps_mask: u64,
+    mmet: Vec<u8>,
+    extra_tag: u32,
+    extra_payload: [u8],
+    with_patch: bool,
+) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _mi: u32 = cb.add_mod(id, ver, 2u8, caps_mask, 0u64)
+    let tags: Vec<u32> = Vec.new<u32>()
+    let payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    tags.push(wire.FOURCC_MMET)
+    payloads.push(mmet.clone())
+    if extra_tag != 0u32 {
+        tags.push(extra_tag)
+        let ep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(extra_payload.len())
+        ep.push_bytes(extra_payload)
+        payloads.push(std.bytes.Bytes.into_vec(move ep))
+    }
+    let bt: Vec<u8> = encode_bin_tables_dir(tags.view_of(), payloads, 0u32, -1i64)
+    cb.set_bin_tables(bt.view_of())
+    if with_patch {
+        cb.add_class_patch("net/minecraft/Evil", 123u64, "CAFEBABE")
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn rs_test_png_hdr(w: u32, h: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(45u64)
+    b.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    b.push_u32_be(13u32)
+    b.push_str("IHDR")
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.push_byte(bit_depth)
+    b.push_byte(color_type)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_be(0u32) // CRC placeholder for header-level test
+    b.push_u32_be(0u32)
+    b.push_str("IEND")
+    b.push_u32_be(0xAE42_6082u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rs_test_ogg_hdr(ver: u8, segs: u8, actual_seg_bytes: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(27u64 + actual_seg_bytes)
+    b.push_str("OggS")
+    b.push_byte(ver)
+    let i: u64 = 0u64
+    while i < 21u64 {
+        b.push_byte(0u8)
+        i += 1u64
+    }
+    b.push_byte(segs)
+    let j: u64 = 0u64
+    while j < actual_seg_bytes {
+        b.push_byte(1u8)
+        j += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rs_test_b3(raw: [u8]) -> str {
+    fmt_hex_bytes(std.hash.blake3(raw))
+}
+
+priv fn rs_test_repeat_char(ch: u8, n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn rs_test_nonempty_lines(txt: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in txt.lines() {
+        let t: str = line.trim().clone()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn rs_test_mod_json(
+    id: str,
+    name: str,
+    ver: str,
+    needs_pc: bool,
+    caps_json: str,
+    host_kind: str,
+    b3: str,
+    size: u64,
+    sdk_hex: str,
+    bmod_abi: u32,
+    url: str,
+) -> str {
+    let pc_s: str = if needs_pc { "true" } else { "false" }
+    "{\"schema\":1,\"id\":\"${id}\",\"name\":\"${name}\",\"needs_pc_access\":${pc_s},\"versions\":[{\"version\":\"${ver}\",\"mc\":\"26.4.1\",\"needs_pc_access\":${pc_s},\"caps\":${caps_json},\"sdk_schema_hash\":\"${sdk_hex}\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${b3}\",\"size\":${size},\"sdk_schema_hash\":\"${sdk_hex}\",\"bmod_abi\":${bmod_abi},\"urls\":[\"${url}\"]}]}]}"
+}
+
+priv layer RsMockSelfProcess(self_exe: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "",
+            stderr: "",
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { self_exe.clone() }
+    fn pid() -> u32 { 7777u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "reg_sync_manifest_parser_strict" {
+    let h64_up: str = rs_test_repeat_char('A', 64u64)
+    let h64_lo: str = rs_test_repeat_char('a', 64u64)
+    let h64_b: str = rs_test_repeat_char('b', 64u64)
+    let valid: str = "{\"schema\":1,\"server_name\":\"Example SMP\",\"pack_id\":\"smp-pack\",\"pack_version\":\"0.1.0\",\"entries\":[{\"kind\":\"registry\",\"id\":\"enderio\",\"version\":\"0.0.5\",\"target_blake3\":{\"windows-x86_64\":\"${h64_up}\",\"linux-x86_64\":\"${h64_b}\"}},{\"kind\":\"data_only\",\"id\":\"smp_decor\",\"version\":\"1.0.0\",\"blake3\":\"${h64_up}\",\"size\":1024},{\"kind\":\"unlisted_binary\",\"id\":\"private-mod\",\"version\":\"0.1.0-rc.1+build.2\",\"required_pack_hash\":\"0123456789ABCDEF\"}]}"
+    match parse_server_manifest_json(valid) {
+        .Err { error } => { assert error == ""; assert false },
+        .Ok { value } => {
+            assert value.schema == 1u32
+            assert value.server_name == "Example SMP"
+            assert value.pack_id == "smp-pack"
+            assert value.pack_version == "0.1.0"
+            assert value.entries.len() == 3u64
+            assert value.entries[0u64].kind == .Registry
+            assert value.entries[0u64].target_blake3.len() == 2u64
+            assert value.entries[0u64].target_blake3[0u64].blake3 == h64_lo
+            assert value.entries[1u64].kind == .DataOnly
+            assert value.entries[1u64].blake3 == h64_lo
+            assert value.entries[1u64].size == 1024u64
+            assert value.entries[2u64].kind == .UnlistedBinary
+            assert value.entries[2u64].required_pack_hash == "0123456789abcdef"
+        },
+    }
+
+    // Exact 64 MiB combined data_only passes; 64 MiB + 1 and 32 MiB + 1 fail.
+    let ok_64: str = "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":33554432},{\"kind\":\"data_only\",\"id\":\"d2\",\"version\":\"1.0.0\",\"blake3\":\"${h64_b}\",\"size\":33554432}]}"
+    assert parse_server_manifest_json(ok_64) is .Ok
+    let bad_64: str = "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":33554432},{\"kind\":\"data_only\",\"id\":\"d2\",\"version\":\"1.0.0\",\"blake3\":\"${h64_b}\",\"size\":33554432},{\"kind\":\"data_only\",\"id\":\"d3\",\"version\":\"1.0.0\",\"blake3\":\"${h64_b}\",\"size\":1}]}"
+    assert parse_server_manifest_json(bad_64) is .Err
+    let bad_32: str = "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":33554433}]}"
+    assert parse_server_manifest_json(bad_32) is .Err
+    let bad_0: str = "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":0}]}"
+    assert parse_server_manifest_json(bad_0) is .Err
+
+    // Forbidden URL/registry keys at any depth (including Unicode-escaped keys).
+    let bad_keys: Vec<str> = [
+        "url", "urls", "download_url", "href", "registry", "registry_url",
+        "source_url", "uri", "mirror", "mirrors", "endpoint", "origin", "host",
+        "URL", "Download_URL", "registries",
+    ]
+    let ki: u64 = 0u64
+    while ki < bad_keys.len() {
+        let k: str = bad_keys[ki].clone()
+        let at_root: str = "{\"schema\":1,\"${k}\":\"x\",\"entries\":[]}"
+        let at_entry: str = "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\",\"${k}\":\"x\"}]}"
+        let at_nested: str = "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\",\"target_blake3\":{\"${k}\":\"${h64_lo}\"}}]}"
+        match parse_server_manifest_json(at_root) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("forbidden URL/registry key"),
+        }
+        match parse_server_manifest_json(at_entry) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("forbidden URL/registry key"),
+        }
+        match parse_server_manifest_json(at_nested) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("forbidden URL/registry key"),
+        }
+        ki += 1u64
+    }
+    let esc_url: str = "{\"schema\":1,\"\\u0075rl\":\"x\",\"entries\":[]}"
+    match parse_server_manifest_json(esc_url) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("forbidden URL/registry key"),
+    }
+    let esc_reg: str = "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\",\"\\u0072egistry\":\"x\"}]}"
+    match parse_server_manifest_json(esc_reg) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("forbidden URL/registry key"),
+    }
+    // URL schemes inside a string value are rejected.
+    let bad_schemes: Vec<str> = [
+        "https://evil.test/a", "http://evil.test/a", "file:///etc/passwd", "ftp://evil.test/a",
+        "ftps://evil.test/a", "ws://evil.test/a", "wss://evil.test/a", "git://evil.test/a",
+        "ssh://evil.test/a", "sftp://evil.test/a", "data:text/plain,hi", "javascript:alert(1)",
+        "  DATA:text/plain,hi",
+    ]
+    let bsi: u64 = 0u64
+    while bsi < bad_schemes.len() {
+        assert parse_server_manifest_json("{\"schema\":1,\"server_name\":\"${bad_schemes[bsi]}\",\"entries\":[]}") is .Err
+        bsi += 1u64
+    }
+    assert !sync_is_safe_local_layer_rel("files/dir/")
+    assert !sync_is_safe_local_layer_rel("../outside.clot")
+    assert !sync_is_safe_local_layer_rel("files\\a.clot")
+    assert sync_is_safe_local_layer_rel("files/a.clot")
+
+    // Schema, trailing tokens, duplicate keys/ids, invalid ids, invalid SemVer, unknown keys.
+    let bad_docs: Vec<str> = [
+        "",
+        "[]",
+        "{\"schema\":1,\"entries\":[]} {}",
+        "{\"schema\":2,\"entries\":[]}",
+        "{\"schema\":1.0,\"entries\":[]}",
+        "{\"schema\":1,\"schema\":1,\"entries\":[]}",
+        "{\"schema\":1,\"extra\":1,\"entries\":[]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\"},{\"kind\":\"data_only\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"bad_id\",\"version\":\"1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"../evil\",\"version\":\"1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"Bad\",\"version\":\"1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"a\",\"version\":\"1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"con\",\"version\":\"1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"v1.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"01.0.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"ab\",\"version\":\"1.0.0\",\"size\":10}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"${h64_lo}\",\"size\":10.0}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"unlisted_binary\",\"id\":\"ab\",\"version\":\"1.0.0\",\"required_pack_hash\":\"1234\"}]}",
+        "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\"}]}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_docs.len() {
+        assert parse_server_manifest_json(bad_docs[bi]) is .Err
+        bi += 1u64
+    }
+
+    // NUL byte and invalid UTF-8 rejected.
+    let with_nul: [u8; 4] = ['{', 0u8, '}', ' ']
+    assert parse_server_manifest_json(with_nul) is .Err
+    let bad_utf8: [u8; 4] = ['{', 0xFFu8, 0xFEu8, '}']
+    assert parse_server_manifest_json(bad_utf8) is .Err
+
+    // > 256 KiB rejected.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.MPS1_MAX_MANIFEST_JSON_BYTES + 1u64)
+    big.push_str("{\"schema\":1,\"entries\":[]}")
+    while big.len() <= wire.MPS1_MAX_MANIFEST_JSON_BYTES {
+        big.push_byte(' ')
+    }
+    assert parse_server_manifest_json(big.view_of()) is .Err
+
+    // > 256 entries rejected (257).
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    many.push_str("{\"schema\":1,\"entries\":[")
+    let ei: u64 = 0u64
+    while ei < 257u64 {
+        if ei > 0u64 { many.push_byte(',') }
+        many.push_str("{\"kind\":\"registry\",\"id\":\"m-${ei}\",\"version\":\"1.0.0\"}")
+        ei += 1u64
+    }
+    many.push_str("]}")
+    assert parse_server_manifest_json(many.view_of()) is .Err
+
+    // Depth > 16 rejected.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let di: u64 = 0u64
+    while di < 20u64 {
+        deep.push_str("{\"a\":")
+        di += 1u64
+    }
+    deep.push_byte('1')
+    di = 0u64
+    while di < 20u64 {
+        deep.push_byte('}')
+        di += 1u64
+    }
+    assert parse_server_manifest_json(deep.view_of()) is .Err
+}
+
+test "reg_sync_caps_svc_masks_assets_and_pkg_policy" {
+    // 1. Symbolic service masks (honoring CAP_CACHE / SVC_BIT_CACHE = 1 << 16).
+    let base: u64 = remote_base_svc_mask()
+    assert base == 0x0001_27EFu64
+    assert base == manifest.caps_to_svc_mask(manifest.CAP_WORKBENCH_DEFAULT_MASK)
+    assert (base & abi_vtable.SVC_BIT_CACHE) != 0u64
+    assert (base & abi_vtable.SVC_BIT_ADMIN) == 0u64
+    assert (base & remote_sensitive_svc_mask()) == 0u64
+
+    let mixed_caps: u64 = manifest.CAP_RENDER | manifest.CAP_WORLD_WRITE | manifest.CAP_CACHE | manifest.CAP_MIC | manifest.CAP_HOST
+    let allowed: u64 = remote_mod_allowed_svc_mask(mixed_caps)
+    let sens: u64 = remote_mod_sensitive_svc_mask(mixed_caps)
+    assert (allowed & abi_vtable.SVC_BIT_CORE) != 0u64
+    assert (allowed & abi_vtable.SVC_BIT_GPU) != 0u64
+    assert (allowed & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64
+    assert (allowed & abi_vtable.SVC_BIT_CACHE) != 0u64
+    assert (allowed & abi_vtable.SVC_BIT_MIC) == 0u64
+    assert (allowed & abi_vtable.SVC_BIT_ADMIN) == 0u64
+    assert sens == abi_vtable.SVC_BIT_MIC
+
+    // 2. Registry caps parsing and inheritance + strict bool validation.
+    let h64: str = rs_test_repeat_char('c', 64u64)
+    let mj: str = "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"needs_pc_access\":false,\"caps\":[\"Render\"],\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"layers\":[{\"kind\":\"code\",\"blake3\":\"${h64}\",\"size\":10,\"urls\":[\"a\"]}]},{\"version\":\"0.2.0\",\"mc\":\"26.4.1\",\"caps\":[],\"layers\":[{\"kind\":\"code\",\"blake3\":\"${h64}\",\"size\":10,\"urls\":[\"a\"]}]},{\"version\":\"0.3.0\",\"mc\":\"26.4.1\",\"caps\":[\"WorldRead\",\".Cache\"],\"layers\":[{\"kind\":\"code\",\"blake3\":\"${h64}\",\"size\":10,\"urls\":[\"a\"]}]}]}"
+    match parse_registry_mod_json(mj) {
+        .Err { error } => { assert error == ""; assert false },
+        .Ok { value } => {
+            assert value.caps.len() == 1u64 && value.caps[0u64] == "Render"
+            assert !value.versions[0u64].caps_declared
+            assert value.versions[0u64].caps.len() == 1u64 && value.versions[0u64].caps[0u64] == "Render"
+            assert value.versions[1u64].caps_declared && value.versions[1u64].caps.is_empty()
+            assert value.versions[2u64].caps_declared && value.versions[2u64].caps.len() == 2u64
+            assert parse_registry_caps_strict(value.versions[2u64].caps.view_of()) == .Ok(manifest.CAP_WORLD_READ | manifest.CAP_CACHE)
+        },
+    }
+    assert parse_registry_caps_strict(["Render", "UnknownFutureCap"]) is .Err
+    assert parse_registry_caps_strict(["render"]) is .Err
+    assert parse_registry_mod_json("{\"schema\":1,\"id\":\"demo\",\"needs_pc_access\":\"true\",\"versions\":[]}") is .Err
+    assert parse_registry_mod_json("{\"schema\":1,\"id\":\"demo\",\"caps\":\"Render\",\"versions\":[]}") is .Err
+    assert parse_registry_mod_json("{\"schema\":1,\"id\":\"demo\",\"caps\":[123],\"versions\":[]}") is .Err
+
+    // 3. verify_layer_bytes validates `assets` ZIPs via manifest.validate_assets_archive.
+    let w_ok: zip.ZipWriter = zip.ZipWriter.new()
+    assert (try w_ok.add_file("assets/demo/lang/en_us.json", "{\"a\":\"b\"}", false)).is_ok()
+    let z_ok: Vec<u8> = w_ok.finish()
+    let l_ok: RegLayer = RegLayer {
+        kind: "assets", blake3: rs_test_b3(z_ok.view_of()), size: z_ok.len(),
+        sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/ok.zip"],
+    }
+    assert verify_layer_bytes(l_ok, z_ok.view_of()) is .Ok
+
+    let w_sh: zip.ZipWriter = zip.ZipWriter.new()
+    assert (try w_sh.add_file("assets/demo/evil.sh", "echo pwn", false)).is_ok()
+    let z_sh: Vec<u8> = w_sh.finish()
+    let l_sh: RegLayer = RegLayer {
+        kind: "assets", blake3: rs_test_b3(z_sh.view_of()), size: z_sh.len(),
+        sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/sh.zip"],
+    }
+    assert verify_layer_bytes(l_sh, z_sh.view_of()) is .Err
+
+    let w_bomb: zip.ZipWriter = zip.ZipWriter.new()
+    assert (try w_bomb.add_file("data/demo/bomb.json", Vec.filled<u8>(65536u64, '0').view_of(), true)).is_ok()
+    let z_bomb: Vec<u8> = w_bomb.finish()
+    let l_bomb: RegLayer = RegLayer {
+        kind: "assets", blake3: rs_test_b3(z_bomb.view_of()), size: z_bomb.len(),
+        sdk_schema_hash: "", sdk_op_counts: [], bmod_abi: 0u32, marrow_version: "", urls: ["files/bomb.zip"],
+    }
+    assert verify_layer_bytes(l_bomb, z_bomb.view_of()) is .Err
+
+    // 4. package_blood_policy_error delegates to cli/sandbox.blood helpers.
+    assert package_blood_policy_error("Package { name: \"ok\" caps: [] }\n") is .None
+    assert package_blood_policy_error("Package { name: \"ok\" caps: [] test_caps: [.Fs] deps: [Dep { name: \"sub\", source: .Path { path: \"sub\" }, allow_ffi: false, caps: [] }] }\n") is .None
+    let bad_pkgs: Vec<str> = [
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"g\", source: .Git { url: \"https://example.com/r.git\" }, caps: [] }] }\n",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"b\", source: .Blood, caps: [] }] }\n",
+        "Package { name: \"x\" caps: [] deps: [Dep { name: \"g\", git: \"https://example.com/r.git\", caps: [] }] }\n",
+        "Package { name: \"x\" caps: [] toolchain: \"0.0.99\" }\n",
+        "Package { name: \"x\" caps: [] grants: [] }\n",
+        "Package { name: \"x\" caps: [] c_sources: [\"a.c\"] }\n",
+        "Package { name: \"x\" caps: [] link_libs: [\"c\"] }\n",
+        "Package { name: \"x\" caps: [] allow_callbacks: true }\n",
+        "Package { name: \"x\" caps: [] trust: true }\n",
+        "Package { name: \"x\" caps: [] src: \"../etc\" }\n",
+        "Package { name: \"x\" caps: [] batches: [] }\n",
+        "Package { name: \"x\" caps: [] entry: \"main\" }\n",
+        "Package { name: \"x\" caps: [] test_deps: [] }\n",
+        "Package { name: r\"x\" caps: [] }\n",
+        "Package { name: \"\"\"x\"\"\" caps: [] }\n",
+        "Package { name: \"x\" caps: [] caps: [] }\n",
+        "Package { name: \"x\" caps: [] }\r",
+        "Package { name: \"x\" caps: [] /* nope */ }\n",
+    ]
+    let pi: u64 = 0u64
+    while pi < bad_pkgs.len() {
+        assert package_blood_policy_error(bad_pkgs[pi]) is .Some(_)
+        pi += 1u64
+    }
+}
+
+test "reg_sync_verify_data_clot_and_store" {
+    let mmet_ok: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0x1122u64)
+    let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let mcnt_ok: Vec<u8> = content.ContentPackBuilder.finish(move cpb)
+    let png_ok: Vec<u8> = rs_test_png_hdr(16u32, 16u32, 8u8, 6u8)
+    let ogg_ok: Vec<u8> = rs_test_ogg_hdr(0u8, 2u8, 4u64)
+
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _mi: u32 = cb.add_mod("smp-decor", "1.0.0", 2u8, 0u64, 0u64)
+    let bt_ok: Vec<u8> = encode_bin_tables_dir([wire.FOURCC_MMET], [mmet_ok.clone()], 0u32, -1i64)
+    cb.set_bin_tables(bt_ok.view_of())
+    cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 0u32, mcnt_ok.view_of())
+    cb.add_asset("pack.mcmeta", "{\"pack\":{\"pack_format\":48,\"description\":\"ok\"}}")
+    cb.add_asset("assets/smp_decor/textures/block/lamp.png", png_ok.view_of())
+    cb.add_asset("assets/smp_decor/models/block/lamp.json", "{\"parent\":\"minecraft:block/cube_all\"}")
+    cb.add_asset("assets/smp_decor/sounds/chime.ogg", ogg_ok.view_of())
+    cb.add_asset("marrow/smp_decor/atlas_main.png", png_ok.view_of())
+    cb.add_asset("marrow/smp_decor/atlas_manifest.json", "{\"atlas\":\"main\"}")
+    let good: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let good_b3: str = rs_test_b3(good.view_of())
+
+    match verify_data_clot_bytes(good.view_of(), good_b3) {
+        .Err { error } => { assert error == ""; assert false },
+        .Ok { value } => {
+            assert value.size == good.len()
+            assert value.mc_code == wire.MC_26_4_1
+            assert value.assets == 6u64
+            assert value.mods == 1u32
+        },
+    }
+
+    // Wrong outer BLAKE3 and trailing byte past total_bytes.
+    assert verify_data_clot_bytes(good.view_of(), rs_test_repeat_char('0', 64u64)) is .Err
+    let trail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(good.len() + 1u64)
+    trail.push_bytes(good.view_of())
+    trail.push_byte(0u8)
+    let trail_v: Vec<u8> = std.bytes.Bytes.into_vec(move trail)
+    assert verify_data_clot_bytes(trail_v.view_of(), rs_test_b3(trail_v.view_of())) is .Err
+
+    // Missing MMET and wrong mc_code.
+    let cb_nom: pack.ClotBuilder = pack.ClotBuilder.new()
+    let nom: Vec<u8> = pack.ClotBuilder.finish(move cb_nom)
+    assert verify_data_clot_bytes(nom.view_of(), rs_test_b3(nom.view_of())) is .Err
+    let old_mc: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, rs_test_mmet(260102u32, 4u32, marrow.SDK_SCHEMA_HASH, 0u64), 0u32, "", false)
+    assert verify_data_clot_bytes(old_mc.view_of(), rs_test_b3(old_mc.view_of())) is .Err
+
+    // Hidden BMOD/BWIN/BMAC/BLNX, MMAP, and unknown FourCC EVIL all rejected.
+    let bad_tags: [u32; 6] = [FOURCC_BMOD, FOURCC_BWIN, FOURCC_BMAC, FOURCC_BLNX, FOURCC_MMAP, 0x4C49_5645u32]
+    let ti: u64 = 0u64
+    while ti < bad_tags.len() {
+        let c: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, mmet_ok, bad_tags[ti], "MZ", false)
+        match verify_data_clot_bytes(c.view_of(), rs_test_b3(c.view_of())) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("forbidden"),
+        }
+        ti += 1u64
+    }
+
+    // Smuggled BWIN behind non-zero SECT_BIN_TABLES reserved header word r1 = 1
+    // (list_bin_subtables returns empty on r1 != 0, while runtime still scans entries).
+    let smuggle_bt: Vec<u8> = encode_bin_tables_dir(
+        [wire.FOURCC_MMET, FOURCC_BWIN],
+        [mmet_ok.clone(), std.bytes.of_str("MZ-evil")],
+        0u32,
+        -1i64,
+    )
+    smuggle_bt[4u64] = 1u8
+    let cb_smug: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_smug.set_bin_tables(smuggle_bt.view_of())
+    let smug: Vec<u8> = pack.ClotBuilder.finish(move cb_smug)
+    assert list_bin_subtables(smuggle_bt.view_of()).is_empty()
+    assert verify_data_clot_bytes(smug.view_of(), rs_test_b3(smug.view_of())) is .Err
+
+    // Duplicate MMET subtable rejected.
+    let dup_bt: Vec<u8> = encode_bin_tables_dir(
+        [wire.FOURCC_MMET, wire.FOURCC_MMET],
+        [mmet_ok.clone(), mmet_ok.clone()],
+        0u32,
+        -1i64,
+    )
+    let cb_dup: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_dup.set_bin_tables(dup_bt.view_of())
+    let dup_c: Vec<u8> = pack.ClotBuilder.finish(move cb_dup)
+    assert verify_data_clot_bytes(dup_c.view_of(), rs_test_b3(dup_c.view_of())) is .Err
+
+    // Overlapping SECT_BIN_TABLES subtable payloads rejected in data-only .clot.
+    let ov_bt: Vec<u8> = encode_bin_tables_dir(
+        [wire.FOURCC_MMET],
+        [mmet_ok.clone()],
+        datapack.MTAG_MAGIC,
+        0i64,
+    )
+    let cb_ov: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_ov.set_bin_tables(ov_bt.view_of())
+    let ov_c: Vec<u8> = pack.ClotBuilder.finish(move cb_ov)
+    match verify_data_clot_bytes(ov_c.view_of(), rs_test_b3(ov_c.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("overlapping"),
+    }
+
+    // SECT_CLASS_PATCHES and SECT_SHADER_CACHE rejected.
+    let patched: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, mmet_ok, 0u32, "", true)
+    match verify_data_clot_bytes(patched.view_of(), rs_test_b3(patched.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("SECT_CLASS_PATCHES"),
+    }
+    let cb_sh: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_sh.set_bin_tables(bt_ok.view_of())
+    cb_sh.add_shader_blob("evil.spv", "SPIRV")
+    let sh_c: Vec<u8> = pack.ClotBuilder.finish(move cb_sh)
+    assert verify_data_clot_bytes(sh_c.view_of(), rs_test_b3(sh_c.view_of())) is .Err
+
+    // Corrupt MCNT (slot 10), corrupt MRC2 (slot 11), corrupt MTAG (bin subtable).
+    let cb_bmcnt: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bmcnt.set_bin_tables(bt_ok.view_of())
+    cb_bmcnt.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, "MCNTbad!")
+    let bmcnt: Vec<u8> = pack.ClotBuilder.finish(move cb_bmcnt)
+    assert verify_data_clot_bytes(bmcnt.view_of(), rs_test_b3(bmcnt.view_of())) is .Err
+
+    let cb_bmrc: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bmrc.set_bin_tables(bt_ok.view_of())
+    cb_bmrc.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, "MRC2bad!")
+    let bmrc: Vec<u8> = pack.ClotBuilder.finish(move cb_bmrc)
+    assert verify_data_clot_bytes(bmrc.view_of(), rs_test_b3(bmrc.view_of())) is .Err
+
+    let bmtag: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, mmet_ok, datapack.MTAG_MAGIC, "MTAGbad", false)
+    assert verify_data_clot_bytes(bmtag.view_of(), rs_test_b3(bmtag.view_of())) is .Err
+
+    // Sensitive/denied caps in data-only .clot rejected.
+    let mic_c: Vec<u8> = rs_test_build_clot("d", "1.0.0", manifest.CAP_MIC, mmet_ok, 0u32, "", false)
+    assert verify_data_clot_bytes(mic_c.view_of(), rs_test_b3(mic_c.view_of())) is .Err
+
+    // Disallowed VFS paths and invalid PNG/JSON/OGG headers rejected.
+    let bad_paths: Vec<str> = ["../evil.png", "assets/x/run.sh", "assets/x/a.dll", "assets/x/lib.blood", "assets/x/.hidden.json"]
+    let bpi: u64 = 0u64
+    while bpi < bad_paths.len() {
+        let cbp: pack.ClotBuilder = pack.ClotBuilder.new()
+        cbp.set_bin_tables(bt_ok.view_of())
+        cbp.add_asset(bad_paths[bpi], "{}")
+        let bc: Vec<u8> = pack.ClotBuilder.finish(move cbp)
+        assert verify_data_clot_bytes(bc.view_of(), rs_test_b3(bc.view_of())) is .Err
+        bpi += 1u64
+    }
+
+    let cb_bpng: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bpng.set_bin_tables(bt_ok.view_of())
+    cb_bpng.add_asset("assets/x/a.png", "not-a-png-at-all-definitely-over-33-bytes!!")
+    let bpng: Vec<u8> = pack.ClotBuilder.finish(move cb_bpng)
+    assert verify_data_clot_bytes(bpng.view_of(), rs_test_b3(bpng.view_of())) is .Err
+
+    let huge_png: Vec<u8> = rs_test_png_hdr(20000u32, 16u32, 8u8, 6u8)
+    let cb_hpng: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_hpng.set_bin_tables(bt_ok.view_of())
+    cb_hpng.add_asset("assets/x/huge.png", huge_png.view_of())
+    let hpng: Vec<u8> = pack.ClotBuilder.finish(move cb_hpng)
+    assert verify_data_clot_bytes(hpng.view_of(), rs_test_b3(hpng.view_of())) is .Err
+
+    let cb_bjson: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bjson.set_bin_tables(bt_ok.view_of())
+    cb_bjson.add_asset("assets/x/a.json", "{} trailing")
+    let bjson: Vec<u8> = pack.ClotBuilder.finish(move cb_bjson)
+    assert verify_data_clot_bytes(bjson.view_of(), rs_test_b3(bjson.view_of())) is .Err
+
+    let cb_bmc: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bmc.set_bin_tables(bt_ok.view_of())
+    cb_bmc.add_asset("pack.mcmeta", "[]")
+    let bmc: Vec<u8> = pack.ClotBuilder.finish(move cb_bmc)
+    assert verify_data_clot_bytes(bmc.view_of(), rs_test_b3(bmc.view_of())) is .Err
+
+    let bad_ogg1: Vec<u8> = rs_test_ogg_hdr(1u8, 0u8, 0u64)
+    let cb_bo1: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bo1.set_bin_tables(bt_ok.view_of())
+    cb_bo1.add_asset("assets/x/s.ogg", bad_ogg1.view_of())
+    let bo1: Vec<u8> = pack.ClotBuilder.finish(move cb_bo1)
+    assert verify_data_clot_bytes(bo1.view_of(), rs_test_b3(bo1.view_of())) is .Err
+
+    let bad_ogg2: Vec<u8> = rs_test_ogg_hdr(0u8, 5u8, 2u64)
+    let cb_bo2: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bo2.set_bin_tables(bt_ok.view_of())
+    cb_bo2.add_asset("assets/x/s.ogg", bad_ogg2.view_of())
+    let bo2: Vec<u8> = pack.ClotBuilder.finish(move cb_bo2)
+    assert verify_data_clot_bytes(bo2.view_of(), rs_test_b3(bo2.view_of())) is .Err
+
+    // > 32 MiB rejected.
+    let over: Vec<u8> = Vec.filled<u8>(wire.MPS1_MAX_DATA_ENTRY_BYTES + 1u64, 0u8)
+    assert verify_data_clot_bytes(over.view_of(), rs_test_repeat_char('0', 64u64)) is .Err
+
+    // CLI --verify-data-clot --store --json promotes atomically into <home>/store/v1/data/<aa>/<b3>.clot.
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { InstallCaptureStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = temp_stage_dir("marrow-reg-sync-data", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+        let home: str = pjoin_os(root, "home")
+        let good_p: str = pjoin_os(root, "decor.clot")
+        let bwin_p: str = pjoin_os(root, "bwin.clot")
+        let bwin_c: Vec<u8> = rs_test_build_clot("d", "1.0.0", 0u64, mmet_ok, FOURCC_BWIN, "MZ", false)
+        assert fs_mkdir_all(root)
+        assert fs_write_bytes(good_p, good.view_of())
+        assert fs_write_bytes(bwin_p, bwin_c.view_of())
+
+        assert cmd_sync(["sync", "--verify-data-clot", good_p.clone(), "--blake3", good_b3.clone(), "--store", "--home", home.clone(), "--json"]) == 0u8
+        let ok_out: str = install_capture_take(out_cap)
+        assert is_valid_json_text(ok_out)
+        assert ok_out.contains("\"ok\":true") && ok_out.contains("\"stored\":true") && ok_out.contains("\"assets\":6")
+        let exp_dst: str = match data_clot_store_path(home, good_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        assert fs_exists(exp_dst)
+
+        assert cmd_sync(["sync", "--verify-data-clot", bwin_p, "--blake3", rs_test_b3(bwin_c.view_of()), "--store", "--home", home.clone(), "--json"]) == 1u8
+        let bad_out: str = install_capture_take(out_cap)
+        assert is_valid_json_text(bad_out)
+        assert bad_out.contains("\"ok\":false") && bad_out.contains("BWIN")
+    }
+}
+
+test "reg_sync_server_manifest_e2e_local" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { InstallCaptureStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let os: launcher.OsKind = host_os()
+        let cpu: HostCpu = host_cpu()
+        let .Some(host_kind) = host_clot_layer_kind_for(os, cpu) else { return }
+        let .Some(host_target) = host_sync_target_for(os, cpu) else { return }
+
+        let root: str = temp_stage_dir("marrow-reg-sync-e2e", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+        let reg: str = pjoin_os(root, "reg")
+        let mods_dir: str = pjoin_os(reg, "mods")
+        let files_dir: str = pjoin_os(reg, "files")
+        let home: str = pjoin_os(root, "home")
+        assert fs_mkdir_all(mods_dir)
+        assert fs_mkdir_all(files_dir)
+
+        let sdk_hex: str = format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)
+        let mmet_ok: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH, 0x0102_0304_0506_0708u64)
+        let mmet_bad_abi: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, 3u32, marrow.SDK_SCHEMA_HASH, 0u64)
+        let mmet_bad_sdk: Vec<u8> = rs_test_mmet(wire.MC_26_4_1, abi_vtable.ABI_VTABLE_VERSION, marrow.SDK_SCHEMA_HASH ^ 0xFFu64, 0u64)
+
+        let good_caps: u64 = manifest.CAP_RENDER | manifest.CAP_WORLD_READ | manifest.CAP_CACHE | manifest.CAP_MIC
+        let good_clot: Vec<u8> = rs_test_build_clot("good-mod", "0.1.0", good_caps, mmet_ok, FOURCC_BWIN, "MZ-good", false)
+        let good_b3: str = rs_test_b3(good_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "good.clot"), good_clot.view_of())
+
+        let sneaky_clot: Vec<u8> = rs_test_build_clot("sneaky-cap", "0.1.0", manifest.CAP_RENDER | manifest.CAP_MIC, mmet_ok, FOURCC_BWIN, "MZ-sneaky", false)
+        let sneaky_b3: str = rs_test_b3(sneaky_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "sneaky.clot"), sneaky_clot.view_of())
+
+        let patched_clot: Vec<u8> = rs_test_build_clot("patched-mod", "0.1.0", manifest.CAP_RENDER, mmet_ok, FOURCC_BWIN, "MZ-patch", true)
+        let patched_b3: str = rs_test_b3(patched_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "patched.clot"), patched_clot.view_of())
+
+        let bad_abi_clot: Vec<u8> = rs_test_build_clot("bad-abi", "0.1.0", 0u64, mmet_bad_abi, FOURCC_BWIN, "MZ-abi", false)
+        let bad_abi_b3: str = rs_test_b3(bad_abi_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "bad-abi.clot"), bad_abi_clot.view_of())
+
+        let bad_sdk_clot: Vec<u8> = rs_test_build_clot("bad-sdk", "0.1.0", 0u64, mmet_bad_sdk, FOURCC_BWIN, "MZ-sdk", false)
+        let bad_sdk_b3: str = rs_test_b3(bad_sdk_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "bad-sdk.clot"), bad_sdk_clot.view_of())
+
+        assert fs_write_text(pjoin_os(mods_dir, "good-mod.json"), rs_test_mod_json("good-mod", "Good Mod", "0.1.0", false, "[\"Render\",\"WorldRead\",\"Cache\",\"Mic\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "pc-mod.json"), rs_test_mod_json("pc-mod", "PC Mod", "0.1.0", true, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "host-mod.json"), rs_test_mod_json("host-mod", "Host Mod", "0.1.0", false, "[\"Host\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "fs-mod.json"), rs_test_mod_json("fs-mod", "FS Mod", "0.1.0", false, "[\"Fs\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "unk-cap.json"), rs_test_mod_json("unk-cap", "Unk", "0.1.0", false, "[\"TeleportPc\"]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "sneaky-cap.json"), rs_test_mod_json("sneaky-cap", "Sneaky", "0.1.0", false, "[\"Render\"]", host_kind, sneaky_b3, sneaky_clot.len(), sdk_hex, 4u32, "files/sneaky.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "patched-mod.json"), rs_test_mod_json("patched-mod", "Patched", "0.1.0", false, "[\"Render\"]", host_kind, patched_b3, patched_clot.len(), sdk_hex, 4u32, "files/patched.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "bad-abi.json"), rs_test_mod_json("bad-abi", "Bad ABI", "0.1.0", false, "[]", host_kind, bad_abi_b3, bad_abi_clot.len(), sdk_hex, 4u32, "files/bad-abi.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "bad-sdk.json"), rs_test_mod_json("bad-sdk", "Bad SDK", "0.1.0", false, "[]", host_kind, bad_sdk_b3, bad_sdk_clot.len(), sdk_hex, 4u32, "files/bad-sdk.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "spoof-url.json"), rs_test_mod_json("spoof-url", "Spoof", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "https://evil.example/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "http-url.json"), rs_test_mod_json("http-url", "Http", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "http://github.com/MarrowMC/registry/releases/download/v1/good.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "trav-url.json"), rs_test_mod_json("trav-url", "Trav", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "../outside.clot"))
+        assert fs_write_text(pjoin_os(mods_dir, "slash-url.json"), rs_test_mod_json("slash-url", "Slash", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/"))
+        let yanked_json: str = "{\"schema\":1,\"id\":\"yanked-mod\",\"name\":\"Yanked\",\"needs_pc_access\":false,\"versions\":[{\"version\":\"0.1.0\",\"mc\":\"26.4.1\",\"yanked\":true,\"needs_pc_access\":false,\"caps\":[],\"sdk_schema_hash\":\"${sdk_hex}\",\"layers\":[{\"kind\":\"${host_kind}\",\"blake3\":\"${good_b3}\",\"size\":${good_clot.len()},\"sdk_schema_hash\":\"${sdk_hex}\",\"bmod_abi\":4,\"urls\":[\"files/good.clot\"]}]}]}"
+        assert fs_write_text(pjoin_os(mods_dir, "yanked-mod.json"), yanked_json)
+        assert fs_write_text(pjoin_os(mods_dir, "id-mismatch.json"), rs_test_mod_json("other-mod", "Other", "0.1.0", false, "[]", host_kind, good_b3, good_clot.len(), sdk_hex, 4u32, "files/good.clot"))
+
+        // 5 x 120 MiB = 600 MiB (> 512 MiB total cap).
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            let bid: str = "big-${bi}"
+            let ch: u8 = '1' + bi.to_u8()
+            let bb3: str = rs_test_repeat_char(ch, 64u64)
+            assert fs_write_text(pjoin_os(mods_dir, "${bid}.json"), rs_test_mod_json(bid, bid, "0.1.0", false, "[]", host_kind, bb3, 125_829_120u64, sdk_hex, 4u32, "files/missing.clot"))
+            bi += 1u64
+        }
+
+        let man_p: str = pjoin_os(root, "manifest.json")
+        let data_b3: str = rs_test_repeat_char('d', 64u64)
+        let good_man: str = "{\"schema\":1,\"server_name\":\"Test SMP\",\"entries\":[{\"kind\":\"registry\",\"id\":\"good-mod\",\"version\":\"0.1.0\",\"target_blake3\":{\"${host_target}\":\"${good_b3}\",\"other-arch\":\"${data_b3}\"}},{\"kind\":\"data_only\",\"id\":\"smp-decor\",\"version\":\"1.0.0\",\"blake3\":\"${data_b3}\",\"size\":2048}]}"
+        assert fs_write_text(man_p, good_man)
+
+        // Flag gates.
+        assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--strict-remote", "--allow-pc-access", "--json"]) == 2u8
+        assert install_capture_take(out_cap).contains("--allow-pc-access")
+        assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--apply", "--strict-remote", "--json"]) == 2u8
+        let _ = install_capture_take(out_cap)
+        assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry", "http://marrowmc.com/registry/v1", "--home", home.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("non-HTTPS")
+
+        // 1. --plan downloads zero .clot files and emits 1 valid JSON result line.
+        let good_store: str = match layer_store_path(home, good_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+        let plan_txt: str = install_capture_take(out_cap)
+        let plan_lines: Vec<str> = rs_test_nonempty_lines(plan_txt)
+        assert plan_lines.len() == 1u64
+        assert is_valid_json_text(plan_lines[0u64])
+        assert plan_lines[0u64].contains("\"event\":\"result\"")
+        assert plan_lines[0u64].contains("\"ok\":true")
+        assert plan_lines[0u64].contains("\"mode\":\"plan\"")
+        assert plan_lines[0u64].contains("\"sensitive_caps\":[\"Mic\"]")
+        assert plan_lines[0u64].contains("\"sensitive_svc_mask_hex\":\"0x4000\"")
+        let exp_allowed: str = sync_format_hex_u64(remote_mod_allowed_svc_mask(good_caps))
+        assert plan_lines[0u64].contains("\"allowed_svc_mask_hex\":\"${exp_allowed}\"")
+        assert plan_lines[0u64].contains("\"total_data_bytes\":2048")
+        assert !fs_exists(good_store)
+
+        // 2. --apply writes verified .clot into CAS and emits NDJSON progress + final result.
+        assert cmd_sync(["sync", "--server-manifest", man_p.clone(), "--apply", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+        let app_txt: str = install_capture_take(out_cap)
+        let app_lines: Vec<str> = rs_test_nonempty_lines(app_txt)
+        assert app_lines.len() >= 3u64
+        let li: u64 = 0u64
+        while li < app_lines.len() {
+            assert is_valid_json_text(app_lines[li])
+            li += 1u64
+        }
+        assert app_lines[0u64].contains("\"event\":\"progress\"") && app_lines[0u64].contains("\"phase\":\"download\"")
+        let last_line: str = app_lines[app_lines.len() - 1u64].clone()
+        assert last_line.contains("\"event\":\"result\"") && last_line.contains("\"ok\":true") && last_line.contains("\"mode\":\"apply\"")
+        assert fs_exists(good_store)
+
+        // 3. Cached --plan reports cached:true and 0 download_bytes for good-mod.
+        let only_good: str = pjoin_os(root, "only-good.json")
+        assert fs_write_text(only_good, "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"good-mod\",\"version\":\"0.1.0\"}]}")
+        assert cmd_sync(["sync", "--server-manifest", only_good.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 0u8
+        let cached_txt: str = install_capture_take(out_cap)
+        assert cached_txt.contains("\"cached\":true") && cached_txt.contains("\"total_download_bytes\":0")
+
+        // 4. Tampered CAS cache hit (same exact byte length!) fails closed in both --plan and --apply.
+        let tampered: Vec<u8> = good_clot.clone()
+        tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0x01u8
+        assert fs_write_bytes(good_store, tampered.view_of())
+        assert cmd_sync(["sync", "--server-manifest", only_good.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("corrupt or tampered")
+        assert cmd_sync(["sync", "--server-manifest", only_good.clone(), "--apply", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("corrupt or tampered")
+
+        // 4b. Plain lockfile `marrow sync --strict-remote` also rejects the tampered CAS blob and --allow-pc-access.
+        let lock_inst: str = pjoin_os(root, "lock-inst")
+        assert fs_mkdir_all(lock_inst)
+        let lock_doc: StoreLock = StoreLock {
+            mc: "26.4.1",
+            mods: [LockedStoreMod {
+                id: "good-mod",
+                version: "0.1.0",
+                needs_pc_access: false,
+                layers: [RegLayer {
+                    kind: host_kind.clone(),
+                    blake3: good_b3.clone(),
+                    size: good_clot.len(),
+                    sdk_schema_hash: sdk_hex.clone(),
+                    sdk_op_counts: [],
+                    bmod_abi: 4u32,
+                    marrow_version: "0.3.6",
+                    urls: ["files/good.clot"],
+                }],
+            }],
+        }
+        assert save_lock(lock_inst, lock_doc) is .Ok
+        assert cmd_sync(["sync", "--instance", lock_inst.clone(), "--strict-remote", "--allow-pc-access", "--json"]) == 2u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert cmd_sync(["sync", "--instance", lock_inst, "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        let lk_out: str = install_capture_take(out_cap)
+        let lk_err: str = install_capture_take(err_cap)
+        assert lk_out.contains("corrupt or tampered") || lk_err.contains("corrupt or tampered")
+
+        // 4c. Plain lockfile `marrow sync --strict-remote` rejects SECT_CLASS_PATCHES and CAP_HOST
+        //     on both fresh fetches (without promoting into CAS) and pre-cached CAS hits.
+        let host_clot: Vec<u8> = rs_test_build_clot("host-clot", "0.1.0", manifest.CAP_HOST, mmet_ok, FOURCC_BWIN, "MZ-host", false)
+        let host_clot_b3: str = rs_test_b3(host_clot.view_of())
+        assert fs_write_bytes(pjoin_os(files_dir, "host.clot"), host_clot.view_of())
+        let lock_home: str = pjoin_os(root, "lock-home")
+        let lock_patch_inst: str = pjoin_os(root, "lock-patch-inst")
+        let lock_host_inst: str = pjoin_os(root, "lock-host-inst")
+        assert fs_mkdir_all(lock_patch_inst) && fs_mkdir_all(lock_host_inst)
+        let lp_doc: StoreLock = StoreLock {
+            mc: "26.4.1",
+            mods: [LockedStoreMod {
+                id: "patched-mod", version: "0.1.0", needs_pc_access: false,
+                layers: [RegLayer {
+                    kind: host_kind.clone(), blake3: patched_b3.clone(), size: patched_clot.len(),
+                    sdk_schema_hash: sdk_hex.clone(), sdk_op_counts: [], bmod_abi: 4u32,
+                    marrow_version: "0.3.6", urls: ["files/patched.clot"],
+                }],
+            }],
+        }
+        let lh_doc: StoreLock = StoreLock {
+            mc: "26.4.1",
+            mods: [LockedStoreMod {
+                id: "host-clot", version: "0.1.0", needs_pc_access: false,
+                layers: [RegLayer {
+                    kind: host_kind.clone(), blake3: host_clot_b3.clone(), size: host_clot.len(),
+                    sdk_schema_hash: sdk_hex.clone(), sdk_op_counts: [], bmod_abi: 4u32,
+                    marrow_version: "0.3.6", urls: ["files/host.clot"],
+                }],
+            }],
+        }
+        assert save_lock(lock_patch_inst, lp_doc) is .Ok
+        assert save_lock(lock_host_inst, lh_doc) is .Ok
+        let lp_store: str = match layer_store_path(lock_home, patched_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        let lh_store: str = match layer_store_path(lock_home, host_clot_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        assert cmd_sync(["sync", "--instance", lock_patch_inst.clone(), "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lp_out: str = install_capture_take(out_cap)
+        let lp_err: str = install_capture_take(err_cap)
+        assert (lp_out.contains("SECT_CLASS_PATCHES") || lp_err.contains("SECT_CLASS_PATCHES")) && !fs_exists(lp_store)
+        assert cmd_sync(["sync", "--instance", lock_host_inst.clone(), "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lh_out: str = install_capture_take(out_cap)
+        let lh_err: str = install_capture_take(err_cap)
+        assert (lh_out.contains("remote-denied") || lh_err.contains("remote-denied")) && !fs_exists(lh_store)
+        // Pre-cached CAS hits are also rejected during --plan.
+        assert fs_mkdir_all(pparent(lp_store)) && fs_write_bytes(lp_store, patched_clot.view_of())
+        assert fs_mkdir_all(pparent(lh_store)) && fs_write_bytes(lh_store, host_clot.view_of())
+        assert cmd_sync(["sync", "--instance", lock_patch_inst, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lpc_out: str = install_capture_take(out_cap)
+        let lpc_err: str = install_capture_take(err_cap)
+        assert lpc_out.contains("SECT_CLASS_PATCHES") || lpc_err.contains("SECT_CLASS_PATCHES")
+        assert cmd_sync(["sync", "--instance", lock_host_inst, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", lock_home.clone(), "--json"]) == 1u8
+        let lhc_out: str = install_capture_take(out_cap)
+        let lhc_err: str = install_capture_take(err_cap)
+        assert lhc_out.contains("remote-denied") || lhc_err.contains("remote-denied")
+
+        // 5. All policy rejections (plan & apply).
+        let reject_ids: Vec<(str, str, bool)> = [
+            ("pc-mod", "needs_pc_access", false),
+            ("host-mod", "remote-denied", false),
+            ("fs-mod", "remote-denied", false),
+            ("unk-cap", "unknown capability", false),
+            ("spoof-url", "untrusted .clot download URL", false),
+            ("http-url", "untrusted .clot download URL", false),
+            ("trav-url", "unsafe local .clot layer path", false),
+            ("slash-url", "unsafe local .clot layer path", false),
+            ("yanked-mod", "yanked", false),
+            ("id-mismatch", "mismatched id", false),
+            ("sneaky-cap", "undeclared capabilities", true),
+            ("patched-mod", "SECT_CLASS_PATCHES", true),
+            ("bad-abi", "incompatible .bmod ABI", true),
+            ("bad-sdk", "incompatible MMET sdk_schema_hash", true),
+        ]
+        let rj: u64 = 0u64
+        while rj < reject_ids.len() {
+            let (rid, needle, do_apply): (str, str, bool) = reject_ids[rj].clone()
+            let mp: str = pjoin_os(root, "rej-${rid}.json")
+            assert fs_write_text(mp, "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"${rid}\",\"version\":\"0.1.0\"}]}")
+            let flag: str = if do_apply { "--apply" } else { "--plan" }
+            assert cmd_sync(["sync", "--server-manifest", mp, flag, "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+            let out: str = install_capture_take(out_cap)
+            assert out.contains("\"ok\":false") && out.contains(needle)
+            rj += 1u64
+        }
+        // Policy-rejected .clots must never be promoted into the CAS.
+        let sneaky_store: str = match layer_store_path(home, sneaky_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        let patched_store: str = match layer_store_path(home, patched_b3) { .Ok { value } => move value, .Err { .. } => "" }
+        assert !fs_exists(sneaky_store)
+        assert !fs_exists(patched_store)
+
+        // 6. target_blake3 mismatch rejected.
+        let tm_p: str = pjoin_os(root, "tm.json")
+        assert fs_write_text(tm_p, "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"good-mod\",\"version\":\"0.1.0\",\"target_blake3\":{\"${host_target}\":\"${data_b3}\"}}]}")
+        assert cmd_sync(["sync", "--server-manifest", tm_p, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("target_blake3 mismatch")
+
+        // 7. Total > 512 MiB rejected.
+        let big_p: str = pjoin_os(root, "big.json")
+        assert fs_write_text(big_p, "{\"schema\":1,\"entries\":[{\"kind\":\"registry\",\"id\":\"big-0\",\"version\":\"0.1.0\"},{\"kind\":\"registry\",\"id\":\"big-1\",\"version\":\"0.1.0\"},{\"kind\":\"registry\",\"id\":\"big-2\",\"version\":\"0.1.0\"},{\"kind\":\"registry\",\"id\":\"big-3\",\"version\":\"0.1.0\"},{\"kind\":\"registry\",\"id\":\"big-4\",\"version\":\"0.1.0\"}]}")
+        assert cmd_sync(["sync", "--server-manifest", big_p, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("exceeds")
+
+        // 8. unlisted_binary: flagged when missing, accepted when matching local .clot.
+        let priv_clot: Vec<u8> = rs_test_build_clot("private-mod", "0.2.0", manifest.CAP_RENDER, mmet_ok, FOURCC_BWIN, "MZ-priv", false)
+        let priv_p: str = pjoin_os(root, "private-mod.clot")
+        assert fs_write_bytes(priv_p, priv_clot.view_of())
+        let ul_p: str = pjoin_os(root, "unlisted.json")
+        assert fs_write_text(ul_p, "{\"schema\":1,\"entries\":[{\"kind\":\"unlisted_binary\",\"id\":\"private-mod\",\"version\":\"0.2.0\",\"required_pack_hash\":\"0102030405060708\"}]}")
+        assert cmd_sync(["sync", "--server-manifest", ul_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--json"]) == 1u8
+        let ul_miss: str = install_capture_take(out_cap)
+        assert ul_miss.contains("\"local_match\":false") && ul_miss.contains("not installed locally")
+        let priv_patched: Vec<u8> = rs_test_build_clot("private-mod", "0.2.0", manifest.CAP_RENDER, mmet_ok, FOURCC_BWIN, "MZ-priv", true)
+        let priv_patched_p: str = pjoin_os(root, "private-mod-patched.clot")
+        assert fs_write_bytes(priv_patched_p, priv_patched.view_of())
+        assert cmd_sync(["sync", "--server-manifest", ul_p.clone(), "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--local-clot", priv_patched_p, "--json"]) == 1u8
+        assert install_capture_take(out_cap).contains("\"local_match\":false")
+        assert cmd_sync(["sync", "--server-manifest", ul_p, "--plan", "--strict-remote", "--registry", reg.clone(), "--home", home.clone(), "--local-clot", priv_p, "--json"]) == 0u8
+        let ul_hit: str = install_capture_take(out_cap)
+        assert ul_hit.contains("\"ok\":true") && ul_hit.contains("\"local_match\":true") && ul_hit.contains("\"cached\":true")
+    }
+}
+
+test "prism_install_and_play_stages_marrow_cli" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { InstallCaptureStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let root: str = temp_stage_dir("marrow-prism-cli-stage", std.sys.Clock.now())
+        fs_remove_tree_quiet(root)
+        defer fs_remove_tree_quiet(root)
+
+        let bin_name: str = prism_cli_bin_name()
+        let lib_name: str = runtime_lib_name()
+        let prism_root: str = pjoin_os(root, "prism")
+        let art: str = pjoin_os(root, "art")
+        let agent: str = pjoin_os(art, PRISM_AGENT_CORE_JAR)
+        let dll: str = pjoin_os(art, lib_name)
+        let explicit_cli: str = pjoin_os(root, "custom-marrow-bin")
+        assert fs_mkdir_all(art)
+        assert fs_write_text(agent, "PK-agent")
+        assert fs_write_text(dll, "MZ-dll")
+        assert fs_write_text(explicit_cli, "MZ-cli-v1")
+
+        // 1. Missing --cli fails closed.
+        assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "MissCli", "--agent-jar", agent.clone(), "--dll", dll.clone(), "--cli", pjoin_os(root, "nope")]) == 1u8
+        let _ = install_capture_take(err_cap)
+        assert !fs_exists(pjoin_os(pjoin_os(prism_root, "instances"), "MissCli"))
+
+        // 2. Explicit --cli stages <game_dir>/marrow/marrow(.exe), emits -Dmarrow.cli=, and stays idempotent.
+        assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "ExpCli", "--agent-jar", agent.clone(), "--dll", dll.clone(), "--cli", explicit_cli.clone(), "--json"]) == 0u8
+        let js: str = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        assert is_valid_json_text(js) && js.contains("\"cli_bin\":")
+        let inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "ExpCli")
+        let staged: str = pjoin_os(pjoin_os(pjoin_os(inst, prism_default_game_subdir(inst)), "marrow"), bin_name)
+        assert fs_exists(staged)
+        assert (fs_read_text(staged) ?? "") == "MZ-cli-v1"
+        if !is_win() {
+            let mode: u16 = try { std.sys.Fs.stat(staged)?.mode } catch { std.sys.IoError { .. } => 0u16 }
+            assert (mode & 0x49u16) != 0u16
+        }
+        let staged_fwd: str = prism_fwd_slashes(prism_to_abs_path(staged))
+        let cfg_p: str = pjoin_os(inst, "instance.cfg")
+        let cfg1: str = fs_read_text(cfg_p) ?? ""
+        assert std.text.count(cfg1, "-Dmarrow.cli=${staged_fwd}") == 1u64
+
+        // Re-run without --cli preserves staged binary and deduplicates -Dmarrow.cli=.
+        assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "ExpCli", "--agent-jar", agent.clone(), "--dll", dll.clone()]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        let cfg2: str = fs_read_text(cfg_p) ?? ""
+        assert std.text.count(cfg2, "-Dmarrow.cli=") == 1u64
+        assert cfg2 == cfg1
+
+        // --patch-jvm-args (without --create) moves -Dmarrow.cli= into patch JSON and strips from instance.cfg.
+        assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "ExpCli", "--agent-jar", agent.clone(), "--dll", dll.clone(), "--cli", explicit_cli.clone(), "--patch-jvm-args"]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        let patch_txt: str = fs_read_text(pjoin_os(pjoin_os(inst, "patches"), "com.marrow.agent.json")) ?? ""
+        let cfg3: str = fs_read_text(cfg_p) ?? ""
+        assert std.text.count(patch_txt, "-Dmarrow.cli=${staged_fwd}") == 1u64
+        assert !cfg3.contains("-Dmarrow.cli=")
+
+        // 3. Sibling of --dll (<dll_dir>/../bin/marrow(.exe) and <dll_dir>/marrow(.exe)).
+        let rel_root: str = pjoin_os(root, "release")
+        let rel_lib: str = pjoin_os(rel_root, "lib")
+        let rel_bin: str = pjoin_os(rel_root, "bin")
+        assert fs_mkdir_all(rel_lib) && fs_mkdir_all(rel_bin)
+        let rel_dll: str = pjoin_os(rel_lib, lib_name)
+        let rel_cli: str = pjoin_os(rel_bin, bin_name)
+        assert fs_write_text(rel_dll, "MZ-rel-dll")
+        assert fs_write_text(rel_cli, "MZ-rel-cli")
+        assert cmd_install(["install", "--prism", "26.4.1", "--prism-dir", prism_root.clone(), "--name", "RelCli", "--agent-jar", agent.clone(), "--dll", rel_dll]) == 0u8
+        let _ = install_capture_take(out_cap)
+        let _ = install_capture_take(err_cap)
+        let rel_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "RelCli")
+        let rel_staged: str = pjoin_os(pjoin_os(pjoin_os(rel_inst, prism_default_game_subdir(rel_inst)), "marrow"), bin_name)
+        assert (fs_read_text(rel_staged) ?? "") == "MZ-rel-cli"
+
+        // 4. Mocked std.sys.Process.self_path() pointing to marrow(.exe) is auto-staged.
+        let self_dir: str = pjoin_os(root, "self")
+        let self_exe: str = pjoin_os(self_dir, bin_name)
+        assert fs_mkdir_all(self_dir)
+        assert fs_write_text(self_exe, "MZ-self-cli")
+        let self_marrow_dir: str = pjoin_os(root, "self-staged")
+        assert fs_mkdir_all(self_marrow_dir)
+        provide { RsMockSelfProcess(self_exe) } {
+            match resolve_and_stage_prism_cli("", art, self_marrow_dir, false) {
+                .Err { error } => { assert error == ""; assert false },
+                .Ok { value } => {
+                    assert value.len() > 0u64
+                    assert (fs_read_text(value) ?? "") == "MZ-self-cli"
+                },
+            }
+        }
+        // Non-marrow self_path() (e.g. test runner) is ignored when no sibling exists.
+        let empty_marrow_dir: str = pjoin_os(root, "empty-staged")
+        assert fs_mkdir_all(empty_marrow_dir)
+        provide { RsMockSelfProcess(explicit_cli) } {
+            assert resolve_and_stage_prism_cli("", art, empty_marrow_dir, false) == .Ok("")
+        }
+
+        // 5. `marrow play --cli` requires --prism, and `--help` lists --cli.
+        assert cmd_play(["play", "demo", "--cli", explicit_cli.clone()]) == 2u8
+        let _ = install_capture_take(err_cap)
+        assert cmd_play(["play", "--help"]) == 0u8
+        assert install_capture_take(out_cap).contains("--cli")
+    }
+}

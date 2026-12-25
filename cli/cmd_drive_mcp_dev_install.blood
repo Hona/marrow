@@ -1547,6 +1547,7 @@ priv struct PrismLaunchSpec {
     priv agent_jar: str,
     priv dll_path: str,
     priv metal_dylib_path: str,
+    priv cli_path: str,
     priv clot_path: str,
     priv mvmap_path: str,
     priv game_dir: str,
@@ -1585,6 +1586,7 @@ priv struct PrismInstallReport {
     priv game_dir: str,
     priv agent_jar: str,
     priv runtime_lib: str,
+    priv cli_bin: str,
     priv pack_clot: str,
     priv built_pack: bool,
     priv shaderpacks_copied: u64,
@@ -2016,6 +2018,152 @@ priv fn resolve_and_stage_prism_metal_dylib(
     }
 }
 
+priv fn prism_cli_bin_name() -> str {
+    if is_win() { "marrow.exe" } else { "marrow" }
+}
+
+priv fn prism_is_valid_self_cli_path(path: str, bin_name: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let base: str = pbase(path)
+    if is_win() {
+        prim.ascii_eq_ignore_case(base, bin_name)
+    } else {
+        base == bin_name
+    }
+}
+
+priv fn prism_copy_exec_if_diff(
+    src: str,
+    dst: str,
+    label: str,
+    dry_run: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let src_abs: str = prism_to_abs_path(src)
+    let dst_abs: str = prism_to_abs_path(dst)
+    let same: bool = if is_win() {
+        prim.ascii_eq_ignore_case(prism_fwd_slashes(src_abs), prism_fwd_slashes(dst_abs))
+    } else {
+        src_abs == dst_abs
+    }
+    if same {
+        return .Ok(false)
+    }
+    if !fs_exists(src) || fs_is_dir(src) {
+        return .Err("failed to read ${label} ${src}")
+    }
+    if dry_run {
+        return .Ok(true)
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let tmp: str = "${dst}.${pid}.tmp"
+    fs_remove_quiet(tmp)
+    let src_mode: u16 = try {
+        std.sys.Fs.stat(src)?.mode
+    } catch {
+        std.sys.IoError { .. } => 0u16,
+    }
+    // Preserve POSIX permission bits when the source is already owner-executable;
+    // otherwise create with mode 0o755 (493) so HostCoreRuntime.resolveMarrowCli
+    // (Files.isExecutable) accepts the staged binary.
+    let need_exec_mode: bool = !is_win() && (src_mode & 0x40u16) == 0u16
+    if need_exec_mode {
+        let bytes: Vec<u8> = match fs_read_bytes(src) {
+            .Some(v) => move v,
+            .None => return .Err("failed to read ${label} ${src}"),
+        }
+        let wrote: bool = try {
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(tmp),
+                std.sys.OpenHow.CreateNew,
+                493u32,
+            )?
+            let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+            let cres: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+            wres.is_ok() && cres.is_ok()
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            fs_remove_quiet(tmp)
+            return .Err("failed to copy ${label} to ${dst}")
+        }
+    } else {
+        let copied: bool = try {
+            let _n: u64 = std.sys.Fs.copy_file_with(src, tmp, std.sys.CopyOptions {})?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !copied {
+            fs_remove_quiet(tmp)
+            return .Err("failed to copy ${label} to ${dst}")
+        }
+    }
+    if !reg_rename_replace(tmp, dst) {
+        fs_remove_quiet(tmp)
+        return .Err("failed to copy ${label} to ${dst}")
+    }
+    .Ok(true)
+}
+
+/// Resolves and stages the trusted `marrow(.exe)` CLI into `<game_dir>/marrow/marrow(.exe)`.
+///
+/// Search order (never searches `PATH` or arbitrary working directories):
+/// 1. Explicit `--cli <path>` (fails closed when missing).
+/// 2. `std.sys.Process.self_path()` when its basename is `marrow(.exe)`.
+/// 3. Sibling of `--dll` (`<runtime_src_dir>/marrow(.exe)`, then `<runtime_src_dir>/../bin/marrow(.exe)`).
+/// 4. Already-staged `<marrow_dir>/marrow(.exe)` (preserves idempotent re-installs).
+priv fn resolve_and_stage_prism_cli(
+    explicit_cli: str,
+    runtime_src_dir: str,
+    marrow_dir: str,
+    dry_run: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let bin_name: str = prism_cli_bin_name()
+    let dest: str = pjoin_os(marrow_dir, bin_name)
+    if explicit_cli.len() > 0u64 {
+        if !fs_exists(explicit_cli) || fs_is_dir(explicit_cli) {
+            return .Err("Marrow CLI not found: ${explicit_cli}")
+        }
+        match prism_copy_exec_if_diff(explicit_cli, dest, "Marrow CLI", dry_run) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        return .Ok(prism_to_abs_path(dest))
+    }
+    let cands: Vec<str> = Vec.new<str>()
+    let self_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if self_opt is .Some(sp) {
+        if prism_is_valid_self_cli_path(sp, bin_name) && fs_exists(sp) && !fs_is_dir(sp) {
+            cands.push(move sp)
+        }
+    }
+    if runtime_src_dir.len() > 0u64 {
+        cands.push(pjoin_os(runtime_src_dir, bin_name))
+        let parent: str = pparent(runtime_src_dir)
+        if parent.len() > 0u64 && parent != runtime_src_dir {
+            cands.push(pjoin_os(pjoin_os(parent, "bin"), bin_name))
+        }
+    }
+    cands.push(dest.clone())
+    match find_first_existing(cands) {
+        .Some(src) => {
+            match prism_copy_exec_if_diff(src, dest, "Marrow CLI", dry_run) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+            .Ok(prism_to_abs_path(dest))
+        },
+        .None => .Ok(""),
+    }
+}
+
 priv fn resolve_and_stage_prism_mvmap(
     mc_ver: str,
     explicit_mvmap: str,
@@ -2165,6 +2313,9 @@ priv fn prism_jvm_args_full(spec: PrismLaunchSpec) -> Vec<str> {
     if spec.metal_dylib_path.len() > 0u64 {
         out.push("-Dmarrow.metal.dylib=${spec.metal_dylib_path}")
     }
+    if spec.cli_path.len() > 0u64 {
+        out.push("-Dmarrow.cli=${spec.cli_path}")
+    }
     out.push("-Dmarrow.mc=${spec.mc_ver}")
     if spec.clot_path.len() > 0u64 {
         out.push("-Dmarrow.clot=${spec.clot_path}")
@@ -2190,6 +2341,7 @@ priv fn prism_jvm_args(
         agent_jar: agent_jar.clone(),
         dll_path: dll_path.clone(),
         metal_dylib_path: "",
+        cli_path: "",
         clot_path: clot_path.clone(),
         mvmap_path: "",
         game_dir: game_dir.clone(),
@@ -2346,6 +2498,7 @@ priv fn prism_is_managed_marrow_prop(tok: str) -> bool {
     // Keep "metal" unmanaged so an explicit user -Dmarrow.metal=false opt-out is preserved.
     key == "dll"
         || key == "metal.dylib"
+        || key == "cli"
         || key == "runtime"
         || key == "native"
         || key == "mc"
@@ -2357,7 +2510,7 @@ priv fn prism_is_managed_marrow_prop(tok: str) -> bool {
 
 priv const PRISM_DEFAULT_STACK_ARG: str = "-Xss8m"
 
-priv const INSTALL_USAGE: str = "usage: marrow install --prism <26.4.1|dir> [--mc <ver>] [--create] [--create-flatworld <name>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--metal-dylib <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--build-pack <mods_dir>] [--assets-from <jars_dir>]... [--merge-clot <path>]... [--sdk <dir>] [--shaderpacks <dir>] [--gamedir <dir>] [--patch-jvm-args] [--force] [--json] [--dry-run]"
+priv const INSTALL_USAGE: str = "usage: marrow install --prism <26.4.1|dir> [--mc <ver>] [--create] [--create-flatworld <name>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--metal-dylib <path>] [--cli <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--build-pack <mods_dir>] [--assets-from <jars_dir>]... [--merge-clot <path>]... [--sdk <dir>] [--shaderpacks <dir>] [--gamedir <dir>] [--patch-jvm-args] [--force] [--json] [--dry-run]"
 
 priv const INSTALL_EXAMPLE: str = "example: marrow install --prism <dir> --mc <ver> --build-pack <mods_dir> [--assets-from <jars_dir>] [--merge-clot <path>] [--shaderpacks <dir>] [--sdk <dir>]"
 
@@ -2857,6 +3010,7 @@ pub fn gen_prism_patch_json_with_opts(
         agent_jar: agent_jar.clone(),
         dll_path: dll_path.clone(),
         metal_dylib_path: "",
+        cli_path: "",
         clot_path: clot_path.clone(),
         mvmap_path: "",
         game_dir: game_dir.clone(),
@@ -2950,6 +3104,8 @@ priv fn format_prism_install_json(rep: PrismInstallReport) -> str {
     json_push_str(mut b, rep.agent_jar)
     b.push_str(",\"runtime_lib\":")
     json_push_str(mut b, rep.runtime_lib)
+    b.push_str(",\"cli_bin\":")
+    json_push_str(mut b, rep.cli_bin)
     b.push_str(",\"pack_clot\":")
     json_push_str(mut b, rep.pack_clot)
     b.push_str(",\"built_pack\":")
@@ -3436,6 +3592,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let legacy_agent: bool = false
     let dll_path: str = ""
     let metal_dylib: str = ""
+    let cli_path: str = ""
     let mvmap_arg: str = ""
     let pack_src: str = ""
     let clot_path: str = ""
@@ -3524,6 +3681,13 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             }
             i += 1u64
             metal_dylib = args[i].clone()
+        } else if a == "--cli" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --cli")
+                return 2u8
+            }
+            i += 1u64
+            cli_path = args[i].clone()
         } else if a == "--mvmap" {
             if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
                 err_line("error: missing value for --mvmap")
@@ -3667,6 +3831,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         || !is_safe_cfg_value(bridge_jar)
         || !is_safe_cfg_value(dll_path)
         || !is_safe_cfg_value(metal_dylib)
+        || !is_safe_cfg_value(cli_path)
         || !is_safe_cfg_value(mvmap_arg)
         || !is_safe_cfg_value(pack_src)
         || !is_safe_cfg_value(clot_path)
@@ -3696,6 +3861,10 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
     if metal_dylib.len() > 0u64 && !is_safe_cli_file_path(metal_dylib) {
         err_line("error: unsafe --metal-dylib path '${metal_dylib}'")
+        return 2u8
+    }
+    if cli_path.len() > 0u64 && !is_safe_cli_file_path(cli_path) {
+        err_line("error: unsafe --cli path '${cli_path}'")
         return 2u8
     }
     if mvmap_arg.len() > 0u64 && !is_safe_cli_file_path(mvmap_arg) {
@@ -3809,6 +3978,10 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
     if metal_dylib.len() > 0u64 && (!fs_exists(metal_dylib) || fs_is_dir(metal_dylib)) {
         err_line("error: Metal dylib not found: ${metal_dylib}")
+        return 1u8
+    }
+    if cli_path.len() > 0u64 && (!fs_exists(cli_path) || fs_is_dir(cli_path)) {
+        err_line("error: Marrow CLI not found: ${cli_path}")
         return 1u8
     }
     if mvmap_arg.len() > 0u64 && (!fs_exists(mvmap_arg) || fs_is_dir(mvmap_arg)) {
@@ -3997,6 +4170,13 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     if want_macos_metal && metal_dylib.len() == 0u64 {
         err_line("warning: ${PRISM_METAL_DYLIB} not found; skipping -Dmarrow.metal.dylib (pass --metal-dylib <path> or place it in MARROW_LIB_DIR)")
     }
+    cli_path = match resolve_and_stage_prism_cli(cli_path, runtime_src_dir, marrow_dir, dry_run) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
     let mvmap_path: str = match resolve_and_stage_prism_mvmap(mc_ver, mvmap_arg, stage_ctx, dry_run) {
         .Ok { value } => move value,
         .Err { error } => {
@@ -4050,6 +4230,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     if !is_safe_cfg_value(agent_jar)
         || !is_safe_cfg_value(dll_path)
         || !is_safe_cfg_value(metal_dylib)
+        || !is_safe_cfg_value(cli_path)
         || !is_safe_cfg_value(clot_path)
         || !is_safe_cfg_value(mvmap_path)
         || !is_safe_cfg_value(resolved_game_dir)
@@ -4064,9 +4245,9 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     // JSON. Standalone --patch-jvm-args (without --create) writes +jvmArgs into the patch JSON and
     // strips managed flags from instance.cfg JvmArgs.
     let emit_patch_jvm_args: bool = patch_jvm_args && !create_inst
-    let patch_json: str = if emit_patch_jvm_args && metal_dylib.len() == 0u64 && mvmap_path.len() == 0u64 && clot_path.len() == 0u64 && resolved_game_dir.len() == 0u64 {
+    let patch_json: str = if emit_patch_jvm_args && metal_dylib.len() == 0u64 && cli_path.len() == 0u64 && mvmap_path.len() == 0u64 && clot_path.len() == 0u64 && resolved_game_dir.len() == 0u64 {
         gen_prism_patch_json(mc_ver, agent_jar, dll_path)
-    } else if emit_patch_jvm_args && metal_dylib.len() == 0u64 && mvmap_path.len() == 0u64 {
+    } else if emit_patch_jvm_args && metal_dylib.len() == 0u64 && cli_path.len() == 0u64 && mvmap_path.len() == 0u64 {
         gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, resolved_game_dir)
     } else {
         gen_prism_patch_json_full(PrismLaunchSpec {
@@ -4074,6 +4255,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             agent_jar: agent_jar.clone(),
             dll_path: dll_path.clone(),
             metal_dylib_path: metal_dylib.clone(),
+            cli_path: prism_fwd_slashes(cli_path),
             clot_path: clot_path.clone(),
             mvmap_path: mvmap_path.clone(),
             game_dir: resolved_game_dir.clone(),
@@ -4110,6 +4292,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         agent_jar: prism_fwd_slashes(agent_jar),
         dll_path: prism_fwd_slashes(dll_path),
         metal_dylib_path: prism_fwd_slashes(metal_dylib),
+        cli_path: prism_fwd_slashes(cli_path),
         clot_path: prism_fwd_slashes(clot_path),
         mvmap_path: prism_fwd_slashes(mvmap_path),
         game_dir: prism_fwd_slashes(resolved_game_dir),
@@ -4138,6 +4321,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         game_dir: resolved_game_dir.clone(),
         agent_jar: agent_jar.clone(),
         runtime_lib: dll_path.clone(),
+        cli_bin: cli_path.clone(),
         pack_clot: clot_path.clone(),
         built_pack: built_pack,
         shaderpacks_copied: shaderpacks_copied,
@@ -5448,6 +5632,7 @@ test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
                 agent_jar: "marrow/marrow-agent-core.jar",
                 dll_path: "",
                 metal_dylib_path: "",
+                cli_path: "",
                 clot_path: "",
                 mvmap_path: "",
                 game_dir: "",
@@ -5703,7 +5888,7 @@ test "cli_install_prism_build_pack_and_single_javaagent" {
             // 5. JSON report emits built_pack true/false and --help documents --build-pack flags.
             let rep_true: str = format_prism_install_json(PrismInstallReport {
                 instance: "/inst", mc: "1.21.1", game_dir: "/gd", agent_jar: "/a.jar",
-                runtime_lib: "/m.dll", pack_clot: "/pack.clot", built_pack: true,
+                runtime_lib: "/m.dll", cli_bin: "/marrow", pack_clot: "/pack.clot", built_pack: true,
                 shaderpacks_copied: 0u64, jvm_args: ["-Xss8m"],
             })
             assert is_valid_json_text(rep_true)
@@ -6122,6 +6307,7 @@ test "cli_install_prism_26_4_1_mmc_pack_cfg_defaults_and_flatworld" {
         agent_jar: "/inst/minecraft/marrow/marrow-agent-core.jar",
         dll_path: "/inst/minecraft/marrow/libmarrow.dylib",
         metal_dylib_path: "/inst/minecraft/marrow/libmarrow_metal.dylib",
+        cli_path: "",
         clot_path: "",
         mvmap_path: "",
         game_dir: "/inst/minecraft",

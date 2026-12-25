@@ -1,0 +1,2615 @@
+namespace cli
+
+// Strict, zero-RCE client-side server-manifest sync (Path A) and data-only
+// `.clot` verifier (Path A.5) for `marrow sync`.
+//
+// Security invariants:
+// - Server manifests never supply download URLs or registry base URLs. Any
+//   URL/registry key (including Unicode-escaped keys) at any nesting depth,
+//   duplicate key, unknown key, or URL-scheme string value is rejected.
+// - Registry metadata is fetched only from the pinned `DEFAULT_REGISTRY_URL`
+//   (or an explicit local `--registry` CLI flag for offline dev/E2E). Remote
+//   `.clot` downloads must match `is_trusted_clot_url` (HTTPS under
+//   `TRUSTED_CLOT_URL_PREFIX`).
+// - `needs_pc_access`, `CAP_REMOTE_DENY_MASK` (`.Host`, `.Fs`, `.NetRaw`,
+//   `.Process`), unknown capabilities, and non-empty `SECT_CLASS_PATCHES` are
+//   always rejected. `--allow-pc-access` is refused.
+// - CAS cache hits are always re-verified (regular file, exact size, outer
+//   BLAKE3, `pack.verify_header`, exact `total_bytes`, `pack.verify_digest`,
+//   strict `SECT_BIN_TABLES`, `MMET`, and `SECT_MOD_TABLE`/`SECT_CAP_BITMAP`
+//   capability cross-check). Tampered or corrupt cached blobs fail closed.
+// - Data-only `.clot` images (`--verify-data-clot`) allow zero native `.bmod`
+//   subtables (`BMOD`/`BWIN`/`BMAC`/`BLNX`), zero unknown `SECT_BIN_TABLES`
+//   subtables, zero `SECT_CLASS_PATCHES`, zero `SECT_SHADER_CACHE`, validated
+//   `MCNT`/`MRC2`/`MTAG`/`MMDL`/`MLOC` sections, and allowlisted VFS paths
+//   with PNG/JSON/OGG header checks.
+
+priv const SYNC_MAX_JSON_DEPTH: u32 = 16u32
+priv const SYNC_MAX_JSON_OBJECT_KEYS: u64 = 512u64
+priv const SYNC_MAX_TARGETS_PER_ENTRY: u64 = 32u64
+priv const SYNC_MAX_SERVER_NAME_CHARS: u64 = 128u64
+priv const SYNC_MAX_SERVER_NAME_BYTES: u64 = 512u64
+priv const SYNC_MAX_SEMVER_BYTES: u64 = 64u64
+priv const SYNC_MMET_MAX_VER_BYTES: u64 = 64u64
+priv const SYNC_MAX_VFS_PATH_BYTES: u64 = 512u64
+priv const SYNC_MAX_PNG_DIM: u64 = 16384u64
+priv const SYNC_MAX_PNG_PIXELS: u64 = 16_777_216u64
+priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 256u64
+
+priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]"
+
+/// Entry kind inside an `MPS1` `OFFER.manifest_json` document.
+@derive(Copy, Eq)
+pub enum ServerManifestEntryKind {
+    /// Registry-attested prebuilt `.clot` (Path A).
+    Registry,
+    /// Server-transferred data-only `.clot` with zero native code (Path A.5).
+    DataOnly,
+    /// Unlisted binary mod permitted only when an exact local `.clot` matches.
+    UnlistedBinary,
+}
+
+/// One `(target, blake3)` expectation inside a `registry` manifest entry.
+pub struct ServerTargetDigest {
+    /// Host target name (for example `"windows-x86_64"`).
+    pub target: str
+    /// Canonical 64-character lowercase hex BLAKE3-256 digest.
+    pub blake3: str
+}
+
+/// One validated entry from an `MPS1` `OFFER.manifest_json` document.
+pub struct ServerManifestEntry {
+    /// Entry trust tier.
+    pub kind: ServerManifestEntryKind
+    /// Validated mod identifier.
+    pub id: str
+    /// Validated strict SemVer 2.0.0 version string.
+    pub version: str
+    /// Optional per-target BLAKE3 expectations (`Registry` only).
+    pub target_blake3: Vec<ServerTargetDigest>
+    /// Expected 64-hex lowercase BLAKE3 digest (`DataOnly` only).
+    pub blake3: str
+    /// Expected byte length (`DataOnly` only).
+    pub size: u64
+    /// Expected 16-hex lowercase `MMET.required_pack_hash` (`UnlistedBinary` only).
+    pub required_pack_hash: str
+}
+
+/// Validated `MPS1` `OFFER.manifest_json` document (schema 1).
+pub struct ServerManifest {
+    /// Manifest schema version (always `1`).
+    pub schema: u32
+    /// Optional display name of the remote server.
+    pub server_name: str
+    /// Optional pack identifier.
+    pub pack_id: str
+    /// Optional pack SemVer version string.
+    pub pack_version: str
+    /// Validated entries in server-supplied order.
+    pub entries: Vec<ServerManifestEntry>
+}
+
+/// Decoded `MMET` v1 `.clot` metadata subtable.
+pub struct ClotMmetInfo {
+    /// Packed Minecraft version code (for example `260401`).
+    pub mc_code: u32
+    /// Embedded `.bmod` vtable ABI version.
+    pub bmod_abi: u32
+    /// SDK major version recorded at fuse time.
+    pub sdk_version: u32
+    /// Multiplayer handshake ABI version.
+    pub net_abi: u32
+    /// SDK service/opcode schema fingerprint.
+    pub sdk_schema_hash: u64
+    /// Required `.Both` pack content hash.
+    pub required_pack_hash: u64
+    /// Minecraft data version.
+    pub data_version: u32
+    /// Marrow version string recorded at fuse time.
+    pub marrow_version: str
+}
+
+/// Summary returned when a data-only `.clot` passes strict verification.
+pub struct DataClotVerifyInfo {
+    /// Exact verified byte length.
+    pub size: u64
+    /// Canonical 64-character lowercase hex BLAKE3-256 digest.
+    pub blake3: str
+    /// Validated `MMET.mc_code`.
+    pub mc_code: u32
+    /// Number of validated `SECT_ASSET_VFS` entries.
+    pub assets: u64
+    /// Number of validated `SECT_MOD_TABLE` entries.
+    pub mods: u32
+}
+
+priv struct SyncCliOpts {
+    priv instance: str
+    priv home: str
+    priv registry: str
+    priv has_registry: bool
+    priv server_manifest: str
+    priv has_server_manifest: bool
+    priv verify_data_clot: str
+    priv has_verify_data_clot: bool
+    priv blake3: str
+    priv has_blake3: bool
+    priv store_data: bool
+    priv local_clots: Vec<str>
+    priv strict_remote: bool
+    priv plan_only: bool
+    priv apply: bool
+    priv allow_pc: bool
+    priv offline: bool
+    priv as_json: bool
+    priv help: bool
+}
+
+priv struct SyncModReport {
+    priv id: str
+    priv version: str
+    priv name: str
+    priv kind: str
+    priv cached: bool
+    priv size: u64
+    priv download_bytes: u64
+    priv blake3: str
+    priv clot_path: str
+    priv caps_mask: u64
+    priv allowed_svc_mask: u64
+    priv sensitive_svc_mask: u64
+    priv required_pack_hash: str
+    priv local_match: bool
+    priv pending_layer: Option<RegLayer>
+}
+
+priv struct LocalClotCandidate {
+    priv path: str
+    priv size: u64
+    priv blake3: str
+    priv required_pack_hash: u64
+    priv caps_mask: u64
+    priv mod_ids: Vec<str>
+    priv mod_vers: Vec<str>
+}
+
+/// Returns the host target triple string (without the `clot-` prefix) for `os` and `cpu`.
+pub fn host_sync_target_for(os: launcher.OsKind, cpu: HostCpu) -> Option<str> {
+    match os {
+        .Windows => if cpu is .X64 { .Some("windows-x86_64") } else { .None },
+        .Linux => if cpu is .X64 { .Some("linux-x86_64") } else { .None },
+        .Macos => if cpu is .Arm64 { .Some("macos-arm64") } else { .None },
+    }
+}
+
+/// Returns the shared-store path for a verified Path A.5 data-only `.clot`
+/// (`<home>/store/v1/data/<aa>/<blake3>.clot`).
+pub fn data_clot_store_path(home: str, blake3_hex: str) -> Result<str, str> {
+    if !manifest.is_valid_blake3_hex(blake3_hex) {
+        return .Err("invalid blake3 digest '${blake3_hex}'")
+    }
+    let prefix: str = blake3_hex[0u64..2u64].clone()
+    let dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "data"), prefix)
+    .Ok(pjoin_os(dir, "${blake3_hex}.clot"))
+}
+
+/// Returns the symbolic base `SVC_BIT_*` mask permitted for remote server-synced
+/// mods without explicit per-join sensitive-capability consent.
+///
+/// Computed from `abi_vtable.SVC_ALL_MASK` minus `ADMIN`, `INPUT_WRITE`,
+/// `MENU_WRITE`, `MIC`, and `FILES` (retaining `SVC_BIT_CACHE`).
+pub fn remote_base_svc_mask() -> u64 {
+    let denied_or_sensitive: u64 = abi_vtable.SVC_BIT_ADMIN
+        | abi_vtable.SVC_BIT_INPUT_WRITE
+        | abi_vtable.SVC_BIT_MENU_WRITE
+        | abi_vtable.SVC_BIT_MIC
+        | abi_vtable.SVC_BIT_FILES
+    abi_vtable.SVC_ALL_MASK & (~denied_or_sensitive)
+}
+
+/// Returns the symbolic `SVC_BIT_*` mask of sensitive remote-consentable services
+/// (`INPUT_WRITE`, `MENU_WRITE`, `MIC`, and `FILES`; never `ADMIN`).
+pub fn remote_sensitive_svc_mask() -> u64 {
+    (abi_vtable.SVC_BIT_INPUT_WRITE
+        | abi_vtable.SVC_BIT_MENU_WRITE
+        | abi_vtable.SVC_BIT_MIC
+        | abi_vtable.SVC_BIT_FILES)
+        & abi_vtable.SVC_ALL_MASK
+}
+
+/// Computes the least-privilege base `allowed_svc_mask` for a remote mod's
+/// declared `caps_mask` using `manifest.caps_to_svc_mask` and `remote_base_svc_mask`.
+///
+/// Excludes `SVC_BIT_ADMIN` and unconsented sensitive service bits; callers add
+/// `remote_mod_sensitive_svc_mask(caps_mask)` only after explicit per-join user consent.
+pub fn remote_mod_allowed_svc_mask(caps_mask: u64) -> u64 {
+    let safe_caps: u64 = caps_mask & manifest.CAP_VALID_MASK & (~manifest.CAP_REMOTE_DENY_MASK)
+    manifest.caps_to_svc_mask(safe_caps) & remote_base_svc_mask()
+}
+
+/// Computes the sensitive `SVC_BIT_*` bits requested by `caps_mask` that require
+/// explicit per-join user consent before being OR'd into `allowed_svc_mask`.
+pub fn remote_mod_sensitive_svc_mask(caps_mask: u64) -> u64 {
+    let sens_caps: u64 = caps_mask & manifest.CAP_SENSITIVE_MASK & (~manifest.CAP_REMOTE_DENY_MASK)
+    manifest.caps_to_svc_mask(sens_caps) & remote_sensitive_svc_mask()
+}
+
+/// Parses a slice of registry capability names strictly via `manifest.cap_from_name`,
+/// failing closed on any empty or unknown capability name.
+pub fn parse_registry_caps_strict(caps: [str]) -> Result<u64, str> {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < caps.len() {
+        let name: str = caps[i].clone()
+        match manifest.cap_from_name(name) {
+            .Some(bit) => {
+                mask = mask | bit
+            },
+            .None => {
+                return .Err("unknown capability '${name}'")
+            },
+        }
+        i += 1u64
+    }
+    if manifest.has_unknown_caps(mask) {
+        return .Err("capability mask contains unassigned bits")
+    }
+    .Ok(mask)
+}
+
+/// Formats a `u64` as compact `0x`-prefixed lowercase hexadecimal (`"0x0"` for `0`).
+pub fn sync_format_hex_u64(val: u64) -> str {
+    if val == 0u64 {
+        return "0x0"
+    }
+    let digits: [u8] = "0123456789abcdef"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_str("0x")
+    let started: bool = false
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u64 = (val >> shift) & 0xFu64
+        if nib != 0u64 || started {
+            b.push_byte(digits[nib])
+            started = true
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Returns `true` when `key` is a forbidden URL or registry key in a server manifest
+/// (ASCII case-insensitive, matching Java `PackSyncCodec.isForbiddenUrlKey`).
+pub fn is_forbidden_manifest_url_key(key: str) -> bool {
+    let lower: str = prim.ascii_to_lower(key)
+    lower.contains("url")
+        || lower.contains("registry")
+        || lower == "registries"
+        || lower == "uri"
+        || lower == "uris"
+        || lower == "href"
+        || lower == "endpoint"
+        || lower == "endpoints"
+        || lower == "mirror"
+        || lower == "mirrors"
+        || lower == "download"
+        || lower == "origin"
+        || lower == "host"
+}
+
+/// Returns `true` when `id` matches `[a-z][a-z0-9_-]{1,62}` and is not a
+/// Windows reserved device name (used for `pack_id`, `target_blake3` keys,
+/// `data_only`, and `unlisted_binary` IDs; `registry` IDs require `is_safe_registry_id`).
+pub fn is_valid_manifest_mod_id(id: str) -> bool {
+    let raw: [u8] = id
+    if raw.len() < 2u64 || raw.len() > 63u64 {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !is_windows_reserved_device_name(id)
+}
+
+priv fn sync_has_url_scheme(val: str) -> bool {
+    let lo: str = prim.ascii_to_lower(val.trim())
+    lo.contains("://")
+        || lo.starts_with("data:")
+        || lo.starts_with("javascript:")
+}
+
+priv fn sync_is_valid_utf8(raw: [u8]) -> bool {
+    try {
+        std.bytes.validate_utf8(raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn sync_has_control_char(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sync_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ch in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn sync_normalize_hex(s: str, want_len: u64) -> Option<str> {
+    let raw: [u8] = s
+    if raw.len() != want_len {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want_len)
+    let i: u64 = 0u64
+    while i < want_len {
+        let c: u8 = raw[i]
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'F' {
+            out.push_byte(c + 32u8)
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(bytes_to_str_lossy(out))
+}
+
+priv fn sync_parse_hex_u64_16(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len() != 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let c: u8 = raw[i]
+        let nib: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn sync_is_strict_semver(v: str) -> bool {
+    if v.len() == 0u64 || v.len() > SYNC_MAX_SEMVER_BYTES {
+        return false
+    }
+    (try semver.parse_version(v)).is_ok()
+}
+
+priv fn sync_vec_has_str(xs: [str], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sync_json_strict_u64(c: std.json.Cursor, label: str) -> Result<u64, str> {
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => return .Err("invalid ${label}") }
+    if raw.len() == 0u64 {
+        return .Err("${label} must be a non-negative integer")
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ch: u8 = raw[i]
+        if ch < '0' || ch > '9' {
+            return .Err("${label} must be a non-negative integer")
+        }
+        i += 1u64
+    }
+    try {
+        .Ok(c.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .Err("${label} must be a non-negative integer"),
+    }
+}
+
+priv fn sync_json_is_single_doc(raw: [u8]) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Recursively checks every JSON object and array for forbidden URL/registry
+/// keys (after RFC 8259 unescaping), duplicate keys, URL-scheme string values,
+/// and excessive nesting depth.
+priv fn sync_scan_manifest_json_tree(c: std.json.Cursor, depth: u32) -> Result<(), str> {
+    if depth > SYNC_MAX_JSON_DEPTH {
+        return .Err("server manifest exceeds maximum JSON nesting depth (${SYNC_MAX_JSON_DEPTH})")
+    }
+    let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .Err("malformed server manifest JSON") }
+    match k {
+        .Object => {
+            let seen: Vec<str> = Vec.new<str>()
+            let it: std.json.Cursor = c
+            loop {
+                let nf: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed object in server manifest JSON") }
+                let .Some(f) = nf else { break }
+                if seen.len() >= SYNC_MAX_JSON_OBJECT_KEYS {
+                    return .Err("server manifest object exceeds ${SYNC_MAX_JSON_OBJECT_KEYS} keys")
+                }
+                let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("invalid escaped key in server manifest JSON") }
+                if is_forbidden_manifest_url_key(key) {
+                    return .Err("server manifest contains forbidden URL/registry key '${key}'")
+                }
+                if sync_vec_has_str(seen.view_of(), key) {
+                    return .Err("server manifest contains duplicate JSON key '${key}'")
+                }
+                seen.push(move key)
+                if sync_scan_manifest_json_tree(f.value, depth + 1u32) is .Err { error } {
+                    return .Err(move error)
+                }
+            }
+            .Ok(())
+        },
+        .Array => {
+            let it: std.json.Cursor = c
+            let count: u64 = 0u64
+            loop {
+                let ne: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed array in server manifest JSON") }
+                let .Some(el) = ne else { break }
+                count += 1u64
+                if count > SYNC_MAX_JSON_OBJECT_KEYS {
+                    return .Err("server manifest array exceeds ${SYNC_MAX_JSON_OBJECT_KEYS} elements")
+                }
+                if sync_scan_manifest_json_tree(el, depth + 1u32) is .Err { error } {
+                    return .Err(move error)
+                }
+            }
+            .Ok(())
+        },
+        .Str => {
+            let val: str = try { c.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid string in server manifest JSON") }
+            if sync_has_url_scheme(val) {
+                return .Err("server manifest must not contain URL values")
+            }
+            .Ok(())
+        },
+        _ => .Ok(()),
+    }
+}
+
+priv fn sync_parse_target_blake3(c: std.json.Cursor, id: str) -> Result<Vec<ServerTargetDigest>, str> {
+    let is_obj: bool = try { c.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err("manifest entry '${id}': 'target_blake3' must be an object")
+    }
+    let out: Vec<ServerTargetDigest> = Vec.new<ServerTargetDigest>()
+    let it: std.json.Cursor = c
+    loop {
+        let nf: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': malformed 'target_blake3'") }
+        let .Some(f) = nf else { break }
+        if out.len() >= SYNC_MAX_TARGETS_PER_ENTRY {
+            return .Err("manifest entry '${id}': 'target_blake3' exceeds ${SYNC_MAX_TARGETS_PER_ENTRY} entries")
+        }
+        let tk: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': invalid 'target_blake3' key") }
+        if !is_valid_manifest_mod_id(tk) {
+            return .Err("manifest entry '${id}': invalid 'target_blake3' target '${tk}'")
+        }
+        let tv_raw: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': 'target_blake3.${tk}' must be a 64-hex string") }
+        let .Some(tv) = sync_normalize_hex(tv_raw, 64u64) else {
+            return .Err("manifest entry '${id}': invalid 'target_blake3' digest for '${tk}'")
+        }
+        out.push(ServerTargetDigest { target: move tk, blake3: move tv })
+    }
+    .Ok(move out)
+}
+
+priv fn sync_parse_manifest_entry(
+    el: std.json.Cursor,
+    idx: u64,
+    mut total_data_bytes: u64,
+) -> Result<ServerManifestEntry, str> {
+    let is_obj: bool = try { el.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err("manifest entry ${idx} must be an object")
+    }
+    let kind_str: str = ""
+    let saw_kind: bool = false
+    let id: str = ""
+    let saw_id: bool = false
+    let version: str = ""
+    let saw_version: bool = false
+    let saw_targets: bool = false
+    let blake3_raw: str = ""
+    let saw_blake3: bool = false
+    let size: u64 = 0u64
+    let saw_size: bool = false
+    let req_hash_raw: str = ""
+    let saw_req_hash: bool = false
+
+    let it: std.json.Cursor = el
+    loop {
+        let nf: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed manifest entry ${idx}") }
+        let .Some(f) = nf else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("invalid key in manifest entry ${idx}") }
+        if key == "kind" {
+            kind_str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'kind' must be a string") }
+            saw_kind = true
+        } else if key == "id" {
+            id = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'id' must be a string") }
+            saw_id = true
+        } else if key == "version" {
+            version = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'version' must be a string") }
+            saw_version = true
+        } else if key == "target_blake3" {
+            saw_targets = true
+        } else if key == "blake3" {
+            blake3_raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'blake3' must be a string") }
+            saw_blake3 = true
+        } else if key == "size" {
+            match sync_json_strict_u64(f.value, "manifest entry ${idx} 'size'") {
+                .Ok { value } => size = value,
+                .Err { error } => return .Err(move error),
+            }
+            saw_size = true
+        } else if key == "required_pack_hash" {
+            req_hash_raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'required_pack_hash' must be a string") }
+            saw_req_hash = true
+        } else {
+            return .Err("manifest entry ${idx}: unknown key '${key}'")
+        }
+    }
+
+    if !saw_kind {
+        return .Err("manifest entry ${idx}: missing 'kind'")
+    }
+    if !saw_id {
+        return .Err("manifest entry ${idx}: missing 'id'")
+    }
+    if !saw_version {
+        return .Err("manifest entry ${idx}: missing 'version'")
+    }
+    if !sync_is_strict_semver(version) {
+        return .Err("manifest entry '${id}': invalid SemVer version '${version}'")
+    }
+
+    if kind_str == "registry" {
+        if !is_safe_registry_id(id) {
+            return .Err("manifest entry ${idx}: invalid registry id '${id}'")
+        }
+        if saw_blake3 || saw_size || saw_req_hash {
+            return .Err("manifest entry '${id}': unexpected key for kind 'registry'")
+        }
+        let targets: Vec<ServerTargetDigest> = if saw_targets {
+            let tc: std.json.Cursor = try { el.field("target_blake3")? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': malformed 'target_blake3'") }
+            match sync_parse_target_blake3(tc, id) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(move error),
+            }
+        } else {
+            Vec.new<ServerTargetDigest>()
+        }
+        .Ok(ServerManifestEntry {
+            kind: .Registry
+            id: move id
+            version: move version
+            target_blake3: move targets
+            blake3: ""
+            size: 0u64
+            required_pack_hash: ""
+        })
+    } else if kind_str == "data_only" {
+        if !is_valid_manifest_mod_id(id) {
+            return .Err("manifest entry ${idx}: invalid data_only id '${id}'")
+        }
+        if saw_targets || saw_req_hash {
+            return .Err("manifest entry '${id}': unexpected key for kind 'data_only'")
+        }
+        if !saw_blake3 {
+            return .Err("manifest entry '${id}': data_only entry missing 'blake3'")
+        }
+        if !saw_size {
+            return .Err("manifest entry '${id}': data_only entry missing 'size'")
+        }
+        let .Some(b3) = sync_normalize_hex(blake3_raw, 64u64) else {
+            return .Err("manifest entry '${id}': invalid data_only blake3 digest")
+        }
+        if size == 0u64 || size > wire.MPS1_MAX_DATA_ENTRY_BYTES {
+            return .Err("manifest entry '${id}': data_only size ${size} out of range (1..${wire.MPS1_MAX_DATA_ENTRY_BYTES})")
+        }
+        if size > wire.MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+            return .Err("total data_only size exceeds ${wire.MPS1_MAX_DATA_TOTAL_BYTES} bytes")
+        }
+        total_data_bytes += size
+        .Ok(ServerManifestEntry {
+            kind: .DataOnly
+            id: move id
+            version: move version
+            target_blake3: Vec.new<ServerTargetDigest>()
+            blake3: move b3
+            size
+            required_pack_hash: ""
+        })
+    } else if kind_str == "unlisted_binary" {
+        if !is_valid_manifest_mod_id(id) {
+            return .Err("manifest entry ${idx}: invalid unlisted_binary id '${id}'")
+        }
+        if saw_targets || saw_blake3 || saw_size {
+            return .Err("manifest entry '${id}': unexpected key for kind 'unlisted_binary'")
+        }
+        if !saw_req_hash {
+            return .Err("manifest entry '${id}': unlisted_binary entry missing 'required_pack_hash'")
+        }
+        let .Some(rh) = sync_normalize_hex(req_hash_raw, 16u64) else {
+            return .Err("manifest entry '${id}': invalid unlisted_binary required_pack_hash")
+        }
+        .Ok(ServerManifestEntry {
+            kind: .UnlistedBinary
+            id: move id
+            version: move version
+            target_blake3: Vec.new<ServerTargetDigest>()
+            blake3: ""
+            size: 0u64
+            required_pack_hash: move rh
+        })
+    } else {
+        .Err("manifest entry ${idx}: unsupported kind '${kind_str}'")
+    }
+}
+
+/// Strictly parses and validates an `MPS1` `OFFER.manifest_json` byte payload.
+///
+/// Enforces `<= 256 KiB`, valid UTF-8, no NUL, single JSON document, max depth
+/// `16`, no duplicate keys, no URL/registry keys at any depth (including
+/// Unicode-escaped keys), no URL-scheme string values, strict key allowlists,
+/// `<= 256` entries, unique IDs, strict SemVer 2.0.0, and `data_only` size caps
+/// (`32 MiB` per entry, `64 MiB` total).
+pub fn parse_server_manifest_json(raw: [u8]) -> Result<ServerManifest, str> {
+    if raw.len() == 0u64 {
+        return .Err("server manifest JSON is empty")
+    }
+    if raw.len() > wire.MPS1_MAX_MANIFEST_JSON_BYTES {
+        return .Err("server manifest JSON exceeds ${wire.MPS1_MAX_MANIFEST_JSON_BYTES} bytes")
+    }
+    let bi: u64 = 0u64
+    while bi < raw.len() {
+        if raw[bi] == 0u8 {
+            return .Err("server manifest JSON contains NUL byte")
+        }
+        bi += 1u64
+    }
+    if !sync_is_valid_utf8(raw) {
+        return .Err("server manifest JSON is not valid UTF-8")
+    }
+    if !sync_json_is_single_doc(raw) {
+        return .Err("server manifest is not a single valid JSON document")
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let is_obj: bool = try { root.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err("server manifest root must be a JSON object")
+    }
+    if sync_scan_manifest_json_tree(root, 0u32) is .Err { error } {
+        return .Err(move error)
+    }
+
+    let schema: u64 = 0u64
+    let saw_schema: bool = false
+    let server_name: str = ""
+    let pack_id: str = ""
+    let pack_version: str = ""
+    let saw_entries: bool = false
+
+    let it: std.json.Cursor = root
+    loop {
+        let nf: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed server manifest root") }
+        let .Some(f) = nf else { break }
+        let key: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("invalid key in server manifest root") }
+        if key == "schema" {
+            match sync_json_strict_u64(f.value, "manifest 'schema'") {
+                .Ok { value } => schema = value,
+                .Err { error } => return .Err(move error),
+            }
+            saw_schema = true
+        } else if key == "server_name" {
+            server_name = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest 'server_name' must be a string") }
+            if server_name.len() > SYNC_MAX_SERVER_NAME_BYTES
+                || sync_char_count(server_name) > SYNC_MAX_SERVER_NAME_CHARS
+                || sync_has_control_char(server_name)
+            {
+                return .Err("invalid manifest 'server_name'")
+            }
+        } else if key == "pack_id" {
+            pack_id = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest 'pack_id' must be a string") }
+            if pack_id.len() > 0u64 && !is_valid_manifest_mod_id(pack_id) {
+                return .Err("invalid manifest 'pack_id': '${pack_id}'")
+            }
+        } else if key == "pack_version" {
+            pack_version = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest 'pack_version' must be a string") }
+            if pack_version.len() > 0u64 && !sync_is_strict_semver(pack_version) {
+                return .Err("invalid manifest 'pack_version': '${pack_version}'")
+            }
+        } else if key == "entries" {
+            saw_entries = true
+        } else {
+            return .Err("unknown server manifest root key '${key}'")
+        }
+    }
+
+    if !saw_schema {
+        return .Err("server manifest missing 'schema'")
+    }
+    if schema != wire.MPS1_MANIFEST_SCHEMA.to_u64() {
+        return .Err("unsupported server manifest schema ${schema}")
+    }
+    if !saw_entries {
+        return .Err("server manifest missing 'entries'")
+    }
+    let ec: std.json.Cursor = try { root.field("entries")? } catch { std.json.Bad { .. } => return .Err("server manifest missing 'entries'") }
+    let is_arr: bool = try { ec.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return .Err("server manifest 'entries' must be an array")
+    }
+
+    let entries: Vec<ServerManifestEntry> = Vec.new<ServerManifestEntry>()
+    let seen_ids: Vec<str> = Vec.new<str>()
+    let total_data_bytes: u64 = 0u64
+    let eit: std.json.Cursor = ec
+    let idx: u64 = 0u64
+    loop {
+        let ne: Option<std.json.Cursor> = try { eit.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed server manifest 'entries'") }
+        let .Some(el) = ne else { break }
+        if entries.len() >= wire.MPS1_MAX_ENTRIES {
+            return .Err("server manifest exceeds ${wire.MPS1_MAX_ENTRIES} entries")
+        }
+        let entry: ServerManifestEntry = match sync_parse_manifest_entry(el, idx, mut total_data_bytes) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        if sync_vec_has_str(seen_ids.view_of(), entry.id) {
+            return .Err("server manifest contains duplicate entry id '${entry.id}'")
+        }
+        seen_ids.push(entry.id.clone())
+        entries.push(move entry)
+        idx += 1u64
+    }
+
+    .Ok(ServerManifest {
+        schema: wire.MPS1_MANIFEST_SCHEMA
+        server_name: move server_name
+        pack_id: move pack_id
+        pack_version: move pack_version
+        entries: move entries
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Strict `.clot` structural, `MMET`, capability, and data-only verification
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `fourcc` is any embedded native `.bmod` subtable tag
+/// (`BMOD`, `BWIN`, `BMAC`, or `BLNX`).
+pub fn is_bmod_fourcc(fourcc: u32) -> bool {
+    fourcc == FOURCC_BMOD
+        || fourcc == FOURCC_BWIN
+        || fourcc == FOURCC_BMAC
+        || fourcc == FOURCC_BLNX
+}
+
+/// Strictly decodes a `SECT_BIN_TABLES` directory, failing closed on truncated
+/// headers, non-zero reserved words (which `list_bin_subtables` skips while the
+/// runtime still scans entries), out-of-bounds spans, offsets inside the
+/// directory, or duplicate FourCC tags.
+pub fn parse_bin_subtables_strict(raw: [u8]) -> Result<Vec<BinSubtableInfo>, str> {
+    let sec_len: u64 = raw.len()
+    if sec_len < 16u64 {
+        return .Err("SECT_BIN_TABLES is missing or truncated (${sec_len} bytes)")
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    let r1: u32 = std.bytes.load_u32_le(raw, 4u64)
+    let r2: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let r3: u32 = std.bytes.load_u32_le(raw, 12u64)
+    if r1 != 0u32 || r2 != 0u32 || r3 != 0u32 {
+        return .Err("SECT_BIN_TABLES header has non-zero reserved fields")
+    }
+    if count == 0u64 || count > 1024u64 || count * 16u64 > sec_len - 16u64 {
+        return .Err("SECT_BIN_TABLES has invalid subtable count ${count}")
+    }
+    let dir_bytes: u64 = 16u64 + count * 16u64
+    let out: Vec<BinSubtableInfo> = Vec.with_capacity<BinSubtableInfo>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let e: u64 = 16u64 + i * 16u64
+        let tag: u32 = std.bytes.load_u32_le(raw, e)
+        let off: u64 = std.bytes.load_u32_le(raw, e + 4u64).to_u64()
+        let len: u64 = std.bytes.load_u32_le(raw, e + 8u64).to_u64()
+        let rsv: u32 = std.bytes.load_u32_le(raw, e + 12u64)
+        if rsv != 0u32 {
+            return .Err("SECT_BIN_TABLES entry ${i} has non-zero reserved field")
+        }
+        if off < dir_bytes || off > sec_len || len > sec_len - off {
+            return .Err("SECT_BIN_TABLES entry ${i} ('${fourcc_to_str(tag)}') is out of bounds")
+        }
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j].fourcc == tag {
+                return .Err("SECT_BIN_TABLES contains duplicate subtable '${fourcc_to_str(tag)}'")
+            }
+            j += 1u64
+        }
+        out.push(BinSubtableInfo { fourcc: tag, offset: off, bytes: len })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Strictly decodes an `MMET` v1 subtable slice.
+pub fn decode_mmet_strict(raw: [u8]) -> Result<ClotMmetInfo, str> {
+    if raw.len() < wire.MMET_HEADER_BYTES {
+        return .Err("MMET subtable truncated (${raw.len()} < ${wire.MMET_HEADER_BYTES})")
+    }
+    let magic: u32 = std.bytes.load_u32_le(raw, 0u64)
+    let fmt: u32 = std.bytes.load_u32_le(raw, 4u64)
+    if magic != wire.FOURCC_MMET {
+        return .Err("MMET subtable has invalid magic")
+    }
+    if fmt != wire.MMET_FORMAT_VERSION {
+        return .Err("unsupported MMET format version ${fmt}")
+    }
+    let mc_code: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let bmod_abi: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let sdk_version: u32 = std.bytes.load_u32_le(raw, 16u64)
+    let net_abi: u32 = std.bytes.load_u32_le(raw, 20u64)
+    let sdk_schema_hash: u64 = std.bytes.load_u64_le(raw, 24u64)
+    let required_pack_hash: u64 = std.bytes.load_u64_le(raw, 32u64)
+    let data_version: u32 = std.bytes.load_u32_le(raw, 40u64)
+    let ver_len: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+    if ver_len > SYNC_MMET_MAX_VER_BYTES || wire.MMET_HEADER_BYTES + ver_len != raw.len() {
+        return .Err("MMET subtable has invalid marrow_version length ${ver_len}")
+    }
+    let ver_slice: [u8] = raw[wire.MMET_HEADER_BYTES..(wire.MMET_HEADER_BYTES + ver_len)]
+    let marrow_version: str = try {
+        std.text.from_utf8_slice(ver_slice)?
+    } catch {
+        std.Malformed { .. } => return .Err("MMET marrow_version is not valid UTF-8"),
+    }
+    if sync_has_control_char(marrow_version) {
+        return .Err("MMET marrow_version contains control characters")
+    }
+    .Ok(ClotMmetInfo {
+        mc_code
+        bmod_abi
+        sdk_version
+        net_abi
+        sdk_schema_hash
+        required_pack_hash
+        data_version
+        marrow_version: move marrow_version
+    })
+}
+
+priv fn sync_verify_clot_envelope(raw: [u8]) -> Result<(), str> {
+    if pack.verify_header(raw) is .Err { .. } {
+        return .Err(".clot failed header validation")
+    }
+    if pack.total_bytes(raw) != raw.len() {
+        return .Err(".clot has trailing bytes past header total_bytes (${raw.len()} != ${pack.total_bytes(raw)})")
+    }
+    if pack.verify_digest(raw) is .Err { .. } {
+        return .Err(".clot failed embedded BLAKE3 digest validation")
+    }
+    .Ok(())
+}
+
+priv fn sync_verify_no_class_patches(raw: [u8]) -> Result<(), str> {
+    let elems: u32 = pack.section_elem_count(raw, pack.SECT_CLASS_PATCHES)
+    let sec: [u8] = pack.section_slice(raw, pack.SECT_CLASS_PATCHES)
+    if elems != 0u32 || sec.len() != 0u64 {
+        return .Err(".clot contains forbidden SECT_CLASS_PATCHES (elems=${elems}, bytes=${sec.len()})")
+    }
+    .Ok(())
+}
+
+priv fn sync_read_and_check_clot_caps(raw: [u8]) -> Result<u64, str> {
+    let mc: u32 = pack.mod_count(raw)
+    let mod_sec: [u8] = pack.section_slice(raw, pack.SECT_MOD_TABLE)
+    let cap_sec: [u8] = pack.section_slice(raw, pack.SECT_CAP_BITMAP)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    if mc.to_u64() * pack.MOD_ENTRY_BYTES != mod_sec.len() || mc.to_u64() * 8u64 != cap_sec.len() {
+        return .Err(".clot SECT_MOD_TABLE / SECT_CAP_BITMAP size mismatch")
+    }
+    let union_caps: u64 = 0u64
+    let i: u32 = 0u32
+    while i < mc {
+        let me: pack.ModEntryView = pack.mod_entry(raw, i)
+        let id_off: u64 = me.id_off.to_u64()
+        let id_len: u64 = me.id_len.to_u64()
+        if id_off > arena.len() || id_len > arena.len() - id_off {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} id is out of DATA_ARENA bounds")
+        }
+        if !sync_is_valid_utf8(arena[id_off..(id_off + id_len)]) {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} id is not valid UTF-8")
+        }
+        let mbase: u64 = i.to_u64() * pack.MOD_ENTRY_BYTES
+        let ver_off: u64 = std.bytes.load_u32_le(mod_sec, mbase + 8u64).to_u64()
+        let ver_len: u64 = std.bytes.load_u32_le(mod_sec, mbase + 12u64).to_u64()
+        if ver_off > arena.len() || ver_len > arena.len() - ver_off {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} version is out of DATA_ARENA bounds")
+        }
+        if !sync_is_valid_utf8(arena[ver_off..(ver_off + ver_len)]) {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} version is not valid UTF-8")
+        }
+        let bm: u64 = std.bytes.load_u64_le(cap_sec, i.to_u64() * 8u64)
+        if me.caps_mask != bm {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} caps_mask disagrees with SECT_CAP_BITMAP")
+        }
+        if manifest.has_unknown_hooks(me.hooks_mask) {
+            return .Err(".clot SECT_MOD_TABLE entry ${i} declares unknown hook bits")
+        }
+        union_caps = union_caps | me.caps_mask | bm
+        i += 1u32
+    }
+    if manifest.has_unknown_caps(union_caps) {
+        return .Err(".clot declares unknown capability bits (${sync_format_hex_u64(union_caps)})")
+    }
+    .Ok(union_caps)
+}
+
+/// Verifies a registry-attested remote `.clot` image against strict-remote policy:
+/// header, exact `total_bytes`, embedded digest, empty `SECT_CLASS_PATCHES`,
+/// strict `SECT_BIN_TABLES`, `MMET` (`mc_code == 260401`, `bmod_abi == 4` and
+/// compatible `sdk_schema_hash` when any `.bmod` subtable is present), no
+/// `CAP_REMOTE_DENY_MASK` or unknown caps, and no `.clot` capability outside
+/// `declared_caps_mask`.
+pub fn verify_remote_clot_bytes(raw: [u8], declared_caps_mask: u64) -> Result<ClotMmetInfo, str> {
+    if sync_verify_clot_envelope(raw) is .Err { error } {
+        return .Err(move error)
+    }
+    if sync_verify_no_class_patches(raw) is .Err { error } {
+        return .Err(move error)
+    }
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let subs: Vec<BinSubtableInfo> = match parse_bin_subtables_strict(s5) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let mmet_opt: Option<BinSubtableInfo> = .None
+    let has_bmod: bool = false
+    let i: u64 = 0u64
+    while i < subs.len() {
+        let sub: BinSubtableInfo = subs[i]
+        if sub.fourcc == wire.FOURCC_MMET {
+            mmet_opt = .Some(sub)
+        } else if is_bmod_fourcc(sub.fourcc) {
+            has_bmod = true
+        }
+        i += 1u64
+    }
+    let .Some(ms) = mmet_opt else {
+        return .Err(".clot is missing required MMET metadata subtable")
+    }
+    let meta: ClotMmetInfo = match decode_mmet_strict(s5[ms.offset..(ms.offset + ms.bytes)]) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    if meta.mc_code != wire.MC_26_4_1 {
+        return .Err(".clot targets incompatible Minecraft code ${meta.mc_code} (expected ${wire.MC_26_4_1})")
+    }
+    if has_bmod {
+        if meta.bmod_abi != abi_vtable.ABI_VTABLE_VERSION {
+            return .Err(".clot uses incompatible .bmod ABI v${meta.bmod_abi} (expected v${abi_vtable.ABI_VTABLE_VERSION})")
+        }
+        if !marrow.is_compatible_sdk_schema_hash(meta.sdk_schema_hash) {
+            return .Err(".clot has incompatible MMET sdk_schema_hash ${format_sdk_schema_hash(meta.sdk_schema_hash)}")
+        }
+    } else if meta.sdk_schema_hash != 0u64 && !marrow.is_compatible_sdk_schema_hash(meta.sdk_schema_hash) {
+        return .Err(".clot has incompatible MMET sdk_schema_hash ${format_sdk_schema_hash(meta.sdk_schema_hash)}")
+    }
+    let clot_caps: u64 = match sync_read_and_check_clot_caps(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if manifest.has_remote_denied_caps(clot_caps) {
+        let bad: u64 = clot_caps & manifest.CAP_REMOTE_DENY_MASK
+        return .Err(".clot requests remote-denied capabilities ${manifest.format_caps(bad)}")
+    }
+    let extra: u64 = clot_caps & (~declared_caps_mask)
+    if extra != 0u64 {
+        return .Err(".clot claims undeclared capabilities ${manifest.format_caps(extra)} not listed in registry metadata")
+    }
+    .Ok(move meta)
+}
+
+priv fn sync_load_u32_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24u32)
+        | (d[off + 1u64].to_u32() << 16u32)
+        | (d[off + 2u64].to_u32() << 8u32)
+        | d[off + 3u64].to_u32()
+}
+
+priv fn sync_verify_png_header(data: [u8], path: str) -> Result<(), str> {
+    // 8-byte PNG signature + 4-byte IHDR length (13) + "IHDR" + 13-byte IHDR body + 4-byte CRC = 33 bytes.
+    if data.len() < 33u64 {
+        return .Err("VFS PNG '${path}' is truncated (${data.len()} bytes)")
+    }
+    if data[0u64] != 0x89u8 || data[1u64] != 0x50u8 || data[2u64] != 0x4Eu8 || data[3u64] != 0x47u8
+        || data[4u64] != 0x0Du8 || data[5u64] != 0x0Au8 || data[6u64] != 0x1Au8 || data[7u64] != 0x0Au8
+    {
+        return .Err("VFS PNG '${path}' has invalid PNG signature")
+    }
+    let ihdr_len: u32 = sync_load_u32_be(data, 8u64)
+    if ihdr_len != 13u32
+        || data[12u64] != 'I' || data[13u64] != 'H' || data[14u64] != 'D' || data[15u64] != 'R'
+    {
+        return .Err("VFS PNG '${path}' is missing a valid IHDR chunk")
+    }
+    let w: u64 = sync_load_u32_be(data, 16u64).to_u64()
+    let h: u64 = sync_load_u32_be(data, 20u64).to_u64()
+    if w == 0u64 || h == 0u64 || w > SYNC_MAX_PNG_DIM || h > SYNC_MAX_PNG_DIM || w > SYNC_MAX_PNG_PIXELS / h {
+        return .Err("VFS PNG '${path}' has invalid dimensions ${w}x${h}")
+    }
+    let bit_depth: u8 = data[24u64]
+    let color_type: u8 = data[25u64]
+    let valid_fmt: bool = match color_type {
+        0u8 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8 || bit_depth == 16u8,
+        2u8 => bit_depth == 8u8 || bit_depth == 16u8,
+        3u8 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8,
+        4u8 => bit_depth == 8u8 || bit_depth == 16u8,
+        6u8 => bit_depth == 8u8 || bit_depth == 16u8,
+        _ => false,
+    }
+    if !valid_fmt {
+        return .Err("VFS PNG '${path}' has invalid color type/bit depth (${color_type}/${bit_depth})")
+    }
+    if data[26u64] != 0u8 || data[27u64] != 0u8 || data[28u64] > 1u8 {
+        return .Err("VFS PNG '${path}' has invalid IHDR compression/filter/interlace flags")
+    }
+    .Ok(())
+}
+
+priv fn sync_verify_ogg_header(data: [u8], path: str) -> Result<(), str> {
+    if data.len() < 27u64 {
+        return .Err("VFS OGG '${path}' is truncated (${data.len()} bytes)")
+    }
+    if data[0u64] != 'O' || data[1u64] != 'g' || data[2u64] != 'g' || data[3u64] != 'S' {
+        return .Err("VFS OGG '${path}' has invalid OggS capture pattern")
+    }
+    if data[4u64] != 0u8 {
+        return .Err("VFS OGG '${path}' has unsupported stream structure version ${data[4u64]}")
+    }
+    let segs: u64 = data[26u64].to_u64()
+    if 27u64 + segs > data.len() {
+        return .Err("VFS OGG '${path}' segment table is truncated")
+    }
+    .Ok(())
+}
+
+priv fn sync_verify_json_asset(data: [u8], path: str, require_object: bool) -> Result<(), str> {
+    if data.len() == 0u64 {
+        return .Err("VFS JSON '${path}' is empty")
+    }
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 0u8 {
+            return .Err("VFS JSON '${path}' contains NUL byte")
+        }
+        i += 1u64
+    }
+    if !sync_is_valid_utf8(data) {
+        return .Err("VFS JSON '${path}' is not valid UTF-8")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(data)
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("VFS JSON '${path}' is malformed") }
+    if require_object {
+        if k != .Object {
+            return .Err("VFS '${path}' root must be a JSON object")
+        }
+    } else if k != .Object && k != .Array {
+        return .Err("VFS JSON '${path}' root must be an object or array")
+    }
+    if !sync_json_is_single_doc(data) {
+        return .Err("VFS JSON '${path}' is malformed or has trailing tokens")
+    }
+    .Ok(())
+}
+
+priv fn sync_verify_data_vfs(raw: [u8]) -> Result<u64, str> {
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let vfs_sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    if n == 0u64 {
+        if vfs_sec.len() != 0u64 {
+            return .Err("malformed empty SECT_ASSET_VFS")
+        }
+        return .Ok(0u64)
+    }
+    if n > manifest.MAX_ASSETS_ARCHIVE_ENTRIES.to_u64() {
+        return .Err("data-only .clot has ${n} VFS entries (max ${manifest.MAX_ASSETS_ARCHIVE_ENTRIES})")
+    }
+    if n * FUSE_ASSET_STRIDE_BYTES != vfs_sec.len() {
+        return .Err("malformed SECT_ASSET_VFS stride")
+    }
+    let total_bytes: u64 = 0u64
+    let prev_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let stored_h: u64 = std.bytes.load_u64_le(vfs_sec, i * 8u64)
+        if i > 0u64 && stored_h <= prev_hash {
+            return .Err("SECT_ASSET_VFS hashes are not strictly sorted at entry ${i}")
+        }
+        prev_hash = stored_h
+        let p_off: u64 = std.bytes.load_u32_le(vfs_sec, 8u64 * n + i * 4u64).to_u64()
+        let p_len: u64 = std.bytes.load_u32_le(vfs_sec, 12u64 * n + i * 4u64).to_u64()
+        let d_off: u64 = std.bytes.load_u64_le(vfs_sec, 16u64 * n + i * 8u64)
+        let d_len: u64 = std.bytes.load_u32_le(vfs_sec, 24u64 * n + i * 4u64).to_u64()
+        if p_len == 0u64 || p_len > SYNC_MAX_VFS_PATH_BYTES {
+            return .Err("SECT_ASSET_VFS entry ${i} has invalid path length ${p_len}")
+        }
+        if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
+            return .Err("SECT_ASSET_VFS entry ${i} is out of DATA_ARENA bounds")
+        }
+        if d_len > manifest.MAX_ASSETS_ARCHIVE_BYTES - total_bytes {
+            return .Err("SECT_ASSET_VFS total referenced payload exceeds ${manifest.MAX_ASSETS_ARCHIVE_BYTES} bytes")
+        }
+        total_bytes += d_len
+        let p_bytes: [u8] = arena[p_off..(p_off + p_len)]
+        let p_str: str = try {
+            std.text.from_utf8_slice(p_bytes)?
+        } catch {
+            std.Malformed { .. } => return .Err("SECT_ASSET_VFS entry ${i} path is not valid UTF-8"),
+        }
+        if !manifest.is_allowed_asset_entry_path(p_bytes) {
+            return .Err("data-only .clot contains disallowed VFS path '${p_str}'")
+        }
+        if std.hash.xxh64(p_bytes, 0u64) != stored_h {
+            return .Err("SECT_ASSET_VFS entry '${p_str}' hash does not match path")
+        }
+        let d_bytes: [u8] = arena[d_off..(d_off + d_len)]
+        if prim.has_ext_ci(p_bytes, ".png") {
+            if sync_verify_png_header(d_bytes, p_str) is .Err { error } {
+                return .Err(move error)
+            }
+        } else if prim.has_ext_ci(p_bytes, ".mcmeta") {
+            if sync_verify_json_asset(d_bytes, p_str, true) is .Err { error } {
+                return .Err(move error)
+            }
+        } else if prim.has_ext_ci(p_bytes, ".json") {
+            if sync_verify_json_asset(d_bytes, p_str, false) is .Err { error } {
+                return .Err(move error)
+            }
+        } else if prim.has_ext_ci(p_bytes, ".ogg") {
+            if sync_verify_ogg_header(d_bytes, p_str) is .Err { error } {
+                return .Err(move error)
+            }
+        }
+        i += 1u64
+    }
+    .Ok(n)
+}
+
+priv fn sync_verify_mcnt_or_mtag(raw: [u8], label: str) -> Result<(), str> {
+    if raw.len() < 4u64 {
+        return .Err("${label} is truncated (${raw.len()} bytes)")
+    }
+    let magic: u32 = std.bytes.load_u32_le(raw, 0u64)
+    if magic == content.CONTENT_MAGIC {
+        if content.verify_digest(raw) is .Err { .. } {
+            return .Err("${label} failed MCNT header/digest validation")
+        }
+        .Ok(())
+    } else if magic == datapack.MTAG_MAGIC {
+        if !datapack.verify_mtag(raw) {
+            return .Err("${label} failed MTAG validation")
+        }
+        .Ok(())
+    } else {
+        .Err("${label} has unsupported magic '${fourcc_to_str(magic)}' (expected MCNT or MTAG)")
+    }
+}
+
+/// Strictly verifies a Path A.5 server-supplied data-only `.clot` image in memory.
+///
+/// Enforces `1..=32 MiB`, exact outer BLAKE3, valid `CLOT` header/exact size/digest,
+/// empty `SECT_CLASS_PATCHES` and `SECT_SHADER_CACHE`, strict `SECT_BIN_TABLES`
+/// with zero `BMOD`/`BWIN`/`BMAC`/`BLNX` and zero unknown subtables, valid `MMET`
+/// (`mc_code == 260401`), valid `MCNT`/`MRC2`/`MTAG`/`MMDL`/`MLOC` tables, safe
+/// `SECT_MOD_TABLE`/`SECT_CAP_BITMAP` (no denied/sensitive/unknown caps), and
+/// allowlisted `SECT_ASSET_VFS` paths with PNG/JSON/OGG header checks.
+pub fn verify_data_clot_bytes(raw: [u8], expected_blake3_hex: str) -> Result<DataClotVerifyInfo, str> {
+    let .Some(want_b3) = sync_normalize_hex(expected_blake3_hex, 64u64) else {
+        return .Err("invalid expected blake3 digest '${expected_blake3_hex}' (expected 64 hex chars)")
+    }
+    if raw.len() == 0u64 || raw.len() > wire.MPS1_MAX_DATA_ENTRY_BYTES {
+        return .Err("data-only .clot size ${raw.len()} out of range (1..${wire.MPS1_MAX_DATA_ENTRY_BYTES})")
+    }
+    if !manifest.verify_blake3_hex(raw, want_b3) {
+        return .Err("data-only .clot outer blake3 mismatch (expected ${want_b3})")
+    }
+    if sync_verify_clot_envelope(raw) is .Err { error } {
+        return .Err(move error)
+    }
+    if sync_verify_no_class_patches(raw) is .Err { error } {
+        return .Err(move error)
+    }
+    let sh_elems: u32 = pack.section_elem_count(raw, pack.SECT_SHADER_CACHE)
+    let sh_sec: [u8] = pack.section_slice(raw, pack.SECT_SHADER_CACHE)
+    if sh_elems != 0u32 || sh_sec.len() != 0u64 {
+        return .Err("data-only .clot contains forbidden SECT_SHADER_CACHE (elems=${sh_elems}, bytes=${sh_sec.len()})")
+    }
+
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let subs: Vec<BinSubtableInfo> = match parse_bin_subtables_strict(s5) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let mmet_opt: Option<ClotMmetInfo> = .None
+    let i: u64 = 0u64
+    while i < subs.len() {
+        let sub: BinSubtableInfo = subs[i]
+        // Reject overlapping non-empty subtable payloads in data-only packs.
+        if sub.bytes > 0u64 {
+            let j: u64 = 0u64
+            while j < i {
+                let prev: BinSubtableInfo = subs[j]
+                if prev.bytes > 0u64 && sub.offset < prev.offset + prev.bytes && prev.offset < sub.offset + sub.bytes {
+                    return .Err("data-only .clot has overlapping SECT_BIN_TABLES subtables")
+                }
+                j += 1u64
+            }
+        }
+        let payload: [u8] = s5[sub.offset..(sub.offset + sub.bytes)]
+        if is_bmod_fourcc(sub.fourcc) {
+            return .Err("data-only .clot contains forbidden native .bmod subtable '${fourcc_to_str(sub.fourcc)}'")
+        } else if sub.fourcc == wire.FOURCC_MMET {
+            let meta: ClotMmetInfo = match decode_mmet_strict(payload) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(move error),
+            }
+            mmet_opt = .Some(move meta)
+        } else if sub.fourcc == content.CONTENT_MAGIC {
+            if content.verify_digest(payload) is .Err { .. } {
+                return .Err("data-only .clot SECT_BIN_TABLES MCNT failed validation")
+            }
+        } else if sub.fourcc == datapack.MTAG_MAGIC {
+            if !datapack.verify_mtag(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MTAG failed validation")
+            }
+        } else if sub.fourcc == datapack.MRCP2_MAGIC {
+            if !datapack.verify_mrcp2(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MRC2 failed validation")
+            }
+        } else if sub.fourcc == datapack.MMDL_MAGIC {
+            if !datapack.verify_mmdl(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MMDL failed validation")
+            }
+        } else if sub.fourcc == text.LOCALE_MAGIC {
+            if !datapack.verify_mloc2(payload) && !text.verify_mloc(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MLOC failed validation")
+            }
+        } else if sub.fourcc == text.MLOC2_MAGIC {
+            if !text.verify_mloc2(payload) {
+                return .Err("data-only .clot SECT_BIN_TABLES MLC2 failed validation")
+            }
+        } else {
+            return .Err("data-only .clot contains forbidden/unknown SECT_BIN_TABLES subtable '${fourcc_to_str(sub.fourcc)}'")
+        }
+        i += 1u64
+    }
+    let .Some(meta) = mmet_opt else {
+        return .Err("data-only .clot is missing required MMET metadata subtable")
+    }
+    if meta.mc_code != wire.MC_26_4_1 {
+        return .Err("data-only .clot targets incompatible Minecraft code ${meta.mc_code} (expected ${wire.MC_26_4_1})")
+    }
+
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    if s10.len() > 0u64 {
+        if sync_verify_mcnt_or_mtag(s10, "SECT_CONTENT_DEFS") is .Err { error } {
+            return .Err(move error)
+        }
+    }
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    if s11.len() > 0u64 && !datapack.verify_mrcp2(s11) {
+        return .Err("SECT_RECIPE_GRAPH failed MRC2 validation")
+    }
+    let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+    if s12.len() > 0u64 && !datapack.verify_mmdl(s12) {
+        return .Err("SECT_MODELS_PACK failed MMDL validation")
+    }
+    let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+    if s13.len() > 0u64 && !datapack.verify_mloc2(s13) && !text.verify_mloc2(s13) && !text.verify_mloc(s13) {
+        return .Err("SECT_LOCALIZATION failed MLOC/MLC2 validation")
+    }
+
+    let clot_caps: u64 = match sync_read_and_check_clot_caps(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    if manifest.has_remote_denied_caps(clot_caps) || manifest.has_sensitive_caps(clot_caps) {
+        let bad: u64 = clot_caps & (manifest.CAP_REMOTE_DENY_MASK | manifest.CAP_SENSITIVE_MASK)
+        return .Err("data-only .clot declares forbidden capabilities ${manifest.format_caps(bad)}")
+    }
+
+    let asset_n: u64 = match sync_verify_data_vfs(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    .Ok(DataClotVerifyInfo {
+        size: raw.len()
+        blake3: move want_b3
+        mc_code: meta.mc_code
+        assets: asset_n
+        mods: pack.mod_count(raw)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded regular-file reads and strict CLI option parsing
+// ---------------------------------------------------------------------------
+
+priv fn sync_read_regular_file_bounded(path: str, max_bytes: u64, label: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = match parity_lstat_res(path) {
+        .Ok(s) => s,
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Err("${label} not found: ${path}")
+            }
+            return .Err("could not stat ${label}: ${path}")
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("refusing symlinked ${label}: ${path}")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("${label} is not a regular file: ${path}")
+    }
+    if st.len == 0u64 {
+        return .Err("${label} is empty: ${path}")
+    }
+    if st.len > max_bytes {
+        return .Err("${label} size ${st.len} exceeds limit ${max_bytes} bytes")
+    }
+    let .Some(data) = fs_read_bytes(path) else {
+        return .Err("could not read ${label}: ${path}")
+    }
+    if data.len() > max_bytes {
+        return .Err("${label} size ${data.len()} exceeds limit ${max_bytes} bytes")
+    }
+    .Ok(move data)
+}
+
+priv fn sync_take_val(args: Vec<str>, idx: u64, flag: str) -> Result<str, str> {
+    if idx + 1u64 >= args.len() || args[idx + 1u64].len() == 0u64 {
+        return .Err("missing value for ${flag}")
+    }
+    .Ok(args[idx + 1u64].clone())
+}
+
+priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
+    let opts: SyncCliOpts = SyncCliOpts {
+        instance: ""
+        home: ""
+        registry: DEFAULT_REGISTRY_URL
+        has_registry: false
+        server_manifest: ""
+        has_server_manifest: false
+        verify_data_clot: ""
+        has_verify_data_clot: false
+        blake3: ""
+        has_blake3: false
+        store_data: false
+        local_clots: Vec.new<str>()
+        strict_remote: false
+        plan_only: false
+        apply: false
+        allow_pc: false
+        offline: false
+        as_json: false
+        help: false
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            opts.help = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--plan" || a == "--dry-run" {
+            opts.plan_only = true
+        } else if a == "--apply" || a == "--yes" {
+            opts.apply = true
+        } else if a == "--allow-pc-access" {
+            opts.allow_pc = true
+        } else if a == "--strict-remote" {
+            opts.strict_remote = true
+        } else if a == "--store" {
+            opts.store_data = true
+        } else if a == "--offline" {
+            opts.offline = true
+        } else if a == "--instance" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.instance = move value, .Err { error } => return .Err(move error) }
+            i += 1u64
+        } else if a == "--home" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.home = move value, .Err { error } => return .Err(move error) }
+            i += 1u64
+        } else if a == "--registry" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.registry = move value, .Err { error } => return .Err(move error) }
+            opts.has_registry = true
+            i += 1u64
+        } else if a == "--server-manifest" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.server_manifest = move value, .Err { error } => return .Err(move error) }
+            opts.has_server_manifest = true
+            i += 1u64
+        } else if a == "--verify-data-clot" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.verify_data_clot = move value, .Err { error } => return .Err(move error) }
+            opts.has_verify_data_clot = true
+            i += 1u64
+        } else if a == "--blake3" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.blake3 = move value, .Err { error } => return .Err(move error) }
+            opts.has_blake3 = true
+            i += 1u64
+        } else if a == "--local-clot" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.local_clots.push(move value), .Err { error } => return .Err(move error) }
+            i += 1u64
+        } else if !a.starts_with("-") {
+            return .Err("unexpected positional argument '${a}'")
+        } else {
+            return .Err("unknown flag '${a}'")
+        }
+        i += 1u64
+    }
+    if opts.help {
+        return .Ok(move opts)
+    }
+    if opts.has_server_manifest && opts.has_verify_data_clot {
+        return .Err("cannot combine --server-manifest with --verify-data-clot")
+    }
+    if opts.plan_only && opts.apply {
+        return .Err("cannot combine --plan with --apply")
+    }
+    if (opts.strict_remote || opts.has_server_manifest) && opts.allow_pc {
+        return .Err("--allow-pc-access is forbidden with --strict-remote and --server-manifest")
+    }
+    if opts.has_verify_data_clot {
+        if !opts.has_blake3 {
+            return .Err("--verify-data-clot requires --blake3 <64-hex>")
+        }
+        if opts.allow_pc {
+            return .Err("--allow-pc-access is forbidden with --verify-data-clot")
+        }
+    } else {
+        if opts.has_blake3 {
+            return .Err("--blake3 requires --verify-data-clot")
+        }
+        if opts.store_data {
+            return .Err("--store requires --verify-data-clot")
+        }
+    }
+    if !opts.has_server_manifest && !opts.local_clots.is_empty() {
+        return .Err("--local-clot requires --server-manifest")
+    }
+    .Ok(move opts)
+}
+
+priv fn sync_resolve_home(home_override: str) -> Result<str, str> needs { std.sys.Env } {
+    if home_override.len() > 0u64 {
+        return .Ok(home_override.clone())
+    }
+    resolve_marrow_home()
+}
+
+priv fn sync_is_safe_local_layer_rel(url: str) -> bool {
+    if url.len() == 0u64 || url.ends_with("/") || url.contains(":") || url.contains("\\") || sync_has_control_char(url) {
+        return false
+    }
+    zip.is_safe_rel_path(url)
+}
+
+priv fn sync_validate_strict_registry_arg(registry: str) -> Result<bool, str> {
+    if registry.len() == 0u64 || sync_has_control_char(registry) {
+        return .Err("invalid --registry value")
+    }
+    if reg_is_local_registry(registry) {
+        if sync_has_url_scheme(registry) {
+            return .Err("refusing unsupported registry URL scheme '${registry}'")
+        }
+        return .Ok(true)
+    }
+    if !registry.starts_with("https://") {
+        return .Err("refusing non-HTTPS registry URL '${registry}' under --strict-remote")
+    }
+    if !is_allowed_registry_url(registry) {
+        return .Err("refusing non-allowlisted registry URL '${registry}' under --strict-remote")
+    }
+    .Ok(false)
+}
+
+priv fn sync_validate_strict_clot_urls(layer: RegLayer, local_mode: bool) -> Result<(), str> {
+    if layer.urls.is_empty() {
+        return .Err("layer ${layer.kind} has no download URLs")
+    }
+    let i: u64 = 0u64
+    while i < layer.urls.len() {
+        let u: str = layer.urls[i].clone()
+        if local_mode && !u.starts_with("https://") && !u.starts_with("http://") && !sync_has_url_scheme(u) {
+            if !sync_is_safe_local_layer_rel(u) {
+                return .Err("refusing unsafe local .clot layer path '${u}'")
+            }
+        } else if !is_trusted_clot_url(u) {
+            return .Err("refusing untrusted .clot download URL '${u}' (must start with ${TRUSTED_CLOT_URL_PREFIX})")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// NDJSON / text emitters
+// ---------------------------------------------------------------------------
+
+priv fn sync_push_caps_json_array(mut b: std.bytes.Bytes, mask: u64) {
+    b.push_byte('[')
+    let first: bool = true
+    let bit: u32 = 0u32
+    while bit < 32u32 {
+        if (mask & (1u64 << bit)) != 0u64 {
+            let label: str = manifest.cap_name(bit)
+            if label.len() > 0u64 {
+                if !first {
+                    b.push_byte(',')
+                }
+                json_push_str(mut b, label)
+                first = false
+            }
+        }
+        bit += 1u32
+    }
+    b.push_byte(']')
+}
+
+priv fn sync_emit_progress(as_json: bool, id: str, phase: str, done_bytes: u64, total_bytes: u64) needs { std.sys.Stdio } {
+    if !as_json {
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"progress\",\"id\":")
+    json_push_str(mut b, id)
+    b.push_str(",\"phase\":")
+    json_push_str(mut b, phase)
+    b.push_str(",\"done_bytes\":")
+    b.push_u64(done_bytes)
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(total_bytes)
+    b.push_byte('}')
+    out_line(bytes_to_str_lossy(b))
+}
+
+priv fn sync_emit_manifest_result(
+    as_json: bool,
+    ok: bool,
+    mode: str,
+    server_name: str,
+    pack_id: str,
+    pack_version: str,
+    total_download_bytes: u64,
+    total_size_bytes: u64,
+    total_data_bytes: u64,
+    mods: [SyncModReport],
+    errors: [str],
+) needs { std.sys.Stdio } {
+    if !as_json {
+        if ok {
+            out_line("sync (${mode}): ok, ${mods.len()} mod(s), ${total_download_bytes} B to download (${total_size_bytes} B total)")
+            let i: u64 = 0u64
+            while i < mods.len() {
+                let state: str = if mods[i].cached { "cached" } else { "pending" }
+                out_line("  ${mods[i].id}@${mods[i].version} [${mods[i].kind}, ${state}] ${mods[i].size} B")
+                i += 1u64
+            }
+        } else {
+            let ei: u64 = 0u64
+            while ei < errors.len() {
+                err_line("error: ${errors[ei]}")
+                ei += 1u64
+            }
+        }
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"result\",\"ok\":")
+    b.push_str(if ok { "true" } else { "false" })
+    b.push_str(",\"mode\":")
+    json_push_str(mut b, mode)
+    b.push_str(",\"server_name\":")
+    json_push_str(mut b, server_name)
+    b.push_str(",\"pack_id\":")
+    json_push_str(mut b, pack_id)
+    b.push_str(",\"pack_version\":")
+    json_push_str(mut b, pack_version)
+    b.push_str(",\"total_download_bytes\":")
+    b.push_u64(total_download_bytes)
+    b.push_str(",\"total_size_bytes\":")
+    b.push_u64(total_size_bytes)
+    b.push_str(",\"total_data_bytes\":")
+    b.push_u64(total_data_bytes)
+    b.push_str(",\"mods\":[")
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        let sens_mask: u64 = mods[i].caps_mask & manifest.CAP_SENSITIVE_MASK
+        b.push_str("{\"id\":")
+        json_push_str(mut b, mods[i].id)
+        b.push_str(",\"version\":")
+        json_push_str(mut b, mods[i].version)
+        b.push_str(",\"name\":")
+        json_push_str(mut b, mods[i].name)
+        b.push_str(",\"kind\":")
+        json_push_str(mut b, mods[i].kind)
+        b.push_str(",\"cached\":")
+        b.push_str(if mods[i].cached { "true" } else { "false" })
+        b.push_str(",\"size\":")
+        b.push_u64(mods[i].size)
+        b.push_str(",\"download_bytes\":")
+        b.push_u64(mods[i].download_bytes)
+        b.push_str(",\"blake3\":")
+        json_push_str(mut b, mods[i].blake3)
+        b.push_str(",\"clot_path\":")
+        json_push_str(mut b, mods[i].clot_path)
+        b.push_str(",\"store_path\":")
+        json_push_str(mut b, mods[i].clot_path)
+        b.push_str(",\"caps\":")
+        sync_push_caps_json_array(mut b, mods[i].caps_mask)
+        b.push_str(",\"caps_mask_hex\":")
+        json_push_str(mut b, sync_format_hex_u64(mods[i].caps_mask))
+        b.push_str(",\"sensitive_caps\":")
+        sync_push_caps_json_array(mut b, sens_mask)
+        b.push_str(",\"allowed_svc_mask\":")
+        b.push_u64(mods[i].allowed_svc_mask)
+        b.push_str(",\"allowed_svc_mask_hex\":")
+        json_push_str(mut b, sync_format_hex_u64(mods[i].allowed_svc_mask))
+        b.push_str(",\"sensitive_svc_mask_hex\":")
+        json_push_str(mut b, sync_format_hex_u64(mods[i].sensitive_svc_mask))
+        b.push_str(",\"required_pack_hash\":")
+        json_push_str(mut b, mods[i].required_pack_hash)
+        b.push_str(",\"local_match\":")
+        b.push_str(if mods[i].local_match { "true" } else { "false" })
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_str("],\"errors\":[")
+    let ei: u64 = 0u64
+    while ei < errors.len() {
+        if ei > 0u64 {
+            b.push_byte(',')
+        }
+        json_push_str(mut b, errors[ei])
+        ei += 1u64
+    }
+    b.push_str("]}")
+    out_line(bytes_to_str_lossy(b))
+}
+
+priv fn sync_emit_manifest_err(as_json: bool, mode: str, msg: str) needs { std.sys.Stdio } {
+    let empty_mods: Vec<SyncModReport> = Vec.new<SyncModReport>()
+    let errs: Vec<str> = [msg.clone()]
+    sync_emit_manifest_result(as_json, false, mode, "", "", "", 0u64, 0u64, 0u64, empty_mods.view_of(), errs.view_of())
+}
+
+priv fn sync_emit_data_clot_result(
+    as_json: bool,
+    ok: bool,
+    blake3: str,
+    size: u64,
+    mc_code: u32,
+    assets: u64,
+    stored: bool,
+    clot_path: str,
+    store_path: str,
+    err_msg: str,
+) needs { std.sys.Stdio } {
+    if !as_json {
+        if ok {
+            let suffix: str = if stored { " (stored at ${store_path})" } else { "" }
+            out_line("verify-data-clot: ok, ${size} B, blake3=${blake3}, mc=${mc_code}, assets=${assets}${suffix}")
+        } else {
+            err_line("error: ${err_msg}")
+        }
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"result\",\"ok\":")
+    b.push_str(if ok { "true" } else { "false" })
+    b.push_str(",\"mode\":\"verify_data_clot\",\"blake3\":")
+    json_push_str(mut b, blake3)
+    b.push_str(",\"size\":")
+    b.push_u64(size)
+    b.push_str(",\"mc_code\":")
+    b.push_u64(mc_code.to_u64())
+    b.push_str(",\"assets\":")
+    b.push_u64(assets)
+    b.push_str(",\"stored\":")
+    b.push_str(if stored { "true" } else { "false" })
+    b.push_str(",\"clot_path\":")
+    json_push_str(mut b, clot_path)
+    b.push_str(",\"store_path\":")
+    json_push_str(mut b, store_path)
+    b.push_str(",\"errors\":[")
+    if !ok && err_msg.len() > 0u64 {
+        json_push_str(mut b, err_msg)
+    }
+    b.push_str("]}")
+    out_line(bytes_to_str_lossy(b))
+}
+
+// ---------------------------------------------------------------------------
+// Local `.clot` matching for `unlisted_binary` entries
+// ---------------------------------------------------------------------------
+
+priv fn sync_try_inspect_local_clot(path: str) -> Option<LocalClotCandidate> needs { std.sys.Fs } {
+    let raw: Vec<u8> = match sync_read_regular_file_bounded(path, wire.MPS1_MAX_LAYER_BYTES, "local .clot") {
+        .Ok { value } => move value,
+        .Err { .. } => return .None,
+    }
+    let view: [u8] = raw.view_of()
+    if sync_verify_clot_envelope(view) is .Err { .. } {
+        return .None
+    }
+    if sync_verify_no_class_patches(view) is .Err { .. } {
+        return .None
+    }
+    let s5: [u8] = pack.section_slice(view, pack.SECT_BIN_TABLES)
+    let subs: Vec<BinSubtableInfo> = match parse_bin_subtables_strict(s5) {
+        .Ok { value } => move value,
+        .Err { .. } => return .None,
+    }
+    let mmet_sub: Option<BinSubtableInfo> = .None
+    let has_bmod: bool = false
+    let si: u64 = 0u64
+    while si < subs.len() {
+        if subs[si].fourcc == wire.FOURCC_MMET {
+            mmet_sub = .Some(subs[si])
+        } else if is_bmod_fourcc(subs[si].fourcc) {
+            has_bmod = true
+        }
+        si += 1u64
+    }
+    let .Some(ms) = mmet_sub else { return .None }
+    let meta: ClotMmetInfo = match decode_mmet_strict(s5[ms.offset..(ms.offset + ms.bytes)]) {
+        .Ok { value } => move value,
+        .Err { .. } => return .None,
+    }
+    if meta.mc_code != wire.MC_26_4_1 {
+        return .None
+    }
+    if has_bmod && (meta.bmod_abi != abi_vtable.ABI_VTABLE_VERSION || !marrow.is_compatible_sdk_schema_hash(meta.sdk_schema_hash)) {
+        return .None
+    }
+    let caps_mask: u64 = match sync_read_and_check_clot_caps(view) {
+        .Ok { value } => value,
+        .Err { .. } => return .None,
+    }
+    if manifest.has_remote_denied_caps(caps_mask) {
+        return .None
+    }
+    let mc: u32 = pack.mod_count(view)
+    let ids: Vec<str> = Vec.with_capacity<str>(mc.to_u64())
+    let vers: Vec<str> = Vec.with_capacity<str>(mc.to_u64())
+    let mi: u32 = 0u32
+    while mi < mc {
+        let id_s: str = try { std.text.from_utf8_slice(pack.mod_id_slice(view, mi))? } catch { std.Malformed { .. } => return .None }
+        let ver_s: str = try { std.text.from_utf8_slice(pack.mod_ver_slice(view, mi))? } catch { std.Malformed { .. } => return .None }
+        ids.push(move id_s)
+        vers.push(move ver_s)
+        mi += 1u32
+    }
+    let b3: str = fmt_hex_bytes(std.hash.blake3(view))
+    .Some(LocalClotCandidate {
+        path: prism_fwd_slashes(prism_to_abs_path(path))
+        size: raw.len()
+        blake3: move b3
+        required_pack_hash: meta.required_pack_hash
+        caps_mask
+        mod_ids: move ids
+        mod_vers: move vers
+    })
+}
+
+priv fn sync_collect_local_clot_paths(instance: str, explicit: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < explicit.len() && out.len() < SYNC_MAX_LOCAL_CLOT_SCAN {
+        out.push(explicit[ei].clone())
+        ei += 1u64
+    }
+    if instance.len() == 0u64 {
+        return out
+    }
+    let dirs: Vec<str> = [
+        pjoin_os(instance, "mods"),
+        pjoin_os(pjoin_os(instance, "marrow"), "mods"),
+        pjoin_os(pjoin_os(pjoin_os(instance, "minecraft"), "marrow"), "mods"),
+        pjoin_os(pjoin_os(pjoin_os(instance, ".minecraft"), "marrow"), "mods"),
+    ]
+    let di: u64 = 0u64
+    while di < dirs.len() && out.len() < SYNC_MAX_LOCAL_CLOT_SCAN {
+        let d: str = dirs[di].clone()
+        if fs_is_dir(d) {
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(d)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+            let j: u64 = 0u64
+            while j < entries.len() && out.len() < SYNC_MAX_LOCAL_CLOT_SCAN {
+                let nm: str = entries[j].name.clone()
+                if nm.ends_with(".clot") {
+                    out.push(pjoin_os(d, nm))
+                }
+                j += 1u64
+            }
+        }
+        di += 1u64
+    }
+    let singles: Vec<str> = [
+        pjoin_os(pjoin_os(instance, "marrow"), "pack.clot"),
+        pjoin_os(pjoin_os(pjoin_os(instance, "minecraft"), "marrow"), "pack.clot"),
+        pjoin_os(pjoin_os(pjoin_os(instance, ".minecraft"), "marrow"), "pack.clot"),
+    ]
+    let si: u64 = 0u64
+    while si < singles.len() && out.len() < SYNC_MAX_LOCAL_CLOT_SCAN {
+        if fs_exists(singles[si]) && !fs_is_dir(singles[si]) {
+            out.push(singles[si].clone())
+        }
+        si += 1u64
+    }
+    out
+}
+
+priv fn sync_find_local_unlisted_match(
+    cands: [LocalClotCandidate],
+    id: str,
+    version: str,
+    want_req_hash: u64,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if cands[i].required_pack_hash == want_req_hash {
+            let j: u64 = 0u64
+            while j < cands[i].mod_ids.len() {
+                if cands[i].mod_ids[j] == id && cands[i].mod_vers[j] == version {
+                    return .Some(i)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Strict download + pre-promotion `.clot` verification
+// ---------------------------------------------------------------------------
+
+priv fn sync_fetch_and_verify_remote_clot(
+    home: str,
+    registry: str,
+    local_mode: bool,
+    layer: RegLayer,
+    declared_caps_mask: u64,
+    offline: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let dst: str = match layer_store_path(home, layer.blake3) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    match reg_verify_cached_layer_strict(home, layer) {
+        .Err { error } => return .Err(move error),
+        .Ok { value } => {
+            if value is .Some(cached_bytes) {
+                if verify_remote_clot_bytes(cached_bytes.view_of(), declared_caps_mask) is .Err { error } {
+                    return .Err("cached .clot ${layer.blake3} failed strict-remote policy: ${error}")
+                }
+                return .Ok(true)
+            }
+        },
+    }
+    if offline {
+        return .Err("offline: missing layer ${layer.blake3}")
+    }
+    if sync_validate_strict_clot_urls(layer, local_mode) is .Err { error } {
+        return .Err(move error)
+    }
+    let prefix: str = layer.blake3[0u64..2u64].clone()
+    let dst_dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "layers"), prefix)
+    let tmp_dir: str = pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "tmp")
+    if !fs_mkdir_all(dst_dir) || !fs_mkdir_all(tmp_dir) {
+        return .Err("could not create shared store directories under '${home}'")
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let part: str = pjoin_os(tmp_dir, "${layer.blake3}-${pid}.part")
+    fs_remove_quiet(part)
+    let last_err: str = "no usable mirror URL"
+
+    let i: u64 = 0u64
+    while i < layer.urls.len() {
+        let url: str = layer.urls[i].clone()
+        if local_mode && !url.starts_with("https://") && !url.starts_with("http://") {
+            let src_path: str = pjoin_os(registry, url)
+            match sync_read_regular_file_bounded(src_path, layer.size, "local .clot layer") {
+                .Err { error } => {
+                    last_err = move error
+                },
+                .Ok { value } => {
+                    if verify_layer_bytes(layer, value.view_of()) is .Err { error } {
+                        last_err = move error
+                    } else if verify_remote_clot_bytes(value.view_of(), declared_caps_mask) is .Err { error } {
+                        // Content-addressed hash already matched, so a policy failure is fatal.
+                        return .Err(move error)
+                    } else {
+                        if !fs_write_bytes(part, value.view_of()) || !reg_rename_replace(part, dst) {
+                            fs_remove_quiet(part)
+                            return .Err("failed to write verified layer into '${dst}'")
+                        }
+                        return .Ok(false)
+                    }
+                },
+            }
+            i += 1u64
+            continue
+        }
+
+        if !is_trusted_clot_url(url) {
+            return .Err("refusing untrusted .clot download URL '${url}' (must start with ${TRUSTED_CLOT_URL_PREFIX})")
+        }
+        let args: Vec<str> = [
+            "-sS",
+            "--fail",
+            "--globoff",
+            "-L",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "5",
+            "--connect-timeout", "10",
+            "--max-time", "300",
+            "--max-filesize", "${layer.size}",
+            "-o", part.clone(),
+            "--",
+            url.clone(),
+        ]
+        let res: CmdResult = run_cmd_capture(curl_bin(), args, ".")
+        if res.code != 0u8 {
+            last_err = "download failed for '${url}' (exit=${res.code})"
+            fs_remove_quiet(part)
+            i += 1u64
+            continue
+        }
+        match sync_read_regular_file_bounded(part, layer.size, "downloaded .clot layer") {
+            .Err { error } => {
+                last_err = "${error} (from ${url})"
+                fs_remove_quiet(part)
+            },
+            .Ok { value } => {
+                if verify_layer_bytes(layer, value.view_of()) is .Err { error } {
+                    last_err = "${error} (from ${url})"
+                    fs_remove_quiet(part)
+                } else if verify_remote_clot_bytes(value.view_of(), declared_caps_mask) is .Err { error } {
+                    fs_remove_quiet(part)
+                    return .Err(move error)
+                } else {
+                    if !reg_rename_replace(part, dst) {
+                        fs_remove_quiet(part)
+                        return .Err("failed to move verified layer into '${dst}'")
+                    }
+                    return .Ok(false)
+                }
+            },
+        }
+        i += 1u64
+    }
+    .Err(last_err)
+}
+
+priv fn sync_lookup_target_blake3(targets: [ServerTargetDigest], host_target: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].target == host_target {
+            return .Some(targets[i].blake3.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------
+
+priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mode: str = if opts.apply { "apply" } else { "plan" }
+    let local_mode: bool = match sync_validate_strict_registry_arg(opts.registry) {
+        .Ok { value } => value,
+        .Err { error } => {
+            sync_emit_manifest_err(opts.as_json, mode, error)
+            return 1u8
+        },
+    }
+    let home: str = match sync_resolve_home(opts.home) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_manifest_err(opts.as_json, mode, error)
+            return 1u8
+        },
+    }
+    let man_raw: Vec<u8> = match sync_read_regular_file_bounded(
+        opts.server_manifest,
+        wire.MPS1_MAX_MANIFEST_JSON_BYTES,
+        "server manifest",
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_manifest_err(opts.as_json, mode, error)
+            return 1u8
+        },
+    }
+    let man: ServerManifest = match parse_server_manifest_json(man_raw.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_manifest_err(opts.as_json, mode, error)
+            return 1u8
+        },
+    }
+
+    let os: launcher.OsKind = host_os()
+    let cpu: HostCpu = host_cpu()
+    let host_kind: Option<str> = host_clot_layer_kind_for(os, cpu)
+    let host_target: str = match host_sync_target_for(os, cpu) {
+        .Some(t) => move t,
+        .None => "",
+    }
+
+    // Lazily inspect local `.clot`s only when an `unlisted_binary` entry is present.
+    let has_unlisted: bool = false
+    let ui: u64 = 0u64
+    while ui < man.entries.len() {
+        if man.entries[ui].kind is .UnlistedBinary {
+            has_unlisted = true
+            break
+        }
+        ui += 1u64
+    }
+    let local_cands: Vec<LocalClotCandidate> = Vec.new<LocalClotCandidate>()
+    if has_unlisted {
+        let lpaths: Vec<str> = sync_collect_local_clot_paths(opts.instance, opts.local_clots.view_of())
+        let li: u64 = 0u64
+        while li < lpaths.len() {
+            if sync_try_inspect_local_clot(lpaths[li]) is .Some(cand) {
+                local_cands.push(move cand)
+            }
+            li += 1u64
+        }
+    }
+
+    let reports: Vec<SyncModReport> = Vec.with_capacity<SyncModReport>(man.entries.len())
+    let errors: Vec<str> = Vec.new<str>()
+    let seen_dl_b3: Vec<str> = Vec.new<str>()
+    let seen_reg_b3: Vec<str> = Vec.new<str>()
+    let total_download_bytes: u64 = 0u64
+    let total_reg_download_bytes: u64 = 0u64
+    let total_reg_size_bytes: u64 = 0u64
+    let total_size_bytes: u64 = 0u64
+    let total_data_bytes: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < man.entries.len() {
+        let kind: ServerManifestEntryKind = man.entries[i].kind
+        let id: str = man.entries[i].id.clone()
+        let ver: str = man.entries[i].version.clone()
+        match kind {
+            .Registry => {
+                let raw_mod: Vec<u8> = match fetch_registry_json(home, opts.registry, "mods", id, opts.offline) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                let m: RegMod = match parse_registry_mod_json(raw_mod.view_of()) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                if m.id != id {
+                    errors.push("${id}@${ver}: registry mod 'mods/${id}.json' declares mismatched id '${m.id}'")
+                    i += 1u64
+                    continue
+                }
+                let v: RegModVersion = match pick_mod_version(m, ver) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                if v.yanked {
+                    errors.push("${id}@${ver}: rejected because version is yanked (forbidden under --strict-remote)")
+                    i += 1u64
+                    continue
+                }
+                if v.mc != PLAY_SUPPORTED_MC {
+                    errors.push("${id}@${ver}: targets Minecraft '${v.mc}' (expected '${PLAY_SUPPORTED_MC}')")
+                    i += 1u64
+                    continue
+                }
+                if m.needs_pc_access || v.needs_pc_access {
+                    errors.push("${id}@${ver}: rejected because needs_pc_access is true (forbidden under --strict-remote)")
+                    i += 1u64
+                    continue
+                }
+                let mod_caps_mask: u64 = match parse_registry_caps_strict(m.caps.view_of()) {
+                    .Ok { value } => value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: invalid mod-level caps: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                let ver_caps_mask: u64 = match parse_registry_caps_strict(v.caps.view_of()) {
+                    .Ok { value } => value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: invalid version caps: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                if manifest.has_remote_denied_caps(mod_caps_mask) {
+                    let bad: u64 = mod_caps_mask & manifest.CAP_REMOTE_DENY_MASK
+                    errors.push("${id}@${ver}: rejected due to remote-denied mod capabilities ${manifest.format_caps(bad)}")
+                    i += 1u64
+                    continue
+                }
+                let caps_mask: u64 = if v.caps_declared { ver_caps_mask } else { mod_caps_mask }
+                if manifest.has_remote_denied_caps(caps_mask) {
+                    let bad: u64 = caps_mask & manifest.CAP_REMOTE_DENY_MASK
+                    errors.push("${id}@${ver}: rejected due to remote-denied capabilities ${manifest.format_caps(bad)}")
+                    i += 1u64
+                    continue
+                }
+                let selected: Vec<RegLayer> = match select_play_layers_for_host(
+                    m.id,
+                    v.version,
+                    v.layers.view_of(),
+                    v.sdk_schema_hash,
+                    host_kind,
+                    marrow.SDK_SCHEMA_HASH,
+                ) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        errors.push(move error)
+                        i += 1u64
+                        continue
+                    },
+                }
+                let clot_opt: Option<RegLayer> = .None
+                let si: u64 = 0u64
+                while si < selected.len() {
+                    if is_clot_layer_kind(selected[si].kind) {
+                        clot_opt = .Some(clone_reg_layer(selected[si]))
+                        break
+                    }
+                    si += 1u64
+                }
+                let .Some(layer) = clot_opt else {
+                    errors.push("${id}@${ver}: no compatible prebuilt .clot layer selected")
+                    i += 1u64
+                    continue
+                }
+                if layer.bmod_abi != 0u32 && layer.bmod_abi != abi_vtable.ABI_VTABLE_VERSION {
+                    errors.push("${id}@${ver}: incompatible bmod_abi ${layer.bmod_abi} (expected ${abi_vtable.ABI_VTABLE_VERSION})")
+                    i += 1u64
+                    continue
+                }
+                let sdk_ok: bool = match parse_sdk_schema_hash(layer.sdk_schema_hash) {
+                    .Some(h) => marrow.is_compatible_sdk_schema_hash(h),
+                    .None => false,
+                }
+                if !sdk_ok {
+                    errors.push("${id}@${ver}: incompatible sdk_schema_hash '${layer.sdk_schema_hash}'")
+                    i += 1u64
+                    continue
+                }
+                if layer.size == 0u64 || layer.size > wire.MPS1_MAX_LAYER_BYTES {
+                    errors.push("${id}@${ver}: layer size ${layer.size} exceeds max ${wire.MPS1_MAX_LAYER_BYTES} bytes")
+                    i += 1u64
+                    continue
+                }
+                if sync_validate_strict_clot_urls(layer, local_mode) is .Err { error } {
+                    errors.push("${id}@${ver}: ${error}")
+                    i += 1u64
+                    continue
+                }
+                if host_target.len() > 0u64 {
+                    if sync_lookup_target_blake3(man.entries[i].target_blake3.view_of(), host_target) is .Some(exp_b3) {
+                        if exp_b3 != layer.blake3 {
+                            errors.push("${id}@${ver}: target_blake3 mismatch for ${host_target} (manifest=${exp_b3}, registry=${layer.blake3})")
+                            i += 1u64
+                            continue
+                        }
+                    }
+                }
+                let store_path: str = match layer_store_path(home, layer.blake3) {
+                    .Ok { value } => prism_fwd_slashes(prism_to_abs_path(value)),
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                let cached: bool = false
+                match reg_verify_cached_layer_strict(home, layer) {
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                    .Ok { value } => {
+                        if value is .Some(cached_bytes) {
+                            if verify_remote_clot_bytes(cached_bytes.view_of(), caps_mask) is .Err { error } {
+                                errors.push("${id}@${ver}: cached .clot failed strict-remote verification: ${error}")
+                                i += 1u64
+                                continue
+                            }
+                            cached = true
+                        }
+                    },
+                }
+                if !sync_vec_has_str(seen_reg_b3.view_of(), layer.blake3) {
+                    if layer.size > wire.MPS1_MAX_DOWNLOAD_TOTAL_BYTES - total_reg_size_bytes {
+                        errors.push("${id}@${ver}: total registry pack size exceeds ${wire.MPS1_MAX_DOWNLOAD_TOTAL_BYTES} bytes")
+                        i += 1u64
+                        continue
+                    }
+                    total_reg_size_bytes += layer.size
+                    seen_reg_b3.push(layer.blake3.clone())
+                }
+                let dl_bytes: u64 = if cached { 0u64 } else { layer.size }
+                if !cached && !sync_vec_has_str(seen_dl_b3.view_of(), layer.blake3) {
+                    if layer.size > wire.MPS1_MAX_DOWNLOAD_TOTAL_BYTES - total_reg_download_bytes {
+                        errors.push("${id}@${ver}: total registry download exceeds ${wire.MPS1_MAX_DOWNLOAD_TOTAL_BYTES} bytes")
+                        i += 1u64
+                        continue
+                    }
+                    total_reg_download_bytes += layer.size
+                    total_download_bytes += layer.size
+                    seen_dl_b3.push(layer.blake3.clone())
+                }
+                total_size_bytes += layer.size
+                let allowed_svc: u64 = remote_mod_allowed_svc_mask(caps_mask)
+                let sens_svc: u64 = remote_mod_sensitive_svc_mask(caps_mask)
+                let b3_copy: str = layer.blake3.clone()
+                let sz_copy: u64 = layer.size
+                let pending: Option<RegLayer> = if cached { .None } else { .Some(move layer) }
+                reports.push(SyncModReport {
+                    id: move id
+                    version: move ver
+                    name: m.name.clone()
+                    kind: "registry"
+                    cached
+                    size: sz_copy
+                    download_bytes: dl_bytes
+                    blake3: move b3_copy
+                    clot_path: move store_path
+                    caps_mask
+                    allowed_svc_mask: allowed_svc
+                    sensitive_svc_mask: sens_svc
+                    required_pack_hash: ""
+                    local_match: false
+                    pending_layer: move pending
+                })
+            },
+            .DataOnly => {
+                let b3: str = man.entries[i].blake3.clone()
+                let sz: u64 = man.entries[i].size
+                let dst: str = match data_clot_store_path(home, b3) {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        errors.push("${id}@${ver}: ${error}")
+                        i += 1u64
+                        continue
+                    },
+                }
+                let cached: bool = false
+                match parity_lstat_res(dst) {
+                    .Err(ek) => {
+                        if ek != std.sys.IoKind.NotFound {
+                            errors.push("${id}@${ver}: could not inspect cached data-only .clot '${dst}'")
+                            i += 1u64
+                            continue
+                        }
+                    },
+                    .Ok(st) => {
+                        if st.kind != std.sys.FileKind.File || st.len != sz {
+                            errors.push("${id}@${ver}: cached data-only .clot ${b3} is corrupt or tampered")
+                            i += 1u64
+                            continue
+                        }
+                        match sync_read_regular_file_bounded(dst, sz, "cached data-only .clot") {
+                            .Err { error } => {
+                                errors.push("${id}@${ver}: ${error}")
+                                i += 1u64
+                                continue
+                            },
+                            .Ok { value } => {
+                                if value.len() != sz {
+                                    errors.push("${id}@${ver}: cached data-only .clot ${b3} size mismatch")
+                                    i += 1u64
+                                    continue
+                                }
+                                if verify_data_clot_bytes(value.view_of(), b3) is .Err { error } {
+                                    errors.push("${id}@${ver}: cached data-only .clot ${b3} is corrupt or tampered: ${error}")
+                                    i += 1u64
+                                    continue
+                                }
+                                cached = true
+                            },
+                        }
+                    },
+                }
+                let dl_bytes: u64 = if cached { 0u64 } else { sz }
+                if !cached && !sync_vec_has_str(seen_dl_b3.view_of(), b3) {
+                    total_download_bytes += sz
+                    seen_dl_b3.push(b3.clone())
+                }
+                total_data_bytes += sz
+                total_size_bytes += sz
+                let abs_dst: str = prism_fwd_slashes(prism_to_abs_path(dst))
+                let nm: str = id.clone()
+                reports.push(SyncModReport {
+                    id: move id
+                    version: move ver
+                    name: move nm
+                    kind: "data_only"
+                    cached
+                    size: sz
+                    download_bytes: dl_bytes
+                    blake3: move b3
+                    clot_path: move abs_dst
+                    caps_mask: 0u64
+                    allowed_svc_mask: 0u64
+                    sensitive_svc_mask: 0u64
+                    required_pack_hash: ""
+                    local_match: false
+                    pending_layer: .None
+                })
+            },
+            .UnlistedBinary => {
+                let rh_hex: str = man.entries[i].required_pack_hash.clone()
+                let .Some(rh_val) = sync_parse_hex_u64_16(rh_hex) else {
+                    errors.push("${id}@${ver}: invalid required_pack_hash '${rh_hex}'")
+                    i += 1u64
+                    continue
+                }
+                match sync_find_local_unlisted_match(local_cands.view_of(), id, ver, rh_val) {
+                    .Some(ci) => {
+                        let cm: u64 = local_cands[ci].caps_mask
+                        let sz: u64 = local_cands[ci].size
+                        total_size_bytes += sz
+                        let nm: str = id.clone()
+                        reports.push(SyncModReport {
+                            id: move id
+                            version: move ver
+                            name: move nm
+                            kind: "unlisted_binary"
+                            cached: true
+                            size: sz
+                            download_bytes: 0u64
+                            blake3: local_cands[ci].blake3.clone()
+                            clot_path: local_cands[ci].path.clone()
+                            caps_mask: cm
+                            allowed_svc_mask: remote_mod_allowed_svc_mask(cm)
+                            sensitive_svc_mask: remote_mod_sensitive_svc_mask(cm)
+                            required_pack_hash: move rh_hex
+                            local_match: true
+                            pending_layer: .None
+                        })
+                    },
+                    .None => {
+                        errors.push("${id}@${ver}: unlisted_binary (required_pack_hash=${rh_hex}) is not installed locally and cannot be downloaded from an unattested server")
+                        let nm: str = id.clone()
+                        reports.push(SyncModReport {
+                            id: move id
+                            version: move ver
+                            name: move nm
+                            kind: "unlisted_binary"
+                            cached: false
+                            size: 0u64
+                            download_bytes: 0u64
+                            blake3: ""
+                            clot_path: ""
+                            caps_mask: 0u64
+                            allowed_svc_mask: 0u64
+                            sensitive_svc_mask: 0u64
+                            required_pack_hash: move rh_hex
+                            local_match: false
+                            pending_layer: .None
+                        })
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    // Fail closed before downloading any `.clot` if any entry failed validation.
+    if !errors.is_empty() || !opts.apply {
+        let ok: bool = errors.is_empty()
+        sync_emit_manifest_result(
+            opts.as_json,
+            ok,
+            mode,
+            man.server_name,
+            man.pack_id,
+            man.pack_version,
+            total_download_bytes,
+            total_size_bytes,
+            total_data_bytes,
+            reports.view_of(),
+            errors.view_of(),
+        )
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    // `--apply`: fetch and strictly verify every missing registry `.clot` layer.
+    let ri: u64 = 0u64
+    while ri < reports.len() {
+        let rid: str = reports[ri].id.clone()
+        let rver: str = reports[ri].version.clone()
+        let rkind: str = reports[ri].kind.clone()
+        let rsize: u64 = reports[ri].size
+        let rcaps: u64 = reports[ri].caps_mask
+        if rkind == "registry" {
+            let layer_opt: Option<RegLayer> = match reports[ri].pending_layer {
+                .Some(l) => .Some(clone_reg_layer(l)),
+                .None => .None,
+            }
+            match layer_opt {
+                .None => {
+                    sync_emit_progress(opts.as_json, rid, "verify", rsize, rsize)
+                },
+                .Some(layer) => {
+                    sync_emit_progress(opts.as_json, rid, "download", 0u64, rsize)
+                    match sync_fetch_and_verify_remote_clot(home, opts.registry, local_mode, layer, rcaps, opts.offline) {
+                        .Ok { .. } => {
+                            sync_emit_progress(opts.as_json, rid, "download", rsize, rsize)
+                            sync_emit_progress(opts.as_json, rid, "verify", rsize, rsize)
+                            reports[ri].cached = true
+                            reports[ri].download_bytes = 0u64
+                            reports[ri].pending_layer = .None
+                        },
+                        .Err { error } => {
+                            errors.push("${rid}@${rver}: ${error}")
+                            break
+                        },
+                    }
+                },
+            }
+        }
+        ri += 1u64
+    }
+
+    let ok: bool = errors.is_empty()
+    sync_emit_manifest_result(
+        opts.as_json,
+        ok,
+        mode,
+        man.server_name,
+        man.pack_id,
+        man.pack_version,
+        total_download_bytes,
+        total_size_bytes,
+        total_data_bytes,
+        reports.view_of(),
+        errors.view_of(),
+    )
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_sync_verify_data_clot(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(want_b3) = sync_normalize_hex(opts.blake3, 64u64) else {
+        sync_emit_data_clot_result(opts.as_json, false, "", 0u64, 0u32, 0u64, false, "", "", "invalid --blake3 digest (expected 64 hex characters)")
+        return 2u8
+    }
+    let raw: Vec<u8> = match sync_read_regular_file_bounded(
+        opts.verify_data_clot,
+        wire.MPS1_MAX_DATA_ENTRY_BYTES,
+        "data-only .clot",
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_data_clot_result(opts.as_json, false, want_b3, 0u64, 0u32, 0u64, false, "", "", error)
+            return 1u8
+        },
+    }
+    let info: DataClotVerifyInfo = match verify_data_clot_bytes(raw.view_of(), want_b3) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_data_clot_result(opts.as_json, false, want_b3, raw.len(), 0u32, 0u64, false, "", "", error)
+            return 1u8
+        },
+    }
+    let src_abs: str = prism_fwd_slashes(prism_to_abs_path(opts.verify_data_clot))
+    let store_path: str = ""
+    let stored: bool = false
+    if opts.store_data {
+        let home: str = match sync_resolve_home(opts.home) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sync_emit_data_clot_result(opts.as_json, false, info.blake3, info.size, info.mc_code, info.assets, false, src_abs, "", error)
+                return 1u8
+            },
+        }
+        let dst: str = match data_clot_store_path(home, info.blake3) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sync_emit_data_clot_result(opts.as_json, false, info.blake3, info.size, info.mc_code, info.assets, false, src_abs, "", error)
+                return 1u8
+            },
+        }
+        let prefix: str = info.blake3[0u64..2u64].clone()
+        let dst_dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "data"), prefix)
+        let tmp_dir: str = pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "tmp")
+        if !fs_mkdir_all(dst_dir) || !fs_mkdir_all(tmp_dir) {
+            sync_emit_data_clot_result(opts.as_json, false, info.blake3, info.size, info.mc_code, info.assets, false, src_abs, "", "could not create data store directories under '${home}'")
+            return 1u8
+        }
+        let pid: u32 = std.sys.Process.pid()
+        let part: str = pjoin_os(tmp_dir, "${info.blake3}-${pid}.data.part")
+        fs_remove_quiet(part)
+        if !fs_write_bytes(part, raw.view_of()) || !reg_rename_replace(part, dst) {
+            fs_remove_quiet(part)
+            sync_emit_data_clot_result(opts.as_json, false, info.blake3, info.size, info.mc_code, info.assets, false, src_abs, "", "failed to promote verified data-only .clot into '${dst}'")
+            return 1u8
+        }
+        store_path = prism_fwd_slashes(prism_to_abs_path(dst))
+        stored = true
+    }
+    let out_clot: str = if stored { store_path.clone() } else { src_abs }
+    sync_emit_data_clot_result(opts.as_json, true, info.blake3, info.size, info.mc_code, info.assets, stored, out_clot, store_path, "")
+    0u8
+}
