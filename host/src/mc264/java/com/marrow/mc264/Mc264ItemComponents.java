@@ -873,7 +873,7 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         if (!checkContainerDepth(patch, registries.get(), HostQueryCodec.MAX_CONTAINER_DEPTH, HostQueryCodec.MAX_CONTAINER_TOTAL_ITEMS)) {
             return ComponentInternBridge.META_ID_INVALID;
         }
-        return runtime.componentBridge().internCanonical(merged);
+        return runtime.componentBridge().internCanonicalTransient(merged);
     }
 
     private long handlePlayerSlotContainerExtract(byte[] in, byte[] out) {

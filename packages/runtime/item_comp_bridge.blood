@@ -43,7 +43,7 @@ pub const HQ_COMPONENT_MERGE: u32 = 12u32
 /// Synchronous host-query opcode: atomic player-slot container/bundle extraction.
 pub const HQ_PLAYER_SLOT_CONTAINER_EXTRACT: u32 = 13u32
 
-priv const RT_COMP_DELTA_DRAIN_MAX: u32 = 1024u32
+priv const RT_COMP_DELTA_DRAIN_MAX: u32 = 16384u32
 priv const RT_COMP_DELTA_MAX_FRAME: u64 = component.DELTA_HEADER_BYTES + component.DELTA_MAX_PAYLOAD_BYTES
 
 /// Lazily boxed runtime state for `marrow.component_delta_ring` and cached `MCP1` patches.
@@ -157,7 +157,7 @@ priv fn ctl_handle_component_reset(payload: [u8]) -> i32 needs { RtC } {
     CTL_OK
 }
 
-/// Drains up to `RT_COMP_DELTA_DRAIN_MAX` `MCD1` frames from `marrow.component_delta_ring` into `st.table`.
+/// Refreshes the ring binding and drains up to `RT_COMP_DELTA_DRAIN_MAX` `MCD1` frames into `st.table`.
 priv fn ic_drain_ring_in(mut st: ItemCompBridgeState, cfg_opt: Option<str>) -> u32 needs { sys.SysC } {
     let prev_addr: u64 = st.ring_addr
     let prev_len: u64 = st.ring_len
@@ -166,6 +166,11 @@ priv fn ic_drain_ring_in(mut st: ItemCompBridgeState, cfg_opt: Option<str>) -> u
         st.table = component.ComponentInternTable.new()
         st.epoch = std.u64.saturating_add(st.epoch, 1u64)
     }
+    ic_drain_bound_ring_in(mut st)
+}
+
+/// Drains up to `RT_COMP_DELTA_DRAIN_MAX` `MCD1` definition and eviction frames from `st.ring_addr`.
+priv fn ic_drain_bound_ring_in(mut st: ItemCompBridgeState) -> u32 needs { sys.SysC } {
     let ring_addr: u64 = st.ring_addr
     let ring_len: u64 = st.ring_len
     if ring_addr == 0u64
@@ -224,6 +229,22 @@ pub fn rt_item_comp_drain_delta_ring(mut b: HostBridge) -> u32 needs { sys.SysC 
     let bx: std.Box<ItemCompBridgeState> = ic_ensure_box(mut b)
     let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
     let n: u32 = ic_drain_ring_in(mut sl[0u64], b.config.lookup(CFG_COMPONENT_DELTA_RING))
+    b.item_comp = .Some(move bx)
+    n
+}
+
+/// Drains `b.item_comp` from its cached `marrow.component_delta_ring` binding without a config-map
+/// lookup. Returns `0` without allocating when unbound or empty.
+pub fn rt_item_comp_drain_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let .Some(bx) = std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b.item_comp) else {
+        return 0u32
+    }
+    let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+    let n: u32 = if sl[0u64].ring_addr != 0u64 {
+        ic_drain_bound_ring_in(mut sl[0u64])
+    } else {
+        0u32
+    }
     b.item_comp = .Some(move bx)
     n
 }

@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.EntityExtrasCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDetailsCodec;
@@ -85,9 +86,13 @@ final class Mc264EntityExtras {
         final ItemStack mainSnap;
         final int mainCount;
         final byte[] mainSummary;
+        final int mainMetaId;
+        final long mainMetaEpoch;
         final ItemStack offSnap;
         final int offCount;
         final byte[] offSummary;
+        final int offMetaId;
+        final long offMetaEpoch;
         final long targetId;
         long seenStamp;
 
@@ -100,9 +105,13 @@ final class Mc264EntityExtras {
             ItemStack mainSnap,
             int mainCount,
             byte[] mainSummary,
+            int mainMetaId,
+            long mainMetaEpoch,
             ItemStack offSnap,
             int offCount,
             byte[] offSummary,
+            int offMetaId,
+            long offMetaEpoch,
             long targetId,
             long seenStamp
         ) {
@@ -114,9 +123,13 @@ final class Mc264EntityExtras {
             this.mainSnap = mainSnap;
             this.mainCount = mainCount;
             this.mainSummary = mainSummary;
+            this.mainMetaId = mainMetaId;
+            this.mainMetaEpoch = mainMetaEpoch;
             this.offSnap = offSnap;
             this.offCount = offCount;
             this.offSummary = offSummary;
+            this.offMetaId = offMetaId;
+            this.offMetaEpoch = offMetaEpoch;
             this.targetId = targetId;
             this.seenStamp = seenStamp;
         }
@@ -141,6 +154,8 @@ final class Mc264EntityExtras {
         private int batchRecords;
         private int batchesSent;
         private long scanStamp;
+        private final long[] epochScratch = new long[1];
+        private ComponentInternBridge lastBridge;
         private long lastComponentEpoch = -1L;
         private Language lastLanguage;
         private boolean pendingClearAll;
@@ -165,10 +180,42 @@ final class Mc264EntityExtras {
             pendingRemoves[pendingRemoveCount++] = entityId;
         }
 
+        private void releaseMeta(int metaId, long epoch) {
+            ComponentInternBridge bridge = lastBridge;
+            if (bridge != null
+                && metaId != ComponentInternBridge.META_ID_EMPTY
+                && metaId != ComponentInternBridge.META_ID_INVALID) {
+                bridge.releaseAtEpoch(metaId, epoch);
+            }
+        }
+
+        private void releaseTracked(Tracked t) {
+            if (t == null) {
+                return;
+            }
+            releaseMeta(t.mainMetaId, t.mainMetaEpoch);
+            releaseMeta(t.offMetaId, t.offMetaEpoch);
+        }
+
+        private void releaseAllTracked() {
+            if (tracked.isEmpty()) {
+                return;
+            }
+            for (Tracked t : tracked.values()) {
+                releaseTracked(t);
+            }
+            tracked.clear();
+        }
+
         private void resetBatch() {
             batchPos = EntityExtrasCodec.HEADER_BYTES;
             batchRecords = 0;
-            pendingSets.clear();
+            if (!pendingSets.isEmpty()) {
+                for (int i = 0; i < pendingSets.size(); i++) {
+                    releaseTracked(pendingSets.get(i));
+                }
+                pendingSets.clear();
+            }
             pendingRemoveCount = 0;
         }
 
@@ -194,10 +241,17 @@ final class Mc264EntityExtras {
             }
             for (int i = 0; i < pendingSets.size(); i++) {
                 Tracked t = pendingSets.get(i);
-                tracked.put(Long.valueOf(t.entityId), t);
+                Tracked old = tracked.put(Long.valueOf(t.entityId), t);
+                if (old != null) {
+                    releaseTracked(old);
+                }
             }
+            pendingSets.clear();
             for (int i = 0; i < pendingRemoveCount; i++) {
-                tracked.remove(Long.valueOf(pendingRemoves[i]));
+                Tracked old = tracked.remove(Long.valueOf(pendingRemoves[i]));
+                if (old != null) {
+                    releaseTracked(old);
+                }
             }
             resetBatch();
             return true;
@@ -215,10 +269,16 @@ final class Mc264EntityExtras {
         }
 
         private void checkEpochAndLanguage(HostCoreRuntime runtime) {
+            ComponentInternBridge bridge = runtime.componentBridge();
+            if (lastBridge != null && lastBridge != bridge) {
+                releaseAllTracked();
+                resetBatch();
+            }
+            lastBridge = bridge;
             long epoch = runtime.componentBridgeEpoch();
             if (lastComponentEpoch != epoch) {
                 if (lastComponentEpoch != -1L && !tracked.isEmpty()) {
-                    tracked.clear();
+                    releaseAllTracked();
                     pendingClearAll = true;
                 }
                 lastComponentEpoch = epoch;
@@ -226,7 +286,7 @@ final class Mc264EntityExtras {
             Language lang = Language.getInstance();
             if (lastLanguage != lang) {
                 if (lastLanguage != null && !tracked.isEmpty()) {
-                    tracked.clear();
+                    releaseAllTracked();
                     pendingClearAll = true;
                 }
                 lastLanguage = lang;
@@ -311,8 +371,11 @@ final class Mc264EntityExtras {
                 byte[] mainStack = null;
                 byte[] mainSum = null;
                 ItemStack nextMainSnap = null;
+                int mainMetaId = ComponentInternBridge.META_ID_EMPTY;
+                long mainMetaEpoch = 0L;
                 if (!mainEmpty) {
-                    adapter.putMirrorStack(mainStackBuf, 0, main);
+                    mainMetaId = adapter.putOwnedMirrorStack(mainStackBuf, 0, main, epochScratch);
+                    mainMetaEpoch = epochScratch[0];
                     if (EntityExtrasCodec.isEncodedStackNonEmpty(mainStackBuf)) {
                         if (sameMainComp && prev.mainSummary != null) {
                             mainSum = prev.mainSummary;
@@ -324,12 +387,20 @@ final class Mc264EntityExtras {
                             mainStack = mainStackBuf;
                         }
                     }
+                    if (mainStack == null) {
+                        releaseMeta(mainMetaId, mainMetaEpoch);
+                        mainMetaId = ComponentInternBridge.META_ID_EMPTY;
+                        mainMetaEpoch = 0L;
+                    }
                 }
                 byte[] offStack = null;
                 byte[] offSum = null;
                 ItemStack nextOffSnap = null;
+                int offMetaId = ComponentInternBridge.META_ID_EMPTY;
+                long offMetaEpoch = 0L;
                 if (!offEmpty) {
-                    adapter.putMirrorStack(offStackBuf, 0, off);
+                    offMetaId = adapter.putOwnedMirrorStack(offStackBuf, 0, off, epochScratch);
+                    offMetaEpoch = epochScratch[0];
                     if (EntityExtrasCodec.isEncodedStackNonEmpty(offStackBuf)) {
                         if (sameOffComp && prev.offSummary != null) {
                             offSum = prev.offSummary;
@@ -341,6 +412,11 @@ final class Mc264EntityExtras {
                             offStack = offStackBuf;
                         }
                     }
+                    if (offStack == null) {
+                        releaseMeta(offMetaId, offMetaEpoch);
+                        offMetaId = ComponentInternBridge.META_ID_EMPTY;
+                        offMetaEpoch = 0L;
+                    }
                 }
 
                 int need = EntityExtrasCodec.setRecordSize(
@@ -351,6 +427,8 @@ final class Mc264EntityExtras {
                     targetId != 0L
                 );
                 if (!ensureRoom(runtime, tick, need)) {
+                    releaseMeta(mainMetaId, mainMetaEpoch);
+                    releaseMeta(offMetaId, offMetaEpoch);
                     aborted = true;
                     break;
                 }
@@ -370,6 +448,8 @@ final class Mc264EntityExtras {
                     targetId
                 );
                 if (written <= 0) {
+                    releaseMeta(mainMetaId, mainMetaEpoch);
+                    releaseMeta(offMetaId, offMetaEpoch);
                     continue;
                 }
                 batchPos += written;
@@ -383,9 +463,13 @@ final class Mc264EntityExtras {
                     nextMainSnap,
                     nextMainSnap != null ? mainCount : 0,
                     mainSum,
+                    mainMetaId,
+                    mainMetaEpoch,
                     nextOffSnap,
                     nextOffSnap != null ? offCount : 0,
                     offSum,
+                    offMetaId,
+                    offMetaEpoch,
                     targetId,
                     stamp
                 ));
@@ -428,15 +512,13 @@ final class Mc264EntityExtras {
         /** Forces {@code entityId} to be re-sent on the next {@link #sync} call. */
         void invalidate(long entityId) {
             if (entityId != 0L) {
-                tracked.remove(Long.valueOf(entityId));
+                releaseTracked(tracked.remove(Long.valueOf(entityId)));
             }
         }
 
         /** Clears local tracking and schedules an {@code EEX1_FLAG_CLEAR_ALL} frame on the next sync. */
         void requestResync() {
-            if (!tracked.isEmpty()) {
-                tracked.clear();
-            }
+            releaseAllTracked();
             pendingClearAll = true;
             resetBatch();
         }
@@ -444,7 +526,7 @@ final class Mc264EntityExtras {
         /** Drops tracked state and emits {@code EEX1_FLAG_CLEAR_ALL} when {@code CAP_WORLD_READ} turns off. */
         void onInactive(HostCoreRuntime runtime) {
             if (!tracked.isEmpty()) {
-                tracked.clear();
+                releaseAllTracked();
                 pendingClearAll = true;
             }
             resetBatch();
@@ -461,13 +543,14 @@ final class Mc264EntityExtras {
             }
         }
 
-        /** Resets local state after the runtime has already cleared native entity mirrors. */
+        /** Resets local state and releases any still-current mirror references. */
         void resetLocal() {
-            tracked.clear();
+            releaseAllTracked();
             resetBatch();
             pendingClearAll = false;
             lastLanguage = null;
             lastComponentEpoch = -1L;
+            lastBridge = null;
         }
     }
 }

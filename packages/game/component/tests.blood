@@ -635,6 +635,107 @@ test "intern deltas bring a second table in step" {
     assert decode_intern_delta(frame_buf.view_of()[0u64..n + 1u64]) is .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_evict_delta_roundtrip(meta_id: u32, mut buf: [u8]) -> Option<u32> {
+    let n: u64 = encode_evict_delta(meta_id, mut buf)
+    if n != DELTA_HEADER_BYTES {
+        return .None
+    }
+    decode_evict_delta(buf[0u64..n])
+}
+
+test "MCD1 eviction delta codec, remove, and 70k peer cache churn" {
+    let buf: [u8; 28] = [0x5Au8; 28]
+    assert encode_evict_delta(META_ID_EMPTY, mut buf) == 0u64
+    assert encode_evict_delta(0xFFFF_FFFFu32, mut buf) == 0u64
+    assert encode_evict_delta(7u32, mut buf[0u64..23u64]) == 0u64
+    assert buf[0u64] == 0x5Au8
+
+    assert zero_alloc_evict_delta_roundtrip(0x0001_2345u32, mut buf) == .Some(0x0001_2345u32)
+    assert wire.get_u32_le(buf, 0u64) == DELTA_MAGIC
+    assert wire.get_u16_le(buf, 4u64) == DELTA_VERSION
+    assert wire.get_u16_le(buf, 6u64) == DELTA_FLAG_EVICT
+    assert wire.get_u32_le(buf, 8u64) == 0x0001_2345u32
+    assert wire.get_u32_le(buf, 12u64) == 0u32
+    assert wire.get_u64_le(buf, 16u64) == 0u64
+    assert decode_intern_delta(buf[0u64..DELTA_HEADER_BYTES]) is .None
+    assert decode_evict_delta(buf[0u64..23u64]) is .None
+    assert decode_evict_delta(buf[0u64..25u64]) is .None
+
+    // Reject corrupted header fields.
+    let bad: [u8; 24] = [0u8; 24]
+    assert encode_evict_delta(9u32, mut bad) == DELTA_HEADER_BYTES
+    bad[0u64] = bad[0u64] ^ 1u8
+    assert decode_evict_delta(bad) is .None
+    bad[0u64] = bad[0u64] ^ 1u8
+    bad[4u64] = 2u8
+    assert decode_evict_delta(bad) is .None
+    bad[4u64] = 1u8
+    bad[6u64] = 0u8
+    assert decode_evict_delta(bad) is .None
+    bad[6u64] = 3u8
+    assert decode_evict_delta(bad) is .None
+    bad[6u64] = 1u8
+    bad[12u64] = 1u8
+    assert decode_evict_delta(bad) is .None
+    bad[12u64] = 0u8
+    bad[16u64] = 1u8
+    assert decode_evict_delta(bad) is .None
+    bad[16u64] = 0u8
+    wire.put_u32_le(mut bad, 8u64, 0u32)
+    assert decode_evict_delta(bad) is .None
+    wire.put_u32_le(mut bad, 8u64, 0xFFFF_FFFFu32)
+    assert decode_evict_delta(bad) is .None
+
+    // remove and apply_intern_delta drop entries even when refcount > 1 or saturated, and allow re-insert.
+    let t: ComponentInternTable = ComponentInternTable.with_limits(2u64, 4096u64)
+    let p: ComponentPatch = ComponentPatch.new()
+    p.set(.Damage, encode_i32_payload(42i32).view_of())
+    let raw: Vec<u8> = encode_patch(p)
+    assert t.insert_with_id(10u32, raw.view_of())
+    assert ComponentInternTable.retain_n(mut t, 10u32, U32_MAX)
+    assert !ComponentInternTable.remove(mut t, META_ID_EMPTY)
+    assert !ComponentInternTable.remove(mut t, U32_MAX)
+    assert encode_evict_delta(10u32, mut bad) == DELTA_HEADER_BYTES
+    assert t.apply_intern_delta(bad) == .Some(10u32)
+    assert !t.contains(10u32)
+    assert t.len() == 0u64 && t.live_bytes() == 0u64
+    // Idempotent when already absent.
+    assert t.apply_intern_delta(bad) == .Some(10u32)
+    // Identical canonical bytes can now be inserted under a new monotonic ID.
+    assert t.insert_with_id(11u32, raw.view_of())
+    assert t.contains(11u32) && !t.contains(10u32)
+
+    // Churn 70,000 monotonic MCD1 inserts with EVICT-before-INSERT past DEFAULT_MAX_ENTRIES (65,536).
+    let cache: ComponentInternTable = ComponentInternTable.new()
+    let sample: Vec<u8> = raw
+    let val_off: u64 = sample.len() - 4u64
+    let ins_buf: Vec<u8> = Vec.filled<u8>(DELTA_HEADER_BYTES + sample.len(), 0u8)
+    let ev_buf: [u8; 24] = [0u8; 24]
+    let i: u32 = 1u32
+    while i <= 70_000u32 {
+        if i.to_u64() > DEFAULT_MAX_ENTRIES {
+            let victim: u32 = i - DEFAULT_MAX_ENTRIES.to_u32()
+            assert encode_evict_delta(victim, mut ev_buf) == DELTA_HEADER_BYTES
+            assert cache.apply_intern_delta(ev_buf) == .Some(victim)
+        }
+        {
+            let sv = sample.view_of_mut()
+            wire.put_u32_le(mut sv, val_off, i)
+        }
+        let wn: u64 = encode_intern_delta(i, sample.view_of(), mut ins_buf.view_of_mut())
+        assert wn == ins_buf.len()
+        assert cache.apply_intern_delta(ins_buf.view_of()) == .Some(i)
+        i += 1u32
+    }
+    assert cache.len() == DEFAULT_MAX_ENTRIES
+    assert cache.arena_bytes() <= DEFAULT_MAX_BYTES
+    assert !cache.contains(1u32)
+    assert !cache.contains(70_000u32 - DEFAULT_MAX_ENTRIES.to_u32())
+    assert cache.contains(70_000u32 - DEFAULT_MAX_ENTRIES.to_u32() + 1u32)
+    assert cache.contains(70_000u32)
+}
+
 test "damaged patches and length bombs are refused" {
     let empty_slice: [u8] = []
     assert decode_patch(empty_slice) is .None

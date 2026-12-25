@@ -327,6 +327,7 @@ public final class Mc264ItemComponentsTest {
                 // Client intern also strips seed from raw unredacted MCP1.
                 int clientLootId = ic.internClientPatch(ser.encodeComponents(lootBox));
                 check(clientLootId > 0, "client intern accepts loot box");
+                checkEq(1, rt.componentBridge().refCount(clientLootId), "client intern stays pinned");
                 DataComponentPatch clPatch = ser.decodePatch(rt.componentBridge().lookupBytes(clientLootId));
                 checkEq(0L, clPatch.split().added().get(DataComponents.CONTAINER_LOOT).seed(), "client intern strips seed");
 
@@ -397,6 +398,7 @@ public final class Mc264ItemComponentsTest {
                     ComponentEntry.present("constructionwand:options", new byte[] { 1, 2, 3, 4 })
                 ));
                 int mergedMeta = ic.mergeAndIntern(wandMeta, overlay);
+                checkEq(0, rt.componentBridge().refCount(mergedMeta), "component_merge is transient (grace-protected)");
                 check(mergedMeta > 0 && mergedMeta != wandMeta, "merged wand meta");
                 ItemStack mergedWand = ser.decodeStack(Items.DIAMOND_SWORD, 1, mergedMeta, rt.componentBridge().lookupBytes(mergedMeta));
                 checkEq(42, mergedWand.getDamageValue(), "merge keeps damage");

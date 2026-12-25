@@ -77,6 +77,7 @@ public final class EventAndComponentTest {
         testInternBridgeBijectivityAndDeltaSinkRollback();
         testWorldEventGateServerEventParityAndMasking();
         testInternBridgeLookupZeroMutationAndEdgeBounds();
+        testInternBridgeGraceWindowEvictDeltaAndNoAlias();
 
         testPlayerInvSyncConstantsAndCapacity();
         testPlayerInvSyncSnapshotByteParityAndRoundTrip();
@@ -3121,13 +3122,19 @@ public final class EventAndComponentTest {
     private static void testInternBridgeLookupZeroMutationAndEdgeBounds() {
         final int[] sinkCalls = { 0 };
         final int[] lastAssigned = { -1 };
-        final boolean[] accept = { true };
+        final int[] lastEvicted = { -1 };
+        final boolean[] acceptEvict = { true };
+        final boolean[] acceptInsert = { true };
         ComponentInternBridge bridge = new ComponentInternBridge(2, 4096L, new DeltaSink() {
             @Override
             public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
                 sinkCalls[0]++;
+                if (ComponentInternBridge.decodeEvictDelta(frame, offset, length) != ComponentInternBridge.META_ID_INVALID) {
+                    lastEvicted[0] = metaId;
+                    return acceptEvict[0];
+                }
                 lastAssigned[0] = metaId;
-                return accept[0];
+                return acceptInsert[0];
             }
         });
         byte[] a = makePatch("marrow:za", 1);
@@ -3168,11 +3175,23 @@ public final class EventAndComponentTest {
         check(!bridge.contains(idA), "A evicted first (LRU untouched by lookupIdByBytes)");
         check(bridge.contains(idB) && bridge.contains(idC), "B and C remain");
 
-        // Rejected deltaSink rolls back nextJvmId so the next accepted intern reuses that ID.
-        accept[0] = false;
+        eq(lastEvicted[0], idA, "EVICT delta emitted for A before inserting C");
+
+        // Rejected EVICT delta keeps B resident and rolls back nextJvmId.
+        acceptEvict[0] = false;
+        acceptInsert[0] = false;
+        eq(bridge.internCanonical(a), ComponentInternBridge.META_ID_INVALID, "rejected evict delta returns INVALID");
+        eq(lastEvicted[0], idB, "EVICT delta attempted for LRU B");
+        check(bridge.contains(idB), "B stays resident when EVICT delta is rejected");
+
+        // Accepted EVICT + rejected INSERT evicts B (in sync with peer) and rolls back nextJvmId.
+        acceptEvict[0] = true;
+        acceptInsert[0] = false;
         eq(bridge.internCanonical(a), ComponentInternBridge.META_ID_INVALID, "rejected deltaSink returns INVALID");
+        check(!bridge.contains(idB), "B evicted once EVICT delta was accepted");
         int rejectedId = lastAssigned[0];
-        accept[0] = true;
+        eq(rejectedId, idC + 1, "rejected insert used next monotonic ID");
+        acceptInsert[0] = true;
         int retriedId = bridge.internCanonical(a);
         eq(retriedId, rejectedId, "nextJvmId preserved across deltaSink rejection");
 
@@ -3188,6 +3207,181 @@ public final class EventAndComponentTest {
         ComponentInternBridge maxBridge = new ComponentInternBridge(Integer.MAX_VALUE, Long.MAX_VALUE);
         int mid = maxBridge.internCanonical(a);
         check(ComponentInternBridge.isJvmMetaId(mid), "max-limit bridge interns cleanly");
+    }
+
+    private static void testInternBridgeGraceWindowEvictDeltaAndNoAlias() {
+        // 1. MCD1 eviction tombstone encode/decode parity and corruption checks.
+        byte[] ev = new byte[ComponentInternBridge.DELTA_HEADER_BYTES + 4];
+        Arrays.fill(ev, (byte) 0x5A);
+        eq(ComponentInternBridge.encodeEvictDelta(0, ev, 0), 0, "evict rejects META_ID_EMPTY");
+        eq(ComponentInternBridge.encodeEvictDelta(ComponentInternBridge.META_ID_INVALID, ev, 0), 0,
+                "evict rejects META_ID_INVALID");
+        eq(ComponentInternBridge.encodeEvictDelta(7, ev, -1), 0, "evict rejects neg offset");
+        eq(ComponentInternBridge.encodeEvictDelta(7, ev, 5), 0, "evict rejects short buffer");
+        eq(ev[0] & 0xFF, 0x5A, "failed encodeEvictDelta leaves buffer untouched");
+
+        eq(ComponentInternBridge.encodeEvictDelta(0x12345, ev, 2),
+                ComponentInternBridge.DELTA_HEADER_BYTES, "evict writes 24 bytes");
+        eq(ComponentInternBridge.decodeEvictDelta(ev, 2, ComponentInternBridge.DELTA_HEADER_BYTES),
+                0x12345, "evict decodes metaId");
+        check(ComponentInternBridge.decodeInternDelta(ev, 2, ComponentInternBridge.DELTA_HEADER_BYTES) == null,
+                "decodeInternDelta rejects evict frame");
+        eq(ComponentInternBridge.decodeEvictDelta(ev, 2, ComponentInternBridge.DELTA_HEADER_BYTES - 1),
+                ComponentInternBridge.META_ID_INVALID, "evict rejects truncated frame");
+        eq(ComponentInternBridge.decodeEvictDelta(ev, 2, ComponentInternBridge.DELTA_HEADER_BYTES + 1),
+                ComponentInternBridge.META_ID_INVALID, "evict rejects trailing byte");
+        byte[] bad = Arrays.copyOfRange(ev, 2, 2 + ComponentInternBridge.DELTA_HEADER_BYTES);
+        bad[0] ^= 1;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict bad magic");
+        bad[0] ^= 1;
+        bad[4] = 2;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict bad version");
+        bad[4] = 1;
+        bad[6] = 0;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict flags 0");
+        bad[6] = 3;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict reserved flag");
+        bad[6] = 1;
+        bad[12] = 1;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict non-zero plen");
+        bad[12] = 0;
+        bad[16] = 1;
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict non-zero hash");
+        bad[16] = 0;
+        ComponentInternBridge.putI32Le(bad, 8, 0);
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict id 0");
+        ComponentInternBridge.putI32Le(bad, 8, ComponentInternBridge.META_ID_INVALID);
+        eq(ComponentInternBridge.decodeEvictDelta(bad, 0, bad.length), ComponentInternBridge.META_ID_INVALID, "evict id INVALID");
+
+        // 2. Deferred grace window (2 drain epochs), lazy oldest-first eviction, and peer sync.
+        final ComponentInternBridge peer = new ComponentInternBridge(2, 4096L);
+        final ArrayList<String> events = new ArrayList<String>();
+        ComponentInternBridge bridge = new ComponentInternBridge(
+                2, 4096L,
+                new DeltaSink() {
+                    @Override
+                    public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                        int evId = ComponentInternBridge.decodeEvictDelta(frame, offset, length);
+                        events.add((evId != ComponentInternBridge.META_ID_INVALID ? "E:" : "I:") + metaId);
+                        return peer.applyInternDelta(frame, offset, length) == metaId;
+                    }
+                },
+                ComponentInternBridge.DEFAULT_GRACE_EPOCHS);
+        byte[] a = makePatch("marrow:ga", 1);
+        byte[] b = makePatch("marrow:gb", 2);
+        byte[] c = makePatch("marrow:gc", 3);
+        byte[] d = makePatch("marrow:gd", 4);
+        long[] ep = new long[1];
+        int idA = bridge.internCanonicalAtEpoch(a, 0, a.length, ep);
+        long ep0 = ep[0];
+        int idB = bridge.internCanonicalAtEpoch(b, 0, b.length, ep);
+        check(bridge.releaseAtEpoch(idA, ep0), "release A at epoch 0");
+        check(bridge.releaseAtEpoch(idB, ep0), "release B at epoch 0");
+        eq(bridge.graceCount(), 2, "A and B in grace");
+        eq(bridge.evictableCount(), 0, "0 evictable in same tick");
+        eq(bridge.unreferencedCount(), 2, "unreferencedCount includes grace");
+        eq(bridge.evictUnreferenced(), 0, "evictUnreferenced respects grace");
+
+        // Same-tick overflow fails closed without evicting in-grace entries.
+        eq(bridge.internCanonical(c), ComponentInternBridge.META_ID_INVALID, "same-tick overflow rejected");
+        check(Arrays.equals(bridge.lookupBytes(idA), a) && Arrays.equals(bridge.lookupBytes(idB), b),
+                "in-grace A and B stay resolvable on same-tick overflow");
+        // In-grace entry cannot be overwritten with different bytes via insertWithId.
+        check(!bridge.insertWithId(idA, c, 0, c.length), "insertWithId refuses overwriting in-grace id");
+
+        // After 1 drain epoch, still inside 2-epoch grace window.
+        eq(bridge.advanceDrainEpoch(), 1L, "drainEpoch -> 1");
+        eq(bridge.graceCount(), 2, "still in grace after 1 drain");
+        eq(bridge.internCanonical(c), ComponentInternBridge.META_ID_INVALID, "overflow after 1 drain still rejected");
+
+        // Touching A transiently at epoch 1 extends A's grace to epoch 1 while B remains at epoch 0.
+        eq(bridge.resolveAndTouchCanonicalId(idA, ep0), idA, "touch A in grace");
+        eq(bridge.refCount(idA), 0, "touch does not bump refCount");
+
+        // After 2nd drain epoch, B becomes evictable (not yet evicted!), A stays in grace.
+        eq(bridge.advanceDrainEpoch(), 2L, "drainEpoch -> 2");
+        eq(bridge.evictableCount(), 1, "B promoted to evictable");
+        eq(bridge.graceCount(), 1, "A still in grace after refresh");
+        eq(bridge.size(), 2, "lazy: nothing evicted until room is needed");
+        check(bridge.contains(idB), "B still cached until capacity pressure");
+
+        // Inserting C evicts B (not A), sending EVICT(B) before INSERT(C).
+        events.clear();
+        int idC = bridge.internCanonical(c);
+        check(idC > idB, "C gets strictly monotonic ID");
+        check(!bridge.contains(idB) && !peer.contains(idB), "B evicted on bridge and peer");
+        check(bridge.contains(idA) && peer.contains(idA), "A preserved in grace");
+        check(bridge.contains(idC) && peer.contains(idC), "C inserted on bridge and peer");
+        check(events.equals(Arrays.asList("E:" + idB, "I:" + idC)), "EVICT precedes INSERT: " + events);
+
+        // Idempotent duplicate EVICT on peer succeeds cleanly.
+        byte[] dupEv = new byte[ComponentInternBridge.DELTA_HEADER_BYTES];
+        ComponentInternBridge.encodeEvictDelta(idB, dupEv, 0);
+        eq(peer.applyInternDelta(dupEv, 0, dupEv.length), idB, "duplicate EVICT is idempotent");
+
+        // Transient hit on pinned C leaves refCount at 1; after A expires, transient hit refreshes A back into grace.
+        eq(bridge.internCanonicalTransient(c), idC, "transient hit on pinned C");
+        eq(bridge.refCount(idC), 1, "transient hit keeps pinned refCount == 1");
+        eq(bridge.advanceDrainEpoch(), 3L, "drainEpoch -> 3");
+        eq(bridge.evictableCount(), 1, "A promoted to evictable at epoch 3");
+        eq(bridge.internCanonicalTransient(a), idA, "transient hit on expired A");
+        eq(bridge.graceCount(), 1, "expired A refreshed back into grace");
+        eq(bridge.evictableCount(), 0, "A no longer evictable");
+        eq(bridge.internCanonical(d), ComponentInternBridge.META_ID_INVALID, "refreshed A blocks eviction");
+
+        // Re-interning evicted B after A expires gets a brand-new monotonic ID and syncs cleanly to peer.
+        bridge.advanceDrainEpoch();
+        bridge.advanceDrainEpoch();
+        int idB2 = bridge.internCanonicalTransient(b);
+        check(idB2 > idC && idB2 != idB, "re-interned B gets fresh ID, never reusing evicted idB");
+        eq(bridge.refCount(idB2), 0, "transient insert starts at refCount 0");
+        eq(bridge.graceCount(), 1, "transient insert starts in grace");
+        check(Arrays.equals(peer.lookupBytes(idB2), b), "peer accepted re-interned B under new ID");
+
+        // 3. Stale clearEpoch cannot release or retain a new session's entry.
+        bridge.clear();
+        long ep1 = bridge.clearEpoch();
+        check(ep1 > ep0, "clear bumps clearEpoch");
+        eq(bridge.drainEpoch(), 0L, "clear resets drainEpoch");
+        peer.clear();
+        int newId1 = bridge.internCanonicalAtEpoch(d, 0, d.length, ep);
+        eq(newId1, ComponentInternBridge.JVM_META_ID_MIN, "new session starts at ID 1");
+        check(!bridge.releaseAtEpoch(newId1, ep0), "stale clearEpoch release rejected");
+        eq(bridge.refCount(newId1), 1, "new session entry refCount untouched");
+        eq(bridge.resolveAndRetainCanonicalId(newId1, ep0, ep), ComponentInternBridge.META_ID_INVALID,
+                "stale clearEpoch resolveAndRetain rejected");
+        eq(bridge.refCount(newId1), 1, "stale resolveAndRetain did not bump refCount");
+
+        // 4. Blood-range ID aliases an in-grace JVM entry (keeping in-flight JVM ID resolvable).
+        ComponentInternBridge aliasGrace = new ComponentInternBridge(4, 4096L, null, 2);
+        int jvmG = aliasGrace.internCanonicalTransient(a);
+        int bloodG = 0x8000_0099;
+        check(aliasGrace.insertWithId(bloodG, a, 0, a.length), "Blood ID aliases in-grace JVM entry");
+        check(Arrays.equals(aliasGrace.lookupBytes(jvmG), a), "in-grace JVM ID stays resolvable");
+        eq(aliasGrace.resolveAndRetainCanonicalId(jvmG, aliasGrace.clearEpoch(), ep), bloodG,
+                "resolveAndRetain promotes JVM -> Blood alias");
+        eq(aliasGrace.refCount(bloodG), 2, "Blood alias retained to 2");
+        eq(aliasGrace.refCount(jvmG), 0, "JVM peer stays unreferenced");
+
+        // 5. Monotonic JVM ID exhaustion fails closed without wrapping to evicted ID 1.
+        final boolean[] acceptMax = { true };
+        ComponentInternBridge maxId = new ComponentInternBridge(4, 4096L,
+                (ch, id, frame, off, len) -> acceptMax[0], 0);
+        int first = maxId.internCanonical(a);
+        eq(first, 1, "first ID is 1");
+        check(maxId.release(first), "release ID 1");
+        eq(maxId.evictUnreferenced(), 1, "evict ID 1");
+        maxId.setNextJvmIdForTest(ComponentInternBridge.JVM_META_ID_MAX);
+        acceptMax[0] = false;
+        eq(maxId.internCanonical(b), ComponentInternBridge.META_ID_INVALID, "rejected MAX insert returns INVALID");
+        acceptMax[0] = true;
+        int atMax = maxId.internCanonical(b);
+        eq(atMax, ComponentInternBridge.JVM_META_ID_MAX, "rollback preserves JVM_META_ID_MAX");
+        eq(maxId.internCanonical(c), ComponentInternBridge.META_ID_INVALID,
+                "exhausted JVM range fails closed instead of wrapping to evicted ID 1");
+        check(!maxId.contains(1), "evicted ID 1 never aliased");
+        maxId.clear();
+        eq(maxId.internCanonical(c), 1, "clear resets JVM ID exhaustion");
     }
 
     // -----------------------------------------------------------------------

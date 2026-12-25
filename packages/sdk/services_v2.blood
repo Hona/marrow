@@ -979,6 +979,9 @@ pub shareable service Ui {
     /// Keeps `Ui.menu_slots` `StackHandle.key` as raw `xxh64` and avoids interning unqueried slots.
     /// Returns `0` (`META_ID_EMPTY`) when closed, empty, unpatched, out of range, or denied, and
     /// `META_ID_INVALID` (`0xFFFF_FFFF`) if the stack's patch fails strict validation.
+    /// The returned handle stays retained while the queried slot holds that stack in the open menu,
+    /// then enters the host eviction grace window on slot change or menu close; export the bytes
+    /// with `WorldRead.component_export` or pin via `Ui.component_intern_client` to keep it longer.
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn menu_item_meta(slot: u32) -> u32
     /// Validates and interns a canonical `MCP1` component patch (up to `CLIENT_COMPONENT_INTERN_MAX_BYTES`,
@@ -988,6 +991,7 @@ pub shareable service Ui {
     ///
     /// Returns `META_ID_EMPTY` (`0`) for the canonical 12-byte empty patch, a live `meta_id` on success,
     /// or `META_ID_INVALID` (`0xFFFF_FFFF`) when malformed, oversized, too deeply nested, full, or denied.
+    /// Returned entries stay pinned against LRU eviction until world unload or disconnect.
     /// Denied on `.Server` hooks and dedicated servers with `SVC_ERR_DENIED`.
     fn component_intern_client(mcp1: [u8]) -> u32
     /// Queues a 3D entity model preview inside logical GUI rectangle `r`, clipped to the active
@@ -2101,11 +2105,13 @@ pub shareable service WorldRead {
     /// sizing probe). `META_ID_EMPTY` (`0`) returns `12` (the canonical empty `MCP1` patch) when
     /// `component_hash == 0`, or `COMPONENT_READ_ERR_NOT_FOUND` (`-1`) otherwise. On client hooks,
     /// `minecraft:container_loot` `seed` fields are automatically stripped. Returns `-1` when
-    /// unknown/absent/removed/denied, `-2` when oversized, or `-3` if changed mid-transfer.
+    /// unknown/evicted/absent/removed/denied, `-2` when oversized, or `-3` if changed mid-transfer.
     fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64
     /// Exports the full canonical `MCP1` patch for `meta_id` with `minecraft:container_loot` `seed`
     /// fields stripped recursively and container nesting bounded to `ITEM_MAX_CONTAINER_DEPTH` (`8`),
-    /// suitable for sending from a dedicated server to a client's `Ui.component_intern_client`.
+    /// suitable for persisting across ticks or saves, or sending to `Ui.component_intern_client`.
+    /// Mirror-owned JVM `meta_id`s may be evicted after they leave all mirrors and the command-drain
+    /// grace window elapses, so export bytes (or pin with `WorldWrite.component_intern`) to keep them.
     fn component_export(meta_id: u32, mut out: [u8]) -> i64
     /// Returns container, bundle, loot-table, block-entity-data, tooltip-display, and custom-data
     /// summary metadata for `meta_id`, or `.None` when `0`, `META_ID_INVALID`, unknown, or denied.
@@ -3260,6 +3266,8 @@ pub shareable service WorldWrite {
     /// `payload` is empty or exceeds `CMD_COMPONENT_INTERN_MAX_BYTES`, the command ring or bounded
     /// staging queue (`COMPONENT_INTERN_MAX_PENDING` = `4096`, `COMPONENT_INTERN_MAX_PENDING_BYTES`
     /// = `16 MiB`) rejects the entry, or when unimplemented or denied by capability checks.
+    /// Accepted entries are mod-owned and remain pinned against host LRU eviction until world unload
+    /// or disconnect (unlike mirror-owned JVM `meta_id`s, which may be evicted once unreferenced).
     fn component_intern(_meta_id: u32, _payload: [u8]) -> bool
     /// Adds signed `delta_points` to `player_id`'s total XP (clamped to `>= 0`) and returns the new total,
     /// or `-1` on a live world when `player_id` is unknown or the server command ring is unbound or full.
@@ -3345,6 +3353,9 @@ pub shareable service WorldWrite {
     /// `damage`, `unbreakable`, and other mods' `MCP1` keys), strictly validates the result (including
     /// `ITEM_MAX_CONTAINER_DEPTH`), and interns it synchronously. Returns the resulting `meta_id`
     /// (`META_ID_EMPTY` if empty, `META_ID_INVALID` on invalid/unknown/oversized/denied).
+    /// The returned JVM-range `meta_id` is transient: it stays valid through the host command-drain
+    /// grace window (and while held by a mirrored slot or while table capacity remains). Export via
+    /// `WorldRead.component_export` or pin via `WorldWrite.component_intern` to keep it across ticks.
     /// Server-only (`SVC_ERR_DENIED` outside server hooks on a live host).
     fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32
     /// Atomically extracts up to `max_count` items matching exact `(item_hash, meta_id)` from a

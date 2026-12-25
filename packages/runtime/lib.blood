@@ -10032,6 +10032,16 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         }
         rt_box_put<HostBridge>(bh, move b_pm_bx)
     }
+    if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_FRAME_BEGIN)
+        && bh != 0u64
+    {
+        let b_ic_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_ic_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_ic_bx)
+        if b_ic_sl[0u64].item_comp.is_some() {
+            let _ic_drained: u32 = rt_item_comp_drain_if_bound(mut b_ic_sl[0u64])
+        }
+        rt_box_put<HostBridge>(bh, move b_ic_bx)
+    }
     if (hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CLIENT_TICK)
         && (core.active_caps_mask & wire.ABI_CAP_NET) != 0u64
         && bh != 0u64

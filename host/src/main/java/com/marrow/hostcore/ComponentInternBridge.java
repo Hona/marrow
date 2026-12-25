@@ -74,11 +74,19 @@ public final class ComponentInternBridge {
     public static final int DEFAULT_MAX_ENTRIES = 65_536;
     /** Default maximum total canonical bytes stored across live entries ({@code 16 MiB}). */
     public static final long DEFAULT_MAX_BYTES = 16_777_216L;
+    /**
+     * Default number of completed command-drain epochs an unreferenced ({@code refCount == 0})
+     * entry stays protected before becoming eligible for LRU eviction when hosted by
+     * {@link HostCoreRuntime}.
+     */
+    public static final int DEFAULT_GRACE_EPOCHS = 2;
 
     /** Little-endian magic word {@code "MCD1"} ({@code [0x4D, 0x43, 0x44, 0x31]}). */
     public static final int DELTA_MAGIC = 0x3144434D;
     /** Current {@code PacketArena} intern delta frame wire version. */
     public static final int DELTA_VERSION = 1;
+    /** {@code "MCD1"} header flag marking a 24-byte eviction tombstone (zero payload, zero hash). */
+    public static final int DELTA_FLAG_EVICT = 1;
     /** Fixed byte length of an {@code "MCD1"} intern delta frame header. */
     public static final int DELTA_HEADER_BYTES = 24;
     /** Maximum payload length carried by one {@code wire.PacketArena} frame. */
@@ -421,6 +429,8 @@ public final class ComponentInternBridge {
         final long hash;
         final ByteSliceKey key;
         int refCount;
+        boolean inGrace;
+        long releasedEpoch;
         Entry lruPrev;
         Entry lruNext;
         /** Optional cross-range (JVM <-> Blood) alias holding identical canonical MCP1 bytes. */
@@ -500,42 +510,61 @@ public final class ComponentInternBridge {
     private final HashMap<Integer, Entry> byId = new HashMap<Integer, Entry>();
     private final HashMap<ByteSliceKey, Entry> byContent = new HashMap<ByteSliceKey, Entry>();
     private DeltaSink deltaSink;
+    private Entry graceHead;
+    private Entry graceTail;
     private Entry lruHead;
     private Entry lruTail;
     private int pinnedCount;
-    private int unreferencedCount;
+    private int graceCount;
+    private int evictableCount;
     private long liveBytes;
-    private long unreferencedBytes;
+    private long graceBytes;
+    private long evictableBytes;
+    private int graceEpochs;
+    private long drainEpoch;
     private int nextJvmId = JVM_META_ID_MIN;
+    private boolean jvmIdsExhausted;
     private long evictedCount;
     private volatile long clearEpoch;
 
     /** Creates a bridge with default limits ({@code 65,536} entries, {@code 16 MiB}) and no delta sink. */
     public ComponentInternBridge() {
-        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, null);
+        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, null, 0);
     }
 
     /** Creates a bridge with default limits and the given {@link DeltaSink}. */
     public ComponentInternBridge(DeltaSink deltaSink) {
-        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, deltaSink);
+        this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, deltaSink, 0);
     }
 
     /** Creates a bridge enforcing {@code maxEntries} and {@code maxBytes}. */
     public ComponentInternBridge(int maxEntries, long maxBytes) {
-        this(maxEntries, maxBytes, null);
+        this(maxEntries, maxBytes, null, 0);
     }
 
     /** Creates a bridge enforcing {@code maxEntries} and {@code maxBytes} with an optional {@link DeltaSink}. */
     public ComponentInternBridge(int maxEntries, long maxBytes, DeltaSink deltaSink) {
+        this(maxEntries, maxBytes, deltaSink, 0);
+    }
+
+    /**
+     * Creates a bridge enforcing {@code maxEntries}, {@code maxBytes}, and a deferred eviction
+     * grace window of {@code graceEpochs} completed {@link #advanceDrainEpoch()} calls.
+     */
+    public ComponentInternBridge(int maxEntries, long maxBytes, DeltaSink deltaSink, int graceEpochs) {
         if (maxEntries < 0) {
             throw new IllegalArgumentException("maxEntries must be >= 0: " + maxEntries);
         }
         if (maxBytes < 0L) {
             throw new IllegalArgumentException("maxBytes must be >= 0: " + maxBytes);
         }
+        if (graceEpochs < 0) {
+            throw new IllegalArgumentException("graceEpochs must be >= 0: " + graceEpochs);
+        }
         this.maxEntries = maxEntries;
         this.maxBytes = maxBytes;
         this.deltaSink = deltaSink;
+        this.graceEpochs = graceEpochs;
     }
 
     /** Installs or replaces the {@link DeltaSink} notified on new JVM allocations. */
@@ -576,10 +605,68 @@ public final class ComponentInternBridge {
         }
     }
 
-    /** Returns the number of resident entries with {@code refCount == 0} eligible for LRU eviction. */
+    /**
+     * Returns the number of resident entries with {@code refCount == 0} (both grace-protected
+     * and currently eligible for LRU eviction).
+     */
     public int unreferencedCount() {
         synchronized (lock) {
-            return unreferencedCount;
+            return evictableCount + graceCount;
+        }
+    }
+
+    /** Returns the number of unreferenced entries still inside the deferred eviction grace window. */
+    public int graceCount() {
+        synchronized (lock) {
+            return graceCount;
+        }
+    }
+
+    /** Returns the number of unreferenced entries past the grace window and eligible for LRU eviction. */
+    public int evictableCount() {
+        synchronized (lock) {
+            return evictableCount;
+        }
+    }
+
+    /** Returns the configured number of drain epochs before a newly released entry may be evicted. */
+    public int graceEpochs() {
+        synchronized (lock) {
+            return graceEpochs;
+        }
+    }
+
+    /** Updates the deferred eviction grace window and promotes any newly expired entries to LRU. */
+    public void setGraceEpochs(int graceEpochs) {
+        if (graceEpochs < 0) {
+            throw new IllegalArgumentException("graceEpochs must be >= 0: " + graceEpochs);
+        }
+        synchronized (lock) {
+            this.graceEpochs = graceEpochs;
+            promoteExpiredGraceLocked();
+        }
+    }
+
+    /** Returns the current monotonic command-drain epoch (reset to {@code 0} on {@link #clear()}). */
+    public long drainEpoch() {
+        synchronized (lock) {
+            return drainEpoch;
+        }
+    }
+
+    /**
+     * Advances the command-drain epoch by 1 after queued commands have drained to empty and
+     * promotes unreferenced entries whose grace window has elapsed into the evictable LRU queue.
+     * Does not evict any entry; eviction happens only when capacity is needed or via
+     * {@link #evictUnreferenced()}.
+     */
+    public long advanceDrainEpoch() {
+        synchronized (lock) {
+            if (drainEpoch < Long.MAX_VALUE) {
+                drainEpoch++;
+            }
+            promoteExpiredGraceLocked();
+            return drainEpoch;
         }
     }
 
@@ -641,6 +728,68 @@ public final class ComponentInternBridge {
     }
 
     /**
+     * Atomically resolves {@code metaId} to its preferred live handle (promoting a JVM-range entry
+     * to a live Blood-range alias when present) and increments the resolved entry's reference count
+     * by 1. Writes {@link #clearEpoch()} to {@code epochOut[0]} when non-null. Returns
+     * {@link #META_ID_INVALID} without retaining if absent or if {@code expectedClearEpoch >= 0}
+     * and {@link #clearEpoch()} no longer matches.
+     */
+    public int resolveAndRetainCanonicalId(int metaId, long expectedClearEpoch, long[] epochOut) {
+        if (metaId == META_ID_EMPTY) {
+            return META_ID_EMPTY;
+        }
+        if (metaId == META_ID_INVALID) {
+            return META_ID_INVALID;
+        }
+        synchronized (lock) {
+            if (expectedClearEpoch >= 0L && clearEpoch != expectedClearEpoch) {
+                return META_ID_INVALID;
+            }
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null) {
+                return META_ID_INVALID;
+            }
+            Entry peer = e.alias;
+            Entry target = (peer != null && isBloodMetaId(peer.metaId)) ? peer : e;
+            retainLocked(target);
+            if (epochOut != null) {
+                epochOut[0] = clearEpoch;
+            }
+            return target.metaId;
+        }
+    }
+
+    /**
+     * Atomically resolves {@code metaId} to its preferred live handle without incrementing its
+     * reference count. When the resolved entry is unreferenced, refreshes its grace window (or LRU
+     * recency when {@link #graceEpochs()} is {@code 0}). Returns {@link #META_ID_INVALID} if absent
+     * or if {@code expectedClearEpoch >= 0} and {@link #clearEpoch()} no longer matches.
+     */
+    public int resolveAndTouchCanonicalId(int metaId, long expectedClearEpoch) {
+        if (metaId == META_ID_EMPTY) {
+            return META_ID_EMPTY;
+        }
+        if (metaId == META_ID_INVALID) {
+            return META_ID_INVALID;
+        }
+        synchronized (lock) {
+            if (expectedClearEpoch >= 0L && clearEpoch != expectedClearEpoch) {
+                return META_ID_INVALID;
+            }
+            Entry e = byId.get(Integer.valueOf(metaId));
+            if (e == null) {
+                return META_ID_INVALID;
+            }
+            Entry peer = e.alias;
+            Entry target = (peer != null && isBloodMetaId(peer.metaId)) ? peer : e;
+            if (target.refCount == 0) {
+                refreshGraceLocked(target);
+            }
+            return target.metaId;
+        }
+    }
+
+    /**
      * Returns the current unsigned reference count of {@code metaId}, or {@code 0}
      * for {@link #META_ID_EMPTY}, absent entries, or LRU-queued entries.
      */
@@ -657,7 +806,7 @@ public final class ComponentInternBridge {
     /**
      * Returns a copy of the canonical {@code "MCP1"} bytes for {@code metaId},
      * or {@code null} if {@code metaId} is unknown. Touches LRU recency when
-     * the entry is currently unreferenced.
+     * the entry is unreferenced and past its grace window.
      */
     public byte[] lookupBytes(int metaId) {
         if (metaId == META_ID_EMPTY) {
@@ -671,7 +820,7 @@ public final class ComponentInternBridge {
             if (e == null) {
                 return null;
             }
-            if (e.refCount == 0) {
+            if (e.refCount == 0 && !e.inGrace) {
                 touchLruLocked(e);
             }
             return Arrays.copyOf(e.canonical, e.canonical.length);
@@ -744,10 +893,41 @@ public final class ComponentInternBridge {
 
     /** Slice overload of {@link #internCanonical(byte[])}. */
     public int internCanonical(byte[] canonical, int off, int len) {
-        return internCanonicalAtEpoch(canonical, off, len, null);
+        return internCanonicalImpl(canonical, off, len, true, null);
     }
 
-    int internCanonicalAtEpoch(byte[] canonical, int off, int len, long[] epochOut) {
+    /**
+     * Interns validated canonical {@code "MCP1"} bytes with an owned reference ({@code refCount++})
+     * and writes the active {@link #clearEpoch()} to {@code epochOut[0]} when non-null.
+     */
+    public int internCanonicalAtEpoch(byte[] canonical, int off, int len, long[] epochOut) {
+        return internCanonicalImpl(canonical, off, len, true, epochOut);
+    }
+
+    /**
+     * Interns validated canonical {@code "MCP1"} bytes without adding a persistent reference.
+     * New entries start with {@code refCount == 0} inside the deferred grace window (or LRU queue
+     * when {@link #graceEpochs()} is {@code 0}); hits on existing unreferenced entries refresh
+     * their grace window, and hits on pinned entries leave their reference count unchanged.
+     */
+    public int internCanonicalTransient(byte[] canonical) {
+        return canonical == null ? META_ID_EMPTY : internCanonicalImpl(canonical, 0, canonical.length, false, null);
+    }
+
+    /** Slice overload of {@link #internCanonicalTransient(byte[])}. */
+    public int internCanonicalTransient(byte[] canonical, int off, int len) {
+        return internCanonicalImpl(canonical, off, len, false, null);
+    }
+
+    /**
+     * Slice overload of {@link #internCanonicalTransient(byte[])} that also records the active
+     * {@link #clearEpoch()} into {@code epochOut[0]} when non-null.
+     */
+    public int internCanonicalTransientAtEpoch(byte[] canonical, int off, int len, long[] epochOut) {
+        return internCanonicalImpl(canonical, off, len, false, epochOut);
+    }
+
+    private int internCanonicalImpl(byte[] canonical, int off, int len, boolean retain, long[] epochOut) {
         if (canonical == null) {
             return META_ID_EMPTY;
         }
@@ -768,7 +948,11 @@ public final class ComponentInternBridge {
         synchronized (lock) {
             Entry existing = byContent.get(probe);
             if (existing != null) {
-                retainLocked(existing);
+                if (retain) {
+                    retainLocked(existing);
+                } else if (existing.refCount == 0) {
+                    refreshGraceLocked(existing);
+                }
                 if (epochOut != null) {
                     epochOut[0] = clearEpoch;
                 }
@@ -781,33 +965,54 @@ public final class ComponentInternBridge {
                 return META_ID_INVALID;
             }
             int savedNextJvmId = nextJvmId;
+            boolean savedExhausted = jvmIdsExhausted;
             int assigned = allocJvmIdLocked();
             if (assigned == META_ID_INVALID) {
                 return META_ID_INVALID;
             }
+            // Emit eviction deltas before the new definition frame so bounded peer caches free
+            // capacity and old content keys first.
+            boolean madeRoom;
+            try {
+                madeRoom = evictToMakeRoomLocked(len);
+            } catch (RuntimeException | Error ex) {
+                nextJvmId = savedNextJvmId;
+                jvmIdsExhausted = savedExhausted;
+                throw ex;
+            }
+            if (!madeRoom) {
+                nextJvmId = savedNextJvmId;
+                jvmIdsExhausted = savedExhausted;
+                return META_ID_INVALID;
+            }
             if (deltaSink != null) {
                 byte[] frame = new byte[DELTA_HEADER_BYTES + len];
-                writeDeltaHeader(frame, 0, assigned, len, hash);
+                writeDeltaHeader(frame, 0, 0, assigned, len, hash);
                 System.arraycopy(canonical, off, frame, DELTA_HEADER_BYTES, len);
                 boolean accepted;
                 try {
                     accepted = deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, assigned, frame, 0, frame.length);
                 } catch (RuntimeException | Error ex) {
                     nextJvmId = savedNextJvmId;
+                    jvmIdsExhausted = savedExhausted;
                     throw ex;
                 }
                 if (!accepted) {
                     nextJvmId = savedNextJvmId;
+                    jvmIdsExhausted = savedExhausted;
                     return META_ID_INVALID;
                 }
             }
-            evictToMakeRoomLocked(len);
             byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
-            Entry added = new Entry(assigned, copy, hash, 1);
+            Entry added = new Entry(assigned, copy, hash, retain ? 1 : 0);
             byId.put(Integer.valueOf(assigned), added);
             byContent.put(added.key, added);
-            pinnedCount++;
             liveBytes += len;
+            if (retain) {
+                pinnedCount++;
+            } else {
+                enqueueUnreferencedLocked(added);
+            }
             if (epochOut != null) {
                 epochOut[0] = clearEpoch;
             }
@@ -898,7 +1103,7 @@ public final class ComponentInternBridge {
                     retainLocked(existingById);
                     return true;
                 }
-                if (existingById.refCount != 0) {
+                if (existingById.refCount != 0 || existingById.inGrace) {
                     return false;
                 }
             }
@@ -907,11 +1112,13 @@ public final class ComponentInternBridge {
             Entry dropPeer = null;
             Entry aliasTarget = null;
             if (existingByContent != null && existingByContent != existingById) {
-                if (existingByContent.refCount != 0) {
-                    // Allow a Blood-range ID to alias an already-pinned JVM-range entry with
-                    // identical bytes (e.g. post-reload inventory mirror before lazy
+                if (existingByContent.refCount != 0 || existingByContent.inGrace) {
+                    // Allow a Blood-range ID to alias a pinned or grace-protected JVM-range entry
+                    // with identical bytes (e.g. post-reload inventory mirror before lazy
                     // CMD_COMPONENT_INTERN) while keeping same-range and JVM-over-Blood strict.
-                    if (isBloodMetaId(metaId) && isJvmMetaId(existingByContent.metaId)) {
+                    if (isBloodMetaId(metaId)
+                            && isJvmMetaId(existingByContent.metaId)
+                            && existingByContent.alias == null) {
                         aliasTarget = existingByContent;
                     } else {
                         return false;
@@ -922,7 +1129,7 @@ public final class ComponentInternBridge {
                         if (isBloodMetaId(metaId) && isJvmMetaId(peer.metaId)) {
                             dropContent = true;
                             aliasTarget = peer;
-                        } else if (peer.refCount != 0) {
+                        } else if (peer.refCount != 0 || peer.inGrace) {
                             return false;
                         } else {
                             dropContent = true;
@@ -950,16 +1157,18 @@ public final class ComponentInternBridge {
             if (!canMakeRoomLocked(len, dropCount, dropBytes)) {
                 return false;
             }
-            if (existingById != null) {
-                removeEntryLocked(existingById, true);
+            if (existingById != null && !evictEntryLocked(existingById)) {
+                return false;
             }
-            if (dropContent) {
-                removeEntryLocked(existingByContent, true);
+            if (dropContent && !evictEntryLocked(existingByContent)) {
+                return false;
             }
-            if (dropPeer != null) {
-                removeEntryLocked(dropPeer, true);
+            if (dropPeer != null && !evictEntryLocked(dropPeer)) {
+                return false;
             }
-            evictToMakeRoomLocked(len);
+            if (!evictToMakeRoomLocked(len)) {
+                return false;
+            }
             byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
             Entry added = new Entry(metaId, copy, hash, 1);
             if (aliasTarget != null && byId.get(Integer.valueOf(aliasTarget.metaId)) == aliasTarget) {
@@ -975,10 +1184,20 @@ public final class ComponentInternBridge {
     }
 
     /**
-     * Validates, decodes, and applies one {@code "MCD1"} intern delta frame.
-     * Returns the inserted {@code meta_id}, or {@link #META_ID_INVALID} on failure.
+     * Validates, decodes, and applies one {@code "MCD1"} definition or eviction delta frame.
+     * Returns the inserted or evicted {@code meta_id}, or {@link #META_ID_INVALID} on failure.
      */
     public int applyInternDelta(byte[] raw, int off, int len) {
+        int evictedId = decodeEvictDelta(raw, off, len);
+        if (evictedId != META_ID_INVALID) {
+            synchronized (lock) {
+                Entry e = byId.get(Integer.valueOf(evictedId));
+                if (e != null) {
+                    removeEntryLocked(e, true);
+                }
+            }
+            return evictedId;
+        }
         DecodedDelta delta = decodeInternDelta(raw, off, len);
         if (delta == null) {
             return META_ID_INVALID;
@@ -1006,7 +1225,7 @@ public final class ComponentInternBridge {
             if (out.length - outOff < total) {
                 return 0;
             }
-            writeDeltaHeader(out, outOff, metaId, plen, e.hash);
+            writeDeltaHeader(out, outOff, 0, metaId, plen, e.hash);
             System.arraycopy(e.canonical, 0, out, outOff + DELTA_HEADER_BYTES, plen);
             return total;
         }
@@ -1044,30 +1263,55 @@ public final class ComponentInternBridge {
             return false;
         }
         synchronized (lock) {
-            Entry e = byId.get(Integer.valueOf(metaId));
-            if (e == null || e.refCount == 0) {
-                return false;
-            }
-            if (e.refCount == 0xFFFFFFFF) {
-                return true;
-            }
-            e.refCount--;
-            if (e.refCount == 0) {
-                pinnedCount--;
-                unreferencedCount++;
-                unreferencedBytes += e.canonical.length;
-                appendLruTailLocked(e);
-            }
-            return true;
+            return releaseLocked(metaId);
         }
     }
 
-    /** Immediately evicts all unreferenced ({@code refCount == 0}) entries and returns how many were removed. */
+    /**
+     * Decrements the reference count of {@code metaId} only when {@link #clearEpoch()} still
+     * equals {@code expectedClearEpoch}, so a stale mirror handle cannot release a newly allocated
+     * entry from a later world session.
+     */
+    public boolean releaseAtEpoch(int metaId, long expectedClearEpoch) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return false;
+        }
+        synchronized (lock) {
+            if (clearEpoch != expectedClearEpoch) {
+                return false;
+            }
+            return releaseLocked(metaId);
+        }
+    }
+
+    private boolean releaseLocked(int metaId) {
+        Entry e = byId.get(Integer.valueOf(metaId));
+        if (e == null || e.refCount == 0) {
+            return false;
+        }
+        if (e.refCount == 0xFFFFFFFF) {
+            return true;
+        }
+        e.refCount--;
+        if (e.refCount == 0) {
+            pinnedCount--;
+            enqueueUnreferencedLocked(e);
+        }
+        return true;
+    }
+
+    /**
+     * Immediately evicts all unreferenced ({@code refCount == 0}) entries whose grace window has
+     * elapsed and returns how many were removed. Stops early if a configured {@link DeltaSink}
+     * rejects an eviction frame so peer caches stay consistent.
+     */
     public int evictUnreferenced() {
         synchronized (lock) {
             int removed = 0;
             while (lruHead != null) {
-                removeEntryLocked(lruHead, true);
+                if (!evictEntryLocked(lruHead)) {
+                    break;
+                }
                 removed++;
             }
             return removed;
@@ -1075,41 +1319,59 @@ public final class ComponentInternBridge {
     }
 
     /**
-     * Removes all resident non-empty entries (both pinned and unreferenced), clears the LRU queue
-     * and byte/reference counters, and resets the JVM ID cursor to {@link #JVM_META_ID_MIN}.
-     * Preserves {@code maxEntries}, {@code maxBytes}, {@link DeltaSink}, and cumulative
-     * {@link #evictedCount()}. Intended for full world unload or server disconnect.
+     * Removes all resident non-empty entries (both pinned and unreferenced), clears the grace and
+     * LRU queues and byte/reference counters, and resets the JVM ID cursor to
+     * {@link #JVM_META_ID_MIN}. Preserves {@code maxEntries}, {@code maxBytes},
+     * {@code graceEpochs}, {@link DeltaSink}, and cumulative {@link #evictedCount()}. Intended
+     * for full world unload or server disconnect.
      */
     public void clear() {
         synchronized (lock) {
             for (Entry e : byId.values()) {
+                e.inGrace = false;
+                e.releasedEpoch = 0L;
                 e.lruPrev = null;
                 e.lruNext = null;
                 e.alias = null;
             }
             byId.clear();
             byContent.clear();
+            graceHead = null;
+            graceTail = null;
             lruHead = null;
             lruTail = null;
             pinnedCount = 0;
-            unreferencedCount = 0;
+            graceCount = 0;
+            evictableCount = 0;
             liveBytes = 0L;
-            unreferencedBytes = 0L;
+            graceBytes = 0L;
+            evictableBytes = 0L;
+            drainEpoch = 0L;
             nextJvmId = JVM_META_ID_MIN;
+            jvmIdsExhausted = false;
             clearEpoch++;
         }
     }
 
     /** Returns the monotonic count of {@link #clear()} calls completed on this bridge. */
-    long clearEpoch() {
+    public long clearEpoch() {
         return clearEpoch;
+    }
+
+    /** Package-private test hook for positioning the monotonic JVM ID cursor near exhaustion. */
+    void setNextJvmIdForTest(int nextId) {
+        if (nextId < JVM_META_ID_MIN) {
+            throw new IllegalArgumentException("nextId must be in JVM range: " + nextId);
+        }
+        synchronized (lock) {
+            this.nextJvmId = nextId;
+            this.jvmIdsExhausted = false;
+        }
     }
 
     private void retainLocked(Entry e) {
         if (e.refCount == 0) {
-            unlinkLruLocked(e);
-            unreferencedCount--;
-            unreferencedBytes -= e.canonical.length;
+            unlinkUnreferencedLocked(e);
             pinnedCount++;
             e.refCount = 1;
         } else if (e.refCount != 0xFFFFFFFF) {
@@ -1117,28 +1379,104 @@ public final class ComponentInternBridge {
         }
     }
 
-    private boolean canMakeRoomLocked(int incomingBytes, int dropUnrefCount, long dropUnrefBytes) {
+    private void enqueueUnreferencedLocked(Entry e) {
+        e.releasedEpoch = drainEpoch;
+        if (graceEpochs > 0) {
+            e.inGrace = true;
+            graceCount++;
+            graceBytes += e.canonical.length;
+            appendGraceTailLocked(e);
+        } else {
+            e.inGrace = false;
+            evictableCount++;
+            evictableBytes += e.canonical.length;
+            appendLruTailLocked(e);
+        }
+    }
+
+    private void unlinkUnreferencedLocked(Entry e) {
+        if (e.inGrace) {
+            unlinkGraceLocked(e);
+            e.inGrace = false;
+            graceCount--;
+            graceBytes -= e.canonical.length;
+        } else {
+            unlinkLruLocked(e);
+            evictableCount--;
+            evictableBytes -= e.canonical.length;
+        }
+    }
+
+    private void refreshGraceLocked(Entry e) {
+        if (graceEpochs > 0) {
+            e.releasedEpoch = drainEpoch;
+            if (e.inGrace) {
+                if (e != graceTail) {
+                    unlinkGraceLocked(e);
+                    appendGraceTailLocked(e);
+                }
+            } else {
+                unlinkLruLocked(e);
+                evictableCount--;
+                evictableBytes -= e.canonical.length;
+                e.inGrace = true;
+                graceCount++;
+                graceBytes += e.canonical.length;
+                appendGraceTailLocked(e);
+            }
+        } else {
+            touchLruLocked(e);
+        }
+    }
+
+    private void promoteExpiredGraceLocked() {
+        while (graceHead != null && (drainEpoch - graceHead.releasedEpoch) >= graceEpochs) {
+            Entry e = graceHead;
+            unlinkGraceLocked(e);
+            e.inGrace = false;
+            graceCount--;
+            graceBytes -= e.canonical.length;
+            evictableCount++;
+            evictableBytes += e.canonical.length;
+            appendLruTailLocked(e);
+        }
+    }
+
+    private boolean canMakeRoomLocked(int incomingBytes, int dropEvictableCount, long dropEvictableBytes) {
         if (maxEntries <= 0 || incomingBytes > maxBytes) {
             return false;
         }
-        int remainingUnref = unreferencedCount - dropUnrefCount;
-        long remainingUnrefBytes = unreferencedBytes - dropUnrefBytes;
-        int minEntries = (byId.size() - dropUnrefCount) - remainingUnref;
-        long minBytes = (liveBytes - dropUnrefBytes) - remainingUnrefBytes;
+        int remainingEvictable = evictableCount - dropEvictableCount;
+        long remainingEvictableBytes = evictableBytes - dropEvictableBytes;
+        int minEntries = (byId.size() - dropEvictableCount) - remainingEvictable;
+        long minBytes = (liveBytes - dropEvictableBytes) - remainingEvictableBytes;
         return (minEntries < maxEntries) && (maxBytes - minBytes >= incomingBytes);
     }
 
-    private void evictToMakeRoomLocked(int incomingBytes) {
+    private boolean evictToMakeRoomLocked(int incomingBytes) {
         while ((byId.size() >= maxEntries || maxBytes - liveBytes < incomingBytes) && lruHead != null) {
-            removeEntryLocked(lruHead, true);
+            if (!evictEntryLocked(lruHead)) {
+                return false;
+            }
         }
+        return byId.size() < maxEntries && maxBytes - liveBytes >= incomingBytes;
+    }
+
+    private boolean evictEntryLocked(Entry e) {
+        if (deltaSink != null && isJvmMetaId(e.metaId)) {
+            byte[] frame = new byte[DELTA_HEADER_BYTES];
+            writeDeltaHeader(frame, 0, DELTA_FLAG_EVICT, e.metaId, 0, 0L);
+            if (!deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, e.metaId, frame, 0, DELTA_HEADER_BYTES)) {
+                return false;
+            }
+        }
+        removeEntryLocked(e, true);
+        return true;
     }
 
     private void removeEntryLocked(Entry e, boolean countEviction) {
         if (e.refCount == 0) {
-            unlinkLruLocked(e);
-            unreferencedCount--;
-            unreferencedBytes -= e.canonical.length;
+            unlinkUnreferencedLocked(e);
         } else {
             pinnedCount--;
         }
@@ -1159,6 +1497,34 @@ public final class ComponentInternBridge {
         if (countEviction) {
             evictedCount++;
         }
+    }
+
+    private void appendGraceTailLocked(Entry e) {
+        e.lruPrev = graceTail;
+        e.lruNext = null;
+        if (graceTail == null) {
+            graceHead = e;
+        } else {
+            graceTail.lruNext = e;
+        }
+        graceTail = e;
+    }
+
+    private void unlinkGraceLocked(Entry e) {
+        Entry prev = e.lruPrev;
+        Entry next = e.lruNext;
+        if (prev == null) {
+            graceHead = next;
+        } else {
+            prev.lruNext = next;
+        }
+        if (next == null) {
+            graceTail = prev;
+        } else {
+            next.lruPrev = prev;
+        }
+        e.lruPrev = null;
+        e.lruNext = null;
     }
 
     private void appendLruTailLocked(Entry e) {
@@ -1197,19 +1563,30 @@ public final class ComponentInternBridge {
         appendLruTailLocked(e);
     }
 
+    /**
+     * Allocates a strictly monotonic JVM-range {@code meta_id} in {@code [1 .. 0x7FFFFFFF]}
+     * without reusing evicted IDs inside the same {@link #clearEpoch()}, failing closed with
+     * {@link #META_ID_INVALID} if the range is exhausted so stale IDs never alias a new item.
+     */
     private int allocJvmIdLocked() {
-        int start = nextJvmId;
-        int cand = start;
+        if (jvmIdsExhausted) {
+            return META_ID_INVALID;
+        }
+        int cand = nextJvmId;
         for (;;) {
-            int next = (cand == JVM_META_ID_MAX) ? JVM_META_ID_MIN : (cand + 1);
             if (!byId.containsKey(Integer.valueOf(cand))) {
-                nextJvmId = next;
+                if (cand == JVM_META_ID_MAX) {
+                    jvmIdsExhausted = true;
+                } else {
+                    nextJvmId = cand + 1;
+                }
                 return cand;
             }
-            if (next == start) {
+            if (cand == JVM_META_ID_MAX) {
+                jvmIdsExhausted = true;
                 return META_ID_INVALID;
             }
-            cand = next;
+            cand++;
         }
     }
 
@@ -1479,12 +1856,52 @@ public final class ComponentInternBridge {
         }
         long hash = xxh64(canonical, canonOff, canonLen, 0L);
         System.arraycopy(canonical, canonOff, out, outOff + DELTA_HEADER_BYTES, canonLen);
-        writeDeltaHeader(out, outOff, metaId, canonLen, hash);
+        writeDeltaHeader(out, outOff, 0, metaId, canonLen, hash);
         return total;
     }
 
     /**
-     * Validates and decodes one {@code "MCD1"} intern delta frame, returning
+     * Encodes one 24-byte {@code "MCD1"} eviction tombstone frame ({@link #DELTA_FLAG_EVICT}) for
+     * {@code metaId} into {@code out} starting at {@code outOff}. Returns
+     * {@link #DELTA_HEADER_BYTES}, or {@code 0} without modifying {@code out} on failure.
+     */
+    public static int encodeEvictDelta(int metaId, byte[] out, int outOff) {
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID || out == null || outOff < 0) {
+            return 0;
+        }
+        if (out.length - outOff < DELTA_HEADER_BYTES) {
+            return 0;
+        }
+        writeDeltaHeader(out, outOff, DELTA_FLAG_EVICT, metaId, 0, 0L);
+        return DELTA_HEADER_BYTES;
+    }
+
+    /**
+     * Validates and decodes one 24-byte {@code "MCD1"} eviction tombstone frame, returning the
+     * evicted {@code meta_id} or {@link #META_ID_INVALID} if {@code raw[off..off+len)} is not a
+     * valid eviction frame.
+     */
+    public static int decodeEvictDelta(byte[] raw, int off, int len) {
+        if (raw == null || len != DELTA_HEADER_BYTES || !rangeValid(raw, off, len)) {
+            return META_ID_INVALID;
+        }
+        if (getI32Le(raw, off) != DELTA_MAGIC
+                || getU16Le(raw, off + 4) != DELTA_VERSION
+                || getU16Le(raw, off + 6) != DELTA_FLAG_EVICT) {
+            return META_ID_INVALID;
+        }
+        int metaId = getI32Le(raw, off + 8);
+        if (metaId == META_ID_EMPTY || metaId == META_ID_INVALID) {
+            return META_ID_INVALID;
+        }
+        if (getI32Le(raw, off + 12) != 0 || getI64Le(raw, off + 16) != 0L) {
+            return META_ID_INVALID;
+        }
+        return metaId;
+    }
+
+    /**
+     * Validates and decodes one {@code "MCD1"} intern definition delta frame, returning
      * payload slice coordinates into {@code raw} or {@code null} on failure.
      */
     public static DecodedDelta decodeInternDelta(byte[] raw, int off, int len) {
@@ -1859,10 +2276,10 @@ public final class ComponentInternBridge {
         return off >= 0 && len >= 0 && off <= data.length && len <= data.length - off;
     }
 
-    private static void writeDeltaHeader(byte[] out, int outOff, int metaId, int plen, long hash) {
+    private static void writeDeltaHeader(byte[] out, int outOff, int flags, int metaId, int plen, long hash) {
         putI32Le(out, outOff, DELTA_MAGIC);
         putU16Le(out, outOff + 4, DELTA_VERSION);
-        putU16Le(out, outOff + 6, 0);
+        putU16Le(out, outOff + 6, flags);
         putI32Le(out, outOff + 8, metaId);
         putI32Le(out, outOff + 12, plen);
         putI64Le(out, outOff + 16, hash);

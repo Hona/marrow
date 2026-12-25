@@ -175,6 +175,7 @@ public final class Mc264StackSerializerTest {
             testItemDetailsGlint(worldLookup);
             testAdapterLifecycleMirrorDropsAndMaxStack();
             testRefusedMountIsNotUnhandled();
+            testIssue489PlayerSlotChurnAndMirrorOwnership();
             return checks;
         }
 
@@ -1272,6 +1273,165 @@ public final class Mc264StackSerializerTest {
                 adapter.uninstall();
                 check(rt.componentSerializer() == null, "serializer cleared on uninstall");
                 check(!rt.hasModernComponentPatchBridge(), "patch bridge false after uninstall");
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
+            }
+        }
+
+        private static void testIssue489PlayerSlotChurnAndMirrorOwnership() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-i489-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
+                ComponentInternBridge bridge = rt.componentBridge();
+                ComponentInternBridge peer = new ComponentInternBridge();
+                bridge.setDeltaSink((ch, id, frame, off, len) -> {
+                    int applied = peer.applyInternDelta(frame, off, len);
+                    if (applied != id) {
+                        throw new AssertionError("i489: peer MCD1 mismatch expected=" + id + " got=" + applied);
+                    }
+                    return true;
+                });
+
+                byte[] slotBuf = new byte[PlayerInvSync.PLAYER_SLOT_BYTES];
+                long p1 = 101L;
+                long p2 = 102L;
+                long stickHash = hashOf(Items.STICK);
+
+                // Two players holding the same patched stack share one meta_id with balanced refCount == 2.
+                ItemStack held = new ItemStack(Items.DIAMOND_SWORD);
+                held.set(DataComponents.CUSTOM_NAME, Component.literal("keeper"));
+                int heldId = adapter.putServerPlayerMirrorSlot(p1, 1, held, slotBuf, 0);
+                int heldId2 = adapter.putServerPlayerMirrorSlot(p2, 1, held.copy(), slotBuf, 0);
+                checkEq(heldId, heldId2, "i489: identical stack deduplicates across players");
+                checkEq(2, bridge.refCount(heldId), "i489: cache hit increments owned refCount to 2");
+                // Re-mirroring the same slot keeps refCount balanced at 2.
+                checkEq(heldId, adapter.putServerPlayerMirrorSlot(p1, 1, held, slotBuf, 0), "i489: repeat slot same id");
+                checkEq(2, bridge.refCount(heldId), "i489: repeat mirror keeps refCount == 2");
+                // Player 2 disconnects -> refCount drops 2 -> 1 (still pinned by player 1).
+                adapter.releaseServerPlayerInvMeta(p2);
+                checkEq(1, bridge.refCount(heldId), "i489: p2 disconnect releases only p2 ref");
+
+                // Mod-owned CMD_COMPONENT_INTERN stays pinned across all churn.
+                int modPinnedId = 0x8000_0489;
+                byte[] modMcp1 = ComponentInternBridge.encodePatchChecked(List.of(
+                    ComponentEntry.present(ComponentInternBridge.KEY_CUSTOM_NAME,
+                        "pinned-by-mod".getBytes(StandardCharsets.UTF_8))));
+                byte[] ciPayload = HostCoreRuntime.encodeComponentInternPayload(modPinnedId, 0, modMcp1);
+                byte[] ciRec = HostCoreRuntime.encodeCommandRecord(
+                    HostAbi.CMD_COMPONENT_INTERN, 0, ciPayload, 0, ciPayload.length);
+                check(rt.rings().serverCmd.tryPush(ciRec), "i489: push mod CMD_COMPONENT_INTERN");
+                rt.onServerTick();
+
+                // Put 70,000 differently named real 26.4.1 ItemStacks through player 1's slot 0.
+                final int total = 70_000;
+                int firstId = 0;
+                int lastId = 0;
+                int prevId = heldId;
+                ItemStack churn = new ItemStack(Items.STICK);
+                for (int i = 0; i < total; i++) {
+                    churn.set(DataComponents.CUSTOM_NAME, Component.literal("n" + i));
+                    int mid = adapter.putServerPlayerMirrorSlot(p1, 0, churn, slotBuf, 0);
+                    if (!ComponentInternBridge.isJvmMetaId(mid) || mid <= prevId) {
+                        throw new AssertionError("FAIL: replacement " + i + " mirrored invalid meta_id=" + mid
+                            + " (entries=" + bridge.size() + ", pinned=" + bridge.pinnedCount()
+                            + ", unreferenced=" + bridge.unreferencedCount() + ")");
+                    }
+                    if (i == 0) {
+                        firstId = mid;
+                    }
+                    lastId = mid;
+                    prevId = mid;
+                    if ((i + 1) % 250 == 0) {
+                        rt.onServerTick();
+                    }
+                }
+                check(!hasDiagCode(rt.diagnostics(), "MCP1_INTERN_REJECTED"),
+                    "i489: zero MCP1_INTERN_REJECTED across 70,000 named items");
+                checkEq(ComponentInternBridge.DEFAULT_MAX_ENTRIES, bridge.size(), "i489: table capped at 65,536");
+                checkEq(3, bridge.pinnedCount(), "i489: only held + mod-pinned + latest slot 0 pinned");
+                checkEq(1, bridge.refCount(heldId), "i489: held slot still pinned");
+                checkEq(1, bridge.refCount(modPinnedId), "i489: mod-pinned still pinned");
+                checkEq(1, bridge.refCount(lastId), "i489: latest slot 0 pinned");
+                check(!bridge.contains(firstId) && !peer.contains(firstId), "i489: first item evicted on host and peer");
+                checkEq(ComponentInternBridge.DEFAULT_MAX_ENTRIES - 1, peer.size(), "i489: peer tracks live JVM entries");
+
+                // Latest slot item and held item still validate and decode; evicted firstId fails closed.
+                byte[] okLast = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, stickHash, p1, lastId);
+                PlayerInvSync.ValidatedCommand okCmd = PlayerInvSync.validateCommand(
+                    HostAbi.CMD_SET_PLAYER_SLOT, p1, okLast, 0, okLast.length, bridge, 64);
+                check(okCmd.rejectReason() == PlayerInvSync.RejectReason.NONE
+                    && adapter.resolveInventoryCommandStack(okCmd, "I489_OK") != null,
+                    "i489: 70,000th item remains movable");
+                byte[] staleCmd = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, stickHash, p1, firstId);
+                checkEq(PlayerInvSync.RejectReason.UNKNOWN_META_ID,
+                    PlayerInvSync.validateCommand(
+                        HostAbi.CMD_SET_PLAYER_SLOT, p1, staleCmd, 0, staleCmd.length, bridge, 64).rejectReason(),
+                    "i489: evicted meta_id fails closed");
+
+                // Owned mirror upgrades JVM ID -> Blood alias without dropping mod's pin when slot clears.
+                ItemStack aliased = new ItemStack(Items.PAPER);
+                aliased.set(DataComponents.CUSTOM_NAME, Component.literal("alias-me"));
+                int aliasJvm = adapter.putServerPlayerMirrorSlot(p1, 2, aliased, slotBuf, 0);
+                checkEq(1, bridge.refCount(aliasJvm), "i489: aliasJvm owned by slot 2");
+                byte[] aliasWire = bridge.lookupBytes(aliasJvm);
+                int aliasBlood = 0x8000_0777;
+                check(bridge.insertWithId(aliasBlood, aliasWire, 0, aliasWire.length), "i489: bind Blood alias");
+                int upgraded = adapter.putServerPlayerMirrorSlot(p1, 2, aliased, slotBuf, 0);
+                checkEq(aliasBlood, upgraded, "i489: owned slot upgrades to Blood alias");
+                checkEq(2, bridge.refCount(aliasBlood), "i489: Blood alias has mod + mirror refs");
+                checkEq(0, bridge.refCount(aliasJvm), "i489: old JVM alias released into grace");
+                check(bridge.contains(aliasJvm), "i489: old JVM alias still live in grace");
+                adapter.putServerPlayerMirrorSlot(p1, 2, ItemStack.EMPTY, slotBuf, 0);
+                checkEq(1, bridge.refCount(aliasBlood), "i489: clearing slot keeps mod's Blood pin");
+
+                // Player 1 disconnect releases heldId and lastId, leaving only the 2 mod-pinned entries.
+                adapter.releaseServerPlayerInvMeta(p1);
+                checkEq(0, bridge.refCount(heldId), "i489: p1 disconnect releases heldId");
+                checkEq(0, bridge.refCount(lastId), "i489: p1 disconnect releases lastId");
+                checkEq(2, bridge.pinnedCount(), "i489: only mod-pinned entries remain after disconnect");
+
+                // Container port mirror owns and releases patched slot refs on replace and removal.
+                net.minecraft.world.SimpleContainer chest = new net.minecraft.world.SimpleContainer(2);
+                ItemStack c1 = new ItemStack(Items.BOOK);
+                c1.set(DataComponents.CUSTOM_NAME, Component.literal("chest-1"));
+                ItemStack c2 = new ItemStack(Items.BOOK);
+                c2.set(DataComponents.CUSTOM_NAME, Component.literal("chest-2"));
+                chest.setItem(0, c1);
+                check(adapter.publishPortFace(0, 1234L, com.marrow.hostcore.PortMirrorContainer.FACE_NONE,
+                    null, chest, null, false), "i489: publish chest c1");
+                int c1Id = adapter.internItemStackMeta(c1);
+                checkEq(1, bridge.refCount(c1Id), "i489: port mirror pins c1 (transient lookup does not bump)");
+                chest.setItem(0, c2);
+                check(adapter.publishPortFace(0, 1234L, com.marrow.hostcore.PortMirrorContainer.FACE_NONE,
+                    null, chest, null, false), "i489: publish chest c2");
+                int c2Id = adapter.internItemStackMeta(c2);
+                checkEq(0, bridge.refCount(c1Id), "i489: replacing chest slot releases c1");
+                checkEq(1, bridge.refCount(c2Id), "i489: port mirror pins c2");
+                check(adapter.publishPortFace(0, 1234L, com.marrow.hostcore.PortMirrorContainer.FACE_NONE,
+                    null, null, null, false), "i489: remove chest port");
+                checkEq(0, bridge.refCount(c2Id), "i489: removing chest port releases c2");
+
+                // World reset epoch guard: releasing old player slot after onDisconnect does not touch new ID 1.
+                ItemStack preReset = new ItemStack(Items.APPLE);
+                preReset.set(DataComponents.CUSTOM_NAME, Component.literal("pre-reset"));
+                adapter.putServerPlayerMirrorSlot(p1, 0, preReset, slotBuf, 0);
+                rt.onDisconnect();
+                peer.clear();
+                ItemStack postReset = new ItemStack(Items.BREAD);
+                postReset.set(DataComponents.CUSTOM_NAME, Component.literal("post-reset"));
+                int postId = adapter.putServerPlayerMirrorSlot(p2, 0, postReset, slotBuf, 0);
+                checkEq(1, postId, "i489: post-reset starts at ID 1");
+                adapter.releaseServerPlayerInvMeta(p1);
+                checkEq(1, bridge.refCount(postId), "i489: stale pre-reset release does not touch new ID 1");
+
+                // uninstall() releases all remaining owned mirror refs.
+                adapter.uninstall();
+                checkEq(0, bridge.refCount(postId), "i489: uninstall releases owned mirror ref");
+                checkEq(0, bridge.pinnedCount(), "i489: zero pinned entries after uninstall");
             } finally {
                 rt.shutdown();
                 deleteRecursive(tmp);
