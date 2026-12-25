@@ -1563,7 +1563,7 @@ public final class BloodstreamZipUniforms {
         FN_FMOD = 25, FN_EXP = 26, FN_EXP2 = 27, FN_LOG = 28, FN_LOG2 = 29,
         FN_STEP = 30, FN_SMOOTHSTEP = 31, FN_LENGTH = 32, FN_DISTANCE = 33,
         FN_DOT = 34, FN_CROSS = 35, FN_NORMALIZE = 36, FN_PRINT = 37,
-        FN_CAST_FLOAT = 38, FN_CAST_INT = 39, FN_CAST_BOOL = 40;
+        FN_CAST_FLOAT = 38, FN_CAST_INT = 39, FN_CAST_BOOL = 40, FN_LOG10 = 41;
 
     private static final class ExprNode {
         final int op;
@@ -1738,20 +1738,19 @@ public final class BloodstreamZipUniforms {
                 return target;
             }
             case OP_SMOOTH -> {
-                // OptiFine: smooth(id, val[, fadeIn[, fadeOut]]); slot is unique per call site.
                 ExprNode[] as = n.args;
                 int slot = n.a;
-                evalNode(as[1], sp, dt);
+                evalNode(as[0], sp, dt);
                 float target = safeFloat(evalStack[o]);
                 float fadeIn = 1.0f;
                 float fadeOut = 1.0f;
-                if (as.length >= 3) {
-                    evalNode(as[2], sp + 1, dt);
+                if (as.length >= 2) {
+                    evalNode(as[1], sp + 1, dt);
                     fadeIn = evalStack[(sp + 1) << 2];
                     fadeOut = fadeIn;
                 }
-                if (as.length >= 4) {
-                    evalNode(as[3], sp + 1, dt);
+                if (as.length >= 3) {
+                    evalNode(as[2], sp + 1, dt);
                     fadeOut = evalStack[(sp + 1) << 2];
                 }
                 float res;
@@ -1982,6 +1981,7 @@ public final class BloodstreamZipUniforms {
                         case FN_EXP2 -> (float) Math.pow(2.0, x);
                         case FN_LOG -> x <= 0.0f ? 0.0f : (float) Math.log(x);
                         case FN_LOG2 -> x <= 0.0f ? 0.0f : (float) (Math.log(x) / LN2);
+                        case FN_LOG10 -> x <= 0.0f ? 0.0f : (float) Math.log10(x);
                         case FN_CAST_BOOL -> x != 0.0f ? 1.0f : 0.0f;
                         default -> x;
                     };
@@ -2419,9 +2419,13 @@ public final class BloodstreamZipUniforms {
                 case "vec3" -> { if (n < 1 || n > 3) throw arity(name, n); yield mk(OP_VEC, 3, 0, 0, as); }
                 case "vec4" -> { if (n < 1 || n > 4) throw arity(name, n); yield mk(OP_VEC, 4, 0, 0, as); }
                 case "smooth" -> {
-                    if (n < 2 || n > 4) throw arity(name, n);
-                    yield mk(OP_SMOOTH, smoothCounter[0]++, 0, 0, as);
+                    if (n < 1 || n > 4) throw arity(name, n);
+                    boolean hasId = n == 4 || (n > 1 && as[0].op == OP_CONST);
+                    yield mk(OP_SMOOTH, smoothCounter[0]++, 0, 0, hasId ? Arrays.copyOfRange(as, 1, n) : as);
                 }
+                case "and" -> chain(OP_AND, name, as);
+                case "or" -> chain(OP_OR, name, as);
+                case "not" -> { if (n != 1) throw arity(name, n); yield mk(OP_NOT, 0, 0, 0, as); }
                 case "in" -> { if (n < 2) throw arity(name, n); yield mk(OP_IN, 0, 0, 0, as); }
                 case "between" -> { if (n != 3) throw arity(name, n); yield mk(OP_BETWEEN, 0, 0, 0, as); }
                 case "equals" -> { if (n != 3) throw arity(name, n); yield mk(OP_EQUALS, 0, 0, 0, as); }
@@ -2457,6 +2461,7 @@ public final class BloodstreamZipUniforms {
                 case "exp2" -> fn(FN_EXP2, name, as, 1, 1);
                 case "log" -> fn(FN_LOG, name, as, 1, 1);
                 case "log2" -> fn(FN_LOG2, name, as, 1, 1);
+                case "log10" -> fn(FN_LOG10, name, as, 1, 1);
                 case "step" -> fn(FN_STEP, name, as, 2, 2);
                 case "smoothstep" -> fn(FN_SMOOTHSTEP, name, as, 3, 3);
                 case "length" -> fn(FN_LENGTH, name, as, 1, 1);
@@ -2470,6 +2475,15 @@ public final class BloodstreamZipUniforms {
                 case "bool" -> fn(FN_CAST_BOOL, name, as, 1, 1);
                 default -> throw new IllegalArgumentException("unsupported function '" + name + "'");
             };
+        }
+
+        private ExprNode chain(int op, String name, ExprNode[] as) {
+            if (as.length < 2) throw arity(name, as.length);
+            ExprNode l = as[0];
+            for (int i = 1; i < as.length; i++) {
+                l = mk(op, 0, 0, 0, new ExprNode[] { l, as[i] });
+            }
+            return l;
         }
 
         private ExprNode fn(int code, String name, ExprNode[] as, int min, int max) {
