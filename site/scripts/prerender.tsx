@@ -969,7 +969,13 @@ async function main() {
         .replace(ROOT_PLACEHOLDER, () => `<div id="root" data-ssr-path="${escapeAttr(ssrPath)}">${appHtml}</div>`);
 
       // Every route is fully SSR-prerendered, so let fonts and any LCP image finish before hydration JS.
+      const entryOnError =
+        "try{var k='marrow:chunk-reload',p=location.pathname+location.search,n=Date.now(),r=JSON.parse(sessionStorage.getItem(k)||'null');if((!r||r.path!==p||n-r.at>=15000)&&navigator.onLine!==false){sessionStorage.setItem(k,JSON.stringify({path:p,at:n}));location.reload();}}catch(_e){}";
       html = html
+        .replace(
+          /<script\b(?=[^>]*\btype=["']module["'])(?=[^>]*\bsrc=["']\/assets\/)(?![^>]*\bonerror=)/gi,
+          `<script onerror="${entryOnError}"`
+        )
         .replace(/<script\b(?=[^>]*\btype=["']module["'])(?![^>]*\bfetchpriority=)/gi, '<script fetchpriority="low"')
         .replace(/<link\b(?=[^>]*\brel=["']modulepreload["'])(?![^>]*\bfetchpriority=)/gi, '<link fetchpriority="low"');
       if (hoistedLcpPreload) {

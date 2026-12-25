@@ -5,6 +5,7 @@ import "./styles/global.css";
 import "./styles/pages.css";
 import "./styles/catalog.css";
 import { App } from "./App";
+import { clearChunkReloadGuard, isChunkLoadError, tryReloadForStaleChunk } from "./lib/chunkRecovery";
 import "./styles/minecraft-theme.css";
 
 const API_PENDING_TIMEOUT_MS = 3000;
@@ -175,27 +176,32 @@ function getCurrentRouteKey(): string {
 interface RootErrorBoundaryState {
   hasError: boolean;
   errorRoute: string;
+  reloading: boolean;
 }
 
 class RootErrorBoundary extends Component<{ children: ReactNode }, RootErrorBoundaryState> {
-  state: RootErrorBoundaryState = { hasError: false, errorRoute: "" };
+  state: RootErrorBoundaryState = { hasError: false, errorRoute: "", reloading: false };
 
   private readonly handlePopState = (): void => {
     if (!this.state.hasError) return;
     if (getCurrentRouteKey() === this.state.errorRoute) return;
     releaseApiPending();
-    this.setState({ hasError: false, errorRoute: "" });
+    this.setState({ hasError: false, errorRoute: "", reloading: false });
   };
 
-  static getDerivedStateFromError(): RootErrorBoundaryState {
-    return { hasError: true, errorRoute: getCurrentRouteKey() };
+  static getDerivedStateFromError(error: unknown): RootErrorBoundaryState {
+    return {
+      hasError: true,
+      errorRoute: getCurrentRouteKey(),
+      reloading: isChunkLoadError(error),
+    };
   }
 
   componentDidMount(): void {
     window.addEventListener("popstate", this.handlePopState);
     if (this.state.hasError && getCurrentRouteKey() !== this.state.errorRoute) {
       releaseApiPending();
-      this.setState({ hasError: false, errorRoute: "" });
+      this.setState({ hasError: false, errorRoute: "", reloading: false });
     }
   }
 
@@ -203,24 +209,38 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, RootErrorBoun
     window.removeEventListener("popstate", this.handlePopState);
   }
 
-  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+  componentDidCatch(error: unknown, _info: ErrorInfo): void {
     releaseApiPending();
+    if (tryReloadForStaleChunk(error)) return;
+    if (this.state.reloading) {
+      this.setState({ reloading: false });
+    }
   }
 
   render() {
     if (this.state.hasError) {
+      if (this.state.reloading) return null;
       return (
-        <main className="wrap notfound" role="alert">
-          <span className="mono notfound-code">ERROR</span>
-          <h1>Could not load page.</h1>
-          <p>A required script failed to load. Reload to try again.</p>
-          <div className="notfound-actions">
-            <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
-              Retry
-            </button>
-            <a href="/" className="btn">
-              Back home
-            </a>
+        <main>
+          <div className="wrap notfound" role="alert">
+            <span className="mono notfound-code">ERROR</span>
+            <h1>Could not load page.</h1>
+            <p>A required script failed to load. Reload to try again.</p>
+            <div className="notfound-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  clearChunkReloadGuard();
+                  window.location.reload();
+                }}
+              >
+                Retry
+              </button>
+              <a href="/" className="btn">
+                Back home
+              </a>
+            </div>
           </div>
         </main>
       );

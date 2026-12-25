@@ -29,21 +29,18 @@ import {
 } from "../data/catalogData";
 import { PxBook, PxCheck, PxCopy } from "../components/PixelIcons";
 import { SplitCompare } from "../components/SplitCompare";
-import type { InspectedMarrowArchive } from "../lib/marrowArchive";
-
-const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const REGISTRY_ID_RE = /^[a-z][a-z0-9-]{1,62}$/;
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
+import { formatBytes } from "../lib/blake3";
+import {
+  inspectMarrowArchive,
+  MAX_ARCHIVE_BYTES,
+  REGISTRY_ID_RE,
+  type InspectedMarrowArchive,
+} from "../lib/marrowArchive";
+import { Link, useRoute } from "../lib/router";
+import { LookApproxPane, lookParamsToQuery } from "./ShadersPage";
 
 /** Replaced on the client by vite.config.ts to preload the lazy chunk. */
 export function preloadSubmitPage(): void {}
-import { Link, useRoute } from "../lib/router";
-import { LookApproxPane, lookParamsToQuery } from "./ShadersPage";
 
 type SubmitMode = "mod" | "pack" | "shader";
 
@@ -171,11 +168,8 @@ function SubmitModForm() {
       return;
     }
     try {
-      const [rawBuf, { inspectMarrowArchive }] = await Promise.all([
-        file.arrayBuffer(),
-        import("../lib/marrowArchive"),
-      ]);
-      const info = await inspectMarrowArchive(new Uint8Array(rawBuf));
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const info = await inspectMarrowArchive(buf);
       if (seq !== dropSeqRef.current) return;
       setCodeFile({ name: file.name, info });
       if (info.ok) {
