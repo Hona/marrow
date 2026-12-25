@@ -4879,6 +4879,72 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         wire.put_u64_le(mut req, 0u64, entity.bits)
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_ENTITY_ATTACHMENTS_CLEAR, req)
     }
+    fn texture_write_rgba8(tex_id: u32, x: u32, y: u32, width: u32, height: u32, rgba: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let blen: u64 = rgba.len()
+        if !tex_write_rgba8_args_ok(tex_id, x, y, width, height, blen) { return false }
+        if blen <= 1024u64 {
+            let stack_req: [u8; 1048] = [0u8; 1048]
+            let _h: bool = encode_tex_write_rgba8_hdr(mut stack_req, tex_id, x, y, width, height, blen.to_u32())
+            let end: u64 = TEX_WRITE_RGBA8_HDR_WIRE_BYTES + blen
+            let _w: u64 = copy_bytes_into(rgba, mut stack_req[TEX_WRITE_RGBA8_HDR_WIRE_BYTES..end])
+            return bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_TEX_WRITE_RGBA8, stack_req[0u64..end])
+        }
+        let req: Vec<u8> = encode_tex_write_rgba8_req(tex_id, x, y, width, height, rgba)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_TEX_WRITE_RGBA8, req.view_of())
+    }
+    fn ubo_create(size_bytes: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !gpu_ubo_size_ok(size_bytes) { return 0u32 }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, size_bytes)
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_UBO_CREATE, req)
+    }
+    fn ubo_write(ubo_id: u32, offset: u32, data: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return false }
+        let blen: u64 = data.len()
+        if ubo_id == 0u32 || !gpu_ubo_write_bounds_ok(GPU_UBO_MAX_BYTES, offset, blen) { return false }
+        if blen <= 1024u64 {
+            let stack_req: [u8; 1036] = [0u8; 1036]
+            let _h: bool = encode_ubo_write_hdr(mut stack_req, ubo_id, offset, blen.to_u32())
+            let end: u64 = UBO_WRITE_HDR_WIRE_BYTES + blen
+            let _w: u64 = copy_bytes_into(data, mut stack_req[UBO_WRITE_HDR_WIRE_BYTES..end])
+            return bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_UBO_WRITE, stack_req[0u64..end])
+        }
+        let req: Vec<u8> = encode_ubo_write_req(ubo_id, offset, data)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_UBO_WRITE, req.view_of())
+    }
+    fn ubo_destroy(ubo_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || ubo_id == 0u32 { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, ubo_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_UBO_DESTROY, req)
+    }
+    fn post_pass_ex(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8], bindings: [GpuBinding]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) { return 0u32 }
+        if blend > 4u8 || !gpu_spirv_header_ok(frag_spv) { return 0u32 }
+        if push_bytes.len() > GPU_MAX_PUSH_BYTES.to_u64() || (push_bytes.len() & 3u64) != 0u64 { return 0u32 }
+        if gpu_post_bindings_pack(bindings).is_none() { return 0u32 }
+        let req: Vec<u8> = encode_post_pass_ex_req(priority, blend, reads_depth, frag_spv, push_bytes, bindings)
+        if req.len() == 0u64 { return 0u32 }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_POST_PASS_EX, req.view_of())
+    }
+    fn resource_share(key: u64, kind: u8, handle: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || key == 0u64 { return false }
+        if handle == 0u32 {
+            if kind != GPU_BIND_NONE && !gpu_bind_kind_valid(kind) { return false }
+        } else if !gpu_bind_kind_valid(kind) || handle > GPU_STREAM_MAX_HANDLE {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_gpu_resource_share_req(mut req, key, kind, handle) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_RESOURCE_SHARE, req)
+    }
+    fn resource_lookup(key: u64, kind: u8) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || key == 0u64 || !gpu_bind_kind_valid(kind) { return 0u32 }
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_gpu_resource_lookup_req(mut req, key, kind) { return 0u32 }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_RESOURCE_LOOKUP, req)
+    }
 }
 
 // ---------------------------------------------------------------------------

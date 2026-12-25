@@ -1,0 +1,355 @@
+namespace marrow
+
+priv fn gs_spv() -> [u8; 20] {
+    [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gs_zero_alloc_codecs_and_validators() -> bool {
+    if gpu_ubo_aligned_size(0u32) != 0u32 { return false }
+    if gpu_ubo_aligned_size(1u32) != 16u32 { return false }
+    if gpu_ubo_aligned_size(16u32) != 16u32 { return false }
+    if gpu_ubo_aligned_size(17u32) != 32u32 { return false }
+    if gpu_ubo_aligned_size(GPU_UBO_MAX_BYTES) != 65536u32 { return false }
+    if gpu_ubo_aligned_size(GPU_UBO_MAX_BYTES + 1u32) != 0u32 { return false }
+
+    if !gpu_ubo_write_bounds_ok(64u32, 0u32, 64u64) { return false }
+    if !gpu_ubo_write_bounds_ok(64u32, 63u32, 1u64) { return false }
+    if gpu_ubo_write_bounds_ok(64u32, 0u32, 0u64) { return false }
+    if gpu_ubo_write_bounds_ok(64u32, 64u32, 1u64) { return false }
+    if gpu_ubo_write_bounds_ok(64u32, 32u32, 33u64) { return false }
+    if gpu_ubo_write_bounds_ok(64u32, 0xFFFF_FFFFu32, 4u64) { return false }
+
+    if !tex_write_rgba8_bounds_ok(16u32, 16u32, 0u32, 0u32, 16u32, 16u32, 1024u64) { return false }
+    if !tex_write_rgba8_bounds_ok(16u32, 16u32, 12u32, 14u32, 4u32, 2u32, 32u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 12u32, 0u32, 5u32, 1u32, 20u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 0u32, 15u32, 1u32, 2u32, 8u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 0xFFFF_FFFFu32, 0u32, 1u32, 1u32, 4u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 0u32, 0u32, 0xFFFF_FFFFu32, 1u32, 4u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 0u32, 0u32, 0u32, 1u32, 0u64) { return false }
+    if tex_write_rgba8_bounds_ok(16u32, 16u32, 0u32, 0u32, 2u32, 2u32, 15u64) { return false }
+
+    // Sparse bindings (u3 = UBO, u5 = TEXTURE) -> layout = (2 << 0) | (1 << 4) = 0x12.
+    let bs: [GpuBinding; 2] = [gpu_bind_texture(5u8, 9u32), gpu_bind_ubo(3u8, 4u32)]
+    let .Some((layout, slots)) = gpu_post_bindings_pack(bs) else { return false }
+    if layout != 0x12u8 || !gpu_post_binding_layout_ok(layout) { return false }
+    if slots[0u64] != gpu_bind_ubo(3u8, 4u32) || slots[1u64].kind != GPU_BIND_NONE { return false }
+    if slots[2u64] != gpu_bind_texture(5u8, 9u32) || slots[3u64].kind != GPU_BIND_NONE { return false }
+    if gpu_post_binding_layout_ok(0x03u8) || gpu_post_binding_layout_ok(0xC0u8) { return false }
+
+    // Reject duplicates, out-of-range binding, bad kind, non-zero flags, zero/oversized handle, >4 entries.
+    if gpu_post_bindings_pack([gpu_bind_ubo(3u8, 1u32), gpu_bind_texture(3u8, 2u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_ubo(2u8, 1u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_ubo(7u8, 1u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_ubo(3u8, 0u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([gpu_bind_ubo(3u8, GPU_STREAM_MAX_HANDLE + 1u32)]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: 3u8, flags: 0u16, handle: 1u32 }]).is_some() { return false }
+    if gpu_post_bindings_pack([GpuBinding { binding: 3u8, kind: GPU_BIND_UBO, flags: 1u16, handle: 1u32 }]).is_some() { return false }
+    let five: [GpuBinding; 5] = [
+        gpu_bind_ubo(3u8, 1u32), gpu_bind_ubo(4u8, 2u32), gpu_bind_ubo(5u8, 3u32),
+        gpu_bind_ubo(6u8, 4u32), gpu_bind_ubo(3u8, 5u32),
+    ]
+    if gpu_post_bindings_pack(five).is_some() { return false }
+
+    // Header round-trips.
+    let tw: [u8; 28] = [0u8; 28]
+    if !encode_tex_write_rgba8_hdr(mut tw, 7u32, 1u32, 2u32, 1u32, 1u32, 4u32) { return false }
+    let .Some((dt, dx, dy, dw, dh, dl)) = decode_tex_write_rgba8_hdr(tw) else { return false }
+    if dt != 7u32 || dx != 1u32 || dy != 2u32 || dw != 1u32 || dh != 1u32 || dl != 4u64 { return false }
+    if decode_tex_write_rgba8_hdr(tw[0u64..27u64]).is_some() { return false }
+
+    let uw: [u8; 20] = [0u8; 20]
+    if !encode_ubo_write_hdr(mut uw, 3u32, 16u32, 8u32) { return false }
+    if decode_ubo_write_hdr(uw) != .Some((3u32, 16u32, 8u64)) { return false }
+    if decode_ubo_write_hdr(uw[0u64..19u64]).is_some() { return false }
+
+    let k: u64 = gpu_resource_key("vento:wind_field")
+    if k == 0u64 || k != service_hash("vento:wind_field") { return false }
+    let sr: [u8; 16] = [0u8; 16]
+    if !encode_gpu_resource_share_req(mut sr, k, GPU_BIND_TEXTURE, 11u32) { return false }
+    if decode_gpu_resource_share_req(sr) != .Some((k, GPU_BIND_TEXTURE, 11u32)) { return false }
+    sr[14u64] = 1u8
+    if decode_gpu_resource_share_req(sr).is_some() { return false }
+
+    let lr: [u8; 16] = [0u8; 16]
+    if !encode_gpu_resource_lookup_req(mut lr, k, GPU_BIND_UBO) { return false }
+    if decode_gpu_resource_lookup_req(lr) != .Some((k, GPU_BIND_UBO)) { return false }
+    lr[15u64] = 1u8
+    if decode_gpu_resource_lookup_req(lr).is_some() { return false }
+    true
+}
+
+test "gpu_stream codecs and bounds validators are zero-alloc and overflow-safe" {
+    assert gs_zero_alloc_codecs_and_validators()
+    let spv: [u8; 20] = gs_spv()
+    let push: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let binds: [GpuBinding; 2] = [gpu_bind_ubo(3u8, 2u32), gpu_bind_texture(6u8, 5u32)]
+    let req: Vec<u8> = encode_post_pass_ex_req(-5i32, 1u8, true, spv, push, binds)
+    let .Some(hdr) = decode_post_pass_ex_hdr(req.view_of()) else { assert false; return }
+    assert hdr.priority == -5i32 && hdr.blend == 1u8 && hdr.reads_depth && hdr.bind_count == 2u8
+    assert hdr.bindings[0u64] == binds[0u64] && hdr.bindings[1u64] == binds[1u64]
+    assert hdr.frag_off == 32u64 && hdr.frag_len == 20u64 && hdr.push_len == 8u64
+    // Non-zero reserved byte or bad reads_depth byte or truncated body rejected.
+    req[7u64] = 1u8
+    assert decode_post_pass_ex_hdr(req.view_of()).is_none()
+    req[7u64] = 0u8
+    req[5u64] = 2u8
+    assert decode_post_pass_ex_hdr(req.view_of()).is_none()
+    req[5u64] = 1u8
+    assert decode_post_pass_ex_hdr(req.view_of()[0u64..(req.len() - 1u64)]).is_none()
+    assert GPU_FRAME_UBO_BASE_BYTES == 128u32 && GPU_FRAME_UBO_BYTES == 256u32
+}
+
+test "gpu_stream SimHost texture_write_rgba8, ubo caps/alignment, sharing, and post_pass_ex" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let spv: [u8; 20] = gs_spv()
+    let wind_key: u64 = gpu_resource_key("vento:wind_field")
+    let cfg_key: u64 = gpu_resource_key("vento:wind_cfg")
+
+    // Slot 1 creates a 4x4 RGBA8 texture and a 20-byte UBO (aligned to 32 B).
+    sim_set_active_mod_slot(s, 1u16)
+    let init_px: [u8; 64] = [0x10u8; 64]
+    let patch_px: [u8; 16] = [
+        0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8, 0x11u8, 0x22u8, 0x33u8, 0xFFu8,
+        0x44u8, 0x55u8, 0x66u8, 0xFFu8, 0x77u8, 0x88u8, 0x99u8, 0xFFu8,
+    ]
+    let tex_id: u32 = 0u32
+    let ubo_id: u32 = 0u32
+    provide { SimHost(s) } {
+        tex_id = Gpu.texture_upload_rgba8(4u32, 4u32, init_px, TEX_FLAG_LINEAR)
+        assert tex_id != 0u32
+        assert Gpu.texture_write_rgba8(tex_id, 1u32, 2u32, 2u32, 2u32, patch_px)
+        assert !Gpu.texture_write_rgba8(tex_id, 3u32, 0u32, 2u32, 1u32, [0u8; 8])
+        assert !Gpu.texture_write_rgba8(tex_id, 0u32, 0u32, 2u32, 2u32, [0u8; 12])
+        assert !Gpu.texture_write_rgba8(999u32, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
+
+        assert Gpu.ubo_create(0u32) == 0u32
+        assert Gpu.ubo_create(GPU_UBO_MAX_BYTES + 1u32) == 0u32
+        ubo_id = Gpu.ubo_create(20u32)
+        assert ubo_id != 0u32
+        assert Gpu.ubo_write(ubo_id, 0u32, [1u8, 2u8, 3u8, 4u8])
+        assert Gpu.ubo_write(ubo_id, 16u32, [9u8, 8u8, 7u8, 6u8])
+        // Logical size is 20, even though backing is 32.
+        assert !Gpu.ubo_write(ubo_id, 17u32, [1u8, 2u8, 3u8, 4u8])
+        assert !Gpu.ubo_write(ubo_id, 0u32, [])
+    }
+
+    // Verify subrect pixels and zero-initialized 32 B aligned UBO shadow.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.textures[0u64].uploads == 2u32
+        assert st.textures[0u64].pixels[0u64] == 0x10u8
+        let p0: u64 = (2u64 * 4u64 + 1u64) * 4u64
+        assert st.textures[0u64].pixels[p0] == 0xAAu8 && st.textures[0u64].pixels[p0 + 4u64] == 0x11u8
+        let p1: u64 = (3u64 * 4u64 + 2u64) * 4u64
+        assert st.textures[0u64].pixels[p1] == 0x77u8 && st.textures[0u64].pixels[p1 + 3u64] == 0xFFu8
+    })
+    let .Some(ub) = sim_gpu_ubo_bytes(s, ubo_id) else { assert false; return }
+    assert ub.len() == 32u64 && ub[0u64] == 1u8 && ub[4u64] == 0u8 && ub[16u64] == 9u8 && ub[31u64] == 0u8
+
+    // Slot 2 cannot write, destroy, share, or bind unshared resources owned by slot 1.
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert !Gpu.texture_write_rgba8(tex_id, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
+        assert !Gpu.tex_destroy(tex_id)
+        assert !Gpu.ubo_write(ubo_id, 0u32, [5u8; 4])
+        assert !Gpu.ubo_destroy(ubo_id)
+        assert !Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex_id)
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_TEXTURE) == 0u32
+        assert Gpu.post_pass_ex(0i32, 1u8, false, spv, [], [gpu_bind_texture(3u8, tex_id)]) == 0u32
+        assert Gpu.post_pass_ex(0i32, 1u8, false, spv, [], [gpu_bind_ubo(3u8, ubo_id)]) == 0u32
+    }
+
+    // Slot 1 publishes both resources read-only.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert !Gpu.resource_share(0u64, GPU_BIND_TEXTURE, tex_id)
+        assert !Gpu.resource_share(wind_key, GPU_BIND_NONE, tex_id)
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex_id)
+        assert Gpu.resource_share(cfg_key, GPU_BIND_UBO, ubo_id)
+    }
+
+    // Slot 2 can look up and bind read-only, still cannot write/destroy/hijack/unpublish.
+    sim_set_active_mod_slot(s, 2u16)
+    let p_a: u32 = 0u32
+    let p_b: u32 = 0u32
+    provide { SimHost(s) } {
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_TEXTURE) == tex_id
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_UBO) == 0u32
+        assert Gpu.resource_lookup(cfg_key, GPU_BIND_UBO) == ubo_id
+        assert !Gpu.texture_write_rgba8(tex_id, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
+        assert !Gpu.tex_destroy(tex_id)
+        assert !Gpu.ubo_write(ubo_id, 0u32, [5u8; 4])
+        assert !Gpu.ubo_destroy(ubo_id)
+        assert !Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, 0u32)
+        let own_ubo: u32 = Gpu.ubo_create(16u32)
+        assert own_ubo != 0u32
+        assert !Gpu.resource_share(cfg_key, GPU_BIND_UBO, own_ubo)
+
+        p_a = Gpu.post_pass_ex(10i32, 1u8, true, spv, [0u8; 16], [gpu_bind_ubo(3u8, ubo_id), gpu_bind_texture(4u8, tex_id)])
+        assert p_a >= GPU_MAT_FIRST_USER
+        // Same layout reuses cached handle; different layout allocates a distinct handle.
+        assert Gpu.post_pass_ex(11i32, 1u8, true, spv, [1u8; 16], [gpu_bind_texture(4u8, tex_id), gpu_bind_ubo(3u8, own_ubo)]) == p_a
+        p_b = Gpu.post_pass_ex(12i32, 1u8, true, spv, [0u8; 16], [gpu_bind_texture(3u8, tex_id)])
+        assert p_b >= GPU_MAT_FIRST_USER && p_b != p_a
+        assert Gpu.ubo_destroy(own_ubo)
+    }
+
+    // Slot 1 unpublishes wind_key -> slot 2's cached handle is immediately revoked for new binds.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert !Gpu.resource_share(wind_key, GPU_BIND_UBO, 0u32)
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, 0u32)
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHost(s) } {
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_TEXTURE) == 0u32
+        assert Gpu.post_pass_ex(1i32, 1u8, false, spv, [], [gpu_bind_texture(3u8, tex_id)]) == 0u32
+    }
+
+    // Clearing slot 1 frees its UBO, removes cfg_key share, and drops queued post passes referencing ubo_id.
+    assert sim_gpu_clear_slot(s, 1u32) == 1u32
+    assert sim_gpu_ubo_count(s) == 0u64
+    assert sim_gpu_shared_count(s) == 0u64
+
+    // Re-share texture and verify tex_destroy auto-unpublishes it.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHost(s) } {
+        assert Gpu.resource_share(wind_key, GPU_BIND_TEXTURE, tex_id)
+        assert Gpu.tex_destroy(tex_id)
+        assert Gpu.resource_lookup(wind_key, GPU_BIND_TEXTURE) == 0u32
+    }
+}
+
+test "gpu_stream enforces per-mod (32) and global (128) live UBO caps" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let slot: u16 = 0u16
+    while slot < 4u16 {
+        sim_set_active_mod_slot(s, slot)
+        provide { SimHost(s) } {
+            let i: u32 = 0u32
+            while i < GPU_UBO_MAX_PER_MOD {
+                assert Gpu.ubo_create(16u32) != 0u32
+                i += 1u32
+            }
+            assert Gpu.ubo_create(16u32) == 0u32
+        }
+        slot += 1u16
+    }
+    assert sim_gpu_ubo_count(s) == GPU_UBO_MAX_LIVE.to_u64()
+    sim_set_active_mod_slot(s, 4u16)
+    provide { SimHost(s) } {
+        assert Gpu.ubo_create(16u32) == 0u32
+    }
+    assert sim_gpu_clear_slot(s, 0u32) == GPU_UBO_MAX_PER_MOD
+    provide { SimHost(s) } {
+        let id: u32 = Gpu.ubo_create(GPU_UBO_MAX_BYTES)
+        assert id != 0u32
+        assert Gpu.ubo_destroy(id)
+    }
+}
+
+priv struct GsMockState {
+    priv last_op: u32
+    priv last_len: u64
+    priv calls: u32
+}
+
+priv layer GsMockInvoker(ms: std.sync.Shared<std.sync.Mutex<GsMockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU { return abi_vtable.SVC_ERR_UNKNOWN_OP }
+        std.sync.Shared.with_mutex<GsMockState, ()>(ms, |mut st: GsMockState| {
+            st.last_op = op
+            st.last_len = in_bytes.len()
+            st.calls += 1u32
+        })
+        if op == OP_GPU_TEX_WRITE_RGBA8 {
+            if decode_tex_write_rgba8_hdr(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_UBO_CREATE {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            wire.put_u32_le(mut out_buf, 0u64, 42u32)
+            return 4i32
+        }
+        if op == OP_GPU_UBO_WRITE {
+            if decode_ubo_write_hdr(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_UBO_DESTROY {
+            if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_POST_PASS_EX {
+            if decode_post_pass_ex_hdr(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            wire.put_u32_le(mut out_buf, 0u64, 77u32)
+            return 4i32
+        }
+        if op == OP_GPU_RESOURCE_SHARE {
+            if decode_gpu_resource_share_req(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            out_buf[0u64] = 1u8
+            return 1i32
+        }
+        if op == OP_GPU_RESOURCE_LOOKUP {
+            if decode_gpu_resource_lookup_req(in_bytes).is_none() { return abi_vtable.SVC_ERR_BAD_ARG }
+            wire.put_u32_le(mut out_buf, 0u64, 99u32)
+            return 4i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+test "gpu_stream BmodGpuLayer routes opcodes 50..56 and fails closed without CAP_GPU" {
+    let ctx_ok: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms = std.sync.Shared.new_mutex<GsMockState>(GsMockState { last_op: 0u32, last_len: 0u64, calls: 0u32 })
+    defer std.sync.Shared.release_mutex<GsMockState>(move ms)
+    let spv: [u8; 20] = gs_spv()
+    let key: u64 = gpu_resource_key("vento:wind_field")
+
+    provide { VtableInvoker = GsMockInvoker(ms) } {
+        provide { Gpu = BmodGpuLayer(ctx_no) } {
+            assert !Gpu.texture_write_rgba8(1u32, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
+            assert Gpu.ubo_create(64u32) == 0u32
+            assert !Gpu.ubo_write(1u32, 0u32, [0u8; 4])
+            assert !Gpu.ubo_destroy(1u32)
+            assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], []) == 0u32
+            assert !Gpu.resource_share(key, GPU_BIND_TEXTURE, 1u32)
+            assert Gpu.resource_lookup(key, GPU_BIND_TEXTURE) == 0u32
+        }
+        provide { Gpu = BmodGpuLayer(ctx_ok) } {
+            // Stack fast path (<= 1024 B) and heap path (> 1024 B).
+            assert Gpu.texture_write_rgba8(1u32, 0u32, 0u32, 16u32, 16u32, [1u8; 1024])
+            let big_px: Vec<u8> = Vec.filled<u8>(32u64 * 16u64 * 4u64, 2u8)
+            assert Gpu.texture_write_rgba8(1u32, 0u32, 0u32, 32u32, 16u32, big_px.view_of())
+            assert Gpu.ubo_create(128u32) == 42u32
+            assert Gpu.ubo_write(42u32, 0u32, [3u8; 128])
+            let big_u: Vec<u8> = Vec.filled<u8>(2048u64, 4u8)
+            assert Gpu.ubo_write(42u32, 0u32, big_u.view_of())
+            assert Gpu.ubo_destroy(42u32)
+            assert Gpu.post_pass_ex(0i32, 1u8, true, spv, [0u8; 8], [gpu_bind_ubo(3u8, 42u32)]) == 77u32
+            assert Gpu.resource_share(key, GPU_BIND_UBO, 42u32)
+            assert Gpu.resource_share(key, GPU_BIND_NONE, 0u32)
+            assert Gpu.resource_lookup(key, GPU_BIND_UBO) == 99u32
+            // Invalid args rejected client-side without invoking vtable.
+            assert !Gpu.texture_write_rgba8(0u32, 0u32, 0u32, 1u32, 1u32, [0u8; 4])
+            assert Gpu.ubo_create(0u32) == 0u32
+            assert !Gpu.ubo_write(0u32, 0u32, [0u8; 4])
+            assert Gpu.post_pass_ex(0i32, 0u8, false, spv, [], [gpu_bind_ubo(2u8, 1u32)]) == 0u32
+        }
+    }
+    let calls: u32 = std.sync.Shared.with_mutex<GsMockState, u32>(ms, |mut st: GsMockState| -> u32 { st.calls })
+    assert calls == 10u32
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+}

@@ -1,0 +1,460 @@
+namespace runtime
+
+// Runtime bridge for `marrow.Gpu` streaming texture/UBO updates, `Gpu.post_pass_ex`,
+// and read-only cross-mod GPU resource sharing (opcodes `0x0632..=0x0638`, `.Render`, client-only).
+
+/// One queued `Gpu.ubo_write` payload waiting to be staged into `HostBridge.mrhi_uploads`.
+pub struct PendingUboWrite {
+    /// Target live 1-based `ubo_id`.
+    pub ubo_id: u32,
+    /// Destination byte offset inside the UBO (`0..size_bytes`).
+    pub offset: u32,
+    /// Copied payload bytes (`1..=marrow.GPU_UBO_MAX_BYTES`).
+    pub data: Vec<u8>,
+}
+
+/// Runtime-side MRHI staging queues and readiness set for streaming textures and 3-frame ringed UBOs.
+pub struct GpuStreamBridgeState {
+    /// Queued in-place RGBA8 sub-rectangle writes staged by `Gpu.texture_write_rgba8`.
+    pub pending_tex_writes: Vec<marrow.TexWriteRgba8>,
+    /// Queued `(ubo_id, aligned_size)` creations staged by `Gpu.ubo_create`.
+    pub pending_ubo_creates: Vec<(u32, u32)>,
+    /// Queued sub-range writes staged by `Gpu.ubo_write`.
+    pub pending_ubo_writes: Vec<PendingUboWrite>,
+    /// Queued 1-based `ubo_id` handles waiting to emit `RES_DESTROY_BUFFER`.
+    pub pending_ubo_deletes: Vec<u32>,
+    /// `MRHI` UBO handles (`MRHI_NS_UBO | ubo_id`) whose `RES_CREATE_BUFFER` has been emitted.
+    pub ready_ubos: Set<u32>,
+}
+
+/// Creates an empty `GpuStreamBridgeState`.
+pub fn rt_gpu_stream_state_new() -> GpuStreamBridgeState {
+    GpuStreamBridgeState {
+        pending_tex_writes: Vec.new<marrow.TexWriteRgba8>(),
+        pending_ubo_creates: Vec.new<(u32, u32)>(),
+        pending_ubo_writes: Vec.new<PendingUboWrite>(),
+        pending_ubo_deletes: Vec.new<u32>(),
+        ready_ubos: Set.new<u32>(),
+    }
+}
+
+/// Returns `true` when `op` is one of the 7 streaming GPU / `post_pass_ex` / sharing opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_gpu_stream_op(op: u32) -> bool {
+    op >= marrow.OP_GPU_TEX_WRITE_RGBA8 && op <= marrow.OP_GPU_RESOURCE_LOOKUP
+}
+
+/// Converts a 1-based `ubo_id` into its disjoint `MRHI` buffer handle (`MRHI_NS_UBO | ubo_id`).
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_ubo_handle(ubo_id: u32) -> u32 {
+    rhi.MRHI_NS_UBO | (ubo_id & marrow.GPU_STREAM_MAX_HANDLE)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_gpu_stream_has_pending_tex_write(st: GpuStreamBridgeState, tex_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < st.pending_tex_writes.len() {
+        if st.pending_tex_writes[i].tex_id == tex_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_gpu_stream_has_pending_tex_upload(b: HostBridge, tex_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < b.pending_tex_uploads.len() {
+        if b.pending_tex_uploads[i].tex_id == tex_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_gpu_stream_has_pending_ubo_op(st: GpuStreamBridgeState, ubo_id: u32) -> bool {
+    let ci: u64 = 0u64
+    while ci < st.pending_ubo_creates.len() {
+        if st.pending_ubo_creates[ci].0 == ubo_id {
+            return true
+        }
+        ci += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < st.pending_ubo_writes.len() {
+        if st.pending_ubo_writes[wi].ubo_id == ubo_id {
+            return true
+        }
+        wi += 1u64
+    }
+    false
+}
+
+// Removes all queued sub-rectangle writes for `tex_id` while preserving FIFO order of other textures.
+priv fn rt_gpu_stream_drop_tex_writes(mut st: GpuStreamBridgeState, tex_id: u32) {
+    if !rt_gpu_stream_has_pending_tex_write(st, tex_id) {
+        return
+    }
+    let old: Vec<marrow.TexWriteRgba8> = std.mem.replace<Vec<marrow.TexWriteRgba8>>(mut st.pending_tex_writes, Vec.new<marrow.TexWriteRgba8>())
+    let kept: Vec<marrow.TexWriteRgba8> = Vec.with_capacity<marrow.TexWriteRgba8>(old.len())
+    let i: u64 = 0u64
+    while i < old.len() {
+        if old[i].tex_id != tex_id {
+            let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut old[i].rgba, Vec.new<u8>())
+            kept.push(marrow.TexWriteRgba8 {
+                tex_id: old[i].tex_id,
+                x: old[i].x,
+                y: old[i].y,
+                width: old[i].width,
+                height: old[i].height,
+                rgba: move px,
+            })
+        }
+        i += 1u64
+    }
+    st.pending_tex_writes = move kept
+}
+
+// Removes all queued creates/writes for `ubo_id` while preserving FIFO order; returns `true` if an un-staged create was removed.
+priv fn rt_gpu_stream_drop_ubo_pending(mut st: GpuStreamBridgeState, ubo_id: u32) -> bool {
+    let had_create: bool = false
+    let ci: u64 = 0u64
+    while ci < st.pending_ubo_creates.len() {
+        if st.pending_ubo_creates[ci].0 == ubo_id {
+            had_create = true
+            let _old: Option<(u32, u32)> = try {
+                .Some(st.pending_ubo_creates.swap_remove(ci)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            ci += 1u64
+        }
+    }
+    let has_w: bool = false
+    let si: u64 = 0u64
+    while si < st.pending_ubo_writes.len() {
+        if st.pending_ubo_writes[si].ubo_id == ubo_id {
+            has_w = true
+            break
+        }
+        si += 1u64
+    }
+    if has_w {
+        let old: Vec<PendingUboWrite> = std.mem.replace<Vec<PendingUboWrite>>(mut st.pending_ubo_writes, Vec.new<PendingUboWrite>())
+        let kept: Vec<PendingUboWrite> = Vec.with_capacity<PendingUboWrite>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            if old[i].ubo_id != ubo_id {
+                let d: Vec<u8> = std.mem.replace<Vec<u8>>(mut old[i].data, Vec.new<u8>())
+                kept.push(PendingUboWrite { ubo_id: old[i].ubo_id, offset: old[i].offset, data: move d })
+            }
+            i += 1u64
+        }
+        st.pending_ubo_writes = move kept
+    }
+    had_create
+}
+
+/// Cleans up ownership, shares, pending sub-rectangle writes, and queued post passes when `tex_id` is destroyed.
+pub fn rt_gpu_stream_on_tex_destroyed(mut b: HostBridge, tex_id: u32) {
+    let _own: Option<u32> = b.sim.gpu_stream.tex_owners.remove(tex_id)
+    let _us: u32 = marrow.SimGpuStreamState.unshare_handle(mut b.sim.gpu_stream, marrow.GPU_BIND_TEXTURE, tex_id)
+    rt_gpu_stream_drop_tex_writes(mut b.gpu_stream, tex_id)
+    marrow.SimGpuVfxState.drop_post_passes_for_resource(mut b.sim.vfx, marrow.GPU_BIND_TEXTURE, tex_id)
+}
+
+/// Cancels queued uploads for `ubo_id` and schedules `RES_DESTROY_BUFFER` if it may exist on the host.
+pub fn rt_gpu_stream_queue_ubo_delete(mut b: HostBridge, ubo_id: u32) {
+    if ubo_id == 0u32 {
+        return
+    }
+    let uh: u32 = rt_mrhi_ubo_handle(ubo_id)
+    let had_create: bool = rt_gpu_stream_drop_ubo_pending(mut b.gpu_stream, ubo_id)
+    let was_ready: bool = b.gpu_stream.ready_ubos.remove(uh)
+    let (had_pending, had_live): (bool, bool) = mrhi_cancel_uploads(mut b, uh)
+    marrow.SimGpuVfxState.drop_post_passes_for_resource(mut b.sim.vfx, marrow.GPU_BIND_UBO, ubo_id)
+    if was_ready || had_live || (!had_create && !had_pending) {
+        let i: u64 = 0u64
+        while i < b.gpu_stream.pending_ubo_deletes.len() {
+            if b.gpu_stream.pending_ubo_deletes[i] == ubo_id {
+                return
+            }
+            i += 1u64
+        }
+        b.gpu_stream.pending_ubo_deletes.push(ubo_id)
+    }
+}
+
+/// Frees all UBOs, owned custom textures, shared GPU resource entries, and queued post passes
+/// belonging to `slot` (called on mod unload, reload, quarantine, and per-slot pack swap).
+/// Safe to call from pure slot-reset paths without `sys.SysC`.
+pub fn rt_gpu_stream_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let freed_ubos: Vec<u32> = marrow.SimGpuStreamState.take_ubos_for_owner(mut b.sim.gpu_stream, slot)
+    let ui: u64 = 0u64
+    while ui < freed_ubos.len() {
+        rt_gpu_stream_queue_ubo_delete(mut b, freed_ubos[ui])
+        ui += 1u64
+    }
+    if b.sim.gpu_stream.tex_owners.len() > 0u64 {
+        let owned_tex: Vec<u32> = Vec.new<u32>()
+        for tid in b.sim.gpu_stream.tex_owners.keys_view() {
+            if b.sim.gpu_stream.tex_owners.lookup(tid) == .Some(slot) {
+                owned_tex.push(tid)
+            }
+        }
+        let ti: u64 = 0u64
+        while ti < owned_tex.len() {
+            let tid: u32 = owned_tex[ti]
+            if rt_find_tex_idx(b.sim, tid) is .Some(idx) {
+                let _old: Option<marrow.SimTexture> = try {
+                    .Some(b.sim.textures.swap_remove(idx)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+            }
+            let _gl: Option<u32> = b.gpu_gl_textures.remove(tid)
+            let _fl: Option<u32> = b.mrhi_tex_flags.remove(tid)
+            if b.sim.custom_tex_ids.contains(tid) {
+                svc_gpu_cleanup_custom_tex(mut b, tid)
+            } else {
+                rt_gpu_stream_on_tex_destroyed(mut b, tid)
+            }
+            ti += 1u64
+        }
+    }
+    marrow.SimGpuVfxState.drop_post_passes_for_owner(mut b.sim.vfx, slot)
+}
+
+/// Clears all streaming GPU state across every mod slot. When `emit_host_deletes` is `true`,
+/// queues `RES_DESTROY_BUFFER` for every live UBO; pass `false` on init, shutdown, or full pack swap
+/// (where `RenderpearlWorldBridge.resetUserResources()` / `close()` frees host buffers directly).
+pub fn rt_gpu_stream_clear_all(mut b: HostBridge, emit_host_deletes: bool) {
+    if emit_host_deletes && b.sim.gpu_stream.ubos.len() > 0u64 {
+        let ids: Vec<u32> = Vec.with_capacity<u32>(b.sim.gpu_stream.ubos.len())
+        let i: u64 = 0u64
+        while i < b.sim.gpu_stream.ubos.len() {
+            ids.push(b.sim.gpu_stream.ubos[i].id)
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < ids.len() {
+            rt_gpu_stream_queue_ubo_delete(mut b, ids[j])
+            j += 1u64
+        }
+    }
+    b.gpu_stream.pending_tex_writes.clear()
+    b.gpu_stream.pending_ubo_creates.clear()
+    b.gpu_stream.pending_ubo_writes.clear()
+    b.gpu_stream.ready_ubos.clear()
+    if !emit_host_deletes {
+        b.gpu_stream.pending_ubo_deletes.clear()
+    }
+    marrow.SimGpuStreamState.clear(mut b.sim.gpu_stream)
+}
+
+/// Flushes queued `RES_DESTROY_BUFFER` records for freed UBOs when a client command ring is attached.
+/// Returns the number of destroy commands pushed.
+pub fn rt_flush_pending_gpu_stream_deletes(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.gpu_stream.pending_ubo_deletes.len() == 0u64 || !mrhi_has_client_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.gpu_stream.pending_ubo_deletes.len() {
+        let uid: u32 = b.gpu_stream.pending_ubo_deletes[i]
+        let uh: u32 = rt_mrhi_ubo_handle(uid)
+        let hdr: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut hdr, 0u64, MRHI_RES_DESTROY_BUFFER)
+        wire.put_u32_le(mut hdr, 4u64, uh)
+        if !mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) {
+            break
+        }
+        pushed += 1u64
+        i += 1u64
+    }
+    if pushed > 0u64 {
+        if pushed >= b.gpu_stream.pending_ubo_deletes.len() {
+            b.gpu_stream.pending_ubo_deletes.clear()
+        } else {
+            let old: Vec<u32> = std.mem.replace<Vec<u32>>(mut b.gpu_stream.pending_ubo_deletes, Vec.new<u32>())
+            let rem: Vec<u32> = Vec.with_capacity<u32>(old.len() - pushed)
+            let k: u64 = pushed
+            while k < old.len() {
+                rem.push(old[k])
+                k += 1u64
+            }
+            b.gpu_stream.pending_ubo_deletes = move rem
+        }
+    }
+    pushed
+}
+
+/// Returns `true` when any streaming GPU queue has pending work for `rt_flush_mrhi_resources`.
+@budget(max_heap_allocs: 0)
+pub fn rt_gpu_stream_has_pending(st: GpuStreamBridgeState) -> bool {
+    st.pending_tex_writes.len() > 0u64
+        || st.pending_ubo_creates.len() > 0u64
+        || st.pending_ubo_writes.len() > 0u64
+        || st.pending_ubo_deletes.len() > 0u64
+}
+
+/// Dispatches `Gpu` streaming texture/UBO, `post_pass_ex`, and cross-mod resource-sharing opcodes
+/// (`0x0632..=0x0638`) in a dedicated frame for `BLD-042`. Denies `.Server` hooks and `HOST_FLAG_SERVER`.
+pub fn rt_svc_dispatch_gpu_stream(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_GPU_TEX_WRITE_RGBA8 {
+        let .Some((tex_id, x, y, width, height, blen)) = marrow.decode_tex_write_rgba8_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let start: u64 = marrow.TEX_WRITE_RGBA8_HDR_WIRE_BYTES
+        let rgba: [u8] = in_bytes[start..(start + blen)]
+        if !marrow.sim_gpu_write_tex_pixels(mut b_sl[0u64].sim, mod_slot, tex_id, x, y, width, height, rgba) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let th: u32 = rhi.MRHI_NS_TEXTURE | (tex_id & marrow.GPU_STREAM_MAX_HANDLE)
+        // Zero-alloc fast path: push directly to the shared MRHI arena when the texture is already
+        // ready on the host and has no earlier queued upload/write (preserving strict FIFO order).
+        let direct_ok: bool = if b_sl[0u64].mrhi_arena_addr != 0u64
+            && b_sl[0u64].mrhi_ready_textures.contains(th)
+            && !rt_gpu_stream_has_pending_tex_upload(b_sl[0u64], tex_id)
+            && !rt_gpu_stream_has_pending_tex_write(b_sl[0u64].gpu_stream, tex_id)
+            && !mrhi_has_pending_upload(b_sl[0u64], th)
+        {
+            let wh: [u8; 24] = [0u8; 24]
+            wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_TEXTURE_SUBRECT)
+            wire.put_u32_le(mut wh, 4u64, th)
+            wire.put_u32_le(mut wh, 8u64, x)
+            wire.put_u32_le(mut wh, 12u64, y)
+            wire.put_u32_le(mut wh, 16u64, width)
+            wire.put_u32_le(mut wh, 20u64, height)
+            let slab_res: u64 = mrhi_arena_upload_slab_reserve(b_sl[0u64])
+            mrhi_try_push_arena_parts(mut b_sl[0u64], wire.CMD_MRHI_RESOURCE, 0u16, wh, rgba, slab_res, MRHI_UPLOAD_RESERVE_BYTES)
+        } else {
+            false
+        }
+        if !direct_ok {
+            let copied: Vec<u8> = svc_copy_vec_from_slice(rgba)
+            b_sl[0u64].gpu_stream.pending_tex_writes.push(marrow.TexWriteRgba8 {
+                tex_id: tex_id,
+                x: x,
+                y: y,
+                width: width,
+                height: height,
+                rgba: move copied,
+            })
+        }
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_UBO_CREATE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let size_bytes: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let (id, aligned): (u32, u32) = marrow.SimGpuStreamState.create_ubo(mut b_sl[0u64].sim.gpu_stream, mod_slot, size_bytes, false)
+        if id != 0u32 {
+            b_sl[0u64].gpu_stream.pending_ubo_creates.push((id, aligned))
+        }
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_UBO_WRITE {
+        let .Some((ubo_id, offset, blen)) = marrow.decode_ubo_write_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let start: u64 = marrow.UBO_WRITE_HDR_WIRE_BYTES
+        let data: [u8] = in_bytes[start..(start + blen)]
+        if !marrow.SimGpuStreamState.write_ubo(mut b_sl[0u64].sim.gpu_stream, mod_slot, ubo_id, offset, data) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let uh: u32 = rt_mrhi_ubo_handle(ubo_id)
+        let direct_ok: bool = if b_sl[0u64].mrhi_arena_addr != 0u64
+            && b_sl[0u64].gpu_stream.ready_ubos.contains(uh)
+            && !rt_gpu_stream_has_pending_ubo_op(b_sl[0u64].gpu_stream, ubo_id)
+            && !mrhi_has_pending_upload(b_sl[0u64], uh)
+        {
+            let wh: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_BUFFER)
+            wire.put_u32_le(mut wh, 4u64, uh)
+            wire.put_u32_le(mut wh, 8u64, offset)
+            wire.put_u32_le(mut wh, 12u64, blen.to_u32())
+            let slab_res: u64 = mrhi_arena_upload_slab_reserve(b_sl[0u64])
+            mrhi_try_push_arena_parts(mut b_sl[0u64], wire.CMD_MRHI_RESOURCE, 0u16, wh, data, slab_res, MRHI_UPLOAD_RESERVE_BYTES)
+        } else {
+            false
+        }
+        if !direct_ok {
+            let copied: Vec<u8> = svc_copy_vec_from_slice(data)
+            b_sl[0u64].gpu_stream.pending_ubo_writes.push(PendingUboWrite {
+                ubo_id: ubo_id,
+                offset: offset,
+                data: move copied,
+            })
+        }
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else if op == marrow.OP_GPU_UBO_DESTROY {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ubo_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let ok: bool = marrow.SimGpuStreamState.destroy_ubo(mut b_sl[0u64].sim.gpu_stream, mod_slot, ubo_id)
+        if ok {
+            rt_gpu_stream_queue_ubo_delete(mut b_sl[0u64], ubo_id)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_POST_PASS_EX {
+        let .Some(hdr) = marrow.decode_post_pass_ex_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let fspv: [u8] = in_bytes[hdr.frag_off..(hdr.frag_off + hdr.frag_len)]
+        let pbytes: [u8] = in_bytes[(hdr.frag_off + hdr.frag_len)..in_bytes.len()]
+        let bslice: [marrow.GpuBinding] = hdr.bindings[0u64..hdr.bind_count.to_u64()]
+        let (id, is_new, layout): (u32, bool, u8) = marrow.sim_gpu_push_post_pass_ex(
+            mut b_sl[0u64].sim, mod_slot, hdr.priority, hdr.blend, hdr.reads_depth, fspv, pbytes, bslice,
+        )
+        if id != 0u32 && is_new {
+            let _em: bool = rt_emit_mrhi_post_pass_ex(
+                mut b_sl[0u64], id, hdr.priority, hdr.blend, hdr.reads_depth, layout, hdr.push_len.to_u32(), fspv,
+            )
+        }
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_RESOURCE_SHARE {
+        let .Some((key, kind, handle)) = marrow.decode_gpu_resource_share_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = marrow.sim_gpu_resource_share(mut b_sl[0u64].sim, mod_slot, key, kind, handle)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_RESOURCE_LOOKUP {
+        let .Some((key, kind)) = marrow.decode_gpu_resource_lookup_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let handle: u32 = marrow.sim_gpu_resource_lookup(b_sl[0u64].sim, key, kind)
+        svc_reply_u32(out_ptr, out_cap, handle)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

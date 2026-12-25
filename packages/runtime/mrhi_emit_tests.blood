@@ -35,9 +35,9 @@ test "mrhi emitter coalesces lights decals and vfx draws into one render pass" {
 
 test "mrhi post stream sorts by ascending priority and uses color-only pass with scene copy" {
     let passes: Vec<marrow.SimPostPass> = Vec.new<marrow.SimPostPass>()
-    passes.push(marrow.SimPostPass { id: 20u32, priority: 50i32, blend: 0u8, reads_depth: false, push_bytes: Vec.new<u8>() })
-    passes.push(marrow.SimPostPass { id: 21u32, priority: -10i32, blend: 1u8, reads_depth: true, push_bytes: Vec.new<u8>() })
-    passes.push(marrow.SimPostPass { id: 22u32, priority: 0i32, blend: 0u8, reads_depth: false, push_bytes: Vec.new<u8>() })
+    passes.push(marrow.SimPostPass { id: 20u32, owner_slot: 0u32, priority: 50i32, blend: 0u8, reads_depth: false, binding_layout: 0u8, bindings: marrow.gpu_bindings_empty(), push_bytes: Vec.new<u8>() })
+    passes.push(marrow.SimPostPass { id: 21u32, owner_slot: 0u32, priority: -10i32, blend: 1u8, reads_depth: true, binding_layout: 0u8, bindings: marrow.gpu_bindings_empty(), push_bytes: Vec.new<u8>() })
+    passes.push(marrow.SimPostPass { id: 22u32, owner_slot: 0u32, priority: 0i32, blend: 0u8, reads_depth: false, binding_layout: 0u8, bindings: marrow.gpu_bindings_empty(), push_bytes: Vec.new<u8>() })
 
     let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let n: u64 = build_mrhi_post_stream(passes.view_of(), 1280u32, 720u32, mut buf)

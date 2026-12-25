@@ -9366,6 +9366,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (atmo != null) {
             atmo.reset(ad.client);
         }
+        if (ad.worldBridge != null) {
+            ad.worldBridge.clearAtmosphereSnapshot();
+        }
         Mc264CameraOps camOps = ad.cameraOps;
         if (camOps != null) {
             camOps.reset(mc != null ? mc : ad.client, ad.runtime);
@@ -9538,7 +9541,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     camOps.syncBeforeHooks(ad.client, ad.runtime);
                 }
             }
+            if (ad.worldBridge != null) {
+                ad.worldBridge.beginFrame();
+            }
             int fbFlags = ad.runtime.onFrameBegin(ad.client);
+            // Drain GPU texture/UBO updates emitted during on_frame_begin before LevelRenderer.render runs.
+            if (ad.worldBridge != null) {
+                ad.worldBridge.flushPendingResources(ad.client, ad.runtime);
+            }
             if (ad.runtime.isMenuMetaMirrorActive() && ad.drainMenuActions(ad.client) > 0) {
                 ad.syncMenuMirror(ad.client);
             }
@@ -9914,6 +9924,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             at = ad.ensureAtmosphere();
         }
         at.onFogUpdateBuffer(ad.client, ad.runtime, ad.bloodstream, fogData);
+        if (ad.worldBridge != null) {
+            at.copySnapshotTo(ad.worldBridge);
+        }
     }
 
     public static boolean onBloodstreamMainPass(
@@ -11488,6 +11501,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264Atmosphere atmo = ad.atmosphere;
             if (atmo != null) {
                 atmo.reset(ad.client);
+            }
+            if (ad.worldBridge != null) {
+                ad.worldBridge.clearAtmosphereSnapshot();
             }
             Mc264CameraOps camOps = ad.cameraOps;
             if (camOps != null) {

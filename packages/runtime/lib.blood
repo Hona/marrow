@@ -256,6 +256,7 @@ priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
     b.sim.light_draws.clear()
     b.light_draw_owners.clear()
     rt_clear_bridge_custom_textures(mut b)
+    rt_gpu_stream_clear_all(mut b, false)
 }
 
 priv fn rt_has_world_save_target(core: RuntimeCore) -> bool needs { RtC } {
@@ -12451,6 +12452,11 @@ priv fn rt_dispatch_post_core(
     let bh: u64 = pre.bh
     let t_start: u64 = pre.t_start
     let out_flags: u32 = in_flags
+    if hook_bit == wire.HOOK_FRAME_BEGIN && bh != 0u64 && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+        // Drain GPU texture/UBO updates emitted during on_frame_begin onto clientCmd so the host
+        // uploads them before LevelRenderer.render runs (zero 1-frame lag).
+        rt_flush_mrhi_resources(bh)
+    }
     if !ran_fallback && hook_bit == wire.HOOK_SERVER_TICK && bh != 0u64 {
         // Flush queued logs and expired per-mod suppression summaries even when no mod
         // subscribes to HOOK_SERVER_TICK (for example after an on_init or event burst).

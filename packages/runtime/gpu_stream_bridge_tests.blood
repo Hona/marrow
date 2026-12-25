@@ -1,0 +1,310 @@
+namespace runtime
+
+priv fn gsb_spv() -> [u8; 20] {
+    [
+        0x03u8, 0x02u8, 0x23u8, 0x07u8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+priv fn gsb_call_u32(bh: u64, slot: u32, op: u32, req: [u8], p_in: u64, p_out: u64) -> (i32, u32) needs { sys.SysC } {
+    if req.len() > 0u64 {
+        sys.SysC.msys_mem_write(p_in, req)
+    }
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+        0u64, slot, op, p_in, req.len().to_u32(), p_out, 4u32, 0u64, bh,
+    )
+    let ob: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(p_out, mut ob)
+    (rc, wire.get_u32_le(ob, 0u64))
+}
+
+priv fn gsb_call_bool(bh: u64, slot: u32, op: u32, req: [u8], p_in: u64, p_out: u64) -> (i32, bool) needs { sys.SysC } {
+    if req.len() > 0u64 {
+        sys.SysC.msys_mem_write(p_in, req)
+    }
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE,
+        0u64, slot, op, p_in, req.len().to_u32(), p_out, 1u32, 0u64, bh,
+    )
+    let ob: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(p_out, mut ob)
+    (rc, ob[0u64] != 0u8)
+}
+
+test "gpu_stream_bridge enforces cap, client-only, ownership, FIFO MRHI drain, sharing, and post_pass_ex" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 65536u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let p_in: u64 = RtC.mrt_alloc_zero(70000u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.is_server_hook = true
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // 1. All 7 opcodes deny without CAP_GPU, on server hooks, and with HOST_FLAG_SERVER.
+        let ops: [u32; 7] = [
+            marrow.OP_GPU_TEX_WRITE_RGBA8,
+            marrow.OP_GPU_UBO_CREATE,
+            marrow.OP_GPU_UBO_WRITE,
+            marrow.OP_GPU_UBO_DESTROY,
+            marrow.OP_GPU_POST_PASS_EX,
+            marrow.OP_GPU_RESOURCE_SHARE,
+            marrow.OP_GPU_RESOURCE_LOOKUP,
+        ]
+        let oi: u64 = 0u64
+        while oi < 7u64 {
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, ops[oi], p_in, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+            assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, ops[oi], p_in, 0u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+            oi += 1u64
+        }
+        // Oversized OP_GPU_UBO_WRITE on server hook still returns SVC_ERR_DENIED.
+        let over_hdr: [u8; 12] = [0u8; 12]
+        assert marrow.encode_ubo_write_hdr(mut over_hdr, 1u32, 0u32, 65537u32)
+        sys.SysC.msys_mem_write(p_in, over_hdr)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_UBO_WRITE, p_in, 65549u32, p_out, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        {
+            let bs: HostBridge = rt_slot_take<HostBridge>(bh)
+            bs.is_server_hook = false
+            bs.host_flags = wire.HOST_FLAG_SERVER
+            rt_slot_put<HostBridge>(bh, move bs)
+        }
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_UBO_CREATE, p_in, 4u32, p_out, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            bc.host_flags = 0u32
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        // Oversized OP_GPU_UBO_WRITE on client returns false cleanly via raw pre-check.
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32, marrow.OP_GPU_UBO_WRITE, p_in, 65549u32, p_out, 1u32, 0u64, bh) == 1i32
+        let ob1: [u8; 1] = [1u8; 1]
+        sys.SysC.msys_mem_copy(p_out, mut ob1)
+        assert ob1[0u64] == 0u8
+
+        // 2. Slot 1 uploads a 2x2 texture, writes a 1x1 subrect, creates a 20 B UBO (aligned 32 B), and writes 8 B at offset 4.
+        let up_req: Vec<u8> = marrow.encode_tex_upload_rgba8_req(2u32, 2u32, [0x22u8; 16], marrow.TEX_FLAG_LINEAR | marrow.TEX_FLAG_REPEAT)
+        let (rc_tu, tid): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_TEX_UPLOAD_RGBA8, up_req.view_of(), p_in, p_out)
+        assert rc_tu == 4i32 && tid == 1u32
+
+        let tw_req: Vec<u8> = marrow.encode_tex_write_rgba8_req(tid, 1u32, 0u32, 1u32, 1u32, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_TEX_WRITE_RGBA8, tw_req.view_of(), p_in, p_out) == (1i32, true)
+        // Foreign slot 2 cannot write or destroy slot 1's texture.
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TEX_WRITE_RGBA8, tw_req.view_of(), p_in, p_out) == (1i32, false)
+        let tid_b: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut tid_b, 0u64, tid)
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TEX_DESTROY, tid_b, p_in, p_out) == (1i32, false)
+
+        let uc_req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut uc_req, 0u64, 20u32)
+        let (rc_uc, uid): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_UBO_CREATE, uc_req, p_in, p_out)
+        assert rc_uc == 4i32 && uid == 1u32
+
+        // Create and destroy a second UBO before flushing -> must NOT emit CREATE or DESTROY.
+        let (_, uid_tmp): (i32, u32) = gsb_call_u32(bh, 1u32, marrow.OP_GPU_UBO_CREATE, uc_req, p_in, p_out)
+        assert uid_tmp == 2u32
+        let utmp_b: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut utmp_b, 0u64, uid_tmp)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_UBO_DESTROY, utmp_b, p_in, p_out) == (1i32, true)
+
+        let uw_req: Vec<u8> = marrow.encode_ubo_write_req(uid, 4u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_UBO_WRITE, uw_req.view_of(), p_in, p_out) == (1i32, true)
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_UBO_WRITE, uw_req.view_of(), p_in, p_out) == (1i32, false)
+
+        // 3. Pre-LevelRenderer.render drain (rt_flush_mrhi_resources) emits exact FIFO order.
+        rt_flush_mrhi_resources(bh)
+        let pkt: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+        let th: u32 = rhi.MRHI_NS_TEXTURE | tid
+        let uh: u32 = rhi.MRHI_NS_UBO | uid
+
+        let .Some((o0, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert o0 == wire.CMD_MRHI_RESOURCE && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CREATE_TEXTURE_RGBA8 && wire.get_u32_le(pkt, 4u64) == th
+        let .Some((o1, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert o1 == wire.CMD_MRHI_RESOURCE && wire.get_u32_le(pkt, 0u64) == MRHI_RES_WRITE_TEXTURE_ROWS && wire.get_u32_le(pkt, 4u64) == th
+        let .Some((o2, _, l2)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert o2 == wire.CMD_MRHI_RESOURCE && l2 == 28u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_WRITE_TEXTURE_SUBRECT
+        assert wire.get_u32_le(pkt, 4u64) == th && wire.get_u32_le(pkt, 8u64) == 1u32 && wire.get_u32_le(pkt, 12u64) == 0u32
+        assert pkt[24u64] == 0xAAu8 && pkt[27u64] == 0xDDu8
+        let .Some((o3, _, l3)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert o3 == wire.CMD_MRHI_RESOURCE && l3 == 16u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CREATE_BUFFER
+        assert wire.get_u32_le(pkt, 4u64) == uh && wire.get_u32_le(pkt, 8u64) == rhi.BUF_USAGE_UNIFORM && wire.get_u32_le(pkt, 12u64) == 32u32
+        let .Some((o4, _, l4)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert o4 == wire.CMD_MRHI_RESOURCE && l4 == 24u32 && wire.get_u32_le(pkt, 0u64) == MRHI_RES_WRITE_BUFFER
+        assert wire.get_u32_le(pkt, 4u64) == uh && wire.get_u32_le(pkt, 8u64) == 4u32 && wire.get_u32_le(pkt, 12u64) == 8u32
+        assert pkt[16u64] == 1u8 && pkt[23u64] == 8u8
+        assert dual_ring_cmd_pop(cc, mut pkt).is_none()
+
+        // 4. Share both resources from slot 1; slot 2 looks up and queues post_pass_ex (u3=UBO, u5=TEX -> layout 0x12).
+        let wk: u64 = marrow.gpu_resource_key("vento:wind")
+        let uk: u64 = marrow.gpu_resource_key("vento:ubo")
+        let sr: [u8; 16] = [0u8; 16]
+        assert marrow.encode_gpu_resource_share_req(mut sr, wk, marrow.GPU_BIND_TEXTURE, tid)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, true)
+        assert marrow.encode_gpu_resource_share_req(mut sr, uk, marrow.GPU_BIND_UBO, uid)
+        assert gsb_call_bool(bh, 1u32, marrow.OP_GPU_RESOURCE_SHARE, sr, p_in, p_out) == (1i32, true)
+
+        let lr: [u8; 16] = [0u8; 16]
+        assert marrow.encode_gpu_resource_lookup_req(mut lr, wk, marrow.GPU_BIND_TEXTURE)
+        assert gsb_call_u32(bh, 2u32, marrow.OP_GPU_RESOURCE_LOOKUP, lr, p_in, p_out) == (4i32, tid)
+        assert marrow.encode_gpu_resource_lookup_req(mut lr, uk, marrow.GPU_BIND_UBO)
+        assert gsb_call_u32(bh, 2u32, marrow.OP_GPU_RESOURCE_LOOKUP, lr, p_in, p_out) == (4i32, uid)
+        // Still read-only for slot 2.
+        let uid_b: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut uid_b, 0u64, uid)
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_UBO_DESTROY, uid_b, p_in, p_out) == (1i32, false)
+        assert gsb_call_bool(bh, 2u32, marrow.OP_GPU_TEX_DESTROY, tid_b, p_in, p_out) == (1i32, false)
+
+        let pp_req: Vec<u8> = marrow.encode_post_pass_ex_req(
+            5i32, 1u8, true, gsb_spv(), [9u8; 8],
+            [marrow.gpu_bind_ubo(3u8, uid), marrow.gpu_bind_texture(5u8, tid)],
+        )
+        let (rc_pp, pid): (i32, u32) = gsb_call_u32(bh, 2u32, marrow.OP_GPU_POST_PASS_EX, pp_req.view_of(), p_in, p_out)
+        assert rc_pp == 4i32 && pid >= marrow.GPU_MAT_FIRST_USER
+
+        // RES_CREATE_POST_PASS carries blend=1, reads_depth=1<<8, binding_layout=0x12<<16.
+        let .Some((opp, _, _)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert opp == wire.CMD_MRHI_RESOURCE && wire.get_u32_le(pkt, 0u64) == MRHI_RES_CREATE_POST_PASS
+        assert wire.get_u32_le(pkt, 4u64) == pid
+        assert wire.get_u32_le(pkt, 12u64) == (1u32 | (1u32 << 8u32) | (0x12u32 << 16u32))
+
+        // Flush post pass stream and verify u0 (256 B), u3 (UBO, 32 B, off 0), and u5 (TEX, LINEAR_REPEAT).
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let .Some((osub, fl_sub, lsub)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert osub == wire.CMD_MRHI_SUBMIT && fl_sub == rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR
+        let saw_u0: bool = false
+        let saw_u3: bool = false
+        let saw_u5: bool = false
+        let cur: u64 = rhi.MRHI_HEADER_BYTES
+        while cur < lsub.to_u64() {
+            let cop: u16 = wire.get_u16_le(pkt, cur)
+            let cpl: u64 = wire.get_u32_le(pkt, cur + 4u64).to_u64()
+            let cp: u64 = cur + 8u64
+            if cop == rhi.CMD_SET_UNIFORM_BUFFER {
+                let sl: u32 = wire.get_u32_le(pkt, cp)
+                if sl == 0u32 {
+                    assert wire.get_u64_le(pkt, cp + 8u64) == rhi.MRHI_HANDLE_FRAME_UBO
+                    assert wire.get_u64_le(pkt, cp + 24u64) == 256u64
+                    saw_u0 = true
+                } else if sl == 3u32 {
+                    assert wire.get_u64_le(pkt, cp + 8u64) == uh.to_u64()
+                    assert wire.get_u64_le(pkt, cp + 16u64) == 0u64
+                    assert wire.get_u64_le(pkt, cp + 24u64) == 32u64
+                    saw_u3 = true
+                }
+            } else if cop == rhi.CMD_SET_UNIFORM_TEXTURE {
+                let sl: u32 = wire.get_u32_le(pkt, cp)
+                if sl == 5u32 {
+                    assert wire.get_u64_le(pkt, cp + 8u64) == th.to_u64()
+                    assert wire.get_u64_le(pkt, cp + 16u64) == rhi.MRHI_HANDLE_SAMPLER_LINEAR_REPEAT
+                    saw_u5 = true
+                }
+            }
+            cur += ((8u64 + cpl + 7u64) / 8u64) * 8u64
+        }
+        assert saw_u0 && saw_u3 && saw_u5
+
+        // 5. Queue post_pass_ex on slot 2, then reset/quarantine slot 1 -> frees UBO + tex, unshares, drops queued pass.
+        assert gsb_call_u32(bh, 2u32, marrow.OP_GPU_POST_PASS_EX, pp_req.view_of(), p_in, p_out) == (4i32, pid)
+        {
+            let br: HostBridge = rt_slot_take<HostBridge>(bh)
+            reset_bridge_slot_in(mut br, 1u32)
+            assert br.sim.gpu_stream.ubos.len() == 0u64
+            assert br.sim.gpu_stream.shared.len() == 0u64
+            assert br.sim.gpu_stream.tex_owners.len() == 0u64
+            assert br.sim.vfx.post_passes.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move br)
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let saw_del_tex: bool = false
+        let saw_del_ubo: bool = false
+        while dual_ring_cmd_pop(cc, mut pkt) is .Some((dop, _, _)) {
+            assert dop == wire.CMD_MRHI_RESOURCE
+            let sub: u32 = wire.get_u32_le(pkt, 0u64)
+            let dh: u32 = wire.get_u32_le(pkt, 4u64)
+            if sub == MRHI_RES_DESTROY_TEXTURE && dh == th { saw_del_tex = true }
+            if sub == MRHI_RES_DESTROY_BUFFER && dh == uh { saw_del_ubo = true }
+        }
+        assert saw_del_tex && saw_del_ubo
+        assert gsb_call_u32(bh, 2u32, marrow.OP_GPU_RESOURCE_LOOKUP, lr, p_in, p_out) == (4i32, 0u32)
+    }
+}
+
+test "gpu_stream_bridge skips unready post_pass_ex bindings and uses direct MRHI arena fast path" {
+    provide { sys.SysC, RtC } {
+        let cc_cap: u64 = 65536u64
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cc_cap))
+        let arena_bytes: u64 = rhi.MRHI_ARENA_HEADER_BYTES + 3u64 * 262_144u64
+        let arena: u64 = sys.SysC.msys_mem_alloc_zero(arena_bytes)
+        let p_in: u64 = RtC.mrt_alloc_zero(1024u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        assert cc != 0u64 && arena != 0u64 && p_in != 0u64 && p_out != 0u64
+        defer RtC.mrt_free(cc)
+        defer sys.SysC.msys_mem_free(arena)
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        assert dual_ring_init(cc, cc_cap)
+
+        // build_mrhi_post_stream_ex returns 0 when the only pass binds an unready UBO.
+        let gs: marrow.SimGpuStreamState = marrow.SimGpuStreamState.new()
+        let (uid0, _): (u32, u32) = marrow.SimGpuStreamState.create_ubo(mut gs, 0u32, 16u32, false)
+        let .Some((lay, slots)) = marrow.gpu_post_bindings_pack([marrow.gpu_bind_ubo(3u8, uid0)]) else { assert false; return }
+        let passes: Vec<marrow.SimPostPass> = Vec.new<marrow.SimPostPass>()
+        passes.push(marrow.SimPostPass {
+            id: 30u32, owner_slot: 0u32, priority: 0i32, blend: 0u8, reads_depth: false,
+            binding_layout: lay, bindings: slots, push_bytes: Vec.new<u8>(),
+        })
+        let sbuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+        let no_tf: Map<u32, u32> = Map.new<u32, u32>()
+        let no_rt: Set<u32> = Set.new<u32>()
+        let no_ru: Set<u32> = Set.new<u32>()
+        assert build_mrhi_post_stream_ex(passes.view_of(), no_tf, no_rt, no_ru, gs, 320u32, 240u32, mut sbuf) == 0u64
+
+        // Direct arena fast path for ready UBO and texture writes.
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+        assert rt_set_mrhi_arena(bh, arena, arena_bytes)
+
+        let uc: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut uc, 0u64, 32u32)
+        let (_, uid): (i32, u32) = gsb_call_u32(bh, 0u32, marrow.OP_GPU_UBO_CREATE, uc, p_in, p_out)
+        assert uid == 1u32
+        rt_flush_mrhi_resources(bh)
+        let pkt: [u8; 64] = [0u8; 64]
+        assert dual_ring_cmd_pop(cc, mut pkt).is_some()
+
+        // Next ubo_write hits the arena immediately without queueing into pending_ubo_writes.
+        let uw: Vec<u8> = marrow.encode_ubo_write_req(uid, 0u32, [0x5Au8; 16])
+        assert gsb_call_bool(bh, 0u32, marrow.OP_GPU_UBO_WRITE, uw.view_of(), p_in, p_out) == (1i32, true)
+        {
+            let bc: HostBridge = rt_slot_take<HostBridge>(bh)
+            assert bc.gpu_stream.pending_ubo_writes.len() == 0u64
+            rt_slot_put<HostBridge>(bh, move bc)
+        }
+        let .Some((op, fl, ln)) = dual_ring_cmd_pop(cc, mut pkt) else { assert false; return }
+        assert op == wire.CMD_MRHI_RESOURCE && (fl & rhi.MRHI_SUBMIT_FLAG_ARENA) != 0u16 && ln == 16u32
+        let off: u64 = wire.get_u32_le(pkt, 4u64).to_u64()
+        let alen: u64 = wire.get_u32_le(pkt, 8u64).to_u64()
+        assert alen == 32u64
+        let raw: [u8; 32] = [0u8; 32]
+        sys.SysC.msys_mem_copy(arena + rhi.MRHI_ARENA_HEADER_BYTES + off, mut raw)
+        assert wire.get_u32_le(raw, 0u64) == MRHI_RES_WRITE_BUFFER
+        assert wire.get_u32_le(raw, 4u64) == (rhi.MRHI_NS_UBO | uid)
+        assert raw[16u64] == 0x5Au8 && raw[31u64] == 0x5Au8
+    }
+}

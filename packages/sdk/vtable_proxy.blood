@@ -3921,6 +3921,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn tex_destroy(tex_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let caller: u32 = st.active_mod_slot.to_u32()
+            if !st.gpu_stream.can_destroy_tex(caller, tex_id) {
+                return false
+            }
             let .Some(idx) = find_tex_idx(st, tex_id) else {
                 return false
             }
@@ -3932,6 +3936,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             if ok {
                 let _was_custom: bool = st.custom_tex_ids.remove(tex_id)
+                let _own: Option<u32> = st.gpu_stream.tex_owners.remove(tex_id)
+                let _us: u32 = SimGpuStreamState.unshare_handle(mut st.gpu_stream, GPU_BIND_TEXTURE, tex_id)
+                SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_TEXTURE, tex_id)
                 sim_detach_all_for_texture(mut st, tex_id)
             }
             ok
@@ -4066,6 +4073,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 uploads: 1u32
             })
             st.custom_tex_ids.insert(id)
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let _ = st.gpu_stream.tex_owners.insert(id, owner)
             id
         })
     }
@@ -4174,7 +4183,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn post_pass(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            SimGpuVfxState.push_post_pass(mut st.vfx, priority, blend, reads_depth, frag_spv, push_bytes)
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let (id, _is_new): (u32, bool) = SimGpuVfxState.push_post_pass_ex_cached(mut st.vfx, owner, priority, blend, reads_depth, frag_spv, push_bytes, 0u8, gpu_bindings_empty())
+            id
         })
     }
     fn lod_upsert(desc: LodRegionDesc, verts_16b: [u8]) -> u32 {
@@ -4465,6 +4476,67 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
             }
             true
+        })
+    }
+    fn texture_write_rgba8(tex_id: u32, x: u32, y: u32, width: u32, height: u32, rgba: [u8]) -> bool {
+        if !tex_write_rgba8_args_ok(tex_id, x, y, width, height, rgba.len()) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_gpu_write_tex_pixels(mut st, owner, tex_id, x, y, width, height, rgba)
+        })
+    }
+    fn ubo_create(size_bytes: u32) -> u32 {
+        if !gpu_ubo_size_ok(size_bytes) {
+            return 0u32
+        }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let (id, _aligned): (u32, u32) = SimGpuStreamState.create_ubo(mut st.gpu_stream, owner, size_bytes, true)
+            id
+        })
+    }
+    fn ubo_write(ubo_id: u32, offset: u32, data: [u8]) -> bool {
+        if ubo_id == 0u32 || !gpu_ubo_write_bounds_ok(GPU_UBO_MAX_BYTES, offset, data.len()) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            SimGpuStreamState.write_ubo(mut st.gpu_stream, owner, ubo_id, offset, data)
+        })
+    }
+    fn ubo_destroy(ubo_id: u32) -> bool {
+        if ubo_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let ok: bool = SimGpuStreamState.destroy_ubo(mut st.gpu_stream, owner, ubo_id)
+            if ok {
+                SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_UBO, ubo_id)
+            }
+            ok
+        })
+    }
+    fn post_pass_ex(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8], bindings: [GpuBinding]) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            let (id, _is_new, _layout): (u32, bool, u8) = sim_gpu_push_post_pass_ex(
+                mut st, owner, priority, blend, reads_depth, frag_spv, push_bytes, bindings,
+            )
+            id
+        })
+    }
+    fn resource_share(key: u64, kind: u8, handle: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_gpu_resource_share(mut st, owner, key, kind, handle)
+        })
+    }
+    fn resource_lookup(key: u64, kind: u8) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim_gpu_resource_lookup(st, key, kind)
         })
     }
     fn clear_block_mimics() -> bool {

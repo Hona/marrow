@@ -34,7 +34,7 @@ pub const MRHI_RECORD_HEADER_BYTES: u64 = 8u64
 pub const MRHI_HANDLE_MAIN_COLOR: u64 = 1u64
 /// Reserved `MRHI` texture-view handle for Minecraft's active main depth/stencil target.
 pub const MRHI_HANDLE_MAIN_DEPTH: u64 = 2u64
-/// Reserved `MRHI` uniform-buffer handle for the host-updated 128-byte `std140` frame UBO.
+/// Reserved `MRHI` uniform-buffer handle for the host-updated 256-byte `std140` frame UBO (128 B base + 128 B atmosphere).
 pub const MRHI_HANDLE_FRAME_UBO: u64 = 3u64
 /// Reserved `MRHI` sampler handle for clamp-to-edge nearest filtering.
 pub const MRHI_HANDLE_SAMPLER_NEAREST: u64 = 4u64
@@ -117,14 +117,18 @@ pub const MRHI_NS_MESH_VBO: u32 = 0x1000_0000u32
 pub const MRHI_NS_MESH_IBO: u32 = 0x2000_0000u32
 /// Disjoint user-handle namespace prefix for uploaded custom RGBA8 textures (`prefix | tex_id`).
 pub const MRHI_NS_TEXTURE: u32 = 0x3000_0000u32
+/// Disjoint user-handle namespace prefix for 3-frame host-ringed mod uniform buffers (`prefix | ubo_id`).
+pub const MRHI_NS_UBO: u32 = 0x5000_0000u32
 /// Byte size of `MRHI_HANDLE_LIGHTS_UBO` (16 B header + 16 * 32 B lights).
 pub const MRHI_LIGHTS_UBO_BYTES: u64 = 528u64
 /// Byte size of `MRHI_HANDLE_BONES_UBO` (256 * 48 B row-major `mat3x4`).
 pub const MRHI_BONES_UBO_BYTES: u64 = 12288u64
 /// Lowest handle ID valid for mod- or runtime-owned `MRHI` resources (`0..15` are reserved).
 pub const MRHI_FIRST_USER_HANDLE: u64 = 16u64
-/// Byte size of the host-managed `std140` frame UBO bound at `MRHI_HANDLE_FRAME_UBO`.
-pub const MRHI_FRAME_UBO_BYTES: u64 = 128u64
+/// Byte size of the backwards-compatible `std140` base prefix of `MRHI_HANDLE_FRAME_UBO` (`0..128`).
+pub const MRHI_FRAME_UBO_BASE_BYTES: u64 = 128u64
+/// Byte size of the host-managed `std140` frame UBO bound at `MRHI_HANDLE_FRAME_UBO` (128 B base + 128 B atmosphere).
+pub const MRHI_FRAME_UBO_BYTES: u64 = 256u64
 
 /// Returns `true` when `handle` lies in the reserved host range (`0..MRHI_FIRST_USER_HANDLE`).
 @budget(max_heap_allocs: 0)

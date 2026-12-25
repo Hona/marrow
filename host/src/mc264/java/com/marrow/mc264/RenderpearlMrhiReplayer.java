@@ -253,6 +253,14 @@ public final class RenderpearlMrhiReplayer {
                         GpuBuffer buf = reqBuf(resources, stream.get(I64_LE, p + 8L), seen);
                         long off = stream.get(I64_LE, p + 16L);
                         long len = stream.get(I64_LE, p + 24L);
+                        long bufLen = buf.size();
+                        if (buf.isClosed()) throw new MrhiException("CMD_SET_UNIFORM_BUFFER buffer is closed", seen);
+                        if ((buf.usage() & GpuBuffer.USAGE_UNIFORM) == 0) {
+                            throw new MrhiException("CMD_SET_UNIFORM_BUFFER buffer lacks USAGE_UNIFORM", seen);
+                        }
+                        if (off < 0L || len <= 0L || off > bufLen || len > bufLen - off) {
+                            throw new MrhiException("CMD_SET_UNIFORM_BUFFER out of bounds", seen);
+                        }
                         requirePass(pass, op, seen).setUniform(name, new GpuBufferSlice(buf, off, len));
                     }
                     case CMD_SET_UNIFORM_TEXTURE -> {
@@ -261,6 +269,9 @@ public final class RenderpearlMrhiReplayer {
                         GpuTextureView view = reqView(resources, stream.get(I64_LE, p + 8L), seen);
                         GpuSampler samp = resources.sampler(stream.get(I64_LE, p + 16L));
                         if (samp == null) throw new MrhiException("Invalid sampler handle", seen);
+                        if (view.isClosed() || samp.isClosed()) {
+                            throw new MrhiException("CMD_SET_UNIFORM_TEXTURE view or sampler is closed", seen);
+                        }
                         requirePass(pass, op, seen).setUniform(name, view, samp);
                     }
                     case CMD_PUSH_CONSTANTS -> {
