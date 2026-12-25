@@ -17483,6 +17483,16 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Empties {@value #CFG_VANILLA_RECIPES_MRC2_HEX} when the local server stops, so that its recipes are not taken
+     * for those of a server that is joined next.
+     */
+    public void clearVanillaRecipesMrc2() {
+        if (!shutdownDone && backend.isBound()) {
+            setConfig(0L, CFG_VANILLA_RECIPES_MRC2_HEX, "");
+        }
+    }
+
+    /**
      * Publishes a compact {@code MRC2} v2 vanilla recipe graph to {@value #CFG_VANILLA_RECIPES_MRC2_HEX}.
      */
     public boolean publishVanillaRecipesMrc2(byte[] mrc2) {
