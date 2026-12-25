@@ -730,6 +730,14 @@ priv fn run_docs_verify(root: str, as_json: bool) -> u8 needs { std.sys.Stdio, s
     }
     let rep: DocsVerifyReport = verify_docs_root(root)
     let err_count: u64 = rep.errors.len()
+    if rep.files == 0u64 {
+        if as_json {
+            out_line("{\"ok\":false,\"files\":0,\"blocks\":0,\"errors\":1,\"items\":[{\"file\":\"\",\"line\":0,\"message\":\"no documentation files found\"}]}")
+        } else {
+            err_line("error: no documentation files found under ${root}")
+        }
+        return 1u8
+    }
     if as_json {
         out_line(format_docs_verify_json(rep))
     } else if err_count == 0u64 {
@@ -824,6 +832,13 @@ test "cli_docs_verify_synthetic_clean_and_dirty_fixtures" {
         assert rep_ok.errors.len() == 0u64
         assert cmd_docs(["docs", "--verify", "--root", clean_root.clone()]) == 0u8
         assert cmd_docs(["docs", "--verify", "--root", clean_root.clone(), "--json"]) == 0u8
+
+        let empty_root: str = pjoin(base, "empty")
+        assert fs_mkdir_all(empty_root)
+        let rep_empty: DocsVerifyReport = verify_docs_root(empty_root)
+        assert rep_empty.files == 0u64 && rep_empty.blocks == 0u64 && rep_empty.errors.len() == 0u64
+        assert cmd_docs(["docs", "--verify", "--root", empty_root.clone()]) == 1u8
+        assert cmd_docs(["docs", "--verify", "--root", empty_root.clone(), "--json"]) == 1u8
 
         // Incompatible flag combination returns exit 2.
         assert cmd_docs(["docs", "--verify", "--symbol", "Host"]) == 2u8

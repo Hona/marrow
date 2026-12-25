@@ -665,7 +665,7 @@ priv fn tt_run_tier0(
             let t0: u64 = std.sys.Clock.now()
             let rep: DocsVerifyReport = verify_docs_root(repo_root)
             let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
-            let ok: bool = rep.errors.len() == 0u64
+            let ok: bool = rep.files > 0u64 && rep.errors.len() == 0u64
             let det: str = "${rep.files} files, ${rep.blocks} blocks, ${rep.errors.len()} errors"
             rows.push(tt_row("core", "tier0:docs_verify", if ok { "pass" } else { "fail" }, elapsed, det))
         }
