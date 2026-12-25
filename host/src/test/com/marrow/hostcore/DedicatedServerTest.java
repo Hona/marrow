@@ -313,6 +313,9 @@ public final class DedicatedServerTest {
                         java.lang.invoke.MethodType.methodType(void.class, connCls, spCls));
                 java.lang.invoke.MethodHandle getBulk = java.lang.invoke.MethodHandles.publicLookup()
                     .findVirtual(adCls, "bulkNet", java.lang.invoke.MethodType.methodType(bulkCls));
+                Class<?> lossyCls = Class.forName("com.marrow.mc264.Mc264LossyNet", true, serverLoader);
+                java.lang.invoke.MethodHandle getLossy = java.lang.invoke.MethodHandles.publicLookup()
+                    .findVirtual(adCls, "lossyNet", java.lang.invoke.MethodType.methodType(lossyCls));
                 Class<?> wqCodecCls = Class.forName("com.marrow.hostcore.WorldQueryCodec", true, serverLoader);
                 if (wqCodecCls.getField("MWQ1_MAGIC").getInt(null) != WorldQueryCodec.MWQ1_MAGIC) {
                     throw new AssertionError("WorldQueryCodec.MWQ1_MAGIC mismatch on dedicated server");
@@ -327,6 +330,11 @@ public final class DedicatedServerTest {
                     .findVirtual(adCls, "worldQuery", java.lang.invoke.MethodType.methodType(wqCls));
                 try {
                     onCmInit.invokeWithArguments(new Object[] { null, null });
+                    Object ln = getLossy.invoke(adapter);
+                    if (ln == null || lossyCls.getMethod("serverTransport").invoke(ln) == null
+                        || lossyCls.getMethod("clientTransport").invoke(ln) != null) {
+                        throw new AssertionError("Mc264LossyNet on dedicated server must have serverTransport only");
+                    }
                     Object wq = getWq.invoke(adapter);
                     if (wq == null) {
                         throw new AssertionError("Mc264Adapter.worldQuery must be non-null on dedicated server");

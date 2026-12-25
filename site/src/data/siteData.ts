@@ -88,7 +88,7 @@ export const SITE_COUNTS = {
   workspacePackages: 67,
   workspaceEdges: 258,
   hooks: 49,
-  sdkV2Opcodes: 355,
+  sdkV2Opcodes: 359,
   hostCoreSuites: 21,
   crossLangWireChecks: 952,
   clotSections: 16,

@@ -2773,7 +2773,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
 
     // --- 3: Net ---
     fn send_server(channel: u64, payload: [u8]) -> bool {
-        if is_reserved_bulk_channel_hash(channel) || payload.len() > wire.NET_C2S_MAX_PAYLOAD_BYTES {
+        if is_reserved_bulk_channel_hash(channel) || is_reserved_lossy_channel_hash(channel) || payload.len() > wire.NET_C2S_MAX_PAYLOAD_BYTES {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -2781,7 +2781,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn send_player(player_id: u32, channel: u64, payload: [u8]) -> bool {
-        if is_reserved_bulk_channel_hash(channel) {
+        if is_reserved_bulk_channel_hash(channel) || is_reserved_lossy_channel_hash(channel) {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -2789,7 +2789,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn send_tracking(dim: i32, cx: i32, cz: i32, channel: u64, payload: [u8]) -> bool {
-        if is_reserved_bulk_channel_hash(channel) {
+        if is_reserved_bulk_channel_hash(channel) || is_reserved_lossy_channel_hash(channel) {
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
@@ -2893,6 +2893,45 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return false
             }
             sim_bulk_share_allowed_locked(st.bulk_net, player_id, dim, cx, cz)
+        })
+    }
+    fn send_lossy_server(channel: u64, payload: [u8]) -> bool {
+        if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES
+            || is_reserved_bulk_channel_hash(channel)
+            || is_reserved_lossy_channel_hash(channel)
+        {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_lossy_send_locked(mut st.lossy_net, 0u32, true, channel, payload)
+        })
+    }
+    fn send_lossy_player(player_id: u32, channel: u64, payload: [u8]) -> bool {
+        if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES
+            || is_reserved_bulk_channel_hash(channel)
+            || is_reserved_lossy_channel_hash(channel)
+        {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_lossy_send_locked(mut st.lossy_net, player_id, false, channel, payload)
+        })
+    }
+    fn recv_lossy(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        let got: Option<(u32, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(u32, Vec<u8>)>>(s, |mut st: SimState| -> Option<(u32, Vec<u8>)> {
+            sim_lossy_recv_locked(mut st.lossy_net, channel)
+        })
+        if got is .Some((sender_id, data)) {
+            let total: u32 = data.len().to_u32()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            .Some((sender_id, total))
+        } else {
+            .None
+        }
+    }
+    fn lossy_transport(player_id: u32) -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            sim_lossy_transport_locked(st.lossy_net, player_id)
         })
     }
 

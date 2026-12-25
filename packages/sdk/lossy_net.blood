@@ -1,0 +1,398 @@
+namespace marrow
+
+/// Reserved TCP control and fallback channel for the optional lossy datagram transport.
+pub const LOSSY_CHANNEL_NAME: str = "marrow:udp"
+
+/// Maximum payload byte length accepted by `Net.send_lossy_server` and `Net.send_lossy_player`.
+/// With the 24-byte `MUD1` header, 9-byte inner header, and 16-byte `ChaCha20-Poly1305` tag,
+/// the largest UDP datagram payload is `1249` bytes (below typical 1420/1500-byte path MTUs).
+pub const NET_LOSSY_MAX_PAYLOAD_BYTES: u64 = 1200u64
+
+/// `Net.lossy_transport` result: peer is absent, disconnected, or has not completed `marrow:handshake`.
+pub const NET_TRANSPORT_NONE: u8 = 0u8
+/// `Net.lossy_transport` result: lossy messages use the bounded TCP fallback (including singleplayer).
+pub const NET_TRANSPORT_TCP: u8 = 1u8
+/// `Net.lossy_transport` result: lossy messages use the authenticated, encrypted UDP channel.
+pub const NET_TRANSPORT_UDP: u8 = 2u8
+
+/// Fixed request header size for `OP_NET_SEND_LOSSY_SERVER` (`channel: u64, len: u32`).
+pub const LOSSY_SEND_SERVER_HDR_BYTES: u64 = 12u64
+/// Fixed request header size for `OP_NET_SEND_LOSSY_PLAYER` (`player_id: u32, channel: u64, len: u32`).
+pub const LOSSY_SEND_PLAYER_HDR_BYTES: u64 = 16u64
+/// Fixed response header size for `OP_NET_RECV_LOSSY` when a frame is present (`tag: u8, sender: u32, total: u32, copied: u32`).
+pub const LOSSY_RECV_RESP_HDR_BYTES: u64 = 13u64
+
+/// Maximum queued inbound lossy frames retained by `SimHost` across all channels (drop-oldest).
+pub const SIM_LOSSY_MAX_FRAMES: u64 = 256u64
+/// Maximum queued inbound lossy frames retained by `SimHost` per channel (drop-oldest).
+pub const SIM_LOSSY_MAX_PER_CHANNEL: u64 = 64u64
+/// Maximum recorded outbound lossy frames retained by `SimHost` for test inspection (drop-oldest).
+pub const SIM_LOSSY_MAX_SENT: u64 = 256u64
+
+/// Returns `true` when `channel` is the reserved `xxh64("marrow:udp", 0)` hash.
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_lossy_channel_hash(channel: u64) -> bool {
+    channel == std.hash.xxh64(LOSSY_CHANNEL_NAME, 0u64)
+}
+
+/// Returns `true` when `transport` is one of `NET_TRANSPORT_NONE`, `NET_TRANSPORT_TCP`, or `NET_TRANSPORT_UDP`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_net_transport(transport: u8) -> bool {
+    transport <= NET_TRANSPORT_UDP
+}
+
+/// Encodes an `OP_NET_SEND_LOSSY_SERVER` request into `dst` without allocating.
+/// Returns `.Some(bytes_written)`, or `.None` when `payload` exceeds `NET_LOSSY_MAX_PAYLOAD_BYTES`
+/// or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_lossy_send_server_req(mut dst: [u8], channel: u64, payload: [u8]) -> Option<u64> {
+    let plen: u64 = payload.len()
+    if plen > NET_LOSSY_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let need: u64 = LOSSY_SEND_SERVER_HDR_BYTES + plen
+    if dst.len() < need {
+        return .None
+    }
+    wire.put_u64_le(mut dst, 0u64, channel)
+    wire.put_u32_le(mut dst, 8u64, plen.to_u32())
+    let i: u64 = 0u64
+    while i < plen {
+        dst[LOSSY_SEND_SERVER_HDR_BYTES + i] = payload[i]
+        i += 1u64
+    }
+    .Some(need)
+}
+
+/// Encodes an `OP_NET_SEND_LOSSY_PLAYER` request into `dst` without allocating.
+/// Returns `.Some(bytes_written)`, or `.None` when `payload` exceeds `NET_LOSSY_MAX_PAYLOAD_BYTES`
+/// or `dst` is too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_lossy_send_player_req(
+    mut dst: [u8],
+    player_id: u32,
+    channel: u64,
+    payload: [u8],
+) -> Option<u64> {
+    let plen: u64 = payload.len()
+    if plen > NET_LOSSY_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let need: u64 = LOSSY_SEND_PLAYER_HDR_BYTES + plen
+    if dst.len() < need {
+        return .None
+    }
+    wire.put_u32_le(mut dst, 0u64, player_id)
+    wire.put_u64_le(mut dst, 4u64, channel)
+    wire.put_u32_le(mut dst, 12u64, plen.to_u32())
+    let i: u64 = 0u64
+    while i < plen {
+        dst[LOSSY_SEND_PLAYER_HDR_BYTES + i] = payload[i]
+        i += 1u64
+    }
+    .Some(need)
+}
+
+/// Encodes an `OP_NET_RECV_LOSSY` response into `dst` without allocating.
+/// Writes a single `0` byte for `.None`, or the 13-byte header plus `payload` for `.Some`.
+@budget(max_heap_allocs: 0)
+pub fn encode_lossy_recv_resp_into(
+    mut dst: [u8],
+    msg: Option<(u32, u32)>,
+    payload: [u8],
+) -> Option<u64> {
+    match msg {
+        .None => {
+            if dst.len() < 1u64 {
+                return .None
+            }
+            dst[0u64] = 0u8
+            .Some(1u64)
+        },
+        .Some((sender_id, total_len)) => {
+            let plen: u64 = payload.len()
+            if plen > NET_LOSSY_MAX_PAYLOAD_BYTES {
+                return .None
+            }
+            let need: u64 = LOSSY_RECV_RESP_HDR_BYTES + plen
+            if dst.len() < need {
+                return .None
+            }
+            dst[0u64] = 1u8
+            wire.put_u32_le(mut dst, 1u64, sender_id)
+            wire.put_u32_le(mut dst, 5u64, total_len)
+            wire.put_u32_le(mut dst, 9u64, plen.to_u32())
+            let i: u64 = 0u64
+            while i < plen {
+                dst[LOSSY_RECV_RESP_HDR_BYTES + i] = payload[i]
+                i += 1u64
+            }
+            .Some(need)
+        },
+    }
+}
+
+/// One queued inbound lossy frame in `SimHost`.
+pub struct SimLossyFrame {
+    /// Sender entity ID (`0` when sent by the server or local loopback).
+    pub sender_id: u32
+    /// Channel hash (`xxh64`).
+    pub channel: u64
+    /// Payload bytes (`<= NET_LOSSY_MAX_PAYLOAD_BYTES`).
+    pub data: Vec<u8>
+}
+
+/// One recorded outbound lossy frame in `SimHost`.
+pub struct SimLossySent {
+    /// Destination peer ID (`0` for `send_lossy_server`, `player_id` for `send_lossy_player`).
+    pub target_id: u32
+    /// `true` when sent via `send_lossy_server`, `false` when sent via `send_lossy_player`.
+    pub to_server: bool
+    /// Transport active for `target_id` when the frame was accepted.
+    pub transport: u8
+    /// Channel hash (`xxh64`).
+    pub channel: u64
+    /// Payload bytes (`<= NET_LOSSY_MAX_PAYLOAD_BYTES`).
+    pub data: Vec<u8>
+}
+
+/// Per-peer simulated lossy transport override in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimLossyPeer {
+    /// Peer ID (`0` represents the server on the client side).
+    pub peer_id: u32
+    /// Active `NET_TRANSPORT_*` value.
+    pub transport: u8
+}
+
+/// Simulated lossy networking state stored on `SimState`.
+pub struct SimLossyNetState {
+    /// Default `NET_TRANSPORT_*` returned for peers without an explicit override (`NET_TRANSPORT_TCP`).
+    pub default_transport: u8
+    /// When `true` (default), accepted `send_lossy_*` calls also enqueue into `rx` for single-host tests.
+    pub loopback: bool
+    /// Per-peer transport overrides.
+    pub peers: Vec<SimLossyPeer>
+    /// Bounded inbound lossy frame queue (FIFO per channel, drop-oldest).
+    pub rx: Vec<SimLossyFrame>
+    /// Bounded log of accepted outbound lossy frames (drop-oldest).
+    pub sent: Vec<SimLossySent>
+    /// Total inbound frames evicted because the per-channel or global queue was full.
+    pub dropped_rx: u64
+}
+
+/// Creates a default `SimLossyNetState` (TCP fallback default, loopback enabled).
+pub fn SimLossyNetState.new() -> SimLossyNetState {
+    SimLossyNetState {
+        default_transport: NET_TRANSPORT_TCP,
+        loopback: true,
+        peers: Vec.new<SimLossyPeer>(),
+        rx: Vec.new<SimLossyFrame>(),
+        sent: Vec.new<SimLossySent>(),
+        dropped_rx: 0u64,
+    }
+}
+
+priv fn sim_lossy_remove_rx_at(mut rx: Vec<SimLossyFrame>, idx: u64) -> Option<SimLossyFrame> {
+    let n: u64 = rx.len()
+    if idx >= n {
+        return .None
+    }
+    let out: SimLossyFrame = std.mem.replace<SimLossyFrame>(
+        mut rx[idx],
+        SimLossyFrame { sender_id: 0u32, channel: 0u64, data: Vec.new<u8>() },
+    )
+    let i: u64 = idx + 1u64
+    while i < n {
+        let next: SimLossyFrame = std.mem.replace<SimLossyFrame>(
+            mut rx[i],
+            SimLossyFrame { sender_id: 0u32, channel: 0u64, data: Vec.new<u8>() },
+        )
+        rx[i - 1u64] = move next
+        i += 1u64
+    }
+    let _tail: SimLossyFrame = rx.pop() ?? SimLossyFrame { sender_id: 0u32, channel: 0u64, data: Vec.new<u8>() }
+    .Some(move out)
+}
+
+priv fn sim_lossy_transport_locked(st: SimLossyNetState, peer_id: u32) -> u8 {
+    let i: u64 = 0u64
+    while i < st.peers.len() {
+        if st.peers[i].peer_id == peer_id {
+            return st.peers[i].transport
+        }
+        i += 1u64
+    }
+    st.default_transport
+}
+
+priv fn sim_lossy_push_rx_locked(mut st: SimLossyNetState, sender_id: u32, channel: u64, payload: [u8]) -> bool {
+    if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES
+        || is_reserved_bulk_channel_hash(channel)
+        || is_reserved_lossy_channel_hash(channel)
+    {
+        return false
+    }
+    let ch_count: u64 = 0u64
+    let oldest_ch: u64 = 0u64
+    let have_ch: bool = false
+    let i: u64 = 0u64
+    while i < st.rx.len() {
+        if st.rx[i].channel == channel {
+            if !have_ch {
+                oldest_ch = i
+                have_ch = true
+            }
+            ch_count += 1u64
+        }
+        i += 1u64
+    }
+    if ch_count >= SIM_LOSSY_MAX_PER_CHANNEL && have_ch {
+        let _ev: Option<SimLossyFrame> = sim_lossy_remove_rx_at(mut st.rx, oldest_ch)
+        st.dropped_rx = std.u64.saturating_add(st.dropped_rx, 1u64)
+    } else if st.rx.len() >= SIM_LOSSY_MAX_FRAMES {
+        let _ev: Option<SimLossyFrame> = sim_lossy_remove_rx_at(mut st.rx, 0u64)
+        st.dropped_rx = std.u64.saturating_add(st.dropped_rx, 1u64)
+    }
+    st.rx.push(SimLossyFrame {
+        sender_id,
+        channel,
+        data: copy_slice_to_vec(payload),
+    })
+    true
+}
+
+priv fn sim_lossy_send_locked(
+    mut st: SimLossyNetState,
+    target_id: u32,
+    to_server: bool,
+    channel: u64,
+    payload: [u8],
+) -> bool {
+    if payload.len() > NET_LOSSY_MAX_PAYLOAD_BYTES
+        || is_reserved_bulk_channel_hash(channel)
+        || is_reserved_lossy_channel_hash(channel)
+    {
+        return false
+    }
+    if !to_server && (target_id == 0u32 || target_id == 0x8000_0000u32 || target_id == 0x8000_0001u32 || target_id == 0xFFFF_FFFFu32) {
+        return false
+    }
+    let tr: u8 = sim_lossy_transport_locked(st, if to_server { 0u32 } else { target_id })
+    if tr == NET_TRANSPORT_NONE {
+        return false
+    }
+    if st.sent.len() >= SIM_LOSSY_MAX_SENT {
+        let n: u64 = st.sent.len()
+        let i: u64 = 1u64
+        while i < n {
+            let next: SimLossySent = std.mem.replace<SimLossySent>(
+                mut st.sent[i],
+                SimLossySent { target_id: 0u32, to_server: false, transport: 0u8, channel: 0u64, data: Vec.new<u8>() },
+            )
+            st.sent[i - 1u64] = move next
+            i += 1u64
+        }
+        let _d: SimLossySent = st.sent.pop() ?? SimLossySent { target_id: 0u32, to_server: false, transport: 0u8, channel: 0u64, data: Vec.new<u8>() }
+    }
+    st.sent.push(SimLossySent {
+        target_id: if to_server { 0u32 } else { target_id },
+        to_server,
+        transport: tr,
+        channel,
+        data: copy_slice_to_vec(payload),
+    })
+    if st.loopback {
+        let _ok: bool = sim_lossy_push_rx_locked(mut st, 0u32, channel, payload)
+    }
+    true
+}
+
+priv fn sim_lossy_recv_locked(mut st: SimLossyNetState, channel: u64) -> Option<(u32, Vec<u8>)> {
+    let i: u64 = 0u64
+    while i < st.rx.len() {
+        if st.rx[i].channel == channel {
+            if sim_lossy_remove_rx_at(mut st.rx, i) is .Some(frame) {
+                return .Some((frame.sender_id, move frame.data))
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets the simulated `Net.lossy_transport` result for `peer_id` (`0` = server on client) in `SimHost`.
+/// Invalid values outside `NET_TRANSPORT_NONE..=NET_TRANSPORT_UDP` are clamped to `NET_TRANSPORT_NONE`.
+pub fn sim_set_lossy_transport(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    peer_id: u32,
+    transport: u8,
+) {
+    let tr: u8 = if is_valid_net_transport(transport) { transport } else { NET_TRANSPORT_NONE }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.lossy_net.peers.len() {
+            if st.lossy_net.peers[i].peer_id == peer_id {
+                st.lossy_net.peers[i].transport = tr
+                return
+            }
+            i += 1u64
+        }
+        st.lossy_net.peers.push(SimLossyPeer { peer_id, transport: tr })
+    })
+}
+
+/// Sets the default `Net.lossy_transport` value for peers without an explicit override in `SimHost`.
+pub fn sim_set_lossy_default_transport(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    transport: u8,
+) {
+    let tr: u8 = if is_valid_net_transport(transport) { transport } else { NET_TRANSPORT_NONE }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lossy_net.default_transport = tr
+    })
+}
+
+/// Enables or disables automatic loopback from `Net.send_lossy_*` into `Net.recv_lossy` in `SimHost`.
+pub fn sim_set_lossy_loopback(s: std.sync.Shared<std.sync.Mutex<SimState>>, enabled: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lossy_net.loopback = enabled
+    })
+}
+
+/// Injects an inbound lossy frame into `SimHost` for `Net.recv_lossy`.
+/// Returns `false` if `payload` exceeds `NET_LOSSY_MAX_PAYLOAD_BYTES` or targets a reserved channel.
+pub fn sim_push_lossy_rx(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    sender_id: u32,
+    channel: u64,
+    payload: [u8],
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        sim_lossy_push_rx_locked(mut st.lossy_net, sender_id, channel, payload)
+    })
+}
+
+/// Returns the number of recorded outbound lossy frames currently retained in `SimHost`.
+pub fn sim_lossy_sent_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.lossy_net.sent.len()
+    })
+}
+
+/// Returns the total number of inbound lossy frames evicted by `SimHost`'s bounded queue.
+pub fn sim_lossy_dropped_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.lossy_net.dropped_rx
+    })
+}
+
+/// Clears queued inbound frames, recorded outbound frames, and drop counters in `SimHost`.
+pub fn sim_lossy_clear(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.lossy_net.rx.clear()
+        st.lossy_net.sent.clear()
+        st.lossy_net.dropped_rx = 0u64
+    })
+}

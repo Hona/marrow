@@ -1029,6 +1029,7 @@ public final class McntDefs {
         VersionPolicy.HANDSHAKE_CHANNEL,
         WorldIdentity.CHANNEL,
         BulkNetScheduler.CHANNEL,
+        LossyNetTransport.CHANNEL,
         PackSyncCodec.CHANNEL_PACK_SYNC,
         PackSyncCodec.CHANNEL_CFG_SYNC,
         PackSyncCodec.CHANNEL_XRAY

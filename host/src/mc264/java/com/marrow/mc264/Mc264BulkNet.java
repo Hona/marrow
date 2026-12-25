@@ -161,7 +161,7 @@ public final class Mc264BulkNet {
         playerConnections.put(player.getUUID(), new WeakReference<>(conn));
     }
 
-    private Connection connectionFor(ServerPlayer player) {
+    Connection connectionFor(ServerPlayer player) {
         if (player == null) {
             return null;
         }

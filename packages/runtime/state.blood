@@ -1084,6 +1084,8 @@ pub struct HostBridge {
     pub net_head_since_ns: [u64; 2]
     /// Lazy heap-boxed `MBN1` bulk-networking state (`None` until first use or ring bind).
     pub bulk_net: Option<std.Box<BulkNetState>>
+    /// Lazy heap-boxed `MLN1` lossy-networking state (`None` until first ring bind).
+    pub lossy_net: Option<std.Box<LossyNetState>>
     /// Lazily boxed server-only `MWQ1` async world-query state (`#363`, `#364`; `BLD-042` stack hygiene).
     pub world_query: Option<std.Box<WorldQueryState>>
     /// Lazily boxed `MCD1` item data-component delta cache (`BLD-042` stack hygiene).
@@ -1892,6 +1894,7 @@ pub fn HostBridge.new() -> HostBridge {
         net_head_channel: [0u64; 2],
         net_head_since_ns: [0u64; 2],
         bulk_net: .None,
+        lossy_net: .None,
         world_query: .None,
         item_comp: .None,
         server_tick: 0u64,
