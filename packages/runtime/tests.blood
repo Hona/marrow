@@ -10694,13 +10694,13 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 70i32, -3i32)
 
             // 1. Queued HOOK_SERVER_TICK decodes bit 6 (64) to EV_FLAG_COMMITTED (8) strictly on EV_BLOCK_BREAK,
-            //    while keeping bit 5 (32) -> EV_FLAG_CREATIVE (4) on place and interact.
-            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 12u32)
+            //    ignores bit 7 (128) on place and interact, and keeps bit 5 (32) -> EV_FLAG_CREATIVE (4).
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 76u32)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16, a: px, b: pyz, c: 1u32 })
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 64u16, a: px, b: pyz, c: 2u32 })
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 3u16 | 8u16 | 16u16 | 32u16 | 64u16, a: px, b: pyz, c: 3u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 32u16 | 64u16, a: px, b: pyz, c: 4u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 32u16 | 64u16, a: px, b: pyz, c: 5u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 32u16 | 64u16 | 128u16, a: px, b: pyz, c: 4u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 32u16 | 64u16 | 128u16, a: px, b: pyz, c: 5u32 })
             provide { W8MockEventDyn(sh) } {
                 let _st: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
             }
@@ -10714,8 +10714,8 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             s1.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s1)
 
-            // 2. Direct HOOK_BLOCK_BREAK ORs HF_INTERACT_FLAGS & 12; place/interact keep creative (4)
-            //    and never receive EV_FLAG_COMMITTED (8).
+            // 2. Direct HOOK_BLOCK_BREAK ORs HF_INTERACT_FLAGS & 76; place/interact keep creative (4)
+            //    and never receive EV_FLAG_COMMITTED (8) or EV_FLAG_CAN_HARVEST (64).
             raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 8u32)
             assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 16u16, a: px, b: pyz, c: 6u32 })
             provide { W8MockEventDyn(sh) } {
@@ -10730,9 +10730,9 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             provide { W8MockEventDyn(sh) } {
                 let _d2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
             }
-            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 12u32)
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 32u16 | 64u16, a: px, b: pyz, c: 8u32 })
-            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 32u16 | 64u16, a: px, b: pyz, c: 9u32 })
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 76u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 32u16 | 64u16 | 128u16, a: px, b: pyz, c: 8u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 32u16 | 64u16 | 128u16, a: px, b: pyz, c: 9u32 })
             provide { W8MockEventDyn(sh) } {
                 let _d3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
                 let _d4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
@@ -10740,7 +10740,7 @@ test "v85_rt_block_break_committed_flag_and_no_place_leak" {
             let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
             assert s2.seen.len() == 5u64
             assert s2.seen[0u64].ev.flags == 9u32
-            assert s2.seen[1u64].ev.flags == 14u32
+            assert s2.seen[1u64].ev.flags == 78u32
             assert s2.seen[2u64].ev.flags == 15u32
             assert s2.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[3u64].ev.flags == 4u32
             assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[4u64].ev.flags == 4u32
