@@ -8,6 +8,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Checkbox;
 import net.minecraft.client.gui.components.ObjectSelectionList;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -51,13 +52,33 @@ public final class MarrowPackConsentScreen extends Screen {
     private static final int BTN_HEIGHT = 20;
     private static final int BTN_GAP = 6;
     private static final int PROGRESS_BAR_H = 12;
+    private static final String ALWAYS_TRUST_TOOLTIP_TEXT =
+        "Auto-join this server when the exact registry pack and permissions match.";
 
     /** Screen lifecycle mode. */
     public enum Mode {
         PLANNING,
         PROMPT,
         SYNCING,
-        ERROR
+        ERROR;
+
+        /**
+         * Returns {@code true} when the screen's custom progress bar should be drawn.
+         * Hidden while a vanilla overlay (such as {@code LoadingOverlay}) is active so
+         * only one progress bar appears during resource-pack reload.
+         */
+        boolean showsProgressBar(boolean overlayActive) {
+            return !overlayActive && (this == PLANNING || this == SYNCING);
+        }
+
+        /**
+         * Returns {@code true} when interactive button tooltips may be shown.
+         * Suppressed while an overlay is active or after leaving the actionable prompt so
+         * lingering tooltips do not overlap the progress bar or {@code LoadingOverlay}.
+         */
+        boolean showsButtonTooltips(boolean actionDispatched, boolean overlayActive) {
+            return !overlayActive && this == PROMPT && !actionDispatched;
+        }
     }
 
     /** User-action callbacks dispatched on the client main thread. */
@@ -104,6 +125,7 @@ public final class MarrowPackConsentScreen extends Screen {
     private Checkbox sensitiveCheckbox;
     private Button joinButton;
     private Button alwaysTrustButton;
+    private Tooltip alwaysTrustTooltip;
     private Button cancelButton;
 
     public MarrowPackConsentScreen(String serverLabel, String serverAddress, Callbacks callbacks) {
@@ -264,9 +286,11 @@ public final class MarrowPackConsentScreen extends Screen {
             bx += btnW + BTN_GAP;
 
             if (showTrust) {
+                if (this.alwaysTrustTooltip == null) {
+                    this.alwaysTrustTooltip = Tooltip.create(Component.literal(ALWAYS_TRUST_TOOLTIP_TEXT));
+                }
                 this.alwaysTrustButton = Button.builder(Component.literal("Always Trust"), btn -> triggerJoin(true))
                     .bounds(bx, btnY, btnW, BTN_HEIGHT)
-                    .tooltip(Component.literal("Auto-join this server when the exact registry pack and permissions match."))
                     .build();
                 this.addRenderableWidget(this.alwaysTrustButton);
                 bx += btnW + BTN_GAP;
@@ -301,6 +325,20 @@ public final class MarrowPackConsentScreen extends Screen {
         if (cancelButton != null) {
             cancelButton.active = !cancelDispatched;
         }
+        syncButtonTooltips(hasActiveOverlay(this.minecraft));
+    }
+
+    private void syncButtonTooltips(boolean overlayActive) {
+        if (alwaysTrustButton != null) {
+            alwaysTrustButton.setTooltip(
+                mode.showsButtonTooltips(actionDispatched, overlayActive) ? alwaysTrustTooltip : null
+            );
+        }
+    }
+
+    /** Returns {@code true} while a vanilla overlay (such as {@code LoadingOverlay}) is active. */
+    static boolean hasActiveOverlay(Minecraft mc) {
+        return mc != null && mc.gui != null && mc.gui.overlay() != null;
     }
 
     private void triggerJoin(boolean alwaysTrust) {
@@ -375,8 +413,11 @@ public final class MarrowPackConsentScreen extends Screen {
                 warnY + (warnH - this.font.lineHeight) / 2, COL_WARN, true);
         }
 
-        // 5. Progress bar during PLANNING / SYNCING (or crisp readiness note in PROMPT).
-        if (mode == Mode.PLANNING || mode == Mode.SYNCING) {
+        boolean overlayActive = hasActiveOverlay(this.minecraft);
+
+        // 5. Progress bar during PLANNING / SYNCING (hidden while an overlay such as
+        // LoadingOverlay is active to avoid a double-bar overlap), or readiness note in PROMPT.
+        if (mode.showsProgressBar(overlayActive)) {
             String right = progressIndeterminate ? "" : (progressPct + "%");
             int rightW = right.isEmpty() ? 0 : this.font.width(right) + 6;
             g.text(this.font, ellipsize(statusText, wellW - rightW), wellX, progressY, COL_INK_SEC, true);
@@ -412,7 +453,14 @@ public final class MarrowPackConsentScreen extends Screen {
         }
 
         // 6. Render child widgets (ModList, Checkboxes, Buttons).
-        super.extractRenderState(g);
+        // LoadingOverlay does not suppress the mouse during fade-in, so clear button tooltips
+        // (covering both hover and keyboard focus) and suppress hover while an overlay is active.
+        syncButtonTooltips(overlayActive);
+        if (overlayActive) {
+            g.extractWithoutMouse(() -> super.extractRenderState(g));
+        } else {
+            super.extractRenderState(g);
+        }
 
         // 7. Empty-well placeholder during PLANNING.
         if (mods.isEmpty()) {

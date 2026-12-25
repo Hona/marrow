@@ -94,6 +94,7 @@ public final class Mc264PackSyncTest {
             testHostCoreRuntimeSwapSync(tmp.resolve("hcr"));
             testSamePackRemoteScope(tmp.resolve("samepack"));
             testTransferAddressSamePackSkipAndDisconnect(tmp.resolve("polish"));
+            testConsentScreenOverlaySuppression();
             if (hasResources(REQUIRED_NET_RESOURCES)) {
                 testRealPacketSink(tmp.resolve("pkt"));
             } else {
@@ -1860,6 +1861,162 @@ public final class Mc264PackSyncTest {
         check(classMethodInvokes("com/marrow/mc264/RenderpearlWorldBridge.class",
             "syncCamera", "clearCamera"),
             "RenderpearlWorldBridge.syncCamera clears camera when mc.level is null");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8d. MarrowPackConsentScreen overlay suppression (#689)
+    // -------------------------------------------------------------------------
+
+    private static void testConsentScreenOverlaySuppression() throws Exception {
+        // Mode is a standalone nested enum, so these checks run on the 18-JAR compile-only
+        // classpath without triggering Screen.<clinit> (which requires LogUtils).
+        for (MarrowPackConsentScreen.Mode mode : MarrowPackConsentScreen.Mode.values()) {
+            boolean expectBar = mode == MarrowPackConsentScreen.Mode.PLANNING
+                || mode == MarrowPackConsentScreen.Mode.SYNCING;
+            check(mode.showsProgressBar(false) == expectBar,
+                mode + " showsProgressBar(false) == " + expectBar);
+            check(!mode.showsProgressBar(true),
+                mode + " hides progress bar while an overlay is active");
+
+            for (boolean dispatched : new boolean[] { false, true }) {
+                boolean expectTip = mode == MarrowPackConsentScreen.Mode.PROMPT && !dispatched;
+                check(mode.showsButtonTooltips(dispatched, false) == expectTip,
+                    mode + " showsButtonTooltips(dispatched=" + dispatched + ", overlay=false) == " + expectTip);
+                check(!mode.showsButtonTooltips(dispatched, true),
+                    mode + " suppresses button tooltips while an overlay is active (dispatched=" + dispatched + ")");
+            }
+        }
+
+        // Bytecode contract on MarrowPackConsentScreen (no Screen.<clinit> needed).
+        String res = "com/marrow/mc264/MarrowPackConsentScreen.class";
+        try (java.io.InputStream in = Mc264PackSyncTest.class.getClassLoader().getResourceAsStream(res)) {
+            check(in != null, res + " readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+
+            boolean readsGuiField = false;
+            boolean callsGuiOverlay = false;
+            int overlayNullBranches = 0;
+            boolean initCallsBuilderTooltip = false;
+            boolean usesReflection = false;
+            boolean syncWidgetsCallsSyncTips = false;
+            boolean syncTipsCallsMode = false;
+            boolean syncTipsCallsSetTooltip = false;
+
+            int hasOverlayIdx = -1;
+            int showsBarIdx = -1;
+            java.lang.classfile.Label showsBarSkipTarget = null;
+            int showsBarSkipTargetIdx = -1;
+            int progressBarBoxIdx = -1;
+            int crimsonFillIdx = -1;
+            int syncTipsIdx = -1;
+            int extractWithoutMouseIdx = -1;
+            int superExtractIdx = -1;
+            int recessedBoxCount = 0;
+
+            for (java.lang.classfile.ClassElement ce : cm) {
+                if (!(ce instanceof java.lang.classfile.MethodModel mm) || mm.code().isEmpty()) {
+                    continue;
+                }
+                String mName = mm.methodName().stringValue();
+                List<java.lang.classfile.CodeElement> elems = mm.code().get().elementList();
+                for (int i = 0; i < elems.size(); i++) {
+                    java.lang.classfile.CodeElement el = elems.get(i);
+                    if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        String name = inv.name().stringValue();
+                        if (owner.startsWith("java/lang/reflect/")
+                            || ("java/lang/Class".equals(owner) && name.startsWith("getDeclared"))) {
+                            usesReflection = true;
+                        }
+                        if ("hasActiveOverlay".equals(mName)
+                            && "net/minecraft/client/gui/Gui".equals(owner)
+                            && "overlay".equals(name)
+                            && "()Lnet/minecraft/client/gui/screens/Overlay;".equals(inv.type().stringValue())) {
+                            callsGuiOverlay = true;
+                        } else if ("init".equals(mName)
+                            && "net/minecraft/client/gui/components/Button$Builder".equals(owner)
+                            && "tooltip".equals(name)) {
+                            initCallsBuilderTooltip = true;
+                        } else if ("syncWidgetStates".equals(mName) && "syncButtonTooltips".equals(name)) {
+                            syncWidgetsCallsSyncTips = true;
+                        } else if ("syncButtonTooltips".equals(mName)) {
+                            if ("showsButtonTooltips".equals(name)) {
+                                syncTipsCallsMode = true;
+                            } else if ("setTooltip".equals(name)) {
+                                syncTipsCallsSetTooltip = true;
+                            }
+                        } else if ("extractRenderState".equals(mName)) {
+                            if ("hasActiveOverlay".equals(name) && hasOverlayIdx < 0) {
+                                hasOverlayIdx = i;
+                            } else if ("showsProgressBar".equals(name) && showsBarIdx < 0) {
+                                showsBarIdx = i;
+                            } else if ("drawRecessedBox".equals(name)) {
+                                recessedBoxCount++;
+                                if (recessedBoxCount == 2) {
+                                    progressBarBoxIdx = i;
+                                }
+                            } else if ("syncButtonTooltips".equals(name) && syncTipsIdx < 0) {
+                                syncTipsIdx = i;
+                            } else if ("extractWithoutMouse".equals(name) && extractWithoutMouseIdx < 0) {
+                                extractWithoutMouseIdx = i;
+                            } else if ("net/minecraft/client/gui/screens/Screen".equals(owner)
+                                && "extractRenderState".equals(name) && superExtractIdx < 0) {
+                                superExtractIdx = i;
+                            }
+                        }
+                    } else if (el instanceof java.lang.classfile.instruction.FieldInstruction fi) {
+                        if ("hasActiveOverlay".equals(mName)
+                            && "net/minecraft/client/Minecraft".equals(fi.owner().asInternalName())
+                            && "gui".equals(fi.name().stringValue())) {
+                            readsGuiField = true;
+                        }
+                    } else if (el instanceof java.lang.classfile.instruction.BranchInstruction bi) {
+                        if ("hasActiveOverlay".equals(mName)
+                            && (bi.opcode() == java.lang.classfile.Opcode.IFNULL
+                                || bi.opcode() == java.lang.classfile.Opcode.IFNONNULL)) {
+                            overlayNullBranches++;
+                        } else if ("extractRenderState".equals(mName)
+                            && showsBarIdx >= 0 && showsBarSkipTarget == null
+                            && bi.opcode() == java.lang.classfile.Opcode.IFEQ) {
+                            showsBarSkipTarget = bi.target();
+                        }
+                    } else if (el instanceof java.lang.classfile.instruction.ConstantInstruction ci) {
+                        if ("extractRenderState".equals(mName)
+                            && ci.constantValue() instanceof Integer iv
+                            && iv == 0xFFB81D34) {
+                            crimsonFillIdx = i;
+                        }
+                    } else if (el instanceof java.lang.classfile.instruction.LabelTarget lt) {
+                        if ("extractRenderState".equals(mName)
+                            && showsBarSkipTarget != null
+                            && lt.label().equals(showsBarSkipTarget)) {
+                            showsBarSkipTargetIdx = i;
+                        }
+                    }
+                }
+            }
+
+            check(!usesReflection, "MarrowPackConsentScreen uses zero reflection");
+            check(readsGuiField && callsGuiOverlay && overlayNullBranches >= 3,
+                "hasActiveOverlay null-guards mc, mc.gui, and mc.gui.overlay() (branches="
+                    + overlayNullBranches + ")");
+            check(!initCallsBuilderTooltip,
+                "init delegates Always Trust tooltip attachment to syncButtonTooltips");
+            check(syncWidgetsCallsSyncTips, "syncWidgetStates updates button tooltips");
+            check(syncTipsCallsMode && syncTipsCallsSetTooltip,
+                "syncButtonTooltips gates Button.setTooltip on Mode.showsButtonTooltips");
+            check(hasOverlayIdx >= 0 && showsBarIdx > hasOverlayIdx,
+                "extractRenderState queries hasActiveOverlay before showsProgressBar");
+            check(progressBarBoxIdx > showsBarIdx && crimsonFillIdx > progressBarBoxIdx
+                && showsBarSkipTargetIdx > crimsonFillIdx,
+                "showsProgressBar false branch skips recessed progress bar and crimson fill (guard="
+                    + showsBarIdx + ", box=" + progressBarBoxIdx + ", fill=" + crimsonFillIdx
+                    + ", target=" + showsBarSkipTargetIdx + ")");
+            check(syncTipsIdx > showsBarSkipTargetIdx
+                && extractWithoutMouseIdx > syncTipsIdx
+                && superExtractIdx > syncTipsIdx,
+                "extractRenderState syncs tooltips before rendering child widgets and uses extractWithoutMouse");
+        }
     }
 
     // -------------------------------------------------------------------------
