@@ -1701,3 +1701,111 @@ test "a beta build of marrow accepts mods whose sdk range covers it" {
     let newer_stable: ModManifest = parse_manifest("Mod { id: \"d\" version: \"0.1.0\" sdk: \"^0.3.7\" mc: [\"26.4.1\"] }")?
     assert check_sdk_compat([clone_manifest(newer_stable)], "0.3.7-beta.1").is_err()
 }
+
+test "solve_pack_v2_with_external_deps allows missing external deps and fails closed otherwise" {
+    let artifacts: ModManifest = mk_v2(
+        "artifacts",
+        "0.0.2",
+        ["26.4.1"],
+        0u64,
+        0u64,
+        [DepSpec { id: "accessories", req: "^0.0.1" }],
+    )
+
+    // Default solve_pack_v2 and allow_external_deps=false both reject missing external deps.
+    match solve_pack_v2([clone_manifest(artifacts)], "26.4.1", 0u64) {
+        .Err(SolveError.VersionConflict { detail }) => assert detail.contains("missing package 'accessories'"),
+        _ => assert false,
+    }
+    match solve_pack_v2_with_external_deps([clone_manifest(artifacts)], "26.4.1", 0u64, false) {
+        .Err(SolveError.VersionConflict { detail }) => assert detail.contains("missing package 'accessories'"),
+        _ => assert false,
+    }
+
+    // allow_external_deps=true resolves the standalone mod and keeps dep IDs in lockfile v2.
+    match solve_pack_v2_with_external_deps([clone_manifest(artifacts)], "26.4.1", 0u64, true) {
+        .Ok { value } => {
+            assert value.order.len() == 1u64 && value.order[0u64] == 0u32
+            assert value.entries.len() == 1u64
+            assert value.entries[0u64].id == "artifacts"
+            assert value.entries[0u64].deps.len() == 1u64
+            assert value.entries[0u64].deps[0u64] == "accessories"
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Present compatible dependency still resolves and orders dependency before dependent.
+    let acc_ok: ModManifest = mk_v2("accessories", "0.0.1", ["26.4.1"], 0u64, 0u64, [])
+    match solve_pack_v2_with_external_deps([clone_manifest(artifacts), acc_ok], "26.4.1", 0u64, true) {
+        .Ok { value } => {
+            assert value.entries.len() == 2u64
+            assert value.entries[0u64].id == "accessories"
+            assert value.entries[1u64].id == "artifacts"
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Present conflicting dependency version still fails closed.
+    let acc_bad: ModManifest = mk_v2("accessories", "0.0.2", ["26.4.1"], 0u64, 0u64, [])
+    assert solve_pack_v2_with_external_deps([clone_manifest(artifacts), acc_bad], "26.4.1", 0u64, true) is .Err(SolveError.VersionConflict { .. })
+
+    // Present conflicting and ambiguous virtual `provides` aliases still fail closed.
+    let alias_bad: ModManifest = mk_v2_ext(
+        "acc_impl",
+        "0.0.2",
+        PkgKind.Mod,
+        ["26.4.1"],
+        0u64,
+        0u64,
+        [],
+        ["accessories"],
+        [],
+        [],
+    )
+    assert solve_pack_v2_with_external_deps([clone_manifest(artifacts), alias_bad], "26.4.1", 0u64, true) is .Err(SolveError.VersionConflict { .. })
+    let alias_a: ModManifest = mk_v2_ext("acc_a", "0.0.1", PkgKind.Mod, ["26.4.1"], 0u64, 0u64, [], ["accessories"], [], [])
+    let alias_b: ModManifest = mk_v2_ext("acc_b", "0.0.1", PkgKind.Mod, ["26.4.1"], 0u64, 0u64, [], ["accessories"], [], [])
+    assert solve_pack_v2_with_external_deps([clone_manifest(artifacts), alias_a, alias_b], "26.4.1", 0u64, true) is .Err(SolveError.AmbiguousProvides { .. })
+
+    // Present dependency with incompatible MC version still fails closed.
+    let acc_old_mc: ModManifest = mk_v2("accessories", "0.0.1", ["1.21.1"], 0u64, 0u64, [])
+    assert solve_pack_v2_with_external_deps([clone_manifest(artifacts), acc_old_mc], "26.4.1", 0u64, true) is .Err(SolveError.McVersionMismatch { .. })
+
+    // Invalid SemVer requirement still fails closed.
+    let bad_req: ModManifest = mk_v2("artifacts", "0.0.2", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "accessories", req: "not-semver" }])
+    assert solve_pack_v2_with_external_deps([bad_req], "26.4.1", 0u64, true) is .Err(SolveError.InvalidManifest { .. })
+
+    // Self-dependency (direct and via own provides alias) and 2-mod cycle still fail closed.
+    let self_dep: ModManifest = mk_v2("artifacts", "0.0.2", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "artifacts", req: "^0.0.2" }])
+    assert solve_pack_v2_with_external_deps([self_dep], "26.4.1", 0u64, true) is .Err(SolveError.Cycle { .. })
+    let self_alias: ModManifest = mk_v2_ext(
+        "artifacts",
+        "0.0.2",
+        PkgKind.Mod,
+        ["26.4.1"],
+        0u64,
+        0u64,
+        [DepSpec { id: "self_api", req: "^0.0.2" }],
+        ["self_api"],
+        [],
+        [],
+    )
+    assert solve_pack_v2_with_external_deps([self_alias], "26.4.1", 0u64, true) is .Err(SolveError.Cycle { .. })
+    let cyc_a: ModManifest = mk_v2("alpha", "0.1.0", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "beta", req: "^0.1.0" }])
+    let cyc_b: ModManifest = mk_v2("beta", "0.1.0", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "alpha", req: "^0.1.0" }])
+    assert solve_pack_v2_with_external_deps([cyc_a, cyc_b], "26.4.1", 0u64, true) is .Err(SolveError.Cycle { .. })
+
+    // Missing `marrow/*` and bare `marrow` SDK dependencies still fail closed.
+    let missing_sdk: ModManifest = mk_v2("artifacts", "0.0.2", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "marrow/kits/missing", req: "^0.3.0" }])
+    match solve_pack_v2_with_external_deps([missing_sdk], "26.4.1", 0u64, true) {
+        .Err(SolveError.VersionConflict { detail }) => assert detail.contains("marrow/kits/missing"),
+        _ => assert false,
+    }
+    let missing_bare_sdk: ModManifest = mk_v2("artifacts", "0.0.2", ["26.4.1"], 0u64, 0u64, [DepSpec { id: "marrow", req: "^0.3.0" }])
+    assert solve_pack_v2_with_external_deps([missing_bare_sdk], "26.4.1", 0u64, true) is .Err(SolveError.VersionConflict { .. })
+
+    // Privileged host capability gate still fails closed.
+    let fs_ext: ModManifest = mk_v2("artifacts", "0.0.2", ["26.4.1"], CAP_FS, 0u64, [DepSpec { id: "accessories", req: "^0.0.1" }])
+    assert solve_pack_v2_with_external_deps([fs_ext], "26.4.1", 0u64, true) is .Err(SolveError.HostCapDenied { .. })
+}

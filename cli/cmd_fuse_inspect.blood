@@ -572,6 +572,9 @@ priv struct FuseExtraOptions {
     pub allow_input_write: bool = false
     /// When true (`--allow-files`, requires `--sandbox`), allows the engine-sandboxed `.Files` capability.
     pub allow_files: bool = false
+    /// When true (`--allow-external-deps`), allows missing external (non-`marrow/*`, non-self)
+    /// required `deps` during pack solve while preserving them verbatim in `MCAT` and `marrow.lock`.
+    pub allow_external_deps: bool = false
 }
 
 priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
@@ -585,6 +588,7 @@ priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
         sandbox: false
         allow_input_write: false
         allow_files: false
+        allow_external_deps: false
     }
 }
 
@@ -1275,7 +1279,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     }
     let t_solve0: u64 = std.sys.Clock.now()
     let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
-    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc_ver, allowed_caps) {
+    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2_with_external_deps(mods, mc_ver, allowed_caps, extra.allow_external_deps) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err("pack solve failed: ${manifest.format_solve_error(error)}"),
     }
@@ -7112,7 +7116,7 @@ priv fn assemble_compiled_clot_with_outputs(
     }
     let t_solve0: u64 = std.sys.Clock.now()
     let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
-    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc_ver, allowed_caps) {
+    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2_with_external_deps(mods, mc_ver, allowed_caps, extra.allow_external_deps) {
         .Ok { value } => move value,
         .Err { error } => return .Err("pack solve failed: ${manifest.format_solve_error(error)}"),
     }
@@ -7345,7 +7349,7 @@ priv fn compile_mods_to_bmod_with_db(
     export_dir: str,
     db_dir: str,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, sandbox_options_default())
+    compile_mods_to_bmod_with_opts(mods_dir, mc_ver, sdk_dir, allow_host_caps, release, export_dir, db_dir, false, sandbox_options_default(), false)
 }
 
 priv fn compile_mods_to_bmod_with_opts(
@@ -7358,6 +7362,7 @@ priv fn compile_mods_to_bmod_with_opts(
     db_dir: str,
     sandbox: bool,
     sb_opts: SandboxOptions,
+    allow_external_deps: bool,
 ) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if sandbox && allow_host_caps {
         return .Err("--sandbox cannot be combined with --allow-host-caps")
@@ -7403,7 +7408,7 @@ priv fn compile_mods_to_bmod_with_opts(
             .Err { error } => return .Err(move error),
         }
     }
-    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc, allowed_caps) {
+    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2_with_external_deps(mods, mc, allowed_caps, allow_external_deps) {
         .Ok { value } => move value,
         .Err { error } => return .Err("pack solve failed: ${manifest.format_solve_error(error)}"),
     }
@@ -7530,6 +7535,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         db_dir,
         extra.sandbox,
         SandboxOptions { allow_input_write: extra.allow_input_write, allow_files: extra.allow_files },
+        extra.allow_external_deps,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
@@ -7551,6 +7557,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         sandbox: extra.sandbox
         allow_input_write: extra.allow_input_write
         allow_files: extra.allow_files
+        allow_external_deps: extra.allow_external_deps
     }
     let default_sdk: str = find_sdk_workspace_ancestor(mods_dir) ?? ""
     let use_default_assemble: bool = sdk_dir.len() == 0u64
@@ -7559,6 +7566,7 @@ priv fn fuse_compile_mods_dir_with_outputs_and_db(
         && !merged_extra.no_export_content
         && !merged_extra.no_vessel_patches
         && !merged_extra.sandbox
+        && !merged_extra.allow_external_deps
         && excluded_keys.len() == 0u64
     let assembled: Result<FuseRunResult, str> = if use_default_assemble {
         assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of())
@@ -7823,7 +7831,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
-priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--include-c-tags] [--timings] [--json]"
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 26.4.1] [--sdk <dir>] [--db <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--sandbox] [--allow-input-write] [--allow-files] [--allow-host-caps] [--allow-external-deps] [--include-c-tags] [--timings] [--json]"
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let as_json: bool = has_flag(args, "--json")
@@ -7970,6 +7978,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             extra.allow_files = true
         } else if a == "--allow-host-caps" {
             allow_host = true
+        } else if a == "--allow-external-deps" {
+            extra.allow_external_deps = true
         } else if a == "--include-c-tags" {
             include_c_tags = true
         } else if a == "--c-tags-only" {
@@ -8005,6 +8015,10 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         }
         if extra.sandbox {
             cli_err_out(as_json, "--c-tags-only cannot be combined with --sandbox")
+            return 2u8
+        }
+        if extra.allow_external_deps {
+            cli_err_out(as_json, "--c-tags-only cannot be combined with --allow-external-deps")
             return 2u8
         }
         if !fuse_extra_opts_is_empty(extra) {
@@ -13066,5 +13080,157 @@ test "cli_fuse_merge_clot_merges_mehk_without_duplicates_or_stale_leak" {
         assert dec_c.mods.len() == 1u64
         assert dec_c.mods[0u64].mod_id == "alpha" && dec_c.mods[0u64].ext_hooks_mask == manifest.EXT_HOOK_REDSTONE_WIRE
         assert manifest.mehk_lookup(dec_c, "gamma") is .None
+    }
+}
+
+test "cli_fuse_allow_external_deps_preserves_mcat_and_fails_closed" {
+    assert FUSE_HELP_USAGE.contains("[--allow-external-deps]")
+    assert !fuse_extra_opts_empty().allow_external_deps
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+
+    provide {
+        InstallCaptureStdio(out_cap, err_cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+    } {
+        let base: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-fuse-ext-deps") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert base.len() > 0u64
+        defer fs_remove_tree_quiet(base)
+
+        // --c-tags-only cannot be combined with --allow-external-deps.
+        let ctags_out: str = pjoin(base, "ctags.clot")
+        assert cmd_fuse(["fuse", "--c-tags-only", "--allow-external-deps", "-o", ctags_out.clone()]) == 2u8
+        assert install_capture_take(err_cap).contains("--allow-external-deps")
+        assert !fs_exists(ctags_out)
+
+        // 1. Standalone mod declaring an external runtime dependency (artifacts@0.0.2 -> accessories ^0.0.1).
+        let art_dir: str = pjoin(base, "artifacts")
+        assert fs_mkdir_all(art_dir)
+        let art_manifest: str = "Mod {\n    id: \"artifacts\"\n    name: \"Artifacts\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"accessories\", req: \"^0.0.1\" }]\n}\n"
+        assert fs_write_text(pjoin(art_dir, "marrow.blood"), art_manifest)
+
+        // Default marrow fuse still rejects missing external dep (fail closed).
+        let fail_out: str = pjoin(base, "fail.clot")
+        assert cmd_fuse(["fuse", art_dir.clone(), "--mc", "26.4.1", "-o", fail_out.clone()]) == 1u8
+        let def_err: str = install_capture_take(err_cap)
+        assert def_err.contains("missing package 'accessories'")
+        assert !fs_exists(fail_out)
+
+        // With --allow-external-deps, marrow fuse emits a 1-mod .clot and preserves deps verbatim in MCAT.
+        let ok_dir: str = pjoin(base, "out_ok")
+        assert fs_mkdir_all(ok_dir)
+        let ok_out: str = pjoin(ok_dir, "artifacts.clot")
+        let ok_lock: str = pjoin(ok_dir, "marrow.lock")
+        assert cmd_fuse(["fuse", art_dir.clone(), "--mc", "26.4.1", "--allow-external-deps", "-o", ok_out.clone(), "--lock", ok_lock.clone()]) == 0u8
+        let _ok_stdout: str = install_capture_take(out_cap)
+        assert install_capture_take(err_cap) == ""
+        let .Some(ok_bytes) = fs_read_bytes(ok_out) else { assert false; return }
+        let ok_raw: [u8] = ok_bytes.view_of()
+        assert pack.verify_header(ok_raw) is .Ok { .. }
+        assert pack.verify_digest(ok_raw) is .Ok { .. }
+        assert pack.mod_count(ok_raw) == 1u32
+        assert slice_to_str_lossy(pack.mod_id_slice(ok_raw, 0u32)) == "artifacts"
+        let s5: [u8] = pack.section_slice(ok_raw, pack.SECT_BIN_TABLES)
+        let .Some((mcat_off, mcat_len)) = lookup_bin_subtable(s5, FOURCC_MCAT) else { assert false; return }
+        let .Ok(mcat) = manifest.decode_mcat_v1(s5[mcat_off..(mcat_off + mcat_len)]) else { assert false; return }
+        assert mcat.records.len() == 1u64
+        assert mcat.records[0u64].id == "artifacts"
+        assert mcat.records[0u64].deps.len() == 1u64
+        assert mcat.records[0u64].deps[0u64].id == "accessories"
+        assert mcat.records[0u64].deps[0u64].req == "^0.0.1"
+        let lock_txt: str = fs_read_text(ok_lock) ?? ""
+        assert lock_txt.contains("accessories")
+
+        // 2. Compiled-clot assembly path also rejects by default and preserves MCAT deps + lockfile v2 when enabled.
+        let empty_bmod: Vec<u8> = Vec.new<u8>()
+        match assemble_compiled_clot_with_opts(art_dir, "26.4.1", "", false, false, empty_bmod.view_of(), fuse_extra_opts_empty()) {
+            .Err { error } => assert error.contains("missing package 'accessories'"),
+            .Ok { .. } => assert false,
+        }
+        let ext_opts: FuseExtraOptions = fuse_extra_opts_empty()
+        ext_opts.allow_external_deps = true
+        let .Ok(asm_run) = assemble_compiled_clot_with_opts(art_dir, "26.4.1", "", false, false, empty_bmod.view_of(), ext_opts) else {
+            assert false
+            return
+        }
+        let asm_raw: [u8] = asm_run.summary.image.view_of()
+        assert pack.mod_count(asm_raw) == 1u32
+        assert verify_remote_clot_bytes(asm_raw, 0u64) is .Ok { .. }
+        let asm_s5: [u8] = pack.section_slice(asm_raw, pack.SECT_BIN_TABLES)
+        let .Some((am_off, am_len)) = lookup_bin_subtable(asm_s5, FOURCC_MCAT) else { assert false; return }
+        let .Ok(asm_mcat) = manifest.decode_mcat_v1(asm_s5[am_off..(am_off + am_len)]) else { assert false; return }
+        assert asm_mcat.records.len() == 1u64
+        assert asm_mcat.records[0u64].deps.len() == 1u64
+        assert asm_mcat.records[0u64].deps[0u64].id == "accessories"
+        assert asm_mcat.records[0u64].deps[0u64].req == "^0.0.1"
+        assert asm_run.summary.lock_text.contains("accessories")
+
+        // 3. Present conflicting dependency version still fails closed with --allow-external-deps.
+        let conflict_dir: str = pjoin(base, "conflict")
+        assert fs_mkdir_all(pjoin(conflict_dir, "artifacts"))
+        assert fs_mkdir_all(pjoin(conflict_dir, "accessories"))
+        assert fs_write_text(pjoin(pjoin(conflict_dir, "artifacts"), "marrow.blood"), art_manifest)
+        assert fs_write_text(
+            pjoin(pjoin(conflict_dir, "accessories"), "marrow.blood"),
+            "Mod {\n    id: \"accessories\"\n    name: \"Accessories\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert cmd_fuse(["fuse", conflict_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "conflict.clot")]) == 1u8
+        assert install_capture_take(err_cap).contains("pack solve failed")
+
+        // 4. Self-dependency still fails closed with --allow-external-deps.
+        let self_dir: str = pjoin(base, "self_dep")
+        assert fs_mkdir_all(self_dir)
+        assert fs_write_text(
+            pjoin(self_dir, "marrow.blood"),
+            "Mod {\n    id: \"artifacts\"\n    name: \"Artifacts\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"artifacts\", req: \"^0.0.2\" }]\n}\n",
+        )
+        assert cmd_fuse(["fuse", self_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "self.clot")]) == 1u8
+        assert install_capture_take(err_cap).contains("cycle")
+
+        // 5. Cycle across present mods still fails closed with --allow-external-deps.
+        let cyc_dir: str = pjoin(base, "cycle")
+        assert fs_mkdir_all(pjoin(cyc_dir, "alpha"))
+        assert fs_mkdir_all(pjoin(cyc_dir, "beta"))
+        assert fs_write_text(
+            pjoin(pjoin(cyc_dir, "alpha"), "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"beta\", req: \"^0.1.0\" }]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(pjoin(cyc_dir, "beta"), "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"alpha\", req: \"^0.1.0\" }]\n}\n",
+        )
+        assert cmd_fuse(["fuse", cyc_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "cyc.clot")]) == 1u8
+        assert install_capture_take(err_cap).contains("cycle")
+
+        // 6. Missing marrow/* SDK dependency still fails closed with --allow-external-deps.
+        let sdk_dir: str = pjoin(base, "missing_sdk")
+        assert fs_mkdir_all(sdk_dir)
+        assert fs_write_text(
+            pjoin(sdk_dir, "marrow.blood"),
+            "Mod {\n    id: \"artifacts\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"marrow/kits/does-not-exist\", req: \"^0.3.0\" }]\n}\n",
+        )
+        assert cmd_fuse(["fuse", sdk_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "sdk.clot")]) == 1u8
+        assert install_capture_take(err_cap).contains("marrow/kits/does-not-exist")
+
+        // 7. Invalid SemVer requirement still fails closed with --allow-external-deps.
+        let bad_req_dir: str = pjoin(base, "bad_req")
+        assert fs_mkdir_all(bad_req_dir)
+        assert fs_write_text(
+            pjoin(bad_req_dir, "marrow.blood"),
+            "Mod {\n    id: \"artifacts\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: [Dep { id: \"accessories\", req: \"not-semver\" }]\n}\n",
+        )
+        assert cmd_fuse(["fuse", bad_req_dir, "--mc", "26.4.1", "--allow-external-deps", "-o", pjoin(base, "badreq.clot")]) == 1u8
+        assert install_capture_take(err_cap).contains("pack solve failed")
     }
 }
