@@ -421,6 +421,189 @@ describe("parseMarrowManifest", () => {
       }
     }
   });
+
+  test("handles every VALID_MOD_FIELDS entry in packages/core/manifest/parser.blood", () => {
+    const parserSrc = readFileSync(resolve(REPO_ROOT, "packages/core/manifest/parser.blood"), "utf8");
+    const match = parserSrc.match(/VALID_MOD_FIELDS:\s*str\s*=\s*"([^"]+)"/);
+    expect(match).not.toBeNull();
+    const validFields = match![1].split(",").map((s) => s.trim()).filter(Boolean);
+    expect(validFields.length).toBeGreaterThan(0);
+    expect(new Set(validFields).size).toBe(validFields.length);
+
+    // Verify parseMarrowManifest's switch (key) matches VALID_MOD_FIELDS with no missing or stale cases.
+    const archiveSrc = readFileSync(resolve(import.meta.dir, "marrowArchive.ts"), "utf8");
+    const fnStart = archiveSrc.indexOf("export function parseMarrowManifest(");
+    expect(fnStart).toBeGreaterThan(0);
+    const switchStart = archiveSrc.indexOf("switch (key) {", fnStart);
+    expect(switchStart).toBeGreaterThan(fnStart);
+    const defaultPos = archiveSrc.indexOf("default:", switchStart);
+    expect(defaultPos).toBeGreaterThan(switchStart);
+    const switchBody = archiveSrc.slice(switchStart, defaultPos);
+    const handledFields = [...switchBody.matchAll(/case "([a-z0-9_]+)":/g)].map((m) => m[1]);
+    expect([...handledFields].sort()).toEqual([...validFields].sort());
+
+    const sampleValues: Record<string, string> = {
+      id: '"demo-mod"',
+      name: '"Demo Mod"',
+      version: '"1.2.3"',
+      side: ".Both",
+      mc: '["26.4.1"]',
+      caps: "[.Hud, .Gen]",
+      hooks: "[.Init, .ScreenLifecycle]",
+      deps: '["echo"]',
+      kind: ".Mod",
+      provides: '["demo-api"]',
+      optional_deps: '["jei"]',
+      breaks: '["old-demo"]',
+      license: '"MIT"',
+      authors: '["Alice"]',
+      repo: '"https://example.com/repo"',
+      exports: '["demo.api"]',
+      allow_caps: "[]",
+      keeps_state: "true",
+      has_jobs: "true",
+      terrain_preview: "true",
+      has_services: "true",
+      sdk: '"^0.3.7"',
+      description: '"A demo mod."',
+      icon: '"assets/demo/icon.png"',
+      homepage: '"https://example.com"',
+      issues: '"https://example.com/issues"',
+      parent: 'Parent { id: "suite", name: "Suite", description: "Parent", icon: "assets/s.png", badges: ["library"] }',
+      badges: '["library", "deprecated", "modpack"]',
+      links: '[Link { key: "modmenu.discord", url: "https://discord.gg/example" }, { key: "docs", url: "https://example.com/docs" }, ("wiki", "https://example.com/wiki",)]',
+      contributors: '["Bob", Credit { name: "Carol", role: "Artist", email: "carol@example.com", homepage: "https://example.com/carol" }, { name: "Dan" }]',
+      update_checker: "false",
+      has_config_screen: "true",
+      provides_config_for: '["helper_lib"]',
+      namespaces: '["demo_ns"]',
+      commands: '[Command { name: "demo", aliases: ["dm"], side: .Client, perm_level: 0u32, executable: true, children: ["status", Literal { name: "set", perm_level: 0x2, children: [Arg { name: "pct", kind: .Int, min: -10, max: 200, suggestions: ["50", "100"], executable: true }, Arg { name: "ratio", kind: .Double, min: 0.0, max: 1.5 }, Arg { name: "msg", kind: .Greedy, children: [] }] }] }]',
+      client_config: '["volume", "key.talk", "a/b"]',
+      include_c_tags: "true",
+    };
+    expect(Object.keys(sampleValues).sort()).toEqual([...validFields].sort());
+
+    const fullManifest = `Mod {\n${validFields.map((f) => `  ${f}: ${sampleValues[f]}`).join("\n")}\n}`;
+    const fullRes = parseMarrowManifest(fullManifest);
+    expect(fullRes.ok, fullRes.ok ? "" : fullRes.error).toBe(true);
+
+    // Every field is rejected when duplicated, and unknown fields still fail closed.
+    for (const field of validFields) {
+      const dupRes = parseMarrowManifest(
+        `Mod {\n${validFields.map((f) => `  ${f}: ${sampleValues[f]}`).join("\n")}\n  ${field}: ${sampleValues[field]}\n}`
+      );
+      expect(dupRes.ok, `expected duplicate failure for ${field}`).toBe(false);
+      if (!dupRes.ok) expect(dupRes.error).toContain(`duplicate Mod field '${field}'`);
+    }
+    const unknownRes = parseMarrowManifest('Mod { id: "ok" version: "0.1.0" not_a_real_field: true }');
+    expect(unknownRes.ok).toBe(false);
+    if (!unknownRes.ok) expect(unknownRes.error).toContain("unknown Mod field 'not_a_real_field'");
+  });
+
+  test("validates synced metadata, config screen, command, and client_config fields", () => {
+    const maxKeys = Array.from({ length: 1024 }, (_, i) => `"k${i}"`).join(", ");
+    const maxDepthKey = Array.from({ length: 64 }, () => "a").join(".");
+    const maxLenKey = "k".repeat(1024);
+    const maxUtf8Key = "\u00e9".repeat(512);
+
+    const good = [
+      'Mod { id: "ok" version: "0.1.0" parent: "" }',
+      'Mod { id: "ok" version: "0.1.0" parent: "suite/core" }',
+      'Mod { id: "ok" version: "0.1.0" side: .Server has_config_screen: false provides_config_for: [] client_config: [] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client caps: [.Hud] hooks: [.ScreenLifecycle] provides_config_for: ["other"] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client commands: [Command { name: "ping" }] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Server commands: [Command { name: "ping", perm_level: 4u64, children: [Arg { name: "who", kind: .Selector }, Arg { name: "text", kind: .Quoted }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "bounds", children: [Arg { name: "n", kind: .Long, min: -9223372036854775808, max: 9223372036854775807 }] }] }',
+      'Mod { id: "earshot-1_0" version: "0.1.0" side: .Client client_config: ["volume", "_single", "search"] }',
+      'Mod { id: "jei" version: "0.1.0" side: .Client client_config: ["theme"] }',
+      `Mod { id: "${"a".repeat(64)}" version: "0.1.0" client_config: [${maxKeys}] }`,
+      `Mod { id: "ok" version: "0.1.0" client_config: ["${maxDepthKey}", "${maxLenKey}", "${maxUtf8Key}"] }`,
+    ];
+    for (const src of good) {
+      const res = parseMarrowManifest(src);
+      expect(res.ok, res.ok ? "" : `${res.error} for ${src.slice(0, 100)}`).toBe(true);
+    }
+
+    const tooManyKeys = Array.from({ length: 1025 }, (_, i) => `"k${i}"`).join(", ");
+    const tooDeepKey = Array.from({ length: 65 }, () => "a").join(".");
+    const bad = [
+      // Booleans and strings
+      'Mod { id: "ok" version: "0.1.0" has_services: "true" }',
+      'Mod { id: "ok" version: "0.1.0" update_checker: 1 }',
+      'Mod { id: "ok" version: "0.1.0" has_config_screen: yes }',
+      'Mod { id: "ok" version: "0.1.0" description: 123 }',
+      'Mod { id: "ok" version: "0.1.0" icon: ["a.png"] }',
+      'Mod { id: "ok" version: "0.1.0" homepage: true }',
+      'Mod { id: "ok" version: "0.1.0" issues: .None }',
+      // parent, badges, links, contributors
+      'Mod { id: "ok" version: "0.1.0" parent: "../bad" }',
+      'Mod { id: "ok" version: "0.1.0" parent: Link { key: "a", url: "b" } }',
+      'Mod { id: "ok" version: "0.1.0" parent: Parent { name: "no-id" } }',
+      'Mod { id: "ok" version: "0.1.0" parent: Parent { id: "s", extra: "x" } }',
+      'Mod { id: "ok" version: "0.1.0" parent: Parent { id: "s", badges: ["nope"] } }',
+      'Mod { id: "ok" version: "0.1.0" badges: ["featured"] }',
+      'Mod { id: "ok" version: "0.1.0" badges: "library" }',
+      'Mod { id: "ok" version: "0.1.0" links: [("", "https://example.com")] }',
+      'Mod { id: "ok" version: "0.1.0" links: [Link { key: "wiki" }] }',
+      'Mod { id: "ok" version: "0.1.0" links: [Link { key: "wiki", url: "https://example.com", extra: "x" }] }',
+      'Mod { id: "ok" version: "0.1.0" links: [Other { key: "wiki", url: "https://example.com" }] }',
+      'Mod { id: "ok" version: "0.1.0" contributors: [""] }',
+      'Mod { id: "ok" version: "0.1.0" contributors: [Credit { role: "Artist" }] }',
+      'Mod { id: "ok" version: "0.1.0" contributors: [Credit { name: "A", extra: "x" }] }',
+      // has_config_screen, provides_config_for, namespaces
+      'Mod { id: "ok" version: "0.1.0" side: .Server caps: [.Hud] hooks: [.ScreenLifecycle] has_config_screen: true }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client caps: [.Hud] has_config_screen: true }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client hooks: [.ScreenLifecycle] has_config_screen: true }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client provides_config_for: ["other"] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client caps: [.Hud] hooks: [.ScreenLifecycle] provides_config_for: ["../bad"] }',
+      'Mod { id: "ok" version: "0.1.0" namespaces: [""] }',
+      'Mod { id: "ok" version: "0.1.0" namespaces: ["bad ns"] }',
+      // commands
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "marrow" }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", aliases: ["mod"] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "bad name" }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", side: .Both }] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Client commands: [Command { name: "ok", side: .Server }] }',
+      'Mod { id: "ok" version: "0.1.0" side: .Server commands: [Command { name: "ok", side: .Client }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", perm_level: 5 }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", perm_level: 1u8 }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Arg { name: "x", kind: .Literal }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Arg { name: "x", kind: .Unknown }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Arg { name: "x", kind: .Word, min: 0 }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Arg { name: "x", kind: .Int, min: 10, max: 5 }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Arg { name: "x", kind: .Greedy, children: ["after"] }] }] }',
+      'Mod { id: "ok" version: "0.1.0" commands: [Command { name: "ok", children: [Literal { name: "x", min: 0 }] }] }',
+      // client_config
+      'Mod { id: "ok" version: "0.1.0" client_config: "vol" }',
+      'Mod { id: "ok" version: "0.1.0" client_config: [1] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["vol", "vol"] }',
+      `Mod { id: "ok" version: "0.1.0" client_config: [${tooManyKeys}] }`,
+      `Mod { id: "ok" version: "0.1.0" client_config: ["${tooDeepKey}"] }`,
+      `Mod { id: "ok" version: "0.1.0" client_config: ["${"k".repeat(1025)}"] }`,
+      `Mod { id: "ok" version: "0.1.0" client_config: ["${"\u00e9".repeat(513)}"] }`,
+      'Mod { id: "ok" version: "0.1.0" client_config: [""] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["__tmp"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: [".lead"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["trail."] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["a..b"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["a=b"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["a:b"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["a//b"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["a\uFEFFb"] }',
+      'Mod { id: "ok" version: "0.1.0" client_config: ["jei.search"] }',
+      'Mod { id: "jei" version: "0.1.0" client_config: ["open_category"] }',
+      'Mod { id: "s" version: "0.1.0" side: .Server client_config: ["vol"] }',
+      'Mod { id: "BadId" version: "0.1.0" client_config: ["vol"] }',
+      'Mod { id: "marrow" version: "0.1.0" client_config: ["vol"] }',
+      'Mod { id: "con" version: "0.1.0" client_config: ["vol"] }',
+      'Mod { id: "a/b" version: "0.1.0" client_config: ["vol"] }',
+      `Mod { id: "${"a".repeat(65)}" version: "0.1.0" client_config: ["vol"] }`,
+    ];
+    for (const src of bad) {
+      const res = parseMarrowManifest(src);
+      expect(res.ok, `expected failure for: ${src.slice(0, 100)}`).toBe(false);
+    }
+  });
 });
 
 describe("inspectPackageBlood", () => {
