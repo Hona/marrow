@@ -10926,18 +10926,69 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         chunkIngestQueue.drainUnloadsOnly(ring, ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN);
     }
 
-    private void warnIfChunkMirrorBudgetHit() {
-        long evicted = chunkIngestQueue.evictedColumns();
-        long deferred = chunkIngestQueue.deferredEvents();
+    static ChunkIngestQueue.ForcedColumnPredicate forcedColumnsFromSets(
+        int[] dims,
+        it.unimi.dsi.fastutil.longs.LongSet[] sets,
+        int count
+    ) {
+        if (count <= 0) {
+            return null;
+        }
+        if (count == 1) {
+            int d0 = dims[0];
+            it.unimi.dsi.fastutil.longs.LongSet s0 = sets[0];
+            return (dim, cx, cz) -> dim == d0 && s0.contains(ChunkPos.pack(cx, cz));
+        }
+        int[] dimsCopy = java.util.Arrays.copyOf(dims, count);
+        it.unimi.dsi.fastutil.longs.LongSet[] setsCopy = java.util.Arrays.copyOf(sets, count);
+        return (dim, cx, cz) -> {
+            for (int i = 0; i < dimsCopy.length; i++) {
+                if (dimsCopy[i] == dim) {
+                    return setsCopy[i].contains(ChunkPos.pack(cx, cz));
+                }
+            }
+            return false;
+        };
+    }
+
+    private static ChunkIngestQueue.ForcedColumnPredicate collectForcedColumns(MinecraftServer srv) {
+        int[] dims = null;
+        it.unimi.dsi.fastutil.longs.LongSet[] sets = null;
+        int count = 0;
+        for (ServerLevel lvl : srv.getAllLevels()) {
+            if (lvl == null) {
+                continue;
+            }
+            it.unimi.dsi.fastutil.longs.LongSet forced = lvl.getForceLoadedChunks();
+            if (forced == null || forced.isEmpty()) {
+                continue;
+            }
+            if (dims == null) {
+                dims = new int[4];
+                sets = new it.unimi.dsi.fastutil.longs.LongSet[4];
+            } else if (count == dims.length) {
+                dims = java.util.Arrays.copyOf(dims, count * 2);
+                sets = java.util.Arrays.copyOf(sets, count * 2);
+            }
+            dims[count] = dimensionId(lvl);
+            sets[count] = forced;
+            count++;
+        }
+        return forcedColumnsFromSets(dims, sets, count);
+    }
+
+    void warnIfChunkMirrorBudgetHit(ChunkIngestQueue queue) {
+        long evicted = queue.evictedColumns();
+        long deferred = queue.deferredEvents();
         long total = evicted + deferred;
         long prev = this.lastWarnedMirrorBudgetEvents;
         if (total > 0L && (prev == 0L || total - prev >= CHUNK_MIRROR_WARN_COLUMN_INTERVAL)) {
             this.lastWarnedMirrorBudgetEvents = total;
             String msg = "Chunk mirror reached its "
                 + ChunkIngestQueue.DEFAULT_MAX_MIRROR_SECTIONS
-                + "-section budget (resident=" + chunkIngestQueue.emittedSectionCount()
+                + "-section budget (resident=" + queue.emittedSectionCount()
                 + ", evictedColumns=" + evicted
-                + ", deferredColumns=" + chunkIngestQueue.deferredColumnCount()
+                + ", deferredColumns=" + queue.deferredColumnCount()
                 + "); farthest columns are held and re-sent when room opens or a player returns";
             runtime.diagnostics().warn("CHUNK_MIRROR_FULL", msg);
         }
@@ -11005,6 +11056,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         List<ChunkIngestQueue.Anchor> anchors = List.of();
+        ChunkIngestQueue.ForcedColumnPredicate forced = null;
         if (chunkIngestQueue.needsAnchors()) {
             List<ServerPlayer> players = srv.getPlayerList().getPlayers();
             if (!players.isEmpty()) {
@@ -11017,12 +11069,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 anchors = list;
             }
+            forced = collectForcedColumns(srv);
         }
         chunkIngestQueue.drainFlagged(
             ring,
             ChunkIngestQueue.DEFAULT_MAX_UNLOADS_PER_DRAIN,
             ChunkIngestQueue.DEFAULT_MAX_SECTIONS_PER_DRAIN,
             anchors,
+            forced,
             (r, dim, sx, sy, sz, gen, playerEdit, extraFlags) -> {
                 ServerLevel level = levelForDim(dim);
                 if (level == null) {
@@ -11031,7 +11085,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit, extraFlags);
             }
         );
-        warnIfChunkMirrorBudgetHit();
+        warnIfChunkMirrorBudgetHit(chunkIngestQueue);
     }
 
     private void drainClientChunkIngest(Level level) {
@@ -11076,7 +11130,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return writeLevelSection(r, level, dim, sx, sy, sz, gen, playerEdit, extraFlags);
             }
         );
-        warnIfChunkMirrorBudgetHit();
+        warnIfChunkMirrorBudgetHit(chunkIngestQueue);
     }
 
     private ChunkIngestQueue.WriteOutcome writeLevelSection(

@@ -5239,6 +5239,8 @@ public final class Mc264HooksTest {
         check(capQ.transientColumnCount() == ChunkIngestQueue.DEFAULT_MAX_TRANSIENT_COLUMNS,
             "transientColumnCount capped at 64");
 
+        testForceLoadedColumnsLast(backend);
+
         // HostCoreRuntime publishes HF_MAIN_CHUNK_BUF_ADDR and reads queued records back.
         Path tmp = Files.createTempDirectory("marrow-chunk-ingest-test-");
         HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_26_4_1, true, false, false);
@@ -5256,6 +5258,147 @@ public final class Mc264HooksTest {
                 try { Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
             });
         }
+    }
+
+    private static void testForceLoadedColumnsLast(FfmNativeBackend backend) {
+        ChunkIngestBridge.SectionEncoder enc = new ChunkIngestBridge.SectionEncoder();
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 65_536L);
+        ChunkIngestQueue.SectionWriter writer = (r, dim, sx, sy, sz, gen, edit) ->
+            enc.writeUniformIfFits(r, dim, sx, sy, sz, gen, edit, 1, 15, 0, null, null, null)
+                ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                : ChunkIngestQueue.WriteOutcome.RING_FULL;
+        java.util.HashSet<ChunkIngestQueue.ColumnKey> mirrorCols = new java.util.HashSet<>();
+        Runnable applyRing = () -> {
+            while (ChunkIngestBridge.readSection(ring, rec)) {
+                ChunkIngestQueue.ColumnKey ck = new ChunkIngestQueue.ColumnKey(rec.dim, rec.sx, rec.sz);
+                if (rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN) {
+                    mirrorCols.remove(ck);
+                } else {
+                    mirrorCols.add(ck);
+                }
+            }
+        };
+
+        ChunkIngestQueue q = new ChunkIngestQueue(128, 32, 4);
+        java.util.HashSet<ChunkIngestQueue.ColumnKey> forced = new java.util.HashSet<>();
+        ChunkIngestQueue.ForcedColumnPredicate forcedPred = (d, cx, cz) ->
+            forced.contains(new ChunkIngestQueue.ColumnKey(d, cx, cz));
+        ChunkIngestQueue.ColumnKey nearA = new ChunkIngestQueue.ColumnKey(0, 0, 0);
+        ChunkIngestQueue.ColumnKey nearB = new ChunkIngestQueue.ColumnKey(0, 1, 0);
+        ChunkIngestQueue.ColumnKey nearC = new ChunkIngestQueue.ColumnKey(0, 2, 0);
+        ChunkIngestQueue.ColumnKey farBase = new ChunkIngestQueue.ColumnKey(0, 500, 500);
+        List<ChunkIngestQueue.Anchor> p0 = List.of(new ChunkIngestQueue.Anchor(0, 0, 0));
+
+        forced.add(farBase);
+        check(q.enqueueColumnLoad(0, 0, 0, 0, 1), "enqueue nearA");
+        check(q.enqueueColumnLoad(0, 1, 0, 0, 1), "enqueue nearB");
+        check(q.enqueueColumnLoad(0, 500, 500, 0, 1), "enqueue farBase");
+        q.drain(ring, 32, 32, p0, forcedPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(farBase), "far force-loaded base stays resident when mirror is full");
+        check(mirrorCols.contains(nearA) && !mirrorCols.contains(nearB), "closest non-forced column kept, farthest non-forced evicted");
+        check(q.evictedColumns() == 1L && q.deferredColumnCount() == 1 && q.emittedSectionCount() == 4, "budget counters reflect eviction");
+
+        check(q.enqueueColumnLoad(0, 2, 0, 0, 1), "enqueue nearC");
+        check(q.drain(ring, 32, 32, p0, forcedPred, writer) == 0, "near non-forced column cannot evict force-loaded base");
+        check(mirrorCols.contains(farBase) && mirrorCols.contains(nearA) && !mirrorCols.contains(nearC), "nearC deferred, farBase kept");
+        check(q.deferredEvents() >= 1L, "deferredEvents incremented for CHUNK_MIRROR_FULL");
+
+        forced.remove(farBase);
+        q.drain(ring, 32, 32, p0, forcedPred, writer);
+        applyRing.run();
+        check(!mirrorCols.contains(farBase) && mirrorCols.contains(nearA) && mirrorCols.contains(nearB),
+            "unforced far column is evicted in favor of closer deferred column");
+
+        forced.add(farBase);
+        q.drain(ring, 32, 32, p0, forcedPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(farBase) && mirrorCols.contains(nearA) && !mirrorCols.contains(nearB),
+            "re-forced deferred column re-enters ahead of non-forced column");
+
+        ChunkIngestQueue.ColumnKey netherSame = new ChunkIngestQueue.ColumnKey(-1, 500, 500);
+        ChunkIngestQueue.ColumnKey netherForced = new ChunkIngestQueue.ColumnKey(-1, 10, 10);
+        ChunkIngestQueue.ColumnKey owSameAsNether = new ChunkIngestQueue.ColumnKey(0, 10, 10);
+        check(q.enqueueColumnLoad(-1, 500, 500, 0, 1), "enqueue nether column with same cx,cz as forced overworld base");
+        check(q.drain(ring, 32, 32, p0, forcedPred, writer) == 0, "same cx,cz in another dimension is not treated as forced");
+        check(!mirrorCols.contains(netherSame) && mirrorCols.contains(farBase), "overworld forced base kept over unforced nether twin");
+
+        forced.clear();
+        forced.add(netherForced);
+        check(q.enqueueColumnLoad(-1, 10, 10, 0, 1), "enqueue forced nether column with no nether player");
+        check(q.enqueueColumnLoad(0, 10, 10, 0, 1), "enqueue unforced overworld twin");
+        q.drain(ring, 32, 32, p0, forcedPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(netherForced), "force-loaded column in dimension with no player stays resident");
+        check(!mirrorCols.contains(owSameAsNether), "unforced overworld twin is not falsely forced");
+
+        ChunkIngestQueue noAnchorQ = new ChunkIngestQueue(128, 32, 4);
+        mirrorCols.clear();
+        ChunkIngestBridge.resetRing(ring);
+        java.util.HashSet<ChunkIngestQueue.ColumnKey> forcedEmpty = new java.util.HashSet<>();
+        ChunkIngestQueue.ForcedColumnPredicate forcedEmptyPred = (d, cx, cz) ->
+            forcedEmpty.contains(new ChunkIngestQueue.ColumnKey(d, cx, cz));
+        ChunkIngestQueue.ColumnKey nf1 = new ChunkIngestQueue.ColumnKey(0, 0, 0);
+        ChunkIngestQueue.ColumnKey nf2 = new ChunkIngestQueue.ColumnKey(0, 1, 0);
+        ChunkIngestQueue.ColumnKey fEmpty = new ChunkIngestQueue.ColumnKey(0, 99, 99);
+        noAnchorQ.enqueueColumnLoad(0, 0, 0, 0, 1);
+        noAnchorQ.enqueueColumnLoad(0, 1, 0, 0, 1);
+        noAnchorQ.drain(ring, 32, 32, List.of(), forcedEmptyPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(nf1) && mirrorCols.contains(nf2), "no-anchor fills with non-forced columns");
+        forcedEmpty.add(fEmpty);
+        noAnchorQ.enqueueColumnLoad(0, 99, 99, 0, 1);
+        noAnchorQ.drain(ring, 32, 32, List.of(), forcedEmptyPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(fEmpty) && mirrorCols.size() == 2, "force-loaded column evicts non-forced even with zero anchors");
+
+        ChunkIngestQueue overForcedQ = new ChunkIngestQueue(128, 32, 4);
+        mirrorCols.clear();
+        ChunkIngestBridge.resetRing(ring);
+        java.util.HashSet<ChunkIngestQueue.ColumnKey> manyForced = new java.util.HashSet<>();
+        ChunkIngestQueue.ForcedColumnPredicate manyForcedPred = (d, cx, cz) ->
+            manyForced.contains(new ChunkIngestQueue.ColumnKey(d, cx, cz));
+        ChunkIngestQueue.ColumnKey f1 = new ChunkIngestQueue.ColumnKey(0, 10, 0);
+        ChunkIngestQueue.ColumnKey f2 = new ChunkIngestQueue.ColumnKey(0, -10, 0);
+        ChunkIngestQueue.ColumnKey f3 = new ChunkIngestQueue.ColumnKey(0, 0, 10);
+        ChunkIngestQueue.ColumnKey f4 = new ChunkIngestQueue.ColumnKey(0, 0, -10);
+        manyForced.add(f1);
+        manyForced.add(f2);
+        manyForced.add(f3);
+        manyForced.add(f4);
+        overForcedQ.enqueueColumnLoad(0, 10, 0, 0, 1);
+        overForcedQ.enqueueColumnLoad(0, -10, 0, 0, 1);
+        overForcedQ.enqueueColumnLoad(0, 0, 10, 0, 1);
+        overForcedQ.enqueueColumnLoad(0, 0, -10, 0, 1);
+        overForcedQ.enqueueColumnLoad(0, 0, 0, 0, 1);
+        overForcedQ.drain(ring, 32, 32, p0, manyForcedPred, writer);
+        applyRing.run();
+        check(mirrorCols.size() == 2 && !mirrorCols.contains(nearA), "excess forced columns still beat non-forced column at player");
+        java.util.HashSet<ChunkIngestQueue.ColumnKey> snapshot = new java.util.HashSet<>(mirrorCols);
+        long evAfterSettle = overForcedQ.evictedColumns();
+        for (int tick = 0; tick < 20; tick++) {
+            int w = overForcedQ.drain(ring, 32, 32, p0, manyForcedPred, writer);
+            check(w == 0, "equal-distance excess forced columns do not swap on tick " + tick);
+            int wNoAnchor = overForcedQ.drain(ring, 32, 32, List.of(), manyForcedPred, writer);
+            check(wNoAnchor == 0, "excess forced columns do not swap with empty anchors on tick " + tick);
+        }
+        check(overForcedQ.evictedColumns() == evAfterSettle && mirrorCols.equals(snapshot),
+            "excess forced column set stays stable across ticks");
+
+        ChunkIngestQueue.ColumnKey closerForced = new ChunkIngestQueue.ColumnKey(0, 1, 0);
+        manyForced.add(closerForced);
+        overForcedQ.enqueueColumnLoad(0, 1, 0, 0, 1);
+        overForcedQ.drain(ring, 32, 32, p0, manyForcedPred, writer);
+        applyRing.run();
+        check(mirrorCols.contains(closerForced) && mirrorCols.size() == 2,
+            "strictly closer forced column evicts farther forced column once");
+        long evAfterCloser = overForcedQ.evictedColumns();
+        for (int tick = 0; tick < 10; tick++) {
+            check(overForcedQ.drain(ring, 32, 32, p0, manyForcedPred, writer) == 0,
+                "closer forced column set stays stable on tick " + tick);
+        }
+        check(overForcedQ.evictedColumns() == evAfterCloser, "no extra evictions after closer forced column settles");
     }
 
     private static void testHudAndBlockChangeMirrors() throws Exception {

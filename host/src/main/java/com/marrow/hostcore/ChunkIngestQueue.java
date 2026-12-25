@@ -52,6 +52,7 @@ public final class ChunkIngestQueue {
     public static final int REASON_BIOME = 4;
 
     private static final long MAX_SAFE_CHUNK_DELTA = 2_000_000_000L;
+    private static final int[] EMPTY_INTS = new int[0];
 
     /** Dimension-qualified chunk column coordinate. */
     public record ColumnKey(int dim, int cx, int cz) {}
@@ -94,6 +95,11 @@ public final class ChunkIngestQueue {
     @FunctionalInterface
     public interface ColumnPredicate {
         boolean isLoaded(int cx, int cz);
+    }
+
+    @FunctionalInterface
+    public interface ForcedColumnPredicate {
+        boolean isForced(int dim, int cx, int cz);
     }
 
     private final int maxPendingSections;
@@ -169,15 +175,25 @@ public final class ChunkIngestQueue {
         return count > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) count;
     }
 
-    private static long columnDistanceSq(ColumnKey col, List<Anchor> anchors) {
+    private static boolean isForcedColumn(ForcedColumnPredicate forced, ColumnKey col) {
+        return forced != null && forced.isForced(col.dim(), col.cx(), col.cz());
+    }
+
+    private static long columnDistanceSq(ColumnKey col, int[] anchorDim, int[] anchorX, int[] anchorZ) {
+        int n = anchorDim.length;
+        if (n == 0) {
+            return Long.MAX_VALUE;
+        }
+        int dim = col.dim();
+        int cx = col.cx();
+        int cz = col.cz();
         long best = Long.MAX_VALUE;
-        for (int i = 0, n = anchors.size(); i < n; i++) {
-            Anchor a = anchors.get(i);
-            if (a.dim() != col.dim()) {
+        for (int i = 0; i < n; i++) {
+            if (anchorDim[i] != dim) {
                 continue;
             }
-            long dx = (long) col.cx() - a.cx();
-            long dz = (long) col.cz() - a.cz();
+            long dx = (long) cx - anchorX[i];
+            long dz = (long) cz - anchorZ[i];
             long adx = dx < 0L ? -dx : dx;
             long adz = dz < 0L ? -dz : dz;
             long d = (adx > MAX_SAFE_CHUNK_DELTA || adz > MAX_SAFE_CHUNK_DELTA)
@@ -185,9 +201,47 @@ public final class ChunkIngestQueue {
                 : (adx * adx + adz * adz);
             if (d < best) {
                 best = d;
+                if (best == 0L) {
+                    return 0L;
+                }
             }
         }
         return best;
+    }
+
+    private static long columnDistanceSqIfGreater(
+        ColumnKey col, int[] anchorDim, int[] anchorX, int[] anchorZ, long minExclusive
+    ) {
+        if (minExclusive == Long.MAX_VALUE) {
+            return -1L;
+        }
+        int n = anchorDim.length;
+        if (n == 0) {
+            return Long.MAX_VALUE;
+        }
+        int dim = col.dim();
+        int cx = col.cx();
+        int cz = col.cz();
+        long best = Long.MAX_VALUE;
+        for (int i = 0; i < n; i++) {
+            if (anchorDim[i] != dim) {
+                continue;
+            }
+            long dx = (long) cx - anchorX[i];
+            long dz = (long) cz - anchorZ[i];
+            long adx = dx < 0L ? -dx : dx;
+            long adz = dz < 0L ? -dz : dz;
+            long d = (adx > MAX_SAFE_CHUNK_DELTA || adz > MAX_SAFE_CHUNK_DELTA)
+                ? (Long.MAX_VALUE - 1L)
+                : (adx * adx + adz * adz);
+            if (d <= minExclusive) {
+                return -1L;
+            }
+            if (d < best) {
+                best = d;
+            }
+        }
+        return best > minExclusive ? best : -1L;
     }
 
     private void incPendingColLocked(ColumnKey col) {
@@ -272,23 +326,71 @@ public final class ChunkIngestQueue {
         }
     }
 
-    private List<ColumnKey> selectVictimsLocked(int neededSecs, long incomingDist, List<Anchor> anchors) {
-        if (anchors.isEmpty() || incomingDist == Long.MAX_VALUE || emittedColumns.isEmpty()) {
+    private List<ColumnKey> selectVictimsLocked(
+        int neededSecs,
+        boolean incomingForced,
+        long incomingDist,
+        int[] anchorDim,
+        int[] anchorX,
+        int[] anchorZ,
+        ForcedColumnPredicate forced
+    ) {
+        if (emittedColumns.isEmpty()) {
+            return null;
+        }
+        if (!incomingForced && (anchorDim.length == 0 || incomingDist == Long.MAX_VALUE)) {
             return null;
         }
         List<ColumnKey> victims = new ArrayList<>(2);
         long freed = 0L;
         while (freed < neededSecs) {
             ColumnKey best = null;
-            long bestDist = incomingDist;
+            boolean bestIsNonForced = false;
+            long bestDist = incomingForced ? -1L : incomingDist;
             for (ColumnKey cand : emittedColumns.keySet()) {
                 if (victims.contains(cand)) {
                     continue;
                 }
-                long d = columnDistanceSq(cand, anchors);
-                if (d > bestDist) {
-                    bestDist = d;
-                    best = cand;
+                boolean candForced = isForcedColumn(forced, cand);
+                if (!incomingForced) {
+                    if (candForced) {
+                        continue;
+                    }
+                    long d = columnDistanceSqIfGreater(cand, anchorDim, anchorX, anchorZ, bestDist);
+                    if (d >= 0L) {
+                        bestDist = d;
+                        best = cand;
+                        if (bestDist == Long.MAX_VALUE) {
+                            break;
+                        }
+                    }
+                } else if (!candForced) {
+                    if (anchorDim.length == 0) {
+                        best = cand;
+                        bestIsNonForced = true;
+                        bestDist = Long.MAX_VALUE;
+                        break;
+                    }
+                    long threshold = bestIsNonForced ? bestDist : -1L;
+                    long d = columnDistanceSqIfGreater(cand, anchorDim, anchorX, anchorZ, threshold);
+                    if (d >= 0L) {
+                        best = cand;
+                        bestIsNonForced = true;
+                        bestDist = d;
+                        if (bestDist == Long.MAX_VALUE) {
+                            break;
+                        }
+                    }
+                } else {
+                    if (bestIsNonForced || anchorDim.length == 0 || incomingDist == Long.MAX_VALUE) {
+                        continue;
+                    }
+                    long threshold = best == null ? incomingDist : bestDist;
+                    long d = columnDistanceSqIfGreater(cand, anchorDim, anchorX, anchorZ, threshold);
+                    if (d >= 0L) {
+                        best = cand;
+                        bestDist = d;
+                    }
                 }
             }
             if (best == null) {
@@ -300,7 +402,13 @@ public final class ChunkIngestQueue {
         return victims;
     }
 
-    private void reconcileDeferredLocked(List<Anchor> anchors, int maxSections) {
+    private void reconcileDeferredLocked(
+        int[] anchorDim,
+        int[] anchorX,
+        int[] anchorZ,
+        ForcedColumnPredicate forced,
+        int maxSections
+    ) {
         if (deferredColumns.isEmpty()
             || pendingLoads.size() >= maxSections
             || pendingPriority.size() >= maxSections) {
@@ -330,15 +438,38 @@ public final class ChunkIngestQueue {
         int admittedSecs = 0;
         while (!deferredColumns.isEmpty() && admittedSecs < maxSections) {
             ColumnKey best = null;
+            boolean bestForced = false;
             long bestDist = Long.MAX_VALUE;
-            if (anchors.isEmpty()) {
+            if (anchorDim.length == 0 && forced == null) {
                 best = deferredColumns.getFirst();
             } else {
                 for (ColumnKey cand : deferredColumns) {
-                    long d = columnDistanceSq(cand, anchors);
+                    boolean candForced = isForcedColumn(forced, cand);
+                    if (bestForced && !candForced) {
+                        continue;
+                    }
+                    if (candForced && !bestForced) {
+                        best = cand;
+                        bestForced = true;
+                        bestDist = columnDistanceSq(cand, anchorDim, anchorX, anchorZ);
+                        if (anchorDim.length == 0 || bestDist == 0L) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (anchorDim.length == 0) {
+                        if (best == null) {
+                            best = cand;
+                        }
+                        continue;
+                    }
+                    long d = columnDistanceSq(cand, anchorDim, anchorX, anchorZ);
                     if (best == null || d < bestDist) {
                         best = cand;
                         bestDist = d;
+                        if (bestForced && bestDist == 0L) {
+                            break;
+                        }
                     }
                 }
             }
@@ -361,12 +492,14 @@ public final class ChunkIngestQueue {
                 queueColumnSectionsLocked(best, range);
                 inFlightNewSecs += dSecs;
                 admittedSecs += dSecs;
-            } else if (priorInFlight == 0L && !anchors.isEmpty() && bestDist < Long.MAX_VALUE) {
+            } else if (priorInFlight == 0L && (bestForced || (anchorDim.length > 0 && bestDist < Long.MAX_VALUE))) {
                 long needLong = projected - maxMirrorSections;
                 if (needLong > Integer.MAX_VALUE) {
                     break;
                 }
-                List<ColumnKey> victims = selectVictimsLocked((int) needLong, bestDist, anchors);
+                List<ColumnKey> victims = selectVictimsLocked(
+                    (int) needLong, bestForced, bestDist, anchorDim, anchorX, anchorZ, forced
+                );
                 if (victims == null || (long) pendingUnloads.size() + victims.size() > maxPendingUnloads) {
                     break;
                 }
@@ -973,9 +1106,20 @@ public final class ChunkIngestQueue {
         List<Anchor> anchors,
         SectionWriter writer
     ) {
+        return drain(ring, maxUnloads, maxSections, anchors, null, writer);
+    }
+
+    public int drain(
+        OffHeapRegion ring,
+        int maxUnloads,
+        int maxSections,
+        List<Anchor> anchors,
+        ForcedColumnPredicate forced,
+        SectionWriter writer
+    ) {
         Objects.requireNonNull(writer, "writer");
         return drainFlagged(
-            ring, maxUnloads, maxSections, anchors,
+            ring, maxUnloads, maxSections, anchors, forced,
             (r, d, sx, sy, sz, gen, pe, extra) -> writer.write(r, d, sx, sy, sz, gen, pe)
         );
     }
@@ -992,9 +1136,30 @@ public final class ChunkIngestQueue {
         List<Anchor> anchors,
         FlaggedSectionWriter writer
     ) {
+        return drainFlagged(ring, maxUnloads, maxSections, anchors, null, writer);
+    }
+
+    public int drainFlagged(
+        OffHeapRegion ring,
+        int maxUnloads,
+        int maxSections,
+        List<Anchor> anchors,
+        ForcedColumnPredicate forced,
+        FlaggedSectionWriter writer
+    ) {
         Objects.requireNonNull(ring, "ring");
         Objects.requireNonNull(anchors, "anchors");
         Objects.requireNonNull(writer, "writer");
+        int anchorCount = anchors.size();
+        int[] anchorDim = anchorCount == 0 ? EMPTY_INTS : new int[anchorCount];
+        int[] anchorX = anchorCount == 0 ? EMPTY_INTS : new int[anchorCount];
+        int[] anchorZ = anchorCount == 0 ? EMPTY_INTS : new int[anchorCount];
+        for (int i = 0; i < anchorCount; i++) {
+            Anchor a = anchors.get(i);
+            anchorDim[i] = a.dim();
+            anchorX[i] = a.cx();
+            anchorZ[i] = a.cz();
+        }
         synchronized (drainLock) {
             synchronized (this) {
                 transientFlushedThisCycle = 0;
@@ -1002,7 +1167,7 @@ public final class ChunkIngestQueue {
             if (maxSections > 0) {
                 synchronized (this) {
                     if (!deferredColumns.isEmpty()) {
-                        reconcileDeferredLocked(anchors, maxSections);
+                        reconcileDeferredLocked(anchorDim, anchorX, anchorZ, forced, maxSections);
                     }
                 }
             }
@@ -1016,9 +1181,12 @@ public final class ChunkIngestQueue {
                 }
             }
             int sectionsWritten = 0;
-            boolean hasRejectedFloor = false;
-            long rejectedDistFloor = Long.MAX_VALUE;
-            int rejectedColSecs = 0;
+            boolean hasRejectedNonForced = false;
+            long rejectedNonForcedDist = Long.MAX_VALUE;
+            int rejectedNonForcedSecs = 0;
+            boolean hasRejectedForced = false;
+            long rejectedForcedDist = Long.MAX_VALUE;
+            int rejectedForcedSecs = 0;
             while (sectionsWritten < maxSections) {
                 SectionKey key;
                 ColumnKey col;
@@ -1064,27 +1232,39 @@ public final class ChunkIngestQueue {
                             cancelPendingSectionsLocked(col, range);
                             continue;
                         }
-                        if (colSecs > maxMirrorSections || anchors.isEmpty()) {
+                        boolean colForced = isForcedColumn(forced, col);
+                        if (colSecs > maxMirrorSections || (!colForced && anchorDim.length == 0)) {
                             deferColumnLocked(col, range);
                             continue;
                         }
-                        long incDist = columnDistanceSq(col, anchors);
-                        if (incDist == Long.MAX_VALUE
-                            || (hasRejectedFloor && incDist >= rejectedDistFloor && colSecs >= rejectedColSecs)) {
+                        long incDist = columnDistanceSq(col, anchorDim, anchorX, anchorZ);
+                        if ((!colForced && incDist == Long.MAX_VALUE)
+                            || (!colForced && hasRejectedNonForced && incDist >= rejectedNonForcedDist && colSecs >= rejectedNonForcedSecs)
+                            || (colForced && hasRejectedForced && incDist >= rejectedForcedDist && colSecs >= rejectedForcedSecs)) {
                             deferColumnLocked(col, range);
                             continue;
                         }
                         int need = (int) ((long) emittedSections + colSecs - maxMirrorSections);
-                        victims = selectVictimsLocked(need, incDist, anchors);
+                        victims = selectVictimsLocked(need, colForced, incDist, anchorDim, anchorX, anchorZ, forced);
                         if (victims == null) {
-                            if (!hasRejectedFloor || incDist < rejectedDistFloor || colSecs < rejectedColSecs) {
-                                hasRejectedFloor = true;
-                                rejectedDistFloor = incDist;
-                                rejectedColSecs = colSecs;
+                            if (colForced) {
+                                if (!hasRejectedForced || incDist < rejectedForcedDist || colSecs < rejectedForcedSecs) {
+                                    hasRejectedForced = true;
+                                    rejectedForcedDist = incDist;
+                                    rejectedForcedSecs = colSecs;
+                                }
+                            } else {
+                                if (!hasRejectedNonForced || incDist < rejectedNonForcedDist || colSecs < rejectedNonForcedSecs) {
+                                    hasRejectedNonForced = true;
+                                    rejectedNonForcedDist = incDist;
+                                    rejectedNonForcedSecs = colSecs;
+                                }
                             }
                             deferColumnLocked(col, range);
                             continue;
                         }
+                        hasRejectedNonForced = false;
+                        hasRejectedForced = false;
                         victimGens = new int[victims.size()];
                         for (int i = 0; i < victims.size(); i++) {
                             victimGens[i] = allocGenerationLocked();
