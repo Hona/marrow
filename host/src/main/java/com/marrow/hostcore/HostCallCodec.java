@@ -25,7 +25,8 @@ public final class HostCallCodec {
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops; 114..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
-    //   400+     Unassigned (allocate a new 100-wide block here before adding constants)
+    //   400..499 ClientVfxCodec     (400..406 client particles/filter/tint/events, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
+    //   500+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;

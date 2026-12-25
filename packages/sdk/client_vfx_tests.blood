@@ -1,0 +1,163 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn cv_check_zero_alloc_codecs() {
+    assert client_particle_flags_valid(0u32)
+    assert client_particle_flags_valid(PARTICLE_FLAG_TINT | PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW)
+    assert !client_particle_flags_valid(PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)
+    assert !client_particle_flags_valid(PARTICLE_FLAG_BLOCK | PARTICLE_FLAG_TINT)
+    assert !client_particle_flags_valid(1u32 << 5u32)
+    assert argb_to_rgba(0xFF70922Du32) == 0x70922DFFu32
+    assert rgba_to_argb(0x70922DFFu32) == 0xFF70922Du32
+
+    assert BLOCK_SOLID_RENDER == (1u32 << 24u32)
+    assert BLOCK_AIR == (1u32 << 25u32)
+    assert PLAYER_FLAG_UNDER_WATER == (1u32 << 15u32)
+    assert ENTITY_FLAG_BABY == (1u32 << 16u32)
+    assert ENTITY_FLAG_POWERED == (1u32 << 17u32)
+    assert ENTITY_FLAG_IN_WATER == (1u32 << 18u32)
+    assert ENTITY_FLAG_IN_LAVA == (1u32 << 19u32)
+    assert ENTITY_FLAG_UNDER_WATER == (1u32 << 20u32)
+
+    let ip: InterceptedParticle = InterceptedParticle {
+        seq: 9u64,
+        particle_hash: 123u64,
+        source_entity: ai.EntityId { bits: 42u64 },
+        source_type_hash: 456u64,
+        source_size: 4i32,
+        block_state_id: 77u32,
+        tint_rgba: 0x70922DFFu32,
+        source_kind: PARTICLE_SRC_ENTITY_TICK,
+        pos: Vec3d { x: 1.5f64, y: 64.0f64, z: -2.25f64 },
+        vel: Vec3d { x: 0.1f64, y: f64.from_bits(0x7FF8_0000_0000_0000u64), z: 0.3f64 },
+    }
+    let ipb: [u8; 96] = [0u8; 96]
+    assert encode_intercepted_particle(ip, mut ipb)
+    let .Some(ipd) = decode_intercepted_particle(ipb) else { assert false; return }
+    assert ipd.seq == 9u64 && ipd.source_size == 4i32 && ipd.vel.y == 0.0f64 && ipd.tint_rgba == 0x70922DFFu32
+    assert decode_intercepted_particle(ipb[0u64..95u64]) is .None
+
+    let bc: BiomeClimate = BiomeClimate {
+        precipitation: PRECIP_RAIN,
+        flags: CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN | CLIMATE_FLAG_BLENDED_TINTS,
+        base_temp: 0.8f32,
+        sea_level: 63i32,
+        water_rgb: 0xFF3F76E4u32,
+        foliage_rgb: 0x77AB2Fu32,
+        grass_rgb: 0x91BD59u32,
+        dry_foliage_rgb: 0xA38C45u32,
+        biome_hash: 0xAABBCCDDEEFF0011u64,
+    }
+    let bcb: [u8; 40] = [0u8; 40]
+    assert encode_biome_climate(bc, mut bcb)
+    let .Some(bcd) = decode_biome_climate(bcb) else { assert false; return }
+    assert bcd.precipitation == PRECIP_RAIN && bcd.water_rgb == 0x3F76E4u32 && bcd.biome_hash == 0xAABBCCDDEEFF0011u64
+
+    let vm: EntityVisualMeta = EntityVisualMeta { variant_hash: 999u64, size: 2i32, flags: ENTITY_FLAG_BABY }
+    let vmb: [u8; 16] = [0u8; 16]
+    assert encode_entity_visual_meta(vm, mut vmb)
+    assert decode_entity_visual_meta(vmb) == .Some(vm)
+
+    let de: ClientDamageEvent = ClientDamageEvent {
+        seq: 5u64, kind: CLIENT_DMG_KIND_HURT_CLIENT,
+        flags: CLIENT_DMG_FLAG_TARGET_LIVING | CLIENT_DMG_FLAG_HAS_WEAPON_DMG,
+        target: ai.EntityId { bits: 10u64 }, target_type_hash: 20u64, target_variant_hash: 30u64,
+        target_pos: Vec3d { x: 2.0f64, y: 65.0f64, z: 3.0f64 },
+        target_bb_height: 0.7f32, weapon_attack_damage: 6.0f32,
+        attacker: ai.EntityId { bits: 1u64 }, direct: ai.EntityId { bits: 1u64 },
+        damage_type_hash: 40u64, weapon_hash: 50u64,
+    }
+    let deb: [u8; 104] = [0u8; 104]
+    assert encode_client_damage_event(de, mut deb)
+    let .Some(ded) = decode_client_damage_event(deb) else { assert false; return }
+    assert ded.seq == 5u64 && ded.weapon_attack_damage == 6.0f32 && ded.target_variant_hash == 30u64
+
+    let be: ClientBlockEvent = ClientBlockEvent {
+        seq: 7u64, dim: 0i32, x: -4i32, y: 70i32, z: 9i32,
+        state_id: 321u32, kind: CLIENT_BLK_EV_LEAF_DECAY, face: 255u8, flags: CLIENT_BLK_FLAG_CREATIVE,
+    }
+    let beb: [u8; 32] = [0u8; 32]
+    assert encode_client_block_event(be, mut beb)
+    assert decode_client_block_event(beb) == .Some(be)
+}
+
+test "client_vfx zero-alloc codecs, flags, and SimHost round-trips" {
+    cv_check_zero_alloc_codecs()
+
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let leaf_h: u64 = std.hash.xxh64("minecraft:tinted_leaves", 0u64)
+    let slime_p: u64 = std.hash.xxh64("minecraft:item_slime", 0u64)
+    let slime_e: u64 = std.hash.xxh64("minecraft:slime", 0u64)
+    let sword_h: u64 = std.hash.xxh64("minecraft:diamond_sword", 0u64)
+    let atk_h: u64 = std.hash.xxh64("minecraft:attack_damage", 0u64)
+    let eid: ai.EntityId = ai.EntityId { bits: 0x1_0000_0005u64 }
+
+    sim_set_heightmap_y(sim, 0i32, HEIGHTMAP_MOTION_BLOCKING, 10i32, 20i32, 64i32)
+    let bc: BiomeClimate = biome_climate_empty()
+    bc.precipitation = PRECIP_RAIN
+    bc.flags = CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN | CLIMATE_FLAG_HAS_PRECIPITATION | CLIMATE_FLAG_BLENDED_TINTS
+    bc.water_rgb = 0x3F76E4u32
+    sim_set_biome_climate(sim, 0i32, 10i32, 64i32, 20i32, bc)
+    sim_set_block_tint(sim, 0i32, 55u32, 10i32, 64i32, 20i32, 0u8, 0xFF80A755u32)
+    sim_set_entity_visual_meta(sim, eid, EntityVisualMeta {
+        variant_hash: std.hash.xxh64("minecraft:cold", 0u64),
+        size: 0i32,
+        flags: ENTITY_FLAG_LIVING,
+    })
+    sim_set_item_attribute_modifier(sim, sword_h, 0u32, atk_h, ENTITY_HAND_MAIN, 6.0f64)
+
+    let d1: u64 = sim_push_client_damage_event(sim, client_damage_event_empty())
+    let d2: u64 = sim_push_client_damage_event(sim, client_damage_event_empty())
+    let b1: u64 = sim_push_client_block_event(sim, client_block_event_empty())
+    assert d2 == d1 + 1u64 && b1 == 1u64
+
+    provide { SimHost(sim) } {
+        let p: Vec3d = Vec3d { x: 1.0f64, y: 65.0f64, z: 2.0f64 }
+        let v: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        assert Gpu.spawn_client_particle(leaf_h, p, v, argb_to_rgba(0xFF70922Du32).to_u64(), PARTICLE_FLAG_TINT)
+        assert !Gpu.spawn_client_particle(0u64, p, v, 0u64, 0u32)
+        assert !Gpu.spawn_client_particle(leaf_h, p, v, 0u64, PARTICLE_FLAG_ITEM | PARTICLE_FLAG_TINT)
+        assert sim_spawned_client_particles(sim).len() == 1u64
+
+        assert Gpu.set_particle_filter([slime_p], PARTICLE_FILTER_INTERCEPT, PARTICLE_FILTER_SCOPE_ENTITY_TICK, slime_e)
+        assert !Gpu.set_particle_filter([0u64], PARTICLE_FILTER_SUPPRESS, 0u8, 0u64)
+        let ip: InterceptedParticle = intercepted_particle_empty()
+        ip.particle_hash = slime_p
+        ip.source_size = 2i32
+        assert sim_push_intercepted_particle(sim, 0u32, ip)
+        let iout: [InterceptedParticle; 4] = [intercepted_particle_empty(); 4]
+        assert Gpu.poll_intercepted_particles(mut iout) == 1u32
+        assert iout[0u64].source_size == 2i32
+        assert Gpu.poll_intercepted_particles(mut iout) == 0u32
+        let empty_h: [u64; 0] = []
+        assert Gpu.set_particle_filter(empty_h, PARTICLE_FILTER_OFF, 0u8, 0u64)
+
+        let inst: [u8; 32] = [0u8; 32]
+        assert Gpu.particles_draw_textured(0u8, 7u32, inst)
+        assert !Gpu.particles_draw_textured(0u8, 7u32, inst[0u64..16u64])
+
+        assert WorldRead.heightmap_y(0i32, HEIGHTMAP_MOTION_BLOCKING, 10i32, 20i32) == .Some(64i32)
+        assert WorldRead.heightmap_y(0i32, 9u8, 10i32, 20i32) is .None
+        let .Some(got_bc) = WorldRead.biome_climate_at(0i32, 10i32, 64i32, 20i32) else { assert false; return }
+        assert got_bc.water_rgb == 0x3F76E4u32
+        assert WorldRead.block_tint_at(0i32, 55u32, 10i32, 64i32, 20i32, 0u8) == .Some(0xFF80A755u32)
+        assert WorldRead.block_tint_at(0i32, 0u32, 10i32, 64i32, 20i32, 0u8) is .None
+        let .Some(got_vm) = WorldRead.entity_visual_meta(eid) else { assert false; return }
+        assert got_vm.variant_hash == std.hash.xxh64("minecraft:cold", 0u64)
+        assert WorldRead.item_attribute_modifier(sword_h, 0u32, atk_h, ENTITY_HAND_MAIN) == .Some(6.0f64)
+        assert WorldRead.item_attribute_modifier(sword_h, 0u32, atk_h, 99u8) is .None
+
+        let dout: [ClientDamageEvent; 4] = [client_damage_event_empty(); 4]
+        assert WorldRead.client_damage_events(d1, mut dout) == 1u32
+        assert dout[0u64].seq == d2
+        let bout: [ClientBlockEvent; 4] = [client_block_event_empty(); 4]
+        assert WorldRead.client_block_events(0u64, mut bout) == 1u32
+        assert bout[0u64].seq == b1
+    }
+    let last_tex: u32 = std.sync.Shared.with_mutex<SimState, u32>(sim, |mut st: SimState| -> u32 {
+        st.particle_draws[0u64].tex_id
+    })
+    assert last_tex == 7u32
+}

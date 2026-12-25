@@ -5996,6 +5996,48 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_world_border(b_sl[0u64], dim)
     }
+    fn heightmap_y(dim: i32, kind: u8, x: i32, z: i32) -> Option<i32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_heightmap_y(b_sl[0u64], dim, kind, x, z)
+    }
+    fn biome_climate_at(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BiomeClimate> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_biome_climate_at(b_sl[0u64], dim, x, y, z)
+    }
+    fn block_tint_at(dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_block_tint_at(b_sl[0u64], dim, state_id, x, y, z, tint_index)
+    }
+    fn entity_visual_meta(entity: ai.EntityId) -> Option<marrow.EntityVisualMeta> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_visual_meta(b_sl[0u64], entity)
+    }
+    fn item_attribute_modifier(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_attribute_modifier(b_sl[0u64], item_hash, meta_id, attr_hash, slot)
+    }
+    fn client_damage_events(after_seq: u64, mut out: [marrow.ClientDamageEvent]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_client_damage_events(b_sl[0u64], after_seq, mut out)
+    }
+    fn client_block_events(after_seq: u64, mut out: [marrow.ClientBlockEvent]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_client_block_events(b_sl[0u64], after_seq, mut out)
+    }
     fn player_item_cooldown(player_id: u32, item_hash: u64) -> f32 {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)

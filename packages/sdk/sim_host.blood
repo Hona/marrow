@@ -796,6 +796,8 @@ pub struct BoneUpload {
 pub struct ParticleDrawBatch {
     /// Blend mode selector (`0` alpha, `1` additive).
     pub blend: u8
+    /// Texture handle (`0` = built-in white texture).
+    pub tex_id: u32
     /// Copied tightly packed 32-byte particle instance records.
     pub instances_32b: Vec<u8>
 }
@@ -1668,6 +1670,8 @@ pub struct SimState {
     pub service_bus: SimServiceBusState
     /// Deterministic in-memory wearables, attributes, traits, vanilla screen, and dispense state.
     pub wearables: SimWearablesState
+    /// Deterministic in-memory client particles, filters, climate, heightmap, and client event rings.
+    pub client_vfx: SimClientVfxState
     /// Deterministic in-memory `set_block_flags`, `level_event`, and `set_block_imitate` state.
     pub fluid_block: SimFluidBlockState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
@@ -2577,6 +2581,7 @@ pub fn SimState.new() -> SimState {
         tooltip: sim_tooltip_state_new()
         service_bus: sim_service_bus_state_new()
         wearables: sim_wearables_state_new()
+        client_vfx: sim_client_vfx_state_new()
         fluid_block: sim_fluid_block_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }

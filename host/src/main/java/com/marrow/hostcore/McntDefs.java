@@ -1622,6 +1622,22 @@ public final class McntDefs {
     public static final int PART_FLAG_PHYSICS = 1 << 1;
     /** {@code ParticleDef.flags}: render at full brightness regardless of world light. */
     public static final int PART_FLAG_FULLBRIGHT = 1 << 2;
+    /** {@code TBL_PARTICLE} flag bit 3: render quad flat and horizontal ({@code rotateX(-90 deg)}). */
+    public static final int PART_FLAG_FLAT_HORIZONTAL = 1 << 3;
+    /** {@code TBL_PARTICLE} flag bit 4: pick one random sprite from {@code SpriteSet} at spawn instead of age-cycling. */
+    public static final int PART_FLAG_RANDOM_SPRITE = 1 << 4;
+    /** {@code TBL_PARTICLE} flag bit 5: fade alpha after {@code age > lifetime / 2}. */
+    public static final int PART_FLAG_FADE_HALF = 1 << 5;
+    /** {@code TBL_PARTICLE} flag bit 6: multiply particle RGB by blended {@code BiomeColors.getAverageWaterColor}. */
+    public static final int PART_FLAG_BIOME_WATER_TINT = 1 << 6;
+    /** {@code TBL_PARTICLE} flag bit 7: always use {@code SingleQuadParticle.Layer.TRANSLUCENT}. */
+    public static final int PART_FLAG_TRANSLUCENT = 1 << 7;
+    /** {@code TBL_PARTICLE} flag bit 8: register as {@code ParticleType<BlockParticleOption>} accepting {@code block_state}. */
+    public static final int PART_FLAG_BLOCK_STATE = 1 << 8;
+    /** {@code TBL_PARTICLE} flag bit 9: multiply particle RGB by {@code BlockColors} tint index 0 of {@code BlockParticleOption.getState()}. */
+    public static final int PART_FLAG_BLOCK_TINT = 1 << 9;
+    /** {@code TBL_PARTICLE} flag bit 10: skip registration when {@code config/<ns>.bcfg} sets {@code registerParticles = false}. */
+    public static final int PART_FLAG_CONFIG_GATED = 1 << 10;
 
     /** {@code SoundDef.flags}: stream audio from disk instead of buffering in memory. */
     public static final int SOUND_FLAG_STREAMING = 1 << 0;

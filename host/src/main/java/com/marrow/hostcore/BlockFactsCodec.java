@@ -86,6 +86,10 @@ public final class BlockFactsCodec {
     public static final int BLOCK_SUPPORT_CENTER_UP = 1 << 22;
     /** {@code BlockFacts.flags} bit 23: {@code Block.isExceptionForConnection(state)} is {@code true}. */
     public static final int BLOCK_CONNECT_EXCEPTION = 1 << 23;
+    /** {@code BlockFacts.flags} bit 24: {@code BlockState.isSolidRender()} is {@code true}. */
+    public static final int BLOCK_SOLID_RENDER = 1 << 24;
+    /** {@code BlockFacts.flags} bit 25: {@code BlockState.isAir()} is {@code true}. */
+    public static final int BLOCK_AIR = 1 << 25;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 

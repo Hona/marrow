@@ -25,7 +25,7 @@ import net.minecraft.resources.ResourceKey;
  * is safe to load and verify on a dedicated server.
  */
 final class Mc264RegistryIds {
-    static final int STATIC_REGISTRY_COUNT = 8;
+    static final int STATIC_REGISTRY_COUNT = 9;
     private static final int DYNAMIC_REGISTRY_COUNT = 2;
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -41,7 +41,8 @@ final class Mc264RegistryIds {
             BuiltInRegistries.MENU.size(),
             BuiltInRegistries.MOB_EFFECT.size(),
             BuiltInRegistries.POTION.size(),
-            BuiltInRegistries.ATTRIBUTE.size()
+            BuiltInRegistries.ATTRIBUTE.size(),
+            BuiltInRegistries.PARTICLE_TYPE.size()
         };
     }
 
@@ -56,7 +57,8 @@ final class Mc264RegistryIds {
             && prev[4] == BuiltInRegistries.MENU.size()
             && prev[5] == BuiltInRegistries.MOB_EFFECT.size()
             && prev[6] == BuiltInRegistries.POTION.size()
-            && prev[7] == BuiltInRegistries.ATTRIBUTE.size();
+            && prev[7] == BuiltInRegistries.ATTRIBUTE.size()
+            && prev[8] == BuiltInRegistries.PARTICLE_TYPE.size();
     }
 
     /**
@@ -76,7 +78,8 @@ final class Mc264RegistryIds {
         remaining = appendRegistry(entries, BuiltInRegistries.MENU, RegistryIdsCodec.REG_MENU, remaining, diag);
         remaining = appendRegistry(entries, BuiltInRegistries.MOB_EFFECT, RegistryIdsCodec.REG_MOB_EFFECT, remaining, diag);
         remaining = appendRegistry(entries, BuiltInRegistries.POTION, RegistryIdsCodec.REG_POTION, remaining, diag);
-        appendRegistry(entries, BuiltInRegistries.ATTRIBUTE, RegistryIdsCodec.REG_ATTRIBUTE, remaining, diag);
+        remaining = appendRegistry(entries, BuiltInRegistries.ATTRIBUTE, RegistryIdsCodec.REG_ATTRIBUTE, remaining, diag);
+        appendRegistry(entries, BuiltInRegistries.PARTICLE_TYPE, RegistryIdsCodec.REG_PARTICLE_TYPE, remaining, diag);
         if (entries.isEmpty()) {
             return null;
         }

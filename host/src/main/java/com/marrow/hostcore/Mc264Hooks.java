@@ -136,6 +136,9 @@ public final class Mc264Hooks {
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String WORLD_OPS = "com/marrow/mc264/Mc264WorldOps";
+    public static final String BIOME_CLIMATE = "com/marrow/mc264/Mc264BiomeClimate";
+    public static final String CLIENT_PARTICLES = "com/marrow/mc264/Mc264ClientParticles";
+    public static final String CLS_LEAVES_BLOCK = "net/minecraft/world/level/block/LeavesBlock";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String CLS_DEDICATED_SERVER = "net/minecraft/server/dedicated/DedicatedServer";
     public static final String CLS_END_PLATFORM_FEATURE = "net/minecraft/world/level/levelgen/feature/EndPlatformFeature";
@@ -569,6 +572,13 @@ public final class Mc264Hooks {
                 ENTITY_INSPECT, "onLivingDie",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)V",
                 Arg.THIS, Arg.aload(1)),
+            // Record server-confirmed client-side damage events (no-op on server levels and dedicated servers).
+            Hook.head(
+                "handleDamageEvent",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)V",
+                BIOME_CLIMATE, "onLivingHandleDamageEvent",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/damagesource/DamageSource;)V",
+                Arg.THIS, Arg.aload(1)),
             // Skip vanilla item/XP drops when onPlayerDeath set OUT_SUPPRESS_VANILLA_DROPS.
             Hook.headVeto(
                 "dropAllDeathLoot",
@@ -862,6 +872,13 @@ public final class Mc264Hooks {
                 Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_ENTITY, List.of(
+            // Record client-predicted hurtClient events (no-op on server levels and dedicated servers).
+            Hook.head(
+                "hurtClient",
+                "(Lnet/minecraft/world/damagesource/DamageSource;)Z",
+                BIOME_CLIMATE, "onEntityHurtClient",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/damagesource/DamageSource;)V",
+                Arg.THIS, Arg.aload(1)),
             // A null answer means "not mine": the game's own code runs as if the hook were not there.
             Hook.headOverrideRef(
                 "collide",
@@ -1300,6 +1317,13 @@ public final class Mc264Hooks {
                 Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "isDestroying", "Z"),
                 Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyBlockPos", "Lnet/minecraft/core/BlockPos;"),
                 Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "destroyProgress", "F")),
+            // Capture pre-break BlockState at startDestroyBlock HEAD for WorldRead.client_block_events.
+            Hook.head(
+                "startDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z",
+                CLIENT_PARTICLES, "onStartDestroyBlock",
+                "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)V",
+                Arg.field(CLS_MULTI_PLAYER_GAME_MODE, "minecraft", "Lnet/minecraft/client/Minecraft;"),
+                Arg.aload(1), Arg.aload(2)),
             Hook.tail(
                 "startDestroyBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z",
                 BLOCK_OPS_CLIENT, "onClientDestroyProgress",
@@ -1338,7 +1362,37 @@ public final class Mc264Hooks {
             Hook.head("close", "()V",
                 ADAPTER, "onClientClose", "(Lnet/minecraft/client/Minecraft;)V", Arg.THIS)
         )),
+        Map.entry(CLS_LEAVES_BLOCK, List.of(
+            // Record integrated-server leaf decay (with pre-removal BlockState) for WorldRead.client_block_events.
+            Hook.beforeInvoke(
+                "randomTick",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)V",
+                InvokeMatch.first(
+                    "net/minecraft/server/level/ServerLevel",
+                    "removeBlock",
+                    "(Lnet/minecraft/core/BlockPos;Z)Z"),
+                CLIENT_PARTICLES, "onLeafDecay",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
         Map.entry(CLS_CLIENT_LEVEL, List.of(
+            // Zero-tax per-mod client particle filter & animateTick/entityTick source tracking.
+            Hook.headVeto(
+                "doAddParticle",
+                "(Lnet/minecraft/core/particles/ParticleOptions;ZZDDDDDD)V",
+                CLIENT_PARTICLES, "onDoAddParticle",
+                "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)Z",
+                Arg.aload(1), Arg.dload(4), Arg.dload(6), Arg.dload(8),
+                Arg.dload(10), Arg.dload(12), Arg.dload(14)),
+            Hook.head("animateTick", "(III)V", CLIENT_PARTICLES, "onEnterAnimateTick", "()V"),
+            Hook.exit("animateTick", "(III)V", CLIENT_PARTICLES, "onExitAnimateTick", "()V"),
+            Hook.head(
+                "tickNonPassenger", "(Lnet/minecraft/world/entity/Entity;)V",
+                CLIENT_PARTICLES, "onEnterEntityTick", "(Lnet/minecraft/world/entity/Entity;)V",
+                Arg.aload(1)),
+            Hook.exit(
+                "tickNonPassenger", "(Lnet/minecraft/world/entity/Entity;)V",
+                CLIENT_PARTICLES, "onExitEntityTick", "()V"),
             Hook.headVeto(
                 "addDestroyBlockEffect",
                 "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",

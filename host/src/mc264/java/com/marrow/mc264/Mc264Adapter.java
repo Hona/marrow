@@ -405,7 +405,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final ConcurrentHashMap<Integer, Item> registeredItemsByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, EntityType<MarrowEntity>> registeredEntitiesByDefId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<EntityType<?>, McntDefs.EntityDef> registeredEntityDefsByType = new ConcurrentHashMap<>();
-    private final Map<SimpleParticleType, McntDefs.ParticleDef> registeredParticles =
+    private final Map<ParticleType<?>, McntDefs.ParticleDef> registeredParticles =
         Collections.synchronizedMap(new LinkedHashMap<>());
     private static final ThreadLocal<AttackStrengthScope> ATTACK_STRENGTH_SCOPE =
         ThreadLocal.withInitial(AttackStrengthScope::new);
@@ -422,7 +422,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    static Map<SimpleParticleType, McntDefs.ParticleDef> registeredParticleEntries() {
+    static Map<ParticleType<?>, McntDefs.ParticleDef> registeredParticleEntries() {
         Mc264Adapter ad = active;
         if (ad == null) {
             return Collections.emptyMap();
@@ -1053,6 +1053,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
         runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+            if (com.marrow.hostcore.ClientVfxCodec.isClientSyncOp(op)) {
+                return runtime.isDedicatedServer()
+                    ? -1
+                    : Mc264ClientParticles.handleSyncCall(this, op, in, inLen, out, outCap);
+            }
+            if (com.marrow.hostcore.ClientVfxCodec.isCommonSyncOp(op)) {
+                return Mc264BiomeClimate.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.WearablesCodec.isClientSyncOp(op)) {
                 return runtime.isDedicatedServer()
                     ? -1
@@ -1078,6 +1086,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             runtime.installDefaultNetC2sSender(defaultNetC2sSender);
             Mc264BlockOpsClient.installLookup();
+            Mc264ClientParticles.install();
             runtime.setClientAudioPump(this::pumpClientAudioAndLossyOffThread);
         }
         runtime.setPackSourceWrapper(sources -> {
@@ -1282,6 +1291,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             TerrainStrandSubdivider.reset();
             Mc264ScreenHooks.reset();
             Mc264Wearables.reset();
+            Mc264ClientParticles.reset();
         }
         runtime.clearMenuActionRing();
         lastMenuInstance = null;
@@ -2802,7 +2812,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     | (abilities != null && abilities.invulnerable ? PlayerInvSync.PLAYER_FLAG_INVULNERABLE : 0)
                     | (p.isFullyFrozen() ? PlayerInvSync.PLAYER_FLAG_FULLY_FROZEN : 0)
                     | (p.isFallFlying() ? PlayerInvSync.PLAYER_FLAG_FALL_FLYING : 0)
-                    | (p.getMainArm() == net.minecraft.world.entity.HumanoidArm.LEFT ? PlayerInvSync.PLAYER_FLAG_LEFT_HANDED : 0);
+                    | (p.getMainArm() == net.minecraft.world.entity.HumanoidArm.LEFT ? PlayerInvSync.PLAYER_FLAG_LEFT_HANDED : 0)
+                    | (p.isUnderWater() ? PlayerInvSync.PLAYER_FLAG_UNDER_WATER : 0);
                 GameType gm;
                 if (p instanceof ServerPlayer sp && sp.gameMode != null) {
                     gm = sp.gameMode.getGameModeForPlayer();
@@ -7167,9 +7178,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (BuiltInRegistries.PARTICLE_TYPE.containsKey(parsed)) {
                 continue;
             }
+            if ((pd.flags() & McntDefs.PART_FLAG_CONFIG_GATED) != 0
+                && Mc264BiomeClimate.isParticleRegistrationDisabled(runtime.gameDir(), parsed.getNamespace())) {
+                continue;
+            }
             ResourceKey<ParticleType<?>> key = ResourceKey.create(Registries.PARTICLE_TYPE, parsed);
-            SimpleParticleType type = Registry.register(
-                BuiltInRegistries.PARTICLE_TYPE, key, new MarrowParticleType(pd.overrideLimiter()));
+            ParticleType<?> created = (pd.flags() & McntDefs.PART_FLAG_BLOCK_STATE) != 0
+                ? new Mc264BiomeClimate.MarrowBlockParticleType(pd.overrideLimiter())
+                : new MarrowParticleType(pd.overrideLimiter());
+            ParticleType<?> type = Registry.register(BuiltInRegistries.PARTICLE_TYPE, key, created);
             registeredParticles.put(type, pd);
             count++;
         }
@@ -7934,6 +7951,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.client = mc;
+        Mc264ClientParticles.onClientTick();
         if (mc.level != null) {
             ad.runtime.setClientDimension(dimensionId(asLevel(mc.level)));
         }
@@ -9428,6 +9446,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264EntityPose.reset();
             Mc264Wearables.reset();
+        Mc264ClientParticles.reset();
         Mc264MimicModels.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
@@ -9538,6 +9557,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         TerrainStrandSubdivider.detachSink(ad.worldBridge);
         TerrainStrandSubdivider.reset();
             Mc264Wearables.reset();
+        Mc264ClientParticles.reset();
         ad.closeWorldItemText();
         ad.closeCameraOps(mc);
         ad.closeAtmosphere();
@@ -11591,6 +11611,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264EntityPose.reset();
             Mc264Wearables.reset();
+            if (newLevel == null) {
+                Mc264ClientParticles.reset();
+            } else {
+                Mc264ClientParticles.onWorldSwap();
+            }
             Mc264BlockAppearance.onClientLevelChanged(ad, newLevel);
         }
         if (newLevel == null) {

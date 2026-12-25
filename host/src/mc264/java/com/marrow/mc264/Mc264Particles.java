@@ -8,6 +8,9 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.util.Map;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.color.block.BlockColors;
+import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.core.registries.ClientRegistries;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.particle.Particle;
@@ -15,14 +18,19 @@ import net.minecraft.client.particle.ParticleProvider;
 import net.minecraft.client.particle.ParticleResources;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.particle.SpriteSet;
+import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.WritableRegistry;
-import net.minecraft.core.particles.SimpleParticleType;
+import net.minecraft.core.particles.BlockParticleOption;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Client-only {@link ParticleProvider} registration and sprite-backed particle implementation for
@@ -35,6 +43,8 @@ public final class Mc264Particles {
     private static final int FULL_BRIGHT_LIGHT = 0x00F0_00F0;
     private static final float DEFAULT_QUAD_SIZE = 0.1f;
     private static final int DEFAULT_LIFETIME_TICKS = 20;
+    private static final SingleQuadParticle.FacingCameraMode FLAT_HORIZONTAL_MODE =
+        (quat, camera, partialTick) -> quat.rotationX((float) (-Math.PI * 0.5));
 
     private static final VarHandle VH_SPRITE_SETS;
     private static final MethodHandle MH_NEW_MUTABLE_SPRITE_SET;
@@ -74,7 +84,7 @@ public final class Mc264Particles {
         if (registry == null) {
             return;
         }
-        Map<SimpleParticleType, McntDefs.ParticleDef> entries = Mc264Adapter.registeredParticleEntries();
+        Map<ParticleType<?>, McntDefs.ParticleDef> entries = Mc264Adapter.registeredParticleEntries();
         if (entries.isEmpty()) {
             return;
         }
@@ -88,8 +98,8 @@ public final class Mc264Particles {
                 "ParticleResources sprite-set handles unavailable: " + HANDLE_INIT_ERROR);
         }
 
-        for (Map.Entry<SimpleParticleType, McntDefs.ParticleDef> e : entries.entrySet()) {
-            SimpleParticleType type = e.getKey();
+        for (Map.Entry<ParticleType<?>, McntDefs.ParticleDef> e : entries.entrySet()) {
+            ParticleType<?> type = e.getKey();
             McntDefs.ParticleDef def = e.getValue();
             Identifier id = BuiltInRegistries.PARTICLE_TYPE.getKey(type);
             if (id == null) {
@@ -119,7 +129,7 @@ public final class Mc264Particles {
                         + ".json for TBL_PARTICLE " + id + "; registering empty provider");
             }
             // MappedRegistry rejects duplicate value references, so allocate one provider per type.
-            Registry.register(registry, key, new MarrowSpriteParticleProvider(def, spriteSet));
+            Registry.register(registry, key, new MarrowSpriteParticleProvider<>(def, spriteSet));
         }
     }
 
@@ -128,7 +138,7 @@ public final class Mc264Particles {
         return VH_SPRITE_SETS != null && MH_NEW_MUTABLE_SPRITE_SET != null;
     }
 
-    private static final class MarrowSpriteParticleProvider implements ParticleProvider<SimpleParticleType> {
+    private static final class MarrowSpriteParticleProvider<T extends ParticleOptions> implements ParticleProvider<T> {
         private final McntDefs.ParticleDef def;
         private final SpriteSet sprites;
 
@@ -139,7 +149,7 @@ public final class Mc264Particles {
 
         @Override
         public Particle createParticle(
-            SimpleParticleType type,
+            T opts,
             ClientLevel level,
             double x,
             double y,
@@ -152,17 +162,24 @@ public final class Mc264Particles {
             if (sprites == null || sprites.size() <= 0) {
                 return null;
             }
-            TextureAtlasSprite first = sprites.first();
-            if (first == null) {
+            boolean randomSprite = (def.flags() & McntDefs.PART_FLAG_RANDOM_SPRITE) != 0;
+            TextureAtlasSprite initial = (randomSprite && random != null) ? sprites.get(random) : sprites.first();
+            if (initial == null) {
                 return null;
             }
-            return new MarrowSpriteParticle(level, x, y, z, xd, yd, zd, first, sprites, def);
+            BlockState blockState = opts instanceof BlockParticleOption bpo ? bpo.getState() : null;
+            return new MarrowSpriteParticle(level, x, y, z, xd, yd, zd, initial, sprites, def, blockState);
         }
     }
 
     private static final class MarrowSpriteParticle extends SingleQuadParticle {
         private final SpriteSet sprites;
         private final boolean fullbright;
+        private final boolean flatHorizontal;
+        private final boolean randomSprite;
+        private final boolean fadeHalf;
+        private final boolean forceTranslucent;
+        private final float baseAlpha;
 
         MarrowSpriteParticle(
             ClientLevel level,
@@ -174,12 +191,18 @@ public final class Mc264Particles {
             double zd,
             TextureAtlasSprite initialSprite,
             SpriteSet sprites,
-            McntDefs.ParticleDef def
+            McntDefs.ParticleDef def,
+            BlockState blockState
         ) {
             super(level, x, y, z, xd, yd, zd, initialSprite);
+            int flags = def.flags();
             this.sprites = sprites;
-            this.fullbright = (def.flags() & McntDefs.PART_FLAG_FULLBRIGHT) != 0;
-            this.hasPhysics = (def.flags() & McntDefs.PART_FLAG_PHYSICS) != 0;
+            this.fullbright = (flags & McntDefs.PART_FLAG_FULLBRIGHT) != 0;
+            this.flatHorizontal = (flags & McntDefs.PART_FLAG_FLAT_HORIZONTAL) != 0;
+            this.randomSprite = (flags & McntDefs.PART_FLAG_RANDOM_SPRITE) != 0;
+            this.fadeHalf = (flags & McntDefs.PART_FLAG_FADE_HALF) != 0;
+            this.forceTranslucent = (flags & McntDefs.PART_FLAG_TRANSLUCENT) != 0;
+            this.hasPhysics = (flags & McntDefs.PART_FLAG_PHYSICS) != 0;
             this.quadSize = Float.isFinite(def.size()) && def.size() > 0.0f ? def.size() : DEFAULT_QUAD_SIZE;
             this.gravity = Float.isFinite(def.gravity()) ? def.gravity() : 0.0f;
             this.lifetime = def.lifetimeTicks() > 0 ? def.lifetimeTicks() : DEFAULT_LIFETIME_TICKS;
@@ -187,24 +210,56 @@ public final class Mc264Particles {
             this.rCol = ((rgba >>> 24) & 0xFF) / 255.0f;
             this.gCol = ((rgba >>> 16) & 0xFF) / 255.0f;
             this.bCol = ((rgba >>> 8) & 0xFF) / 255.0f;
-            this.alpha = (rgba & 0xFF) / 255.0f;
+            this.baseAlpha = (rgba & 0xFF) / 255.0f;
+            this.alpha = this.baseAlpha;
+            if ((flags & McntDefs.PART_FLAG_BIOME_WATER_TINT) != 0 && level != null) {
+                int rgb = BiomeColors.getAverageWaterColor(level, BlockPos.containing(x, y, z));
+                multiplyRgb(rgb);
+            }
+            if ((flags & McntDefs.PART_FLAG_BLOCK_TINT) != 0 && level != null && blockState != null && !blockState.isAir()) {
+                Minecraft mc = Minecraft.getInstance();
+                BlockColors colors = mc != null ? mc.getBlockColors() : null;
+                BlockTintSource src = colors != null ? colors.getTintSource(blockState, 0) : null;
+                if (src != null) {
+                    multiplyRgb(src.colorInWorld(blockState, level, BlockPos.containing(x, y, z)));
+                }
+            }
             this.setParticleSpeed(xd, yd, zd);
-            if (sprites.size() > 1) {
+            if (!this.randomSprite && sprites.size() > 1) {
                 this.setSpriteFromAge(sprites);
             }
+        }
+
+        private void multiplyRgb(int rgb) {
+            this.rCol *= ((rgb >>> 16) & 0xFF) / 255.0f;
+            this.gCol *= ((rgb >>> 8) & 0xFF) / 255.0f;
+            this.bCol *= (rgb & 0xFF) / 255.0f;
+        }
+
+        @Override
+        public FacingCameraMode getFacingCameraMode() {
+            return this.flatHorizontal ? FLAT_HORIZONTAL_MODE : super.getFacingCameraMode();
         }
 
         @Override
         public void tick() {
             super.tick();
-            if (!this.removed && this.sprites.size() > 1) {
-                this.setSpriteFromAge(this.sprites);
+            if (!this.removed) {
+                if (!this.randomSprite && this.sprites.size() > 1) {
+                    this.setSpriteFromAge(this.sprites);
+                }
+                if (this.fadeHalf && this.lifetime > 0 && this.age > this.lifetime / 2) {
+                    float rem = 1.0f - (float) (this.age - this.lifetime / 2) / (float) this.lifetime;
+                    this.alpha = Math.max(0.0f, this.baseAlpha * rem);
+                }
             }
         }
 
         @Override
         protected Layer getLayer() {
-            return this.alpha < 1.0f ? Layer.TRANSLUCENT : Layer.bySprite(this.sprite);
+            return (this.forceTranslucent || this.fadeHalf || this.alpha < 1.0f)
+                ? Layer.TRANSLUCENT
+                : Layer.bySprite(this.sprite);
         }
 
         @Override

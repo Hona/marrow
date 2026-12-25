@@ -321,6 +321,22 @@ pub const PART_FLAG_OVERRIDE_LIMITER: u32 = 1u32 << 0u32
 pub const PART_FLAG_PHYSICS: u32 = 1u32 << 1u32
 /// `ParticleDef.flags`: render at full brightness regardless of world light.
 pub const PART_FLAG_FULLBRIGHT: u32 = 1u32 << 2u32
+/// `ParticleDef.flags` bit 3: render quad flat and horizontal (`rotateX(-90 deg)`).
+pub const PART_FLAG_FLAT_HORIZONTAL: u32 = 1u32 << 3u32
+/// `ParticleDef.flags` bit 4: pick one random sprite from `SpriteSet` at spawn instead of age-cycling.
+pub const PART_FLAG_RANDOM_SPRITE: u32 = 1u32 << 4u32
+/// `ParticleDef.flags` bit 5: fade alpha after `age > lifetime / 2`.
+pub const PART_FLAG_FADE_HALF: u32 = 1u32 << 5u32
+/// `ParticleDef.flags` bit 6: multiply particle RGB by blended `BiomeColors.getAverageWaterColor`.
+pub const PART_FLAG_BIOME_WATER_TINT: u32 = 1u32 << 6u32
+/// `ParticleDef.flags` bit 7: always render on `SingleQuadParticle.Layer.TRANSLUCENT`.
+pub const PART_FLAG_TRANSLUCENT: u32 = 1u32 << 7u32
+/// `ParticleDef.flags` bit 8: register as `ParticleType<BlockParticleOption>` accepting `block_state`.
+pub const PART_FLAG_BLOCK_STATE: u32 = 1u32 << 8u32
+/// `ParticleDef.flags` bit 9: multiply particle RGB by `BlockColors` tint index 0 of `BlockParticleOption.getState()`.
+pub const PART_FLAG_BLOCK_TINT: u32 = 1u32 << 9u32
+/// `ParticleDef.flags` bit 10: skip registration when `config/<ns>.bcfg` sets `registerParticles = false`.
+pub const PART_FLAG_CONFIG_GATED: u32 = 1u32 << 10u32
 
 /// `EffectDef.flags` bit 0: allows players with this active effect to eat even when hunger is full (`Player.canEat`).
 pub const EFF_FLAG_ALLOW_ALWAYS_EAT: u32 = 1u32 << 0u32

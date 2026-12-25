@@ -3912,7 +3912,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         let copied: Vec<u8> = copy_slice_to_vec(instances_32b)
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            st.particle_draws.push(ParticleDrawBatch { blend, instances_32b: move copied })
+            st.particle_draws.push(ParticleDrawBatch { blend, tex_id: 0u32, instances_32b: move copied })
             true
         })
     }
@@ -4566,6 +4566,40 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             let owner: u32 = st.active_mod_slot.to_u32()
             sim_gpu_terrain_set_bindings(mut st, owner, 0u64, bindings)
+        })
+    }
+    fn spawn_client_particle(particle_hash: u64, pos: Vec3d, vel: Vec3d, extra: u64, flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_spawn_client_particle_locked(mut st, particle_hash, pos, vel, extra, flags)
+        })
+    }
+    fn set_particle_filter(particle_hashes: [u64], mode: u8, scope_flags: u8, source_type_hash: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let owner: u32 = st.active_mod_slot.to_u32()
+            sim_set_particle_filter_locked(mut st, owner, particle_hashes, mode, scope_flags, source_type_hash)
+        })
+    }
+    fn poll_intercepted_particles(mut out: [InterceptedParticle]) -> u32 {
+        let cap: u64 = out.len()
+        let items: Vec<InterceptedParticle> = std.sync.Shared.with_mutex<SimState, Vec<InterceptedParticle>>(
+            s,
+            |mut st: SimState| -> Vec<InterceptedParticle> {
+                let owner: u32 = st.active_mod_slot.to_u32()
+                sim_poll_intercepted_particles_locked(mut st, owner, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        items.len().to_u32()
+    }
+    fn particles_draw_textured(blend: u8, tex_id: u32, instances_32b: [u8]) -> bool {
+        if instances_32b.len() == 0u64 || (instances_32b.len() % 32u64) != 0u64 {
+            return false
+        }
+        let copied: Vec<u8> = copy_slice_to_vec(instances_32b)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.particle_draws.push(ParticleDrawBatch { blend, tex_id, instances_32b: move copied })
+            true
         })
     }
     fn clear_block_mimics() -> bool {
@@ -5802,6 +5836,55 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
             sim_player_item_cooldown_locked(st, player_id, item_hash)
         })
+    }
+    fn heightmap_y(dim: i32, kind: u8, x: i32, z: i32) -> Option<i32> {
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            sim_heightmap_y_locked(st, dim, kind, x, z)
+        })
+    }
+    fn biome_climate_at(dim: i32, x: i32, y: i32, z: i32) -> Option<BiomeClimate> {
+        std.sync.Shared.with_mutex<SimState, Option<BiomeClimate>>(s, |mut st: SimState| -> Option<BiomeClimate> {
+            sim_biome_climate_at_locked(st, dim, x, y, z)
+        })
+    }
+    fn block_tint_at(dim: i32, state_id: u32, x: i32, y: i32, z: i32, tint_index: u8) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            sim_block_tint_at_locked(st, dim, state_id, x, y, z, tint_index)
+        })
+    }
+    fn entity_visual_meta(entity: ai.EntityId) -> Option<EntityVisualMeta> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityVisualMeta>>(s, |mut st: SimState| -> Option<EntityVisualMeta> {
+            sim_entity_visual_meta_locked(st, entity)
+        })
+    }
+    fn item_attribute_modifier(item_hash: u64, meta_id: u32, attr_hash: u64, slot: u8) -> Option<f64> {
+        std.sync.Shared.with_mutex<SimState, Option<f64>>(s, |mut st: SimState| -> Option<f64> {
+            sim_item_attribute_modifier_locked(st, item_hash, meta_id, attr_hash, slot)
+        })
+    }
+    fn client_damage_events(after_seq: u64, mut out: [ClientDamageEvent]) -> u32 {
+        let cap: u64 = out.len()
+        let items: Vec<ClientDamageEvent> = std.sync.Shared.with_mutex<SimState, Vec<ClientDamageEvent>>(
+            s,
+            |mut st: SimState| -> Vec<ClientDamageEvent> {
+                sim_client_damage_events_locked(st, after_seq, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        items.len().to_u32()
+    }
+    fn client_block_events(after_seq: u64, mut out: [ClientBlockEvent]) -> u32 {
+        let cap: u64 = out.len()
+        let items: Vec<ClientBlockEvent> = std.sync.Shared.with_mutex<SimState, Vec<ClientBlockEvent>>(
+            s,
+            |mut st: SimState| -> Vec<ClientBlockEvent> {
+                sim_client_block_events_locked(st, after_seq, cap)
+            },
+        )
+        let i: u64 = 0u64
+        while i < items.len() && i < cap { out[i] = items[i]; i += 1u64 }
+        items.len().to_u32()
     }
 
     fn saved_regions_req(dim: i32) -> u64 {

@@ -85,6 +85,16 @@ public final class Mc264EntityInspect {
     public static final int ENTITY_FLAG_TAMABLE = 1 << 14;
     /** {@code MEM1} {@code EntityInfo.flags} bit 15: {@link AgeableMob}. */
     public static final int ENTITY_FLAG_AGEABLE = 1 << 15;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 16: {@link LivingEntity#isBaby()}. */
+    public static final int ENTITY_FLAG_BABY = 1 << 16;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 17: charged {@code Creeper.isPowered()}. */
+    public static final int ENTITY_FLAG_POWERED = 1 << 17;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 18: {@link Entity#isInWater()}. */
+    public static final int ENTITY_FLAG_IN_WATER = 1 << 18;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 19: {@link Entity#isInLava()}. */
+    public static final int ENTITY_FLAG_IN_LAVA = 1 << 19;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 20: {@link Entity#isUnderWater()} (eye in water). */
+    public static final int ENTITY_FLAG_UNDER_WATER = 1 << 20;
 
     private final HostCoreRuntime runtime;
     private final byte[] deathScratch = new byte[ServerEventCodec.LIVING_DEATH_EVENT_BYTES];
@@ -110,8 +120,11 @@ public final class Mc264EntityInspect {
     /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..15} for {@code e}. */
     static int extraEntityFlags(Entity e) {
         int f = 0;
-        if (e instanceof LivingEntity) {
+        if (e instanceof LivingEntity le) {
             f |= ENTITY_FLAG_LIVING;
+            if (le.isBaby()) {
+                f |= ENTITY_FLAG_BABY;
+            }
         }
         if (e.isSpectator()) {
             f |= ENTITY_FLAG_SPECTATOR;
@@ -124,6 +137,18 @@ public final class Mc264EntityInspect {
         }
         if (e instanceof AgeableMob) {
             f |= ENTITY_FLAG_AGEABLE;
+        }
+        if (e instanceof net.minecraft.world.entity.monster.Creeper c && c.isPowered()) {
+            f |= ENTITY_FLAG_POWERED;
+        }
+        if (e.isInWater()) {
+            f |= ENTITY_FLAG_IN_WATER;
+        }
+        if (e.isInLava()) {
+            f |= ENTITY_FLAG_IN_LAVA;
+        }
+        if (e.isUnderWater()) {
+            f |= ENTITY_FLAG_UNDER_WATER;
         }
         return f;
     }
