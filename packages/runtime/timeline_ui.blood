@@ -32,8 +32,10 @@ pub const TL_PRESET_4H_TICKS: u64 = 288_000u64
 /// Default forecast input duration in ticks (1 minute at 20 TPS).
 pub const TL_DEFAULT_FORECAST_TICKS: u64 = 1_200u64
 
-/// One-line scope note displayed on the Timeline tab.
-pub const TL_REWIND_CAVEAT: str = "Rewinds mod state, Marrow blocks, synced containers, and player inventory; vanilla terrain stays as-is."
+/// Scope note displayed on the Timeline tab (split across two lines at `TL_PANEL_MAX_W`).
+pub const TL_REWIND_CAVEAT: str = "Rewinds mod state, Marrow blocks, synced containers, player inventory, and loaded dropped items; vanilla terrain stays as-is."
+priv const TL_REWIND_CAVEAT_LINE1: str = "Rewinds mod state, Marrow blocks, synced containers, player inventory,"
+priv const TL_REWIND_CAVEAT_LINE2: str = "and loaded dropped items; vanilla terrain stays as-is."
 
 // Neutral-deepslate bevel and state colors matching `DESIGN_BIBLE.md` Section 3 & 6b.
 priv const TL_COL_SHADOW: u32 = 0x0000008Cu32
@@ -94,6 +96,14 @@ pub struct TimelineUiState {
     pub status_msg: str
     /// `true` when `status_msg` represents a validation or queue error.
     pub status_is_err: bool
+    /// `true` while `HF_SERVER_TICK` may still hold a simulated tick from a fast-forward run.
+    priv sim_tick_held: bool
+    /// `true` while `rt_timeline_step_ff_with` has moved `active_job` out for one slice.
+    priv sim_stepping: bool
+    /// Live `server_tick` captured when the current or most recent fast-forward run began.
+    priv sim_live_tick: u64
+    /// Latest simulated `server_tick` written by the current or most recent fast-forward run.
+    priv sim_end_tick: u64
 }
 
 /// Constructs the default `TimelineUiState` anchored on the `Catch-Up` tab.
@@ -109,6 +119,10 @@ pub fn TimelineUiState.new() -> TimelineUiState {
         forecast_seeded: false,
         status_msg: "",
         status_is_err: false,
+        sim_tick_held: false,
+        sim_stepping: false,
+        sim_live_tick: 0u64,
+        sim_end_tick: 0u64,
     }
 }
 
@@ -120,6 +134,73 @@ pub fn TimelineUiState.reset_world(mut st: TimelineUiState) {
     st.receipt_scroll = 0u64
     st.status_msg = ""
     st.status_is_err = false
+    tl_ui_clear_sim_tick(mut st)
+}
+
+priv fn tl_ui_clear_sim_tick(mut st: TimelineUiState) {
+    st.sim_tick_held = false
+    st.sim_stepping = false
+    st.sim_live_tick = 0u64
+    st.sim_end_tick = 0u64
+}
+
+priv fn tl_ui_note_sim_start(mut st: TimelineUiState, live_tick: u64) {
+    st.sim_tick_held = true
+    st.sim_stepping = false
+    st.sim_live_tick = live_tick
+    st.sim_end_tick = live_tick
+}
+
+priv fn tl_ui_note_sim_step_begin(mut st: TimelineUiState, start_tick: u64, cur_sim_tick: u64) {
+    st.sim_tick_held = true
+    st.sim_stepping = true
+    st.sim_live_tick = start_tick
+    st.sim_end_tick = cur_sim_tick
+}
+
+priv fn tl_ui_note_sim_step_pause(mut st: TimelineUiState, start_tick: u64, cur_sim_tick: u64) {
+    st.sim_tick_held = true
+    st.sim_stepping = false
+    st.sim_live_tick = start_tick
+    st.sim_end_tick = cur_sim_tick
+}
+
+priv fn tl_ui_note_sim_end(mut st: TimelineUiState, start_tick: u64, end_tick: u64) {
+    st.sim_stepping = false
+    st.sim_live_tick = start_tick
+    st.sim_end_tick = end_tick
+    // Hold `start_tick` until the host's next live `onServerTick` overwrites `HF_SERVER_TICK`.
+    // A 0- or 1-tick run cannot jump backward on the next live tick (`start_tick + 1`).
+    st.sim_tick_held = end_tick > std.u64.saturating_add(start_tick, 1u64)
+}
+
+/// Resolves `(live_tick, active_sim_tick)` for the `0xFF02` header and snapshot ages so
+/// `Tick <N>` never jumps backward from a simulated `HF_SERVER_TICK` when catch-up ends.
+@budget(max_heap_allocs: 0)
+priv fn tl_ui_resolve_header_tick(mut tl: TimelineBox, frame_tick: u64) -> (u64, Option<u64>) {
+    if tl.active_job is .Some(j) {
+        let sim_opt: Option<u64> = if j.current_tick > j.start_tick { .Some(j.current_tick) } else { .None }
+        return (j.start_tick, sim_opt)
+    }
+    if tl.ui.sim_stepping {
+        let sim_t: u64 = if frame_tick > tl.ui.sim_live_tick { frame_tick } else { tl.ui.sim_end_tick }
+        let sim_opt: Option<u64> = if sim_t > tl.ui.sim_live_tick { .Some(sim_t) } else { .None }
+        return (tl.ui.sim_live_tick, sim_opt)
+    }
+    if tl.ui.sim_tick_held {
+        if frame_tick == tl.ui.sim_end_tick {
+            return (tl.ui.sim_live_tick, .None)
+        }
+        tl_ui_clear_sim_tick(mut tl.ui)
+    }
+    (frame_tick, .None)
+}
+
+priv fn tl_ui_format_header_tick(live_tick: u64, sim_tick: Option<u64>) -> str {
+    match sim_tick {
+        .Some(st) => "Tick ${live_tick} · sim ${st}",
+        .None => "Tick ${live_tick}",
+    }
 }
 
 /// Clears non-error queued or in-flight status text once the action starts or finishes,
@@ -1646,11 +1727,20 @@ priv fn tl_ui_draw_timeline_tab(
     if caveat_fits_one {
         tl_ui_text(mut ctx, TL_REWIND_CAVEAT, bx, cy, th.tokens.text_muted)
     } else {
-        let c1: str = "Rewinds mod state, Marrow blocks, synced containers,"
-        let c2: str = "and player inventory; vanilla terrain stays as-is."
-        tl_ui_text(mut ctx, tl_ui_truncate(ctx, c1, bw), bx, cy, th.tokens.text_muted)
-        tl_ui_text(mut ctx, tl_ui_truncate(ctx, c2, bw), bx, cy + 9.0f32, th.tokens.text_muted)
+        tl_ui_text(mut ctx, tl_ui_truncate(ctx, TL_REWIND_CAVEAT_LINE1, bw), bx, cy, th.tokens.text_muted)
+        tl_ui_text(mut ctx, tl_ui_truncate(ctx, TL_REWIND_CAVEAT_LINE2, bw), bx, cy + 9.0f32, th.tokens.text_muted)
     }
+    ui.push_ui_node(
+        mut ctx,
+        "tl.caveat",
+        marrow.UiRole.Text,
+        TL_REWIND_CAVEAT,
+        0.0f32,
+        false,
+        true,
+        false,
+        marrow.Rect { x: tl_ui_floor(bx), y: tl_ui_floor(cy), w: tl_ui_floor(bw), h: caveat_h },
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -1749,13 +1839,34 @@ priv fn rt_timeline_ui_draw(
             }
         }
 
+        let (live_tick, sim_tick_opt): (u64, Option<u64>) = tl_ui_resolve_header_tick(mut sl[0u64], cur_tick)
         let title_x: f32 = r_t1.x + r_t1.w + 8.0f32
         let title_avail: f32 = r_close.x - 6.0f32 - title_x
         if title_avail >= 48.0f32 {
-            let tick_s: str = "Tick ${cur_tick}"
-            let tw: f32 = ui.measure_text_ctx(ctx, tick_s, 1.0f32)
+            let full_tick_s: str = tl_ui_format_header_tick(live_tick, sim_tick_opt)
+            let full_tw: f32 = ui.measure_text_ctx(ctx, full_tick_s, 1.0f32)
+            let (tick_s, tw): (str, f32) = if full_tw <= title_avail || sim_tick_opt.is_none() {
+                (move full_tick_s, full_tw)
+            } else {
+                let short_s: str = "Tick ${live_tick}"
+                let short_tw: f32 = ui.measure_text_ctx(ctx, short_s, 1.0f32)
+                (move short_s, short_tw)
+            }
             if tw <= title_avail {
-                tl_ui_text(mut ctx, tick_s, r_close.x - 6.0f32 - tw, hy + 3.0f32, th.tokens.text_muted)
+                let tx: f32 = r_close.x - 6.0f32 - tw
+                let ty: f32 = hy + 3.0f32
+                tl_ui_text(mut ctx, tick_s, tx, ty, th.tokens.text_muted)
+                ui.push_ui_node(
+                    mut ctx,
+                    "tl.tick",
+                    marrow.UiRole.Text,
+                    tick_s,
+                    live_tick.to_f32(),
+                    sim_tick_opt.is_some(),
+                    true,
+                    false,
+                    marrow.Rect { x: tl_ui_floor(tx), y: tl_ui_floor(ty), w: tl_ui_floor(tw), h: TL_FONT_H },
+                )
             }
         }
 
@@ -1768,7 +1879,7 @@ priv fn rt_timeline_ui_draw(
         let body: marrow.Rect = marrow.Rect { x: ix, y: body_y, w: iw, h: body_h }
 
         if sl[0u64].ui.active_tab == TL_TAB_TIMELINE {
-            tl_ui_draw_timeline_tab(mut ctx, th, body, mut sl[0u64], cur_tick, pending_flush, can_mutate)
+            tl_ui_draw_timeline_tab(mut ctx, th, body, mut sl[0u64], live_tick, pending_flush, can_mutate)
         } else {
             if tl_ui_draw_catchup_tab(mut ctx, th, body, mut sl[0u64], pending_flush, can_mutate) {
                 want_close = true

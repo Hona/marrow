@@ -194,6 +194,157 @@ priv fn rt_workbench_ui_reset() needs { RtC } {
     }
 }
 
+/// Parses a trailing `#<id>.` decimal job ID from a status message without allocating.
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_parse_trailing_job_id(msg: str) -> Option<u64> {
+    let raw: [u8] = msg
+    let n: u64 = raw.len()
+    if n < 3u64 || raw[n - 1u64] != '.' {
+        return .None
+    }
+    let end: u64 = n - 1u64
+    let start: u64 = end
+    while start > 0u64 {
+        let b: u8 = raw[start - 1u64]
+        if b >= '0' && b <= '9' {
+            start -= 1u64
+        } else {
+            break
+        }
+    }
+    if start == end || start == 0u64 || raw[start - 1u64] != '#' {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let d: u64 = (raw[i] - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_find_job_idx(srv: agent.AgentServer, job_id: u64) -> Option<u64> {
+    if srv.wb_ext.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].jobs.len() {
+        if srv.wb_ext[0u64].jobs[i].id == job_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_has_queued_job(srv: agent.AgentServer) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].jobs.len() {
+        if srv.wb_ext[0u64].jobs[i].phase == "queued" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_has_pending_rollback(srv: agent.AgentServer) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].pending_pack_loads.len() {
+        if srv.wb_ext[0u64].pending_pack_loads[i].op == "rollback" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_is_queued_status(msg: str) -> bool {
+    msg.starts_with("Queued ")
+        || msg == "Reload already queued."
+        || msg.starts_with("Rolling back to r")
+        || msg.starts_with("Restarting ")
+        || msg.starts_with("Enabling ")
+        || msg.starts_with("Disabling ")
+        || msg.starts_with("Cancel requested for #")
+}
+
+/// Clears non-error queued or in-flight footer text once the action starts or finishes,
+/// keeping validation errors and non-queued prompts intact (mirrors `tl_ui_clear_queued_status`).
+priv fn wb_ui_clear_queued_status(mut st: WorkbenchUiState) {
+    if st.status_is_err || st.status_msg.is_empty() {
+        return
+    }
+    if wb_ui_is_queued_status(st.status_msg) {
+        st.status_msg = ""
+    }
+}
+
+/// Returns `true` when `st.status_msg` is a non-error queued or in-flight notice whose
+/// backing job or queue item has already started, completed, or drained.
+@budget(max_heap_allocs: 0)
+priv fn wb_ui_should_clear_queued_status(st: WorkbenchUiState, srv: agent.AgentServer) -> bool {
+    if st.status_is_err || st.status_msg.is_empty() {
+        return false
+    }
+    let msg: str = st.status_msg
+    if msg.starts_with("Queued reload for ") || msg == "Reload already queued." {
+        return srv.pending_reloads.is_empty()
+    }
+    if msg.starts_with("Queued reload #") || (msg.starts_with("Queued ") && msg.contains(" job #")) {
+        let .Some(jid) = wb_ui_parse_trailing_job_id(msg) else {
+            return !wb_ui_has_queued_job(srv)
+        }
+        let .Some(ji) = wb_ui_find_job_idx(srv, jid) else {
+            return true
+        }
+        return srv.wb_ext[0u64].jobs[ji].phase != "queued"
+    }
+    if msg.starts_with("Cancel requested for #") {
+        let .Some(jid) = wb_ui_parse_trailing_job_id(msg) else {
+            return !wb_has_cancellable_job(srv)
+        }
+        let .Some(ji) = wb_ui_find_job_idx(srv, jid) else {
+            return true
+        }
+        return agent.is_terminal_mod_job_phase(srv.wb_ext[0u64].jobs[ji].phase)
+    }
+    if msg.starts_with("Rolling back to r") {
+        return !wb_ui_has_pending_rollback(srv)
+    }
+    if msg.starts_with("Restarting ") {
+        return srv.pending_toggles.is_empty() && srv.pending_reloads.is_empty()
+    }
+    if msg.starts_with("Enabling ") || msg.starts_with("Disabling ") {
+        return srv.pending_toggles.is_empty()
+    }
+    if msg.starts_with("Queued ") {
+        return !wb_ui_has_queued_job(srv) && srv.pending_reloads.is_empty()
+    }
+    false
+}
+
+priv fn wb_ui_sync_queued_status(mut st: WorkbenchUiState, srv: agent.AgentServer) {
+    if wb_ui_should_clear_queued_status(st, srv) {
+        st.status_msg = ""
+    }
+}
+
 priv fn wb_read_dismissed_seq() -> u64 needs { RtC } {
     let h: u64 = wb_handle()
     if h == 0u64 {
@@ -201,6 +352,19 @@ priv fn wb_read_dismissed_seq() -> u64 needs { RtC } {
     }
     let bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(h)
     let sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut bx)
+    let seq: u64 = sl[0u64].ui.dismissed_terminal_seq
+    rt_box_put<WorkbenchUiBox>(h, move bx)
+    seq
+}
+
+priv fn wb_sync_and_read_dismissed_seq(srv: agent.AgentServer) -> u64 needs { RtC } {
+    let h: u64 = wb_handle()
+    if h == 0u64 {
+        return 0u64
+    }
+    let bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(h)
+    let sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut bx)
+    wb_ui_sync_queued_status(mut sl[0u64].ui, srv)
     let seq: u64 = sl[0u64].ui.dismissed_terminal_seq
     rt_box_put<WorkbenchUiBox>(h, move bx)
     seq
@@ -662,6 +826,7 @@ priv fn wb_snapshot_focus_job(srv: agent.AgentServer) -> Option<WbJobView> {
 priv struct WbModExtra {
     pub prev_rev: u32
     pub is_bmod: bool
+    pub total_traps: u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -835,7 +1000,20 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
                 let srv_owned: bool = b_sl[0u64].mod_cfg.server_mod_ids.contains(id)
                 let t_ag: u32 = core.agent.traps.counts[su]
                 let t_bm: u32 = b_sl[0u64].mods[i].traps
-                let traps: u32 = if t_ag >= t_bm { t_ag } else { t_bm }
+                let has_ldr_slot: bool = su < core.loader.slots.len()
+                    && (core.loader.slots[su].active || core.loader.slots[su].quarantined)
+                let t_ldr: u32 = if has_ldr_slot { core.loader.slots[su].trap_count } else { 0u32 }
+                let t_cum: u32 = if t_ag >= t_bm { t_ag } else { t_bm }
+                let total_traps: u32 = if t_ldr > t_cum { t_ldr } else { t_cum }
+                // `loader.slots[su].trap_count` resets to 0 on every clean reload/rollback
+                // in `install_module_ex`, while `agent.traps.counts[su]` stays cumulative.
+                // Drive the row badge, status dot, and timing from the active revision's
+                // trap count, and keep cumulative slot traps in the detail line.
+                let rev_traps: u32 = if quar {
+                    if t_ldr > 0u32 { t_ldr } else { total_traps }
+                } else {
+                    t_ldr
+                }
                 let us_ag: u32 = core.agent.mod_last_us[su]
                 let last_us: u32 = if us_ag > 0u32 { us_ag } else { b_sl[0u64].mods[i].last_us }
                 let ver: str = wb_lookup_mod_version(core, slot, id, b_sl[0u64].mods[i].version)
@@ -856,13 +1034,13 @@ priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec
                     enabled: en,
                     quarantined: quar,
                     server_owned: srv_owned,
-                    traps: traps,
+                    traps: rev_traps,
                     last_us: last_us,
                     has_rev: false,
                     rev: 0u32,
                     can_rollback: false,
                 })
-                extras.push(WbModExtra { prev_rev: 0u32, is_bmod: is_bmod })
+                extras.push(WbModExtra { prev_rev: 0u32, is_bmod: is_bmod, total_traps: total_traps })
             }
             i += 1u64
         }
@@ -1602,7 +1780,7 @@ priv fn wb_draw_budget_meter(
     )
 }
 
-priv fn wb_format_detail_line(row: kit_studio.ModRowDataEx, prev_rev: u32) -> str {
+priv fn wb_format_detail_line(row: kit_studio.ModRowDataEx, prev_rev: u32, total_traps: u32) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
     out.push_str(row.id)
     if row.version.len() > 0u64 {
@@ -1632,7 +1810,17 @@ priv fn wb_format_detail_line(row: kit_studio.ModRowDataEx, prev_rev: u32) -> st
     out.push_str(" · ")
     out.push_u64(row.last_us.to_u64())
     out.push_str(" us/t")
-    if row.traps > 0u32 {
+    if row.traps > 0u32 && total_traps > row.traps {
+        out.push_str(" · traps=")
+        out.push_u64(row.traps.to_u64())
+        out.push_str(" (")
+        out.push_u64(total_traps.to_u64())
+        out.push_str(" total)")
+    } else if row.traps == 0u32 && total_traps > 0u32 {
+        out.push_str(" · traps=")
+        out.push_u64(total_traps.to_u64())
+        out.push_str(" total")
+    } else if row.traps > 0u32 {
         out.push_str(" · traps=")
         out.push_u64(row.traps.to_u64())
     }
@@ -1766,7 +1954,7 @@ priv fn wb_draw_mods_tab(
             } else {
                 th.tokens.text_secondary
             }
-            (wb_format_detail_line(rows[idx], extras[idx].prev_rev), c)
+            (wb_format_detail_line(rows[idx], extras[idx].prev_rev, extras[idx].total_traps), c)
         },
         .None => ("No mod selected.", th.tokens.text_muted),
     }
@@ -2447,7 +2635,7 @@ priv fn rt_workbench_sync_toast_at(
     now_ns: u64,
     frame_addr: u64,
 ) needs { sys.SysC, RtC } {
-    let dismissed: u64 = wb_read_dismissed_seq()
+    let dismissed: u64 = wb_sync_and_read_dismissed_seq(core.agent)
     let want: bool = wb_pick_toast_job_idx(core, now_ns, dismissed).is_some()
     if want != core.wb_toast_active {
         core.wb_toast_active = want
@@ -2659,6 +2847,7 @@ priv fn rt_workbench_ui_draw_at(
             ui.text_field_set_text(mut ctx, "wb.filter", "")
             sl[0u64].ui.fields_initialized = true
         }
+        wb_ui_sync_queued_status(mut sl[0u64].ui, core.agent)
 
         // Header: beveled stone tabs (`Mods` | `Build`), read-only badge or title, and `[X]`.
         let tab_w: f32 = wb_min(56.0f32, wb_max(28.0f32, wb_floor((iw - 26.0f32) * 0.45f32)))
