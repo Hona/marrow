@@ -548,17 +548,17 @@ pub struct MeshInstance {
 pub struct BeamSegment {
     /// Camera-relative segment start position `[x, y, z]`.
     pub rel_start: [f32; 3]
-    /// Segment width in world blocks (or logical pixels when `PIXEL_WIDTH` flag is set).
+    /// Segment width in world blocks (or logical pixels when `BEAM_PIXEL_WIDTH` is set in `uv_flags[0]`).
     pub width: f32
     /// Camera-relative segment end position `[x, y, z]`.
     pub rel_end: [f32; 3]
     /// Additive HDR glow strength or wireframe dash period.
     pub glow_or_dash: f32
-    /// Packed `RGBA8` color at the start endpoint.
+    /// Packed little-endian `RGBA8` color at the start endpoint; convert `0xRRGGBBAA` with `pack_rgba_le` (or use `WireframeBuilder`).
     pub rgba_start: u32
-    /// Packed `RGBA8` color at the end endpoint.
+    /// Packed little-endian `RGBA8` color at the end endpoint; convert `0xRRGGBBAA` with `pack_rgba_le` (or use `WireframeBuilder`).
     pub rgba_end: u32
-    /// Packed `[u_start, u_end, flags, pad]` UV and mode lane.
+    /// Packed `[flags, u_scroll, v_scale, pad]` mode and UV lane; `uv_flags[0]` holds `BEAM_*` flags (such as `BEAM_PIXEL_WIDTH` and `BEAM_NO_DEPTH`).
     pub uv_flags: [u16; 4]
 }
 
