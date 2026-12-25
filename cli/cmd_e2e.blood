@@ -116,6 +116,12 @@ pub enum E2eStepKind {
     Config,
     /// `POST /wait` with a JSON predicate payload.
     Wait,
+    /// `POST /record/start` with a JSON recording configuration object.
+    RecordStart,
+    /// `POST /record/stop` with an optional JSON object body.
+    RecordStop,
+    /// `GET /record/status` returning the active recording session JSON.
+    RecordStatus,
     /// `GET /tree` returning the UI node hierarchy JSON.
     Tree,
     /// `GET /screenshot[?...]` returning a validated PNG frame.
@@ -425,6 +431,9 @@ pub fn e2e_step_kind_name(kind: E2eStepKind) -> str {
         .Act => "act",
         .Config => "config",
         .Wait => "wait",
+        .RecordStart => "record_start",
+        .RecordStop => "record_stop",
+        .RecordStatus => "record_status",
         .Tree => "tree",
         .Screenshot => "screenshot",
         .Bench => "bench",
@@ -1913,6 +1922,19 @@ priv fn e2e_validate_wait_body(bc: std.json.Cursor, ctx: str) -> Result<(str, u6
         std.json.Bad { .. } => return .Err("${ctx}.body: malformed raw JSON"),
     }
     .Ok((slice_to_str_lossy(raw_slice), body_timeout))
+}
+
+priv fn e2e_validate_json_object_body(bc: std.json.Cursor, ctx: str) -> Result<str, str> {
+    let bk: std.json.Kind = try {
+        bc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}.body: malformed JSON"),
+    }
+    if bk != .Object {
+        return .Err("${ctx}.body: expected JSON object")
+    }
+    e2e_validate_json_depth(bc, 0u32, "${ctx}.body")?
+    e2e_raw_cursor_str(bc, "${ctx}.body")
 }
 
 priv fn e2e_parse_shot_checks(obj: std.json.Cursor, ctx: str) -> Result<E2eScreenshotChecks, str> {
@@ -4170,6 +4192,56 @@ priv fn e2e_parse_http_step(
         step.path = move path
         step.body_json = move body_json
         step.timeout_ms = eff_t
+        match e2e_apply_http_step_meta(obj, false, mut step, ctx) {
+            .Ok(_) => return .Ok(move step),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+    }
+    if method == "GET" && route == "/record/status" {
+        e2e_check_http_keys(obj, [], "GET /record/status", ctx)?
+        let step: E2eStep = e2e_make_step(.RecordStatus, false, "GET ${path}")
+        step.method = "GET"
+        step.path = move path
+        step.timeout_ms = timeout_ms
+        match e2e_apply_http_step_meta(obj, false, mut step, ctx) {
+            .Ok(_) => return .Ok(move step),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+    }
+    if method == "POST" && route == "/record/start" {
+        e2e_check_http_keys(obj, ["body"], "POST /record/start", ctx)?
+        if !has_body {
+            return .Err("${ctx}: POST /record/start requires a JSON object body")
+        }
+        let .Some(bc) = body_opt else {
+            return .Err("${ctx}: POST /record/start requires a JSON object body")
+        }
+        let body_json: str = e2e_validate_json_object_body(bc, ctx)?
+        let step: E2eStep = e2e_make_step(.RecordStart, false, "POST /record/start")
+        step.method = "POST"
+        step.path = move path
+        step.body_json = move body_json
+        step.timeout_ms = timeout_ms
+        match e2e_apply_http_step_meta(obj, false, mut step, ctx) {
+            .Ok(_) => return .Ok(move step),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+    }
+    if method == "POST" && route == "/record/stop" {
+        e2e_check_http_keys(obj, ["body"], "POST /record/stop", ctx)?
+        let body_json: str = if has_body {
+            let .Some(bc) = body_opt else {
+                return .Err("${ctx}: POST /record/stop body must be a JSON object")
+            }
+            e2e_validate_json_object_body(bc, ctx)?
+        } else {
+            "{}"
+        }
+        let step: E2eStep = e2e_make_step(.RecordStop, false, "POST /record/stop")
+        step.method = "POST"
+        step.path = move path
+        step.body_json = move body_json
+        step.timeout_ms = timeout_ms
         match e2e_apply_http_step_meta(obj, false, mut step, ctx) {
             .Ok(_) => return .Ok(move step),
             .Err(msg) => return .Err(msg.clone()),
@@ -9647,6 +9719,33 @@ priv fn e2e_exec_one_step_with_http(
                 },
             }
         },
+        .RecordStart | .RecordStop | .RecordStatus => {
+            match e2e_http_send_step(ctrl, tok, step, E2E_TEXT_MAX_RESP, timeout_ms) {
+                .Err(msg) => { detail = msg.clone() },
+                .Ok((resp, ct)) => {
+                    status = resp.status
+                    e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    let body: str = slice_to_str_lossy(resp.body.view_of())
+                    json_reply = .Some(body.clone())
+                    if step.kind != .RecordStatus {
+                        st.state_dirty = true
+                        st.logs_dirty = true
+                        st.events_dirty = true
+                    }
+                    if resp.status != want_status {
+                        detail = "expected HTTP ${want_status}, got ${resp.status}"
+                    } else if resp.status != 200u32 {
+                        ok = true
+                        detail = "HTTP ${resp.status} ok"
+                    } else if !e2e_is_valid_json_object(body) {
+                        detail = "response is not a valid JSON object"
+                    } else {
+                        ok = true
+                        detail = "200 ok (${body.len()} B)"
+                    }
+                },
+            }
+        },
         .Tree => {
             match e2e_http_send_step(ctrl, tok, step, E2E_TEXT_MAX_RESP, timeout_ms) {
                 .Err(msg) => { detail = msg.clone() },
@@ -12767,15 +12866,18 @@ test "cli_e2e_expect_json_is_checked_on_every_json_route" {
         },
     )
     defer std.sync.Shared.release_mutex(move mock)
-    let routes: [str; 8] = [
+    let routes: [str; 11] = [
         "\"method\":\"GET\",\"path\":\"/state\",\"auth\":true",
         "\"method\":\"GET\",\"path\":\"/tree\"",
         "\"method\":\"GET\",\"path\":\"/bench\"",
         "\"method\":\"GET\",\"path\":\"/logs?since=0\"",
         "\"method\":\"GET\",\"path\":\"/events?since=0\"",
+        "\"method\":\"GET\",\"path\":\"/record/status\"",
         "\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/time set 6000\"}",
         "\"method\":\"POST\",\"path\":\"/config\",\"body\":{\"key\":\"a\",\"value\":\"b\"}",
         "\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"tree_has\":\"x\"}",
+        "\"method\":\"POST\",\"path\":\"/record/start\",\"body\":{\"fps\":15,\"codec\":\"mp4\",\"out_path\":\"demo.mp4\"}",
+        "\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":{}",
     ]
     provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eMockRawHttp(mock) } {
         let i: u64 = 0u64
@@ -12832,16 +12934,19 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
 
     // Every HTTP route and shorthand step kind accepts its valid keys (plus common meta)
     // and rejects an unknown key naming the step index, kind, and key.
-    let step_cases: [(str, str); 23] = [
+    let step_cases: [(str, str); 26] = [
         ("GET /state", "\"method\":\"GET\",\"path\":\"/state\",\"check_unauth\":false,\"auth\":true,\"headers\":{\"Origin\":\"http://localhost\"},\"expect_status\":200,\"expect_json\":{\"ok\":true},\"timeout_ms\":1000"),
         ("GET /tree", "\"method\":\"GET\",\"path\":\"/tree\",\"expect_status\":200,\"expect_json\":{\"ok\":true},\"timeout_ms\":1000"),
         ("GET /bench", "\"method\":\"GET\",\"path\":\"/bench\",\"expect_status\":200,\"timeout_ms\":1000"),
         ("GET /logs", "\"method\":\"GET\",\"path\":\"/logs?since=0\",\"forbid_patterns\":[\"ERR\"],\"expect_status\":200"),
         ("GET /events", "\"method\":\"GET\",\"path\":\"/events?since=0\",\"expect_status\":200"),
+        ("GET /record/status", "\"method\":\"GET\",\"path\":\"/record/status\",\"expect_status\":200,\"expect_json\":{\"recording\":false},\"timeout_ms\":1000"),
         ("GET /screenshot", "\"method\":\"GET\",\"path\":\"/screenshot?stage=final\",\"save\":\"a.png\",\"out\":\"b.png\",\"non_blank\":true,\"require_non_blank\":true,\"min_luma\":1.0,\"max_dark_pct\":99.0,\"expect_content_type\":\"image/png\",\"max_503\":2"),
         ("POST /act", "\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"quit\"},\"expect_exit_code\":0,\"max_exit_ms\":5000"),
         ("POST /config", "\"method\":\"POST\",\"path\":\"/config\",\"body\":{\"key\":\"k\",\"value\":\"v\"}"),
         ("POST /wait", "\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"frames\":2,\"timeout_ms\":1000}"),
+        ("POST /record/start", "\"method\":\"POST\",\"path\":\"/record/start\",\"body\":{\"width\":1280,\"height\":720,\"fps\":15,\"codec\":\"mp4\",\"out_path\":\"demo.mp4\",\"stage\":\"final\"},\"expect_status\":200"),
+        ("POST /record/stop", "\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":{},\"expect_status\":200"),
         ("state", "\"type\":\"state\",\"check_unauth\":false,\"timeout_ms\":1000"),
         ("tree", "\"type\":\"tree\",\"timeout_ms\":1000"),
         ("bench", "\"type\":\"bench\",\"timeout_ms\":1000"),
@@ -13312,4 +13417,115 @@ test "cli_e2e_meta_id_preserved_optional_and_item_total_meta_filter" {
     assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_hoe\",\"custom_name\":\"99\"}") is .Err
     assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":42}") is .Err
     assert eval_e2e_item_total_eq(named_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":2147483653,\"expected\":1}") is .Ok
+}
+
+test "cli_e2e_record_routes_parse_validate_and_exec" {
+    assert e2e_step_kind_name(.RecordStart) == "record_start"
+    assert e2e_step_kind_name(.RecordStop) == "record_stop"
+    assert e2e_step_kind_name(.RecordStatus) == "record_status"
+
+    let doc: str = """
+    {
+      "id": "rec_routes",
+      "mc_versions": ["26.4.1"],
+      "steps": [
+        {"method": "POST", "path": "/record/start", "body": {"width": 1280, "height": 720, "fps": 15, "codec": "mp4", "out_path": "demo.mp4", "stage": "final"}, "expect_status": 200},
+        {"method": "POST", "path": "/record/start", "body": {}},
+        {"method": "GET", "path": "/record/status", "expect_status": 200},
+        {"method": "POST", "path": "/record/stop", "body": {}, "expect_status": 200},
+        {"method": "POST", "path": "/record/stop"},
+        {"method": "POST", "path": "/record/stop", "body": null}
+      ],
+      "assertions": []
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(doc) {
+        .Ok(v) => move v,
+        .Err(msg) => { std.r#test.assert_msg(false, msg); return },
+    }
+    assert sc.steps.len() == 6u64
+    assert sc.steps[0u64].kind == .RecordStart && sc.steps[0u64].body_json.contains("demo.mp4")
+    assert sc.steps[1u64].kind == .RecordStart && sc.steps[1u64].body_json == "{}"
+    assert sc.steps[2u64].kind == .RecordStatus && sc.steps[2u64].method == "GET"
+    assert sc.steps[3u64].kind == .RecordStop && sc.steps[3u64].body_json == "{}"
+    assert sc.steps[4u64].kind == .RecordStop && sc.steps[4u64].body_json == "{}"
+    assert sc.steps[5u64].kind == .RecordStop && sc.steps[5u64].body_json == "{}"
+
+    // Invalid bodies and wrong HTTP methods are rejected at parse time.
+    let bad_steps: [str; 11] = [
+        "{\"method\":\"POST\",\"path\":\"/record/start\"}",
+        "{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":null}",
+        "{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":[]}",
+        "{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":\"demo.mp4\"}",
+        "{\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":[]}",
+        "{\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":\"now\"}",
+        "{\"method\":\"GET\",\"path\":\"/record/status\",\"body\":{}}",
+        "{\"method\":\"GET\",\"path\":\"/record/status\",\"body\":null}",
+        "{\"method\":\"GET\",\"path\":\"/record/start\"}",
+        "{\"method\":\"GET\",\"path\":\"/record/stop\"}",
+        "{\"method\":\"POST\",\"path\":\"/record/status\",\"body\":{}}",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_steps.len() {
+        let bad_doc: str = "{\"id\":\"rb${bi}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[${bad_steps[bi]}],\"assertions\":[]}"
+        std.r#test.assert_msg(parse_e2e_scenario_json(bad_doc) is .Err(_), "expected error for: ${bad_steps[bi]}")
+        bi += 1u64
+    }
+
+    // Strict step-key validation rejects misplaced/unknown keys on all three routes.
+    e2e_test_expect_unknown_key(
+        "{\"id\":\"rk0\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":{},\"out_path\":\"demo.mp4\"}],\"assertions\":[]}",
+        "steps[0]",
+        "POST /record/start",
+        "out_path",
+    )
+    e2e_test_expect_unknown_key(
+        "{\"id\":\"rk1\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"method\":\"POST\",\"path\":\"/record/stop\",\"save\":\"demo.mp4\"}],\"assertions\":[]}",
+        "steps[0]",
+        "POST /record/stop",
+        "save",
+    )
+    e2e_test_expect_unknown_key(
+        "{\"id\":\"rk2\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/record/status\",\"body\":null}],\"assertions\":[]}",
+        "steps[0]",
+        "GET /record/status",
+        "body",
+    )
+
+    // Execute through E2eMockRawHttp and verify request lines, dirty flags, and http_records.
+    let ctrl: ControlInfo = ControlInfo { port: 18092u32, token: "tok" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>> = std.sync.Shared.new_mutex<E2eMockHttpState>(
+        E2eMockHttpState {
+            req_lines: Vec.new<str>(),
+            since2_body: "{\"entries\":[]}",
+            since0_bodies: Vec.new<str>(),
+            since0_idx: 0u64,
+            act_body: "{\"ok\":true}",
+        },
+    )
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eMockRawHttp(mock) } {
+        let st: E2eRunState = e2e_new_run_state("")
+        st.state_dirty = false
+        let r0: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[0u64], 0u64, ctrl, "", 1000u64, mut st)
+        assert r0.ok && r0.status == 200u32 && r0.kind == "record_start"
+        assert st.state_dirty && st.logs_dirty && st.events_dirty
+
+        st.state_dirty = false
+        st.logs_dirty = false
+        st.events_dirty = false
+        let r2: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[2u64], 2u64, ctrl, "", 1000u64, mut st)
+        assert r2.ok && r2.status == 200u32 && r2.kind == "record_status"
+        assert !st.state_dirty && !st.logs_dirty && !st.events_dirty
+
+        let r4: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[4u64], 4u64, ctrl, "", 1000u64, mut st)
+        assert r4.ok && r4.status == 200u32 && r4.kind == "record_stop"
+        assert st.state_dirty && st.logs_dirty && st.events_dirty
+        assert st.http_records.len() == 3u64
+
+        let reqs: Vec<str> = e2e_mock_take_reqs(mock)
+        assert e2e_mock_count_prefix(reqs.view_of(), "POST /record/start ") == 1u64
+        assert e2e_mock_count_prefix(reqs.view_of(), "GET /record/status ") == 1u64
+        assert e2e_mock_count_prefix(reqs.view_of(), "POST /record/stop ") == 1u64
+    }
 }
