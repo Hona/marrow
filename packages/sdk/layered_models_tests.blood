@@ -1,0 +1,69 @@
+namespace marrow
+
+test "encode_item_layers_text compacts defaults, clamps fields, skips bad tokens, and caps at 32" {
+    let specs: Vec<ItemLayerSpec> = Vec.new<ItemLayerSpec>()
+    specs.push(ItemLayerSpec.new("demo:item/handle"))
+    specs.push(ItemLayerSpec.tinted("demo:item/head", 0xFF23_76DDu32, 0u8, 0u32))
+    specs.push(ItemLayerSpec {
+        sprite: "demo:item/glow".clone()
+        argb_tint: 0xFFFF_AA00u32
+        luminosity: 99u8
+        offset_x: -1.5f32
+        offset_y: 2.25f32
+        flags: ITEM_LAYER_FLAG_UNSHADED | ITEM_LAYER_FLAG_SKIP_MISSING | 0x8000u32
+    })
+    specs.push(ItemLayerSpec.new("bad,sprite"))
+    specs.push(ItemLayerSpec.new(""))
+    specs.push(ItemLayerSpec {
+        sprite: "demo:item/clamped".clone()
+        argb_tint: LAYER_TINT_WHITE
+        luminosity: 0u8
+        offset_x: 100.0f32
+        offset_y: -99.0f32
+        flags: 0u32
+    })
+    let raw: Vec<u8> = encode_item_layers_text(specs.view_of())
+    let expected: str = "demo:item/handle\ndemo:item/head,#ff2376dd\ndemo:item/glow,#ffffaa00,15,-1.5,2.25,48\ndemo:item/clamped,-1,0,32,-32\n"
+    assert std.bytes.eq(raw.view_of(), expected)
+
+    let many: Vec<ItemLayerSpec> = Vec.new<ItemLayerSpec>()
+    let i: u32 = 0u32
+    while i < 40u32 {
+        many.push(ItemLayerSpec.new("demo:item/l"))
+        i += 1u32
+    }
+    let capped: Vec<u8> = encode_item_layers_text(many.view_of())
+    let lines: u32 = 0u32
+    let j: u64 = 0u64
+    while j < capped.len() {
+        if capped[j] == '\n' { lines += 1u32 }
+        j += 1u64
+    }
+    assert lines == MAX_ITEM_LAYERS
+}
+
+test "encode_armor_layers_text encodes layers, hide marker, flags, and caps at 16" {
+    let specs: Vec<ArmorLayerSpec> = Vec.new<ArmorLayerSpec>()
+    specs.push(ArmorLayerSpec.new("humanoid", "demo:plate_maille"))
+    specs.push(ArmorLayerSpec.tinted("humanoid", "demo:plate_plating", 0xFF33_CC99u32, 12u8, ARMOR_LAYER_FLAG_EMISSIVE | ARMOR_LAYER_FLAG_DYEABLE))
+    specs.push(ArmorLayerSpec.new("wings", ARMOR_TEXTURE_NONE))
+    specs.push(ArmorLayerSpec.new("humanoid;bad", "demo:x"))
+    let raw: Vec<u8> = encode_armor_layers_text(specs.view_of())
+    let expected: str = "humanoid,demo:plate_maille\nhumanoid,demo:plate_plating,#ff33cc99,12,66\nwings,-\n"
+    assert std.bytes.eq(raw.view_of(), expected)
+
+    let many: Vec<ArmorLayerSpec> = Vec.new<ArmorLayerSpec>()
+    let i: u32 = 0u32
+    while i < 20u32 {
+        many.push(ArmorLayerSpec.new("humanoid", "demo:a"))
+        i += 1u32
+    }
+    let capped: Vec<u8> = encode_armor_layers_text(many.view_of())
+    let lines: u32 = 0u32
+    let j: u64 = 0u64
+    while j < capped.len() {
+        if capped[j] == '\n' { lines += 1u32 }
+        j += 1u64
+    }
+    assert lines == MAX_ARMOR_LAYERS
+}

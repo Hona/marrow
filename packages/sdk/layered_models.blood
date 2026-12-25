@@ -1,0 +1,312 @@
+namespace marrow
+
+// Pure-Blood helpers for zero-ABI dynamic client model payloads (`marrow:layered_item` and
+// `marrow:armor_layers`). Zero opcodes, zero hook bits, and no `SDK_SCHEMA_HASH` impact.
+
+/// Default `MCP1` / `custom_data` key for per-stack `marrow:layered_item` sprite layers.
+pub const ITEM_LAYERS_KEY: str = "marrow:item_layers"
+
+/// Default `MCP1` / `custom_data` key for large (in-hand) `marrow:layered_item` sprite layers.
+pub const ITEM_LAYERS_LARGE_KEY: str = "marrow:item_layers_large"
+
+/// `MCP1` / `custom_data` key for per-stack multi-layer 3D worn armor (`EquipmentLayerRenderer`).
+pub const ARMOR_LAYERS_KEY: str = "marrow:armor_layers"
+
+/// Sentinel texture string in `marrow:armor_layers` that hides static base layers without drawing.
+pub const ARMOR_TEXTURE_NONE: str = "-"
+
+/// Maximum item sprite layers encoded or parsed in a single `marrow:item_layers` payload.
+pub const MAX_ITEM_LAYERS: u32 = 32u32
+
+/// Maximum worn-armor layers encoded or parsed in a single `marrow:armor_layers` payload.
+pub const MAX_ARMOR_LAYERS: u32 = 16u32
+
+/// Default opaque white `0xAARRGGBB` layer tint.
+pub const LAYER_TINT_WHITE: u32 = 0xFFFF_FFFFu32
+
+/// `ItemLayerSpec` flag: force translucent item render type.
+pub const ITEM_LAYER_FLAG_TRANSLUCENT: u32 = 1u32
+
+/// `ItemLayerSpec` flag: emit only front and back faces, skipping side-edge extrusion.
+pub const ITEM_LAYER_FLAG_NO_EXTRUDE: u32 = 2u32
+
+/// `ItemLayerSpec` flag: render only in large (non-GUI, non-ground, non-fixed, non-shelf) contexts.
+pub const ITEM_LAYER_FLAG_LARGE_ONLY: u32 = 4u32
+
+/// `ItemLayerSpec` flag: render only in small display contexts when large layers are active.
+pub const ITEM_LAYER_FLAG_SMALL_ONLY: u32 = 8u32
+
+/// `ItemLayerSpec` flag: override quad shade direction to `UP` for flat emissive highlights.
+pub const ITEM_LAYER_FLAG_UNSHADED: u32 = 16u32
+
+/// `ItemLayerSpec` flag: skip this layer when its sprite is absent from the atlas.
+pub const ITEM_LAYER_FLAG_SKIP_MISSING: u32 = 32u32
+
+/// `ItemLayerSpec` flag: look up the sprite in the `blocks` atlas before the `items` atlas.
+pub const ITEM_LAYER_FLAG_BLOCK_ATLAS: u32 = 64u32
+
+/// `ItemLayerSpec` flag: suppress enchantment glint on this layer's quads.
+pub const ITEM_LAYER_FLAG_NO_FOIL: u32 = 128u32
+
+/// Bitmask of all defined `ITEM_LAYER_FLAG_*` bits.
+pub const ITEM_LAYER_FLAGS_MASK: u32 = 0xFFu32
+
+/// `ArmorLayerSpec` flag: render with translucent entity blending instead of cutout armor.
+pub const ARMOR_LAYER_FLAG_TRANSLUCENT: u32 = 1u32
+
+/// `ArmorLayerSpec` flag: render at fullbright (`15/15` block and sky light) in the armor layering pass.
+pub const ARMOR_LAYER_FLAG_EMISSIVE: u32 = 2u32
+
+/// `ArmorLayerSpec` flag: keep static `equipment/*.json` base layers and draw on top (before trim).
+pub const ARMOR_LAYER_FLAG_OVERLAY: u32 = 4u32
+
+/// `ArmorLayerSpec` flag: use the player's override texture (such as an elytra cape) when present.
+pub const ARMOR_LAYER_FLAG_USE_PLAYER_TEXTURE: u32 = 8u32
+
+/// `ArmorLayerSpec` flag: skip this layer when its texture resource is missing.
+pub const ARMOR_LAYER_FLAG_SKIP_MISSING: u32 = 16u32
+
+/// `ArmorLayerSpec` flag: suppress enchantment glint on this layer.
+pub const ARMOR_LAYER_FLAG_NO_FOIL: u32 = 32u32
+
+/// `ArmorLayerSpec` flag: multiply `argb_tint` by `minecraft:dyed_color` when present on the stack.
+pub const ARMOR_LAYER_FLAG_DYEABLE: u32 = 64u32
+
+/// Bitmask of all defined `ARMOR_LAYER_FLAG_*` bits.
+pub const ARMOR_LAYER_FLAGS_MASK: u32 = 0x7Fu32
+
+/// One dynamic 2D extruded sprite layer for the `marrow:layered_item` `ItemModel`.
+pub struct ItemLayerSpec {
+    /// Atlas sprite ID such as `"tconstruct:item/tool/pickaxe/head"`.
+    pub sprite: str
+    /// Packed `0xAARRGGBB` tint (`0xFFFFFFFF` for untinted).
+    pub argb_tint: u32
+    /// Emissive block-light level clamped to `0..=15`.
+    pub luminosity: u8
+    /// Horizontal offset in 16-unit model pixels (clamped to `-32..=32`, positive = right).
+    pub offset_x: f32
+    /// Vertical offset in 16-unit model pixels (clamped to `-32..=32`, positive = up).
+    pub offset_y: f32
+    /// Bitmask of `ITEM_LAYER_FLAG_*` flags.
+    pub flags: u32
+}
+
+/// Creates an untinted, non-emissive `ItemLayerSpec` with zero offset and no flags.
+pub fn ItemLayerSpec.new(sprite: str) -> ItemLayerSpec {
+    ItemLayerSpec {
+        sprite: sprite.clone()
+        argb_tint: LAYER_TINT_WHITE
+        luminosity: 0u8
+        offset_x: 0.0f32
+        offset_y: 0.0f32
+        flags: 0u32
+    }
+}
+
+/// Creates a tinted `ItemLayerSpec` with explicit `luminosity` (`0..=15`) and `flags`.
+pub fn ItemLayerSpec.tinted(sprite: str, argb_tint: u32, luminosity: u8, flags: u32) -> ItemLayerSpec {
+    ItemLayerSpec {
+        sprite: sprite.clone()
+        argb_tint: argb_tint
+        luminosity: if luminosity > 15u8 { 15u8 } else { luminosity }
+        offset_x: 0.0f32
+        offset_y: 0.0f32
+        flags: flags & ITEM_LAYER_FLAGS_MASK
+    }
+}
+
+/// One dynamic 3D worn-armor layer for `marrow:armor_layers`.
+pub struct ArmorLayerSpec {
+    /// `EquipmentClientInfo.LayerType` name (`"humanoid"`, `"humanoid_leggings"`, `"wings"`, etc.).
+    pub layer_type: str
+    /// Short equipment texture ID (`"ns:plate_bronze"`), explicit `".png"` path, or `"-"` to hide base.
+    pub texture: str
+    /// Packed `0xAARRGGBB` tint (`0xFFFFFFFF` for untinted).
+    pub argb_tint: u32
+    /// Emissive block-light level clamped to `0..=15`.
+    pub luminosity: u8
+    /// Bitmask of `ARMOR_LAYER_FLAG_*` flags.
+    pub flags: u32
+}
+
+/// Creates an untinted, non-emissive `ArmorLayerSpec` replacing the static base for `layer_type`.
+pub fn ArmorLayerSpec.new(layer_type: str, texture: str) -> ArmorLayerSpec {
+    ArmorLayerSpec {
+        layer_type: layer_type.clone()
+        texture: texture.clone()
+        argb_tint: LAYER_TINT_WHITE
+        luminosity: 0u8
+        flags: 0u32
+    }
+}
+
+/// Creates a tinted `ArmorLayerSpec` with explicit `luminosity` (`0..=15`) and `flags`.
+pub fn ArmorLayerSpec.tinted(layer_type: str, texture: str, argb_tint: u32, luminosity: u8, flags: u32) -> ArmorLayerSpec {
+    ArmorLayerSpec {
+        layer_type: layer_type.clone()
+        texture: texture.clone()
+        argb_tint: argb_tint
+        luminosity: if luminosity > 15u8 { 15u8 } else { luminosity }
+        flags: flags & ARMOR_LAYER_FLAGS_MASK
+    }
+}
+
+priv fn layer_token_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == ',' || b == '\n' || b == '\r' || b == ';' || b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_hex_argb(mut out: std.bytes.Bytes, argb: u32) {
+    let digits: str = "0123456789abcdef"
+    out.push_byte('#')
+    let shift: u32 = 28u32
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let nib: u64 = ((argb >> shift) & 0xFu32).to_u64()
+        out.push_byte(digits.byte(nib))
+        if shift >= 4u32 { shift -= 4u32 }
+        i += 1u32
+    }
+}
+
+priv fn push_offset_px(mut out: std.bytes.Bytes, v: f32) {
+    // Clamp non-finite and out-of-range offsets to [-32, 32] with 0.01 px precision (no trailing zeros).
+    if !(v >= -32.0f32 && v <= 32.0f32) {
+        if v > 32.0f32 {
+            out.push_str("32")
+        } else if v < -32.0f32 {
+            out.push_str("-32")
+        } else {
+            out.push_byte('0')
+        }
+        return
+    }
+    let scaled: f32 = if v < 0.0f32 { v * 100.0f32 - 0.5f32 } else { v * 100.0f32 + 0.5f32 }
+    let centi: i64 = scaled.to_i64()
+    if centi == 0i64 {
+        out.push_byte('0')
+        return
+    }
+    let abs_c: u64 = if centi < 0i64 {
+        out.push_byte('-')
+        (0i64 - centi).to_u64()
+    } else {
+        centi.to_u64()
+    }
+    let whole: u64 = abs_c / 100u64
+    let frac: u64 = abs_c % 100u64
+    out.push_u64(whole)
+    if frac != 0u64 {
+        out.push_byte('.')
+        if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            if frac < 10u64 { out.push_byte('0') }
+            out.push_u64(frac)
+        }
+    }
+}
+
+/// Encodes up to `MAX_ITEM_LAYERS` (`32`) `ItemLayerSpec` records into the canonical UTF-8 payload
+/// for `ITEM_LAYERS_KEY` (`"marrow:item_layers"`) or `ITEM_LAYERS_LARGE_KEY` (`"marrow:item_layers_large"`).
+/// Trailing default fields are omitted to keep `MCP1` payloads compact; entries with empty or
+/// delimiter-containing sprite IDs are skipped.
+pub fn encode_item_layers_text(layers: [ItemLayerSpec]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let written: u32 = 0u32
+    let i: u64 = 0u64
+    while i < layers.len() && written < MAX_ITEM_LAYERS {
+        let sp: str = layers[i].sprite.clone()
+        let tint: u32 = layers[i].argb_tint
+        let lum: u8 = if layers[i].luminosity > 15u8 { 15u8 } else { layers[i].luminosity }
+        let ox: f32 = layers[i].offset_x
+        let oy: f32 = layers[i].offset_y
+        let flags: u32 = layers[i].flags & ITEM_LAYER_FLAGS_MASK
+        i += 1u64
+        if !layer_token_safe(sp) { continue }
+        let has_flags: bool = flags != 0u32
+        let has_oy: bool = has_flags || (oy != 0.0f32 && oy == oy)
+        let has_ox: bool = has_oy || (ox != 0.0f32 && ox == ox)
+        let has_lum: bool = has_ox || lum != 0u8
+        let has_tint: bool = has_lum || tint != LAYER_TINT_WHITE
+        out.push_str(sp)
+        if has_tint {
+            out.push_byte(',')
+            if tint == LAYER_TINT_WHITE {
+                out.push_str("-1")
+            } else {
+                push_hex_argb(mut out, tint)
+            }
+        }
+        if has_lum {
+            out.push_byte(',')
+            out.push_u64(lum.to_u64())
+        }
+        if has_ox {
+            out.push_byte(',')
+            push_offset_px(mut out, ox)
+        }
+        if has_oy {
+            out.push_byte(',')
+            push_offset_px(mut out, oy)
+        }
+        if has_flags {
+            out.push_byte(',')
+            out.push_u64(flags.to_u64())
+        }
+        out.push_byte('\n')
+        written += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes up to `MAX_ARMOR_LAYERS` (`16`) `ArmorLayerSpec` records into the canonical UTF-8
+/// payload for `ARMOR_LAYERS_KEY` (`"marrow:armor_layers"`). Trailing default fields are omitted;
+/// entries with empty or delimiter-containing `layer_type` or `texture` tokens are skipped.
+pub fn encode_armor_layers_text(layers: [ArmorLayerSpec]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let written: u32 = 0u32
+    let i: u64 = 0u64
+    while i < layers.len() && written < MAX_ARMOR_LAYERS {
+        let lt: str = layers[i].layer_type.clone()
+        let tex: str = layers[i].texture.clone()
+        let tint: u32 = layers[i].argb_tint
+        let lum: u8 = if layers[i].luminosity > 15u8 { 15u8 } else { layers[i].luminosity }
+        let flags: u32 = layers[i].flags & ARMOR_LAYER_FLAGS_MASK
+        i += 1u64
+        if !layer_token_safe(lt) || !layer_token_safe(tex) { continue }
+        let has_flags: bool = flags != 0u32
+        let has_lum: bool = has_flags || lum != 0u8
+        let has_tint: bool = has_lum || tint != LAYER_TINT_WHITE
+        out.push_str(lt)
+        out.push_byte(',')
+        out.push_str(tex)
+        if has_tint {
+            out.push_byte(',')
+            if tint == LAYER_TINT_WHITE {
+                out.push_str("-1")
+            } else {
+                push_hex_argb(mut out, tint)
+            }
+        }
+        if has_lum {
+            out.push_byte(',')
+            out.push_u64(lum.to_u64())
+        }
+        if has_flags {
+            out.push_byte(',')
+            out.push_u64(flags.to_u64())
+        }
+        out.push_byte('\n')
+        written += 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

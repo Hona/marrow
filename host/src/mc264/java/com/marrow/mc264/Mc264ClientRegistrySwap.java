@@ -265,6 +265,9 @@ public final class Mc264ClientRegistrySwap {
             }
         }
         Mc264BlockTintsClient.applyFromAdapter(adapter);
+        Mc264LayeredItemModel.onModelsReloaded();
+        Mc264ArmorLayers.onModelsReloaded();
+        Mc264ConnectedModels.onModelsReloaded();
         MarrowCreativeReset.resetScreenState();
         CreativeTabPages.reset();
     }
@@ -310,6 +313,9 @@ public final class Mc264ClientRegistrySwap {
         } catch (RuntimeException | Error err) {
             if (first == null) first = err; else first.addSuppressed(err);
         }
+        Mc264LayeredItemModel.onModelsReloaded();
+        Mc264ArmorLayers.onModelsReloaded();
+        Mc264ConnectedModels.reset();
         if (first instanceof RuntimeException re) {
             throw re;
         }
@@ -352,6 +358,7 @@ public final class Mc264ClientRegistrySwap {
         );
         if (result.ok()) {
             Mc264BlockTintsClient.applyFromAdapter(adapter);
+            Mc264ConnectedModels.onModelsReloaded();
         }
         if (result.ok() && (result.addedItems() > 0 || result.addedTabs() > 0)) {
             CreativeTabPages.reset();

@@ -252,6 +252,7 @@ public final class Mc264BlockAppearance {
     /** Tail hook on {@code Minecraft.onResourceLoadFinished(GameLoadCookie)}. */
     public static void onResourceLoadFinished(Minecraft mc) {
         TerrainStrandSubdivider.clearCache();
+        Mc264ConnectedModels.onResourceLoadFinished(mc);
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         if (ad == null || mc == null) {
             synchronized (LOCK) {

@@ -2033,6 +2033,7 @@ public final class VirtualPackV2 {
             || relLower.startsWith("atlases/")
             || relLower.startsWith("particles/")
             || relLower.startsWith("equipment/")
+            || relLower.startsWith("marrow_ctm/")
             || relLower.startsWith("post_effect/");
     }
 
