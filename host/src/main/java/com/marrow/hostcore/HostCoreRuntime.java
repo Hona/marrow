@@ -459,6 +459,17 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MSPR} v1 host UI sprite PNG bundle region. */
     public static final String CFG_HOST_SPRITES_REGION = "marrow.host_sprites_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the retained {@code MKB1} v1 keybind catalog region. */
+    public static final String CFG_KEYBINDS_REGION = "marrow.keybinds_region";
+    /** Native config key carrying {@code "<addr>:<len>"} of the {@code MKS1} v1 live keybind state SPSC ring. */
+    public static final String CFG_KEYBIND_STATE_RING = "marrow.keybind_state_ring";
+    /** Native config key carrying {@code "<addr>:<len>"} of the {@code MKA1} v1 keybind mutation SPSC ring. */
+    public static final String CFG_KEYBIND_ACTION_RING = "marrow.keybind_action_ring";
+    /** Circular data capacity of {@link #CFG_KEYBIND_STATE_RING} (64 KiB). */
+    public static final long KEYBIND_STATE_RING_CAPACITY = 64L * 1024L;
+    /** Circular data capacity of {@link #CFG_KEYBIND_ACTION_RING} (64 KiB). */
+    public static final long KEYBIND_ACTION_RING_CAPACITY = 64L * 1024L;
+
     /** Native config key carrying lowercase hex of the host-exported vanilla {@code VCAT} v1 registry catalog. */
     public static final String CFG_VANILLA_CATALOG_VCAT_HEX = "ui.vanilla_catalog_vcat_hex";
 
@@ -1023,6 +1034,10 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_WORLD_QUERY_REQ_RING, "WORLD_QUERY_REQ", WORLD_QUERY_REQ_RING_CAPACITY);
     private final SidebandRing worldQueryResp =
         new SidebandRing(CFG_WORLD_QUERY_RESP_RING, "WORLD_QUERY_RESP", WORLD_QUERY_RESP_RING_CAPACITY);
+    private final SidebandRing keybindState =
+        new SidebandRing(CFG_KEYBIND_STATE_RING, "KEYBIND_STATE", KEYBIND_STATE_RING_CAPACITY);
+    private final SidebandRing keybindAction =
+        new SidebandRing(CFG_KEYBIND_ACTION_RING, "KEYBIND_ACTION", KEYBIND_ACTION_RING_CAPACITY);
     private final AtomicLong worldQueryResetEpoch = new AtomicLong();
     private volatile WorldQueryCodec.Policy worldQueryPolicy =
         WorldQueryCodec.Policy.fromProperties(System.getProperties(), null);
@@ -1086,6 +1101,7 @@ public final class HostCoreRuntime {
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
     private final RetainedRegion hostSpritesRegion = new RetainedRegion(CFG_HOST_SPRITES_REGION, "HOST_SPRITES");
+    private final RetainedRegion keybindsRegion = new RetainedRegion(CFG_KEYBINDS_REGION, "KEYBINDS");
     private final RetainedRegion renderedSectionsRegion = new RetainedRegion(CFG_RENDERED_SECTIONS_REGION, "RENDERED_SECTIONS");
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
@@ -1497,6 +1513,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
     private volatile Map<Integer, McntDefs.ItemMeta> itemMetaByDefId = Collections.emptyMap();
     private volatile Map<Integer, List<McntDefs.ItemTooltipLine>> itemTooltipsByDefId = Collections.emptyMap();
+    private final java.util.Set<Long> seenKeybindHashes = new java.util.LinkedHashSet<>();
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
 
     private volatile Path worldDir;
@@ -2362,6 +2379,10 @@ public final class HostCoreRuntime {
             if (wqqRb > 0) { reboundAny = true; } else if (wqqRb < 0) { allNonZero = false; }
             int wqrRb = worldQueryResp.rebindIfZeroLocked();
             if (wqrRb > 0) { reboundAny = true; } else if (wqrRb < 0) { allNonZero = false; }
+            int kbsRb = keybindState.rebindIfZeroLocked();
+            if (kbsRb > 0) { reboundAny = true; } else if (kbsRb < 0) { allNonZero = false; }
+            int kbaRb = keybindAction.rebindIfZeroLocked();
+            if (kbaRb > 0) { reboundAny = true; } else if (kbaRb < 0) { allNonZero = false; }
         }
 
         synchronized (chunkIngestLock) {
@@ -2452,6 +2473,12 @@ public final class HostCoreRuntime {
         }
         if (initialized && worldQueryReq.isAllocated()) {
             worldQueryReq.publishIfNeeded();
+        }
+        if (initialized && keybindState.isAllocated()) {
+            keybindState.publishIfNeeded();
+        }
+        if (initialized && keybindAction.isAllocated()) {
+            keybindAction.publishIfNeeded();
         }
         if (initialized && worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
@@ -2727,6 +2754,12 @@ public final class HostCoreRuntime {
         }
         if (worldQueryReq.isAllocated()) {
             worldQueryReq.publishIfNeeded();
+        }
+        if (keybindState.isAllocated()) {
+            keybindState.publishIfNeeded();
+        }
+        if (keybindAction.isAllocated()) {
+            keybindAction.publishIfNeeded();
         }
         if (worldQueryResp.isAllocated()) {
             worldQueryResp.publishIfNeeded();
@@ -4595,6 +4628,7 @@ public final class HostCoreRuntime {
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
             this.itemTooltipsByDefId = Collections.emptyMap();
+            this.seenKeybindHashes.clear();
             this.shapeReader = Msh2ShapeReader.empty();
         }
         int nextBase = baseDefIndex;
@@ -4743,7 +4777,7 @@ public final class HostCoreRuntime {
         }
         try {
             McntDefs.KeybindDef[] prevKb = this.keybindDefs;
-            McntDefs.KeybindDef[] decodedKb = McntDefs.parseKeybinds(mcntRaw, prevKb.length);
+            McntDefs.KeybindDef[] decodedKb = McntDefs.parseKeybinds(mcntRaw, prevKb.length, this.seenKeybindHashes);
             if (prevKb.length == 0) {
                 this.keybindDefs = decodedKb;
             } else if (decodedKb.length > 0) {
@@ -4808,6 +4842,7 @@ public final class HostCoreRuntime {
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
         this.itemTooltipsByDefId = Collections.emptyMap();
+        this.seenKeybindHashes.clear();
         this.shapeReader = Msh2ShapeReader.empty();
         this.contentLoaded = false;
         this.hasContentDefs = false;
@@ -5609,6 +5644,12 @@ public final class HostCoreRuntime {
             if (worldQueryReq.isAllocated()) {
                 worldQueryReq.publishIfNeeded();
             }
+            if (keybindState.isAllocated()) {
+                keybindState.publishIfNeeded();
+            }
+            if (keybindAction.isAllocated()) {
+                keybindAction.publishIfNeeded();
+            }
             if (worldQueryResp.isAllocated()) {
                 worldQueryResp.publishIfNeeded();
             }
@@ -5945,6 +5986,8 @@ public final class HostCoreRuntime {
         renderedSectionsRegion.clearOnShutdown();
         worldQueryReq.clearOnShutdown();
         worldQueryResp.clearOnShutdown();
+        keybindState.clearOnShutdown();
+        keybindAction.clearOnShutdown();
         emittedRedstone.clear();
         publishedHostSvcCapsMask = -1L;
         blockFactsRegion.clearOnShutdown();
@@ -5964,6 +6007,7 @@ public final class HostCoreRuntime {
         registryIdsDynamicRegion.clearOnShutdown();
         hostLocaleRegion.clearOnShutdown();
         hostSpritesRegion.clearOnShutdown();
+        keybindsRegion.clearOnShutdown();
         clearShaderBlockStatesRegionOnShutdown();
         clearShaderMsfuRegionOnShutdown();
         Lock shutIngestLock = chunkIngestConsumerLock.writeLock();
@@ -6246,6 +6290,12 @@ public final class HostCoreRuntime {
         }
         if (worldQueryReq.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             worldQueryReq.publishIfNeeded();
+        }
+        if (keybindState.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            keybindState.publishIfNeeded();
+        }
+        if (keybindAction.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            keybindAction.publishIfNeeded();
         }
         if (worldQueryResp.isPublishPending() && hookBit != HostAbi.HOOK_SHUTDOWN) {
             worldQueryResp.publishIfNeeded();
@@ -11146,6 +11196,24 @@ public final class HostCoreRuntime {
 
     /**
      * Returns {@code true} on a client when any enabled, non-quarantined mod holds
+     * {@link HostAbi#CAP_INPUT} or {@link HostAbi#CAP_INPUT_WRITE}, gating {@code MKB1}/{@code MKS1}
+     * keybind catalog and live-state mirroring.
+     */
+    public boolean isKeybindMirrorActive() {
+        return !isDedicatedServer()
+            && (activeCapsMask & (HostAbi.CAP_INPUT | HostAbi.CAP_INPUT_WRITE)) != 0L;
+    }
+
+    /**
+     * Returns {@code true} on a client when any enabled, non-quarantined mod holds
+     * {@link HostAbi#CAP_INPUT_WRITE}, gating {@code MKA1} keybind mutation draining.
+     */
+    public boolean isKeybindWriteActive() {
+        return !isDedicatedServer() && (activeCapsMask & HostAbi.CAP_INPUT_WRITE) != 0L;
+    }
+
+    /**
+     * Returns {@code true} on a client when any enabled, non-quarantined mod holds
      * {@link HostAbi#CAP_HUD} or {@link HostAbi#CAP_MENU_WRITE}, gating companion {@code MMS1}
      * container screen metadata snapshots.
      */
@@ -14152,6 +14220,73 @@ public final class HostCoreRuntime {
      */
     public void clearClientRecipesRegion() {
         clientRecipesRegion.clearOnShutdown();
+    }
+
+    /**
+     * Copies a validated {@code MKB1} v1 client keybind and known-key catalog snapshot into a
+     * retained off-heap region and publishes {@code "<addr>:<len>"} under
+     * {@value #CFG_KEYBINDS_REGION}. Returns {@code false} on a dedicated server, after shutdown,
+     * when {@link #isKeybindMirrorActive()} is {@code false}, or when the header is invalid.
+     */
+    public boolean publishKeybindsRegion(byte[] mkb1Bytes) {
+        if (shutdownDone || !isKeybindMirrorActive() || !KeybindCodec.hasValidMkb1Header(mkb1Bytes)) {
+            return false;
+        }
+        return keybindsRegion.publish(mkb1Bytes, KeybindCodec.MKB1_HEADER_BYTES, KeybindCodec.MKB1_MAX_BYTES);
+    }
+
+    /** Clears and retires any published {@code MKB1} v1 keybind catalog region. */
+    public void clearKeybindsRegion() {
+        keybindsRegion.clearOnShutdown();
+    }
+
+    /** Returns {@code true} while a client keybind catalog ({@code MKB1}) region is retained. */
+    public boolean hasKeybindsRegion() {
+        return keybindsRegion.current() != null;
+    }
+
+    /**
+     * Pushes one validated {@code MKS1} v1 live keybind state record into
+     * {@value #CFG_KEYBIND_STATE_RING} while {@link #isKeybindMirrorActive()} is {@code true}.
+     */
+    public boolean publishKeybindState(byte[] buf, int off, int len) {
+        if (shutdownDone || !isKeybindMirrorActive() || !KeybindCodec.hasValidMks1(buf, off, len)) {
+            return false;
+        }
+        return keybindState.push(buf, off, len);
+    }
+
+    /**
+     * Returns the off-heap queued client keybind mutation ({@code MKA1}) {@link DualSpscRing}
+     * backing region, lazily allocating and publishing it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion keybindActionRing() {
+        if (shutdownDone || isDedicatedServer()) {
+            return null;
+        }
+        DualSpscRing ring = keybindAction.ensure();
+        if (ring != null && initialized && backend.isBound()) {
+            keybindAction.publishIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the keybind action ring, or {@code 0L} when unallocated. */
+    public long keybindActionRingAddress() {
+        return keybindAction.address();
+    }
+
+    /**
+     * Pops one raw {@code MKA1} keybind mutation record from {@value #CFG_KEYBIND_ACTION_RING}
+     * into {@code dst} (client thread only), returning the record length or {@code -1} when empty.
+     */
+    public int pollKeybindAction(byte[] dst) {
+        return keybindAction.poll(dst);
+    }
+
+    /** Discards all unread {@code MKA1} records from {@value #CFG_KEYBIND_ACTION_RING}. */
+    public void clearKeybindActionRing() {
+        keybindAction.clear();
     }
 
     /** Returns {@code true} while a client recipe book ({@code MRB1}) region is currently retained. */

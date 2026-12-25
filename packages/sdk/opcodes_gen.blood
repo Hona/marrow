@@ -77,6 +77,28 @@ pub const OP_INPUT_ACTION_JUST_PRESSED: u32 = 0x010Bu32
 pub const OP_INPUT_VIEW_ANGLES: u32 = 0x010Cu32
 /// Generated SDK vtable opcode for `OP_INPUT_SCREEN_MOUSE_EVENT`.
 pub const OP_INPUT_SCREEN_MOUSE_EVENT: u32 = 0x010Du32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBIND_DOWN`.
+pub const OP_INPUT_KEYBIND_DOWN: u32 = 0x010Eu32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBIND_JUST_PRESSED`.
+pub const OP_INPUT_KEYBIND_JUST_PRESSED: u32 = 0x010Fu32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBINDS_REVISION`.
+pub const OP_INPUT_KEYBINDS_REVISION: u32 = 0x0110u32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBIND_COUNT`.
+pub const OP_INPUT_KEYBIND_COUNT: u32 = 0x0111u32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBINDS`.
+pub const OP_INPUT_KEYBINDS: u32 = 0x0112u32
+/// Generated SDK vtable opcode for `OP_INPUT_KEYBIND_TEXT`.
+pub const OP_INPUT_KEYBIND_TEXT: u32 = 0x0113u32
+/// Generated SDK vtable opcode for `OP_INPUT_KNOWN_KEY_COUNT`.
+pub const OP_INPUT_KNOWN_KEY_COUNT: u32 = 0x0114u32
+/// Generated SDK vtable opcode for `OP_INPUT_KNOWN_KEYS`.
+pub const OP_INPUT_KNOWN_KEYS: u32 = 0x0115u32
+/// Generated SDK vtable opcode for `OP_INPUT_KNOWN_KEY_TEXT`.
+pub const OP_INPUT_KNOWN_KEY_TEXT: u32 = 0x0116u32
+/// Generated SDK vtable opcode for `OP_INPUT_RAW_EVENT`.
+pub const OP_INPUT_RAW_EVENT: u32 = 0x0117u32
+/// Generated SDK vtable opcode for `OP_INPUT_RAW_EVENTS`.
+pub const OP_INPUT_RAW_EVENTS: u32 = 0x0118u32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -277,6 +299,12 @@ pub const OP_UI_ADD_CLIENT_MESSAGE: u32 = 0x0549u32
 pub const OP_UI_HOVERED_TOOLTIP: u32 = 0x054Au32
 /// Generated SDK vtable opcode for `OP_UI_ADD_TOOLTIP_LINE`.
 pub const OP_UI_ADD_TOOLTIP_LINE: u32 = 0x054Bu32
+/// Generated SDK vtable opcode for `OP_UI_TEXT_EDIT_CURSOR`.
+pub const OP_UI_TEXT_EDIT_CURSOR: u32 = 0x054Cu32
+/// Generated SDK vtable opcode for `OP_UI_TEXT_EDIT_SET_CURSOR`.
+pub const OP_UI_TEXT_EDIT_SET_CURSOR: u32 = 0x054Du32
+/// Generated SDK vtable opcode for `OP_UI_TEXT_EDIT_SET_SPANS`.
+pub const OP_UI_TEXT_EDIT_SET_SPANS: u32 = 0x054Eu32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -701,6 +729,14 @@ pub const OP_INPUT_WRITE_SIGN_DONE: u32 = 0x0B07u32
 pub const OP_INPUT_WRITE_BOOK_SET_PAGE: u32 = 0x0B08u32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_BOOK_DONE`.
 pub const OP_INPUT_WRITE_BOOK_DONE: u32 = 0x0B09u32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_KEYBIND_SET`.
+pub const OP_INPUT_WRITE_KEYBIND_SET: u32 = 0x0B0Au32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_KEYBIND_RESET`.
+pub const OP_INPUT_WRITE_KEYBIND_RESET: u32 = 0x0B0Bu32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_KEYBIND_RESET_ALL`.
+pub const OP_INPUT_WRITE_KEYBIND_RESET_ALL: u32 = 0x0B0Cu32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_KEYBIND_SAVE`.
+pub const OP_INPUT_WRITE_KEYBIND_SAVE: u32 = 0x0B0Du32
 /// Generated SDK vtable opcode for `OP_MW_MENU_CLICK`.
 pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_BUTTON`.
@@ -767,17 +803,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 378u32
+pub const SDK_OP_COUNT: u32 = 396u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x0CA54F6274EEBDEFu64
+pub const SDK_SCHEMA_HASH: u64 = 0x6432E9F2D409D2E1u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[24,13,3,18,4,75,42,90,57,5,9,9,8,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[24,24,3,18,4,78,42,90,57,5,9,13,8,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x6432E9F2D409D2E1u64 => true,
         0x0CA54F6274EEBDEFu64 => true,
         0xB0BBB4D32A4CDE3Au64 => true,
         0x84B13AFB4911845Fu64 => true,
@@ -842,17 +879,17 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 24u32,
-        1u32 => 13u32,
+        1u32 => 24u32,
         2u32 => 3u32,
         3u32 => 18u32,
         4u32 => 4u32,
-        5u32 => 75u32,
+        5u32 => 78u32,
         6u32 => 42u32,
         7u32 => 90u32,
         8u32 => 57u32,
         9u32 => 5u32,
         10u32 => 9u32,
-        11u32 => 9u32,
+        11u32 => 13u32,
         12u32 => 8u32,
         13u32 => 6u32,
         14u32 => 5u32,

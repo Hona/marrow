@@ -6487,13 +6487,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 48, "expected 48 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 93,
-            "expected 93 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 96,
+            "expected 96 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 94,
-            "expected 94 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 97,
+            "expected 97 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 95, "expected 95 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 98, "expected 98 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7772,6 +7772,43 @@ public final class Mc264HooksTest {
                                 + bioOrder);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientChunkCache");
+                    } else if (Mc264Hooks.CLS_OPTIONS.equals(internal)) {
+                        check(methodInvokes(patched, "<init>",
+                                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V")
+                                .contains(Mc264Hooks.ADAPTER + ".appendModKeyMappings"),
+                            "patched 26.4.1 Options.<init> calls appendModKeyMappings");
+                        ClassModel optModel = ClassFile.of().parse(patched);
+                        boolean hasOptIface = optModel.interfaces().stream()
+                            .anyMatch(ie -> Mc264Hooks.OPTIONS_ACCESS.equals(ie.asInternalName()));
+                        check(hasOptIface, "patched 26.4.1 Options implements OptionsAccess");
+                        boolean kmNonFinal = optModel.fields().stream()
+                            .filter(fm -> "keyMappings".equals(fm.fieldName().stringValue()))
+                            .anyMatch(fm -> (fm.flags().flagsMask() & ClassFile.ACC_FINAL) == 0);
+                        check(kmNonFinal, "patched 26.4.1 Options.keyMappings clears ACC_FINAL");
+                        Set<String> loadInv = methodInvokes(patched, "load", "()V");
+                        check(loadInv.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadHead"),
+                            "patched 26.4.1 Options.load calls onOptionsLoadHead");
+                        check(loadInv.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadTail"),
+                            "patched 26.4.1 Options.load calls onOptionsLoadTail");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 Options");
+                    } else if (Mc264Hooks.CLS_KEY_MAPPING.equals(internal)) {
+                        Set<String> initInv = methodInvokes(patched, "<init>",
+                            "(Ljava/lang/String;Lcom/mojang/blaze3d/platform/InputConstants$Type;ILnet/minecraft/client/KeyMapping$Category;I)V");
+                        check(initInv.contains(Mc264Hooks.KEYBINDS + ".onKeyMappingCreated"),
+                            "patched 26.4.1 KeyMapping.<init> calls onKeyMappingCreated");
+                        Set<String> setInv = methodInvokes(patched, "setKey",
+                            "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V");
+                        check(setInv.contains(Mc264Hooks.KEYBINDS + ".onKeyMappingSetKey"),
+                            "patched 26.4.1 KeyMapping.setKey calls onKeyMappingSetKey");
+                    } else if (Mc264Hooks.CLS_KEY_MAPPING_CATEGORY.equals(internal)) {
+                        Set<String> clInv = methodInvokes(patched, "<clinit>", "()V");
+                        check(clInv.contains(Mc264Hooks.KEYBINDS + ".onCategoryClinit"),
+                            "patched 26.4.1 KeyMapping$Category.<clinit> calls onCategoryClinit");
+                    } else if (Mc264Hooks.CLS_INPUT_CONSTANTS_KEY.equals(internal)) {
+                        Set<String> clInv = methodInvokes(patched, "<clinit>", "()V");
+                        check(clInv.contains(Mc264Hooks.KEYBINDS + ".onInputKeyClinit"),
+                            "patched 26.4.1 InputConstants$Key.<clinit> calls onInputKeyClinit");
                     } else if (Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN.equals(internal)) {
                         ClassModel acsModel = ClassFile.of().parse(patched);
                         boolean hasAcsIface = acsModel.interfaces().stream()

@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 378 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 396 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(378u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(396u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 24u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -80,7 +80,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 22u32, name: "OP_CORE_JOB_STATS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 23u32, name: "OP_CORE_TERRAIN_PREVIEW_CONFIG", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 24u32, name: "OP_CORE_EVENT_HIT", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 13u32 })
+    svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 24u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 3u32, name: "OP_INPUT_MOUSE_BUTTONS", wire_rev: 1u32 })
@@ -94,6 +94,17 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 11u32, name: "OP_INPUT_ACTION_JUST_PRESSED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 12u32, name: "OP_INPUT_VIEW_ANGLES", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 13u32, name: "OP_INPUT_SCREEN_MOUSE_EVENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 14u32, name: "OP_INPUT_KEYBIND_DOWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 15u32, name: "OP_INPUT_KEYBIND_JUST_PRESSED", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 16u32, name: "OP_INPUT_KEYBINDS_REVISION", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 17u32, name: "OP_INPUT_KEYBIND_COUNT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 18u32, name: "OP_INPUT_KEYBINDS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 19u32, name: "OP_INPUT_KEYBIND_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 20u32, name: "OP_INPUT_KNOWN_KEY_COUNT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 21u32, name: "OP_INPUT_KNOWN_KEYS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 22u32, name: "OP_INPUT_KNOWN_KEY_TEXT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 23u32, name: "OP_INPUT_RAW_EVENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 24u32, name: "OP_INPUT_RAW_EVENTS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 2u32, name: "Assets", side: .Common, cap_bit: 1u64 << 2u64, op_count: 3u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 1u32, name: "OP_ASSETS_READ_ASSET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 2u32, local_idx: 2u32, name: "OP_ASSETS_LOCALIZE", wire_rev: 1u32 })
@@ -122,7 +133,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 75u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 78u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
@@ -198,6 +209,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 73u32, name: "OP_UI_ADD_CLIENT_MESSAGE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 74u32, name: "OP_UI_HOVERED_TOOLTIP", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 75u32, name: "OP_UI_ADD_TOOLTIP_LINE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 76u32, name: "OP_UI_TEXT_EDIT_CURSOR", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 77u32, name: "OP_UI_TEXT_EDIT_SET_CURSOR", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 78u32, name: "OP_UI_TEXT_EDIT_SET_SPANS", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 42u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
@@ -406,7 +420,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 7u32, name: "OP_DATA_TAG_IDS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 8u32, name: "OP_DATA_TAG_NAME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 10u32, local_idx: 9u32, name: "OP_DATA_ENTRY_TAGS", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 11u32, name: "InputWrite", side: .Client, cap_bit: 1u64 << 11u64, op_count: 9u32 })
+    svcs.push(SdkServiceSpec { id: 11u32, name: "InputWrite", side: .Client, cap_bit: 1u64 << 11u64, op_count: 13u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 1u32, name: "OP_INPUT_WRITE_ACTION_SET_HELD", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 2u32, name: "OP_INPUT_WRITE_ACTION_CLICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 3u32, name: "OP_INPUT_WRITE_TURN_VIEW", wire_rev: 1u32 })
@@ -416,6 +430,10 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 7u32, name: "OP_INPUT_WRITE_SIGN_DONE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 8u32, name: "OP_INPUT_WRITE_BOOK_SET_PAGE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 9u32, name: "OP_INPUT_WRITE_BOOK_DONE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 10u32, name: "OP_INPUT_WRITE_KEYBIND_SET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 11u32, name: "OP_INPUT_WRITE_KEYBIND_RESET", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 12u32, name: "OP_INPUT_WRITE_KEYBIND_RESET_ALL", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 11u32, local_idx: 13u32, name: "OP_INPUT_WRITE_KEYBIND_SAVE", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 12u32, name: "MenuWrite", side: .Client, cap_bit: 1u64 << 12u64, op_count: 8u32 })
     ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 1u32, name: "OP_MW_MENU_CLICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 12u32, local_idx: 2u32, name: "OP_MW_MENU_BUTTON", wire_rev: 1u32 })
@@ -635,6 +653,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 378-opcode ABI v4 snapshot (17 services, pre-#496 main b42d3f98).
+    let p378_counts: [u32; 17] = [24u32, 13u32, 3u32, 18u32, 4u32, 75u32, 42u32, 90u32, 57u32, 5u32, 9u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p378_counts) is .Some(h378) {
+        if !out.contains(h378) {
+            out.push(h378)
+        }
     }
     // 361-opcode ABI v4 snapshot (17 services, #524 static MTTP and dynamic Ui item tooltips).
     let p361_counts: [u32; 17] = [23u32, 13u32, 3u32, 18u32, 4u32, 75u32, 42u32, 82u32, 52u32, 5u32, 6u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
@@ -1056,7 +1081,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(378u32)
+    assert validate_sdk_schema(schema) == .Ok(396u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1275,7 +1300,15 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_DATA_TAG_IDS: u32 = 0x0A07u32")
     assert emitted.contains("pub const OP_DATA_TAG_NAME: u32 = 0x0A08u32")
     assert emitted.contains("pub const OP_DATA_ENTRY_TAGS: u32 = 0x0A09u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 378u32")
+    assert emitted.contains("pub const OP_INPUT_KEYBIND_DOWN: u32 = 0x010Eu32")
+    assert emitted.contains("pub const OP_INPUT_RAW_EVENTS: u32 = 0x0118u32")
+    assert emitted.contains("pub const OP_UI_TEXT_EDIT_CURSOR: u32 = 0x054Cu32")
+    assert emitted.contains("pub const OP_UI_TEXT_EDIT_SET_CURSOR: u32 = 0x054Du32")
+    assert emitted.contains("pub const OP_UI_TEXT_EDIT_SET_SPANS: u32 = 0x054Eu32")
+    assert emitted.contains("pub const OP_INPUT_WRITE_KEYBIND_SET: u32 = 0x0B0Au32")
+    assert emitted.contains("pub const OP_INPUT_WRITE_KEYBIND_SAVE: u32 = 0x0B0Du32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 396u32")
+    assert emitted.contains("0x0CA54F6274EEBDEFu64 => true,")
     assert emitted.contains("0xB0BBB4D32A4CDE3Au64 => true,")
     assert emitted.contains("0x84B13AFB4911845Fu64 => true,")
     assert emitted.contains("0x2995F92DEA182809u64 => true,")
@@ -1524,6 +1557,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p361) == .Some(0xB0BB_B4D3_2A4C_DE3Au64)
     assert sdk_schema_is_compat_prefix_63(schema, p361, 0xB0BB_B4D3_2A4C_DE3Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p361, 0xB0BB_B4D3_2A4C_DE3Au64)
+    let p378: [u32; 17] = [24u32, 13u32, 3u32, 18u32, 4u32, 75u32, 42u32, 90u32, 57u32, 5u32, 9u32, 9u32, 8u32, 6u32, 5u32, 2u32, 8u32]
+    assert sdk_schema_hash_prefix(schema, p378) == .Some(0x0CA5_4F62_74EE_BDEFu64)
+    assert sdk_schema_is_compat_prefix_63(schema, p378, 0x0CA5_4F62_74EE_BDEFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p378, 0x0CA5_4F62_74EE_BDEFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

@@ -31,6 +31,8 @@ public final class Mc264Hooks {
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
     public static final String ENTITY_RENDER_STATE_ACCESS = "com/marrow/hostcore/EntityRenderStateAccess";
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
+    public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
+    public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
@@ -165,6 +167,9 @@ public final class Mc264Hooks {
     public static final String CLS_CREATIVE_MODE_TAB = "net/minecraft/world/item/CreativeModeTab";
     public static final String CLS_CREATIVE_MODE_TABS = "net/minecraft/world/item/CreativeModeTabs";
     public static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
+    public static final String CLS_KEY_MAPPING = "net/minecraft/client/KeyMapping";
+    public static final String CLS_KEY_MAPPING_CATEGORY = "net/minecraft/client/KeyMapping$Category";
+    public static final String CLS_INPUT_CONSTANTS_KEY = "com/mojang/blaze3d/platform/InputConstants$Key";
     public static final String CLS_ABSTRACT_CONTAINER_SCREEN =
         "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen";
     public static final String CLS_CREATIVE_SCREEN =
@@ -832,7 +837,13 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V",
                 new InvokeMatch("java/util/stream/Stream", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", 1),
                 ADAPTER, "appendModKeyMappings",
-                "(Ljava/util/stream/Stream;Ljava/util/function/IntFunction;)[Ljava/lang/Object;")
+                "(Ljava/util/stream/Stream;Ljava/util/function/IntFunction;)[Ljava/lang/Object;"),
+            Hook.head("load", "()V",
+                KEYBINDS, "onOptionsLoadHead", "(Lnet/minecraft/client/Options;)V",
+                Arg.THIS),
+            Hook.tail("load", "()V",
+                KEYBINDS, "onOptionsLoadTail", "(Lnet/minecraft/client/Options;)V",
+                Arg.THIS)
         )),
         Map.entry(CLS_MULTI_PLAYER_GAME_MODE, List.of(
             // Defer local Creative instant-break prediction for HOOK_BLOCK_ATTACK targets while still
@@ -1539,6 +1550,25 @@ public final class Mc264Hooks {
                 "extractRenderState", DESC_TOAST_EXTRACT,
                 InvokeMatch.first(CLS_GUI_GRAPHICS_EXTRACTOR, "guiWidth", "()I"),
                 BRIDGE, "clampToastRightX", "(I)I")
+        )),
+        Map.entry(CLS_KEY_MAPPING, List.of(
+            Hook.tail("<init>",
+                "(Ljava/lang/String;Lcom/mojang/blaze3d/platform/InputConstants$Type;ILnet/minecraft/client/KeyMapping$Category;I)V",
+                KEYBINDS, "onKeyMappingCreated", "(Lnet/minecraft/client/KeyMapping;I)V",
+                Arg.THIS, Arg.iload(5)),
+            Hook.tail("setKey", "(Lcom/mojang/blaze3d/platform/InputConstants$Key;)V",
+                KEYBINDS, "onKeyMappingSetKey", "(Lnet/minecraft/client/KeyMapping;)V",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_KEY_MAPPING_CATEGORY, List.of(
+            Hook.tail("<clinit>", "()V",
+                KEYBINDS, "onCategoryClinit", "(Ljava/util/List;)V",
+                Arg.staticField(CLS_KEY_MAPPING_CATEGORY, "SORT_ORDER", "Ljava/util/List;"))
+        )),
+        Map.entry(CLS_INPUT_CONSTANTS_KEY, List.of(
+            Hook.tail("<clinit>", "()V",
+                KEYBINDS, "onInputKeyClinit", "(Ljava/util/Map;)V",
+                Arg.staticField(CLS_INPUT_CONSTANTS_KEY, "NAME_MAP", "Ljava/util/Map;"))
         ))
     );
 
@@ -1793,6 +1823,11 @@ public final class Mc264Hooks {
             }
             byte[] reset = patchCreativeModeInventoryScreen(cur, resolver);
             return reset != null ? reset : patched;
+        }
+        if (!dedicatedServer && CLS_OPTIONS.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchOptionsAccess(base, resolver);
+            return next != null ? next : patched;
         }
         return patched;
     }
@@ -2315,6 +2350,73 @@ public final class Mc264Hooks {
                     c -> c.aload(0).getfield(cdSelf, "marrow$entityId", cdInt).ireturn());
                 cb.withMethodBody("marrow$setEntityId", java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V"), pubSynth,
                     c -> c.aload(0).iload(1).putfield(cdSelf, "marrow$entityId", cdInt).return_());
+            }
+        });
+    }
+
+    /**
+     * Clears {@code ACC_FINAL} on {@code Options.keyMappings} and implements {@link OptionsAccess}
+     * so {@code Mc264Keybinds} can append Marrow {@code TBL_KEYBIND} entries before
+     * {@code Options.load()} (and on late mounts) with zero reflection.
+     */
+    static byte[] patchOptionsAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, OPTIONS_ACCESS)) {
+            return null;
+        }
+        String kmArrDesc = "[Lnet/minecraft/client/KeyMapping;";
+        String fileDesc = "Ljava/io/File;";
+        if (!hasField(model, "keyMappings", kmArrDesc) || !hasField(model, "optionsFile", fileDesc)) {
+            throw new IllegalArgumentException("Required Options field missing for OptionsAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_OPTIONS);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(OPTIONS_ACCESS);
+        java.lang.constant.ClassDesc cdKmArr = java.lang.constant.ClassDesc.ofDescriptor(kmArrDesc);
+        java.lang.constant.ClassDesc cdFile = java.lang.constant.ClassDesc.ofInternalName("java/io/File");
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                if (ce instanceof java.lang.classfile.FieldModel fm
+                    && "keyMappings".equals(fm.fieldName().stringValue())
+                    && kmArrDesc.equals(fm.fieldType().stringValue())) {
+                    int flags = fm.flags().flagsMask() & ~java.lang.classfile.ClassFile.ACC_FINAL;
+                    cb.withField(fm.fieldName(), fm.fieldType(), fb -> {
+                        for (java.lang.classfile.FieldElement fe : fm) {
+                            if (fe instanceof java.lang.classfile.AccessFlags) {
+                                continue;
+                            }
+                            fb.with(fe);
+                        }
+                        fb.withFlags(flags);
+                    });
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$setKeyMappings",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)V"),
+                    pubSynth,
+                    c -> c.aload(0).aload(1).checkcast(cdKmArr).putfield(cdSelf, "keyMappings", cdKmArr).return_());
+                cb.withMethodBody("marrow$optionsFile",
+                    java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/io/File;"),
+                    pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "optionsFile", cdFile).areturn());
             }
         });
     }

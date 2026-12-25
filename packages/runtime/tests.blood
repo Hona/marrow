@@ -5019,7 +5019,8 @@ test "world_read_mod_without_terrain_draw_publishes_caps_and_drains_ingest" {
             // Bit-space guard: SVC_BIT_INPUT (1 << 1) on an active .bmod must NOT set ABI_CAP_WORLD_READ (1 << 1).
             test_mount_module(mut c0, 0u32, wire.HOOK_COMMAND_EXEC)
             c0.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_INPUT
-            assert compute_active_caps(c0, empty_metas) == 0u64
+            assert compute_active_caps(c0, empty_metas) == wire.ABI_CAP_INPUT
+            assert (compute_active_caps(c0, empty_metas) & wire.ABI_CAP_WORLD_READ) == 0u64
 
             // Fused sibling (parent_slot != 0) mirroring SVC_BIT_INPUT in mods_meta must NOT set ABI_CAP_WORLD_READ.
             c0.loader.parent_slot[1u64] = 1u16
@@ -5027,7 +5028,7 @@ test "world_read_mod_without_terrain_draw_publishes_caps_and_drains_ingest" {
             let sib_metas: Vec<ModMeta> = Vec.new<ModMeta>()
             sib_metas.push(ModMeta { slot: 0u32, id: "root", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
             sib_metas.push(ModMeta { slot: 1u32, id: "sib", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
-            assert compute_active_caps(c0, sib_metas) == 0u64
+            assert compute_active_caps(c0, sib_metas) == wire.ABI_CAP_INPUT
             c0.loader.parent_slot[1u64] = 0u16
             c0.agent.mod_enabled[1u64] = false
 
@@ -5036,9 +5037,9 @@ test "world_read_mod_without_terrain_draw_publishes_caps_and_drains_ingest" {
             meta_only.push(ModMeta { slot: 0u32, id: "root", caps_mask: abi_vtable.SVC_BIT_INPUT, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
             meta_only.push(ModMeta { slot: 1u32, id: "meta", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32 })
             c0.agent.mod_enabled[1u64] = true
-            assert compute_active_caps(c0, meta_only) == wire.ABI_CAP_WORLD_READ
+            assert compute_active_caps(c0, meta_only) == (wire.ABI_CAP_INPUT | wire.ABI_CAP_WORLD_READ)
             c0.agent.mod_enabled[1u64] = false
-            assert compute_active_caps(c0, meta_only) == 0u64
+            assert compute_active_caps(c0, meta_only) == wire.ABI_CAP_INPUT
 
             // Active .bmod with SVC_BIT_WORLD_READ and only HOOK_COMMAND_EXEC (no TerrainDraw).
             c0.loader.slots[0u64].granted_caps = abi_vtable.SVC_BIT_WORLD_READ

@@ -1052,6 +1052,8 @@ pub struct HostBridge {
     pub registry_ids: RegistryIdsState
     /// Host-published active localization (`MLC2` v2) and UI sprite PNG bundle (`MSPR` v1).
     pub host_assets: HostAssetsState
+    /// Client-only keybind catalog (`MKB1`), live state (`MKS1`), queued actions (`MKA1`), and raw input mailbox.
+    pub keybinds: KeybindsState
     /// Cached off-heap `DualSpscRing` address parsed from `CFG_BLOCK_CHANGE_RING` (`0` when unset).
     pub block_change_ring_addr: u64
     /// Cached off-heap `DualSpscRing` total byte length parsed from `CFG_BLOCK_CHANGE_RING`.
@@ -1433,6 +1435,8 @@ pub struct RuntimeCore {
     pub typed_chars: Vec<u32>
     /// GLFW-compatible key press and repeat codes collected during the current frame (capped at 64).
     pub typed_keys: Vec<u32>
+    /// Raw client input events drained during the current `HOOK_INPUT` dispatch (capped at `MAX_RAW_INPUT_EVENTS`).
+    pub pending_raw_events: Vec<marrow.RawInputEvent>
     /// Accumulated vertical scroll delta for the current frame.
     pub scroll_y: f32
     /// Pending pack index set via `marrow_set_config("pack", ...)` before init (`-1` none).
@@ -1893,6 +1897,7 @@ pub fn HostBridge.new() -> HostBridge {
         recipes: rt_recipes_state_new(),
         registry_ids: rt_registry_ids_state_new(),
         host_assets: rt_host_assets_state_new(),
+        keybinds: rt_keybinds_state_new(),
         block_change_ring_addr: 0u64,
         block_change_ring_len: 0u64,
         block_change_ring_cfg: "",
@@ -2248,6 +2253,7 @@ pub fn rt_advance_bridge_key_edges(mut b: HostBridge) {
     }
     b.prev_actions_down = rt_input_effective_actions(b)
     b.actions_tapped = 0u32
+    rt_keybinds_clear_frame_edges(mut b.keybinds)
 }
 
 /// Returns `true` when `b` tracks an open Marrow mod screen, including `screen_id == 0`.
@@ -2262,6 +2268,7 @@ priv fn rt_bridge_has_marrow_screen(b: HostBridge) -> bool {
 pub fn rt_advance_bridge_tick_edges(mut b: HostBridge) {
     b.prev_keys_tick = b.keys_down
     b.prev_actions_tick = rt_input_effective_actions(b)
+    rt_keybinds_clear_tick_edges(mut b.keybinds)
 }
 
 /// Whether `key` went down since the previous frame, or since the previous tick in a tick hook.
@@ -2761,6 +2768,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         key_mods: 0u8,
         typed_chars: Vec.new<u32>(),
         typed_keys: Vec.with_capacity<u32>(MAX_TYPED_KEYS),
+        pending_raw_events: Vec.new<marrow.RawInputEvent>(),
         scroll_y: 0.0f32,
         init_pack: -1i32,
         init_knobs: Vec.new<(str, f32)>(),
@@ -3923,6 +3931,11 @@ priv fn apply_client_event_ex(
     capture_typing: bool,
 ) -> bool {
     let saw_typing: bool = false
+    if core.pending_raw_events.len() < marrow.MAX_RAW_INPUT_EVENTS {
+        if rt_raw_event_from_wire(ev, scroll_is_f32_bits) is .Some(rev) {
+            core.pending_raw_events.push(rev)
+        }
+    }
     if ev.kind == wire.EV_KEY && ev.a >= 0i32 && ev.a < 512i32 {
         let code: u32 = ev.a.to_u32()
         let is_press: bool = ev.b == 1i32
@@ -9762,6 +9775,9 @@ pub fn compute_active_caps(
                 if (gc & abi_vtable.SVC_BIT_WORLD_WRITE) != 0u64 {
                     caps = caps | wire.ABI_CAP_WORLD_WRITE
                 }
+                if (gc & abi_vtable.SVC_BIT_INPUT) != 0u64 {
+                    caps = caps | wire.ABI_CAP_INPUT
+                }
                 if (gc & abi_vtable.SVC_BIT_UI) != 0u64 {
                     caps = caps | wire.ABI_CAP_HUD
                 }
@@ -9773,6 +9789,9 @@ pub fn compute_active_caps(
                 }
                 if (gc & abi_vtable.SVC_BIT_MENU_WRITE) != 0u64 {
                     caps = caps | wire.ABI_CAP_MENU_WRITE
+                }
+                if (gc & abi_vtable.SVC_BIT_INPUT_WRITE) != 0u64 {
+                    caps = caps | wire.ABI_CAP_INPUT_WRITE
                 }
             }
         } else if loader_slot_parent(core.loader, i).is_none()
@@ -9787,6 +9806,9 @@ pub fn compute_active_caps(
             if (mc & manifest.CAP_WORLD_WRITE) != 0u64 {
                 caps = caps | wire.ABI_CAP_WORLD_WRITE
             }
+            if (mc & manifest.CAP_INPUT) != 0u64 {
+                caps = caps | wire.ABI_CAP_INPUT
+            }
             if (mc & manifest.CAP_HUD) != 0u64 {
                 caps = caps | wire.ABI_CAP_HUD
             }
@@ -9798,6 +9820,9 @@ pub fn compute_active_caps(
             }
             if (mc & manifest.CAP_MENU_WRITE) != 0u64 {
                 caps = caps | wire.ABI_CAP_MENU_WRITE
+            }
+            if (mc & manifest.CAP_INPUT_WRITE) != 0u64 {
+                caps = caps | wire.ABI_CAP_INPUT_WRITE
             }
         }
         i += 1u32

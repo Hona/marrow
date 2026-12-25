@@ -501,6 +501,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     final Mc264XraySync xraySync = new Mc264XraySync();
     static Mc264Adapter activeAdapter() { return active; }
     HostCoreRuntime hostRuntime() { return runtime; }
+    private int heldGlfwMouseButtons() {
+        OffHeapRegion frame = runtime != null ? runtime.hostFrame() : null;
+        return (frame != null && frame.address() != 0L) ? frame.getInt(HostAbi.HF_MOUSE_BUTTONS) : 0;
+    }
     MinecraftServer activeServer() { return server; }
     Map<Integer, Block> registeredBlocks() { return registeredBlocksByDefId; }
     private final HashMap<Integer, Long> serverWorldInfoHashes = new HashMap<>();
@@ -1124,6 +1128,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (!runtime.isDedicatedServer()) {
             Mc264HostAssets.reset();
             Mc264HudPhases.resetAll();
+            Mc264Keybinds.reset();
         }
         stopActiveSoundVoices();
         damageTypeByHash = null;
@@ -6764,6 +6769,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.syncScreenOpenFlag(mc);
             ad.publishBlockFactsIfNeeded();
             ad.publishStaticRegistryIdsIfNeeded();
+            Mc264Keybinds.sync(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
             ad.runtime.setConfig(com.marrow.mc264.bloodstream.BloodstreamEngine.CFG_V2_HOST, "1");
         }
         if (ad.runtime.isAgentEnabled()) {
@@ -6848,6 +6854,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264BlockAppearance.onClientTick(ad, mc);
         Mc264HostAssets.onClientTick(ad, mc);
         Mc264HudPhases.onClientTick(ad, mc);
+        Mc264Keybinds.sync(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
         ad.audio.syncBeforeHooks(mc);
         ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
@@ -6956,6 +6963,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ClientNotices.flushLoadFailures(mc, ad.runtime);
         }
         ad.applyModInput(mc);
+        Mc264Keybinds.drainActions(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
         ad.drainMenuActions(mc);
         if (Mc264ScreenText.drain(mc, ad.runtime, ad.marrowScreenOpen) > 0) {
             ad.syncScreenOpenFlag(mc);
@@ -8362,6 +8370,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.resetRegistryIdsLocal();
         Mc264HostAssets.reset();
         Mc264HudPhases.resetAll();
+        Mc264Keybinds.reset();
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
@@ -8418,6 +8427,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (renderActive) {
                 ad.syncScreenOpenFlag(ad.client);
                 ad.syncLogicalInput(ad.client);
+                Mc264Keybinds.sync(ad.client, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
                 ad.audio.syncBeforeHooks(ad.client);
                 ad.syncLodBeforeHooks();
                 ad.worldBridge.syncCamera(ad.client, ad.runtime.renderFrameSync());
@@ -8998,6 +9008,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.syncTextInput(mc, (flags & HostAbi.OUT_TEXT_INPUT) != 0);
                 ad.syncCursorGrab(mc, flags);
             }
+            Mc264Keybinds.drainActions(mc, ad.runtime, ad.marrowScreenOpen, ad.heldGlfwMouseButtons());
         } else {
             Mc264ItemTooltips.onHudSkipped(ad.runtime);
             ad.syncTextInput(mc, false);
@@ -9107,6 +9118,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             syncCursorGrab(client, out);
         }
         applyModInput(client);
+        Mc264Keybinds.drainActions(client, runtime, marrowScreenOpen, heldGlfwMouseButtons());
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
@@ -9198,7 +9210,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (wasMarrow && ad.isScreenMouseHookActive()) {
             smCancelled = Mc264ContainerScreen.onMarrowScreenButton(ad, ad.client, button, mods, action == InputConstants.PRESS);
         }
-        boolean cancelled = smCancelled || ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, 0);
+        boolean cancelled = smCancelled || ad.dispatchInput(HostAbi.EV_MOUSE_BTN, mods, button, action, btn);
         boolean consume = cancelled || wasMarrow || ad.isMarrowScreenActive()
             || ad.isDrawerCursorActive(ad.client)
             || (wasDrawer && action == InputConstants.PRESS && !ad.isScreenOpen(ad.client));

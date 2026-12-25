@@ -2130,6 +2130,10 @@ test "W7-LIVE-PROOF: POST /act accepts coordinate click and mouse_move and rejec
     assert ev_more.len() == 3u64
     assert ev_more[0u64] == PendingMouse { x: 0.0f32, y: 16384.0f32, button: 1u8, action: MOUSE_ACTION_DOWN }
     assert ev_more[1u64] == PendingMouse { x: 640.5f32, y: 360.25f32, button: 2u8, action: MOUSE_ACTION_UP }
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"x\":10,\"y\":20,\"button\":3,\"action\":\"down\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click\",\"x\":10,\"y\":20,\"button\":7,\"action\":\"up\"}").0 == 200u16
+    let ev_ext: Vec<PendingMouse> = take_pending_mouse(mut srv)
+    assert ev_ext.len() == 2u64 && ev_ext[0u64].button == 3u8 && ev_ext[1u64].button == 7u8
     assert ev_more[2u64] == PendingMouse { x: 0.0f32, y: 512.75f32, button: 0u8, action: MOUSE_ACTION_MOVE }
     assert take_pending_mouse(mut srv).is_empty()
 
@@ -2152,7 +2156,7 @@ test "W7-LIVE-PROOF: POST /act accepts coordinate click and mouse_move and rejec
         "{\"type\":\"click\",\"x\":\"120\",\"y\":80}",
         "{\"type\":\"click\",\"id\":\"\",\"x\":120,\"y\":80}",
         "{\"type\":\"click\",\"id\":123,\"x\":120,\"y\":80}",
-        "{\"type\":\"click\",\"x\":120,\"y\":80,\"button\":3}",
+        "{\"type\":\"click\",\"x\":120,\"y\":80,\"button\":8}",
         "{\"type\":\"click\",\"x\":120,\"y\":80,\"button\":-1}",
         "{\"type\":\"click\",\"x\":120,\"y\":80,\"action\":\"hold\"}",
         "{\"type\":\"mouse_move\",\"x\":10}",

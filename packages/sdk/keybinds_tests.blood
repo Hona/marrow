@@ -1,0 +1,230 @@
+namespace marrow
+
+// Unit and SimHost tests for native keybinds, known keys, raw input capture,
+// and `Ui.text_edit` autocomplete helpers (Pillar C1 PR 1).
+
+@budget(max_heap_allocs: 0)
+priv fn kb_codec_roundtrip_zero_alloc() -> bool {
+    let info: KeybindInfo = KeybindInfo {
+        id_hash: 0x1122_3344_5566_7788u64
+        category_hash: 0xAABB_CCDD_EEFF_0011u64
+        flags: KEYBIND_FLAG_MOD | KEYBIND_FLAG_SUPPORTS_MODS | KEYBIND_FLAG_DEFAULT
+        category_order: 8u32
+        order: -3i32
+        key_code: 6i32
+        default_key_code: 6i32
+        mod_mask: KEYBIND_MOD_SHIFT | KEYBIND_MOD_CTRL
+        default_mod_mask: KEYBIND_MOD_SHIFT | KEYBIND_MOD_CTRL
+        key_type: KEY_TYPE_KEYBOARD
+        default_key_type: KEY_TYPE_KEYBOARD
+        context: KEYBIND_CTX_INGAME
+    }
+    let buf: [u8; 48] = [0u8; 48]
+    if encode_keybind_info(info, mut buf) != KEYBIND_INFO_WIRE_BYTES { return false }
+    if decode_keybind_info(buf) != .Some(info) { return false }
+    let short_buf: [u8; 47] = [0u8; 47]
+    if encode_keybind_info(info, mut short_buf) != 0u64 { return false }
+    if decode_keybind_info(short_buf).is_some() { return false }
+    buf[40u64] = 2u8
+    if decode_keybind_info(buf).is_some() { return false }
+
+    let kk: KnownKeyInfo = KnownKeyInfo {
+        name_hash: 0x9988_7766_5544_3322u64
+        code: 4i32
+        key_type: KEY_TYPE_MOUSE
+        flags: 0u8
+    }
+    let kbuf: [u8; 16] = [0u8; 16]
+    if encode_known_key_info(kk, mut kbuf) != KNOWN_KEY_INFO_WIRE_BYTES { return false }
+    if decode_known_key_info(kbuf) != .Some(kk) { return false }
+    kbuf[12u64] = 9u8
+    if decode_known_key_info(kbuf).is_some() { return false }
+
+    let ev: RawInputEvent = RawInputEvent {
+        kind: RAW_INPUT_KEY
+        action: RAW_INPUT_ACTION_PRESS
+        mods: 3u8
+        flags: 0u8
+        code: -1i32
+        native_code: 257i32
+    }
+    let ebuf: [u8; 16] = [0u8; 16]
+    if encode_raw_input_event(ev, mut ebuf) != RAW_INPUT_EVENT_WIRE_BYTES { return false }
+    if decode_raw_input_event(ebuf) != .Some(ev) { return false }
+    ebuf[0u64] = 0u8
+    if decode_raw_input_event(ebuf).is_some() { return false }
+
+    let sp: TextStyleSpan = TextStyleSpan {
+        start: 2u32
+        end: 9u32
+        rgba: 0x669B_BCFFu32
+        flags: TEXT_SPAN_FLAG_UNDERLINE | TEXT_SPAN_FLAG_BOLD
+    }
+    let sbuf: [u8; 16] = [0u8; 16]
+    if encode_text_style_span(sp, mut sbuf) != TEXT_STYLE_SPAN_WIRE_BYTES { return false }
+    if decode_text_style_span(sbuf) != .Some(sp) { return false }
+    sbuf[12u64] = 0x80u8
+    if decode_text_style_span(sbuf).is_some() { return false }
+    true
+}
+
+test "keybind_codecs_and_validation_zero_alloc" {
+    assert kb_codec_roundtrip_zero_alloc()
+    assert keybind_target_valid(KEY_TYPE_KEYBOARD, 0i32, 0u16)
+    assert keybind_target_valid(KEY_TYPE_KEYBOARD, 512i32, KEYBIND_MOD_MASK)
+    assert !keybind_target_valid(KEY_TYPE_KEYBOARD, -1i32, 0u16)
+    assert !keybind_target_valid(KEY_TYPE_KEYBOARD, 513i32, 0u16)
+    assert !keybind_target_valid(KEY_TYPE_KEYBOARD, 6i32, 0x10u16)
+    assert keybind_target_valid(KEY_TYPE_MOUSE, 1i32, 0u16)
+    assert keybind_target_valid(KEY_TYPE_MOUSE, 32i32, 0u16)
+    assert !keybind_target_valid(KEY_TYPE_MOUSE, 0i32, 0u16)
+    assert !keybind_target_valid(KEY_TYPE_MOUSE, 33i32, 0u16)
+    assert !keybind_target_valid(2u8, 1i32, 0u16)
+    assert !keybind_contexts_overlap(KEYBIND_CTX_INGAME, KEYBIND_CTX_GUI)
+    assert !keybind_contexts_overlap(KEYBIND_CTX_GUI, KEYBIND_CTX_INGAME)
+    assert keybind_contexts_overlap(KEYBIND_CTX_INGAME, KEYBIND_CTX_UNIVERSAL)
+    assert keybind_contexts_overlap(KEYBIND_CTX_GUI, KEYBIND_CTX_ANY)
+    assert KEY_PAGE_UP == 266u32 && KEY_PAGE_DOWN == 267u32
+}
+
+test "sim_host_keybinds_known_keys_raw_events_and_text_edit" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    let h_jump: u64 = prim.id_hash_full("key.jump")
+    let h_zoom_name: u64 = prim.id_hash_full("key.logical_zoom.zoom")
+    let h_zoom_def: u64 = prim.id_hash_full("logical_zoom:zoom")
+    let h_gui_name: u64 = prim.id_hash_full("key.demo.gui_act")
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let kks: Vec<SimKnownKeyEntry> = Vec.new<SimKnownKeyEntry>()
+        kks.push(SimKnownKeyEntry {
+            info: KnownKeyInfo { name_hash: prim.id_hash_full("key.keyboard.c"), code: 6i32, key_type: KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.c"
+            display_name: "C"
+        })
+        kks.push(SimKnownKeyEntry {
+            info: KnownKeyInfo { name_hash: prim.id_hash_full("key.mouse.4"), code: 4i32, key_type: KEY_TYPE_MOUSE, flags: 0u8 }
+            name: "key.mouse.4"
+            display_name: "Button 4"
+        })
+        sim_set_known_keys(mut st, move kks)
+
+        let kbs: Vec<SimKeybindEntry> = Vec.new<SimKeybindEntry>()
+        kbs.push(SimKeybindEntry {
+            info: KeybindInfo {
+                id_hash: h_jump, category_hash: prim.id_hash_full("key.category.minecraft.movement"),
+                flags: 0u32, category_order: 0u32, order: 0i32,
+                key_code: 44i32, default_key_code: 44i32, mod_mask: 0u16, default_mod_mask: 0u16,
+                key_type: KEY_TYPE_KEYBOARD, default_key_type: KEY_TYPE_KEYBOARD, context: KEYBIND_CTX_UNIVERSAL,
+            }
+            def_id_hash: 0u64
+            name_key: "key.jump", display_name: "Jump",
+            category_key: "key.category.minecraft.movement", category_label: "Movement",
+            key_name: "key.keyboard.space", key_label: "Space",
+            default_key_name: "key.keyboard.space", default_key_label: "Space",
+        })
+        kbs.push(SimKeybindEntry {
+            info: KeybindInfo {
+                id_hash: h_zoom_name, category_hash: prim.id_hash_full("key.category.logicalzoom.logical_zoom"),
+                flags: KEYBIND_FLAG_MOD | KEYBIND_FLAG_SUPPORTS_MODS, category_order: 8u32, order: 0i32,
+                key_code: 6i32, default_key_code: 6i32, mod_mask: 0u16, default_mod_mask: 0u16,
+                key_type: KEY_TYPE_KEYBOARD, default_key_type: KEY_TYPE_KEYBOARD, context: KEYBIND_CTX_INGAME,
+            }
+            def_id_hash: h_zoom_def
+            name_key: "key.logical_zoom.zoom", display_name: "Toggle Zoom",
+            category_key: "key.category.logicalzoom.logical_zoom", category_label: "Logical Zoom",
+            key_name: "key.keyboard.c", key_label: "C",
+            default_key_name: "key.keyboard.c", default_key_label: "C",
+        })
+        kbs.push(SimKeybindEntry {
+            info: KeybindInfo {
+                id_hash: h_gui_name, category_hash: prim.id_hash_full("key.category.demo.main"),
+                flags: KEYBIND_FLAG_MOD | KEYBIND_FLAG_SUPPORTS_MODS, category_order: 9u32, order: 0i32,
+                key_code: 6i32, default_key_code: 6i32, mod_mask: 0u16, default_mod_mask: 0u16,
+                key_type: KEY_TYPE_KEYBOARD, default_key_type: KEY_TYPE_KEYBOARD, context: KEYBIND_CTX_GUI,
+            }
+            def_id_hash: 0u64
+            name_key: "key.demo.gui_act", display_name: "GUI Act",
+            category_key: "key.category.demo.main", category_label: "Demo",
+            key_name: "key.keyboard.c", key_label: "C",
+            default_key_name: "key.keyboard.c", default_key_label: "C",
+        })
+        sim_set_keybinds(mut st, move kbs)
+        sim_set_keybind(mut st, h_zoom_def, true)
+        sim_set_raw_input_event(mut st, .Some(RawInputEvent {
+            kind: RAW_INPUT_MOUSE_BTN, action: RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8, code: 3i32, native_code: 4i32,
+        }))
+    })
+
+    provide { SimHost(s) } {
+        let rev0: u64 = Input.keybinds_revision()
+        assert rev0 >= 1u64
+        assert Input.keybind_count() == 3u32
+        assert Input.known_key_count() == 2u32
+        // Alias lookup works for both def_id_hash and name_key hash.
+        assert Input.keybind_down(h_zoom_def)
+        assert Input.keybind_down(h_zoom_name)
+        assert Input.keybind_just_pressed(h_zoom_name)
+        assert !Input.keybind_down(h_jump)
+
+        // INGAME vs GUI on the same key do not conflict.
+        let out: [KeybindInfo; 4] = [keybind_info_empty(); 4]
+        assert Input.keybinds(0u32, mut out) == 3u32
+        assert (out[1u64].flags & KEYBIND_FLAG_CONFLICT) == 0u32
+        assert (out[2u64].flags & KEYBIND_FLAG_CONFLICT) == 0u32
+
+        // Text query returns full length and copies up to buffer size.
+        let tbuf: [u8; 4] = [0u8; 4]
+        assert Input.keybind_text(1u32, KEYBIND_TEXT_DISPLAY_NAME, mut tbuf) == 11u32
+        assert tbuf[0u64] == 'T' && tbuf[3u64] == 'g'
+        let kbuf: [u8; 32] = [0u8; 32]
+        assert Input.known_key_text(1u32, KNOWN_KEY_TEXT_DISPLAY_NAME, mut kbuf) == 8u32
+
+        // Vanilla binding rejects non-zero mod_mask; mod binding accepts it.
+        assert !InputWrite.keybind_set(h_jump, KEY_TYPE_KEYBOARD, 6i32, KEYBIND_MOD_SHIFT)
+        assert InputWrite.keybind_set(h_jump, KEY_TYPE_KEYBOARD, 6i32, 0u16)
+        assert Input.keybinds_revision() == rev0 + 1u64
+        assert Input.keybinds(0u32, mut out) == 3u32
+        assert (out[0u64].flags & KEYBIND_FLAG_CONFLICT) != 0u32
+        assert (out[1u64].flags & KEYBIND_FLAG_CONFLICT) != 0u32
+
+        assert InputWrite.keybind_set(h_zoom_def, KEY_TYPE_MOUSE, 4i32, KEYBIND_MOD_CTRL)
+        assert Input.keybinds(1u32, mut out[0u64..1u64]) == 1u32
+        assert out[0u64].key_type == KEY_TYPE_MOUSE && out[0u64].key_code == 4i32 && out[0u64].mod_mask == KEYBIND_MOD_CTRL
+
+        // Unbind and reset_all + save.
+        assert InputWrite.keybind_set(h_jump, KEY_TYPE_KEYBOARD, 0i32, 0u16)
+        assert Input.keybinds(0u32, mut out[0u64..1u64]) == 1u32
+        assert (out[0u64].flags & KEYBIND_FLAG_UNBOUND) != 0u32
+        assert InputWrite.keybind_reset_all()
+        assert Input.keybinds(0u32, mut out) == 3u32
+        assert (out[0u64].flags & KEYBIND_FLAG_DEFAULT) != 0u32
+        assert (out[1u64].flags & KEYBIND_FLAG_DEFAULT) != 0u32
+        assert InputWrite.keybind_save()
+
+        // Raw input event.
+        assert Input.raw_event() == .Some(RawInputEvent {
+            kind: RAW_INPUT_MOUSE_BTN, action: RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8, code: 3i32, native_code: 4i32,
+        })
+        let revs: [RawInputEvent; 2] = [raw_input_event_empty(); 2]
+        assert Input.raw_events(mut revs) == 1u32
+
+        // Text edit cursor & spans + UTF-8 clamping.
+        Ui.text_edit_set_cursor("s", 3u32)
+        assert Ui.text_edit_cursor("s") == 3u32
+        let _r: InputResult = Ui.text_edit("s", "ab", "", 16u32, Rect { x: 0.0f32, y: 0.0f32, w: 80.0f32, h: 16.0f32 }, EDIT_FLAG_NO_HISTORY | EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT)
+        assert Ui.text_edit_cursor("s") == 2u32
+        Ui.text_edit_set_spans("s", [TextStyleSpan { start: 0u32, end: 1u32, rgba: 0xFF00_00FFu32, flags: TEXT_SPAN_FLAG_UNDERLINE }])
+    }
+
+    // Verify capability denial in SimHost.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.keybinds.saves == 1u32
+        st.host_caps_mask = st.host_caps_mask & (~(abi_vtable.SVC_BIT_INPUT | abi_vtable.SVC_BIT_INPUT_WRITE))
+    })
+    provide { SimHost(s) } {
+        assert Input.keybinds_revision() == 0u64
+        assert !Input.keybind_down(h_zoom_def)
+        assert !InputWrite.keybind_save()
+        assert Input.raw_event().is_none()
+    }
+}

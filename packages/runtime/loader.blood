@@ -4784,6 +4784,189 @@ priv fn svc_dispatch_input(
             }
         }
         svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_INPUT_KEYBIND_DOWN
+        || op == marrow.OP_INPUT_KEYBIND_JUST_PRESSED
+        || op == marrow.OP_INPUT_KEYBINDS_REVISION
+        || op == marrow.OP_INPUT_KEYBIND_COUNT
+        || op == marrow.OP_INPUT_KEYBINDS
+        || op == marrow.OP_INPUT_KEYBIND_TEXT
+        || op == marrow.OP_INPUT_KNOWN_KEY_COUNT
+        || op == marrow.OP_INPUT_KNOWN_KEYS
+        || op == marrow.OP_INPUT_KNOWN_KEY_TEXT
+        || op == marrow.OP_INPUT_RAW_EVENT
+        || op == marrow.OP_INPUT_RAW_EVENTS
+    {
+        svc_dispatch_input_keybinds(bh, op, in_bytes, out_ptr, out_cap)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_input_keybinds(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if op == marrow.OP_INPUT_KEYBIND_DOWN || op == marrow.OP_INPUT_KEYBIND_JUST_PRESSED {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let id_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let _d: u32 = rt_drain_keybind_state_if_bound(mut b_sl[0u64])
+        let hit: bool = if op == marrow.OP_INPUT_KEYBIND_DOWN {
+            rt_keybind_is_down(b_sl[0u64].keybinds, id_hash)
+        } else {
+            rt_keybind_is_just_pressed(b_sl[0u64].keybinds, id_hash, b_sl[0u64].tick_edges)
+        }
+        svc_reply_bool(out_ptr, out_cap, hit)
+    } else if op == marrow.OP_INPUT_KEYBINDS_REVISION {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+        let rev: u64 = if svc_recipes_is_dedicated_server(b_sl[0u64]) { 0u64 } else { b_sl[0u64].keybinds.revision }
+        svc_reply_u64(out_ptr, out_cap, rev)
+    } else if op == marrow.OP_INPUT_KEYBIND_COUNT || op == marrow.OP_INPUT_KNOWN_KEY_COUNT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+        let cnt: u32 = if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            0u32
+        } else if op == marrow.OP_INPUT_KEYBIND_COUNT {
+            b_sl[0u64].keybinds.keybind_count
+        } else {
+            b_sl[0u64].keybinds.known_key_count
+        }
+        svc_reply_u32(out_ptr, out_cap, cnt)
+    } else if op == marrow.OP_INPUT_KEYBINDS || op == marrow.OP_INPUT_KNOWN_KEYS {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let start: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let stride: u64 = if op == marrow.OP_INPUT_KEYBINDS { marrow.KEYBIND_INFO_WIRE_BYTES } else { marrow.KNOWN_KEY_INFO_WIRE_BYTES }
+        let fit: u64 = (out_cap.to_u64() - 4u64) / stride
+        let req_n: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let (cnt, off, end): (u64, u64, u64) = if op == marrow.OP_INPUT_KEYBINDS {
+            rt_keybinds_slice_range(b_sl[0u64].keybinds, start, req_n)
+        } else {
+            rt_known_keys_slice_range(b_sl[0u64].keybinds, start, req_n)
+        }
+        let hdr: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut hdr, 0u64, cnt.to_u32())
+        if cnt == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].keybinds.raw.view_of()[off..end])
+    } else if op == marrow.OP_INPUT_KEYBIND_TEXT || op == marrow.OP_INPUT_KNOWN_KEY_TEXT {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let index: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let kind: u8 = in_bytes[4u64]
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let kind_lim: u8 = if op == marrow.OP_INPUT_KEYBIND_TEXT { marrow.KEYBIND_TEXT_KIND_COUNT } else { marrow.KNOWN_KEY_TEXT_KIND_COUNT }
+        if kind >= kind_lim { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook { return abi_vtable.SVC_ERR_DENIED }
+        let hdr: [u8; 8] = [0u8; 8]
+        if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        let (off, total): (u64, u64) = if op == marrow.OP_INPUT_KEYBIND_TEXT {
+            rt_keybind_text_span(b_sl[0u64].keybinds, index, kind)
+        } else {
+            rt_known_key_text_span(b_sl[0u64].keybinds, index, kind)
+        }
+        let fit: u64 = out_cap.to_u64() - 8u64
+        let req_n: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let copied: u64 = if total < req_n { total } else { req_n }
+        wire.put_u32_le(mut hdr, 0u64, total.to_u32())
+        wire.put_u32_le(mut hdr, 4u64, copied.to_u32())
+        if copied == 0u64 {
+            return svc_reply_bytes(out_ptr, out_cap, hdr)
+        }
+        svc_reply_hdr_payload(out_ptr, out_cap, hdr, b_sl[0u64].keybinds.raw.view_of()[off..(off + copied)])
+    } else if op == marrow.OP_INPUT_RAW_EVENT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 17u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ev_opt: Option<marrow.RawInputEvent> = if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            .None
+        } else {
+            let n: u64 = b_sl[0u64].keybinds.active_raw_events.len()
+            if n == 0u64 { .None } else { .Some(b_sl[0u64].keybinds.active_raw_events[n - 1u64]) }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let out_buf: [u8; 17] = [0u8; 17]
+        if ev_opt is .Some(ev) {
+            if marrow.encode_raw_input_event(ev, mut out_buf[1u64..17u64]) == marrow.RAW_INPUT_EVENT_WIRE_BYTES {
+                out_buf[0u64] = 1u8
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_INPUT_RAW_EVENTS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let max_u32: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let out_buf: [u8; 1028] = [0u8; 1028]
+        let cnt: u64 = if svc_recipes_is_dedicated_server(b_sl[0u64]) {
+            0u64
+        } else {
+            let total: u64 = b_sl[0u64].keybinds.active_raw_events.len()
+            let fit: u64 = (out_cap.to_u64() - 4u64) / marrow.RAW_INPUT_EVENT_WIRE_BYTES
+            let c0: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+            let c1: u64 = if c0 < marrow.MAX_RAW_INPUT_EVENTS { c0 } else { marrow.MAX_RAW_INPUT_EVENTS }
+            let n: u64 = if total < c1 { total } else { c1 }
+            let i: u64 = 0u64
+            while i < n {
+                let off: u64 = 4u64 + i * marrow.RAW_INPUT_EVENT_WIRE_BYTES
+                let _ = marrow.encode_raw_input_event(
+                    b_sl[0u64].keybinds.active_raw_events[i],
+                    mut out_buf[off..(off + marrow.RAW_INPUT_EVENT_WIRE_BYTES)],
+                )
+                i += 1u64
+            }
+            n
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        wire.put_u32_le(mut out_buf, 0u64, cnt.to_u32())
+        let used: u64 = 4u64 + cnt * marrow.RAW_INPUT_EVENT_WIRE_BYTES
+        svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..used])
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -4885,6 +5068,47 @@ priv fn svc_dispatch_input_write(
         let _s: u32 = rt_sync_hud_mirror_from_bridge(mut b_sl36[0u64])
         let queued: bool = rt_screen_text_enqueue_book_done(mut b_sl36[0u64], mod_slot, raw)
         svc_reply_bool(out_ptr, out_cap, queued)
+    } else if op == marrow.OP_INPUT_WRITE_KEYBIND_SET {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if svc_recipes_is_dedicated_server(b_sl36[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let id_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let key_code: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let mod_mask: u16 = wire.get_u16_le(in_bytes, 12u64)
+        let key_type: u8 = in_bytes[14u64]
+        let ok: bool = rt_keybind_enqueue_set(mut b_sl36[0u64].keybinds, id_hash, key_type, key_code, mod_mask)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_INPUT_WRITE_KEYBIND_RESET {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if svc_recipes_is_dedicated_server(b_sl36[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let id_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let ok: bool = rt_keybind_enqueue_reset(mut b_sl36[0u64].keybinds, id_hash)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_INPUT_WRITE_KEYBIND_RESET_ALL {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if svc_recipes_is_dedicated_server(b_sl36[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let ok: bool = rt_keybind_enqueue_reset_all(mut b_sl36[0u64].keybinds)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_INPUT_WRITE_KEYBIND_SAVE {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if svc_recipes_is_dedicated_server(b_sl36[0u64]) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let ok: bool = rt_keybind_enqueue_save(mut b_sl36[0u64].keybinds)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -5448,28 +5672,30 @@ priv fn svc_dispatch_ui_bytes_aux(
         let gained_pending_focus: bool = !had_focus && ui.is_widget_focused(ctx, id)
         let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
         let res: marrow.InputResult = if read_only {
-            let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Input, val, rect)
             let clipped: str = svc_trunc_utf8(val, max_bytes)
+            if ui.text_field_text(ctx, id) != clipped {
+                ui.text_field_set_text(mut ctx, id, clipped)
+            }
+            let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
+            let ev: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, id, rect, placeholder, max_chars, false, opts)
             marrow.InputResult {
                 changed: clipped != val,
                 value: move clipped,
                 submitted: false,
-                focused: inter.focused,
-                hovered: inter.hovered,
-                right_clicked: inter.right_clicked,
-                double_clicked: inter.double_clicked,
+                focused: ev.focused,
+                hovered: ev.hovered,
+                right_clicked: ev.hovered && ctx.mouse_right_clicked,
+                double_clicked: ev.hovered && ctx.mouse_double_clicked,
             }
         } else {
             if ui.text_field_text(ctx, id) != val {
                 ui.text_field_set_text(mut ctx, id, val)
             }
             let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
-            let borderless: bool = (opts & marrow.EDIT_FLAG_BORDERLESS) != 0u8
-            let select_all_on_focus: bool = (opts & marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS) != 0u8
-            if select_all_on_focus && gained_pending_focus {
+            if (opts & marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS) != 0u8 && gained_pending_focus {
                 ui.text_field_select_all(mut ctx, id)
             }
-            let ev: ui.TextFieldEvent = ui.draw_text_field_opts(mut ctx, id, rect, placeholder, max_chars, false, borderless, select_all_on_focus)
+            let ev: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, id, rect, placeholder, max_chars, false, opts)
             let clipped: str = svc_trunc_utf8(ev.text, max_bytes)
             let changed: bool = clipped != val
             marrow.InputResult {
@@ -5578,6 +5804,44 @@ priv fn svc_dispatch_ui_bytes_aux(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         ui.set_screen_menu_meta(mut ctx, flags, carried)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_TEXT_EDIT_CURSOR {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cur: u64 = ui.text_field_cursor(ctx, id)
+        let cur_u32: u32 = if cur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { cur.to_u32() }
+        svc_reply_u32(out_ptr, out_cap, cur_u32)
+    } else if op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(off) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        ui.text_field_set_cursor(mut ctx, id, off.to_u64())
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_TEXT_EDIT_SET_SPANS {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(cnt_u32) = r.read_u32_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cnt: u64 = cnt_u32.to_u64()
+        if cnt > marrow.MAX_TEXT_STYLE_SPANS || r.remaining() != cnt * marrow.TEXT_STYLE_SPAN_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let spans: Vec<marrow.TextStyleSpan> = Vec.with_capacity<marrow.TextStyleSpan>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let .Some(raw_sp) = r.take(marrow.TEXT_STYLE_SPAN_WIRE_BYTES) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let .Some(sp) = marrow.decode_text_style_span(raw_sp) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            spans.push(sp)
+            i += 1u64
+        }
+        ui.text_field_set_spans(mut ctx, id, spans.view_of())
         abi_vtable.SVC_ERR_OK
     } else if op == marrow.OP_UI_HOVERED_INGREDIENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -8461,7 +8725,7 @@ priv fn svc_dispatch_decoded(
         if op == marrow.OP_UI_ENTITY {
             return rt_svc_dispatch_ui_entity(bh, uh, in_bytes, out_ptr, out_cap)
         }
-        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX) && bh != 0u64 {
+        if (op == marrow.OP_UI_SET_SCREEN_MENU_META || op == marrow.OP_UI_SPRITE_EX || op == marrow.OP_UI_TEXT_EDIT_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_CURSOR || op == marrow.OP_UI_TEXT_EDIT_SET_SPANS) && bh != 0u64 {
             let b_chk_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_chk_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_chk_bx)
             let is_srv: bool = b_chk_sl[0u64].is_server_hook

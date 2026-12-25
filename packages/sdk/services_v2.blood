@@ -70,6 +70,10 @@ pub const EDIT_FLAG_BORDERLESS: u8 = 1u8 << 0u8
 pub const EDIT_FLAG_SELECT_ALL_ON_FOCUS: u8 = 1u8 << 1u8
 /// `Ui.text_edit` flag disabling edits while allowing focus and selection.
 pub const EDIT_FLAG_READ_ONLY: u8 = 1u8 << 2u8
+/// `Ui.text_edit` flag disabling `Up`/`Down` history browsing and history recording on submit.
+pub const EDIT_FLAG_NO_HISTORY: u8 = 1u8 << 3u8
+/// `Ui.text_edit` flag retaining keyboard focus when `Enter` submits the field.
+pub const EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT: u8 = 1u8 << 4u8
 
 /// `Ui.slot_ex` flag selecting the dark recessed slot frame style.
 pub const SLOT_FLAG_DARK: u8 = 1u8 << 0u8
@@ -706,6 +710,46 @@ pub shareable service Input {
     /// Returns the active typed `ScreenMouseEvent` during `HOOK_SCREEN_MOUSE`, or `.None` outside
     /// `HOOK_SCREEN_MOUSE` and on dedicated servers.
     fn screen_mouse_event() -> Option<ScreenMouseEvent>
+    /// Returns `true` when the keybind identified by `id_hash` (`xxh64("ns:path", 0)` for `TBL_KEYBIND`
+    /// or `xxh64(name_key, 0)` for any `Options.keyMappings` entry) is currently held down in its active
+    /// `KEYBIND_CTX_*` context with its required `KEYBIND_MOD_*` modifiers. Returns `false` when unknown
+    /// or on a dedicated server. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn keybind_down(id_hash: u64) -> bool
+    /// Returns `true` once when the keybind identified by `id_hash` is pressed (in the current frame
+    /// for frame/HUD hooks, or in the next tick for `.ClientTick`), respecting `KEYBIND_CTX_*` and
+    /// `KEYBIND_MOD_*`. Returns `false` when unknown or on a dedicated server. Denied on `.Server` hooks.
+    fn keybind_just_pressed(id_hash: u64) -> bool
+    /// Returns the monotonic non-zero revision of the mirrored `Options.keyMappings` and known-key
+    /// catalog once `Options` is ready (`0` before init or on a dedicated server). Bumps on `Options.load`,
+    /// keybind registration, any rebind/reset, or active language change. Denied on `.Server` hooks.
+    fn keybinds_revision() -> u64
+    /// Returns the total number of entries in the current sorted `Options.keyMappings` snapshot
+    /// (`0` before init or on a dedicated server). Denied on `.Server` hooks.
+    fn keybind_count() -> u32
+    /// Copies up to `out.len()` `KeybindInfo` entries (sorted by `KeyMapping.compareTo`) starting at
+    /// `start` and returns the count written. Denied on `.Server` hooks.
+    fn keybinds(start: u32, mut out: [KeybindInfo]) -> u32
+    /// Copies up to `out.len()` UTF-8 bytes of string field `kind` (`KEYBIND_TEXT_*`) for sorted
+    /// keybind `index` and returns the full UTF-8 byte length (`0` when absent or out of range).
+    /// Denied on `.Server` hooks.
+    fn keybind_text(index: u32, kind: u8, mut out: [u8]) -> u32
+    /// Returns the total number of entries in the mirrored `InputConstants.Key.NAME_MAP` snapshot
+    /// (`0` before init or on a dedicated server). Denied on `.Server` hooks.
+    fn known_key_count() -> u32
+    /// Copies up to `out.len()` `KnownKeyInfo` entries (sorted deterministically by canonical name)
+    /// starting at `start` and returns the count written. Denied on `.Server` hooks.
+    fn known_keys(start: u32, mut out: [KnownKeyInfo]) -> u32
+    /// Copies up to `out.len()` UTF-8 bytes of string field `kind` (`KNOWN_KEY_TEXT_*`) for sorted
+    /// known key `index` and returns the full UTF-8 byte length (`0` when absent or out of range).
+    /// Denied on `.Server` hooks.
+    fn known_key_text(index: u32, kind: u8, mut out: [u8]) -> u32
+    /// Returns the latest `RawInputEvent` that triggered the active `HOOK_INPUT` dispatch (including
+    /// unmapped SDL3 scancodes with `code == -1` and mouse buttons `0..=31`), or `.None` outside
+    /// `HOOK_INPUT`. Denied on `.Server` hooks.
+    fn raw_event() -> Option<RawInputEvent>
+    /// Copies up to `out.len()` `RawInputEvent` records drained for the active `HOOK_INPUT` dispatch
+    /// in FIFO order and returns the count written (`0` outside `HOOK_INPUT`). Denied on `.Server` hooks.
+    fn raw_events(mut out: [RawInputEvent]) -> u32
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -1182,6 +1226,17 @@ pub shareable service Ui {
     /// live mod slot, or `TOOLTIP_MAX_TOTAL_BYTES`) is reached. Denied on `.Server` hooks with
     /// `SVC_ERR_DENIED`.
     fn add_tooltip_line(text: str, color_rgb: u32, flags: u32) -> bool
+    /// Returns the current UTF-8-aligned caret byte offset of pooled `Ui.text_edit` field `id`,
+    /// or `0` when `id` has not been created yet. Denied on `.Server` hooks.
+    fn text_edit_cursor(id: str) -> u32
+    /// Moves the caret (and clears any selection) of pooled `Ui.text_edit` field `id` to the nearest
+    /// valid UTF-8 boundary at or before `byte_offset`. Applies immediately and is preserved if the
+    /// next `Ui.text_edit` call in the same frame replaces the field text. Denied on `.Server` hooks.
+    fn text_edit_set_cursor(id: str, byte_offset: u32)
+    /// Stages per-frame inline syntax-highlight spans (capped at `MAX_TEXT_STYLE_SPANS`) for the next
+    /// `Ui.text_edit` draw of field `id`, rendered in sync with horizontal scroll, selection, and caret.
+    /// Denied on `.Server` hooks.
+    fn text_edit_set_spans(id: str, spans: [TextStyleSpan])
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -3990,6 +4045,24 @@ pub shareable service InputWrite {
     /// `ServerboundEditBookPacket`). Returns `false` without queueing when no book editor is open,
     /// `title` fails `book_title_valid`, on a dedicated server, or when the bounded queue is full.
     fn book_done(title: str) -> bool
+    /// Queues rebinding keybind `id_hash` (`KeybindInfo.id_hash` or `TBL_KEYBIND` `id_hash`) to
+    /// `(key_type, key_code)` with optional `mod_mask` (`KEYBIND_MOD_*`, allowed only on entries with
+    /// `KEYBIND_FLAG_SUPPORTS_MODS`), calling `KeyMapping.resetMapping()` and bumping
+    /// `Input.keybinds_revision()`. Pass `(KEY_TYPE_KEYBOARD, 0, 0)` to unbind. Returns `false` on
+    /// invalid arguments, unknown `id_hash`, dedicated server, or full queue. Denied on `.Server` hooks.
+    fn keybind_set(id_hash: u64, key_type: u8, key_code: i32, mod_mask: u16) -> bool
+    /// Queues resetting keybind `id_hash` to its default key (and default `mod_mask`), calling
+    /// `KeyMapping.resetMapping()` and bumping `Input.keybinds_revision()`. Returns `false` on unknown
+    /// `id_hash`, dedicated server, or full queue. Denied on `.Server` hooks.
+    fn keybind_reset(id_hash: u64) -> bool
+    /// Queues resetting every entry in `Options.keyMappings` to its default key (and default `mod_mask`),
+    /// calling `KeyMapping.resetMapping()` and bumping `Input.keybinds_revision()`. Returns `false`
+    /// before init, on a dedicated server, or when the queue is full. Denied on `.Server` hooks.
+    fn keybind_reset_all() -> bool
+    /// Queues persisting `Options` (including rebound `KeyMapping`s) via `Options.save()` on the client
+    /// thread. Duplicate calls in the same drain are coalesced into one save. Works when `mc.level == null`.
+    /// Returns `false` on a dedicated server or full queue. Denied on `.Server` hooks.
+    fn keybind_save() -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like
