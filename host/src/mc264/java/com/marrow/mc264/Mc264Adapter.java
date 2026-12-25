@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.bridge.MarrowPalettedContainerAccess;
 import com.marrow.hostcore.BulkNetScheduler;
 import com.marrow.hostcore.LossyNetTransport;
 import com.marrow.hostcore.ChunkIngestBridge;
@@ -156,7 +157,9 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.LoggedPrintStream;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.util.BitStorage;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.util.StringUtil;
 import net.minecraft.util.Util;
 import net.minecraft.server.level.ServerChunkCache;
@@ -232,9 +235,12 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
+import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
@@ -844,6 +850,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     // Scratch buffers below are only accessed inside chunkIngestQueue.drain (serialized by its drainLock).
     private final ChunkIngestBridge.SectionEncoder chunkEncoder = new ChunkIngestBridge.SectionEncoder();
     private final int[] chunkStatesScratch = new int[ChunkIngestBridge.SECTION_VOLUME];
+    private final int[] chunkPaletteScratch = new int[ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
+    private final Object[] chunkDataSnapScratch = new Object[2];
     private final byte[] chunkSkyScratch = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
     private final int[] chunkBiomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile ClientLevel lastClientLevel;
@@ -12959,16 +12967,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Registry<Biome> biomeReg = level.registryAccess().lookup(Registries.BIOME).orElse(null);
         if (biomeReg != null) {
             biomes = this.chunkBiomesScratch;
-            int bi = 0;
-            for (int by = 0; by < 4; by++) {
-                for (int bz = 0; bz < 4; bz++) {
-                    for (int bx = 0; bx < 4; bx++) {
-                        Holder<Biome> holder = section.getBiome(bx, by, bz);
-                        int id = (holder != null && holder.isBound()) ? biomeReg.getId(holder.value()) : -1;
-                        biomes[bi++] = id >= 0 ? id : 0;
-                    }
-                }
-            }
+            copySectionBiomes(section, biomeReg, biomes, this.chunkDataSnapScratch);
         }
 
         // 2. Sky and block light (2048-byte YZX nibble arrays, or uniform fill nibbles).
@@ -13042,36 +13041,189 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
         // 3. Block states (global u32 Block.getId, with all isAir() variants mapped to 0 so
         // cave_air and void_air never act as opaque blockers in WorldRead.raycast or sees_sky).
-        boolean ok;
-        if (section.hasOnlyAir() && !(hasAnyMarrowAir && section.maybeHas(IS_MARROW_AIR))) {
-            ok = chunkEncoder.writeUniformIfFits(
+        boolean ok = encodeSectionStatesIfFits(
+            chunkEncoder, ring, section, hasAnyMarrowAir,
+            dim, sx, sy, sz, generation, playerEdit,
+            skyFill, blockFill, skyArr, blockArr, biomes, extraFlags,
+            this.chunkStatesScratch, this.chunkPaletteScratch, this.chunkDataSnapScratch
+        );
+        return ok ? ChunkIngestQueue.WriteOutcome.WRITTEN : ChunkIngestQueue.WriteOutcome.RING_FULL;
+    }
+
+    static int encodeMirrorStateId(BlockState st) {
+        return isCollapsedAir(st) ? 0 : Math.max(0, Block.getId(st));
+    }
+
+    private static int resolveBiomeId(Registry<Biome> biomeReg, Object entry) {
+        if (entry instanceof Holder<?> holder && holder.isBound() && holder.value() instanceof Biome biome) {
+            int id = biomeReg.getId(biome);
+            return id >= 0 ? id : 0;
+        }
+        return 0;
+    }
+
+    /**
+     * Copies a section's 4x4x4 quart-cell biomes into {@code dst64} in {@code YZX} order
+     * ({@code (by << 4) | (bz << 2) | bx}), using a single {@code PalettedContainer.data} snapshot
+     * when woven so single-biome sections resolve one registry ID instead of 64.
+     */
+    static void copySectionBiomes(
+        LevelChunkSection section,
+        Registry<Biome> biomeReg,
+        int[] dst64,
+        Object[] snapScratch
+    ) {
+        PalettedContainerRO<Holder<Biome>> biomeContainer = section.getBiomes();
+        if (biomeContainer instanceof MarrowPalettedContainerAccess acc) {
+            acc.marrow$snapshotData(snapScratch);
+            Palette<?> palette = (Palette<?>) snapScratch[0];
+            BitStorage storage = (BitStorage) snapScratch[1];
+            snapScratch[0] = null;
+            snapScratch[1] = null;
+            if (storage.getBits() == 0) {
+                Arrays.fill(dst64, 0, ChunkIngestBridge.BIOME_COUNT, resolveBiomeId(biomeReg, palette.valueFor(0)));
+                return;
+            }
+            if (storage.getSize() == ChunkIngestBridge.BIOME_COUNT) {
+                storage.unpack(dst64);
+                int lastRaw = 0;
+                int lastId = 0;
+                for (int i = 0; i < ChunkIngestBridge.BIOME_COUNT; i++) {
+                    int raw = dst64[i];
+                    if (i == 0 || raw != lastRaw) {
+                        lastRaw = raw;
+                        lastId = resolveBiomeId(biomeReg, palette.valueFor(raw));
+                    }
+                    dst64[i] = lastId;
+                }
+                return;
+            }
+        }
+        Holder<Biome> lastHolder = null;
+        int lastId = 0;
+        int bi = 0;
+        for (int by = 0; by < 4; by++) {
+            for (int bz = 0; bz < 4; bz++) {
+                for (int bx = 0; bx < 4; bx++) {
+                    Holder<Biome> holder = section.getBiome(bx, by, bz);
+                    if (bi == 0 || holder != lastHolder) {
+                        lastHolder = holder;
+                        lastId = resolveBiomeId(biomeReg, holder);
+                    }
+                    dst64[bi++] = lastId;
+                }
+            }
+        }
+    }
+
+    /**
+     * Encodes {@code section}'s 4,096 block states into {@code ring} using the caller's reusable
+     * scratch buffers. Reads the woven {@code PalettedContainer.data} snapshot once (matching
+     * {@code PalettedContainer.get} without calling the non-reentrant {@code acquire()} detector),
+     * resolves each indirect palette entry once, and encodes directly from {@code SimpleBitStorage}
+     * words with output byte-identical to the block-by-block {@code states.get(x, y, z)} path.
+     */
+    static boolean encodeSectionStatesIfFits(
+        ChunkIngestBridge.SectionEncoder encoder,
+        OffHeapRegion ring,
+        LevelChunkSection section,
+        boolean checkMarrowAir,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit,
+        int skyFill,
+        int blockFill,
+        byte[] skyArr,
+        byte[] blockArr,
+        int[] biomes,
+        int extraFlags,
+        int[] statesScratch,
+        int[] paletteScratch,
+        Object[] snapScratch
+    ) {
+        if (section.hasOnlyAir() && !(checkMarrowAir && section.maybeHas(IS_MARROW_AIR))) {
+            return encoder.writeUniformIfFits(
                 ring, dim, sx, sy, sz, generation, playerEdit, 0,
                 skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
             );
-        } else {
-            PalettedContainer<BlockState> states = section.getStates();
-            int[] dst = this.chunkStatesScratch;
-            BlockState lastState = null;
-            int lastId = 0;
-            int idx = 0;
-            for (int y = 0; y < 16; y++) {
-                for (int z = 0; z < 16; z++) {
-                    for (int x = 0; x < 16; x++) {
-                        BlockState st = states.get(x, y, z);
-                        if (st != lastState) {
-                            lastState = st;
-                            lastId = isCollapsedAir(st) ? 0 : Math.max(0, Block.getId(st));
-                        }
-                        dst[idx++] = lastId;
+        }
+        PalettedContainer<BlockState> states = section.getStates();
+        if (states instanceof MarrowPalettedContainerAccess acc) {
+            // Retry once if a concurrent in-place palette append stores an index past srcPalLen.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                acc.marrow$snapshotData(snapScratch);
+                Palette<?> palette = (Palette<?>) snapScratch[0];
+                BitStorage storage = (BitStorage) snapScratch[1];
+                snapScratch[0] = null;
+                snapScratch[1] = null;
+                int srcBits = storage.getBits();
+                if (srcBits == 0) {
+                    int stateId = encodeMirrorStateId((BlockState) palette.valueFor(0));
+                    return encoder.writeUniformIfFits(
+                        ring, dim, sx, sy, sz, generation, playerEdit, stateId,
+                        skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
+                    );
+                }
+                if (storage.getSize() != ChunkIngestBridge.SECTION_VOLUME) {
+                    break;
+                }
+                if (srcBits <= ChunkIngestBridge.MAX_INDIRECT_BPE
+                    && !(palette instanceof GlobalPalette<?>)
+                    && storage instanceof SimpleBitStorage) {
+                    // HashMapPalette.idFor appends before calling onResize, so clamp to 1 << srcBits.
+                    int srcPalLen = Math.min(palette.getSize(), 1 << srcBits);
+                    for (int p = 0; p < srcPalLen; p++) {
+                        paletteScratch[p] = encodeMirrorStateId((BlockState) palette.valueFor(p));
                     }
+                    int res = encoder.encodePalettedAndWriteIfFits(
+                        ring, dim, sx, sy, sz, generation, playerEdit,
+                        paletteScratch, srcPalLen, storage.getRaw(), srcBits,
+                        skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
+                    );
+                    if (res != ChunkIngestBridge.SectionEncoder.ENCODE_PALETTE_MISS) {
+                        return res == ChunkIngestBridge.SectionEncoder.ENCODE_WRITTEN;
+                    }
+                    continue;
+                }
+                storage.unpack(statesScratch);
+                int lastRaw = 0;
+                int lastId = 0;
+                for (int i = 0; i < ChunkIngestBridge.SECTION_VOLUME; i++) {
+                    int rawId = statesScratch[i];
+                    if (i == 0 || rawId != lastRaw) {
+                        lastRaw = rawId;
+                        lastId = encodeMirrorStateId((BlockState) palette.valueFor(rawId));
+                    }
+                    statesScratch[i] = lastId;
+                }
+                return encoder.encodeAndWriteIfFits(
+                    ring, dim, sx, sy, sz, generation, playerEdit, statesScratch,
+                    skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
+                );
+            }
+        }
+        BlockState lastState = null;
+        int lastId = 0;
+        int idx = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    BlockState st = states.get(x, y, z);
+                    if (st != lastState) {
+                        lastState = st;
+                        lastId = encodeMirrorStateId(st);
+                    }
+                    statesScratch[idx++] = lastId;
                 }
             }
-            ok = chunkEncoder.encodeAndWriteIfFits(
-                ring, dim, sx, sy, sz, generation, playerEdit, dst,
-                skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
-            );
         }
-        return ok ? ChunkIngestQueue.WriteOutcome.WRITTEN : ChunkIngestQueue.WriteOutcome.RING_FULL;
+        return encoder.encodeAndWriteIfFits(
+            ring, dim, sx, sy, sz, generation, playerEdit, statesScratch,
+            skyFill, blockFill, skyArr, blockArr, biomes, extraFlags
+        );
     }
 
     /**
