@@ -433,6 +433,47 @@ pub fn format_solve_error(err: SolveError) -> str {
     finish_utf8(b)
 }
 
+priv fn sdk_req_matches(req: semver.VersionReq, cur: semver.Version) -> bool {
+    if semver.matches(req, cur) {
+        return true
+    }
+    if cur.pre.len() == 0u64 {
+        return false
+    }
+    let release: semver.Version = semver.clone_version(cur)
+    release.pre = ""
+    let si: u64 = 0u64
+    while si < req.sets.len() {
+        let src: Vec<semver.Comparator> = req.sets[si].comparators
+        let rel_cmps: Vec<semver.Comparator> = Vec.with_capacity<semver.Comparator>(src.len())
+        let cur_cmps: Vec<semver.Comparator> = Vec.with_capacity<semver.Comparator>(src.len() + 1u64)
+        let ci: u64 = 0u64
+        while ci < src.len() {
+            rel_cmps.push(semver.clone_comparator(src[ci]))
+            cur_cmps.push(semver.clone_comparator(src[ci]))
+            ci += 1u64
+        }
+        cur_cmps.push(semver.Comparator {
+            op: semver.Op.LessEq
+            major: .Some(cur.major)
+            minor: .Some(cur.minor)
+            patch: .Some(cur.patch)
+            pre: cur.pre.clone()
+        })
+        let rel_req: semver.VersionReq = semver.VersionReq {
+            sets: [semver.ComparatorSet { comparators: move rel_cmps }]
+        }
+        let cur_req: semver.VersionReq = semver.VersionReq {
+            sets: [semver.ComparatorSet { comparators: move cur_cmps }]
+        }
+        if semver.matches(rel_req, release) && semver.matches(cur_req, cur) {
+            return true
+        }
+        si += 1u64
+    }
+    false
+}
+
 /// Checks every mod's declared `sdk:` SemVer requirement against `sdk_version`
 /// (for example `wire.MARROW_VERSION`). Empty `sdk:` is accepted during the `0.3.x` transition.
 pub fn check_sdk_compat(mods: Vec<ModManifest>, sdk_version: str) -> Result<(), str> {
@@ -447,7 +488,7 @@ pub fn check_sdk_compat(mods: Vec<ModManifest>, sdk_version: str) -> Result<(), 
             let parsed: Result<semver.VersionReq, semver.SemverError> = try semver.parse_req(req_str)
             match parsed {
                 .Ok { value } => {
-                    if !semver.matches(value, cur) {
+                    if !sdk_req_matches(value, cur) {
                         return .Err("MOD_SDK_MISMATCH: mod '${mods[i].id}' requires Marrow SDK '${req_str}', but this SDK is ${sdk_version}. Update the mod or install Marrow matching '${req_str}'.")
                     }
                 },
