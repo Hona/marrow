@@ -1409,7 +1409,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         clientBlockAcks.resetAll();
         worldIdentity.clear(runtime);
         lastRecipesManager = null;
-        clientVcatPublished = false;
+        resetVcatPublishState();
         synchronized (blockFactsPublishLock) {
             publishedBlockFactsStates = -1;
             publishedBlockFactsMods = -1;
@@ -7200,7 +7200,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastToolsClientLevel = null;
         lastServerResourceManager = null;
         lastRecipesManager = null;
-        clientVcatPublished = false;
+        resetVcatPublishState();
         synchronized (blockFactsPublishLock) {
             publishedBlockFactsStates = -1;
             publishedBlockFactsMods = -1;
@@ -8397,9 +8397,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             // In 26.4.1, item Holder.Reference components bind on world/registry sync (mc.level != null).
             if (!ad.clientVcatPublished && mc.level != null && mc.isGameLoadFinished() && ad.runtime.isInitialized()) {
-                byte[] vcat = Mc264EmiMenu.buildClientVcat(mc);
-                if (vcat != null && ad.runtime.publishVanillaCatalogVcat(vcat)) {
-                    ad.clientVcatPublished = true;
+                long resetEpoch = ad.vcatResetEpoch;
+                Mc264VanillaCatalog.VcatBuild built = Mc264EmiMenu.buildClientVcat(mc);
+                if (built != null) {
+                    ad.publishClientVcat(built, resetEpoch);
                 }
             }
         }
@@ -9946,6 +9947,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.clientHadSession = false;
         if (hadClientSession) {
             Mc264CreativeVariants.reset();
+            ad.resetVcatPublishState();
         }
         ad.stopActiveSoundVoices();
         Mc264MimicModels.reset();
@@ -10072,6 +10074,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ClientVoices.reset();
         ad.clientHadSession = false;
         Mc264CreativeVariants.reset();
+        ad.resetVcatPublishState();
         ad.stopActiveSoundVoices();
         ad.closeWorldItemText();
         ad.closeCameraOps(mc);
@@ -13108,8 +13111,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private ClientLevel lastTagsClientLevel;
     private MinecraftServer lastToolsServer;
     private ClientLevel lastToolsClientLevel;
-    private Object lastRecipesManager;
-    private boolean clientVcatPublished;
+    private volatile Object lastRecipesManager;
+    private final Object vcatPublishGate = new Object();
+    private volatile long vcatResetEpoch;
+    private long publishedVcatTabSeq = -1L;
+    private volatile boolean clientVcatPublished;
     private final Object blockFactsPublishLock = new Object();
     private volatile int publishedBlockFactsStates = -1;
     private volatile int publishedBlockFactsMods = -1;
@@ -13476,6 +13482,72 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
+    void resetVcatPublishState() {
+        synchronized (vcatPublishGate) {
+            vcatResetEpoch++;
+            publishedVcatTabSeq = -1L;
+            clientVcatPublished = false;
+            Mc264VanillaCatalog.clearCreativeTabSnapshot();
+        }
+    }
+
+    long currentVcatResetEpoch() {
+        return vcatResetEpoch;
+    }
+
+    boolean isClientVcatPublished() {
+        return clientVcatPublished;
+    }
+
+    /**
+     * Publishes a {@code Render thread}-built {@code VCAT} snapshot if no reset occurred while
+     * encoding it, advancing the monotonic tab-snapshot watermark so an in-flight integrated
+     * {@code Server thread} build cannot overwrite it with an older (tabless) snapshot.
+     */
+    boolean publishClientVcat(Mc264VanillaCatalog.VcatBuild built, long expectedResetEpoch) {
+        return publishVcatOrdered(built, expectedResetEpoch, true, runtime::publishVanillaCatalogVcat);
+    }
+
+    /**
+     * Publishes a {@code Server thread}-built {@code VCAT} snapshot if no reset occurred and no
+     * newer {@link Mc264VanillaCatalog.TabSnapshot} has already been published in this epoch.
+     * Returns {@code true} when this payload was published or superseded by a newer one.
+     */
+    boolean publishServerVcat(Mc264VanillaCatalog.VcatBuild built, long expectedResetEpoch) {
+        return publishVcatOrdered(built, expectedResetEpoch, false, runtime::publishVanillaCatalogVcat);
+    }
+
+    boolean publishVcatOrdered(
+        Mc264VanillaCatalog.VcatBuild built,
+        long expectedResetEpoch,
+        boolean fromClient,
+        java.util.function.Predicate<byte[]> sink
+    ) {
+        if (built == null || built.bytes() == null || built.snapshot() == null || sink == null) {
+            return false;
+        }
+        long seq = built.snapshot().seq();
+        synchronized (vcatPublishGate) {
+            if (expectedResetEpoch != vcatResetEpoch) {
+                return false;
+            }
+            if (publishedVcatTabSeq > seq) {
+                if (fromClient) {
+                    clientVcatPublished = true;
+                }
+                return true;
+            }
+            if (!sink.test(built.bytes())) {
+                return false;
+            }
+            publishedVcatTabSeq = seq;
+            if (fromClient) {
+                clientVcatPublished = true;
+            }
+            return true;
+        }
+    }
+
     private void publishVanillaCatalogAndRecipesIfNeeded(MinecraftServer srv) {
         if (srv == null || !runtime.isInitialized()) {
             return;
@@ -13484,15 +13556,23 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (rm == null || rm == lastRecipesManager || srv.overworld() == null) {
             return;
         }
-        byte[] vcat = Mc264VanillaCatalog.buildVcat();
-        if (vcat == null) {
+        // On an integrated server, Render thread owns shared static CreativeModeTabs and each
+        // CreativeModeTab's unsynchronized displayItems set (ObjectLinkedOpenCustomHashSet).
+        // Only a dedicated server on its own Server thread may read live displayItems directly;
+        // integrated servers read the immutable snapshot published by Render thread.
+        boolean dedicated = runtime.isDedicatedServer() && srv.isDedicatedServer() && srv.isSameThread();
+        long resetEpoch = vcatResetEpoch;
+        Mc264VanillaCatalog.VcatBuild built = Mc264VanillaCatalog.buildServerVcat(dedicated);
+        if (built == null || !publishServerVcat(built, resetEpoch)) {
             return;
         }
-        boolean vcatOk = runtime.publishVanillaCatalogVcat(vcat);
         byte[] mrc2 = Mc264VanillaCatalog.buildMrc2(srv, HostAbi.MC_26_4_1);
-        if (vcatOk && mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
+        if (mrc2 != null && runtime.publishVanillaRecipesMrc2(mrc2)) {
             lastRecipesManager = rm;
-            runtime.diagnostics().info("VANILLA_CATALOG_OK", "Published VCAT=" + vcat.length + " B, MRC2=" + mrc2.length + " B");
+            runtime.diagnostics().info(
+                "VANILLA_CATALOG_OK",
+                "Published VCAT=" + built.bytes().length + " B, MRC2=" + mrc2.length + " B"
+            );
         }
     }
 
@@ -13659,6 +13739,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         Mc264CollisionPolicy.onTagsUpdated();
                         ad.lastToolsServer = null;
                         ad.lastRecipesManager = null;
+                        // Keep the existing tab snapshot so Server thread does not regress VCAT
+                        // tabs to empty while prompting Render thread to refresh once post-reload.
+                        ad.clientVcatPublished = false;
                         ad.portFilterClearPending = !ad.runtime.invalidatePortFilterCache();
                     }
                     ad.lastDynamicRecipesManager = rm;
@@ -13912,6 +13995,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.lastTagsServer = null;
             ad.lastToolsServer = null;
             ad.lastRecipesManager = null;
+            if (ad.runtime.isDedicatedServer()) {
+                ad.resetVcatPublishState();
+            }
             ad.lastServerResourceManager = null;
             ad.runtime.clearVanillaTagsMtag();
             ad.runtime.clearVanillaRecipesMrc2();

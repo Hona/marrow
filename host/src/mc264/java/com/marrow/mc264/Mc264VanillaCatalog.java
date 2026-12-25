@@ -6,6 +6,7 @@ import com.marrow.hostcore.HostCoreRuntime.VcatEntry;
 import com.marrow.hostcore.Xxh64;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
@@ -65,6 +66,22 @@ final class Mc264VanillaCatalog {
     };
     private static volatile Map<Long, ItemStack> subtypeIcons;
     private static volatile boolean subtypeIconsHaveEnchants;
+
+    /**
+     * Immutable snapshot mapping each {@link Item} to its first non-search {@link CreativeModeTab}
+     * identifier string, paired with a strictly monotonic sequence number for publish ordering.
+     */
+    record TabSnapshot(long seq, Map<Item, String> tabByItem) {
+        static final TabSnapshot EMPTY = new TabSnapshot(0L, Map.of());
+    }
+
+    /** Encoded {@code VCAT} v1 payload paired with the {@link TabSnapshot} used to populate tabs. */
+    record VcatBuild(byte[] bytes, TabSnapshot snapshot) {}
+
+    private static final Object TAB_SNAPSHOT_LOCK = new Object();
+    private static long tabSnapshotSeq;
+    private static long tabSnapshotClearGen;
+    private static volatile TabSnapshot creativeTabSnapshot = TabSnapshot.EMPTY;
 
     private Mc264VanillaCatalog() {}
 
@@ -129,14 +146,50 @@ final class Mc264VanillaCatalog {
         return hit != null ? hit.copy() : ItemStack.EMPTY;
     }
 
-    /** Builds a {@code VCAT} v1 snapshot covering all registered items (excluding air) and source fluids. */
-    static byte[] buildVcat() {
-        Map<Item, String> tabByItem = new IdentityHashMap<>();
+    /**
+     * Returns the latest immutable creative-tab snapshot without touching {@link CreativeModeTab}
+     * or {@code CreativeModeTabs}. Safe to call from any thread.
+     */
+    static TabSnapshot currentCreativeTabSnapshot() {
+        return creativeTabSnapshot;
+    }
+
+    /**
+     * Clears the published creative-tab snapshot and advances the sequence number so any
+     * in-flight capture started before this clear cannot resurrect stale tab entries.
+     */
+    static TabSnapshot clearCreativeTabSnapshot() {
+        synchronized (TAB_SNAPSHOT_LOCK) {
+            tabSnapshotClearGen++;
+            TabSnapshot cleared = new TabSnapshot(++tabSnapshotSeq, Map.of());
+            creativeTabSnapshot = cleared;
+            return cleared;
+        }
+    }
+
+    /**
+     * Captures and publishes an immutable {@link TabSnapshot} from live
+     * {@link CreativeModeTab#getDisplayItems()} sets.
+     *
+     * <p>Caller MUST be on the thread that owns {@code CreativeModeTabs} (the {@code Render thread}
+     * on a client or integrated server, or the {@code Server thread} on a dedicated server):
+     * vanilla stores {@code displayItems} in a non-volatile, unsynchronized fastutil
+     * {@code ObjectLinkedOpenCustomHashSet} that {@code buildContents} replaces and
+     * {@link Mc264Adapter#onBuildCreativeTabContents} mutates in place.
+     */
+    static TabSnapshot captureCreativeTabSnapshot() {
+        final long startGen;
+        final long startSeq;
+        synchronized (TAB_SNAPSHOT_LOCK) {
+            startGen = tabSnapshotClearGen;
+            startSeq = tabSnapshotSeq;
+        }
+        IdentityHashMap<Item, String> tabByItem = new IdentityHashMap<>();
         BuiltInRegistries.CREATIVE_MODE_TAB.listElements().forEach(ref -> {
             if (!ref.isBound()) return;
             CreativeModeTab tab = ref.value();
             Identifier tid = ref.key().identifier();
-            if (tid == null || "search".equals(tid.getPath())) return;
+            if (tab == null || tid == null || "search".equals(tid.getPath())) return;
             Collection<ItemStack> shown = tab.getDisplayItems();
             if (shown == null || shown.isEmpty()) return;
             String tabStr = tid.toString();
@@ -146,7 +199,67 @@ final class Mc264VanillaCatalog {
                 }
             }
         });
+        Map<Item, String> immutable = tabByItem.isEmpty()
+            ? Map.of()
+            : Collections.unmodifiableMap(tabByItem);
+        synchronized (TAB_SNAPSHOT_LOCK) {
+            if (tabSnapshotClearGen != startGen) {
+                return new TabSnapshot(startSeq, immutable);
+            }
+            TabSnapshot snap = new TabSnapshot(++tabSnapshotSeq, immutable);
+            creativeTabSnapshot = snap;
+            return snap;
+        }
+    }
 
+    /**
+     * Captures live creative-tab membership on the {@code CreativeModeTabs}-owning thread and
+     * encodes a {@code VCAT} v1 snapshot paired with the captured {@link TabSnapshot}.
+     */
+    static VcatBuild buildVcatWithSnapshot() {
+        TabSnapshot snap = captureCreativeTabSnapshot();
+        byte[] bytes = buildVcat(snap.tabByItem());
+        return bytes != null ? new VcatBuild(bytes, snap) : null;
+    }
+
+    /**
+     * Builds a {@code VCAT} v1 snapshot from the latest immutable {@link TabSnapshot} without
+     * reading {@link CreativeModeTab#getDisplayItems()} or touching {@code CreativeModeTabs}.
+     * Safe to call from the integrated {@code Server thread} while {@code Render thread} rebuilds
+     * creative tabs.
+     */
+    static VcatBuild buildVcatFromSnapshot() {
+        TabSnapshot snap = creativeTabSnapshot;
+        byte[] bytes = buildVcat(snap.tabByItem());
+        return bytes != null ? new VcatBuild(bytes, snap) : null;
+    }
+
+    /**
+     * Builds a {@code VCAT} v1 snapshot for a {@code MinecraftServer} tick. Only a dedicated
+     * server running on its own {@code Server thread} may scan live {@link CreativeModeTab}
+     * display sets; an integrated server reads the immutable snapshot published by
+     * {@code Render thread}.
+     */
+    static VcatBuild buildServerVcat(boolean dedicatedServer) {
+        return dedicatedServer ? buildVcatWithSnapshot() : buildVcatFromSnapshot();
+    }
+
+    /**
+     * Builds a {@code VCAT} v1 snapshot covering all registered items (excluding air) and source
+     * fluids. Caller MUST be on the {@code CreativeModeTabs}-owning thread.
+     */
+    static byte[] buildVcat() {
+        VcatBuild built = buildVcatWithSnapshot();
+        return built != null ? built.bytes() : null;
+    }
+
+    /**
+     * Encodes a {@code VCAT} v1 snapshot covering all registered items (excluding air) and source
+     * fluids using only the supplied {@code tabByItem} mapping (never reads live
+     * {@link CreativeModeTab} collections).
+     */
+    static byte[] buildVcat(Map<Item, String> tabByItem) {
+        Map<Item, String> tabs = tabByItem != null ? tabByItem : Map.of();
         List<VcatEntry> entries = new ArrayList<>(BuiltInRegistries.ITEM.size() + 16);
         for (Item item : BuiltInRegistries.ITEM) {
             if (item == null || item == Items.AIR) continue;
@@ -167,7 +280,7 @@ final class Mc264VanillaCatalog {
                 }
                 name = "";
             }
-            String tab = tabByItem.getOrDefault(item, "");
+            String tab = tabs.getOrDefault(item, "");
             entries.add(new VcatEntry(
                 HostCoreRuntime.VCAT_KIND_ITEM,
                 maxStack,
