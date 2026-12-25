@@ -9280,6 +9280,85 @@ test "f1_clot_slots_merge_mrc2_signed_compact_mixed_and_single_slot" {
         let .Some(xinfo) = rt_mrc2_parse_signed(xmbuf.view_of()) else { assert false; return }
         assert xinfo.recipes_cnt == 2u64 && xinfo.patterns_cnt == 2u64 && xinfo.out_csr_keys == 2u64
 
+        // Mixed signed + compact preserves every alternative atom of a multi-atom compact slot (#502).
+        let alt_stone: u64 = 0x101u64
+        let alt_dirt: u64 = 0x102u64
+        let alt_stick: u64 = 0x103u64
+        let alt_torch: u64 = 0x201u64
+        let alt_poff: u64 = RT_MRC2_COMPACT_HDR
+            + RT_MRC2_DP_REC_STRIDE
+            + 2u64 * RT_MRC2_DP_SLOT_STRIDE
+            + 3u64 * RT_MRC2_DP_ATOM_STRIDE
+            + RT_MRC2_DP_OUT_STRIDE
+            + (8u64 + 8u64 + 4u64)
+            + (24u64 + 16u64 + 12u64)
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(alt_poff)
+        ab.push_u32_le(RT_MRC2_MAGIC)
+        ab.push_u32_le(RT_MRC2_VERSION)
+        ab.push_u32_le(1u32)
+        ab.push_u32_le(2u32)
+        ab.push_u32_le(3u32)
+        ab.push_u32_le(1u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(1u32)
+        ab.push_u32_le(1u32)
+        ab.push_u32_le(3u32)
+        ab.push_u32_le(3u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(260401u32)
+        ab.push_u32_le(RT_MRC2_COMPACT_HDR.to_u32())
+        ab.push_u32_le(alt_poff.to_u32())
+        ab.push_u64_le(77u64)
+        ab.push_u64_le(std.hash.xxh64("minecraft:crafting_shapeless", 0u64))
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(RT_MRC2_NO_PATTERN)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_u32_le(0u32)
+        ab.push_byte(1u8)
+        ab.push_byte(2u8)
+        ab.push_byte(1u8)
+        ab.push_byte(0u8)
+        ab.push_u32_le(0u32)
+        // Slot 0: [stone, dirt] (slot_idx 0); Slot 1: [stick] (slot_idx 1).
+        ab.push_u32_le(0u32); ab.push_u16_le(2u16); ab.push_byte(0u8); ab.push_byte(0u8)
+        ab.push_u32_le(2u32); ab.push_u16_le(1u16); ab.push_byte(1u8); ab.push_byte(0u8)
+        ab.push_u64_le(alt_stone); ab.push_byte(0u8); ab.push_byte(0u8); ab.push_u16_le(0u16); ab.push_u32_le(1u32)
+        ab.push_u64_le(alt_dirt); ab.push_byte(0u8); ab.push_byte(0u8); ab.push_u16_le(0u16); ab.push_u32_le(1u32)
+        ab.push_u64_le(alt_stick); ab.push_byte(0u8); ab.push_byte(0u8); ab.push_u16_le(0u16); ab.push_u32_le(1u32)
+        ab.push_u64_le(alt_torch); ab.push_u32_le(1u32); ab.push_u16_le(65535u16); ab.push_byte(0u8); ab.push_byte(0u8)
+        ab.push_u64_le(alt_torch); ab.push_u32_le(0u32); ab.push_u32_le(1u32); ab.push_u32_le(0u32)
+        ab.push_u64_le(alt_stone); ab.push_u64_le(alt_dirt); ab.push_u64_le(alt_stick)
+        ab.push_u32_le(0u32); ab.push_u32_le(1u32); ab.push_u32_le(2u32); ab.push_u32_le(3u32)
+        ab.push_u32_le(0u32); ab.push_u32_le(0u32); ab.push_u32_le(0u32)
+        let c_alt: Vec<u8> = lt_make_single_section_clot(pack.SECT_RECIPE_GRAPH, 1u32, ab.view_of())
+        let p_alt: u64 = test_alloc_copy(c_alt.view_of())
+        x_addrs[1u64] = p_alt
+        x_lens[1u64] = c_alt.len()
+        let amlen: i64 = clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut probe)
+        assert amlen > 0i64
+        let ambuf: Vec<u8> = Vec.filled<u8>(amlen.to_u64(), 0u8)
+        assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut ambuf.view_of_mut()) == amlen
+        let amv: [u8] = ambuf.view_of()
+        let .Some(ainfo) = rt_mrc2_parse_signed(amv) else { assert false; return }
+        assert ainfo.recipes_cnt == 2u64 && ainfo.ings_cnt == 4u64
+        let ar1: u64 = ainfo.recipes_off + RT_MRC2_REC_STRIDE
+        let ar1_io: u64 = std.bytes.load_u32_le(amv, ar1 + 32u64).to_u64()
+        let ar1_il: u16 = std.bytes.load_u16_le(amv, ar1 + 36u64)
+        assert ar1_il == 3u16
+        let ai0: u64 = ainfo.ings_off + ar1_io * RT_MRC2_ING_STRIDE
+        let ai1: u64 = ai0 + RT_MRC2_ING_STRIDE
+        let ai2: u64 = ai1 + RT_MRC2_ING_STRIDE
+        assert std.bytes.load_u64_le(amv, ai0) == alt_stone && amv[ai0 + 17u64] == 0u8
+        assert std.bytes.load_u64_le(amv, ai1) == alt_dirt && amv[ai1 + 17u64] == 0u8
+        assert std.bytes.load_u64_le(amv, ai2) == alt_stick && amv[ai2 + 17u64] == 1u8
+        x_addrs[1u64] = pa
+        x_lens[1u64] = ca.len()
+
         // Stale non-zero mmap generation fails closed with CLOT_COPY_STALE (-2).
         x_gens[1u64] = 999_999u64
         assert clot_slots_copy_section(x_addrs, x_lens, x_gens, pack.SECT_RECIPE_GRAPH, mut probe) == CLOT_COPY_STALE

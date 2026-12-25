@@ -7396,30 +7396,9 @@ priv fn rt_mrc2_merge_signed(
                 continue
             }
             if info.rn > RT_MRC2_U32_MAX - total_r
-                || info.sln > RT_MRC2_U32_MAX - total_i
                 || info.on > RT_MRC2_U32_MAX - total_o
             {
                 return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-            }
-            let si: u64 = 0u64
-            while si < info.sln {
-                let soff: u64 = info.slots_off + si * RT_MRC2_DP_SLOT_STRIDE
-                let ao: u64 = std.bytes.load_u32_le(raw, soff).to_u64()
-                let slot_idx: u8 = raw[soff + 6u64]
-                let aoff: u64 = info.atoms_off + ao * RT_MRC2_DP_ATOM_STRIDE
-                let akind: u8 = raw[aoff + 8u64]
-                let aflags: u8 = raw[aoff + 9u64]
-                let iflags: u8 = (if akind == 1u8 { 1u8 } else { 0u8 })
-                    | (if (aflags & 2u8) != 0u8 { 2u8 } else { 0u8 })
-                    | (if (aflags & 1u8) != 0u8 { 4u8 } else { 0u8 })
-                ing_buf.push_u64_le(std.bytes.load_u64_le(raw, aoff))
-                ing_buf.push_u64_le(std.bytes.load_u32_le(raw, aoff + 12u64).to_u64())
-                ing_buf.push_byte(iflags)
-                ing_buf.push_byte(slot_idx)
-                ing_buf.push_u16_le(0u16)
-                ing_buf.push_u32_le(0u32)
-                ing_buf.push_u64_le(0u64)
-                si += 1u64
             }
             let oi: u64 = 0u64
             while oi < info.on {
@@ -7489,6 +7468,75 @@ priv fn rt_mrc2_merge_signed(
                         total_p += 1u64
                     }
                 }
+                // Emit every alternative atom of each compact slot with a unique slot_idx in 0..=254
+                // so mixed signed + compact merges preserve OR-slot alternatives instead of dropping them.
+                let il_u: u64 = il.to_u64()
+                let used_slots: [u64; 4] = [0u64; 4]
+                let slot_map: [u8; 256] = [0xFFu8; 256]
+                let lsi: u64 = 0u64
+                while lsi < il_u {
+                    let soff: u64 = info.slots_off + (io + lsi) * RT_MRC2_DP_SLOT_STRIDE
+                    let raw_slot: u8 = raw[soff + 6u64]
+                    if raw_slot != 0xFFu8 {
+                        let su: u64 = raw_slot.to_u64()
+                        let w: u64 = su >> 6u64
+                        let bit: u64 = 1u64 << (su & 63u64)
+                        if (used_slots[w] & bit) == 0u64 {
+                            used_slots[w] = used_slots[w] | bit
+                            slot_map[lsi] = raw_slot
+                        }
+                    }
+                    lsi += 1u64
+                }
+                let rec_in_off: u64 = total_i
+                let rec_in_len: u64 = 0u64
+                let next_free: u64 = 0u64
+                lsi = 0u64
+                while lsi < il_u {
+                    let soff: u64 = info.slots_off + (io + lsi) * RT_MRC2_DP_SLOT_STRIDE
+                    let ao: u64 = std.bytes.load_u32_le(raw, soff).to_u64()
+                    let al: u64 = std.bytes.load_u16_le(raw, soff + 4u64).to_u64()
+                    let mapped: u8 = slot_map[lsi]
+                    let slot_idx: u8 = if mapped != 0xFFu8 {
+                        mapped
+                    } else {
+                        while (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+                            next_free += 1u64
+                        }
+                        let w: u64 = next_free >> 6u64
+                        used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
+                        let chosen: u8 = next_free.to_u8()
+                        next_free += 1u64
+                        chosen
+                    }
+                    if al > 65535u64 - rec_in_len
+                        || al > RT_MRC2_U32_MAX - total_i
+                        || ing_buf.len() > MAX_CONTENT_SECTION_BYTES
+                        || al > (MAX_CONTENT_SECTION_BYTES - ing_buf.len()) / RT_MRC2_ING_STRIDE
+                    {
+                        return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
+                    }
+                    let ai: u64 = 0u64
+                    while ai < al {
+                        let aoff: u64 = info.atoms_off + (ao + ai) * RT_MRC2_DP_ATOM_STRIDE
+                        let akind: u8 = raw[aoff + 8u64]
+                        let aflags: u8 = raw[aoff + 9u64]
+                        let iflags: u8 = (if akind == 1u8 { 1u8 } else { 0u8 })
+                            | (if (aflags & 2u8) != 0u8 { 2u8 } else { 0u8 })
+                            | (if (aflags & 1u8) != 0u8 { 4u8 } else { 0u8 })
+                        ing_buf.push_u64_le(std.bytes.load_u64_le(raw, aoff))
+                        ing_buf.push_u64_le(std.bytes.load_u32_le(raw, aoff + 12u64).to_u64())
+                        ing_buf.push_byte(iflags)
+                        ing_buf.push_byte(slot_idx)
+                        ing_buf.push_u16_le(0u16)
+                        ing_buf.push_u32_le(0u32)
+                        ing_buf.push_u64_le(0u64)
+                        ai += 1u64
+                    }
+                    rec_in_len += al
+                    total_i += al
+                    lsi += 1u64
+                }
                 let rid: u32 = (base_r + ri).to_u32()
                 rec_buf.push_u32_le(rid)
                 rec_buf.push_u32_le(rt_mrc2_default_machine(rtype))
@@ -7498,8 +7546,8 @@ priv fn rt_mrc2_merge_signed(
                 rec_buf.push_byte(rflags)
                 rec_buf.push_u64_le(std.bytes.load_u32_le(raw, off + 32u64).to_u64())
                 rec_buf.push_u64_le(std.bytes.load_u64_le(raw, off + 8u64))
-                rec_buf.push_u32_le(if il > 0u16 { (base_i + io).to_u32() } else { 0u32 })
-                rec_buf.push_u16_le(il)
+                rec_buf.push_u32_le(if rec_in_len > 0u64 { rec_in_off.to_u32() } else { 0u32 })
+                rec_buf.push_u16_le(rec_in_len.to_u16())
                 rec_buf.push_u16_le(ol)
                 rec_buf.push_u32_le(if ol > 0u16 { (base_o + oo).to_u32() } else { 0u32 })
                 rec_buf.push_u32_le(pat_idx)
@@ -7512,7 +7560,6 @@ priv fn rt_mrc2_merge_signed(
                 ri += 1u64
             }
             total_r += info.rn
-            total_i += info.sln
             total_o += info.on
             let ki: u64 = 0u64
             while ki < info.okn {

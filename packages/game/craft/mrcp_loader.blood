@@ -320,14 +320,24 @@ pub struct MrcpIngredient {
     pub remaining_item: u64
 }
 
-/// Converts `ing` into a core `craft.Ingredient`.
+/// Converts `ing` into a core `craft.Ingredient`, preserving `slot_idx`
+/// (`MRCP_SLOT_ANY` maps to `INGREDIENT_SLOT_AUTO`).
 pub fn MrcpIngredient.to_ingredient(ing: MrcpIngredient) -> Ingredient {
     Ingredient {
         key_or_tag: ing.key_or_tag
         is_tag: ing.is_tag
         match_meta: ing.match_meta
         reusable: ing.reusable
+        slot: if ing.slot_idx == MRCP_SLOT_ANY { INGREDIENT_SLOT_AUTO } else { ing.slot_idx.to_u16() }
         count: ing.count
+    }
+}
+
+priv fn ingredient_slot_to_mrcp(slot: u16) -> u8 {
+    if slot < MRCP_SLOT_ANY.to_u16() {
+        slot.to_u8()
+    } else {
+        MRCP_SLOT_ANY
     }
 }
 
@@ -1329,20 +1339,52 @@ pub fn MrcpView.recipe_at(view: MrcpView, raw: [u8], index: u32) -> Option<MrcpR
     })
 }
 
-/// Decodes ingredient record `index` directly from `raw`, or `.None` if out of bounds. Zero heap allocation.
-pub fn MrcpView.ingredient_at(view: MrcpView, raw: [u8], index: u32) -> Option<MrcpIngredient> {
+/// Returns the number of alternative atoms stored in ingredient record `index`, or `0` if out of bounds.
+///
+/// For compact `MRC2` blobs this is the slot's `atom_len` (`>= 1`). For signed `MRCP` blobs each
+/// record holds `1` entry (alternatives share `slot_idx` across records of the same recipe).
+/// Zero heap allocation.
+pub fn MrcpView.ingredient_alt_count(view: MrcpView, raw: [u8], index: u32) -> u16 {
+    if index >= view.ings_cnt || raw.len() != view.total {
+        return 0u16
+    }
+    if view.is_dp_compact {
+        let soff: u64 = view.ings_off.to_u64() + index.to_u64() * DP_MRCP_SLOT_STRIDE
+        let atom_off: u64 = std.bytes.load_u32_le(raw, soff).to_u64()
+        let atom_len: u16 = std.bytes.load_u16_le(raw, soff + 4u64)
+        let atoms_cnt: u64 = view.atoms_cnt.to_u64()
+        if atom_len == 0u16 || atom_off > atoms_cnt || atom_len.to_u64() > atoms_cnt - atom_off {
+            return 0u16
+        }
+        return atom_len
+    }
+    1u16
+}
+
+/// Decodes alternative `alt_index` of ingredient record `index` directly from `raw`, or `.None`
+/// if out of bounds. Zero heap allocation.
+///
+/// For signed `MRCP` blobs only `alt_index == 0` is valid. For compact `MRC2` blobs `alt_index`
+/// indexes `0 .. MrcpView.ingredient_alt_count(view, raw, index)`.
+pub fn MrcpView.ingredient_alt_at(
+    view: MrcpView,
+    raw: [u8],
+    index: u32,
+    alt_index: u16,
+) -> Option<MrcpIngredient> {
     if index >= view.ings_cnt || raw.len() != view.total {
         return .None
     }
     if view.is_dp_compact {
         let soff: u64 = view.ings_off.to_u64() + index.to_u64() * DP_MRCP_SLOT_STRIDE
-        let atom_off: u32 = std.bytes.load_u32_le(raw, soff)
+        let atom_off: u64 = std.bytes.load_u32_le(raw, soff).to_u64()
         let atom_len: u16 = std.bytes.load_u16_le(raw, soff + 4u64)
         let slot_idx: u8 = raw[soff + 6u64]
-        if atom_len == 0u16 || atom_off >= view.atoms_cnt {
+        let atoms_cnt: u64 = view.atoms_cnt.to_u64()
+        if alt_index >= atom_len || atom_off > atoms_cnt || atom_len.to_u64() > atoms_cnt - atom_off {
             return .None
         }
-        let aoff: u64 = view.atoms_off.to_u64() + atom_off.to_u64() * DP_MRCP_ATOM_STRIDE
+        let aoff: u64 = view.atoms_off.to_u64() + (atom_off + alt_index.to_u64()) * DP_MRCP_ATOM_STRIDE
         let akind: u8 = raw[aoff + 8u64]
         let aflags: u8 = raw[aoff + 9u64]
         return .Some(MrcpIngredient {
@@ -1355,6 +1397,9 @@ pub fn MrcpView.ingredient_at(view: MrcpView, raw: [u8], index: u32) -> Option<M
             remaining_item: 0u64
         })
     }
+    if alt_index != 0u16 {
+        return .None
+    }
     let off: u64 = view.ings_off.to_u64() + index.to_u64() * MRCP_INGREDIENT_STRIDE
     let iflags: u8 = raw[off + 16u64]
     .Some(MrcpIngredient {
@@ -1366,6 +1411,15 @@ pub fn MrcpView.ingredient_at(view: MrcpView, raw: [u8], index: u32) -> Option<M
         slot_idx: raw[off + 17u64]
         remaining_item: std.bytes.load_u64_le(raw, off + 24u64)
     })
+}
+
+/// Decodes ingredient record `index` directly from `raw`, or `.None` if out of bounds. Zero heap allocation.
+///
+/// For compact `MRC2` slots with multiple alternatives, returns only the first atom (`alt_index == 0`);
+/// use `MrcpView.ingredient_alt_count` and `MrcpView.ingredient_alt_at` (or `MrcpView.load_into`)
+/// to read every alternative.
+pub fn MrcpView.ingredient_at(view: MrcpView, raw: [u8], index: u32) -> Option<MrcpIngredient> {
+    MrcpView.ingredient_alt_at(view, raw, index, 0u16)
 }
 
 /// Decodes output record `index` directly from `raw`, or `.None` if out of bounds. Zero heap allocation.
@@ -1644,15 +1698,77 @@ priv fn mrcp_load_into_with_limit(
             return .Err(MrcpError.InvalidRecord)
         }
         tmp_ins.clear()
-        let ii: u32 = 0u32
         let in_len: u32 = rec.in_len.to_u32()
-        while ii < in_len {
-            let .Some(ing) = MrcpView.ingredient_at(verified, raw, rec.in_off + ii) else {
-                mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
-                return .Err(MrcpError.InvalidRecord)
+        if verified.is_dp_compact {
+            // Compact MRC2 stores in_len in a u8 (0..=255), so every logical slot fits a unique
+            // slot ID in 0..=254. Preserve distinct explicit slot_idx values verbatim, and assign
+            // a free ID when slot_idx is MRCP_SLOT_ANY or duplicated across separate slot records.
+            let used_slots: [u64; 4] = [0u64; 4]
+            let slot_map: [u8; 256] = [MRCP_SLOT_ANY; 256]
+            let si: u32 = 0u32
+            while si < in_len {
+                let soff: u64 = verified.ings_off.to_u64() + (rec.in_off + si).to_u64() * DP_MRCP_SLOT_STRIDE
+                let raw_slot: u8 = raw[soff + 6u64]
+                if raw_slot != MRCP_SLOT_ANY {
+                    let su: u64 = raw_slot.to_u64()
+                    let w: u64 = su >> 6u64
+                    let bit: u64 = 1u64 << (su & 63u64)
+                    if (used_slots[w] & bit) == 0u64 {
+                        used_slots[w] = used_slots[w] | bit
+                        slot_map[si.to_u64()] = raw_slot
+                    }
+                }
+                si += 1u32
             }
-            tmp_ins.push(MrcpIngredient.to_ingredient(ing))
-            ii += 1u32
+            let next_free: u64 = 0u64
+            let ii: u32 = 0u32
+            while ii < in_len {
+                let mapped: u8 = slot_map[ii.to_u64()]
+                let slot_id: u16 = if mapped != MRCP_SLOT_ANY {
+                    mapped.to_u16()
+                } else {
+                    while (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+                        next_free += 1u64
+                    }
+                    let w: u64 = next_free >> 6u64
+                    used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
+                    let chosen: u16 = next_free.to_u16()
+                    next_free += 1u64
+                    chosen
+                }
+                let alt_cnt: u16 = MrcpView.ingredient_alt_count(verified, raw, rec.in_off + ii)
+                if alt_cnt == 0u16 {
+                    mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+                    return .Err(MrcpError.InvalidRecord)
+                }
+                if alt_cnt.to_u64() > RECIPE_MAX_ENTRIES - tmp_ins.len() {
+                    mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+                    return .Err(MrcpError.TableOutOfBounds)
+                }
+                let ai: u32 = 0u32
+                let alt_end: u32 = alt_cnt.to_u32()
+                while ai < alt_end {
+                    let .Some(ing) = MrcpView.ingredient_alt_at(verified, raw, rec.in_off + ii, ai.to_u16()) else {
+                        mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+                        return .Err(MrcpError.InvalidRecord)
+                    }
+                    let conv: Ingredient = MrcpIngredient.to_ingredient(ing)
+                    conv.slot = slot_id
+                    tmp_ins.push(conv)
+                    ai += 1u32
+                }
+                ii += 1u32
+            }
+        } else {
+            let ii: u32 = 0u32
+            while ii < in_len {
+                let .Some(ing) = MrcpView.ingredient_at(verified, raw, rec.in_off + ii) else {
+                    mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+                    return .Err(MrcpError.InvalidRecord)
+                }
+                tmp_ins.push(MrcpIngredient.to_ingredient(ing))
+                ii += 1u32
+            }
         }
         tmp_outs.clear()
         let oi: u32 = 0u32
@@ -1710,8 +1826,10 @@ priv fn mrcp_load_into_with_limit(
 /// Appends every recipe in `view` directly into `idx`, calls `RecipeIndex.build`, and
 /// returns the number of recipes loaded.
 ///
-/// Returns `.Err(MrcpError.TableOutOfBounds)` without keeping partially appended recipes
-/// if inserting a recipe would overflow `RecipeIndex`'s `u32` pool limits.
+/// For compact `MRC2` blobs, every alternative atom of each input slot is emitted as an
+/// `Ingredient` sharing that slot's `slot` index. Returns `.Err(MrcpError.TableOutOfBounds)`
+/// without keeping partially appended recipes if a recipe exceeds `RECIPE_MAX_ENTRIES` (`65535`)
+/// expanded entries or would overflow `RecipeIndex`'s `u32` pool limits.
 pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Result<u32, MrcpError> {
     mrcp_load_into_with_limit(view, raw, mut idx, RECIPE_U32_MAX)
 }
@@ -1812,7 +1930,8 @@ pub fn MrcpBuilder.from_recipe_index(idx: RecipeIndex) -> MrcpBuilder {
         let i_hi: u64 = i_lo + r.in_len.to_u64()
         let ii: u64 = i_lo
         while ii < i_hi {
-            tmp_ins.push(MrcpIngredient.from_ingredient(all_ins[ii], MRCP_SLOT_ANY, 0u64))
+            let ing: Ingredient = all_ins[ii]
+            tmp_ins.push(MrcpIngredient.from_ingredient(ing, ingredient_slot_to_mrcp(ing.slot), 0u64))
             ii += 1u64
         }
         tmp_outs.clear()
@@ -1926,8 +2045,9 @@ pub fn MrcpBuilder.add_recipe_raw(
     r_idx
 }
 
-/// Appends a recipe using core `Ingredient` entries (defaulting `slot_idx` to `MRCP_SLOT_ANY`
-/// and `remaining_item` to `0`), returning its dense recipe index.
+/// Appends a recipe using core `Ingredient` entries (preserving `slot` values in `0..=254`,
+/// mapping `INGREDIENT_SLOT_AUTO` and slots `>= 255` to `MRCP_SLOT_ANY`, and setting
+/// `remaining_item` to `0`), returning its dense recipe index.
 pub fn MrcpBuilder.add_recipe(
     mut b: MrcpBuilder,
     id: u32,
@@ -1945,7 +2065,8 @@ pub fn MrcpBuilder.add_recipe(
     let wrapped: Vec<MrcpIngredient> = Vec.with_capacity<MrcpIngredient>(ins.len())
     let i: u64 = 0u64
     while i < ins.len() {
-        wrapped.push(MrcpIngredient.from_ingredient(ins[i], MRCP_SLOT_ANY, 0u64))
+        let ing: Ingredient = ins[i]
+        wrapped.push(MrcpIngredient.from_ingredient(ing, ingredient_slot_to_mrcp(ing.slot), 0u64))
         i += 1u64
     }
     MrcpBuilder.add_recipe_raw(
