@@ -1679,3 +1679,18 @@ test "prerelease roots pick the newest prerelease and still prefer a stable rele
         mk_v2("mymod", "0.1.0", ["26.4.1"], 0u64, 0u64, []),
     ]) == "mymod 0.1.0"
 }
+
+test "a beta build of marrow accepts mods whose sdk range covers it" {
+    let caret: ModManifest = parse_manifest("Mod { id: \"a\" version: \"0.1.0\" sdk: \"^0.3.1\" mc: [\"26.4.1\"] }")?
+    assert check_sdk_compat([clone_manifest(caret)], "0.3.7-beta.1").is_ok()
+    assert check_sdk_compat([clone_manifest(caret)], "0.4.0-beta.1").is_err()
+    let bounded: ModManifest = parse_manifest("Mod { id: \"b\" version: \"0.1.0\" sdk: \">=0.3.1, <0.4.0\" mc: [\"26.4.1\"] }")?
+    assert check_sdk_compat([clone_manifest(bounded)], "0.3.7-beta.1").is_ok()
+    assert check_sdk_compat([clone_manifest(bounded)], "0.4.0-beta.1").is_err()
+    let newer_beta: ModManifest = parse_manifest("Mod { id: \"c\" version: \"0.1.0\" sdk: \"^0.3.7-beta.2\" mc: [\"26.4.1\"] }")?
+    assert check_sdk_compat([clone_manifest(newer_beta)], "0.3.7-beta.1").is_err()
+    assert check_sdk_compat([clone_manifest(newer_beta)], "0.3.7-beta.2").is_ok()
+    assert check_sdk_compat([clone_manifest(newer_beta)], "0.3.8-beta.1").is_ok()
+    let newer_stable: ModManifest = parse_manifest("Mod { id: \"d\" version: \"0.1.0\" sdk: \"^0.3.7\" mc: [\"26.4.1\"] }")?
+    assert check_sdk_compat([clone_manifest(newer_stable)], "0.3.7-beta.1").is_err()
+}
