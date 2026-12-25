@@ -13591,8 +13591,15 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
             .None => 0i64,
             .Some((src, dlen)) => rt_query_write_clot_span(core_sl79[0u64], src, dlen, out_ptr, out_len),
         }
-    } else if kind == wire.QUERY_COLUMN_HEIGHT || kind == wire.QUERY_CMD_TREE {
+    } else if kind == wire.QUERY_COLUMN_HEIGHT {
         QUERY_STATUS_UNAVAILABLE
+    } else if kind == wire.QUERY_CMD_TREE {
+        let mcmd: Vec<u8> = rt_build_merged_mcmd_bytes(core_sl79[0u64])
+        if mcmd.is_empty() {
+            QUERY_STATUS_UNAVAILABLE
+        } else {
+            write_query_bytes(mcmd.view_of(), out_ptr, out_len)
+        }
     } else if kind == wire.QUERY_ABI_SCHEMA_HASH {
         let buf: [u8; 8] = [0u8; 8]
         std.bytes.store_u64_le_slice(mut buf, 0u64, wire.ABI_SCHEMA_HASH)

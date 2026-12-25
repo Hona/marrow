@@ -50,6 +50,7 @@ public final class Mc264Hooks {
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
     public static final String PACK_SYNC_CLIENT = "com/marrow/mc264/Mc264PackSyncClient";
     public static final String CLIENT_COMMANDS = "com/marrow/mc264/Mc264ClientCommands";
+    public static final String BRIGADIER = "com/marrow/mc264/Mc264Brigadier";
     public static final String IFACE_REGISTRY_RESET = "com/marrow/bridge/MarrowRegistryReset";
     public static final String IFACE_ID_MAPPER_RESET = "com/marrow/bridge/MarrowIdMapperReset";
     public static final String IFACE_LIST_RESET = "com/marrow/bridge/MarrowListReset";
@@ -483,7 +484,13 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/commands/CommandSourceStack;Lnet/minecraft/commands/ParseBox$Result;Ljava/lang/String;)V",
                 ADAPTER, "onCommand",
                 "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)Z",
-                Arg.aload(0), Arg.aload(2))
+                Arg.aload(0), Arg.aload(2)),
+            Hook.tail(
+                "registerVanillaCommands",
+                "(Lcom/mojang/brigadier/CommandDispatcher;Lnet/minecraft/commands/Commands$CommandSelection;Lnet/minecraft/commands/CommandBuildContext;)V",
+                BRIGADIER, "onRegisterServerCommands",
+                "(Lcom/mojang/brigadier/CommandDispatcher;)V",
+                Arg.aload(0))
         )),
         Map.entry(CLS_LIVING_ENTITY, List.of(
             Hook.redirectInvoke(

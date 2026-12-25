@@ -498,6 +498,52 @@ priv fn rt_apply_mod_updates_region(val: str) -> bool needs { sys.SysC, RtC } {
     rt_apply_mup1_bytes(mut b_sl[0u64].screen_meta, buf.view_of())
 }
 
+/// Reads and merges `MCMD` v1 declarative Brigadier command trees across all mounted `.clot` slots.
+pub fn rt_build_merged_mcmd_bytes(core: RuntimeCore) -> Vec<u8> needs { sys.SysC } {
+    let merged: manifest.McmdTable = manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
+    let cs: u32 = 0u32
+    while cs < MAX_MMAP_SLOTS {
+        let cidx: u64 = cs.to_u64()
+        let addr: u64 = core.clot_addrs[cidx]
+        let clen: u64 = core.clot_lens[cidx]
+        let gen: u64 = core.clot_gens[cidx]
+        if addr != 0u64 && clen >= CLOT_HEADER_AND_DIR {
+            let raw_opt: Option<Vec<u8>> = if gen != 0u64 {
+                let probe: [u8; 0] = []
+                let sz: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCMD, mut probe)
+                if sz >= 12i64 && sz.to_u64() <= manifest.MCMD_MAX_BYTES {
+                    let buf: Vec<u8> = Vec.filled<u8>(sz.to_u64(), 0u8)
+                    let got: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCMD, mut buf.view_of_mut())
+                    if got == sz { .Some(move buf) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                match clot_locate_bin_subtable(addr, clen, wire.FOURCC_MCMD) {
+                    .Some((src, dlen)) => if dlen >= 12u64 && dlen <= manifest.MCMD_MAX_BYTES {
+                        let buf: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+                        sys.SysC.msys_mem_copy(src, mut buf.view_of_mut())
+                        .Some(move buf)
+                    } else {
+                        .None
+                    },
+                    .None => .None,
+                }
+            }
+            if raw_opt is .Some(raw) {
+                if manifest.decode_mcmd_v1(raw.view_of()) is .Ok(tbl) {
+                    manifest.merge_mcmd_into(mut merged, tbl)
+                }
+            }
+        }
+        cs += 1u32
+    }
+    if merged.commands.is_empty() {
+        return Vec.new<u8>()
+    }
+    manifest.encode_mcmd_v1(merged.commands.view_of())
+}
+
 /// Reads and merges `MCAT` v1 subtables across all mounted `.clot` slots into `b.screen_meta.mcat`.
 pub fn rt_sync_clot_mcat(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC } {
     let merged: manifest.McatTable = manifest.McatTable {

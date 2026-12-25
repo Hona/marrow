@@ -16195,6 +16195,60 @@ public final class HostCoreRuntime {
         return modUpdatesRegion.publish(mup1Bytes, ScreenMetaCodec.MUP1_HEADER_BYTES, ScreenMetaCodec.MUP1_MAX_BYTES);
     }
 
+    /**
+     * Returns the merged declarative {@code MCMD} v1 Brigadier command definitions across all
+     * mounted {@code .clot} images (preferring native {@link HostAbi#QUERY_CMD_TREE} when bound
+     * and initialized, and falling back to {@link ClotReader#readBinSubtable} for pre-init
+     * {@code Commands.registerVanillaCommands} calls).
+     */
+    public List<CommandTreeCodec.CommandDef> commandDefs() {
+        if (shutdownDone) {
+            return List.of();
+        }
+        if (initialized && backend.isBound()) {
+            byte[] raw = queryBytes(HostAbi.QUERY_CMD_TREE, 0L);
+            if (raw != null && raw.length >= 12) {
+                try {
+                    return CommandTreeCodec.decode(raw);
+                } catch (IllegalArgumentException e) {
+                    diagRing.warn("MCMD_PARSE_FAIL", "Rejected malformed QUERY_CMD_TREE MCMD: " + e.getMessage());
+                    return List.of();
+                }
+            }
+        }
+        List<Path> paths = new ArrayList<>();
+        synchronized (this) {
+            for (Path p : mountedClots) {
+                if (p != null) paths.add(p);
+            }
+            if (paths.isEmpty()) {
+                for (Path p : discoveredClots) {
+                    if (p != null) paths.add(p);
+                }
+            }
+        }
+        if (paths.isEmpty()) {
+            return List.of();
+        }
+        List<CommandTreeCodec.CommandDef> merged = new ArrayList<>();
+        Set<String> seen = new java.util.LinkedHashSet<>();
+        for (Path p : paths) {
+            try {
+                byte[] raw = ClotReader.readBinSubtable(p, CommandTreeCodec.FOURCC_MCMD);
+                if (raw == null || raw.length < 12) continue;
+                for (CommandTreeCodec.CommandDef d : CommandTreeCodec.decode(raw)) {
+                    String key = d.side() + ":" + d.rootName();
+                    if (seen.add(key) && merged.size() < CommandTreeCodec.MAX_COMMANDS) {
+                        merged.add(d);
+                    }
+                }
+            } catch (IOException | IllegalArgumentException e) {
+                diagRing.warn("MCMD_PARSE_FAIL", "Failed reading MCMD from " + p.getFileName() + ": " + e.getMessage());
+            }
+        }
+        return List.copyOf(merged);
+    }
+
     /** Clears the retained {@code MUP1} cached mod-update region. */
     public void clearModUpdates() {
         modUpdatesRegion.clearOnShutdown();

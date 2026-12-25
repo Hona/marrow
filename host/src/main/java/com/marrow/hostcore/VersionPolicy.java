@@ -30,6 +30,8 @@ public final class VersionPolicy {
     public static final int FOURCC_MMET = 0x5445_4D4D;
     /** Little-endian FourCC {@code "MCAT"} for the rich mod-catalog subtable in {@code SECT_BIN_TABLES}. */
     public static final int FOURCC_MCAT = 0x5441_434D;
+    /** Little-endian FourCC {@code "MCMD"} for the declarative Brigadier command-tree subtable in {@code SECT_BIN_TABLES}. */
+    public static final int FOURCC_MCMD = 0x444D_434D;
     /** Little-endian FourCC {@code "BMOD"} in {@code SECT_BIN_TABLES}. */
     public static final int FOURCC_BMOD = 0x444F_4D42;
     /** Little-endian FourCC {@code "BWIN"} in {@code SECT_BIN_TABLES} (Windows {@code .bmod}). */

@@ -359,6 +359,7 @@ public final class Mc264ClientCommands {
         Minecraft mc = ad.clientInstance();
         boolean allowMutating = isLocalDevAllowed(mc, runtime);
         registerSuggestions(dispatcher, allowMutating, () -> queryCachedModIds(runtime));
+        Mc264Brigadier.registerClientCommands(dispatcher, runtime.commandDefs(), runtime);
         return dispatcher;
     }
 
