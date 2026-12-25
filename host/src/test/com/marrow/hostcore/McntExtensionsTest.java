@@ -56,6 +56,7 @@ public final class McntExtensionsTest {
         testScopedStatePropIds();
         testMttpAndTooltipWire();
         testMblxV1AndV2DescKey();
+        testMblxFlagsHi();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -752,5 +753,80 @@ public final class McntExtensionsTest {
         int descOff = Xxh64.le32(badUtf8, mblxOff + McntDefs.MBLX_HEADER_BYTES + 48);
         badUtf8[poolOff + descOff] = (byte) 0xFF;
         checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badUtf8, 0), "MBLX v2 invalid UTF-8 descKey");
+    }
+
+    private static void testMblxFlagsHi() {
+        check(McntDefs.MBLX_FLAGS_MASK == 0xFFFF_FFFF, "MBLX_FLAGS_MASK all 32 low bits");
+        check(McntDefs.MBLX_FLAGS_HI_MASK == 0, "MBLX_FLAGS_HI_MASK initially 0");
+
+        // 12-arg and 13-arg constructors default flagsHi to 0; 14-arg sets flagsHi directly.
+        McntDefs.BlockExtras c12 = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "");
+        McntDefs.BlockExtras c13 = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+        McntDefs.BlockExtras c14Zero = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "", 0);
+        McntDefs.BlockExtras c14Hi = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "", 1 << 31);
+        check(c12.isNone() && c12.flagsHi() == 0 && !c12.hasFlagHi(1), "BlockExtras 12-arg flagsHi == 0");
+        check(c13.isNone() && c13.flagsHi() == 0 && !c13.hasFlagHi(1), "BlockExtras 13-arg flagsHi == 0");
+        check(c14Zero.isNone() && c14Zero.flagsHi() == 0, "BlockExtras 14-arg zero equals NONE");
+        check(!c14Hi.isNone() && c14Hi.flagsHi() == (1 << 31)
+            && c14Hi.hasFlagHi(1 << 31) && !c14Hi.hasFlagHi(1) && !c14Hi.hasFlag(1 << 31),
+            "BlockExtras 14-arg flagsHi isolated from flags and breaks isNone");
+
+        // v1 (48 B) and v2 (56 B) layout parity around offset +28 (bounceOther @ +24, flagsHi @ +28, cloneItemHash @ +32).
+        byte[] v1 = buildMblxMcnt(McntDefs.MBLX_VERSION, McntDefs.STRIDE_BLOCK_EXTRAS, "", -1, true);
+        int v1R0 = Xxh64.le32(v1, McntDefs.MCNT_MBLX_DIR_EXT_OFF) + McntDefs.MBLX_HEADER_BYTES;
+        int v1R1 = v1R0 + McntDefs.STRIDE_BLOCK_EXTRAS;
+        ByteBuffer bb1 = ByteBuffer.wrap(v1).order(ByteOrder.LITTLE_ENDIAN);
+        bb1.putInt(v1R0 + 4, McntDefs.MBLX_FLAGS_MASK);
+        bb1.putFloat(v1R0 + 24, 0.75f);
+        bb1.putInt(v1R0 + 28, 0);
+        bb1.putLong(v1R0 + 32, 0x0102_0304_0506_0708L);
+        McntDefs.BlockDef[] d1 = McntDefs.decodeBlocksFromMcnt(v1, 0);
+        check(d1[0].extras().flags() == McntDefs.MBLX_FLAGS_MASK
+            && d1[0].extras().flagsHi() == 0
+            && d1[0].extras().bounceOther() == 0.75f
+            && d1[0].extras().cloneItemHash() == 0x0102_0304_0506_0708L,
+            "MBLX v1 offset +28 layout and flagsHi == 0");
+        check(d1[1].extras().flagsHi() == 0, "MBLX v1 second record flagsHi == 0");
+
+        byte[] v2 = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2,
+            "block.enderio.clear_glass", -1, true);
+        int v2R0 = Xxh64.le32(v2, McntDefs.MCNT_MBLX_DIR_EXT_OFF) + McntDefs.MBLX_HEADER_BYTES;
+        int v2R1 = v2R0 + McntDefs.STRIDE_BLOCK_EXTRAS_V2;
+        ByteBuffer bb2 = ByteBuffer.wrap(v2).order(ByteOrder.LITTLE_ENDIAN);
+        bb2.putInt(v2R0 + 4, McntDefs.MBLX_DYNAMIC_SHAPE);
+        bb2.putFloat(v2R0 + 24, 0.5f);
+        bb2.putInt(v2R0 + 28, 0);
+        bb2.putLong(v2R0 + 32, 0x1122_3344_5566_7788L);
+        McntDefs.BlockDef[] d2 = McntDefs.decodeBlocksFromMcnt(v2, 0);
+        check(d2[0].extras().flags() == McntDefs.MBLX_DYNAMIC_SHAPE
+            && d2[0].extras().flagsHi() == 0
+            && d2[0].extras().bounceOther() == 0.5f
+            && d2[0].extras().cloneItemHash() == 0x1122_3344_5566_7788L
+            && "block.enderio.clear_glass".equals(d2[0].extras().descKey()),
+            "MBLX v2 offset +28 layout and flagsHi == 0");
+        check(d2[1].extras().flagsHi() == 0, "MBLX v2 second record flagsHi == 0");
+
+        // Every unassigned bit in flags_hi at offset +28 fails closed in both v1 and v2.
+        int unassigned = ~McntDefs.MBLX_FLAGS_HI_MASK;
+        for (int b = 0; b < 32; b++) {
+            int bit = 1 << b;
+            if ((bit & unassigned) == 0) continue;
+            byte[] badV1 = v1.clone();
+            ByteBuffer.wrap(badV1).order(ByteOrder.LITTLE_ENDIAN).putInt(v1R0 + 28, bit);
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badV1, 0), "MBLX v1 unassigned flags_hi bit " + b);
+
+            byte[] badV2 = v2.clone();
+            ByteBuffer.wrap(badV2).order(ByteOrder.LITTLE_ENDIAN).putInt(v2R0 + 28, bit);
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badV2, 0), "MBLX v2 unassigned flags_hi bit " + b);
+        }
+        if (unassigned != 0) {
+            byte[] badV1R1 = v1.clone();
+            ByteBuffer.wrap(badV1R1).order(ByteOrder.LITTLE_ENDIAN).putInt(v1R1 + 28, unassigned);
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badV1R1, 0), "MBLX v1 rec 1 all unassigned flags_hi");
+
+            byte[] badV2R1 = v2.clone();
+            ByteBuffer.wrap(badV2R1).order(ByteOrder.LITTLE_ENDIAN).putInt(v2R1 + 28, unassigned);
+            checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badV2R1, 0), "MBLX v2 rec 1 all unassigned flags_hi");
+        }
     }
 }

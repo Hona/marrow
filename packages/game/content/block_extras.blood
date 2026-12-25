@@ -6,6 +6,11 @@ namespace content
 // emits zero bytes when no block declares extras. Emits v1 (`48` bytes/entry) when every entry has
 // an empty `desc_key`, and v2 (`56` bytes/entry, appending `desc_key_off`/`desc_key_len`) when at
 // least one entry sets `desc_key`.
+// Record layout (LE): block_idx:u32@0, flags:u32@4, push_reaction:u8@8, offset_type:u8@9,
+// support_rule:u8@10, partner_rule:u8@11, fire_ignite:u16@12, fire_burn:u16@14,
+// fall_damage_mult:f32@16, bounce_living:f32@20, bounce_other:f32@24, flags_hi:u32@28 (formerly
+// reserved 0), clone_item_hash:u64@32, support_tag_off:u32@40, support_tag_len:u32@44, and in v2
+// desc_key_off:u32@48, desc_key_len:u32@52.
 
 /// Byte offset of the `MBLX` extension offset field inside `MCNT` (`TBL_DAMAGE_TYPE` dir `+12`, `0x0BC`).
 priv const MCNT_MBLX_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_DAMAGE_TYPE * MCNT_DIR_ENTRY_BYTES + 12u64
@@ -74,8 +79,10 @@ pub const MBLX_SUSTAIN_PLANT_WHEN_FULL: u32 = 1u32 << 29u32
 pub const MBLX_CLIMBABLE_PLAYER_DRY: u32 = 1u32 << 30u32
 /// `MBLX` flag: enable `BlockBehaviour.Properties.dynamicShape()` and consult per-position `WorldWrite.set_block_shape` overrides on outline, collision, and raycast queries.
 pub const MBLX_DYNAMIC_SHAPE: u32 = 1u32 << 31u32
-/// Bitmask of all defined `MBLX_*` flags (all 32 bits assigned; add future flags via `MEXT`).
+/// Bitmask of all defined low `MBLX_*` flags (all 32 bits assigned; add future flags to `flags_hi` at record offset `+28`).
 pub const MBLX_FLAGS_MASK: u32 = 0xFFFF_FFFFu32
+/// Bitmask of all defined high `MBLX` flags stored in `flags_hi` at record offset `+28` (none assigned yet; unassigned bits fail closed).
+pub const MBLX_FLAGS_HI_MASK: u32 = 0u32
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8
@@ -136,8 +143,10 @@ pub const MBLX_MAX_BOUNCE: f32 = 4.0f32
 
 /// Optional declarative physics, tick, support, flammability, and pick-block extras for a `BlockDef`.
 pub struct BlockExtras {
-    /// Bitmask of `MBLX_*` flags.
+    /// Bitmask of low `MBLX_*` flags (record offset `+4`, validated against `MBLX_FLAGS_MASK`).
     pub flags: u32
+    /// Bitmask of high `MBLX` flags (record offset `+28`, validated against `MBLX_FLAGS_HI_MASK`).
+    pub flags_hi: u32
     /// Piston push reaction (`PUSH_*`, `0` = default).
     pub push_reaction: u8
     /// Model offset type (`OFFSET_*`, `0` = none).
@@ -170,6 +179,7 @@ pub struct BlockExtras {
 pub fn block_extras_default() -> BlockExtras {
     BlockExtras {
         flags: 0u32,
+        flags_hi: 0u32,
         push_reaction: PUSH_DEFAULT,
         offset_type: OFFSET_NONE,
         support_rule: SUPPORT_NONE,
@@ -188,8 +198,10 @@ pub fn block_extras_default() -> BlockExtras {
 /// Decoded sparse `MBLX` v1 (`48` bytes) or v2 (`56` bytes) record pointing into an `MCNT` UTF-8 string pool.
 @derive(Copy, Eq)
 pub struct BlockExtrasEntry {
-    /// Bitmask of `MBLX_*` flags.
+    /// Bitmask of low `MBLX_*` flags (record offset `+4`).
     pub flags: u32
+    /// Bitmask of high `MBLX` flags (record offset `+28`).
+    pub flags_hi: u32
     /// Piston push reaction (`PUSH_*`).
     pub push_reaction: u8
     /// Model offset type (`OFFSET_*`).
@@ -224,6 +236,7 @@ pub struct BlockExtrasEntry {
 priv struct BlockExtrasStaged {
     pub block_seq: u64
     pub flags: u32
+    pub flags_hi: u32
     pub push_reaction: u8
     pub offset_type: u8
     pub support_rule: u8
@@ -258,6 +271,7 @@ priv fn mblx_f32_finite(v: f32) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn mblx_fields_valid(
     flags: u32,
+    flags_hi: u32,
     push_reaction: u8,
     offset_type: u8,
     support_rule: u8,
@@ -267,6 +281,7 @@ priv fn mblx_fields_valid(
     bounce_other: f32,
 ) -> bool {
     if (flags & (~MBLX_FLAGS_MASK)) != 0u32 { return false }
+    if (flags_hi & (~MBLX_FLAGS_HI_MASK)) != 0u32 { return false }
     if push_reaction > PUSH_REACTION_MAX { return false }
     if offset_type > OFFSET_TYPE_MAX { return false }
     if support_rule > SUPPORT_RULE_MAX { return false }
@@ -280,6 +295,7 @@ priv fn mblx_fields_valid(
 @budget(max_heap_allocs: 0)
 priv fn mblx_is_default(st: BlockExtrasStaged) -> bool {
     st.flags == 0u32
+        && st.flags_hi == 0u32
         && st.push_reaction == PUSH_DEFAULT
         && st.offset_type == OFFSET_NONE
         && st.support_rule == SUPPORT_NONE
@@ -308,6 +324,7 @@ priv fn stage_block_extras(mut b: ContentPackBuilder, seq: u64, ex: BlockExtras)
     b.block_extras.push(BlockExtrasStaged {
         block_seq: seq,
         flags: ex.flags,
+        flags_hi: ex.flags_hi,
         push_reaction: ex.push_reaction,
         offset_type: ex.offset_type,
         support_rule: ex.support_rule,
@@ -326,7 +343,7 @@ priv fn stage_block_extras(mut b: ContentPackBuilder, seq: u64, ex: BlockExtras)
 /// Sets or replaces the optional `MBLX` `BlockExtras` on the most recently added block matching `ns:path`.
 ///
 /// Returns `true` if a matching block was updated, or `false` if no such block exists.
-/// Invalid flags, enums, floats, `support_tag` IDs, or `desc_key` strings fail `finish_checked` with `.MalformedPacket`.
+/// Invalid `flags`, `flags_hi`, enums, floats, `support_tag` IDs, or `desc_key` strings fail `finish_checked` with `.MalformedPacket`.
 pub fn ContentPackBuilder.set_block_extras(
     mut b: ContentPackBuilder,
     ns: str,
@@ -369,7 +386,7 @@ priv fn append_mblx_table(
         if slot > 0u64 {
             let st: BlockExtrasStaged = b.block_extras[slot - 1u64]
             if !mblx_fields_valid(
-                st.flags, st.push_reaction, st.offset_type, st.support_rule, st.partner_rule,
+                st.flags, st.flags_hi, st.push_reaction, st.offset_type, st.support_rule, st.partner_rule,
                 st.fall_damage_mult, st.bounce_living, st.bounce_other,
             ) {
                 return .Err(.MalformedPacket)
@@ -406,6 +423,7 @@ priv fn append_mblx_table(
                     block_idx: bi.to_u32(),
                     entry: BlockExtrasEntry {
                         flags: st.flags,
+                        flags_hi: st.flags_hi,
                         push_reaction: st.push_reaction,
                         offset_type: st.offset_type,
                         support_rule: st.support_rule,
@@ -455,7 +473,7 @@ priv fn append_mblx_table(
         out.push_u32_le(e.fall_damage_mult.to_bits())
         out.push_u32_le(e.bounce_living.to_bits())
         out.push_u32_le(e.bounce_other.to_bits())
-        out.push_u32_le(0u32)
+        out.push_u32_le(e.flags_hi)
         out.push_u64_le(e.clone_item_hash)
         out.push_u32_le(e.support_tag_off)
         out.push_u32_le(e.support_tag_len)
@@ -522,10 +540,10 @@ priv fn validate_mblx_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Res
         let fall_m: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 16u64))
         let b_liv: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 20u64))
         let b_oth: f32 = f32.from_bits(wire.get_u32_le(raw, rec + 24u64))
-        let rsv: u32 = wire.get_u32_le(raw, rec + 28u64)
+        let flags_hi: u32 = wire.get_u32_le(raw, rec + 28u64)
         let tag_off: u64 = wire.get_u32_le(raw, rec + 40u64).to_u64()
         let tag_len: u64 = wire.get_u32_le(raw, rec + 44u64).to_u64()
-        if rsv != 0u32 || !mblx_fields_valid(flags, push_r, off_t, sup_r, part_r, fall_m, b_liv, b_oth) {
+        if !mblx_fields_valid(flags, flags_hi, push_r, off_t, sup_r, part_r, fall_m, b_liv, b_oth) {
             return .Err(.MalformedPacket)
         }
         if mblx_support_uses_tag(sup_r) {
@@ -579,6 +597,7 @@ priv fn lookup_mblx_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<
         } else {
             return .Some(BlockExtrasEntry {
                 flags: wire.get_u32_le(raw, rec + 4u64),
+                flags_hi: wire.get_u32_le(raw, rec + 28u64),
                 push_reaction: raw[rec + 8u64],
                 offset_type: raw[rec + 9u64],
                 support_rule: raw[rec + 10u64],
