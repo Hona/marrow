@@ -7313,6 +7313,16 @@ priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
         }
         if found is .Some(idx) {
             b.sim.players[idx].selected_slot
+        } else if marrow.entity_network_id(ai.EntityId { bits: player_id }) is .Some(pid) {
+            let j: u64 = 0u64
+            while j < b.sim.players.len() {
+                if b.sim.players[j].id == pid {
+                    found = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if found is .Some(idx) { b.sim.players[idx].selected_slot } else { 0u32 }
         } else if player_id <= 0xFFFF_FFFFu64 {
             let j: u64 = 0u64
             let id32: u32 = player_id.to_u32()
@@ -8475,10 +8485,11 @@ priv fn svc_dispatch_world_write(
             return svc_reply_bytes(out_ptr, out_cap, out_buf)
         }
         let safe_in: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+        let hit: ai.EntityId = marrow.sim_resolve_entity_locked(b_sl66[0u64].sim, target)
         let matched_player: Option<u32> = .None
         let pi: u64 = 0u64
         while pi < b_sl66[0u64].sim.players.len() {
-            if b_sl66[0u64].sim.players[pi].entity_id.bits == target.bits && !ai.EntityId.is_null(target) {
+            if b_sl66[0u64].sim.players[pi].entity_id.bits == hit.bits && !ai.EntityId.is_null(hit) {
                 matched_player = .Some(b_sl66[0u64].sim.players[pi].id)
                 break
             }
@@ -8503,9 +8514,9 @@ priv fn svc_dispatch_world_write(
                 } else {
                     let b2_bx67: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                     let b2_sl67: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b2_bx67)
-                    let alive: bool = ai.EntityWorld.is_alive(b2_sl67[0u64].sim.entities, target)
+                    let alive: bool = ai.EntityWorld.is_alive(b2_sl67[0u64].sim.entities, hit)
                     if alive {
-                        let _: f32 = ai.EntityWorld.damage(mut b2_sl67[0u64].sim.entities, target, safe_in)
+                        let _: f32 = ai.EntityWorld.damage(mut b2_sl67[0u64].sim.entities, hit, safe_in)
                     }
                     rt_box_put<HostBridge>(bh, move b2_bx67)
                     if !alive {

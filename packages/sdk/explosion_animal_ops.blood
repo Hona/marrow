@@ -225,10 +225,13 @@ pub fn sim_set_animal_breedable(
     food_hash: u64,
     ready: bool,
 ) {
+    if entity.bits == 0u64 { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+        if bits == 0u64 { return }
         let i: u64 = 0u64
         while i < st.expl_animal.animals.len() {
-            if st.expl_animal.animals[i].entity_bits == entity.bits {
+            if st.expl_animal.animals[i].entity_bits == bits {
                 st.expl_animal.animals[i].food_hash = food_hash
                 st.expl_animal.animals[i].ready = ready
                 st.expl_animal.animals[i].love_ticks = 0i32
@@ -237,7 +240,7 @@ pub fn sim_set_animal_breedable(
             i += 1u64
         }
         st.expl_animal.animals.push(SimAnimalBreedEntry {
-            entity_bits: entity.bits, food_hash: food_hash, ready: ready, love_ticks: 0i32,
+            entity_bits: bits, food_hash: food_hash, ready: ready, love_ticks: 0i32,
         })
     })
 }

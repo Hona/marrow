@@ -262,7 +262,9 @@ pub fn sim_item_meta_key(item_hash: u64, meta_id: u32) -> u64 {
 /// Locked `SimHost` implementation of `WorldRead.entity_xp_reward`.
 pub fn sim_entity_xp_reward_locked(st: SimState, entity: ai.EntityId, _as_player: bool) -> i32 {
     if entity.bits == 0u64 { return -1i32 }
-    st.world_ops.industry.xp_rewards.lookup(entity.bits) ?? -1i32
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return -1i32 }
+    st.world_ops.industry.xp_rewards.lookup(bits) ?? -1i32
 }
 
 /// Locked `SimHost` implementation of `WorldRead.match_brewing`.
@@ -313,7 +315,9 @@ pub fn sim_item_fireworks_info_locked(st: SimState, item_hash: u64, meta_id: u32
 /// Locked `SimHost` implementation of `WorldWrite.entity_shear`.
 pub fn sim_entity_shear_locked(mut st: SimState, entity: ai.EntityId, capture_drops: bool, mut out: [LootStack]) -> i32 {
     if entity.bits == 0u64 { return -1i32 }
-    let .Some(drops) = st.world_ops.industry.shear_drops.remove(entity.bits) else { return -1i32 }
+    let bits: u64 = sim_resolve_entity_locked(st, entity).bits
+    if bits == 0u64 { return -1i32 }
+    let .Some(drops) = st.world_ops.industry.shear_drops.remove(bits) else { return -1i32 }
     if !capture_drops { return 0i32 }
     let cap0: u64 = if out.len() < LOOT_MAX_STACKS { out.len() } else { LOOT_MAX_STACKS }
     let n: u64 = if drops.len() < cap0 { drops.len() } else { cap0 }

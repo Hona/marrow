@@ -809,8 +809,11 @@ pub fn sim_set_block_tint(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32
 
 /// Sets a simulated `WorldRead.entity_visual_meta` entry on `SimHost`.
 pub fn sim_set_entity_visual_meta(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, meta: EntityVisualMeta) {
+    if ai.EntityId.is_null(entity) { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.client_vfx.entity_meta.insert(entity.bits, meta)
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.client_vfx.entity_meta.insert(resolved.bits, meta)
     })
 }
 
@@ -962,7 +965,9 @@ pub fn sim_entity_visual_meta_locked(st: SimState, entity: ai.EntityId) -> Optio
     if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || ai.EntityId.is_null(entity) {
         return .None
     }
-    st.client_vfx.entity_meta.lookup(entity.bits)
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.client_vfx.entity_meta.lookup(resolved.bits)
 }
 
 /// Locked `SimState` implementation of `WorldRead.item_attribute_modifier`.

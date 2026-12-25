@@ -292,7 +292,9 @@ priv fn sxp_sat_mul_u64(a: u64, b: u64) -> u64 {
 /// Reads simulated `XpOrbInfo` for `entity` from a locked `SimState`.
 pub fn sim_xp_orb_get_locked(st: SimState, entity: ai.EntityId) -> Option<XpOrbInfo> {
     if ai.EntityId.is_null(entity) { return .None }
-    st.xp.orbs.lookup(entity.bits)
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.xp.orbs.lookup(resolved.bits)
 }
 
 /// Updates simulated `XpOrbInfo` for `entity` on a locked `SimState`.
@@ -300,14 +302,16 @@ pub fn sim_xp_orb_set_locked(mut st: SimState, entity: ai.EntityId, value: i32, 
     if ai.EntityId.is_null(entity) || !xp_orb_set_args_valid(value, count, age, mask) {
         return false
     }
-    let .Some(cur0) = st.xp.orbs.lookup(entity.bits) else {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return false }
+    let .Some(cur0) = st.xp.orbs.lookup(resolved.bits) else {
         return false
     }
     let cur: XpOrbInfo = cur0
     if (mask & XP_ORB_SET_VALUE) != 0u32 { cur.value = value }
     if (mask & XP_ORB_SET_COUNT) != 0u32 { cur.count = count }
     if (mask & XP_ORB_SET_AGE) != 0u32 { cur.age = age }
-    st.xp.orbs.insert(entity.bits, cur)
+    st.xp.orbs.insert(resolved.bits, cur)
     true
 }
 
@@ -316,9 +320,13 @@ pub fn sim_entity_data_get_locked(st: SimState, entity: ai.EntityId, mod_id: str
     if ai.EntityId.is_null(entity) || mod_id.len() == 0u64 {
         return -2i64
     }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) {
+        return -2i64
+    }
     let i: u64 = 0u64
     while i < st.xp.entity_data.len() {
-        if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == mod_id {
+        if st.xp.entity_data[i].entity_bits == resolved.bits && st.xp.entity_data[i].mod_id == mod_id {
             let total: u64 = st.xp.entity_data[i].data.len()
             let n: u64 = if out.len() < total { out.len() } else { total }
             let k: u64 = 0u64
@@ -338,9 +346,13 @@ pub fn sim_entity_data_set_locked(mut st: SimState, entity: ai.EntityId, mod_id:
     if ai.EntityId.is_null(entity) || mod_id.len() == 0u64 || data.len() > ENTITY_DATA_MAX_BYTES {
         return false
     }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) {
+        return false
+    }
     let i: u64 = 0u64
     while i < st.xp.entity_data.len() {
-        if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == mod_id {
+        if st.xp.entity_data[i].entity_bits == resolved.bits && st.xp.entity_data[i].mod_id == mod_id {
             if data.len() == 0u64 {
                 let last: u64 = st.xp.entity_data.len() - 1u64
                 let popped: Option<SimEntityDataEntry> = try { .Some(st.xp.entity_data.pop()?) } catch { std.NotFound { .. } => .None }
@@ -356,7 +368,7 @@ pub fn sim_entity_data_set_locked(mut st: SimState, entity: ai.EntityId, mod_id:
     }
     if data.len() > 0u64 {
         st.xp.entity_data.push(SimEntityDataEntry {
-            entity_bits: entity.bits,
+            entity_bits: resolved.bits,
             mod_id: mod_id.clone(),
             data: copy_slice_to_vec(data),
         })
@@ -514,10 +526,13 @@ pub fn sim_set_xp_orb_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Op
 
 /// Sets or clears simulated `XpOrbInfo` for `entity` on `s`.
 pub fn sim_set_xp_orb_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, info: Option<XpOrbInfo>) {
+    if ai.EntityId.is_null(entity) { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
         match info {
-            .Some(v) => { st.xp.orbs.insert(entity.bits, v) },
-            .None => { let _ = st.xp.orbs.remove(entity.bits) },
+            .Some(v) => { st.xp.orbs.insert(resolved.bits, v) },
+            .None => { let _ = st.xp.orbs.remove(resolved.bits) },
         }
     })
 }
@@ -551,10 +566,13 @@ pub fn sim_get_entity_data(
     mod_id: str,
 ) -> Option<Vec<u8>> {
     let m: str = mod_id.clone()
+    if ai.EntityId.is_null(entity) { return .None }
     std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return .None }
         let i: u64 = 0u64
         while i < st.xp.entity_data.len() {
-            if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == m {
+            if st.xp.entity_data[i].entity_bits == resolved.bits && st.xp.entity_data[i].mod_id == m {
                 return .Some(st.xp.entity_data[i].data.clone())
             }
             i += 1u64

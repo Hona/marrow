@@ -671,7 +671,7 @@ pub fn sim_spawn_entity_nbt_locked(mut st: SimState, dim: i32, pos: Vec3d, type_
         || !entity_snbt_lexical_bounds_ok(snbt) {
         return ai.ENTITY_NULL
     }
-    let id: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
+    let id: ai.EntityId = sim_spawn_entity_locked(mut st, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
     st.world_ops.spawned_nbt.push(SimSpawnedEntityNbt {
         id: id,
         dim: dim,

@@ -28,7 +28,8 @@ priv fn rtw_animal_can_breed_with(b: HostBridge, entity: ai.EntityId, item_hash:
     if entity.bits == 0u64 || meta_id == marrow.META_ID_INVALID { return false }
     if b.host_sync_call_fn == 0u64 {
         if rt_bridge_uses_live_world(b) { return false }
-        return marrow.sim_animal_can_breed_with_locked(b.sim.expl_animal, entity, item_hash, meta_id)
+        let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b.sim, entity)
+        return marrow.sim_animal_can_breed_with_locked(b.sim.expl_animal, resolved, item_hash, meta_id)
     }
     if !b.is_server_hook { return false }
     let req: [u8; 20] = [0u8; 20]
@@ -43,7 +44,8 @@ priv fn rtw_animal_set_in_love(mut b: HostBridge, entity: ai.EntityId, player_id
     if entity.bits == 0u64 || ticks < 0i32 || ticks > marrow.ANIMAL_LOVE_MAX_TICKS { return false }
     if b.host_sync_call_fn == 0u64 {
         if rt_bridge_uses_live_world(b) { return false }
-        return marrow.sim_animal_set_in_love_locked(mut b.sim.expl_animal, entity, ticks)
+        let resolved: ai.EntityId = marrow.sim_resolve_entity_locked(b.sim, entity)
+        return marrow.sim_animal_set_in_love_locked(mut b.sim.expl_animal, resolved, ticks)
     }
     if !rt_host_sync_mut_allowed(b) { return false }
     let req: [u8; 16] = [0u8; 16]

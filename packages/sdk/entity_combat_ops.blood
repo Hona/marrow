@@ -366,10 +366,12 @@ pub fn sim_entity_effect_ex_locked(
     if entity_id == 0u64 || effect_hash == 0u64 || (flags & (~EFFECT_APPLY_FLAGS_MASK)) != 0u8 {
         return false
     }
+    let eid: u64 = sim_resolve_entity_locked(st, ai.EntityId { bits: entity_id }).bits
+    if eid == 0u64 { return false }
     let i: u64 = 0u64
     while i < st.entity_combat.entity_effects_ex.len() {
         let cur: SimEntityEffectEx = st.entity_combat.entity_effects_ex[i]
-        if cur.entity_id == entity_id && cur.effect_hash == effect_hash {
+        if cur.entity_id == eid && cur.effect_hash == effect_hash {
             if duration_ticks <= 0i32 {
                 let last: u64 = st.entity_combat.entity_effects_ex.len() - 1u64
                 if i != last {
@@ -381,7 +383,7 @@ pub fn sim_entity_effect_ex_locked(
             if cur.duration_ticks > duration_ticks && (flags & EFFECT_APPLY_REPLACE_SHORTER) == 0u8 && amplifier <= cur.amplifier {
                 return true
             }
-            st.entity_combat.entity_effects_ex[i] = SimEntityEffectEx { entity_id, effect_hash, duration_ticks, amplifier, flags }
+            st.entity_combat.entity_effects_ex[i] = SimEntityEffectEx { entity_id: eid, effect_hash, duration_ticks, amplifier, flags }
             return true
         }
         i += 1u64
@@ -389,7 +391,7 @@ pub fn sim_entity_effect_ex_locked(
     if duration_ticks <= 0i32 {
         return false
     }
-    st.entity_combat.entity_effects_ex.push(SimEntityEffectEx { entity_id, effect_hash, duration_ticks, amplifier, flags })
+    st.entity_combat.entity_effects_ex.push(SimEntityEffectEx { entity_id: eid, effect_hash, duration_ticks, amplifier, flags })
     true
 }
 
@@ -451,10 +453,12 @@ pub fn sim_entity_set_aabb_locked(
     if !entity_aabb_args_ok(entity_id, min_x, min_y, min_z, max_x, max_y, max_z) {
         return false
     }
+    let eid: u64 = sim_resolve_entity_locked(st, ai.EntityId { bits: entity_id }).bits
+    if eid == 0u64 { return false }
     let clear: bool = min_x == 0.0f64 && min_y == 0.0f64 && min_z == 0.0f64
         && max_x == 0.0f64 && max_y == 0.0f64 && max_z == 0.0f64
     let rec: SimEntityAabb = SimEntityAabb {
-        entity_id
+        entity_id: eid
         min_x: clamp_entity_aabb_coord(min_x)
         min_y: clamp_entity_aabb_coord(min_y)
         min_z: clamp_entity_aabb_coord(min_z)
@@ -464,7 +468,7 @@ pub fn sim_entity_set_aabb_locked(
     }
     let i: u64 = 0u64
     while i < st.entity_combat.entity_aabbs.len() {
-        if st.entity_combat.entity_aabbs[i].entity_id == entity_id {
+        if st.entity_combat.entity_aabbs[i].entity_id == eid {
             if clear {
                 let last: u64 = st.entity_combat.entity_aabbs.len() - 1u64
                 if i != last {
@@ -494,9 +498,11 @@ pub fn sim_entity_set_pick_item_locked(
     if entity_id == 0u64 {
         return false
     }
+    let eid: u64 = sim_resolve_entity_locked(st, ai.EntityId { bits: entity_id }).bits
+    if eid == 0u64 { return false }
     let i: u64 = 0u64
     while i < st.entity_combat.entity_pick_items.len() {
-        if st.entity_combat.entity_pick_items[i].entity_id == entity_id {
+        if st.entity_combat.entity_pick_items[i].entity_id == eid {
             if item_hash == 0u64 {
                 let last: u64 = st.entity_combat.entity_pick_items.len() - 1u64
                 if i != last {
@@ -504,14 +510,14 @@ pub fn sim_entity_set_pick_item_locked(
                 }
                 let _: Option<SimEntityPickItem> = try { .Some(st.entity_combat.entity_pick_items.pop()?) } catch { std.NotFound { .. } => .None }
             } else {
-                st.entity_combat.entity_pick_items[i] = SimEntityPickItem { entity_id, item_hash, meta_id }
+                st.entity_combat.entity_pick_items[i] = SimEntityPickItem { entity_id: eid, item_hash, meta_id }
             }
             return true
         }
         i += 1u64
     }
     if item_hash != 0u64 {
-        st.entity_combat.entity_pick_items.push(SimEntityPickItem { entity_id, item_hash, meta_id })
+        st.entity_combat.entity_pick_items.push(SimEntityPickItem { entity_id: eid, item_hash, meta_id })
     }
     true
 }
@@ -698,11 +704,13 @@ pub fn sim_entity_set_trait_scalar_locked(
     if !trait_scalar_args_ok(entity, stat, value) {
         return false
     }
+    let eid: u64 = sim_resolve_entity_locked(st, entity).bits
+    if eid == 0u64 { return false }
     let is_def: bool = value == trait_stat_default(stat)
     let i: u64 = 0u64
     while i < st.entity_combat.trait_scalars.len() {
         let cur: SimTraitScalar = st.entity_combat.trait_scalars[i]
-        if cur.entity_id == entity.bits && cur.stat == stat {
+        if cur.entity_id == eid && cur.stat == stat {
             if is_def {
                 let last: u64 = st.entity_combat.trait_scalars.len() - 1u64
                 if i != last {
@@ -710,14 +718,14 @@ pub fn sim_entity_set_trait_scalar_locked(
                 }
                 let _: Option<SimTraitScalar> = try { .Some(st.entity_combat.trait_scalars.pop()?) } catch { std.NotFound { .. } => .None }
             } else {
-                st.entity_combat.trait_scalars[i] = SimTraitScalar { entity_id: entity.bits, stat, value }
+                st.entity_combat.trait_scalars[i] = SimTraitScalar { entity_id: eid, stat, value }
             }
             return true
         }
         i += 1u64
     }
     if !is_def {
-        st.entity_combat.trait_scalars.push(SimTraitScalar { entity_id: entity.bits, stat, value })
+        st.entity_combat.trait_scalars.push(SimTraitScalar { entity_id: eid, stat, value })
     }
     true
 }

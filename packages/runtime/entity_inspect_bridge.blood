@@ -82,7 +82,7 @@ pub fn rtw_entity_details(b: HostBridge, entity: ai.EntityId) -> Option<marrow.E
         if (rc != 73i32 && rc != 105i32) || resp[0u64] != 1u8 { return .None }
         return marrow.decode_entity_details(resp[1u64..rc.to_u64()])
     }
-    b.sim.ei.details.lookup(entity.bits)
+    marrow.sim_entity_details_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_effects`.

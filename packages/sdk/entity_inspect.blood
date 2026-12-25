@@ -1019,10 +1019,21 @@ priv fn ei_copy_str_i64(s: str, max_total: u64, mut out: [u8]) -> i64 {
     total.to_i64()
 }
 
+/// Reads simulated `EntityDetails` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_details_locked(st: SimState, entity: ai.EntityId) -> Option<EntityDetails> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.ei.details.lookup(resolved.bits)
+}
+
 /// Reads simulated `EntityEffect`s for `entity` from a locked `SimState`.
 pub fn sim_entity_effects_locked(st: SimState, entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
     if ai.EntityId.is_null(entity) || out.len() == 0u64 { return 0u32 }
-    let .Some(list) = st.ei.effects.get_view(entity.bits) else { return 0u32 }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return 0u32 }
+    let .Some(list) = st.ei.effects.get_view(resolved.bits) else { return 0u32 }
     let cap: u64 = if out.len() < ENTITY_MAX_EFFECTS.to_u64() { out.len() } else { ENTITY_MAX_EFFECTS.to_u64() }
     let n: u64 = if list.len() < cap { list.len() } else { cap }
     let i: u64 = 0u64
@@ -1036,7 +1047,9 @@ pub fn sim_entity_effects_locked(st: SimState, entity: ai.EntityId, mut out: [En
 /// Reads simulated `Entity.getName()` for `entity` from a locked `SimState`.
 pub fn sim_entity_display_name_locked(st: SimState, entity: ai.EntityId, mut out: [u8]) -> i64 {
     if ai.EntityId.is_null(entity) { return -1i64 }
-    let .Some(name) = st.ei.display_names.get_view(entity.bits) else { return -1i64 }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return -1i64 }
+    let .Some(name) = st.ei.display_names.get_view(resolved.bits) else { return -1i64 }
     ei_copy_str_i64(name, ENTITY_DISPLAY_NAME_MAX_BYTES, mut out)
 }
 
@@ -1135,21 +1148,25 @@ pub fn sim_entity_heal_locked(mut st: SimState, entity: ai.EntityId, amount: f32
     if ai.EntityId.is_null(entity) || !std.f32.is_finite(amount) || amount < 0.0f32 {
         return false
     }
-    if st.ei.details.lookup(entity.bits) is .Some(d0) {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return false }
+    if st.ei.details.lookup(resolved.bits) is .Some(d0) {
         let d: EntityDetails = d0
         let nh: f32 = d.health + amount
         d.health = if d.max_health > 0.0f32 && nh > d.max_health { d.max_health } else { nh }
-        st.ei.details.insert(entity.bits, d)
+        st.ei.details.insert(resolved.bits, d)
     }
-    st.ei.heals.push((entity.bits, amount))
+    st.ei.heals.push((resolved.bits, amount))
     true
 }
 
 /// Applies simulated `WorldWrite.entity_set_fire`.
 pub fn sim_entity_set_fire_locked(mut st: SimState, entity: ai.EntityId, ticks: i32) -> bool {
     if ai.EntityId.is_null(entity) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return false }
     let clean: i32 = if ticks <= 0i32 { 0i32 } else { ticks }
-    st.ei.fire_ticks.insert(entity.bits, clean)
+    st.ei.fire_ticks.insert(resolved.bits, clean)
     true
 }
 
@@ -1160,7 +1177,9 @@ pub fn sim_entity_knockback_locked(mut st: SimState, entity: ai.EntityId, streng
     {
         return false
     }
-    st.ei.knockbacks.push((entity.bits, strength, x, z))
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return false }
+    st.ei.knockbacks.push((resolved.bits, strength, x, z))
     true
 }
 
@@ -1176,29 +1195,38 @@ pub fn sim_set_entity_interact_event(s: std.sync.Shared<std.sync.Mutex<SimState>
 
 /// Sets or clears simulated `EntityDetails` for `entity` on `s`.
 pub fn sim_set_entity_details(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, d: Option<EntityDetails>) {
+    if ai.EntityId.is_null(entity) { return }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
         match d {
-            .Some(v) => { st.ei.details.insert(entity.bits, v) },
-            .None => { let _ = st.ei.details.remove(entity.bits) },
+            .Some(v) => { st.ei.details.insert(resolved.bits, v) },
+            .None => { let _ = st.ei.details.remove(resolved.bits) },
         }
     })
 }
 
 /// Sets simulated `EntityEffect`s for `entity` on `s`.
 pub fn sim_set_entity_effects(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, effects: [EntityEffect]) {
+    if ai.EntityId.is_null(entity) { return }
     let v: Vec<EntityEffect> = Vec.with_capacity<EntityEffect>(effects.len())
     let i: u64 = 0u64
     while i < effects.len() { v.push(effects[i]); i += 1u64 }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.ei.effects.insert(entity.bits, move v)
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.effects.insert(resolved.bits, move v)
     })
 }
 
 /// Sets simulated plain display name for `entity` on `s`.
 pub fn sim_set_entity_display_name(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, name: str) {
+    if ai.EntityId.is_null(entity) { return }
     let owned: str = name.clone()
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        st.ei.display_names.insert(entity.bits, move owned)
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.display_names.insert(resolved.bits, move owned)
     })
 }
 
