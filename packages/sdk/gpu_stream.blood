@@ -1,0 +1,1023 @@
+namespace marrow
+
+// Streaming GPU texture/UBO updates, extended fullscreen post-pass bindings,
+// and read-only cross-mod GPU resource sharing (SDK v3, `marrow.Gpu`, `.Render`).
+
+/// Empty/unused extra binding slot kind.
+pub const GPU_BIND_NONE: u8 = 0u8
+/// Extra binding kind for a live 2D RGBA8 texture (`sampler2D`, `COMBINED_IMAGE_SAMPLER`).
+pub const GPU_BIND_TEXTURE: u8 = 1u8
+/// Extra binding kind for a live mod-owned or shared uniform buffer (`std140`, `UNIFORM_BUFFER`).
+pub const GPU_BIND_UBO: u8 = 2u8
+
+/// First `set = 0` descriptor binding index reserved for `Gpu.post_pass_ex` extra bindings (`u3`).
+pub const GPU_POST_FIRST_EXTRA_BINDING: u8 = 3u8
+/// Maximum number of extra bindings accepted by `Gpu.post_pass_ex` (`u3..u6`).
+pub const GPU_POST_MAX_EXTRA_BINDINGS: u64 = 4u64
+/// Highest `set = 0` descriptor binding index accepted by `Gpu.post_pass_ex` (`u6`).
+pub const GPU_POST_LAST_EXTRA_BINDING: u8 = 6u8
+
+/// `std140` byte alignment applied to every `Gpu.ubo_create` backing GPU buffer (`16`).
+pub const GPU_UBO_ALIGN_BYTES: u32 = 16u32
+/// Maximum logical byte size accepted by `Gpu.ubo_create` (`64 KiB`, matching Metal's constant-buffer cap).
+pub const GPU_UBO_MAX_BYTES: u32 = 65536u32
+/// Maximum concurrent live UBOs owned by a single mod slot (`32`).
+pub const GPU_UBO_MAX_PER_MOD: u32 = 32u32
+/// Maximum concurrent live UBOs across all mod slots (`128`).
+pub const GPU_UBO_MAX_LIVE: u32 = 128u32
+/// Maximum concurrent shared read-only GPU resource entries across all mod slots (`256`).
+pub const GPU_SHARED_MAX_LIVE: u32 = 256u32
+/// Largest valid 1-based user handle fitting below the 4-bit `MRHI` namespace prefix (`0x0FFF_FFFF`).
+pub const GPU_STREAM_MAX_HANDLE: u32 = 0x0FFF_FFFFu32
+
+/// Byte size of the backwards-compatible `FrameUbo` (`u0`) base prefix (`128` bytes, `std140`).
+pub const GPU_FRAME_UBO_BASE_BYTES: u32 = 128u32
+/// Total byte size of the extended `FrameUbo` (`u0`) including the trailing 128-byte atmosphere block (`256` bytes, `std140`).
+pub const GPU_FRAME_UBO_BYTES: u32 = 256u32
+
+/// Encoded header byte length of a `Gpu.texture_write_rgba8` request (`24` bytes: `tex_id, x, y, width, height, byte_len`).
+pub const TEX_WRITE_RGBA8_HDR_WIRE_BYTES: u64 = 24u64
+/// Encoded header byte length of a `Gpu.ubo_write` request (`12` bytes: `ubo_id, offset, byte_len`).
+pub const UBO_WRITE_HDR_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of one `GpuBinding` wire entry (`8` bytes: `binding: u8, kind: u8, flags: u16, handle: u32`).
+pub const GPU_BINDING_WIRE_BYTES: u64 = 8u64
+/// Encoded fixed header byte length of a `Gpu.post_pass_ex` request (`16` bytes, followed by `bind_count * 8` B, `frag_spv`, `push_bytes`).
+pub const POST_PASS_EX_HDR_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `Gpu.resource_share` request (`16` bytes: `key: u64, handle: u32, kind: u8, pad: [u8; 3]`).
+pub const GPU_RESOURCE_SHARE_REQ_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `Gpu.resource_lookup` request (`16` bytes: `key: u64, kind: u8, pad: [u8; 7]`).
+pub const GPU_RESOURCE_LOOKUP_REQ_WIRE_BYTES: u64 = 16u64
+
+/// One extra `set = 0` resource binding (`u3..u6`) passed to `Gpu.post_pass_ex`.
+@derive(Copy, Eq)
+pub struct GpuBinding {
+    /// Descriptor binding index in `set = 0` (`3..=6`, matching `u3..u6`).
+    pub binding: u8
+    /// Resource kind: `GPU_BIND_TEXTURE` (`1`) or `GPU_BIND_UBO` (`2`), or `GPU_BIND_NONE` (`0`) in empty array slots.
+    pub kind: u8
+    /// Reserved flags (must be `0`).
+    pub flags: u16
+    /// Live 1-based `tex_id` or `ubo_id` (owned by the calling mod or published via `Gpu.resource_share`).
+    pub handle: u32
+}
+
+/// Returns an empty `GpuBinding` placeholder (`kind = GPU_BIND_NONE`, `handle = 0`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_bind_none() -> GpuBinding {
+    GpuBinding { binding: 0u8, kind: GPU_BIND_NONE, flags: 0u16, handle: 0u32 }
+}
+
+/// Returns a 4-element array of empty `GpuBinding` placeholders covering `u3..u6`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_bindings_empty() -> [GpuBinding; 4] {
+    let z: GpuBinding = gpu_bind_none()
+    [z, z, z, z]
+}
+
+/// Constructs a `GpuBinding` attaching 2D RGBA8 texture `tex_id` to `set = 0, binding = binding` (`3..=6`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_bind_texture(binding: u8, tex_id: u32) -> GpuBinding {
+    GpuBinding { binding: binding, kind: GPU_BIND_TEXTURE, flags: 0u16, handle: tex_id }
+}
+
+/// Constructs a `GpuBinding` attaching uniform buffer `ubo_id` to `set = 0, binding = binding` (`3..=6`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_bind_ubo(binding: u8, ubo_id: u32) -> GpuBinding {
+    GpuBinding { binding: binding, kind: GPU_BIND_UBO, flags: 0u16, handle: ubo_id }
+}
+
+/// Hashes a namespaced shared GPU resource ID (for example `"vento:wind_field"`) to a 64-bit key
+/// using `xxh64(name, 0)`, matching `marrow.service_hash`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_resource_key(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Returns `true` when `kind` is a concrete bindable GPU resource kind (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_bind_kind_valid(kind: u8) -> bool {
+    kind == GPU_BIND_TEXTURE || kind == GPU_BIND_UBO
+}
+
+/// Returns `true` when `size_bytes` is a valid `Gpu.ubo_create` size (`1..=GPU_UBO_MAX_BYTES`).
+@budget(max_heap_allocs: 0)
+pub fn gpu_ubo_size_ok(size_bytes: u32) -> bool {
+    size_bytes > 0u32 && size_bytes <= GPU_UBO_MAX_BYTES
+}
+
+/// Rounds a valid `Gpu.ubo_create` size up to a `GPU_UBO_ALIGN_BYTES` (`16`-byte) `std140` multiple (`0` if invalid).
+@budget(max_heap_allocs: 0)
+pub fn gpu_ubo_aligned_size(size_bytes: u32) -> u32 {
+    if !gpu_ubo_size_ok(size_bytes) {
+        return 0u32
+    }
+    let mask: u32 = GPU_UBO_ALIGN_BYTES - 1u32
+    (size_bytes + mask) & (~mask)
+}
+
+/// Overflow-safe bounds check for `Gpu.ubo_write(ubo_id, offset, data)` against logical `ubo_size`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_ubo_write_bounds_ok(ubo_size: u32, offset: u32, byte_len: u64) -> bool {
+    if !gpu_ubo_size_ok(ubo_size) || byte_len == 0u64 || offset >= ubo_size {
+        return false
+    }
+    byte_len <= (ubo_size - offset).to_u64()
+}
+
+/// Overflow-safe shape check for `Gpu.texture_write_rgba8` before inspecting the target texture's dimensions.
+@budget(max_heap_allocs: 0)
+pub fn tex_write_rgba8_args_ok(tex_id: u32, x: u32, y: u32, width: u32, height: u32, byte_len: u64) -> bool {
+    if tex_id == 0u32 || width == 0u32 || height == 0u32 {
+        return false
+    }
+    if x >= GPU_TEX_MAX_DIM || y >= GPU_TEX_MAX_DIM {
+        return false
+    }
+    if width > GPU_TEX_MAX_DIM - x || height > GPU_TEX_MAX_DIM - y {
+        return false
+    }
+    byte_len == width.to_u64() * height.to_u64() * 4u64
+}
+
+/// Overflow-safe bounds check for `Gpu.texture_write_rgba8` against a live `(tex_w, tex_h)` RGBA8 texture.
+@budget(max_heap_allocs: 0)
+pub fn tex_write_rgba8_bounds_ok(tex_w: u32, tex_h: u32, x: u32, y: u32, width: u32, height: u32, byte_len: u64) -> bool {
+    if tex_w == 0u32 || tex_h == 0u32 || tex_w > GPU_TEX_MAX_DIM || tex_h > GPU_TEX_MAX_DIM {
+        return false
+    }
+    if width == 0u32 || height == 0u32 || x >= tex_w || y >= tex_h {
+        return false
+    }
+    if width > tex_w - x || height > tex_h - y {
+        return false
+    }
+    byte_len == width.to_u64() * height.to_u64() * 4u64
+}
+
+/// Validates and canonicalizes up to 4 extra `Gpu.post_pass_ex` bindings into `(layout_byte, slots[0..4])`,
+/// where `slots[i]` corresponds to `binding = 3 + i` and `layout_byte` packs 2 bits per slot (`kind << (i * 2)`).
+/// Rejects out-of-range bindings, invalid kinds, non-zero `flags`, zero/oversized handles, and duplicates.
+@budget(max_heap_allocs: 0)
+pub fn gpu_post_bindings_pack(bindings: [GpuBinding]) -> Option<(u8, [GpuBinding; 4])> {
+    if bindings.len() > GPU_POST_MAX_EXTRA_BINDINGS {
+        return .None
+    }
+    let slots: [GpuBinding; 4] = gpu_bindings_empty()
+    let layout: u8 = 0u8
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let b: GpuBinding = bindings[i]
+        if b.binding < GPU_POST_FIRST_EXTRA_BINDING || b.binding > GPU_POST_LAST_EXTRA_BINDING {
+            return .None
+        }
+        if !gpu_bind_kind_valid(b.kind) || b.flags != 0u16 {
+            return .None
+        }
+        if b.handle == 0u32 || b.handle > GPU_STREAM_MAX_HANDLE {
+            return .None
+        }
+        let si: u64 = (b.binding - GPU_POST_FIRST_EXTRA_BINDING).to_u64()
+        if slots[si].kind != GPU_BIND_NONE {
+            return .None
+        }
+        slots[si] = b
+        let shift: u8 = (b.binding - GPU_POST_FIRST_EXTRA_BINDING) * 2u8
+        layout = layout | ((b.kind & 3u8) << shift)
+        i += 1u64
+    }
+    .Some((layout, slots))
+}
+
+/// Returns `true` when every 2-bit slot in a packed `post_pass_ex` `binding_layout` byte is `0`, `1`, or `2`.
+@budget(max_heap_allocs: 0)
+pub fn gpu_post_binding_layout_ok(layout: u8) -> bool {
+    let i: u8 = 0u8
+    while i < 4u8 {
+        if ((layout >> (i * 2u8)) & 3u8) == 3u8 {
+            return false
+        }
+        i += 1u8
+    }
+    true
+}
+
+/// Encodes the 24-byte `Gpu.texture_write_rgba8` request header into `out[0..24]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tex_write_rgba8_hdr(mut out: [u8], tex_id: u32, x: u32, y: u32, width: u32, height: u32, byte_len: u32) -> bool {
+    if out.len() < TEX_WRITE_RGBA8_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, tex_id)
+    wire.put_u32_le(mut out, 4u64, x)
+    wire.put_u32_le(mut out, 8u64, y)
+    wire.put_u32_le(mut out, 12u64, width)
+    wire.put_u32_le(mut out, 16u64, height)
+    wire.put_u32_le(mut out, 20u64, byte_len)
+    true
+}
+
+/// Validates framing and decodes the 24-byte `Gpu.texture_write_rgba8` request header
+/// as `(tex_id, x, y, width, height, byte_len)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn decode_tex_write_rgba8_hdr(src: [u8]) -> Option<(u32, u32, u32, u32, u32, u64)> {
+    if src.len() < TEX_WRITE_RGBA8_HDR_WIRE_BYTES {
+        return .None
+    }
+    let tex_id: u32 = wire.get_u32_le(src, 0u64)
+    let x: u32 = wire.get_u32_le(src, 4u64)
+    let y: u32 = wire.get_u32_le(src, 8u64)
+    let width: u32 = wire.get_u32_le(src, 12u64)
+    let height: u32 = wire.get_u32_le(src, 16u64)
+    let blen: u64 = wire.get_u32_le(src, 20u64).to_u64()
+    if blen != src.len() - TEX_WRITE_RGBA8_HDR_WIRE_BYTES {
+        return .None
+    }
+    .Some((tex_id, x, y, width, height, blen))
+}
+
+/// Encodes a full `Gpu.texture_write_rgba8` request (`24`-byte header + `rgba`).
+pub fn encode_tex_write_rgba8_req(tex_id: u32, x: u32, y: u32, width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let blen: u64 = rgba.len()
+    if blen > 0xFFFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(TEX_WRITE_RGBA8_HDR_WIRE_BYTES + blen, 0u8)
+    let _ok: bool = encode_tex_write_rgba8_hdr(mut out, tex_id, x, y, width, height, blen.to_u32())
+    let _w: u64 = copy_bytes_into(rgba, mut out[TEX_WRITE_RGBA8_HDR_WIRE_BYTES..(TEX_WRITE_RGBA8_HDR_WIRE_BYTES + blen)])
+    out
+}
+
+/// Encodes the 12-byte `Gpu.ubo_write` request header into `out[0..12]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ubo_write_hdr(mut out: [u8], ubo_id: u32, offset: u32, byte_len: u32) -> bool {
+    if out.len() < UBO_WRITE_HDR_WIRE_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, ubo_id)
+    wire.put_u32_le(mut out, 4u64, offset)
+    wire.put_u32_le(mut out, 8u64, byte_len)
+    true
+}
+
+/// Validates framing and decodes the 12-byte `Gpu.ubo_write` request header
+/// as `(ubo_id, offset, byte_len)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn decode_ubo_write_hdr(src: [u8]) -> Option<(u32, u32, u64)> {
+    if src.len() < UBO_WRITE_HDR_WIRE_BYTES {
+        return .None
+    }
+    let ubo_id: u32 = wire.get_u32_le(src, 0u64)
+    let offset: u32 = wire.get_u32_le(src, 4u64)
+    let blen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    if blen != src.len() - UBO_WRITE_HDR_WIRE_BYTES {
+        return .None
+    }
+    .Some((ubo_id, offset, blen))
+}
+
+/// Encodes a full `Gpu.ubo_write` request (`12`-byte header + `data`).
+pub fn encode_ubo_write_req(ubo_id: u32, offset: u32, data: [u8]) -> Vec<u8> {
+    let blen: u64 = data.len()
+    if blen > 0xFFFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(UBO_WRITE_HDR_WIRE_BYTES + blen, 0u8)
+    let _ok: bool = encode_ubo_write_hdr(mut out, ubo_id, offset, blen.to_u32())
+    let _w: u64 = copy_bytes_into(data, mut out[UBO_WRITE_HDR_WIRE_BYTES..(UBO_WRITE_HDR_WIRE_BYTES + blen)])
+    out
+}
+
+/// Encodes one 8-byte `GpuBinding` into `out[0..8]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_gpu_binding(mut out: [u8], b: GpuBinding) -> bool {
+    if out.len() < GPU_BINDING_WIRE_BYTES {
+        return false
+    }
+    out[0u64] = b.binding
+    out[1u64] = b.kind
+    wire.put_u16_le(mut out, 2u64, b.flags)
+    wire.put_u32_le(mut out, 4u64, b.handle)
+    true
+}
+
+/// Decodes one 8-byte `GpuBinding` from `src[0..8]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_gpu_binding(src: [u8]) -> Option<GpuBinding> {
+    if src.len() < GPU_BINDING_WIRE_BYTES {
+        return .None
+    }
+    .Some(GpuBinding {
+        binding: src[0u64],
+        kind: src[1u64],
+        flags: wire.get_u16_le(src, 2u64),
+        handle: wire.get_u32_le(src, 4u64),
+    })
+}
+
+/// Decoded fixed header and binding table of a `Gpu.post_pass_ex` wire request.
+@derive(Copy, Eq)
+pub struct PostPassExHdr {
+    /// Execution priority (lower runs first).
+    pub priority: i32
+    /// Blend preset (`0..=4`).
+    pub blend: u8
+    /// Whether the pass samples `MAIN_DEPTH` at `u2`.
+    pub reads_depth: bool
+    /// Number of raw `GpuBinding` entries decoded (`0..=4`).
+    pub bind_count: u8
+    /// Raw decoded `GpuBinding` entries (`0..bind_count` populated).
+    pub bindings: [GpuBinding; 4]
+    /// Byte offset where `frag_spv` starts inside the request buffer.
+    pub frag_off: u64
+    /// Byte length of `frag_spv`.
+    pub frag_len: u64
+    /// Byte length of `push_bytes` (starts at `frag_off + frag_len`).
+    pub push_len: u64
+}
+
+/// Validates framing and decodes a `Gpu.post_pass_ex` request header and its `0..=4` binding entries without allocating.
+@budget(max_heap_allocs: 0)
+pub fn decode_post_pass_ex_hdr(src: [u8]) -> Option<PostPassExHdr> {
+    if src.len() < POST_PASS_EX_HDR_WIRE_BYTES {
+        return .None
+    }
+    let priority: i32 = wire.get_i32_le(src, 0u64)
+    let blend: u8 = src[4u64]
+    let rd_raw: u8 = src[5u64]
+    let bind_count: u8 = src[6u64]
+    let reserved: u8 = src[7u64]
+    if rd_raw > 1u8 || reserved != 0u8 || bind_count.to_u64() > GPU_POST_MAX_EXTRA_BINDINGS {
+        return .None
+    }
+    let flen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    let plen: u64 = wire.get_u32_le(src, 12u64).to_u64()
+    let bbytes: u64 = bind_count.to_u64() * GPU_BINDING_WIRE_BYTES
+    let frag_off: u64 = POST_PASS_EX_HDR_WIRE_BYTES + bbytes
+    if src.len() < frag_off {
+        return .None
+    }
+    let rem: u64 = src.len() - frag_off
+    if flen > rem || plen != rem - flen {
+        return .None
+    }
+    let bindings: [GpuBinding; 4] = gpu_bindings_empty()
+    let i: u64 = 0u64
+    while i < bind_count.to_u64() {
+        let off: u64 = POST_PASS_EX_HDR_WIRE_BYTES + i * GPU_BINDING_WIRE_BYTES
+        let .Some(b) = decode_gpu_binding(src[off..(off + GPU_BINDING_WIRE_BYTES)]) else {
+            return .None
+        }
+        bindings[i] = b
+        i += 1u64
+    }
+    .Some(PostPassExHdr {
+        priority: priority,
+        blend: blend,
+        reads_depth: rd_raw == 1u8,
+        bind_count: bind_count,
+        bindings: bindings,
+        frag_off: frag_off,
+        frag_len: flen,
+        push_len: plen,
+    })
+}
+
+/// Encodes a full `Gpu.post_pass_ex` request (`16 B` header + `bindings` + `frag_spv` + `push_bytes`).
+pub fn encode_post_pass_ex_req(
+    priority: i32,
+    blend: u8,
+    reads_depth: bool,
+    frag_spv: [u8],
+    push_bytes: [u8],
+    bindings: [GpuBinding],
+) -> Vec<u8> {
+    if bindings.len() > GPU_POST_MAX_EXTRA_BINDINGS || frag_spv.len() > 0xFFFF_FFFFu64 || push_bytes.len() > 0xFFFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let frag_off: u64 = POST_PASS_EX_HDR_WIRE_BYTES + bindings.len() * GPU_BINDING_WIRE_BYTES
+    let total: u64 = frag_off + frag_spv.len() + push_bytes.len()
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_i32_le(mut out, 0u64, priority)
+    out[4u64] = blend
+    out[5u64] = if reads_depth { 1u8 } else { 0u8 }
+    out[6u64] = bindings.len().to_u8()
+    out[7u64] = 0u8
+    wire.put_u32_le(mut out, 8u64, frag_spv.len().to_u32())
+    wire.put_u32_le(mut out, 12u64, push_bytes.len().to_u32())
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let off: u64 = POST_PASS_EX_HDR_WIRE_BYTES + i * GPU_BINDING_WIRE_BYTES
+        let _ok: bool = encode_gpu_binding(mut out[off..(off + GPU_BINDING_WIRE_BYTES)], bindings[i])
+        i += 1u64
+    }
+    let _f: u64 = copy_bytes_into(frag_spv, mut out[frag_off..(frag_off + frag_spv.len())])
+    let _p: u64 = copy_bytes_into(push_bytes, mut out[(frag_off + frag_spv.len())..total])
+    out
+}
+
+/// Encodes a 16-byte `Gpu.resource_share` request into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_gpu_resource_share_req(mut out: [u8], key: u64, kind: u8, handle: u32) -> bool {
+    if out.len() < GPU_RESOURCE_SHARE_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, key)
+    wire.put_u32_le(mut out, 8u64, handle)
+    out[12u64] = kind
+    out[13u64] = 0u8
+    out[14u64] = 0u8
+    out[15u64] = 0u8
+    true
+}
+
+/// Decodes a 16-byte `Gpu.resource_share` request as `(key, kind, handle)`, rejecting non-zero padding.
+@budget(max_heap_allocs: 0)
+pub fn decode_gpu_resource_share_req(src: [u8]) -> Option<(u64, u8, u32)> {
+    if src.len() != GPU_RESOURCE_SHARE_REQ_WIRE_BYTES {
+        return .None
+    }
+    if src[13u64] != 0u8 || src[14u64] != 0u8 || src[15u64] != 0u8 {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), src[12u64], wire.get_u32_le(src, 8u64)))
+}
+
+/// Encodes a 16-byte `Gpu.resource_lookup` request into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_gpu_resource_lookup_req(mut out: [u8], key: u64, kind: u8) -> bool {
+    if out.len() < GPU_RESOURCE_LOOKUP_REQ_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, key)
+    out[8u64] = kind
+    let i: u64 = 9u64
+    while i < 16u64 {
+        out[i] = 0u8
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes a 16-byte `Gpu.resource_lookup` request as `(key, kind)`, rejecting non-zero padding.
+@budget(max_heap_allocs: 0)
+pub fn decode_gpu_resource_lookup_req(src: [u8]) -> Option<(u64, u8)> {
+    if src.len() != GPU_RESOURCE_LOOKUP_REQ_WIRE_BYTES {
+        return .None
+    }
+    let i: u64 = 9u64
+    while i < 16u64 {
+        if src[i] != 0u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some((wire.get_u64_le(src, 0u64), src[8u64]))
+}
+
+/// Recorded in-place RGBA8 sub-rectangle update staged by `Gpu.texture_write_rgba8`.
+pub struct TexWriteRgba8 {
+    /// Target live 1-based custom texture handle.
+    pub tex_id: u32
+    /// Destination left texel coordinate.
+    pub x: u32
+    /// Destination top texel coordinate.
+    pub y: u32
+    /// Sub-rectangle width in texels.
+    pub width: u32
+    /// Sub-rectangle height in texels.
+    pub height: u32
+    /// Tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>
+}
+
+/// One live mod-owned uniform buffer tracked by `SimGpuStreamState`.
+pub struct SimGpuUbo {
+    /// Non-zero 1-based UBO handle (`1..=GPU_STREAM_MAX_HANDLE`).
+    pub id: u32
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Exact logical byte size passed to `Gpu.ubo_create` (`1..=GPU_UBO_MAX_BYTES`).
+    pub size_bytes: u32
+    /// `16`-byte-aligned backing GPU buffer byte size (`gpu_ubo_aligned_size(size_bytes)`).
+    pub aligned_size: u32
+    /// Optional deterministic CPU backing bytes (populated on `SimHost`; empty on the live runtime where the host holds the 3-frame ring).
+    pub data: Vec<u8>
+    /// Number of accepted `Gpu.ubo_write` calls targeting this UBO.
+    pub writes: u32
+}
+
+/// One published read-only cross-mod GPU resource entry.
+@derive(Copy, Eq)
+pub struct SimGpuSharedResource {
+    /// Non-zero 64-bit namespaced resource key (`gpu_resource_key("mod:name")`).
+    pub key: u64
+    /// Owning mod slot (only this slot may replace or unpublish `key`).
+    pub owner_slot: u32
+    /// Resource kind (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`).
+    pub kind: u8
+    /// Live 1-based `tex_id` or `ubo_id`.
+    pub handle: u32
+}
+
+/// Shared ownership, UBO, and read-only cross-mod resource-sharing state stored on `SimState`.
+pub struct SimGpuStreamState {
+    /// Owning mod slot per live custom RGBA8 texture handle created via `Gpu.texture_upload_rgba8`.
+    pub tex_owners: Map<u32, u32>
+    /// Next monotonic 1-based UBO handle (`0` once exhausted past `GPU_STREAM_MAX_HANDLE`).
+    pub next_ubo_id: u32
+    /// Live mod-owned UBOs (bounded by `GPU_UBO_MAX_LIVE` globally and `GPU_UBO_MAX_PER_MOD` per slot).
+    pub ubos: Vec<SimGpuUbo>
+    /// Published read-only cross-mod GPU resources (bounded by `GPU_SHARED_MAX_LIVE`).
+    pub shared: Vec<SimGpuSharedResource>
+    /// Total accepted `Gpu.texture_write_rgba8` calls (for deterministic `SimHost` inspection).
+    pub tex_write_count: u64
+}
+
+/// Creates an empty `SimGpuStreamState`.
+pub fn SimGpuStreamState.new() -> SimGpuStreamState {
+    SimGpuStreamState {
+        tex_owners: Map.new<u32, u32>(),
+        next_ubo_id: 1u32,
+        ubos: Vec.new<SimGpuUbo>(),
+        shared: Vec.new<SimGpuSharedResource>(),
+        tex_write_count: 0u64,
+    }
+}
+
+/// Clears all tracked texture owners, UBOs, and shared resource entries.
+pub fn SimGpuStreamState.clear(mut s: SimGpuStreamState) {
+    s.tex_owners.clear()
+    s.next_ubo_id = 1u32
+    s.ubos.clear()
+    s.shared.clear()
+    s.tex_write_count = 0u64
+}
+
+/// Returns the index of `ubo_id` in `s.ubos`, or `.None` if absent.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.find_ubo_idx(s: SimGpuStreamState, ubo_id: u32) -> Option<u64> {
+    if ubo_id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.ubos.len() {
+        if s.ubos[i].id == ubo_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the `16`-byte-aligned backing byte size of live `ubo_id`, or `0` if absent.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.ubo_aligned_size(s: SimGpuStreamState, ubo_id: u32) -> u32 {
+    if s.find_ubo_idx(ubo_id) is .Some(idx) {
+        s.ubos[idx].aligned_size
+    } else {
+        0u32
+    }
+}
+
+/// Returns the number of live UBOs currently owned by `owner_slot`.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.ubo_count_for_owner(s: SimGpuStreamState, owner_slot: u32) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.ubos.len() {
+        if s.ubos[i].owner_slot == owner_slot {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Allocates a new UBO owned by `owner_slot`. When `keep_shadow` is `true`, allocates a zeroed
+/// `aligned_size`-byte `data` buffer for `SimHost` inspection. Returns `(ubo_id, aligned_size)` or `(0, 0)`.
+pub fn SimGpuStreamState.create_ubo(mut s: SimGpuStreamState, owner_slot: u32, size_bytes: u32, keep_shadow: bool) -> (u32, u32) {
+    let aligned: u32 = gpu_ubo_aligned_size(size_bytes)
+    if aligned == 0u32 || s.next_ubo_id == 0u32 || s.next_ubo_id > GPU_STREAM_MAX_HANDLE {
+        return (0u32, 0u32)
+    }
+    if s.ubos.len() >= GPU_UBO_MAX_LIVE.to_u64() {
+        return (0u32, 0u32)
+    }
+    if s.ubo_count_for_owner(owner_slot) >= GPU_UBO_MAX_PER_MOD {
+        return (0u32, 0u32)
+    }
+    let id: u32 = s.next_ubo_id
+    s.next_ubo_id = if id >= GPU_STREAM_MAX_HANDLE { 0u32 } else { id + 1u32 }
+    let data: Vec<u8> = if keep_shadow { Vec.filled<u8>(aligned.to_u64(), 0u8) } else { Vec.new<u8>() }
+    s.ubos.push(SimGpuUbo {
+        id: id,
+        owner_slot: owner_slot,
+        size_bytes: size_bytes,
+        aligned_size: aligned,
+        data: move data,
+        writes: 0u32,
+    })
+    (id, aligned)
+}
+
+/// Validates ownership and bounds for `Gpu.ubo_write` and updates `writes` (plus `data` when `SimHost` keeps a shadow).
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.write_ubo(mut s: SimGpuStreamState, owner_slot: u32, ubo_id: u32, offset: u32, bytes: [u8]) -> bool {
+    let .Some(idx) = s.find_ubo_idx(ubo_id) else {
+        return false
+    }
+    if s.ubos[idx].owner_slot != owner_slot {
+        return false
+    }
+    if !gpu_ubo_write_bounds_ok(s.ubos[idx].size_bytes, offset, bytes.len()) {
+        return false
+    }
+    if s.ubos[idx].data.len() >= s.ubos[idx].size_bytes.to_u64() {
+        let off: u64 = offset.to_u64()
+        let i: u64 = 0u64
+        while i < bytes.len() {
+            s.ubos[idx].data[off + i] = bytes[i]
+            i += 1u64
+        }
+    }
+    s.ubos[idx].writes = std.u32.saturating_add(s.ubos[idx].writes, 1u32)
+    true
+}
+
+/// Removes every shared resource entry pointing to `(kind, handle)`. Returns the number removed.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.unshare_handle(mut s: SimGpuStreamState, kind: u8, handle: u32) -> u32 {
+    if handle == 0u32 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.shared.len() {
+        if s.shared[i].kind == kind && s.shared[i].handle == handle {
+            let last: u64 = s.shared.len() - 1u64
+            if i != last {
+                s.shared[i] = s.shared[last]
+            }
+            try { let _ = s.shared.pop()? } catch { std.NotFound { .. } => () }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Removes every shared resource entry owned by `owner_slot`. Returns the number removed.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.unshare_owner(mut s: SimGpuStreamState, owner_slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.shared.len() {
+        if s.shared[i].owner_slot == owner_slot {
+            let last: u64 = s.shared.len() - 1u64
+            if i != last {
+                s.shared[i] = s.shared[last]
+            }
+            try { let _ = s.shared.pop()? } catch { std.NotFound { .. } => () }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Destroys `ubo_id` iff it is live and owned by `owner_slot`, automatically unpublishing any shares of it.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.destroy_ubo(mut s: SimGpuStreamState, owner_slot: u32, ubo_id: u32) -> bool {
+    let .Some(idx) = s.find_ubo_idx(ubo_id) else {
+        return false
+    }
+    if s.ubos[idx].owner_slot != owner_slot {
+        return false
+    }
+    let ok: bool = try {
+        let _old: SimGpuUbo = s.ubos.swap_remove(idx)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    if ok {
+        let _u: u32 = SimGpuStreamState.unshare_handle(mut s, GPU_BIND_UBO, ubo_id)
+    }
+    ok
+}
+
+/// Removes all UBOs owned by `owner_slot` (and unpublishes all of `owner_slot`'s shares), returning freed `ubo_id`s.
+pub fn SimGpuStreamState.take_ubos_for_owner(mut s: SimGpuStreamState, owner_slot: u32) -> Vec<u32> {
+    let freed: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < s.ubos.len() {
+        if s.ubos[i].owner_slot == owner_slot {
+            let id: u32 = s.ubos[i].id
+            let _old: Option<SimGpuUbo> = try {
+                .Some(s.ubos.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            let _u: u32 = SimGpuStreamState.unshare_handle(mut s, GPU_BIND_UBO, id)
+            freed.push(id)
+        } else {
+            i += 1u64
+        }
+    }
+    let _us: u32 = SimGpuStreamState.unshare_owner(mut s, owner_slot)
+    freed
+}
+
+/// Returns `true` when `(kind, handle)` is currently published for read-only cross-mod binding.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.is_shared(s: SimGpuStreamState, kind: u8, handle: u32) -> bool {
+    if handle == 0u32 || !gpu_bind_kind_valid(kind) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.shared.len() {
+        if s.shared[i].kind == kind && s.shared[i].handle == handle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `caller_slot` may destroy `tex_id` (allows unowned legacy `SimTexture` entries,
+/// denies any custom texture owned by a different mod slot).
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.can_destroy_tex(s: SimGpuStreamState, caller_slot: u32, tex_id: u32) -> bool {
+    match s.tex_owners.lookup(tex_id) {
+        .Some(owner) => owner == caller_slot,
+        .None => true,
+    }
+}
+
+/// Returns `true` when `caller_slot` strictly owns custom texture `tex_id`.
+@budget(max_heap_allocs: 0)
+pub fn SimGpuStreamState.owns_tex(s: SimGpuStreamState, caller_slot: u32, tex_id: u32) -> bool {
+    s.tex_owners.lookup(tex_id) == .Some(caller_slot)
+}
+
+/// Returns `true` when `caller_slot` may bind `(kind, handle)` read-only (live and either owned or shared).
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_can_bind(sim: SimState, caller_slot: u32, kind: u8, handle: u32) -> bool {
+    if handle == 0u32 || handle > GPU_STREAM_MAX_HANDLE {
+        return false
+    }
+    if kind == GPU_BIND_TEXTURE {
+        if !sim.custom_tex_ids.contains(handle) || !sim_gpu_has_tex(sim, handle) {
+            return false
+        }
+        return sim.gpu_stream.owns_tex(caller_slot, handle)
+            || sim.gpu_stream.is_shared(GPU_BIND_TEXTURE, handle)
+    }
+    if kind == GPU_BIND_UBO {
+        let .Some(idx) = sim.gpu_stream.find_ubo_idx(handle) else {
+            return false
+        }
+        return sim.gpu_stream.ubos[idx].owner_slot == caller_slot
+            || sim.gpu_stream.is_shared(GPU_BIND_UBO, handle)
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_gpu_has_tex(sim: SimState, tex_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < sim.textures.len() {
+        if sim.textures[i].id == tex_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates and applies `Gpu.resource_share(key, kind, handle)` for `caller_slot` against `sim`.
+/// Passing `handle == 0` unpublishes `key` if owned by `caller_slot` (and `kind == GPU_BIND_NONE` or matches).
+pub fn sim_gpu_resource_share(mut sim: SimState, caller_slot: u32, key: u64, kind: u8, handle: u32) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    if handle == 0u32 {
+        if kind != GPU_BIND_NONE && !gpu_bind_kind_valid(kind) {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < sim.gpu_stream.shared.len() {
+            let e: SimGpuSharedResource = sim.gpu_stream.shared[i]
+            if e.key == key {
+                if e.owner_slot != caller_slot {
+                    return false
+                }
+                if kind != GPU_BIND_NONE && e.kind != kind {
+                    return false
+                }
+                let last: u64 = sim.gpu_stream.shared.len() - 1u64
+                if i != last {
+                    sim.gpu_stream.shared[i] = sim.gpu_stream.shared[last]
+                }
+                try { let _ = sim.gpu_stream.shared.pop()? } catch { std.NotFound { .. } => () }
+                return true
+            }
+            i += 1u64
+        }
+        return false
+    }
+    if !gpu_bind_kind_valid(kind) || handle > GPU_STREAM_MAX_HANDLE {
+        return false
+    }
+    let owned_live: bool = if kind == GPU_BIND_TEXTURE {
+        sim.custom_tex_ids.contains(handle)
+            && sim_gpu_has_tex(sim, handle)
+            && sim.gpu_stream.owns_tex(caller_slot, handle)
+    } else if sim.gpu_stream.find_ubo_idx(handle) is .Some(idx) {
+        sim.gpu_stream.ubos[idx].owner_slot == caller_slot
+    } else {
+        false
+    }
+    if !owned_live {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < sim.gpu_stream.shared.len() {
+        if sim.gpu_stream.shared[i].key == key {
+            if sim.gpu_stream.shared[i].owner_slot != caller_slot {
+                return false
+            }
+            sim.gpu_stream.shared[i] = SimGpuSharedResource {
+                key: key,
+                owner_slot: caller_slot,
+                kind: kind,
+                handle: handle,
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if sim.gpu_stream.shared.len() >= GPU_SHARED_MAX_LIVE.to_u64() {
+        return false
+    }
+    sim.gpu_stream.shared.push(SimGpuSharedResource {
+        key: key,
+        owner_slot: caller_slot,
+        kind: kind,
+        handle: handle,
+    })
+    true
+}
+
+/// Looks up a live shared read-only GPU resource handle for `(key, kind)`, returning `0` when absent or mismatched.
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_resource_lookup(sim: SimState, key: u64, kind: u8) -> u32 {
+    if key == 0u64 || !gpu_bind_kind_valid(kind) {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < sim.gpu_stream.shared.len() {
+        let e: SimGpuSharedResource = sim.gpu_stream.shared[i]
+        if e.key == key {
+            if e.kind != kind {
+                return 0u32
+            }
+            let live: bool = if kind == GPU_BIND_TEXTURE {
+                sim.custom_tex_ids.contains(e.handle) && sim_gpu_has_tex(sim, e.handle)
+            } else {
+                sim.gpu_stream.find_ubo_idx(e.handle).is_some()
+            }
+            return if live { e.handle } else { 0u32 }
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Copies a validated RGBA8 sub-rectangle into `sim.textures[idx].pixels` in place without allocating.
+@budget(max_heap_allocs: 0)
+pub fn sim_gpu_write_tex_pixels(mut sim: SimState, caller_slot: u32, tex_id: u32, x: u32, y: u32, width: u32, height: u32, rgba: [u8]) -> bool {
+    if !tex_write_rgba8_args_ok(tex_id, x, y, width, height, rgba.len()) {
+        return false
+    }
+    if !sim.custom_tex_ids.contains(tex_id) || !sim.gpu_stream.owns_tex(caller_slot, tex_id) {
+        return false
+    }
+    let found: u64 = sim.textures.len()
+    let i: u64 = 0u64
+    while i < sim.textures.len() {
+        if sim.textures[i].id == tex_id {
+            found = i
+            break
+        }
+        i += 1u64
+    }
+    if found >= sim.textures.len() {
+        return false
+    }
+    let tw: u32 = sim.textures[found].width
+    let th: u32 = sim.textures[found].height
+    if sim.textures[found].format != TEX_FMT_RGBA8 {
+        return false
+    }
+    if !tex_write_rgba8_bounds_ok(tw, th, x, y, width, height, rgba.len()) {
+        return false
+    }
+    let dst_stride: u64 = tw.to_u64() * 4u64
+    let need_dst: u64 = dst_stride * th.to_u64()
+    if sim.textures[found].pixels.len() < need_dst {
+        return false
+    }
+    let row_bytes: u64 = width.to_u64() * 4u64
+    let x_off: u64 = x.to_u64() * 4u64
+    let r: u64 = 0u64
+    while r < height.to_u64() {
+        let so: u64 = r * row_bytes
+        let doff: u64 = (y.to_u64() + r) * dst_stride + x_off
+        let c: u64 = 0u64
+        while c < row_bytes {
+            sim.textures[found].pixels[doff + c] = rgba[so + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    sim.textures[found].uploads = std.u32.saturating_add(sim.textures[found].uploads, 1u32)
+    sim.gpu_stream.tex_write_count = std.u64.saturating_add(sim.gpu_stream.tex_write_count, 1u64)
+    true
+}
+
+/// Validates and queues a `Gpu.post_pass_ex` call on `sim` for `caller_slot`, checking every extra
+/// binding is live and either owned by `caller_slot` or currently shared read-only.
+/// Returns `(handle, is_new, binding_layout)` (`(0, false, 0)` on rejection).
+pub fn sim_gpu_push_post_pass_ex(
+    mut sim: SimState,
+    caller_slot: u32,
+    priority: i32,
+    blend: u8,
+    reads_depth: bool,
+    frag_spv: [u8],
+    push_bytes: [u8],
+    bindings: [GpuBinding],
+) -> (u32, bool, u8) {
+    let .Some((layout, slots)) = gpu_post_bindings_pack(bindings) else {
+        return (0u32, false, 0u8)
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if slots[i].kind != GPU_BIND_NONE {
+            if !sim_gpu_can_bind(sim, caller_slot, slots[i].kind, slots[i].handle) {
+                return (0u32, false, 0u8)
+            }
+        }
+        i += 1u64
+    }
+    let (id, is_new): (u32, bool) = SimGpuVfxState.push_post_pass_ex_cached(
+        mut sim.vfx, caller_slot, priority, blend, reads_depth, frag_spv, push_bytes, layout, slots,
+    )
+    if id == 0u32 {
+        (0u32, false, 0u8)
+    } else {
+        (id, is_new, layout)
+    }
+}
+
+/// Returns a copy of the `SimHost` backing bytes for live `ubo_id`, or `.None` if absent.
+pub fn sim_gpu_ubo_bytes(s: std.sync.Shared<std.sync.Mutex<SimState>>, ubo_id: u32) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let .Some(idx) = st.gpu_stream.find_ubo_idx(ubo_id) else {
+            return .None
+        }
+        .Some(copy_slice_to_vec(st.gpu_stream.ubos[idx].data.view_of()))
+    })
+}
+
+/// Returns the number of live UBOs tracked on `SimHost`.
+pub fn sim_gpu_ubo_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.gpu_stream.ubos.len()
+    })
+}
+
+/// Returns the number of live shared GPU resource entries tracked on `SimHost`.
+pub fn sim_gpu_shared_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.gpu_stream.shared.len()
+    })
+}
+
+/// Frees all UBOs, shared GPU resources, and queued post passes owned by `owner_slot` on `SimHost`
+/// (mirroring runtime mod unload/reload/quarantine cleanup). Returns the number of freed UBOs.
+pub fn sim_gpu_clear_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, owner_slot: u32) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let freed: Vec<u32> = SimGpuStreamState.take_ubos_for_owner(mut st.gpu_stream, owner_slot)
+        let i: u64 = 0u64
+        while i < freed.len() {
+            SimGpuVfxState.drop_post_passes_for_resource(mut st.vfx, GPU_BIND_UBO, freed[i])
+            i += 1u64
+        }
+        SimGpuVfxState.drop_post_passes_for_owner(mut st.vfx, owner_slot)
+        freed.len().to_u32()
+    })
+}

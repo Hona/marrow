@@ -956,6 +956,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     let _light_drop: u32 = rt_lights_drop_slot(mut b, slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b, slot)
     let _lod_drop: u32 = rt_lod_clear_slot(mut b, slot)
+    rt_gpu_stream_clear_slot(mut b, slot)
     rt_acts_cancel_slot(mut b, slot)
     rt_container_unload_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
@@ -1026,6 +1027,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     let _light_drop: u32 = rt_lights_drop_slot(mut b_sl5[0u64], slot)
     let _audio_drop: u32 = rt_audio_close_slot(mut b_sl5[0u64], slot)
     let _lod_drop: u32 = rt_lod_clear_slot(mut b_sl5[0u64], slot)
+    rt_gpu_stream_clear_slot(mut b_sl5[0u64], slot)
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
     rt_container_unload_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
@@ -1057,6 +1059,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         let _ldrop: u32 = rt_lights_drop_slot(mut b_sl6[0u64], base_slot + i)
         let _adrop: u32 = rt_audio_close_slot(mut b_sl6[0u64], base_slot + i)
         let _loddrop: u32 = rt_lod_clear_slot(mut b_sl6[0u64], base_slot + i)
+        rt_gpu_stream_clear_slot(mut b_sl6[0u64], base_slot + i)
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         rt_container_unload_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
@@ -1095,6 +1098,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_menu_actions_clear(mut b_sl7[0u64])
     rt_audio_close_all(mut b_sl7[0u64], true)
     rt_lod_clear_all(mut b_sl7[0u64], true)
+    rt_gpu_stream_clear_all(mut b_sl7[0u64], true)
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_hud_phase_clear_all_controls(mut b_sl7[0u64])
     rt_container_unload_all(mut b_sl7[0u64], true)
@@ -3695,6 +3699,9 @@ priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
         }
         if op == marrow.OP_GPU_TEX_UPLOAD_RGBA8 {
             return SVC_MAX_IN_BYTES + marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES.to_u32()
+        }
+        if op == marrow.OP_GPU_TEX_WRITE_RGBA8 {
+            return SVC_MAX_IN_BYTES + marrow.TEX_WRITE_RGBA8_HDR_WIRE_BYTES.to_u32()
         }
         if op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
             return SVC_MAX_IN_BYTES + marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES.to_u32()
@@ -6529,7 +6536,9 @@ priv fn svc_dispatch_gpu(
         let .Some(tex_id) = marrow.decode_u32_resp(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
         let b_bx48: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl48: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx48)
-        let removed: bool = if rt_find_tex_idx(b_sl48[0u64].sim, tex_id) is .Some(idx) {
+        let removed: bool = if !b_sl48[0u64].sim.gpu_stream.can_destroy_tex(mod_slot, tex_id) {
+            false
+        } else if rt_find_tex_idx(b_sl48[0u64].sim, tex_id) is .Some(idx) {
             let ok: bool = try {
                 let _old: marrow.SimTexture = b_sl48[0u64].sim.textures.swap_remove(idx)?
                 true
@@ -6624,6 +6633,7 @@ priv fn svc_dispatch_gpu(
                 uploads: 1u32,
             })
             b_sl52[0u64].sim.custom_tex_ids.insert(assigned)
+            let _ = b_sl52[0u64].sim.gpu_stream.tex_owners.insert(assigned, mod_slot)
             let _ = b_sl52[0u64].mrhi_tex_flags.insert(assigned, norm_flags)
             b_sl52[0u64].pending_tex_uploads.push(marrow.TexUploadRgba8 {
                 tex_id: assigned,
@@ -6838,7 +6848,7 @@ priv fn svc_dispatch_gpu(
         let pbytes: [u8] = in_bytes[(16u64 + flen)..in_bytes.len()]
         let b_bx64: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl64: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx64)
-        let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_cached(mut b_sl64[0u64].sim.vfx, prio, blend, rd, fspv, pbytes)
+        let (id, is_new): (u32, bool) = marrow.SimGpuVfxState.push_post_pass_ex_cached(mut b_sl64[0u64].sim.vfx, mod_slot, prio, blend, rd, fspv, pbytes, 0u8, marrow.gpu_bindings_empty())
         if id != 0u32 && is_new {
             let _em: bool = rt_emit_mrhi_post_pass(mut b_sl64[0u64], id, prio, blend, rd, plen.to_u32(), fspv)
         }
@@ -6884,6 +6894,8 @@ priv fn svc_dispatch_gpu(
         rt_svc_dispatch_gpu_mimic(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_gpu_wearables_op(op) {
         rt_dispatch_gpu_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_gpu_stream_op(op) {
+        rt_svc_dispatch_gpu_stream(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -6950,6 +6962,7 @@ priv fn svc_gpu_detach_mesh_tex(mut b: HostBridge, mesh_id: u32) {
 priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {
     let _ = b.sim.custom_tex_ids.remove(tex_id)
     let _ = b.mrhi_tex_flags.remove(tex_id)
+    rt_gpu_stream_on_tex_destroyed(mut b, tex_id)
     let ui: u64 = 0u64
     while ui < b.pending_tex_uploads.len() {
         if b.pending_tex_uploads[ui].tex_id == tex_id {
@@ -11263,6 +11276,23 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_GPU && op == marrow.OP_GPU_LOD_UPSERT {
         return rt_svc_dispatch_gpu_lod_upsert_raw(bh, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_GPU && op == marrow.OP_GPU_UBO_WRITE {
+        let uhdr_n: u64 = marrow.UBO_WRITE_HDR_WIRE_BYTES
+        if in_len.to_u64() > uhdr_n + marrow.GPU_UBO_MAX_BYTES.to_u64() {
+            if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+            let b_u_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_u_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_u_bx)
+            let is_srv: bool = b_u_sl[0u64].is_server_hook || (b_u_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32
+            rt_box_put<HostBridge>(bh, move b_u_bx)
+            if is_srv { return abi_vtable.SVC_ERR_DENIED }
+            let hdr12: [u8; 12] = [0u8; 12]
+            sys.SysC.msys_mem_copy(in_ptr, mut hdr12)
+            let decl: u64 = wire.get_u32_le(hdr12, 8u64).to_u64()
+            if decl != in_len.to_u64() - uhdr_n { return abi_vtable.SVC_ERR_BAD_ARG }
+            if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
     }
     if svc_id == abi_vtable.SVC_CACHE && op == marrow.OP_CACHE_PUT {
         let chdr_n: u64 = marrow.CACHE_PUT_HDR_WIRE_BYTES

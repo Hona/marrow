@@ -49,6 +49,16 @@ public final class Mc264Atmosphere {
     private final byte[] lastPublishedAtmo = new byte[LodBridgeCodec.MGM1_ATMOSPHERE_INFO_BYTES];
     private boolean hasPublishedAtmo;
 
+    // Latest unmodified vanilla atmosphere snapshot copied into RenderpearlWorldBridge's FrameUbo (render thread only).
+    private boolean hasSnapshot;
+    private float snapFogR, snapFogG, snapFogB, snapFogA;
+    private float snapSkyR, snapSkyG, snapSkyB, snapSunAngle;
+    private float snapSrR, snapSrG, snapSrB, snapSrA;
+    private float snapEnvStart, snapEnvEnd, snapRdStart, snapRdEnd;
+    private float snapSkyEnd, snapCloudEnd, snapCloudHeight, snapRainBrightness;
+    private float snapVanillaFar, snapActiveFar, snapDayTime01, snapStarBrightness, snapMoonAngle;
+    private int snapCloudColorArgb, snapRenderDist, snapCloudRange, snapFogType, snapFlags;
+
     /** Returns {@code true} when any override is active or a prior cloud-range override must be reverted. */
     public boolean hasAnyOverrideOrAppliedCloud() {
         return activeFarPlane > 0.0f
@@ -241,21 +251,58 @@ public final class Mc264Atmosphere {
             Vector4f fc = fogData.color;
             Vector3fc sc = sky != null ? sky.skyColor : null;
             Vector4fc sr = sky != null ? sky.sunriseAndSunsetColor : null;
+            int mappedFogType = mapFogType(fogType);
+            float fogR = fc != null ? fc.x : 0f;
+            float fogG = fc != null ? fc.y : 0f;
+            float fogB = fc != null ? fc.z : 0f;
+            float fogA = fc != null ? fc.w : 0f;
+            float skyR = sc != null ? sc.x() : 0f;
+            float skyG = sc != null ? sc.y() : 0f;
+            float skyB = sc != null ? sc.z() : 0f;
+            float sunAngle = sky != null ? sky.sunAngle : 0f;
+            float srR = sr != null ? sr.x() : 0f;
+            float srG = sr != null ? sr.y() : 0f;
+            float srB = sr != null ? sr.z() : 0f;
+            float srA = sr != null ? sr.w() : 0f;
+            float cloudH = lrs != null ? lrs.cloudHeight : 0f;
+            float rainBr = sky != null ? sky.rainBrightness : 0f;
+            int cloudCol = lrs != null ? lrs.cloudColor : 0;
+            float dayTime01 = 0f;
+            if (mc.level != null) {
+                long ticks = Math.floorMod(mc.level.getDefaultClockTime(), 24000L);
+                float wpt = (lrs != null && Float.isFinite(lrs.worldPartialTicks)) ? lrs.worldPartialTicks : 0f;
+                dayTime01 = ((ticks + wpt) % 24000.0f) / 24000.0f;
+                if (dayTime01 < 0f) dayTime01 += 1f;
+            }
+            this.snapFogR = fogR; this.snapFogG = fogG; this.snapFogB = fogB; this.snapFogA = fogA;
+            this.snapSkyR = skyR; this.snapSkyG = skyG; this.snapSkyB = skyB; this.snapSunAngle = sunAngle;
+            this.snapSrR = srR; this.snapSrG = srG; this.snapSrB = srB; this.snapSrA = srA;
+            this.snapEnvStart = fogData.environmentalStart; this.snapEnvEnd = fogData.environmentalEnd;
+            this.snapRdStart = fogData.renderDistanceStart; this.snapRdEnd = fogData.renderDistanceEnd;
+            this.snapSkyEnd = fogData.skyEnd; this.snapCloudEnd = fogData.cloudEnd;
+            this.snapCloudHeight = cloudH; this.snapRainBrightness = rainBr;
+            this.snapVanillaFar = vanillaFar; this.snapActiveFar = activeFar;
+            this.snapDayTime01 = dayTime01;
+            this.snapStarBrightness = sky != null ? sky.starBrightness : 0f;
+            this.snapMoonAngle = sky != null ? sky.moonAngle : 0f;
+            this.snapCloudColorArgb = cloudCol;
+            this.snapRenderDist = rd;
+            this.snapCloudRange = vanillaCloudRange;
+            this.snapFogType = mappedFogType;
+            this.snapFlags = flags;
+            this.hasSnapshot = true;
             int len = LodBridgeCodec.encodeAtmosphereInfo(
                 atmoBuf, 0,
-                fc != null ? fc.x : 0f, fc != null ? fc.y : 0f, fc != null ? fc.z : 0f, fc != null ? fc.w : 0f,
-                sc != null ? sc.x() : 0f, sc != null ? sc.y() : 0f, sc != null ? sc.z() : 0f,
-                sky != null ? sky.sunAngle : 0f,
-                sr != null ? sr.x() : 0f, sr != null ? sr.y() : 0f, sr != null ? sr.z() : 0f, sr != null ? sr.w() : 0f,
+                fogR, fogG, fogB, fogA,
+                skyR, skyG, skyB, sunAngle,
+                srR, srG, srB, srA,
                 fogData.environmentalStart, fogData.environmentalEnd,
                 fogData.renderDistanceStart, fogData.renderDistanceEnd,
                 fogData.skyEnd, fogData.cloudEnd,
-                lrs != null ? lrs.cloudHeight : 0f,
-                sky != null ? sky.rainBrightness : 0f,
+                cloudH, rainBr,
                 vanillaFar, activeFar,
-                lrs != null ? lrs.cloudColor : 0,
-                rd, vanillaCloudRange,
-                mapFogType(fogType), flags
+                cloudCol, rd, vanillaCloudRange,
+                mappedFogType, flags
             );
             if (len == LodBridgeCodec.MGM1_ATMOSPHERE_INFO_BYTES
                 && (!hasPublishedAtmo || !Arrays.equals(atmoBuf, lastPublishedAtmo))) {
@@ -313,6 +360,26 @@ public final class Mc264Atmosphere {
         }
     }
 
+    /** Copies the latest unmodified vanilla atmosphere snapshot into {@code bridge}'s {@code FrameUbo} (zero alloc). */
+    public void copySnapshotTo(RenderpearlWorldBridge bridge) {
+        if (bridge == null) {
+            return;
+        }
+        if (!hasSnapshot) {
+            bridge.clearAtmosphereSnapshot();
+            return;
+        }
+        bridge.setAtmosphereSnapshot(
+            snapFogR, snapFogG, snapFogB, snapFogA,
+            snapSkyR, snapSkyG, snapSkyB, snapSunAngle,
+            snapSrR, snapSrG, snapSrB, snapSrA,
+            snapEnvStart, snapEnvEnd, snapRdStart, snapRdEnd,
+            snapSkyEnd, snapCloudEnd, snapCloudHeight, snapRainBrightness,
+            snapVanillaFar, snapActiveFar, snapDayTime01, snapStarBrightness, snapMoonAngle,
+            snapCloudColorArgb, snapRenderDist, snapCloudRange, snapFogType, snapFlags
+        );
+    }
+
     /** Clears all active overrides and cached snapshot state on world leave, disconnect, or shutdown. */
     public void reset(Minecraft mc) {
         boolean needCloudRebuild = wasCloudOverridden;
@@ -325,6 +392,7 @@ public final class Mc264Atmosphere {
         this.lastAppliedCloudRange = -1;
         this.wasCloudOverridden = false;
         this.hasPublishedAtmo = false;
+        this.hasSnapshot = false;
         if (needCloudRebuild && mc != null) {
             markCloudsDirty(mc);
         }

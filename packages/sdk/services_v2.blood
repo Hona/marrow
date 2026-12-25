@@ -2402,6 +2402,60 @@ pub shareable service Gpu {
     /// Clears this mod's retained 3D attachments and cosmetic equipment overrides on `entity`
     /// (pass `ai.ENTITY_NULL` to clear all entities owned by the calling mod).
     fn entity_attachments_clear(entity: ai.EntityId) -> bool
+    /// Writes a tightly packed RGBA8 sub-rectangle `(x, y, width, height)` in place into a live
+    /// custom 2D texture `tex_id` owned by the calling mod (`rgba.len() == width * height * 4`).
+    ///
+    /// Uses `RES_WRITE_TEXTURE_SUBRECT` with GPU-staged uploads on Vulkan and Metal 3. Updates
+    /// emitted during `on_frame_begin` drain before `LevelRenderer.render` runs on the same frame.
+    /// Returns `false` on zero dimensions, out-of-bounds or overflowing coordinates, mismatched
+    /// byte length, unknown or foreign (including shared read-only) handles, or server/cap denial.
+    fn texture_write_rgba8(tex_id: u32, x: u32, y: u32, width: u32, height: u32, rgba: [u8]) -> bool
+    /// Creates a zero-initialized, 3-frame host-ringed uniform buffer owned by the calling mod
+    /// (`1..=GPU_UBO_MAX_BYTES`, `64 KiB` max; up to `GPU_UBO_MAX_PER_MOD` per mod and
+    /// `GPU_UBO_MAX_LIVE` globally) and returns its 1-based handle (`0` on error or denial).
+    ///
+    /// The host rounds the backing GPU allocation and bound slice length up to a
+    /// `GPU_UBO_ALIGN_BYTES` (`16`-byte) `std140` multiple and binds at offset `0` (satisfying
+    /// 256-byte Vulkan/Metal uniform offset alignment). Auto-freed on mod unload, reload,
+    /// quarantine, pack swap, or shutdown.
+    fn ubo_create(size_bytes: u32) -> u32
+    /// Writes `data` at byte `offset` into a live uniform buffer `ubo_id` owned by the calling mod.
+    ///
+    /// Bounds are checked overflow-safely against the exact logical `size_bytes` passed to
+    /// `Gpu.ubo_create` (`data.len() > 0`, `offset + data.len() <= size_bytes`). The host coalesces
+    /// writes into a 3-frame ring (rotating at most once per frame to prevent Vulkan/Metal
+    /// write-after-read hazards while preserving untouched bytes on partial writes) and drains
+    /// `on_frame_begin` writes before `LevelRenderer.render`. Returns `false` on invalid bounds,
+    /// unknown or foreign (including shared read-only) handles, or server/cap denial.
+    fn ubo_write(ubo_id: u32, offset: u32, data: [u8]) -> bool
+    /// Destroys a live uniform buffer `ubo_id` owned by the calling mod and automatically
+    /// unpublishes any `Gpu.resource_share` entries pointing to it. Returns `false` for unknown,
+    /// already-destroyed, or foreign (including shared read-only) handles, or denial.
+    fn ubo_destroy(ubo_id: u32) -> bool
+    /// Validates and queues a fullscreen SPIR-V post-processing pass with up to
+    /// `GPU_POST_MAX_EXTRA_BINDINGS` (`4`) extra `set = 0` resource bindings at `u3..u6`
+    /// (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`, owned by the calling mod or currently published
+    /// read-only via `Gpu.resource_share`). Returns the cached or new pipeline handle (`>= 16`),
+    /// or `0` on invalid arguments, duplicate/out-of-range bindings, dead/unowned handles, or denial.
+    ///
+    /// Built-in bindings remain `u0` (`FrameUbo`, 256-byte `std140`: 128-byte compatible base
+    /// prefix plus 128-byte unmodified vanilla atmosphere snapshot matching `Gpu.atmosphere_info`),
+    /// `u1` (`SCENE_COLOR_COPY`), and optional `u2` (`MAIN_DEPTH` when `reads_depth` is `true`).
+    /// The host validates `u0..u6` against the fragment shader's SPIR-V reflection on compile and
+    /// skips passes cleanly if a bound resource is destroyed or not yet uploaded.
+    fn post_pass_ex(priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8], bindings: [GpuBinding]) -> u32
+    /// Publishes, replaces, or unpublishes (`handle == 0`) a live GPU resource owned by the calling
+    /// mod for read-only cross-mod binding under non-zero `key` (`marrow.gpu_resource_key("mod:name")`).
+    ///
+    /// `kind` must be `GPU_BIND_TEXTURE` or `GPU_BIND_UBO` (or `GPU_BIND_NONE` when unpublishing
+    /// with `handle == 0`). Only the publishing mod slot may replace or unpublish `key`; entries
+    /// are removed automatically when the resource is destroyed or the owner is unloaded, reloaded,
+    /// or quarantined. Consumers can bind shared handles but can never write or destroy them.
+    fn resource_share(key: u64, kind: u8, handle: u32) -> bool
+    /// Looks up a live read-only shared GPU resource handle published under `key` with matching
+    /// `kind` (`GPU_BIND_TEXTURE` or `GPU_BIND_UBO`). Returns `0` when absent, mismatched,
+    /// destroyed, or denied.
+    fn resource_lookup(key: u64, kind: u8) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

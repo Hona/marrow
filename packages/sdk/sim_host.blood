@@ -1950,6 +1950,8 @@ pub struct SimState {
     pub volumetric_beams: Vec<BeamDrawCall>
     /// Scoped bone palettes, composable camera impulses, custom SPIR-V materials, and queued VFX draws.
     pub vfx: SimGpuVfxState
+    /// Streaming GPU texture ownership, live mod-owned UBOs, and read-only shared GPU resources.
+    pub gpu_stream: SimGpuStreamState
     /// Retained persistent distant-terrain LOD regions and GPU memory snapshot for `Gpu.lod_*` / `memory_info`.
     pub lod: SimLodState
     /// Set to `true` by `Save.mark_dirty` and `Save.save_blob`.
@@ -2706,6 +2708,7 @@ pub fn SimState.new() -> SimState {
         light_draws: Vec.new<Light>()
         volumetric_beams: Vec.new<BeamDrawCall>()
         vfx: SimGpuVfxState.new()
+        gpu_stream: SimGpuStreamState.new()
         lod: sim_lod_state_new()
         save_dirty: false
         def_ids: Map.new<u64, u32>()

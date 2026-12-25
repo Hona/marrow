@@ -268,10 +268,19 @@ pub fn rt_emit_mrhi_material(mut b: HostBridge, handle: u32, flags: u32, push_by
     ok
 }
 
-/// Pushes a `CMD_MRHI_RESOURCE` record creating a custom fullscreen SPIR-V post pass.
+/// Pushes a `CMD_MRHI_RESOURCE` record creating a custom fullscreen SPIR-V post pass with no extra bindings.
 pub fn rt_emit_mrhi_post_pass(mut b: HostBridge, handle: u32, priority: i32, blend: u8, reads_depth: bool, push_bytes: u32, frag_spv: [u8]) -> bool needs { sys.SysC } {
+    rt_emit_mrhi_post_pass_ex(mut b, handle, priority, blend, reads_depth, 0u8, push_bytes, frag_spv)
+}
+
+/// Pushes a `CMD_MRHI_RESOURCE` record creating a custom fullscreen SPIR-V post pass with a packed
+/// 2-bit-per-slot `binding_layout` for `u3..u6` encoded in `flags` bits `16..23`.
+pub fn rt_emit_mrhi_post_pass_ex(mut b: HostBridge, handle: u32, priority: i32, blend: u8, reads_depth: bool, binding_layout: u8, push_bytes: u32, frag_spv: [u8]) -> bool needs { sys.SysC } {
+    if !marrow.gpu_post_binding_layout_ok(binding_layout) { return false }
     let total: u64 = 24u64 + frag_spv.len()
-    let fl: u32 = blend.to_u32() | (if reads_depth { 1u32 << 8u32 } else { 0u32 })
+    let fl: u32 = blend.to_u32()
+        | (if reads_depth { 1u32 << 8u32 } else { 0u32 })
+        | (binding_layout.to_u32() << 16u32)
     if b.mrhi_arena_addr != 0u64 {
         if total > b.mrhi_arena_slab_bytes { return false }
         let hdr: [u8; 24] = [0u8; 24]
@@ -384,7 +393,7 @@ priv fn mrhi_cancel_uploads(mut b: HostBridge, handle: u32) -> (bool, bool) {
     let i: u64 = 0u64
     while i < old.len() {
         if old[i].handle == handle {
-            if (old[i].kind != 2u8 && old[i].created) || old[i].replaces_live {
+            if (old[i].kind != 2u8 && old[i].kind != 5u8 && old[i].created) || old[i].replaces_live {
                 had_live = true
             }
         } else {
@@ -442,6 +451,39 @@ priv fn mrhi_queue_tex_subrect(mut b: HostBridge, handle: u32, dst_x: u32, dst_y
     b.mrhi_uploads.push(MrhiPendingUpload {
         kind: 2u8, handle: handle, aux0: width, aux1: height,
         created: true, replaces_live: false, cursor: 0u64, mesh_id: dst_x, mesh_ic: dst_y, data: move rgba,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_has_pending_upload(b: HostBridge, handle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < b.mrhi_uploads.len() {
+        if b.mrhi_uploads[i].handle == handle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mrhi_queue_buf_create(mut b: HostBridge, handle: u32, usage: u32, size_bytes: u32) {
+    if size_bytes == 0u32 || size_bytes.to_u64() > 64u64 * 1024u64 * 1024u64 { return }
+    let was_ready: bool = b.gpu_stream.ready_ubos.remove(handle)
+    let (_prev_pend, prev_live): (bool, bool) = mrhi_cancel_uploads(mut b, handle)
+    b.mrhi_uploads.push(MrhiPendingUpload {
+        kind: 4u8, handle: handle, aux0: usage, aux1: size_bytes,
+        created: false, replaces_live: was_ready || prev_live, cursor: 0u64,
+        mesh_id: 0u32, mesh_ic: 0u32, data: Vec.new<u8>(),
+    })
+}
+
+priv fn mrhi_queue_buf_write(mut b: HostBridge, handle: u32, dst_off: u32, move data: Vec<u8>) {
+    if data.len() == 0u64 || data.len() > 64u64 * 1024u64 * 1024u64 { return }
+    if dst_off.to_u64() > 0xFFFF_FFFFu64 - data.len() { return }
+    b.mrhi_uploads.push(MrhiPendingUpload {
+        kind: 5u8, handle: handle, aux0: dst_off, aux1: 0u32,
+        created: true, replaces_live: false, cursor: 0u64,
+        mesh_id: 0u32, mesh_ic: 0u32, data: move data,
     })
 }
 
@@ -551,11 +593,12 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
         let aux1: u32 = b.mrhi_uploads[done].aux1
         if !b.mrhi_uploads[done].created {
             let hdr: [u8; 16] = [0u8; 16]
-            if kind == 0u8 {
+            if kind == 0u8 || kind == 4u8 {
+                let bsz: u32 = if kind == 4u8 { aux1 } else { b.mrhi_uploads[done].data.len().to_u32() }
                 wire.put_u32_le(mut hdr, 0u64, MRHI_RES_CREATE_BUFFER)
                 wire.put_u32_le(mut hdr, 4u64, handle)
                 wire.put_u32_le(mut hdr, 8u64, aux0)
-                wire.put_u32_le(mut hdr, 12u64, b.mrhi_uploads[done].data.len().to_u32())
+                wire.put_u32_le(mut hdr, 12u64, bsz)
             } else {
                 wire.put_u32_le(mut hdr, 0u64, MRHI_RES_CREATE_TEXTURE_RGBA8)
                 wire.put_u32_le(mut hdr, 4u64, handle)
@@ -567,11 +610,19 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
         }
         let use_arena: bool = b.mrhi_arena_addr != 0u64
         let slab_res: u64 = mrhi_arena_upload_slab_reserve(b)
-        if kind == 0u8 {
+        if kind == 4u8 {
+            // Create-only GPU buffer header (already pushed above; host zero-initializes ringed UBOs).
+            if (handle & 0xF000_0000u32) == rhi.MRHI_NS_UBO {
+                let _ = b.gpu_stream.ready_ubos.insert(handle)
+            }
+            done += 1u64
+        } else if kind == 0u8 || kind == 5u8 {
+            let base_off: u64 = if kind == 5u8 { aux0.to_u64() } else { 0u64 }
             let total: u64 = b.mrhi_uploads[done].data.len()
             let data_tmp: Vec<u8> = std.mem.replace<Vec<u8>>(mut b.mrhi_uploads[done].data, Vec.new<u8>())
             while b.mrhi_uploads[done].cursor < total {
                 let off: u64 = b.mrhi_uploads[done].cursor
+                let dst_off: u32 = (base_off + off).to_u32()
                 let rem: u64 = total - off
                 let take: u64 = if use_arena {
                     mrhi_pick_arena_buf_bytes(mut b, slab_res, rem)
@@ -585,7 +636,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
                     let wh: [u8; 16] = [0u8; 16]
                     wire.put_u32_le(mut wh, 0u64, MRHI_RES_WRITE_BUFFER)
                     wire.put_u32_le(mut wh, 4u64, handle)
-                    wire.put_u32_le(mut wh, 8u64, off.to_u32())
+                    wire.put_u32_le(mut wh, 8u64, dst_off)
                     wire.put_u32_le(mut wh, 12u64, take.to_u32())
                     if !mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, wh, data_tmp.view_of()[off..off + take], slab_res, MRHI_UPLOAD_RESERVE_BYTES) {
                         full = true; break
@@ -594,7 +645,7 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
                     let rec: Vec<u8> = Vec.filled<u8>(16u64 + take, 0u8)
                     wire.put_u32_le(mut rec, 0u64, MRHI_RES_WRITE_BUFFER)
                     wire.put_u32_le(mut rec, 4u64, handle)
-                    wire.put_u32_le(mut rec, 8u64, off.to_u32())
+                    wire.put_u32_le(mut rec, 8u64, dst_off)
                     wire.put_u32_le(mut rec, 12u64, take.to_u32())
                     let i: u64 = 0u64
                     while i < take { rec[16u64 + i] = data_tmp[off + i]; i += 1u64 }
@@ -604,9 +655,11 @@ pub fn mrhi_drain_uploads(mut b: HostBridge) needs { sys.SysC } {
             }
             b.mrhi_uploads[done].data = move data_tmp
             if !full {
-                let mid: u32 = b.mrhi_uploads[done].mesh_id
-                if mid != 0u32 {
-                    let _ = b.mrhi_mesh_indices.insert(mid, b.mrhi_uploads[done].mesh_ic)
+                if kind == 0u8 {
+                    let mid: u32 = b.mrhi_uploads[done].mesh_id
+                    if mid != 0u32 {
+                        let _ = b.mrhi_mesh_indices.insert(mid, b.mrhi_uploads[done].mesh_ic)
+                    }
                 }
                 done += 1u64
             }
@@ -1636,16 +1689,69 @@ pub fn build_mrhi_vfx_stream(
     build_mrhi_world_stream(vfx, bones, no_md.view_of(), no_mi, no_mf, no_mt.view_of(), no_tf, no_rt, width, height, mut out)
 }
 
-/// Encodes queued fullscreen `post_passes` sorted by ascending `priority` into a color-only `MRHI` v1 stream
-/// sampling `MRHI_HANDLE_SCENE_COLOR_COPY` at `u1` (and `MRHI_HANDLE_MAIN_DEPTH` at `u2` when `reads_depth`).
+@budget(max_heap_allocs: 0)
+priv fn mrhi_post_pass_bindings_ready(
+    pass: marrow.SimPostPass,
+    ready_textures: Set<u32>,
+    ready_ubos: Set<u32>,
+    gpu_stream: marrow.SimGpuStreamState,
+) -> bool {
+    if pass.binding_layout == 0u8 {
+        return true
+    }
+    if !marrow.gpu_post_binding_layout_ok(pass.binding_layout) {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let want_kind: u8 = (pass.binding_layout >> (bi.to_u8() * 2u8)) & 3u8
+        let b: marrow.GpuBinding = pass.bindings[bi]
+        if b.kind != want_kind {
+            return false
+        }
+        if want_kind == marrow.GPU_BIND_TEXTURE {
+            if b.handle == 0u32 || mrhi_resolve_tex_handle(b.handle, ready_textures).is_none() {
+                return false
+            }
+        } else if want_kind == marrow.GPU_BIND_UBO {
+            let uh: u32 = rt_mrhi_ubo_handle(b.handle)
+            if b.handle == 0u32 || !ready_ubos.contains(uh) || gpu_stream.ubo_aligned_size(b.handle) == 0u32 {
+                return false
+            }
+        }
+        bi += 1u64
+    }
+    true
+}
+
+/// Encodes queued fullscreen `post_passes` (including optional `u3..u6` texture/UBO bindings from
+/// `Gpu.post_pass_ex`) sorted by ascending `priority` into a color-only `MRHI` v1 stream.
+/// Skips any pass whose extra bindings are not yet ready or were destroyed, returning `0` when none are ready.
 /// Submit with `rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR`.
-pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: u32, mut out: [u8]) -> u64 {
-    let n: u64 = if passes.len() > 16u64 { 16u64 } else { passes.len() }
-    if n == 0u64 || width == 0u32 || height == 0u32 { return 0u64 }
-    // Zero-alloc insertion sort of indices by ascending priority.
+pub fn build_mrhi_post_stream_ex(
+    passes: [marrow.SimPostPass],
+    tex_flags: Map<u32, u32>,
+    ready_textures: Set<u32>,
+    ready_ubos: Set<u32>,
+    gpu_stream: marrow.SimGpuStreamState,
+    width: u32,
+    height: u32,
+    mut out: [u8],
+) -> u64 {
+    let raw_n: u64 = if passes.len() > 16u64 { 16u64 } else { passes.len() }
+    if raw_n == 0u64 || width == 0u32 || height == 0u32 { return 0u64 }
+    // Collect only passes whose extra bindings are live and ready on the host, then sort by priority.
     let order: [u64; 16] = [0u64; 16]
+    let n: u64 = 0u64
     let i: u64 = 0u64
-    while i < n { order[i] = i; i += 1u64 }
+    while i < raw_n {
+        if mrhi_post_pass_bindings_ready(passes[i], ready_textures, ready_ubos, gpu_stream) {
+            order[n] = i
+            n += 1u64
+        }
+        i += 1u64
+    }
+    if n == 0u64 { return 0u64 }
     let si: u64 = 1u64
     while si < n {
         let key: u64 = order[si]
@@ -1681,6 +1787,28 @@ pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: 
         if passes[idx].reads_depth {
             if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, 2u32, rhi.MRHI_HANDLE_MAIN_DEPTH, rhi.MRHI_HANDLE_SAMPLER_NEAREST) { return 0u64 }
         }
+        if passes[idx].binding_layout != 0u8 {
+            let bi: u64 = 0u64
+            while bi < 4u64 {
+                let eb: marrow.GpuBinding = passes[idx].bindings[bi]
+                let slot: u32 = marrow.GPU_POST_FIRST_EXTRA_BINDING.to_u32() + bi.to_u32()
+                if eb.kind == marrow.GPU_BIND_TEXTURE {
+                    let .Some(th) = mrhi_resolve_tex_handle(eb.handle, ready_textures) else { return 0u64 }
+                    let samp: u64 = mrhi_sampler_for_tex(tex_flags, eb.handle)
+                    if !rhi.CmdWriter.set_uniform_texture(mut w, mut out, slot, th, samp) { return 0u64 }
+                } else if eb.kind == marrow.GPU_BIND_UBO {
+                    let aligned: u32 = gpu_stream.ubo_aligned_size(eb.handle)
+                    if aligned == 0u32 { return 0u64 }
+                    let usl: rhi.BufferSlice = rhi.BufferSlice {
+                        buffer: rt_mrhi_ubo_handle(eb.handle).to_u64(),
+                        offset: 0u64,
+                        length: aligned.to_u64(),
+                    }
+                    if !rhi.CmdWriter.set_uniform_buffer(mut w, mut out, slot, usl) { return 0u64 }
+                }
+                bi += 1u64
+            }
+        }
         if passes[idx].push_bytes.len() > 0u64 {
             if !rhi.CmdWriter.push_constants(mut w, mut out, passes[idx].push_bytes.view_of()) { return 0u64 }
         }
@@ -1689,6 +1817,17 @@ pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: 
     }
     if !rhi.CmdWriter.end_render_pass(mut w, mut out) { return 0u64 }
     w.byte_len()
+}
+
+/// Encodes queued fullscreen `post_passes` sorted by ascending `priority` into a color-only `MRHI` v1 stream
+/// sampling `MRHI_HANDLE_SCENE_COLOR_COPY` at `u1` (and `MRHI_HANDLE_MAIN_DEPTH` at `u2` when `reads_depth`).
+/// Submit with `rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR`.
+pub fn build_mrhi_post_stream(passes: [marrow.SimPostPass], width: u32, height: u32, mut out: [u8]) -> u64 {
+    let no_tf: Map<u32, u32> = Map.new<u32, u32>()
+    let no_rt: Set<u32> = Set.new<u32>()
+    let no_ru: Set<u32> = Set.new<u32>()
+    let no_gs: marrow.SimGpuStreamState = marrow.SimGpuStreamState.new()
+    build_mrhi_post_stream_ex(passes, no_tf, no_rt, no_ru, no_gs, width, height, mut out)
 }
 
 /// Encodes the 8 active Bloodstream Look / preset grading parameters from `st` into a
@@ -1804,88 +1943,158 @@ pub fn rt_flush_mrhi_look(routes: RingRoutes, st: gpu.ShaderHostState, fbw: i32,
     }
 }
 
+// Stages queued texture, UBO, and mesh deletes/creates/writes into the resumable FIFO `mrhi_uploads`
+// queue and drains as much as fits onto `clientCmd` / the active shared `MRHI` arena slab.
+priv fn mrhi_stage_and_drain_resources(mut b: HostBridge) needs { sys.SysC } {
+    let td: u64 = 0u64
+    while td < b.pending_tex_deletes.len() {
+        let tid: u32 = b.pending_tex_deletes[td]
+        let th: u32 = rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32)
+        let was_ready: bool = b.mrhi_ready_textures.remove(th)
+        let (had_pending, had_live): (bool, bool) = mrhi_cancel_uploads(mut b, th)
+        if was_ready || had_live || !had_pending {
+            mrhi_emit_destroy(b, MRHI_RES_DESTROY_TEXTURE, th)
+        }
+        let _ = b.mrhi_tex_flags.remove(tid)
+        rt_gpu_stream_drop_tex_writes(mut b.gpu_stream, tid)
+        td += 1u64
+    }
+    b.pending_tex_deletes.clear()
+
+    if b.pending_tex_uploads.len() > 0u64 {
+        let tex_ups: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(mut b.pending_tex_uploads, Vec.new<marrow.TexUploadRgba8>())
+        let tu: u64 = 0u64
+        while tu < tex_ups.len() {
+            let tid: u32 = tex_ups[tu].tex_id
+            let h: u32 = rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32)
+            let tw: u32 = tex_ups[tu].width
+            let th: u32 = tex_ups[tu].height
+            let tf: u32 = tex_ups[tu].flags & marrow.GPU_TEX_FLAG_MASK
+            let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut tex_ups[tu].rgba, Vec.new<u8>())
+            if mrhi_queue_tex(mut b, h, tw, th, move px) && tid != 0u32 {
+                let _ = b.mrhi_tex_flags.insert(tid, tf)
+            }
+            tu += 1u64
+        }
+    }
+
+    if b.gpu_stream.pending_tex_writes.len() > 0u64 {
+        let tex_ws: Vec<marrow.TexWriteRgba8> = std.mem.replace<Vec<marrow.TexWriteRgba8>>(mut b.gpu_stream.pending_tex_writes, Vec.new<marrow.TexWriteRgba8>())
+        let twi: u64 = 0u64
+        while twi < tex_ws.len() {
+            let h: u32 = rhi.MRHI_NS_TEXTURE | (tex_ws[twi].tex_id & marrow.GPU_STREAM_MAX_HANDLE)
+            let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut tex_ws[twi].rgba, Vec.new<u8>())
+            mrhi_queue_tex_subrect(mut b, h, tex_ws[twi].x, tex_ws[twi].y, tex_ws[twi].width, tex_ws[twi].height, move px)
+            twi += 1u64
+        }
+    }
+
+    if b.gpu_stream.pending_ubo_deletes.len() > 0u64 {
+        if mrhi_has_client_ring(b) {
+            let _ud: u64 = rt_flush_pending_gpu_stream_deletes(mut b)
+        } else {
+            b.gpu_stream.pending_ubo_deletes.clear()
+        }
+    }
+
+    if b.gpu_stream.pending_ubo_creates.len() > 0u64 {
+        let ucs: Vec<(u32, u32)> = std.mem.replace<Vec<(u32, u32)>>(mut b.gpu_stream.pending_ubo_creates, Vec.new<(u32, u32)>())
+        let uci: u64 = 0u64
+        while uci < ucs.len() {
+            let uh: u32 = rt_mrhi_ubo_handle(ucs[uci].0)
+            mrhi_queue_buf_create(mut b, uh, rhi.BUF_USAGE_UNIFORM, ucs[uci].1)
+            uci += 1u64
+        }
+    }
+
+    if b.gpu_stream.pending_ubo_writes.len() > 0u64 {
+        let uws: Vec<PendingUboWrite> = std.mem.replace<Vec<PendingUboWrite>>(mut b.gpu_stream.pending_ubo_writes, Vec.new<PendingUboWrite>())
+        let uwi: u64 = 0u64
+        while uwi < uws.len() {
+            let uh: u32 = rt_mrhi_ubo_handle(uws[uwi].ubo_id)
+            let d: Vec<u8> = std.mem.replace<Vec<u8>>(mut uws[uwi].data, Vec.new<u8>())
+            mrhi_queue_buf_write(mut b, uh, uws[uwi].offset, move d)
+            uwi += 1u64
+        }
+    }
+
+    let mu_d: u64 = 0u64
+    while mu_d < b.pending_mesh_unregisters.len() {
+        let mid: u32 = b.pending_mesh_unregisters[mu_d]
+        let was_mesh_ready: bool = b.mrhi_mesh_indices.remove(mid).is_some()
+        let _ = b.mrhi_mesh_flags.remove(mid)
+        let vh: u32 = rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)
+        let ih: u32 = rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)
+        let (v_pend, v_live): (bool, bool) = mrhi_cancel_uploads(mut b, vh)
+        if was_mesh_ready || v_live || !v_pend {
+            mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, vh)
+        }
+        let (i_pend, i_live): (bool, bool) = mrhi_cancel_uploads(mut b, ih)
+        if was_mesh_ready || i_live || !i_pend {
+            mrhi_emit_destroy(b, MRHI_RES_DESTROY_BUFFER, ih)
+        }
+        mu_d += 1u64
+    }
+    b.pending_mesh_unregisters.clear()
+
+    if b.pending_mesh_uploads.len() > 0u64 {
+        let mesh_ups: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(mut b.pending_mesh_uploads, Vec.new<marrow.MeshUploadV32>())
+        let mu: u64 = 0u64
+        let max_buf: u64 = 64u64 * 1024u64 * 1024u64
+        while mu < mesh_ups.len() {
+            let mid: u32 = mesh_ups[mu].mesh_id
+            let mflags: u32 = mesh_ups[mu].flags
+            let ic: u64 = mesh_ups[mu].indices.len()
+            let vb: Vec<u8> = std.mem.replace<Vec<u8>>(mut mesh_ups[mu].verts_32b, Vec.new<u8>())
+            if vb.len() > 0u64 && ic > 0u64 && vb.len() <= max_buf && ic <= max_buf / 4u64 {
+                let ib: Vec<u8> = Vec.filled<u8>(ic * 4u64, 0u8)
+                let ii: u64 = 0u64
+                while ii < ic { wire.put_u32_le(mut ib, ii * 4u64, mesh_ups[mu].indices[ii]); ii += 1u64 }
+                let was_ready: bool = b.mrhi_mesh_indices.remove(mid).is_some()
+                let _ = b.mrhi_mesh_flags.insert(mid, mflags)
+                let vh: u32 = rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)
+                let ih: u32 = rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)
+                let (v_pend, v_live): (bool, bool) = mrhi_cancel_uploads(mut b, vh)
+                let (i_pend, i_live): (bool, bool) = mrhi_cancel_uploads(mut b, ih)
+                // If a prior IBO was still queued after its VBO finished, the prior VBO is live on the host.
+                let v_replaces: bool = was_ready || v_live || (i_pend && !v_pend)
+                let i_replaces: bool = was_ready || i_live
+                mrhi_queue_buf(mut b, vh, rhi.BUF_USAGE_VERTEX, move vb, 0u32, 0u32, v_replaces)
+                mrhi_queue_buf(mut b, ih, rhi.BUF_USAGE_INDEX, move ib, mid, ic.to_u32(), i_replaces)
+            }
+            mu += 1u64
+        }
+    }
+    b.pending_mesh_tex_binds.clear()
+    mrhi_drain_uploads(mut b)
+}
+
+/// Drains queued GPU resource deletes, creates, and streaming texture/UBO writes onto `clientCmd`
+/// at the end of `HOOK_FRAME_BEGIN` so the host applies them before `LevelRenderer.render` runs.
+/// Zero-cost no-op when no client command ring is attached or all resource queues are empty.
+pub fn rt_flush_mrhi_resources(bh: u64) needs { sys.SysC } {
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if !mrhi_has_client_ring(b_sl[0u64]) { return }
+    let has_any: bool = b_sl[0u64].pending_tex_deletes.len() > 0u64
+        || b_sl[0u64].pending_tex_uploads.len() > 0u64
+        || rt_gpu_stream_has_pending(b_sl[0u64].gpu_stream)
+        || b_sl[0u64].pending_mesh_unregisters.len() > 0u64
+        || b_sl[0u64].pending_mesh_uploads.len() > 0u64
+        || b_sl[0u64].mrhi_uploads.len() > 0u64
+    if !has_any { return }
+    mrhi_stage_and_drain_resources(mut b_sl[0u64])
+}
+
 /// Drains all queued 3D resources, draws, post passes, and camera impulses on non-GL (`Renderpearl`) hosts.
 pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
     if bh == 0u64 { return }
     let b_bx3: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl3: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx3)
     // 1. Enqueue resource deletes/uploads into the resumable FIFO queue (zero drops on ring full).
-    let td: u64 = 0u64
-    while td < b_sl3[0u64].pending_tex_deletes.len() {
-        let tid: u32 = b_sl3[0u64].pending_tex_deletes[td]
-        let th: u32 = rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32)
-        let was_ready: bool = b_sl3[0u64].mrhi_ready_textures.remove(th)
-        let (had_pending, had_live): (bool, bool) = mrhi_cancel_uploads(mut b_sl3[0u64], th)
-        if was_ready || had_live || !had_pending {
-            mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_TEXTURE, th)
-        }
-        let _ = b_sl3[0u64].mrhi_tex_flags.remove(tid)
-        td += 1u64
-    }
-    b_sl3[0u64].pending_tex_deletes.clear()
-
-    let tex_ups: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(mut b_sl3[0u64].pending_tex_uploads, Vec.new<marrow.TexUploadRgba8>())
-    let tu: u64 = 0u64
-    while tu < tex_ups.len() {
-        let tid: u32 = tex_ups[tu].tex_id
-        let h: u32 = rhi.MRHI_NS_TEXTURE | (tid & 0x0FFF_FFFFu32)
-        let tw: u32 = tex_ups[tu].width
-        let th: u32 = tex_ups[tu].height
-        let tf: u32 = tex_ups[tu].flags & marrow.GPU_TEX_FLAG_MASK
-        let px: Vec<u8> = std.mem.replace<Vec<u8>>(mut tex_ups[tu].rgba, Vec.new<u8>())
-        if mrhi_queue_tex(mut b_sl3[0u64], h, tw, th, move px) && tid != 0u32 {
-            let _ = b_sl3[0u64].mrhi_tex_flags.insert(tid, tf)
-        }
-        tu += 1u64
-    }
-
-    let mu_d: u64 = 0u64
-    while mu_d < b_sl3[0u64].pending_mesh_unregisters.len() {
-        let mid: u32 = b_sl3[0u64].pending_mesh_unregisters[mu_d]
-        let was_mesh_ready: bool = b_sl3[0u64].mrhi_mesh_indices.remove(mid).is_some()
-        let _ = b_sl3[0u64].mrhi_mesh_flags.remove(mid)
-        let vh: u32 = rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)
-        let ih: u32 = rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)
-        let (v_pend, v_live): (bool, bool) = mrhi_cancel_uploads(mut b_sl3[0u64], vh)
-        if was_mesh_ready || v_live || !v_pend {
-            mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_BUFFER, vh)
-        }
-        let (i_pend, i_live): (bool, bool) = mrhi_cancel_uploads(mut b_sl3[0u64], ih)
-        if was_mesh_ready || i_live || !i_pend {
-            mrhi_emit_destroy(b_sl3[0u64], MRHI_RES_DESTROY_BUFFER, ih)
-        }
-        mu_d += 1u64
-    }
-    b_sl3[0u64].pending_mesh_unregisters.clear()
-
-    let mesh_ups: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(mut b_sl3[0u64].pending_mesh_uploads, Vec.new<marrow.MeshUploadV32>())
-    let mu: u64 = 0u64
-    let max_buf: u64 = 64u64 * 1024u64 * 1024u64
-    while mu < mesh_ups.len() {
-        let mid: u32 = mesh_ups[mu].mesh_id
-        let mflags: u32 = mesh_ups[mu].flags
-        let ic: u64 = mesh_ups[mu].indices.len()
-        let vb: Vec<u8> = std.mem.replace<Vec<u8>>(mut mesh_ups[mu].verts_32b, Vec.new<u8>())
-        if vb.len() > 0u64 && ic > 0u64 && vb.len() <= max_buf && ic <= max_buf / 4u64 {
-            let ib: Vec<u8> = Vec.filled<u8>(ic * 4u64, 0u8)
-            let ii: u64 = 0u64
-            while ii < ic { wire.put_u32_le(mut ib, ii * 4u64, mesh_ups[mu].indices[ii]); ii += 1u64 }
-            let was_ready: bool = b_sl3[0u64].mrhi_mesh_indices.remove(mid).is_some()
-            let _ = b_sl3[0u64].mrhi_mesh_flags.insert(mid, mflags)
-            let vh: u32 = rhi.MRHI_NS_MESH_VBO | (mid & 0x0FFF_FFFFu32)
-            let ih: u32 = rhi.MRHI_NS_MESH_IBO | (mid & 0x0FFF_FFFFu32)
-            let (v_pend, v_live): (bool, bool) = mrhi_cancel_uploads(mut b_sl3[0u64], vh)
-            let (i_pend, i_live): (bool, bool) = mrhi_cancel_uploads(mut b_sl3[0u64], ih)
-            // If a prior IBO was still queued after its VBO finished, the prior VBO is live on the host.
-            let v_replaces: bool = was_ready || v_live || (i_pend && !v_pend)
-            let i_replaces: bool = was_ready || i_live
-            mrhi_queue_buf(mut b_sl3[0u64], vh, rhi.BUF_USAGE_VERTEX, move vb, 0u32, 0u32, v_replaces)
-            mrhi_queue_buf(mut b_sl3[0u64], ih, rhi.BUF_USAGE_INDEX, move ib, mid, ic.to_u32(), i_replaces)
-        }
-        mu += 1u64
-    }
-    b_sl3[0u64].pending_mesh_tex_binds.clear()
-    mrhi_drain_uploads(mut b_sl3[0u64])
+    mrhi_stage_and_drain_resources(mut b_sl3[0u64])
 
     // 2. Fold beams and particles into the single coalesced 24 B VFX stream.
     let want_cap: u64 = if b_sl3[0u64].mrhi_arena_addr != 0u64 { MRHI_ARENA_EMIT_BUF_BYTES } else { MRHI_EMIT_BUF_BYTES }
@@ -1915,7 +2124,7 @@ pub fn rt_flush_mrhi_vfx(bh: u64, fbw: i32, fbh: i32) needs { sys.SysC } {
                 }
             }
             if b_sl3[0u64].sim.vfx.post_passes.len() > 0u64 {
-                let pn: u64 = build_mrhi_post_stream(b_sl3[0u64].sim.vfx.post_passes.view_of(), fbw.to_u32(), fbh.to_u32(), mut buf)
+                let pn: u64 = build_mrhi_post_stream_ex(b_sl3[0u64].sim.vfx.post_passes.view_of(), b_sl3[0u64].mrhi_tex_flags, b_sl3[0u64].mrhi_ready_textures, b_sl3[0u64].gpu_stream.ready_ubos, b_sl3[0u64].sim.gpu_stream, fbw.to_u32(), fbh.to_u32(), mut buf)
                 if pn >= rhi.MRHI_HEADER_BYTES {
                     let _ok: bool = mrhi_push_submit(mut b_sl3[0u64], rhi.MRHI_SUBMIT_FLAG_COPY_SCENE_COLOR, buf[0u64..pn])
                 }

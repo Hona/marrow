@@ -1104,8 +1104,456 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static final class RecordingBuffer implements GpuBuffer {
+        final String label;
+        final int usage;
+        final byte[] bytes;
+        boolean closed;
+        int closeCount;
+        int writeCount;
+        long lastWriteOff = -1L;
+        int lastWriteLen = -1;
+
+        RecordingBuffer(String label, int usage, int size) {
+            this.label = label;
+            this.usage = usage;
+            this.bytes = new byte[size];
+        }
+
+        @Override public long size() { return bytes.length; }
+        @Override public int usage() { return usage; }
+        @Override public boolean isClosed() { return closed; }
+        @Override public GpuBufferSlice.MappedView map(long off, long len, boolean r, boolean w) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public void close() { closed = true; closeCount++; }
+    }
+
+    private static byte[] resCreateBuf(int handle, int usage, int size) {
+        return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlWorldBridge.RES_CREATE_BUFFER).putInt(handle).putInt(usage).putInt(size).array();
+    }
+
+    private static byte[] resWriteBuf(int handle, int off, byte[] data) {
+        return ByteBuffer.allocate(16 + data.length).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlWorldBridge.RES_WRITE_BUFFER).putInt(handle).putInt(off).putInt(data.length)
+            .put(data).array();
+    }
+
+    private static byte[] resDestroyBuf(int handle) {
+        return ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlWorldBridge.RES_DESTROY_BUFFER).putInt(handle).putInt(0).putInt(0).array();
+    }
+
+    private static com.mojang.renderpearl.api.device.GpuDevice makeRecordingDevice(
+        List<RecordingBuffer> createdBufs, int[] submits, int[] texWrites, int[] bufWrites
+    ) {
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        CommandEncoder enc = (CommandEncoder) Proxy.newProxyInstance(cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> {
+            String mn = m.getName();
+            if ("writeToBuffer".equals(mn)) {
+                GpuBufferSlice sl = (GpuBufferSlice) a[0];
+                ByteBuffer src = (ByteBuffer) a[1];
+                int rem = src.remaining();
+                if (sl.buffer() instanceof RecordingBuffer rb) {
+                    check(!rb.closed, "writeToBuffer must not target closed buffer " + rb.label);
+                    check(sl.offset() >= 0 && sl.offset() + rem <= rb.bytes.length, "writeToBuffer in bounds");
+                    src.duplicate().get(rb.bytes, (int) sl.offset(), rem);
+                    rb.writeCount++;
+                    rb.lastWriteOff = sl.offset();
+                    rb.lastWriteLen = rem;
+                }
+                bufWrites[0]++;
+            } else if ("writeToTexture".equals(mn)) {
+                texWrites[0]++;
+            } else if ("submit".equals(mn)) {
+                submits[0]++;
+            }
+            return null;
+        });
+        return (com.mojang.renderpearl.api.device.GpuDevice) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.device.GpuDevice.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("createCommandEncoder".equals(mn)) return enc;
+                if ("createBuffer".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    int usage = (Integer) a[1];
+                    int sz = ((Long) a[2]).intValue();
+                    RecordingBuffer rb = new RecordingBuffer(label, usage, sz);
+                    createdBufs.add(rb);
+                    return rb;
+                }
+                if ("createTexture".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    return new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                }
+                if ("createTextureView".equals(mn)) {
+                    return new FakeTextureView((GpuTexture) a[0]);
+                }
+                if ("createSampler".equals(mn)) {
+                    return new FakeSampler();
+                }
+                return null;
+            });
+    }
+
+    private static void testRingedUboLifecycleAndPreRenderDrain() {
+        List<RecordingBuffer> created = new ArrayList<>();
+        int[] submits = {0};
+        int[] texWrites = {0};
+        int[] bufWrites = {0};
+        var dev = makeRecordingDevice(created, submits, texWrites, bufWrites);
+        FakeTextureView color = new FakeTextureView(new FakeTexture("main_color", 64, 64));
+        int h = (int) (RenderpearlWorldBridge.NS_UBO | 1L);
+
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            // Invalid NS_UBO creates are rejected cleanly (id 0, missing USAGE_UNIFORM, > 64 KiB, size 0).
+            bridge.enqueueResourceCommand(resCreateBuf((int) RenderpearlWorldBridge.NS_UBO, GpuBuffer.USAGE_UNIFORM, 16));
+            bridge.enqueueResourceCommand(resCreateBuf(h, GpuBuffer.USAGE_VERTEX, 16));
+            bridge.enqueueResourceCommand(resCreateBuf(h, GpuBuffer.USAGE_UNIFORM, 0));
+            bridge.enqueueResourceCommand(resCreateBuf(h, GpuBuffer.USAGE_UNIFORM, RenderpearlWorldBridge.MAX_USER_UBO_BYTES + 1));
+            bridge.beginFrame();
+            check(!bridge.flushPendingResources(dev, color, null, null), "invalid UBO creates encode nothing");
+            check(bridge.ringedUboCount() == 0, "invalid UBO creates do not register");
+
+            // Create + destroy in the same drain writes nothing and closes the buffer.
+            int hTmp = (int) (RenderpearlWorldBridge.NS_UBO | 99L);
+            bridge.enqueueResourceCommand(resCreateBuf(hTmp, GpuBuffer.USAGE_UNIFORM, 16));
+            bridge.enqueueResourceCommand(resWriteBuf(hTmp, 0, new byte[] {1, 2, 3, 4}));
+            bridge.enqueueResourceCommand(resDestroyBuf(hTmp));
+            check(!bridge.flushPendingResources(dev, color, null, null), "create+destroy in same drain skips upload");
+            check(bridge.ringedUboCount() == 0 && created.get(0).closed, "create+destroy closes ring[0]");
+            created.clear();
+
+            // Frame 1: create 20 B UBO (aligned to 32 B) + 2 partial writes + 1 texture subrect -> coalesced, no submit.
+            int th = 0x3000_0001;
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_CREATE_TEXTURE_RGBA8).putInt(th).putInt(4).putInt(4).array());
+            bridge.enqueueResourceCommand(ByteBuffer.allocate(24 + 16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(RenderpearlWorldBridge.RES_WRITE_TEXTURE_SUBRECT).putInt(th)
+                .putInt(1).putInt(1).putInt(2).putInt(2).put(new byte[16]).array());
+            bridge.enqueueResourceCommand(resCreateBuf(h, GpuBuffer.USAGE_UNIFORM, 20));
+            bridge.enqueueResourceCommand(resWriteBuf(h, 0, new byte[] {10, 11, 12, 13}));
+            bridge.enqueueResourceCommand(resWriteBuf(h, 8, new byte[] {20, 21, 22, 23}));
+            // Out-of-bounds write ignored.
+            bridge.enqueueResourceCommand(resWriteBuf(h, 30, new byte[] {9, 9, 9, 9}));
+            bridge.beginFrame();
+            check(bridge.flushPendingResources(dev, color, null, null), "pre-render drain encodes transfers");
+            check(submits[0] == 0, "flushPendingResources defers encoder.submit()");
+            check(texWrites[0] == 1, "RES_WRITE_TEXTURE_SUBRECT drained before LevelRenderer.render");
+            check(bufWrites[0] == 1, "create + 2 partial writes coalesce into 1 writeToBuffer");
+            RecordingBuffer s0 = (RecordingBuffer) bridge.buffer(h);
+            check(s0 != null && s0.size() == 32L && (s0.usage() & GpuBuffer.USAGE_UNIFORM) != 0, "UBO aligned to 32 B with USAGE_UNIFORM");
+            check(s0.bytes[0] == 10 && s0.bytes[4] == 0 && s0.bytes[8] == 20 && s0.bytes[31] == 0, "slot 0 bytes + zero pad");
+
+            // Same frame second drain (unaligned 1-byte write at offset 5) stays on slot 0 with 4-byte-aligned range [4, 8).
+            bridge.enqueueResourceCommand(resWriteBuf(h, 5, new byte[] {77}));
+            check(bridge.flushPendingResources(dev, color, null, null), "same-frame second drain writes");
+            check(bridge.buffer(h) == s0, "same-frame write keeps slot 0");
+            check(s0.lastWriteOff == 4L && s0.lastWriteLen == 4 && s0.bytes[5] == 77, "same-frame partial write 4-byte aligned");
+
+            // Frame 2: partial write rotates to slot 1 and preserves untouched bytes from slot 0.
+            bridge.beginFrame();
+            bridge.enqueueResourceCommand(resWriteBuf(h, 16, new byte[] {30, 31, 32, 33}));
+            check(bridge.flushPendingResources(dev, color, null, null), "frame 2 drain writes");
+            RecordingBuffer s1 = (RecordingBuffer) bridge.buffer(h);
+            check(s1 != s0 && s1.bytes[0] == 10 && s1.bytes[5] == 77 && s1.bytes[16] == 30, "slot 1 preserves prior bytes");
+            check(s0.bytes[16] == 0, "slot 0 untouched (no WAR hazard)");
+
+            // Frame 3: no write -> keeps slot 1 without rotating.
+            bridge.beginFrame();
+            check(!bridge.flushPendingResources(dev, color, null, null), "idle frame encodes nothing");
+            check(bridge.buffer(h) == s1, "idle frame keeps slot 1");
+
+            // Frame 4: rotates to slot 2; Frame 5: wraps back to slot 0.
+            bridge.beginFrame();
+            bridge.enqueueResourceCommand(resWriteBuf(h, 0, new byte[] {40}));
+            bridge.flushPendingResources(dev, color, null, null);
+            RecordingBuffer s2 = (RecordingBuffer) bridge.buffer(h);
+            check(s2 != s0 && s2 != s1 && s2.bytes[0] == 40 && s2.bytes[16] == 30, "frame 4 uses slot 2");
+
+            bridge.beginFrame();
+            bridge.enqueueResourceCommand(resWriteBuf(h, 0, new byte[] {50}));
+            bridge.flushPendingResources(dev, color, null, null);
+            check(bridge.buffer(h) == s0 && s0.bytes[0] == 50 && s0.bytes[16] == 30, "frame 5 wraps to slot 0");
+
+            // resetUserResources closes all 3 ring slots.
+            bridge.resetUserResources();
+            check(bridge.ringedUboCount() == 0 && bridge.buffer(h) == null, "resetUserResources clears ringed UBOs");
+            check(s0.closed && s1.closed && s2.closed, "all 3 ring slots closed on resetUserResources");
+        }
+    }
+
+    private static com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.Descriptor fakeDesc(
+        int set, int binding, int resType, int dim, int arrayDims
+    ) {
+        var ty = new com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.Type() {
+            @Override public int baseType() { return 0; }
+            @Override public int dimensions() { return dim; }
+            @Override public int vectorSize() { return 0; }
+            @Override public int arrayDimensions() { return arrayDims; }
+            @Override public int arrayLength(int i) { return 0; }
+        };
+        return new com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.Descriptor() {
+            @Override public String name() { return "u" + binding; }
+            @Override public com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.Type type() { return ty; }
+            @Override public int resourceType() { return resType; }
+            @Override public int descriptorSetIndex() { return set; }
+            @Override public void descriptorSetIndex(int i) {}
+            @Override public int binding() { return binding; }
+            @Override public void binding(int i) {}
+            @Override public int inputAttachmentIndex() { return 0; }
+        };
+    }
+
+    private static com.mojang.renderpearl.api.pipeline.SpvModule.Reflection fakeRefl(
+        List<com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.Descriptor> descs, int pushSize
+    ) {
+        List<com.mojang.renderpearl.api.pipeline.SpvModule.Reflection.PushConstant> pcs =
+            pushSize > 0 ? List.of(() -> pushSize) : List.of();
+        return new com.mojang.renderpearl.api.pipeline.SpvModule.Reflection() {
+            @Override public List<InterfaceVariable> inputs() { return List.of(); }
+            @Override public List<InterfaceVariable> outputs() { return List.of(); }
+            @Override public List<Descriptor> descriptors(int set) { return descs; }
+            @Override public List<Descriptor> descriptors() { return descs; }
+            @Override public List<PushConstant> pushConstants() { return pcs; }
+        };
+    }
+
+    private static boolean postUniformsAccepted(
+        boolean readsDepth, int layout, int pushBytes,
+        com.mojang.renderpearl.api.pipeline.SpvModule.Reflection refl
+    ) {
+        try {
+            RenderpearlBuiltinPipelines.buildAndValidatePostPassUniforms("test", readsDepth, layout, pushBytes, refl);
+            return true;
+        } catch (com.mojang.renderpearl.util.ShaderCompileException ex) {
+            return false;
+        }
+    }
+
+    private static void testPostPassReflectionValidation() throws Exception {
+        int uboRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER;
+        int imgRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_SAMPLED_IMAGE;
+        int dim2d = org.lwjgl.util.spvc.Spv.SpvDim2D;
+        int dim3d = org.lwjgl.util.spvc.Spv.SpvDim3D;
+
+        check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0), "layout 0 valid");
+        check(RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x12), "layout u3=UBO, u5=TEX valid");
+        check(!RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x03), "layout slot kind 3 rejected");
+        check(!RenderpearlBuiltinPipelines.isValidPostBindingLayout(0x100), "layout > 8 bits rejected");
+
+        // Valid sparse u3=UBO, u5=sampler2D with depth.
+        var okRefl = fakeRefl(List.of(
+            fakeDesc(0, 0, uboRt, 0, 0),
+            fakeDesc(0, 1, imgRt, dim2d, 0),
+            fakeDesc(0, 2, imgRt, dim2d, 0),
+            fakeDesc(0, 3, uboRt, 0, 0),
+            fakeDesc(0, 5, imgRt, dim2d, 0)
+        ), 32);
+        var unis = RenderpearlBuiltinPipelines.buildAndValidatePostPassUniforms("ok", true, 0x12, 32, okRefl);
+        check(unis.size() == 5 && "u3".equals(unis.get(3).name()) && "u5".equals(unis.get(4).name()),
+            "sparse u3+u5 uniforms built cleanly");
+
+        // Rejections.
+        check(!postUniformsAccepted(true, 0x12, 32, null), "null reflection rejected when extra bindings present");
+        check(!postUniformsAccepted(false, 0x12, 32, okRefl), "u2 rejected when readsDepth=false");
+        check(!postUniformsAccepted(true, 0x00, 32, okRefl), "undeclared u3/u5 rejected");
+        check(!postUniformsAccepted(true, 0x21, 32, okRefl), "swapped UBO/sampler2D kinds rejected");
+        check(!postUniformsAccepted(true, 0x12, 16, okRefl), "push constant overflow rejected");
+        check(!postUniformsAccepted(true, 0x12, 30, okRefl), "unaligned push constant rejected");
+        check(!postUniformsAccepted(true, 0x12, 32, fakeRefl(List.of(fakeDesc(0, 3, uboRt, 0, 0)), 0)),
+            "requested extra binding u5 missing from shader rejected");
+        check(!postUniformsAccepted(false, 0x01, 0, fakeRefl(List.of(fakeDesc(1, 3, imgRt, dim2d, 0)), 0)),
+            "descriptor set 1 rejected");
+        check(!postUniformsAccepted(false, 0x01, 0, fakeRefl(List.of(fakeDesc(0, 3, imgRt, dim3d, 0)), 0)),
+            "sampler3D rejected");
+        check(!postUniformsAccepted(false, 0x01, 0, fakeRefl(List.of(fakeDesc(0, 3, imgRt, dim2d, 1)), 0)),
+            "descriptor array rejected");
+        check(!postUniformsAccepted(false, 0x00, 0, fakeRefl(List.of(fakeDesc(0, 7, uboRt, 0, 0)), 0)),
+            "binding u7 rejected");
+    }
+
+    private static void testFrameUboAtmosphereLayoutAndReplayerGuards() throws IOException, InterruptedException {
+        check(RenderpearlWorldBridge.FRAME_UBO_BASE_BYTES == 128, "FRAME_UBO_BASE_BYTES == 128");
+        check(RenderpearlWorldBridge.FRAME_UBO_BYTES == 256, "FRAME_UBO_BYTES == 256");
+
+        List<RecordingBuffer> created = new ArrayList<>();
+        int[] submits = {0};
+        int[] texWrites = {0};
+        int[] bufWrites = {0};
+        var dev = makeRecordingDevice(created, submits, texWrites, bufWrites);
+        FakeTextureView color = new FakeTextureView(new FakeTexture("main_color", 320, 200));
+
+        // Minimal 0-command MRHI stream triggers ensureBuiltins + writeFrameUbo.
+        byte[] emptyStream = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(RenderpearlMrhiReplayer.MRHI_MAGIC).putShort((short) 1).putShort((short) 0)
+            .putInt(0).putInt(16).array();
+
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            float halfPi = (float) (Math.PI * 0.5);
+            bridge.setAtmosphereSnapshot(
+                0.7f, 0.8f, 0.9f, 1.0f,
+                0.3f, 0.5f, 0.95f, halfPi,
+                1.0f, 0.4f, 0.2f, 0.6f,
+                16f, 128f, 160f, 192f,
+                256f, 512f, 192f, 0.25f,
+                768f, 4096f, 0.5f, Float.NaN, 3.14f,
+                0xAABBCCDD, 12, 32, 4, 5
+            );
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 320, 200, null, null, false);
+            RecordingBuffer fubo = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FRAME_UBO);
+            check(fubo != null && fubo.size() == 256L, "FRAME_UBO allocated at 256 B");
+            ByteBuffer bb = ByteBuffer.wrap(fubo.bytes).order(ByteOrder.LITTLE_ENDIAN);
+            // Base prefix preserved: viewport at 80..88.
+            check(bb.getFloat(80) == 320f && bb.getFloat(84) == 200f, "FrameUbo base viewport offset unchanged");
+            // Atmosphere block at 128..256.
+            check(bb.getFloat(128) == 0.7f && bb.getFloat(140) == 1.0f, "fogColor@128");
+            check(bb.getFloat(144) == 0.3f && bb.getFloat(156) == halfPi, "skyColorSun@144");
+            check(bb.getFloat(160) == 1.0f && bb.getFloat(172) == 0.6f, "sunriseColor@160");
+            check(bb.getFloat(176) == 16f && bb.getFloat(188) == 192f, "fogRanges@176");
+            check(bb.getFloat(192) == 256f && bb.getFloat(204) == 0.25f, "skyCloudRain@192");
+            check(bb.getFloat(208) == 768f && bb.getFloat(212) == 4096f && bb.getFloat(216) == 0.5f, "depthFarTime@208");
+            check(bb.getFloat(220) == 0.0f, "non-finite starBrightness sanitized to 0");
+            check(Math.abs(bb.getFloat(224) - (-1.0f)) < 1e-5f && Math.abs(bb.getFloat(228)) < 1e-5f
+                && bb.getFloat(232) == 0.0f && bb.getFloat(236) == 3.14f, "sunDirMoon@224");
+            check(bb.getInt(240) == 0xAABBCCDD, "atmoMeta.x cloudColorArgb@240");
+            check(bb.getInt(244) == (12 | (32 << 16)), "atmoMeta.y packed rd/cloudRange@244");
+            check(bb.getInt(248) == 4 && bb.getInt(252) == 5, "atmoMeta.zw fogType/flags@248");
+
+            // clearAtmosphereSnapshot zeroes 128..256 on next frame.
+            bridge.clearAtmosphereSnapshot();
+            bridge.enqueueStream(MemorySegment.ofArray(emptyStream));
+            bridge.flushQueued(dev, color, null, 320, 200, null, null, false);
+            RecordingBuffer fubo2 = (RecordingBuffer) bridge.buffer(RenderpearlWorldBridge.HANDLE_FRAME_UBO);
+            boolean allZero = true;
+            for (int i = 128; i < 256; i++) {
+                if (fubo2.bytes[i] != 0) { allZero = false; break; }
+            }
+            check(allZero, "clearAtmosphereSnapshot zeroes bytes 128..256");
+        }
+
+        // Replayer CMD_SET_UNIFORM_BUFFER guards (closed, missing USAGE_UNIFORM, OOB, overflow).
+        RecordingBuffer vbo = new RecordingBuffer("vbo", GpuBuffer.USAGE_VERTEX, 64);
+        RecordingBuffer ubo = new RecordingBuffer("ubo", GpuBuffer.USAGE_UNIFORM, 64);
+        RecordingBuffer closedUbo = new RecordingBuffer("closed", GpuBuffer.USAGE_UNIFORM, 64);
+        closedUbo.close();
+        check(replaySetUbo(ubo, 0L, 64L), "valid CMD_SET_UNIFORM_BUFFER accepted");
+        check(!replaySetUbo(vbo, 0L, 64L), "CMD_SET_UNIFORM_BUFFER rejects missing USAGE_UNIFORM");
+        check(!replaySetUbo(closedUbo, 0L, 64L), "CMD_SET_UNIFORM_BUFFER rejects closed buffer");
+        check(!replaySetUbo(ubo, 0L, 0L), "CMD_SET_UNIFORM_BUFFER rejects zero length");
+        check(!replaySetUbo(ubo, 0L, 65L), "CMD_SET_UNIFORM_BUFFER rejects out-of-bounds length");
+        check(!replaySetUbo(ubo, Long.MAX_VALUE - 3L, 8L), "CMD_SET_UNIFORM_BUFFER rejects overflow");
+
+        // Compile & validate a real GLSL 450 post-pass shader declaring the 256 B FrameUbo + u3 (UBO) + u5 (sampler2D).
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        if (glslc != null && spirvVal != null) {
+            Path tmp = Files.createTempDirectory("marrow-post-ex-spv-");
+            try {
+                Path frag = tmp.resolve("post_ex.frag");
+                Path spv = tmp.resolve("post_ex.spv");
+                String src = """
+                    #version 450
+                    layout(set = 0, binding = 0, std140) uniform FrameUbo {
+                        mat4 viewProj;
+                        vec4 camPosFov;
+                        vec4 viewportTimePt;
+                        vec4 camRotRd;
+                        vec4 lightEnv;
+                        vec4 fogColor;
+                        vec4 skyColorSun;
+                        vec4 sunriseColor;
+                        vec4 fogRanges;
+                        vec4 skyCloudRain;
+                        vec4 depthFarTime;
+                        vec4 sunDirMoon;
+                        uvec4 atmoMeta;
+                    } u0;
+                    layout(set = 0, binding = 1) uniform sampler2D u1;
+                    layout(set = 0, binding = 3, std140) uniform FogZones { vec4 zones[16]; } u3;
+                    layout(set = 0, binding = 5) uniform sampler2D u5;
+                    layout(location = 0) in vec2 vUv;
+                    layout(location = 0) out vec4 outColor;
+                    void main() {
+                        vec4 c = texture(u1, vUv);
+                        vec4 w = texture(u5, vUv);
+                        outColor = c + u0.fogColor * u3.zones[0] * w + vec4(u0.sunDirMoon.xyz, float(u0.atmoMeta.z));
+                    }
+                    """;
+                Files.writeString(frag, src, StandardCharsets.UTF_8);
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",
+                    frag.toString(), "-o", spv.toString()), "glslc post_ex.frag");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()),
+                    "spirv-val post_ex.frag");
+                if (spirvCross != null) {
+                    Path refl = tmp.resolve("post_ex.json");
+                    runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", refl.toString()),
+                        "spirv-cross reflect post_ex.frag");
+                    String json = Files.readString(refl, StandardCharsets.UTF_8);
+                    check(json.contains("\"block_size\" : 256") || json.contains("\"block_size\": 256"),
+                        "extended FrameUbo std140 block_size is 256 B");
+                    Path msl = tmp.resolve("post_ex.metal");
+                    runTool(List.of(spirvCross.toString(), spv.toString(), "--msl", "--msl-version", "30000",
+                        "--msl-decoration-binding", "--output", msl.toString()),
+                        "spirv-cross MSL 3.0 post_ex.frag");
+                }
+            } finally {
+                try (var stream = Files.list(tmp)) {
+                    for (Path fp : stream.toList()) Files.deleteIfExists(fp);
+                }
+                Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    private static boolean replaySetUbo(GpuBuffer target, long off, long len) {
+        // BEGIN_PASS (1 color: 40+32=72 B) + SET_UNIFORM_BUFFER (32 B) + END_PASS (0 B)
+        int total = 16 + (8 + 72) + (8 + 32) + 8;
+        ByteBuffer bb = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(RenderpearlMrhiReplayer.MRHI_MAGIC).putShort((short) 1).putShort((short) 0).putInt(3).putInt(total);
+        bb.putShort((short) RenderpearlMrhiReplayer.CMD_BEGIN_PASS).putShort((short) 0).putInt(72);
+        bb.putInt(0).putInt(0).putInt(16).putInt(16).putLong(0L).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 1).putInt(0).putLong(0L);
+        bb.putLong(1L).put((byte) 0).put((byte) 0).putShort((short) 0).putInt(0).putFloat(0).putFloat(0).putFloat(0).putFloat(1);
+        bb.putShort((short) RenderpearlMrhiReplayer.CMD_SET_UNIFORM_BUFFER).putShort((short) 0).putInt(32);
+        bb.putInt(3).putInt(0).putLong(0x5000_0001L).putLong(off).putLong(len);
+        bb.putShort((short) RenderpearlMrhiReplayer.CMD_END_PASS).putShort((short) 0).putInt(0);
+
+        int[] passClosed = {0};
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        var rp = (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class},
+            (p, m, a) -> { if ("close".equals(m.getName())) passClosed[0]++; return null; });
+        var enc = (CommandEncoder) Proxy.newProxyInstance(
+            cl, new Class<?>[] {CommandEncoder.class},
+            (p, m, a) -> "createRenderPass".equals(m.getName()) ? rp : null);
+        FakeTextureView cv = new FakeTextureView(new FakeTexture("c", 16, 16));
+        var layout = com.mojang.renderpearl.api.pipeline.RenderPassLayout.simple("t", GpuFormat.RGBA8_UNORM);
+        var rt = new RenderpearlMrhiReplayer.ResourceTable() {
+            @Override public GpuBuffer buffer(long h) { return target; }
+            @Override public GpuTextureView textureView(long h) { return cv; }
+            @Override public GpuSampler sampler(long h) { return new FakeSampler(); }
+            @Override public CompiledRenderPipeline pipeline(long h) { return null; }
+            @Override public String uniformName(int slot) { return "u" + slot; }
+            @Override public com.mojang.renderpearl.api.pipeline.RenderPassLayout renderPassLayout(GpuTextureView[] c, int n, GpuTextureView d) { return layout; }
+        };
+        try {
+            RenderpearlMrhiReplayer.replay(MemorySegment.ofArray(bb.array()), enc, rt);
+            check(passClosed[0] == 1, "render pass closed on success");
+            return true;
+        } catch (RenderpearlMrhiReplayer.MrhiException ex) {
+            check(passClosed[0] == 1, "render pass closed on MrhiException");
+            return false;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBufferWritesStayInsideTheBuffer();
+        testRingedUboLifecycleAndPreRenderDrain();
+        testPostPassReflectionValidation();
+        testFrameUboAtmosphereLayoutAndReplayerGuards();
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();

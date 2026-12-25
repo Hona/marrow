@@ -46,7 +46,7 @@ import org.lwjgl.system.MemoryUtil;
  *
  * <p>Provides one shared path for Vulkan (Windows/Linux), native Metal 3 (macOS), and OpenGL
  * with zero legacy GL calls. Reserved handles {@code 1..5} expose Minecraft's live main color
- * and depth views, a 128-byte {@code std140} frame UBO, and default nearest/linear samplers
+ * and depth views, a 256-byte {@code std140} frame UBO (128 B base + 128 B atmosphere), and default nearest/linear samplers
  * without exposing raw Java references or FBO IDs to Blood.
  */
 public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.ResourceTable, AutoCloseable {
@@ -123,8 +123,22 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_VFX_DASH_ADDITIVE = 0x4000_000DL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
-    /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES}. */
-    public static final int FRAME_UBO_BYTES = 128;
+    /** Upper 4-bit mask selecting disjoint user-handle {@code MRHI} namespaces. */
+    public static final long NS_MASK = 0xF000_0000L;
+    /** Matches {@code rhi.MRHI_NS_UBO} (3-frame host-ringed mod uniform buffers). */
+    public static final long NS_UBO = 0x5000_0000L;
+    /** {@code std140} backing byte alignment for {@code Gpu.ubo_create} buffers (matches {@code marrow.GPU_UBO_ALIGN_BYTES}). */
+    public static final int USER_UBO_ALIGN_BYTES = 16;
+    /** Maximum logical/aligned byte size for a mod-owned ringed UBO (matches {@code marrow.GPU_UBO_MAX_BYTES}, 64 KiB). */
+    public static final int MAX_USER_UBO_BYTES = 65_536;
+    /** Maximum concurrent live mod-owned ringed UBOs (matches {@code marrow.GPU_UBO_MAX_LIVE}). */
+    public static final int MAX_USER_UBOS = 128;
+    /** Valid {@code flags} bitmask for {@link #RES_CREATE_POST_PASS}: {@code blend@0..7 | readsDepth@8 | bindingLayout@16..23}. */
+    public static final int POST_PASS_FLAGS_MASK = 0x00FF_01FF;
+    /** Matches {@code rhi.MRHI_FRAME_UBO_BASE_BYTES} (unchanged backwards-compatible prefix {@code 0..128}). */
+    public static final int FRAME_UBO_BASE_BYTES = 128;
+    /** Matches {@code rhi.MRHI_FRAME_UBO_BYTES} (128 B base prefix + 128 B additive atmosphere snapshot). */
+    public static final int FRAME_UBO_BYTES = 256;
     /** Matches {@code rhi.MRHI_LIGHTS_UBO_BYTES} (16 B header + 16 * 32 B lights). */
     public static final int LIGHTS_UBO_BYTES = 528;
     /** Matches {@code rhi.MRHI_BONES_UBO_BYTES} (256 * 48 B row-major mat3x4). */
@@ -139,7 +153,52 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int SPIRV_MAGIC = 0x0723_0203;
     private static final int MAX_UNIFORM_SLOTS = 32;
 
+    private static final class RingedUbo {
+        final long handle;
+        final int alignedSize;
+        final GpuBuffer[] ring = new GpuBuffer[RING_FRAMES];
+        final ByteBuffer shadow;
+        int slot;
+        long lastUploadEpoch = -1L;
+        boolean everUploaded;
+        boolean dirty;
+        int dirtyMin;
+        int dirtyMax;
+
+        RingedUbo(long handle, int alignedSize) {
+            this.handle = handle;
+            this.alignedSize = alignedSize;
+            this.shadow = ByteBuffer.allocateDirect(alignedSize).order(ByteOrder.LITTLE_ENDIAN);
+            this.dirtyMin = alignedSize;
+            this.dirtyMax = 0;
+        }
+
+        void markDirty(int off, int len) {
+            if (off < dirtyMin) dirtyMin = off;
+            int end = off + len;
+            if (end > dirtyMax) dirtyMax = end;
+            dirty = true;
+        }
+
+        void close() {
+            dirty = false;
+            dirtyMin = alignedSize;
+            dirtyMax = 0;
+            for (int i = 0; i < RING_FRAMES; i++) {
+                if (ring[i] != null) {
+                    ring[i].close();
+                    ring[i] = null;
+                }
+            }
+        }
+    }
+
     private final Long2ObjectOpenHashMap<GpuBuffer> buffers = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<RingedUbo> ringedUbos = new Long2ObjectOpenHashMap<>();
+    private final ArrayList<RingedUbo> dirtyUbos = new ArrayList<>();
+    private long uboFrameEpoch = 1L;
+    private boolean uboEpochAdvancedByBeginFrame;
+    private boolean uboEpochReadyThisWorldPost;
     private final Long2ObjectOpenHashMap<GpuTexture> textures = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<GpuTextureView> views = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<GpuSampler> samplers = new Long2ObjectOpenHashMap<>();
@@ -260,6 +319,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private float worldAmbientFloor;
     private float worldNightVision;
     private float worldBrightness;
+    // Latest unmodified vanilla atmosphere snapshot written to FrameUbo bytes 128..256 (render thread only).
+    private boolean hasAtmoSnapshot;
+    private float atmoFogR, atmoFogG, atmoFogB, atmoFogA;
+    private float atmoSkyR, atmoSkyG, atmoSkyB, atmoSunAngle;
+    private float atmoSrR, atmoSrG, atmoSrB, atmoSrA;
+    private float atmoEnvStart, atmoEnvEnd, atmoRdStart, atmoRdEnd;
+    private float atmoSkyEnd, atmoCloudEnd, atmoCloudHeight, atmoRainBrightness;
+    private float atmoVanillaFar, atmoActiveFar, atmoDayTime01, atmoStarBrightness, atmoMoonAngle;
+    private int atmoCloudColorArgb, atmoRenderDist, atmoCloudRange, atmoFogType, atmoFlags;
     private volatile java.util.function.Consumer<ByteBuffer> bloodstreamZipSink;
     private GpuBuffer bonesUbo;
     private int ringSlot;
@@ -448,18 +516,90 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         }
     }
 
+    /** Returns {@code true} when {@code handle} belongs to the 3-frame ringed mod UBO namespace ({@link #NS_UBO}). */
+    public static boolean isRingedUboHandle(long handle) {
+        return (handle & ~0xFFFF_FFFFL) == 0L && (handle & NS_MASK) == NS_UBO && (handle & 0x0FFF_FFFFL) != 0L;
+    }
+
+    /** Returns the number of live 3-frame host-ringed mod UBOs. */
+    public int ringedUboCount() {
+        return ringedUbos.size();
+    }
+
+    /**
+     * Updates the unmodified vanilla atmosphere snapshot written into {@code FrameUbo} bytes
+     * {@code 128..256} (matching {@code Gpu.atmosphere_info()}). Zero heap allocations.
+     */
+    public void setAtmosphereSnapshot(
+        float fogR, float fogG, float fogB, float fogA,
+        float skyR, float skyG, float skyB, float sunAngle,
+        float srR, float srG, float srB, float srA,
+        float envStart, float envEnd, float rdStart, float rdEnd,
+        float skyEnd, float cloudEnd, float cloudHeight, float rainBrightness,
+        float vanillaDepthFar, float activeDepthFar, float dayTime01, float starBrightness, float moonAngle,
+        int cloudColorArgb, int renderDistance, int cloudRange, int fogType, int flags
+    ) {
+        this.atmoFogR = finiteOrZero(fogR);
+        this.atmoFogG = finiteOrZero(fogG);
+        this.atmoFogB = finiteOrZero(fogB);
+        this.atmoFogA = finiteOrZero(fogA);
+        this.atmoSkyR = finiteOrZero(skyR);
+        this.atmoSkyG = finiteOrZero(skyG);
+        this.atmoSkyB = finiteOrZero(skyB);
+        this.atmoSunAngle = finiteOrZero(sunAngle);
+        this.atmoSrR = finiteOrZero(srR);
+        this.atmoSrG = finiteOrZero(srG);
+        this.atmoSrB = finiteOrZero(srB);
+        this.atmoSrA = finiteOrZero(srA);
+        this.atmoEnvStart = finiteOrZero(envStart);
+        this.atmoEnvEnd = finiteOrZero(envEnd);
+        this.atmoRdStart = finiteOrZero(rdStart);
+        this.atmoRdEnd = finiteOrZero(rdEnd);
+        this.atmoSkyEnd = finiteOrZero(skyEnd);
+        this.atmoCloudEnd = finiteOrZero(cloudEnd);
+        this.atmoCloudHeight = finiteOrZero(cloudHeight);
+        this.atmoRainBrightness = finiteOrZero(rainBrightness);
+        this.atmoVanillaFar = finiteOrZero(vanillaDepthFar);
+        this.atmoActiveFar = finiteOrZero(activeDepthFar);
+        this.atmoDayTime01 = finiteOrZero(dayTime01);
+        this.atmoStarBrightness = finiteOrZero(starBrightness);
+        this.atmoMoonAngle = finiteOrZero(moonAngle);
+        this.atmoCloudColorArgb = cloudColorArgb;
+        this.atmoRenderDist = Math.max(0, Math.min(0xFFFF, renderDistance));
+        this.atmoCloudRange = Math.max(0, Math.min(0xFFFF, cloudRange));
+        this.atmoFogType = fogType & 0xFF;
+        this.atmoFlags = flags & 0xFF;
+        this.hasAtmoSnapshot = true;
+    }
+
+    /** Clears the cached {@code FrameUbo} atmosphere snapshot (bytes {@code 128..256} write as zero). */
+    public void clearAtmosphereSnapshot() {
+        this.hasAtmoSnapshot = false;
+    }
+
+    private static float finiteOrZero(float v) {
+        return Float.isFinite(v) ? v : 0.0f;
+    }
+
     public void registerBuffer(long handle, GpuBuffer buf) {
         requireUserHandle(handle);
+        RingedUbo prevUbo = ringedUbos.remove(handle);
+        if (prevUbo != null) prevUbo.close();
         GpuBuffer prev = buffers.put(handle, Objects.requireNonNull(buf, "buf"));
         if (prev != null && prev != buf) prev.close();
     }
 
     public boolean destroyBuffer(long handle) {
         if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0) return false;
+        RingedUbo prevUbo = ringedUbos.remove(handle);
+        if (prevUbo != null) {
+            prevUbo.close();
+        }
         GpuBuffer prev = buffers.remove(handle);
-        if (prev == null) return false;
-        prev.close();
-        return true;
+        if (prev != null) {
+            prev.close();
+        }
+        return prevUbo != null || prev != null;
     }
 
     public void registerTexture(long handle, GpuTexture tex, GpuTextureView view) {
@@ -935,6 +1075,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     int flags = bb.getInt();
                     int pushBytes = bb.getInt();
                     int flen = bb.getInt();
+                    if ((flags & ~POST_PASS_FLAGS_MASK) != 0) continue;
+                    int extraLayout = (flags >>> 16) & 0xFF;
+                    if (!RenderpearlBuiltinPipelines.isValidPostBindingLayout(extraLayout)) continue;
                     if (flen < 20 || flen > recLen - 24) continue;
                     byte[] fspv = new byte[flen];
                     bb.get(fspv);
@@ -943,13 +1086,34 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     // Color-only layout avoids depth-attachment feedback hazards when sampling MAIN_DEPTH.
                     RenderPassLayout colorOnly = renderPassLayout(new GpuTextureView[] { mainColorView }, 1, null);
                     CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compilePostPass(
-                        device, "marrow:post_" + handle, colorOnly, fspv, blend, pushBytes, readsDepth);
+                        device, "marrow:post_" + handle, colorOnly, fspv, blend, pushBytes, readsDepth, extraLayout);
                     registerPipeline(handle, p);
                 } else if (subop == RES_DESTROY_PIPELINE) {
                     destroyPipeline(handle);
                 } else if (subop == RES_CREATE_BUFFER) {
                     int usage = bb.getInt();
                     long size = Integer.toUnsignedLong(bb.getInt());
+                    if ((handle & NS_MASK) == NS_UBO) {
+                        if (!isRingedUboHandle(handle) || (usage & GpuBuffer.USAGE_UNIFORM) == 0
+                            || size == 0L || size > MAX_USER_UBO_BYTES) {
+                            continue;
+                        }
+                        if (!ringedUbos.containsKey(handle) && ringedUbos.size() >= MAX_USER_UBOS) {
+                            continue;
+                        }
+                        int aligned = (int) ((size + (USER_UBO_ALIGN_BYTES - 1L)) & ~(USER_UBO_ALIGN_BYTES - 1L));
+                        destroyBuffer(handle);
+                        RingedUbo u = new RingedUbo(handle, aligned);
+                        final long uh = handle;
+                        u.ring[0] = device.createBuffer(
+                            () -> "marrow_ubo_" + uh + "_0",
+                            GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                            aligned);
+                        ringedUbos.put(handle, u);
+                        u.markDirty(0, aligned);
+                        dirtyUbos.add(u);
+                        continue;
+                    }
                     if (size == 0L || size > 64L * 1024L * 1024L) continue;
                     int safeUsage = (usage & (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM
                         | GpuBuffer.USAGE_COPY_SRC | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER
@@ -959,6 +1123,19 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 } else if (subop == RES_WRITE_BUFFER) {
                     long off = Integer.toUnsignedLong(bb.getInt());
                     int len = bb.getInt();
+                    RingedUbo ubo = ringedUbos.get(handle);
+                    if (ubo != null) {
+                        if (len <= 0 || len > recLen - 16 || off > ubo.alignedSize || len > ubo.alignedSize - off) continue;
+                        int ioff = (int) off;
+                        ByteBuffer src = rec.asSlice(16, len).asByteBuffer();
+                        ubo.shadow.put(ioff, src, 0, len);
+                        boolean wasDirty = ubo.dirty;
+                        ubo.markDirty(ioff, len);
+                        if (!wasDirty) {
+                            dirtyUbos.add(ubo);
+                        }
+                        continue;
+                    }
                     GpuBuffer dst = buffers.get(handle);
                     if (dst == null || len <= 0 || len > recLen - 16 || off > dst.size() || len > dst.size() - off) continue;
                     ByteBuffer d = directSlice(rec, 16, len);
@@ -1039,6 +1216,51 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 markArenaConsumed(rec);
             }
         }
+        if (!dirtyUbos.isEmpty() && flushDirtyUbos(device, encoder)) {
+            encoded = true;
+        }
+        return encoded;
+    }
+
+    // Coalesces all queued writes per RingedUbo into one 4-byte-aligned (16-byte-aligned on frame rotation)
+    // upload, rotating across 3 GPU buffers at most once per frame to prevent Vulkan/Metal WAR hazards
+    // while keeping untouched bytes intact across partial writes.
+    private boolean flushDirtyUbos(GpuDevice device, CommandEncoder encoder) {
+        boolean encoded = false;
+        for (int i = 0; i < dirtyUbos.size(); i++) {
+            RingedUbo u = dirtyUbos.get(i);
+            if (!u.dirty || ringedUbos.get(u.handle) != u) {
+                continue;
+            }
+            boolean newEpoch = u.lastUploadEpoch != uboFrameEpoch;
+            if (newEpoch && u.everUploaded) {
+                u.slot = (u.slot + 1) % RING_FRAMES;
+            }
+            final int s = u.slot;
+            if (u.ring[s] == null) {
+                final long uh = u.handle;
+                u.ring[s] = device.createBuffer(
+                    () -> "marrow_ubo_" + uh + "_" + s,
+                    GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                    u.alignedSize);
+            }
+            int lo = newEpoch ? 0 : (u.dirtyMin & ~3);
+            int hi = newEpoch ? u.alignedSize : Math.min(u.alignedSize, (u.dirtyMax + 3) & ~3);
+            if (hi > lo) {
+                u.shadow.position(lo).limit(hi);
+                encoder.writeToBuffer(
+                    new com.mojang.renderpearl.api.buffers.GpuBufferSlice(u.ring[s], lo, hi - lo),
+                    u.shadow);
+                u.shadow.clear();
+                encoded = true;
+            }
+            u.lastUploadEpoch = uboFrameEpoch;
+            u.everUploaded = true;
+            u.dirty = false;
+            u.dirtyMin = u.alignedSize;
+            u.dirtyMax = 0;
+        }
+        dirtyUbos.clear();
         return encoded;
     }
 
@@ -1109,10 +1331,65 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return pt;
     }
 
+    /**
+     * Advances the per-frame epoch for 3-frame ringed mod UBOs at the start of {@code GameRenderer.render}
+     * so updates drained in {@link #flushPendingResources} and {@link #flushWorldPost} share one ring slot.
+     */
+    public void beginFrame() {
+        uboFrameEpoch++;
+        uboEpochAdvancedByBeginFrame = true;
+    }
+
+    /**
+     * Drains queued {@code CMD_MRHI_RESOURCE} commands (such as {@code on_frame_begin} streaming
+     * texture/UBO writes) outside any render pass before {@code LevelRenderer.render} runs.
+     * Defers {@link CommandEncoder#submit()} to {@code Minecraft.renderFrame()}.
+     *
+     * @return {@code true} if at least one GPU transfer was encoded.
+     */
+    public boolean flushPendingResources(Minecraft mc, HostCoreRuntime runtime) {
+        if (pendingResources.isEmpty() || mc == null) return false;
+        GpuDevice device = RenderSystem.tryGetDevice();
+        RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
+        if (device == null || rt == null || rt.getColorTextureView() == null) {
+            return false;
+        }
+        return flushPendingResources(device, rt.getColorTextureView(), rt.getDepthTextureView(), runtime);
+    }
+
+    /**
+     * Drains queued {@code CMD_MRHI_RESOURCE} commands against explicit {@code color}/{@code depth}
+     * views without submitting the encoder or replaying queued draw streams.
+     */
+    public boolean flushPendingResources(
+        GpuDevice device, GpuTextureView color, GpuTextureView depth, HostCoreRuntime runtime
+    ) {
+        if (pendingResources.isEmpty() || device == null || color == null) return false;
+        activeDevice = device;
+        mainColorView = color;
+        mainDepthView = depth;
+        activeIsUi = false;
+        try {
+            ensurePipelineFormats(color, depth);
+            return drainResourceCommands(device, device.createCommandEncoder(), runtime);
+        } finally {
+            activeDevice = null;
+            mainColorView = null;
+            mainDepthView = null;
+            activeIsUi = false;
+        }
+    }
+
     /** Resets per-frame world ring tracking so split {@link #flushWorldPost} calls share one ring slot. */
     void beginWorldPostFrame() {
         worldRingAdvancedThisFrame = false;
         sawLightsWriteThisFrame = false;
+        if (uboEpochAdvancedByBeginFrame) {
+            uboEpochAdvancedByBeginFrame = false;
+            uboEpochReadyThisWorldPost = true;
+        } else {
+            uboEpochReadyThisWorldPost = false;
+        }
     }
 
     /**
@@ -1192,6 +1469,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         int totalCmds = 0;
         try {
             ensurePipelineFormats(color, depth);
+            if (!isUi && (!reuseWorldRing || !uboEpochReadyThisWorldPost)) {
+                uboFrameEpoch++;
+                if (reuseWorldRing) {
+                    uboEpochReadyThisWorldPost = true;
+                }
+            }
             CommandEncoder encoder = device.createCommandEncoder();
             boolean resEncoded = false;
             if (!pendingResources.isEmpty()) {
@@ -1464,11 +1747,40 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             frameUboScratch.putFloat(0.0f);
             for (int i = 0; i < 4; i++) frameUboScratch.putFloat(0.0f);
         }
-        // Final 16-byte world-light env lane (bytes 112..128; defaults to 0 = full daylight for v32 MESH_FLAG_WORLD_LIT).
+        // Base-prefix 16-byte world-light env lane (bytes 112..128; defaults to 0 = full daylight for v32 MESH_FLAG_WORLD_LIT).
         frameUboScratch.putFloat(worldSkyDarken);
         frameUboScratch.putFloat(worldAmbientFloor);
         frameUboScratch.putFloat(worldNightVision);
         frameUboScratch.putFloat(worldBrightness);
+        // Additive 128-byte std140 unmodified vanilla atmosphere snapshot (bytes 128..256; matches Gpu.atmosphere_info()).
+        // Existing 128-byte FrameUbo shaders remain 100% layout-compatible on Vulkan and Metal 3.
+        if (hasAtmoSnapshot) {
+            // 128..144: fogColor (r, g, b, a)
+            frameUboScratch.putFloat(atmoFogR).putFloat(atmoFogG).putFloat(atmoFogB).putFloat(atmoFogA);
+            // 144..160: skyColorSun (skyR, skyG, skyB, sunAngleRad)
+            frameUboScratch.putFloat(atmoSkyR).putFloat(atmoSkyG).putFloat(atmoSkyB).putFloat(atmoSunAngle);
+            // 160..176: sunriseColor (r, g, b, a)
+            frameUboScratch.putFloat(atmoSrR).putFloat(atmoSrG).putFloat(atmoSrB).putFloat(atmoSrA);
+            // 176..192: fogRanges (envStart, envEnd, rdStart, rdEnd)
+            frameUboScratch.putFloat(atmoEnvStart).putFloat(atmoEnvEnd).putFloat(atmoRdStart).putFloat(atmoRdEnd);
+            // 192..208: skyCloudRain (skyEnd, cloudEnd, cloudHeight, rainBrightness)
+            frameUboScratch.putFloat(atmoSkyEnd).putFloat(atmoCloudEnd).putFloat(atmoCloudHeight).putFloat(atmoRainBrightness);
+            // 208..224: depthFarTime (vanillaDepthFar, activeDepthFar, dayTime01, starBrightness)
+            frameUboScratch.putFloat(atmoVanillaFar).putFloat(atmoActiveFar).putFloat(atmoDayTime01).putFloat(atmoStarBrightness);
+            // 224..240: sunDirMoon (vanilla world-space unit sun vector (-sin, cos, 0), moonAngleRad)
+            float sunX = -(float) Math.sin(atmoSunAngle);
+            float sunY = (float) Math.cos(atmoSunAngle);
+            frameUboScratch.putFloat(sunX).putFloat(sunY).putFloat(0.0f).putFloat(atmoMoonAngle);
+            // 240..256: atmoMeta (cloudColorArgb, renderDist | (cloudRange << 16), fogType, atmoFlags)
+            frameUboScratch.putInt(atmoCloudColorArgb);
+            frameUboScratch.putInt((atmoRenderDist & 0xFFFF) | ((atmoCloudRange & 0xFFFF) << 16));
+            frameUboScratch.putInt(atmoFogType);
+            frameUboScratch.putInt(atmoFlags);
+        } else {
+            for (int i = 0; i < (FRAME_UBO_BYTES - FRAME_UBO_BASE_BYTES) / 4; i++) {
+                frameUboScratch.putInt(0);
+            }
+        }
         frameUboScratch.flip();
         encoder.writeToBuffer(frameUboRing[ringSlot].slice(), frameUboScratch);
     }
@@ -1510,6 +1822,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             return dynIboRing[ringSlot];
         }
+        RingedUbo ubo = ringedUbos.get(handle);
+        if (ubo != null) return ubo.ring[ubo.slot];
         return buffers.get(handle);
     }
 
@@ -1690,6 +2004,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         iconBaker.reset();
         for (GpuSampler s : samplers.values()) s.close();
         samplers.clear();
+        dirtyUbos.clear();
+        for (RingedUbo u : ringedUbos.values()) u.close();
+        ringedUbos.clear();
         for (GpuBuffer b : buffers.values()) b.close();
         buffers.clear();
         if (bonesUbo != null) {
@@ -1729,6 +2046,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         textures.clear();
         for (GpuSampler s : samplers.values()) s.close();
         samplers.clear();
+        dirtyUbos.clear();
+        for (RingedUbo u : ringedUbos.values()) u.close();
+        ringedUbos.clear();
         for (GpuBuffer b : buffers.values()) b.close();
         buffers.clear();
         closeBuiltinPipelines();
@@ -1756,6 +2076,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (linearRepeatSampler != null) { linearRepeatSampler.close(); linearRepeatSampler = null; }
         worldRingAdvancedThisFrame = false;
         sawLightsWriteThisFrame = false;
+        uboEpochAdvancedByBeginFrame = false;
+        uboEpochReadyThisWorldPost = false;
+        hasAtmoSnapshot = false;
         layoutCache.clear();
     }
 }

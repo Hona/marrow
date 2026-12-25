@@ -175,12 +175,18 @@ pub struct SimPostPassCacheEntry {
 pub struct SimPostPass {
     /// Assigned `MRHI` pipeline handle (`>= 16`).
     pub id: u32,
+    /// Owning mod slot that queued this pass (`0` when queued through legacy helpers).
+    pub owner_slot: u32,
     /// Execution order (lower runs first).
     pub priority: i32,
     /// Blend preset (`0..=4`).
     pub blend: u8,
     /// Whether the pass samples scene depth.
     pub reads_depth: bool,
+    /// Packed 2-bit-per-slot extra binding layout for `u3..u6` (`0` when none).
+    pub binding_layout: u8,
+    /// Canonicalized extra `set = 0` bindings indexed by `binding - 3` (`u3..u6`).
+    pub bindings: [GpuBinding; 4],
     /// Push-constant bytes (`0..=128`, multiple of 4).
     pub push_bytes: Vec<u8>,
 }
@@ -396,11 +402,12 @@ pub fn SimGpuVfxState.push_lights(mut s: SimGpuVfxState, lights_32b: [u8]) -> bo
 }
 
 @budget(max_heap_allocs: 0)
-priv fn gv_post_pass_hash(blend: u8, reads_depth: bool, push_len: u64, frag_spv: [u8]) -> u64 {
+priv fn gv_post_pass_hash(blend: u8, reads_depth: bool, binding_layout: u8, push_len: u64, frag_spv: [u8]) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325u64
     let prime: u64 = 0x0000_0100_0000_01B3u64
     h = std.u64.wrapping_mul(h ^ blend.to_u64(), prime)
     h = std.u64.wrapping_mul(h ^ (if reads_depth { 1u64 } else { 0u64 }), prime)
+    h = std.u64.wrapping_mul(h ^ binding_layout.to_u64(), prime)
     h = std.u64.wrapping_mul(h ^ (push_len & 0xFFu64), prime)
     let i: u64 = 0u64
     while i < frag_spv.len() {
@@ -410,14 +417,26 @@ priv fn gv_post_pass_hash(blend: u8, reads_depth: bool, push_len: u64, frag_spv:
     h
 }
 
-/// Validates and queues a fullscreen SPIR-V post pass, reusing a cached pipeline handle when the
-/// `(blend, reads_depth, push_len, frag_spv)` key has already been compiled.
+/// Validates and queues a fullscreen SPIR-V post pass with canonicalized extra `u3..u6` bindings,
+/// reusing a cached pipeline handle when `(blend, reads_depth, binding_layout, push_len, frag_spv)` matches.
 /// Returns `(handle, is_new)` (`(0, false)` on invalid input or full queue).
-pub fn SimGpuVfxState.push_post_pass_cached(mut s: SimGpuVfxState, priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> (u32, bool) {
-    if blend > 4u8 || !gpu_spirv_header_ok(frag_spv) { return (0u32, false) }
+pub fn SimGpuVfxState.push_post_pass_ex_cached(
+    mut s: SimGpuVfxState,
+    owner_slot: u32,
+    priority: i32,
+    blend: u8,
+    reads_depth: bool,
+    frag_spv: [u8],
+    push_bytes: [u8],
+    binding_layout: u8,
+    bindings: [GpuBinding; 4],
+) -> (u32, bool) {
+    if blend > 4u8 || !gpu_spirv_header_ok(frag_spv) || !gpu_post_binding_layout_ok(binding_layout) {
+        return (0u32, false)
+    }
     if push_bytes.len() > GPU_MAX_PUSH_BYTES.to_u64() || (push_bytes.len() & 3u64) != 0u64 { return (0u32, false) }
     if s.post_passes.len() >= 16u64 { return (0u32, false) }
-    let key: u64 = gv_post_pass_hash(blend, reads_depth, push_bytes.len(), frag_spv)
+    let key: u64 = gv_post_pass_hash(blend, reads_depth, binding_layout, push_bytes.len(), frag_spv)
     let found: u32 = 0u32
     let ci: u64 = 0u64
     while ci < s.post_pass_cache.len() {
@@ -439,12 +458,73 @@ pub fn SimGpuVfxState.push_post_pass_cached(mut s: SimGpuVfxState, priority: i32
     let pb: Vec<u8> = Vec.with_capacity<u8>(push_bytes.len())
     let i: u64 = 0u64
     while i < push_bytes.len() { pb.push(push_bytes[i]); i += 1u64 }
-    s.post_passes.push(SimPostPass { id: id, priority: priority, blend: blend, reads_depth: reads_depth, push_bytes: move pb })
+    s.post_passes.push(SimPostPass {
+        id: id,
+        owner_slot: owner_slot,
+        priority: priority,
+        blend: blend,
+        reads_depth: reads_depth,
+        binding_layout: binding_layout,
+        bindings: bindings,
+        push_bytes: move pb,
+    })
     (id, is_new)
+}
+
+/// Validates and queues a fullscreen SPIR-V post pass, reusing a cached pipeline handle when the
+/// `(blend, reads_depth, push_len, frag_spv)` key has already been compiled.
+/// Returns `(handle, is_new)` (`(0, false)` on invalid input or full queue).
+pub fn SimGpuVfxState.push_post_pass_cached(mut s: SimGpuVfxState, priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> (u32, bool) {
+    SimGpuVfxState.push_post_pass_ex_cached(mut s, 0u32, priority, blend, reads_depth, frag_spv, push_bytes, 0u8, gpu_bindings_empty())
 }
 
 /// Validates and queues a fullscreen SPIR-V post pass (returns cached or new handle `>= 16`, or `0`).
 pub fn SimGpuVfxState.push_post_pass(mut s: SimGpuVfxState, priority: i32, blend: u8, reads_depth: bool, frag_spv: [u8], push_bytes: [u8]) -> u32 {
     let (id, _): (u32, bool) = SimGpuVfxState.push_post_pass_cached(mut s, priority, blend, reads_depth, frag_spv, push_bytes)
     id
+}
+
+/// Removes all queued fullscreen post passes for the current frame submitted by `owner_slot`.
+pub fn SimGpuVfxState.drop_post_passes_for_owner(mut s: SimGpuVfxState, owner_slot: u32) {
+    let i: u64 = 0u64
+    while i < s.post_passes.len() {
+        if s.post_passes[i].owner_slot == owner_slot {
+            let _old: Option<SimPostPass> = try {
+                .Some(s.post_passes.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Removes all queued fullscreen post passes for the current frame that bind `(kind, handle)`.
+pub fn SimGpuVfxState.drop_post_passes_for_resource(mut s: SimGpuVfxState, kind: u8, handle: u32) {
+    if handle == 0u32 || kind == GPU_BIND_NONE {
+        return
+    }
+    let i: u64 = 0u64
+    while i < s.post_passes.len() {
+        let hit: bool = false
+        let bi: u64 = 0u64
+        while bi < 4u64 {
+            let b: GpuBinding = s.post_passes[i].bindings[bi]
+            if b.kind == kind && b.handle == handle {
+                hit = true
+                break
+            }
+            bi += 1u64
+        }
+        if hit {
+            let _old: Option<SimPostPass> = try {
+                .Some(s.post_passes.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            i += 1u64
+        }
+    }
 }

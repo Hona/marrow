@@ -1017,23 +1017,179 @@ public final class RenderpearlBuiltinPipelines {
         }
     }
 
+    /** Extra post-pass binding kind: unused slot (matches {@code marrow.GPU_BIND_NONE}). */
+    public static final int POST_BIND_NONE = 0;
+    /** Extra post-pass binding kind: 2D RGBA8 {@code sampler2D} (matches {@code marrow.GPU_BIND_TEXTURE}). */
+    public static final int POST_BIND_TEXTURE = 1;
+    /** Extra post-pass binding kind: {@code std140} uniform buffer (matches {@code marrow.GPU_BIND_UBO}). */
+    public static final int POST_BIND_UBO = 2;
+    /** First {@code set = 0} binding index for {@code Gpu.post_pass_ex} extra resources ({@code u3}). */
+    public static final int POST_FIRST_EXTRA_BINDING = 3;
+    /** Maximum extra {@code set = 0} bindings for {@code Gpu.post_pass_ex} ({@code u3..u6}). */
+    public static final int POST_MAX_EXTRA_BINDINGS = 4;
+    /** Maximum push-constant byte length accepted by {@link #compilePostPass}. */
+    public static final int POST_MAX_PUSH_BYTES = 128;
+    private static final int POST_TOTAL_BINDINGS = POST_FIRST_EXTRA_BINDING + POST_MAX_EXTRA_BINDINGS;
+
+    /**
+     * Returns {@code true} when {@code extraBindingLayout} fits in 8 bits and every 2-bit slot
+     * ({@code u3..u6}) is {@link #POST_BIND_NONE}, {@link #POST_BIND_TEXTURE}, or {@link #POST_BIND_UBO}.
+     */
+    public static boolean isValidPostBindingLayout(int extraBindingLayout) {
+        if ((extraBindingLayout & ~0xFF) != 0) {
+            return false;
+        }
+        for (int i = 0; i < POST_MAX_EXTRA_BINDINGS; i++) {
+            int kind = (extraBindingLayout >>> (i * 2)) & 3;
+            if (kind == 3) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Builds the {@code set = 0} uniform list ({@code u0..u6}) for a fullscreen post pass and
+     * validates it against the fragment shader's SPIR-V reflection.
+     *
+     * <p>Rejects non-zero descriptor sets, undeclared or out-of-range bindings, descriptor arrays,
+     * mismatched resource types, non-2D sampled images, declared extra bindings ({@code u3..u6})
+     * missing from the reflected shader, and push-constant blocks larger than {@code pushConstBytes}.
+     */
+    public static List<CreateInfo.Uniform> buildAndValidatePostPassUniforms(
+        String name,
+        boolean readsDepth,
+        int extraBindingLayout,
+        int pushConstBytes,
+        SpvModule.Reflection fsRefl
+    ) throws ShaderCompileException {
+        if (!isValidPostBindingLayout(extraBindingLayout)) {
+            throw new ShaderCompileException(
+                "Post pass " + name + " has invalid extra binding layout: 0x"
+                    + Integer.toHexString(extraBindingLayout));
+        }
+        if (pushConstBytes < 0 || pushConstBytes > POST_MAX_PUSH_BYTES || (pushConstBytes & 3) != 0) {
+            throw new ShaderCompileException(
+                "Post pass " + name + " has invalid push-constant byte size: " + pushConstBytes);
+        }
+        UniformType[] expected = new UniformType[POST_TOTAL_BINDINGS];
+        expected[0] = UniformType.UNIFORM_BUFFER;
+        expected[1] = UniformType.COMBINED_IMAGE_SAMPLER;
+        if (readsDepth) {
+            expected[2] = UniformType.COMBINED_IMAGE_SAMPLER;
+        }
+        for (int i = 0; i < POST_MAX_EXTRA_BINDINGS; i++) {
+            int kind = (extraBindingLayout >>> (i * 2)) & 3;
+            if (kind == POST_BIND_TEXTURE) {
+                expected[POST_FIRST_EXTRA_BINDING + i] = UniformType.COMBINED_IMAGE_SAMPLER;
+            } else if (kind == POST_BIND_UBO) {
+                expected[POST_FIRST_EXTRA_BINDING + i] = UniformType.UNIFORM_BUFFER;
+            }
+        }
+        if (fsRefl == null) {
+            if (extraBindingLayout != 0) {
+                throw new ShaderCompileException(
+                    "Post pass " + name + " requires SPIR-V reflection to validate extra bindings");
+            }
+        } else {
+            boolean[] seen = new boolean[POST_TOTAL_BINDINGS];
+            List<SpvModule.Reflection.Descriptor> descs = fsRefl.descriptors();
+            if (descs != null) {
+                for (int i = 0; i < descs.size(); i++) {
+                    SpvModule.Reflection.Descriptor d = descs.get(i);
+                    if (d.descriptorSetIndex() != 0) {
+                        throw new ShaderCompileException(
+                            "Post pass " + name + " uses unsupported descriptor set " + d.descriptorSetIndex());
+                    }
+                    int b = d.binding();
+                    if (b < 0 || b >= POST_TOTAL_BINDINGS || expected[b] == null) {
+                        throw new ShaderCompileException(
+                            "Post pass " + name + " references undeclared binding u" + b);
+                    }
+                    SpvModule.Reflection.Type ty = d.type();
+                    if (ty != null && ty.arrayDimensions() > 0) {
+                        throw new ShaderCompileException(
+                            "Post pass " + name + " binding u" + b + " cannot be a descriptor array");
+                    }
+                    int rt = d.resourceType();
+                    if (expected[b] == UniformType.UNIFORM_BUFFER) {
+                        if (rt != org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER) {
+                            throw new ShaderCompileException(
+                                "Post pass " + name + " binding u" + b + " expected uniform buffer, got SPIR-V resourceType " + rt);
+                        }
+                    } else {
+                        if (rt != org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_SAMPLED_IMAGE) {
+                            throw new ShaderCompileException(
+                                "Post pass " + name + " binding u" + b + " expected sampler2D, got SPIR-V resourceType " + rt);
+                        }
+                        if (ty != null && ty.dimensions() != org.lwjgl.util.spvc.Spv.SpvDim2D) {
+                            throw new ShaderCompileException(
+                                "Post pass " + name + " binding u" + b + " expected 2D image, got SpvDim " + ty.dimensions());
+                        }
+                    }
+                    seen[b] = true;
+                }
+            }
+            for (int b = POST_FIRST_EXTRA_BINDING; b < POST_TOTAL_BINDINGS; b++) {
+                if (expected[b] != null && !seen[b]) {
+                    throw new ShaderCompileException(
+                        "Post pass " + name + " requested extra binding u" + b + " (" + expected[b]
+                            + ") which is not declared by the fragment shader");
+                }
+            }
+            List<SpvModule.Reflection.PushConstant> pcs = fsRefl.pushConstants();
+            if (pcs != null) {
+                for (int i = 0; i < pcs.size(); i++) {
+                    int sz = pcs.get(i).size();
+                    if (sz > pushConstBytes) {
+                        throw new ShaderCompileException(
+                            "Post pass " + name + " push-constant block (" + sz + " B) exceeds declared " + pushConstBytes + " B");
+                    }
+                }
+            }
+        }
+        java.util.ArrayList<CreateInfo.Uniform> unis = new java.util.ArrayList<>(POST_TOTAL_BINDINGS);
+        for (int b = 0; b < POST_TOTAL_BINDINGS; b++) {
+            if (expected[b] != null) {
+                unis.add(new CreateInfo.Uniform("u" + b, 0, b, expected[b], null));
+            }
+        }
+        return List.copyOf(unis);
+    }
+
     /** Compiles a custom mod-supplied fullscreen post-processing pass using {@code fullscreen.vert}. */
     public static CompiledRenderPipeline compilePostPass(
         GpuDevice device, String name, RenderPassLayout layout,
         byte[] fragSpv, BlendFunction blend, int pushConstBytes, boolean readsDepth
     ) throws ShaderCompileException {
+        return compilePostPass(device, name, layout, fragSpv, blend, pushConstBytes, readsDepth, 0);
+    }
+
+    /**
+     * Compiles a custom mod-supplied fullscreen post-processing pass using {@code fullscreen.vert}
+     * and up to 4 optional extra {@code set = 0} bindings ({@code u3..u6}) packed as 2 bits per slot
+     * in {@code extraBindingLayout}, validated against fragment SPIR-V reflection.
+     */
+    public static CompiledRenderPipeline compilePostPass(
+        GpuDevice device, String name, RenderPassLayout layout,
+        byte[] fragSpv, BlendFunction blend, int pushConstBytes, boolean readsDepth,
+        int extraBindingLayout
+    ) throws ShaderCompileException {
+        if (!isValidPostBindingLayout(extraBindingLayout)) {
+            throw new ShaderCompileException(
+                "Post pass " + name + " has invalid extra binding layout: 0x"
+                    + Integer.toHexString(extraBindingLayout));
+        }
+        if (pushConstBytes < 0 || pushConstBytes > POST_MAX_PUSH_BYTES || (pushConstBytes & 3) != 0) {
+            throw new ShaderCompileException(
+                "Post pass " + name + " has invalid push-constant byte size: " + pushConstBytes);
+        }
         try (SpvModule vs = RenderpearlWorldBridge.createSpvModule(
                  device, name + ".vert", fullscreenVertSpv(), ShaderType.VERTEX, "main");
              SpvModule fs = RenderpearlWorldBridge.createSpvModule(
                  device, name + ".frag", fragSpv, ShaderType.FRAGMENT, "main")) {
-            List<CreateInfo.Uniform> unis = readsDepth
-                ? List.of(
-                    new CreateInfo.Uniform("u0", 0, 0, UniformType.UNIFORM_BUFFER, null),
-                    new CreateInfo.Uniform("u1", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null),
-                    new CreateInfo.Uniform("u2", 0, 2, UniformType.COMBINED_IMAGE_SAMPLER, null))
-                : List.of(
-                    new CreateInfo.Uniform("u0", 0, 0, UniformType.UNIFORM_BUFFER, null),
-                    new CreateInfo.Uniform("u1", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null));
+            List<CreateInfo.Uniform> unis = buildAndValidatePostPassUniforms(
+                name, readsDepth, extraBindingLayout, pushConstBytes, fs.reflect());
             DepthStencilState ds = new DepthStencilState(CompareOp.ALWAYS_PASS, false);
             ColorTargetState ct = blend != null ? new ColorTargetState(blend) : ColorTargetState.DEFAULT;
             CreateInfo ci = new CreateInfo(
