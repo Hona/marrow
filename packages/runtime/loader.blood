@@ -10725,6 +10725,28 @@ priv fn svc_dispatch_audio(
             .Ok { value } => svc_reply_bool(out_ptr, out_cap, value),
             .Err { error } => error,
         }
+    } else if op == marrow.OP_AUDIO_STREAM_CATEGORY {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let stream: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cat_raw: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let is_ded_srv: bool = (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32
+            || (b_sl[0u64].frame_addr != 0u64
+                && (raw_read_u32(b_sl[0u64].frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32)
+        if b_sl[0u64].is_server_hook || is_ded_srv {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if cat_raw > 0xFFu32 {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let _s: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl[0u64])
+        let ok: bool = rt_audio_stream_category(mut b_sl[0u64], mod_slot, stream, cat_raw.to_u8())
+        rt_box_put<HostBridge>(bh, move b_bx)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

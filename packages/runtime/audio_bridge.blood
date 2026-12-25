@@ -1,7 +1,7 @@
 namespace runtime
 
 // Off-heap client-only streamed audio playback and microphone capture bridge:
-// - `MAU1` (Blood -> Java): stream open/write/place/spread/close, mic open/close, close-all.
+// - `MAU1` (Blood -> Java): stream open/write/place/spread/category/close, mic open/close, close-all.
 // - `MAM1` (Java -> Blood): monotonic stream playback progress, mic state, mic PCM,
 //   enumerated capture device names, and world-close reset.
 //
@@ -25,6 +25,8 @@ pub const MAU1_OP_MIC_CLOSE: u32 = 6u32
 pub const MAU1_OP_CLOSE_ALL: u32 = 7u32
 /// `MAU1` opcode: update playback stream width in degrees (`16 B`: magic, op, stream_id, `f32`).
 pub const MAU1_OP_STREAM_SPREAD: u32 = 8u32
+/// `MAU1` opcode: update playback stream vanilla volume category (`16 B`: magic, op, stream_id, `u32`).
+pub const MAU1_OP_STREAM_CATEGORY: u32 = 9u32
 /// Maximum samples written in one `MAU1_OP_STREAM_WRITE` record (or `MAM1_OP_MIC_PCM` record).
 pub const AUDIO_RING_MAX_PCM_SAMPLES: u32 = 4096u32
 /// Maximum byte size of a single `MAU1` command record (`16 + 4096 * 2`).
@@ -74,6 +76,10 @@ pub struct AudioStreamEntry {
     pub spread_dirty: bool
     /// Last clamped width in degrees (`[0.0, marrow.AUDIO_MAX_SPREAD]`).
     pub spread: f32
+    /// `true` when `category` changed since the last flush.
+    pub category_dirty: bool
+    /// Last `marrow.AUDIO_CAT_*` volume category (defaults to `marrow.AUDIO_CAT_VOICE`).
+    pub category: u8
     /// Monotonic total samples accepted by `Audio.stream_write`.
     pub written_total: u64
     /// Monotonic total samples reported as played by the host (`<= written_total`).
@@ -147,6 +153,8 @@ priv fn rt_audio_empty_entry() -> AudioStreamEntry {
         relative: true,
         spread_dirty: false,
         spread: 0.0f32,
+        category_dirty: false,
+        category: marrow.AUDIO_CAT_VOICE,
         written_total: 0u64,
         played_total: 0u64,
         unsent_pcm: Vec.new<i16>(),
@@ -383,6 +391,34 @@ pub fn rt_audio_stream_spread(mut b: HostBridge, mod_slot: u32, stream: u32, deg
         b.audio.streams[idx].spread_dirty = true
     }
     .Ok(true)
+}
+
+/// Sets the vanilla volume slider category (`marrow.AUDIO_CAT_*`) of `stream` owned by `mod_slot`.
+/// Returns `false` for unknown categories, server or dedicated-server contexts, or unknown, closed,
+/// or foreign stream handles.
+@budget(max_heap_allocs: 0)
+pub fn rt_audio_stream_category(mut b: HostBridge, mod_slot: u32, stream: u32, category: u8) -> bool {
+    if category >= marrow.AUDIO_CAT_COUNT {
+        return false
+    }
+    if b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        rt_sim_sink_note_suppressed(b.sim_sink_handle)
+        return true
+    }
+    let .Some(idx) = rt_audio_find_stream(b.audio, stream) else {
+        return false
+    }
+    if b.audio.streams[idx].owner_slot != mod_slot {
+        return false
+    }
+    if category != b.audio.streams[idx].category {
+        b.audio.streams[idx].category = category
+        b.audio.streams[idx].category_dirty = true
+    }
+    true
 }
 
 /// Stops and frees `stream` if and only if it is owned by `mod_slot`.
@@ -801,6 +837,7 @@ priv fn rt_audio_has_pending(st: AudioBridgeState) -> bool {
         if !st.streams[i].open_sent
             || st.streams[i].place_dirty
             || st.streams[i].spread_dirty
+            || st.streams[i].category_dirty
             || st.streams[i].unsent_off < st.streams[i].unsent_pcm.len()
         {
             return true
@@ -932,6 +969,18 @@ pub fn rt_flush_pending_audio(mut b: HostBridge) -> u64 needs { sys.SysC } {
                 return sent
             }
             b.audio.streams[si].open_sent = true
+            sent += 1u64
+        }
+        if b.audio.streams[si].category_dirty {
+            let crec: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut crec, 0u64, MAU1_MAGIC)
+            wire.put_u32_le(mut crec, 4u64, MAU1_OP_STREAM_CATEGORY)
+            wire.put_u32_le(mut crec, 8u64, sid)
+            wire.put_u32_le(mut crec, 12u64, b.audio.streams[si].category.to_u32())
+            if !dual_ring_push(ring_addr, crec) {
+                return sent
+            }
+            b.audio.streams[si].category_dirty = false
             sent += 1u64
         }
         if b.audio.streams[si].place_dirty {

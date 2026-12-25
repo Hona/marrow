@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +37,19 @@ final class MarrowOpenAlAudio {
     private static final int CAPTURE_RING_SAMPLES = AudioBridgeCodec.SAMPLE_RATE;
     private static final int CAPTURE_CHUNK_SAMPLES = 1024;
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
+    private static final int ALL_CATEGORIES_MASK = (1 << AudioBridgeCodec.AUDIO_CAT_COUNT) - 1;
+    private static final SoundSource[] CATEGORY_SOURCES = {
+        SoundSource.VOICE,   // 0: AUDIO_CAT_VOICE (default)
+        SoundSource.MUSIC,   // 1: AUDIO_CAT_MUSIC
+        SoundSource.RECORDS, // 2: AUDIO_CAT_RECORDS
+        SoundSource.WEATHER, // 3: AUDIO_CAT_WEATHER
+        SoundSource.BLOCKS,  // 4: AUDIO_CAT_BLOCKS
+        SoundSource.HOSTILE, // 5: AUDIO_CAT_HOSTILE
+        SoundSource.NEUTRAL, // 6: AUDIO_CAT_NEUTRAL
+        SoundSource.PLAYERS, // 7: AUDIO_CAT_PLAYERS
+        SoundSource.AMBIENT, // 8: AUDIO_CAT_AMBIENT
+        SoundSource.UI,      // 9: AUDIO_CAT_UI
+    };
 
     private static final class QueuedBuf {
         final int alBuffer;
@@ -57,6 +71,8 @@ final class MarrowOpenAlAudio {
         boolean relative = true;
         float spread;
         float radius;
+        int category = AudioBridgeCodec.AUDIO_CAT_VOICE;
+        float lastAppliedCategoryVol = -1.0f;
         long receivedTotal;
         long retiredTotal;
         long lastReportedPlayed;
@@ -71,14 +87,14 @@ final class MarrowOpenAlAudio {
     private final HostCoreRuntime runtime;
     private final Object audioLock = new Object();
     private final HashMap<Integer, StreamState> streams = new HashMap<>();
-    private volatile float cachedVoiceVol = 1.0f;
+    private final float[] cachedCategoryVols = new float[AudioBridgeCodec.AUDIO_CAT_COUNT];
     private final byte[] cmdBuf = new byte[AudioBridgeCodec.MAU1_MAX_RECORD_BYTES];
     private final byte[] mirrorBuf = new byte[AudioBridgeCodec.MAM1_MAX_RECORD_BYTES];
     private final short[] captureScratch = new short[CAPTURE_CHUNK_SAMPLES];
     private final float[] listener = new float[3];
 
     private Object boundAlContext;
-    private float lastVanillaVoiceVol = -1.0f;
+    private int drainReadMask;
     private boolean hadWorld;
     private boolean bridgeActive;
     private long lastDevicePollNanos;
@@ -97,6 +113,35 @@ final class MarrowOpenAlAudio {
 
     MarrowOpenAlAudio(HostCoreRuntime runtime) {
         this.runtime = runtime;
+        Arrays.fill(this.cachedCategoryVols, 1.0f);
+    }
+
+    /** Maps an {@code AUDIO_CAT_*} constant ({@code 0..=9}) to its vanilla {@link SoundSource}, or {@code null}. */
+    static SoundSource soundSourceForCategory(int category) {
+        return AudioBridgeCodec.isValidCategory(category) ? CATEGORY_SOURCES[category] : null;
+    }
+
+    /** Returns the active {@code AUDIO_CAT_*} value for {@code streamId}, or {@code -1} when not open. */
+    int streamCategory(int streamId) {
+        synchronized (audioLock) {
+            StreamState st = streams.get(streamId);
+            return st != null ? st.category : -1;
+        }
+    }
+
+    /** Returns the bitmask of {@code AUDIO_CAT_*} categories currently used by open streams. */
+    int usedCategoryMask() {
+        synchronized (audioLock) {
+            return usedCategoryMaskLocked();
+        }
+    }
+
+    private int usedCategoryMaskLocked() {
+        int mask = 0;
+        for (StreamState st : streams.values()) {
+            mask |= 1 << st.category;
+        }
+        return mask;
     }
 
     private boolean allowRealAudio() {
@@ -133,8 +178,7 @@ final class MarrowOpenAlAudio {
         runtime.audioCmdRing();
         runtime.audioMirrorRing();
         boolean real = allowRealAudio();
-        float voiceVol = real ? readVanillaVoiceVolume(mc) : 0.0f;
-        cachedVoiceVol = voiceVol;
+        boolean audioTick = real && runtime.hasActiveAudioTick();
 
         synchronized (audioLock) {
             bridgeActive = true;
@@ -142,7 +186,12 @@ final class MarrowOpenAlAudio {
                 onWorldClosedLocked();
             }
             hadWorld = inWorld;
-            pollLocked(real, voiceVol, true);
+            if (real) {
+                refreshCategoryVolumesLocked(mc, audioTick);
+            } else {
+                Arrays.fill(cachedCategoryVols, 0.0f);
+            }
+            pollLocked(real, true);
         }
     }
 
@@ -150,7 +199,7 @@ final class MarrowOpenAlAudio {
      * Runs on the background {@code marrow-audio-pump} thread while {@code .AudioTick} is active.
      *
      * <p>Never touches {@link Minecraft} state; uses the last render-thread snapshot of vanilla
-     * Voice/Speech volume and skips periodic capture-device enumeration so OS audio queries stay on
+     * category volumes and skips periodic capture-device enumeration so OS audio queries stay on
      * the render thread. OpenAL Soft exposes a process-current context initialized by
      * {@code Library.init} via {@code alcMakeContextCurrent} and {@code AL.setCurrentProcess}.
      */
@@ -162,17 +211,17 @@ final class MarrowOpenAlAudio {
             return;
         }
         boolean real = allowRealAudio();
-        float voiceVol = cachedVoiceVol;
         synchronized (audioLock) {
             if (!bridgeActive) {
                 return;
             }
-            pollLocked(real, voiceVol, false);
-            drainLocked(real, voiceVol);
+            pollLocked(real, false);
+            drainReadMask = 0;
+            drainLocked(real, null);
         }
     }
 
-    private void pollLocked(boolean real, float voiceVol, boolean allowDeviceEnum) {
+    private void pollLocked(boolean real, boolean allowDeviceEnum) {
         if (!real) {
             if (!devicesPublished) {
                 publishDevices(Collections.emptyList());
@@ -193,11 +242,7 @@ final class MarrowOpenAlAudio {
                     refreshCaptureDevices();
                 }
             }
-            boolean volChanged = Math.abs(voiceVol - lastVanillaVoiceVol) > 1.0e-4f;
-            if (volChanged) {
-                lastVanillaVoiceVol = voiceVol;
-            }
-            pollOpenAlStreams(ctx, voiceVol, volChanged);
+            pollOpenAlStreams(ctx);
         }
         pollOpenAlCapture();
     }
@@ -214,14 +259,18 @@ final class MarrowOpenAlAudio {
             return;
         }
         boolean real = allowRealAudio();
-        float voiceVol = real ? readVanillaVoiceVolume(mc) : 0.0f;
-        cachedVoiceVol = voiceVol;
+        boolean audioTick = real && runtime.hasActiveAudioTick();
         synchronized (audioLock) {
-            drainLocked(real, voiceVol);
+            drainReadMask = 0;
+            if (audioTick) {
+                refreshCategoryVolumesLocked(mc, true);
+                drainReadMask = ALL_CATEGORIES_MASK;
+            }
+            drainLocked(real, mc);
         }
     }
 
-    private void drainLocked(boolean real, float voiceVol) {
+    private void drainLocked(boolean real, Minecraft mc) {
         Object ctx = null;
         boolean ctxChecked = false;
         boolean canSpread = false;
@@ -241,14 +290,14 @@ final class MarrowOpenAlAudio {
                 ctx = currentAlContext();
                 handleContextChange(ctx);
                 canSpread = supportsSourceRadius(ctx);
-                lastVanillaVoiceVol = voiceVol;
                 ctxChecked = true;
             }
             switch (cmd.op()) {
-                case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != null, voiceVol);
-                case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> listenerLoaded = handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != null, voiceVol, canSpread, listenerLoaded);
-                case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> listenerLoaded = handleStreamPlace(cmd, real && ctx != null, voiceVol, canSpread, listenerLoaded);
+                case AudioBridgeCodec.MAU1_OP_STREAM_OPEN -> handleStreamOpen(cmd.streamId(), real && ctx != null, mc);
+                case AudioBridgeCodec.MAU1_OP_STREAM_WRITE -> listenerLoaded = handleStreamWrite(cmd.streamId(), cmd.pcm(), real, ctx != null, mc, canSpread, listenerLoaded);
+                case AudioBridgeCodec.MAU1_OP_STREAM_PLACE -> listenerLoaded = handleStreamPlace(cmd, real && ctx != null, mc, canSpread, listenerLoaded);
                 case AudioBridgeCodec.MAU1_OP_STREAM_SPREAD -> listenerLoaded = handleStreamSpread(cmd, real && ctx != null, canSpread, listenerLoaded);
+                case AudioBridgeCodec.MAU1_OP_STREAM_CATEGORY -> handleStreamCategory(cmd, real && ctx != null, mc);
                 case AudioBridgeCodec.MAU1_OP_STREAM_CLOSE -> handleStreamClose(cmd.streamId(), real && ctx != null);
                 case AudioBridgeCodec.MAU1_OP_MIC_OPEN -> handleMicOpen(cmd.device(), real);
                 case AudioBridgeCodec.MAU1_OP_MIC_CLOSE -> closeCapture("mod release");
@@ -304,11 +353,37 @@ final class MarrowOpenAlAudio {
         }
     }
 
-    private static float readVanillaVoiceVolume(Minecraft mc) {
+    private static float readVanillaCategoryVolume(Minecraft mc, int category) {
         if (mc == null || mc.options == null) {
             return 0.0f;
         }
-        return mc.options.getFinalSoundSourceVolume(SoundSource.VOICE);
+        SoundSource source = soundSourceForCategory(category);
+        return source != null ? mc.options.getFinalSoundSourceVolume(source) : 0.0f;
+    }
+
+    /**
+     * Snapshots vanilla {@code getFinalSoundSourceVolume} on the render thread for each category
+     * currently in use (or all 10 categories while {@code .AudioTick} is active so
+     * {@link #pumpOffThread()} has a fresh volume if a stream changes category during a stall).
+     */
+    private void refreshCategoryVolumesLocked(Minecraft mc, boolean allCategories) {
+        int mask = allCategories ? ALL_CATEGORIES_MASK : usedCategoryMaskLocked();
+        while (mask != 0) {
+            int cat = Integer.numberOfTrailingZeros(mask);
+            cachedCategoryVols[cat] = readVanillaCategoryVolume(mc, cat);
+            mask &= mask - 1;
+        }
+    }
+
+    private float resolveCategoryVolumeLocked(Minecraft mc, int category) {
+        if (mc != null) {
+            int bit = 1 << category;
+            if ((drainReadMask & bit) == 0) {
+                cachedCategoryVols[category] = readVanillaCategoryVolume(mc, category);
+                drainReadMask |= bit;
+            }
+        }
+        return cachedCategoryVols[category];
     }
 
     private void handleContextChange(Object ctx) {
@@ -320,6 +395,7 @@ final class MarrowOpenAlAudio {
         for (StreamState st : streams.values()) {
             st.alSource = 0;
             st.radius = 0.0f;
+            st.lastAppliedCategoryVol = -1.0f;
             for (QueuedBuf qb : st.queued) {
                 st.retiredTotal += qb.samples;
             }
@@ -327,22 +403,21 @@ final class MarrowOpenAlAudio {
             reportProgressIfChanged(st, st.retiredTotal);
         }
         boundAlContext = ctx;
-        lastVanillaVoiceVol = -1.0f;
     }
 
-    private void handleStreamOpen(int streamId, boolean hasCtx, float voiceVol) {
+    void handleStreamOpen(int streamId, boolean hasCtx, Minecraft mc) {
         if (streams.containsKey(streamId) || streams.size() >= AudioBridgeCodec.MAX_STREAMS) {
             return;
         }
         StreamState st = new StreamState(streamId);
         st.silentLastNanos = System.nanoTime();
         if (hasCtx) {
-            ensureAlSource(st, voiceVol);
+            ensureAlSource(st, resolveCategoryVolumeLocked(mc, st.category));
         }
         streams.put(streamId, st);
     }
 
-    private void ensureAlSource(StreamState st, float voiceVol) {
+    private void ensureAlSource(StreamState st, float categoryVol) {
         if (st.alSource != 0) {
             return;
         }
@@ -353,22 +428,24 @@ final class MarrowOpenAlAudio {
         }
         st.alSource = src;
         st.radius = 0.0f;
+        st.lastAppliedCategoryVol = -1.0f;
         AL10.alSourcei(src, AL10.AL_LOOPING, AL10.AL_FALSE);
         AL10.alSourcef(src, AL10.AL_PITCH, 1.0f);
         // Distance falloff is controlled by the mod through gain; OpenAL still pans via Listener.
         AL10.alSourcef(src, AL10.AL_ROLLOFF_FACTOR, 0.0f);
         // OpenAL caps a source at gain 1 unless told otherwise.
         AL10.alSourcef(src, AL10.AL_MAX_GAIN, AudioBridgeCodec.MAX_GAIN);
-        applyPlacement(st, voiceVol);
+        applyPlacement(st, categoryVol);
     }
 
-    private static void applyPlacement(StreamState st, float voiceVol) {
+    private static void applyPlacement(StreamState st, float categoryVol) {
         if (st.alSource == 0) {
             return;
         }
         AL10.alSourcei(st.alSource, AL10.AL_SOURCE_RELATIVE, st.relative ? AL10.AL_TRUE : AL10.AL_FALSE);
         AL10.alSource3f(st.alSource, AL10.AL_POSITION, (float) st.x, (float) st.y, (float) st.z);
-        AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, voiceVol));
+        st.lastAppliedCategoryVol = categoryVol;
+        AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, categoryVol));
     }
 
     private static boolean supportsSourceRadius(Object ctx) {
@@ -378,7 +455,7 @@ final class MarrowOpenAlAudio {
     private boolean handleStreamPlace(
         AudioBridgeCodec.Command cmd,
         boolean hasCtx,
-        float voiceVol,
+        Minecraft mc,
         boolean canSpread,
         boolean listenerLoaded
     ) {
@@ -392,11 +469,25 @@ final class MarrowOpenAlAudio {
         st.gain = cmd.gain();
         st.relative = cmd.relative();
         if (hasCtx) {
-            ensureAlSource(st, voiceVol);
-            applyPlacement(st, voiceVol);
+            float catVol = resolveCategoryVolumeLocked(mc, st.category);
+            ensureAlSource(st, catVol);
+            applyPlacement(st, catVol);
             return applySpread(st, canSpread, listenerLoaded);
         }
         return listenerLoaded;
+    }
+
+    void handleStreamCategory(AudioBridgeCodec.Command cmd, boolean hasCtx, Minecraft mc) {
+        StreamState st = streams.get(cmd.streamId());
+        if (st == null || !AudioBridgeCodec.isValidCategory(cmd.category())) {
+            return;
+        }
+        st.category = cmd.category();
+        if (hasCtx && st.alSource != 0) {
+            float catVol = resolveCategoryVolumeLocked(mc, st.category);
+            st.lastAppliedCategoryVol = catVol;
+            AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, catVol));
+        }
     }
 
     private boolean handleStreamSpread(
@@ -448,7 +539,7 @@ final class MarrowOpenAlAudio {
         short[] pcm,
         boolean real,
         boolean hasCtx,
-        float voiceVol,
+        Minecraft mc,
         boolean canSpread,
         boolean listenerLoaded
     ) {
@@ -473,7 +564,9 @@ final class MarrowOpenAlAudio {
             return listenerLoaded;
         }
         boolean created = st.alSource == 0;
-        ensureAlSource(st, voiceVol);
+        if (created) {
+            ensureAlSource(st, resolveCategoryVolumeLocked(mc, st.category));
+        }
         if (st.alSource == 0) {
             st.retiredTotal = st.receivedTotal;
             reportProgressIfChanged(st, st.retiredTotal);
@@ -512,7 +605,7 @@ final class MarrowOpenAlAudio {
         return listenerLoaded;
     }
 
-    private void handleStreamClose(int streamId, boolean hasCtx) {
+    void handleStreamClose(int streamId, boolean hasCtx) {
         StreamState st = streams.remove(streamId);
         if (st != null) {
             destroyStreamAl(st, hasCtx);
@@ -534,6 +627,8 @@ final class MarrowOpenAlAudio {
         }
         st.alSource = 0;
         st.radius = 0.0f;
+        st.category = AudioBridgeCodec.AUDIO_CAT_VOICE;
+        st.lastAppliedCategoryVol = -1.0f;
         st.queued.clear();
     }
 
@@ -554,7 +649,7 @@ final class MarrowOpenAlAudio {
         }
     }
 
-    private void pollOpenAlStreams(Object ctx, float voiceVol, boolean volChanged) {
+    private void pollOpenAlStreams(Object ctx) {
         if (streams.isEmpty()) {
             return;
         }
@@ -565,8 +660,10 @@ final class MarrowOpenAlAudio {
                 continue;
             }
             listenerLoaded = applySpread(st, canSpread, listenerLoaded);
-            if (volChanged) {
-                AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, voiceVol));
+            float catVol = cachedCategoryVols[st.category];
+            if (Math.abs(catVol - st.lastAppliedCategoryVol) > 1.0e-4f) {
+                st.lastAppliedCategoryVol = catVol;
+                AL10.alSourcef(st.alSource, AL10.AL_GAIN, AudioBridgeCodec.effectiveGain(st.gain, catVol));
             }
             unqueueProcessed(st);
             long played = st.retiredTotal;

@@ -2588,11 +2588,36 @@ test "sim_host audio streams and mic capture enforce ownership, bounds, and inde
         assert std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 { st.audio.last_error }) == abi_vtable.SVC_ERR_BAD_ARG
         assert !Audio.stream_spread(s1 + 1u32, 10.0f32) && (sim_audio_stream_spread(s, s1) ?? -1.0f32) == 120.0f32
 
-        // Another mod cannot write, place, spread, query, or close s1.
+        // Category defaults to AUDIO_CAT_VOICE, accepts 0..=9, and rejects unknown values/handles cleanly.
+        assert AUDIO_CAT_VOICE == 0u8 && AUDIO_CAT_MUSIC == 1u8 && AUDIO_CAT_RECORDS == 2u8
+        assert AUDIO_CAT_WEATHER == 3u8 && AUDIO_CAT_BLOCKS == 4u8 && AUDIO_CAT_HOSTILE == 5u8
+        assert AUDIO_CAT_NEUTRAL == 6u8 && AUDIO_CAT_PLAYERS == 7u8 && AUDIO_CAT_AMBIENT == 8u8
+        assert AUDIO_CAT_UI == 9u8 && AUDIO_CAT_COUNT == 10u8
+        assert sim_audio_stream_category(s, s1) == .Some(AUDIO_CAT_VOICE)
+        let cat_i: u8 = 0u8
+        while cat_i < AUDIO_CAT_COUNT {
+            assert Audio.stream_category(s1, cat_i)
+            assert sim_audio_stream_category(s, s1) == .Some(cat_i)
+            cat_i += 1u8
+        }
+        assert Audio.stream_category(s1, AUDIO_CAT_AMBIENT)
+        assert !Audio.stream_category(s1, AUDIO_CAT_COUNT)
+        assert !Audio.stream_category(s1, 255u8)
+        assert !Audio.stream_category(0u32, AUDIO_CAT_WEATHER)
+        assert !Audio.stream_category(s1 + 1u32, AUDIO_CAT_WEATHER)
+        assert sim_audio_stream_category(s, s1) == .Some(AUDIO_CAT_AMBIENT)
+        // Server-only host mask (no SVC_BIT_AUDIO) rejects stream_category.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_AUDIO) })
+        assert !Audio.stream_category(s1, AUDIO_CAT_WEATHER)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.host_caps_mask = abi_vtable.SVC_ALL_MASK })
+        assert sim_audio_stream_category(s, s1) == .Some(AUDIO_CAT_AMBIENT)
+
+        // Another mod cannot write, place, spread, recategorize, query, or close s1.
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 2u16 })
         assert Audio.stream_write(s1, pcm) == 0u32
         assert !Audio.stream_place(s1, Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.5f32, true)
         assert !Audio.stream_spread(s1, 10.0f32) && (sim_audio_stream_spread(s, s1) ?? -1.0f32) == 120.0f32
+        assert !Audio.stream_category(s1, AUDIO_CAT_MUSIC) && sim_audio_stream_category(s, s1) == .Some(AUDIO_CAT_AMBIENT)
         assert Audio.stream_queued(s1) == 0u32
         Audio.stream_close(s1)
 
@@ -2630,6 +2655,8 @@ test "sim_host audio streams and mic capture enforce ownership, bounds, and inde
         sim_audio_close_slot(s, 1u32)
         assert Audio.stream_queued(s1) == 0u32
         assert sim_audio_stream_spread(s, s1) is .None
+        assert sim_audio_stream_category(s, s1) is .None
+        assert !Audio.stream_category(s1, AUDIO_CAT_WEATHER)
         assert Mic.mic_state() == MIC_CLOSED
 
         // sim_audio_tick drains 48 samples/ms and advances time_ns without advancing frame.
@@ -4356,7 +4383,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 627u32
+    assert SDK_OP_COUNT == 628u32
+    assert is_compatible_sdk_schema_hash(0x1979CAB093B1DAB5u64)
     assert is_compatible_sdk_schema_hash(0x25DD4A851D5E62EAu64)
     assert is_compatible_sdk_schema_hash(0x4521FA8592AC7F21u64)
     assert is_compatible_sdk_schema_hash(0xD3C57E9CAAD9DFEFu64)

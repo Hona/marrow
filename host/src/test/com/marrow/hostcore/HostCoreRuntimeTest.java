@@ -5347,6 +5347,37 @@ public final class HostCoreRuntimeTest {
             check(Math.abs(AudioBridgeCodec.spreadRadius(180.0f, 5.0) - 5.0f) < 1.0e-4f, "180 degrees is the whole distance");
             check(Math.abs(AudioBridgeCodec.spreadRadius(500.0f, 5.0) - 5.0f) < 1.0e-4f, "over-180 degrees clamps to whole distance");
 
+            // MAU1_OP_STREAM_CATEGORY (16 B) roundtrip and bounds (#759).
+            byte[] catRec = new byte[20];
+            AudioBridgeCodec.putLe32(catRec, 0, AudioBridgeCodec.MAU1_MAGIC);
+            AudioBridgeCodec.putLe32(catRec, 4, AudioBridgeCodec.MAU1_OP_STREAM_CATEGORY);
+            AudioBridgeCodec.putLe32(catRec, 8, 9);
+            for (int c = 0; c < AudioBridgeCodec.AUDIO_CAT_COUNT; c++) {
+                check(AudioBridgeCodec.isValidCategory(c), "category valid " + c);
+                AudioBridgeCodec.putLe32(catRec, 12, c);
+                AudioBridgeCodec.Command cc = AudioBridgeCodec.decodeCommand(catRec, 16);
+                check(cc != null && cc.op() == AudioBridgeCodec.MAU1_OP_STREAM_CATEGORY
+                    && cc.streamId() == 9 && cc.category() == c, "MAU1 category " + c);
+            }
+            check(AudioBridgeCodec.AUDIO_CAT_VOICE == 0 && AudioBridgeCodec.AUDIO_CAT_UI == 9
+                && AudioBridgeCodec.AUDIO_CAT_COUNT == 10, "AUDIO_CAT bounds");
+            check(!AudioBridgeCodec.isValidCategory(-1) && !AudioBridgeCodec.isValidCategory(10)
+                && !AudioBridgeCodec.isValidCategory(255), "invalid categories rejected");
+            check(AudioBridgeCodec.decodeCommand(catRec, 12) == null, "MAU1 category rejects short record");
+            check(AudioBridgeCodec.decodeCommand(catRec, 20) == null, "MAU1 category rejects long record");
+            AudioBridgeCodec.putLe32(catRec, 12, AudioBridgeCodec.AUDIO_CAT_COUNT);
+            check(AudioBridgeCodec.decodeCommand(catRec, 16) == null, "MAU1 category rejects 10");
+            AudioBridgeCodec.putLe32(catRec, 12, 255);
+            check(AudioBridgeCodec.decodeCommand(catRec, 16) == null, "MAU1 category rejects 255");
+            AudioBridgeCodec.putLe32(catRec, 12, 0x100);
+            check(AudioBridgeCodec.decodeCommand(catRec, 16) == null, "MAU1 category rejects non-zero high bytes");
+            AudioBridgeCodec.putLe32(catRec, 12, -1);
+            check(AudioBridgeCodec.decodeCommand(catRec, 16) == null, "MAU1 category rejects negative");
+            AudioBridgeCodec.putLe32(catRec, 8, 0);
+            AudioBridgeCodec.putLe32(catRec, 12, AudioBridgeCodec.AUDIO_CAT_AMBIENT);
+            check(AudioBridgeCodec.decodeCommand(catRec, 16) == null, "MAU1 category rejects streamId 0");
+            check(dec.category() == AudioBridgeCodec.AUDIO_CAT_VOICE, "non-category MAU1 defaults to VOICE");
+
             // Minimal 48 kHz mono PCM16 WAV fixture roundtrip (no audio device touched).
             Path wavPath = tmp.resolve("mic-fixture.wav");
             ByteBuffer wav = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);

@@ -26,6 +26,29 @@ public final class AudioBridgeCodec {
     public static final float MAX_GAIN = 4.0f;
     /** Upper clamp bound for stream width in degrees. */
     public static final float MAX_SPREAD = 180.0f;
+
+    /** {@code Audio.stream_category}: vanilla Voice/Speech slider (default). */
+    public static final int AUDIO_CAT_VOICE = 0;
+    /** {@code Audio.stream_category}: vanilla Music slider. */
+    public static final int AUDIO_CAT_MUSIC = 1;
+    /** {@code Audio.stream_category}: vanilla Jukebox/Note Blocks slider. */
+    public static final int AUDIO_CAT_RECORDS = 2;
+    /** {@code Audio.stream_category}: vanilla Weather slider. */
+    public static final int AUDIO_CAT_WEATHER = 3;
+    /** {@code Audio.stream_category}: vanilla Blocks slider. */
+    public static final int AUDIO_CAT_BLOCKS = 4;
+    /** {@code Audio.stream_category}: vanilla Hostile Creatures slider. */
+    public static final int AUDIO_CAT_HOSTILE = 5;
+    /** {@code Audio.stream_category}: vanilla Friendly Creatures slider. */
+    public static final int AUDIO_CAT_NEUTRAL = 6;
+    /** {@code Audio.stream_category}: vanilla Players slider. */
+    public static final int AUDIO_CAT_PLAYERS = 7;
+    /** {@code Audio.stream_category}: vanilla Ambient/Environment slider. */
+    public static final int AUDIO_CAT_AMBIENT = 8;
+    /** {@code Audio.stream_category}: vanilla UI slider. */
+    public static final int AUDIO_CAT_UI = 9;
+    /** Total number of {@code AUDIO_CAT_*} values ({@code 0..=9}). */
+    public static final int AUDIO_CAT_COUNT = 10;
     /** Maximum PCM16 samples carried in a single {@code MAU1} or {@code MAM1} record. */
     public static final int MAX_PCM_SAMPLES = 4_096;
     /** Maximum enumerated capture device names in one {@code MAM1_OP_MIC_DEVICES} record. */
@@ -65,6 +88,8 @@ public final class AudioBridgeCodec {
     public static final int MAU1_OP_CLOSE_ALL = 7;
     /** {@code MAU1} opcode: set playback stream width in degrees ({@code 16 B}). */
     public static final int MAU1_OP_STREAM_SPREAD = 8;
+    /** {@code MAU1} opcode: set playback stream vanilla volume category ({@code 16 B}). */
+    public static final int MAU1_OP_STREAM_CATEGORY = 9;
     /** Maximum byte size of one {@code MAU1} command record ({@code 16 + 4096 * 2}). */
     public static final int MAU1_MAX_RECORD_BYTES = 16 + MAX_PCM_SAMPLES * 2;
 
@@ -93,11 +118,12 @@ public final class AudioBridgeCodec {
         float gain,
         boolean relative,
         float spread,
+        int category,
         short[] pcm,
         String device
     ) {
         private Command(int op, int streamId, short[] pcm, String device) {
-            this(op, streamId, 0.0, 0.0, 0.0, 1.0f, true, 0.0f, pcm, device);
+            this(op, streamId, 0.0, 0.0, 0.0, 1.0f, true, 0.0f, AUDIO_CAT_VOICE, pcm, device);
         }
     }
 
@@ -121,13 +147,18 @@ public final class AudioBridgeCodec {
 
     /**
      * Computes the effective OpenAL {@code AL_GAIN} from a stream's gain and vanilla's combined
-     * {@code MASTER * VOICE} slider value ({@code Options.getFinalSoundSourceVolume(SoundSource.VOICE)}).
+     * {@code MASTER * category} slider value ({@code Options.getFinalSoundSourceVolume(source)}).
      */
-    public static float effectiveGain(float streamGain, float vanillaVoiceFinalVolume) {
-        float vol = Float.isFinite(vanillaVoiceFinalVolume)
-            ? Math.max(0.0f, Math.min(1.0f, vanillaVoiceFinalVolume))
+    public static float effectiveGain(float streamGain, float vanillaCategoryFinalVolume) {
+        float vol = Float.isFinite(vanillaCategoryFinalVolume)
+            ? Math.max(0.0f, Math.min(1.0f, vanillaCategoryFinalVolume))
             : 0.0f;
         return clampGain(streamGain) * vol;
+    }
+
+    /** Returns {@code true} when {@code category} is a valid {@code AUDIO_CAT_*} value ({@code 0..=9}). */
+    public static boolean isValidCategory(int category) {
+        return category >= 0 && category < AUDIO_CAT_COUNT;
     }
 
     /** Clamps a finite stream spread to {@code [0.0, MAX_SPREAD]}; returns {@code 0.0f} if non-finite. */
@@ -271,7 +302,19 @@ public final class AudioBridgeCodec {
                     yield null;
                 }
                 yield new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true,
-                    clampSpread(spread), null, "");
+                    clampSpread(spread), AUDIO_CAT_VOICE, null, "");
+            }
+            case MAU1_OP_STREAM_CATEGORY -> {
+                if (len != 16) {
+                    yield null;
+                }
+                int sid = getLe32(src, 8);
+                int cat = getLe32(src, 12);
+                if (sid == 0 || !isValidCategory(cat)) {
+                    yield null;
+                }
+                yield new Command(op, sid, 0.0, 0.0, 0.0, 1.0f, true,
+                    0.0f, cat, null, "");
             }
             case MAU1_OP_STREAM_WRITE -> {
                 if (len < 16) {
@@ -305,7 +348,7 @@ public final class AudioBridgeCodec {
                     || !Float.isFinite(gain)) {
                     yield null;
                 }
-                yield new Command(op, sid, x, y, z, clampGain(gain), rel == 1, 0.0f, null, "");
+                yield new Command(op, sid, x, y, z, clampGain(gain), rel == 1, 0.0f, AUDIO_CAT_VOICE, null, "");
             }
             case MAU1_OP_MIC_OPEN -> {
                 if (len < 12) {
