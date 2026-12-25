@@ -70,6 +70,8 @@ public final class VirtualPackV2Test {
             testLegacy17TextureListingMcmetaIsolation();
             testMc26ClientItemDefSynthesis();
             testMc26BlockBaseSynthesis();
+            testMc26SignGuiTextureAliasing();
+            testMc26ObjectFormModelTextures();
             testUnloadedServerDataReasonsAndReport();
             testMultiSlotTagMerge();
             testMc264BlockToolTagSynthesis();
@@ -6299,6 +6301,138 @@ public final class VirtualPackV2Test {
         check(vp.resourceExists(false, "arch", "blockstates/marble_plate.json"), "pressure plate blockstate synthesized");
         check(vp.resourceExists(false, "arch", "models/block/marble_pillar_horizontal.json"), "pillar horizontal model synthesized");
         check(vp.listPaths(false, "arch", "blockstates/").contains("blockstates/marble_stairs.json"), "synthesized blockstate listed");
+    }
+
+    private static void testMc26SignGuiTextureAliasing() {
+        String[] strings = {
+            "signmod:red_canvas_sign",
+            "signmod:red_hanging_canvas_sign",
+            "signmod:canvas_red",
+        };
+        int[][] bases = {
+            { 0, McntDefs.BLOCK_BASE_STANDING_SIGN, 0, 0x80, 2 },
+            { 1, McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN, 0, 0x80, 2 },
+        };
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sOff = new int[strings.length];
+        int[] sLen = new int[strings.length];
+        for (int i = 0; i < strings.length; i++) {
+            byte[] b = strings[i].getBytes(StandardCharsets.UTF_8);
+            sOff[i] = pool.size();
+            sLen[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blockCount = 2;
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = blkOff + blockCount * McntDefs.STRIDE_BLOCK;
+        int mblbOff = (poolOff + poolBytes.length + 7) & ~7;
+        int total = mblbOff + McntDefs.MBLB_HEADER_BYTES + bases.length * McntDefs.STRIDE_BLOCK_BASE;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 8, McntDefs.MCNT_FLAG_BLOCK_BASES);
+        Xxh64.putLe32(mcnt, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int bDir = ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * 16;
+        Xxh64.putLe32(mcnt, bDir, blkOff);
+        Xxh64.putLe32(mcnt, bDir + 4, blockCount);
+        Xxh64.putLe32(mcnt, bDir + 8, McntDefs.STRIDE_BLOCK);
+        Xxh64.putLe32(mcnt, McntDefs.MCNT_MBLB_DIR_EXT_OFF, mblbOff);
+        for (int i = 0; i < blockCount; i++) {
+            int at = blkOff + i * McntDefs.STRIDE_BLOCK;
+            HostCoreRuntime.putLe64(mcnt, at, i + 1L);
+            Xxh64.putLe32(mcnt, at + 8, sOff[i]);
+            Xxh64.putLe32(mcnt, at + 12, sLen[i]);
+            mcnt[at + 28] = (byte) McntDefs.TOOL_AXE;
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        Xxh64.putLe32(mcnt, mblbOff, McntDefs.MBLB_MAGIC);
+        Xxh64.putLe32(mcnt, mblbOff + 4, bases.length);
+        Xxh64.putLe32(mcnt, mblbOff + 8, McntDefs.STRIDE_BLOCK_BASE);
+        Xxh64.putLe32(mcnt, mblbOff + 12, McntDefs.MBLB_VERSION);
+        for (int i = 0; i < bases.length; i++) {
+            int rec = mblbOff + McntDefs.MBLB_HEADER_BYTES + i * McntDefs.STRIDE_BLOCK_BASE;
+            Xxh64.putLe32(mcnt, rec, bases[i][0]);
+            mcnt[rec + 4] = (byte) bases[i][1];
+            mcnt[rec + 5] = (byte) bases[i][2];
+            mcnt[rec + 6] = (byte) bases[i][3];
+            Xxh64.putLe32(mcnt, rec + 8, sOff[bases[i][4]]);
+            Xxh64.putLe32(mcnt, rec + 12, sLen[bases[i][4]]);
+        }
+
+        VfsSection vfs = buildVfs(
+            entry("assets/signmod/textures/gui/signs/canvas_red.png", "SIGN_PNG_24X26"),
+            entry("assets/signmod/textures/gui/hanging_signs/canvas_red.png", "HANGING_PNG_16X16"),
+            entry("assets/signmod/textures/gui/other/canvas_red.png", "OTHER_PNG")
+        );
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountClotImage(0, clot, true);
+
+        String signAlias = "textures/gui/signs/signmod/canvas_red.png";
+        String hangingAlias = "textures/gui/hanging_signs/signmod/canvas_red.png";
+        check(vp.getNamespaces(false).contains("minecraft"), "sign GUI alias adds minecraft client namespace");
+        check(vp.resourceExists(false, "minecraft", signAlias), "standing sign GUI alias exists");
+        checkStr("SIGN_PNG_24X26", vp.getResource(false, "minecraft", signAlias), "standing sign GUI alias bytes");
+        check(vp.resourceExists(false, "minecraft", hangingAlias), "hanging sign GUI alias exists");
+        checkStr("HANGING_PNG_16X16", vp.getResource(false, "minecraft", hangingAlias), "hanging sign GUI alias bytes");
+        check(!vp.resourceExists(false, "minecraft", "textures/gui/other/signmod/canvas_red.png"), "unrelated GUI PNG not aliased");
+        check(vp.getResource(false, "minecraft", "textures/gui/signs/.png") == null, "empty sign GUI PNG name rejected");
+        check(vp.listPaths(false, "minecraft", "textures/gui/signs/").contains(signAlias), "standing sign GUI alias listed");
+        check(vp.listPaths(false, "minecraft", "textures/gui/hanging_signs/").contains(hangingAlias), "hanging sign GUI alias listed");
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(false, "minecraft", "textures/gui/", (p, b) -> listed.put(p, new String(b, StandardCharsets.UTF_8)));
+        checkEq("SIGN_PNG_24X26", listed.get(signAlias), "listResources serves standing sign GUI alias");
+        checkEq("HANGING_PNG_16X16", listed.get(hangingAlias), "listResources serves hanging sign GUI alias");
+        check(!vp.resourceExists(true, "minecraft", signAlias), "sign GUI alias not exposed as server data");
+    }
+
+    private static void testMc26ObjectFormModelTextures() {
+        String model = "{"
+            + "\"textures\":{"
+            + "\"particle\":\"drawers:block/oak_side\","
+            + "\"overlay\":{\"sprite\":\"drawers:block/status_shade\",\"force_translucent\":true},"
+            + "\"alias\":\"#overlay\""
+            + "},"
+            + "\"elements\":[{"
+            + "\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{"
+            + "\"north\":{\"texture\":\"#overlay\"},"
+            + "\"south\":{\"texture\":\"#alias\"}"
+            + "}"
+            + "}]"
+            + "}";
+        String parentModel = "{"
+            + "\"textures\":{"
+            + "\"particle\":\"drawers:block/oak_side\","
+            + "\"trim\":{\"sprite\":\"drawers:block/oak_trim\",\"force_translucent\":true}"
+            + "}"
+            + "}";
+        String childModel = "{"
+            + "\"parent\":\"drawers:block/base_drawer\","
+            + "\"elements\":[{"
+            + "\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"north\":{\"texture\":\"#trim\"}}"
+            + "}]"
+            + "}";
+        VfsSection vfs = buildVfs(
+            entry("assets/drawers/models/block/drawer.json", model),
+            entry("assets/drawers/models/block/base_drawer.json", parentModel),
+            entry("assets/drawers/models/block/child_drawer.json", childModel)
+        );
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, vfs.vfs, vfs.arena);
+
+        String out = new String(vp.getResource(false, "drawers", "models/block/drawer.json"), StandardCharsets.UTF_8);
+        check(out.contains("\"sprite\":\"drawers:block/status_shade\""), "object-form texture sprite preserved: " + out);
+        check(out.contains("\"force_translucent\":true"), "object-form force_translucent preserved: " + out);
+        check(!out.contains("\"overlay\":\"drawers:block/oak_side\""), "object-form texture not overwritten with particle: " + out);
+
+        String childOut = new String(vp.getResource(false, "drawers", "models/block/child_drawer.json"), StandardCharsets.UTF_8);
+        check(!childOut.contains("\"trim\":\"drawers:block/oak_side\""), "inherited object-form texture not overwritten with particle: " + childOut);
     }
 
     private static void testUnloadedServerDataReasonsAndReport() throws IOException {
