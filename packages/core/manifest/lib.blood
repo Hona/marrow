@@ -147,6 +147,8 @@ pub struct ModManifest {
     pub provides_config_for: Vec<str> = []
     /// Owned resource namespaces (auto-populated from `assets/<ns>/` and `MCNT` when omitted).
     pub namespaces: Vec<str> = []
+    /// Optional declarative server and client Brigadier command trees.
+    pub commands: Vec<CommandSpec> = []
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -324,6 +326,16 @@ pub fn clone_dep(dep: DepSpec) -> DepSpec {
     DepSpec { id: dep.id.clone(), req: dep.req.clone() }
 }
 
+priv fn clone_command_vec(xs: Vec<CommandSpec>) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(clone_command_spec(xs[i]))
+        i += 1u64
+    }
+    out
+}
+
 /// Produces a deep copy of a `ModManifest`.
 pub fn clone_manifest(m: ModManifest) -> ModManifest {
     let links: Vec<ModLinkSpec> = Vec.with_capacity<ModLinkSpec>(m.links.len())
@@ -391,6 +403,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         has_config_screen: m.has_config_screen
         provides_config_for: clone_str_vec(m.provides_config_for)
         namespaces: clone_str_vec(m.namespaces)
+        commands: clone_command_vec(m.commands)
     }
 }
 

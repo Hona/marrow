@@ -30,6 +30,10 @@ pub const MMET_HEADER_BYTES: u64 = 48u64
 pub const FOURCC_MCAT: u32 = 0x5441_434Du32
 /// Format version of the `MCAT` subtable (`1`).
 pub const MCAT_FORMAT_VERSION: u16 = 1u16
+/// Little-endian FourCC for the declarative Brigadier command-tree subtable in `SECT_BIN_TABLES` (`"MCMD"`).
+pub const FOURCC_MCMD: u32 = 0x444D_434Du32
+/// Format version of the `MCMD` subtable (`1`).
+pub const MCMD_FORMAT_VERSION: u16 = 1u16
 
 // ---------------------------------------------------------------------------
 // Additive network channel wire constants (MPS1 / MCS1 / MXR1)

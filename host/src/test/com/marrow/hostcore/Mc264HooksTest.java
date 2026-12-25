@@ -7115,7 +7115,7 @@ public final class Mc264HooksTest {
                 && hook.targetName().equals("onChunkMapInit")),
             "server hooks ChunkMap.<init> tail with Mc264WorldQuery.onChunkMapInit");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_COMMANDS, true).stream()
-            .map(ClassFileHooker.Hook::methodName).toList().equals(List.of("performCommand")),
+            .map(ClassFileHooker.Hook::methodName).toList().equals(List.of("performCommand", "registerVanillaCommands")),
             "commands are caught once, where typed, console and command block commands meet");
         testChunkIngestEncoderAndQueue();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_MENU, false), "client targets AbstractContainerMenu");

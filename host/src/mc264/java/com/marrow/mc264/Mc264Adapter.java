@@ -12904,6 +12904,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (Mc264ServerCommands.handleServerCommand(ad.runtime, source, command)) {
             return true;
         }
+        if (!Mc264Brigadier.isInBrigadierExec() && Mc264Brigadier.isRegisteredServerRoot(command)) {
+            // Let Brigadier validate syntax, enforce perm_level, and invoke .executes once (also handles /execute ... run).
+            return false;
+        }
         if (source != null && ad.serverWorldLoaded && ad.runtime.isInitialized()
             && ad.runtime.isPortMirrorActive()
             && (ad.runtime.activeHooksMask() & HostAbi.HOOK_COMMAND_EXEC) != 0L) {

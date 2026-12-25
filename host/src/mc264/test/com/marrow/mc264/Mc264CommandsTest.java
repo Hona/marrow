@@ -62,6 +62,7 @@ public final class Mc264CommandsTest {
         testServerCommandTimelineSidecarWiring();
         testClientLocalXraySyncsRemoteSubscription();
         testPackLoadRequestResultAndEffectParticleGuard();
+        testCommandTreeCodecAndBrigadier();
         if (hasRuntimeDeps()) {
             testSuggestionBoxRegistration();
             System.out.println("Mc264CommandsTest: ALL PASSED (" + checks + " checks, incl. SuggestionBox)");
@@ -642,6 +643,56 @@ public final class Mc264CommandsTest {
             mcnt, Set.of("grapple:dash")::contains, Set.<String>of()::contains);
         check(newPart != null && newPart.contains("grapple:spark") && newPart.contains("TBL_PARTICLE"),
             "new TBL_PARTICLE rejected with restart message: " + newPart);
+    }
+
+    private static void testCommandTreeCodecAndBrigadier() {
+        ByteBuffer bb = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(com.marrow.hostcore.CommandTreeCodec.FOURCC_MCMD);
+        bb.putShort((short) 1).putShort((short) 0).putInt(2);
+        bb.put((byte) 1).put((byte) 0).putShort((short) 1).putInt(4);
+        putMcmdStr(bb, "theoneprobe");
+        putMcmdStr(bb, "theoneprobe");
+        bb.putInt(-1).put((byte) 0).put((byte) 0).put((byte) 1).put((byte) 0);
+        putMcmdStr(bb, "top"); bb.putShort((short) 0);
+        bb.putInt(0).put((byte) 0).put((byte) 0).put((byte) 1).put((byte) 0);
+        putMcmdStr(bb, "ping"); bb.putShort((short) 0);
+        bb.putInt(0).put((byte) 0).put((byte) 2).put((byte) 0).put((byte) 0);
+        putMcmdStr(bb, "count"); bb.putShort((short) 0);
+        bb.putInt(2).put((byte) 2).put((byte) 0).put((byte) 7).put((byte) 0);
+        putMcmdStr(bb, "n"); bb.putLong(1L).putLong(64L); bb.putShort((short) 0);
+        bb.put((byte) 0).put((byte) 0).putShort((short) 0).putInt(2);
+        putMcmdStr(bb, "betterf3");
+        bb.putInt(-1).put((byte) 0).put((byte) 0).put((byte) 1).put((byte) 0);
+        putMcmdStr(bb, "bf3"); bb.putShort((short) 0);
+        bb.putInt(0).put((byte) 0).put((byte) 0).put((byte) 1).put((byte) 0);
+        putMcmdStr(bb, "config"); bb.putShort((short) 0);
+
+        byte[] raw = java.util.Arrays.copyOf(bb.array(), bb.position());
+        List<com.marrow.hostcore.CommandTreeCodec.CommandDef> defs = com.marrow.hostcore.CommandTreeCodec.decode(raw);
+        check(defs.size() == 2, "mcmd: decoded 2 commands");
+        check("top".equals(defs.get(0).rootName()) && defs.get(0).aliases().size() == 1, "mcmd: server root + alias");
+        check(defs.get(0).nodes().get(3).hasMin() && defs.get(0).nodes().get(3).maxLong() == 64L, "mcmd: int bounds");
+        check("bf3".equals(defs.get(1).rootName()) && defs.get(1).side() == 0, "mcmd: client root");
+        check("top".equals(com.marrow.hostcore.CommandTreeCodec.extractRoot("/top ping")), "mcmd: extractRoot slash");
+        check("cp".equals(com.marrow.hostcore.CommandTreeCodec.extractRoot("cp mode compact")), "mcmd: extractRoot bare");
+
+        byte[] bad = raw.clone();
+        bad[0] = 0;
+        boolean threw = false;
+        try { com.marrow.hostcore.CommandTreeCodec.decode(bad); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "mcmd: bad magic rejected");
+        threw = false;
+        try { com.marrow.hostcore.CommandTreeCodec.decode(java.util.Arrays.copyOf(raw, raw.length + 1)); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "mcmd: trailing byte rejected");
+        check(com.marrow.hostcore.CommandTreeCodec.isReservedRoot("mod"), "mcmd: mod reserved");
+        check(com.marrow.hostcore.CommandTreeCodec.isReservedRoot("marrow"), "mcmd: marrow reserved");
+        check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("bad name"), "mcmd: space rejected");
+        check(!com.marrow.hostcore.CommandTreeCodec.isValidToken("/slash"), "mcmd: slash rejected");
+    }
+
+    private static void putMcmdStr(ByteBuffer bb, String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        bb.putShort((short) b.length).put(b);
     }
 
     private static byte[] readClassBytes(ClassLoader cl, String resource) throws Exception {

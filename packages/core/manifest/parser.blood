@@ -589,6 +589,308 @@ priv fn parse_credits_list(src: str, mut pos: u64, mut line: u32, collect: bool,
     out
 }
 
+priv fn parse_cmd_number(src: str, mut pos: u64, line: u32) -> (bool, i64, f64) fails { ManifestError } {
+    let n: u64 = src.len()
+    let neg: bool = false
+    if pos < n && src.byte(pos) == '-' {
+        neg = true
+        pos += 1u64
+    }
+    let int_part: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < n {
+        let c: u8 = src.byte(pos)
+        if c >= '0' && c <= '9' {
+            let d: u64 = (c - '0').to_u64()
+            if int_part > 922337203685477580u64 {
+                fail ManifestError.Syntax { line: line }
+            }
+            int_part = int_part * 10u64 + d
+            digits += 1u64
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 {
+        fail ManifestError.Syntax { line: line }
+    }
+    let is_float: bool = false
+    let frac: f64 = 0.0f64
+    if pos < n && src.byte(pos) == '.' {
+        is_float = true
+        pos += 1u64
+        let scale: f64 = 0.1f64
+        let fdig: u64 = 0u64
+        while pos < n {
+            let c: u8 = src.byte(pos)
+            if c >= '0' && c <= '9' {
+                frac = frac + (c - '0').to_f64() * scale
+                scale = scale * 0.1f64
+                fdig += 1u64
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if fdig == 0u64 {
+            fail ManifestError.Syntax { line: line }
+        }
+    }
+    let iv: i64 = if neg {
+        if int_part == 9223372036854775808u64 { ((-9223372036854775807i64) - 1i64) }
+        else if int_part > 9223372036854775807u64 { fail ManifestError.Syntax { line: line } }
+        else { -(int_part.to_i64()) }
+    } else {
+        if int_part > 9223372036854775807u64 { fail ManifestError.Syntax { line: line } }
+        int_part.to_i64()
+    }
+    let fv_abs: f64 = int_part.to_f64() + frac
+    let fv: f64 = if neg { -fv_abs } else { fv_abs }
+    (is_float, iv, fv)
+}
+
+priv fn parse_cmd_children(
+    src: str,
+    mut pos: u64,
+    mut line: u32,
+    parent_idx: u32,
+    depth: u32,
+    mut nodes: Vec<CommandNodeSpec>,
+    collect: bool,
+    mut detail: str,
+) fails { ManifestError } {
+    if depth > MCMD_MAX_DEPTH {
+        if collect { detail = "command tree exceeds max depth ${MCMD_MAX_DEPTH} at line ${line}" }
+        fail ManifestError.Syntax { line: line }
+    }
+    expect_byte(src, mut pos, line, '[')?
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        let c: u8 = src.byte(pos)
+        if c == ']' {
+            pos += 1u64
+            break
+        }
+        if nodes.len() >= MCMD_MAX_NODES {
+            if collect { detail = "command tree exceeds max node count ${MCMD_MAX_NODES} at line ${line}" }
+            fail ManifestError.Syntax { line: line }
+        }
+        if c == '"' {
+            let il: u32 = line
+            let nm: str = read_string(src, mut pos, il)?
+            if !is_valid_command_token(nm) {
+                if collect { detail = "invalid command literal '${nm}' at line ${il}" }
+                fail ManifestError.Syntax { line: il }
+            }
+            nodes.push(CommandNodeSpec {
+                parent: parent_idx,
+                name: move nm,
+                kind: CommandArgKind.Literal,
+                executable: true,
+            })
+        } else {
+            let il: u32 = line
+            let head: str = read_ident(src, mut pos)
+            let is_arg: bool = if head == "Literal" {
+                false
+            } else if head == "Arg" {
+                true
+            } else {
+                if collect { detail = "unexpected command child '${head}' at line ${il} (expected Literal, Arg, or quoted literal)" }
+                fail ManifestError.Syntax { line: il }
+            }
+            skip_trivia(src, mut pos, mut line)
+            expect_byte(src, mut pos, line, '{')?
+            let my_idx: u32 = nodes.len().to_u32()
+            nodes.push(CommandNodeSpec {
+                parent: parent_idx,
+                name: "",
+                kind: if is_arg { CommandArgKind.Word } else { CommandArgKind.Literal },
+            })
+            let has_nm: bool = false
+            let has_kind: bool = false
+            let has_perm: bool = false
+            let has_exec: bool = false
+            let has_min: bool = false
+            let has_max: bool = false
+            let has_sugs: bool = false
+            let has_ch: bool = false
+            loop {
+                skip_trivia(src, mut pos, mut line)
+                if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+                if src.byte(pos) == '}' { pos += 1u64; break }
+                let kl: u32 = line
+                let k: str = read_ident(src, mut pos)
+                skip_trivia(src, mut pos, mut line)
+                expect_byte(src, mut pos, line, ':')?
+                skip_trivia(src, mut pos, mut line)
+                if k == "name" {
+                    if has_nm { fail_dup_field(collect, mut detail, head, "name", kl)? }
+                    let nm: str = read_string(src, mut pos, line)?
+                    nodes[my_idx.to_u64()].name = move nm
+                    has_nm = true
+                } else if k == "kind" && is_arg {
+                    if has_kind { fail_dup_field(collect, mut detail, head, "kind", kl)? }
+                    let v: str = read_dot_variant(src, mut pos, kl)?
+                    let .Some(ak) = command_arg_kind_from_name(v) else {
+                        if collect { detail = "unknown Arg kind '.${v}' at line ${kl}" }
+                        fail ManifestError.Syntax { line: kl }
+                    }
+                    if ak is CommandArgKind.Literal {
+                        if collect { detail = "use Literal { ... } instead of Arg kind: .Literal at line ${kl}" }
+                        fail ManifestError.Syntax { line: kl }
+                    }
+                    nodes[my_idx.to_u64()].kind = ak
+                    has_kind = true
+                } else if k == "perm_level" {
+                    if has_perm { fail_dup_field(collect, mut detail, head, "perm_level", kl)? }
+                    let pv: u64 = read_u64_lit(src, mut pos, kl)?
+                    if pv > 4u64 {
+                        if collect { detail = "perm_level must be 0..=4 at line ${kl}" }
+                        fail ManifestError.Syntax { line: kl }
+                    }
+                    nodes[my_idx.to_u64()].perm_level = pv.to_u8()
+                    has_perm = true
+                } else if k == "executable" {
+                    if has_exec { fail_dup_field(collect, mut detail, head, "executable", kl)? }
+                    let w: str = read_ident(src, mut pos)
+                    if w != "true" && w != "false" { fail ManifestError.Syntax { line: kl } }
+                    nodes[my_idx.to_u64()].executable = w == "true"
+                    has_exec = true
+                } else if k == "min" && is_arg {
+                    if has_min { fail_dup_field(collect, mut detail, head, "min", kl)? }
+                    let (_isf, iv, fv): (bool, i64, f64) = parse_cmd_number(src, mut pos, kl)?
+                    nodes[my_idx.to_u64()].has_min = true
+                    nodes[my_idx.to_u64()].min_i64 = iv
+                    nodes[my_idx.to_u64()].min_f64 = fv
+                    has_min = true
+                } else if k == "max" && is_arg {
+                    if has_max { fail_dup_field(collect, mut detail, head, "max", kl)? }
+                    let (_isf, iv, fv): (bool, i64, f64) = parse_cmd_number(src, mut pos, kl)?
+                    nodes[my_idx.to_u64()].has_max = true
+                    nodes[my_idx.to_u64()].max_i64 = iv
+                    nodes[my_idx.to_u64()].max_f64 = fv
+                    has_max = true
+                } else if k == "suggestions" && is_arg {
+                    if has_sugs { fail_dup_field(collect, mut detail, head, "suggestions", kl)? }
+                    let sg: Vec<str> = parse_str_list(src, mut pos, mut line)?
+                    nodes[my_idx.to_u64()].suggestions = move sg
+                    has_sugs = true
+                } else if k == "children" {
+                    if has_ch { fail_dup_field(collect, mut detail, head, "children", kl)? }
+                    parse_cmd_children(src, mut pos, mut line, my_idx, depth + 1u32, mut nodes, collect, mut detail)?
+                    has_ch = true
+                } else {
+                    if collect { detail = "unknown ${head} field '${k}' at line ${kl}" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                consume_opt_comma(src, mut pos, mut line)
+            }
+            if !has_nm || !is_valid_command_token(nodes[my_idx.to_u64()].name) {
+                if collect { detail = "missing or invalid ${head} 'name' at line ${il}" }
+                fail ManifestError.Syntax { line: il }
+            }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+}
+
+priv fn parse_commands_list(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> Vec<(CommandSpec, bool, u32)> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<(CommandSpec, bool, u32)> = []
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+        if src.byte(pos) == ']' { pos += 1u64; break }
+        let cl: u32 = line
+        let head: str = read_ident(src, mut pos)
+        if head != "Command" {
+            if collect { detail = "unexpected commands entry '${head}' at line ${cl} (expected Command { ... })" }
+            fail ManifestError.Syntax { line: cl }
+        }
+        skip_trivia(src, mut pos, mut line)
+        expect_byte(src, mut pos, line, '{')?
+        let nodes: Vec<CommandNodeSpec> = []
+        nodes.push(CommandNodeSpec { parent: 0xFFFF_FFFFu32, name: "", kind: CommandArgKind.Literal })
+        let aliases: Vec<str> = []
+        let cside: Side = Side.Server
+        let has_nm: bool = false
+        let has_side: bool = false
+        let has_al: bool = false
+        let has_perm: bool = false
+        let has_exec: bool = false
+        let has_ch: bool = false
+        loop {
+            skip_trivia(src, mut pos, mut line)
+            if pos >= src.len() { fail ManifestError.Syntax { line: line } }
+            if src.byte(pos) == '}' { pos += 1u64; break }
+            let kl: u32 = line
+            let k: str = read_ident(src, mut pos)
+            skip_trivia(src, mut pos, mut line)
+            expect_byte(src, mut pos, line, ':')?
+            skip_trivia(src, mut pos, mut line)
+            if k == "name" {
+                if has_nm { fail_dup_field(collect, mut detail, "Command", "name", kl)? }
+                nodes[0u64].name = read_string(src, mut pos, line)?
+                has_nm = true
+            } else if k == "aliases" {
+                if has_al { fail_dup_field(collect, mut detail, "Command", "aliases", kl)? }
+                aliases = parse_str_list(src, mut pos, mut line)?
+                has_al = true
+            } else if k == "side" {
+                if has_side { fail_dup_field(collect, mut detail, "Command", "side", kl)? }
+                cside = parse_side(src, mut pos, kl, collect, mut detail)?
+                if cside is Side.Both {
+                    if collect { detail = "Command side must be .Server or .Client (not .Both) at line ${kl}" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                has_side = true
+            } else if k == "perm_level" {
+                if has_perm { fail_dup_field(collect, mut detail, "Command", "perm_level", kl)? }
+                let pv: u64 = read_u64_lit(src, mut pos, kl)?
+                if pv > 4u64 {
+                    if collect { detail = "perm_level must be 0..=4 at line ${kl}" }
+                    fail ManifestError.Syntax { line: kl }
+                }
+                nodes[0u64].perm_level = pv.to_u8()
+                has_perm = true
+            } else if k == "executable" {
+                if has_exec { fail_dup_field(collect, mut detail, "Command", "executable", kl)? }
+                let w: str = read_ident(src, mut pos)
+                if w != "true" && w != "false" { fail ManifestError.Syntax { line: kl } }
+                nodes[0u64].executable = w == "true"
+                has_exec = true
+            } else if k == "children" {
+                if has_ch { fail_dup_field(collect, mut detail, "Command", "children", kl)? }
+                parse_cmd_children(src, mut pos, mut line, 0u32, 2u32, mut nodes, collect, mut detail)?
+                has_ch = true
+            } else {
+                if collect { detail = "unknown Command field '${k}' at line ${kl} (valid: name, aliases, side, perm_level, executable, children)" }
+                fail ManifestError.Syntax { line: kl }
+            }
+            consume_opt_comma(src, mut pos, mut line)
+        }
+        if !has_nm || nodes[0u64].name.len() == 0u64 {
+            if collect { detail = "missing required Command field 'name' at line ${cl}" }
+            fail ManifestError.MissingField { line: cl }
+        }
+        if !has_exec && !has_ch {
+            nodes[0u64].executable = true
+        }
+        let spec: CommandSpec = CommandSpec {
+            owner_mod: "",
+            side: cside,
+            aliases: move aliases,
+            nodes: move nodes,
+        }
+        out.push((move spec, has_side, cl))
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
 priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32, collect: bool, mut detail: str) -> DepSpec fails { ManifestError } {
     let dep_line: u32 = line
     let head: str = read_ident(src, mut pos)
@@ -788,6 +1090,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_config_screen: bool = false
     let provides_config_for: Vec<str> = []
     let namespaces: Vec<str> = []
+    let raw_commands: Vec<(CommandSpec, bool, u32)> = []
 
     let has_id: bool = false
     let has_name: bool = false
@@ -823,6 +1126,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_has_config_screen: bool = false
     let has_provides_config_for: bool = false
     let has_namespaces: bool = false
+    let has_commands: bool = false
     let terrain_preview_line: u32 = start_line
     let config_screen_line: u32 = start_line
 
@@ -1111,6 +1415,10 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             }
             namespaces = move raw_ns
             has_namespaces = true
+        } else if key == "commands" {
+            if has_commands { fail_dup_field(collect, mut detail, head, "commands", field_line)? }
+            raw_commands = parse_commands_list(src, mut pos, mut line, collect, mut detail)?
+            has_commands = true
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -1194,6 +1502,27 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             fail ManifestError.Syntax { line: config_screen_line }
         }
     }
+    let commands: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(raw_commands.len())
+    let rci: u64 = 0u64
+    while rci < raw_commands.len() {
+        let cspec: CommandSpec = clone_command_spec(raw_commands[rci].0)
+        let explicit_side: bool = raw_commands[rci].1
+        let cline: u32 = raw_commands[rci].2
+        cspec.owner_mod = id.clone()
+        if !explicit_side {
+            cspec.side = if side is Side.Client { Side.Client } else { Side.Server }
+        }
+        if (side is Side.Client && cspec.side is Side.Server) || (side is Side.Server && cspec.side is Side.Client) {
+            if collect { detail = "Command side conflicts with mod side at line ${cline}" }
+            fail ManifestError.Syntax { line: cline }
+        }
+        if !validate_command_spec(cspec) {
+            if collect { detail = "invalid Command declaration at line ${cline} (check reserved root, token chars, bounds, and Greedy leaf rule)" }
+            fail ManifestError.Syntax { line: cline }
+        }
+        commands.push(move cspec)
+        rci += 1u64
+    }
     if !has_name {
         name = id.clone()
     }
@@ -1236,6 +1565,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         has_config_screen: has_config_screen
         provides_config_for: move provides_config_for
         namespaces: move namespaces
+        commands: move commands
     }
 }
 
@@ -1318,7 +1648,7 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

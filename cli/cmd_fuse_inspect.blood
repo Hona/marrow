@@ -101,6 +101,8 @@ pub const FOURCC_BMOD: u32 = 0x444F_4D42u32
 pub const FOURCC_MMET: u32 = wire.FOURCC_MMET
 /// Little-endian FourCC for the rich mod-catalog subtable (`"MCAT"`, v1).
 pub const FOURCC_MCAT: u32 = wire.FOURCC_MCAT
+/// Little-endian FourCC for the declarative Brigadier command-tree subtable (`"MCMD"`, v1).
+pub const FOURCC_MCMD: u32 = wire.FOURCC_MCMD
 
 priv fn mmet_data_version_for_mc(mc_code: u32) -> u32 {
     if mc_code == wire.MC_26_4_1 {
@@ -2665,6 +2667,8 @@ priv struct FuseAssetStage {
     pub bmod_alias_idx: i64
     /// Structured `MCAT` v1 rich mod catalog merged across fused manifests and `--merge-clot` inputs.
     pub mcat: manifest.McatTable
+    /// Structured `MCMD` v1 declarative Brigadier command trees merged across manifests and `--merge-clot`.
+    pub mcmd: manifest.McmdTable
     /// Extra loaded mod ID hashes unlocked by imported companion addon JARs.
     pub extra_loaded_mods: Vec<u64>
     /// Count of external `.clot` images ingested.
@@ -2768,6 +2772,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         bin_payloads: Vec.new<Vec<u8>>()
         bmod_alias_idx: -1i64
         mcat: manifest.McatTable { records: Vec.new<manifest.CatalogRecord>(), config_providers: Vec.new<manifest.CatalogConfigProvider>() }
+        mcmd: manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
         extra_loaded_mods: Vec.new<u64>()
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
@@ -3863,6 +3868,10 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
             if manifest.decode_mcat_v1(payload) is .Ok(tbl) {
                 manifest.merge_mcat_into(mut st.mcat, tbl)
             }
+        } else if sub.fourcc == FOURCC_MCMD {
+            if manifest.decode_mcmd_v1(payload) is .Ok(ctbl) {
+                manifest.merge_mcmd_into(mut st.mcmd, ctbl)
+            }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
                 deferred_bmod = .Some(sub)
@@ -4550,6 +4559,11 @@ priv fn fuse_stage_finalize_sections(
         bin_tags.push(FOURCC_MCAT)
         bin_payloads.push(move mcat_bytes)
     }
+    if st.mcmd.commands.len() > 0u64 {
+        let mcmd_bytes: Vec<u8> = manifest.encode_mcmd_v1(st.mcmd.commands.view_of())
+        bin_tags.push(FOURCC_MCMD)
+        bin_payloads.push(move mcmd_bytes)
+    }
     if mc_code != 0u32 {
         let mmet: Vec<u8> = encode_mmet_v1(mc_code, both_mods_hash, mcnt_bytes.view_of())
         bin_tags.push(FOURCC_MMET)
@@ -4656,6 +4670,24 @@ priv fn fuse_stage_seed_mcat(
         config_providers: move provs,
     }
     manifest.merge_mcat_into(mut st.mcat, tbl)
+    let cmds: Vec<manifest.CommandSpec> = Vec.new<manifest.CommandSpec>()
+    let ci: u64 = 0u64
+    while ci < order.len() {
+        let oi: u64 = order[ci].to_u64()
+        if oi < mods.len() {
+            let k: u64 = 0u64
+            while k < mods[oi].commands.len() {
+                let cs: manifest.CommandSpec = manifest.clone_command_spec(mods[oi].commands[k])
+                if cs.owner_mod.len() == 0u64 { cs.owner_mod = mods[oi].id.clone() }
+                cmds.push(move cs)
+                k += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    if cmds.len() > 0u64 {
+        manifest.merge_mcmd_into(mut st.mcmd, manifest.McmdTable { commands: move cmds })
+    }
 }
 
 priv fn nonzero_u32(v: u32) -> u32 {

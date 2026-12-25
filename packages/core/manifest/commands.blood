@@ -1,0 +1,604 @@
+namespace manifest
+
+// Declarative Brigadier command tree specification (`marrow.blood` `commands: [...]`)
+// and bounded, fail-closed `MCMD` v1 binary codec stored in `SECT_BIN_TABLES`
+// (`wire.FOURCC_MCMD = 0x444D_434D`) and returned by `wire.QUERY_CMD_TREE` (`12`).
+
+/// Little-endian magic of the `MCMD` v1 `SECT_BIN_TABLES` subtable (`"MCMD"`).
+pub const MCMD_MAGIC: u32 = wire.FOURCC_MCMD
+/// Supported `MCMD` v1 format version.
+pub const MCMD_VERSION: u16 = 1u16
+/// Maximum total `MCMD` v1 payload byte size (1 MiB).
+pub const MCMD_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum root commands in one `MCMD` v1 table.
+pub const MCMD_MAX_COMMANDS: u64 = 256u64
+/// Maximum total nodes across all commands in one `MCMD` v1 table.
+pub const MCMD_MAX_NODES: u64 = 2048u64
+/// Maximum nesting depth of a command tree (root is depth 1).
+pub const MCMD_MAX_DEPTH: u32 = 16u32
+/// Maximum aliases per root command.
+pub const MCMD_MAX_ALIASES: u32 = 16u32
+/// Maximum static tab-completion suggestions per argument node.
+pub const MCMD_MAX_SUGGESTIONS: u32 = 128u32
+/// Maximum UTF-8 byte length of a command/node/alias/suggestion string.
+pub const MCMD_MAX_STR_BYTES: u64 = 128u64
+
+/// `MCMD` v1 node flag: command may execute at this node.
+pub const MCMD_NODE_EXECUTABLE: u8 = 1u8 << 0u8
+/// `MCMD` v1 node flag: inclusive lower numeric bound is present.
+pub const MCMD_NODE_HAS_MIN: u8 = 1u8 << 1u8
+/// `MCMD` v1 node flag: inclusive upper numeric bound is present.
+pub const MCMD_NODE_HAS_MAX: u8 = 1u8 << 2u8
+
+/// Argument or literal kind for a declarative Brigadier command node.
+@derive(Copy, Eq)
+pub enum CommandArgKind {
+    /// Fixed literal keyword (`0`).
+    Literal
+    /// Boolean (`true` / `false`, `1`).
+    Bool
+    /// Signed 32-bit integer (`2`).
+    Int
+    /// Signed 64-bit integer (`3`).
+    Long
+    /// 32-bit float (`4`).
+    Float
+    /// 64-bit double (`5`).
+    Double
+    /// Single unquoted word (`6`).
+    Word
+    /// Quoted or single-word string (`7`).
+    String
+    /// Greedy remainder of line; must be a leaf node (`8`).
+    Greedy
+    /// `namespace:path` identifier (`9`).
+    Ident
+    /// Integer block position (`x y z`, `~`, `^`, `10`).
+    BlockPos
+    /// Floating-point 3D vector (`x y z`, `~`, `^`, `11`).
+    Vec3
+    /// Single player selector or name (`12`).
+    Player
+    /// One or more players (`13`).
+    Players
+    /// Single entity selector (`14`).
+    Entity
+    /// One or more entities (`15`).
+    Entities
+    /// UUID (`16`).
+    Uuid
+}
+
+/// One node in a flat, arena-indexed declarative command tree (index `0` is always the root literal).
+pub struct CommandNodeSpec {
+    /// Parent node index inside `CommandSpec.nodes`, or `0xFFFF_FFFF` for the root node (`0`).
+    pub parent: u32
+    /// Literal keyword or argument parameter name.
+    pub name: str
+    /// Node syntax kind.
+    pub kind: CommandArgKind
+    /// Minimum Minecraft operator permission level (`0..=4`; `0` for client commands).
+    pub perm_level: u8 = 0u8
+    /// Whether execution may terminate at this node.
+    pub executable: bool = false
+    /// Whether `min_val` is set (valid on `Int`, `Long`, `Float`, `Double`).
+    pub has_min: bool = false
+    /// Whether `max_val` is set (valid on `Int`, `Long`, `Float`, `Double`).
+    pub has_max: bool = false
+    /// Inclusive lower bound (integer value for `Int`/`Long`, or `f64` for `Float`/`Double` via `min_i64` / `min_f64`).
+    pub min_i64: i64 = 0i64
+    /// Inclusive upper bound for `Int`/`Long`.
+    pub max_i64: i64 = 0i64
+    /// Inclusive lower bound for `Float`/`Double`.
+    pub min_f64: f64 = 0.0f64
+    /// Inclusive upper bound for `Float`/`Double`.
+    pub max_f64: f64 = 0.0f64
+    /// Optional static tab-completion suggestions for argument nodes.
+    pub suggestions: Vec<str> = []
+}
+
+/// One declarative root Brigadier command declared in `marrow.blood`.
+pub struct CommandSpec {
+    /// Owning mod ID (populated from `ModManifest.id`).
+    pub owner_mod: str = ""
+    /// Execution side (`Side.Server` or `Side.Client`; never `Side.Both`).
+    pub side: Side = Side.Server
+    /// Optional root-level alias literals (for example `["top"]` for `"theoneprobe"`).
+    pub aliases: Vec<str> = []
+    /// Flat pre-order node arena; `nodes[0]` is the root `Literal` node (`parent == 0xFFFF_FFFF`).
+    pub nodes: Vec<CommandNodeSpec> = []
+}
+
+/// Decoded `MCMD` v1 `SECT_BIN_TABLES` subtable.
+pub struct McmdTable {
+    /// Root command declarations in merge order.
+    pub commands: Vec<CommandSpec>
+}
+
+/// Errors produced when decoding a malformed `MCMD` v1 payload.
+@derive(Copy, Eq)
+pub enum McmdError {
+    /// Leading 4 bytes are not `"MCMD"`.
+    BadMagic
+    /// Unsupported version or non-zero reserved field.
+    BadVersion
+    /// Input ended before a declared field finished.
+    Truncated
+    /// Input exceeded a size, count, depth, or string limit.
+    LimitExceeded
+    /// Invalid UTF-8 or disallowed token characters.
+    InvalidText
+    /// Enum tag, permission level, or tree topology was invalid.
+    InvalidTree
+    /// Unexpected trailing bytes after the final command.
+    TrailingBytes
+}
+
+/// Parses a `CommandArgKind` variant name (with or without leading `.`).
+pub fn command_arg_kind_from_name(name: str) -> Option<CommandArgKind> {
+    let k: str = if name.starts_with(".") { name[1u64..name.len()] } else { name }
+    if k == "Literal" { .Some(.Literal) }
+    else if k == "Bool" { .Some(.Bool) }
+    else if k == "Int" { .Some(.Int) }
+    else if k == "Long" { .Some(.Long) }
+    else if k == "Float" { .Some(.Float) }
+    else if k == "Double" { .Some(.Double) }
+    else if k == "Word" { .Some(.Word) }
+    else if k == "String" || k == "Quoted" { .Some(.String) }
+    else if k == "Greedy" { .Some(.Greedy) }
+    else if k == "Ident" { .Some(.Ident) }
+    else if k == "BlockPos" { .Some(.BlockPos) }
+    else if k == "Vec3" { .Some(.Vec3) }
+    else if k == "Player" { .Some(.Player) }
+    else if k == "Players" { .Some(.Players) }
+    else if k == "Entity" { .Some(.Entity) }
+    else if k == "Entities" || k == "Selector" { .Some(.Entities) }
+    else if k == "Uuid" { .Some(.Uuid) }
+    else { .None }
+}
+
+/// Encodes a `CommandArgKind` to its `MCMD` v1 wire byte.
+@budget(max_heap_allocs: 0)
+pub fn command_arg_kind_to_u8(k: CommandArgKind) -> u8 {
+    match k {
+        .Literal => 0u8,
+        .Bool => 1u8,
+        .Int => 2u8,
+        .Long => 3u8,
+        .Float => 4u8,
+        .Double => 5u8,
+        .Word => 6u8,
+        .String => 7u8,
+        .Greedy => 8u8,
+        .Ident => 9u8,
+        .BlockPos => 10u8,
+        .Vec3 => 11u8,
+        .Player => 12u8,
+        .Players => 13u8,
+        .Entity => 14u8,
+        .Entities => 15u8,
+        .Uuid => 16u8,
+    }
+}
+
+/// Decodes an `MCMD` v1 wire byte into a `CommandArgKind`.
+@budget(max_heap_allocs: 0)
+pub fn command_arg_kind_from_u8(b: u8) -> Option<CommandArgKind> {
+    match b {
+        0u8 => .Some(.Literal),
+        1u8 => .Some(.Bool),
+        2u8 => .Some(.Int),
+        3u8 => .Some(.Long),
+        4u8 => .Some(.Float),
+        5u8 => .Some(.Double),
+        6u8 => .Some(.Word),
+        7u8 => .Some(.String),
+        8u8 => .Some(.Greedy),
+        9u8 => .Some(.Ident),
+        10u8 => .Some(.BlockPos),
+        11u8 => .Some(.Vec3),
+        12u8 => .Some(.Player),
+        13u8 => .Some(.Players),
+        14u8 => .Some(.Entity),
+        15u8 => .Some(.Entities),
+        16u8 => .Some(.Uuid),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when `s` is a valid Brigadier literal or argument token (no spaces, `/`, or control bytes).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_command_token(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > MCMD_MAX_STR_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == ':'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `name` is reserved by Marrow's built-in `/mod` or `/marrow` routers.
+@budget(max_heap_allocs: 0)
+pub fn is_reserved_command_root(name: str) -> bool {
+    name == "mod" || name == "marrow"
+}
+
+/// Deep-clones a `CommandSpec`.
+pub fn clone_command_spec(c: CommandSpec) -> CommandSpec {
+    let nodes: Vec<CommandNodeSpec> = Vec.with_capacity<CommandNodeSpec>(c.nodes.len())
+    let i: u64 = 0u64
+    while i < c.nodes.len() {
+        let n: view CommandNodeSpec = c.nodes[i]
+        nodes.push(CommandNodeSpec {
+            parent: n.parent,
+            name: n.name.clone(),
+            kind: n.kind,
+            perm_level: n.perm_level,
+            executable: n.executable,
+            has_min: n.has_min,
+            has_max: n.has_max,
+            min_i64: n.min_i64,
+            max_i64: n.max_i64,
+            min_f64: n.min_f64,
+            max_f64: n.max_f64,
+            suggestions: clone_str_vec(n.suggestions),
+        })
+        i += 1u64
+    }
+    CommandSpec {
+        owner_mod: c.owner_mod.clone(),
+        side: c.side,
+        aliases: clone_str_vec(c.aliases),
+        nodes: move nodes,
+    }
+}
+
+priv fn mcmd_is_int_kind(k: CommandArgKind) -> bool {
+    k is .Int || k is .Long
+}
+
+priv fn mcmd_is_float_kind(k: CommandArgKind) -> bool {
+    k is .Float || k is .Double
+}
+
+/// Validates a single `CommandSpec`'s side, root, aliases, bounds, and tree topology.
+pub fn validate_command_spec(c: CommandSpec) -> bool {
+    if c.side is Side.Both || c.nodes.len() == 0u64 || c.nodes.len() > MCMD_MAX_NODES {
+        return false
+    }
+    if c.aliases.len() > MCMD_MAX_ALIASES.to_u64() {
+        return false
+    }
+    let root: view CommandNodeSpec = c.nodes[0u64]
+    if root.parent != 0xFFFF_FFFFu32 || !(root.kind is .Literal)
+        || !is_valid_command_token(root.name) || is_reserved_command_root(root.name)
+    {
+        return false
+    }
+    let ai: u64 = 0u64
+    while ai < c.aliases.len() {
+        if !is_valid_command_token(c.aliases[ai]) || is_reserved_command_root(c.aliases[ai]) {
+            return false
+        }
+        ai += 1u64
+    }
+    let depths: Vec<u32> = Vec.filled<u32>(c.nodes.len(), 0u32)
+    depths[0u64] = 1u32
+    let i: u64 = 0u64
+    while i < c.nodes.len() {
+        let n: view CommandNodeSpec = c.nodes[i]
+        if n.perm_level > 4u8 || !is_valid_command_token(n.name) {
+            return false
+        }
+        if n.suggestions.len() > MCMD_MAX_SUGGESTIONS.to_u64() {
+            return false
+        }
+        if (n.has_min || n.has_max) && !mcmd_is_int_kind(n.kind) && !mcmd_is_float_kind(n.kind) {
+            return false
+        }
+        if mcmd_is_int_kind(n.kind) && n.has_min && n.has_max && n.min_i64 > n.max_i64 {
+            return false
+        }
+        if mcmd_is_float_kind(n.kind) {
+            if n.has_min && !std.f64.is_finite(n.min_f64) { return false }
+            if n.has_max && !std.f64.is_finite(n.max_f64) { return false }
+            if n.has_min && n.has_max && n.min_f64 > n.max_f64 { return false }
+        }
+        if i > 0u64 {
+            if n.parent.to_u64() >= i {
+                return false
+            }
+            if c.nodes[n.parent.to_u64()].kind is .Greedy {
+                return false
+            }
+            let d: u32 = depths[n.parent.to_u64()] + 1u32
+            if d > MCMD_MAX_DEPTH {
+                return false
+            }
+            depths[i] = d
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mcmd_w_str(mut w: prim.ByteWriter, s: str) {
+    let b: [u8] = s
+    let n: u64 = if b.len() > MCMD_MAX_STR_BYTES { MCMD_MAX_STR_BYTES } else { b.len() }
+    w.push_u16_le(n.to_u16())
+    if n > 0u64 {
+        w.push_bytes(b[0u64..n])
+    }
+}
+
+priv fn mcmd_r_str(mut r: prim.ByteReader) -> Result<str, McmdError> {
+    let .Some(n_u16) = r.read_u16_le() else { return .Err(.Truncated) }
+    let n: u64 = n_u16.to_u64()
+    if n > MCMD_MAX_STR_BYTES { return .Err(.LimitExceeded) }
+    let .Some(sl) = r.take(n) else { return .Err(.Truncated) }
+    try {
+        .Ok(std.text.from_utf8_slice(sl)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidText),
+    }
+}
+
+/// Encodes validated `commands` into the canonical little-endian `MCMD` v1 binary format.
+pub fn encode_mcmd_v1(commands: [CommandSpec]) -> Vec<u8> {
+    let n: u64 = if commands.len() > MCMD_MAX_COMMANDS { MCMD_MAX_COMMANDS } else { commands.len() }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + n * 64u64)
+    w.push_u32_le(MCMD_MAGIC)
+    w.push_u16_le(MCMD_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let c: view CommandSpec = commands[i]
+        w.push_u8(side_to_u8(c.side))
+        w.push_u8(0u8)
+        let an: u64 = if c.aliases.len() > MCMD_MAX_ALIASES.to_u64() { MCMD_MAX_ALIASES.to_u64() } else { c.aliases.len() }
+        w.push_u16_le(an.to_u16())
+        w.push_u32_le(c.nodes.len().to_u32())
+        mcmd_w_str(mut w, c.owner_mod)
+        let ai: u64 = 0u64
+        while ai < an {
+            mcmd_w_str(mut w, c.aliases[ai])
+            ai += 1u64
+        }
+        let ni: u64 = 0u64
+        while ni < c.nodes.len() {
+            let nd: view CommandNodeSpec = c.nodes[ni]
+            let fl: u8 = (if nd.executable { MCMD_NODE_EXECUTABLE } else { 0u8 })
+                | (if nd.has_min { MCMD_NODE_HAS_MIN } else { 0u8 })
+                | (if nd.has_max { MCMD_NODE_HAS_MAX } else { 0u8 })
+            w.push_u32_le(nd.parent)
+            w.push_u8(command_arg_kind_to_u8(nd.kind))
+            w.push_u8(nd.perm_level)
+            w.push_u8(fl)
+            w.push_u8(0u8)
+            mcmd_w_str(mut w, nd.name)
+            if mcmd_is_int_kind(nd.kind) {
+                if nd.has_min { w.push_u64_le(nd.min_i64.to_u64()) }
+                if nd.has_max { w.push_u64_le(nd.max_i64.to_u64()) }
+            } else if mcmd_is_float_kind(nd.kind) {
+                if nd.has_min { w.push_u64_le(nd.min_f64.to_bits()) }
+                if nd.has_max { w.push_u64_le(nd.max_f64.to_bits()) }
+            }
+            let sn: u64 = if nd.suggestions.len() > MCMD_MAX_SUGGESTIONS.to_u64() { MCMD_MAX_SUGGESTIONS.to_u64() } else { nd.suggestions.len() }
+            w.push_u16_le(sn.to_u16())
+            let si: u64 = 0u64
+            while si < sn {
+                mcmd_w_str(mut w, nd.suggestions[si])
+                si += 1u64
+            }
+            ni += 1u64
+        }
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+/// Strictly decodes and validates an `MCMD` v1 binary payload (fail-closed, bounded).
+pub fn decode_mcmd_v1(raw: [u8]) -> Result<McmdTable, McmdError> {
+    if raw.len() > MCMD_MAX_BYTES { return .Err(.LimitExceeded) }
+    if raw.len() < 12u64 { return .Err(.Truncated) }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return .Err(.Truncated) }
+    if magic != MCMD_MAGIC { return .Err(.BadMagic) }
+    let .Some(ver) = r.read_u16_le() else { return .Err(.Truncated) }
+    let .Some(rsv) = r.read_u16_le() else { return .Err(.Truncated) }
+    if ver != MCMD_VERSION || rsv != 0u16 { return .Err(.BadVersion) }
+    let .Some(cnt) = r.read_u32_le() else { return .Err(.Truncated) }
+    if cnt.to_u64() > MCMD_MAX_COMMANDS { return .Err(.LimitExceeded) }
+    let out: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(cnt.to_u64())
+    let total_nodes: u64 = 0u64
+    let i: u32 = 0u32
+    while i < cnt {
+        let .Some(sb) = r.read_u8() else { return .Err(.Truncated) }
+        let .Some(pad) = r.read_u8() else { return .Err(.Truncated) }
+        if pad != 0u8 { return .Err(.BadVersion) }
+        let side: Side = match sb {
+            0u8 => Side.Client,
+            1u8 => Side.Server,
+            _ => return .Err(.InvalidTree),
+        }
+        let .Some(an) = r.read_u16_le() else { return .Err(.Truncated) }
+        if an.to_u32() > MCMD_MAX_ALIASES { return .Err(.LimitExceeded) }
+        let .Some(nn) = r.read_u32_le() else { return .Err(.Truncated) }
+        if nn == 0u32 || total_nodes + nn.to_u64() > MCMD_MAX_NODES {
+            return .Err(.LimitExceeded)
+        }
+        total_nodes += nn.to_u64()
+        let owner: str = match mcmd_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let aliases: Vec<str> = Vec.with_capacity<str>(an.to_u64())
+        let ai: u16 = 0u16
+        while ai < an {
+            let a: str = match mcmd_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            aliases.push(move a)
+            ai += 1u16
+        }
+        if r.remaining() < nn.to_u64() * 12u64 { return .Err(.Truncated) }
+        let nodes: Vec<CommandNodeSpec> = Vec.with_capacity<CommandNodeSpec>(nn.to_u64())
+        let ni: u32 = 0u32
+        while ni < nn {
+            let .Some(parent) = r.read_u32_le() else { return .Err(.Truncated) }
+            let .Some(kb) = r.read_u8() else { return .Err(.Truncated) }
+            let .Some(perm) = r.read_u8() else { return .Err(.Truncated) }
+            let .Some(fl) = r.read_u8() else { return .Err(.Truncated) }
+            let .Some(npad) = r.read_u8() else { return .Err(.Truncated) }
+            if npad != 0u8 || (fl & (~7u8)) != 0u8 { return .Err(.InvalidTree) }
+            let .Some(kind) = command_arg_kind_from_u8(kb) else { return .Err(.InvalidTree) }
+            let name: str = match mcmd_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let has_min: bool = (fl & MCMD_NODE_HAS_MIN) != 0u8
+            let has_max: bool = (fl & MCMD_NODE_HAS_MAX) != 0u8
+            let min_i: i64 = 0i64
+            let max_i: i64 = 0i64
+            let min_f: f64 = 0.0f64
+            let max_f: f64 = 0.0f64
+            if mcmd_is_int_kind(kind) {
+                if has_min { let .Some(v) = r.read_u64_le() else { return .Err(.Truncated) }; min_i = v.to_i64() }
+                if has_max { let .Some(v) = r.read_u64_le() else { return .Err(.Truncated) }; max_i = v.to_i64() }
+            } else if mcmd_is_float_kind(kind) {
+                if has_min { let .Some(v) = r.read_u64_le() else { return .Err(.Truncated) }; min_f = std.f64.from_bits(v) }
+                if has_max { let .Some(v) = r.read_u64_le() else { return .Err(.Truncated) }; max_f = std.f64.from_bits(v) }
+            } else if has_min || has_max {
+                return .Err(.InvalidTree)
+            }
+            let .Some(sn) = r.read_u16_le() else { return .Err(.Truncated) }
+            if sn.to_u32() > MCMD_MAX_SUGGESTIONS { return .Err(.LimitExceeded) }
+            let sugs: Vec<str> = Vec.with_capacity<str>(sn.to_u64())
+            let si: u16 = 0u16
+            while si < sn {
+                let sg: str = match mcmd_r_str(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                sugs.push(move sg)
+                si += 1u16
+            }
+            nodes.push(CommandNodeSpec {
+                parent: parent,
+                name: move name,
+                kind: kind,
+                perm_level: perm,
+                executable: (fl & MCMD_NODE_EXECUTABLE) != 0u8,
+                has_min: has_min,
+                has_max: has_max,
+                min_i64: min_i,
+                max_i64: max_i,
+                min_f64: min_f,
+                max_f64: max_f,
+                suggestions: move sugs,
+            })
+            ni += 1u32
+        }
+        let spec: CommandSpec = CommandSpec {
+            owner_mod: move owner,
+            side: side,
+            aliases: move aliases,
+            nodes: move nodes,
+        }
+        if !validate_command_spec(spec) {
+            return .Err(.InvalidTree)
+        }
+        out.push(move spec)
+        i += 1u32
+    }
+    if r.remaining() != 0u64 { return .Err(.TrailingBytes) }
+    .Ok(McmdTable { commands: move out })
+}
+
+/// Returns `true` when `raw` is a strictly valid `MCMD` v1 subtable.
+pub fn verify_mcmd_v1(raw: [u8]) -> bool {
+    decode_mcmd_v1(raw) is .Ok { .. }
+}
+
+/// Merges `incoming` into `dst` (first-wins per `(side, root_name)`).
+pub fn merge_mcmd_into(mut dst: McmdTable, incoming: McmdTable) {
+    let i: u64 = 0u64
+    while i < incoming.commands.len() {
+        let c: view CommandSpec = incoming.commands[i]
+        if c.nodes.len() > 0u64 && dst.commands.len() < MCMD_MAX_COMMANDS {
+            let rname: str = c.nodes[0u64].name
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < dst.commands.len() {
+                if dst.commands[j].side == c.side
+                    && dst.commands[j].nodes.len() > 0u64
+                    && dst.commands[j].nodes[0u64].name == rname
+                {
+                    dup = true
+                    break
+                }
+                j += 1u64
+            }
+            if !dup {
+                dst.commands.push(clone_command_spec(c))
+            }
+        }
+        i += 1u64
+    }
+}
+
+test "manifest commands parse, clone, merge, and round-trip through MCMD v1" {
+    let src: str = "Mod {\n  id: \"top\"\n  version: \"1.0.0\"\n  side: .Both\n  mc: [\"26.4.1\"]\n  caps: [.WorldRead, .Input]\n  hooks: [.CommandExec, .ClientCommand]\n  commands: [\n    Command {\n      name: \"theoneprobe\"\n      aliases: [\"top\"]\n      perm_level: 0\n      children: [\n        \"config\",\n        Literal { name: \"need\", executable: true },\n        Literal { name: \"scale\", perm_level: 2, children: [Arg { name: \"v\", kind: .Double, min: 0.5, max: 4.0, executable: true }] },\n        Literal { name: \"mode\", children: [Arg { name: \"m\", kind: .Word, executable: true, suggestions: [\"compact\", \"full\"] }] },\n        Literal { name: \"forget\", children: [Arg { name: \"who\", kind: .Player, executable: true }] }\n      ]\n    },\n    Command { name: \"topui\", side: .Client, executable: true, children: [\"open\", \"reset\"] }\n  ]\n}\n"
+    let m: ModManifest = parse_manifest(src)?
+    let mc: ModManifest = clone_manifest(m)
+    assert mc.commands.len() == 2u64
+    assert mc.commands[0u64].owner_mod == "top"
+    assert mc.commands[0u64].side is Side.Server
+    assert mc.commands[0u64].aliases.len() == 1u64 && mc.commands[0u64].aliases[0u64] == "top"
+    assert mc.commands[0u64].nodes.len() == 9u64
+    assert mc.commands[1u64].side is Side.Client
+
+    let raw: Vec<u8> = encode_mcmd_v1(mc.commands.view_of())
+    assert verify_mcmd_v1(raw.view_of())
+    let .Ok(dec) = decode_mcmd_v1(raw.view_of()) else { assert false; return }
+    assert dec.commands.len() == 2u64
+    assert dec.commands[0u64].nodes[4u64].has_min && dec.commands[0u64].nodes[4u64].min_f64 == 0.5f64
+    assert dec.commands[0u64].nodes[6u64].suggestions.len() == 2u64
+
+    // Merge is first-wins per (side, root_name).
+    let merged: McmdTable = McmdTable { commands: Vec.new<CommandSpec>() }
+    merge_mcmd_into(mut merged, dec)
+    let .Ok(dec2) = decode_mcmd_v1(raw.view_of()) else { assert false; return }
+    merge_mcmd_into(mut merged, dec2)
+    assert merged.commands.len() == 2u64
+
+    // Fail-closed decoding.
+    let bad: Vec<u8> = raw.clone()
+    bad[0u64] = 0u8
+    assert decode_mcmd_v1(bad.view_of()) is .Err(.BadMagic)
+    assert decode_mcmd_v1(raw.view_of()[0u64..8u64]) is .Err(.Truncated)
+    let tr: Vec<u8> = raw.clone()
+    tr.push(0u8)
+    assert decode_mcmd_v1(tr.view_of()) is .Err(.TrailingBytes)
+
+    // Client-only mod defaults Command side to .Client.
+    let cm: ModManifest = parse_manifest("Mod { id: \"bf3\", version: \"1.0.0\", side: .Client, commands: [Command { name: \"betterf3\", children: [\"config\"] }] }")?
+    assert cm.commands[0u64].side is Side.Client
+}
+
+test "manifest commands reject reserved roots, side mismatch, greedy children, and bad bounds" {
+    let cases: [str; 5] = [
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"marrow\" }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"ok\", aliases: [\"mod\"] }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", side: .Client, commands: [Command { name: \"srv\", side: .Server }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"g\", children: [Arg { name: \"x\", kind: .Greedy, children: [\"after\"] }] }] }",
+        "Mod { id: \"a\", version: \"1.0.0\", commands: [Command { name: \"b\", children: [Arg { name: \"n\", kind: .Int, min: 10, max: 2 }] }] }",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let failed: bool = try { let _ = parse_manifest(cases[i])?; false } catch { _ => true }
+        assert failed
+        i += 1u64
+    }
+}
