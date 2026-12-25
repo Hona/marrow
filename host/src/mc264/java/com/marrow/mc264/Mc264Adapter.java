@@ -225,6 +225,8 @@ import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.lighting.LayerLightEventListener;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.entity.ChunkEntities;
@@ -7793,6 +7795,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
+    }
+
+    /**
+     * Tail filter for {@code WorldDimensions.bake(Registry)} marking non-{@code minecraft}
+     * dimensions supplied by mounted Marrow mods as {@code Lifecycle.stable()} so they do not
+     * trigger the vanilla experimental-settings warning on world creation or load.
+     */
+    public static WorldDimensions.Complete filterBakedDimensions(
+        WorldDimensions.Complete complete,
+        Registry<LevelStem> datapackDimensions
+    ) {
+        return MarrowPackResources.filterBakedDimensions(complete, datapackDimensions, activeVirtualPack());
     }
 
     /** Tail hook for {@code Bootstrap.wrapStreams()} flushing buffered pre-bootstrap logs into {@code latest.log}. */

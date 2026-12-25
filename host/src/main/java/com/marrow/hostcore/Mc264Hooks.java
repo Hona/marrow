@@ -92,6 +92,7 @@ public final class Mc264Hooks {
         "net/minecraft/core/component/DataComponentInitializers";
     public static final String CLS_STAT_TYPE = "net/minecraft/stats/StatType";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
+    public static final String CLS_WORLD_DIMENSIONS = "net/minecraft/world/level/levelgen/WorldDimensions";
     public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
     public static final String CLS_OPTIONS = "net/minecraft/client/Options";
     public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
@@ -338,6 +339,13 @@ public final class Mc264Hooks {
     public static final String DESC_PACK_REPO_INIT =
         "([Lnet/minecraft/server/packs/repository/RepositorySource;)V";
 
+    public static final String DESC_WORLD_DIMENSIONS_BAKE =
+        "(Lnet/minecraft/core/Registry;)Lnet/minecraft/world/level/levelgen/WorldDimensions$Complete;";
+
+    public static final String DESC_FILTER_BAKED_DIMENSIONS =
+        "(Lnet/minecraft/world/level/levelgen/WorldDimensions$Complete;Lnet/minecraft/core/Registry;)"
+            + "Lnet/minecraft/world/level/levelgen/WorldDimensions$Complete;";
+
     public static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
 
     public static final String DESC_TOAST_EXTRACT = "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V";
@@ -399,6 +407,14 @@ public final class Mc264Hooks {
         Map.entry(CLS_BOOTSTRAP, List.of(
             Hook.tail("wrapStreams", "()V",
                 ADAPTER, "onBootstrapStreamsWrapped", "()V")
+        )),
+        Map.entry(CLS_WORLD_DIMENSIONS, List.of(
+            Hook.tailFilterReturn(
+                "bake",
+                DESC_WORLD_DIMENSIONS_BAKE,
+                ADAPTER, "filterBakedDimensions",
+                DESC_FILTER_BAKED_DIMENSIONS,
+                Arg.aload(1))
         )),
         Map.entry(CLS_REGISTRY_BUILDER, List.of(
             Hook.beforeInvoke(

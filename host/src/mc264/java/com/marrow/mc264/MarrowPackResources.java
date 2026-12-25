@@ -3,6 +3,7 @@ package com.marrow.mc264;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.VirtualPackV2;
+import com.mojang.serialization.Lifecycle;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -24,10 +25,17 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
+import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
+import net.minecraft.core.Registry;
+import net.minecraft.core.WritableRegistry;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryDataLoader;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.packs.AbstractPackMetadataResources;
 import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackMetadataResources;
@@ -40,6 +48,8 @@ import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.repository.RepositorySource;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.IoSupplier;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.WorldDimensions;
 
 /**
  * Direct-compiled Minecraft {@code 26.4.1} {@link PackResources} and {@link RepositorySource}
@@ -576,6 +586,112 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
         if (out != null) {
             out.println("[Marrow] [WARN] MarrowPackResources: failed " + op + " " + path + ": " + ex.getMessage());
         }
+    }
+
+    /**
+     * Returns {@code true} when {@code key} is a non-{@code minecraft} dimension whose winning
+     * entry in {@code datapackDimensions} was loaded from Marrow's virtual pack with
+     * {@link Lifecycle#stable()} and whose {@code data/<ns>/dimension/<path>.json} is still
+     * mounted in {@code vpack}.
+     *
+     * <p>Vanilla-namespace dimensions (including replaced {@code minecraft:overworld},
+     * {@code minecraft:the_nether}, and {@code minecraft:the_end}), third-party datapack
+     * dimensions, third-party overrides of a mod dimension, and unmounted mod dimensions all
+     * return {@code false}.
+     */
+    public static boolean isMountedModDimension(
+        VirtualPackV2 vpack,
+        Registry<LevelStem> datapackDimensions,
+        ResourceKey<LevelStem> key
+    ) {
+        if (vpack == null || datapackDimensions == null || key == null) {
+            return false;
+        }
+        Identifier id = key.identifier();
+        String ns = id.getNamespace();
+        if ("minecraft".equals(ns)) {
+            return false;
+        }
+        Optional<RegistrationInfo> regInfo = datapackDimensions.registrationInfo(key);
+        if (regInfo.isEmpty()) {
+            return false;
+        }
+        RegistrationInfo info = regInfo.get();
+        if (info.lifecycle() != Lifecycle.stable()) {
+            return false;
+        }
+        Optional<KnownPack> known = info.knownPackInfo();
+        if (known.isEmpty()) {
+            return false;
+        }
+        KnownPack kp = known.get();
+        if (!McntDefs.KNOWN_PACK_NAMESPACE.equals(kp.namespace())
+            || !McntDefs.KNOWN_PACK_ID.equals(kp.id())) {
+            return false;
+        }
+        String relPath = "dimension/" + id.getPath() + ".json";
+        if (vpack.resourceExists(true, ns, relPath)) {
+            return true;
+        }
+        int extra = vpack.extraDataLayerCount();
+        for (int layer = 1; layer <= extra; layer++) {
+            if (vpack.getExtraDataLayerResource(layer, ns, relPath) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Promotes non-{@code minecraft} dimensions provided by mounted Marrow mods from
+     * {@link Lifecycle#experimental()} to {@link Lifecycle#stable()} in a freshly baked
+     * {@link WorldDimensions.Complete}, preserving registration order and leaving replaced or
+     * missing vanilla dimensions, third-party datapacks, and unmounted mod dimensions
+     * experimental.
+     */
+    public static WorldDimensions.Complete filterBakedDimensions(
+        WorldDimensions.Complete complete,
+        Registry<LevelStem> datapackDimensions,
+        VirtualPackV2 vpack
+    ) {
+        if (complete == null || datapackDimensions == null || vpack == null) {
+            return complete;
+        }
+        if (complete.lifecycle() == Lifecycle.stable()) {
+            return complete;
+        }
+        Registry<LevelStem> dims = complete.dimensions();
+        List<Holder.Reference<LevelStem>> elements = dims.listElements().toList();
+        boolean anyPromoted = false;
+        for (Holder.Reference<LevelStem> ref : elements) {
+            ResourceKey<LevelStem> key = ref.key();
+            Lifecycle cur = dims.registrationInfo(key)
+                .map(RegistrationInfo::lifecycle)
+                .orElse(Lifecycle.experimental());
+            if (cur == Lifecycle.experimental() && isMountedModDimension(vpack, datapackDimensions, key)) {
+                anyPromoted = true;
+                break;
+            }
+        }
+        if (!anyPromoted) {
+            return complete;
+        }
+        boolean hasBuiltin = dims.containsKey(LevelStem.OVERWORLD)
+            && dims.containsKey(LevelStem.NETHER)
+            && dims.containsKey(LevelStem.END);
+        Lifecycle base = hasBuiltin ? Lifecycle.stable() : Lifecycle.experimental();
+        WritableRegistry<LevelStem> rebuilt = new MappedRegistry<>(Registries.LEVEL_STEM, base);
+        for (Holder.Reference<LevelStem> ref : elements) {
+            ResourceKey<LevelStem> key = ref.key();
+            RegistrationInfo info = dims.registrationInfo(key)
+                .orElseGet(() -> new RegistrationInfo(Optional.empty(), Lifecycle.experimental()));
+            if (info.lifecycle() == Lifecycle.experimental()
+                && isMountedModDimension(vpack, datapackDimensions, key)) {
+                info = new RegistrationInfo(info.knownPackInfo(), Lifecycle.stable());
+            }
+            rebuilt.register(key, ref.value(), info);
+        }
+        return new WorldDimensions.Complete(rebuilt.freeze(), complete.specialWorldProperty());
     }
 
     /** Appends Marrow's {@link RepositorySource} to a {@code PackRepository} constructor array. */
