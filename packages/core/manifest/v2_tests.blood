@@ -1639,3 +1639,31 @@ test "manifest parses sdk field and check_sdk_compat rejects mismatched SDK rang
     let bad_m: ModManifest = parse_manifest("Mod { id: \"c\" version: \"0.1.0\" sdk: \"not-semver\" mc: [\"26.4.1\"] }")?
     assert check_sdk_compat([bad_m], "0.3.1").is_err()
 }
+
+priv fn solve_prerelease_pack(mods: Vec<ModManifest>) -> str {
+    match solve_pack_v2(mods, "26.4.1", 0u64) {
+        .Ok { value } => {
+            let vs: Vec<str> = []
+            for e in value.entries {
+                vs.push("${e.id} ${e.version}")
+            }
+            join_str_csv(vs)
+        },
+        .Err { error } => format_solve_error(error),
+    }
+}
+
+test "a pack with one prerelease mod resolves to that mod" {
+    assert solve_prerelease_pack([mk_v2("mymod", "0.1.0-beta.1", ["26.4.1"], 0u64, 0u64, [])]) == "mymod 0.1.0-beta.1"
+}
+
+test "prerelease roots pick the newest prerelease and still prefer a stable release" {
+    assert solve_prerelease_pack([
+        mk_v2("mymod", "0.1.0-beta.1", ["26.4.1"], 0u64, 0u64, []),
+        mk_v2("mymod", "0.1.0-beta.2", ["26.4.1"], 0u64, 0u64, []),
+    ]) == "mymod 0.1.0-beta.2"
+    assert solve_prerelease_pack([
+        mk_v2("mymod", "0.2.0-beta.1", ["26.4.1"], 0u64, 0u64, []),
+        mk_v2("mymod", "0.1.0", ["26.4.1"], 0u64, 0u64, []),
+    ]) == "mymod 0.1.0"
+}

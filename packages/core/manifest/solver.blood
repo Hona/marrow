@@ -731,10 +731,17 @@ priv fn narrow_alias_req(
         }
         si += 1u64
     }
-    let sets: Vec<semver.ComparatorSet> = Vec.with_capacity<semver.ComparatorSet>(allowed_idx.len())
+    NarrowedAliasReq {
+        req: exact_versions_req(allowed_idx.view_of(), versions)
+        empty_after_filter: false
+    }
+}
+
+priv fn exact_versions_req(indices: [u32], versions: Vec<semver.Version>) -> semver.VersionReq {
+    let sets: Vec<semver.ComparatorSet> = Vec.with_capacity<semver.ComparatorSet>(indices.len())
     let ai: u64 = 0u64
-    while ai < allowed_idx.len() {
-        let v: semver.Version = versions[allowed_idx[ai].to_u64()]
+    while ai < indices.len() {
+        let v: semver.Version = versions[indices[ai].to_u64()]
         let cmp: semver.Comparator = semver.Comparator {
             op: semver.Op.Exact
             major: .Some(v.major)
@@ -745,10 +752,16 @@ priv fn narrow_alias_req(
         sets.push(semver.ComparatorSet { comparators: [move cmp] })
         ai += 1u64
     }
-    NarrowedAliasReq {
-        req: semver.VersionReq { sets: move sets }
-        empty_after_filter: false
+    semver.VersionReq { sets: move sets }
+}
+
+priv fn root_req_for(cand_indices: [u32], versions: Vec<semver.Version>, any_req: semver.VersionReq) -> semver.VersionReq {
+    for mi in cand_indices {
+        if !semver.is_prerelease(versions[mi.to_u64()]) {
+            return semver.clone_req(any_req)
+        }
     }
+    exact_versions_req(cand_indices, versions)
 }
 
 priv fn format_missing_alias_provider(dep_id: str, alias: str) -> str {
@@ -1318,9 +1331,13 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
     let roots: Vec<semver.DepEdge> = Vec.with_capacity<semver.DepEdge>(all_ids.len())
     let ri: u64 = 0u64
     while ri < all_ids.len() {
+        let root_req: semver.VersionReq = match pkg_to_slot.lookup(all_ids[ri]) {
+            .Some(pslot) => root_req_for(pkg_cands[pslot.to_u64()].view_of(), versions, any_req),
+            .None => semver.clone_req(any_req),
+        }
         roots.push(semver.DepEdge {
             pkg_name: all_ids[ri].clone()
-            req: semver.clone_req(any_req)
+            req: move root_req
             optional: false
             breaks: false
         })
