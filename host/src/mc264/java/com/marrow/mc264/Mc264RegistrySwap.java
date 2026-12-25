@@ -824,6 +824,8 @@ public final class Mc264RegistrySwap {
                 case McntDefs.BLOCK_BASE_WALL_SIGN -> Blocks.OAK_WALL_SIGN;
                 case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN -> Blocks.OAK_HANGING_SIGN;
                 case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> Blocks.OAK_WALL_HANGING_SIGN;
+                case McntDefs.BLOCK_BASE_SKULL -> Blocks.SKELETON_SKULL;
+                case McntDefs.BLOCK_BASE_WALL_SKULL -> Blocks.SKELETON_WALL_SKULL;
                 default -> throw new IllegalArgumentException(
                     "Unsupported MBLB block base kind " + bd.base().kind() + " for '" + bd.id() + "'");
             };

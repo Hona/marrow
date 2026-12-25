@@ -26,6 +26,26 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_PLAYER_ATTACK_STRENGTH = 505;
     /** Call {@code Player.startUsingItem(hand)} or {@code stopUsingItem()} (8 B -> 1 B bool). */
     public static final int SYNC_OP_PLAYER_START_USING_ITEM = 506;
+    /** Set the custom output stack/costs for the active {@code .AnvilEval} dispatch (24 B -> 1 B bool). */
+    public static final int SYNC_OP_ANVIL_SET_RESULT = 507;
+    /** Client-only: read the local player's interpolated item-use state (4 B -> 20 B). */
+    public static final int SYNC_OP_LOCAL_PLAYER_USE_STATE = 508;
+    /** Common: list {@code BuiltInRegistries.POTION} summary records (8 B -> 4 + 32*N B). */
+    public static final int SYNC_OP_POTION_LIST = 509;
+    /** Common: resolve a potion {@code xxh64} hash to its {@code "ns:path"} ID (8 B -> 4 + len B). */
+    public static final int SYNC_OP_POTION_ID = 510;
+
+    public static final int PICKUP_KIND_ITEM_ENTITY = 0;
+    public static final int PICKUP_KIND_ARROW = 1;
+    public static final int ANVIL_SET_RESULT_REQ_BYTES = 24;
+    public static final int PLAYER_USE_STATE_BYTES = 20;
+    public static final int POTION_INFO_BYTES = 32;
+    public static final int POTION_LIST_MAX_BATCH = 128;
+    public static final int POTION_ID_MAX_BYTES = 256;
+    public static final int POTION_FLAG_HAS_EFFECTS = 1 << 0;
+    public static final int POTION_FLAG_HARMFUL = 1 << 1;
+    public static final int POTION_FLAG_BENEFICIAL = 1 << 2;
+    public static final int POTION_FLAG_INSTANT = 1 << 3;
 
     public static final int PROJ_SPAWN_SPEC_BYTES = 128;
     public static final int PROJ_SET_STATE_BYTES = 48;

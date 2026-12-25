@@ -889,6 +889,12 @@ pub const OP_WR_BLOCK_UPDATE_SHAPE: u32 = 0x078Au32
 pub const OP_WR_COMBAT_DAMAGE_EXTRA: u32 = 0x078Bu32
 /// Generated SDK vtable opcode for `OP_WR_PLAYER_ATTACK_STRENGTH`.
 pub const OP_WR_PLAYER_ATTACK_STRENGTH: u32 = 0x078Cu32
+/// Generated SDK vtable opcode for `OP_WR_LOCAL_PLAYER_USE_STATE`.
+pub const OP_WR_LOCAL_PLAYER_USE_STATE: u32 = 0x078Du32
+/// Generated SDK vtable opcode for `OP_WR_POTION_LIST`.
+pub const OP_WR_POTION_LIST: u32 = 0x078Eu32
+/// Generated SDK vtable opcode for `OP_WR_POTION_ID`.
+pub const OP_WR_POTION_ID: u32 = 0x078Fu32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1141,6 +1147,10 @@ pub const OP_WW_SET_ARMOR_PIERCE_OUT: u32 = 0x087Cu32
 pub const OP_WW_PLAYER_RESET_ATTACK_STRENGTH: u32 = 0x087Du32
 /// Generated SDK vtable opcode for `OP_WW_PLAYER_START_USING_ITEM`.
 pub const OP_WW_PLAYER_START_USING_ITEM: u32 = 0x087Eu32
+/// Generated SDK vtable opcode for `OP_WW_ITEM_PICKUP_SET_CONSUMED`.
+pub const OP_WW_ITEM_PICKUP_SET_CONSUMED: u32 = 0x087Fu32
+/// Generated SDK vtable opcode for `OP_WW_ANVIL_SET_RESULT`.
+pub const OP_WW_ANVIL_SET_RESULT: u32 = 0x0880u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1279,17 +1289,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 634u32
+pub const SDK_OP_COUNT: u32 = 639u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xFD34F9D848D2AAF2u64
+pub const SDK_SCHEMA_HASH: u64 = 0x945960E9E3034B77u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,78,140,126,5,14,15,9,7,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,78,143,128,5,14,15,9,7,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x945960E9E3034B77u64 => true,
         0xFD34F9D848D2AAF2u64 => true,
         0x8B370C11F1674C4Fu64 => true,
         0x7BBBC8D014E2BD70u64 => true,
@@ -1402,8 +1413,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 128u32,
         6u32 => 78u32,
-        7u32 => 140u32,
-        8u32 => 126u32,
+        7u32 => 143u32,
+        8u32 => 128u32,
         9u32 => 5u32,
         10u32 => 14u32,
         11u32 => 15u32,

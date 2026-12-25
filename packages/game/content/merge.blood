@@ -447,6 +447,7 @@ priv fn merge_blob(
         sei += 1u32
     }
     merge_mext_combat_tables(raw, view, mut b)
+    merge_mext_skull_tables(raw, view, mut b)
     copy_multi_box_shapes(raw, kept_blocks, mut b)
     .Ok(())
 }

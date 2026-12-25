@@ -6011,6 +6011,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_attack_strength(b_sl[0u64], player_id, adjust_ticks)
     }
+    fn local_player_use_state(partial_tick: f32) -> marrow.PlayerUseState {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_local_player_use_state(b_sl[0u64], partial_tick)
+    }
+    fn potion_list(offset: u32, mut out: [marrow.PotionInfo]) -> u32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_potion_list(b_sl[0u64], offset, mut out)
+    }
+    fn potion_id(potion_hash: u64) -> Option<str> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_potion_id(b_sl[0u64], potion_hash)
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7801,6 +7819,18 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_player_start_using_item(mut b_sl[0u64], player_id, hand)
+    }
+    fn item_pickup_set_consumed(count: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_item_pickup_set_consumed(mut b_sl[0u64], count)
+    }
+    fn anvil_set_result(result: marrow.StackHandle, xp_cost: i32, material_cost: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_anvil_set_result(mut b_sl[0u64], result, xp_cost, material_cost)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

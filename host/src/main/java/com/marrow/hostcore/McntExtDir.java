@@ -72,7 +72,8 @@ public final class McntExtDir {
     public static final int ITEM_BASE_ARROW = 1;
     public static final int ITEM_BASE_BOW = 2;
     public static final int ITEM_BASE_CROSSBOW = 3;
-    public static final int ITEM_BASE_MAX = 3;
+    public static final int ITEM_BASE_SMITHING_TEMPLATE = 4;
+    public static final int ITEM_BASE_MAX = 4;
     public static final int MIT2_FLAG_BLOCKS_ATTACKS = 1 << 0;
     public static final int MIT2_FLAG_ALLOW_FIREWORKS = 1 << 1;
     public static final int MIT2_FLAG_EXTRA_ENCHANTS_PRIMARY = 1 << 2;
@@ -85,6 +86,28 @@ public final class McntExtDir {
     public static final int ITEM_ATTR_MOD_MAX_COUNT = 16384;
     public static final int ITEM_ATTR_OP_MAX = 2;
     public static final int SLOT_GROUP_MAX = 10;
+
+    /** Little-endian {@code "MSKL"} magic word ({@code 0x4C4B534D}). */
+    public static final int MSKL_MAGIC = 0x4C4B_534D;
+    public static final int MSKL_VERSION = 1;
+    public static final int STRIDE_SKULL_DEF = 40;
+    public static final int SKULL_DEF_MAX_COUNT = 4096;
+    public static final int SKULL_PRESET_HUMANOID = 0;
+    public static final int SKULL_PRESET_MOB = 1;
+    public static final int SKULL_PRESET_PIGLIN = 2;
+    public static final int SKULL_PRESET_ILLAGER = 3;
+    public static final int SKULL_PRESET_WITCH = 4;
+    public static final int SKULL_PRESET_ENDERMAN = 5;
+    public static final int SKULL_PRESET_MAX = 5;
+    public static final int SKULL_FLAG_OVERLAY_EMISSIVE = 1 << 0;
+    public static final int SKULL_FLAG_NO_HAT = 1 << 1;
+    public static final int SKULL_FLAGS_MASK = 3;
+
+    /** Little-endian {@code "MSMT"} magic word ({@code 0x544D534D}). */
+    public static final int MSMT_MAGIC = 0x544D_534D;
+    public static final int MSMT_VERSION = 1;
+    public static final int STRIDE_SMITHING_TMPL = 56;
+    public static final int SMITHING_TMPL_MAX_COUNT = 4096;
 
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
@@ -143,6 +166,32 @@ public final class McntExtDir {
         int slotGroup
     ) {}
 
+    /** Decoded 40-byte {@code MSKL} custom skull descriptor keyed by standing {@code blockHash}. */
+    public record SkullDef(
+        long blockHash,
+        String texture,
+        String overlayTexture,
+        int preset,
+        int flags,
+        int texW,
+        int texH,
+        String noteBlockSound
+    ) {
+        public boolean overlayEmissive() { return (flags & SKULL_FLAG_OVERLAY_EMISSIVE) != 0; }
+        public boolean noHat() { return (flags & SKULL_FLAG_NO_HAT) != 0; }
+    }
+
+    /** Decoded 56-byte {@code MSMT} {@code SmithingTemplateItem} descriptor keyed by {@code itemHash}. */
+    public record SmithingTemplateDef(
+        long itemHash,
+        String appliesToKey,
+        String ingredientsKey,
+        String baseSlotDescKey,
+        String additionSlotDescKey,
+        String baseSlotIconsCsv,
+        String additionSlotIconsCsv
+    ) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -150,11 +199,14 @@ public final class McntExtDir {
         SpawnEggDef[] spawnEggs,
         ProjectileExtraDef[] projExtras,
         ItemExt2Def[] itemExt2,
-        ItemAttrModDef[] itemAttrMods
+        ItemAttrModDef[] itemAttrMods,
+        SkullDef[] skulls,
+        SmithingTemplateDef[] smithingTemplates
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
-            new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0]);
+            new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
+            new SkullDef[0], new SmithingTemplateDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -290,11 +342,21 @@ public final class McntExtDir {
         ItemAttrModDef[] itemAttrMods = miam != null
             ? parseItemAttrMods(mcnt, miam, (int) poolOff, (int) poolLen)
             : new ItemAttrModDef[0];
-        return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs, projExtras, itemExt2, itemAttrMods);
+        DirEntry mskl = entries.get(Integer.valueOf(MSKL_MAGIC));
+        SkullDef[] skulls = mskl != null
+            ? parseSkulls(mcnt, mskl, (int) poolOff, (int) poolLen)
+            : new SkullDef[0];
+        DirEntry msmt = entries.get(Integer.valueOf(MSMT_MAGIC));
+        SmithingTemplateDef[] smithingTemplates = msmt != null
+            ? parseSmithingTemplates(mcnt, msmt, (int) poolOff, (int) poolLen)
+            : new SmithingTemplateDef[0];
+        return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
+            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates);
     }
 
     private static boolean isKnownTag(int tag) {
-        return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC || tag == MIT2_MAGIC || tag == MIAM_MAGIC;
+        return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
+            || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC;
     }
 
     private static GameEventDef[] parseGameEvents(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
@@ -476,6 +538,78 @@ public final class McntExtDir {
             out[i] = new ItemAttrModDef(ih, mh, attr, modId, amt, op, sg);
             prevIh = ih;
             prevMh = mh;
+        }
+        return out;
+    }
+
+    private static SkullDef[] parseSkulls(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MSKL_VERSION) {
+            throw new IllegalArgumentException("unsupported MSKL version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MSKL_MAGIC, STRIDE_SKULL_DEF, MSKL_VERSION, SKULL_DEF_MAX_COUNT, "MSKL");
+        SkullDef[] out = new SkullDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_SKULL_DEF;
+            long bh = le64(mcnt, at);
+            if (bh == 0L || (i > 0 && Long.compareUnsigned(bh, prev) <= 0)) {
+                throw new IllegalArgumentException("MSKL block_hash unsorted, zero, or duplicate at " + i);
+            }
+            int tOff = Xxh64.le32(mcnt, at + 8);
+            int tLen = Xxh64.le32(mcnt, at + 12);
+            int oOff = Xxh64.le32(mcnt, at + 16);
+            int oLen = Xxh64.le32(mcnt, at + 20);
+            int preset = mcnt[at + 24] & 0xFF;
+            int flags = mcnt[at + 25] & 0xFF;
+            int tw = le16u(mcnt, at + 26);
+            int th = le16u(mcnt, at + 28);
+            int rsv = le16u(mcnt, at + 30);
+            int nOff = Xxh64.le32(mcnt, at + 32);
+            int nLen = Xxh64.le32(mcnt, at + 36);
+            if (tLen <= 0 || preset > SKULL_PRESET_MAX || (flags & ~SKULL_FLAGS_MASK) != 0 || rsv != 0) {
+                throw new IllegalArgumentException("MSKL invalid record at " + i);
+            }
+            String tex = readUtf8(mcnt, poolOff, poolLen, tOff, tLen);
+            String ov = oLen > 0 ? readUtf8(mcnt, poolOff, poolLen, oOff, oLen) : "";
+            String ns = nLen > 0 ? readUtf8(mcnt, poolOff, poolLen, nOff, nLen) : "";
+            out[i] = new SkullDef(bh, tex, ov, preset, flags, tw, th, ns);
+            prev = bh;
+        }
+        return out;
+    }
+
+    private static SmithingTemplateDef[] parseSmithingTemplates(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MSMT_VERSION) {
+            throw new IllegalArgumentException("unsupported MSMT version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MSMT_MAGIC, STRIDE_SMITHING_TMPL, MSMT_VERSION, SMITHING_TMPL_MAX_COUNT, "MSMT");
+        SmithingTemplateDef[] out = new SmithingTemplateDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_SMITHING_TMPL;
+            long ih = le64(mcnt, at);
+            if (ih == 0L || (i > 0 && Long.compareUnsigned(ih, prev) <= 0)) {
+                throw new IllegalArgumentException("MSMT item_hash unsorted, zero, or duplicate at " + i);
+            }
+            int l0 = Xxh64.le32(mcnt, at + 12);
+            int l1 = Xxh64.le32(mcnt, at + 20);
+            int l2 = Xxh64.le32(mcnt, at + 28);
+            int l3 = Xxh64.le32(mcnt, at + 36);
+            int l4 = Xxh64.le32(mcnt, at + 44);
+            int l5 = Xxh64.le32(mcnt, at + 52);
+            if (l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0) {
+                throw new IllegalArgumentException("MSMT missing required translation key at " + i);
+            }
+            String s0 = readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 8), l0);
+            String s1 = readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 16), l1);
+            String s2 = readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 24), l2);
+            String s3 = readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 32), l3);
+            String s4 = l4 > 0 ? readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 40), l4) : "";
+            String s5 = l5 > 0 ? readUtf8(mcnt, poolOff, poolLen, Xxh64.le32(mcnt, at + 48), l5) : "";
+            out[i] = new SmithingTemplateDef(ih, s0, s1, s2, s3, s4, s5);
+            prev = ih;
         }
         return out;
     }

@@ -10,7 +10,7 @@ In the Java ecosystem, one ring mod often ships two or three loader bridges: Bau
 In Marrow, you write **one** Blood implementation targeting unmodified vanilla Minecraft `26.4.1` (JDK 25 FFM, SDK v3). Extra accessory slots live in a flat `storage.MirrorSlot` slice indexed right after the 41 vanilla player slots in `storage.PlayerInvMirror`. Shift-click routing is a plain `storage.SlotGroupRule` slice, passive stats live in `combat.AttributeMap` and `combat.EffectMap`, and saves serialize into a single authenticated `save.WorldSaveEnvelope`.
 
 > [!NOTE] One API on Minecraft 26.4.1
-> Marrow attaches straight to unmodified vanilla Minecraft `26.4.1` with no Baubles, Curios, or Trinkets wrapper layer. Declare `sdk: "^0.3.1"` and `mc: ["26.4.1"]` in `marrow.blood`, and read `marrow.Core.mc_code()` (`260401`) if you ever branch across drops in the 17-service capability-split mod SDK v3 (**634 opcodes**). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT`, and embeds compiled `.bmod` payloads (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); live `WorldRead`/`WorldWrite` host mirroring continues expanding.
+> Marrow attaches straight to unmodified vanilla Minecraft `26.4.1` with no Baubles, Curios, or Trinkets wrapper layer. Declare `sdk: "^0.3.1"` and `mc: ["26.4.1"]` in `marrow.blood`, and read `marrow.Core.mc_code()` (`260401`) if you ever branch across drops in the 17-service capability-split mod SDK v3 (**639 opcodes**). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT`, and embeds compiled `.bmod` payloads (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); live `WorldRead`/`WorldWrite` host mirroring continues expanding.
 
 ## At a glance {#curios-map}
 

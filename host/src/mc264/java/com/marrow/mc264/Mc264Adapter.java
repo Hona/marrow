@@ -1077,6 +1077,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ? -1
                     : Mc264ClientVoices.handleSyncCall(this, op, in, inLen, out, outCap);
             }
+            if (op == com.marrow.hostcore.CombatEntityCodec.SYNC_OP_LOCAL_PLAYER_USE_STATE) {
+                return runtime.isDedicatedServer()
+                    ? -1
+                    : Mc264EntityTraitsClient.syncLocalPlayerUseState(in, inLen, out, outCap);
+            }
             if (com.marrow.hostcore.CombatEntityCodec.isCombatEntitySyncOp(op)) {
                 return Mc264EntityCombat.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
             }
@@ -7987,6 +7992,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         verifyMc264Hooks(null);
         MarrowCustomRecipe.registerSerializer();
         MarrowCustomBrewingRecipe.registerSerializer();
+        MarrowTagCookingRecipes.registerSerializers();
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {

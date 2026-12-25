@@ -8144,6 +8144,17 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.projectile_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_ITEM_PICKUP {
+        match marrow.decode_item_pickup_event(mbox) {
+            .Some(ev) => .Some(marrow.item_pickup_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_ANVIL_EVAL {
+        let ambox: [u8] = core.frame.bytes[wire.HF_COMBAT_LOOT_MAILBOX..(wire.HF_COMBAT_LOOT_MAILBOX + wire.ANVIL_EVAL_BYTES)]
+        match marrow.decode_anvil_eval_event(ambox) {
+            .Some(ev) => .Some(marrow.anvil_eval_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }

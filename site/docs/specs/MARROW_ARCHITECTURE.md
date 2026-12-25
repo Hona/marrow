@@ -119,7 +119,7 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **634** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0xFD34F9D848D2AAF2`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **639** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x945960E9E3034B77`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
@@ -130,8 +130,8 @@ Every mod crosses two capability firewalls:
 | `4` | `Admin` | 4 | `.Host` | Server |
 | `5` | `Ui` | 128 | `.Hud` | Client |
 | `6` | `Gpu` | 78 | `.Render` | Client |
-| `7` | `WorldRead` | 140 | `.WorldRead` | Common |
-| `8` | `WorldWrite` | 126 | `.WorldWrite` | Server |
+| `7` | `WorldRead` | 143 | `.WorldRead` | Common |
+| `8` | `WorldWrite` | 128 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |
 | `10` | `Data` | 14 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 15 | `.InputWrite` | Client |

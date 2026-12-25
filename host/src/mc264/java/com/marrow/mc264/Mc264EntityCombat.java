@@ -117,6 +117,15 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_PLAYER_START_USING_ITEM) {
             return Mc264Projectiles.syncPlayerStartUsingItem(srv, in, inLen, out, outCap);
         }
+        if (op == CombatEntityCodec.SYNC_OP_ANVIL_SET_RESULT) {
+            return Mc264PickupAnvil.syncAnvilSetResult(in, inLen, out, outCap);
+        }
+        if (op == CombatEntityCodec.SYNC_OP_POTION_LIST) {
+            return Mc264PickupAnvil.syncPotionList(in, inLen, out, outCap);
+        }
+        if (op == CombatEntityCodec.SYNC_OP_POTION_ID) {
+            return Mc264PickupAnvil.syncPotionId(in, inLen, out, outCap);
+        }
         return -3;
     }
 

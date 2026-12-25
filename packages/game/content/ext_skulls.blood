@@ -1,0 +1,453 @@
+namespace content
+
+// `MEXT` v1 sub-tables for custom `SkullBlock` descriptors (`MSKL`, 40 B) and
+// `SmithingTemplateItem` descriptors (`MSMT`, 56 B).
+
+/// `SkullDef.preset`: 8x8x8 humanoid head + outer hat layer (default 64x64 UV).
+pub const SKULL_PRESET_HUMANOID: u8 = 0u8
+/// `SkullDef.preset`: 8x8x8 mob head (default 64x32 UV, e.g. blaze/spider/enderman/skeleton).
+pub const SKULL_PRESET_MOB: u8 = 1u8
+/// `SkullDef.preset`: vanilla `PiglinHeadModel` with animated ears (default 64x64 UV).
+pub const SKULL_PRESET_PIGLIN: u8 = 2u8
+/// `SkullDef.preset`: 8x10x8 illager head with 2x4x2 nose (default 64x64 UV).
+pub const SKULL_PRESET_ILLAGER: u8 = 3u8
+/// `SkullDef.preset`: illager head + nose + tilted 4-tier witch hat (default 64x128 UV).
+pub const SKULL_PRESET_WITCH: u8 = 4u8
+/// `SkullDef.preset`: 8x8x8 enderman head + inset inner jaw at UV `(0, 16)` (default 64x32 UV).
+pub const SKULL_PRESET_ENDERMAN: u8 = 5u8
+/// Highest valid `SKULL_PRESET_*` value.
+pub const SKULL_PRESET_MAX: u8 = 5u8
+
+/// `SkullDef.flags` bit 0: render `overlay_texture` with emissive `RenderTypes.eyes` (e.g. enderman/spider eyes).
+pub const SKULL_FLAG_OVERLAY_EMISSIVE: u8 = 1u8 << 0u8
+/// `SkullDef.flags` bit 1: omit the outer hat layer on `SKULL_PRESET_HUMANOID`.
+pub const SKULL_FLAG_NO_HAT: u8 = 1u8 << 1u8
+/// Bitmask of all valid `SKULL_FLAG_*` bits.
+pub const SKULL_FLAGS_MASK: u8 = 3u8
+
+/// Declarative custom skull descriptor stored in `MEXT`/`MSKL` v1 (`40` bytes), keyed by standing `block_hash`.
+@derive(Copy, Eq)
+pub struct SkullDef {
+    /// `xxh64("ns:path", 0)` of the standing `BLOCK_BASE_SKULL` block.
+    pub block_hash: u64
+    /// String-pool offset of the primary texture `Identifier` (required non-empty).
+    pub texture_off: u32
+    /// String-pool length of the primary texture.
+    pub texture_len: u32
+    /// String-pool offset of optional overlay/emissive texture `Identifier`.
+    pub overlay_off: u32
+    /// String-pool length of optional overlay texture (`0` = none).
+    pub overlay_len: u32
+    /// `SKULL_PRESET_*` model preset.
+    pub preset: u8
+    /// `SKULL_FLAG_*` bitmask.
+    pub flags: u8
+    /// Texture width override (`0` = preset default).
+    pub tex_w: u16
+    /// Texture height override (`0` = preset default).
+    pub tex_h: u16
+    /// String-pool offset of optional `DataComponents.NOTE_BLOCK_SOUND` `Identifier`.
+    pub note_sound_off: u32
+    /// String-pool length of optional note-block sound (`0` = none).
+    pub note_sound_len: u32
+}
+
+/// Declarative `SmithingTemplateItem` descriptor stored in `MEXT`/`MSMT` v1 (`56` bytes), keyed by `item_hash`.
+@derive(Copy, Eq)
+pub struct SmithingTemplateDef {
+    /// `xxh64("ns:path", 0)` of the item.
+    pub item_hash: u64
+    /// String-pool offset of `appliesTo` translation key.
+    pub applies_to_off: u32
+    /// String-pool length of `appliesTo` translation key.
+    pub applies_to_len: u32
+    /// String-pool offset of `ingredients` translation key.
+    pub ingredients_off: u32
+    /// String-pool length of `ingredients` translation key.
+    pub ingredients_len: u32
+    /// String-pool offset of `baseSlotDescription` translation key.
+    pub base_desc_off: u32
+    /// String-pool length of `baseSlotDescription` translation key.
+    pub base_desc_len: u32
+    /// String-pool offset of `additionsSlotDescription` translation key.
+    pub add_desc_off: u32
+    /// String-pool length of `additionsSlotDescription` translation key.
+    pub add_desc_len: u32
+    /// String-pool offset of comma-separated base empty-slot icon `Identifier`s.
+    pub base_icons_off: u32
+    /// String-pool length of base empty-slot icons.
+    pub base_icons_len: u32
+    /// String-pool offset of comma-separated addition empty-slot icon `Identifier`s.
+    pub add_icons_off: u32
+    /// String-pool length of addition empty-slot icons.
+    pub add_icons_len: u32
+}
+
+@derive(Copy)
+priv struct SkullDefEntry {
+    pub seq: u64
+    pub def: SkullDef
+}
+
+@derive(Copy)
+priv struct SmithingTemplateEntry {
+    pub seq: u64
+    pub def: SmithingTemplateDef
+}
+
+/// Attaches a custom `MEXT`/`MSKL` skull descriptor to standing `BLOCK_BASE_SKULL` block `ns:path`.
+pub fn ContentPackBuilder.set_block_skull(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    overlay_texture: str,
+    preset: u8,
+    flags: u8,
+    tex_w: u16,
+    tex_h: u16,
+    note_block_sound: str,
+) {
+    add_skull_by_hash(mut b, id_hash(ns, path), texture, overlay_texture, preset, flags, tex_w, tex_h, note_block_sound)
+}
+
+/// Registers item `ns:path` as a vanilla `SmithingTemplateItem` via `MEXT`/`MSMT` v1.
+pub fn ContentPackBuilder.set_item_smithing_template(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    applies_to_key: str,
+    ingredients_key: str,
+    base_slot_desc_key: str,
+    addition_slot_desc_key: str,
+    base_slot_icons_csv: str,
+    addition_slot_icons_csv: str,
+) {
+    add_smithing_tmpl_by_hash(
+        mut b, id_hash(ns, path),
+        applies_to_key, ingredients_key, base_slot_desc_key, addition_slot_desc_key,
+        base_slot_icons_csv, addition_slot_icons_csv)
+}
+
+priv fn add_skull_by_hash(
+    mut b: ContentPackBuilder, block_hash: u64, texture: str, overlay: str,
+    preset: u8, flags: u8, tex_w: u16, tex_h: u16, note_sound: str,
+) {
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, texture)
+    let oid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, overlay)
+    let nid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, note_sound)
+    b.skulls.push(SkullDefEntry {
+        seq: b.skulls.len()
+        def: SkullDef {
+            block_hash: block_hash, texture_off: tid, texture_len: 0u32,
+            overlay_off: oid, overlay_len: 0u32, preset: preset, flags: flags,
+            tex_w: tex_w, tex_h: tex_h, note_sound_off: nid, note_sound_len: 0u32,
+        }
+    })
+}
+
+priv fn add_smithing_tmpl_by_hash(
+    mut b: ContentPackBuilder, item_hash: u64,
+    applies_to: str, ingredients: str, base_desc: str, add_desc: str, base_icons: str, add_icons: str,
+) {
+    let s0: u32 = intern_string(mut b.pool_strs, mut b.pool_map, applies_to)
+    let s1: u32 = intern_string(mut b.pool_strs, mut b.pool_map, ingredients)
+    let s2: u32 = intern_string(mut b.pool_strs, mut b.pool_map, base_desc)
+    let s3: u32 = intern_string(mut b.pool_strs, mut b.pool_map, add_desc)
+    let s4: u32 = intern_string(mut b.pool_strs, mut b.pool_map, base_icons)
+    let s5: u32 = intern_string(mut b.pool_strs, mut b.pool_map, add_icons)
+    b.smithing_tmpls.push(SmithingTemplateEntry {
+        seq: b.smithing_tmpls.len()
+        def: SmithingTemplateDef {
+            item_hash: item_hash,
+            applies_to_off: s0, applies_to_len: 0u32,
+            ingredients_off: s1, ingredients_len: 0u32,
+            base_desc_off: s2, base_desc_len: 0u32,
+            add_desc_off: s3, add_desc_len: 0u32,
+            base_icons_off: s4, base_icons_len: 0u32,
+            add_icons_off: s5, add_icons_len: 0u32,
+        }
+    })
+}
+
+priv fn append_mskl_subtable(
+    mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.skulls.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > SKULL_DEF_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: SkullDef = b.skulls[i].def
+        let ts: StrSpan = resolve_span(spans, d.texture_off)
+        let os: StrSpan = resolve_span(spans, d.overlay_off)
+        let ns: StrSpan = resolve_span(spans, d.note_sound_off)
+        if d.block_hash == 0u64 || ts.len == 0u32 || d.preset > SKULL_PRESET_MAX || (d.flags & (~SKULL_FLAGS_MASK)) != 0u8 {
+            return .Err(.MalformedPacket)
+        }
+        b.skulls[i].def.texture_off = ts.off; b.skulls[i].def.texture_len = ts.len
+        b.skulls[i].def.overlay_off = os.off; b.skulls[i].def.overlay_len = os.len
+        b.skulls[i].def.note_sound_off = ns.off; b.skulls[i].def.note_sound_len = ns.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.skulls.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: SkullDefEntry, c: SkullDefEntry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<SkullDef> = Vec.with_capacity<SkullDef>(n)
+    i = 0u64
+    while i < n {
+        let d: SkullDef = b.skulls[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].block_hash == d.block_hash { uniq[uniq.len() - 1u64] = d }
+        else { uniq.push(d) }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(SKULL_DEF_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_SKULL_DEF)
+    out.push_u32_le(SKULL_DEF_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: SkullDef = uniq[i]
+        out.push_u64_le(d.block_hash)
+        out.push_u32_le(d.texture_off); out.push_u32_le(d.texture_len)
+        out.push_u32_le(d.overlay_off); out.push_u32_le(d.overlay_len)
+        out.push_byte(d.preset); out.push_byte(d.flags)
+        out.push_u16_le(d.tex_w); out.push_u16_le(d.tex_h); out.push_u16_le(0u16)
+        out.push_u32_le(d.note_sound_off); out.push_u32_le(d.note_sound_len)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: SKULL_DEF_MAGIC, off: start.to_u32(), len: len.to_u32(), version: SKULL_DEF_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_msmt_subtable(
+    mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.smithing_tmpls.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > SMITHING_TMPL_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: SmithingTemplateDef = b.smithing_tmpls[i].def
+        let s0: StrSpan = resolve_span(spans, d.applies_to_off)
+        let s1: StrSpan = resolve_span(spans, d.ingredients_off)
+        let s2: StrSpan = resolve_span(spans, d.base_desc_off)
+        let s3: StrSpan = resolve_span(spans, d.add_desc_off)
+        let s4: StrSpan = resolve_span(spans, d.base_icons_off)
+        let s5: StrSpan = resolve_span(spans, d.add_icons_off)
+        if d.item_hash == 0u64 || s0.len == 0u32 || s1.len == 0u32 || s2.len == 0u32 || s3.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        b.smithing_tmpls[i].def.applies_to_off = s0.off; b.smithing_tmpls[i].def.applies_to_len = s0.len
+        b.smithing_tmpls[i].def.ingredients_off = s1.off; b.smithing_tmpls[i].def.ingredients_len = s1.len
+        b.smithing_tmpls[i].def.base_desc_off = s2.off; b.smithing_tmpls[i].def.base_desc_len = s2.len
+        b.smithing_tmpls[i].def.add_desc_off = s3.off; b.smithing_tmpls[i].def.add_desc_len = s3.len
+        b.smithing_tmpls[i].def.base_icons_off = s4.off; b.smithing_tmpls[i].def.base_icons_len = s4.len
+        b.smithing_tmpls[i].def.add_icons_off = s5.off; b.smithing_tmpls[i].def.add_icons_len = s5.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.smithing_tmpls.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: SmithingTemplateEntry, c: SmithingTemplateEntry| -> Ordering {
+            if a.def.item_hash < c.def.item_hash { .Less }
+            else if a.def.item_hash > c.def.item_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<SmithingTemplateDef> = Vec.with_capacity<SmithingTemplateDef>(n)
+    i = 0u64
+    while i < n {
+        let d: SmithingTemplateDef = b.smithing_tmpls[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].item_hash == d.item_hash { uniq[uniq.len() - 1u64] = d }
+        else { uniq.push(d) }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(SMITHING_TMPL_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_SMITHING_TMPL)
+    out.push_u32_le(SMITHING_TMPL_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: SmithingTemplateDef = uniq[i]
+        out.push_u64_le(d.item_hash)
+        out.push_u32_le(d.applies_to_off); out.push_u32_le(d.applies_to_len)
+        out.push_u32_le(d.ingredients_off); out.push_u32_le(d.ingredients_len)
+        out.push_u32_le(d.base_desc_off); out.push_u32_le(d.base_desc_len)
+        out.push_u32_le(d.add_desc_off); out.push_u32_le(d.add_desc_len)
+        out.push_u32_le(d.base_icons_off); out.push_u32_le(d.base_icons_len)
+        out.push_u32_le(d.add_icons_off); out.push_u32_le(d.add_icons_len)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: SMITHING_TMPL_MAGIC, off: start.to_u32(), len: len.to_u32(), version: SMITHING_TMPL_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn validate_mext_skull_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) -> Result<(), ContentError> {
+    if spans.has_mskl {
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mskl.count {
+            let rec: u64 = spans.mskl.off + i * spans.mskl.stride
+            if wire.get_u16_le(raw, rec + 30u64) != 0u16 { return .Err(.MalformedPacket) }
+            let d: SkullDef = read_mskl_at(raw, rec)
+            if d.block_hash == 0u64 || (i > 0u64 && d.block_hash <= prev) { return .Err(.TableOutOfBounds) }
+            if d.texture_len == 0u32 || d.preset > SKULL_PRESET_MAX || (d.flags & (~SKULL_FLAGS_MASK)) != 0u8 {
+                return .Err(.MalformedPacket)
+            }
+            match check_pool_span(raw, po, pl, d.texture_off.to_u64(), d.texture_len.to_u64()) {
+                .Err { error } => return .Err(error), .Ok { value } => { let _ = value },
+            }
+            if d.overlay_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.overlay_off.to_u64(), d.overlay_len.to_u64()) {
+                    .Err { error } => return .Err(error), .Ok { value } => { let _ = value },
+                }
+            }
+            if d.note_sound_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.note_sound_off.to_u64(), d.note_sound_len.to_u64()) {
+                    .Err { error } => return .Err(error), .Ok { value } => { let _ = value },
+                }
+            }
+            prev = d.block_hash
+            i += 1u64
+        }
+    }
+    if spans.has_msmt {
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.msmt.count {
+            let rec: u64 = spans.msmt.off + i * spans.msmt.stride
+            let d: SmithingTemplateDef = read_msmt_at(raw, rec)
+            if d.item_hash == 0u64 || (i > 0u64 && d.item_hash <= prev) { return .Err(.TableOutOfBounds) }
+            if d.applies_to_len == 0u32 || d.ingredients_len == 0u32 || d.base_desc_len == 0u32 || d.add_desc_len == 0u32 {
+                return .Err(.MalformedPacket)
+            }
+            let pairs: [(u32, u32); 6] = [
+                (d.applies_to_off, d.applies_to_len), (d.ingredients_off, d.ingredients_len),
+                (d.base_desc_off, d.base_desc_len), (d.add_desc_off, d.add_desc_len),
+                (d.base_icons_off, d.base_icons_len), (d.add_icons_off, d.add_icons_len),
+            ]
+            let pi: u64 = 0u64
+            while pi < 6u64 {
+                if pairs[pi].1 > 0u32 {
+                    match check_pool_span(raw, po, pl, pairs[pi].0.to_u64(), pairs[pi].1.to_u64()) {
+                        .Err { error } => return .Err(error), .Ok { value } => { let _ = value },
+                    }
+                }
+                pi += 1u64
+            }
+            prev = d.item_hash
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mskl_at(raw: [u8], at: u64) -> SkullDef {
+    SkullDef {
+        block_hash: wire.get_u64_le(raw, at)
+        texture_off: wire.get_u32_le(raw, at + 8u64), texture_len: wire.get_u32_le(raw, at + 12u64)
+        overlay_off: wire.get_u32_le(raw, at + 16u64), overlay_len: wire.get_u32_le(raw, at + 20u64)
+        preset: raw[at + 24u64], flags: raw[at + 25u64]
+        tex_w: wire.get_u16_le(raw, at + 26u64), tex_h: wire.get_u16_le(raw, at + 28u64)
+        note_sound_off: wire.get_u32_le(raw, at + 32u64), note_sound_len: wire.get_u32_le(raw, at + 36u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_msmt_at(raw: [u8], at: u64) -> SmithingTemplateDef {
+    SmithingTemplateDef {
+        item_hash: wire.get_u64_le(raw, at)
+        applies_to_off: wire.get_u32_le(raw, at + 8u64), applies_to_len: wire.get_u32_le(raw, at + 12u64)
+        ingredients_off: wire.get_u32_le(raw, at + 16u64), ingredients_len: wire.get_u32_le(raw, at + 20u64)
+        base_desc_off: wire.get_u32_le(raw, at + 24u64), base_desc_len: wire.get_u32_le(raw, at + 28u64)
+        add_desc_off: wire.get_u32_le(raw, at + 32u64), add_desc_len: wire.get_u32_le(raw, at + 36u64)
+        base_icons_off: wire.get_u32_le(raw, at + 40u64), base_icons_len: wire.get_u32_le(raw, at + 44u64)
+        add_icons_off: wire.get_u32_le(raw, at + 48u64), add_icons_len: wire.get_u32_le(raw, at + 52u64)
+    }
+}
+
+/// Returns the number of `MEXT`/`MSKL` custom skull descriptors in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.skull_count(v: ContentPackView) -> u32 { v.skulls.count.to_u32() }
+
+/// Returns the `SkullDef` at sorted index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.skull_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<SkullDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.skulls.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mskl_at(raw, v.skulls.off + i * v.skulls.stride))
+}
+
+/// Returns the number of `MEXT`/`MSMT` `SmithingTemplateItem` descriptors in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.smithing_template_count(v: ContentPackView) -> u32 { v.smithing_tmpls.count.to_u32() }
+
+/// Returns the `SmithingTemplateDef` at sorted index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.smithing_template_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<SmithingTemplateDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.smithing_tmpls.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_msmt_at(raw, v.smithing_tmpls.off + i * v.smithing_tmpls.stride))
+}
+
+priv fn mext_str_opt(view: ContentPackView, raw: [u8], off: u32, len: u32) -> str {
+    if len == 0u32 { return "" }
+    try { std.text.from_utf8_slice(view.read_str(raw, off, len))? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn merge_mext_skull_tables(raw: [u8], view: ContentPackView, mut b: ContentPackBuilder) {
+    let sc: u32 = view.skull_count()
+    let si: u32 = 0u32
+    while si < sc {
+        if view.skull_at(raw, si) is .Some(d) {
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < b.skulls.len() { if b.skulls[k].def.block_hash == d.block_hash { exists = true; break }; k += 1u64 }
+            if !exists {
+                add_skull_by_hash(mut b, d.block_hash,
+                    mext_str_opt(view, raw, d.texture_off, d.texture_len),
+                    mext_str_opt(view, raw, d.overlay_off, d.overlay_len),
+                    d.preset, d.flags, d.tex_w, d.tex_h,
+                    mext_str_opt(view, raw, d.note_sound_off, d.note_sound_len))
+            }
+        }
+        si += 1u32
+    }
+    let tc: u32 = view.smithing_template_count()
+    let ti: u32 = 0u32
+    while ti < tc {
+        if view.smithing_template_at(raw, ti) is .Some(d) {
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < b.smithing_tmpls.len() { if b.smithing_tmpls[k].def.item_hash == d.item_hash { exists = true; break }; k += 1u64 }
+            if !exists {
+                add_smithing_tmpl_by_hash(mut b, d.item_hash,
+                    mext_str_opt(view, raw, d.applies_to_off, d.applies_to_len),
+                    mext_str_opt(view, raw, d.ingredients_off, d.ingredients_len),
+                    mext_str_opt(view, raw, d.base_desc_off, d.base_desc_len),
+                    mext_str_opt(view, raw, d.add_desc_off, d.add_desc_len),
+                    mext_str_opt(view, raw, d.base_icons_off, d.base_icons_len),
+                    mext_str_opt(view, raw, d.add_icons_off, d.add_icons_len))
+            }
+        }
+        ti += 1u32
+    }
+}

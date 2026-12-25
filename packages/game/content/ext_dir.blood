@@ -100,6 +100,10 @@ priv struct MextSpans {
     pub mit2: TableSpan
     pub has_miam: bool
     pub miam: TableSpan
+    pub has_mskl: bool
+    pub mskl: TableSpan
+    pub has_msmt: bool
+    pub msmt: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -117,6 +121,10 @@ priv fn empty_mext_spans() -> MextSpans {
         mit2: empty_span()
         has_miam: false
         miam: empty_span()
+        has_mskl: false
+        mskl: empty_span()
+        has_msmt: false
+        msmt: empty_span()
     }
 }
 
@@ -352,6 +360,14 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
+    match append_mskl_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_msmt_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -552,6 +568,18 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_miam = true; spans.miam = value },
                 }
+            } else if tag == SKULL_DEF_MAGIC {
+                if e_ver.to_u32() != SKULL_DEF_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, SKULL_DEF_MAGIC, STRIDE_SKULL_DEF, SKULL_DEF_VERSION, SKULL_DEF_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mskl = true; spans.mskl = value },
+                }
+            } else if tag == SMITHING_TMPL_MAGIC {
+                if e_ver.to_u32() != SMITHING_TMPL_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, SMITHING_TMPL_MAGIC, STRIDE_SMITHING_TMPL, SMITHING_TMPL_VERSION, SMITHING_TMPL_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_msmt = true; spans.msmt = value },
+                }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)
             }
@@ -622,7 +650,11 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
             i += 1u64
         }
     }
-    validate_mext_combat_body(raw, po, pl, spans)
+    match validate_mext_combat_body(raw, po, pl, spans) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    validate_mext_skull_body(raw, po, pl, spans)
 }
 
 /// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.

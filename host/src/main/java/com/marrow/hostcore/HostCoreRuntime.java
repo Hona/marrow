@@ -658,6 +658,20 @@ public final class HostCoreRuntime {
     public static final int PROJECTILE_EVENT_VERSION = 1;
     /** Result of a synchronous {@link #dispatchProjectileEvent} call. */
     public record ProjectileEventResult(boolean cancelled, float outDamage) {}
+    /** 1-based extended hook ID for server-side {@code .ItemPickup} ({@code on_item_pickup}). */
+    public static final int EXT_HOOK_ID_ITEM_PICKUP = 13;
+    /** Little-endian {@code "MIP1"} magic for {@code .ItemPickup} mailbox payloads (72 B). */
+    public static final int ITEM_PICKUP_MAGIC = 0x3150_494D;
+    public static final int ITEM_PICKUP_VERSION = 1;
+    /** 1-based extended hook ID for server-side {@code .AnvilEval} ({@code on_anvil_eval}). */
+    public static final int EXT_HOOK_ID_ANVIL_EVAL = 14;
+    /** Little-endian {@code "MAV1"} magic for {@code .AnvilEval} mailbox payloads (184 B). */
+    public static final int ANVIL_EVAL_MAGIC = 0x3156_414D;
+    public static final int ANVIL_EVAL_VERSION = 1;
+    public static final int ANVIL_RENAME_MAX_BYTES = 128;
+    /** Custom output returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}. */
+    public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {}
+    private static final ThreadLocal<AnvilEvalResult[]> ACTIVE_ANVIL_RESULT = new ThreadLocal<>();
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1896,6 +1910,8 @@ public final class HostCoreRuntime {
     private volatile Map<Long, McntExtDir.ProjectileExtraDef> projExtrasByEntityHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.ItemExt2Def> itemExt2ByItemHash = Collections.emptyMap();
     private volatile Map<Long, List<McntExtDir.ItemAttrModDef>> itemAttrModsByItemHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.SkullDef> skullsByBlockHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.SmithingTemplateDef> smithingTemplatesByItemHash = Collections.emptyMap();
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -2496,7 +2512,8 @@ public final class HostCoreRuntime {
             return -1;
         }
         if (dedicatedServer && (DebugScreenCodec.isDebugSyncOp(op) || ClientMediaCodec.isClientSyncOp(op)
-            || ClientVfxCodec.isClientSyncOp(op))) {
+            || ClientVfxCodec.isClientSyncOp(op)
+            || op == CombatEntityCodec.SYNC_OP_LOCAL_PLAYER_USE_STATE)) {
             return -1;
         }
         if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET) {
@@ -5899,6 +5916,8 @@ public final class HostCoreRuntime {
         this.projExtrasByEntityHash = Collections.emptyMap();
         this.itemExt2ByItemHash = Collections.emptyMap();
         this.itemAttrModsByItemHash = Collections.emptyMap();
+        this.skullsByBlockHash = Collections.emptyMap();
+        this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6185,6 +6204,8 @@ public final class HostCoreRuntime {
         this.projExtrasByEntityHash = Collections.emptyMap();
         this.itemExt2ByItemHash = Collections.emptyMap();
         this.itemAttrModsByItemHash = Collections.emptyMap();
+        this.skullsByBlockHash = Collections.emptyMap();
+        this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -7667,7 +7688,9 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_DISPENSE
             || id == EXT_HOOK_ID_REDSTONE_WIRE
             || id == EXT_HOOK_ID_LIVING_DAMAGED
-            || id == EXT_HOOK_ID_PROJECTILE_EVENT;
+            || id == EXT_HOOK_ID_PROJECTILE_EVENT
+            || id == EXT_HOOK_ID_ITEM_PICKUP
+            || id == EXT_HOOK_ID_ANVIL_EVAL;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -9493,6 +9516,138 @@ public final class HostCoreRuntime {
         drainServerCommandsForActor(ownerId);
         boolean cancelled = out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
         return new ProjectileEventResult(cancelled, outDmg);
+    }
+
+    /**
+     * Dispatches the server-side {@code .ItemPickup} extended hook ({@link #EXT_HOOK_ID_ITEM_PICKUP},
+     * {@code MIP1}, 72 B). Returns the clamped number of items consumed directly by mods ({@code 0..count}).
+     */
+    public int dispatchItemPickup(
+        int kind, int playerId, long playerActorId, int dim, long entityId,
+        long itemHash, int metaId, int count, double x, double y, double z
+    ) {
+        if (count <= 0 || itemHash == 0L || shutdownDone || !initialized
+            || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_ITEM_PICKUP", EXT_HOOK_ACTIVE_BIT)) {
+            return 0;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int consumed = 0;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long[] saved = new long[9];
+            for (int i = 0; i < 9; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            try {
+                frame.putInt(base, ITEM_PICKUP_MAGIC);
+                frame.putShort(base + 4L, (short) ITEM_PICKUP_VERSION);
+                frame.putByte(base + 6L, (byte) kind);
+                frame.putByte(base + 7L, (byte) 0);
+                frame.putInt(base + 8L, playerId);
+                frame.putInt(base + 12L, dim);
+                frame.putLong(base + 16L, entityId);
+                frame.putLong(base + 24L, itemHash);
+                frame.putInt(base + 32L, metaId);
+                frame.putInt(base + 36L, count);
+                frame.putDouble(base + 40L, Double.isFinite(x) ? x : 0.0d);
+                frame.putDouble(base + 48L, Double.isFinite(y) ? y : 0.0d);
+                frame.putDouble(base + 56L, Double.isFinite(z) ? z : 0.0d);
+                frame.putInt(base + 64L, 0);
+                frame.putInt(base + 68L, 0);
+                int out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_ITEM_PICKUP));
+                if (out >= 0) {
+                    long raw = Integer.toUnsignedLong(frame.getInt(base + 64L));
+                    consumed = (int) Math.min(raw, (long) count);
+                }
+            } finally {
+                for (int i = 0; i < 9; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        drainServerCommandsForActor(playerActorId);
+        return consumed;
+    }
+
+    /**
+     * Dispatches the server-side {@code .AnvilEval} extended hook ({@link #EXT_HOOK_ID_ANVIL_EVAL},
+     * {@code MAV1}, 184 B). Returns the custom {@link AnvilEvalResult}, or {@code null} to pass to vanilla.
+     */
+    public AnvilEvalResult dispatchAnvilEval(
+        int playerId, long playerActorId, int dim,
+        long leftHash, int leftMeta, int leftCount,
+        long rightHash, int rightMeta, int rightCount,
+        String renameText
+    ) {
+        if (leftHash == 0L || leftCount <= 0 || shutdownDone || !initialized
+            || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return null;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_ANVIL_EVAL", EXT_HOOK_ACTIVE_BIT)) {
+            return null;
+        }
+        byte[] rbytes = (renameText != null && !renameText.isEmpty())
+            ? renameText.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            : null;
+        int rlen = rbytes != null ? truncateUtf8Len(rbytes, ANVIL_RENAME_MAX_BYTES) : 0;
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        AnvilEvalResult[] box = new AnvilEvalResult[1];
+        AnvilEvalResult[] prevBox = ACTIVE_ANVIL_RESULT.get();
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return null;
+            }
+            long[] saved = new long[23];
+            for (int i = 0; i < 23; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            ACTIVE_ANVIL_RESULT.set(box);
+            try {
+                for (int i = 0; i < 23; i++) frame.putLong(base + (long) i * 8L, 0L);
+                frame.putInt(base, ANVIL_EVAL_MAGIC);
+                frame.putShort(base + 4L, (short) ANVIL_EVAL_VERSION);
+                frame.putShort(base + 6L, (short) rlen);
+                frame.putInt(base + 8L, playerId);
+                frame.putInt(base + 12L, dim);
+                frame.putLong(base + 16L, leftHash);
+                frame.putInt(base + 24L, leftMeta);
+                frame.putInt(base + 28L, leftCount);
+                frame.putLong(base + 32L, rightHash);
+                frame.putInt(base + 40L, rightMeta);
+                frame.putInt(base + 44L, Math.max(0, rightCount));
+                for (int i = 0; i < rlen; i++) {
+                    frame.putByte(base + 56L + i, rbytes[i]);
+                }
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_ANVIL_EVAL));
+            } finally {
+                if (prevBox != null) ACTIVE_ANVIL_RESULT.set(prevBox);
+                else ACTIVE_ANVIL_RESULT.remove();
+                for (int i = 0; i < 23; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        drainServerCommandsForActor(playerActorId);
+        return out >= 0 ? box[0] : null;
+    }
+
+    /** Records a custom output during an active {@link #dispatchAnvilEval} on the calling thread. */
+    public static boolean setActiveAnvilResult(AnvilEvalResult res) {
+        AnvilEvalResult[] box = ACTIVE_ANVIL_RESULT.get();
+        if (box == null || res == null) return false;
+        box[0] = res;
+        return true;
+    }
+
+    /** Truncates a UTF-8 byte array length to {@code <= maxBytes} without splitting a multi-byte sequence. */
+    public static int truncateUtf8Len(byte[] utf8, int maxBytes) {
+        if (utf8 == null || maxBytes <= 0) return 0;
+        if (utf8.length <= maxBytes) return utf8.length;
+        int end = maxBytes;
+        while (end > 0 && (utf8[end] & 0xC0) == 0x80) {
+            end--;
+        }
+        return end;
     }
 
     /**
@@ -14878,6 +15033,10 @@ public final class HostCoreRuntime {
         List<McntExtDir.ItemAttrModDef> l = itemAttrModsByItemHash.get(Long.valueOf(itemHash));
         return l != null ? l : List.of();
     }
+    /** Returns the {@code MEXT}/{@code MSKL} custom skull descriptor for standing {@code blockHash}, or {@code null}. */
+    public McntExtDir.SkullDef skullDef(long blockHash) { return skullsByBlockHash.get(Long.valueOf(blockHash)); }
+    /** Returns the {@code MEXT}/{@code MSMT} {@code SmithingTemplateItem} descriptor for {@code itemHash}, or {@code null}. */
+    public McntExtDir.SmithingTemplateDef smithingTemplate(long itemHash) { return smithingTemplatesByItemHash.get(Long.valueOf(itemHash)); }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */
     public void mergeExtCombatDefs(McntExtDir.Parsed ext) {
         if (ext == null) return;
@@ -14912,6 +15071,20 @@ public final class HostCoreRuntime {
                 }
             }
             this.itemAttrModsByItemHash = Collections.unmodifiableMap(m);
+        }
+        if (ext.skulls().length > 0) {
+            HashMap<Long, McntExtDir.SkullDef> m = new HashMap<>(this.skullsByBlockHash);
+            for (McntExtDir.SkullDef s : ext.skulls()) {
+                if (s != null && s.blockHash() != 0L) m.putIfAbsent(Long.valueOf(s.blockHash()), s);
+            }
+            this.skullsByBlockHash = Collections.unmodifiableMap(m);
+        }
+        if (ext.smithingTemplates().length > 0) {
+            HashMap<Long, McntExtDir.SmithingTemplateDef> m = new HashMap<>(this.smithingTemplatesByItemHash);
+            for (McntExtDir.SmithingTemplateDef t : ext.smithingTemplates()) {
+                if (t != null && t.itemHash() != 0L) m.putIfAbsent(Long.valueOf(t.itemHash()), t);
+            }
+            this.smithingTemplatesByItemHash = Collections.unmodifiableMap(m);
         }
     }
     /** Consumes the {@code set_armor_pierce_out} fraction from the last {@link #dispatchCombatDamageAmount} ({@code -1.0f} if unset). */

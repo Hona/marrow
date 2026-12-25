@@ -83,6 +83,7 @@ public final class DedicatedServerTest {
         "Mc264MobRenderer",
         "Mc264EntityTraitsClient",
         "Mc264ProjectilesClient",
+        "Mc264SkullsClient",
         "Mc264Wearables",
         "Mc264HudPhases",
         "Mc264ItemTooltips",

@@ -96,6 +96,7 @@ public final class Mc264PlayerOps {
     private static final int MEM1_TARGET_BATCH_BYTES = 61440;
 
     private static volatile Set<Identifier> alwaysEatEffects = Collections.emptySet();
+    private static volatile Set<Identifier> preventTeleportEffects = Collections.emptySet();
 
     private final HostCoreRuntime runtime;
     private final Int2LongOpenHashMap gameRuleHashes = new Int2LongOpenHashMap();
@@ -227,21 +228,71 @@ public final class Mc264PlayerOps {
     void refreshAlwaysEatEffects(McntDefs.EffectDef[] defs) {
         if (defs == null || defs.length == 0) {
             alwaysEatEffects = Collections.emptySet();
+            preventTeleportEffects = Collections.emptySet();
             return;
         }
         Set<Identifier> next = null;
+        Set<Identifier> nextNoTp = null;
         for (McntDefs.EffectDef ed : defs) {
-            if (ed != null && (ed.flags & McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT) != 0) {
+            if (ed == null) continue;
+            if ((ed.flags & McntDefs.EFF_FLAG_ALLOW_ALWAYS_EAT) != 0) {
                 Identifier id = Identifier.tryParse(ed.id);
                 if (id != null) {
-                    if (next == null) {
-                        next = new HashSet<>();
-                    }
+                    if (next == null) next = new HashSet<>();
                     next.add(id);
+                }
+            }
+            if ((ed.flags & McntDefs.EFF_FLAG_PREVENT_TELEPORT) != 0) {
+                Identifier id = Identifier.tryParse(ed.id);
+                if (id != null) {
+                    if (nextNoTp == null) nextNoTp = new HashSet<>();
+                    nextNoTp.add(id);
                 }
             }
         }
         alwaysEatEffects = next != null ? Set.copyOf(next) : Collections.emptySet();
+        preventTeleportEffects = nextNoTp != null ? Set.copyOf(nextNoTp) : Collections.emptySet();
+    }
+
+    boolean hasPreventTeleportEffect(Identifier id) {
+        return id != null && preventTeleportEffects.contains(id);
+    }
+
+    /**
+     * Zero-FFM head-veto hook for {@code Enderman.teleport(DDD)Z}, {@code Shulker.teleportSomewhere()Z},
+     * and {@code TeleportRandomlyConsumeEffect.apply}. Returns {@code true} to cancel the teleport.
+     */
+    public static boolean shouldPreventTeleport(net.minecraft.world.entity.LivingEntity entity) {
+        Set<Identifier> blocked = preventTeleportEffects;
+        if (blocked.isEmpty() || entity == null) {
+            return false;
+        }
+        for (MobEffectInstance inst : entity.getActiveEffects()) {
+            Optional<ResourceKey<MobEffect>> key = inst.getEffect().unwrapKey();
+            if (key.isPresent() && blocked.contains(key.get().identifier())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Zero-FFM head-veto hook for {@code ThrownEnderpearl.onHit(HitResult)}. Discards the pearl
+     * server-side without teleporting, dealing fall damage, or spawning an endermite when its owner
+     * carries an active {@link McntDefs#EFF_FLAG_PREVENT_TELEPORT} effect.
+     */
+    public static boolean shouldPreventEnderPearlHit(
+        net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl pearl
+    ) {
+        if (preventTeleportEffects.isEmpty() || pearl == null || pearl.level().isClientSide()) {
+            return false;
+        }
+        if (pearl.getOwner() instanceof net.minecraft.world.entity.LivingEntity owner
+            && shouldPreventTeleport(owner)) {
+            pearl.discard();
+            return true;
+        }
+        return false;
     }
 
     boolean hasAlwaysEatEffect(Identifier id) {
@@ -754,6 +805,7 @@ public final class Mc264PlayerOps {
     void onDetach() {
         onServerStop();
         alwaysEatEffects = Collections.emptySet();
+        preventTeleportEffects = Collections.emptySet();
     }
 
     /** Synchronizes change-tracked per-dimension {@code GameRules}, bounds, and Ender Chest revisions. */

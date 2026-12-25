@@ -5925,7 +5925,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            sim_player_may_interact_locked(st, player_id, dim, x, y, z)
+            sim_may_interact_locked(st, player_id, dim, x, y, z)
         })
     }
     fn player_ender_chest_revision(player_id: u32) -> u64 {
@@ -6820,6 +6820,41 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         if player_id == 0u32 || !std.f32.is_finite(adjust_ticks) { return 0.0f32 }
         std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
             st.entity_combat.attack_strength
+        })
+    }
+    fn local_player_use_state(partial_tick: f32) -> PlayerUseState {
+        if !std.f32.is_finite(partial_tick) { return player_use_state_empty() }
+        std.sync.Shared.with_mutex<SimState, PlayerUseState>(s, |mut st: SimState| -> PlayerUseState {
+            st.entity_combat.local_use_state
+        })
+    }
+    fn potion_list(offset: u32, mut out: [PotionInfo]) -> u32 {
+        if out.is_empty() { return 0u32 }
+        let cap: u64 = if out.len() < POTION_LIST_MAX_BATCH { out.len() } else { POTION_LIST_MAX_BATCH }
+        let got: Vec<PotionInfo> = std.sync.Shared.with_mutex<SimState, Vec<PotionInfo>>(s, |mut st: SimState| -> Vec<PotionInfo> {
+            let res: Vec<PotionInfo> = Vec.new<PotionInfo>()
+            let i: u64 = offset.to_u64()
+            while i < st.entity_combat.potions.len() && res.len() < cap {
+                res.push(st.entity_combat.potions[i])
+                i += 1u64
+            }
+            res
+        })
+        let k: u64 = 0u64
+        while k < got.len() { out[k] = got[k]; k += 1u64 }
+        got.len().to_u32()
+    }
+    fn potion_id(potion_hash: u64) -> Option<str> {
+        if potion_hash == 0u64 { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
+            let i: u64 = 0u64
+            while i < st.entity_combat.potions.len() && i < st.entity_combat.potion_ids.len() {
+                if st.entity_combat.potions[i].id_hash == potion_hash {
+                    return .Some(st.entity_combat.potion_ids[i].clone())
+                }
+                i += 1u64
+            }
+            .None
         })
     }
 
@@ -9608,6 +9643,22 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         if player_id == 0u32 || !use_hand_ok(hand) { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.entity_combat.last_use_hand = hand
+            true
+        })
+    }
+    fn item_pickup_set_consumed(count: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_pickup_consumed = count
+            true
+        })
+    }
+    fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
+        let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+        if result.key.bits == 0u64 || result.amount <= 0i64 || meta == META_ID_INVALID || xp_cost < 0i32 || material_cost < 0i32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.entity_combat.last_anvil_result = .Some(SimAnvilResult { result, xp_cost, material_cost })
             true
         })
     }

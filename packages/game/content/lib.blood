@@ -451,6 +451,24 @@ pub const STRIDE_ITEM_ATTR_MOD: u32 = 48u32
 /// Maximum `MIAM` records in one sub-table (`16384`).
 pub const ITEM_ATTR_MOD_MAX_COUNT: u64 = 16384u64
 
+/// Little-endian 4-byte magic word (`"MSKL"`, `0x4C4B534D`) for the `MEXT` custom skull descriptor sub-table.
+pub const SKULL_DEF_MAGIC: u32 = 0x4C4B_534Du32
+/// Binary format version of the `MSKL` sub-table (`1`).
+pub const SKULL_DEF_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MSKL` record (`40` bytes).
+pub const STRIDE_SKULL_DEF: u32 = 40u32
+/// Maximum `MSKL` records in one sub-table (`4096`).
+pub const SKULL_DEF_MAX_COUNT: u64 = 4096u64
+
+/// Little-endian 4-byte magic word (`"MSMT"`, `0x544D534D`) for the `MEXT` `SmithingTemplateItem` sub-table.
+pub const SMITHING_TMPL_MAGIC: u32 = 0x544D_534Du32
+/// Binary format version of the `MSMT` sub-table (`1`).
+pub const SMITHING_TMPL_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MSMT` record (`56` bytes).
+pub const STRIDE_SMITHING_TMPL: u32 = 56u32
+/// Maximum `MSMT` records in one sub-table (`4096`).
+pub const SMITHING_TMPL_MAX_COUNT: u64 = 4096u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

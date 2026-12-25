@@ -214,6 +214,17 @@ public final class Mc264ItemProps {
             } else if (paired instanceof MarrowBlockBases.MarrowCeilingHangingSignBlock cs && cs.pairedWallBlock() != null) {
                 bi = new net.minecraft.world.item.HangingSignItem(
                     cs, cs.pairedWallBlock(), props);
+            } else if (paired instanceof MarrowBlockBases.MarrowSkullBlock sk) {
+                props.equippableUnswappable(net.minecraft.world.entity.EquipmentSlot.HEAD);
+                if (sk.noteBlockSound() != null) {
+                    props.component(DataComponents.NOTE_BLOCK_SOUND, sk.noteBlockSound());
+                }
+                if (sk.pairedWallBlock() != null) {
+                    bi = new net.minecraft.world.item.StandingAndWallBlockItem(
+                        sk, sk.pairedWallBlock(), net.minecraft.core.Direction.DOWN, props);
+                } else {
+                    bi = new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, bar);
+                }
             } else {
                 boolean doubleHigh = paired instanceof net.minecraft.world.level.block.DoorBlock
                     || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
@@ -290,6 +301,25 @@ public final class Mc264ItemProps {
                         ex.hasFlag(ItemExtras.FLAG_CAN_SWEEP),
                         props, runtime));
             }
+        }
+        com.marrow.hostcore.McntExtDir.SmithingTemplateDef smt =
+            runtime != null ? runtime.smithingTemplate(effHash) : null;
+        if (smt != null || (ext2 != null && ext2.itemBase() == com.marrow.hostcore.McntExtDir.ITEM_BASE_SMITHING_TEMPLATE)) {
+            String baseKey = "item." + parsed.getNamespace() + "." + parsed.getPath().replace('/', '.');
+            String appliesKey = smt != null ? smt.appliesToKey() : baseKey + ".applies_to";
+            String ingKey = smt != null ? smt.ingredientsKey() : baseKey + ".ingredients";
+            String baseDescKey = smt != null ? smt.baseSlotDescKey() : baseKey + ".base_slot_description";
+            String addDescKey = smt != null ? smt.additionSlotDescKey() : baseKey + ".additions_slot_description";
+            java.util.List<Identifier> baseIcons = parseIconCsv(smt != null ? smt.baseSlotIconsCsv() : "");
+            java.util.List<Identifier> addIcons = parseIconCsv(smt != null ? smt.additionSlotIconsCsv() : "");
+            return net.minecraft.core.Registry.register(
+                BuiltInRegistries.ITEM, key,
+                new net.minecraft.world.item.SmithingTemplateItem(
+                    net.minecraft.network.chat.Component.translatable(appliesKey).withStyle(net.minecraft.ChatFormatting.BLUE),
+                    net.minecraft.network.chat.Component.translatable(ingKey).withStyle(net.minecraft.ChatFormatting.BLUE),
+                    net.minecraft.network.chat.Component.translatable(baseDescKey),
+                    net.minecraft.network.chat.Component.translatable(addDescKey),
+                    baseIcons, addIcons, props));
         }
         boolean isProj = Mc264ThrownItem.isDispenseProjectileItem(effHash);
         if (isProj && ex.dispenseBehavior.isEmpty()) {
@@ -929,5 +959,17 @@ public final class Mc264ItemProps {
 
     private static boolean matchesToolKind(String path, String kind) {
         return path.equals(kind) || path.endsWith("_" + kind);
+    }
+
+    static java.util.List<Identifier> parseIconCsv(String csv) {
+        if (csv == null || csv.isEmpty()) return java.util.List.of();
+        java.util.ArrayList<Identifier> out = new java.util.ArrayList<>();
+        for (String part : csv.split(",")) {
+            String s = part.trim();
+            if (s.isEmpty()) continue;
+            Identifier id = Identifier.tryParse(s);
+            if (id != null) out.add(id);
+        }
+        return java.util.List.copyOf(out);
     }
 }

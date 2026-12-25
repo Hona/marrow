@@ -340,3 +340,60 @@ test "pillar_m_pr3_projectiles_explode_combat_and_effects" {
     assert ok
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mip1_mav1_zero_alloc_probe() -> bool {
+    let pe: ItemPickupEvent = ItemPickupEvent {
+        kind: PICKUP_KIND_ARROW, player_id: 7u32, dim: 0i32,
+        entity: ai.EntityId { bits: (1u64 << 32u64) | 99u64 },
+        item_hash: 0xAAAAu64, meta_id: 3u32, count: 1u32,
+        pos: Vec3d { x: 2.0f64, y: 64.0f64, z: -3.0f64 },
+    }
+    let pb: [u8; 72] = [0u8; 72]
+    if !encode_item_pickup_event(mut pb, pe) { return false }
+    let .Some(pe2) = decode_item_pickup_event(pb) else { return false }
+    if pe2.kind != PICKUP_KIND_ARROW || pe2.player_id != 7u32 || pe2.item_hash != 0xAAAAu64 || pe2.meta_id != 3u32 { return false }
+
+    let rb: [u8; 128] = [0u8; 128]
+    rb[0u64] = 'H'; rb[1u64] = 'i'
+    let l: StackHandle = stack_handle_empty()
+    l.key.bits = 0x1111u64; l.amount = 1i64; l.aux_val = 2u64
+    let r: StackHandle = stack_handle_empty()
+    r.key.bits = 0x2222u64; r.amount = 4i64; r.aux_val = 0u64
+    let ae: AnvilEvalEvent = AnvilEvalEvent { player_id: 7u32, dim: 0i32, left: l, right: r, rename_len: 2u16, rename_bytes: rb }
+    let ab: [u8; 184] = [0u8; 184]
+    if !encode_anvil_eval_event(mut ab, ae) { return false }
+    let .Some(ae2) = decode_anvil_eval_event(ab) else { return false }
+    ae2.left.key.bits == 0x1111u64 && ae2.right.amount == 4i64 && ae2.rename_len == 2u16 && ae2.rename_bytes[0u64] == 'H'
+}
+
+test "pillar_m_pr4_pickup_anvil_use_state_potions_and_may_interact" {
+    assert HUD_SUPPRESS_CROSSHAIR == (1u32 << 5u32)
+    assert HUD_SUPPRESS_HOTBAR == (1u32 << 6u32)
+    assert HUD_SUPPRESS_ALL_VANILLA == (1u32 << 7u32)
+    assert mip1_mav1_zero_alloc_probe()
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    sim_set_local_player_use_state(s, PlayerUseState { is_using: true, hand: 0u8, ticks_using: 12.5f32, use_duration: 72000i32, item_hash: 0x55u64 })
+    sim_add_potion(s, "minecraft:poison", PotionInfo {
+        id_hash: 0u64, primary_effect_hash: std.hash.xxh64("minecraft:poison", 0u64),
+        color_rgb: 0x0087_A363u32, flags: POTION_FLAG_HAS_EFFECTS | POTION_FLAG_HARMFUL,
+        primary_duration: 900i32, primary_amplifier: 0u16, effect_count: 1u16,
+    })
+    sim_set_player_may_interact(s, 1u32, 0i32, 5i32, 64i32, 5i32, true)
+    provide { SimHost(s) } {
+        assert WorldRead.player_may_interact(1u32, 0i32, 5i32, 64i32, 5i32)
+        let us: PlayerUseState = WorldRead.local_player_use_state(0.5f32)
+        assert us.is_using && us.ticks_using == 12.5f32 && us.use_duration == 72000i32
+        let pbuf: [PotionInfo; 4] = [potion_info_empty(); 4]
+        assert WorldRead.potion_list(0u32, mut pbuf) == 1u32
+        assert (pbuf[0u64].flags & POTION_FLAG_HARMFUL) != 0u32
+        assert WorldRead.potion_id(pbuf[0u64].id_hash) == .Some("minecraft:poison")
+        assert WorldWrite.item_pickup_set_consumed(3u32)
+        let out_sh: StackHandle = stack_handle_empty()
+        out_sh.key.bits = 0x99u64; out_sh.amount = 1i64
+        assert WorldWrite.anvil_set_result(out_sh, 2i32, 1i32)
+        assert !WorldWrite.anvil_set_result(out_sh, -1i32, 1i32)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

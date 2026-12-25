@@ -21,8 +21,10 @@ pub const ITEM_BASE_ARROW: u8 = 1u8
 pub const ITEM_BASE_BOW: u8 = 2u8
 /// `ItemExt2Def.item_base`: `MarrowCrossbowItem extends CrossbowItem` (`ref_id` = optional supported ammo item tag).
 pub const ITEM_BASE_CROSSBOW: u8 = 3u8
+/// `ItemExt2Def.item_base`: vanilla `SmithingTemplateItem` (configured via `set_item_smithing_template` / `MSMT`).
+pub const ITEM_BASE_SMITHING_TEMPLATE: u8 = 4u8
 /// Highest valid `ITEM_BASE_*` kind in `MIT2` v1.
-pub const ITEM_BASE_MAX: u8 = 3u8
+pub const ITEM_BASE_MAX: u8 = 4u8
 
 /// `ItemExt2Def.flags` bit 0: attach `DataComponents.BLOCKS_ATTACKS` using `block_delay_secs`, `block_damage_factor`, `block_angle_deg`.
 pub const MIT2_FLAG_BLOCKS_ATTACKS: u8 = 1u8 << 0u8

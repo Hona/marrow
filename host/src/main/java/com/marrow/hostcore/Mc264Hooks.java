@@ -82,6 +82,8 @@ public final class Mc264Hooks {
     public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
     public static final String PROJECTILES = "com/marrow/mc264/Mc264Projectiles";
     public static final String CUSTOM_BREWING = "com/marrow/mc264/MarrowCustomBrewingRecipe";
+    public static final String PICKUP_ANVIL = "com/marrow/mc264/Mc264PickupAnvil";
+    public static final String SKULLS_CLIENT = "com/marrow/mc264/Mc264SkullsClient";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
@@ -228,6 +230,15 @@ public final class Mc264Hooks {
     public static final String CLS_PIGLIN_AI = "net/minecraft/world/entity/monster/piglin/PiglinAi";
     public static final String CLS_POWDER_SNOW_BLOCK = "net/minecraft/world/level/block/PowderSnowBlock";
     public static final String CLS_ITEM_ENTITY = "net/minecraft/world/entity/item/ItemEntity";
+    public static final String CLS_ABSTRACT_ARROW = "net/minecraft/world/entity/projectile/arrow/AbstractArrow";
+    public static final String CLS_ENDERMAN = "net/minecraft/world/entity/monster/Enderman";
+    public static final String CLS_SHULKER = "net/minecraft/world/entity/monster/Shulker";
+    public static final String CLS_THROWN_ENDERPEARL =
+        "net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl";
+    public static final String CLS_TELEPORT_RANDOMLY_EFFECT =
+        "net/minecraft/world/item/consume_effects/TeleportRandomlyConsumeEffect";
+    public static final String CLS_SKULL_BLOCK_RENDERER =
+        "net/minecraft/client/renderer/blockentity/SkullBlockRenderer";
     public static final String CLS_NODE_EVALUATOR = "net/minecraft/world/level/pathfinder/NodeEvaluator";
     public static final String CLS_ABSTRACT_THROWN_POTION =
         "net/minecraft/world/entity/projectile/throwableitemprojectile/AbstractThrownPotion";
@@ -785,7 +796,55 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
                 BLOCK_EXTRAS, "onItemEntityHurt",
                 "(Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)F",
-                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3)),
+            Hook.redirectInvoke(
+                "playerTouch",
+                "(Lnet/minecraft/world/entity/player/Player;)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/entity/player/Inventory",
+                    "add",
+                    "(Lnet/minecraft/world/item/ItemStack;)Z"),
+                PICKUP_ANVIL, "onItemEntityInventoryAdd",
+                "(Lnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/world/entity/player/Player;)Z",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_ABSTRACT_ARROW, List.of(
+            Hook.headVeto(
+                "tryPickup",
+                "(Lnet/minecraft/world/entity/player/Player;)Z",
+                PICKUP_ANVIL, "onArrowPickup",
+                "(Lnet/minecraft/world/entity/projectile/arrow/AbstractArrow;Lnet/minecraft/world/entity/player/Player;)Z",
+                false, true,
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_ENDERMAN, List.of(
+            Hook.headVeto(
+                "teleport", "(DDD)Z",
+                PLAYER_OPS, "shouldPreventTeleport",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_SHULKER, List.of(
+            Hook.headVeto(
+                "teleportSomewhere", "()Z",
+                PLAYER_OPS, "shouldPreventTeleport",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_THROWN_ENDERPEARL, List.of(
+            Hook.headVeto(
+                "onHit", "(Lnet/minecraft/world/phys/HitResult;)V",
+                PLAYER_OPS, "shouldPreventEnderPearlHit",
+                "(Lnet/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl;)Z",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_TELEPORT_RANDOMLY_EFFECT, List.of(
+            Hook.headVeto(
+                "apply",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/LivingEntity;)Z",
+                PLAYER_OPS, "shouldPreventTeleport",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.aload(3))
         )),
         Map.entry(CLS_NODE_EVALUATOR, List.of(
             Hook.tailFilterReturn(
@@ -2430,6 +2489,26 @@ public final class Mc264Hooks {
                 HUD_PHASES, "onEffectsExtractExit", DESC_TOAST_EXTRACT,
                 Arg.aload(1))
         )),
+        Map.entry(CLS_SKULL_BLOCK_RENDERER, List.of(
+            Hook.headOverrideRef(
+                "createModel",
+                "(Lnet/minecraft/client/model/geom/EntityModelSet;Lnet/minecraft/world/level/block/SkullBlock$Type;)Lnet/minecraft/client/model/object/skull/SkullModelBase;",
+                SKULLS_CLIENT, "createModel",
+                "(Lnet/minecraft/client/model/geom/EntityModelSet;Lnet/minecraft/world/level/block/SkullBlock$Type;)Lnet/minecraft/client/model/object/skull/SkullModelBase;",
+                Arg.aload(0), Arg.aload(1)),
+            Hook.headOverrideRef(
+                "getSkullRenderType",
+                "(Lnet/minecraft/world/level/block/SkullBlock$Type;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/renderer/rendertype/RenderType;",
+                SKULLS_CLIENT, "getSkullRenderType",
+                "(Lnet/minecraft/world/level/block/SkullBlock$Type;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/renderer/rendertype/RenderType;",
+                Arg.aload(0), Arg.aload(1)),
+            Hook.tail(
+                "submitSkull",
+                "(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/client/model/object/skull/SkullModelBase;Lnet/minecraft/client/renderer/rendertype/RenderType;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V",
+                SKULLS_CLIENT, "onSubmitSkullTail",
+                "(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/client/model/object/skull/SkullModelBase;)V",
+                Arg.fload(0), Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.aload(4))
+        )),
         Map.entry(CLS_CHAT_LISTENER, List.of(
             // Bracket showMessageToPlayer so ChatComponent.logChatMessage receives the sender UUID
             // only when a player chat message passes blocking, trust, and ChatAbilities checks.
@@ -3712,6 +3791,7 @@ public final class Mc264Hooks {
         java.lang.classfile.ClassModel model = parseAndRequireFields(
             classBytes, resolver,
             "repairItemCountCost", "I",
+            "itemName", "Ljava/lang/String;",
             "cost", "Lnet/minecraft/world/inventory/DataSlot;",
             "onlyRenaming", "Z"
         );
@@ -3738,7 +3818,13 @@ public final class Mc264Hooks {
         var cdDataSlot = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/inventory/DataSlot");
         var cdStack = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/item/ItemStack");
         var cdDisplay = java.lang.constant.ClassDesc.ofInternalName(ITEM_DISPLAY);
+        var cdPlayer = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/entity/player/Player");
+        var cdPickupAnvil = java.lang.constant.ClassDesc.ofInternalName(PICKUP_ANVIL);
         var mtdVeto = java.lang.constant.MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/Container;)Z");
+        var mtdAnvilEval = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/Container;"
+            + "Lnet/minecraft/world/inventory/ResultContainer;Lnet/minecraft/world/inventory/DataSlot;"
+            + "Ljava/lang/String;)I");
         var mtdSetItem = java.lang.constant.MethodTypeDesc.ofDescriptor("(ILnet/minecraft/world/item/ItemStack;)V");
         var mtdSetInt = java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V");
         var mtdVoid = java.lang.constant.MethodTypeDesc.ofDescriptor("()V");
@@ -3772,6 +3858,31 @@ public final class Mc264Hooks {
                         .invokevirtual(cdSelf, "broadcastChanges", mtdVoid)
                         .return_()
                         .labelBinding(proceed);
+                    java.lang.classfile.Label passAnvil = cb.newLabel();
+                    cb.aload(0)
+                        .getfield(cdSelf, "player", cdPlayer)
+                        .aload(0)
+                        .getfield(cdSelf, "inputSlots", cdContainer)
+                        .aload(0)
+                        .getfield(cdSelf, "resultSlots", cdResult)
+                        .aload(0)
+                        .getfield(cdSelf, "cost", cdDataSlot)
+                        .aload(0)
+                        .getfield(cdSelf, "itemName", java.lang.constant.ConstantDescs.CD_String)
+                        .invokestatic(cdPickupAnvil, "onAnvilCreateResult", mtdAnvilEval)
+                        .dup()
+                        .iflt(passAnvil)
+                        .aload(0)
+                        .swap()
+                        .putfield(cdSelf, "repairItemCountCost", java.lang.constant.ConstantDescs.CD_int)
+                        .aload(0)
+                        .iconst_0()
+                        .putfield(cdSelf, "onlyRenaming", java.lang.constant.ConstantDescs.CD_boolean)
+                        .aload(0)
+                        .invokevirtual(cdSelf, "broadcastChanges", mtdVoid)
+                        .return_()
+                        .labelBinding(passAnvil)
+                        .pop();
                 }
 
                 @Override
