@@ -1360,6 +1360,10 @@ pub struct DomainCallCtx {
     pub current_combat_info: marrow.CombatEventInfo
     /// Active `XpOrbEvent` for the parked domain (`.None` outside `HOOK_XP_ORB`).
     pub current_xp_orb_event: Option<marrow.XpOrbEvent>
+    /// Active `LivingDeathEvent` for the parked domain (`.None` outside `HOOK_LIVING_DEATH`).
+    pub current_living_death_event: Option<marrow.LivingDeathEvent>
+    /// Active `EntityInteractEvent` for the parked domain (`.None` outside `HOOK_ENTITY_INTERACT`).
+    pub current_entity_interact_event: Option<marrow.EntityInteractEvent>
     /// Active `EntitySpawnEvent` for the parked domain (`.None` outside `HOOK_ENTITY_SPAWN`).
     pub current_entity_spawn_event: Option<marrow.EntitySpawnEvent>
     /// Accumulated `wire.OUT_*` flags belonging strictly to the parked domain.
@@ -1383,6 +1387,8 @@ pub fn DomainCallCtx.new() -> DomainCallCtx {
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
         current_xp_orb_event: .None,
+        current_living_death_event: .None,
+        current_entity_interact_event: .None,
         current_entity_spawn_event: .None,
         out_flags: 0u32,
         dim: 0i32,
@@ -1401,6 +1407,8 @@ priv fn rt_bridge_swap_parked_ctx(mut b: HostBridge, idx: u64) {
     std.mem.swap<bool>(mut b.in_combat_damage, mut b.parked_ctx[idx].in_combat_damage)
     std.mem.swap<marrow.CombatEventInfo>(mut b.current_combat_info, mut b.parked_ctx[idx].current_combat_info)
     std.mem.swap<Option<marrow.XpOrbEvent>>(mut b.current_xp_orb_event, mut b.parked_ctx[idx].current_xp_orb_event)
+    std.mem.swap<Option<marrow.LivingDeathEvent>>(mut b.current_living_death_event, mut b.parked_ctx[idx].current_living_death_event)
+    std.mem.swap<Option<marrow.EntityInteractEvent>>(mut b.current_entity_interact_event, mut b.parked_ctx[idx].current_entity_interact_event)
     std.mem.swap<Option<marrow.EntitySpawnEvent>>(mut b.current_entity_spawn_event, mut b.parked_ctx[idx].current_entity_spawn_event)
     std.mem.swap<u32>(mut b.out_flags, mut b.parked_ctx[idx].out_flags)
     std.mem.swap<i32>(mut b.dim, mut b.parked_ctx[idx].dim)
@@ -1458,6 +1466,8 @@ priv fn rt_bridge_reset_alt_ctx(mut ctx: DomainCallCtx, is_srv: bool, dim: i32, 
     ctx.in_combat_damage = false
     ctx.current_combat_info = marrow.combat_event_info_empty()
     ctx.current_xp_orb_event = .None
+    ctx.current_living_death_event = .None
+    ctx.current_entity_interact_event = .None
     ctx.current_entity_spawn_event = .None
     ctx.out_flags = 0u32
     ctx.dim = dim
