@@ -69,6 +69,12 @@ pub const CONTAINER_INFO_HDR_WIRE_BYTES: u64 = 16u64
 pub const BLOCK_ENTITY_INFO_WIRE_BYTES: u64 = 64u64
 /// Fixed wire size of a `BlockEntityInfo` reply header (8-byte prefix + 64-byte payload).
 pub const BLOCK_ENTITY_INFO_HDR_WIRE_BYTES: u64 = 72u64
+/// Fixed little-endian wire size of one `BlockEntityPos` record (`16` bytes: `x, y, z, state_id`).
+pub const BLOCK_ENTITY_POS_WIRE_BYTES: u64 = 16u64
+/// Fixed little-endian request size for `OP_WR_BLOCK_ENTITIES` (`dim: i32, cx: i32, cz: i32, offset: u32, max_out: u32`).
+pub const BLOCK_ENTITIES_REQ_WIRE_BYTES: u64 = 20u64
+/// Maximum number of `BlockEntityPos` entries returned by one `WorldRead.block_entities` call (`16,384`).
+pub const BLOCK_ENTITIES_MAX_BATCH: u32 = 16384u32
 /// Fixed wire size of one `PortSlotView` record.
 pub const PORT_SLOT_VIEW_WIRE_BYTES: u64 = 32u64
 /// Fixed wire size of one `PortIoRequest` record.
@@ -161,6 +167,25 @@ pub fn block_entity_info_empty() -> BlockEntityInfo {
         detail_len: 0u32,
         text_len: 0u32,
     }
+}
+
+/// Position and block state ID of one block entity returned by `WorldRead.block_entities`.
+@derive(Copy, Eq)
+pub struct BlockEntityPos {
+    /// World block X coordinate.
+    pub x: i32
+    /// World block Y coordinate.
+    pub y: i32
+    /// World block Z coordinate.
+    pub z: i32
+    /// Global numeric `BlockState` ID at `(x, y, z)` (matches `WorldRead.get_block`).
+    pub state_id: u32
+}
+
+/// Returns a zeroed `BlockEntityPos`.
+@budget(max_heap_allocs: 0)
+pub fn block_entity_pos_empty() -> BlockEntityPos {
+    BlockEntityPos { x: 0i32, y: 0i32, z: 0i32, state_id: 0u32 }
 }
 
 /// Snapshot of one slot exposed by a `PortBus` endpoint (`WorldRead.port_slots_query` / `port_io_reply`).
@@ -344,6 +369,59 @@ pub fn decode_block_entity_info(src: [u8]) -> Option<BlockEntityInfo> {
         detail_len: wire.get_u32_le(src, 56u64),
         text_len: wire.get_u32_le(src, 60u64),
     })
+}
+
+/// Encodes `p` into `dst` (`16` bytes, little-endian). Returns `false` when `dst` is too short.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_entity_pos(mut dst: [u8], p: BlockEntityPos) -> bool {
+    if !prim.has_range(dst.len(), 0u64, BLOCK_ENTITY_POS_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, p.x)
+    wire.put_i32_le(mut dst, 4u64, p.y)
+    wire.put_i32_le(mut dst, 8u64, p.z)
+    wire.put_u32_le(mut dst, 12u64, p.state_id)
+    true
+}
+
+/// Decodes a `BlockEntityPos` from `BLOCK_ENTITY_POS_WIRE_BYTES` (`16`) little-endian bytes.
+/// Returns `.None` when `src` is too short.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_entity_pos(src: [u8]) -> Option<BlockEntityPos> {
+    if !prim.has_range(src.len(), 0u64, BLOCK_ENTITY_POS_WIRE_BYTES) {
+        return .None
+    }
+    .Some(BlockEntityPos {
+        x: wire.get_i32_le(src, 0u64),
+        y: wire.get_i32_le(src, 4u64),
+        z: wire.get_i32_le(src, 8u64),
+        state_id: wire.get_u32_le(src, 12u64),
+    })
+}
+
+/// Decodes a `count: u32` prefixed list of `BlockEntityPos` records from `src` into `out`.
+/// Fails closed with `0` when `src` is truncated or `count` exceeds `min(max_out, out.len())`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_entity_pos_list(src: [u8], max_out: u64, mut out: [BlockEntityPos]) -> u32 {
+    if src.len() < 4u64 {
+        return 0u32
+    }
+    let count: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    let lim: u64 = if max_out < out.len() { max_out } else { out.len() }
+    let avail: u64 = (src.len() - 4u64) / BLOCK_ENTITY_POS_WIRE_BYTES
+    if count > lim || count > avail {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * BLOCK_ENTITY_POS_WIRE_BYTES
+        let .Some(p) = decode_block_entity_pos(src[off..(off + BLOCK_ENTITY_POS_WIRE_BYTES)]) else {
+            return 0u32
+        }
+        out[i] = p
+        i += 1u64
+    }
+    count.to_u32()
 }
 
 /// Encodes `v` into `out` (`32` bytes, little-endian).
@@ -989,6 +1067,197 @@ pub fn sim_block_entity_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i
         i += 1u64
     }
     .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spbe_pos_gt(a: BlockEntityPos, b: BlockEntityPos) -> bool {
+    if a.y != b.y { return a.y > b.y }
+    if a.z != b.z { return a.z > b.z }
+    a.x > b.x
+}
+
+priv fn spbe_push_unique_be_pos(
+    mut list: Vec<BlockEntityPos>,
+    mut seen: Set<u64>,
+    st: SimState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if (x >> 4i32) != cx || (z >> 4i32) != cz {
+        return
+    }
+    let key: u64 = pack_block_pos(x, y, z)
+    if seen.contains(key) {
+        return
+    }
+    let _: bool = seen.insert(key)
+    list.push(BlockEntityPos {
+        x,
+        y,
+        z,
+        state_id: get_block_locked(st, dim, x, y, z),
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.block_entities`.
+///
+/// Returns `0` unless `(cx, cz)` is in `loaded_chunks` or `forced_chunks` for `dim`.
+/// Collects and deduplicates simulated block entities (from `sim_set_block_entity_info`,
+/// `sim_set_container`, active `sim_set_beacon_level`, `sim_set_block_entity_nbt`,
+/// `sim_set_sign_text`, `sim_set_beehive_info`, `sim_set_lectern_book`, and placed blocks
+/// whose `BlockFacts.flags` carries `BLOCK_ENTITY`), sorted by ascending `(y, z, x)`.
+pub fn sim_block_entities_locked(
+    st: SimState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    offset: u32,
+    mut out: [BlockEntityPos],
+) -> u32 {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return 0u32
+    }
+    let ck: u64 = pack_chunk_pos(cx, cz)
+    if !st.dims[idx].loaded_chunks.contains(ck) && !st.dims[idx].forced_chunks.contains(ck) {
+        return 0u32
+    }
+    let list: Vec<BlockEntityPos> = Vec.new<BlockEntityPos>()
+    let seen: Set<u64> = Set.new<u64>()
+
+    let i: u64 = 0u64
+    while i < st.port_be.block_entities.len() {
+        if st.port_be.block_entities[i].dim == dim {
+            spbe_push_unique_be_pos(
+                mut list, mut seen, st, dim, cx, cz,
+                st.port_be.block_entities[i].x,
+                st.port_be.block_entities[i].y,
+                st.port_be.block_entities[i].z,
+            )
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.port_be.containers.len() {
+        if st.port_be.containers[i].dim == dim {
+            spbe_push_unique_be_pos(
+                mut list, mut seen, st, dim, cx, cz,
+                st.port_be.containers[i].x,
+                st.port_be.containers[i].y,
+                st.port_be.containers[i].z,
+            )
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.port_be.beacons.len() {
+        let e: SimPosI32Entry = st.port_be.beacons[i]
+        if e.dim == dim && e.val >= 0i32 {
+            spbe_push_unique_be_pos(mut list, mut seen, st, dim, cx, cz, e.x, e.y, e.z)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.builder_ops.be_nbt.len() {
+        if st.builder_ops.be_nbt[i].dim == dim {
+            let (bx, by, bz): (i32, i32, i32) = rwe_unpack_pos(st.builder_ops.be_nbt[i].pos64)
+            spbe_push_unique_be_pos(mut list, mut seen, st, dim, cx, cz, bx, by, bz)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.signs.len() {
+        if st.signs[i].dim == dim {
+            spbe_push_unique_be_pos(
+                mut list, mut seen, st, dim, cx, cz,
+                st.signs[i].x, st.signs[i].y, st.signs[i].z,
+            )
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.ei.beehives.len() {
+        if st.ei.beehives[i].dim == dim {
+            spbe_push_unique_be_pos(
+                mut list, mut seen, st, dim, cx, cz,
+                st.ei.beehives[i].x, st.ei.beehives[i].y, st.ei.beehives[i].z,
+            )
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.media_extras.lecterns.len() {
+        if st.media_extras.lecterns[i].dim == dim {
+            spbe_push_unique_be_pos(
+                mut list, mut seen, st, dim, cx, cz,
+                st.media_extras.lecterns[i].x,
+                st.media_extras.lecterns[i].y,
+                st.media_extras.lecterns[i].z,
+            )
+        }
+        i += 1u64
+    }
+    if st.block_facts.len() > 0u64 {
+        let keys = st.dims[idx].blocks.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k: u64 = keys[ki]
+            let (bx, by, bz): (i32, i32, i32) = sim_unpack_block_pos(k)
+            if (bx >> 4i32) == cx && (bz >> 4i32) == cz {
+                let sid: u32 = st.dims[idx].blocks.lookup(k) ?? 0u32
+                if st.block_facts.lookup(sid) is .Some(bf) {
+                    if (bf.flags & BLOCK_ENTITY) != 0u32 {
+                        spbe_push_unique_be_pos(mut list, mut seen, st, dim, cx, cz, bx, by, bz)
+                    }
+                }
+            }
+            ki += 1u64
+        }
+    }
+
+    let off: u64 = offset.to_u64()
+    let total: u64 = list.len()
+    if total <= off {
+        return 0u32
+    }
+    // Deterministic in-place shell sort by ascending (y, z, x).
+    let gap: u64 = total / 2u64
+    while gap > 0u64 {
+        let si: u64 = gap
+        while si < total {
+            let item: BlockEntityPos = list[si]
+            let k: u64 = si
+            while k >= gap {
+                let prev: BlockEntityPos = list[k - gap]
+                if spbe_pos_gt(prev, item) {
+                    list[k] = prev
+                    k -= gap
+                } else {
+                    break
+                }
+            }
+            list[k] = item
+            si += 1u64
+        }
+        gap = gap / 2u64
+    }
+
+    let hard: u64 = BLOCK_ENTITIES_MAX_BATCH.to_u64()
+    let cap: u64 = if out.len() < hard { out.len() } else { hard }
+    let avail: u64 = total - off
+    let n: u64 = if avail < cap { avail } else { cap }
+    let wi: u64 = 0u64
+    while wi < n {
+        out[wi] = list[off + wi]
+        wi += 1u64
+    }
+    n.to_u32()
 }
 
 /// Locked `SimHost` implementation of `WorldRead.beacon_level`.

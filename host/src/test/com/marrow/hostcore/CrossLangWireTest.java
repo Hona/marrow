@@ -182,6 +182,7 @@ public final class CrossLangWireTest {
             verifyContract11ClientOptionParity(repoRoot);
             verifyContract12PlayerOpenMenuParity(repoRoot);
             verifyContract13ExplodeParity(repoRoot);
+            verifyContract14BlockEntitiesParity(repoRoot);
         } finally {
             try {
                 backend.shutdown();
@@ -1833,6 +1834,56 @@ public final class CrossLangWireTest {
             String src = new String(Files.readAllBytes(repoRoot.resolve(rel)), StandardCharsets.UTF_8);
             check(src.contains(needle), "C9 " + rel + " contains '" + needle + "'");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Contract 14: BLOCK_ENTIT* parity (Blood sdk/port_be_ops.blood <-> Java HostCallCodec)
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract14BlockEntitiesParity(Path repoRoot) throws Exception {
+        System.out.println("[C14] BLOCK_ENTIT* parity (Blood sdk/port_be_ops.blood <-> Java HostCallCodec)");
+        String src = new String(
+            Files.readAllBytes(repoRoot.resolve("packages/sdk/port_be_ops.blood")),
+            StandardCharsets.UTF_8
+        );
+        Map<String, Integer> bloodConsts = new HashMap<>();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(?m)^pub const (BLOCK_ENTIT(?:Y_POS|IES)_[A-Z0-9_]+):\\s*u(?:8|16|32|64)\\s*=\\s*(\\d+)u(?:8|16|32|64)\\s*$")
+            .matcher(src);
+        while (m.find()) {
+            bloodConsts.put(m.group(1), Integer.valueOf(Integer.parseInt(m.group(2))));
+        }
+        checkEq(HostCallCodec.BLOCK_ENTITY_POS_WIRE_BYTES,
+            bloodConsts.getOrDefault("BLOCK_ENTITY_POS_WIRE_BYTES", -1).longValue(),
+            "C14 BLOCK_ENTITY_POS_WIRE_BYTES");
+        checkEq(HostCallCodec.BLOCK_ENTITIES_REQ_WIRE_BYTES,
+            bloodConsts.getOrDefault("BLOCK_ENTITIES_REQ_WIRE_BYTES", -1).longValue(),
+            "C14 BLOCK_ENTITIES_REQ_WIRE_BYTES");
+        checkEq(HostCallCodec.BLOCK_ENTITIES_MAX_BATCH,
+            bloodConsts.getOrDefault("BLOCK_ENTITIES_MAX_BATCH", -1).longValue(),
+            "C14 BLOCK_ENTITIES_MAX_BATCH");
+        // Max response (4 + 16384 * 16 = 262,148 B) must stay strictly within the 1 MiB FFM sync-call cap.
+        long maxResp = 4L + (long) HostCallCodec.BLOCK_ENTITIES_MAX_BATCH * HostCallCodec.BLOCK_ENTITY_POS_WIRE_BYTES;
+        check(maxResp <= 1024L * 1024L, "C14 max HC_BLOCK_ENTITIES response fits in 1 MiB sync cap");
+        // Verify deterministic (y, z, x) wire encoding for negative chunk (-1, -2) and wide u32 state_id.
+        long[] keys = new long[] {
+            HostCallCodec.packChunkBlockEntitySortKey(-1, 64, -17, 0),
+            HostCallCodec.packChunkBlockEntitySortKey(-16, -64, -32, 1),
+            HostCallCodec.packChunkBlockEntitySortKey(-1, -64, -32, 2),
+        };
+        int[] sids = new int[] { 0x0001_5F91, 0x8000_0005, 42 };
+        byte[] out = new byte[4 + 3 * HostCallCodec.BLOCK_ENTITY_POS_WIRE_BYTES];
+        int written = HostCallCodec.encodeChunkBlockEntitiesPage(-1, -2, keys, sids, 3, 0L, 3, out, out.length);
+        checkEq(out.length, written, "C14 written bytes");
+        checkEq(3, HostCallCodec.getLe32(out, 0), "C14 count");
+        checkEq(-16, HostCallCodec.getLe32(out, 4), "C14[0].x");
+        checkEq(-64, HostCallCodec.getLe32(out, 8), "C14[0].y");
+        checkEq(-32, HostCallCodec.getLe32(out, 12), "C14[0].z");
+        checkEq(0x8000_0005L, Integer.toUnsignedLong(HostCallCodec.getLe32(out, 16)), "C14[0].state_id");
+        checkEq(-1, HostCallCodec.getLe32(out, 20), "C14[1].x");
+        checkEq(42, HostCallCodec.getLe32(out, 32), "C14[1].state_id");
+        checkEq(64, HostCallCodec.getLe32(out, 40), "C14[2].y");
+        checkEq(0x0001_5F91, HostCallCodec.getLe32(out, 48), "C14[2].state_id");
     }
 
     // -------------------------------------------------------------------------

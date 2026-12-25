@@ -3195,6 +3195,17 @@ pub shareable service WorldRead {
     /// Copies up to `out.len()` currently loaded chunk columns in `dim`, ordered deterministically
     /// by ascending `(cx, cz)`, starting at `offset`, and returns the count written.
     fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32
+    /// Copies up to `min(out.len(), BLOCK_ENTITIES_MAX_BATCH)` block entities in loaded chunk
+    /// `(cx, cz)` of `dim`, ordered deterministically by ascending `(y, z, x)`, starting at
+    /// `offset`, and returns the count written.
+    ///
+    /// Returns `0` when the chunk is not loaded, `dim` is unknown, `out` is empty, `offset` is at
+    /// or past the chunk's block-entity count, or the call runs off the owning level thread. Never
+    /// loads or generates chunks, never promotes pending block entities, and never unpacks loot
+    /// tables. Works on both server and client hooks, and reads the promoting chunk safely during
+    /// `HOOK_CHUNK_GEN`. Advance `offset` by the returned count until it returns `0` (or fewer than
+    /// `min(out.len(), BLOCK_ENTITIES_MAX_BATCH)`).
+    fn block_entities(dim: i32, cx: i32, cz: i32, offset: u32, mut out: [BlockEntityPos]) -> u32
     /// Queues an asynchronous, read-only listing of saved Anvil region files (`r.<rx>.<rz>.mca`)
     /// in `dim`, returning a non-zero query ID (or `0` when queue/byte caps are full).
     ///

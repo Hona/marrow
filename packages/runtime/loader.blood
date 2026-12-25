@@ -7830,6 +7830,7 @@ priv fn svc_dispatch_world_read(
         svc_wr_world_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if (op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY)
         || op == marrow.OP_WR_COMPARATOR_SIGNAL
+        || op == marrow.OP_WR_BLOCK_ENTITIES
     {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_MATCH_CRAFTING {

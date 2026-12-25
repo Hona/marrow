@@ -31,6 +31,8 @@ pub const HC_REDSTONE_SET_SIDED: u32 = 112u32
 pub const HC_MOD_ITEM_PORT_MARK: u32 = 113u32
 /// Synchronous host-call opcode: `WorldRead.comparator_signal`.
 pub const HC_COMPARATOR_SIGNAL: u32 = 143u32
+/// Synchronous host-call opcode: `WorldRead.block_entities`.
+pub const HC_BLOCK_ENTITIES: u32 = 169u32
 
 priv const PIO1_MAGIC: u32 = 0x314F_4950u32
 priv const PIO1_VERSION: u16 = 1u16
@@ -920,6 +922,104 @@ priv fn rtw_block_entity_info(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, m
     marrow.sim_block_entity_info_locked(b.sim, dim, x, y, z, mut text_out)
 }
 
+priv fn rtw_block_entities(
+    b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    offset: u32,
+    mut out: [marrow.BlockEntityPos],
+) -> u32 needs { sys.SysC } {
+    if out.len() == 0u64 {
+        return 0u32
+    }
+    let hard: u64 = marrow.BLOCK_ENTITIES_MAX_BATCH.to_u64()
+    let want: u64 = if out.len() < hard { out.len() } else { hard }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 {
+            return 0u32
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, cx)
+        wire.put_i32_le(mut req, 8u64, cz)
+        wire.put_u32_le(mut req, 12u64, offset)
+        wire.put_u32_le(mut req, 16u64, want.to_u32())
+        let need: u64 = 4u64 + want * marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+        if want <= 64u64 {
+            let resp: [u8; 1028] = [0u8; 1028]
+            let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITIES, req, mut resp[0u64..need])
+            if rc < 4i32 || rc.to_u64() > need {
+                return 0u32
+            }
+            return marrow.decode_block_entity_pos_list(resp[0u64..rc.to_u64()], want, mut out)
+        }
+        let rv: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let rc: i32 = rt_host_sync_call_read(b, HC_BLOCK_ENTITIES, req, mut rv.view_of_mut())
+        if rc < 4i32 || rc.to_u64() > need {
+            return 0u32
+        }
+        return marrow.decode_block_entity_pos_list(rv.view_of()[0u64..rc.to_u64()], want, mut out)
+    }
+    marrow.sim_block_entities_locked(b.sim, dim, cx, cz, offset, mut out[0u64..want])
+}
+
+priv fn svc_wr_block_entities(bh: u64, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.BLOCK_ENTITIES_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 4u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+    let cx: i32 = wire.get_i32_le(in_bytes, 4u64)
+    let cz: i32 = wire.get_i32_le(in_bytes, 8u64)
+    let offset: u32 = wire.get_u32_le(in_bytes, 12u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 16u64)
+    let hard: u64 = marrow.BLOCK_ENTITIES_MAX_BATCH.to_u64()
+    let fit_n: u64 = (out_cap.to_u64() - 4u64) / marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+    let req0: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let req_n: u64 = if req0 < fit_n { req0 } else { fit_n }
+    if req_n == 0u64 {
+        return svc_reply_u32(out_ptr, out_cap, 0u32)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if req_n <= 64u64 {
+        let tmp: [marrow.BlockEntityPos; 64] = [marrow.block_entity_pos_empty(); 64]
+        let n_u32: u32 = rtw_block_entities(b_sl[0u64], dim, cx, cz, offset, mut tmp[0u64..req_n])
+        let n: u64 = if n_u32.to_u64() < req_n { n_u32.to_u64() } else { req_n }
+        let total: u64 = 4u64 + n * marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+        let out_buf: [u8; 1028] = [0u8; 1028]
+        wire.put_u32_le(mut out_buf, 0u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 4u64 + i * marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+            let _ok: bool = marrow.encode_block_entity_pos(mut out_buf[off..(off + marrow.BLOCK_ENTITY_POS_WIRE_BYTES)], tmp[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..total])
+    }
+    let tmp: Vec<marrow.BlockEntityPos> = Vec.filled<marrow.BlockEntityPos>(req_n, marrow.block_entity_pos_empty())
+    let n_u32: u32 = rtw_block_entities(b_sl[0u64], dim, cx, cz, offset, mut tmp.view_of_mut())
+    let n: u64 = if n_u32.to_u64() < req_n { n_u32.to_u64() } else { req_n }
+    let total: u64 = 4u64 + n * marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+    let out_vec: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let ov = out_vec.view_of_mut()
+    wire.put_u32_le(mut ov, 0u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 4u64 + i * marrow.BLOCK_ENTITY_POS_WIRE_BYTES
+        let _ok: bool = marrow.encode_block_entity_pos(mut ov[off..(off + marrow.BLOCK_ENTITY_POS_WIRE_BYTES)], tmp[i])
+        i += 1u64
+    }
+    svc_reply_bytes(out_ptr, out_cap, out_vec.view_of())
+}
+
 priv fn rtw_beacon_level(b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> i32 needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
         if b.host_sync_call_fn == 0u64 { return -1i32 }
@@ -1301,6 +1401,9 @@ priv fn svc_wr_port_be_ops(
             return svc_reply_hdr_payload(out_ptr, out_cap, hdr, txt.view_of()[0u64..cn])
         }
         return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if op == marrow.OP_WR_BLOCK_ENTITIES {
+        return svc_wr_block_entities(bh, in_bytes, out_ptr, out_cap)
     }
     if op == marrow.OP_WR_BEACON_LEVEL {
         if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }

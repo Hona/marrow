@@ -5961,6 +5961,45 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         cn.to_u32()
     }
+    fn block_entities(dim: i32, cx: i32, cz: i32, offset: u32, mut out: [BlockEntityPos]) -> u32 {
+        if out.len() == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = BLOCK_ENTITIES_MAX_BATCH.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        if want <= 64u64 {
+            let (cnt, buf): (u32, [BlockEntityPos; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [BlockEntityPos; 64])>(
+                s,
+                |mut st: SimState| -> (u32, [BlockEntityPos; 64]) {
+                    let tmp: [BlockEntityPos; 64] = [block_entity_pos_empty(); 64]
+                    let n: u32 = sim_block_entities_locked(st, dim, cx, cz, offset, mut tmp[0u64..want])
+                    (n, tmp)
+                },
+            )
+            let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+            let i: u64 = 0u64
+            while i < cn {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            return cn.to_u32()
+        }
+        let (cnt, buf): (u32, Vec<BlockEntityPos>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<BlockEntityPos>)>(
+            s,
+            |mut st: SimState| -> (u32, Vec<BlockEntityPos>) {
+                let tmp: Vec<BlockEntityPos> = Vec.filled<BlockEntityPos>(want, block_entity_pos_empty())
+                let n: u32 = sim_block_entities_locked(st, dim, cx, cz, offset, mut tmp.view_of_mut())
+                (n, move tmp)
+            },
+        )
+        let cn: u64 = if cnt.to_u64() < want { cnt.to_u64() } else { want }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = buf[i]
+            i += 1u64
+        }
+        cn.to_u32()
+    }
     fn player_exhaustion(player_id: u32) -> Option<f32> {
         std.sync.Shared.with_mutex<SimState, Option<f32>>(s, |mut st: SimState| -> Option<f32> {
             sim_player_exhaustion_locked(st, player_id)

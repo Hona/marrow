@@ -6762,6 +6762,9 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
     fn loaded_chunks(dim: i32, offset: u32, mut out: [ChunkCoord]) -> u32 {
         bmod_call_loaded_chunks(ctx, dim, offset, mut out)
     }
+    fn block_entities(dim: i32, cx: i32, cz: i32, offset: u32, mut out: [BlockEntityPos]) -> u32 {
+        bmod_call_block_entities(ctx, dim, cx, cz, offset, mut out)
+    }
     fn saved_regions_req(dim: i32) -> u64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
             return 0u64
@@ -8540,6 +8543,44 @@ priv fn bmod_call_loaded_chunks(
         return 0u32
     }
     bmod_decode_chunk_coord_list(resp.view_of()[0u64..n], max_out, mut out)
+}
+
+priv fn bmod_call_block_entities(
+    ctx: VtableCallCtx,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    offset: u32,
+    mut out: [BlockEntityPos],
+) -> u32 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.len() == 0u64 {
+        return 0u32
+    }
+    let hard: u64 = BLOCK_ENTITIES_MAX_BATCH.to_u64()
+    let capped: u64 = if out.len() < hard { out.len() } else { hard }
+    let max_out: u64 = bmod_clamp_items(capped, 4u64, BLOCK_ENTITY_POS_WIRE_BYTES)
+    if max_out == 0u64 {
+        return 0u32
+    }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_i32_le(mut req, 0u64, dim)
+    wire.put_i32_le(mut req, 4u64, cx)
+    wire.put_i32_le(mut req, 8u64, cz)
+    wire.put_u32_le(mut req, 12u64, offset)
+    wire.put_u32_le(mut req, 16u64, max_out.to_u32())
+    let need: u64 = 4u64 + max_out * BLOCK_ENTITY_POS_WIRE_BYTES
+    if max_out <= 64u64 {
+        let resp: [u8; 1028] = [0u8; 1028]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITIES, req, mut resp[0u64..need]) else {
+            return 0u32
+        }
+        return decode_block_entity_pos_list(resp[0u64..n], max_out, mut out)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_BLOCK_ENTITIES, req, mut resp.view_of_mut()) else {
+        return 0u32
+    }
+    decode_block_entity_pos_list(resp.view_of()[0u64..n], max_out, mut out)
 }
 
 @budget(max_heap_allocs: 0)

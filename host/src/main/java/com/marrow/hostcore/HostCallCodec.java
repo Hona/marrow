@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate; 169..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate, 169 chunk block entities; 170..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -134,11 +134,81 @@ public final class HostCallCodec {
     public static final int HC_BLOCK_POSSIBLE_PROPS = 162;
     public static final int HC_FLUID_INFO = 163;
     public static final int HC_ENTITY_SET_CARRIER = 164;
+    public static final int HC_BLOCK_ENTITIES = 169;
     public static final int ENTITY_CONTAINER_MAX_PAGE = 64;
     public static final int WORLD_TELEMETRY_NAME_MAX_BYTES = 256;
     public static final int ITEM_COMPONENTS_SNBT_MAX_BYTES = 65_536;
     public static final int ITEM_TOOLTIP_SERVER_MAX_BYTES = 4_096;
     public static final int BLOCK_POSSIBLE_PROPS_MAX_BYTES = 8_192;
+    public static final int BLOCK_ENTITY_POS_WIRE_BYTES = 16;
+    public static final int BLOCK_ENTITIES_REQ_WIRE_BYTES = 20;
+    public static final int BLOCK_ENTITIES_MAX_BATCH = 16_384;
+    public static final int BLOCK_ENTITIES_SORT_INDEX_LIMIT = 0x0100_0000;
+
+    /**
+     * Packs an in-chunk block position and 24-bit entry index into a signed {@code long}
+     * whose natural order matches ascending {@code (y, z, x)} within chunk {@code (x >> 4, z >> 4)}.
+     */
+    public static long packChunkBlockEntitySortKey(int x, int y, int z, int index) {
+        return (((long) y) << 32)
+            | (((long) (z & 15)) << 28)
+            | (((long) (x & 15)) << 24)
+            | (index & 0x00FF_FFFFL);
+    }
+
+    /**
+     * Sorts {@code sortKeys[0..count)} (produced by {@link #packChunkBlockEntitySortKey} for
+     * entries inside chunk {@code (cx, cz)}) by ascending {@code (y, z, x)} and encodes one
+     * {@code HC_BLOCK_ENTITIES} response page starting at unsigned {@code offset}.
+     *
+     * <p>Returns bytes written ({@code 4 + n * 16}), or {@link #HC_ERR_TOO_SMALL} when
+     * {@code outCap < 4}.
+     */
+    public static int encodeChunkBlockEntitiesPage(
+        int cx,
+        int cz,
+        long[] sortKeys,
+        int[] stateIds,
+        int count,
+        long offset,
+        int maxOut,
+        byte[] out,
+        int outCap
+    ) {
+        if (out == null || outCap < 4 || out.length < outCap) {
+            return HC_ERR_TOO_SMALL;
+        }
+        putLe32(out, 0, 0);
+        int fit = (outCap - 4) / BLOCK_ENTITY_POS_WIRE_BYTES;
+        int limit = Math.min(Math.max(0, maxOut), Math.min(BLOCK_ENTITIES_MAX_BATCH, fit));
+        if (limit == 0 || count <= 0 || offset < 0L || offset >= count
+            || sortKeys == null || stateIds == null
+            || count > sortKeys.length || count > stateIds.length) {
+            return 4;
+        }
+        if (count > 1) {
+            java.util.Arrays.sort(sortKeys, 0, count);
+        }
+        int start = (int) offset;
+        int n = Math.min(limit, count - start);
+        int baseX = cx << 4;
+        int baseZ = cz << 4;
+        putLe32(out, 0, n);
+        int pos = 4;
+        for (int i = 0; i < n; i++) {
+            long key = sortKeys[start + i];
+            int y = (int) (key >> 32);
+            int lz = (int) ((key >>> 28) & 0xFL);
+            int lx = (int) ((key >>> 24) & 0xFL);
+            int idx = (int) (key & 0x00FF_FFFFL);
+            putLe32(out, pos, baseX | lx);
+            putLe32(out, pos + 4, y);
+            putLe32(out, pos + 8, baseZ | lz);
+            putLe32(out, pos + 12, stateIds[idx]);
+            pos += BLOCK_ENTITY_POS_WIRE_BYTES;
+        }
+        return pos;
+    }
 
     // --- Server automation & fluid world-op constants ---
     public static final int SYNTH_ACT_USE_ON_BLOCK = 1;
