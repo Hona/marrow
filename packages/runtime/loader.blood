@@ -4591,7 +4591,10 @@ priv fn loader_fill_event_from_frame(
         ev.hand = 1u8
     }
     if ev.player_id == 0u32 {
-        let ent: u64 = if bridge_player_entity != 0u64 {
+        let ent: u64 = if hook_id == loader_hook_bit_id(wire.HOOK_BLOCK_PLACE) {
+            // Non-player placements stage 0 in HF_COMBAT_LOOT_ACTOR; do not inherit the local player.
+            raw_read_u64(frame_addr + wire.HF_COMBAT_LOOT_ACTOR)
+        } else if bridge_player_entity != 0u64 {
             bridge_player_entity
         } else {
             raw_read_u64(frame_addr + wire.HF_LOCAL_PLAYER_ENTITY)
