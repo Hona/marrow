@@ -6571,6 +6571,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if ((bd.flags() & McntDefs.BLK_NO_COLLISION) != 0) {
             props.noCollision();
         }
+        if ((bd.flags() & McntDefs.BLK_NO_SUFFOCATE) != 0) {
+            props.isSuffocating((st, lvl, pos) -> false);
+        }
+        if ((bd.flags() & McntDefs.BLK_NO_REDSTONE_CONDUCT) != 0) {
+            props.isRedstoneConductor((st, lvl, pos) -> false);
+        }
         if ((bd.flags() & McntDefs.BLK_OPAQUE) == 0
             || bd.renderLayer() != McntDefs.RENDER_SOLID
             || (bd.flags() & McntDefs.BLK_SUB_BOX_SHAPE) != 0) {
@@ -6593,6 +6599,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             MarrowBlockBases.applyBaseProperties(bd.base().kind(), props);
         }
+        Mc264CraftBlockOps.applyBlockExtrasProperties(bd.extras(), props);
         return props;
     }
 
@@ -6875,7 +6882,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         for (int pass = 0; pass < 2; pass++) {
             boolean stairsPass = pass == 1;
             for (McntDefs.BlockDef bd : blocks) {
-                boolean isStairs = bd.base().kind() == McntDefs.BLOCK_BASE_STAIRS;
+                boolean isStairs = McntDefs.blockBaseRefsBlock(bd.base().kind());
                 if (isStairs != stairsPass) {
                     continue;
                 }
@@ -7069,9 +7076,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 collision = Shapes.empty();
                 blockShapes = null;
             }
+            boolean bonemealable = bd.extras().hasFlag(McntDefs.MBLX_BONEMEALABLE);
             MarrowBlock mb = MarrowBlock.create(
-                bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bd.stateProps(),
+                bd.defId(), bd.stateBits(), faceClicked, doubleTall, airLike, bonemealable, bd.stateProps(),
                 props.setId(key), signalSource, outline, collision, blockShapes, runtime);
+            mb.configureExtras(Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id()), bd.flags(), bd.extras());
             if ((bd.flags() & McntDefs.BLK_HAS_COMPARATOR) != 0) {
                 mb.markDynamicAnalogOutput();
             }
@@ -7081,10 +7090,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         } else {
             BlockState stairBase = null;
-            if (isStairs) {
+            if (McntDefs.blockBaseRefsBlock(bd.base().kind())) {
                 String of = bd.base().of();
                 if (of.equals(bd.id())) {
-                    throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference itself");
+                    throw new IllegalStateException("Block '" + bd.id() + "' cannot reference itself");
                 }
                 Block target = localById != null ? localById.get(of) : null;
                 if (target == null) {
@@ -7094,9 +7103,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     }
                 }
                 if (target == null) {
-                    throw new IllegalStateException("Stairs block '" + bd.id() + "' references missing base block '" + of + "'");
+                    throw new IllegalStateException("Block '" + bd.id() + "' references missing base block '" + of + "'");
                 }
-                if (target instanceof net.minecraft.world.level.block.StairBlock) {
+                if (isStairs && target instanceof net.minecraft.world.level.block.StairBlock) {
                     throw new IllegalStateException("Stairs block '" + bd.id() + "' cannot reference stairs block '" + of + "'");
                 }
                 stairBase = target.defaultBlockState();
@@ -7105,6 +7114,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             blk = registerBlockInstance(bd.defId(), key, MarrowBlockBases.create(bd, props.setId(key), stairBase, runtime));
         }
         long hash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+        Mc264CraftBlockOps.registerBlockMetadata(blk, hash, bd);
         registeredBlocksByHash.put(hash, blk);
         registeredBlockDefsByHash.put(hash, bd);
         nextBlockDefId = Math.max(nextBlockDefId, bd.defId() + 1);
@@ -7130,6 +7140,24 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             MarrowBlockItem doorItem = Mc264ItemProps.createDoubleHighBlockItem(
                 it, paired, props.setId(key).useBlockDescriptionPrefix(), runtime);
             MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, doorItem);
+            reg.registerBlocks(Item.BY_BLOCK, reg);
+            registeredItemsByDefId.put(it.defId, reg);
+            regItem = reg;
+        } else if (paired instanceof MarrowBlockBases.MarrowStandingSignBlock ss && ss.pairedWallBlock() != null) {
+            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
+            net.minecraft.world.item.StandingAndWallBlockItem signItem =
+                new net.minecraft.world.item.StandingAndWallBlockItem(
+                    ss, ss.pairedWallBlock(), Direction.DOWN, props.setId(key).useBlockDescriptionPrefix());
+            net.minecraft.world.item.StandingAndWallBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, signItem);
+            reg.registerBlocks(Item.BY_BLOCK, reg);
+            registeredItemsByDefId.put(it.defId, reg);
+            regItem = reg;
+        } else if (paired instanceof MarrowBlockBases.MarrowCeilingHangingSignBlock cs && cs.pairedWallBlock() != null) {
+            ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
+            net.minecraft.world.item.HangingSignItem signItem =
+                new net.minecraft.world.item.HangingSignItem(
+                    cs, cs.pairedWallBlock(), props.setId(key).useBlockDescriptionPrefix());
+            net.minecraft.world.item.HangingSignItem reg = Registry.register(BuiltInRegistries.ITEM, key, signItem);
             reg.registerBlocks(Item.BY_BLOCK, reg);
             registeredItemsByDefId.put(it.defId, reg);
             regItem = reg;
@@ -7588,6 +7616,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     public static void onBeforeRegistryFreeze() {
         verifyMc264Hooks(null);
+        MarrowCustomRecipe.registerSerializer();
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {

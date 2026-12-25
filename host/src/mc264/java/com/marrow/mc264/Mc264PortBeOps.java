@@ -63,7 +63,7 @@ final class Mc264PortBeOps {
             case HostCallCodec.HC_STORAGE_TRANSFER_EX -> hcStorageTransferEx(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_REDSTONE_SET_SIDED -> hcRedstoneSetSided(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_MOD_ITEM_PORT_MARK -> hcModItemPortMark(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264CraftBlockOps.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 
@@ -82,7 +82,7 @@ final class Mc264PortBeOps {
         }
     }
 
-    private static ServerLevel serverLevelOnThread(Mc264Adapter ad, int dim) {
+    static ServerLevel serverLevelOnThread(Mc264Adapter ad, int dim) {
         MinecraftServer srv = ad.server();
         if (srv == null || !srv.isSameThread()) {
             return null;

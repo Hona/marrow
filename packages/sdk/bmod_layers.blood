@@ -6131,6 +6131,40 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         tot
     }
+    fn match_crafting(dim: i32, width: u8, height: u8, grid: [StackHandle], mut remainders: [StackHandle]) -> StackHandle {
+        let ci: u64 = 0u64
+        while ci < remainders.len() { remainders[ci] = stack_handle_empty(); ci += 1u64 }
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return stack_handle_empty() }
+        if width == 0u8 || height == 0u8 || width > CRAFT_GRID_MAX_DIM || height > CRAFT_GRID_MAX_DIM {
+            return stack_handle_empty()
+        }
+        let n: u64 = width.to_u64() * height.to_u64()
+        if grid.len() < n { return stack_handle_empty() }
+        let req: [u8; 152] = [0u8; 152]
+        wire.put_i32_le(mut req, 0u64, dim)
+        req[4u64] = width
+        req[5u64] = height
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = 8u64 + i * 16u64
+            let _e: bool = encode_craft_stack(mut req[off..(off + 16u64)], grid[i])
+            i += 1u64
+        }
+        let resp: [u8; 168] = [0u8; 168]
+        let .Some(rn_b) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_MATCH_CRAFTING, req, mut resp) else {
+            return stack_handle_empty()
+        }
+        if rn_b < 168u64 || resp[0u64] != 1u8 { return stack_handle_empty() }
+        let res: StackHandle = decode_craft_stack(resp[8u64..24u64])
+        let rn: u64 = if remainders.len() < n { remainders.len() } else { n }
+        let ri: u64 = 0u64
+        while ri < rn {
+            let off: u64 = 24u64 + ri * 16u64
+            remainders[ri] = decode_craft_stack(resp[off..(off + 16u64)])
+            ri += 1u64
+        }
+        res
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -8431,6 +8465,68 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             i += 1u64
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_IO_REPLY, req[0u64..(12u64 + cnt * 32u64)])
+    }
+    fn craft_input() -> Option<CraftInput> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let resp: [u8; 161] = [0u8; 161]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CRAFT_INPUT, [], mut resp) else { return .None }
+        if n < 161u64 || resp[0u64] != 1u8 { return .None }
+        let w: u8 = resp[1u64]
+        let h: u8 = resp[2u64]
+        if w == 0u8 || h == 0u8 || w > CRAFT_GRID_MAX_DIM || h > CRAFT_GRID_MAX_DIM { return .None }
+        let cnt: u64 = w.to_u64() * h.to_u64()
+        let slots: Vec<StackHandle> = Vec.with_capacity<StackHandle>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 17u64 + i * 16u64
+            slots.push(decode_craft_stack(resp[off..(off + 16u64)]))
+            i += 1u64
+        }
+        .Some(CraftInput { recipe_hash: wire.get_u64_le(resp, 9u64), width: w, height: h, slots: move slots })
+    }
+    fn set_craft_output(result: StackHandle, remainders: [StackHandle]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || remainders.len() > CRAFT_GRID_MAX_SLOTS { return false }
+        let req: [u8; 164] = [0u8; 164]
+        let _e0: bool = encode_craft_stack(mut req[0u64..16u64], result)
+        let cnt: u64 = remainders.len()
+        wire.put_u32_le(mut req, 16u64, cnt.to_u32())
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 20u64 + i * 16u64
+            let _er: bool = encode_craft_stack(mut req[off..(off + 16u64)], remainders[i])
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_CRAFT_OUTPUT, req[0u64..(20u64 + cnt * 16u64)])
+    }
+    fn block_event() -> Option<BlockHookEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let resp: [u8; 97] = [0u8; 97]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_BLOCK_EVENT, [], mut resp) else { return .None }
+        if n < 97u64 || resp[0u64] != 1u8 { return .None }
+        decode_block_hook_event(resp[1u64..97u64])
+    }
+    fn block_event_reply(flags: u32, damage: u32, shrink: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, flags)
+        wire.put_u32_le(mut req, 4u64, damage)
+        wire.put_u32_le(mut req, 8u64, shrink)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_BLOCK_EVENT_REPLY, req)
+    }
+    fn apply_bonemeal(dim: i32, x: i32, y: i32, z: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_APPLY_BONEMEAL, req)
+    }
+    fn set_block_mining(ov: BlockMiningOverride) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !block_mining_override_valid(ov) { return false }
+        let req: [u8; 32] = [0u8; 32]
+        let _e: bool = encode_block_mining(mut req, ov)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_MINING, req)
     }
 }
 

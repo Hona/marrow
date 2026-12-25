@@ -1,0 +1,145 @@
+namespace content
+
+priv fn be_plain_block() -> BlockDef {
+    bb_plain_def()
+}
+
+test "MBLX block extras omit default, round-trip, validate, and survive merge" {
+    // Plain block and default BlockExtras emit zero MBLX bytes and leave flag clear.
+    let b0: ContentPackBuilder = ContentPackBuilder.new()
+    b0.add_block("mymod", "plain", be_plain_block())
+    assert b0.set_block_extras("mymod", "plain", block_extras_default())
+    assert !b0.set_block_extras("mymod", "missing", block_extras_default())
+    let .Ok(raw0) = b0.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw0.view_of(), 8u64) & CONTENT_FLAG_BLOCK_EXTRAS) == 0u32
+    assert block_extras_count(raw0.view_of()) == 0u32
+
+    // Non-default MBLX entries across two blocks, plus new BLK_* flag bits disjoint.
+    let new_bits: u32 = BLK_FACE_CLICKED_OUTWARD | BLK_NO_SUFFOCATE | BLK_NO_REDSTONE_CONDUCT | BLK_ALWAYS_WATERLOGGED | BLK_DISPENSER_TARGET
+    assert BLK_FACE_CLICKED_OUTWARD == (1u32 << 13u32)
+    assert BLK_NO_SUFFOCATE == (1u32 << 14u32)
+    assert BLK_NO_REDSTONE_CONDUCT == (1u32 << 15u32)
+    assert BLK_ALWAYS_WATERLOGGED == (1u32 << 16u32)
+    assert BLK_DISPENSER_TARGET == (1u32 << 17u32)
+    assert (new_bits & ((1u32 << 13u32) - 1u32)) == 0u32
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_block("moda", "safety_net", be_plain_block())
+    b1.add_block("moda", "wild_cabbage", be_plain_block())
+    b1.add_block("moda", "plain", be_plain_block())
+    let net_ex: BlockExtras = block_extras_default()
+    net_ex.flags = MBLX_BOUNCE_SUPPRESS_FALL | MBLX_STEP_ON_EVENT | MBLX_CAMPFIRE_SIGNAL_SMOKE
+    net_ex.push_reaction = PUSH_POPPED
+    net_ex.partner_rule = PARTNER_CCW_HORIZONTAL
+    net_ex.fire_ignite = 30u16
+    net_ex.fire_burn = 60u16
+    net_ex.fall_damage_mult = 0.0f32
+    net_ex.bounce_living = 0.6f32
+    net_ex.bounce_other = 0.8f32
+    assert b1.set_block_extras("moda", "safety_net", net_ex)
+
+    let crop_ex: BlockExtras = block_extras_default()
+    crop_ex.flags = MBLX_RANDOM_TICKS | MBLX_BONEMEALABLE | MBLX_PLACE_CHECK
+    crop_ex.offset_type = OFFSET_XZ
+    crop_ex.support_rule = SUPPORT_TAG_BELOW
+    crop_ex.support_tag = "minecraft:dirt"
+    crop_ex.clone_item_hash = id_hash("moda", "cabbage_seeds")
+    assert b1.set_block_extras("moda", "wild_cabbage", crop_ex)
+
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+    let sl1: [u8] = raw1.view_of()
+    assert (wire.get_u32_le(sl1, 8u64) & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32
+    let .Ok(v1) = ContentPackView.open(sl1) else { assert false; return }
+    assert v1.block_extras_count() == 2u32
+    assert find_block_extras_by_hash(sl1, id_hash("moda", "plain")).is_none()
+
+    let .Some(gn) = find_block_extras_by_hash(sl1, id_hash("moda", "safety_net")) else { assert false; return }
+    assert gn.flags == (MBLX_BOUNCE_SUPPRESS_FALL | MBLX_STEP_ON_EVENT | MBLX_CAMPFIRE_SIGNAL_SMOKE)
+    assert gn.push_reaction == PUSH_POPPED
+    assert gn.partner_rule == PARTNER_CCW_HORIZONTAL
+    assert gn.fire_ignite == 30u16 && gn.fire_burn == 60u16
+    assert gn.fall_damage_mult == 0.0f32
+    assert gn.bounce_living == 0.6f32 && gn.bounce_other == 0.8f32
+    assert gn.support_tag_len == 0u32
+
+    let .Some(gc) = find_block_extras_by_hash(sl1, id_hash("moda", "wild_cabbage")) else { assert false; return }
+    assert gc.flags == (MBLX_RANDOM_TICKS | MBLX_BONEMEALABLE | MBLX_PLACE_CHECK)
+    assert gc.offset_type == OFFSET_XZ
+    assert gc.support_rule == SUPPORT_TAG_BELOW
+    assert gc.clone_item_hash == id_hash("moda", "cabbage_seeds")
+    assert std.bytes.eq(v1.read_str(sl1, gc.support_tag_off, gc.support_tag_len), "minecraft:dirt")
+
+    // Reject invalid flag, missing tag, stray tag, negative fall_damage_mult, NaN bounce.
+    let bad1: ContentPackBuilder = ContentPackBuilder.new()
+    bad1.add_block("m", "a", be_plain_block())
+    let e1: BlockExtras = block_extras_default()
+    e1.flags = 1u32 << 30u32
+    assert bad1.set_block_extras("m", "a", e1)
+    assert bad1.finish_checked() is .Err(.MalformedPacket)
+
+    let bad2: ContentPackBuilder = ContentPackBuilder.new()
+    bad2.add_block("m", "a", be_plain_block())
+    let e2: BlockExtras = block_extras_default()
+    e2.support_rule = SUPPORT_TAG_BELOW
+    assert bad2.set_block_extras("m", "a", e2)
+    assert bad2.finish_checked() is .Err(.MalformedPacket)
+
+    let bad3: ContentPackBuilder = ContentPackBuilder.new()
+    bad3.add_block("m", "a", be_plain_block())
+    let e3: BlockExtras = block_extras_default()
+    e3.support_tag = "minecraft:dirt"
+    assert bad3.set_block_extras("m", "a", e3)
+    assert bad3.finish_checked() is .Err(.MalformedPacket)
+
+    let bad4: ContentPackBuilder = ContentPackBuilder.new()
+    bad4.add_block("m", "a", be_plain_block())
+    let e4: BlockExtras = block_extras_default()
+    e4.fall_damage_mult = -0.1f32
+    assert bad4.set_block_extras("m", "a", e4)
+    assert bad4.finish_checked() is .Err(.MalformedPacket)
+
+    let bad5: ContentPackBuilder = ContentPackBuilder.new()
+    bad5.add_block("m", "a", be_plain_block())
+    let e5: BlockExtras = block_extras_default()
+    e5.bounce_living = f32.from_bits(0x7FC0_0000u32)
+    assert bad5.set_block_extras("m", "a", e5)
+    assert bad5.finish_checked() is .Err(.MalformedPacket)
+
+    // Merge preserves MBLX and sign MBLB entries (including default_text_color).
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_block_with_base("modb", "canvas_sign", be_plain_block(), BlockBase.standing_sign_colored("modb:canvas", 0u8))
+    b2.add_block_with_base("modb", "canvas_wall_sign", be_plain_block(), BlockBase.wall_sign("modb:canvas_sign"))
+    b2.add_block_with_base("modb", "canvas_hanging_sign", be_plain_block(), BlockBase.ceiling_hanging_sign("modb:canvas"))
+    b2.add_block_with_base("modb", "canvas_wall_hanging_sign", be_plain_block(), BlockBase.wall_hanging_sign("modb:canvas_hanging_sign"))
+    let .Ok(raw2) = b2.finish_checked() else { assert false; return }
+
+    let blobs: [Vec<u8>; 2] = [raw1.clone(), raw2.clone()]
+    let .Ok(merged) = merge_content_packs_strict(blobs) else { assert false; return }
+    let msl: [u8] = merged.view_of()
+    let .Ok(mv) = ContentPackView.open(msl) else { assert false; return }
+    assert mv.block_extras_count() == 2u32
+    assert mv.block_base_count() == 4u32
+    let .Some(ms) = find_block_base_by_hash(msl, id_hash("modb", "canvas_sign")) else { assert false; return }
+    assert ms.kind == BLOCK_BASE_STANDING_SIGN
+    assert ms.default_text_color() == .Some(0u8)
+    assert std.bytes.eq(mv.read_str(msl, ms.of_off, ms.of_len), "modb:canvas")
+    let .Some(mw) = find_block_base_by_hash(msl, id_hash("modb", "canvas_wall_sign")) else { assert false; return }
+    assert mw.kind == BLOCK_BASE_WALL_SIGN
+    assert mw.default_text_color().is_none()
+    assert std.bytes.eq(mv.read_str(msl, mw.of_off, mw.of_len), "modb:canvas_sign")
+    let .Some(mh) = find_block_base_by_hash(msl, id_hash("modb", "canvas_hanging_sign")) else { assert false; return }
+    assert mh.kind == BLOCK_BASE_CEILING_HANGING_SIGN
+    assert mh.default_text_color().is_none()
+    let .Some(mwh) = find_block_base_by_hash(msl, id_hash("modb", "canvas_wall_hanging_sign")) else { assert false; return }
+    assert mwh.kind == BLOCK_BASE_WALL_HANGING_SIGN
+
+    // Reject WallSign targeting non-standing-sign and invalid dye color (> 15).
+    let bad_s1: ContentPackBuilder = ContentPackBuilder.new()
+    bad_s1.add_block("m", "stone", be_plain_block())
+    bad_s1.add_block_with_base("m", "ws", be_plain_block(), BlockBase.wall_sign("m:stone"))
+    assert bad_s1.finish_checked() is .Err(.InvalidBlockBase)
+
+    let bad_s2: ContentPackBuilder = ContentPackBuilder.new()
+    bad_s2.add_block_with_base("m", "ss", be_plain_block(), BlockBase.standing_sign_colored("m:c", 16u8))
+    assert bad_s2.finish_checked() is .Err(.InvalidBlockBase)
+}

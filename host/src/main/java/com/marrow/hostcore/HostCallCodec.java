@@ -40,6 +40,48 @@ public final class HostCallCodec {
     public static final int HC_STORAGE_TRANSFER_EX = 111;
     public static final int HC_REDSTONE_SET_SIDED = 112;
     public static final int HC_MOD_ITEM_PORT_MARK = 113;
+    public static final int HC_MATCH_CRAFTING = 114;
+    public static final int HC_APPLY_BONEMEAL = 115;
+    public static final int HC_SET_BLOCK_MINING = 116;
+
+    /** Little-endian {@code "CRF1"} magic for the 512-byte {@code .CraftEval} off-heap mailbox. */
+    public static final int CRAFT_EVAL_MAILBOX_MAGIC = 0x3146_5243;
+    public static final int CRAFT_EVAL_MAILBOX_VERSION = 1;
+    public static final int CRAFT_EVAL_MAILBOX_BYTES = 512;
+    public static final int CRAFT_STATUS_NO_MATCH = 0;
+    public static final int CRAFT_STATUS_MATCHED = 1;
+    public static final int CRAFT_GRID_MAX_SLOTS = 9;
+    public static final int CRAFT_STACK_BYTES = 16;
+    public static final int CRAFT_IN_SLOTS_OFF = 24;
+    public static final int CRAFT_OUT_RESULT_OFF = 168;
+    public static final int CRAFT_OUT_REM_OFF = 184;
+
+    /** Little-endian {@code "BEV1"} magic for the 256-byte {@code .BlockEvent} off-heap mailbox. */
+    public static final int BLOCK_EVENT_MAILBOX_MAGIC = 0x3156_4542;
+    public static final int BLOCK_EVENT_MAILBOX_VERSION = 1;
+    public static final int BLOCK_EVENT_MAILBOX_BYTES = 256;
+    public static final int BEV_RANDOM_TICK = 1;
+    public static final int BEV_STEP_ON = 2;
+    public static final int BEV_BONEMEAL_CHECK = 3;
+    public static final int BEV_BONEMEAL_APPLY = 4;
+    public static final int BEV_PLACE_CHECK = 5;
+    public static final int BEV_DISPENSE = 6;
+    public static final int BEV_FLAG_SNEAKING = 1 << 0;
+    public static final int BEV_FLAG_FIRE_IMMUNE = 1 << 1;
+    public static final int BEV_FLAG_LIVING = 1 << 2;
+    public static final int BEV_FLAG_PLAYER = 1 << 3;
+    public static final int BEV_FLAG_STEPPING_CAREFULLY = 1 << 4;
+    public static final int BEV_REPLY_PASS = 0;
+    public static final int BEV_REPLY_CANCEL = 1 << 0;
+    public static final int BEV_REPLY_SILENT = 1 << 1;
+
+    /** {@code HC_SET_BLOCK_MINING} constants matching {@code packages/sdk/craft_block_ops.blood}. */
+    public static final int MINING_KIND_BLOCK = 0;
+    public static final int MINING_KIND_POS = 1;
+    public static final int MINING_FLAG_CLEAR = 1 << 0;
+    public static final int MINING_FLAG_SET_TIER = 1 << 1;
+    public static final int MINING_FLAG_SET_PERM = 1 << 2;
+    public static final int MINING_FLAGS_MASK = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM;
 
     /** Returns {@code true} when {@code op} falls in the {@code 100..199} {@link HostCallCodec} range. */
     public static boolean isHostCallOp(int op) {
@@ -534,5 +576,132 @@ public final class HostCallCodec {
             if (v > m) m = v;
         }
         return m;
+    }
+
+    /** Compact {@code (itemHash, count, metaId)} stack carried across {@code CRF1} and {@code HC_MATCH_CRAFTING}. */
+    public record CraftStack(long itemHash, int count, int metaId) {
+        public static final CraftStack EMPTY = new CraftStack(0L, 0, 0);
+        public boolean isEmpty() { return itemHash == 0L || count <= 0; }
+    }
+
+    /** Result of a synchronous {@code .CraftEval} ({@code CRF1}) mailbox dispatch. */
+    public record CraftEvalResult(boolean matched, boolean hasRemainders, CraftStack result, CraftStack[] remainders) {
+        public static final CraftEvalResult NO_MATCH = new CraftEvalResult(false, false, CraftStack.EMPTY, new CraftStack[0]);
+    }
+
+    /** Reply from a synchronous {@code .BlockEvent} ({@code BEV1}) mailbox dispatch. */
+    public record BlockEventReply(int flags, int damage, int shrink) {
+        public static final BlockEventReply PASS = new BlockEventReply(0, 0, 0);
+        public boolean cancelled() { return (flags & BEV_REPLY_CANCEL) != 0; }
+        public boolean silent() { return (flags & BEV_REPLY_SILENT) != 0; }
+    }
+
+    /** Writes a {@code CRF1} v1 request into {@code reg}. */
+    public static void writeCraftEvalRequest(
+        OffHeapRegion reg, long recipeHash, int width, int height, CraftStack[] slots
+    ) {
+        reg.putIntLE(0L, CRAFT_EVAL_MAILBOX_MAGIC);
+        reg.putIntLE(4L, CRAFT_EVAL_MAILBOX_VERSION);
+        reg.putByte(8L, (byte) width);
+        reg.putByte(9L, (byte) height);
+        reg.putByte(10L, (byte) CRAFT_STATUS_NO_MATCH);
+        reg.putByte(11L, (byte) 0);
+        reg.putIntLE(12L, 0);
+        reg.putLongLE(16L, recipeHash);
+        int n = Math.min(CRAFT_GRID_MAX_SLOTS, Math.max(0, width * height));
+        for (int i = 0; i < CRAFT_GRID_MAX_SLOTS; i++) {
+            long off = CRAFT_IN_SLOTS_OFF + (long) i * CRAFT_STACK_BYTES;
+            CraftStack cs = (slots != null && i < n && i < slots.length && slots[i] != null) ? slots[i] : CraftStack.EMPTY;
+            if (cs.isEmpty()) {
+                reg.putLongLE(off, 0L);
+                reg.putIntLE(off + 8L, 0);
+                reg.putIntLE(off + 12L, 0);
+            } else {
+                reg.putLongLE(off, cs.itemHash());
+                reg.putIntLE(off + 8L, cs.count());
+                reg.putIntLE(off + 12L, cs.metaId());
+            }
+        }
+    }
+
+    /** Reads a {@code CRF1} v1 reply from {@code reg} for a {@code width * height} grid. */
+    public static CraftEvalResult readCraftEvalResult(OffHeapRegion reg, int slotCount) {
+        if (reg.getIntLE(0L) != CRAFT_EVAL_MAILBOX_MAGIC || (reg.getByte(10L) & 0xFF) != CRAFT_STATUS_MATCHED) {
+            return CraftEvalResult.NO_MATCH;
+        }
+        long rh = reg.getLongLE(CRAFT_OUT_RESULT_OFF);
+        int rc = reg.getIntLE(CRAFT_OUT_RESULT_OFF + 8L);
+        int rm = reg.getIntLE(CRAFT_OUT_RESULT_OFF + 12L);
+        if (rh == 0L || rc <= 0 || rm == ComponentInternBridge.META_ID_INVALID) {
+            return CraftEvalResult.NO_MATCH;
+        }
+        boolean hasRem = (reg.getByte(11L) & 0xFF) != 0;
+        int n = Math.min(CRAFT_GRID_MAX_SLOTS, Math.max(0, slotCount));
+        CraftStack[] rems = hasRem ? new CraftStack[n] : new CraftStack[0];
+        if (hasRem) {
+            for (int i = 0; i < n; i++) {
+                long off = CRAFT_OUT_REM_OFF + (long) i * CRAFT_STACK_BYTES;
+                long h = reg.getLongLE(off);
+                int c = reg.getIntLE(off + 8L);
+                int m = reg.getIntLE(off + 12L);
+                if (h == 0L || c <= 0) {
+                    rems[i] = CraftStack.EMPTY;
+                } else if (m == ComponentInternBridge.META_ID_INVALID) {
+                    return CraftEvalResult.NO_MATCH;
+                } else {
+                    rems[i] = new CraftStack(h, c, m);
+                }
+            }
+        }
+        return new CraftEvalResult(true, hasRem, new CraftStack(rh, rc, rm), rems);
+    }
+
+    /** Writes a {@code BEV1} v1 request into {@code reg} and clears the reply header. */
+    public static void writeBlockEventRequest(
+        OffHeapRegion reg, int kind, int face, int slot, int aux, int flags,
+        int dim, int x, int y, int z, int srcX, int srcY, int srcZ,
+        int defId, int stateId, long blockHash, long entityId,
+        long itemHash, int itemCount, int itemMeta
+    ) {
+        reg.putIntLE(0L, BLOCK_EVENT_MAILBOX_MAGIC);
+        reg.putIntLE(4L, BLOCK_EVENT_MAILBOX_VERSION);
+        long b = 8L;
+        reg.putByte(b, (byte) kind);
+        reg.putByte(b + 1L, (byte) face);
+        reg.putByte(b + 2L, (byte) slot);
+        reg.putByte(b + 3L, (byte) aux);
+        reg.putIntLE(b + 4L, flags);
+        reg.putIntLE(b + 8L, dim);
+        reg.putIntLE(b + 12L, x);
+        reg.putIntLE(b + 16L, y);
+        reg.putIntLE(b + 20L, z);
+        reg.putIntLE(b + 24L, srcX);
+        reg.putIntLE(b + 28L, srcY);
+        reg.putIntLE(b + 32L, srcZ);
+        reg.putIntLE(b + 36L, defId);
+        reg.putIntLE(b + 40L, stateId);
+        reg.putIntLE(b + 44L, 0);
+        reg.putLongLE(b + 48L, blockHash);
+        reg.putLongLE(b + 56L, entityId);
+        reg.putLongLE(b + 64L, itemHash);
+        reg.putIntLE(b + 72L, Math.max(0, itemCount));
+        reg.putIntLE(b + 76L, itemMeta);
+        reg.putLongLE(b + 80L, 0L);
+        reg.putLongLE(b + 88L, 0L);
+        reg.putIntLE(104L, 0);
+        reg.putIntLE(108L, 0);
+        reg.putIntLE(112L, 0);
+        reg.putIntLE(116L, 0);
+    }
+
+    /** Reads a {@code BEV1} v1 reply from {@code reg}. */
+    public static BlockEventReply readBlockEventReply(OffHeapRegion reg) {
+        if (reg.getIntLE(0L) != BLOCK_EVENT_MAILBOX_MAGIC || reg.getIntLE(116L) == 0) {
+            return BlockEventReply.PASS;
+        }
+        int flags = reg.getIntLE(104L) & (BEV_REPLY_CANCEL | BEV_REPLY_SILENT);
+        int dmg = Math.max(0, reg.getIntLE(108L));
+        int shr = Math.max(0, reg.getIntLE(112L));
+        return new BlockEventReply(flags, dmg, shr);
     }
 }

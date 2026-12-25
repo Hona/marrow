@@ -1,0 +1,109 @@
+namespace marrow
+
+priv fn cb_stack(h: u64, n: i64, meta: u32) -> StackHandle {
+    StackHandle { key: resource.key_from_bits(h), amount: n, aux_val: meta.to_u64() }
+}
+
+test "craft_block_ops codecs round-trip with zero heap allocs" {
+    let sb: [u8; 16] = [0u8; 16]
+    assert encode_craft_stack(mut sb, cb_stack(0x1122_3344_5566_7788u64, 3i64, 42u32))
+    let ds: StackHandle = decode_craft_stack(sb)
+    assert ds.key.bits == 0x1122_3344_5566_7788u64 && ds.amount == 3i64 && ds.aux_val == 42u64
+
+    let ev: BlockHookEvent = BlockHookEvent {
+        kind: BEV_DISPENSE,
+        face: 2u8,
+        slot: 4u8,
+        aux: 0u8,
+        flags: BEV_FLAG_LIVING | BEV_FLAG_SNEAKING,
+        dim: -1i32,
+        x: 10i32, y: 64i32, z: -5i32,
+        src_x: 10i32, src_y: 64i32, src_z: -4i32,
+        def_id: 7u32,
+        state: 1234u32,
+        block_hash: 0xAABB_CCDDu64,
+        entity_id: 99u64,
+        item: cb_stack(0x5555u64, 1i64, 9u32),
+    }
+    let eb: [u8; 96] = [0u8; 96]
+    assert encode_block_hook_event(mut eb, ev)
+    assert decode_block_hook_event(eb) == .Some(ev)
+    eb[0u64] = 99u8
+    assert decode_block_hook_event(eb).is_none()
+
+    let ov: BlockMiningOverride = BlockMiningOverride {
+        kind: MINING_KIND_BLOCK,
+        flags: MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM,
+        min_tool_tier: 2u8,
+        min_perm_level: 2u8,
+        value: -1.0f32,
+        block_hash: 0xCAFEu64,
+        dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+    }
+    let mb: [u8; 32] = [0u8; 32]
+    assert encode_block_mining(mut mb, ov)
+    assert decode_block_mining(mb) == .Some(ov)
+    let bad_pos: BlockMiningOverride = ov
+    bad_pos.kind = MINING_KIND_POS
+    bad_pos.value = -0.5f32
+    assert !block_mining_override_valid(bad_pos)
+}
+
+test "craft_block_ops SimHost covers match_crafting, CraftEval, BlockEvent, bonemeal, and mining" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    let wheat: StackHandle = cb_stack(100u64, 1i64, 0u32)
+    let bucket: StackHandle = cb_stack(200u64, 1i64, 0u32)
+    let dough: StackHandle = cb_stack(300u64, 3i64, 7u32)
+    let g: [StackHandle; 9] = [stack_handle_empty(); 9]
+    g[0u64] = wheat; g[1u64] = bucket
+    let r: [StackHandle; 9] = [stack_handle_empty(); 9]
+    r[1u64] = bucket
+    sim_add_crafting_recipe(s, 3u8, 3u8, g, dough, r)
+    sim_set_growable(s, 0i32, 1i32, 2i32, 3i32, 1u32)
+
+    let slots: Vec<StackHandle> = Vec.new<StackHandle>()
+    slots.push(wheat); slots.push(bucket)
+    sim_set_craft_input(s, .Some(CraftInput { recipe_hash: 0xDEADu64, width: 2u8, height: 1u8, slots: move slots }))
+
+    let ev: BlockHookEvent = block_hook_event_empty()
+    ev.kind = BEV_DISPENSE
+    ev.slot = 2u8
+    sim_set_block_event(s, .Some(ev))
+
+    provide { SimHost(s) } {
+        let rem: [StackHandle; 9] = [stack_handle_empty(); 9]
+        let out: StackHandle = match_crafting_3x3(0i32, g, mut rem)
+        assert out == dough
+        assert rem[1u64] == bucket && rem[0u64].key.bits == 0u64
+
+        let .Some(ci) = WorldWrite.craft_input() else { assert false; return }
+        assert ci.recipe_hash == 0xDEADu64 && ci.width == 2u8 && ci.height == 1u8
+        assert !WorldWrite.set_craft_output(dough, [bucket]) // wrong remainder len
+        assert WorldWrite.set_craft_output(dough, [stack_handle_empty(), bucket])
+        assert !WorldWrite.set_craft_output(dough, []) // first match wins
+
+        let .Some(got_ev) = WorldWrite.block_event() else { assert false; return }
+        assert got_ev.kind == BEV_DISPENSE && got_ev.slot == 2u8
+        assert WorldWrite.block_event_reply(BEV_REPLY_CANCEL, 1u32, 0u32)
+        assert !WorldWrite.block_event_reply(0x80u32, 0u32, 0u32)
+
+        assert WorldWrite.apply_bonemeal(0i32, 1i32, 2i32, 3i32)
+        assert !WorldWrite.apply_bonemeal(0i32, 1i32, 2i32, 3i32)
+
+        assert set_block_hardness(0xBEEFu64, 8.0f32, 2u8, 1u8)
+        assert set_pos_break_speed(0i32, 4i32, 5i32, 6i32, 0.0f32, 2u8)
+    }
+    let .Some(co) = sim_take_craft_output(s) else { assert false; return }
+    assert co.result == dough && co.remainders.len() == 2u64 && co.remainders[1u64] == bucket
+    let .Some(br) = sim_take_block_event_reply(s) else { assert false; return }
+    assert br.flags == BEV_REPLY_CANCEL && br.damage == 1u32
+    assert sim_get_block_mining(s, 0xBEEFu64).is_some()
+    assert sim_get_pos_mining(s, 0i32, 4i32, 5i32, 6i32).is_some()
+    provide { SimHost(s) } {
+        assert clear_block_hardness(0xBEEFu64)
+        assert clear_pos_break_speed(0i32, 4i32, 5i32, 6i32)
+    }
+    assert sim_get_block_mining(s, 0xBEEFu64).is_none()
+    assert sim_get_pos_mining(s, 0i32, 4i32, 5i32, 6i32).is_none()
+}

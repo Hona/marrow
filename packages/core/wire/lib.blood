@@ -1788,7 +1788,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 5u64
+pub const EXT_HOOK_COUNT: u64 = 7u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1805,6 +1805,12 @@ pub const EXT_HOOK_ID_ENTITY_TRACK: u32 = 4u32
 /// 1-based extended hook ID for server-side `.PortIo` (`on_port_io`) and host `PIO1` bridge.
 pub const EXT_HOOK_ID_PORT_IO: u32 = 5u32
 
+/// 1-based extended hook ID for server-side `.CraftEval` (`on_craft_eval`) and host `CRF1` bridge.
+pub const EXT_HOOK_ID_CRAFT_EVAL: u32 = 6u32
+
+/// 1-based extended hook ID for server-side `.BlockEvent` (`on_block_event`) and host `BEV1` bridge.
+pub const EXT_HOOK_ID_BLOCK_EVENT: u32 = 7u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1819,6 +1825,12 @@ pub const EXT_HOOK_ENTITY_TRACK: u64 = 1u64 << 3u64
 
 /// Extended hook subscription bit (`4`) for server-side `.PortIo` (`on_port_io`).
 pub const EXT_HOOK_PORT_IO: u64 = 1u64 << 4u64
+
+/// Extended hook subscription bit (`5`) for server-side `.CraftEval` (`on_craft_eval`).
+pub const EXT_HOOK_CRAFT_EVAL: u64 = 1u64 << 5u64
+
+/// Extended hook subscription bit (`6`) for server-side `.BlockEvent` (`on_block_event`).
+pub const EXT_HOOK_BLOCK_EVENT: u64 = 1u64 << 6u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64

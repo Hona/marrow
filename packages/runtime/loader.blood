@@ -7621,6 +7621,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_MATCH_CRAFTING {
+        svc_wr_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8604,6 +8606,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_menu_ex(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_STORAGE_TRANSFER_EX && op <= marrow.OP_WW_PORT_IO_REPLY {
         svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_CRAFT_INPUT && op <= marrow.OP_WW_SET_BLOCK_MINING {
+        svc_ww_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -11268,6 +11272,9 @@ priv fn mrt_svc_dispatch_inner(
     }
     if rt_try_svc_dynamic_port_io(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(drc) {
         return drc
+    }
+    if rt_try_svc_match_crafting(bh, svc_id, granted, flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap, locked_here) is .Some(crc) {
+        return crc
     }
     let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
         rt_gl_aux_ensure_slot()

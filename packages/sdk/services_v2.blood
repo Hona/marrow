@@ -569,7 +569,8 @@ pub fn chat_sendable(text: str) -> bool {
 /// Service `0` (`abi_vtable.SVC_CORE`): always-granted timing, version, host capabilities,
 /// logging, mod metadata, RNG seed, active event context, GUI screen state, and camera pose queries.
 pub shareable service Core {
-    /// Returns the monotonic simulation tick or frame counter since loader boot.
+    /// Returns the monotonic host frame counter since loader boot (not fixed at 20 TPS on live clients).
+    /// For FPS-independent 20 TPS cooldowns on the server, count `on_server_tick` calls or read `WorldRead.world_info`.
     fn tick() -> u64
     /// Returns elapsed seconds since the previous tick or frame.
     fn dt() -> f32
@@ -2912,6 +2913,10 @@ pub shareable service WorldRead {
     /// Reads nectar, sting, hive, and saved-flower state for a live vanilla `Bee`.
     /// Returns `.None` for missing, dead, or non-`Bee` entities. Server-only on live hosts.
     fn bee_info(entity: ai.EntityId) -> Option<BeeInfo>
+    /// Matches a row-major `width x height` (`1..=3`) crafting grid against the live server `RecipeManager`
+    /// (`RecipeType.CRAFTING`, including vanilla special/transmute recipes and component-bearing outputs),
+    /// writing per-slot remainders into `remainders` and returning the assembled output (empty if unmatched).
+    fn match_crafting(dim: i32, width: u8, height: u8, grid: [StackHandle], mut remainders: [StackHandle]) -> StackHandle
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -4302,6 +4307,20 @@ pub shareable service WorldWrite {
     /// `stopBeingAngry()`. Returns `false` on missing, dead, or non-`NeutralMob` entities, or
     /// when `target` is self, missing, dead, non-living, or in another dimension. Server-only.
     fn entity_set_anger(entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool
+    /// Returns the active `CraftInput` while executing `on_craft_eval()` (`.CraftEval`), or `.None` outside it.
+    fn craft_input() -> Option<CraftInput>
+    /// Submits the assembled output and optional per-slot remainders inside `on_craft_eval()`.
+    /// Pass an empty `remainders` slice for vanilla default remainders, or `width * height` entries for exact remainders.
+    /// First non-empty match wins; returns `false` outside `on_craft_eval()`, after a match, or on invalid input.
+    fn set_craft_output(result: StackHandle, remainders: [StackHandle]) -> bool
+    /// Returns the active `BlockHookEvent` while executing `on_block_event()` (`.BlockEvent`), or `.None` outside it.
+    fn block_event() -> Option<BlockHookEvent>
+    /// Replies to the active `on_block_event()` with `BEV_REPLY_*` flags and optional dispenser tool `damage` / `shrink`.
+    fn block_event_reply(flags: u32, damage: u32, shrink: u32) -> bool
+    /// Applies vanilla bone meal (`BonemealableBlock.performBonemeal`, `INTERACTION` source) to a loaded block at `(dim, x, y, z)`.
+    fn apply_bonemeal(dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Sets or clears a runtime `MarrowBlock.getDestroyProgress` override (per block type or per position).
+    fn set_block_mining(ov: BlockMiningOverride) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

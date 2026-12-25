@@ -1,0 +1,684 @@
+namespace marrow
+
+// Stateful custom crafting (`.CraftEval`), server-side crafting-grid matching,
+// `.BlockEvent` (random tick, step-on, bonemeal, placement veto, dispenser target),
+// `apply_bonemeal`, and runtime `MarrowBlock` mining/hardness overrides.
+
+/// Maximum crafting grid width or height supported by `.CraftEval` and `WorldRead.match_crafting` (`3`).
+pub const CRAFT_GRID_MAX_DIM: u8 = 3u8
+/// Maximum crafting grid slot count (`3 * 3 = 9`).
+pub const CRAFT_GRID_MAX_SLOTS: u64 = 9u64
+/// Compact wire size of one `(item_hash: u64, count: u32, meta_id: u32)` stack record (`16` bytes).
+pub const CRAFT_STACK_WIRE_BYTES: u64 = 16u64
+/// Fixed wire size of an `OP_WR_MATCH_CRAFTING` request (`152` bytes).
+pub const MATCH_CRAFTING_REQ_WIRE_BYTES: u64 = 152u64
+/// Fixed wire size of an `OP_WR_MATCH_CRAFTING` reply (`168` bytes).
+pub const MATCH_CRAFTING_RESP_WIRE_BYTES: u64 = 168u64
+/// Fixed wire size of a populated `OP_WW_CRAFT_INPUT` reply (`161` bytes: tag + 160 B body).
+pub const CRAFT_INPUT_RESP_WIRE_BYTES: u64 = 161u64
+/// Fixed wire size of a `BlockHookEvent` payload (`96` bytes).
+pub const BLOCK_EVENT_WIRE_BYTES: u64 = 96u64
+/// Fixed wire size of an `OP_WW_SET_BLOCK_MINING` request (`32` bytes).
+pub const BLOCK_MINING_WIRE_BYTES: u64 = 32u64
+
+/// `BlockHookEvent.kind`: `MarrowBlock.randomTick` (requires `content.MBLX_RANDOM_TICKS`).
+pub const BEV_RANDOM_TICK: u8 = 1u8
+/// `BlockHookEvent.kind`: `MarrowBlock.stepOn` (requires `content.MBLX_STEP_ON_EVENT`).
+pub const BEV_STEP_ON: u8 = 2u8
+/// `BlockHookEvent.kind`: `BonemealableBlock.isValidBonemealTarget` check (reply `BEV_REPLY_CANCEL` to reject).
+pub const BEV_BONEMEAL_CHECK: u8 = 3u8
+/// `BlockHookEvent.kind`: `BonemealableBlock.performBonemeal` (requires `content.MBLX_BONEMEALABLE`).
+pub const BEV_BONEMEAL_APPLY: u8 = 4u8
+/// `BlockHookEvent.kind`: server-side `MarrowBlock.getStateForPlacement` veto (reply `BEV_REPLY_CANCEL` to return `null`).
+pub const BEV_PLACE_CHECK: u8 = 5u8
+/// `BlockHookEvent.kind`: vanilla `DispenserBlock.dispenseFrom` facing a `content.BLK_DISPENSER_TARGET` block.
+pub const BEV_DISPENSE: u8 = 6u8
+
+/// `BlockHookEvent.aux` for `BEV_BONEMEAL_*`: `BonemealSource.INTERACTION` (player, dispenser, or `apply_bonemeal`).
+pub const BONEMEAL_SRC_INTERACTION: u8 = 0u8
+/// `BlockHookEvent.aux` for `BEV_BONEMEAL_*`: `BonemealSource.MOB` (for example a pollinating bee).
+pub const BONEMEAL_SRC_MOB: u8 = 1u8
+
+/// `BlockHookEvent.flags` bit: entity is sneaking/crouching (`isShiftKeyDown()`).
+pub const BEV_FLAG_SNEAKING: u32 = 1u32 << 0u32
+/// `BlockHookEvent.flags` bit: entity is fire-immune (`fireImmune()`).
+pub const BEV_FLAG_FIRE_IMMUNE: u32 = 1u32 << 1u32
+/// `BlockHookEvent.flags` bit: entity is a `LivingEntity`.
+pub const BEV_FLAG_LIVING: u32 = 1u32 << 2u32
+/// `BlockHookEvent.flags` bit: entity is a `Player`.
+pub const BEV_FLAG_PLAYER: u32 = 1u32 << 3u32
+/// `BlockHookEvent.flags` bit: entity is stepping carefully (`isSteppingCarefully()`, like magma-block crouch).
+pub const BEV_FLAG_STEPPING_CAREFULLY: u32 = 1u32 << 4u32
+
+/// `WorldWrite.block_event_reply` flag: allow default vanilla behaviour.
+pub const BEV_REPLY_PASS: u32 = 0u32
+/// `WorldWrite.block_event_reply` flag: cancel/veto (`BEV_BONEMEAL_CHECK`, `BEV_PLACE_CHECK`, or `BEV_DISPENSE`).
+pub const BEV_REPLY_CANCEL: u32 = 1u32 << 0u32
+/// `WorldWrite.block_event_reply` flag: omit the default dispenser click sound (`levelEvent 1000`) on `BEV_DISPENSE` cancel.
+pub const BEV_REPLY_SILENT: u32 = 1u32 << 1u32
+/// Bitmask of all valid `BEV_REPLY_*` flags.
+pub const BEV_REPLY_FLAGS_MASK: u32 = BEV_REPLY_CANCEL | BEV_REPLY_SILENT
+
+/// `BlockMiningOverride.kind`: override hardness, tool tier, or permission level for a `MarrowBlock` type (`block_hash`).
+pub const MINING_KIND_BLOCK: u8 = 0u8
+/// `BlockMiningOverride.kind`: override break-speed multiplier or permission level at one `(dim, x, y, z)` position.
+pub const MINING_KIND_POS: u8 = 1u8
+/// `BlockMiningOverride.flags`: remove the existing override for this block type or position.
+pub const MINING_FLAG_CLEAR: u8 = 1u8 << 0u8
+/// `BlockMiningOverride.flags`: apply `min_tool_tier` (`0..=4`) on `MINING_KIND_BLOCK`.
+pub const MINING_FLAG_SET_TIER: u8 = 1u8 << 1u8
+/// `BlockMiningOverride.flags`: apply `min_perm_level` (`0..=4`); players below it get `0.0` destroy progress.
+pub const MINING_FLAG_SET_PERM: u8 = 1u8 << 2u8
+/// Bitmask of all valid `MINING_FLAG_*` bits.
+pub const MINING_FLAGS_MASK: u8 = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM
+
+/// Server-side block lifecycle or dispenser-target event read via `WorldWrite.block_event()` inside `on_block_event()`.
+@derive(Copy, Eq)
+pub struct BlockHookEvent {
+    /// Event kind (`BEV_*`).
+    pub kind: u8
+    /// Facing direction (`0..=5`, or `prim.FACE_NONE` when unused).
+    pub face: u8
+    /// Dispenser inventory slot (`0..=8`) for `BEV_DISPENSE`, else `0`.
+    pub slot: u8
+    /// Kind-specific byte (`BONEMEAL_SRC_*` for `BEV_BONEMEAL_*`, else `0`).
+    pub aux: u8
+    /// Entity/context flags (`BEV_FLAG_*`).
+    pub flags: u32
+    /// Dimension ID (`0` = overworld).
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Source (dispenser) block X coordinate for `BEV_DISPENSE` (equals `x` otherwise).
+    pub src_x: i32
+    /// Source (dispenser) block Y coordinate for `BEV_DISPENSE` (equals `y` otherwise).
+    pub src_y: i32
+    /// Source (dispenser) block Z coordinate for `BEV_DISPENSE` (equals `z` otherwise).
+    pub src_z: i32
+    /// Zero-based Marrow block definition ID.
+    pub def_id: u32
+    /// Live Minecraft `Block.getId(state)` state ID.
+    pub state: u32
+    /// Target block `xxh64("ns:path", 0)` ID hash.
+    pub block_hash: u64
+    /// Live entity ID for `BEV_STEP_ON` or placing player for `BEV_PLACE_CHECK` (`0` otherwise).
+    pub entity_id: u64
+    /// Relevant item stack (`BEV_DISPENSE` chosen slot or `BEV_PLACE_CHECK` held stack; empty otherwise).
+    pub item: StackHandle
+}
+
+/// Returns an empty zeroed `BlockHookEvent`.
+@budget(max_heap_allocs: 0)
+pub fn block_hook_event_empty() -> BlockHookEvent {
+    BlockHookEvent {
+        kind: 0u8,
+        face: prim.FACE_NONE,
+        slot: 0u8,
+        aux: 0u8,
+        flags: 0u32,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        src_x: 0i32,
+        src_y: 0i32,
+        src_z: 0i32,
+        def_id: 0u32,
+        state: 0u32,
+        block_hash: 0u64,
+        entity_id: 0u64,
+        item: stack_handle_empty(),
+    }
+}
+
+/// Reply recorded for the active `on_block_event()` dispatch.
+@derive(Copy, Eq)
+pub struct BlockEventReply {
+    /// Reply flags (`BEV_REPLY_*`).
+    pub flags: u32
+    /// Tool durability damage to apply to the dispenser slot on `BEV_DISPENSE` cancel.
+    pub damage: u32
+    /// Item count to shrink from the dispenser slot on `BEV_DISPENSE` cancel.
+    pub shrink: u32
+}
+
+/// Runtime `MarrowBlock.getDestroyProgress` override passed to `WorldWrite.set_block_mining`.
+@derive(Copy, Eq)
+pub struct BlockMiningOverride {
+    /// Target scope (`MINING_KIND_BLOCK` or `MINING_KIND_POS`).
+    pub kind: u8
+    /// Option bits (`MINING_FLAG_*`).
+    pub flags: u8
+    /// Minimum harvest tool tier (`0..=4`) when `MINING_FLAG_SET_TIER` is set.
+    pub min_tool_tier: u8
+    /// Minimum command permission level (`0..=4`) when `MINING_FLAG_SET_PERM` is set.
+    pub min_perm_level: u8
+    /// Hardness (`< 0.0` = unbreakable) for `MINING_KIND_BLOCK`, or speed multiplier (`0.0` = 0 cracks) for `MINING_KIND_POS`.
+    pub value: f32
+    /// Block `xxh64("ns:path", 0)` for `MINING_KIND_BLOCK` (`0` otherwise).
+    pub block_hash: u64
+    /// Dimension ID for `MINING_KIND_POS`.
+    pub dim: i32
+    /// Block X coordinate for `MINING_KIND_POS`.
+    pub x: i32
+    /// Block Y coordinate for `MINING_KIND_POS`.
+    pub y: i32
+    /// Block Z coordinate for `MINING_KIND_POS`.
+    pub z: i32
+}
+
+/// Encodes one `StackHandle` into a 16-byte `(item_hash, count, meta_id)` little-endian record.
+@budget(max_heap_allocs: 0)
+pub fn encode_craft_stack(mut out: [u8], st: StackHandle) -> bool {
+    if out.len() < CRAFT_STACK_WIRE_BYTES { return false }
+    if st.key.bits == 0u64 || st.amount <= 0i64 {
+        wire.put_u64_le(mut out, 0u64, 0u64)
+        wire.put_u32_le(mut out, 8u64, 0u32)
+        wire.put_u32_le(mut out, 12u64, 0u32)
+        return true
+    }
+    let cnt: u32 = if st.amount > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { st.amount.to_u32() }
+    let meta: u32 = (st.aux_val & 0xFFFF_FFFFu64).to_u32()
+    wire.put_u64_le(mut out, 0u64, st.key.bits)
+    wire.put_u32_le(mut out, 8u64, cnt)
+    wire.put_u32_le(mut out, 12u64, meta)
+    true
+}
+
+/// Decodes one 16-byte `(item_hash, count, meta_id)` little-endian record into a `StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn decode_craft_stack(src: [u8]) -> StackHandle {
+    if src.len() < CRAFT_STACK_WIRE_BYTES { return stack_handle_empty() }
+    let h: u64 = wire.get_u64_le(src, 0u64)
+    let cnt: u32 = wire.get_u32_le(src, 8u64)
+    let meta: u32 = wire.get_u32_le(src, 12u64)
+    if h == 0u64 || cnt == 0u32 {
+        return stack_handle_empty()
+    }
+    StackHandle {
+        key: resource.key_from_bits(h),
+        amount: cnt.to_i64(),
+        aux_val: meta.to_u64(),
+    }
+}
+
+/// Encodes a `BlockHookEvent` into `96` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_hook_event(mut out: [u8], ev: BlockHookEvent) -> bool {
+    if out.len() < BLOCK_EVENT_WIRE_BYTES { return false }
+    out[0u64] = ev.kind
+    out[1u64] = ev.face
+    out[2u64] = ev.slot
+    out[3u64] = ev.aux
+    wire.put_u32_le(mut out, 4u64, ev.flags)
+    wire.put_i32_le(mut out, 8u64, ev.dim)
+    wire.put_i32_le(mut out, 12u64, ev.x)
+    wire.put_i32_le(mut out, 16u64, ev.y)
+    wire.put_i32_le(mut out, 20u64, ev.z)
+    wire.put_i32_le(mut out, 24u64, ev.src_x)
+    wire.put_i32_le(mut out, 28u64, ev.src_y)
+    wire.put_i32_le(mut out, 32u64, ev.src_z)
+    wire.put_u32_le(mut out, 36u64, ev.def_id)
+    wire.put_u32_le(mut out, 40u64, ev.state)
+    wire.put_u32_le(mut out, 44u64, 0u32)
+    wire.put_u64_le(mut out, 48u64, ev.block_hash)
+    wire.put_u64_le(mut out, 56u64, ev.entity_id)
+    let _e: bool = encode_craft_stack(mut out[64u64..80u64], ev.item)
+    wire.put_u64_le(mut out, 80u64, 0u64)
+    wire.put_u64_le(mut out, 88u64, 0u64)
+    true
+}
+
+/// Decodes a `96`-byte little-endian `BlockHookEvent` payload, returning `.None` if truncated or `kind == 0`.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_hook_event(src: [u8]) -> Option<BlockHookEvent> {
+    if src.len() < BLOCK_EVENT_WIRE_BYTES { return .None }
+    let kind: u8 = src[0u64]
+    if kind == 0u8 || kind > BEV_DISPENSE { return .None }
+    .Some(BlockHookEvent {
+        kind: kind,
+        face: src[1u64],
+        slot: src[2u64],
+        aux: src[3u64],
+        flags: wire.get_u32_le(src, 4u64),
+        dim: wire.get_i32_le(src, 8u64),
+        x: wire.get_i32_le(src, 12u64),
+        y: wire.get_i32_le(src, 16u64),
+        z: wire.get_i32_le(src, 20u64),
+        src_x: wire.get_i32_le(src, 24u64),
+        src_y: wire.get_i32_le(src, 28u64),
+        src_z: wire.get_i32_le(src, 32u64),
+        def_id: wire.get_u32_le(src, 36u64),
+        state: wire.get_u32_le(src, 40u64),
+        block_hash: wire.get_u64_le(src, 48u64),
+        entity_id: wire.get_u64_le(src, 56u64),
+        item: decode_craft_stack(src[64u64..80u64]),
+    })
+}
+
+/// Returns `true` when `ov` is a well-formed `BlockMiningOverride`.
+@budget(max_heap_allocs: 0)
+pub fn block_mining_override_valid(ov: BlockMiningOverride) -> bool {
+    if ov.kind > MINING_KIND_POS { return false }
+    if (ov.flags & (0xFFu8 ^ MINING_FLAGS_MASK)) != 0u8 { return false }
+    if ov.min_tool_tier > 4u8 || ov.min_perm_level > 4u8 { return false }
+    if ov.kind == MINING_KIND_BLOCK && ov.block_hash == 0u64 { return false }
+    if (ov.flags & MINING_FLAG_CLEAR) == 0u8 {
+        let bits: u32 = ov.value.to_bits()
+        if (bits & 0x7F80_0000u32) == 0x7F80_0000u32 { return false }
+        if ov.kind == MINING_KIND_POS && ov.value < 0.0f32 { return false }
+    }
+    true
+}
+
+/// Encodes a `BlockMiningOverride` into `32` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_mining(mut out: [u8], ov: BlockMiningOverride) -> bool {
+    if out.len() < BLOCK_MINING_WIRE_BYTES { return false }
+    out[0u64] = ov.kind
+    out[1u64] = ov.flags
+    out[2u64] = ov.min_tool_tier
+    out[3u64] = ov.min_perm_level
+    wire.put_u32_le(mut out, 4u64, ov.value.to_bits())
+    wire.put_u64_le(mut out, 8u64, ov.block_hash)
+    wire.put_i32_le(mut out, 16u64, ov.dim)
+    wire.put_i32_le(mut out, 20u64, ov.x)
+    wire.put_i32_le(mut out, 24u64, ov.y)
+    wire.put_i32_le(mut out, 28u64, ov.z)
+    true
+}
+
+/// Decodes a `32`-byte little-endian `BlockMiningOverride`, returning `.None` when invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_mining(src: [u8]) -> Option<BlockMiningOverride> {
+    if src.len() < BLOCK_MINING_WIRE_BYTES { return .None }
+    let ov: BlockMiningOverride = BlockMiningOverride {
+        kind: src[0u64],
+        flags: src[1u64],
+        min_tool_tier: src[2u64],
+        min_perm_level: src[3u64],
+        value: f32.from_bits(wire.get_u32_le(src, 4u64)),
+        block_hash: wire.get_u64_le(src, 8u64),
+        dim: wire.get_i32_le(src, 16u64),
+        x: wire.get_i32_le(src, 20u64),
+        y: wire.get_i32_le(src, 24u64),
+        z: wire.get_i32_le(src, 28u64),
+    }
+    if !block_mining_override_valid(ov) { return .None }
+    .Some(ov)
+}
+
+/// Convenience helper matching a 3x3 crafting grid in `dim` and writing per-slot remainders.
+pub fn match_crafting_3x3(dim: i32, grid: [StackHandle; 9], mut remainders: [StackHandle; 9]) -> StackHandle needs { WorldRead } {
+    WorldRead.match_crafting(dim, 3u8, 3u8, grid, mut remainders)
+}
+
+/// Convenience helper submitting a `CraftOutput` from inside `on_craft_eval()`.
+pub fn set_craft_output_from(out: CraftOutput) -> bool needs { WorldWrite } {
+    WorldWrite.set_craft_output(out.result, out.remainders.view_of())
+}
+
+/// Convenience helper setting a runtime hardness, optional minimum tool tier, and optional permission level
+/// on a registered `MarrowBlock` type (`hardness < 0.0` makes it unbreakable with 0 mining cracks).
+pub fn set_block_hardness(block_hash: u64, hardness: f32, min_tool_tier: u8, min_perm_level: u8) -> bool needs { WorldWrite } {
+    let flags: u8 = MINING_FLAG_SET_TIER | (if min_perm_level > 0u8 { MINING_FLAG_SET_PERM } else { 0u8 })
+    WorldWrite.set_block_mining(BlockMiningOverride {
+        kind: MINING_KIND_BLOCK,
+        flags: flags,
+        min_tool_tier: min_tool_tier,
+        min_perm_level: min_perm_level,
+        value: hardness,
+        block_hash: block_hash,
+        dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+    })
+}
+
+/// Convenience helper clearing a runtime per-block-type mining override.
+pub fn clear_block_hardness(block_hash: u64) -> bool needs { WorldWrite } {
+    WorldWrite.set_block_mining(BlockMiningOverride {
+        kind: MINING_KIND_BLOCK,
+        flags: MINING_FLAG_CLEAR,
+        min_tool_tier: 0u8,
+        min_perm_level: 0u8,
+        value: 0.0f32,
+        block_hash: block_hash,
+        dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+    })
+}
+
+/// Convenience helper setting a per-position `MarrowBlock` break-speed multiplier (`0.0` = 0 cracks / unbreakable)
+/// and optional minimum permission level (`0..=4`).
+pub fn set_pos_break_speed(dim: i32, x: i32, y: i32, z: i32, multiplier: f32, min_perm_level: u8) -> bool needs { WorldWrite } {
+    let flags: u8 = if min_perm_level > 0u8 { MINING_FLAG_SET_PERM } else { 0u8 }
+    WorldWrite.set_block_mining(BlockMiningOverride {
+        kind: MINING_KIND_POS,
+        flags: flags,
+        min_tool_tier: 0u8,
+        min_perm_level: min_perm_level,
+        value: multiplier,
+        block_hash: 0u64,
+        dim: dim, x: x, y: y, z: z,
+    })
+}
+
+/// Convenience helper clearing a per-position `MarrowBlock` break-speed override.
+pub fn clear_pos_break_speed(dim: i32, x: i32, y: i32, z: i32) -> bool needs { WorldWrite } {
+    WorldWrite.set_block_mining(BlockMiningOverride {
+        kind: MINING_KIND_POS,
+        flags: MINING_FLAG_CLEAR,
+        min_tool_tier: 0u8,
+        min_perm_level: 0u8,
+        value: 0.0f32,
+        block_hash: 0u64,
+        dim: dim, x: x, y: y, z: z,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// One simulated crafting recipe registered for `SimHost` `WorldRead.match_crafting`.
+pub struct SimCraftRecipe {
+    /// Grid width (`1..=3`).
+    pub width: u8
+    /// Grid height (`1..=3`).
+    pub height: u8
+    /// Expected row-major input stacks (matched by `key.bits` and `aux_val` low 32 when non-zero).
+    pub grid: [StackHandle; 9]
+    /// Crafted output stack.
+    pub result: StackHandle
+    /// Per-slot remainder stacks.
+    pub remainders: [StackHandle; 9]
+}
+
+/// Simulated growable position for `SimHost` `WorldWrite.apply_bonemeal`.
+@derive(Copy, Eq)
+pub struct SimGrowable {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Remaining successful `apply_bonemeal` applications.
+    pub remaining: u32
+}
+
+/// Simulated `.CraftEval`, `match_crafting`, `.BlockEvent`, `apply_bonemeal`, and mining-override state.
+pub struct SimCraftBlockState {
+    /// Active `CraftInput` exposed by `WorldWrite.craft_input()`.
+    pub craft_in: Option<CraftInput>
+    /// `CraftOutput` captured by `WorldWrite.set_craft_output()`.
+    pub craft_out: Option<CraftOutput>
+    /// Registered simulated crafting recipes for `WorldRead.match_crafting`.
+    pub recipes: Vec<SimCraftRecipe>
+    /// Active `BlockHookEvent` exposed by `WorldWrite.block_event()`.
+    pub block_ev: Option<BlockHookEvent>
+    /// Reply captured by `WorldWrite.block_event_reply()`.
+    pub block_ev_reply: Option<BlockEventReply>
+    /// Registered growable positions for `WorldWrite.apply_bonemeal`.
+    pub growables: Vec<SimGrowable>
+    /// Recorded `BlockMiningOverride` entries (latest per block type or position).
+    pub mining_overrides: Vec<BlockMiningOverride>
+}
+
+/// Creates an empty `SimCraftBlockState`.
+pub fn SimCraftBlockState.new() -> SimCraftBlockState {
+    SimCraftBlockState {
+        craft_in: .None,
+        craft_out: .None,
+        recipes: Vec.new<SimCraftRecipe>(),
+        block_ev: .None,
+        block_ev_reply: .None,
+        growables: Vec.new<SimGrowable>(),
+        mining_overrides: Vec.new<BlockMiningOverride>(),
+    }
+}
+
+priv fn clone_craft_input(ci: CraftInput) -> CraftInput {
+    let slots: Vec<StackHandle> = Vec.with_capacity<StackHandle>(ci.slots.len())
+    let i: u64 = 0u64
+    while i < ci.slots.len() { slots.push(ci.slots[i]); i += 1u64 }
+    CraftInput { recipe_hash: ci.recipe_hash, width: ci.width, height: ci.height, slots: move slots }
+}
+
+priv fn clone_craft_output(co: CraftOutput) -> CraftOutput {
+    let rem: Vec<StackHandle> = Vec.with_capacity<StackHandle>(co.remainders.len())
+    let i: u64 = 0u64
+    while i < co.remainders.len() { rem.push(co.remainders[i]); i += 1u64 }
+    CraftOutput { result: co.result, remainders: move rem }
+}
+
+/// Stages an active `CraftInput` in `SimHost` and clears any previous captured `CraftOutput`.
+pub fn sim_set_craft_input(s: std.sync.Shared<std.sync.Mutex<SimState>>, input: Option<CraftInput>) {
+    let cp: Option<CraftInput> = match input {
+        .Some(ci) => .Some(clone_craft_input(ci)),
+        .None => .None,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.craft_block.craft_in = move cp
+        st.craft_block.craft_out = .None
+    })
+}
+
+/// Takes and clears the `CraftOutput` captured by `WorldWrite.set_craft_output()` in `SimHost`.
+pub fn sim_take_craft_output(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<CraftOutput> {
+    std.sync.Shared.with_mutex<SimState, Option<CraftOutput>>(s, |mut st: SimState| -> Option<CraftOutput> {
+        let out: Option<CraftOutput> = match st.craft_block.craft_out {
+            .Some(co) => .Some(clone_craft_output(co)),
+            .None => .None,
+        }
+        st.craft_block.craft_out = .None
+        out
+    })
+}
+
+/// Registers a simulated crafting recipe for `SimHost` `WorldRead.match_crafting`.
+pub fn sim_add_crafting_recipe(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    width: u8,
+    height: u8,
+    grid: [StackHandle; 9],
+    result: StackHandle,
+    remainders: [StackHandle; 9],
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.craft_block.recipes.push(SimCraftRecipe {
+            width: width, height: height, grid: grid, result: result, remainders: remainders,
+        })
+    })
+}
+
+/// Stages an active `BlockHookEvent` in `SimHost` and clears any previous captured `BlockEventReply`.
+pub fn sim_set_block_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<BlockHookEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.craft_block.block_ev = ev
+        st.craft_block.block_ev_reply = .None
+    })
+}
+
+/// Takes and clears the `BlockEventReply` captured by `WorldWrite.block_event_reply()` in `SimHost`.
+pub fn sim_take_block_event_reply(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<BlockEventReply> {
+    std.sync.Shared.with_mutex<SimState, Option<BlockEventReply>>(s, |mut st: SimState| -> Option<BlockEventReply> {
+        let out: Option<BlockEventReply> = st.craft_block.block_ev_reply
+        st.craft_block.block_ev_reply = .None
+        out
+    })
+}
+
+/// Marks `(dim, x, y, z)` as bonemealable for `remaining` calls in `SimHost`.
+pub fn sim_set_growable(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32, remaining: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.craft_block.growables.len() {
+            let g: SimGrowable = st.craft_block.growables[i]
+            if g.dim == dim && g.x == x && g.y == y && g.z == z {
+                st.craft_block.growables[i].remaining = remaining
+                return
+            }
+            i += 1u64
+        }
+        st.craft_block.growables.push(SimGrowable { dim, x, y, z, remaining })
+    })
+}
+
+/// Returns the active simulated `BlockMiningOverride` for `block_hash`, if any.
+pub fn sim_get_block_mining(s: std.sync.Shared<std.sync.Mutex<SimState>>, block_hash: u64) -> Option<BlockMiningOverride> {
+    std.sync.Shared.with_mutex<SimState, Option<BlockMiningOverride>>(s, |mut st: SimState| -> Option<BlockMiningOverride> {
+        let i: u64 = 0u64
+        while i < st.craft_block.mining_overrides.len() {
+            let ov: BlockMiningOverride = st.craft_block.mining_overrides[i]
+            if ov.kind == MINING_KIND_BLOCK && ov.block_hash == block_hash {
+                return .Some(ov)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Returns the active simulated per-position `BlockMiningOverride` at `(dim, x, y, z)`, if any.
+pub fn sim_get_pos_mining(s: std.sync.Shared<std.sync.Mutex<SimState>>, dim: i32, x: i32, y: i32, z: i32) -> Option<BlockMiningOverride> {
+    std.sync.Shared.with_mutex<SimState, Option<BlockMiningOverride>>(s, |mut st: SimState| -> Option<BlockMiningOverride> {
+        let i: u64 = 0u64
+        while i < st.craft_block.mining_overrides.len() {
+            let ov: BlockMiningOverride = st.craft_block.mining_overrides[i]
+            if ov.kind == MINING_KIND_POS && ov.dim == dim && ov.x == x && ov.y == y && ov.z == z {
+                return .Some(ov)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Locked `SimHost` implementation of `WorldRead.match_crafting`.
+pub fn sim_match_crafting_locked(
+    st: SimState,
+    width: u8,
+    height: u8,
+    grid: [StackHandle; 9],
+) -> (StackHandle, [StackHandle; 9]) {
+    let empty_rem: [StackHandle; 9] = [stack_handle_empty(); 9]
+    if width == 0u8 || height == 0u8 || width > CRAFT_GRID_MAX_DIM || height > CRAFT_GRID_MAX_DIM {
+        return (stack_handle_empty(), empty_rem)
+    }
+    let n: u64 = (width.to_u64()) * (height.to_u64())
+    let ri: u64 = 0u64
+    while ri < st.craft_block.recipes.len() {
+        let r: SimCraftRecipe = st.craft_block.recipes[ri]
+        if r.width == width && r.height == height {
+            let ok: bool = true
+            let i: u64 = 0u64
+            while i < n {
+                let want: StackHandle = r.grid[i]
+                let got: StackHandle = grid[i]
+                let w_empty: bool = want.key.bits == 0u64 || want.amount <= 0i64
+                let g_empty: bool = got.key.bits == 0u64 || got.amount <= 0i64
+                if w_empty != g_empty { ok = false; break }
+                if !w_empty {
+                    if want.key.bits != got.key.bits { ok = false; break }
+                    let wm: u32 = (want.aux_val & 0xFFFF_FFFFu64).to_u32()
+                    let gm: u32 = (got.aux_val & 0xFFFF_FFFFu64).to_u32()
+                    if wm != 0u32 && wm != gm { ok = false; break }
+                }
+                i += 1u64
+            }
+            if ok {
+                return (r.result, r.remainders)
+            }
+        }
+        ri += 1u64
+    }
+    (stack_handle_empty(), empty_rem)
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.craft_input`.
+pub fn sim_craft_input_locked(st: SimState) -> Option<CraftInput> {
+    match st.craft_block.craft_in {
+        .Some(ci) => .Some(clone_craft_input(ci)),
+        .None => .None,
+    }
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.set_craft_output`.
+pub fn sim_set_craft_output_locked(mut st: SimState, result: StackHandle, remainders: [StackHandle]) -> bool {
+    let .Some(ci) = st.craft_block.craft_in else { return false }
+    if st.craft_block.craft_out.is_some() { return false }
+    if result.key.bits == 0u64 || result.amount <= 0i64 { return false }
+    let expect: u64 = ci.width.to_u64() * ci.height.to_u64()
+    if remainders.len() != 0u64 && remainders.len() != expect { return false }
+    let rem: Vec<StackHandle> = Vec.with_capacity<StackHandle>(remainders.len())
+    let i: u64 = 0u64
+    while i < remainders.len() { rem.push(remainders[i]); i += 1u64 }
+    st.craft_block.craft_out = .Some(CraftOutput { result: result, remainders: move rem })
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.block_event_reply`.
+pub fn sim_block_event_reply_locked(mut st: SimState, flags: u32, damage: u32, shrink: u32) -> bool {
+    if st.craft_block.block_ev.is_none() || (flags & (~BEV_REPLY_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    let prev: BlockEventReply = st.craft_block.block_ev_reply ?? BlockEventReply { flags: 0u32, damage: 0u32, shrink: 0u32 }
+    st.craft_block.block_ev_reply = .Some(BlockEventReply {
+        flags: prev.flags | flags,
+        damage: if damage > prev.damage { damage } else { prev.damage },
+        shrink: if shrink > prev.shrink { shrink } else { prev.shrink },
+    })
+    true
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.apply_bonemeal`.
+pub fn sim_apply_bonemeal_locked(mut st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let i: u64 = 0u64
+    while i < st.craft_block.growables.len() {
+        let g: SimGrowable = st.craft_block.growables[i]
+        if g.dim == dim && g.x == x && g.y == y && g.z == z {
+            if g.remaining == 0u32 { return false }
+            st.craft_block.growables[i].remaining = g.remaining - 1u32
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.set_block_mining`.
+pub fn sim_set_block_mining_locked(mut st: SimState, ov: BlockMiningOverride) -> bool {
+    if !block_mining_override_valid(ov) { return false }
+    let clear: bool = (ov.flags & MINING_FLAG_CLEAR) != 0u8
+    let i: u64 = 0u64
+    while i < st.craft_block.mining_overrides.len() {
+        let cur: BlockMiningOverride = st.craft_block.mining_overrides[i]
+        let same: bool = if ov.kind == MINING_KIND_BLOCK {
+            cur.kind == MINING_KIND_BLOCK && cur.block_hash == ov.block_hash
+        } else {
+            cur.kind == MINING_KIND_POS && cur.dim == ov.dim && cur.x == ov.x && cur.y == ov.y && cur.z == ov.z
+        }
+        if same {
+            if clear {
+                let last: u64 = st.craft_block.mining_overrides.len() - 1u64
+                if i != last {
+                    st.craft_block.mining_overrides[i] = st.craft_block.mining_overrides[last]
+                }
+                let _p: BlockMiningOverride = st.craft_block.mining_overrides.pop() ?? ov
+            } else {
+                st.craft_block.mining_overrides[i] = ov
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !clear {
+        st.craft_block.mining_overrides.push(ov)
+    }
+    true
+}

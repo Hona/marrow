@@ -758,6 +758,10 @@ public final class Mc264RegistrySwap {
                 case McntDefs.BLOCK_BASE_BUTTON -> Blocks.STONE_BUTTON;
                 case McntDefs.BLOCK_BASE_PRESSURE_PLATE -> Blocks.STONE_PRESSURE_PLATE;
                 case McntDefs.BLOCK_BASE_PILLAR -> Blocks.OAK_LOG;
+                case McntDefs.BLOCK_BASE_STANDING_SIGN -> Blocks.OAK_SIGN;
+                case McntDefs.BLOCK_BASE_WALL_SIGN -> Blocks.OAK_WALL_SIGN;
+                case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN -> Blocks.OAK_HANGING_SIGN;
+                case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> Blocks.OAK_WALL_HANGING_SIGN;
                 default -> throw new IllegalArgumentException(
                     "Unsupported MBLB block base kind " + bd.base().kind() + " for '" + bd.id() + "'");
             };
@@ -1320,7 +1324,7 @@ public final class Mc264RegistrySwap {
                 for (int pass = 0; pass < 2; pass++) {
                     boolean stairsPass = pass == 1;
                     for (PendingBlock pb : pendingBlocks) {
-                        boolean isStairs = pb.rebased().base().kind() == McntDefs.BLOCK_BASE_STAIRS;
+                        boolean isStairs = McntDefs.blockBaseRefsBlock(pb.rebased().base().kind());
                         if (isStairs != stairsPass) {
                             continue;
                         }
@@ -2096,7 +2100,7 @@ public final class Mc264RegistrySwap {
         return new McntDefs.BlockDef(
             newDefId, bd.id(), bd.idHash(), bd.hardness(), bd.blastRes(), bd.lightLevel(),
             bd.minToolTier(), bd.renderLayer(), bd.toolKindMask(), bd.stateBits(), bd.flags(),
-            bd.modelId(), bd.lootTableId(), bd.mapColor(), bd.base(), bd.stateProps(), bd.sound()
+            bd.modelId(), bd.lootTableId(), bd.mapColor(), bd.base(), bd.stateProps(), bd.sound(), bd.extras()
         );
     }
 

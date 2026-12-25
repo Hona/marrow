@@ -44,7 +44,15 @@ public final class BlockBaseAssets {
         "tags/block/pressure_plates.json",
         "tags/block/wooden_pressure_plates.json",
         "tags/item/wooden_pressure_plates.json",
-        "tags/block/stone_pressure_plates.json"
+        "tags/block/stone_pressure_plates.json",
+        "tags/block/standing_signs.json",
+        "tags/block/wall_signs.json",
+        "tags/block/signs.json",
+        "tags/block/ceiling_hanging_signs.json",
+        "tags/block/wall_hanging_signs.json",
+        "tags/block/all_hanging_signs.json",
+        "tags/item/signs.json",
+        "tags/item/hanging_signs.json"
     );
 
     private static final String[] CARDINALS = { "north", "east", "south", "west" };
@@ -119,6 +127,24 @@ public final class BlockBaseAssets {
                         addTag(buckets, "tags/block/stone_pressure_plates.json", id);
                     }
                 }
+                case McntDefs.BLOCK_BASE_STANDING_SIGN -> {
+                    addTag(buckets, "tags/block/standing_signs.json", id);
+                    addTag(buckets, "tags/block/signs.json", id);
+                    if (hasItem) addTag(buckets, "tags/item/signs.json", id);
+                }
+                case McntDefs.BLOCK_BASE_WALL_SIGN -> {
+                    addTag(buckets, "tags/block/wall_signs.json", id);
+                    addTag(buckets, "tags/block/signs.json", id);
+                }
+                case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN -> {
+                    addTag(buckets, "tags/block/ceiling_hanging_signs.json", id);
+                    addTag(buckets, "tags/block/all_hanging_signs.json", id);
+                    if (hasItem) addTag(buckets, "tags/item/hanging_signs.json", id);
+                }
+                case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> {
+                    addTag(buckets, "tags/block/wall_hanging_signs.json", id);
+                    addTag(buckets, "tags/block/all_hanging_signs.json", id);
+                }
                 default -> {
                     // Pane and Pillar have no standard vanilla block/item tag in 26.4.1.
                 }
@@ -166,7 +192,7 @@ public final class BlockBaseAssets {
         }
         Set<String> rels = existingRels != null ? existingRels : Collections.emptySet();
         String tex = ns + ":block/" + p;
-        if (bd.base().kind() == McntDefs.BLOCK_BASE_STAIRS
+        if (McntDefs.blockBaseRefsBlock(bd.base().kind())
             && !rels.contains("textures/block/" + p + ".png")
             && McntDefs.isValidChannelId(bd.base().of())) {
             int oc = bd.base().of().indexOf(':');
@@ -303,6 +329,42 @@ public final class BlockBaseAssets {
                     out.put("items/" + p + ".json", itemDef(m));
                 }
             }
+            case McntDefs.BLOCK_BASE_STANDING_SIGN -> {
+                String signTex = resolveSignTex(ns, p, tex, rels, false);
+                out.put("blockstates/" + p + ".json", signRotBlockstate(m, false));
+                for (int r = 0; r < 4; r++) {
+                    out.put("models/block/" + p + "_rot_" + r + ".json",
+                        signModel("minecraft:block/template_sign_rot_" + r, signTex, signTex));
+                }
+                if (!hasExplicitItemModel && rels.contains("textures/item/" + p + ".png")) {
+                    out.put("models/item/" + p + ".json", modelOne("minecraft:item/generated", "layer0", ns + ":item/" + p));
+                    out.put("items/" + p + ".json", itemDef(ns + ":item/" + p));
+                }
+            }
+            case McntDefs.BLOCK_BASE_WALL_SIGN -> {
+                String signTex = resolveSignTex(ns, p, tex, rels, false);
+                out.put("blockstates/" + p + ".json", wallSignBlockstate(m));
+                out.put("models/block/" + p + ".json", signModel("minecraft:block/template_wall_sign", signTex, signTex));
+            }
+            case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN -> {
+                String signTex = resolveSignTex(ns, p, tex, rels, true);
+                out.put("blockstates/" + p + ".json", signRotBlockstate(m, true));
+                for (int r = 0; r < 4; r++) {
+                    out.put("models/block/" + p + "_rot_" + r + ".json",
+                        signModel("minecraft:block/template_hanging_sign_rot_" + r, signTex, signTex));
+                    out.put("models/block/" + p + "_attached_rot_" + r + ".json",
+                        signModel("minecraft:block/template_attached_hanging_sign_rot_" + r, signTex, signTex));
+                }
+                if (!hasExplicitItemModel && rels.contains("textures/item/" + p + ".png")) {
+                    out.put("models/item/" + p + ".json", modelOne("minecraft:item/generated", "layer0", ns + ":item/" + p));
+                    out.put("items/" + p + ".json", itemDef(ns + ":item/" + p));
+                }
+            }
+            case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> {
+                String signTex = resolveSignTex(ns, p, tex, rels, true);
+                out.put("blockstates/" + p + ".json", wallSignBlockstate(m));
+                out.put("models/block/" + p + ".json", signModel("minecraft:block/template_wall_hanging_sign", signTex, signTex));
+            }
             default -> {
                 return Collections.emptyMap();
             }
@@ -319,6 +381,53 @@ public final class BlockBaseAssets {
 
     private static void addTag(TreeMap<String, TreeSet<String>> buckets, String rel, String id) {
         buckets.computeIfAbsent(rel, k -> new TreeSet<>()).add(id);
+    }
+
+    private static String resolveSignTex(String ns, String p, String fallback, Set<String> rels, boolean hanging) {
+        if (rels.contains("textures/block/" + p + ".png")) return ns + ":block/" + p;
+        if (fallback != null && !fallback.equals(ns + ":block/" + p)) {
+            if (!fallback.startsWith(ns + ":block/")) return fallback;
+            String fp = fallback.substring((ns + ":block/").length());
+            if (rels.contains("textures/block/" + fp + ".png")) return fallback;
+        }
+        return hanging ? "minecraft:block/oak_hanging_sign" : "minecraft:block/oak_sign";
+    }
+
+    private static String signModel(String parent, String allTex, String particleTex) {
+        return "{\"parent\":\"" + parent + "\",\"textures\":{\"all\":\"" + allTex
+            + "\",\"particle\":\"" + particleTex + "\"}}";
+    }
+
+    private static String signRotBlockstate(String modelBase, boolean hanging) {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"variants\":{");
+        boolean first = true;
+        int modes = hanging ? 2 : 1;
+        for (int a = 0; a < modes; a++) {
+            boolean attached = a == 1;
+            for (int r = 0; r < 16; r++) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append('"');
+                if (hanging) sb.append("attached=").append(attached).append(',');
+                sb.append("rotation=").append(r).append("\":{\"model\":\"").append(modelBase);
+                if (attached) sb.append("_attached");
+                sb.append("_rot_").append(r & 3).append('"');
+                int y = (r >> 2) * 90;
+                if (y != 0) sb.append(",\"y\":").append(y);
+                sb.append('}');
+            }
+        }
+        sb.append("}}");
+        return sb.toString();
+    }
+
+    private static String wallSignBlockstate(String model) {
+        return "{\"variants\":{"
+            + "\"facing=south\":{\"model\":\"" + model + "\"},"
+            + "\"facing=west\":{\"model\":\"" + model + "\",\"y\":90},"
+            + "\"facing=north\":{\"model\":\"" + model + "\",\"y\":180},"
+            + "\"facing=east\":{\"model\":\"" + model + "\",\"y\":270}}}";
     }
 
     private static String itemDef(String modelRef) {

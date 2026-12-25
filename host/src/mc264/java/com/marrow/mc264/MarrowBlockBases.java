@@ -5,6 +5,7 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.WorldEventGate;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -14,6 +15,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -27,8 +29,15 @@ import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
+import net.minecraft.world.level.block.CeilingHangingSignBlock;
+import net.minecraft.world.level.block.SignBlock;
+import net.minecraft.world.level.block.StandingSignBlock;
 import net.minecraft.world.level.block.WallBlock;
+import net.minecraft.world.level.block.WallHangingSignBlock;
+import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.sounds.BlockSoundSet;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
@@ -53,6 +62,14 @@ public final class MarrowBlockBases {
         int wireDefId();
     }
 
+    /** Marker implemented by Marrow standing and wall signs for {@code BlockEntityTypes.SIGN.isValid}. */
+    public interface MarrowSignRef extends MarrowBlockRef {}
+
+    /** Marker implemented by Marrow ceiling and wall hanging signs for {@code BlockEntityTypes.HANGING_SIGN.isValid}. */
+    public interface MarrowHangingSignRef extends MarrowBlockRef {}
+
+    private static final ConcurrentHashMap<String, WoodType> CUSTOM_WOOD_TYPES = new ConcurrentHashMap<>();
+
     private MarrowBlockBases() {}
 
     /** Applies vanilla-expected {@link BlockBehaviour.Properties} defaults for {@code kind}. */
@@ -63,6 +80,11 @@ public final class MarrowBlockBases {
             case McntDefs.BLOCK_BASE_DOOR -> props.noOcclusion().pushReaction(PushReaction.POPPED);
             case McntDefs.BLOCK_BASE_BUTTON, McntDefs.BLOCK_BASE_PRESSURE_PLATE ->
                 props.noCollision().pushReaction(PushReaction.POPPED);
+            case McntDefs.BLOCK_BASE_STANDING_SIGN, McntDefs.BLOCK_BASE_WALL_SIGN,
+                 McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ->
+                props.forceSolidOn().noCollision();
+            case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN ->
+                props.forceSolidOn();
             default -> {}
         }
     }
@@ -84,6 +106,51 @@ public final class MarrowBlockBases {
     /** Picks a vanilla {@link WoodType} for {@link FenceGateBlock}. */
     static WoodType woodTypeFor(McntDefs.BlockDef bd) {
         return WoodType.OAK;
+    }
+
+    /**
+     * Resolves a vanilla or custom {@link WoodType} for a sign {@code "ns:path"} identifier.
+     * Custom IDs use {@code "ns/path"} as {@link WoodType#name()} so {@code SignEditScreen}'s
+     * {@code Identifier.withDefaultNamespace("textures/gui/signs/" + name + ".png")} stays valid
+     * and matches {@code VirtualPackV2}'s aliased GUI texture path.
+     */
+    static WoodType woodTypeForSign(String woodTypeId) {
+        if (woodTypeId == null || woodTypeId.isEmpty()) return WoodType.OAK;
+        String key = woodTypeId;
+        if (key.startsWith("minecraft:")) {
+            return switch (key.substring("minecraft:".length())) {
+                case "spruce" -> WoodType.SPRUCE;
+                case "birch" -> WoodType.BIRCH;
+                case "acacia" -> WoodType.ACACIA;
+                case "cherry" -> WoodType.CHERRY;
+                case "jungle" -> WoodType.JUNGLE;
+                case "dark_oak" -> WoodType.DARK_OAK;
+                case "pale_oak" -> WoodType.PALE_OAK;
+                case "poplar" -> WoodType.POPLAR;
+                case "crimson" -> WoodType.CRIMSON;
+                case "warped" -> WoodType.WARPED;
+                case "mangrove" -> WoodType.MANGROVE;
+                case "bamboo" -> WoodType.BAMBOO;
+                default -> WoodType.OAK;
+            };
+        }
+        int colon = key.indexOf(':');
+        String safeName = colon > 0 ? (key.substring(0, colon) + "/" + key.substring(colon + 1)) : key;
+        return CUSTOM_WOOD_TYPES.computeIfAbsent(safeName, n -> new WoodType(n, BlockSetType.DEFAULT_WOOD));
+    }
+
+    private static DyeColor resolveSignColor(int colorId) {
+        return (colorId >= 0 && colorId <= 15) ? DyeColor.byId(colorId) : DyeColor.BLACK;
+    }
+
+    private static void applyDefaultSignColor(Level level, BlockPos pos, BlockState state, BlockState oldState, DyeColor color) {
+        if (color == null || color == DyeColor.BLACK || level.isClientSide() || oldState.is(state.getBlock())) {
+            return;
+        }
+        if (level.getBlockEntity(pos) instanceof SignBlockEntity sbe) {
+            sbe.setText(sbe.getText(SignTextSlot.FRONT).withColor(color), SignTextSlot.FRONT);
+            sbe.setText(sbe.getText(SignTextSlot.BACK).withColor(color), SignTextSlot.BACK);
+        }
     }
 
     /** Instantiates the vanilla-base {@link Block} subclass for {@code bd}. */
@@ -126,6 +193,26 @@ public final class MarrowBlockBases {
             case McntDefs.BLOCK_BASE_PRESSURE_PLATE ->
                 new MarrowPressurePlateBlock(defId, blockSetTypeFor(bd), props, runtime, soundOverride);
             case McntDefs.BLOCK_BASE_PILLAR -> new MarrowPillarBlock(defId, props, runtime);
+            case McntDefs.BLOCK_BASE_STANDING_SIGN ->
+                new MarrowStandingSignBlock(defId, woodTypeForSign(bd.base().of()), resolveSignColor(bd.base().defaultTextColorId()), props, runtime);
+            case McntDefs.BLOCK_BASE_WALL_SIGN -> {
+                Block parent = stairBaseState != null ? stairBaseState.getBlock() : null;
+                WoodType wt = parent instanceof SignBlock sb ? sb.type() : WoodType.OAK;
+                DyeColor col = parent instanceof MarrowStandingSignBlock ms ? ms.defaultTextColor : DyeColor.BLACK;
+                MarrowWallSignBlock ws = new MarrowWallSignBlock(defId, wt, col, props, runtime);
+                if (parent instanceof MarrowStandingSignBlock ms) ms.setPairedWallBlock(ws);
+                yield ws;
+            }
+            case McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN ->
+                new MarrowCeilingHangingSignBlock(defId, woodTypeForSign(bd.base().of()), resolveSignColor(bd.base().defaultTextColorId()), props, runtime);
+            case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> {
+                Block parent = stairBaseState != null ? stairBaseState.getBlock() : null;
+                WoodType wt = parent instanceof SignBlock sb ? sb.type() : WoodType.OAK;
+                DyeColor col = parent instanceof MarrowCeilingHangingSignBlock mc ? mc.defaultTextColor : DyeColor.BLACK;
+                MarrowWallHangingSignBlock ws = new MarrowWallHangingSignBlock(defId, wt, col, props, runtime);
+                if (parent instanceof MarrowCeilingHangingSignBlock mc) mc.setPairedWallBlock(ws);
+                yield ws;
+            }
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
         };
     }
@@ -680,6 +767,104 @@ public final class MarrowBlockBases {
         }
         @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
             super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowStandingSignBlock extends StandingSignBlock implements MarrowSignRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        final DyeColor defaultTextColor;
+        private volatile Block pairedWallBlock;
+        MarrowStandingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
+            super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        Block pairedWallBlock() { return pairedWallBlock; }
+        void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
+        @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
+            super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowWallSignBlock extends WallSignBlock implements MarrowSignRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        final DyeColor defaultTextColor;
+        MarrowWallSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
+            super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
+            super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowCeilingHangingSignBlock extends CeilingHangingSignBlock implements MarrowHangingSignRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        final DyeColor defaultTextColor;
+        private volatile Block pairedWallBlock;
+        MarrowCeilingHangingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
+            super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        Block pairedWallBlock() { return pairedWallBlock; }
+        void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
+        @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
+            super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowWallHangingSignBlock extends WallHangingSignBlock implements MarrowHangingSignRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        final DyeColor defaultTextColor;
+        MarrowWallHangingSignBlock(int defId, WoodType wt, DyeColor color, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
+            super(wt, props); this.defId = defId; this.defaultTextColor = color; this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        @Override protected void onPlace(BlockState s, Level l, BlockPos p, BlockState old, boolean m) {
+            super.onPlace(s, l, p, old, m); applyDefaultSignColor(l, p, s, old, defaultTextColor);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
         }
     }
 }

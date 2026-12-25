@@ -1,6 +1,8 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Msh2ShapeReader;
@@ -23,6 +25,10 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.WorldlyContainerHolder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -33,6 +39,9 @@ import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.ScheduledTickAccess;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BonemealSource;
+import net.minecraft.world.level.block.BonemealableBlock;
 import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.RotatedPillarBlock;
@@ -62,7 +71,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  * <p>Compiled directly against unobfuscated {@code 26.4.1} on JDK 25: zero runtime bytecode
  * emission, zero {@code MVMAP}, and zero reflection.
  */
-public sealed class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef permits MarrowBlock.Waterlogged {
+public sealed class MarrowBlock extends Block implements WorldlyContainerHolder, MarrowBlockBases.MarrowBlockRef permits MarrowBlock.Waterlogged, MarrowBlock.Bonemealable {
     /** Custom {@code active} boolean property backing {@link McntDefs#STATE_ACTIVE}. */
     public static final BooleanProperty ACTIVE = BooleanProperty.create("active");
     /** Custom {@code tier} integer property ({@code 0..3}) backing {@link McntDefs#STATE_TIER}. */
@@ -80,6 +89,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private final boolean signalSource;
     private volatile boolean dynamicSignalSource;
     private volatile boolean dynamicAnalogOutput;
+    private volatile boolean faceClickedOutward;
+    private volatile boolean alwaysWaterlogged;
+    private volatile long blockHash;
+    private volatile McntDefs.BlockExtras extras = McntDefs.BlockExtras.NONE;
+    private volatile TagKey<Block> supportTagKey;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
     private final IdentityHashMap<BlockState, VoxelShape> outlineByState;
@@ -141,7 +155,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     }
 
     /** Waterloggable {@link MarrowBlock} variant implementing {@link SimpleWaterloggedBlock}. */
-    public static final class Waterlogged extends MarrowBlock implements SimpleWaterloggedBlock {
+    public static sealed class Waterlogged extends MarrowBlock implements SimpleWaterloggedBlock permits WaterloggedBonemealable {
         Waterlogged(
             int defId,
             int stateBits,
@@ -182,6 +196,62 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 ticks.scheduleTick(pos, Fluids.WATER, Fluids.WATER.getTickDelay(level));
             }
             return super.updateShape(state, level, ticks, pos, direction, neighborPos, neighborState, random);
+        }
+
+        @Override
+        public boolean canPlaceLiquid(LivingEntity entity, BlockGetter level, BlockPos pos, BlockState state, FluidState fluid) {
+            if (isAlwaysWaterlogged()) return false;
+            return SimpleWaterloggedBlock.super.canPlaceLiquid(entity, level, pos, state, fluid);
+        }
+
+        @Override
+        public ItemStack pickupBlock(LivingEntity entity, LevelAccessor level, BlockPos pos, BlockState state) {
+            if (isAlwaysWaterlogged()) return ItemStack.EMPTY;
+            return SimpleWaterloggedBlock.super.pickupBlock(entity, level, pos, state);
+        }
+    }
+
+    /** {@link MarrowBlock} subclass implementing {@link BonemealableBlock} when {@link McntDefs#MBLX_BONEMEALABLE} is set. */
+    public static final class Bonemealable extends MarrowBlock implements BonemealableBlock {
+        Bonemealable(
+            int defId, int stateBits, boolean faceClicked, boolean doubleTall, boolean airLike,
+            List<McntDefs.StatePropDef> stateProps, BlockBehaviour.Properties properties,
+            boolean signalSource, VoxelShape outlineShape, VoxelShape collisionShape,
+            Msh2ShapeReader shapes, HostCoreRuntime runtime
+        ) {
+            super(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime);
+        }
+        @Override public boolean isValidBonemealTarget(LevelReader l, BlockPos p, BlockState s, BonemealSource src) {
+            return checkBonemealTarget(l, p, s, src);
+        }
+        @Override public boolean isBonemealSuccess(Level l, RandomSource r, BlockPos p, BlockState s, BonemealSource src) {
+            return true;
+        }
+        @Override public void performBonemeal(ServerLevel l, RandomSource r, BlockPos p, BlockState s, BonemealSource src) {
+            applyBonemealEvent(l, p, s, src);
+        }
+    }
+
+    /** Waterloggable + bonemealable {@link MarrowBlock} subclass (for example submerged crops like rice). */
+    public static final class WaterloggedBonemealable extends Waterlogged implements BonemealableBlock {
+        WaterloggedBonemealable(
+            int defId, int stateBits, boolean faceClicked, boolean doubleTall,
+            List<McntDefs.StatePropDef> stateProps, BlockBehaviour.Properties properties,
+            boolean signalSource, VoxelShape outlineShape, VoxelShape collisionShape,
+            Msh2ShapeReader shapes, HostCoreRuntime runtime, boolean airLike
+        ) {
+            super(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime, airLike);
+        }
+        @Override public boolean isValidBonemealTarget(LevelReader l, BlockPos p, BlockState s, BonemealSource src) {
+            return checkBonemealTarget(l, p, s, src);
+        }
+        @Override public boolean isBonemealSuccess(Level l, RandomSource r, BlockPos p, BlockState s, BonemealSource src) {
+            return true;
+        }
+        @Override public void performBonemeal(ServerLevel l, RandomSource r, BlockPos p, BlockState s, BonemealSource src) {
+            applyBonemealEvent(l, p, s, src);
         }
     }
 
@@ -388,12 +458,54 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         Msh2ShapeReader shapes,
         HostCoreRuntime runtime
     ) {
-        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+        return create(defId, stateBits, faceClicked, doubleTall, airLike, false, stateProps, properties,
+            signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    /** Creates a {@link MarrowBlock} with optional waterlogging and {@link BonemealableBlock} support. */
+    public static MarrowBlock create(
+        int defId, int stateBits, boolean faceClicked, boolean doubleTall, boolean airLike, boolean bonemealable,
+        List<McntDefs.StatePropDef> stateProps, BlockBehaviour.Properties properties,
+        boolean signalSource, VoxelShape outlineShape, VoxelShape collisionShape,
+        Msh2ShapeReader shapes, HostCoreRuntime runtime
+    ) {
+        boolean wl = (stateBits & McntDefs.STATE_WATERLOGGED) != 0;
+        if (wl && bonemealable) {
+            return new WaterloggedBonemealable(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime, airLike);
+        }
+        if (wl) {
             return new Waterlogged(defId, stateBits, faceClicked, doubleTall, stateProps, properties,
                 signalSource, outlineShape, collisionShape, shapes, runtime, airLike);
         }
+        if (bonemealable) {
+            return new Bonemealable(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
+                signalSource, outlineShape, collisionShape, shapes, runtime);
+        }
         return new MarrowBlock(defId, stateBits, faceClicked, doubleTall, airLike, stateProps, properties,
             signalSource, outlineShape, collisionShape, shapes, runtime);
+    }
+
+    /** Configures {@code MCNT} flags and optional {@code MBLX} extras immediately after construction. */
+    void configureExtras(long hash, int blockFlags, McntDefs.BlockExtras ex) {
+        this.blockHash = hash;
+        this.faceClickedOutward = (blockFlags & McntDefs.BLK_FACE_CLICKED_OUTWARD) != 0;
+        this.alwaysWaterlogged = (blockFlags & McntDefs.BLK_ALWAYS_WATERLOGGED) != 0
+            && (this.stateBits & McntDefs.STATE_WATERLOGGED) != 0;
+        if (this.alwaysWaterlogged) {
+            this.registerDefaultState(this.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, Boolean.TRUE));
+        }
+        this.extras = ex != null ? ex : McntDefs.BlockExtras.NONE;
+        if (!this.extras.supportTag().isEmpty()) {
+            Identifier tid = Identifier.tryParse(this.extras.supportTag());
+            this.supportTagKey = tid != null ? TagKey.create(Registries.BLOCK, tid) : null;
+        } else {
+            this.supportTagKey = null;
+        }
+    }
+
+    boolean isAlwaysWaterlogged() {
+        return alwaysWaterlogged;
     }
 
     public MarrowBlock(
@@ -630,23 +742,78 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 return null;
             }
         }
-        if (stateBits == 0) {
-            return state;
+        Direction horizFacing = ctx.getHorizontalDirection().getOpposite();
+        if (stateBits != 0) {
+            if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
+                Direction facing = faceClickedOutward
+                    ? ctx.getClickedFace()
+                    : (faceClicked ? ctx.getClickedFace().getOpposite() : ctx.getNearestLookingDirection().getOpposite());
+                state = state.setValue(BlockStateProperties.FACING, facing);
+                if (facing.getAxis().isHorizontal()) horizFacing = facing;
+            } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
+                state = state.setValue(BlockStateProperties.HORIZONTAL_FACING, horizFacing);
+            }
+            if ((stateBits & McntDefs.STATE_AXIS) != 0) {
+                state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
+            }
+            if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
+                FluidState fluid = ctx.getLevel().getFluidState(ctx.getClickedPos());
+                boolean isWater = fluid.isSourceOfType(Fluids.WATER);
+                if (alwaysWaterlogged && !isWater) {
+                    return null;
+                }
+                state = state.setValue(BlockStateProperties.WATERLOGGED, alwaysWaterlogged || isWater);
+            }
         }
-        if ((stateBits & McntDefs.STATE_FACING_6) != 0) {
-            Direction facing = faceClicked
-                ? ctx.getClickedFace().getOpposite()
-                : ctx.getNearestLookingDirection().getOpposite();
-            state = state.setValue(BlockStateProperties.FACING, facing);
-        } else if ((stateBits & McntDefs.STATE_FACING) != 0) {
-            state = state.setValue(BlockStateProperties.HORIZONTAL_FACING, ctx.getHorizontalDirection().getOpposite());
+        McntDefs.BlockExtras ex = this.extras;
+        if (ex.partnerRule() != McntDefs.PARTNER_NONE) {
+            BlockPos pos = ctx.getClickedPos();
+            Level level = ctx.getLevel();
+            BlockPos partner = switch (ex.partnerRule()) {
+                case McntDefs.PARTNER_CCW_HORIZONTAL -> pos.relative(horizFacing.getCounterClockWise());
+                case McntDefs.PARTNER_CW_HORIZONTAL -> pos.relative(horizFacing.getClockWise());
+                case McntDefs.PARTNER_FORWARD_HORIZONTAL -> pos.relative(horizFacing);
+                case McntDefs.PARTNER_BACK_HORIZONTAL -> pos.relative(horizFacing.getOpposite());
+                case McntDefs.PARTNER_ABOVE -> pos.above();
+                default -> null;
+            };
+            if (partner != null) {
+                if (!level.isInWorldBounds(partner)
+                    || !level.getWorldBorder().isWithinBounds(partner)
+                    || !level.getBlockState(partner).canBeReplaced(ctx)) {
+                    return null;
+                }
+            }
         }
-        if ((stateBits & McntDefs.STATE_AXIS) != 0) {
-            state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
-        }
-        if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
-            FluidState fluid = ctx.getLevel().getFluidState(ctx.getClickedPos());
-            state = state.setValue(BlockStateProperties.WATERLOGGED, fluid.isSourceOfType(Fluids.WATER));
+        if (ex.hasFlag(McntDefs.MBLX_PLACE_CHECK) && runtime != null && ctx.getLevel() instanceof ServerLevel sl) {
+            BlockPos pos = ctx.getClickedPos();
+            Player pl = ctx.getPlayer();
+            ItemStack held = ctx.getItemInHand();
+            long ih = 0L;
+            int ic = 0;
+            int im = 0;
+            if (held != null && !held.isEmpty()) {
+                ih = Mc264PortBeOps.itemHashOf(held.getItem());
+                ic = held.getCount();
+                Mc264Adapter ad = Mc264Adapter.activeAdapter();
+                im = (held.getComponentsPatch().isEmpty() || ad == null)
+                    ? ComponentInternBridge.META_ID_EMPTY
+                    : ad.internItemStackMeta(held);
+                if (im == ComponentInternBridge.META_ID_INVALID) im = 0;
+            }
+            HostCallCodec.BlockEventReply rep = runtime.invokeBlockEvent(
+                HostCallCodec.BEV_PLACE_CHECK,
+                ctx.getClickedFace().get3DDataValue(), 0, 0,
+                Mc264CraftBlockOps.entityFlags(pl),
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                pos.getX(), pos.getY(), pos.getZ(),
+                this.defId, Block.getId(state), this.blockHash,
+                pl != null ? Mc264Adapter.liveEntityId(pl.getId()) : 0L,
+                ih, ic, im
+            );
+            if (rep.cancelled()) {
+                return null;
+            }
         }
         return state;
     }
@@ -1238,6 +1405,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             if (runtime.setEmittedComparator(dim, pos.getX(), pos.getY(), pos.getZ(), 0) != 0) {
                 level.updateNeighbourForOutputSignal(pos, this);
             }
+            runtime.setPosMiningOverride(dim, pos.getX(), pos.getY(), pos.getZ(), null);
             Mc264Adapter.onMarrowBlockRemoved(level, pos);
             runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
             runtime.onBlockEvent(
@@ -1287,6 +1455,118 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 ItemStack.EMPTY
             );
         }
+    }
+
+    boolean checkBonemealTarget(LevelReader level, BlockPos pos, BlockState state, BonemealSource src) {
+        if (!extras.hasFlag(McntDefs.MBLX_BONEMEALABLE)) return false;
+        if (runtime != null && level instanceof ServerLevel sl) {
+            HostCallCodec.BlockEventReply rep = runtime.invokeBlockEvent(
+                HostCallCodec.BEV_BONEMEAL_CHECK, 255, 0, src != null ? src.ordinal() : 0, 0,
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                pos.getX(), pos.getY(), pos.getZ(),
+                this.defId, Block.getId(state), this.blockHash, 0L, 0L, 0, 0
+            );
+            return !rep.cancelled();
+        }
+        return true;
+    }
+
+    void applyBonemealEvent(ServerLevel level, BlockPos pos, BlockState state, BonemealSource src) {
+        if (runtime == null || !extras.hasFlag(McntDefs.MBLX_BONEMEALABLE)) return;
+        runtime.invokeBlockEvent(
+            HostCallCodec.BEV_BONEMEAL_APPLY, 255, 0, src != null ? src.ordinal() : 0, 0,
+            Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+            pos.getX(), pos.getY(), pos.getZ(),
+            this.defId, Block.getId(state), this.blockHash, 0L, 0L, 0, 0
+        );
+    }
+
+    @Override
+    protected void randomTick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+        if (runtime == null || !extras.hasFlag(McntDefs.MBLX_RANDOM_TICKS)) return;
+        runtime.invokeBlockEvent(
+            HostCallCodec.BEV_RANDOM_TICK, 255, 0, 0, 0,
+            Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
+            pos.getX(), pos.getY(), pos.getZ(),
+            this.defId, Block.getId(state), this.blockHash, 0L, 0L, 0, 0
+        );
+    }
+
+    @Override
+    public void stepOn(Level level, BlockPos pos, BlockState state, Entity entity) {
+        super.stepOn(level, pos, state, entity);
+        if (runtime != null && entity != null && extras.hasFlag(McntDefs.MBLX_STEP_ON_EVENT)
+            && level instanceof ServerLevel sl) {
+            runtime.invokeBlockEvent(
+                HostCallCodec.BEV_STEP_ON, 255, 0, 0, Mc264CraftBlockOps.entityFlags(entity),
+                Mc264Adapter.dimensionId(sl), pos.getX(), pos.getY(), pos.getZ(),
+                pos.getX(), pos.getY(), pos.getZ(),
+                this.defId, Block.getId(state), this.blockHash,
+                Mc264Adapter.liveEntityId(entity.getId()), 0L, 0, 0
+            );
+        }
+    }
+
+    @Override
+    public void fallOn(Level level, BlockState state, BlockPos pos, Entity entity, double fallDistance) {
+        McntDefs.BlockExtras ex = this.extras;
+        if (ex.fallDamageMult() != 1.0f && entity != null) {
+            if (ex.hasFlag(McntDefs.MBLX_BOUNCE_SUPPRESS_FALL) && entity.isSuppressingBounce()) {
+                super.fallOn(level, state, pos, entity, fallDistance);
+                return;
+            }
+            entity.causeFallDamage(fallDistance, ex.fallDamageMult(), entity.damageSources().fall());
+            return;
+        }
+        super.fallOn(level, state, pos, entity, fallDistance);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected boolean canSurvive(BlockState state, LevelReader level, BlockPos pos) {
+        int rule = this.extras.supportRule();
+        if (rule == McntDefs.SUPPORT_NONE) return super.canSurvive(state, level, pos);
+        return switch (rule) {
+            case McntDefs.SUPPORT_SOLID_BELOW -> level.getBlockState(pos.below()).isSolid();
+            case McntDefs.SUPPORT_STURDY_BELOW -> level.getBlockState(pos.below()).isFaceSturdy(level, pos.below(), Direction.UP);
+            case McntDefs.SUPPORT_TAG_BELOW -> {
+                TagKey<Block> tk = this.supportTagKey;
+                yield tk != null && level.getBlockState(pos.below()).is(tk, s -> true);
+            }
+            case McntDefs.SUPPORT_BLOCK_ABOVE -> !level.getBlockState(pos.above()).isAir();
+            case McntDefs.SUPPORT_TAG_ABOVE -> {
+                TagKey<Block> tk = this.supportTagKey;
+                yield tk != null && level.getBlockState(pos.above()).is(tk, s -> true);
+            }
+            default -> true;
+        };
+    }
+
+    @Override
+    protected BlockState updateShape(
+        BlockState state, LevelReader level, ScheduledTickAccess ticks, BlockPos pos,
+        Direction direction, BlockPos neighborPos, BlockState neighborState, RandomSource random
+    ) {
+        if (this.extras.supportRule() != McntDefs.SUPPORT_NONE && !state.canSurvive(level, pos)) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        return super.updateShape(state, level, ticks, pos, direction, neighborPos, neighborState, random);
+    }
+
+    @Override
+    protected ItemStack getCloneItemStack(LevelReader level, BlockPos pos, BlockState state, boolean includeData) {
+        long ch = this.extras.cloneItemHash();
+        if (ch != 0L) {
+            ItemStack cloned = Mc264CraftBlockOps.resolveCloneItem(ch);
+            if (cloned != null) return cloned;
+        }
+        return super.getCloneItemStack(level, pos, state, includeData);
+    }
+
+    @Override
+    protected float getDestroyProgress(BlockState state, Player player, BlockGetter level, BlockPos pos) {
+        float base = super.getDestroyProgress(state, player, level, pos);
+        return Mc264CraftBlockOps.computeDestroyProgress(runtime, this.blockHash, state, player, level, pos, base);
     }
 
     @Override

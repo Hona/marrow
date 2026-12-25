@@ -76,6 +76,7 @@ priv struct BlockBaseStaged {
     pub block_seq: u64
     pub kind: u8
     pub flags: u8
+    pub param: u8
     pub of_sid: u32
 }
 
@@ -84,6 +85,7 @@ priv struct MblbBuildEntry {
     pub block_idx: u32
     pub kind: u8
     pub flags: u8
+    pub param: u8
     pub of_off: u32
     pub of_len: u32
 }
@@ -210,6 +212,7 @@ pub struct ContentPackBuilder {
     priv item_tooltip_pool: Vec<ItemTooltipStagedLine>
     priv game_rules: Vec<GameRuleEntry>
     priv entity_bases: Vec<EntityBaseStaged>
+    priv block_extras: Vec<BlockExtrasStaged>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -242,6 +245,7 @@ pub struct ContentPackView {
     priv item_tooltips: MttpSpan
     priv game_rules: TableSpan
     priv entity_bases: TableSpan
+    priv block_extras: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +464,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         item_tooltip_pool: Vec.new<ItemTooltipStagedLine>()
         game_rules: Vec.new<GameRuleEntry>()
         entity_bases: Vec.new<EntityBaseStaged>()
+        block_extras: Vec.new<BlockExtrasStaged>()
     }
 }
 
@@ -653,7 +658,7 @@ pub fn ContentPackBuilder.set_block_state_props(
     false
 }
 
-priv fn stage_block_base(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, of_id: str) {
+priv fn stage_block_base_param(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, param: u8, of_id: str) {
     let of_sid: u32 = if of_id.len() > 0u64 {
         intern_string(mut b.pool_strs, mut b.pool_map, of_id)
     } else {
@@ -663,8 +668,13 @@ priv fn stage_block_base(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u
         block_seq: seq
         kind: kind
         flags: flags
+        param: param
         of_sid: of_sid
     })
+}
+
+priv fn stage_block_base(mut b: ContentPackBuilder, seq: u64, kind: u8, flags: u8, of_id: str) {
+    stage_block_base_param(mut b, seq, kind, flags, 0u8, of_id)
 }
 
 /// Adds a `BlockDef` paired with a vanilla `BlockBase` (with default `minecraft:*` tags enabled).
@@ -693,9 +703,10 @@ pub fn ContentPackBuilder.add_block_with_base_flags(
     let seq: u64 = b.blocks.len()
     ContentPackBuilder.add_block(mut b, ns, path, def)
     let kind: u8 = BlockBase.kind(base)
+    let param: u8 = BlockBase.param(base)
     let of_id: str = BlockBase.of_id(base)
-    if kind != BLOCK_BASE_NONE || base_flags != 0u8 || of_id.len() > 0u64 {
-        stage_block_base(mut b, seq, kind, base_flags, of_id)
+    if kind != BLOCK_BASE_NONE || base_flags != 0u8 || param != 0u8 || of_id.len() > 0u64 {
+        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id)
     }
 }
 
@@ -772,8 +783,13 @@ pub fn ContentPackBuilder.set_block_base_flags(
     base_flags: u8
 ) -> bool {
     let kind: u8 = BlockBase.kind(base)
+    let param: u8 = BlockBase.param(base)
     let of_id: str = BlockBase.of_id(base)
-    ContentPackBuilder.set_block_base_raw(mut b, ns, path, kind, base_flags, of_id)
+    if find_latest_block_seq(b, ns, path) is .Some(seq) {
+        stage_block_base_param(mut b, seq, kind, base_flags, param, of_id)
+        return true
+    }
+    false
 }
 
 /// Sets a raw numeric `MBLB` block-base `(kind, base_flags, of_id)` on the most recently added
@@ -2413,11 +2429,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             if slot > 0u64 {
                 let st: BlockBaseStaged = b.block_bases[slot - 1u64]
                 if st.kind == BLOCK_BASE_NONE {
-                    if st.flags != 0u8 || st.of_sid != EMPTY_STR_ID {
+                    if st.flags != 0u8 || st.param != 0u8 || st.of_sid != EMPTY_STR_ID {
                         return .Err(.InvalidBlockBase)
                     }
                 } else {
-                    if st.kind > BLOCK_BASE_MAX || (st.flags & (0xFFu8 ^ BLOCK_BASE_FLAGS_MASK)) != 0u8 {
+                    if st.kind > BLOCK_BASE_MAX || (st.flags & (0xFFu8 ^ BLOCK_BASE_FLAGS_MASK)) != 0u8 || !block_base_param_valid(st.kind, st.param, 0u8) {
                         return .Err(.InvalidBlockBase)
                     }
                     if b.blocks[bi].def.state_bits != 0u16 || has_prop_link[sq] {
@@ -2428,7 +2444,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                     } else {
                         StrSpan { off: 0u32, len: 0u32 }
                     }
-                    if st.kind == BLOCK_BASE_STAIRS {
+                    if block_base_uses_of(st.kind) {
                         if of_sp.len == 0u32 {
                             return .Err(.InvalidBlockBase)
                         }
@@ -2436,10 +2452,12 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                         if !is_valid_block_id(of_s) {
                             return .Err(.InvalidBlockBase)
                         }
-                        let self_off: u64 = b.blocks[bi].def.name_off.to_u64()
-                        let self_len: u64 = b.blocks[bi].def.name_len.to_u64()
-                        if std.bytes.eq(of_s, pool_view[self_off..self_off + self_len]) {
-                            return .Err(.InvalidBlockBase)
+                        if block_base_refs_block(st.kind) {
+                            let self_off: u64 = b.blocks[bi].def.name_off.to_u64()
+                            let self_len: u64 = b.blocks[bi].def.name_len.to_u64()
+                            if std.bytes.eq(of_s, pool_view[self_off..self_off + self_len]) {
+                                return .Err(.InvalidBlockBase)
+                            }
                         }
                     } else if st.of_sid != EMPTY_STR_ID {
                         return .Err(.InvalidBlockBase)
@@ -2449,6 +2467,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                         block_idx: bi.to_u32()
                         kind: st.kind
                         flags: st.flags
+                        param: st.param
                         of_off: of_sp.off
                         of_len: of_sp.len
                     })
@@ -2460,7 +2479,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         let ei: u64 = 0u64
         while ei < mblb_entries.len() {
             let me: MblbBuildEntry = mblb_entries[ei]
-            if me.kind == BLOCK_BASE_STAIRS {
+            if block_base_refs_block(me.kind) {
                 let of_s: [u8] = pool_view[me.of_off.to_u64()..me.of_off.to_u64() + me.of_len.to_u64()]
                 if !is_minecraft_ns_id(of_s) {
                     let target_h: u64 = std.hash.xxh64(of_s, 0u64)
@@ -2480,7 +2499,14 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                         let no: u64 = b.blocks[k].def.name_off.to_u64()
                         let nl: u64 = b.blocks[k].def.name_len.to_u64()
                         if std.bytes.eq(of_s, pool_view[no..no + nl]) {
-                            if kind_by_idx[k] == BLOCK_BASE_STAIRS {
+                            let tk: u8 = kind_by_idx[k]
+                            if me.kind == BLOCK_BASE_STAIRS && tk == BLOCK_BASE_STAIRS {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            if me.kind == BLOCK_BASE_WALL_SIGN && tk != BLOCK_BASE_STANDING_SIGN {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            if me.kind == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN {
                                 return .Err(.InvalidBlockBase)
                             }
                             found = true
@@ -2511,7 +2537,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                 out.push_u32_le(me.block_idx)
                 out.push_byte(me.kind)
                 out.push_byte(me.flags)
-                out.push_u16_le(0u16)
+                out.push_byte(me.param)
+                out.push_byte(0u8)
                 out.push_u32_le(me.of_off)
                 out.push_u32_le(me.of_len)
                 ei += 1u64
@@ -2817,6 +2844,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }
+    // 3m. Append optional trailing MBLX sparse block-extras table (TBL_DAMAGE_TYPE dir +12).
+    let mblx_off: u32 = match append_mblx_table(b, spans, pool_buf.view_of(), mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2833,6 +2865,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if mttp_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ITEM_TOOLTIPS }
     if mgrl_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_GAME_RULES }
     if menb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_BASES }
+    if mblx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_EXTRAS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2856,6 +2889,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mset_off
         } else if i == TBL_EFFECT {
             mttp_off
+        } else if i == TBL_DAMAGE_TYPE {
+            mblx_off
         } else if i == TBL_ADVANCEMENT {
             mcst_off
         } else if i == TBL_ENCHANTMENT {
@@ -3083,6 +3118,10 @@ priv struct TrailingSpans {
     pub mgrl: TableSpan
     pub has_menb: bool
     pub menb: TableSpan
+    pub has_mblx: bool
+    pub mblx_off: u64
+    pub mblx_end: u64
+    pub mblx: TableSpan
 }
 
 @derive(Copy, Eq)
@@ -3483,6 +3522,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_mttp: bool = (layout.flags & CONTENT_FLAG_ITEM_TOOLTIPS) != 0u32
     let has_mgrl: bool = (layout.flags & CONTENT_FLAG_GAME_RULES) != 0u32
     let has_menb: bool = (layout.flags & CONTENT_FLAG_ENTITY_BASES) != 0u32
+    let has_mblx: bool = (layout.flags & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3727,12 +3767,16 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let menb_off: u64 = 0u64
+    let menb_end: u64 = 0u64
     let menb: TableSpan = empty_span()
     if has_menb {
         let (eb_off, eb_end, eb_span): (u64, u64, TableSpan) = match validate_menb_header(raw, layout) {
             .Err { error } => return .Err(error),
             .Ok { value } => value,
         }
+        menb_off = eb_off
+        menb_end = eb_end
         menb = eb_span
         if (has_mshp && ranges_overlap(mshp_off, mshp_end, eb_off, eb_end))
             || (msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, eb_off, eb_end))
@@ -3745,6 +3789,34 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             || (mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, eb_off, eb_end))
             || (mttp.present && ranges_overlap(mttp.off, mttp.off + mttp.len, eb_off, eb_end))
             || (has_mgrl && ranges_overlap(mgrl_off, mgrl_end, eb_off, eb_end))
+        {
+            return .Err(.TableOutOfBounds)
+        }
+    }
+    let mblx_off: u64 = 0u64
+    let mblx_end: u64 = 0u64
+    let mblx: TableSpan = empty_span()
+    if has_mblx {
+        match validate_mblx_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mblx_off = value.0
+                mblx_end = value.1
+                mblx = value.2
+            },
+        }
+        if (has_mshp && ranges_overlap(mshp_off, mshp_end, mblx_off, mblx_end))
+            || (msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mblx_off, mblx_end))
+            || (mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mblx_off, mblx_end))
+            || (has_mblb && ranges_overlap(mblb_off, mblb_end, mblx_off, mblx_end))
+            || (mset.present && ranges_overlap(mset.off, mset.off + mset.len, mblx_off, mblx_end))
+            || (has_mitm && ranges_overlap(mitm_off, mitm_end, mblx_off, mblx_end))
+            || (has_mcst && ranges_overlap(mcst_off, mcst_end, mblx_off, mblx_end))
+            || (mitx.present && ranges_overlap(mitx.off, mitx.off + mitx.len, mblx_off, mblx_end))
+            || (mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, mblx_off, mblx_end))
+            || (mttp.present && ranges_overlap(mttp.off, mttp.off + mttp.len, mblx_off, mblx_end))
+            || (has_mgrl && ranges_overlap(mgrl_off, mgrl_end, mblx_off, mblx_end))
+            || (has_menb && ranges_overlap(menb_off, menb_end, mblx_off, mblx_end))
         {
             return .Err(.TableOutOfBounds)
         }
@@ -3778,6 +3850,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mgrl: mgrl
         has_menb: has_menb
         menb: menb
+        has_mblx: has_mblx
+        mblx_off: mblx_off
+        mblx_end: mblx_end
+        mblx: mblx
     })
 }
 
@@ -3961,6 +4037,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
             .Ok { value } => { let _ = value },
         }
     }
+    if tr.has_mblx {
+        match validate_mblx_body(raw, layout, tr.mblx) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
     .Ok(())
 }
 
@@ -4083,13 +4165,14 @@ priv fn validate_mblb_body(
         }
         let kind: u8 = raw[rec + 4u64]
         let flags: u8 = raw[rec + 5u64]
-        let reserved: u16 = wire.get_u16_le(raw, rec + 6u64)
+        let param: u8 = raw[rec + 6u64]
+        let rsv_hi: u8 = raw[rec + 7u64]
         let of_off: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
         let of_len: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
         if kind < BLOCK_BASE_STAIRS
             || kind > BLOCK_BASE_MAX
             || (flags & (0xFFu8 ^ BLOCK_BASE_FLAGS_MASK)) != 0u8
-            || reserved != 0u16
+            || !block_base_param_valid(kind, param, rsv_hi)
         {
             return .Err(.InvalidBlockBase)
         }
@@ -4105,7 +4188,7 @@ priv fn validate_mblb_body(
                 }
             }
         }
-        if kind == BLOCK_BASE_STAIRS {
+        if block_base_uses_of(kind) {
             if of_len == 0u64 {
                 return .Err(.InvalidBlockBase)
             }
@@ -4123,7 +4206,7 @@ priv fn validate_mblb_body(
             }
             let no: u64 = wire.get_u32_le(raw, blk_at + 8u64).to_u64()
             let nl: u64 = wire.get_u32_le(raw, blk_at + 12u64).to_u64()
-            if std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
+            if block_base_refs_block(kind) && std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
                 return .Err(.InvalidBlockBase)
             }
         } else if of_off != 0u64 || of_len != 0u64 {
@@ -4137,7 +4220,8 @@ priv fn validate_mblb_body(
     i = 0u64
     while i < span.count {
         let rec: u64 = span.off + i * span.stride
-        if raw[rec + 4u64] == BLOCK_BASE_STAIRS {
+        let mk: u8 = raw[rec + 4u64]
+        if block_base_refs_block(mk) {
             let of_off: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
             let of_len: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
             let of_s: [u8] = raw[po + of_off..po + of_off + of_len]
@@ -4158,10 +4242,18 @@ priv fn validate_mblb_body(
                         let no: u64 = wire.get_u32_le(raw, kat + 8u64).to_u64()
                         let nl: u64 = wire.get_u32_le(raw, kat + 12u64).to_u64()
                         if std.bytes.eq(of_s, raw[po + no..po + no + nl]) {
-                            if lookup_mblb_entry(raw, span, k.to_u32()) is .Some(te) {
-                                if te.kind == BLOCK_BASE_STAIRS {
-                                    return .Err(.InvalidBlockBase)
-                                }
+                            let tk: u8 = match lookup_mblb_entry(raw, span, k.to_u32()) {
+                                .Some(te) => te.kind,
+                                .None => BLOCK_BASE_NONE,
+                            }
+                            if mk == BLOCK_BASE_STAIRS && tk == BLOCK_BASE_STAIRS {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            if mk == BLOCK_BASE_WALL_SIGN && tk != BLOCK_BASE_STANDING_SIGN {
+                                return .Err(.InvalidBlockBase)
+                            }
+                            if mk == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN {
+                                return .Err(.InvalidBlockBase)
                             }
                             found = true
                             break
@@ -4360,6 +4452,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         item_tooltips: trailing.mttp
         game_rules: trailing.mgrl
         entity_bases: trailing.menb
+        block_extras: trailing.mblx
     }
 }
 
@@ -5013,6 +5106,7 @@ priv fn lookup_mblb_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<
             return .Some(BlockBaseEntry {
                 kind: raw[rec + 4u64]
                 flags: raw[rec + 5u64]
+                param: raw[rec + 6u64]
                 of_off: wire.get_u32_le(raw, rec + 8u64)
                 of_len: wire.get_u32_le(raw, rec + 12u64)
             })

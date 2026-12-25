@@ -1313,6 +1313,24 @@ priv fn push_bmod_ext_hook_fns(
         b.push_str("        return 0i64\n")
         b.push_str("    }\n")
     }
+    if (union_ext_hooks & EXT_HOOK_CRAFT_EVAL) != 0u64 {
+        b.push_str("    if ext_id == 6u64 {\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 5u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
+    if (union_ext_hooks & EXT_HOOK_BLOCK_EVENT) != 0u64 {
+        b.push_str("    if ext_id == 7u64 {\n")
+        b.push_str("        let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+        b.push_str("        provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+        push_bmod_ext_hook_slots(mut b, mods, slots, slot_ns, 6u32)
+        b.push_str("        }\n")
+        b.push_str("        return 0i64\n")
+        b.push_str("    }\n")
+    }
     b.push_str("    0i64\n")
     b.push_str("}\n\n")
 }

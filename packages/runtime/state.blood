@@ -1125,6 +1125,8 @@ pub struct HostBridge {
     pub in_loot_modify: bool
     /// Runtime `.PortIo` mailbox, cached dispatch targets, and re-entrancy guard.
     pub port_io: PortIoRuntimeState
+    /// Runtime `.CraftEval` and `.BlockEvent` mailboxes and active dispatch state.
+    pub craft_block: CraftBlockRuntimeState
     /// `true` when a Minecraft vanilla GUI screen or active Marrow mod screen is open.
     pub screen_open: bool
     /// `true` when a Marrow-owned mod screen is open, including `screen_id == 0`.
@@ -2098,6 +2100,7 @@ pub fn HostBridge.new() -> HostBridge {
         loot_mailbox_addr: 0u64,
         in_loot_modify: false,
         port_io: PortIoRuntimeState.new(),
+        craft_block: CraftBlockRuntimeState.new(),
         screen_open: false,
         marrow_screen_open: false,
         marrow_screen_host_acked: false,

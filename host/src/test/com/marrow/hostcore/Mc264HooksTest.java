@@ -6662,14 +6662,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 61, "expected 61 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 123,
-            "expected 123 base client target classes when agent=false, got "
+        check(serverTargets.size() == 65, "expected 65 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 127,
+            "expected 127 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 124,
-            "expected 124 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 128,
+            "expected 128 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 125, "expected 125 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 129, "expected 129 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7521,6 +7521,25 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z")
                                 .contains(Mc264Hooks.ENTITY_MOVES + ".onOrePlace"),
                             "patched 26.4.1 OreFeature.place calls EntityMoves");
+                    } else if (Mc264Hooks.CLS_DISPENSER_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "dispenseFrom",
+                                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V")
+                                .contains(Mc264Hooks.CRAFT_BLOCK_OPS + ".onDispenseBehavior"),
+                            "patched 26.4.1 DispenserBlock.dispenseFrom redirects to onDispenseBehavior");
+                    } else if (Mc264Hooks.CLS_BLOCK_ENTITY_TYPE.equals(internal)) {
+                        check(methodInvokes(patched, "isValid", "(Lnet/minecraft/world/level/block/state/BlockState;)Z")
+                                .contains(Mc264Hooks.CRAFT_BLOCK_OPS + ".filterBlockEntityValid"),
+                            "patched 26.4.1 BlockEntityType.isValid calls filterBlockEntityValid");
+                    } else if (Mc264Hooks.CLS_FIRE_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "getIgniteOdds", "(Lnet/minecraft/world/level/block/state/BlockState;)I")
+                                .contains(Mc264Hooks.CRAFT_BLOCK_OPS + ".filterFireIgniteOdds")
+                            && methodInvokes(patched, "getBurnOdds", "(Lnet/minecraft/world/level/block/state/BlockState;)I")
+                                .contains(Mc264Hooks.CRAFT_BLOCK_OPS + ".filterFireBurnOdds"),
+                            "patched 26.4.1 FireBlock filters ignite and burn odds");
+                    } else if (Mc264Hooks.CLS_CAMPFIRE_BLOCK.equals(internal)) {
+                        check(methodInvokes(patched, "isSmokeSource", "(Lnet/minecraft/world/level/block/state/BlockState;)Z")
+                                .contains(Mc264Hooks.CRAFT_BLOCK_OPS + ".filterCampfireSmokeSource"),
+                            "patched 26.4.1 CampfireBlock.isSmokeSource calls filterCampfireSmokeSource");
                     } else if (Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL.equals(internal)) {
                         check(methodInvokes(patched, "getTemplates", "()Ljava/util/List;")
                                 .contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".filterRawTemplates"),
