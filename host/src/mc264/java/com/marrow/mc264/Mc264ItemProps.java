@@ -119,7 +119,7 @@ public final class Mc264ItemProps {
                 || ex.hasFlag(ItemExtras.FLAG_DOUBLE_HIGH);
             net.minecraft.world.item.BlockItem bi = doubleHigh
                 ? new net.minecraft.world.item.DoubleHighBlockItem(paired, props)
-                : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride);
+                : new MarrowBlockItem(it.defId, it.flags, paired, props, runtime, canNest, contTicks, animOverride, it.display.bar);
             net.minecraft.world.item.BlockItem reg = net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, bi);
             // Do not overwrite an existing primary Block -> Item mapping when a secondary item aliases a block.
             if (ex.blockId.isEmpty() || !Item.BY_BLOCK.containsKey(paired)) {
@@ -127,7 +127,7 @@ public final class Mc264ItemProps {
             }
             return reg;
         }
-        MarrowItem item = new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride);
+        MarrowItem item = new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar);
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }
 

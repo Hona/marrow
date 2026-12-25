@@ -89,6 +89,8 @@ pub const BLK_FACE_CLICKED: u32 = 1u32 << 7u32
 pub const BLK_NO_COLLISION: u32 = 1u32 << 8u32
 /// Block flag: 2-block-tall block; rejects placement at build ceiling or when the block above cannot be replaced.
 pub const BLK_DOUBLE_TALL: u32 = 1u32 << 9u32
+/// `BlockDef.flags`: invisible, replaceable, non-selectable, non-colliding, silent air-like block (for example invisible light blocks). Follows vanilla `Blocks.LIGHT` rather than `Properties.air()` so `LevelChunk.setBlockState` never drops placement into all-air sections.
+pub const BLK_AIR: u32 = 1u32 << 10u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16
@@ -204,6 +206,8 @@ pub const ITEM_CONSUME_USE_CLIENT: u32 = 1u32 << 4u32
 pub const ITEM_USE_ON_HOOK: u32 = 1u32 << 5u32
 /// `ItemDef.flags`: item cannot be placed inside vanilla container items (shulker boxes, bundles).
 pub const ITEM_NO_CONTAINER_NEST: u32 = 1u32 << 6u32
+/// `ItemDef.flags`: disallow using this item in either input slot of a vanilla anvil (clears result and cost in `AnvilMenu.createResult`).
+pub const ITEM_NO_ANVIL: u32 = 1u32 << 7u32
 
 // ---------------------------------------------------------------------------
 // Chemical, entity, effect, damage, dimension, keybind, advancement constants

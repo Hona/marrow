@@ -70,33 +70,72 @@ priv fn rt_world_time_to_day01(ticks: i64) -> f32 {
     rem.to_f32() / 24000.0f32
 }
 
+priv const RT_MAX_I32_XP_LEVEL: i64 = 21863i64
+
 priv fn rt_xp_for_next_level(level: i64) -> i64 {
-    if level >= 31i64 {
-        9i64 * level - 158i64
-    } else if level >= 16i64 {
-        5i64 * level - 38i64
+    let l: i64 = if level < 0i64 { 0i64 } else { level }
+    if l >= 31i64 {
+        9i64 * l - 158i64
+    } else if l >= 16i64 {
+        5i64 * l - 38i64
     } else {
-        2i64 * level + 7i64
+        2i64 * l + 7i64
     }
+}
+
+priv fn rt_xp_for_level(level: i64) -> i64 {
+    if level <= 0i64 {
+        0i64
+    } else if level <= 16i64 {
+        level * level + 6i64 * level
+    } else if level <= 31i64 {
+        (5i64 * level * level - 81i64 * level + 720i64) / 2i64
+    } else if level > 1_000_000_000i64 {
+        std.i64.MAX / 4i64
+    } else {
+        (9i64 * level * level - 325i64 * level + 4440i64) / 2i64
+    }
+}
+
+priv fn rt_xp_from_level_progress(level: i32, progress: f32) -> i64 {
+    let l: i64 = if level <= 0i32 { 0i64 } else { level.to_i64() }
+    let base: i64 = rt_xp_for_level(l)
+    if l > 1_000_000_000i64 {
+        return base
+    }
+    let p: f64 = if std.f32.is_finite(progress) {
+        let cp: f32 = math.clamp_f32(progress, 0.0f32, 1.0f32)
+        cp.to_f64()
+    } else {
+        0.0f64
+    }
+    let need: i64 = rt_xp_for_next_level(l)
+    let rem: i64 = std.f64.floor(p * need.to_f64() + 0.5f64).to_i64()
+    base + (if rem < 0i64 { 0i64 } else if rem > need { need } else { rem })
 }
 
 priv fn rt_recompute_xp(total_points: i32) -> (i32, f32, i32) {
     let clamped: i64 = if total_points < 0i32 { 0i64 } else { total_points.to_i64() }
-    let lvl: i64 = 0i64
-    let rem: i64 = clamped
-    loop {
-        let need: i64 = rt_xp_for_next_level(lvl)
-        if need <= 0i64 || rem < need || lvl >= RT_I32_MAX_I64 {
-            let prog: f32 = if need > 0i64 {
-                math.clamp_f32(rem.to_f32() / need.to_f32(), 0.0f32, 1.0f32)
-            } else {
-                0.0f32
-            }
-            return (lvl.to_i32(), prog, clamped.to_i32())
+    let lo: i64 = 0i64
+    let hi: i64 = RT_MAX_I32_XP_LEVEL
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo + 1i64) / 2i64
+        if rt_xp_for_level(mid) <= clamped {
+            lo = mid
+        } else {
+            hi = mid - 1i64
         }
-        rem -= need
-        lvl += 1i64
     }
+    let rem: i64 = clamped - rt_xp_for_level(lo)
+    let need: i64 = rt_xp_for_next_level(lo)
+    let prog: f32 = if need > 0i64 {
+        let fn_: f32 = need.to_f32()
+        let max_p: f32 = (fn_ - 1.0f32) / fn_
+        math.clamp_f32(rem.to_f32() / fn_, 0.0f32, max_p)
+    } else {
+        0.0f32
+    }
+    (lo.to_i32(), prog, clamped.to_i32())
 }
 
 priv fn rt_find_dim_idx(st: marrow.SimState, dim: i32) -> Option<u64> {
@@ -3600,8 +3639,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             let .Some(p) = world_mirror.get_player(b_sl27[0u64].world_mirror.players, eid) else {
                 return -1i32
             }
+            // Derive current XP from (xp_level, xp_progress): vanilla enchanting and negative
+            // giveExperienceLevels do not decrement Player.totalExperience.
+            let cur: i64 = rt_xp_from_level_progress(p.xp_level, p.xp_progress)
             if delta_points == 0i32 {
-                return p.xp_total
+                return rt_clamp_i64_to_i32_pos(cur)
             }
             if rt_bridge_has_server_cmd_ring(b_sl27[0u64]) || rt_bridge_has_cmd_ring(b_sl27[0u64]) {
                 let target_pid: u32 = if player_id != 0u32 { player_id } else { (eid & 0xFFFF_FFFFu64).to_u32() }
@@ -3615,7 +3657,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             } else {
                 return -1i32
             }
-            let sum: i64 = p.xp_total.to_i64() + delta_points.to_i64()
+            let sum: i64 = cur + delta_points.to_i64()
             let clamped: i32 = rt_clamp_i64_to_i32_pos(sum)
             let (lvl, prog, tot): (i32, f32, i32) = rt_recompute_xp(clamped)
             let _xp_ok: bool = world_mirror.set_player_xp(mut b_sl27[0u64].world_mirror.players, eid, lvl, prog, tot)
@@ -3624,7 +3666,11 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         let .Some(idx) = rt_find_player_idx(b_sl27[0u64].sim, player_id) else {
             return 0i32
         }
-        let sum: i64 = b_sl27[0u64].sim.players[idx].xp_total.to_i64() + delta_points.to_i64()
+        let cur_sim: i64 = rt_xp_from_level_progress(
+            b_sl27[0u64].sim.players[idx].xp_level,
+            b_sl27[0u64].sim.players[idx].xp_progress,
+        )
+        let sum: i64 = cur_sim + delta_points.to_i64()
         let clamped: i32 = rt_clamp_i64_to_i32_pos(sum)
         let (lvl, prog, tot): (i32, f32, i32) = rt_recompute_xp(clamped)
         b_sl27[0u64].sim.players[idx].xp_level = lvl

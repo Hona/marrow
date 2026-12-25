@@ -50,6 +50,7 @@ public final class Mc264Hooks {
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
     public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
     public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
+    public static final String ITEM_DISPLAY = "com/marrow/mc264/Mc264ItemDisplay";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -142,6 +143,7 @@ public final class Mc264Hooks {
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
+    public static final String CLS_ANVIL_MENU = "net/minecraft/world/inventory/AnvilMenu";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
@@ -1404,6 +1406,7 @@ public final class Mc264Hooks {
         srv.add(CLS_STAT_TYPE);
         srv.add(CLS_CREATIVE_MODE_TABS);
         srv.add(CLS_FOOD_DATA);
+        srv.add(CLS_ANVIL_MENU);
         SERVER_TARGETS = Set.copyOf(srv);
 
         java.util.Set<String> cli = new java.util.LinkedHashSet<>(srv);
@@ -1561,6 +1564,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_LIVING_ENTITY_RENDER_STATE.equals(internalName)) {
             return patchLivingEntityRenderStateAccess(classBytes, resolver);
+        }
+        if (CLS_ANVIL_MENU.equals(internalName)) {
+            return patchAnvilMenu(classBytes, resolver);
         }
         if (CLS_FOOD_DATA.equals(internalName)) {
             return ClassFileHooker.implementFieldAccessors(
@@ -1971,6 +1977,86 @@ public final class Mc264Hooks {
                     c -> c.aload(0).getfield(cdSelf, "destroyItemSlot", cdSlot).areturn());
             }
         });
+    }
+
+    /**
+     * Prepends an {@link ItemDef88#ITEM_NO_ANVIL} veto to {@code AnvilMenu.createResult()V} with
+     * zero reflection: when either input slot holds a flagged Marrow item, clears
+     * {@code resultSlots[0]}, {@code cost}, {@code repairItemCountCost}, and {@code onlyRenaming},
+     * calls {@code broadcastChanges()}, and returns immediately.
+     */
+    static byte[] patchAnvilMenu(byte[] classBytes, ClassHierarchyResolver resolver) {
+        java.lang.classfile.ClassModel model = parseAndRequireFields(
+            classBytes, resolver,
+            "repairItemCountCost", "I",
+            "cost", "Lnet/minecraft/world/inventory/DataSlot;",
+            "onlyRenaming", "Z"
+        );
+        requireMethod(model, "createResult", "()V");
+        for (java.lang.classfile.MethodModel mm : model.methods()) {
+            if ("createResult".equals(mm.methodName().stringValue())
+                && "()V".equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                        && ITEM_DISPLAY.equals(inv.owner().asInternalName())
+                        && "shouldVetoAnvil".equals(inv.name().stringValue())) {
+                        return null;
+                    }
+                }
+            }
+        }
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_ANVIL_MENU);
+        var cdContainer = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/Container");
+        var cdResult = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/inventory/ResultContainer");
+        var cdDataSlot = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/inventory/DataSlot");
+        var cdStack = java.lang.constant.ClassDesc.ofInternalName("net/minecraft/world/item/ItemStack");
+        var cdDisplay = java.lang.constant.ClassDesc.ofInternalName(ITEM_DISPLAY);
+        var mtdVeto = java.lang.constant.MethodTypeDesc.ofDescriptor("(Lnet/minecraft/world/Container;)Z");
+        var mtdSetItem = java.lang.constant.MethodTypeDesc.ofDescriptor("(ILnet/minecraft/world/item/ItemStack;)V");
+        var mtdSetInt = java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V");
+        var mtdVoid = java.lang.constant.MethodTypeDesc.ofDescriptor("()V");
+        return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "createResult".equals(mm.methodName().stringValue())
+                && "()V".equals(mm.methodType().stringValue()),
+            new java.lang.classfile.CodeTransform() {
+                @Override
+                public void atStart(java.lang.classfile.CodeBuilder cb) {
+                    java.lang.classfile.Label proceed = cb.newLabel();
+                    cb.aload(0)
+                        .getfield(cdSelf, "inputSlots", cdContainer)
+                        .invokestatic(cdDisplay, "shouldVetoAnvil", mtdVeto)
+                        .ifeq(proceed)
+                        .aload(0)
+                        .getfield(cdSelf, "resultSlots", cdResult)
+                        .iconst_0()
+                        .getstatic(cdStack, "EMPTY", cdStack)
+                        .invokevirtual(cdResult, "setItem", mtdSetItem)
+                        .aload(0)
+                        .getfield(cdSelf, "cost", cdDataSlot)
+                        .iconst_0()
+                        .invokevirtual(cdDataSlot, "set", mtdSetInt)
+                        .aload(0)
+                        .iconst_0()
+                        .putfield(cdSelf, "repairItemCountCost", java.lang.constant.ConstantDescs.CD_int)
+                        .aload(0)
+                        .iconst_0()
+                        .putfield(cdSelf, "onlyRenaming", java.lang.constant.ConstantDescs.CD_boolean)
+                        .aload(0)
+                        .invokevirtual(cdSelf, "broadcastChanges", mtdVoid)
+                        .return_()
+                        .labelBinding(proceed);
+                }
+
+                @Override
+                public void accept(java.lang.classfile.CodeBuilder cb, java.lang.classfile.CodeElement ce) {
+                    cb.with(ce);
+                }
+            }
+        ));
     }
 
     /** Implements {@link PlayerTabAccess} on {@code PlayerTabOverlay} with zero reflection. */

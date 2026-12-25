@@ -131,6 +131,16 @@ priv fn copy_record(
             let ex: ItemExtras = view.decode_item_extras(raw, ie)
             stage_item_extras(mut b, seq, ex)
         }
+        if view.item_bar(raw, idx) is .Some(ib) {
+            let bd: ItemBarDef = view.decode_item_bar(raw, ib)
+            stage_item_bar(mut b, seq, bd)
+        }
+        let tps: Vec<ItemTabPlacement> = view.item_tab_placements_for(raw, idx)
+        let tpi: u64 = 0u64
+        while tpi < tps.len() {
+            stage_item_tab_placement(mut b, seq, tps[tpi].tab_id, tps[tpi].after_item_id, tps[tpi].flags)
+            tpi += 1u64
+        }
     } else if table == TBL_FLUID {
         b.add_fluid(ns, path, decode_fluid(raw, at))
     } else if table == TBL_CHEMICAL {

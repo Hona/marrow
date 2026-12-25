@@ -1,0 +1,861 @@
+namespace content
+
+// Optional trailing `MITD` v1 item-display table for `MCNT` v1.
+//
+// Keeps `STRIDE_ITEM = 88` unchanged and emits zero bytes when no item declares
+// a custom fill bar, dynamic foil rule, or extra creative-tab placement.
+// Stored at the 8-byte-aligned offset written to `TBL_CREATIVE_TAB` directory
+// entry `+12` (`0x10C`) when `CONTENT_FLAG_ITEM_DISPLAY` (`1 << 9`) is set.
+//
+// Header (16 B, LE):
+//   0..4   magic      u32  "MITD" (0x4454494D)
+//   4..6   version    u16  1
+//   6..8   reserved   u16  0 (must be 0)
+//   8..12  bar_count  u32  sparse 48 B ItemBar records, strictly ascending by item_idx
+//   12..16 tab_count  u32  24 B ItemTabPlacement records, non-decreasing by item_idx (<= 65535)
+//
+// ItemBar record (48 B, LE):
+//   0..4   item_idx     u32
+//   4      vis_mode     u8   BAR_VIS_* (0..=4)
+//   5      color_mode   u8   BAR_COLOR_* (0..=2)
+//   6      flags        u8   BAR_FLAG_*
+//   7      reserved     u8   0 (must be 0)
+//   8..16  default_max  u64  fallback capacity when max_key is absent
+//   16..20 fixed_rgb    u32  0x00RRGGBB (upper byte must be 0)
+//   20..24 reserved2    u32  0 (must be 0)
+//   24..32 value_key    (off: u32, len: u32) custom_data / MCP1 key (optional if USE_DAMAGE_REMAINING)
+//   32..40 max_key      (off: u32, len: u32) optional custom_data / MCP1 capacity key
+//   40..48 color_key    (off: u32, len: u32) optional custom_data / MCP1 RGB key (for FROM_CUSTOM_DATA)
+//
+// ItemTabPlacement record (24 B, LE):
+//   0..4   item_idx      u32
+//   4..8   flags         u32  TAB_PLACE_*
+//   8..16  tab_id        (off: u32, len: u32) required "ns:path"
+//   16..24 after_item_id (off: u32, len: u32) optional "ns:path" ((0, 0) = append)
+
+/// `MITD` directory-entry extension offset (`TBL_CREATIVE_TAB` `+12`, byte `0x10C`).
+priv const MCNT_MITD_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_CREATIVE_TAB * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// `ItemBarDef.vis_mode`: keep vanilla durability-bar visibility (useful for foil-only rules).
+pub const BAR_VIS_NONE: u8 = 0u8
+/// `ItemBarDef.vis_mode`: always draw the 13 px fill bar, including at `0` and `max`.
+pub const BAR_VIS_ALWAYS: u8 = 1u8
+/// `ItemBarDef.vis_mode`: draw the fill bar when `value > 0`.
+pub const BAR_VIS_NON_EMPTY: u8 = 2u8
+/// `ItemBarDef.vis_mode`: draw the fill bar when `0 < value < max`.
+pub const BAR_VIS_PARTIAL: u8 = 3u8
+/// `ItemBarDef.vis_mode`: draw the fill bar when `max > 0` and `value < max`.
+pub const BAR_VIS_NOT_FULL: u8 = 4u8
+/// Highest valid `BAR_VIS_*` value.
+pub const BAR_VIS_MAX: u8 = 4u8
+
+/// `ItemBarDef.color_mode`: vanilla HSV durability ramp `hsvToRgb(clamp(v / max, 0, 1) / 3, 1, 1)`.
+pub const BAR_COLOR_HSV_DURABILITY: u8 = 0u8
+/// `ItemBarDef.color_mode`: constant 24-bit RGB `fixed_rgb`.
+pub const BAR_COLOR_FIXED_RGB: u8 = 1u8
+/// `ItemBarDef.color_mode`: read 24-bit RGB from `color_key` in `custom_data`, falling back to `fixed_rgb`.
+pub const BAR_COLOR_FROM_CUSTOM_DATA: u8 = 2u8
+/// Highest valid `BAR_COLOR_*` value.
+pub const BAR_COLOR_MAX: u8 = 2u8
+
+/// `ItemBarDef.flags` bit 0: `Item.isFoil` returns `true` when `value > 0` (overridden by `enchantment_glint_override`).
+pub const BAR_FLAG_FOIL_WHEN_POSITIVE: u8 = 1u8 << 0u8
+/// `ItemBarDef.flags` bit 1: compute `value = max(0, max - stack.getDamageValue())` instead of reading `value_key`.
+pub const BAR_FLAG_USE_DAMAGE_REMAINING: u8 = 1u8 << 1u8
+/// `ItemBarDef.flags` bit 2: round `13 * value / max` to nearest instead of flooring.
+pub const BAR_FLAG_ROUND_WIDTH: u8 = 1u8 << 2u8
+/// Bitmask of all defined `BAR_FLAG_*` bits.
+pub const BAR_FLAGS_MASK: u8 = 7u8
+
+/// `ItemTabPlacement.flags` bit 0: insert only into the tab's display list, not the search tab.
+pub const TAB_PLACE_PARENT_ONLY: u32 = 1u32 << 0u32
+/// `ItemTabPlacement.flags` bit 1: insert only into the search tab, not the parent tab's display list.
+pub const TAB_PLACE_SEARCH_ONLY: u32 = 1u32 << 1u32
+/// Bitmask of all defined `TAB_PLACE_*` bits.
+pub const TAB_PLACE_FLAGS_MASK: u32 = 3u32
+
+/// Declarative custom item fill-bar and dynamic enchantment-glint rule stored in `MITD` v1.
+pub struct ItemBarDef {
+    /// `custom_data` (or `MCP1`) numeric key for the current stored value; may be empty with `BAR_FLAG_USE_DAMAGE_REMAINING`.
+    pub value_key: str
+    /// Optional `custom_data` (or `MCP1`) numeric key overriding `default_max` per stack.
+    pub max_key: str
+    /// Optional `custom_data` (or `MCP1`) numeric RGB key used when `color_mode == BAR_COLOR_FROM_CUSTOM_DATA`.
+    pub color_key: str
+    /// Fallback capacity when `max_key` is empty or absent on the stack.
+    pub default_max: u64
+    /// Visibility policy (`BAR_VIS_*`).
+    pub vis_mode: u8
+    /// Color policy (`BAR_COLOR_*`).
+    pub color_mode: u8
+    /// 24-bit `0x00RRGGBB` color for `BAR_COLOR_FIXED_RGB` and fallback for `BAR_COLOR_FROM_CUSTOM_DATA`.
+    pub fixed_rgb: u32
+    /// Behavior bitmask (`BAR_FLAG_*`).
+    pub flags: u8
+}
+
+/// Returns an empty `ItemBarDef` (clears a previously staged bar when passed to `set_item_bar_def`).
+pub fn item_bar_empty() -> ItemBarDef {
+    ItemBarDef {
+        value_key: ""
+        max_key: ""
+        color_key: ""
+        default_max: 0u64
+        vis_mode: BAR_VIS_NONE
+        color_mode: BAR_COLOR_HSV_DURABILITY
+        fixed_rgb: 0u32
+        flags: 0u8
+    }
+}
+
+/// Returns `true` when `bar` carries no visibility rule, no flags, and no keys.
+pub fn item_bar_is_empty(bar: ItemBarDef) -> bool {
+    bar.vis_mode == BAR_VIS_NONE
+        && bar.flags == 0u8
+        && bar.color_mode == BAR_COLOR_HSV_DURABILITY
+        && bar.fixed_rgb == 0u32
+        && bar.default_max == 0u64
+        && bar.value_key.len() == 0u64
+        && bar.max_key.len() == 0u64
+        && bar.color_key.len() == 0u64
+}
+
+/// Zero-allocation decoded `MITD` v1 item-bar record with string-pool offsets.
+@derive(Copy, Eq)
+pub struct ItemBarEntry {
+    /// Sorted `TBL_ITEM` index.
+    pub item_idx: u32
+    /// Visibility policy (`BAR_VIS_*`).
+    pub vis_mode: u8
+    /// Color policy (`BAR_COLOR_*`).
+    pub color_mode: u8
+    /// Behavior bitmask (`BAR_FLAG_*`).
+    pub flags: u8
+    /// Fallback capacity when `max_key` is absent.
+    pub default_max: u64
+    /// 24-bit `0x00RRGGBB` color.
+    pub fixed_rgb: u32
+    /// String-pool offset of `value_key`.
+    pub value_key_off: u32
+    /// String-pool byte length of `value_key`.
+    pub value_key_len: u32
+    /// String-pool offset of `max_key`.
+    pub max_key_off: u32
+    /// String-pool byte length of `max_key`.
+    pub max_key_len: u32
+    /// String-pool offset of `color_key`.
+    pub color_key_off: u32
+    /// String-pool byte length of `color_key`.
+    pub color_key_len: u32
+}
+
+/// Owned creative-tab placement entry decoded from `MITD` v1.
+pub struct ItemTabPlacement {
+    /// Target creative tab identifier (`"ns:path"`).
+    pub tab_id: str
+    /// Optional anchor item identifier (`"ns:path"`); empty appends to the end of the tab.
+    pub after_item_id: str
+    /// Visibility flags (`TAB_PLACE_*`; `0` places in both parent and search tabs).
+    pub flags: u32
+}
+
+/// Zero-allocation decoded `MITD` v1 creative-tab placement record with string-pool offsets.
+@derive(Copy, Eq)
+pub struct ItemTabPlacementEntry {
+    /// Sorted `TBL_ITEM` index.
+    pub item_idx: u32
+    /// Visibility flags (`TAB_PLACE_*`).
+    pub flags: u32
+    /// String-pool offset of `tab_id`.
+    pub tab_off: u32
+    /// String-pool byte length of `tab_id`.
+    pub tab_len: u32
+    /// String-pool offset of `after_item_id`.
+    pub after_off: u32
+    /// String-pool byte length of `after_item_id`.
+    pub after_len: u32
+}
+
+@derive(Copy, Eq)
+priv struct MitdSpan {
+    pub present: bool
+    pub off: u64
+    pub len: u64
+    pub bar_count: u64
+    pub tab_count: u64
+}
+
+priv fn mitd_span_empty() -> MitdSpan {
+    MitdSpan { present: false, off: 0u64, len: 0u64, bar_count: 0u64, tab_count: 0u64 }
+}
+
+@derive(Copy)
+priv struct ItemBarStaged {
+    pub item_seq: u64
+    pub cleared: bool
+    pub vis_mode: u8
+    pub color_mode: u8
+    pub flags: u8
+    pub default_max: u64
+    pub fixed_rgb: u32
+    pub value_sid: u32
+    pub max_sid: u32
+    pub color_sid: u32
+}
+
+@derive(Copy)
+priv struct ItemTabStaged {
+    pub item_seq: u64
+    pub flags: u32
+    pub tab_sid: u32
+    pub after_sid: u32
+}
+
+@derive(Copy)
+priv struct MitdBarBuild {
+    pub item_idx: u32
+    pub staged_idx: u64
+}
+
+@derive(Copy)
+priv struct MitdTabBuild {
+    pub item_idx: u32
+    pub flags: u32
+    pub tab_sid: u32
+    pub after_sid: u32
+}
+
+priv fn stage_item_bar(mut b: ContentPackBuilder, seq: u64, bar: ItemBarDef) {
+    if item_bar_is_empty(bar) {
+        b.item_bars.push(ItemBarStaged {
+            item_seq: seq
+            cleared: true
+            vis_mode: BAR_VIS_NONE
+            color_mode: BAR_COLOR_HSV_DURABILITY
+            flags: 0u8
+            default_max: 0u64
+            fixed_rgb: 0u32
+            value_sid: EMPTY_STR_ID
+            max_sid: EMPTY_STR_ID
+            color_sid: EMPTY_STR_ID
+        })
+        return
+    }
+    let vsid: u32 = mitx_intern_opt(mut b, bar.value_key)
+    let msid: u32 = mitx_intern_opt(mut b, bar.max_key)
+    let csid: u32 = mitx_intern_opt(mut b, bar.color_key)
+    b.item_bars.push(ItemBarStaged {
+        item_seq: seq
+        cleared: false
+        vis_mode: bar.vis_mode
+        color_mode: bar.color_mode
+        flags: bar.flags
+        default_max: bar.default_max
+        fixed_rgb: bar.fixed_rgb
+        value_sid: vsid
+        max_sid: msid
+        color_sid: csid
+    })
+}
+
+priv fn stage_item_tab_placement(
+    mut b: ContentPackBuilder,
+    seq: u64,
+    tab_id: str,
+    after_item_id: str,
+    flags: u32,
+) {
+    let tsid: u32 = mitx_intern_opt(mut b, tab_id)
+    let asid: u32 = mitx_intern_opt(mut b, after_item_id)
+    b.item_tab_placements.push(ItemTabStaged {
+        item_seq: seq
+        flags: flags
+        tab_sid: tsid
+        after_sid: asid
+    })
+}
+
+/// Sets or clears the declarative `MITD` custom fill-bar and dynamic-foil rule on the most
+/// recently added `ItemDef` matching `ns:path`. Passing `item_bar_empty()` clears it.
+/// Returns `true` when a matching item was found.
+pub fn ContentPackBuilder.set_item_bar_def(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    bar: ItemBarDef,
+) -> bool {
+    if find_latest_item_seq(b, ns, path) is .Some(seq) {
+        stage_item_bar(mut b, seq, bar)
+        return true
+    }
+    false
+}
+
+/// Sets a declarative `MITD` custom fill-bar and dynamic-foil rule (with a `u32` `default_max`)
+/// on the most recently added `ItemDef` matching `ns:path`. Returns `true` when found.
+pub fn ContentPackBuilder.set_item_bar(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    value_key: str,
+    max_key: str,
+    default_max: u32,
+    vis_mode: u8,
+    color_mode: u8,
+    fixed_rgb: u32,
+    flags: u8,
+) -> bool {
+    b.set_item_bar_def(ns, path, ItemBarDef {
+        value_key: value_key.clone()
+        max_key: max_key.clone()
+        color_key: ""
+        default_max: default_max.to_u64()
+        vis_mode: vis_mode
+        color_mode: color_mode
+        fixed_rgb: fixed_rgb
+        flags: flags
+    })
+}
+
+/// Clears any staged `MITD` custom fill-bar rule on the most recently added `ItemDef` matching `ns:path`.
+pub fn ContentPackBuilder.clear_item_bar(mut b: ContentPackBuilder, ns: str, path: str) -> bool {
+    b.set_item_bar_def(ns, path, item_bar_empty())
+}
+
+/// Adds a creative-tab placement (in both parent and search tabs) for the most recently added
+/// `ItemDef` matching `ns:path`. Pass `""` for `after_item_id` to append at the end of the tab,
+/// or `"ns:path"` (for example `"minecraft:enchanting_table"`) to insert immediately after it.
+/// Returns `true` when a matching item was found.
+pub fn ContentPackBuilder.add_item_tab_placement(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tab_ns: str,
+    tab_path: str,
+    after_item_id: str,
+) -> bool {
+    b.add_item_tab_placement_with_flags(ns, path, tab_ns, tab_path, after_item_id, 0u32)
+}
+
+/// Adds a creative-tab placement with explicit `TAB_PLACE_*` visibility flags for the most
+/// recently added `ItemDef` matching `ns:path`. Returns `true` when a matching item was found.
+pub fn ContentPackBuilder.add_item_tab_placement_with_flags(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    tab_ns: str,
+    tab_path: str,
+    after_item_id: str,
+    flags: u32,
+) -> bool {
+    if find_latest_item_seq(b, ns, path) is .Some(seq) {
+        let tab_id: str = "${tab_ns}:${tab_path}"
+        stage_item_tab_placement(mut b, seq, tab_id, after_item_id, flags)
+        return true
+    }
+    false
+}
+
+priv fn mitd_is_valid_key(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mitd_validate_bar_scalars(
+    vis_mode: u8,
+    color_mode: u8,
+    flags: u8,
+    fixed_rgb: u32,
+    has_value_key: bool,
+) -> bool {
+    if vis_mode > BAR_VIS_MAX || color_mode > BAR_COLOR_MAX {
+        return false
+    }
+    if (flags & (~BAR_FLAGS_MASK)) != 0u8 {
+        return false
+    }
+    if (fixed_rgb & 0xFF00_0000u32) != 0u32 {
+        return false
+    }
+    let use_dmg: bool = (flags & BAR_FLAG_USE_DAMAGE_REMAINING) != 0u8
+    if !use_dmg && !has_value_key && (vis_mode != BAR_VIS_NONE || (flags & BAR_FLAG_FOIL_WHEN_POSITIVE) != 0u8) {
+        return false
+    }
+    true
+}
+
+priv fn mitd_validate_tab_flags(flags: u32) -> bool {
+    if (flags & (~TAB_PLACE_FLAGS_MASK)) != 0u32 {
+        return false
+    }
+    // Setting both PARENT_ONLY and SEARCH_ONLY would hide the placement from every list.
+    (flags & (TAB_PLACE_PARENT_ONLY | TAB_PLACE_SEARCH_ONLY)) != (TAB_PLACE_PARENT_ONLY | TAB_PLACE_SEARCH_ONLY)
+}
+
+priv fn append_mitd_table(
+    b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    pool_view: [u8],
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let item_len: u64 = b.items.len()
+    let bar_n: u64 = b.item_bars.len()
+    let tab_n: u64 = b.item_tab_placements.len()
+    if item_len == 0u64 || (bar_n == 0u64 && tab_n == 0u64) {
+        return .Ok(0u32)
+    }
+
+    let bars: Vec<MitdBarBuild> = Vec.new<MitdBarBuild>()
+    if bar_n > 0u64 {
+        let latest: Vec<u64> = Vec.filled<u64>(item_len, 0u64)
+        let li: u64 = 0u64
+        while li < bar_n {
+            let sq: u64 = b.item_bars[li].item_seq
+            if sq < item_len {
+                latest[sq] = li + 1u64
+            }
+            li += 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < item_len {
+            let slot: u64 = latest[b.items[ii].seq]
+            if slot > 0u64 {
+                let sidx: u64 = slot - 1u64
+                let st: ItemBarStaged = b.item_bars[sidx]
+                if !st.cleared {
+                    let has_vk: bool = st.value_sid != EMPTY_STR_ID
+                    if !mitd_validate_bar_scalars(st.vis_mode, st.color_mode, st.flags, st.fixed_rgb, has_vk) {
+                        return .Err(.MalformedPacket)
+                    }
+                    let sids: [u32; 3] = [st.value_sid, st.max_sid, st.color_sid]
+                    let ki: u64 = 0u64
+                    while ki < 3u64 {
+                        if sids[ki] != EMPTY_STR_ID {
+                            let sp: StrSpan = resolve_span(spans, sids[ki])
+                            let sb: [u8] = pool_view[sp.off.to_u64()..sp.off.to_u64() + sp.len.to_u64()]
+                            if !mitd_is_valid_key(sb) {
+                                return .Err(.MalformedPacket)
+                            }
+                        }
+                        ki += 1u64
+                    }
+                    bars.push(MitdBarBuild { item_idx: ii.to_u32(), staged_idx: sidx })
+                }
+            }
+            ii += 1u64
+        }
+    }
+
+    let tabs: Vec<MitdTabBuild> = Vec.new<MitdTabBuild>()
+    if tab_n > 0u64 {
+        // Group staged placements by sorted item_idx in deterministic insertion order,
+        // deduplicating repeated (item_idx, tab_id) by keeping the latest anchor/flags.
+        let ii: u64 = 0u64
+        while ii < item_len {
+            let want_seq: u64 = b.items[ii].seq
+            let item_start: u64 = tabs.len()
+            let ti: u64 = 0u64
+            while ti < tab_n {
+                let st: ItemTabStaged = b.item_tab_placements[ti]
+                if st.item_seq == want_seq {
+                    if st.tab_sid == EMPTY_STR_ID || !mitd_validate_tab_flags(st.flags) {
+                        return .Err(.MalformedPacket)
+                    }
+                    let tsp: StrSpan = resolve_span(spans, st.tab_sid)
+                    let tb: [u8] = pool_view[tsp.off.to_u64()..tsp.off.to_u64() + tsp.len.to_u64()]
+                    if !is_valid_block_id(tb) {
+                        return .Err(.MalformedPacket)
+                    }
+                    if st.after_sid != EMPTY_STR_ID {
+                        let asp: StrSpan = resolve_span(spans, st.after_sid)
+                        let ab: [u8] = pool_view[asp.off.to_u64()..asp.off.to_u64() + asp.len.to_u64()]
+                        if !is_valid_block_id(ab) {
+                            return .Err(.MalformedPacket)
+                        }
+                    }
+                    let dup_idx: Option<u64> = .None
+                    let di: u64 = item_start
+                    while di < tabs.len() {
+                        if tabs[di].tab_sid == st.tab_sid {
+                            dup_idx = .Some(di)
+                            break
+                        }
+                        di += 1u64
+                    }
+                    if dup_idx is .Some(pos) {
+                        tabs[pos] = MitdTabBuild {
+                            item_idx: ii.to_u32()
+                            flags: st.flags
+                            tab_sid: st.tab_sid
+                            after_sid: st.after_sid
+                        }
+                    } else {
+                        if tabs.len() - item_start >= MAX_ITEM_TAB_PLACEMENTS
+                            || tabs.len() >= ITEM_TAB_PLACEMENT_MAX_TOTAL
+                        {
+                            return .Err(.TableOutOfBounds)
+                        }
+                        tabs.push(MitdTabBuild {
+                            item_idx: ii.to_u32()
+                            flags: st.flags
+                            tab_sid: st.tab_sid
+                            after_sid: st.after_sid
+                        })
+                    }
+                }
+                ti += 1u64
+            }
+            ii += 1u64
+        }
+    }
+
+    if bars.is_empty() && tabs.is_empty() {
+        return .Ok(0u32)
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let mitd_off: u32 = out.len().to_u32()
+    out.push_u32_le(ITEM_DISPLAY_MAGIC)
+    out.push_u16_le(ITEM_DISPLAY_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u32_le(bars.len().to_u32())
+    out.push_u32_le(tabs.len().to_u32())
+
+    let bi: u64 = 0u64
+    while bi < bars.len() {
+        let mb: MitdBarBuild = bars[bi]
+        let st: ItemBarStaged = b.item_bars[mb.staged_idx]
+        out.push_u32_le(mb.item_idx)
+        out.push_byte(st.vis_mode)
+        out.push_byte(st.color_mode)
+        out.push_byte(st.flags)
+        out.push_byte(0u8)
+        out.push_u64_le(st.default_max)
+        out.push_u32_le(st.fixed_rgb)
+        out.push_u32_le(0u32)
+        let sids: [u32; 3] = [st.value_sid, st.max_sid, st.color_sid]
+        let ki: u64 = 0u64
+        while ki < 3u64 {
+            if sids[ki] == EMPTY_STR_ID {
+                out.push_u32_le(0u32)
+                out.push_u32_le(0u32)
+            } else {
+                let sp: StrSpan = resolve_span(spans, sids[ki])
+                out.push_u32_le(sp.off)
+                out.push_u32_le(sp.len)
+            }
+            ki += 1u64
+        }
+        bi += 1u64
+    }
+
+    let ti: u64 = 0u64
+    while ti < tabs.len() {
+        let mt: MitdTabBuild = tabs[ti]
+        out.push_u32_le(mt.item_idx)
+        out.push_u32_le(mt.flags)
+        let tsp: StrSpan = resolve_span(spans, mt.tab_sid)
+        out.push_u32_le(tsp.off)
+        out.push_u32_le(tsp.len)
+        if mt.after_sid == EMPTY_STR_ID {
+            out.push_u32_le(0u32)
+            out.push_u32_le(0u32)
+        } else {
+            let asp: StrSpan = resolve_span(spans, mt.after_sid)
+            out.push_u32_le(asp.off)
+            out.push_u32_le(asp.len)
+        }
+        ti += 1u64
+    }
+    .Ok(mitd_off)
+}
+
+priv fn validate_mitd_header(raw: [u8], layout: DirLayout) -> Result<MitdSpan, ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MITD_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & 7u64) != 0u64
+        || ext_off > layout.total
+        || ITEM_DISPLAY_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != ITEM_DISPLAY_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if wire.get_u16_le(raw, ext_off + 4u64) != ITEM_DISPLAY_VERSION {
+        return .Err(.BadVersion)
+    }
+    if wire.get_u16_le(raw, ext_off + 6u64) != 0u16 {
+        return .Err(.MalformedPacket)
+    }
+    let bar_count: u64 = wire.get_u32_le(raw, ext_off + 8u64).to_u64()
+    let tab_count: u64 = wire.get_u32_le(raw, ext_off + 12u64).to_u64()
+    if bar_count > layout.tab_cnt[TBL_ITEM] || tab_count > ITEM_TAB_PLACEMENT_MAX_TOTAL {
+        return .Err(.TableOutOfBounds)
+    }
+    let rem: u64 = layout.total - ext_off - ITEM_DISPLAY_HEADER_BYTES
+    if bar_count > rem / STRIDE_ITEM_BAR {
+        return .Err(.TableOutOfBounds)
+    }
+    let bar_bytes: u64 = bar_count * STRIDE_ITEM_BAR
+    if tab_count > (rem - bar_bytes) / STRIDE_ITEM_TAB_PLACEMENT {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(MitdSpan {
+        present: true
+        off: ext_off
+        len: ITEM_DISPLAY_HEADER_BYTES + bar_bytes + tab_count * STRIDE_ITEM_TAB_PLACEMENT
+        bar_count: bar_count
+        tab_count: tab_count
+    })
+}
+
+priv fn validate_mitd_body(raw: [u8], layout: DirLayout, span: MitdSpan) -> Result<(), ContentError> {
+    let item_cnt: u64 = layout.tab_cnt[TBL_ITEM]
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let bars_off: u64 = span.off + ITEM_DISPLAY_HEADER_BYTES
+    let prev_bar_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.bar_count {
+        let rec: u64 = bars_off + i * STRIDE_ITEM_BAR
+        let idx: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if idx >= item_cnt || (i > 0u64 && idx <= prev_bar_idx) {
+            return .Err(.TableOutOfBounds)
+        }
+        prev_bar_idx = idx
+        let vis: u8 = raw[rec + 4u64]
+        let col: u8 = raw[rec + 5u64]
+        let flags: u8 = raw[rec + 6u64]
+        let rsv1: u8 = raw[rec + 7u64]
+        let rgb: u32 = wire.get_u32_le(raw, rec + 16u64)
+        let rsv2: u32 = wire.get_u32_le(raw, rec + 20u64)
+        let vlen: u64 = wire.get_u32_le(raw, rec + 28u64).to_u64()
+        if rsv1 != 0u8 || rsv2 != 0u32 || !mitd_validate_bar_scalars(vis, col, flags, rgb, vlen > 0u64) {
+            return .Err(.MalformedPacket)
+        }
+        let ki: u64 = 0u64
+        while ki < 3u64 {
+            let fa: u64 = rec + 24u64 + ki * 8u64
+            let so: u64 = wire.get_u32_le(raw, fa).to_u64()
+            let sl: u64 = wire.get_u32_le(raw, fa + 4u64).to_u64()
+            if sl == 0u64 {
+                if so != 0u64 {
+                    return .Err(.MalformedPacket)
+                }
+            } else {
+                match check_pool_span(raw, po, pl, so, sl) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+                if !mitd_is_valid_key(raw[po + so..po + so + sl]) {
+                    return .Err(.MalformedPacket)
+                }
+            }
+            ki += 1u64
+        }
+        i += 1u64
+    }
+
+    let tabs_off: u64 = bars_off + span.bar_count * STRIDE_ITEM_BAR
+    let prev_tab_idx: u64 = 0u64
+    let run_count: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < span.tab_count {
+        let rec: u64 = tabs_off + ti * STRIDE_ITEM_TAB_PLACEMENT
+        let idx: u64 = wire.get_u32_le(raw, rec).to_u64()
+        if idx >= item_cnt || (ti > 0u64 && idx < prev_tab_idx) {
+            return .Err(.TableOutOfBounds)
+        }
+        if ti > 0u64 && idx == prev_tab_idx {
+            run_count += 1u64
+        } else {
+            prev_tab_idx = idx
+            run_count = 1u64
+        }
+        if run_count > MAX_ITEM_TAB_PLACEMENTS {
+            return .Err(.TableOutOfBounds)
+        }
+        let flags: u32 = wire.get_u32_le(raw, rec + 4u64)
+        if !mitd_validate_tab_flags(flags) {
+            return .Err(.MalformedPacket)
+        }
+        let to: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let tl: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if tl == 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        match check_pool_span(raw, po, pl, to, tl) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        if !is_valid_block_id(raw[po + to..po + to + tl]) {
+            return .Err(.MalformedPacket)
+        }
+        let ao: u64 = wire.get_u32_le(raw, rec + 16u64).to_u64()
+        let al: u64 = wire.get_u32_le(raw, rec + 20u64).to_u64()
+        if al == 0u64 {
+            if ao != 0u64 {
+                return .Err(.MalformedPacket)
+            }
+        } else {
+            match check_pool_span(raw, po, pl, ao, al) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            if !is_valid_block_id(raw[po + ao..po + ao + al]) {
+                return .Err(.MalformedPacket)
+            }
+        }
+        ti += 1u64
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_mitd_bar_entry(raw: [u8], rec: u64) -> ItemBarEntry {
+    ItemBarEntry {
+        item_idx: wire.get_u32_le(raw, rec)
+        vis_mode: raw[rec + 4u64]
+        color_mode: raw[rec + 5u64]
+        flags: raw[rec + 6u64]
+        default_max: wire.get_u64_le(raw, rec + 8u64)
+        fixed_rgb: wire.get_u32_le(raw, rec + 16u64)
+        value_key_off: wire.get_u32_le(raw, rec + 24u64)
+        value_key_len: wire.get_u32_le(raw, rec + 28u64)
+        max_key_off: wire.get_u32_le(raw, rec + 32u64)
+        max_key_len: wire.get_u32_le(raw, rec + 36u64)
+        color_key_off: wire.get_u32_le(raw, rec + 40u64)
+        color_key_len: wire.get_u32_le(raw, rec + 44u64)
+    }
+}
+
+/// Returns the number of sparse `MITD` custom item-bar records in this pack (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_bar_count(v: ContentPackView) -> u32 {
+    if !v.item_display.present { 0u32 } else { v.item_display.bar_count.to_u32() }
+}
+
+/// Looks up the optional `MITD` `ItemBarEntry` for sorted `TBL_ITEM` index `item_idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_bar(v: ContentPackView, raw: [u8], item_idx: u32) -> Option<ItemBarEntry> {
+    if !v.item_display.present || raw.len() < v.total_bytes {
+        return .None
+    }
+    let base: u64 = v.item_display.off + ITEM_DISPLAY_HEADER_BYTES
+    let lo: u64 = 0u64
+    let hi: u64 = v.item_display.bar_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = base + mid * STRIDE_ITEM_BAR
+        let cur: u32 = wire.get_u32_le(raw, rec)
+        if cur == item_idx {
+            return .Some(decode_mitd_bar_entry(raw, rec))
+        }
+        if cur < item_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Decodes an `ItemBarEntry` into an owned `ItemBarDef` using the pack's string pool.
+pub fn ContentPackView.decode_item_bar(v: ContentPackView, raw: [u8], e: ItemBarEntry) -> ItemBarDef {
+    ItemBarDef {
+        value_key: mitx_pool_str(v, raw, e.value_key_off, e.value_key_len)
+        max_key: mitx_pool_str(v, raw, e.max_key_off, e.max_key_len)
+        color_key: mitx_pool_str(v, raw, e.color_key_off, e.color_key_len)
+        default_max: e.default_max
+        vis_mode: e.vis_mode
+        color_mode: e.color_mode
+        fixed_rgb: e.fixed_rgb
+        flags: e.flags
+    }
+}
+
+/// Returns the total number of `MITD` creative-tab placement records in this pack (`0` when absent).
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_tab_placement_count(v: ContentPackView) -> u32 {
+    if !v.item_display.present { 0u32 } else { v.item_display.tab_count.to_u32() }
+}
+
+/// Reads the `MITD` `ItemTabPlacementEntry` at table index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_tab_placement_at(
+    v: ContentPackView,
+    raw: [u8],
+    idx: u32,
+) -> Option<ItemTabPlacementEntry> {
+    if !v.item_display.present || raw.len() < v.total_bytes || idx.to_u64() >= v.item_display.tab_count {
+        return .None
+    }
+    let base: u64 = v.item_display.off + ITEM_DISPLAY_HEADER_BYTES
+        + v.item_display.bar_count * STRIDE_ITEM_BAR
+    let rec: u64 = base + idx.to_u64() * STRIDE_ITEM_TAB_PLACEMENT
+    .Some(ItemTabPlacementEntry {
+        item_idx: wire.get_u32_le(raw, rec)
+        flags: wire.get_u32_le(raw, rec + 4u64)
+        tab_off: wire.get_u32_le(raw, rec + 8u64)
+        tab_len: wire.get_u32_le(raw, rec + 12u64)
+        after_off: wire.get_u32_le(raw, rec + 16u64)
+        after_len: wire.get_u32_le(raw, rec + 20u64)
+    })
+}
+
+/// Returns all `MITD` creative-tab placements declared for sorted `TBL_ITEM` index `item_idx` in order.
+pub fn ContentPackView.item_tab_placements_for(
+    v: ContentPackView,
+    raw: [u8],
+    item_idx: u32,
+) -> Vec<ItemTabPlacement> {
+    let out: Vec<ItemTabPlacement> = Vec.new<ItemTabPlacement>()
+    if !v.item_display.present || raw.len() < v.total_bytes || v.item_display.tab_count == 0u64 {
+        return out
+    }
+    let base: u64 = v.item_display.off + ITEM_DISPLAY_HEADER_BYTES
+        + v.item_display.bar_count * STRIDE_ITEM_BAR
+    let lo: u64 = 0u64
+    let hi: u64 = v.item_display.tab_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u32 = wire.get_u32_le(raw, base + mid * STRIDE_ITEM_TAB_PLACEMENT)
+        if cur < item_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let i: u64 = lo
+    while i < v.item_display.tab_count {
+        let rec: u64 = base + i * STRIDE_ITEM_TAB_PLACEMENT
+        if wire.get_u32_le(raw, rec) != item_idx {
+            break
+        }
+        let flags: u32 = wire.get_u32_le(raw, rec + 4u64)
+        let to: u32 = wire.get_u32_le(raw, rec + 8u64)
+        let tl: u32 = wire.get_u32_le(raw, rec + 12u64)
+        let ao: u32 = wire.get_u32_le(raw, rec + 16u64)
+        let al: u32 = wire.get_u32_le(raw, rec + 20u64)
+        out.push(ItemTabPlacement {
+            tab_id: mitx_pool_str(v, raw, to, tl)
+            after_item_id: mitx_pool_str(v, raw, ao, al)
+            flags: flags
+        })
+        i += 1u64
+    }
+    out
+}

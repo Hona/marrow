@@ -1636,6 +1636,9 @@ public final class Mc264RegistrySwap {
         if (((prev.flags() ^ incoming.flags()) & McntDefs.BLK_DOUBLE_TALL) != 0) {
             return "Block '" + incoming.id() + "' changed BLK_DOUBLE_TALL flag";
         }
+        if (((prev.flags() ^ incoming.flags()) & McntDefs.BLK_AIR) != 0) {
+            return "Block '" + incoming.id() + "' changed BLK_AIR flag";
+        }
         if (!sameStateProps(prev.stateProps(), incoming.stateProps())) {
             return "Block '" + incoming.id() + "' changed MBSP state properties";
         }

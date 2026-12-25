@@ -284,7 +284,7 @@ test "ui text field unicode typing selection clipboard undo redo and escape blur
     let e0: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
     assert !e0.focused && !e0.hovered && !e0.changed
     assert e0.text == ""
-    assert ctx.char_count == 1u8
+    assert ctx.char_count == 1u16
     uf_assert_all_zero_radius(mut ctx)
 
     // Frame 2: click to focus and type Unicode "caf" + e-acute + fire emoji.

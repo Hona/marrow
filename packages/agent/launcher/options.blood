@@ -17,6 +17,10 @@ pub const ALSOFT_DRIVER_WAVE: str = "wave"
 /// Environment variable holding the destination `.wav` path for `ALSOFT_DRIVERS=wave`.
 pub const ALSOFT_WAVE_OUT_ENV: str = "ALSOFT_WAVE_OUT"
 
+/// Environment variable pointing OpenAL Soft at an INI config file (required on Minecraft `26.4.1`
+/// for `[wave]\nfile = <path>` alongside `ALSOFT_DRIVERS=wave` and `ALSOFT_WAVE_OUT`).
+pub const ALSOFT_CONF_ENV: str = "ALSOFT_CONF"
+
 /// Default `overrideWidth` written to silent headless Minecraft `1.7.10` `options.txt`.
 pub const DEFAULT_OVERRIDE_WIDTH_1_7_10: u32 = 1280u32
 
@@ -99,6 +103,44 @@ pub fn wave_audio_env(out_path: str) -> Vec<EnvVar> fails { LauncherError } {
     let out: Vec<EnvVar> = Vec.with_capacity<EnvVar>(2u64)
     out.push(EnvVar { key: ALSOFT_DRIVERS_ENV, value: ALSOFT_DRIVER_WAVE })
     out.push(EnvVar { key: ALSOFT_WAVE_OUT_ENV, value: out_path.clone() })
+    out
+}
+
+/// Renders an OpenAL Soft INI config targeting `out_path` with the silent `wave` driver,
+/// normalizing Windows backslashes to forward slashes so OpenAL Soft parses the path verbatim.
+///
+/// Fails with `LauncherError.InvalidPath` if `out_path` is empty, blank, or contains
+/// ASCII control bytes (such as NUL, CR, or LF).
+pub fn render_alsoft_wave_conf(out_path: str) -> str fails { LauncherError } {
+    if !is_valid_wave_out_path(out_path) {
+        fail .InvalidPath
+    }
+    let raw: [u8] = out_path
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 40u64)
+    buf.push_str("[general]\ndrivers = wave\n\n[wave]\nfile = ")
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        buf.push_byte(if b == 92u8 { 47u8 } else { b })
+        i += 1u64
+    }
+    buf.push_byte('\n')
+    buf.to_str() catch { std.Malformed { .. } => fail .InvalidPath }
+}
+
+/// Returns silent offline WAV-capture environment overrides (`ALSOFT_DRIVERS=wave`,
+/// `ALSOFT_WAVE_OUT=<out_path>`, and `ALSOFT_CONF=<conf_path>`).
+///
+/// Fails with `LauncherError.InvalidPath` if either path is empty, blank, or contains
+/// ASCII control bytes.
+pub fn wave_audio_env_with_conf(out_path: str, conf_path: str) -> Vec<EnvVar> fails { LauncherError } {
+    if !is_valid_wave_out_path(out_path) || !is_valid_wave_out_path(conf_path) {
+        fail .InvalidPath
+    }
+    let out: Vec<EnvVar> = Vec.with_capacity<EnvVar>(3u64)
+    out.push(EnvVar { key: ALSOFT_DRIVERS_ENV, value: ALSOFT_DRIVER_WAVE })
+    out.push(EnvVar { key: ALSOFT_WAVE_OUT_ENV, value: out_path.clone() })
+    out.push(EnvVar { key: ALSOFT_CONF_ENV, value: conf_path.clone() })
     out
 }
 

@@ -843,6 +843,19 @@ pub fn mc_driver_audio_env(audio_wav: str) -> Result<Vec<launcher.EnvVar>, str> 
     }
 }
 
+/// Returns OpenAL Soft environment overrides, adding `ALSOFT_CONF=<conf_path>` alongside
+/// `ALSOFT_DRIVERS=wave` and `ALSOFT_WAVE_OUT=<audio_wav>` when both paths are non-empty.
+pub fn mc_driver_audio_env_with_conf(audio_wav: str, conf_path: str) -> Result<Vec<launcher.EnvVar>, str> {
+    if audio_wav.len() == 0u64 || conf_path.len() == 0u64 {
+        return mc_driver_audio_env(audio_wav)
+    }
+    try {
+        .Ok(launcher.wave_audio_env_with_conf(audio_wav, conf_path)?)
+    } catch {
+        e => .Err("failed to build audio environment: ${format_launcher_err(e)}"),
+    }
+}
+
 /// Returns the ordered platform-specific command arguments used to terminate a
 /// timed-out process tree (`taskkill /T /F /PID <pid>` on Windows, `kill -TERM -- -<pid>`
 /// for graceful escalation or `kill -KILL -- -<pid>` when `force` is `true` on POSIX).
@@ -1789,7 +1802,8 @@ pub fn mc_driver_resolve_launch_plan(
     let mcpt_path: str = if opts.mcpt_path.len() > 0u64 { resolve_abs_path(opts.mcpt_path) } else { "" }
 
     let audio_wav_resolved: str = if opts.audio_wav.len() > 0u64 { resolve_abs_path(opts.audio_wav) } else { "" }
-    let audio_env: Vec<launcher.EnvVar> = mc_driver_audio_env(audio_wav_resolved)?
+    let alsoft_conf_resolved: str = if audio_wav_resolved.len() > 0u64 { resolve_abs_path(pjoin(game_dir, "alsoft.ini")) } else { "" }
+    let audio_env: Vec<launcher.EnvVar> = mc_driver_audio_env_with_conf(audio_wav_resolved, alsoft_conf_resolved)?
     let capture_audio: bool = audio_wav_resolved.len() > 0u64
     let audio_mode: str = launcher.alsoft_driver_name(capture_audio)
     let options_txt: str = mc_driver_render_options_txt(version, capture_audio, opts.width, opts.height)
@@ -1922,6 +1936,7 @@ priv fn md_env_remove_ci(mut items: Vec<BenchAbEnvEntry>, key: str) {
 priv fn md_build_spawn_env(audio_env: Vec<launcher.EnvVar>) -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
     md_env_remove_ci(mut entries, "MARROW_CAPTURE_AUDIO")
+    md_env_remove_ci(mut entries, launcher.ALSOFT_CONF_ENV)
     md_env_remove_ci(mut entries, launcher.ALSOFT_WAVE_OUT_ENV)
     md_env_remove_ci(mut entries, launcher.ALSOFT_DRIVERS_ENV)
     let i: u64 = 0u64
@@ -2332,7 +2347,17 @@ priv fn md_stage_gamedir(
         return .Err("failed to write options.txt in ${plan.game_dir}")
     }
     if opts.audio_wav.len() > 0u64 {
-        let _mk_a: bool = fs_mkdir_all(pparent(resolve_abs_path(opts.audio_wav)))
+        let abs_wav: str = resolve_abs_path(opts.audio_wav)
+        let _mk_a: bool = fs_mkdir_all(pparent(abs_wav))
+        let ini_txt: str = try {
+            launcher.render_alsoft_wave_conf(abs_wav)?
+        } catch {
+            e => return .Err("failed to render OpenAL Soft wave config: ${format_launcher_err(e)}"),
+        }
+        let ini_path: str = pjoin(plan.game_dir, "alsoft.ini")
+        if !fs_write_text(ini_path, ini_txt) {
+            return .Err("failed to write alsoft.ini in ${plan.game_dir}")
+        }
     }
     if opts.world_dir.len() > 0u64 {
         if !fs_is_dir(opts.world_dir) {

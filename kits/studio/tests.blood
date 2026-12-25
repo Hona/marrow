@@ -1062,7 +1062,7 @@ test "search field live keyboard input mod list scrolling clip visibility and ct
     ui.push_char_input(mut ctx, 97u32) // 'a'
     assert search_field(mut ctx, th, "", "", "Anon", sr) == ""
     assert search_field(mut ctx, th, "q", "hi", "Find", sr) == "hi"
-    assert ctx.char_count == 1u8
+    assert ctx.char_count == 1u16
     assert ctx.focused_id == ""
 
     // 2) Focusing via click activates apply_text_input (typing, backspace, owner_mod, blur).
@@ -1076,7 +1076,7 @@ test "search field live keyboard input mod list scrolling clip visibility and ct
     let q1: str = search_field(mut ctx, th, "q", "", "Find", sr)
     assert q1 == "bl"
     assert ctx.focused_id == "mod:studio/q"
-    assert ctx.char_count == 0u8
+    assert ctx.char_count == 0u16
     assert ctx.key_count == 1u8
     assert ctx.nodes[0u64].focused
 

@@ -529,6 +529,7 @@ priv fn tt_run_cmd_env(
 ) -> (CmdResult, u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
     let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
     md_env_remove_ci(mut entries, "MARROW_CAPTURE_AUDIO")
+    md_env_remove_ci(mut entries, launcher.ALSOFT_CONF_ENV)
     md_env_remove_ci(mut entries, launcher.ALSOFT_WAVE_OUT_ENV)
     md_env_remove_ci(mut entries, launcher.ALSOFT_DRIVERS_ENV)
     bab_env_set(mut entries, launcher.ALSOFT_DRIVERS_ENV, launcher.ALSOFT_DRIVER_NULL)

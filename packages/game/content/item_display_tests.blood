@@ -1,0 +1,223 @@
+namespace content
+
+priv fn mitd_test_item(flags: u32) -> ItemDef {
+    ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 1u16, durability: 0u32, rarity: 0u8, category: ITEM_PLAIN,
+        attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32, harvest_tier: 0u8,
+        enchantability: 0u16, armor_slot: 0u8, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+        flags: flags, block_id: 0u32, model_id: 0u32, tab_id: CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn mitd_find_item_idx(v: ContentPackView, raw: [u8], h: u64) -> Option<u32> {
+    let base: u64 = v.tab_off[TBL_ITEM].to_u64()
+    let stride: u64 = v.tab_stride[TBL_ITEM].to_u64()
+    let cnt: u32 = v.count(TBL_ITEM)
+    let i: u32 = 0u32
+    while i < cnt {
+        if wire.get_u64_le(raw, base + i.to_u64() * stride) == h {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mitd_probe_zero_alloc(v: ContentPackView, raw: [u8], idx: u32) -> u32 {
+    let bc: u32 = v.item_bar_count()
+    let tc: u32 = v.item_tab_placement_count()
+    let has_b: u32 = if v.item_bar(raw, idx) is .Some(_) { 1u32 } else { 0u32 }
+    let has_t: u32 = if v.item_tab_placement_at(raw, 0u32) is .Some(_) { 1u32 } else { 0u32 }
+    bc + tc + has_b + has_t
+}
+
+priv fn mitd_rehash(mut buf: Vec<u8>) {
+    let total: u64 = buf.len()
+    let d: [u8; 32] = compute_mcnt_digest(buf.view_of(), total)
+    let i: u64 = 0u64
+    while i < MCNT_DIGEST_LEN {
+        buf[MCNT_DIGEST_OFF + i] = d[i]
+        i += 1u64
+    }
+}
+
+test "BLK_AIR and ITEM_NO_ANVIL flag bits stay distinct and stable" {
+    assert BLK_AIR == (1u32 << 10u32)
+    assert (BLK_AIR & (BLK_DOUBLE_TALL | BLK_NO_COLLISION | BLK_REPLACEABLE)) == 0u32
+    assert ITEM_NO_ANVIL == (1u32 << 7u32)
+    assert (ITEM_NO_ANVIL & (ITEM_NO_CONTAINER_NEST | ITEM_USE_ON_HOOK | ITEM_GLINT)) == 0u32
+    assert CONTENT_FLAG_ITEM_DISPLAY == (1u32 << 9u32)
+    assert MCNT_MITD_DIR_EXT_OFF == 0x10Cu64
+}
+
+test "MITD omitted on plain packs and when cleared back to empty" {
+    let b0: ContentPackBuilder = ContentPackBuilder.new()
+    b0.add_item("demo", "plain", mitd_test_item(0u32))
+    let .Ok(raw0) = b0.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw0.view_of(), 8u64) & CONTENT_FLAG_ITEM_DISPLAY) == 0u32
+    assert wire.get_u32_le(raw0.view_of(), MCNT_MITD_DIR_EXT_OFF) == 0u32
+    let .Ok(v0) = ContentPackView.open(raw0.view_of()) else { assert false; return }
+    assert v0.item_bar_count() == 0u32
+    assert v0.item_tab_placement_count() == 0u32
+    assert v0.item_bar(raw0.view_of(), 0u32) is .None
+    assert v0.item_tab_placements_for(raw0.view_of(), 0u32).is_empty()
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_item("demo", "plain", mitd_test_item(0u32))
+    assert b1.set_item_bar("demo", "plain", "", "", 100u32, BAR_VIS_ALWAYS, BAR_COLOR_HSV_DURABILITY, 0u32, BAR_FLAG_USE_DAMAGE_REMAINING)
+    assert b1.clear_item_bar("demo", "plain")
+    assert !b1.clear_item_bar("demo", "missing")
+    assert !b1.add_item_tab_placement("demo", "missing", "minecraft", "ingredients", "minecraft:book")
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_ITEM_DISPLAY) == 0u32
+    assert std.bytes.eq(raw0.view_of(), raw1.view_of())
+}
+
+test "MITD round-trip, MITX coexistence, dedup, zero-alloc lookup, and multi-pack merge" {
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_item("xpbook", "xp_tome", mitd_test_item(ITEM_NO_ANVIL))
+    assert b1.set_item_bar(
+        "xpbook", "xp_tome",
+        "xpbook:stored_xp", "xpbook:max_xp",
+        1395u32, BAR_VIS_ALWAYS, BAR_COLOR_HSV_DURABILITY, 0u32,
+        BAR_FLAG_FOIL_WHEN_POSITIVE,
+    )
+    // Duplicate (item, tab) keeps the latest anchor/flags.
+    assert b1.add_item_tab_placement("xpbook", "xp_tome", "minecraft", "functional_blocks", "")
+    assert b1.add_item_tab_placement("xpbook", "xp_tome", "minecraft", "functional_blocks", "minecraft:enchanting_table")
+    assert b1.add_item_tab_placement("xpbook", "xp_tome", "minecraft", "ingredients", "minecraft:book")
+    let ex: ItemExtras = item_extras_empty()
+    ex.fuel_burn_ticks = 100u32
+    assert b1.set_item_extras("xpbook", "xp_tome", ex)
+
+    let legacy: ItemDef = mitd_test_item(ITEM_NO_ANVIL)
+    legacy.durability = 1395u32
+    legacy.tab_id = CREATIVE_TAB_HIDDEN
+    b1.add_item("xpbook", "xp_book", legacy)
+    assert b1.set_item_bar(
+        "xpbook", "xp_book",
+        "", "", 1395u32, BAR_VIS_NONE, BAR_COLOR_HSV_DURABILITY, 0u32,
+        BAR_FLAG_FOIL_WHEN_POSITIVE | BAR_FLAG_USE_DAMAGE_REMAINING,
+    )
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+    let f1: u32 = wire.get_u32_le(raw1.view_of(), 8u64)
+    assert (f1 & CONTENT_FLAG_ITEM_EXTRAS) != 0u32
+    assert (f1 & CONTENT_FLAG_ITEM_DISPLAY) != 0u32
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_item("mek", "cell", mitd_test_item(0u32))
+    assert b2.set_item_bar_def("mek", "cell", ItemBarDef {
+        value_key: "mek:energy"
+        max_key: ""
+        color_key: "mek:bar_rgb"
+        default_max: 10_000_000_000u64
+        vis_mode: BAR_VIS_NON_EMPTY
+        color_mode: BAR_COLOR_FROM_CUSTOM_DATA
+        fixed_rgb: 0x0033CCFFu32
+        flags: BAR_FLAG_ROUND_WIDTH
+    })
+    assert b2.add_item_tab_placement_with_flags("mek", "cell", "minecraft", "tools_and_utilities", "", TAB_PLACE_PARENT_ONLY)
+    b2.add_item("mek", "plain", mitd_test_item(0u32))
+    let .Ok(raw2) = b2.finish_checked() else { assert false; return }
+
+    let .Ok(merged) = merge_content_packs_strict([raw1, raw2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.item_bar_count() == 3u32
+    assert vm.item_tab_placement_count() == 3u32
+    assert vm.item_extras_count() == 1u32
+
+    let .Some(tome_idx) = mitd_find_item_idx(vm, merged.view_of(), id_hash("xpbook", "xp_tome")) else { assert false; return }
+    assert mitd_probe_zero_alloc(vm, merged.view_of(), tome_idx) == 8u32
+    let .Some(tb_e) = vm.item_bar(merged.view_of(), tome_idx) else { assert false; return }
+    let tb: ItemBarDef = vm.decode_item_bar(merged.view_of(), tb_e)
+    assert tb.value_key == "xpbook:stored_xp" && tb.max_key == "xpbook:max_xp" && tb.color_key == ""
+    assert tb.default_max == 1395u64 && tb.vis_mode == BAR_VIS_ALWAYS
+    assert tb.color_mode == BAR_COLOR_HSV_DURABILITY && tb.flags == BAR_FLAG_FOIL_WHEN_POSITIVE
+    let tps: Vec<ItemTabPlacement> = vm.item_tab_placements_for(merged.view_of(), tome_idx)
+    assert tps.len() == 2u64
+    assert tps[0u64].tab_id == "minecraft:functional_blocks" && tps[0u64].after_item_id == "minecraft:enchanting_table" && tps[0u64].flags == 0u32
+    assert tps[1u64].tab_id == "minecraft:ingredients" && tps[1u64].after_item_id == "minecraft:book" && tps[1u64].flags == 0u32
+
+    let .Some(book_idx) = mitd_find_item_idx(vm, merged.view_of(), id_hash("xpbook", "xp_book")) else { assert false; return }
+    let .Some(bb_e) = vm.item_bar(merged.view_of(), book_idx) else { assert false; return }
+    assert bb_e.vis_mode == BAR_VIS_NONE && bb_e.flags == (BAR_FLAG_FOIL_WHEN_POSITIVE | BAR_FLAG_USE_DAMAGE_REMAINING)
+    assert vm.item_tab_placements_for(merged.view_of(), book_idx).is_empty()
+
+    let .Some(cell_idx) = mitd_find_item_idx(vm, merged.view_of(), id_hash("mek", "cell")) else { assert false; return }
+    let .Some(cb_e) = vm.item_bar(merged.view_of(), cell_idx) else { assert false; return }
+    let cb: ItemBarDef = vm.decode_item_bar(merged.view_of(), cb_e)
+    assert cb.default_max == 10_000_000_000u64 && cb.color_key == "mek:bar_rgb" && cb.fixed_rgb == 0x0033CCFFu32
+    assert cb.vis_mode == BAR_VIS_NON_EMPTY && cb.color_mode == BAR_COLOR_FROM_CUSTOM_DATA && cb.flags == BAR_FLAG_ROUND_WIDTH
+    let cps: Vec<ItemTabPlacement> = vm.item_tab_placements_for(merged.view_of(), cell_idx)
+    assert cps.len() == 1u64 && cps[0u64].tab_id == "minecraft:tools_and_utilities" && cps[0u64].after_item_id == "" && cps[0u64].flags == TAB_PLACE_PARENT_ONLY
+
+    let .Some(plain_idx) = mitd_find_item_idx(vm, merged.view_of(), id_hash("mek", "plain")) else { assert false; return }
+    assert vm.item_bar(merged.view_of(), plain_idx) is .None
+}
+
+test "MITD rejects malformed builder inputs and tampered wire bytes" {
+    let b_vis: ContentPackBuilder = ContentPackBuilder.new()
+    b_vis.add_item("d", "x", mitd_test_item(0u32))
+    assert b_vis.set_item_bar("d", "x", "d:v", "", 10u32, BAR_VIS_MAX + 1u8, 0u8, 0u32, 0u8)
+    assert b_vis.finish_checked() is .Err(.MalformedPacket)
+
+    let b_col: ContentPackBuilder = ContentPackBuilder.new()
+    b_col.add_item("d", "x", mitd_test_item(0u32))
+    assert b_col.set_item_bar("d", "x", "d:v", "", 10u32, BAR_VIS_ALWAYS, BAR_COLOR_MAX + 1u8, 0u32, 0u8)
+    assert b_col.finish_checked() is .Err(.MalformedPacket)
+
+    let b_flg: ContentPackBuilder = ContentPackBuilder.new()
+    b_flg.add_item("d", "x", mitd_test_item(0u32))
+    assert b_flg.set_item_bar("d", "x", "d:v", "", 10u32, BAR_VIS_ALWAYS, 0u8, 0u32, BAR_FLAGS_MASK + 1u8)
+    assert b_flg.finish_checked() is .Err(.MalformedPacket)
+
+    let b_rgb: ContentPackBuilder = ContentPackBuilder.new()
+    b_rgb.add_item("d", "x", mitd_test_item(0u32))
+    assert b_rgb.set_item_bar("d", "x", "d:v", "", 10u32, BAR_VIS_ALWAYS, BAR_COLOR_FIXED_RGB, 0xFF112233u32, 0u8)
+    assert b_rgb.finish_checked() is .Err(.MalformedPacket)
+
+    let b_nokey: ContentPackBuilder = ContentPackBuilder.new()
+    b_nokey.add_item("d", "x", mitd_test_item(0u32))
+    assert b_nokey.set_item_bar("d", "x", "", "", 10u32, BAR_VIS_ALWAYS, 0u8, 0u32, 0u8)
+    assert b_nokey.finish_checked() is .Err(.MalformedPacket)
+
+    let b_both: ContentPackBuilder = ContentPackBuilder.new()
+    b_both.add_item("d", "x", mitd_test_item(0u32))
+    assert b_both.add_item_tab_placement_with_flags("d", "x", "minecraft", "ingredients", "", TAB_PLACE_PARENT_ONLY | TAB_PLACE_SEARCH_ONLY)
+    assert b_both.finish_checked() is .Err(.MalformedPacket)
+
+    let b_badid: ContentPackBuilder = ContentPackBuilder.new()
+    b_badid.add_item("d", "x", mitd_test_item(0u32))
+    assert b_badid.add_item_tab_placement("d", "x", "minecraft", "ingredients", "BadAnchor!")
+    assert b_badid.finish_checked() is .Err(.MalformedPacket)
+
+    // Tampered wire magic / version / reserved / unaligned offset.
+    let b_ok: ContentPackBuilder = ContentPackBuilder.new()
+    b_ok.add_item("d", "x", mitd_test_item(0u32))
+    assert b_ok.set_item_bar("d", "x", "d:v", "", 10u32, BAR_VIS_ALWAYS, 0u8, 0u32, 0u8)
+    let .Ok(good) = b_ok.finish_checked() else { assert false; return }
+    let off: u64 = wire.get_u32_le(good.view_of(), MCNT_MITD_DIR_EXT_OFF).to_u64()
+
+    let bad_magic: Vec<u8> = good.clone()
+    wire.put_u32_le(mut bad_magic, off, 0xDEADBEEFu32)
+    mitd_rehash(mut bad_magic)
+    assert ContentPackView.open(bad_magic.view_of()) is .Err(.BadMagic)
+
+    let bad_ver: Vec<u8> = good.clone()
+    wire.put_u16_le(mut bad_ver, off + 4u64, 2u16)
+    mitd_rehash(mut bad_ver)
+    assert ContentPackView.open(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_rsv: Vec<u8> = good.clone()
+    wire.put_u16_le(mut bad_rsv, off + 6u64, 1u16)
+    mitd_rehash(mut bad_rsv)
+    assert ContentPackView.open(bad_rsv.view_of()) is .Err(.MalformedPacket)
+
+    let bad_align: Vec<u8> = good.clone()
+    wire.put_u32_le(mut bad_align, MCNT_MITD_DIR_EXT_OFF, (off + 4u64).to_u32())
+    mitd_rehash(mut bad_align)
+    assert ContentPackView.open(bad_align.view_of()) is .Err(.TableOutOfBounds)
+}
