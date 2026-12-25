@@ -110,6 +110,12 @@ priv struct MextSpans {
     pub mbap: TableSpan
     pub has_mbtp: bool
     pub mbtp: TableSpan
+    pub has_mspn: bool
+    pub mspn: TableSpan
+    pub has_mzmb: bool
+    pub mzmb: TableSpan
+    pub has_mbx2: bool
+    pub mbx2: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -137,6 +143,12 @@ priv fn empty_mext_spans() -> MextSpans {
         mbap: empty_span()
         has_mbtp: false
         mbtp: empty_span()
+        has_mspn: false
+        mspn: empty_span()
+        has_mzmb: false
+        mzmb: empty_span()
+        has_mbx2: false
+        mbx2: empty_span()
     }
 }
 
@@ -392,6 +404,18 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
+    match append_mspn_subtable(mut b, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_mzmb_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_mbx2_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -624,6 +648,24 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mbtp = true; spans.mbtp = value },
                 }
+            } else if tag == SPAWN_PLACEMENT_MAGIC {
+                if e_ver.to_u32() != SPAWN_PLACEMENT_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, SPAWN_PLACEMENT_MAGIC, STRIDE_SPAWN_PLACEMENT, SPAWN_PLACEMENT_VERSION, SPAWN_PLACEMENT_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mspn = true; spans.mspn = value },
+                }
+            } else if tag == ZOMBIE_DEF_MAGIC {
+                if e_ver.to_u32() != ZOMBIE_DEF_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, ZOMBIE_DEF_MAGIC, STRIDE_ZOMBIE_DEF, ZOMBIE_DEF_VERSION, ZOMBIE_DEF_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mzmb = true; spans.mzmb = value },
+                }
+            } else if tag == BLOCK_EXT2_MAGIC {
+                if e_ver.to_u32() != BLOCK_EXT2_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_EXT2_MAGIC, STRIDE_BLOCK_EXT2, BLOCK_EXT2_VERSION, BLOCK_EXT2_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mbx2 = true; spans.mbx2 = value },
+                }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)
             }
@@ -700,7 +742,10 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
     if validate_mext_skull_body(raw, po, pl, spans) is .Err(e) {
         return .Err(e)
     }
-    validate_mext_block_body(raw, spans)
+    if validate_mext_block_body(raw, spans) is .Err(e) {
+        return .Err(e)
+    }
+    validate_mext_world_body(raw, po, pl, spans)
 }
 
 /// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.

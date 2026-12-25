@@ -1,0 +1,74 @@
+namespace content
+
+priv fn dummy_entity_def() -> EntityDef {
+    EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: 0.6f32, height: 1.95f32, eye_height: 1.74f32,
+        max_hp: 20.0f32, move_speed: 0.23f32, attack_dmg: 3.0f32, armor: 2.0f32,
+        tracking_range: 8u16, update_interval: 3u8, spawn_group: 0u8,
+        flags: 0u32, model_id: 0u32,
+    }
+}
+
+test "menb_boats_zombie_mspn_mzmb_mbx2_and_part_colored_roundtrip" {
+    assert ENT_BASE_BOAT == 5u8 && ENT_BASE_CHEST_BOAT == 6u8 && ENT_BASE_ZOMBIE == 7u8 && ENT_BASE_MAX == 7u8
+    assert PART_FLAG_COLORED == (1u32 << 11u32)
+    assert SPAWN_PLACEMENT_MAGIC == 0x4E50_534Du32 && STRIDE_SPAWN_PLACEMENT == 16u32
+    assert ZOMBIE_DEF_MAGIC == 0x424D_5A4Du32 && STRIDE_ZOMBIE_DEF == 32u32
+    assert BLOCK_EXT2_MAGIC == 0x3258_424Du32 && STRIDE_BLOCK_EXT2 == 48u32
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_entity("ru", "baobab_boat", dummy_entity_def())
+    assert b1.set_entity_boat("ru", "baobab_boat", id_hash("ru", "baobab_boat"))
+    b1.add_entity("ru", "baobab_chest_boat", dummy_entity_def())
+    assert b1.set_entity_chest_boat("ru", "baobab_chest_boat", id_hash("ru", "baobab_chest_boat"))
+    b1.add_entity("ru", "ashen", dummy_entity_def())
+    assert b1.set_entity_zombie(
+        "ru", "ashen",
+        "ru:textures/entity/ashen/ashen.png",
+        "ru:textures/entity/ashen/ashen_eyes.png",
+        ZOMBIE_FLAG_NO_SUN_BURN | ZOMBIE_FLAG_NO_BABY | ZOMBIE_FLAG_NO_WATER_CONVERT,
+        ZOMBIE_SOUND_HUSK,
+    )
+    b1.set_spawn_placement("ru", "ashen", SPAWN_PLACE_ON_GROUND, SPAWN_HM_MOTION_BLOCKING_NO_LEAVES, SPAWN_PRED_MONSTER)
+
+    // Multiple MBX2 setters on the same block compose into one record.
+    b1.set_block_sound_set("ru", "dorcel", "ru:baobab")
+    b1.set_block_speed_factor("ru", "dorcel", 0.5f32)
+    b1.set_block_stuck_speed("ru", "dorcel", 0.8f32, 0.75f32)
+    b1.set_block_graze_revert("ru", "peat_grass_block", id_hash("ru", "peat_dirt"))
+    b1.set_block_beacon_beam_rainbow("ru", "prismaglass")
+
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.spawn_placement_count() == 1u32
+    assert v1.zombie_count() == 1u32
+    assert v1.block_ext2_count() == 3u32
+    let .Some(sp) = v1.spawn_placement_at(r1.view_of(), 0u32) else { assert false; return }
+    assert sp.entity_hash == id_hash("ru", "ashen") && sp.predicate == SPAWN_PRED_MONSTER
+    let .Some(zd) = v1.zombie_at(r1.view_of(), 0u32) else { assert false; return }
+    assert zd.flags == 7u8 && zd.sound_preset == ZOMBIE_SOUND_HUSK
+    assert std.bytes.eq(v1.read_str(r1.view_of(), zd.texture_off, zd.texture_len), "ru:textures/entity/ashen/ashen.png")
+
+    // Merge with a second pack.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_block_beacon_beam_color("ru", "tinted_glass", 0xFF00FFAAu32)
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.block_ext2_count() == 4u32 && vm.zombie_count() == 1u32 && vm.spawn_placement_count() == 1u32
+
+    // Fail-closed validation: boat with 0 drop_item_hash, bad spawn predicate, bad stuck speed.
+    let bad_boat: ContentPackBuilder = ContentPackBuilder.new()
+    bad_boat.add_entity("ru", "b", dummy_entity_def())
+    assert bad_boat.set_entity_boat("ru", "b", 0u64)
+    assert bad_boat.finish_checked() is .Err(_)
+
+    let bad_sp: ContentPackBuilder = ContentPackBuilder.new()
+    bad_sp.set_spawn_placement("ru", "ashen", 0u8, 0u8, 99u8)
+    assert bad_sp.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_stuck: ContentPackBuilder = ContentPackBuilder.new()
+    bad_stuck.set_block_stuck_speed("ru", "x", 2.0f32, 0.5f32)
+    assert bad_stuck.finish_checked() is .Err(.MalformedPacket)
+}

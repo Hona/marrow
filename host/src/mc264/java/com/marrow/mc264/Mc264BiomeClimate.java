@@ -92,6 +92,28 @@ public final class Mc264BiomeClimate {
         }
     }
 
+    /** Dedicated-server-safe {@link ParticleType} for {@code TBL_PARTICLE} entries with {@code PART_FLAG_COLORED}. */
+    static final class MarrowColorParticleType extends ParticleType<net.minecraft.core.particles.ColorParticleOption> {
+        private final MapCodec<net.minecraft.core.particles.ColorParticleOption> codec;
+        private final StreamCodec<? super RegistryFriendlyByteBuf, net.minecraft.core.particles.ColorParticleOption> streamCodec;
+
+        MarrowColorParticleType(boolean overrideLimiter) {
+            super(overrideLimiter);
+            this.codec = net.minecraft.core.particles.ColorParticleOption.codec(this);
+            this.streamCodec = net.minecraft.core.particles.ColorParticleOption.streamCodec(this);
+        }
+
+        @Override
+        public MapCodec<net.minecraft.core.particles.ColorParticleOption> codec() {
+            return this.codec;
+        }
+
+        @Override
+        public StreamCodec<? super RegistryFriendlyByteBuf, net.minecraft.core.particles.ColorParticleOption> streamCodec() {
+            return this.streamCodec;
+        }
+    }
+
     private static volatile ClientLookup clientLookup;
 
     // ---- Bounded cursor-based ClientDamageEvent ring (128 entries x 104 B) ----

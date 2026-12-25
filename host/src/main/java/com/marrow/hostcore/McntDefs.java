@@ -1761,6 +1761,8 @@ public final class McntDefs {
     public static final int PART_FLAG_BLOCK_TINT = 1 << 9;
     /** {@code TBL_PARTICLE} flag bit 10: skip registration when {@code config/<ns>.bcfg} sets {@code registerParticles = false}. */
     public static final int PART_FLAG_CONFIG_GATED = 1 << 10;
+    /** {@code ParticleDef.flags} bit 11: register as {@code ParticleType<ColorParticleOption>}. */
+    public static final int PART_FLAG_COLORED = 1 << 11;
 
     /** {@code SoundDef.flags}: stream audio from disk instead of buffering in memory. */
     public static final int SOUND_FLAG_STREAMING = 1 << 0;

@@ -70,6 +70,7 @@ public final class Mc264Hooks {
     public static final String BIOME_REGIONS = "com/marrow/mc264/Mc264BiomeRegions";
     public static final String MATERIAL_RULES = "com/marrow/mc264/Mc264MaterialRules";
     public static final String BIOME_MODIFIERS = "com/marrow/mc264/Mc264BiomeModifiers";
+    public static final String BLOCK_POLISH = "com/marrow/mc264/Mc264BlockPolish";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
@@ -268,6 +269,16 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/biome/BiomeGenerationSettings";
     public static final String CLS_TEMPLATE_STRUCTURE_PIECE =
         "net/minecraft/world/level/levelgen/structure/TemplateStructurePiece";
+    public static final String CLS_BEACON_BLOCK_ENTITY =
+        "net/minecraft/world/level/block/entity/BeaconBlockEntity";
+    public static final String CLS_EAT_BLOCK_GOAL =
+        "net/minecraft/world/entity/ai/goal/EatBlockGoal";
+    public static final String CLS_NETHERRACK_BLOCK =
+        "net/minecraft/world/level/block/NetherrackBlock";
+    public static final String CLS_BIOME =
+        "net/minecraft/world/level/biome/Biome";
+    public static final String CLS_CREATE_BUFFET_BIOME_LIST =
+        "net/minecraft/client/gui/screens/CreateBuffetWorldScreen$BiomeList";
     public static final String DESC_TEMPLATE_PIECE_POST_PROCESS =
         "(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/StructureManager;"
             + "Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;"
@@ -1364,6 +1375,71 @@ public final class Mc264Hooks {
                     + "Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructurePlaceSettings;"
                     + "Lnet/minecraft/util/RandomSource;ILjava/lang/String;)Z",
                 Arg.field(CLS_TEMPLATE_STRUCTURE_PIECE, "templateName", "Ljava/lang/String;"))
+        )),
+        // MBX2 block polish: rainbow BeaconBeamBlock, sheep EatBlockGoal grazing, modded nylium bonemeal, 3-band SWAMP grass.
+        Map.entry(CLS_BEACON_BLOCK_ENTITY, List.of(
+            Hook.redirectInvoke(
+                "tick",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/block/state/BlockState;"
+                    + "Lnet/minecraft/world/level/block/entity/BeaconBlockEntity;)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/BeaconBeamBlock",
+                    "getColor",
+                    "()I"),
+                BLOCK_POLISH, "resolveBeaconBeamColor",
+                "(Lnet/minecraft/world/level/block/BeaconBeamBlock;"
+                    + "Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)I",
+                Arg.aload(0), Arg.aload(1))
+        )),
+        Map.entry(CLS_EAT_BLOCK_GOAL, List.of(
+            Hook.redirectInvoke(
+                "canUse",
+                "()Z",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/state/BlockState",
+                    "is",
+                    "(Ljava/lang/Object;)Z"),
+                BLOCK_POLISH, "isSheepEdibleGrass",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z"),
+            Hook.redirectInvoke(
+                "tick",
+                "()V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/state/BlockState",
+                    "is",
+                    "(Ljava/lang/Object;)Z"),
+                BLOCK_POLISH, "isSheepEdibleGrass",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Ljava/lang/Object;)Z"),
+            Hook.redirectInvoke(
+                "tick",
+                "()V",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/Level",
+                    "setBlock",
+                    "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z"),
+                BLOCK_POLISH, "setGrazedBlock",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+                    + "Lnet/minecraft/world/level/block/state/BlockState;I)Z")
+        )),
+        Map.entry(CLS_NETHERRACK_BLOCK, List.of(
+            Hook.headVeto(
+                "performBonemeal",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/util/RandomSource;"
+                    + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;"
+                    + "Lnet/minecraft/world/level/block/BonemealSource;)V",
+                BLOCK_POLISH, "onNetherrackBonemeal",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/util/RandomSource;"
+                    + "Lnet/minecraft/core/BlockPos;)Z",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
+        Map.entry(CLS_BIOME, List.of(
+            Hook.tailFilterReturn(
+                "getGrassColor",
+                "(DD)I",
+                BLOCK_POLISH, "filterGrassColor",
+                "(ILnet/minecraft/world/level/biome/Biome;DD)I",
+                Arg.THIS, Arg.dload(1), Arg.dload(3))
         )),
         Map.entry(CLS_ENTITY_TYPE, List.of(
             // Tag MarrowEntity instances created with EntitySpawnReason.LOAD so ENTITY_EVENT_LOADED
@@ -2919,6 +2995,17 @@ public final class Mc264Hooks {
                 "()Lnet/minecraft/client/color/block/BlockColors;",
                 BLOCK_TINTS_CLIENT, "onCreateDefault",
                 "(Lnet/minecraft/client/color/block/BlockColors;)Lnet/minecraft/client/color/block/BlockColors;")
+        )),
+        Map.entry(CLS_CREATE_BUFFET_BIOME_LIST, List.of(
+            Hook.redirectInvoke(
+                "filterEntries",
+                "(Ljava/lang/String;)V",
+                InvokeMatch.first(
+                    "net/minecraft/core/Registry",
+                    "listElements",
+                    "()Ljava/util/stream/Stream;"),
+                BLOCK_POLISH, "filterBuffetBiomes",
+                "(Lnet/minecraft/core/Registry;)Ljava/util/stream/Stream;")
         )),
         Map.entry(CLS_GUI, List.of(
             Hook.head("extractRenderState", "(Lnet/minecraft/client/DeltaTracker;ZZ)V",
@@ -5170,6 +5257,9 @@ public final class Mc264Hooks {
             "frozen", "Z",
             "unregisteredIntrusiveHolders", "Ljava/util/Map;"
         );
+        if (model.interfaces().stream().anyMatch(ie -> IFACE_REGISTRY_RESET.equals(ie.asInternalName()))) {
+            return null;
+        }
         requireMethod(model, "refreshTagsInHolders", "()V");
 
         var cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_MAPPED_REGISTRY);
@@ -5356,8 +5446,40 @@ public final class Mc264Hooks {
                     cb.return_();
                 })
         );
+        List<Hook> aliasHooks = List.of(
+            Hook.tailFilterReturn(
+                "get",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+                BLOCK_POLISH, "filterRegistryGet",
+                "(Ljava/util/Optional;Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "getValue",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                BLOCK_POLISH, "filterRegistryGetValue",
+                "(Ljava/lang/Object;Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "get",
+                "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+                BLOCK_POLISH, "filterRegistryGetKey",
+                "(Ljava/util/Optional;Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "getValue",
+                "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;",
+                BLOCK_POLISH, "filterRegistryGetValueKey",
+                "(Ljava/lang/Object;Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;)Ljava/lang/Object;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "containsKey",
+                "(Lnet/minecraft/resources/Identifier;)Z",
+                BLOCK_POLISH, "filterRegistryContainsKey",
+                "(ZLnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;)Z",
+                Arg.THIS, Arg.aload(1))
+        );
         return ClassFileHooker.apply(
-            classBytes, List.of(), List.of(), List.of(IFACE_REGISTRY_RESET), methods,
+            classBytes, aliasHooks, List.of(), List.of(IFACE_REGISTRY_RESET), methods,
             ClassFileHooker.offlineResolver(resolver));
     }
 

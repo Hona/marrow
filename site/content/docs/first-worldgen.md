@@ -228,3 +228,11 @@ Two zero-upcall placement filters are also built in:
 - **`marrow:config_condition`:** `{ "type": "marrow:config_condition", "config_key": "mymod.flag", "config_default": true, "invert": false }`.
 
 To invoke any registered `worldgen/feature` (vanilla or `marrow:feature`) from a sapling, bonemeal, or command hook, call `WorldWrite.place_feature(dim, x, y, z, xxh64("ns:path", 0)) -> bool`.
+
+## Hidden biomes, legacy aliases, boats, zombies, and block extras v2 {#worldgen-polish}
+
+- **Hidden buffet biomes:** List retired biomes in `data/<ns>/marrow_worldgen/hidden_biomes.json` (`{ "biomes": ["ns:old_biome"] }`) or tag them `#marrow:hidden_from_buffet` to hide them from the single-biome world screen while keeping existing saves readable.
+- **Legacy registry aliases:** Map renamed mod IDs in `data/<ns>/marrow_worldgen/registry_aliases.json` (`{ "block": { "ns:old": "ns:new" }, "item": { ... }, "entity_type": { ... }, "biome": { ... } }`). Lookups resolve strictly on miss, flatten multi-hop chains, drop cycles, and never alias `minecraft:` IDs.
+- **3-band swamp grass & modded nylium:** Biomes that set both `grass_color_modifier: "swamp"` and an explicit `grass_color` override get a 3-band swamp grass tint (`#4C763C`, the override color, and `#6A7039`). Bonemealing `minecraft:netherrack` spreads adjacent modded `#minecraft:nylium` blocks alongside vanilla crimson and warped nylium.
+- **Custom boats, zombies, spawn placements, and colored particles (zero-ABI):** Use `ContentPackBuilder.set_entity_boat` (`ENT_BASE_BOAT = 5`), `set_entity_chest_boat` (`ENT_BASE_CHEST_BOAT = 6`), `set_entity_zombie` (`ENT_BASE_ZOMBIE = 7` + `MEXT`/`MZMB` v1), `set_spawn_placement` (`MEXT`/`MSPN` v1), and `PART_FLAG_COLORED` (`1 << 11`, `ParticleType<ColorParticleOption>`).
+- **Block extras v2 (`MEXT`/`MBX2` v1):** Composable per-block setters `set_block_sound_set` (points at `data/<ns>/block_sound_set/<name>.json`), `set_block_speed_factor`, `set_block_stuck_speed`, `set_block_graze_revert` (sheep `EatBlockGoal`), `set_block_beacon_beam_rainbow`, and `set_block_beacon_beam_color`.

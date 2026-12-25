@@ -225,6 +225,9 @@ pub struct ContentPackBuilder {
     priv block_tints: Vec<BlockTintEntry>
     priv block_anim_particles: Vec<BlockAnimParticleEntry>
     priv block_tint_procs: Vec<BlockTintProcEntry>
+    priv spawn_placements: Vec<SpawnPlacementEntry>
+    priv zombies: Vec<ZombieDefEntry>
+    priv block_ext2: Vec<BlockExt2Entry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -270,6 +273,9 @@ pub struct ContentPackView {
     priv block_tints: TableSpan
     priv block_anim_particles: TableSpan
     priv block_tint_procs: TableSpan
+    priv spawn_placements: TableSpan
+    priv zombies: TableSpan
+    priv block_ext2: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +507,9 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_tints: Vec.new<BlockTintEntry>()
         block_anim_particles: Vec.new<BlockAnimParticleEntry>()
         block_tint_procs: Vec.new<BlockTintProcEntry>()
+        spawn_placements: Vec.new<SpawnPlacementEntry>()
+        zombies: Vec.new<ZombieDefEntry>()
+        block_ext2: Vec.new<BlockExt2Entry>()
     }
 }
 
@@ -4867,6 +4876,9 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         block_tints: trailing.mext.mbtn
         block_anim_particles: trailing.mext.mbap
         block_tint_procs: trailing.mext.mbtp
+        spawn_placements: trailing.mext.mspn
+        zombies: trailing.mext.mzmb
+        block_ext2: trailing.mext.mbx2
     }
 }
 

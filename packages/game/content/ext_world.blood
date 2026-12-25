@@ -1,0 +1,642 @@
+namespace content
+
+// `MEXT` v1 sub-tables for:
+//   - `MSPN` v1 (0x4E50534D, 16 B): declarative `SpawnPlacements` keyed by `entity_hash`
+//   - `MZMB` v1 (0x424D5A4D, 32 B): `ENT_BASE_ZOMBIE` texture, emissive eyes, flags, and sound preset
+//   - `MBX2` v1 (0x3258424D, 48 B): block extras v2 (beacon beam, speed_factor, stuck speed,
+//     custom `BlockSoundSet`, and sheep `EatBlockGoal` graze revert block)
+
+/// `SpawnPlacementDef.placement_type`: vanilla `SpawnPlacementTypes.ON_GROUND`.
+pub const SPAWN_PLACE_ON_GROUND: u8 = 0u8
+/// `SpawnPlacementDef.placement_type`: vanilla `SpawnPlacementTypes.IN_WATER`.
+pub const SPAWN_PLACE_IN_WATER: u8 = 1u8
+/// `SpawnPlacementDef.placement_type`: vanilla `SpawnPlacementTypes.IN_LAVA`.
+pub const SPAWN_PLACE_IN_LAVA: u8 = 2u8
+/// `SpawnPlacementDef.placement_type`: vanilla `SpawnPlacementTypes.NO_RESTRICTIONS`.
+pub const SPAWN_PLACE_NO_RESTRICTIONS: u8 = 3u8
+/// Highest valid `SPAWN_PLACE_*` code.
+pub const SPAWN_PLACE_MAX: u8 = 3u8
+
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.MOTION_BLOCKING_NO_LEAVES`.
+pub const SPAWN_HM_MOTION_BLOCKING_NO_LEAVES: u8 = 0u8
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.MOTION_BLOCKING`.
+pub const SPAWN_HM_MOTION_BLOCKING: u8 = 1u8
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.WORLD_SURFACE_WG`.
+pub const SPAWN_HM_WORLD_SURFACE_WG: u8 = 2u8
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.WORLD_SURFACE`.
+pub const SPAWN_HM_WORLD_SURFACE: u8 = 3u8
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.OCEAN_FLOOR_WG`.
+pub const SPAWN_HM_OCEAN_FLOOR_WG: u8 = 4u8
+/// `SpawnPlacementDef.heightmap`: `Heightmap.Types.OCEAN_FLOOR`.
+pub const SPAWN_HM_OCEAN_FLOOR: u8 = 5u8
+/// Highest valid `SPAWN_HM_*` code.
+pub const SPAWN_HM_MAX: u8 = 5u8
+
+/// `SpawnPlacementDef.predicate`: `Mob.checkMobSpawnRules`.
+pub const SPAWN_PRED_MOB: u8 = 0u8
+/// `SpawnPlacementDef.predicate`: `Monster.checkMonsterSpawnRules`.
+pub const SPAWN_PRED_MONSTER: u8 = 1u8
+/// `SpawnPlacementDef.predicate`: `Animal.checkAnimalSpawnRules`.
+pub const SPAWN_PRED_ANIMAL: u8 = 2u8
+/// `SpawnPlacementDef.predicate`: `WaterAnimal.checkSurfaceWaterAnimalSpawnRules`.
+pub const SPAWN_PRED_WATER_CREATURE: u8 = 3u8
+/// `SpawnPlacementDef.predicate`: `Monster.checkAnyLightMonsterSpawnRules`.
+pub const SPAWN_PRED_ANY_LIGHT_MONSTER: u8 = 4u8
+/// `SpawnPlacementDef.predicate`: `Monster.checkSurfaceMonstersSpawnRules`.
+pub const SPAWN_PRED_SURFACE_MONSTER: u8 = 5u8
+/// Highest valid `SPAWN_PRED_*` code.
+pub const SPAWN_PRED_MAX: u8 = 5u8
+
+/// `ZombieDef.flags` bit 0: immune to burning in daylight (`isSunSensitive() == false`).
+pub const ZOMBIE_FLAG_NO_SUN_BURN: u8 = 1u8 << 0u8
+/// `ZombieDef.flags` bit 1: never spawns or renders as a baby zombie.
+pub const ZOMBIE_FLAG_NO_BABY: u8 = 1u8 << 1u8
+/// `ZombieDef.flags` bit 2: does not convert into a drowned when submerged.
+pub const ZOMBIE_FLAG_NO_WATER_CONVERT: u8 = 1u8 << 2u8
+/// Bitmask of all valid `ZOMBIE_FLAG_*` bits.
+pub const ZOMBIE_FLAGS_MASK: u8 = 7u8
+
+/// `ZombieDef.sound_preset`: vanilla zombie sounds.
+pub const ZOMBIE_SOUND_ZOMBIE: u8 = 0u8
+/// `ZombieDef.sound_preset`: vanilla husk sounds.
+pub const ZOMBIE_SOUND_HUSK: u8 = 1u8
+/// `ZombieDef.sound_preset`: vanilla drowned sounds.
+pub const ZOMBIE_SOUND_DROWNED: u8 = 2u8
+/// `ZombieDef.sound_preset`: vanilla zombified piglin sounds.
+pub const ZOMBIE_SOUND_ZOMBIFIED_PIGLIN: u8 = 3u8
+/// Highest valid `ZOMBIE_SOUND_*` preset.
+pub const ZOMBIE_SOUND_MAX: u8 = 3u8
+
+/// `BlockExt2Def.flags` bit 0: implement `BeaconBeamBlock` with a time-and-position rainbow beam.
+pub const MBX2_BEACON_BEAM_RAINBOW: u32 = 1u32 << 0u32
+/// `BlockExt2Def.flags` bit 1: implement `BeaconBeamBlock` with static `beacon_beam_argb`.
+pub const MBX2_BEACON_BEAM_COLOR: u32 = 1u32 << 1u32
+/// Bitmask of all valid `MBX2_*` flag bits.
+pub const MBX2_FLAGS_MASK: u32 = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR
+
+/// One declarative `SpawnPlacements` record in `MEXT`/`MSPN` v1 (`16` bytes).
+@derive(Copy, Eq)
+pub struct SpawnPlacementDef {
+    /// Target entity `xxh64("ns:path", 0)`.
+    pub entity_hash: u64
+    /// `SPAWN_PLACE_*` code.
+    pub placement_type: u8
+    /// `SPAWN_HM_*` code.
+    pub heightmap: u8
+    /// `SPAWN_PRED_*` code.
+    pub predicate: u8
+}
+
+/// One declarative `ENT_BASE_ZOMBIE` descriptor in `MEXT`/`MZMB` v1 (`32` bytes).
+@derive(Copy, Eq)
+pub struct ZombieDef {
+    /// Target entity `xxh64("ns:path", 0)`.
+    pub entity_hash: u64
+    /// String-pool offset of body texture `Identifier` (empty defaults to `ns:textures/entity/<path>/<path>.png`).
+    pub texture_off: u32
+    /// String-pool length of body texture `Identifier`.
+    pub texture_len: u32
+    /// String-pool offset of optional emissive `EyesLayer` texture `Identifier`.
+    pub eyes_off: u32
+    /// String-pool length of optional emissive eyes texture (`0` = auto-detect `<path>_eyes.png` or none).
+    pub eyes_len: u32
+    /// `ZOMBIE_FLAG_*` bitmask.
+    pub flags: u8
+    /// `ZOMBIE_SOUND_*` preset.
+    pub sound_preset: u8
+}
+
+/// One declarative block extras v2 record in `MEXT`/`MBX2` v1 (`48` bytes).
+@derive(Copy)
+pub struct BlockExt2Def {
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// `MBX2_*` bitmask.
+    pub flags: u32
+    /// Static `0xAARRGGBB` beacon-beam color when `MBX2_BEACON_BEAM_COLOR` is set.
+    pub beacon_beam_argb: u32
+    /// `BlockBehaviour.Properties.speedFactor` (`0.0` = default `1.0`, else `0.0..=16.0`).
+    pub speed_factor: f32
+    /// Horizontal `Entity.makeStuckInBlock` multiplier (`0.0` = disabled, else `0.0..=1.0`).
+    pub stuck_speed_xz: f32
+    /// Vertical `Entity.makeStuckInBlock` multiplier (`0.0` = matches `stuck_speed_xz`, else `0.0..=1.0`).
+    pub stuck_speed_y: f32
+    /// String-pool offset of optional `data/<ns>/block_sound_set/<path>.json` ID (`"ns:path"`).
+    pub sound_set_off: u32
+    /// String-pool length of optional `BlockSoundSet` ID (`0` = use `BlockDef.sound`).
+    pub sound_set_len: u32
+    /// Optional `xxh64("ns:path", 0)` of the block left behind when a sheep's `EatBlockGoal` grazes this block (`0` = none).
+    pub graze_revert_hash: u64
+}
+
+@derive(Copy)
+priv struct SpawnPlacementEntry {
+    pub seq: u64
+    pub def: SpawnPlacementDef
+}
+
+@derive(Copy)
+priv struct ZombieDefEntry {
+    pub seq: u64
+    pub def: ZombieDef
+}
+
+@derive(Copy)
+priv struct BlockExt2Entry {
+    pub seq: u64
+    pub def: BlockExt2Def
+}
+
+/// Registers a declarative `SpawnPlacements` rule for entity `ns:path`.
+pub fn ContentPackBuilder.set_spawn_placement(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    placement_type: u8,
+    heightmap: u8,
+    predicate: u8,
+) {
+    ContentPackBuilder.set_spawn_placement_hash(mut b, id_hash(ns, path), placement_type, heightmap, predicate)
+}
+
+/// Registers a declarative `SpawnPlacements` rule by precomputed entity `xxh64("ns:path", 0)`.
+pub fn ContentPackBuilder.set_spawn_placement_hash(
+    mut b: ContentPackBuilder,
+    entity_hash: u64,
+    placement_type: u8,
+    heightmap: u8,
+    predicate: u8,
+) {
+    b.spawn_placements.push(SpawnPlacementEntry {
+        seq: b.spawn_placements.len()
+        def: SpawnPlacementDef {
+            entity_hash: entity_hash
+            placement_type: placement_type
+            heightmap: heightmap
+            predicate: predicate
+        }
+    })
+}
+
+/// Configures the most recently added `EntityDef` matching `ns:path` as a custom `Zombie`
+/// (`ENT_BASE_ZOMBIE`) with optional body `texture`, emissive `eyes_texture`, `ZOMBIE_FLAG_*`
+/// flags, and `ZOMBIE_SOUND_*` preset. Pass `""` for `texture` / `eyes_texture` to use the
+/// default `ns:textures/entity/<path>/<path>[_eyes].png` convention.
+pub fn ContentPackBuilder.set_entity_zombie(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    eyes_texture: str,
+    flags: u8,
+    sound_preset: u8,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_ZOMBIE
+        break_particle_count: 0u8
+        flags: 0u8
+        hit_damage: 0.0f32
+        gravity: 0.0f32
+        render_scale: 1.0f32
+        default_item_hash: 0u64
+        hit_sound_hash: 0u64
+    })
+    if ok {
+        add_zombie_by_hash(mut b, id_hash(ns, path), texture, eyes_texture, flags, sound_preset)
+    }
+    ok
+}
+
+priv fn add_zombie_by_hash(
+    mut b: ContentPackBuilder,
+    entity_hash: u64,
+    texture: str,
+    eyes_texture: str,
+    flags: u8,
+    sound_preset: u8,
+) {
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, texture)
+    let eid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, eyes_texture)
+    b.zombies.push(ZombieDefEntry {
+        seq: b.zombies.len()
+        def: ZombieDef {
+            entity_hash: entity_hash
+            texture_off: tid
+            texture_len: 0u32
+            eyes_off: eid
+            eyes_len: 0u32
+            flags: flags
+            sound_preset: sound_preset
+        }
+    })
+}
+
+priv fn find_or_add_mbx2(mut b: ContentPackBuilder, block_hash: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < b.block_ext2.len() {
+        if b.block_ext2[i].def.block_hash == block_hash {
+            return i
+        }
+        i += 1u64
+    }
+    let empty_id: u32 = intern_string(mut b.pool_strs, mut b.pool_map, "")
+    let idx: u64 = b.block_ext2.len()
+    b.block_ext2.push(BlockExt2Entry {
+        seq: idx
+        def: BlockExt2Def {
+            block_hash: block_hash
+            flags: 0u32
+            beacon_beam_argb: 0u32
+            speed_factor: 0.0f32
+            stuck_speed_xz: 0.0f32
+            stuck_speed_y: 0.0f32
+            sound_set_off: empty_id
+            sound_set_len: 0u32
+            graze_revert_hash: 0u64
+        }
+    })
+    idx
+}
+
+/// Binds a custom data-driven `26.4.1` `BlockSoundSet` (`data/<ns>/block_sound_set/<name>.json`,
+/// passed as `"ns:name"`) to block `ns:path`. Composes with other `MBX2` setters on the same block.
+pub fn ContentPackBuilder.set_block_sound_set(mut b: ContentPackBuilder, ns: str, path: str, sound_set_id: str) {
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, sound_set_id)
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.sound_set_off = sid
+}
+
+/// Sets `BlockBehaviour.Properties.speedFactor` (`0.0 < factor <= 16.0`) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_speed_factor(mut b: ContentPackBuilder, ns: str, path: str, factor: f32) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.speed_factor = factor
+}
+
+/// Sets `Entity.makeStuckInBlock` speed multipliers (`0.0 < xz, y <= 1.0`) on block `ns:path`.
+pub fn ContentPackBuilder.set_block_stuck_speed(mut b: ContentPackBuilder, ns: str, path: str, xz: f32, y: f32) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.stuck_speed_xz = xz
+    b.block_ext2[idx].def.stuck_speed_y = y
+}
+
+/// Marks block `ns:path` as sheep-edible in `EatBlockGoal`, reverting to `revert_block_hash` when grazed.
+pub fn ContentPackBuilder.set_block_graze_revert(mut b: ContentPackBuilder, ns: str, path: str, revert_block_hash: u64) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.graze_revert_hash = revert_block_hash
+}
+
+/// Marks block `ns:path` as a `BeaconBeamBlock` emitting a time-and-position rainbow beam.
+pub fn ContentPackBuilder.set_block_beacon_beam_rainbow(mut b: ContentPackBuilder, ns: str, path: str) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.flags = b.block_ext2[idx].def.flags | MBX2_BEACON_BEAM_RAINBOW
+}
+
+/// Marks block `ns:path` as a `BeaconBeamBlock` tinting beacon beams with static `0xAARRGGBB` `argb`.
+pub fn ContentPackBuilder.set_block_beacon_beam_color(mut b: ContentPackBuilder, ns: str, path: str, argb: u32) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    b.block_ext2[idx].def.flags = b.block_ext2[idx].def.flags | MBX2_BEACON_BEAM_COLOR
+    b.block_ext2[idx].def.beacon_beam_argb = argb
+}
+
+priv fn is_valid_mbx2(d: BlockExt2Def) -> bool {
+    d.block_hash != 0u64
+        && (d.flags & (~MBX2_FLAGS_MASK)) == 0u32
+        && std.f32.is_finite(d.speed_factor) && d.speed_factor >= 0.0f32 && d.speed_factor <= 16.0f32
+        && std.f32.is_finite(d.stuck_speed_xz) && d.stuck_speed_xz >= 0.0f32 && d.stuck_speed_xz <= 1.0f32
+        && std.f32.is_finite(d.stuck_speed_y) && d.stuck_speed_y >= 0.0f32 && d.stuck_speed_y <= 1.0f32
+}
+
+priv fn append_mspn_subtable(mut b: ContentPackBuilder, mut out: std.bytes.Bytes) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.spawn_placements.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > SPAWN_PLACEMENT_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: SpawnPlacementDef = b.spawn_placements[i].def
+        if d.entity_hash == 0u64 || d.placement_type > SPAWN_PLACE_MAX || d.heightmap > SPAWN_HM_MAX || d.predicate > SPAWN_PRED_MAX {
+            return .Err(.MalformedPacket)
+        }
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.spawn_placements.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: SpawnPlacementEntry, c: SpawnPlacementEntry| -> Ordering {
+            if a.def.entity_hash < c.def.entity_hash { .Less }
+            else if a.def.entity_hash > c.def.entity_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<SpawnPlacementDef> = Vec.with_capacity<SpawnPlacementDef>(n)
+    i = 0u64
+    while i < n {
+        let d: SpawnPlacementDef = b.spawn_placements[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].entity_hash == d.entity_hash { uniq[uniq.len() - 1u64] = d }
+        else { uniq.push(d) }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(SPAWN_PLACEMENT_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_SPAWN_PLACEMENT)
+    out.push_u32_le(SPAWN_PLACEMENT_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: SpawnPlacementDef = uniq[i]
+        out.push_u64_le(d.entity_hash)
+        out.push_byte(d.placement_type)
+        out.push_byte(d.heightmap)
+        out.push_byte(d.predicate)
+        out.push_byte(0u8)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: SPAWN_PLACEMENT_MAGIC, off: start.to_u32(), len: len.to_u32(), version: SPAWN_PLACEMENT_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_mzmb_subtable(mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.zombies.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > ZOMBIE_DEF_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: ZombieDef = b.zombies[i].def
+        let ts: StrSpan = resolve_span(spans, d.texture_off)
+        let es: StrSpan = resolve_span(spans, d.eyes_off)
+        if d.entity_hash == 0u64 || (d.flags & (~ZOMBIE_FLAGS_MASK)) != 0u8 || d.sound_preset > ZOMBIE_SOUND_MAX {
+            return .Err(.MalformedPacket)
+        }
+        b.zombies[i].def.texture_off = ts.off; b.zombies[i].def.texture_len = ts.len
+        b.zombies[i].def.eyes_off = es.off; b.zombies[i].def.eyes_len = es.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.zombies.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ZombieDefEntry, c: ZombieDefEntry| -> Ordering {
+            if a.def.entity_hash < c.def.entity_hash { .Less }
+            else if a.def.entity_hash > c.def.entity_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<ZombieDef> = Vec.with_capacity<ZombieDef>(n)
+    i = 0u64
+    while i < n {
+        let d: ZombieDef = b.zombies[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].entity_hash == d.entity_hash { uniq[uniq.len() - 1u64] = d }
+        else { uniq.push(d) }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(ZOMBIE_DEF_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_ZOMBIE_DEF)
+    out.push_u32_le(ZOMBIE_DEF_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: ZombieDef = uniq[i]
+        out.push_u64_le(d.entity_hash)
+        out.push_u32_le(d.texture_off); out.push_u32_le(d.texture_len)
+        out.push_u32_le(d.eyes_off); out.push_u32_le(d.eyes_len)
+        out.push_byte(d.flags); out.push_byte(d.sound_preset)
+        out.push_u16_le(0u16); out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: ZOMBIE_DEF_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ZOMBIE_DEF_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_mbx2_subtable(mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.block_ext2.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > BLOCK_EXT2_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: BlockExt2Def = b.block_ext2[i].def
+        if !is_valid_mbx2(d) { return .Err(.MalformedPacket) }
+        let ss: StrSpan = resolve_span(spans, d.sound_set_off)
+        b.block_ext2[i].def.sound_set_off = ss.off
+        b.block_ext2[i].def.sound_set_len = ss.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.block_ext2.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BlockExt2Entry, c: BlockExt2Entry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(BLOCK_EXT2_MAGIC)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(STRIDE_BLOCK_EXT2)
+    out.push_u32_le(BLOCK_EXT2_VERSION)
+    i = 0u64
+    while i < n {
+        let d: BlockExt2Def = b.block_ext2[i].def
+        out.push_u64_le(d.block_hash)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(d.beacon_beam_argb)
+        out.push_u32_le(d.speed_factor.to_bits())
+        out.push_u32_le(d.stuck_speed_xz.to_bits())
+        out.push_u32_le(d.stuck_speed_y.to_bits())
+        out.push_u32_le(d.sound_set_off)
+        out.push_u32_le(d.sound_set_len)
+        out.push_u32_le(0u32)
+        out.push_u64_le(d.graze_revert_hash)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: BLOCK_EXT2_MAGIC, off: start.to_u32(), len: len.to_u32(), version: BLOCK_EXT2_VERSION.to_u16(), flags: 0u16 }))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mspn_at(raw: [u8], at: u64) -> SpawnPlacementDef {
+    SpawnPlacementDef {
+        entity_hash: wire.get_u64_le(raw, at)
+        placement_type: raw[at + 8u64]
+        heightmap: raw[at + 9u64]
+        predicate: raw[at + 10u64]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mzmb_at(raw: [u8], at: u64) -> ZombieDef {
+    ZombieDef {
+        entity_hash: wire.get_u64_le(raw, at)
+        texture_off: wire.get_u32_le(raw, at + 8u64)
+        texture_len: wire.get_u32_le(raw, at + 12u64)
+        eyes_off: wire.get_u32_le(raw, at + 16u64)
+        eyes_len: wire.get_u32_le(raw, at + 20u64)
+        flags: raw[at + 24u64]
+        sound_preset: raw[at + 25u64]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mbx2_at(raw: [u8], at: u64) -> BlockExt2Def {
+    BlockExt2Def {
+        block_hash: wire.get_u64_le(raw, at)
+        flags: wire.get_u32_le(raw, at + 8u64)
+        beacon_beam_argb: wire.get_u32_le(raw, at + 12u64)
+        speed_factor: wire.get_f32_le(raw, at + 16u64)
+        stuck_speed_xz: wire.get_f32_le(raw, at + 20u64)
+        stuck_speed_y: wire.get_f32_le(raw, at + 24u64)
+        sound_set_off: wire.get_u32_le(raw, at + 28u64)
+        sound_set_len: wire.get_u32_le(raw, at + 32u64)
+        graze_revert_hash: wire.get_u64_le(raw, at + 40u64)
+    }
+}
+
+priv fn validate_mext_world_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) -> Result<(), ContentError> {
+    if spans.has_mspn {
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mspn.count {
+            let at: u64 = spans.mspn.off + i * spans.mspn.stride
+            let d: SpawnPlacementDef = read_mspn_at(raw, at)
+            if d.entity_hash == 0u64 || d.placement_type > SPAWN_PLACE_MAX || d.heightmap > SPAWN_HM_MAX
+                || d.predicate > SPAWN_PRED_MAX || raw[at + 11u64] != 0u8 || wire.get_u32_le(raw, at + 12u64) != 0u32
+                || (i > 0u64 && d.entity_hash <= prev)
+            {
+                return .Err(.MalformedPacket)
+            }
+            prev = d.entity_hash
+            i += 1u64
+        }
+    }
+    if spans.has_mzmb {
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mzmb.count {
+            let at: u64 = spans.mzmb.off + i * spans.mzmb.stride
+            let d: ZombieDef = read_mzmb_at(raw, at)
+            if d.entity_hash == 0u64 || (d.flags & (~ZOMBIE_FLAGS_MASK)) != 0u8 || d.sound_preset > ZOMBIE_SOUND_MAX
+                || wire.get_u16_le(raw, at + 26u64) != 0u16 || wire.get_u32_le(raw, at + 28u64) != 0u32
+                || (i > 0u64 && d.entity_hash <= prev)
+            {
+                return .Err(.MalformedPacket)
+            }
+            if d.texture_len > 0u32 {
+                if check_pool_span(raw, po, pl, d.texture_off.to_u64(), d.texture_len.to_u64()) is .Err(e) { return .Err(e) }
+            }
+            if d.eyes_len > 0u32 {
+                if check_pool_span(raw, po, pl, d.eyes_off.to_u64(), d.eyes_len.to_u64()) is .Err(e) { return .Err(e) }
+            }
+            prev = d.entity_hash
+            i += 1u64
+        }
+    }
+    if spans.has_mbx2 {
+        let prev: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mbx2.count {
+            let at: u64 = spans.mbx2.off + i * spans.mbx2.stride
+            let d: BlockExt2Def = read_mbx2_at(raw, at)
+            if !is_valid_mbx2(d) || wire.get_u32_le(raw, at + 36u64) != 0u32 || (i > 0u64 && d.block_hash <= prev) {
+                return .Err(.MalformedPacket)
+            }
+            if d.sound_set_len > 0u32 {
+                if check_pool_span(raw, po, pl, d.sound_set_off.to_u64(), d.sound_set_len.to_u64()) is .Err(e) { return .Err(e) }
+            }
+            prev = d.block_hash
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn merge_mext_world_tables(raw: [u8], view: ContentPackView, mut b: ContentPackBuilder) {
+    let sc: u32 = view.spawn_placement_count()
+    let i: u32 = 0u32
+    while i < sc {
+        if view.spawn_placement_at(raw, i) is .Some(d) {
+            b.set_spawn_placement_hash(d.entity_hash, d.placement_type, d.heightmap, d.predicate)
+        }
+        i += 1u32
+    }
+    let zc: u32 = view.zombie_count()
+    i = 0u32
+    while i < zc {
+        if view.zombie_at(raw, i) is .Some(d) {
+            add_zombie_by_hash(
+                mut b, d.entity_hash,
+                mext_str_opt(view, raw, d.texture_off, d.texture_len),
+                mext_str_opt(view, raw, d.eyes_off, d.eyes_len),
+                d.flags, d.sound_preset)
+        }
+        i += 1u32
+    }
+    let bc: u32 = view.block_ext2_count()
+    i = 0u32
+    while i < bc {
+        if view.block_ext2_at(raw, i) is .Some(d) {
+            let ss: str = mext_str_opt(view, raw, d.sound_set_off, d.sound_set_len)
+            let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, ss)
+            let idx: u64 = find_or_add_mbx2(mut b, d.block_hash)
+            b.block_ext2[idx].def = BlockExt2Def {
+                block_hash: d.block_hash
+                flags: d.flags
+                beacon_beam_argb: d.beacon_beam_argb
+                speed_factor: d.speed_factor
+                stuck_speed_xz: d.stuck_speed_xz
+                stuck_speed_y: d.stuck_speed_y
+                sound_set_off: sid
+                sound_set_len: 0u32
+                graze_revert_hash: d.graze_revert_hash
+            }
+        }
+        i += 1u32
+    }
+}
+
+/// Returns the number of `SpawnPlacementDef` entries in this view's `MEXT`/`MSPN` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.spawn_placement_count(v: ContentPackView) -> u32 { v.spawn_placements.count.to_u32() }
+
+/// Returns the `SpawnPlacementDef` at sorted index `idx` from `MEXT`/`MSPN`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.spawn_placement_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<SpawnPlacementDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.spawn_placements.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mspn_at(raw, v.spawn_placements.off + i * v.spawn_placements.stride))
+}
+
+/// Returns the number of `ZombieDef` entries in this view's `MEXT`/`MZMB` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.zombie_count(v: ContentPackView) -> u32 { v.zombies.count.to_u32() }
+
+/// Returns the `ZombieDef` at sorted index `idx` from `MEXT`/`MZMB`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.zombie_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<ZombieDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.zombies.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mzmb_at(raw, v.zombies.off + i * v.zombies.stride))
+}
+
+/// Returns the number of `BlockExt2Def` entries in this view's `MEXT`/`MBX2` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_ext2_count(v: ContentPackView) -> u32 { v.block_ext2.count.to_u32() }
+
+/// Returns the `BlockExt2Def` at sorted index `idx` from `MEXT`/`MBX2`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_ext2_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<BlockExt2Def> {
+    let i: u64 = idx.to_u64()
+    if i >= v.block_ext2.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mbx2_at(raw, v.block_ext2.off + i * v.block_ext2.stride))
+}

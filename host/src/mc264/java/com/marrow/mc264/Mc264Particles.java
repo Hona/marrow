@@ -222,7 +222,9 @@ public final class Mc264Particles {
                 return null;
             }
             BlockState blockState = opts instanceof BlockParticleOption bpo ? bpo.getState() : null;
-            return new MarrowSpriteParticle(level, x, y, z, xd, yd, zd, initial, sprites, def, blockState);
+            net.minecraft.core.particles.ColorParticleOption colorOpt =
+                opts instanceof net.minecraft.core.particles.ColorParticleOption cpo ? cpo : null;
+            return new MarrowSpriteParticle(level, x, y, z, xd, yd, zd, initial, sprites, def, blockState, colorOpt);
         }
     }
 
@@ -246,7 +248,8 @@ public final class Mc264Particles {
             TextureAtlasSprite initialSprite,
             SpriteSet sprites,
             McntDefs.ParticleDef def,
-            BlockState blockState
+            BlockState blockState,
+            net.minecraft.core.particles.ColorParticleOption colorOpt
         ) {
             super(level, x, y, z, xd, yd, zd, initialSprite);
             int flags = def.flags();
@@ -264,7 +267,14 @@ public final class Mc264Particles {
             this.rCol = ((rgba >>> 24) & 0xFF) / 255.0f;
             this.gCol = ((rgba >>> 16) & 0xFF) / 255.0f;
             this.bCol = ((rgba >>> 8) & 0xFF) / 255.0f;
-            this.baseAlpha = (rgba & 0xFF) / 255.0f;
+            float a0 = (rgba & 0xFF) / 255.0f;
+            if (colorOpt != null) {
+                this.rCol *= colorOpt.getRed();
+                this.gCol *= colorOpt.getGreen();
+                this.bCol *= colorOpt.getBlue();
+                a0 *= colorOpt.getAlpha();
+            }
+            this.baseAlpha = a0;
             this.alpha = this.baseAlpha;
             if ((flags & McntDefs.PART_FLAG_BIOME_WATER_TINT) != 0 && level != null) {
                 int rgb = BiomeColors.getAverageWaterColor(level, BlockPos.containing(x, y, z));

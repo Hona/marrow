@@ -618,6 +618,9 @@ public final class Mc264ClientParticles {
             int rgba = (int) extra;
             int argb = ClientVfxCodec.rgbaToArgb(rgba);
             int rgb = (rgba >>> 8) & 0x00FF_FFFF;
+            if (type instanceof Mc264BiomeClimate.MarrowColorParticleType ctype) {
+                return ColorParticleOption.create(ctype, argb);
+            }
             if (type == ParticleTypes.TINTED_LEAVES) {
                 return ColorParticleOption.create(ParticleTypes.TINTED_LEAVES, argb);
             }

@@ -30,7 +30,10 @@ public final class EntityBase {
     public static final int KIND_ARROW = 2;
     public static final int KIND_THROWN_WEAPON = 3;
     public static final int KIND_FUSED_THROWN = 4;
-    public static final int KIND_MAX = 4;
+    public static final int KIND_BOAT = 5;
+    public static final int KIND_CHEST_BOAT = 6;
+    public static final int KIND_ZOMBIE = 7;
+    public static final int KIND_MAX = 7;
 
     public static final int FLAG_FULL_BRIGHT = 1 << 0;
     public static final int FLAG_NO_DISPENSE = 1 << 1;
@@ -79,6 +82,10 @@ public final class EntityBase {
     public boolean isArrow() { return kind == KIND_ARROW; }
     public boolean isThrownWeapon() { return kind == KIND_THROWN_WEAPON; }
     public boolean isFusedThrown() { return kind == KIND_FUSED_THROWN; }
+    public boolean isBoat() { return kind == KIND_BOAT; }
+    public boolean isChestBoat() { return kind == KIND_CHEST_BOAT; }
+    public boolean isAnyBoat() { return kind == KIND_BOAT || kind == KIND_CHEST_BOAT; }
+    public boolean isZombie() { return kind == KIND_ZOMBIE; }
     public boolean isCustomProjectile() { return kind == KIND_ARROW || kind == KIND_THROWN_WEAPON || kind == KIND_FUSED_THROWN; }
     public boolean fullBright() { return (flags & FLAG_FULL_BRIGHT) != 0; }
     public boolean autoDispense() { return (flags & FLAG_NO_DISPENSE) == 0; }
@@ -165,7 +172,7 @@ public final class EntityBase {
                 || !Float.isFinite(dmg) || dmg < 0.0f
                 || !Float.isFinite(grav) || grav < 0.0f
                 || !Float.isFinite(scale) || scale < 0.0f || scale > 16.0f
-                || ((kind == KIND_THROWN_ITEM || kind == KIND_FUSED_THROWN) && itemHash == 0L)) {
+                || ((kind == KIND_THROWN_ITEM || kind == KIND_FUSED_THROWN || kind == KIND_BOAT || kind == KIND_CHEST_BOAT) && itemHash == 0L)) {
                 throw new IllegalArgumentException("invalid MCNT: malformed MENB entry for entity " + idxL);
             }
             int idx = (int) idxL;

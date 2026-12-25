@@ -333,6 +333,20 @@ public final class Mc264ItemProps {
             return reg;
         }
         long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
+        net.minecraft.world.entity.EntityType<? extends net.minecraft.world.entity.vehicle.boat.AbstractBoat> boatType =
+            Mc264Boats.boatEntityForItem(effHash);
+        if (boatType != null) {
+            props.stacksTo(1);
+            props.spawns(boatType);
+            if (ex.fuelBurnTicks <= 0) {
+                props.cookingFuel(net.minecraft.world.level.storage.loot.providers.number.ints.ContextIntProviders.COOKING_TIME_BOATS);
+            }
+            if (ex.dispenseBehavior.isEmpty() && Mc264Boats.autoDispenseForItem(effHash)) {
+                props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.BOAT);
+            }
+            return net.minecraft.core.Registry.register(
+                BuiltInRegistries.ITEM, key, new net.minecraft.world.item.BoatItem(props));
+        }
         String spawnEggTarget = runtime != null ? runtime.spawnEggEntityId(effHash) : null;
         if (spawnEggTarget != null && !spawnEggTarget.isEmpty()) {
             Identifier entId = Identifier.tryParse(spawnEggTarget);

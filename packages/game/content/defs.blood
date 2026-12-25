@@ -361,6 +361,8 @@ pub const PART_FLAG_BLOCK_STATE: u32 = 1u32 << 8u32
 pub const PART_FLAG_BLOCK_TINT: u32 = 1u32 << 9u32
 /// `ParticleDef.flags` bit 10: skip registration when `config/<ns>.bcfg` sets `registerParticles = false`.
 pub const PART_FLAG_CONFIG_GATED: u32 = 1u32 << 10u32
+/// `ParticleDef.flags` bit 11: register as `ParticleType<ColorParticleOption>` accepting an ARGB tint.
+pub const PART_FLAG_COLORED: u32 = 1u32 << 11u32
 
 /// `EffectDef.flags` bit 0: allows players with this active effect to eat even when hunger is full (`Player.canEat`).
 pub const EFF_FLAG_ALLOW_ALWAYS_EAT: u32 = 1u32 << 0u32
