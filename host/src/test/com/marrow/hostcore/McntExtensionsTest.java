@@ -53,6 +53,7 @@ public final class McntExtensionsTest {
         testEventAndItemFlags();
         testMbspMitmAndKeybinds();
         testMttpAndTooltipWire();
+        testMblxV1AndV2DescKey();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -407,5 +408,130 @@ public final class McntExtensionsTest {
         byte[] badMtlSeq = mtl.clone();
         ByteBuffer.wrap(badMtlSeq).order(ByteOrder.LITTLE_ENDIAN).putLong(8, 0L);
         check(HudBridgeCodec.decodeTooltipLines(badMtlSeq, 0, mtlLen) == null, "MTL1 seq=0 rejected");
+    }
+
+    private static byte[] buildMblxMcnt(int version, int stride, String descKey, int descOffOverride, boolean includeSecond) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sBlk0 = addStr(pool, "enderio:clear_glass_a");
+        int[] sBlk1 = addStr(pool, "enderio:wild_crop");
+        int[] sTag = addStr(pool, "minecraft:dirt");
+        int[] sDesc = (descKey != null && !descKey.isEmpty()) ? addStr(pool, descKey) : new int[] { 0, 0 };
+        byte[] poolBytes = pool.toByteArray();
+
+        int blkCount = includeSecond ? 2 : 1;
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = align8(blkOff + blkCount * McntDefs.STRIDE_BLOCK);
+        int mblxOff = align8(poolOff + poolBytes.length);
+        int recStride = version == McntDefs.MBLX_VERSION_V2 ? McntDefs.STRIDE_BLOCK_EXTRAS_V2 : McntDefs.STRIDE_BLOCK_EXTRAS;
+        int total = mblxOff + McntDefs.MBLX_HEADER_BYTES + blkCount * recStride;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntDefs.MCNT_FLAG_BLOCK_EXTRAS);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+
+        putDir(bb, McntDefs.TBL_BLOCK, blkOff, blkCount, McntDefs.STRIDE_BLOCK, 0);
+        bb.putInt(McntDefs.MCNT_MBLX_DIR_EXT_OFF, mblxOff);
+
+        bb.putLong(blkOff, Xxh64.hash("enderio:clear_glass_a"));
+        bb.putInt(blkOff + 8, sBlk0[0]);
+        bb.putInt(blkOff + 12, sBlk0[1]);
+        bb.putFloat(blkOff + 16, 1.5f);
+        bb.putFloat(blkOff + 20, 6.0f);
+        if (includeSecond) {
+            int b1 = blkOff + McntDefs.STRIDE_BLOCK;
+            bb.putLong(b1, Xxh64.hash("enderio:wild_crop"));
+            bb.putInt(b1 + 8, sBlk1[0]);
+            bb.putInt(b1 + 12, sBlk1[1]);
+        }
+
+        bb.putInt(mblxOff, McntDefs.MBLX_MAGIC);
+        bb.putInt(mblxOff + 4, blkCount);
+        bb.putInt(mblxOff + 8, stride);
+        bb.putInt(mblxOff + 12, version);
+
+        int r0 = mblxOff + McntDefs.MBLX_HEADER_BYTES;
+        bb.putInt(r0, 0);
+        bb.putInt(r0 + 4, version == McntDefs.MBLX_VERSION ? McntDefs.MBLX_RANDOM_TICKS : 0);
+        bb.putFloat(r0 + 16, 1.0f);
+        if (version == McntDefs.MBLX_VERSION_V2) {
+            bb.putInt(r0 + 48, descOffOverride >= 0 ? descOffOverride : sDesc[0]);
+            bb.putInt(r0 + 52, sDesc[1]);
+        }
+        if (includeSecond) {
+            int r1 = r0 + recStride;
+            bb.putInt(r1, 1);
+            bb.putInt(r1 + 4, McntDefs.MBLX_RANDOM_TICKS);
+            raw[r1 + 10] = (byte) McntDefs.SUPPORT_TAG_BELOW;
+            bb.putFloat(r1 + 16, 1.0f);
+            bb.putInt(r1 + 40, sTag[0]);
+            bb.putInt(r1 + 44, sTag[1]);
+        }
+        return raw;
+    }
+
+    private static void testMblxV1AndV2DescKey() {
+        // 12-arg constructor preserves backwards compatibility with empty descKey.
+        McntDefs.BlockExtras compat = new McntDefs.BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "");
+        check(compat.isNone() && compat.descKey().isEmpty(), "BlockExtras 12-arg compat equals NONE");
+
+        // Legacy MBLX v1 (stride 48) decodes cleanly with empty descKey.
+        byte[] v1 = buildMblxMcnt(McntDefs.MBLX_VERSION, McntDefs.STRIDE_BLOCK_EXTRAS, "", -1, true);
+        McntDefs.BlockDef[] d1 = McntDefs.decodeBlocksFromMcnt(v1, 0);
+        check(d1.length == 2, "MBLX v1 block count");
+        check(d1[0].extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS) && d1[0].extras().descKey().isEmpty(),
+            "MBLX v1 block 0 empty descKey");
+        check("minecraft:dirt".equals(d1[1].extras().supportTag()) && d1[1].extras().descKey().isEmpty(),
+            "MBLX v1 block 1 supportTag + empty descKey");
+
+        // MBLX v2 (stride 56) decodes descKey-only and empty-descKey records.
+        byte[] v2 = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2,
+            "block.enderio.clear_glass", -1, true);
+        McntDefs.BlockDef[] d2 = McntDefs.decodeBlocksFromMcnt(v2, 0);
+        check(d2.length == 2, "MBLX v2 block count");
+        check(!d2[0].extras().isNone() && "block.enderio.clear_glass".equals(d2[0].extras().descKey()),
+            "MBLX v2 block 0 descKey");
+        check("minecraft:dirt".equals(d2[1].extras().supportTag()) && d2[1].extras().descKey().isEmpty(),
+            "MBLX v2 block 1 empty descKey");
+
+        // Exact 256-byte UTF-8 descKey accepted; 257-byte rejected.
+        String maxKey = "k".repeat(256);
+        byte[] v2Max = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, maxKey, -1, false);
+        check(maxKey.equals(McntDefs.decodeBlocksFromMcnt(v2Max, 0)[0].extras().descKey()), "MBLX v2 256-byte descKey");
+        byte[] v2Over = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "k".repeat(257), -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(v2Over, 0), "MBLX v2 >256-byte descKey rejected");
+
+        // Header version/stride mismatches and truncated v2.
+        byte[] badVer = buildMblxMcnt(3, McntDefs.STRIDE_BLOCK_EXTRAS, "", -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badVer, 0), "MBLX version 3 rejected");
+        byte[] badS1 = buildMblxMcnt(McntDefs.MBLX_VERSION, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "", -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badS1, 0), "MBLX v1 with stride 56 rejected");
+        byte[] badS2 = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS, "block.a.b", -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badS2, 0), "MBLX v2 with stride 48 rejected");
+        byte[] trunc = java.util.Arrays.copyOf(v2, v2.length - 4);
+        ByteBuffer.wrap(trunc).order(ByteOrder.LITTLE_ENDIAN).putLong(16, trunc.length);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(trunc, 0), "MBLX v2 truncated rejected");
+
+        // Non-zero offset for empty descKey, OOB span, invalid UTF-8, control char, and DEL.
+        byte[] badNz = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "", 4, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badNz, 0), "MBLX v2 non-zero offset for empty descKey");
+        byte[] badOob = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "block.a.b", 9999, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badOob, 0), "MBLX v2 OOB descKey");
+        byte[] badCtrl = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "block.a\nb", -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badCtrl, 0), "MBLX v2 control char descKey");
+        byte[] badDel = buildMblxMcnt(McntDefs.MBLX_VERSION_V2, McntDefs.STRIDE_BLOCK_EXTRAS_V2, "block.a\u007fb", -1, false);
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badDel, 0), "MBLX v2 DEL descKey");
+        byte[] badUtf8 = v2.clone();
+        int mblxOff = Xxh64.le32(badUtf8, McntDefs.MCNT_MBLX_DIR_EXT_OFF);
+        int poolOff = Xxh64.le32(badUtf8, 24);
+        int descOff = Xxh64.le32(badUtf8, mblxOff + McntDefs.MBLX_HEADER_BYTES + 48);
+        badUtf8[poolOff + descOff] = (byte) 0xFF;
+        checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badUtf8, 0), "MBLX v2 invalid UTF-8 descKey");
     }
 }

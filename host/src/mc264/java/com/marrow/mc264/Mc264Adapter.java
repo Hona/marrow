@@ -6715,7 +6715,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Registers a typed {@link MarrowBlockItem} with its {@code MCNT} {@link ItemDef88#flags}. */
     public MarrowBlockItem registerBlockItem(int defId, int itemFlags, String id, Block block, Item.Properties props) {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, Identifier.parse(id));
-        MarrowBlockItem item = new MarrowBlockItem(defId, itemFlags, block, props.setId(key).useBlockDescriptionPrefix(), runtime);
+        Item.Properties resolved = Mc264ItemProps.applyBlockItemDescription(props.setId(key), block, null, id);
+        MarrowBlockItem item = new MarrowBlockItem(defId, itemFlags, block, resolved, runtime);
         MarrowBlockItem reg = Registry.register(BuiltInRegistries.ITEM, key, item);
         reg.registerBlocks(Item.BY_BLOCK, reg);
         registeredItemsByDefId.put(defId, reg);

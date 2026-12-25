@@ -1277,6 +1277,36 @@ public final class CrossLangWireTest {
             tblOff + (appleIdx.intValue() + 1) * 88);
         checkBytesEq("C4 apple raw 88 B Blood vs Java toBytes()", rawApple, expApple.toBytes());
         verifyMalformedItemTables(mcnt, dirBase, tblOff);
+
+        // Cross-language MBLX v1 (legacy, no desc_key) and v2 (with desc_key) decode.
+        byte[] mblxV1 = Files.readAllBytes(ioDir.resolve("c4_mblx_v1.bin"));
+        int x1Off = le32(mblxV1, McntDefs.MCNT_MBLX_DIR_EXT_OFF);
+        checkEq(McntDefs.STRIDE_BLOCK_EXTRAS, le32(mblxV1, x1Off + 8), "C4 MBLX v1 stride == 48");
+        checkEq(McntDefs.MBLX_VERSION, le32(mblxV1, x1Off + 12), "C4 MBLX v1 version == 1");
+        McntDefs.BlockDef[] b1 = McntDefs.decodeBlocksFromMcnt(mblxV1, 0);
+        checkEq(1L, b1.length, "C4 MBLX v1 block count");
+        check(b1[0].extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS) && b1[0].extras().descKey().isEmpty(),
+            "C4 MBLX v1 decodes empty descKey");
+
+        byte[] mblxV2 = Files.readAllBytes(ioDir.resolve("c4_mblx_v2.bin"));
+        int x2Off = le32(mblxV2, McntDefs.MCNT_MBLX_DIR_EXT_OFF);
+        checkEq(McntDefs.STRIDE_BLOCK_EXTRAS_V2, le32(mblxV2, x2Off + 8), "C4 MBLX v2 stride == 56");
+        checkEq(McntDefs.MBLX_VERSION_V2, le32(mblxV2, x2Off + 12), "C4 MBLX v2 version == 2");
+        McntDefs.BlockDef[] b2 = McntDefs.decodeBlocksFromMcnt(mblxV2, 0);
+        checkEq(2L, b2.length, "C4 MBLX v2 block count");
+        Map<String, McntDefs.BlockDef> b2ById = new HashMap<String, McntDefs.BlockDef>();
+        for (McntDefs.BlockDef bd : b2) {
+            b2ById.put(bd.id(), bd);
+        }
+        McntDefs.BlockDef glass = b2ById.get("enderio:clear_glass_a");
+        McntDefs.BlockDef crop = b2ById.get("enderio:wild_crop");
+        check(glass != null && !glass.extras().isNone()
+            && "block.enderio.clear_glass".equals(glass.extras().descKey()),
+            "C4 MBLX v2 clear_glass_a descKey");
+        check(crop != null && crop.extras().hasFlag(McntDefs.MBLX_RANDOM_TICKS)
+            && "minecraft:dirt".equals(crop.extras().supportTag())
+            && crop.extras().descKey().isEmpty(),
+            "C4 MBLX v2 wild_crop supportTag and empty descKey");
     }
 
     private static void verifyMalformedItemTables(byte[] mcnt, int dirBase, int tblOff) {
@@ -2415,6 +2445,33 @@ public final class CrossLangWireTest {
         s.append("    let find_ok: u8 = if content.find_item(mcnt.view_of(), hb) is .Some(_) && content.find_item(mcnt.view_of(), ha) is .Some(_) { 1u8 } else { 0u8 }\n");
         s.append("    let emb_len: u32 = content.mcnt_msh2_slice(mcnt.view_of()).len().to_u32()\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c3_mcnt.bin\", mcnt.view_of())?\n");
+        s.append("    let bx_def: content.BlockDef = content.BlockDef {\n");
+        s.append("        id_hash: 0u64, name_off: 0u32, name_len: 0u32,\n");
+        s.append("        hardness: 1.5f32, blast_res: 6.0f32, light_level: 0u8, min_tool_tier: 0u8,\n");
+        s.append("        tool_kind_mask: content.TOOL_PICKAXE, render_layer: 0u8,\n");
+        s.append("        flags: content.BLK_OPAQUE, state_bits: 0u16,\n");
+        s.append("        model_id: 0u32, loot_table_id: 0u32, map_color: 0u32,\n");
+        s.append("    }\n");
+        s.append("    let cb_x1: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.add_block(mut cb_x1, \"marrow_test\", \"legacy_blk\", bx_def)\n");
+        s.append("    let ex1: content.BlockExtras = content.block_extras_default()\n");
+        s.append("    ex1.flags = content.MBLX_RANDOM_TICKS\n");
+        s.append("    let _: bool = content.ContentPackBuilder.set_block_extras(mut cb_x1, \"marrow_test\", \"legacy_blk\", ex1)\n");
+        s.append("    let mcnt_x1: Vec<u8> = content.ContentPackBuilder.finish(move cb_x1)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mblx_v1.bin\", mcnt_x1.view_of())?\n");
+        s.append("    let cb_x2: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.add_block(mut cb_x2, \"enderio\", \"clear_glass_a\", bx_def)\n");
+        s.append("    content.ContentPackBuilder.add_block(mut cb_x2, \"enderio\", \"wild_crop\", bx_def)\n");
+        s.append("    let ex2a: content.BlockExtras = content.block_extras_default()\n");
+        s.append("    ex2a.desc_key = \"block.enderio.clear_glass\"\n");
+        s.append("    let _: bool = content.ContentPackBuilder.set_block_extras(mut cb_x2, \"enderio\", \"clear_glass_a\", ex2a)\n");
+        s.append("    let ex2b: content.BlockExtras = content.block_extras_default()\n");
+        s.append("    ex2b.flags = content.MBLX_RANDOM_TICKS\n");
+        s.append("    ex2b.support_rule = content.SUPPORT_TAG_BELOW\n");
+        s.append("    ex2b.support_tag = \"minecraft:dirt\"\n");
+        s.append("    let _: bool = content.ContentPackBuilder.set_block_extras(mut cb_x2, \"enderio\", \"wild_crop\", ex2b)\n");
+        s.append("    let mcnt_x2: Vec<u8> = content.ContentPackBuilder.finish(move cb_x2)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mblx_v2.bin\", mcnt_x2.view_of())?\n");
         s.append("    let c4m: Vec<u8> = Vec.new<u8>()\n");
         s.append("    prim.push_u32_le(mut c4m, content.STRIDE_ITEM)\n");
         s.append("    prim.push_u64_le(mut c4m, hb)\n");

@@ -188,8 +188,10 @@ public final class McntDefs {
     public static final int MCNT_FLAG_BLOCK_EXTRAS = 1 << 13;
     public static final int MBLX_MAGIC = 0x584C424D;
     public static final int MBLX_VERSION = 1;
+    public static final int MBLX_VERSION_V2 = 2;
     public static final int MBLX_HEADER_BYTES = 16;
     public static final int STRIDE_BLOCK_EXTRAS = 48;
+    public static final int STRIDE_BLOCK_EXTRAS_V2 = 56;
     /** Byte offset of the {@code MBLX} extension offset field inside {@code MCNT} ({@code TBL_DAMAGE_TYPE + 12}, {@code 0xBC}). */
     public static final int MCNT_MBLX_DIR_EXT_OFF =
         ItemDef88.MCNT_HEADER_BYTES + 7 * ItemDef88.MCNT_DIR_ENTRY_BYTES + 12;
@@ -415,7 +417,7 @@ public final class McntDefs {
 
     private static final int MAX_BLOCKS = 1_000_000;
 
-    /** Decoded optional {@code MBLX} v1 sparse block-extras record. */
+    /** Decoded optional {@code MBLX} v1/v2 sparse block-extras record. */
     public record BlockExtras(
         int flags,
         int pushReaction,
@@ -428,11 +430,30 @@ public final class McntDefs {
         float bounceLiving,
         float bounceOther,
         long cloneItemHash,
-        String supportTag
+        String supportTag,
+        String descKey
     ) {
-        public static final BlockExtras NONE = new BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "");
+        public static final BlockExtras NONE = new BlockExtras(0, 0, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+        public BlockExtras(
+            int flags,
+            int pushReaction,
+            int offsetType,
+            int supportRule,
+            int partnerRule,
+            int fireIgnite,
+            int fireBurn,
+            float fallDamageMult,
+            float bounceLiving,
+            float bounceOther,
+            long cloneItemHash,
+            String supportTag
+        ) {
+            this(flags, pushReaction, offsetType, supportRule, partnerRule, fireIgnite, fireBurn,
+                fallDamageMult, bounceLiving, bounceOther, cloneItemHash, supportTag, "");
+        }
         public BlockExtras {
             supportTag = supportTag == null ? "" : supportTag;
+            descKey = descKey == null ? "" : descKey;
         }
         public boolean isNone() { return this.equals(NONE); }
         public boolean hasFlag(int bit) { return (flags & bit) != 0; }
@@ -1392,21 +1413,27 @@ public final class McntDefs {
         long entryCount = Integer.toUnsignedLong(Xxh64.le32(mcnt, eo + 4));
         int stride = Xxh64.le32(mcnt, eo + 8);
         int version = Xxh64.le32(mcnt, eo + 12);
-        if (stride != STRIDE_BLOCK_EXTRAS) {
-            throw new IllegalArgumentException("bad MBLX stride: " + stride);
-        }
-        if (version != MBLX_VERSION) {
+        final int expectedStride;
+        if (version == MBLX_VERSION) {
+            expectedStride = STRIDE_BLOCK_EXTRAS;
+        } else if (version == MBLX_VERSION_V2) {
+            expectedStride = STRIDE_BLOCK_EXTRAS_V2;
+        } else {
             throw new IllegalArgumentException("unsupported MBLX version: " + version);
         }
+        if (stride != expectedStride) {
+            throw new IllegalArgumentException("bad MBLX stride: " + stride + " for version " + version);
+        }
+        boolean hasV2 = version == MBLX_VERSION_V2;
         long rem = total - extOff - MBLX_HEADER_BYTES;
-        if (entryCount > blocks.length || entryCount > rem / STRIDE_BLOCK_EXTRAS) {
+        if (entryCount > blocks.length || entryCount > rem / expectedStride) {
             throw new IllegalArgumentException("MBLX entry count out of bounds: " + entryCount);
         }
         int entriesOff = eo + MBLX_HEADER_BYTES;
         int po = (int) poolOff;
         int prevIdx = -1;
         for (int i = 0; i < (int) entryCount; i++) {
-            int rec = entriesOff + i * STRIDE_BLOCK_EXTRAS;
+            int rec = entriesOff + i * expectedStride;
             long blkIdxL = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec));
             if (blkIdxL >= blocks.length || (int) blkIdxL <= prevIdx) {
                 throw new IllegalArgumentException("MBLX block_idx out of bounds or unsorted: " + blkIdxL);
@@ -1449,8 +1476,28 @@ public final class McntDefs {
             } else if (tagOff != 0L || tagLen != 0L) {
                 throw new IllegalArgumentException("MBLX unexpected support_tag for '" + blocks[blkIdx].id() + "'");
             }
+            String descKey = "";
+            if (hasV2) {
+                long descOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 48));
+                long descLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, rec + 52));
+                if (descLen > 0L) {
+                    if (descOff > poolLen || descLen > poolLen - descOff) {
+                        throw new IllegalArgumentException("MBLX out-of-bounds desc_key for '" + blocks[blkIdx].id() + "'");
+                    }
+                    try {
+                        descKey = decoder.reset().decode(java.nio.ByteBuffer.wrap(mcnt, po + (int) descOff, (int) descLen)).toString();
+                    } catch (java.nio.charset.CharacterCodingException e) {
+                        throw new IllegalArgumentException("MBLX invalid UTF-8 desc_key for '" + blocks[blkIdx].id() + "'", e);
+                    }
+                    if (!ItemExtras.isValidDescKey(descKey)) {
+                        throw new IllegalArgumentException("MBLX invalid desc_key for '" + blocks[blkIdx].id() + "'");
+                    }
+                } else if (descOff != 0L) {
+                    throw new IllegalArgumentException("MBLX non-zero offset for empty desc_key on '" + blocks[blkIdx].id() + "'");
+                }
+            }
             blocks[blkIdx] = blocks[blkIdx].withExtras(new BlockExtras(
-                flags, pushR, offT, supR, partR, fireIgn, fireBurn, fallM, bLiv, bOth, cloneHash, tag));
+                flags, pushR, offT, supR, partR, fireIgn, fireBurn, fallM, bLiv, bOth, cloneHash, tag, descKey));
             prevIdx = blkIdx;
         }
     }

@@ -103,6 +103,36 @@ public final class Mc264ItemProps {
         }
     }
 
+    /**
+     * Applies the description-key policy for a {@link net.minecraft.world.item.BlockItem} paired
+     * with {@code paired}. In Minecraft 26.4.1, {@code BlockItem} does not override
+     * {@code getDescriptionId()} and {@code useBlockDescriptionPrefix()} derives
+     * {@code block.<item_ns>.<item_path>} from the item ID rather than reading the block. When
+     * {@code ex.descKey} is empty and {@link ItemExtras#FLAG_USE_ITEM_DESC_PREFIX} is clear, a
+     * primary paired item inherits {@code paired}'s explicit {@code BlockExtras.desc_key} if set.
+     */
+    static Item.Properties applyBlockItemDescription(
+        Item.Properties props,
+        Block paired,
+        ItemExtras ex,
+        String itemId
+    ) {
+        if (ex != null && !ex.descKey.isEmpty()) {
+            return props;
+        }
+        if (ex != null && ex.hasFlag(ItemExtras.FLAG_USE_ITEM_DESC_PREFIX)) {
+            return props.useItemDescriptionPrefix();
+        }
+        boolean isPrimary = ex == null || ex.blockId.isEmpty() || ex.blockId.equals(itemId);
+        if (isPrimary && paired != null) {
+            String blockDesc = Mc264CraftBlockOps.blockDescKey(paired);
+            if (!blockDesc.isEmpty()) {
+                return props.overrideDescription(blockDesc);
+            }
+        }
+        return props.useBlockDescriptionPrefix();
+    }
+
     /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
     static Item registerModItem(
         ItemDef88 it,
@@ -158,13 +188,7 @@ public final class Mc264ItemProps {
         ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, parsed);
         props.setId(key);
         if (paired != null) {
-            if (ex.descKey.isEmpty()) {
-                if (ex.hasFlag(ItemExtras.FLAG_USE_ITEM_DESC_PREFIX)) {
-                    props.useItemDescriptionPrefix();
-                } else {
-                    props.useBlockDescriptionPrefix();
-                }
-            }
+            applyBlockItemDescription(props, paired, ex, it.id);
             // Leave SIGN_TEXT_FRONT/SIGN_TEXT_BACK unset on sign Item.Properties: SignText.createTooltip
             // prints blank Front:/Back: lines whenever a component differs from SignText.EMPTY (including
             // color-only defaults). MarrowBlockBases applies defaultTextColor in onPlace and setPlacedBy.
