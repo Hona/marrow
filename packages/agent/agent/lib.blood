@@ -4942,6 +4942,13 @@ priv fn dispatch_http_core(
             .Err { error } => return .Reply(move error),
         }
     }
+    if eq_str_bytes("/data/reload", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match parse_data_reload_body(srv, body) {
+            .Ok { value } => return .AssetReload(move value),
+            .Err { error } => return .Reply(move error),
+        }
+    }
     if eq_str_bytes("/mod/workbench/heartbeat", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         return .Reply(handle_workbench_heartbeat(mut srv, body, now_ns))

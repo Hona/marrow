@@ -64,6 +64,7 @@ public final class HostCoreRuntimeTest {
             testIssue163AgentBlockStateProbes(tmp);
             testIssue294AgentAssetReload(tmp);
             testIssue341AgentAssetReloadErrors(tmp);
+            testIssue684AgentDataReload(tmp);
             testIssue193Mem1PlayerNameEncoding();
             testIssue199PlayerInvWritesAndForceRepublish(tmp);
             testIssue200Mem1PlayerVitalsAndEffectsEncoding();
@@ -8686,7 +8687,13 @@ public final class HostCoreRuntimeTest {
         check(HostCoreRuntime.decodeAgentAssetReload(
             encodeAssetReloadWire(0L, 1, List.of("assets/ember/a.png"), List.of())) == null, "i294 seq 0 rejected");
         check(HostCoreRuntime.decodeAgentAssetReload(
-            encodeAssetReloadWire(1L, 2, List.of("assets/ember/a.png"), List.of())) == null, "i294 bad flag rejected");
+            encodeAssetReloadWire(1L, 4, List.of("assets/ember/a.png"), List.of())) == null, "i294 bad flag rejected");
+        HostCoreRuntime.AssetReloadRequest decData = HostCoreRuntime.decodeAgentAssetReload(
+            encodeAssetReloadWire(2L, 3, List.of("data/ember/recipe/a.json"), List.of()));
+        check(decData != null && decData.reload() && decData.serverData(), "i684 data+reload flags decoded");
+        HostCoreRuntime.AssetReloadRequest decDataStage = HostCoreRuntime.decodeAgentAssetReload(
+            encodeAssetReloadWire(3L, 2, List.of("data/ember/recipe/a.json"), List.of()));
+        check(decDataStage != null && !decDataStage.reload() && decDataStage.serverData(), "i684 data stage flag decoded");
         check(HostCoreRuntime.decodeAgentAssetReload(
             encodeAssetReloadWire(1L, 1, List.of(), List.of())) == null, "i294 empty request rejected");
         byte[] validWire = encodeAssetReloadWire(
@@ -9162,6 +9169,310 @@ public final class HostCoreRuntimeTest {
             cliRt.shutdown();
         }
         checkEq(0x85489C13272F9C82L, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
+    }
+
+    private static void testIssue684AgentDataReload(Path tmp) throws Exception {
+        final int DATA_STAGE = HostCoreRuntime.ASSET_RELOAD_FLAG_DATA;
+        final int DATA_RELOAD = HostCoreRuntime.ASSET_RELOAD_FLAG_DATA | HostCoreRuntime.ASSET_RELOAD_FLAG_RELOAD;
+
+        // 1. Log matcher for vanilla 26.4.1 data reload errors (and INFO chat-spoof immunity).
+        String logSample = String.join("\n",
+            "[12:00:00] [Render thread/INFO]: [CHAT] <p> Registry loading errors:",
+            ">> Errors in element ember:spoof:",
+            "[12:00:01] [Worker-Main-1/ERROR]: Registry loading errors:",
+            "> Errors in registry minecraft:recipe:",
+            ">> Errors in element ember:bad_rec:",
+            "java.lang.IllegalStateException: Unknown item minecraft:nope",
+            ">> Errors in element other:ignored:",
+            "java.lang.IllegalStateException: unrelated",
+            "[12:00:02] [Worker-Main-2/ERROR]: Couldn't load tag ember:fuel as it is missing following references: minecraft:nope",
+            "[12:00:03] [Worker-Main-2/ERROR]: Failed to load function ember:broken",
+            "[12:00:04] [Server thread/WARN]: Recipe ember:empty_rec can't be placed due to empty ingredients and will be ignored",
+            "[12:00:05] [Server thread/WARN]: Found validation problems in advancement ember:bad_adv: bad ref"
+        );
+        Map<String, String> hits = HostCoreRuntime.matchAssetReloadLogErrors(
+            logSample,
+            List.of(
+                "data/ember/recipe/spoof.json",
+                "data/ember/recipe/bad_rec.json",
+                "data/ember/recipe/empty_rec.json",
+                "data/ember/tags/item/fuel.json",
+                "data/ember/function/broken.mcfunction",
+                "data/ember/advancement/bad_adv.json",
+                "data/ember/loot_table/blocks/ok.json"
+            ),
+            Collections.emptyMap()
+        );
+        check(!hits.containsKey("data/ember/recipe/spoof.json"), "i684 INFO chat line cannot spoof registry error");
+        check(!hits.containsKey("data/ember/loot_table/blocks/ok.json"), "i684 unrelated/ok loot table not flagged");
+        check(hits.containsKey("data/ember/recipe/bad_rec.json")
+            && hits.get("data/ember/recipe/bad_rec.json").contains("Unknown item"), "i684 registry error matched: " + hits);
+        check(hits.containsKey("data/ember/tags/item/fuel.json"), "i684 tag error matched");
+        check(hits.containsKey("data/ember/function/broken.mcfunction"), "i684 function error matched");
+        check(hits.containsKey("data/ember/recipe/empty_rec.json"), "i684 empty-ingredient recipe matched");
+        check(hits.containsKey("data/ember/advancement/bad_adv.json"), "i684 advancement error matched");
+
+        // 2. Dedicated server -> 403 dedicated_server_forbidden.
+        MockBackend srvB = new MockBackend();
+        HostCoreRuntime srvRt = new HostCoreRuntime(srvB, tmp.resolve("i684-srv"), HostAbi.MC_26_4_1, true, true, true);
+        try {
+            check(srvRt.init(0L), "i684 srv init");
+            srvB.agentAssetReloadResponse = encodeAssetReloadWire(
+                1L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+            srvRt.onServerTick();
+            String rep = srvB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+            check(rep != null && rep.contains("\"status\":403") && rep.contains("dedicated_server_forbidden"),
+                "i684 dedicated server 403: " + rep);
+            checkEq(0, srvRt.getVirtualPack().devDataOverrideCount(), "i684 srv vpack untouched");
+        } finally {
+            srvRt.shutdown();
+        }
+
+        // 3. Client without -Dmarrow.dev=true -> 403 dev_mode_required.
+        String prevDev = System.getProperty(HostCoreRuntime.PROP_DEV);
+        try {
+            System.clearProperty(HostCoreRuntime.PROP_DEV);
+            MockBackend noDevB = new MockBackend();
+            HostCoreRuntime noDevRt = new HostCoreRuntime(noDevB, tmp.resolve("i684-nodev"), HostAbi.MC_26_4_1, true, true, false);
+            try {
+                check(noDevRt.init(0L), "i684 nodev init");
+                noDevRt.publishSessionState(true, false);
+                noDevB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    2L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                noDevRt.servicePendingAssetReloads(1_000_000_000L);
+                String rep = noDevB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(rep != null && rep.contains("\"status\":403") && rep.contains("dev_mode_required"),
+                    "i684 missing -Dmarrow.dev=true -> 403: " + rep);
+                checkEq(0, noDevRt.getVirtualPack().devDataOverrideCount(), "i684 nodev vpack untouched");
+            } finally {
+                noDevRt.shutdown();
+            }
+
+            // 4. Client with -Dmarrow.dev=true: session gates, allowlist, confinement, stage+reload, rollback, remote clear.
+            System.setProperty(HostCoreRuntime.PROP_DEV, "true");
+            Path cliDir = tmp.resolve("i684-cli");
+            Path recFile = cliDir.resolve(".marrow/dev/data/ember/recipe/torch.json");
+            Path tagFile = cliDir.resolve(".marrow/dev/data/ember/tags/item/fuel.json");
+            Path fnFile = cliDir.resolve(".marrow/dev/data/ember/function/ping.mcfunction");
+            Path logFile = cliDir.resolve("logs/latest.log");
+            Files.createDirectories(recFile.getParent());
+            Files.createDirectories(tagFile.getParent());
+            Files.createDirectories(fnFile.getParent());
+            Files.createDirectories(logFile.getParent());
+            String recV1 = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:torch\",\"count\":2}}";
+            String recV2 = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stick\"],\"result\":{\"id\":\"minecraft:torch\",\"count\":8}}";
+            String tagV1 = "{\"values\":[\"minecraft:coal\"]}";
+            Files.writeString(recFile, recV1, StandardCharsets.UTF_8);
+            Files.writeString(tagFile, tagV1, StandardCharsets.UTF_8);
+            Files.writeString(fnFile, "say hi\n", StandardCharsets.UTF_8);
+            Files.writeString(logFile, "", StandardCharsets.UTF_8);
+
+            MockBackend cliB = new MockBackend();
+            HostCoreRuntime cliRt = new HostCoreRuntime(cliB, cliDir, HostAbi.MC_26_4_1, true, true, false);
+            try {
+                check(cliRt.init(0L), "i684 cli init");
+                final String[] gateMsg = new String[] { null };
+                AtomicInteger reloadCalls = new AtomicInteger();
+                final List<java.util.concurrent.CompletableFuture<Void>> futBox = new ArrayList<>();
+                cliRt.setServerDataReloader(() -> gateMsg[0], () -> {
+                    reloadCalls.incrementAndGet();
+                    return futBox.get(futBox.size() - 1);
+                });
+
+                // 4a. Title screen / LAN (local_sp=false, remote=false) -> 403 local_singleplayer_required.
+                cliRt.publishSessionState(false, false);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    10L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(1_000_000_000L);
+                String r10 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r10 != null && r10.contains("\"status\":403") && r10.contains("local_singleplayer_required"),
+                    "i684 non-SP -> 403: " + r10);
+
+                // 4b. Remote session -> 403 remote_session_forbidden.
+                cliRt.publishSessionState(false, true);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    11L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(2_000_000_000L);
+                String r11 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r11 != null && r11.contains("\"status\":403") && r11.contains("remote_session_forbidden"),
+                    "i684 remote -> 403: " + r11);
+
+                // 4c. Enter unpublished local SP; adapter gate LAN & transient busy.
+                cliRt.publishSessionState(true, false);
+                gateMsg[0] = "live data/ reload is disabled on LAN-published worlds; restart the game to apply";
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    12L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(3_000_000_000L);
+                String r12 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r12 != null && r12.contains("\"status\":403") && r12.contains("LAN-published"),
+                    "i684 LAN gate -> 403: " + r12);
+
+                gateMsg[0] = "server data reloader is not ready";
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    13L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(4_000_000_000L);
+                String r13 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r13 != null && r13.contains("\"status\":200") && r13.contains("\"reloaded\":false")
+                    && r13.contains("server data reloader is not ready"), "i684 transient gate -> 200: " + r13);
+                gateMsg[0] = null;
+
+                // 4d. Non-reloadable worldgen/dimension/enchantment, traversal, assets/ on data flag, missing, dir-as-file, >16 MiB.
+                for (String nr : List.of(
+                    "data/ember/worldgen/biome/ash.json",
+                    "data/ember/dimension/ash.json",
+                    "data/ember/enchantment/spark.json"
+                )) {
+                    cliB.agentAssetReloadResponse = encodeAssetReloadWire(14L, DATA_RELOAD, List.of(nr), List.of());
+                    cliRt.servicePendingAssetReloads(5_000_000_000L);
+                    String rNr = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                    check(rNr != null && rNr.contains("\"status\":400") && rNr.contains("non_reloadable_data_path"),
+                        "i684 non-reloadable rejected (" + nr + "): " + rNr);
+                }
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    15L, DATA_RELOAD, List.of("data/ember/../evil.json"), List.of());
+                cliRt.servicePendingAssetReloads(6_000_000_000L);
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT).contains("invalid_data_path"),
+                    "i684 traversal rejected");
+
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    16L, DATA_RELOAD, List.of("assets/ember/lang/en_us.json"), List.of());
+                cliRt.servicePendingAssetReloads(7_000_000_000L);
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT).contains("invalid_data_path"),
+                    "i684 assets/ rejected on data reload");
+
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    17L, DATA_RELOAD, List.of("data/ember/recipe/nope.json"), List.of());
+                cliRt.servicePendingAssetReloads(8_000_000_000L);
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT).contains("missing_data"),
+                    "i684 missing staged data -> 400");
+
+                Path dirAsFile = cliDir.resolve(".marrow/dev/data/ember/recipe/dir.json");
+                Files.createDirectories(dirAsFile);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    18L, DATA_RELOAD, List.of("data/ember/recipe/dir.json"), List.of());
+                cliRt.servicePendingAssetReloads(9_000_000_000L);
+                String r18 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r18 != null && r18.contains("\"status\":403") && r18.contains("forbidden_path"),
+                    "i684 dir-as-file -> 403: " + r18);
+
+                Path big = cliDir.resolve(".marrow/dev/data/ember/structure/big.nbt");
+                Files.createDirectories(big.getParent());
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(big.toFile(), "rw")) {
+                    raf.setLength(VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES + 1L);
+                }
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    19L, DATA_RELOAD, List.of("data/ember/structure/big.nbt"), List.of());
+                cliRt.servicePendingAssetReloads(10_000_000_000L);
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT).contains("\"status\":413"),
+                    "i684 >16 MiB -> 413");
+                Files.deleteIfExists(big);
+                checkEq(0, reloadCalls.get(), "i684 rejected requests never invoke reloader");
+
+                // 4e. Stage-only chunk + async reload chunk.
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    20L, DATA_STAGE, List.of("data/ember/tags/item/fuel.json"), List.of());
+                cliRt.servicePendingAssetReloads(11_000_000_000L);
+                String r20 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r20 != null && r20.contains("\"staged\":true") && r20.contains("\"reloaded\":false"),
+                    "i684 stage-only reply: " + r20);
+                checkEq(0, reloadCalls.get(), "i684 stage-only skips reloader");
+
+                java.util.concurrent.CompletableFuture<Void> f21 = new java.util.concurrent.CompletableFuture<>();
+                futBox.add(f21);
+                cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    21L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(12_000_000_000L);
+                checkEq(1, reloadCalls.get(), "i684 reloader called once");
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT) == null, "i684 in flight");
+                f21.complete(null);
+                cliRt.servicePendingAssetReloads(12_100_000_000L);
+                String r21 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r21 != null && r21.contains("\"seq\":21") && r21.contains("\"reloaded\":true"),
+                    "i684 reload ok: " + r21);
+                checkEq(recV1, new String(cliRt.getVirtualPack().getResource(true, "ember", "recipe/torch.json"), StandardCharsets.UTF_8),
+                    "i684 recipe v1 active");
+
+                // 4f. Mixed batch: broken tag JSON + valid function -> valid function reloads, prior good tag preserved.
+                Files.writeString(tagFile, "{bad", StandardCharsets.UTF_8);
+                futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    22L, DATA_RELOAD,
+                    List.of("data/ember/tags/item/fuel.json", "data/ember/function/ping.mcfunction"),
+                    List.of());
+                cliRt.servicePendingAssetReloads(13_000_000_000L);
+                String r22 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r22 != null && r22.contains("\"reloaded\":false") && r22.contains("\"assets_reloaded\":true")
+                    && r22.contains("\"failed\":[\"data/ember/tags/item/fuel.json\"]"),
+                    "i684 mixed broken tag + valid fn: " + r22);
+                checkEq(tagV1, new String(cliRt.getVirtualPack().getResource(true, "ember", "tags/item/fuel.json"), StandardCharsets.UTF_8),
+                    "i684 prior good tag preserved");
+                checkEq("say hi\n", new String(cliRt.getVirtualPack().getResource(true, "ember", "function/ping.mcfunction"), StandardCharsets.UTF_8),
+                    "i684 valid function installed");
+
+                // 4g. Failed reloadResources future rolls back VirtualPackV2 override and attributes log error.
+                Files.writeString(recFile, recV2, StandardCharsets.UTF_8);
+                java.util.concurrent.CompletableFuture<Void> f23 = new java.util.concurrent.CompletableFuture<>();
+                futBox.add(f23);
+                cliB.configs.remove(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    23L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(14_000_000_000L);
+                Files.writeString(
+                    logFile,
+                    "[12:01:00] [Worker-Main-1/ERROR]: Registry loading errors:\n"
+                        + "> Errors in registry minecraft:recipe:\n"
+                        + ">> Errors in element ember:torch:\n"
+                        + "java.lang.IllegalStateException: Bad recipe count\n",
+                    StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.APPEND
+                );
+                f23.completeExceptionally(new IllegalStateException("Failed to load registries due to errors"));
+                cliRt.servicePendingAssetReloads(14_200_000_000L);
+                String r23 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r23 != null && r23.contains("\"reloaded\":false") && r23.contains("\"applied\":0")
+                    && r23.contains("\"failed\":[\"data/ember/recipe/torch.json\"]")
+                    && r23.contains("Bad recipe count"),
+                    "i684 failed reload attributes file: " + r23);
+                checkEq(recV1, new String(cliRt.getVirtualPack().getResource(true, "ember", "recipe/torch.json"), StandardCharsets.UTF_8),
+                    "i684 failed reload rolled back recipe to v1");
+
+                // 4h. Delete override + reloader null rollback.
+                futBox.add(java.util.concurrent.CompletableFuture.completedFuture(null));
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    24L, DATA_RELOAD, List.of(), List.of("data/ember/function/ping.mcfunction"));
+                cliRt.servicePendingAssetReloads(15_000_000_000L);
+                check(cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT).contains("\"reloaded\":true"),
+                    "i684 delete reload ok");
+                check(cliRt.getVirtualPack().getResource(true, "ember", "function/ping.mcfunction") == null,
+                    "i684 deleted dev-only function removed");
+
+                cliRt.setServerDataReloader(null);
+                cliB.agentAssetReloadResponse = encodeAssetReloadWire(
+                    25L, DATA_RELOAD, List.of("data/ember/recipe/torch.json"), List.of());
+                cliRt.servicePendingAssetReloads(16_000_000_000L);
+                String r25 = cliB.configs.get(HostCoreRuntime.CFG_AGENT_ASSET_RELOAD_RESULT);
+                check(r25 != null && r25.contains("server data reloader is not ready"), "i684 null reloader: " + r25);
+                checkEq(recV1, new String(cliRt.getVirtualPack().getResource(true, "ember", "recipe/torch.json"), StandardCharsets.UTF_8),
+                    "i684 null reloader rolled back recipe to v1");
+
+                // 4i. Transitioning to a remote session clears dev data overrides but keeps client asset overrides.
+                cliRt.getVirtualPack().putDevAssetOverride("assets/ember/lang/en_us.json", "{}".getBytes(StandardCharsets.UTF_8));
+                check(cliRt.getVirtualPack().devDataOverrideCount() > 0, "i684 data overrides active before remote join");
+                cliRt.publishSessionState(false, true);
+                checkEq(0, cliRt.getVirtualPack().devDataOverrideCount(), "i684 remote join clears dev data overrides");
+                checkEq(1, cliRt.getVirtualPack().devAssetOverrideCount(), "i684 remote join keeps client asset overrides");
+            } finally {
+                cliRt.shutdown();
+            }
+        } finally {
+            if (prevDev == null) {
+                System.clearProperty(HostCoreRuntime.PROP_DEV);
+            } else {
+                System.setProperty(HostCoreRuntime.PROP_DEV, prevDev);
+            }
+        }
+        checkEq(0x85489C13272F9C82L, HostAbi.ABI_SCHEMA_HASH, "i684: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {

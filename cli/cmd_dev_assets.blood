@@ -28,6 +28,9 @@ priv struct DevResourceEntry {
 priv struct DevResourceDiff {
     priv assets_updated: Vec<DevResourceEntry>
     priv assets_deleted: Vec<str>
+    priv data_updated: Vec<DevResourceEntry>
+    priv data_deleted: Vec<str>
+    priv data_restart: Vec<str>
     priv data_changed: Vec<str>
     priv all_files: Vec<str>
 }
@@ -97,6 +100,97 @@ pub fn is_safe_dev_asset_path(rel: str) -> bool {
 /// tracked by `marrow dev`.
 pub fn is_safe_dev_data_path(rel: str) -> bool {
     dev_is_safe_resource_path(rel, "data/")
+}
+
+priv fn dev_is_reloadable_data_json_dir(rel: str) -> bool {
+    let n: u64 = rel.len()
+    (rel.starts_with("recipe/") && n > 12u64)
+        || (rel.starts_with("advancement/") && n > 17u64)
+        || (rel.starts_with("loot_table/") && n > 16u64)
+        || (rel.starts_with("predicate/") && n > 15u64)
+        || (rel.starts_with("item_modifier/") && n > 19u64)
+        || (rel.starts_with("slot_source/") && n > 17u64)
+        || (rel.starts_with("context_float_provider/") && n > 28u64)
+        || (rel.starts_with("context_int_provider/") && n > 26u64)
+}
+
+priv fn dev_non_reloadable_data_reason_one(path: str) -> Option<str> {
+    if !is_safe_dev_data_path(path) {
+        return .Some("invalid dev data path: ${path}")
+    }
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    let ns_end: u64 = 5u64
+    while ns_end < n && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    let ns: str = std.text.from_utf8_lossy(raw[5u64..ns_end])
+    let rel: str = std.text.from_utf8_lossy(raw[ns_end + 1u64..n])
+    if ns == "forge" || ns == "neoforge" {
+        return .Some("data/ entry '${path}' cannot reload live (loader-only namespace '${ns}')")
+    }
+    if ns == "c" && (rel.starts_with("data_maps/") || rel == "data_maps") {
+        return .Some("data/ entry '${path}' cannot reload live (loader-only data_maps entry)")
+    }
+    if rel.starts_with("forge/") || rel == "forge" || rel.starts_with("neoforge/") || rel == "neoforge" {
+        return .Some("data/ entry '${path}' cannot reload live (loader-only path)")
+    }
+    if rel.ends_with(".json") {
+        if rel.starts_with("tags/") {
+            let rb: [u8] = rel
+            let sub: u64 = 5u64
+            while sub < rb.len() && rb[sub] != '/' {
+                sub += 1u64
+            }
+            if sub > 5u64 && sub < rb.len() && rb.len() > sub + 6u64 {
+                return .None
+            }
+        } else if dev_is_reloadable_data_json_dir(rel) {
+            return .None
+        }
+    } else if rel.starts_with("function/") && rel.ends_with(".mcfunction") && rel.len() > 20u64 {
+        return .None
+    } else if rel.starts_with("structure/") {
+        if (rel.ends_with(".nbt") && rel.len() > 14u64)
+            || (rel.ends_with(".snbt") && rel.len() > 15u64)
+        {
+            return .None
+        }
+    }
+    if rel.starts_with("worldgen/") || rel.starts_with("marrow_worldgen/") {
+        return .Some("worldgen data '${path}' cannot reload live; restart the game to apply")
+    }
+    if rel.starts_with("dimension/") || rel.starts_with("dimension_type/") {
+        return .Some("dimension registry '${path}' cannot reload live; restart the game to apply")
+    }
+    .Some("data/ entry '${path}' is not a live-reloadable datapack resource; restart the game to apply")
+}
+
+/// Returns `true` when `rel` is a safe `data/<ns>/<rel>` path eligible for live `marrow dev`
+/// staging and `POST /data/reload` in Minecraft 26.4.1 (recipes, advancements, loot tables,
+/// predicates, item modifiers, slot sources, context float/int providers, tags, functions, and
+/// structure templates). Fails closed for worldgen, dimension, and other world-load registries.
+pub fn is_reloadable_dev_data_path(rel: str) -> bool {
+    dev_non_reloadable_data_reason_one(rel) is .None
+}
+
+priv fn dev_is_stageable_resource_path(rel: str) -> bool {
+    is_safe_dev_asset_path(rel) || is_reloadable_dev_data_path(rel)
+}
+
+priv fn dev_non_reloadable_data_reason(files: Vec<str>) -> str {
+    if files.is_empty() {
+        return "data/ files cannot reload live; restart the game to apply"
+    }
+    let first: str = match dev_non_reloadable_data_reason_one(files[0u64]) {
+        .Some(r) => move r,
+        .None => "data/ entry '${files[0u64]}' cannot reload live; restart the game to apply",
+    }
+    if files.len() == 1u64 {
+        return first
+    }
+    let more: u64 = files.len() - 1u64
+    "${first} (+${more} more)"
 }
 
 priv fn dev_is_ignored_entry_name(name: str) -> bool {
@@ -255,6 +349,9 @@ priv fn dev_resource_diff_is_empty(diff: DevResourceDiff) -> bool {
 priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEntry>) -> DevResourceDiff {
     let assets_updated: Vec<DevResourceEntry> = Vec.new<DevResourceEntry>()
     let assets_deleted: Vec<str> = Vec.new<str>()
+    let data_updated: Vec<DevResourceEntry> = Vec.new<DevResourceEntry>()
+    let data_deleted: Vec<str> = Vec.new<str>()
+    let data_restart: Vec<str> = Vec.new<str>()
     let data_changed: Vec<str> = Vec.new<str>()
     let all_files: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
@@ -273,6 +370,11 @@ priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEnt
                 if rel.starts_with("assets/") {
                     assets_deleted.push(rel.clone())
                 } else {
+                    if is_reloadable_dev_data_path(rel) {
+                        data_deleted.push(rel.clone())
+                    } else {
+                        data_restart.push(rel.clone())
+                    }
                     data_changed.push(rel.clone())
                 }
                 all_files.push(move rel)
@@ -283,6 +385,11 @@ priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEnt
                 if rel.starts_with("assets/") {
                     assets_updated.push(dev_clone_resource_entry(curr[j]))
                 } else {
+                    if is_reloadable_dev_data_path(rel) {
+                        data_updated.push(dev_clone_resource_entry(curr[j]))
+                    } else {
+                        data_restart.push(rel.clone())
+                    }
                     data_changed.push(rel.clone())
                 }
                 all_files.push(move rel)
@@ -297,6 +404,11 @@ priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEnt
                     if rel.starts_with("assets/") {
                         assets_updated.push(dev_clone_resource_entry(curr[j]))
                     } else {
+                        if is_reloadable_dev_data_path(rel) {
+                            data_updated.push(dev_clone_resource_entry(curr[j]))
+                        } else {
+                            data_restart.push(rel.clone())
+                        }
                         data_changed.push(rel.clone())
                     }
                     all_files.push(move rel)
@@ -309,6 +421,9 @@ priv fn dev_diff_resources(prev: Vec<DevResourceEntry>, curr: Vec<DevResourceEnt
     DevResourceDiff {
         assets_updated: move assets_updated,
         assets_deleted: move assets_deleted,
+        data_updated: move data_updated,
+        data_deleted: move data_deleted,
+        data_restart: move data_restart,
         data_changed: move data_changed,
         all_files: move all_files,
     }
@@ -357,16 +472,35 @@ priv fn dev_json_escaped_len(s: str) -> u64 {
 /// JSON request bodies bounded by `DEV_ASSET_MAX_ENTRIES_PER_REQ` and 48 KiB (well under the
 /// control server's 64 KiB request buffer). Only the final chunk sets `"reload":true`.
 pub fn build_dev_asset_reload_chunks(updated: Vec<str>, deleted: Vec<str>) -> Result<Vec<(str, bool)>, str> {
+    dev_build_reload_chunks(updated, deleted, false)
+}
+
+/// Splits validated, live-reloadable `updated` and `deleted` `data/<ns>/<rel>` lists into
+/// `POST /data/reload` JSON request bodies bounded by `DEV_ASSET_MAX_ENTRIES_PER_REQ` and 48 KiB.
+/// Only the final chunk sets `"reload":true`.
+pub fn build_dev_data_reload_chunks(updated: Vec<str>, deleted: Vec<str>) -> Result<Vec<(str, bool)>, str> {
+    dev_build_reload_chunks(updated, deleted, true)
+}
+
+priv fn dev_build_reload_chunks(updated: Vec<str>, deleted: Vec<str>, is_data: bool) -> Result<Vec<(str, bool)>, str> {
     let ui: u64 = 0u64
     while ui < updated.len() {
-        if !is_safe_dev_asset_path(updated[ui]) {
+        if is_data {
+            if dev_non_reloadable_data_reason_one(updated[ui]) is .Some(why) {
+                return .Err(move why)
+            }
+        } else if !is_safe_dev_asset_path(updated[ui]) {
             return .Err("unsafe dev asset path '${updated[ui]}'")
         }
         ui += 1u64
     }
     let di: u64 = 0u64
     while di < deleted.len() {
-        if !is_safe_dev_asset_path(deleted[di]) {
+        if is_data {
+            if dev_non_reloadable_data_reason_one(deleted[di]) is .Some(why) {
+                return .Err(move why)
+            }
+        } else if !is_safe_dev_asset_path(deleted[di]) {
             return .Err("unsafe dev asset path '${deleted[di]}'")
         }
         di += 1u64
@@ -465,14 +599,23 @@ priv fn dev_format_assets_ok_json(files: Vec<str>, dt_ms: f64) -> str {
     bytes_to_str_lossy(jb)
 }
 
-priv fn dev_format_assets_partial_json(
+priv fn dev_format_assets_partial_json_ex(
     files: Vec<str>,
     needs_restart: Vec<str>,
+    assets_reloaded: bool,
+    include_data_reloaded: bool,
+    data_reloaded: bool,
     dt_ms: f64,
     reason: str,
 ) -> str {
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
-    jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"assets_reloaded\":true,\"ms\":")
+    jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"assets_reloaded\":")
+    jb.push_str(if assets_reloaded { "true" } else { "false" })
+    if include_data_reloaded {
+        jb.push_str(",\"data_reloaded\":")
+        jb.push_str(if data_reloaded { "true" } else { "false" })
+    }
+    jb.push_str(",\"ms\":")
     json_push_f64(mut jb, dt_ms, 2u8)
     jb.push_str(",\"files\":")
     dev_push_mod_ids_json(mut jb, files)
@@ -482,6 +625,15 @@ priv fn dev_format_assets_partial_json(
     dev_push_mod_ids_json(mut jb, needs_restart)
     jb.push_byte('}')
     bytes_to_str_lossy(jb)
+}
+
+priv fn dev_format_assets_partial_json(
+    files: Vec<str>,
+    needs_restart: Vec<str>,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    dev_format_assets_partial_json_ex(files, needs_restart, true, false, false, dt_ms, reason)
 }
 
 priv fn dev_format_assets_fail_json(files: Vec<str>, needs_restart: Vec<str>, reason: str) -> str {
@@ -496,11 +648,33 @@ priv fn dev_format_assets_fail_json(files: Vec<str>, needs_restart: Vec<str>, re
     bytes_to_str_lossy(jb)
 }
 
+priv fn dev_resource_kind_label(files: Vec<str>) -> str {
+    let saw_asset: bool = false
+    let saw_data: bool = false
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].starts_with("data/") {
+            saw_data = true
+        } else {
+            saw_asset = true
+        }
+        i += 1u64
+    }
+    if saw_data && !saw_asset {
+        "data"
+    } else if saw_data && saw_asset {
+        "resource"
+    } else {
+        "asset"
+    }
+}
+
 priv fn dev_format_assets_ok_plain(files: Vec<str>, dt_ms: f64) -> str {
     let n: u64 = files.len()
     let noun: str = if n == 1u64 { "file" } else { "files" }
+    let kind: str = dev_resource_kind_label(files)
     let summary: str = dev_format_file_summary(files)
-    "dev: reloaded ${n} asset ${noun} in ${fmt_f64_2(dt_ms)} ms (${summary})"
+    "dev: reloaded ${n} ${kind} ${noun} in ${fmt_f64_2(dt_ms)} ms (${summary})"
 }
 
 priv fn dev_format_assets_partial_plain(asset_count: u64, data_files: Vec<str>, dt_ms: f64) -> str {
@@ -510,6 +684,26 @@ priv fn dev_format_assets_partial_plain(asset_count: u64, data_files: Vec<str>, 
     let summary: str = dev_format_file_summary(data_files)
     let dverb: str = if dn == 1u64 { "needs" } else { "need" }
     "dev: reloaded ${asset_count} asset ${anoun} in ${fmt_f64_2(dt_ms)} ms; ${dn} data ${dnoun} ${dverb} a restart (${summary})"
+}
+
+priv fn dev_format_assets_partial_plain_ex(
+    reloaded_count: u64,
+    reloaded_kind: str,
+    needs_restart: Vec<str>,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    let rnoun: str = if reloaded_count == 1u64 { "file" } else { "files" }
+    let nr: u64 = needs_restart.len()
+    let nrnoun: str = if nr == 1u64 { "file" } else { "files" }
+    let nrverb: str = if nr == 1u64 { "needs" } else { "need" }
+    let summary: str = dev_format_file_summary(needs_restart)
+    let clean: str = dev_sanitize_single_line(reason)
+    if clean.len() > 0u64 {
+        "dev: reloaded ${reloaded_count} ${reloaded_kind} ${rnoun} in ${fmt_f64_2(dt_ms)} ms; ${nr} ${nrnoun} ${nrverb} a restart (${summary}): ${clean}"
+    } else {
+        "dev: reloaded ${reloaded_count} ${reloaded_kind} ${rnoun} in ${fmt_f64_2(dt_ms)} ms; ${nr} ${nrnoun} ${nrverb} a restart (${summary})"
+    }
 }
 
 priv fn dev_format_assets_fail_plain(files: Vec<str>, reason: str) -> str {
@@ -541,11 +735,13 @@ priv fn dev_sanitize_single_line(s: str) -> str {
     text.trim().clone()
 }
 
-priv fn dev_format_assets_failed_json(
+priv fn dev_format_assets_failed_json_ex(
     files: Vec<str>,
     failed: Vec<str>,
     needs_restart: Vec<str>,
     assets_reloaded: bool,
+    include_data_reloaded: bool,
+    data_reloaded: bool,
     dt_ms: f64,
     reason: str,
 ) -> str {
@@ -553,6 +749,10 @@ priv fn dev_format_assets_failed_json(
     let jb: std.bytes.Bytes = std.bytes.Bytes.new()
     jb.push_str("{\"event\":\"assets\",\"reloaded\":false,\"assets_reloaded\":")
     jb.push_str(if assets_reloaded { "true" } else { "false" })
+    if include_data_reloaded {
+        jb.push_str(",\"data_reloaded\":")
+        jb.push_str(if data_reloaded { "true" } else { "false" })
+    }
     jb.push_str(",\"ms\":")
     json_push_f64(mut jb, dt_ms, 2u8)
     jb.push_str(",\"files\":")
@@ -567,6 +767,17 @@ priv fn dev_format_assets_failed_json(
     bytes_to_str_lossy(jb)
 }
 
+priv fn dev_format_assets_failed_json(
+    files: Vec<str>,
+    failed: Vec<str>,
+    needs_restart: Vec<str>,
+    assets_reloaded: bool,
+    dt_ms: f64,
+    reason: str,
+) -> str {
+    dev_format_assets_failed_json_ex(files, failed, needs_restart, assets_reloaded, false, false, dt_ms, reason)
+}
+
 priv fn dev_format_assets_failed_plain(
     failed: Vec<str>,
     needs_restart: Vec<str>,
@@ -579,8 +790,9 @@ priv fn dev_format_assets_failed_plain(
     let fnoun: str = if fn_count == 1u64 { "file" } else { "files" }
     let fsummary: str = dev_format_file_summary(failed)
     let clean_reason: str = dev_sanitize_single_line(reason)
+    let fkind: str = dev_resource_kind_label(failed)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("dev: ${fn_count} asset ${fnoun} failed to load (${fsummary})")
+    out.push_str("dev: ${fn_count} ${fkind} ${fnoun} failed to load (${fsummary})")
     if clean_reason.len() > 0u64 {
         out.push_str(": ${clean_reason}")
     }
@@ -606,25 +818,9 @@ priv fn dev_emit_assets_fail(files: Vec<str>, needs_restart: Vec<str>, reason: s
     }
 }
 
-priv fn dev_emit_assets_failed(
-    files: Vec<str>,
-    failed: Vec<str>,
-    needs_restart: Vec<str>,
-    assets_reloaded: bool,
-    reloaded_count: u64,
-    dt_ms: f64,
-    reason: str,
-    as_json: bool,
-) needs { std.sys.Stdio } {
-    if as_json {
-        out_line(dev_format_assets_failed_json(files, failed, needs_restart, assets_reloaded, dt_ms, reason))
-    } else {
-        out_line(dev_format_assets_failed_plain(failed, needs_restart, assets_reloaded, reloaded_count, dt_ms, reason))
-    }
-}
 
 priv fn dev_check_staging_no_symlink(game_dir: str, rel: str) -> bool needs { std.sys.Fs } {
-    if !is_safe_dev_asset_path(rel) {
+    if !dev_is_stageable_resource_path(rel) {
         return false
     }
     let cur: str = pjoin(game_dir, ".marrow")
@@ -668,8 +864,8 @@ priv fn dev_stage_asset_file(
     entry: DevResourceEntry,
     mut batch_bytes: u64,
 ) -> Result<str, str> needs { std.sys.Fs } {
-    if !is_safe_dev_asset_path(entry.rel) {
-        return .Err("unsafe dev asset path: ${entry.rel}")
+    if !dev_is_stageable_resource_path(entry.rel) {
+        return .Err("unsafe dev resource path: ${entry.rel}")
     }
     let .Some(st) = dev_lstat_opt(entry.src_path) else {
         return .Err("cannot read asset: ${entry.rel}")
@@ -755,13 +951,14 @@ priv fn dev_merge_sorted_unique(mut dst: Vec<str>, extra: Vec<str>) {
     }
 }
 
-priv fn dev_extract_asset_reply_failed(reply: str) -> Vec<str> {
+priv fn dev_extract_reply_failed(reply: str, is_data: bool) -> Vec<str> {
     let elems: Vec<str> = eb_json_field_arr_elems(reply, "failed")
     let out: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < elems.len() {
         if eb_json_as_str(elems[i]) is .Some(p) {
-            if is_safe_dev_asset_path(p) && !dev_vec_contains_str(out, p) {
+            let safe: bool = if is_data { is_reloadable_dev_data_path(p) } else { is_safe_dev_asset_path(p) }
+            if safe && !dev_vec_contains_str(out, p) {
                 out.push(move p)
             }
         }
@@ -769,6 +966,10 @@ priv fn dev_extract_asset_reply_failed(reply: str) -> Vec<str> {
     }
     out.sort_by { a, b => dev_cmp_str(a, b) }
     out
+}
+
+priv fn dev_extract_asset_reply_failed(reply: str) -> Vec<str> {
+    dev_extract_reply_failed(reply, false)
 }
 
 priv fn dev_compute_failed_needs_restart(
@@ -809,16 +1010,16 @@ priv fn dev_extract_asset_reply_reason(status: u32, reply: str) -> str {
 }
 
 priv service DevAssetHttp {
-    fn post_reload(port: u32, token: str, body: str) -> Result<HttpResp, str>
+    fn post_reload(port: u32, token: str, path: str, body: str) -> Result<HttpResp, str>
 }
 
 priv layer DevSysAssetHttp: DevAssetHttp needs { sys.SysC } {
-    fn post_reload(port: u32, token: str, body: str) -> Result<HttpResp, str> {
+    fn post_reload(port: u32, token: str, path: str, body: str) -> Result<HttpResp, str> {
         http_local_request(
             port,
             token,
             "POST",
-            "/assets/reload",
+            path,
             body,
             65536u64,
             DEV_ASSET_HTTP_TIMEOUT_MS,
@@ -833,10 +1034,21 @@ priv enum DevAssetSendStatus {
     Rejected,
 }
 
+priv struct DevBatchResult {
+    priv status: DevAssetSendStatus
+    priv reloaded: bool
+    priv partial_reloaded: bool
+    priv host_applied: bool
+    priv transport_down: bool
+    priv failed: Vec<str>
+    priv reason: str
+}
+
 priv struct DevAssetSendOutcome {
     priv status: DevAssetSendStatus
     priv all_reloaded: bool
-    priv host_applied: bool
+    priv assets_applied: bool
+    priv data_applied: bool
     priv reason: str
 }
 
@@ -855,9 +1067,12 @@ priv struct DevLoadedControl {
 priv struct DevAssetSync {
     priv base_assets: Vec<DevResourceEntry>
     priv cur_assets: Vec<DevResourceEntry>
+    priv base_data: Vec<DevResourceEntry>
+    priv cur_data: Vec<DevResourceEntry>
     priv asset_gen: u64
     priv session: Option<DevSessionId>
     priv synced_assets: Vec<DevResourceEntry>
+    priv synced_data: Vec<DevResourceEntry>
     priv attempted_gen: Option<u64>
     priv dirty_from_base: bool
     priv retry_after_ns: u64
@@ -951,10 +1166,13 @@ priv fn dev_redact_token(msg: str, token: str) -> str {
 }
 
 priv fn dev_is_not_ready_reason(reason: str) -> bool {
-    // Matches HostCoreRuntime.startAssetReloadLocked and Mc264Adapter.triggerClientResourceReload,
+    // Matches HostCoreRuntime.startAssetReloadLocked/startDataReloadLocked,
+    // Mc264Adapter.triggerClientResourceReload, and Mc264PackLoadHost.evaluateDevDataReloadGate,
     // including the "; <preFailures>" suffix appended when a batch also contains invalid files.
     reason == "client resource reloader is not ready"
         || reason.starts_with("client resource reloader is not ready; ")
+        || reason == "server data reloader is not ready"
+        || reason.starts_with("server data reloader is not ready; ")
         || reason == "Minecraft client is not ready yet"
         || reason.starts_with("Minecraft client is not ready yet; ")
 }
@@ -969,7 +1187,8 @@ priv fn dev_is_transient_asset_reply(status: u32, reply: str) -> bool {
     if status == 200u32 {
         let reloaded: bool = eb_json_field_bool(reply, "reloaded") ?? false
         let assets_reloaded: bool = eb_json_field_bool(reply, "assets_reloaded") ?? false
-        if !reloaded && !assets_reloaded {
+        let data_reloaded: bool = eb_json_field_bool(reply, "data_reloaded") ?? false
+        if !reloaded && !assets_reloaded && !data_reloaded {
             if eb_json_field_str(reply, "reason") is .Some(reason) {
                 return dev_is_not_ready_reason(reason)
             }
@@ -1012,47 +1231,82 @@ priv fn dev_filter_asset_entries(entries: Vec<DevResourceEntry>) -> Vec<DevResou
     out
 }
 
-priv fn dev_combine_asset_and_data_diff(
-    move asset_diff: DevResourceDiff,
-    data_changed: Vec<str>,
-) -> DevResourceDiff {
-    if data_changed.is_empty() {
-        return asset_diff
+priv fn dev_filter_reloadable_data_entries(entries: Vec<DevResourceEntry>) -> Vec<DevResourceEntry> {
+    let out: Vec<DevResourceEntry> = Vec.new<DevResourceEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if is_reloadable_dev_data_path(entries[i].rel) {
+            out.push(dev_clone_resource_entry(entries[i]))
+        }
+        i += 1u64
     }
+    out
+}
+
+priv fn dev_combine_resource_diffs(
+    move asset_diff: DevResourceDiff,
+    move data_diff: DevResourceDiff,
+    data_restart: Vec<str>,
+) -> DevResourceDiff {
     let all_files: Vec<str> = move asset_diff.all_files
-    dev_merge_sorted_unique(mut all_files, data_changed)
+    dev_merge_sorted_unique(mut all_files, data_diff.all_files)
+    dev_merge_sorted_unique(mut all_files, data_restart)
+    let data_changed: Vec<str> = move data_diff.data_changed
+    dev_merge_sorted_unique(mut data_changed, data_restart)
     DevResourceDiff {
         assets_updated: move asset_diff.assets_updated,
         assets_deleted: move asset_diff.assets_deleted,
-        data_changed: data_changed.clone(),
+        data_updated: move data_diff.data_updated,
+        data_deleted: move data_diff.data_deleted,
+        data_restart: data_restart.clone(),
+        data_changed: move data_changed,
         all_files: move all_files,
     }
 }
 
-priv fn dev_send_resource_diff(
-    diff: DevResourceDiff,
+priv fn dev_empty_batch_ok() -> DevBatchResult {
+    DevBatchResult {
+        status: .Ok,
+        reloaded: true,
+        partial_reloaded: false,
+        host_applied: false,
+        transport_down: false,
+        failed: Vec.new<str>(),
+        reason: "",
+    }
+}
+
+priv fn dev_join_reasons(mut acc: str, extra: str) {
+    if extra.len() == 0u64 {
+        return
+    }
+    if acc.len() == 0u64 {
+        acc = extra.clone()
+    } else if !acc.contains(extra) {
+        acc.push("; ")
+        acc.push(extra)
+    }
+}
+
+priv fn dev_post_resource_batch(
+    is_data: bool,
+    updated: Vec<DevResourceEntry>,
+    deleted: Vec<str>,
     ci: ControlInfo,
     game_dir: str,
-    as_json: bool,
-    suppress_transient_reason: str,
-) -> DevAssetSendOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, DevAssetHttp } {
-    if dev_resource_diff_is_empty(diff) {
-        return DevAssetSendOutcome { status: .Ok, all_reloaded: true, host_applied: true, reason: "" }
+) -> DevBatchResult needs { std.sys.Fs, DevAssetHttp } {
+    let total_count: u64 = updated.len() + deleted.len()
+    if total_count == 0u64 {
+        return dev_empty_batch_ok()
     }
-    let asset_count: u64 = diff.assets_updated.len() + diff.assets_deleted.len()
-    if asset_count == 0u64 {
-        let reason: str = "data/ files cannot reload live yet; restart the game to apply"
-        dev_emit_assets_fail(diff.all_files, diff.data_changed, reason, as_json)
-        return DevAssetSendOutcome { status: .Rejected, all_reloaded: false, host_applied: false, reason: move reason }
-    }
-
-    let t0: u64 = std.sys.Clock.now()
+    let endpoint: str = if is_data { "/data/reload" } else { "/assets/reload" }
+    let partial_field: str = if is_data { "data_reloaded" } else { "assets_reloaded" }
     let staged_rels: Vec<str> = Vec.new<str>()
     let updated_rels: Vec<str> = Vec.new<str>()
     let batch_bytes: u64 = 0u64
     let ui: u64 = 0u64
-    while ui < diff.assets_updated.len() {
-        let entry: DevResourceEntry = dev_clone_resource_entry(diff.assets_updated[ui])
+    while ui < updated.len() {
+        let entry: DevResourceEntry = dev_clone_resource_entry(updated[ui])
         let rel: str = entry.rel.clone()
         match dev_stage_asset_file(game_dir, entry, mut batch_bytes) {
             .Ok { .. } => {
@@ -1062,31 +1316,50 @@ priv fn dev_send_resource_diff(
             .Err { error } => {
                 dev_cleanup_staged_assets(game_dir, staged_rels)
                 let clean: str = dev_redact_token(error, ci.token)
-                dev_emit_assets_fail(diff.all_files, diff.all_files, clean, as_json)
-                return DevAssetSendOutcome { status: .Rejected, all_reloaded: false, host_applied: false, reason: move clean }
+                return DevBatchResult {
+                    status: .Rejected,
+                    reloaded: false,
+                    partial_reloaded: false,
+                    host_applied: false,
+                    transport_down: false,
+                    failed: Vec.new<str>(),
+                    reason: move clean,
+                }
             },
         }
         ui += 1u64
     }
     let di: u64 = 0u64
-    while di < diff.assets_deleted.len() {
-        dev_remove_staged_asset(game_dir, diff.assets_deleted[di])
+    while di < deleted.len() {
+        dev_remove_staged_asset(game_dir, deleted[di])
         di += 1u64
     }
 
-    let chunks: Vec<(str, bool)> = match build_dev_asset_reload_chunks(updated_rels, diff.assets_deleted) {
+    let chunk_res: Result<Vec<(str, bool)>, str> = if is_data {
+        build_dev_data_reload_chunks(updated_rels, deleted)
+    } else {
+        build_dev_asset_reload_chunks(updated_rels, deleted)
+    }
+    let chunks: Vec<(str, bool)> = match chunk_res {
         .Ok { value } => move value,
         .Err { error } => {
             dev_cleanup_staged_assets(game_dir, staged_rels)
             let clean: str = dev_redact_token(error, ci.token)
-            dev_emit_assets_fail(diff.all_files, diff.all_files, clean, as_json)
-            return DevAssetSendOutcome { status: .Rejected, all_reloaded: false, host_applied: false, reason: move clean }
+            return DevBatchResult {
+                status: .Rejected,
+                reloaded: false,
+                partial_reloaded: false,
+                host_applied: false,
+                transport_down: false,
+                failed: Vec.new<str>(),
+                reason: move clean,
+            }
         },
     }
 
     let all_failed: Vec<str> = Vec.new<str>()
     let first_fail_reason: str = ""
-    let last_assets_reloaded: bool = false
+    let last_partial: bool = false
     let last_host_applied: bool = false
     let last_transient: bool = false
     let last_fail_reason: str = ""
@@ -1094,7 +1367,7 @@ priv fn dev_send_resource_diff(
     while ci_idx < chunks.len() {
         let body: str = chunks[ci_idx].0.clone()
         let is_last: bool = chunks[ci_idx].1
-        let resp: HttpResp = match DevAssetHttp.post_reload(ci.port, ci.token, body) {
+        let resp: HttpResp = match DevAssetHttp.post_reload(ci.port, ci.token, endpoint, body) {
             .Ok { value } => move value,
             .Err { error } => {
                 if !error.contains("timed out") {
@@ -1102,19 +1375,19 @@ priv fn dev_send_resource_diff(
                 }
                 let is_transient: bool = dev_is_transient_http_error(error)
                 let clean: str = dev_redact_token(error, ci.token)
-                if !is_transient || !dev_should_suppress_transient(suppress_transient_reason, clean) {
-                    dev_emit_assets_fail(diff.all_files, diff.all_files, clean, as_json)
-                }
-                return DevAssetSendOutcome {
+                return DevBatchResult {
                     status: if is_transient { .Retry } else { .Rejected },
-                    all_reloaded: false,
+                    reloaded: false,
+                    partial_reloaded: false,
                     host_applied: false,
+                    transport_down: is_transient,
+                    failed: Vec.new<str>(),
                     reason: move clean,
                 }
             },
         }
         let reply: str = slice_to_str_lossy(resp.body.view_of())
-        let chunk_failed: Vec<str> = dev_extract_asset_reply_failed(reply)
+        let chunk_failed: Vec<str> = dev_extract_reply_failed(reply, is_data)
         if !chunk_failed.is_empty() {
             dev_merge_sorted_unique(mut all_failed, chunk_failed)
             if first_fail_reason.len() == 0u64 {
@@ -1128,19 +1401,13 @@ priv fn dev_send_resource_diff(
                 dev_cleanup_staged_assets(game_dir, staged_rels)
                 let is_transient: bool = dev_is_transient_asset_reply(resp.status, reply)
                 let reason: str = dev_redact_token(dev_extract_asset_reply_reason(resp.status, reply), ci.token)
-                if !is_transient || !dev_should_suppress_transient(suppress_transient_reason, reason) {
-                    if all_failed.is_empty() {
-                        dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
-                    } else {
-                        let dt_err: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
-                        let nr: Vec<str> = dev_compute_failed_needs_restart(diff.all_files, diff.data_changed, all_failed, false)
-                        dev_emit_assets_failed(diff.all_files, all_failed, nr, false, 0u64, dt_err, reason, as_json)
-                    }
-                }
-                return DevAssetSendOutcome {
+                return DevBatchResult {
                     status: if is_transient { .Retry } else { .Rejected },
-                    all_reloaded: false,
+                    reloaded: false,
+                    partial_reloaded: false,
                     host_applied: false,
+                    transport_down: false,
+                    failed: move all_failed,
                     reason: move reason,
                 }
             }
@@ -1148,32 +1415,32 @@ priv fn dev_send_resource_diff(
             dev_cleanup_staged_assets(game_dir, staged_rels)
             let reply_reloaded: bool = resp.status == 200u32
                 && (eb_json_field_bool(reply, "reloaded") ?? false)
-            let reply_assets_reloaded: bool = resp.status == 200u32
-                && (reply_reloaded || (eb_json_field_bool(reply, "assets_reloaded") ?? false))
+            let reply_partial: bool = resp.status == 200u32
+                && (reply_reloaded || (eb_json_field_bool(reply, partial_field) ?? false))
             let reply_applied: u64 = if resp.status == 200u32 { eb_json_field_u64(reply, "applied") ?? 0u64 } else { 0u64 }
             let reply_deleted: u64 = if resp.status == 200u32 { eb_json_field_u64(reply, "deleted") ?? 0u64 } else { 0u64 }
             let reloaded_ok: bool = reply_reloaded && all_failed.is_empty()
             if !reloaded_ok {
                 let is_transient: bool = dev_is_transient_asset_reply(resp.status, reply)
                 let applied_here: bool = !is_transient
-                    && (reply_assets_reloaded || reply_applied > 0u64 || reply_deleted > 0u64)
+                    && (reply_partial || reply_applied > 0u64 || reply_deleted > 0u64)
                 if all_failed.is_empty() {
                     let reason: str = dev_redact_token(dev_extract_asset_reply_reason(resp.status, reply), ci.token)
-                    if !is_transient || !dev_should_suppress_transient(suppress_transient_reason, reason) {
-                        dev_emit_assets_fail(diff.all_files, diff.all_files, reason, as_json)
-                    }
-                    return DevAssetSendOutcome {
+                    return DevBatchResult {
                         status: if is_transient { .Retry } else { .Rejected },
-                        all_reloaded: false,
+                        reloaded: false,
+                        partial_reloaded: false,
                         host_applied: applied_here,
+                        transport_down: false,
+                        failed: Vec.new<str>(),
                         reason: move reason,
                     }
                 }
                 last_transient = is_transient
                 last_host_applied = applied_here
-                last_assets_reloaded = reply_assets_reloaded
-                    && (diff.assets_deleted.len() > 0u64 || all_failed.len() < asset_count)
-                if !reply_assets_reloaded && (chunk_failed.is_empty() || is_transient) {
+                last_partial = reply_partial
+                    && (deleted.len() > 0u64 || all_failed.len() < total_count)
+                if !reply_partial && (chunk_failed.is_empty() || is_transient) {
                     last_fail_reason = dev_redact_token(dev_extract_asset_reply_reason(resp.status, reply), ci.token)
                 }
             }
@@ -1182,7 +1449,6 @@ priv fn dev_send_resource_diff(
     }
 
     if !all_failed.is_empty() {
-        let dt_fail: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
         let reason: str = if last_fail_reason.len() > 0u64 && first_fail_reason.len() > 0u64 && last_fail_reason != first_fail_reason {
             "${last_fail_reason}; ${first_fail_reason}"
         } else if first_fail_reason.len() > 0u64 {
@@ -1190,43 +1456,252 @@ priv fn dev_send_resource_diff(
         } else {
             last_fail_reason
         }
-        if !last_transient || !dev_should_suppress_transient(suppress_transient_reason, reason) {
-            let nr: Vec<str> = dev_compute_failed_needs_restart(diff.all_files, diff.data_changed, all_failed, last_assets_reloaded)
-            let reloaded_count: u64 = if last_assets_reloaded && asset_count > all_failed.len() {
-                asset_count - all_failed.len()
-            } else {
-                0u64
-            }
-            dev_emit_assets_failed(diff.all_files, all_failed, nr, last_assets_reloaded, reloaded_count, dt_fail, reason, as_json)
-        }
-        return DevAssetSendOutcome {
+        return DevBatchResult {
             status: if last_transient { .Retry } else { .Rejected },
-            all_reloaded: false,
+            reloaded: false,
+            partial_reloaded: last_partial,
             host_applied: last_host_applied,
+            transport_down: false,
+            failed: move all_failed,
             reason: move reason,
         }
     }
 
+    DevBatchResult {
+        status: .Ok,
+        reloaded: true,
+        partial_reloaded: true,
+        host_applied: true,
+        transport_down: false,
+        failed: Vec.new<str>(),
+        reason: "",
+    }
+}
+
+priv fn dev_append_unreloaded(
+    mut dst: Vec<str>,
+    updated: Vec<DevResourceEntry>,
+    deleted: Vec<str>,
+    failed: Vec<str>,
+) {
+    let extra: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < updated.len() {
+        if !dev_vec_contains_str(failed, updated[i].rel) {
+            extra.push(updated[i].rel.clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < deleted.len() {
+        if !dev_vec_contains_str(failed, deleted[j]) {
+            extra.push(deleted[j].clone())
+        }
+        j += 1u64
+    }
+    dev_merge_sorted_unique(mut dst, extra)
+}
+
+priv fn dev_send_resource_diff(
+    diff: DevResourceDiff,
+    ci: ControlInfo,
+    game_dir: str,
+    as_json: bool,
+    suppress_transient_reason: str,
+) -> DevAssetSendOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, DevAssetHttp } {
+    if dev_resource_diff_is_empty(diff) {
+        return DevAssetSendOutcome {
+            status: .Ok,
+            all_reloaded: true,
+            assets_applied: true,
+            data_applied: true,
+            reason: "",
+        }
+    }
+    let asset_count: u64 = diff.assets_updated.len() + diff.assets_deleted.len()
+    let data_count: u64 = diff.data_updated.len() + diff.data_deleted.len()
+    if asset_count == 0u64 && data_count == 0u64 {
+        let reason: str = dev_non_reloadable_data_reason(diff.data_restart)
+        dev_emit_assets_fail(diff.all_files, diff.data_restart, reason, as_json)
+        return DevAssetSendOutcome {
+            status: .Rejected,
+            all_reloaded: false,
+            assets_applied: false,
+            data_applied: false,
+            reason: move reason,
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let asset_res: DevBatchResult = if asset_count > 0u64 {
+        dev_post_resource_batch(false, diff.assets_updated, diff.assets_deleted, ci, game_dir)
+    } else {
+        dev_empty_batch_ok()
+    }
+    let data_res: DevBatchResult = if data_count == 0u64 {
+        dev_empty_batch_ok()
+    } else if asset_res.transport_down {
+        DevBatchResult {
+            status: .Retry,
+            reloaded: false,
+            partial_reloaded: false,
+            host_applied: false,
+            transport_down: true,
+            failed: Vec.new<str>(),
+            reason: asset_res.reason.clone(),
+        }
+    } else {
+        dev_post_resource_batch(true, diff.data_updated, diff.data_deleted, ci, game_dir)
+    }
+
+    let assets_ok: bool = asset_count > 0u64 && (asset_res.reloaded || asset_res.partial_reloaded)
+    let data_ok: bool = data_count > 0u64 && (data_res.reloaded || data_res.partial_reloaded)
+    let any_retry: bool = (asset_count > 0u64 && asset_res.status == .Retry)
+        || (data_count > 0u64 && data_res.status == .Retry)
+    let any_rejected: bool = (asset_count > 0u64 && asset_res.status == .Rejected)
+        || (data_count > 0u64 && data_res.status == .Rejected)
+    let combined_status: DevAssetSendStatus = if any_retry {
+        .Retry
+    } else if any_rejected {
+        .Rejected
+    } else {
+        .Ok
+    }
+
+    let all_failed: Vec<str> = Vec.new<str>()
+    dev_merge_sorted_unique(mut all_failed, asset_res.failed)
+    dev_merge_sorted_unique(mut all_failed, data_res.failed)
+
+    let needs_restart: Vec<str> = diff.data_restart.clone()
+    if asset_count > 0u64 && !assets_ok {
+        dev_append_unreloaded(mut needs_restart, diff.assets_updated, diff.assets_deleted, all_failed)
+    }
+    if data_count > 0u64 && !data_ok {
+        dev_append_unreloaded(mut needs_restart, diff.data_updated, diff.data_deleted, all_failed)
+    }
+
+    let reason: str = ""
+    dev_join_reasons(mut reason, asset_res.reason)
+    dev_join_reasons(mut reason, data_res.reason)
+    if !diff.data_restart.is_empty() {
+        dev_join_reasons(mut reason, dev_non_reloadable_data_reason(diff.data_restart))
+    }
+
     let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
-    if diff.data_changed.is_empty() {
+    let suppress: bool = any_retry && !assets_ok && !data_ok
+        && dev_should_suppress_transient(suppress_transient_reason, reason)
+
+    let reloaded_assets_n: u64 = if assets_ok && asset_count > asset_res.failed.len() {
+        asset_count - asset_res.failed.len()
+    } else {
+        0u64
+    }
+    let reloaded_data_n: u64 = if data_ok && data_count > data_res.failed.len() {
+        data_count - data_res.failed.len()
+    } else {
+        0u64
+    }
+    let reloaded_total: u64 = reloaded_assets_n + reloaded_data_n
+    let include_data_flag: bool = data_count > 0u64
+
+    if !all_failed.is_empty() {
+        if !suppress {
+            if as_json {
+                out_line(dev_format_assets_failed_json_ex(
+                    diff.all_files,
+                    all_failed,
+                    needs_restart,
+                    assets_ok,
+                    include_data_flag,
+                    data_ok,
+                    dt_ms,
+                    reason,
+                ))
+            } else {
+                out_line(dev_format_assets_failed_plain(
+                    all_failed,
+                    needs_restart,
+                    assets_ok || data_ok,
+                    reloaded_total,
+                    dt_ms,
+                    reason,
+                ))
+            }
+        }
+        return DevAssetSendOutcome {
+            status: combined_status,
+            all_reloaded: false,
+            assets_applied: asset_count > 0u64 && asset_res.host_applied,
+            data_applied: data_count > 0u64 && data_res.host_applied,
+            reason: move reason,
+        }
+    }
+
+    if needs_restart.is_empty() {
         if as_json {
             out_line(dev_format_assets_ok_json(diff.all_files, dt_ms))
         } else {
             out_line(dev_format_assets_ok_plain(diff.all_files, dt_ms))
         }
-        DevAssetSendOutcome { status: .Ok, all_reloaded: true, host_applied: true, reason: "" }
-    } else {
-        let dn: u64 = diff.data_changed.len()
-        let anoun: str = if asset_count == 1u64 { "file" } else { "files" }
-        let dnoun: str = if dn == 1u64 { "file" } else { "files" }
-        let dverb: str = if dn == 1u64 { "needs" } else { "need" }
-        let reason: str = "reloaded ${asset_count} asset ${anoun}; ${dn} data/ ${dnoun} still ${dverb} a restart"
-        if as_json {
-            out_line(dev_format_assets_partial_json(diff.all_files, diff.data_changed, dt_ms, reason))
-        } else {
-            out_line(dev_format_assets_partial_plain(asset_count, diff.data_changed, dt_ms))
+        return DevAssetSendOutcome {
+            status: .Ok,
+            all_reloaded: true,
+            assets_applied: asset_count > 0u64 && asset_res.host_applied,
+            data_applied: data_count > 0u64 && data_res.host_applied,
+            reason: "",
         }
-        DevAssetSendOutcome { status: .Ok, all_reloaded: false, host_applied: true, reason: "" }
+    }
+
+    if assets_ok || data_ok {
+        let rkind: str = if assets_ok && data_ok {
+            "resource"
+        } else if data_ok {
+            "data"
+        } else {
+            "asset"
+        }
+        let part_reason: str = if reason.len() > 0u64 {
+            reason.clone()
+        } else {
+            let rnoun: str = if reloaded_total == 1u64 { "file" } else { "files" }
+            let nr: u64 = needs_restart.len()
+            let nrnoun: str = if nr == 1u64 { "file" } else { "files" }
+            let nrverb: str = if nr == 1u64 { "needs" } else { "need" }
+            "reloaded ${reloaded_total} ${rkind} ${rnoun}; ${nr} ${nrnoun} still ${nrverb} a restart"
+        }
+        if as_json {
+            out_line(dev_format_assets_partial_json_ex(
+                diff.all_files,
+                needs_restart,
+                assets_ok,
+                include_data_flag,
+                data_ok,
+                dt_ms,
+                part_reason,
+            ))
+        } else if assets_ok && !data_ok && data_count == 0u64 {
+            out_line(dev_format_assets_partial_plain(reloaded_assets_n, needs_restart, dt_ms))
+        } else {
+            out_line(dev_format_assets_partial_plain_ex(reloaded_total, rkind, needs_restart, dt_ms, part_reason))
+        }
+        return DevAssetSendOutcome {
+            status: combined_status,
+            all_reloaded: false,
+            assets_applied: asset_count > 0u64 && asset_res.host_applied,
+            data_applied: data_count > 0u64 && data_res.host_applied,
+            reason: move reason,
+        }
+    }
+
+    if !suppress {
+        dev_emit_assets_fail(diff.all_files, needs_restart, reason, as_json)
+    }
+    DevAssetSendOutcome {
+        status: combined_status,
+        all_reloaded: false,
+        assets_applied: asset_count > 0u64 && asset_res.host_applied,
+        data_applied: data_count > 0u64 && data_res.host_applied,
+        reason: move reason,
     }
 }
 
@@ -1238,12 +1713,15 @@ priv fn dev_handle_resource_diff(
     if dev_resource_diff_is_empty(diff) {
         return true
     }
-    let asset_count: u64 = diff.assets_updated.len() + diff.assets_deleted.len()
-    if asset_count == 0u64 {
+    let reloadable_count: u64 = diff.assets_updated.len()
+        + diff.assets_deleted.len()
+        + diff.data_updated.len()
+        + diff.data_deleted.len()
+    if reloadable_count == 0u64 {
         dev_emit_assets_fail(
             diff.all_files,
-            diff.data_changed,
-            "data/ files cannot reload live yet; restart the game to apply",
+            diff.data_restart,
+            dev_non_reloadable_data_reason(diff.data_restart),
             as_json,
         )
         return false
@@ -1266,14 +1744,19 @@ priv fn dev_handle_resource_diff(
 }
 
 priv fn dev_asset_sync_new(initial_res: Vec<DevResourceEntry>) -> DevAssetSync {
-    let base: Vec<DevResourceEntry> = dev_filter_asset_entries(initial_res)
-    let cur: Vec<DevResourceEntry> = dev_clone_resource_entries(base)
+    let base_a: Vec<DevResourceEntry> = dev_filter_asset_entries(initial_res)
+    let cur_a: Vec<DevResourceEntry> = dev_clone_resource_entries(base_a)
+    let base_d: Vec<DevResourceEntry> = dev_filter_reloadable_data_entries(initial_res)
+    let cur_d: Vec<DevResourceEntry> = dev_clone_resource_entries(base_d)
     DevAssetSync {
-        base_assets: move base,
-        cur_assets: move cur,
+        base_assets: move base_a,
+        cur_assets: move cur_a,
+        base_data: move base_d,
+        cur_data: move cur_d,
         asset_gen: 0u64,
         session: .None,
         synced_assets: Vec.new<DevResourceEntry>(),
+        synced_data: Vec.new<DevResourceEntry>(),
         attempted_gen: .None,
         dirty_from_base: false,
         retry_after_ns: 0u64,
@@ -1297,6 +1780,7 @@ priv fn dev_asset_sync_clear_transient(mut sync: DevAssetSync) {
 priv fn dev_asset_sync_mark_offline(mut sync: DevAssetSync) {
     sync.session = .None
     sync.synced_assets.clear()
+    sync.synced_data.clear()
     sync.attempted_gen = .None
     sync.retry_after_ns = 0u64
     if sync.last_transient_session is .Some(_) {
@@ -1308,6 +1792,7 @@ priv fn dev_asset_sync_select_session(mut sync: DevAssetSync, sid: DevSessionId)
     if !dev_session_opt_eq(sync.session, sid) {
         sync.session = .Some(dev_clone_session_id(sid))
         sync.synced_assets = dev_clone_resource_entries(sync.base_assets)
+        sync.synced_data = dev_clone_resource_entries(sync.base_data)
         sync.attempted_gen = .None
         sync.retry_after_ns = 0u64
     }
@@ -1330,17 +1815,21 @@ priv fn dev_asset_sync_record_outcome(
     move outcome: DevAssetSendOutcome,
     now_ns: u64,
 ) {
+    if outcome.assets_applied {
+        sync.synced_assets = dev_clone_resource_entries(sync.cur_assets)
+    }
+    if outcome.data_applied {
+        sync.synced_data = dev_clone_resource_entries(sync.cur_data)
+    }
     match outcome.status {
         .Ok => {
             sync.synced_assets = dev_clone_resource_entries(sync.cur_assets)
+            sync.synced_data = dev_clone_resource_entries(sync.cur_data)
             sync.attempted_gen = .Some(sync.asset_gen)
             sync.retry_after_ns = 0u64
             dev_asset_sync_clear_transient(mut sync)
         },
         .Rejected => {
-            if outcome.host_applied {
-                sync.synced_assets = dev_clone_resource_entries(sync.cur_assets)
-            }
             sync.attempted_gen = .Some(sync.asset_gen)
             sync.retry_after_ns = 0u64
             dev_asset_sync_clear_transient(mut sync)
@@ -1365,20 +1854,25 @@ priv fn dev_asset_sync_on_change_at(
     if dev_resource_diff_is_empty(change_diff) {
         return false
     }
-    let asset_count: u64 = change_diff.assets_updated.len() + change_diff.assets_deleted.len()
-    if asset_count == 0u64 {
+    let reloadable_count: u64 = change_diff.assets_updated.len()
+        + change_diff.assets_deleted.len()
+        + change_diff.data_updated.len()
+        + change_diff.data_deleted.len()
+    if reloadable_count == 0u64 {
         dev_emit_assets_fail(
             change_diff.all_files,
-            change_diff.data_changed,
-            "data/ files cannot reload live yet; restart the game to apply",
+            change_diff.data_restart,
+            dev_non_reloadable_data_reason(change_diff.data_restart),
             as_json,
         )
         return false
     }
 
     sync.cur_assets = dev_filter_asset_entries(settled_res)
+    sync.cur_data = dev_filter_reloadable_data_entries(settled_res)
     sync.asset_gen = std.u64.saturating_add(sync.asset_gen, 1u64)
     sync.dirty_from_base = !dev_resource_diff_is_empty(dev_diff_resources(sync.base_assets, sync.cur_assets))
+        || !dev_resource_diff_is_empty(dev_diff_resources(sync.base_data, sync.cur_data))
     sync.retry_after_ns = 0u64
 
     let loaded: DevLoadedControl = match dev_load_control_session(game_dir) {
@@ -1396,21 +1890,22 @@ priv fn dev_asset_sync_on_change_at(
 
     dev_asset_sync_select_session(mut sync, loaded.session)
     let asset_diff: DevResourceDiff = dev_diff_resources(sync.synced_assets, sync.cur_assets)
-    if dev_resource_diff_is_empty(asset_diff) {
+    let data_diff: DevResourceDiff = dev_diff_resources(sync.synced_data, sync.cur_data)
+    if dev_resource_diff_is_empty(asset_diff) && dev_resource_diff_is_empty(data_diff) {
         sync.attempted_gen = .Some(sync.asset_gen)
         dev_asset_sync_clear_transient(mut sync)
-        if !change_diff.data_changed.is_empty() {
+        if !change_diff.data_restart.is_empty() {
             dev_emit_assets_fail(
-                change_diff.data_changed,
-                change_diff.data_changed,
-                "data/ files cannot reload live yet; restart the game to apply",
+                change_diff.data_restart,
+                change_diff.data_restart,
+                dev_non_reloadable_data_reason(change_diff.data_restart),
                 as_json,
             )
         }
         return true
     }
 
-    let send_diff: DevResourceDiff = dev_combine_asset_and_data_diff(move asset_diff, change_diff.data_changed)
+    let send_diff: DevResourceDiff = dev_combine_resource_diffs(move asset_diff, move data_diff, change_diff.data_restart)
     let outcome: DevAssetSendOutcome = dev_send_resource_diff(send_diff, loaded.info, game_dir, as_json, "")
     dev_asset_sync_record_outcome(mut sync, loaded.session, move outcome, now_ns)
     true
@@ -1439,14 +1934,16 @@ priv fn dev_asset_sync_poll_loaded_at(
         }
     }
     let asset_diff: DevResourceDiff = dev_diff_resources(sync.synced_assets, sync.cur_assets)
-    if dev_resource_diff_is_empty(asset_diff) {
+    let data_diff: DevResourceDiff = dev_diff_resources(sync.synced_data, sync.cur_data)
+    if dev_resource_diff_is_empty(asset_diff) && dev_resource_diff_is_empty(data_diff) {
         sync.attempted_gen = .Some(sync.asset_gen)
         sync.retry_after_ns = 0u64
         dev_asset_sync_clear_transient(mut sync)
         return
     }
+    let send_diff: DevResourceDiff = dev_combine_resource_diffs(move asset_diff, move data_diff, Vec.new<str>())
     let suppress: str = dev_asset_sync_suppress_reason(sync, loaded.session)
-    let outcome: DevAssetSendOutcome = dev_send_resource_diff(asset_diff, loaded.info, game_dir, as_json, suppress)
+    let outcome: DevAssetSendOutcome = dev_send_resource_diff(send_diff, loaded.info, game_dir, as_json, suppress)
     dev_asset_sync_record_outcome(mut sync, loaded.session, move outcome, now_ns)
 }
 

@@ -1465,8 +1465,24 @@ public final class HostCoreRuntime {
     /** Pack ID reported by {@code MarrowPackResources} in vanilla resource-reload logs. */
     private static final String VIRTUAL_PACK_LOG_ID = "marrow:virtual";
 
-    /** Decoded {@code POST /assets/reload} request claimed from {@link #QUERY_AGENT_ASSET_RELOAD}. */
-    public record AssetReloadRequest(long seq, boolean reload, List<String> updated, List<String> deleted) {}
+    /** Wire flag bit in {@link #QUERY_AGENT_ASSET_RELOAD} requesting a reload after applying overrides. */
+    public static final int ASSET_RELOAD_FLAG_RELOAD = 1;
+    /** Wire flag bit in {@link #QUERY_AGENT_ASSET_RELOAD} marking a dev-gated {@code POST /data/reload} batch. */
+    public static final int ASSET_RELOAD_FLAG_DATA = 2;
+
+    /** Decoded {@code POST /assets/reload} or {@code POST /data/reload} request claimed from {@link #QUERY_AGENT_ASSET_RELOAD}. */
+    public record AssetReloadRequest(
+        long seq,
+        boolean reload,
+        boolean serverData,
+        List<String> updated,
+        List<String> deleted
+    ) {
+        /** Convenience constructor for client {@code POST /assets/reload} requests. */
+        public AssetReloadRequest(long seq, boolean reload, List<String> updated, List<String> deleted) {
+            this(seq, reload, false, updated, deleted);
+        }
+    }
 
     /** Outcome reported to the native agent via {@link #CFG_AGENT_ASSET_RELOAD_RESULT}. */
     public record AssetReloadResult(
@@ -1479,7 +1495,8 @@ public final class HostCoreRuntime {
         int applied,
         int deleted,
         String reason,
-        List<String> failed
+        List<String> failed,
+        String error
     ) {
         /** Normalizes {@code failed} (sorted, deduplicated), forces {@code reloaded=false} on failure, and sanitizes {@code reason}. */
         public AssetReloadResult {
@@ -1488,7 +1505,7 @@ public final class HostCoreRuntime {
             } else {
                 java.util.TreeSet<String> sorted = new java.util.TreeSet<String>();
                 for (String p : failed) {
-                    if (p != null && VirtualPackV2.isSafeDevAssetPath(p)) {
+                    if (p != null && (VirtualPackV2.isSafeDevAssetPath(p) || VirtualPackV2.isSafeDevDataPath(p))) {
                         sorted.add(p);
                     }
                 }
@@ -1498,6 +1515,23 @@ public final class HostCoreRuntime {
                 reloaded = false;
             }
             reason = sanitizeAssetReloadReason(reason);
+            error = error == null ? "" : error;
+        }
+
+        /** Convenience constructor for outcomes without an explicit {@code error} code. */
+        public AssetReloadResult(
+            long seq,
+            int status,
+            boolean reloaded,
+            boolean staged,
+            boolean assetsReloaded,
+            long ms,
+            int applied,
+            int deleted,
+            String reason,
+            List<String> failed
+        ) {
+            this(seq, status, reloaded, staged, assetsReloaded, ms, applied, deleted, reason, failed, "");
         }
 
         /** Convenience constructor for outcomes without per-file {@code failed} entries. */
@@ -1511,7 +1545,7 @@ public final class HostCoreRuntime {
             int deleted,
             String reason
         ) {
-            this(seq, status, reloaded, staged, reloaded, ms, applied, deleted, reason, List.of());
+            this(seq, status, reloaded, staged, reloaded, ms, applied, deleted, reason, List.of(), "");
         }
 
         /** Encodes this outcome as a compact JSON object matching {@code agent.resolve_asset_reload_result}. */
@@ -1550,6 +1584,10 @@ public final class HostCoreRuntime {
                 }
                 sb.append(']');
             }
+            if (!error.isEmpty()) {
+                sb.append(",\"error\":");
+                appendJsonString(sb, error);
+            }
             sb.append(",\"reason\":");
             appendJsonString(sb, reason);
             sb.append('}');
@@ -1561,6 +1599,7 @@ public final class HostCoreRuntime {
 
     private static final class InFlightAssetReload {
         final long seq;
+        final boolean serverData;
         final long startedNanos;
         final int applied;
         final int deleted;
@@ -1569,10 +1608,12 @@ public final class HostCoreRuntime {
         final Map<String, List<String>> modelRefs;
         final java.util.TreeMap<String, String> preFailures;
         final List<AssetReloadLogCursor> logCursors;
+        final Map<String, byte[]> dataRollback;
         final java.util.concurrent.CompletableFuture<Void> future;
 
         InFlightAssetReload(
             long seq,
+            boolean serverData,
             long startedNanos,
             int applied,
             int deleted,
@@ -1581,9 +1622,11 @@ public final class HostCoreRuntime {
             Map<String, List<String>> modelRefs,
             java.util.TreeMap<String, String> preFailures,
             List<AssetReloadLogCursor> logCursors,
+            Map<String, byte[]> dataRollback,
             java.util.concurrent.CompletableFuture<Void> future
         ) {
             this.seq = seq;
+            this.serverData = serverData;
             this.startedNanos = startedNanos;
             this.applied = applied;
             this.deleted = deleted;
@@ -1592,6 +1635,7 @@ public final class HostCoreRuntime {
             this.modelRefs = modelRefs;
             this.preFailures = preFailures;
             this.logCursors = logCursors;
+            this.dataRollback = dataRollback;
             this.future = future;
         }
     }
@@ -1614,8 +1658,16 @@ public final class HostCoreRuntime {
         new HashMap<String, List<String>>();
     private int pendingStagedDeletedCount;
     private boolean pendingStagedHasChanges;
+    private final java.util.LinkedHashSet<String> pendingStagedDataPaths =
+        new java.util.LinkedHashSet<String>();
+    private final Map<String, byte[]> pendingStagedDataRollback =
+        new LinkedHashMap<String, byte[]>();
+    private int pendingStagedDataDeletedCount;
+    private volatile boolean pendingStagedDataHasChanges;
     private InFlightAssetReload inFlightAssetReload;
     private volatile java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> clientResourceReloader;
+    private volatile java.util.function.Supplier<String> serverDataReloadGate;
+    private volatile java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> serverDataReloader;
     /** Maximum unique block positions accepted by {@code POST /probe} and decoded by the host. */
     public static final int MAX_AGENT_PROBE_BLOCKS = 256;
     /** Byte size of one packed little-endian {@link ProbeBlockPos} ({@code dim, x, y, z} as {@code i32}). */
@@ -3656,6 +3708,9 @@ public final class HostCoreRuntime {
         }
         boolean effectiveRemote = !dedicatedServer && remote;
         boolean effectiveLocalSp = !dedicatedServer && !effectiveRemote && localSingleplayer;
+        if (effectiveRemote) {
+            clearDevDataOverridesForRemoteSession();
+        }
         int code = (effectiveLocalSp ? 1 : 0) | (effectiveRemote ? 2 : 0);
         if (code == publishedSessionState) {
             return true;
@@ -7080,8 +7135,11 @@ public final class HostCoreRuntime {
             inFlightAssetReload = null;
             pendingAssetReloadResults.clear();
             clearPendingStagedAssetsLocked();
+            clearPendingStagedDataLocked();
         }
         clientResourceReloader = null;
+        serverDataReloadGate = null;
+        serverDataReloader = null;
         if (shutdownDone) {
             return;
         }
@@ -11279,6 +11337,27 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Installs the client-side gate and callback that schedules {@code IntegratedServer.reloadResources}
+     * plus {@code Commands.sendCommands} for dev-gated {@code POST /data/reload} in unpublished local
+     * singleplayer (never installed on a dedicated server). {@code gate} returns {@code null} when
+     * allowed or a plain denial reason string.
+     */
+    public void setServerDataReloader(
+        java.util.function.Supplier<String> gate,
+        java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader
+    ) {
+        this.serverDataReloadGate = gate;
+        this.serverDataReloader = reloader;
+    }
+
+    /** Convenience overload of {@link #setServerDataReloader(java.util.function.Supplier, java.util.function.Supplier)} with no extra adapter gate. */
+    public void setServerDataReloader(
+        java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader
+    ) {
+        setServerDataReloader(null, reloader);
+    }
+
+    /**
      * Decodes a packed little-endian {@link #QUERY_AGENT_ASSET_RELOAD} payload into a validated
      * {@link AssetReloadRequest}, or returns {@code null} on malformed framing or invalid UTF-8.
      */
@@ -11291,7 +11370,7 @@ public final class HostCoreRuntime {
         int flags = bb.getInt();
         long updatedCount = Integer.toUnsignedLong(bb.getInt());
         long deletedCount = Integer.toUnsignedLong(bb.getInt());
-        if (seq == 0L || (flags & ~1) != 0) {
+        if (seq == 0L || (flags & ~(ASSET_RELOAD_FLAG_RELOAD | ASSET_RELOAD_FLAG_DATA)) != 0) {
             return null;
         }
         long totalCount = updatedCount + deletedCount;
@@ -11322,7 +11401,8 @@ public final class HostCoreRuntime {
         }
         return new AssetReloadRequest(
             seq,
-            (flags & 1) != 0,
+            (flags & ASSET_RELOAD_FLAG_RELOAD) != 0,
+            (flags & ASSET_RELOAD_FLAG_DATA) != 0,
             Collections.unmodifiableList(updated),
             Collections.unmodifiableList(deleted)
         );
@@ -11473,12 +11553,65 @@ public final class HostCoreRuntime {
         pendingStagedHasChanges = false;
     }
 
-    private static AssetReloadResult finishInFlightAssetReload(InFlightAssetReload active, long nowNanos) {
+    private void clearPendingStagedDataLocked() {
+        pendingStagedDataPaths.clear();
+        pendingStagedDataRollback.clear();
+        pendingStagedDataDeletedCount = 0;
+        pendingStagedDataHasChanges = false;
+    }
+
+    private void rollbackPendingStagedDataLocked() {
+        if (!pendingStagedDataRollback.isEmpty()) {
+            safeRestoreDevDataOverrides(pendingStagedDataRollback);
+        }
+        clearPendingStagedDataLocked();
+    }
+
+    private void safeRestoreDevDataOverrides(Map<String, byte[]> snapshot) {
+        if (snapshot == null || snapshot.isEmpty()) {
+            return;
+        }
+        try {
+            virtualPack.restoreDevDataOverrides(snapshot);
+        } catch (RuntimeException ex) {
+            diagRing.warn("DATA_RELOAD_ROLLBACK_FAIL", "Failed restoring prior dev data overrides: " + ex.getMessage());
+        }
+    }
+
+    private void clearDevDataOverridesForRemoteSession() {
+        if (virtualPack.devDataOverrideCount() == 0 && !pendingStagedDataHasChanges) {
+            return;
+        }
+        synchronized (assetReloadLock) {
+            clearPendingStagedDataLocked();
+            virtualPack.clearDevDataOverrides();
+        }
+    }
+
+    private AssetReloadResult finishInFlightAssetReload(InFlightAssetReload active, long nowNanos) {
         long ms = Math.max(0L, (nowNanos - active.startedNanos) / 1_000_000L);
         java.util.TreeMap<String, String> failures = new java.util.TreeMap<String, String>(active.preFailures);
         try {
             active.future.getNow(null);
         } catch (Throwable t) {
+            if (active.serverData && active.dataRollback != null && !active.dataRollback.isEmpty()) {
+                // Minecraft keeps its previous ReloadableResources when reloadResources fails;
+                // restore VirtualPackV2 so a broken override never poisons subsequent reloads.
+                safeRestoreDevDataOverrides(active.dataRollback);
+            }
+            if (active.serverData && !active.changedUpdated.isEmpty() && !active.logCursors.isEmpty()) {
+                for (AssetReloadLogCursor cursor : active.logCursors) {
+                    String delta = readAssetReloadLogDelta(cursor);
+                    if (!delta.isEmpty()) {
+                        Map<String, String> logHits = matchAssetReloadLogErrors(
+                            delta, active.changedUpdated, Collections.emptyMap()
+                        );
+                        for (Map.Entry<String, String> e : logHits.entrySet()) {
+                            failures.putIfAbsent(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+            }
             Throwable cause = t;
             while ((cause instanceof java.util.concurrent.CompletionException
                 || cause instanceof java.util.concurrent.ExecutionException)
@@ -11492,8 +11625,10 @@ public final class HostCoreRuntime {
             if (!failures.isEmpty()) {
                 reason = reason + "; " + summarizeAssetFailures(failures);
             }
+            int reportedApplied = active.serverData ? 0 : active.applied;
+            int reportedDeleted = active.serverData ? 0 : active.deleted;
             return new AssetReloadResult(
-                active.seq, 200, false, false, false, ms, active.applied, active.deleted,
+                active.seq, 200, false, false, false, ms, reportedApplied, reportedDeleted,
                 reason, new ArrayList<String>(failures.keySet())
             );
         }
@@ -11528,7 +11663,369 @@ public final class HostCoreRuntime {
         );
     }
 
+    private AssetReloadResult dataReloadError(long seq, int status, String errCode, String reason) {
+        rollbackPendingStagedDataLocked();
+        return new AssetReloadResult(seq, status, false, false, false, 0L, 0, 0, reason, List.of(), errCode);
+    }
+
+    private static boolean isTransientDataGateReason(String reason) {
+        return "Minecraft client is not ready yet".equals(reason)
+            || "server data reloader is not ready".equals(reason);
+    }
+
+    private static String classifyDataGateErrorCode(String reason) {
+        if (reason.contains("dedicated server")) {
+            return "dedicated_server_forbidden";
+        }
+        if (reason.contains("-Dmarrow.dev=true")) {
+            return "dev_mode_required";
+        }
+        if (reason.contains("remote server")) {
+            return "remote_session_forbidden";
+        }
+        return "local_singleplayer_required";
+    }
+
+    private void startDataReloadLocked(AssetReloadRequest req, long nowNanos) {
+        if (dedicatedServer) {
+            rollbackPendingStagedDataLocked();
+            enqueueAssetReloadResultLocked(dataReloadError(
+                req.seq(), 403, "dedicated_server_forbidden",
+                "live data/ reload is disabled on dedicated servers; restart the server to apply"
+            ));
+            return;
+        }
+        if (!devMode) {
+            rollbackPendingStagedDataLocked();
+            enqueueAssetReloadResultLocked(dataReloadError(
+                req.seq(), 403, "dev_mode_required",
+                "live data/ reload requires -Dmarrow.dev=true; restart the game to apply"
+            ));
+            return;
+        }
+        if (isRemoteSession()) {
+            rollbackPendingStagedDataLocked();
+            enqueueAssetReloadResultLocked(dataReloadError(
+                req.seq(), 403, "remote_session_forbidden",
+                "live data/ reload is disabled on remote servers; restart the game to apply"
+            ));
+            return;
+        }
+        if (!isLocalSingleplayerSession()) {
+            rollbackPendingStagedDataLocked();
+            enqueueAssetReloadResultLocked(dataReloadError(
+                req.seq(), 403, "local_singleplayer_required",
+                "live data/ reload requires an unpublished local singleplayer world (disabled on LAN-published worlds); restart the game to apply"
+            ));
+            return;
+        }
+        java.util.function.Supplier<String> gate = this.serverDataReloadGate;
+        if (gate != null) {
+            String denial;
+            try {
+                denial = gate.get();
+            } catch (RuntimeException ex) {
+                denial = "server data reloader is not ready";
+            }
+            if (denial != null && !denial.isEmpty()) {
+                rollbackPendingStagedDataLocked();
+                if (isTransientDataGateReason(denial)) {
+                    enqueueAssetReloadResultLocked(new AssetReloadResult(
+                        req.seq(), 200, false, false, 0L, 0, 0, denial
+                    ));
+                } else {
+                    enqueueAssetReloadResultLocked(dataReloadError(
+                        req.seq(), 403, classifyDataGateErrorCode(denial), denial
+                    ));
+                }
+                return;
+            }
+        }
+        Set<String> updatedSet = new HashSet<String>(req.updated().size() * 2 + 1);
+        for (String p : req.updated()) {
+            if (!VirtualPackV2.isSafeDevDataPath(p)) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "invalid_data_path", "invalid dev data path: " + p
+                ));
+                return;
+            }
+            String nonReload = VirtualPackV2.nonReloadableDevDataReason(p);
+            if (nonReload != null) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "non_reloadable_data_path", nonReload
+                ));
+                return;
+            }
+            updatedSet.add(p);
+        }
+        for (String p : req.deleted()) {
+            if (!VirtualPackV2.isSafeDevDataPath(p)) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "invalid_data_path", "invalid dev data path: " + p
+                ));
+                return;
+            }
+            String nonReload = VirtualPackV2.nonReloadableDevDataReason(p);
+            if (nonReload != null) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "non_reloadable_data_path", nonReload
+                ));
+                return;
+            }
+            if (updatedSet.contains(p)) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "bad_data_reload", "path listed in both updated and deleted: " + p
+                ));
+                return;
+            }
+        }
+        Path base = this.gameDir;
+        if (base == null && !req.updated().isEmpty()) {
+            enqueueAssetReloadResultLocked(dataReloadError(
+                req.seq(), 400, "bad_data_reload", "game directory is not configured"
+            ));
+            return;
+        }
+        if (base != null) {
+            for (String p : req.deleted()) {
+                if (!isConfinedDevResourceNoSymlink(base, p, false, true)) {
+                    enqueueAssetReloadResultLocked(dataReloadError(
+                        req.seq(), 403, "forbidden_path", "refusing symlinked dev data path: " + p
+                    ));
+                    return;
+                }
+            }
+        }
+        Map<String, byte[]> loaded = new LinkedHashMap<String, byte[]>();
+        java.util.TreeMap<String, String> preFailures = new java.util.TreeMap<String, String>();
+        long batchBytes = 0L;
+        for (String p : req.updated()) {
+            if (loaded.containsKey(p) || preFailures.containsKey(p)) {
+                continue;
+            }
+            if (!isConfinedDevResourceNoSymlink(base, p, true, true)) {
+                Path probe = base.resolve(".marrow").resolve("dev").resolve(p);
+                boolean missing = !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && isConfinedDevResourceNoSymlink(base, p, false, true);
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(),
+                    missing ? 400 : 403,
+                    missing ? "missing_data" : "forbidden_path",
+                    missing ? ("staged data file not found: " + p) : ("refusing symlinked or non-regular dev data file: " + p)
+                ));
+                return;
+            }
+            Path file = base.resolve(".marrow").resolve("dev").resolve(p).normalize();
+            Path devRoot = base.resolve(".marrow").resolve("dev").normalize();
+            if (!file.startsWith(devRoot)) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "invalid_data_path", "dev data path escapes staging root: " + p
+                ));
+                return;
+            }
+            byte[] bytes;
+            try {
+                java.nio.file.attribute.BasicFileAttributes attrs = Files.readAttributes(
+                    file,
+                    java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS
+                );
+                if (!attrs.isRegularFile() || attrs.isSymbolicLink() || attrs.isOther()) {
+                    enqueueAssetReloadResultLocked(dataReloadError(
+                        req.seq(), 403, "forbidden_path", "refusing non-regular dev data file: " + p
+                    ));
+                    return;
+                }
+                if (attrs.size() > VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES) {
+                    enqueueAssetReloadResultLocked(dataReloadError(
+                        req.seq(), 413, "payload_too_large", "data file exceeds 16 MiB limit: " + p
+                    ));
+                    return;
+                }
+                if (batchBytes + attrs.size() > VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES) {
+                    enqueueAssetReloadResultLocked(dataReloadError(
+                        req.seq(), 413, "payload_too_large", "data batch exceeds 64 MiB limit"
+                    ));
+                    return;
+                }
+                bytes = readBoundedFile(file, VirtualPackV2.MAX_DEV_OVERRIDE_FILE_BYTES);
+            } catch (VirtualPackV2.DevAssetLimitException ex) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 413, "payload_too_large", "data file exceeds 16 MiB limit: " + p
+                ));
+                return;
+            } catch (IOException ex) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "bad_data_reload", "failed to read staged data file " + p + ": " + ex.getMessage()
+                ));
+                return;
+            }
+            batchBytes += bytes.length;
+            if (batchBytes > VirtualPackV2.MAX_DEV_OVERRIDE_TOTAL_BYTES) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 413, "payload_too_large", "data batch exceeds 64 MiB limit"
+                ));
+                return;
+            }
+            String validationErr = VirtualPackV2.validateDevDataBytes(p, bytes);
+            if (validationErr != null) {
+                preFailures.put(p, validationErr);
+                continue;
+            }
+            loaded.put(p, bytes);
+        }
+        if (!loaded.isEmpty() || !req.deleted().isEmpty()) {
+            List<String> touched = new ArrayList<String>(loaded.size() + req.deleted().size());
+            touched.addAll(loaded.keySet());
+            touched.addAll(req.deleted());
+            Map<String, byte[]> prior = virtualPack.snapshotDevDataOverrides(touched);
+            try {
+                virtualPack.applyDevDataOverrides(loaded, req.deleted());
+            } catch (VirtualPackV2.DevAssetLimitException ex) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 413, "payload_too_large", ex.getMessage()
+                ));
+                return;
+            } catch (IllegalArgumentException ex) {
+                enqueueAssetReloadResultLocked(dataReloadError(
+                    req.seq(), 400, "bad_data_reload", ex.getMessage()
+                ));
+                return;
+            }
+            for (Map.Entry<String, byte[]> e : prior.entrySet()) {
+                if (!pendingStagedDataRollback.containsKey(e.getKey())) {
+                    pendingStagedDataRollback.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+        int appliedCount = loaded.size();
+        int deletedCount = req.deleted().size();
+        for (String del : req.deleted()) {
+            pendingStagedDataPaths.remove(del);
+        }
+        if (!req.reload()) {
+            for (String p : loaded.keySet()) {
+                if (pendingStagedDataPaths.size() < MAX_PENDING_STAGED_ASSET_PATHS) {
+                    pendingStagedDataPaths.add(p);
+                }
+            }
+            pendingStagedDataDeletedCount = (int) Math.min(
+                (long) Integer.MAX_VALUE, (long) pendingStagedDataDeletedCount + deletedCount
+            );
+            if (appliedCount > 0 || deletedCount > 0) {
+                pendingStagedDataHasChanges = true;
+            }
+            String stageReason = preFailures.isEmpty() ? "staged" : summarizeAssetFailures(preFailures);
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, true, false, 0L, appliedCount, deletedCount,
+                stageReason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        java.util.LinkedHashSet<String> allChangedUpdated =
+            new java.util.LinkedHashSet<String>(pendingStagedDataPaths);
+        allChangedUpdated.addAll(loaded.keySet());
+        int totalDeleted = (int) Math.min(
+            (long) Integer.MAX_VALUE, (long) pendingStagedDataDeletedCount + deletedCount
+        );
+        boolean hadChanges = appliedCount > 0 || deletedCount > 0 || pendingStagedDataHasChanges;
+        Map<String, byte[]> rollback = new LinkedHashMap<String, byte[]>(pendingStagedDataRollback);
+        clearPendingStagedDataLocked();
+
+        if (!allChangedUpdated.isEmpty()) {
+            Map<String, String> unloaded = virtualPack.unloadedServerData();
+            if (!unloaded.isEmpty()) {
+                Map<String, byte[]> revertRejected = new LinkedHashMap<String, byte[]>();
+                java.util.Iterator<String> it = allChangedUpdated.iterator();
+                while (it.hasNext()) {
+                    String p = it.next();
+                    String why = unloaded.get(p);
+                    if (why != null) {
+                        preFailures.put(p, p + ": " + why);
+                        it.remove();
+                        if (loaded.containsKey(p) && appliedCount > 0) {
+                            appliedCount--;
+                        }
+                        if (rollback.containsKey(p)) {
+                            revertRejected.put(p, rollback.remove(p));
+                        }
+                    }
+                }
+                if (!revertRejected.isEmpty()) {
+                    safeRestoreDevDataOverrides(revertRejected);
+                }
+            }
+        }
+        if (!hadChanges || (allChangedUpdated.isEmpty() && totalDeleted == 0)) {
+            String reason = preFailures.isEmpty() ? "no valid data changes to reload" : summarizeAssetFailures(preFailures);
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, false, 0L, 0, 0,
+                reason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        java.util.function.Supplier<java.util.concurrent.CompletableFuture<Void>> reloader =
+            this.serverDataReloader;
+        if (reloader == null) {
+            safeRestoreDevDataOverrides(rollback);
+            String reason = "server data reloader is not ready";
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, false, 0L, 0, 0,
+                reason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        List<AssetReloadLogCursor> logCursors = snapshotAssetReloadLogs(base);
+        java.util.concurrent.CompletableFuture<Void> fut;
+        try {
+            fut = reloader.get();
+        } catch (Throwable t) {
+            safeRestoreDevDataOverrides(rollback);
+            String msg = t.getMessage();
+            String reason = (msg != null && !msg.isBlank())
+                ? msg
+                : ("server data reload failed: " + t.getClass().getSimpleName());
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, false, 0L, 0, 0,
+                reason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        if (fut == null) {
+            safeRestoreDevDataOverrides(rollback);
+            String reason = "server data reloader returned no future";
+            if (!preFailures.isEmpty()) {
+                reason = reason + "; " + summarizeAssetFailures(preFailures);
+            }
+            enqueueAssetReloadResultLocked(new AssetReloadResult(
+                req.seq(), 200, false, false, false, 0L, 0, 0,
+                reason, new ArrayList<String>(preFailures.keySet())
+            ));
+            return;
+        }
+        InFlightAssetReload active = new InFlightAssetReload(
+            req.seq(), true, nowNanos, appliedCount, deletedCount, totalDeleted,
+            new ArrayList<String>(allChangedUpdated), Collections.emptyMap(),
+            preFailures, logCursors, rollback, fut
+        );
+        if (fut.isDone()) {
+            enqueueAssetReloadResultLocked(finishInFlightAssetReload(active, nowNanos));
+        } else {
+            this.inFlightAssetReload = active;
+        }
+    }
+
     private void startAssetReloadLocked(AssetReloadRequest req, long nowNanos) {
+        if (req.serverData()) {
+            startDataReloadLocked(req, nowNanos);
+            return;
+        }
         if (dedicatedServer) {
             enqueueAssetReloadResultLocked(new AssetReloadResult(
                 req.seq(), 200, false, false, 0L, 0, 0, "dedicated server does not load client assets"
@@ -11779,8 +12276,8 @@ public final class HostCoreRuntime {
             return;
         }
         InFlightAssetReload active = new InFlightAssetReload(
-            req.seq(), nowNanos, appliedCount, deletedCount, totalDeleted,
-            new ArrayList<String>(allChangedUpdated), ownersByModelRef, preFailures, logCursors, fut
+            req.seq(), false, nowNanos, appliedCount, deletedCount, totalDeleted,
+            new ArrayList<String>(allChangedUpdated), ownersByModelRef, preFailures, logCursors, null, fut
         );
         if (fut.isDone()) {
             enqueueAssetReloadResultLocked(finishInFlightAssetReload(active, nowNanos));
@@ -11936,7 +12433,8 @@ public final class HostCoreRuntime {
 
     private enum DevAssetKind {
         MODEL, BLOCKSTATE, ITEM, TEXTURE_PNG, MCMETA, LANG, SOUNDS_JSON, SOUND_OGG,
-        ATLAS, FONT, PARTICLE, SHADER, POST_EFFECT, OTHER
+        ATLAS, FONT, PARTICLE, SHADER, POST_EFFECT,
+        DATA_RECIPE, DATA_ADVANCEMENT, DATA_REGISTRY, DATA_TAG, DATA_FUNCTION, OTHER
     }
 
     private static final class ChangedAssetTarget {
@@ -11946,10 +12444,53 @@ public final class HostCoreRuntime {
         final String shortId;
         final String baseFullId;
         final String langCode;
+        final String registryId;
         final DevAssetKind kind;
 
         ChangedAssetTarget(String path) {
             this.path = path;
+            if (path.startsWith("data/")) {
+                int nsSlash = path.indexOf('/', 5);
+                this.ns = path.substring(5, nsSlash);
+                String rel = path.substring(nsSlash + 1);
+                this.fullId = ns + ":" + rel;
+                this.baseFullId = null;
+                this.langCode = null;
+                if (rel.startsWith("tags/") && rel.endsWith(".json")) {
+                    this.kind = DevAssetKind.DATA_TAG;
+                    this.registryId = null;
+                    int afterReg = rel.startsWith("tags/worldgen/")
+                        ? rel.indexOf('/', "tags/worldgen/".length())
+                        : rel.indexOf('/', 5);
+                    this.shortId = (afterReg > 0 && afterReg + 1 < rel.length() - 5)
+                        ? (ns + ":" + rel.substring(afterReg + 1, rel.length() - 5))
+                        : null;
+                } else if (rel.startsWith("function/") && rel.endsWith(".mcfunction")) {
+                    this.kind = DevAssetKind.DATA_FUNCTION;
+                    this.registryId = null;
+                    this.shortId = ns + ":" + rel.substring(9, rel.length() - 11);
+                } else if (rel.endsWith(".json")) {
+                    int slash = rel.indexOf('/');
+                    String dir = slash > 0 ? rel.substring(0, slash) : "";
+                    this.shortId = (slash > 0 && slash + 1 < rel.length() - 5)
+                        ? (ns + ":" + rel.substring(slash + 1, rel.length() - 5))
+                        : null;
+                    this.registryId = dir.isEmpty() ? null : ("minecraft:" + dir);
+                    if ("recipe".equals(dir)) {
+                        this.kind = DevAssetKind.DATA_RECIPE;
+                    } else if ("advancement".equals(dir)) {
+                        this.kind = DevAssetKind.DATA_ADVANCEMENT;
+                    } else {
+                        this.kind = DevAssetKind.DATA_REGISTRY;
+                    }
+                } else {
+                    this.kind = DevAssetKind.OTHER;
+                    this.registryId = null;
+                    this.shortId = null;
+                }
+                return;
+            }
+            this.registryId = null;
             int nsSlash = path.indexOf('/', 7);
             this.ns = path.substring(7, nsSlash);
             String rel = path.substring(nsSlash + 1);
@@ -12047,7 +12588,7 @@ public final class HostCoreRuntime {
         }
         List<ChangedAssetTarget> targets = new ArrayList<ChangedAssetTarget>(changedUpdated.size());
         for (String p : changedUpdated) {
-            if (VirtualPackV2.isSafeDevAssetPath(p)) {
+            if (VirtualPackV2.isSafeDevAssetPath(p) || VirtualPackV2.isSafeDevDataPath(p)) {
                 targets.add(new ChangedAssetTarget(p));
             }
         }
@@ -12055,15 +12596,42 @@ public final class HostCoreRuntime {
             return failures;
         }
         List<String> missingModelIds = new ArrayList<String>();
+        boolean inRegistryErrors = false;
+        String currentErrorRegistry = null;
         String[] lines = logDelta.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
             String raw = lines[i];
             if (!raw.isEmpty() && raw.charAt(raw.length() - 1) == '\r') {
                 raw = raw.substring(0, raw.length() - 1);
             }
-            if (raw.isEmpty() || raw.charAt(0) != '[') {
+            if (raw.isEmpty()) {
                 continue;
             }
+            if (raw.charAt(0) != '[') {
+                if (inRegistryErrors) {
+                    if (raw.startsWith("> Errors in registry ") && raw.endsWith(":")) {
+                        currentErrorRegistry = raw.substring("> Errors in registry ".length(), raw.length() - 1).trim();
+                    } else if (currentErrorRegistry != null
+                        && raw.startsWith(">> Errors in element ") && raw.endsWith(":")) {
+                        String elemId = raw.substring(">> Errors in element ".length(), raw.length() - 1).trim();
+                        String elemDetail = (i + 1 < lines.length) ? extractExceptionSummaryLine(lines[i + 1]) : null;
+                        for (ChangedAssetTarget t : targets) {
+                            if (!failures.containsKey(t.path)
+                                && currentErrorRegistry.equals(t.registryId)
+                                && elemId.equals(t.shortId)) {
+                                String baseMsg = "Failed to load " + currentErrorRegistry + " " + elemId;
+                                failures.put(
+                                    t.path,
+                                    sanitizeAssetReloadReason(elemDetail != null ? (baseMsg + ": " + elemDetail) : baseMsg)
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            inRegistryErrors = false;
+            currentErrorRegistry = null;
             int[] meta = parseLogHeader(raw);
             if (meta == null) {
                 continue;
@@ -12072,6 +12640,9 @@ public final class HostCoreRuntime {
             String msg = raw.substring(meta[1]).trim();
             if (msg.isEmpty() || isRedirectedOrMarrowMessage(msg)) {
                 continue;
+            }
+            if (isError && msg.startsWith("Registry loading errors:")) {
+                inRegistryErrors = true;
             }
             String detail = null;
             if (i + 1 < lines.length) {
@@ -12350,8 +12921,37 @@ public final class HostCoreRuntime {
                     return true;
                 }
             }
-            case OTHER -> {
-                // Handled by the exact full-ID check below.
+            case DATA_RECIPE -> {
+                if (t.shortId != null && msg.startsWith("Recipe ")
+                    && msg.contains("can't be placed due to empty ingredients")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case DATA_ADVANCEMENT -> {
+                if (t.shortId != null && msg.startsWith("Found validation problems in advancement ")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case DATA_TAG -> {
+                if (msg.startsWith("Couldn't read tag list ") && containsIdToken(msg, t.fullId)) {
+                    return true;
+                }
+                if (t.shortId != null && msg.startsWith("Couldn't load tag ")
+                    && msg.contains("missing following references")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case DATA_FUNCTION -> {
+                if (t.shortId != null && msg.startsWith("Failed to load function ")
+                    && containsIdToken(msg, t.shortId)) {
+                    return true;
+                }
+            }
+            case DATA_REGISTRY, OTHER -> {
+                // Handled by RegistryDataLoader multi-line blocks and the exact full-ID check below.
             }
         }
         if (t.kind == DevAssetKind.TEXTURE_PNG && msg.startsWith("Unable to parse metadata from ")) {
@@ -12404,7 +13004,19 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isConfinedDevAssetNoSymlink(Path gameDir, String rel, boolean requireExistingFile) {
-        if (gameDir == null || !VirtualPackV2.isSafeDevAssetPath(rel)) {
+        return isConfinedDevResourceNoSymlink(gameDir, rel, requireExistingFile, false);
+    }
+
+    private static boolean isConfinedDevResourceNoSymlink(
+        Path gameDir,
+        String rel,
+        boolean requireExistingFile,
+        boolean serverData
+    ) {
+        boolean safe = serverData
+            ? VirtualPackV2.isReloadableDevDataPath(rel)
+            : VirtualPackV2.isSafeDevAssetPath(rel);
+        if (gameDir == null || !safe) {
             return false;
         }
         Path cur = gameDir.resolve(".marrow");

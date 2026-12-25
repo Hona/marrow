@@ -155,6 +155,26 @@ public final class Mc264HostSpineTest {
             check(expectedDirs.equals(VirtualPackV2.defaultRegistryDataDirs264()),
                 "defaultRegistryDataDirs264 matches live RegistryDataLoader (" + expectedDirs.size() + ")");
 
+            Set<String> expectedReloadableDirs = new LinkedHashSet<>();
+            for (RegistryDataLoader.RegistryData<?> rd : RegistryDataLoader.RELOADABLE_REGISTRIES) {
+                String p = rd.key().identifier().getPath();
+                expectedReloadableDirs.add(p + "/");
+                check(VirtualPackV2.isReloadableDevDataPath("data/probe/" + p + "/entry.json"),
+                    "i684 reloadable registry allowed: " + p);
+            }
+            check(expectedReloadableDirs.equals(VirtualPackV2.defaultReloadableRegistryDirs264()),
+                "defaultReloadableRegistryDirs264 matches live RELOADABLE_REGISTRIES (" + expectedReloadableDirs.size() + ")");
+            for (List<RegistryDataLoader.RegistryData<?>> list : List.of(
+                RegistryDataLoader.WORLD_REGISTRIES,
+                RegistryDataLoader.DIMENSION_REGISTRIES
+            )) {
+                for (RegistryDataLoader.RegistryData<?> rd : list) {
+                    String p = rd.key().identifier().getPath();
+                    check(!VirtualPackV2.isReloadableDevDataPath("data/probe/" + p + "/entry.json"),
+                        "i684 non-reloadable registry rejected: " + p);
+                }
+            }
+
             Set<String> expectedFeatures = new LinkedHashSet<>();
             for (Identifier id : BuiltInRegistries.FEATURE_TYPE.keySet()) {
                 expectedFeatures.add(id.getPath());
