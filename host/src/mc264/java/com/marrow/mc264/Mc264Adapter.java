@@ -12963,6 +12963,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
 
         // 1. Quart-cell biomes (4x4x4 in YZX order: (by << 4) | (bz << 2) | bx).
+        // In 26.4.1, LevelChunkSection.getBiome takes 0..15 block-relative coords; sample each quart origin.
         int[] biomes = null;
         Registry<Biome> biomeReg = level.registryAccess().lookup(Registries.BIOME).orElse(null);
         if (biomeReg != null) {
@@ -13098,6 +13099,28 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
                 return;
             }
+            if (storage.getSize() == ChunkIngestBridge.SECTION_VOLUME) {
+                // 26.4.1 LevelChunkSection stores 16x16x16 per-block biomes (bitsPerAxis = 4);
+                // Strategy.getIndex(bx << 2, by << 2, bz << 2) == (by << 10) | (bz << 6) | (bx << 2).
+                int lastRaw = 0;
+                int lastId = 0;
+                int bi = 0;
+                for (int by = 0; by < 4; by++) {
+                    int yOff = by << 10;
+                    for (int bz = 0; bz < 4; bz++) {
+                        int yzOff = yOff | (bz << 6);
+                        for (int bx = 0; bx < 4; bx++) {
+                            int raw = storage.get(yzOff | (bx << 2));
+                            if (bi == 0 || raw != lastRaw) {
+                                lastRaw = raw;
+                                lastId = resolveBiomeId(biomeReg, palette.valueFor(raw));
+                            }
+                            dst64[bi++] = lastId;
+                        }
+                    }
+                }
+                return;
+            }
         }
         Holder<Biome> lastHolder = null;
         int lastId = 0;
@@ -13105,7 +13128,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         for (int by = 0; by < 4; by++) {
             for (int bz = 0; bz < 4; bz++) {
                 for (int bx = 0; bx < 4; bx++) {
-                    Holder<Biome> holder = section.getBiome(bx, by, bz);
+                    Holder<Biome> holder = section.getBiome(bx << 2, by << 2, bz << 2);
                     if (bi == 0 || holder != lastHolder) {
                         lastHolder = holder;
                         lastId = resolveBiomeId(biomeReg, holder);
@@ -14126,6 +14149,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.worldQuery.onServerTickAfter(srv);
             ad.xraySync.onServerTick(srv, ad.runtime);
             Mc264CropQueryOps.drainDeferred(ad, srv);
+            Mc264StagedChunkGen.flushPendingBiomeResends(ad, srv);
             ad.syncServerWorldProbes();
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.publish(srv, ad.runtime, ad::lookupItemStackMeta);

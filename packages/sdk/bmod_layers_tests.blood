@@ -529,6 +529,7 @@ priv fn mock_dispatch(
 
         // 8: WorldWrite
         0x0801u32 => abi_vtable.SVC_ERR_OK,
+        0x08A7u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
         0x0802u32 => abi_vtable.SVC_ERR_OK,
         0x0803u32 => { let _ = encode_u64_resp(mut out, 0x0000_0002_0000_000Au64); mock_finish(lm, 8u64) },
         0x0804u32 => {
@@ -5228,5 +5229,48 @@ test "issue_996_bmod_entity_set_age_wire_and_gates" {
             assert !WorldWrite.entity_set_age(cow, 6000i32)
         }
         assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_997_bmod_world_write_set_biome_wire_and_guards" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: abi_vtable.SVC_ALL_MASK
+    }
+    let desert_h: u64 = std.hash.xxh64("minecraft:desert", 0u64)
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.set_biome(-1i32, -33i32, 64i32, 12i32, desert_h)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == SET_BIOME_REQ_BYTES
+            assert wire.get_i32_le(req.view_of(), 0u64) == -1i32
+            assert wire.get_i32_le(req.view_of(), 4u64) == -33i32
+            assert wire.get_i32_le(req.view_of(), 8u64) == 64i32
+            assert wire.get_i32_le(req.view_of(), 12u64) == 12i32
+            assert wire.get_u64_le(req.view_of(), 16u64) == desert_h
+            assert mock_call_count(s) == 1u64
+
+            // Zero hash and OOB x/z fail closed before calling the vtable.
+            assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 0i32, 0u64)
+            assert !WorldWrite.set_biome(0i32, -30_000_001i32, 64i32, 0i32, desert_h)
+            assert !WorldWrite.set_biome(0i32, 30_000_000i32, 64i32, 0i32, desert_h)
+            assert !WorldWrite.set_biome(0i32, 0i32, 64i32, -30_000_001i32, desert_h)
+            assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 30_000_000i32, desert_h)
+            assert mock_call_count(s) == 1u64
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 0i32, desert_h)
+            assert mock_call_count(s) == 1u64
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 0i32, desert_h)
+            assert mock_call_count(s) == 1u64
+        }
     }
 }

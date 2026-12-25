@@ -1942,6 +1942,20 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 9i32
         }
+        if op_u == SYNC_OP_SET_BIOME && out_cap >= 5i32 {
+            let r: [u8; 5] = [0u8; 5]
+            if in_addr != 0u64 && in_len == 24i32 {
+                let req: [u8; 24] = [0u8; 24]
+                sys.SysC.msys_mem_copy(in_addr, mut req)
+                let bh: u64 = wire.get_u64_le(req, 16u64)
+                if bh != 0u64 && bh != 0xBADu64 {
+                    r[0u64] = 1u8
+                    wire.put_u32_le(mut r, 1u64, 7u32)
+                }
+            }
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 5i32
+        }
         if op_u == SYNC_OP_HEIGHTMAP_Y && out_cap >= 5i32 {
             let r: [u8; 5] = [0u8; 5]
             r[0u64] = 1u8
@@ -2119,7 +2133,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 119] = [
+        let mut_ops: [u32; 120] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2227,6 +2241,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_SET_WORLD_SPAWN,
             SYNC_OP_STAGED_SET_LOOT_TABLE,
             SYNC_OP_SET_SPAWNER_ENTITY,
+            SYNC_OP_SET_BIOME,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,
             SYNC_OP_CLIENT_SOUND_VOICE,
             SYNC_OP_LOCAL_PLAYER_SET_VELOCITY,
@@ -3740,5 +3755,170 @@ test "timeline_catchup_only_offered_when_world_active" {
             std.sys.IoError { .. } => false,
         }
         assert ok_run
+    }
+}
+
+test "issue_997_set_biome_runtime_dispatch_and_mirror_sync" {
+    assert rt_is_ww_worldgen_op(marrow.OP_WW_SET_BIOME)
+    assert SYNC_OP_SET_BIOME == 707u32
+    assert rt_host_sync_op_is_mutating(SYNC_OP_SET_BIOME)
+    assert !rt_host_sync_op_is_read_only(SYNC_OP_SET_BIOME)
+
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let p_in: u64 = RtC.mrt_alloc_zero(64u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(16u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert p_in != 0u64 && p_out != 0u64 && spy_mem != 0u64 && frame_addr != 0u64
+        defer RtC.mrt_free(p_in)
+        defer RtC.mrt_free(p_out)
+        defer RtC.mrt_free(spy_mem)
+        defer RtC.mrt_free(frame_addr)
+
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let desert_h: u64 = std.hash.xxh64("minecraft:desert", 0u64)
+        let reg_h: u64 = std.hash.xxh64("minecraft:worldgen/biome", 0u64)
+
+        let b0: HostBridge = HostBridge.new()
+        let reg_bytes: Vec<u8> = std.bytes.of_str("minecraft:plains\nminecraft:desert\n")
+        b0.sim.registry_ids.insert(reg_h, move reg_bytes)
+        marrow.sim_set_chunk_loaded_locked(mut b0.sim, 0i32, 0i32, 0i32, true)
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        let req: [u8; 24] = [0u8; 24]
+        assert marrow.encode_set_biome_req(mut req, 0i32, 8i32, 64i32, 8i32, desert_h)
+        sys.SysC.msys_mem_write(p_in, req)
+
+        // Buffer-too-small, bad-arg, and missing-cap checks.
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 23u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 25u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, 0u64, 24u32, p_out, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_READ, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline sim fallback via RuntimeWorldWrite.
+        let ok_sim: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, desert_h)
+        }
+        assert ok_sim
+        let got_sim: u32 = provide { RuntimeWorldRead(bh) } {
+            marrow.WorldRead.biome_at(0i32, 5i32, 64i32, 5i32)
+        }
+        assert got_sim == 1u32
+
+        // Switch bridge to live world with loaded uniform sections (0, 4, 0) and (-3, 4, -1).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].frame_addr = frame_addr
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].world_mirror = world_mirror.WorldMirror.with_section_capacity(8u64)
+            assert world_mirror.load_section_empty(mut b_sl[0u64].world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+            assert world_mirror.load_section_empty(mut b_sl[0u64].world_mirror.chunks, 0i32, -3i32, 4i32, -1i32, 15u8)
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Client hook denied without calling host sync op.
+        tlt_spy_reset(spy_mem)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32, 0u64, bh
+        ) == abi_vtable.SVC_ERR_DENIED
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Enable server hook; verify SIM_CMD_FORECAST and SIM_CMD_COALESCE suppress the upcall.
+        let out_b: [u8; 1] = [9u8; 1]
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                b_sl[0u64].sim_cmd_mode = modes[mi]
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert svc_dispatch_with_handles(
+                abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+                0u64, 2u32, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32, 0u64, bh
+            ) == 1i32
+            sys.SysC.msys_mem_copy(p_out, mut out_b)
+            assert out_b[0u64] == 0u8
+            assert tlt_spy_read(spy_mem).0 == 0u64
+        }
+
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_LIVE
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Zero hash and OOB x/z fail closed without calling host sync op.
+        let bad_req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut bad_req, 4u64, 30_000_000i32)
+        wire.put_u64_le(mut bad_req, 16u64, desert_h)
+        sys.SysC.msys_mem_write(p_in, bad_req)
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        wire.put_i32_le(mut bad_req, 4u64, 8i32)
+        wire.put_u64_le(mut bad_req, 16u64, 0u64)
+        sys.SysC.msys_mem_write(p_in, bad_req)
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Host ok=0 (0xBAD sentinel) returns false and leaves world_mirror untouched.
+        assert marrow.encode_set_biome_req(mut bad_req, 0i32, 8i32, 64i32, 8i32, 0xBADu64)
+        sys.SysC.msys_mem_write(p_in, bad_req)
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_SET_BIOME)
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, 8i32, 64i32, 8i32) }) == 0u32
+
+        // Non-corner (9, 64, 9) succeeds on host without clobbering quart-origin mirror (8, 64, 8).
+        assert marrow.encode_set_biome_req(mut req, 0i32, 9i32, 64i32, 9i32, desert_h)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert rt_dispatch_ww_worldgen_raw(bh, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, 8i32, 64i32, 8i32) }) == 0u32
+
+        // Quart-cell origins (8, 64, 8) and negative (-36, 64, -4) immediately update world_mirror.
+        assert marrow.encode_set_biome_req(mut req, 0i32, 8i32, 64i32, 8i32, desert_h)
+        sys.SysC.msys_mem_write(p_in, req)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE,
+            0u64, 2u32, marrow.OP_WW_SET_BIOME, p_in, 24u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
+        sys.SysC.msys_mem_copy(p_out, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, 8i32, 64i32, 8i32) }) == 7u32
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, 0i32, 64i32, 0i32) }) == 0u32
+
+        let ok_neg: bool = provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.set_biome(0i32, -36i32, 64i32, -4i32, desert_h)
+        }
+        assert ok_neg
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, -36i32, 64i32, -4i32) }) == 7u32
+        assert (provide { RuntimeWorldRead(bh) } { marrow.WorldRead.biome_at(0i32, -48i32, 64i32, -16i32) }) == 0u32
     }
 }

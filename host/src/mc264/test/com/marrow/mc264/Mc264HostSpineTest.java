@@ -1490,7 +1490,7 @@ public final class Mc264HostSpineTest {
             for (int by = 0; by < 4; by++) {
                 for (int bz = 0; bz < 4; bz++) {
                     for (int bx = 0; bx < 4; bx++) {
-                        Holder<net.minecraft.world.level.biome.Biome> h = section.getBiome(bx, by, bz);
+                        Holder<net.minecraft.world.level.biome.Biome> h = section.getBiome(bx << 2, by << 2, bz << 2);
                         int id = (h != null && h.isBound()) ? biomeReg.getId(h.value()) : -1;
                         ref[bi++] = id >= 0 ? id : 0;
                     }
@@ -1507,7 +1507,8 @@ public final class Mc264HostSpineTest {
         private static void testSectionBiomesIdentity(Registry<net.minecraft.world.level.biome.Biome> biomeReg) {
             var blockStrat = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
                 net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
-            var biomeStrat = net.minecraft.world.level.chunk.Strategy.createForNoiseBiomes(biomeReg.asHolderIdMap());
+            // 26.4.1 LevelChunkSection stores 16x16x16 per-block biomes (Strategy.createForBiomes).
+            var biomeStrat = net.minecraft.world.level.chunk.Strategy.createForBiomes(biomeReg.asHolderIdMap());
             var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
             List<Holder.Reference<net.minecraft.world.level.biome.Biome>> all = biomeReg.listElements().toList();
             check(all.size() >= 10, "i992: at least 10 biomes in 26.4.1 registry");
@@ -1517,24 +1518,28 @@ public final class Mc264HostSpineTest {
             assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), single), biomeReg, "single-biome");
             check(single.snapshotCalls == 1, "i992: single-biome took woven snapshot");
 
-            // Multi-biome (2, 4, 10 biomes, spanning linear and global biome strategies).
+            // Multi-biome (2, 4, 10 biomes, spanning linear and global biome strategies) at quart origins.
             for (int n : new int[] { 2, 4, 10 }) {
                 var multi = new WovenContainer<Holder<net.minecraft.world.level.biome.Biome>>(all.get(0), biomeStrat);
                 for (int by = 0; by < 4; by++) {
                     for (int bz = 0; bz < 4; bz++) {
                         for (int bx = 0; bx < 4; bx++) {
-                            multi.set(bx, by, bz, all.get((by * 16 + bz * 4 + bx) % n));
+                            multi.set(bx << 2, by << 2, bz << 2, all.get((by * 16 + bz * 4 + bx) % n));
                         }
                     }
                 }
+                // Non-origin block inside quart (0, 0, 0) must not overwrite the sampled origin (0, 0, 0).
+                multi.set(1, 0, 0, all.get(9));
                 assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), multi),
                     biomeReg, "multi-biome-n=" + n);
+                check(multi.snapshotCalls == 1, "i992: multi-biome took woven snapshot n=" + n);
             }
 
-            // Unpatched fallback.
+            // Unpatched fallback samples quart origins (bx << 2, by << 2, bz << 2).
             var plain = new net.minecraft.world.level.chunk.PalettedContainer<Holder<net.minecraft.world.level.biome.Biome>>(
                 all.get(1), biomeStrat);
-            plain.set(3, 2, 1, all.get(5));
+            plain.set(12, 8, 4, all.get(5));
+            plain.set(3, 2, 1, all.get(7));
             assertBiomesMatchRef(makeSection(new WovenContainer<>(air, blockStrat), plain),
                 biomeReg, "unpatched-biome");
         }

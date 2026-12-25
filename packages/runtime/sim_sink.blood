@@ -1524,11 +1524,12 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_SET_POTION_COLOR_OVERRIDE
         || op == SYNC_OP_NARRATE
         || op == SYNC_OP_LECTERN_SET
-        // 700..799: WorldGenCodec (4 mutating)
+        // 700..799: WorldGenCodec (5 mutating)
         || op == SYNC_OP_WRITE_CHUNK_SECTION
         || op == SYNC_OP_SET_WORLD_SPAWN
         || op == SYNC_OP_STAGED_SET_LOOT_TABLE
         || op == SYNC_OP_SET_SPAWNER_ENTITY
+        || op == SYNC_OP_SET_BIOME
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.

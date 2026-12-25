@@ -7,13 +7,17 @@ import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.WorldGenCodec;
 import com.marrow.hostcore.Xxh64;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -22,6 +26,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -33,9 +38,11 @@ import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.EntityBlock;
@@ -45,6 +52,8 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -82,6 +91,23 @@ public final class Mc264StagedChunkGen {
     private static final ThreadLocal<Boolean> FULL_CHUNK_MODIFIED = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final ConcurrentHashMap<ChunkIngestQueue.ColumnKey, Set<Integer>> PENDING_POI =
         new ConcurrentHashMap<>();
+
+    static final int MAX_PENDING_BIOME_CHUNKS = 8192;
+    static final int MAX_BIOME_RESEND_BATCH_CHUNKS = 64;
+    static final int MAX_BIOME_RESEND_BATCH_BYTES = 1_048_576;
+
+    private static final Object BIOME_RESEND_LOCK = new Object();
+    private static final LinkedHashMap<Integer, LongLinkedOpenHashSet> PENDING_BIOME_RESEND =
+        new LinkedHashMap<>();
+    private static int pendingBiomeResendTotal;
+    private static volatile boolean hasPendingBiomeResend;
+    private static volatile BiomeHashIndex biomeHashCache;
+
+    private record BiomeHashIndex(
+        WeakReference<Registry<Biome>> registry,
+        int size,
+        Long2ObjectOpenHashMap<Holder.Reference<Biome>> byHash
+    ) {}
 
     private Mc264StagedChunkGen() {}
 
@@ -209,6 +235,7 @@ public final class Mc264StagedChunkGen {
             case WorldGenCodec.SYNC_OP_READ_STAGED_BLOCKS -> syncReadStagedBlocks(in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_STAGED_SET_LOOT_TABLE -> syncStagedSetLootTable(ad, in, inLen, out, outCap);
             case WorldGenCodec.SYNC_OP_SET_SPAWNER_ENTITY -> Mc264SpawnerOps.syncSetSpawnerEntity(ad, in, inLen, out, outCap);
+            case WorldGenCodec.SYNC_OP_SET_BIOME -> syncSetBiome(srv, ad, in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -757,8 +784,295 @@ public final class Mc264StagedChunkGen {
         }
     }
 
+    /**
+     * Resolves {@code biomeHash} ({@code xxh64("ns:path", 0)}) against {@code biomeReg},
+     * failing closed ({@code null}) on {@code 0}, missing registry, unknown ID, or unbound holder.
+     */
+    static Holder.Reference<Biome> resolveBiomeByHash(Registry<Biome> biomeReg, long biomeHash) {
+        if (biomeReg == null || biomeHash == 0L) {
+            return null;
+        }
+        int size = biomeReg.size();
+        BiomeHashIndex idx = biomeHashCache;
+        if (idx == null || idx.registry().get() != biomeReg || idx.size() != size) {
+            Long2ObjectOpenHashMap<Holder.Reference<Biome>> map = new Long2ObjectOpenHashMap<>(Math.max(16, size * 2));
+            for (Identifier id : biomeReg.keySet()) {
+                if (id == null) continue;
+                Optional<Holder.Reference<Biome>> refOpt = biomeReg.get(id);
+                if (refOpt.isEmpty()) continue;
+                Holder.Reference<Biome> ref = refOpt.get();
+                if (!ref.isBound()) continue;
+                long h = Xxh64.hash(id.toString());
+                if (h != 0L) {
+                    map.putIfAbsent(h, ref);
+                }
+            }
+            idx = new BiomeHashIndex(new WeakReference<>(biomeReg), size, map);
+            biomeHashCache = idx;
+        }
+        Holder.Reference<Biome> holder = idx.byHash().get(biomeHash);
+        return (holder != null && holder.isBound()) ? holder : null;
+    }
+
+    /**
+     * Sets the single per-block biome at section-relative {@code (lx, ly, lz)} ({@code 0..15}) in
+     * {@code section} (Minecraft {@code 26.4.1} stores {@code 16x16x16} biomes per section via
+     * {@code Strategy.createForBiomes}, {@code bitsPerAxis = 4}). Returns {@code true} only when
+     * the stored holder changed.
+     */
+    static boolean setSectionBiome(LevelChunkSection section, int lx, int ly, int lz, Holder.Reference<Biome> target) {
+        PalettedContainerRO<Holder<Biome>> biomes = section.getBiomes();
+        if (biomes == null || target == null) {
+            return false;
+        }
+        Holder<Biome> cur = biomes.get(lx, ly, lz);
+        if (cur != null && (cur == target || cur.is(target.key()))) {
+            return false;
+        }
+        if (biomes instanceof PalettedContainer<Holder<Biome>> mutable) {
+            mutable.set(lx, ly, lz, target);
+        } else {
+            section.fillBiome(new BiomeResolver() {
+                @Override
+                public Holder<Biome> getBiome(int bx, int by, int bz) {
+                    return (bx == lx && by == ly && bz == lz) ? target : biomes.get(bx, by, bz);
+                }
+
+                @Override
+                public PalettedContainer<Holder<Biome>> fillSection(
+                    PalettedContainerRO<Holder<Biome>> existing, int originX, int originY, int originZ
+                ) {
+                    PalettedContainer<Holder<Biome>> copy = existing.copy();
+                    copy.set(lx, ly, lz, target);
+                    return copy;
+                }
+            }, 0, 0, 0);
+        }
+        return true;
+    }
+
+    /**
+     * Handles {@link WorldGenCodec#SYNC_OP_SET_BIOME} ({@code WorldWrite.set_biome}).
+     * Server-thread only, never triggers synchronous chunk loading, safe on
+     * {@link Mc264Adapter#activeChunkGenTarget()} without sending packets mid-generation, and
+     * coalesces dirty chunks for end-of-tick {@link #flushPendingBiomeResends}.
+     */
+    static int syncSetBiome(
+        MinecraftServer srv,
+        Mc264Adapter ad,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen != WorldGenCodec.SET_BIOME_REQ_BYTES || in.length < inLen
+            || out == null || outCap < WorldGenCodec.SET_BIOME_RESP_BYTES
+            || out.length < WorldGenCodec.SET_BIOME_RESP_BYTES) {
+            return -1;
+        }
+        out[0] = 0;
+        PlayerOpsCodec.putLe32(out, 1, 0);
+        if (srv == null || ad == null || !srv.isSameThread()) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        int dim = PlayerOpsCodec.le32(in, 0);
+        int x = PlayerOpsCodec.le32(in, 4);
+        int y = PlayerOpsCodec.le32(in, 8);
+        int z = PlayerOpsCodec.le32(in, 12);
+        long biomeHash = PlayerOpsCodec.le64(in, 16);
+        if (biomeHash == 0L
+            || x < -Level.MAX_LEVEL_SIZE || x >= Level.MAX_LEVEL_SIZE
+            || z < -Level.MAX_LEVEL_SIZE || z >= Level.MAX_LEVEL_SIZE) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        ServerLevel lvl = ad.levelForDim(dim);
+        if (lvl == null || !lvl.isInsideBuildHeight(y)) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        int cx = x >> 4;
+        int cz = z >> 4;
+        if (!ChunkPos.isValid(cx, cz)) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        LevelChunk chunk = null;
+        boolean isActiveTarget = false;
+        LevelChunk activeTarget = ad.activeChunkGenTarget();
+        if (activeTarget != null && !activeTarget.isEmpty() && activeTarget.getLevel() == lvl) {
+            ChunkPos tp = activeTarget.getPos();
+            if (tp.x() == cx && tp.z() == cz) {
+                chunk = activeTarget;
+                isActiveTarget = true;
+            }
+        }
+        if (chunk == null) {
+            ServerChunkCache cs = lvl.getChunkSource();
+            if (cs == null) {
+                return WorldGenCodec.SET_BIOME_RESP_BYTES;
+            }
+            LevelChunk loaded = cs.getChunkNow(cx, cz);
+            if (loaded == null || loaded.isEmpty()) {
+                return WorldGenCodec.SET_BIOME_RESP_BYTES;
+            }
+            chunk = loaded;
+        }
+        RegistryAccess regAccess = lvl.registryAccess();
+        if (regAccess == null) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        Registry<Biome> biomeReg = regAccess.lookup(Registries.BIOME).orElse(null);
+        Holder.Reference<Biome> holder = resolveBiomeByHash(biomeReg, biomeHash);
+        if (holder == null) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        int rawId = biomeReg.getId(holder.value());
+        if (rawId < 0) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        int secIdx = chunk.getSectionIndex(y);
+        LevelChunkSection[] sections = chunk.getSections();
+        if (secIdx < 0 || secIdx >= sections.length) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        LevelChunkSection section = sections[secIdx];
+        if (section == null || section.getBiomes() == null) {
+            return WorldGenCodec.SET_BIOME_RESP_BYTES;
+        }
+        int lx = SectionPos.sectionRelative(x);
+        int ly = SectionPos.sectionRelative(y);
+        int lz = SectionPos.sectionRelative(z);
+        if (setSectionBiome(section, lx, ly, lz, holder)) {
+            chunk.markUnsaved();
+            if (!isActiveTarget || ad.activeChunkGenNotifyClients()) {
+                enqueuePendingBiomeResend(ad, srv, dim, cx, cz);
+            }
+        }
+        out[0] = 1;
+        PlayerOpsCodec.putLe32(out, 1, rawId);
+        return WorldGenCodec.SET_BIOME_RESP_BYTES;
+    }
+
+    private static void enqueuePendingBiomeResend(Mc264Adapter ad, MinecraftServer srv, int dim, int cx, int cz) {
+        long packed = ChunkPos.pack(cx, cz);
+        Integer dimKey = Integer.valueOf(dim);
+        synchronized (BIOME_RESEND_LOCK) {
+            LongLinkedOpenHashSet set = PENDING_BIOME_RESEND.get(dimKey);
+            if (set != null && set.contains(packed)) {
+                return;
+            }
+            if (pendingBiomeResendTotal < MAX_PENDING_BIOME_CHUNKS) {
+                if (set == null) {
+                    set = new LongLinkedOpenHashSet();
+                    PENDING_BIOME_RESEND.put(dimKey, set);
+                }
+                if (set.add(packed)) {
+                    pendingBiomeResendTotal++;
+                    hasPendingBiomeResend = true;
+                }
+                return;
+            }
+            if (ad == null || ad.activeChunkGenTarget() != null) {
+                return;
+            }
+        }
+        // Outside HOOK_CHUNK_GEN, flush the full batch before adding so no client update is dropped.
+        flushPendingBiomeResends(ad, srv);
+        synchronized (BIOME_RESEND_LOCK) {
+            if (pendingBiomeResendTotal >= MAX_PENDING_BIOME_CHUNKS) {
+                return;
+            }
+            LongLinkedOpenHashSet set = PENDING_BIOME_RESEND.computeIfAbsent(
+                dimKey, ignored -> new LongLinkedOpenHashSet());
+            if (set.add(packed)) {
+                pendingBiomeResendTotal++;
+                hasPendingBiomeResend = true;
+            }
+        }
+    }
+
+    private static long estimateChunkBiomeBytes(LevelChunk chunk) {
+        long total = 16L;
+        for (LevelChunkSection sec : chunk.getSections()) {
+            if (sec == null) continue;
+            PalettedContainerRO<Holder<Biome>> biomes = sec.getBiomes();
+            if (biomes != null) {
+                total += biomes.getSerializedSize();
+            }
+        }
+        return total;
+    }
+
+    /** Returns the number of distinct dirty chunk columns awaiting biome resend. */
+    static int pendingBiomeResendCount() {
+        synchronized (BIOME_RESEND_LOCK) {
+            return pendingBiomeResendTotal;
+        }
+    }
+
+    /**
+     * Flushes coalesced dirty biome chunks per dimension via {@code ChunkMap.resendBiomesForChunks}
+     * on the server thread (never mid-{@code HOOK_CHUNK_GEN}, never loading unloaded chunks).
+     * Splits batches at {@link #MAX_BIOME_RESEND_BATCH_CHUNKS} and {@link #MAX_BIOME_RESEND_BATCH_BYTES}
+     * to stay well below the {@code ClientboundChunksBiomesPacket} wire size limit.
+     */
+    static void flushPendingBiomeResends(Mc264Adapter ad, MinecraftServer srv) {
+        if (!hasPendingBiomeResend || ad == null || srv == null || !srv.isSameThread()) {
+            return;
+        }
+        if (ad.activeChunkGenTarget() != null) {
+            return;
+        }
+        LinkedHashMap<Integer, long[]> snapshot;
+        synchronized (BIOME_RESEND_LOCK) {
+            if (PENDING_BIOME_RESEND.isEmpty()) {
+                pendingBiomeResendTotal = 0;
+                hasPendingBiomeResend = false;
+                return;
+            }
+            snapshot = new LinkedHashMap<>(PENDING_BIOME_RESEND.size());
+            for (Map.Entry<Integer, LongLinkedOpenHashSet> e : PENDING_BIOME_RESEND.entrySet()) {
+                snapshot.put(e.getKey(), e.getValue().toLongArray());
+            }
+            PENDING_BIOME_RESEND.clear();
+            pendingBiomeResendTotal = 0;
+            hasPendingBiomeResend = false;
+        }
+        for (Map.Entry<Integer, long[]> e : snapshot.entrySet()) {
+            ServerLevel lvl = ad.levelForDim(e.getKey().intValue());
+            if (lvl == null) continue;
+            ServerChunkCache cs = lvl.getChunkSource();
+            if (cs == null || cs.chunkMap == null) continue;
+            long[] coords = e.getValue();
+            int initCap = Math.min(coords.length, MAX_BIOME_RESEND_BATCH_CHUNKS);
+            ArrayList<ChunkAccess> batch = new ArrayList<>(initCap);
+            long batchBytes = 0L;
+            for (long packed : coords) {
+                LevelChunk chunk = cs.getChunkNow(ChunkPos.getX(packed), ChunkPos.getZ(packed));
+                if (chunk == null || chunk.isEmpty()) continue;
+                long chunkBytes = estimateChunkBiomeBytes(chunk);
+                if (!batch.isEmpty()
+                    && (batch.size() >= MAX_BIOME_RESEND_BATCH_CHUNKS
+                        || batchBytes + chunkBytes > MAX_BIOME_RESEND_BATCH_BYTES)) {
+                    cs.chunkMap.resendBiomesForChunks(batch);
+                    batch = new ArrayList<>(initCap);
+                    batchBytes = 0L;
+                }
+                batch.add(chunk);
+                batchBytes += chunkBytes;
+            }
+            if (!batch.isEmpty()) {
+                cs.chunkMap.resendBiomesForChunks(batch);
+            }
+        }
+    }
+
     static void reset() {
         PENDING_POI.clear();
         FULL_CHUNK_MODIFIED.set(Boolean.FALSE);
+        synchronized (BIOME_RESEND_LOCK) {
+            PENDING_BIOME_RESEND.clear();
+            pendingBiomeResendTotal = 0;
+            hasPendingBiomeResend = false;
+        }
+        biomeHashCache = null;
     }
 }

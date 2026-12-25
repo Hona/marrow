@@ -1518,7 +1518,7 @@ public final class Mc264WorldQuery {
         return dst;
     }
 
-    private static int[] extractBiomes(LevelChunkSection sec, Registry<Biome> biomeReg) {
+    static int[] extractBiomes(LevelChunkSection sec, Registry<Biome> biomeReg) {
         if (biomeReg == null) {
             return null;
         }
@@ -1527,7 +1527,7 @@ public final class Mc264WorldQuery {
         for (int by = 0; by < 4; by++) {
             for (int bz = 0; bz < 4; bz++) {
                 for (int bx = 0; bx < 4; bx++) {
-                    biomes[bi++] = encodeBiomeId(biomeReg, sec.getBiome(bx, by, bz));
+                    biomes[bi++] = encodeBiomeId(biomeReg, sec.getBiome(bx << 2, by << 2, bz << 2));
                 }
             }
         }

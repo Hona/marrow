@@ -56,6 +56,22 @@ priv fn wg_codecs_zero_alloc_check() -> bool {
     if encode_set_world_spawn_req(mut wbuf, 0i32, 0i32, 0i32, 0i32, std.f32.NAN, 0.0f32) { return false }
     if encode_set_world_spawn_req(mut wbuf, 0i32, 0i32, 0i32, 0i32, 0.0f32, std.f32.INFINITY) { return false }
 
+    // set_biome req (24 B LE, zero-alloc, bounds + non-zero hash).
+    let bbuf: [u8; 24] = [0u8; 24]
+    let bh: u64 = 0x0123_4567_89AB_CDEFu64
+    if !encode_set_biome_req(mut bbuf, -1i32, -33i32, -64i32, 29_999_999i32, bh) { return false }
+    if wire.get_i32_le(bbuf, 0u64) != -1i32 || wire.get_i32_le(bbuf, 4u64) != -33i32 { return false }
+    if wire.get_i32_le(bbuf, 8u64) != -64i32 || wire.get_i32_le(bbuf, 12u64) != 29_999_999i32 { return false }
+    if wire.get_u64_le(bbuf, 16u64) != bh { return false }
+    if !encode_set_biome_req(mut bbuf, 0i32, -30_000_000i32, 319i32, -30_000_000i32, 1u64) { return false }
+    if encode_set_biome_req(mut bbuf, 0i32, 0i32, 64i32, 0i32, 0u64) { return false }
+    if encode_set_biome_req(mut bbuf, 0i32, -30_000_001i32, 64i32, 0i32, bh) { return false }
+    if encode_set_biome_req(mut bbuf, 0i32, 30_000_000i32, 64i32, 0i32, bh) { return false }
+    if encode_set_biome_req(mut bbuf, 0i32, 0i32, 64i32, -30_000_001i32, bh) { return false }
+    if encode_set_biome_req(mut bbuf, 0i32, 0i32, 64i32, 30_000_000i32, bh) { return false }
+    let short_b: [u8; 23] = [0u8; 23]
+    if encode_set_biome_req(mut short_b, 0i32, 0i32, 64i32, 0i32, bh) { return false }
+
     // chunk_gen_stage.
     let ec: EventContext = event_context_empty()
     ec.flags = CHUNK_STAGE_TOP_LAYER.to_u32()
@@ -157,4 +173,99 @@ test "worldgen_ops_simhost_roundtrip" {
         let .Some(fs) = st.worldgen.find_spawn_override else { assert false; return () }
         assert fs.x == 104i32 && fs.y == 52i32 && fs.z == -196i32
     })
+}
+
+test "worldgen_ops_set_biome_simhost_parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let reg_h: u64 = std.hash.xxh64("minecraft:worldgen/biome", 0u64)
+    let plains_h: u64 = std.hash.xxh64("minecraft:plains", 0u64)
+    let forest_h: u64 = std.hash.xxh64("minecraft:forest", 0u64)
+    let desert_h: u64 = std.hash.xxh64("minecraft:desert", 0u64)
+    let unknown_h: u64 = std.hash.xxh64("minecraft:does_not_exist", 0u64)
+
+    sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+    sim_set_chunk_loaded(s, 0i32, -3i32, -1i32, true)
+    sim_set_chunk_loaded(s, -1i32, 0i32, 0i32, true)
+
+    // Missing biome registry fails closed (no silent plains fallback).
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, plains_h)
+        assert !WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, desert_h)
+    }
+
+    sim_set_registry_ids(s, reg_h, ["minecraft:plains", "minecraft:forest", "minecraft:desert"])
+    let clim: BiomeClimate = biome_climate_empty()
+    clim.biome_hash = plains_h
+    sim_set_biome_climate(s, 0i32, 5i32, 64i32, 5i32, clim)
+
+    let ev_before: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.chunk_events.len
+    })
+
+    provide { SimHost(s) } {
+        // Zero and unknown hashes fail closed.
+        assert !WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, 0u64)
+        assert !WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, unknown_h)
+        // Unloaded chunk and unknown dimension fail closed.
+        assert !WorldWrite.set_biome(0i32, 16i32, 64i32, 0i32, desert_h)
+        assert !WorldWrite.set_biome(99i32, 0i32, 64i32, 0i32, desert_h)
+        // Bounds checks on x, z, and dimension build height y.
+        assert !WorldWrite.set_biome(0i32, -30_000_001i32, 64i32, 0i32, desert_h)
+        assert !WorldWrite.set_biome(0i32, 30_000_000i32, 64i32, 0i32, desert_h)
+        assert !WorldWrite.set_biome(0i32, 0i32, 64i32, -30_000_001i32, desert_h)
+        assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 30_000_000i32, desert_h)
+        assert !WorldWrite.set_biome(0i32, 5i32, -65i32, 5i32, desert_h)
+        assert !WorldWrite.set_biome(0i32, 5i32, 320i32, 5i32, desert_h)
+        assert !WorldWrite.set_biome(-1i32, 0i32, -1i32, 0i32, desert_h)
+        assert !WorldWrite.set_biome(-1i32, 0i32, 256i32, 0i32, desert_h)
+
+        // Per-block 26.4.1 write leaves neighboring blocks in the same 4x4x4 cell untouched.
+        assert WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, desert_h)
+        assert WorldRead.biome_at(0i32, 5i32, 64i32, 5i32) == 2u32
+        assert WorldRead.biome_at(0i32, 4i32, 64i32, 4i32) == 0u32
+        assert WorldRead.biome_at(0i32, 6i32, 64i32, 5i32) == 0u32
+        let .Some(got_c) = WorldRead.biome_climate_at(0i32, 5i32, 64i32, 5i32) else {
+            assert false
+            return ()
+        }
+        assert got_c.biome_hash == desert_h
+
+        // Negative chunk coords and build-height boundaries succeed.
+        assert WorldWrite.set_biome(0i32, -33i32, -64i32, -1i32, forest_h)
+        assert WorldRead.biome_at(0i32, -33i32, -64i32, -1i32) == 1u32
+        assert WorldWrite.set_biome(0i32, -33i32, 319i32, -1i32, desert_h)
+        assert WorldRead.biome_at(0i32, -33i32, 319i32, -1i32) == 2u32
+        assert WorldWrite.set_biome(-1i32, 0i32, 255i32, 0i32, forest_h)
+        assert WorldRead.biome_at(-1i32, 0i32, 255i32, 0i32) == 1u32
+        // Overwriting back to entry 0 (plains) succeeds.
+        assert WorldWrite.set_biome(-1i32, 0i32, 255i32, 0i32, plains_h)
+        assert WorldRead.biome_at(-1i32, 0i32, 255i32, 0i32) == 0u32
+    }
+
+    let ev_after: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let last: ChunkEvent = st.chunk_events.entries[st.chunk_events.len - 1u64]
+        assert (last.kind_mask & CHUNK_EVENT_BIOME) != 0u16
+        st.chunk_events.len
+    })
+    assert ev_after == ev_before + 5u64
+
+    // Idempotent repeat returns true without emitting an extra CHUNK_EVENT_BIOME.
+    provide { SimHost(s) } {
+        assert WorldWrite.set_biome(0i32, 5i32, 64i32, 5i32, desert_h)
+    }
+    let ev_repeat: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.chunk_events.len
+    })
+    assert ev_repeat == ev_after
+
+    // Missing SVC_BIT_WORLD_WRITE fails closed.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.set_biome(0i32, 4i32, 64i32, 4i32, forest_h)
+        assert WorldRead.biome_at(0i32, 4i32, 64i32, 4i32) == 0u32
+    }
 }
