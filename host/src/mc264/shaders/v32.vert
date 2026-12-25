@@ -1,9 +1,19 @@
 #version 450
+// Slot 0 (per-vertex, stride 32 B, mesh.Vertex32):
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec4 inOctNormTan;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in uvec4 inJoints;
 layout(location = 4) in vec4 inWeights;
+
+// Slot 1 (per-instance, stride 112 B, stepRate = 1, packed by mrhi_pack_instance_push):
+layout(location = 5) in vec4 inModel0;     // model column 0 (billboard basis applied on CPU when flagged)
+layout(location = 6) in vec4 inModel1;     // model column 1
+layout(location = 7) in vec4 inModel2;     // model column 2
+layout(location = 8) in vec4 inModel3;     // model column 3 (camera-relative translation, f64-subtracted on CPU)
+layout(location = 9) in vec4 inTint;       // unpacked RGBA8 instance tint
+layout(location = 10) in vec4 inUvRect;    // normalized [u0, v0, u1, v1] atlas sub-rectangle
+layout(location = 11) in uvec4 inFlagsPad; // x = effective MESH_FLAG_* bitmask, y = packed light_mat[0..3] (blk, sky, em, ao)
 
 layout(set = 0, binding = 0, std140) uniform FrameUbo {
     mat4 viewProj;
@@ -19,13 +29,6 @@ layout(set = 0, binding = 0, std140) uniform FrameUbo {
 layout(set = 0, binding = 2, std140) uniform BonesUbo {
     vec4 rows[768];
 } u2;
-
-layout(push_constant) uniform Push {
-    mat4 model;     // camera-relative translation in column 3 (f64-subtracted on CPU)
-    vec4 tint;      // unpacked RGBA8 instance tint
-    vec4 uvRect;    // normalized [u0, v0, u1, v1] atlas sub-rectangle
-    uvec4 flagsPad; // x = effective MESH_FLAG_* bitmask, y = packed light_mat[0..3] (blk, sky, em, ao)
-} pc;
 
 layout(location = 0) out vec2 vUv;
 layout(location = 1) out vec3 vNormal;
@@ -92,13 +95,14 @@ void main() {
             + applyBoneDir(inJoints.y, ln) * inWeights.y
             + applyBoneDir(inJoints.z, ln) * inWeights.z
             + applyBoneDir(inJoints.w, ln) * inWeights.w;
-    vec4 worldRel = pc.model * vec4(sp, 1.0);
+    mat4 model = mat4(inModel0, inModel1, inModel2, inModel3);
+    vec4 worldRel = model * vec4(sp, 1.0);
     gl_Position = u0.viewProj * worldRel;
     vWorldRel = worldRel.xyz;
-    vNormal = normalize(mat3(pc.model) * sn);
-    vUv = mix(pc.uvRect.xy, pc.uvRect.zw, inUv);
-    vTint = pc.tint;
-    vFlags = pc.flagsPad.x;
+    vNormal = normalize(mat3(model) * sn);
+    vUv = mix(inUvRect.xy, inUvRect.zw, inUv);
+    vTint = inTint;
+    vFlags = inFlagsPad.x;
     // MESH_FLAG_WORLD_LIT = 1 << 7 (128): modulate by instance light_mat[0..3] and FrameUbo sky/ambient.
-    vWorldLight = ((pc.flagsPad.x & 128u) != 0u) ? evalWorldLight(pc.flagsPad.y, u0.pad) : vec4(1.0, 1.0, 1.0, 0.0);
+    vWorldLight = ((inFlagsPad.x & 128u) != 0u) ? evalWorldLight(inFlagsPad.y, u0.pad) : vec4(1.0, 1.0, 1.0, 0.0);
 }

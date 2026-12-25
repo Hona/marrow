@@ -1033,6 +1033,16 @@ pub struct HostBridge {
     pub mrhi_arena_slab_submits: [u64; 3]
     /// Count of `MRHI` submits dropped because the arena slab was full or the host fell 3 frames behind.
     pub mrhi_dropped_submits: u64
+    /// Reusable scratch vectors for instanced `Vertex32` batching and world-stream encoding (zero alloc on warm frames).
+    pub mrhi_world_scratch: MrhiWorldScratch
+    /// `true` while consecutive `MRHI` world-stream frames are dropping tail items on overflow.
+    pub mrhi_overflow_active: bool
+    /// Number of consecutive overflowing `MRHI` world-stream frames in the current episode.
+    pub mrhi_overflow_frames: u64
+    /// Highest single-frame dropped item count observed in the current `MRHI` world-stream overflow episode.
+    pub mrhi_overflow_peak: u64
+    /// Monotonic count of `MRHI` world-stream items (instances, decals, VFX draws, uploads) dropped on overflow.
+    pub mrhi_overflow_dropped_total: u64
     /// `true` when a host terrain pipeline is active for `Gpu.terrain_host_pass` and `Gpu.terrain_region_submit` requests.
     pub terrain_host_pass_active: bool
     /// `true` once the one-time `GPU_TERRAIN_REGION_UNWIRED` diagnostic warning has been emitted this session.
@@ -2099,6 +2109,11 @@ pub fn HostBridge.new() -> HostBridge {
         mrhi_arena_frame: 0u64,
         mrhi_arena_slab_submits: [0u64; 3],
         mrhi_dropped_submits: 0u64,
+        mrhi_world_scratch: MrhiWorldScratch.new(),
+        mrhi_overflow_active: false,
+        mrhi_overflow_frames: 0u64,
+        mrhi_overflow_peak: 0u64,
+        mrhi_overflow_dropped_total: 0u64,
         terrain_host_pass_active: false,
         warned_terrain_region_unwired: false,
         pending_terrain_host_pass_mask: 0u8,

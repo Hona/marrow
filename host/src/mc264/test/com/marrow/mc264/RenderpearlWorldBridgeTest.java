@@ -2512,9 +2512,31 @@ public final class RenderpearlWorldBridgeTest {
             return this;
         }
 
+        MrhiBuilder setVbo(int slot, long handle, long off, long len) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_VERTEX_BUFFER, 32);
+            bb.putInt(slot).putInt(0).putLong(handle).putLong(off).putLong(len);
+            return this;
+        }
+
+        MrhiBuilder setIbo(long handle, int indexType) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_INDEX_BUFFER, 16);
+            bb.putLong(handle).putInt(indexType).putInt(0);
+            return this;
+        }
+
+        MrhiBuilder drawIndexed(int ic, int instCount, int firstIdx, int vertOff, int firstInst) {
+            rec(RenderpearlMrhiReplayer.CMD_DRAW_INDEXED, 24);
+            bb.putInt(ic).putInt(instCount).putInt(firstIdx).putInt(vertOff).putInt(firstInst).putInt(0);
+            return this;
+        }
+
         MrhiBuilder writeBuf(long handle, byte[] data) {
+            return writeBufAt(handle, 0L, data);
+        }
+
+        MrhiBuilder writeBufAt(long handle, long off, byte[] data) {
             rec(RenderpearlMrhiReplayer.CMD_WRITE_BUFFER, 24 + data.length);
-            bb.putLong(handle).putLong(0L).putLong(data.length).put(data);
+            bb.putLong(handle).putLong(off).putLong(data.length).put(data);
             pad(24 + data.length);
             return this;
         }
@@ -3673,7 +3695,338 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static void testV32InstancedPipelineAndRingedBuffer() throws IOException, InterruptedException {
+        // 1. Constants, CreateInfo layout, Renderpearl limits, and Metal 3 slot/format compatibility.
+        check(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO == 0x4000_000EL, "HANDLE_DYN_INST_VBO == 0x4000_000E");
+        check(RenderpearlWorldBridge.DYN_INST_VBO_BYTES == 1024 * 1024, "DYN_INST_VBO_BYTES == 1 MiB");
+        check(RenderpearlBuiltinPipelines.V32_PUSH_BYTES == 0, "V32_PUSH_BYTES == 0");
+        check(RenderpearlBuiltinPipelines.V32_INSTANCE_STRIDE == 112, "V32_INSTANCE_STRIDE == 112");
+        check((RenderpearlBuiltinPipelines.V32_INSTANCE_STRIDE & 15) == 0, "V32_INSTANCE_STRIDE is 16-byte aligned");
+
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        var dummySpv = (com.mojang.renderpearl.api.pipeline.SpvModule) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.pipeline.SpvModule.class}, (p, m, a) -> null);
+        var layout = com.mojang.renderpearl.api.pipeline.RenderPassLayout.simple("v32_t", GpuFormat.RGBA8_UNORM);
+        var ciOpaque = RenderpearlBuiltinPipelines.v32CreateInfo("marrow:v32_opaque", dummySpv, dummySpv, layout, true, null);
+        var ciTrans = RenderpearlBuiltinPipelines.v32CreateInfo(
+            "marrow:v32_translucent", dummySpv, dummySpv, layout, false,
+            com.mojang.renderpearl.api.pipeline.BlendFunction.TRANSLUCENT);
+        check(ciOpaque.pushConstantsSize() == 0, "v32 opaque declares 0 push constants");
+        check(ciOpaque.depthStencilState().writeDepth(), "v32 opaque enables writeDepth");
+        check(ciOpaque.colorTargetStates().get(0).blendFunction().isEmpty(), "v32 opaque has no blend");
+        check(!ciTrans.depthStencilState().writeDepth(), "v32 translucent disables writeDepth");
+        check(ciTrans.colorTargetStates().get(0).blendFunction().isPresent(), "v32 translucent enables blend");
+
+        var vbs = ciOpaque.vertexBuffers();
+        check(vbs.size() == 2 && vbs.size() <= CompiledRenderPipeline.CreateInfo.MAX_VERTEX_BUFFERS,
+            "v32 uses 2 vertex buffers within MAX_VERTEX_BUFFERS");
+        check(vbs.get(0).bufferSlot() == 0 && vbs.get(0).stride() == 32 && vbs.get(0).stepRate() == 0,
+            "v32 slot 0 is per-vertex 32 B");
+        check(vbs.get(1).bufferSlot() == 1 && vbs.get(1).stride() == 112 && vbs.get(1).stepRate() == 1,
+            "v32 slot 1 is per-instance 112 B (stepRate=1)");
+        for (var vb : vbs) {
+            check(vb.stride() % CompiledRenderPipeline.CreateInfo.MIN_VERTEX_STRIDE_ALIGNMENT == 0,
+                "v32 vb stride aligned");
+            int mtlSlot = com.marrow.mc264.metal.MetalNative.VBO_SLOT_BASE + vb.bufferSlot();
+            check(mtlSlot >= 16 && mtlSlot < 30, "v32 Metal VBO slot below push-constant slot 30: " + mtlSlot);
+        }
+        var vas = ciOpaque.attribBindings();
+        check(vas.size() == 12 && vas.size() <= CompiledRenderPipeline.CreateInfo.MAX_VERTEX_ATTRIBS,
+            "v32 uses 12 vertex attributes within MAX_VERTEX_ATTRIBS");
+        for (int i = 0; i < vas.size(); i++) {
+            var va = vas.get(i);
+            check(va.location() == i, "v32 attrib location contiguous: " + i);
+            check(com.marrow.mc264.metal.MetalNative.mapVertexFormat(va.format()) != 0,
+                "v32 attrib format supported by MetalNative: " + va.format());
+            if (i >= 5) {
+                int expOff = (i - 5) * 16;
+                GpuFormat expFmt = i == 11 ? GpuFormat.RGBA32_UINT : GpuFormat.RGBA32_FLOAT;
+                check(va.bufferSlot() == 1 && va.offset() == expOff && va.format() == expFmt,
+                    "v32 instance attrib loc=" + i + " slot/off/fmt");
+                check(va.offset() % va.format().byteAlignment() == 0
+                    && va.offset() + va.format().blockSize() <= RenderpearlBuiltinPipelines.V32_INSTANCE_STRIDE,
+                    "v32 instance attrib loc=" + i + " aligned and inside 112 B stride");
+            }
+        }
+        for (var u : ciOpaque.uniforms()) {
+            check(u.binding() >= 0 && u.binding() < com.marrow.mc264.metal.MetalNative.VBO_SLOT_BASE,
+                "v32 uniform binding below Metal VBO_SLOT_BASE: " + u.binding());
+        }
+
+        // 2. Built-in buffer reservation, lazy 0-instance allocation, 3-frame ring WAR safety,
+        //    per-batch slot-1 offset slicing (firstInstance=0), non-zero firstInstance forwarding,
+        //    OOB write quarantine, resetUserResources preservation, and close() cleanup.
+        List<RecordingBuffer> instBufs = new ArrayList<>();
+        List<RecordingBuffer> allBufs = new ArrayList<>();
+        List<GpuBuffer> frameWrittenInstBuf = new ArrayList<>();
+        List<GpuBufferSlice> slot1Slices = new ArrayList<>();
+        List<int[]> drawIndexedCalls = new ArrayList<>();
+        boolean[] inPass = {false};
+        var passProxy = (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("setVertexBuffer".equals(mn)) {
+                    int slot = (Integer) a[0];
+                    GpuBufferSlice sl = (GpuBufferSlice) a[1];
+                    if (slot == 1) slot1Slices.add(sl);
+                } else if ("drawIndexed".equals(mn)) {
+                    drawIndexedCalls.add(new int[] {
+                        (Integer) a[0], (Integer) a[1], (Integer) a[2], (Integer) a[3], (Integer) a[4]
+                    });
+                } else if ("close".equals(mn)) {
+                    inPass[0] = false;
+                }
+                return null;
+            });
+        CommandEncoder enc = (CommandEncoder) Proxy.newProxyInstance(
+            cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("writeToBuffer".equals(mn)) {
+                    check(!inPass[0], "writeToBuffer must occur outside RenderPass");
+                    GpuBufferSlice sl = (GpuBufferSlice) a[0];
+                    ByteBuffer src = (ByteBuffer) a[1];
+                    int rem = src.remaining();
+                    if (sl.buffer() instanceof RecordingBuffer rb) {
+                        check(!rb.closed, "writeToBuffer targets live buffer " + rb.label);
+                        src.duplicate().get(rb.bytes, (int) sl.offset(), rem);
+                        rb.writeCount++;
+                        if (rb.label.startsWith("marrow_dyn_inst_vbo_")) {
+                            frameWrittenInstBuf.add(rb);
+                        }
+                    }
+                } else if ("createRenderPass".equals(mn)) {
+                    check(!inPass[0], "no nested RenderPass");
+                    inPass[0] = true;
+                    return passProxy;
+                }
+                return null;
+            });
+        var dev = (com.mojang.renderpearl.api.device.GpuDevice) Proxy.newProxyInstance(
+            cl, new Class<?>[] {com.mojang.renderpearl.api.device.GpuDevice.class}, (p, m, a) -> {
+                String mn = m.getName();
+                if ("createCommandEncoder".equals(mn)) return enc;
+                if ("createBuffer".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    RecordingBuffer rb = new RecordingBuffer(label, (Integer) a[1], ((Long) a[2]).intValue());
+                    allBufs.add(rb);
+                    if (label.startsWith("marrow_dyn_inst_vbo_")) instBufs.add(rb);
+                    return rb;
+                }
+                if ("createTexture".equals(mn)) {
+                    String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                    return new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                }
+                if ("createTextureView".equals(mn)) return new FakeTextureView((GpuTexture) a[0]);
+                if ("createSampler".equals(mn)) return new FakeSampler();
+                return null;
+            });
+
+        FakeTextureView colorView = new FakeTextureView(new FakeTexture("main", 64, 64));
+        var rfs = new com.marrow.hostcore.RenderFrameSync();
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            boolean regRejected = false;
+            try {
+                bridge.registerBuffer(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, new FakeBuffer(64L));
+            } catch (IllegalArgumentException expected) {
+                regRejected = true;
+            }
+            check(regRejected, "registerBuffer rejects HANDLE_DYN_INST_VBO");
+            check(!bridge.destroyBuffer(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO),
+                "destroyBuffer ignores HANDLE_DYN_INST_VBO");
+            check(bridge.buffer(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO) == null,
+                "HANDLE_DYN_INST_VBO is null before first active flush");
+
+            // RES_CREATE_BUFFER targeting HANDLE_DYN_INST_VBO must not allocate or leak a GpuBuffer.
+            bridge.enqueueResourceCommand(resCreateBuf(
+                (int) RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, GpuBuffer.USAGE_VERTEX, 256));
+            bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false);
+            check(allBufs.isEmpty(), "RES_CREATE_BUFFER ignores HANDLE_DYN_INST_VBO without allocating");
+
+            // 0-instance frame (no DYN_INST_VBO touch) never allocates dynInstVboRing.
+            long pipeH = 100L;
+            long vboH = 101L;
+            long iboH = 102L;
+            bridge.registerPipeline(pipeH, new FakePipeline());
+            bridge.registerBuffer(vboH, new FakeBuffer(1024L));
+            bridge.registerBuffer(iboH, new FakeBuffer(256L));
+            MemorySegment zeroInst = new MrhiBuilder()
+                .beginColorPass(64, 64, 0, 0f)
+                .setPipeline(pipeH)
+                .draw(3, 1)
+                .endPass()
+                .build();
+            bridge.enqueueStream(zeroInst);
+            bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false);
+            check(instBufs.isEmpty(), "0-instance frame does not allocate dynInstVboRing");
+
+            // 4 consecutive instanced frames: 3 distinct ring slots, then slot 0 reused on frame 3.
+            int stride = RenderpearlBuiltinPipelines.V32_INSTANCE_STRIDE;
+            for (int f = 0; f < 4; f++) {
+                byte[] payload = new byte[8 * stride];
+                java.util.Arrays.fill(payload, (byte) (0x10 + f));
+                MemorySegment st = new MrhiBuilder()
+                    .writeBuf(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, payload)
+                    .beginColorPass(64, 64, 0, 0f)
+                    .setPipeline(pipeH)
+                    .setVbo(0, vboH, 0L, 0L)
+                    .setIbo(iboH, 1)
+                    .setVbo(1, RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, 0L, 3L * stride)
+                    .drawIndexed(36, 3, 0, 0, 0)
+                    .setVbo(1, RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, 3L * stride, 5L * stride)
+                    .drawIndexed(12, 5, 0, 0, 0)
+                    .endPass()
+                    .build();
+                bridge.enqueueStream(st);
+                bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false);
+            }
+            check(bridge.failedStreams() == 0L, "all 4 instanced frames replayed cleanly");
+            check(instBufs.size() == 3, "dynInstVboRing allocates exactly 3 slots (got " + instBufs.size() + ")");
+            for (RecordingBuffer rb : instBufs) {
+                check(rb.size() == RenderpearlWorldBridge.DYN_INST_VBO_BYTES, "ring slot is 1 MiB");
+                check(rb.usage() == (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST),
+                    "ring slot has USAGE_VERTEX | USAGE_COPY_DST");
+            }
+            check(frameWrittenInstBuf.size() == 4, "4 instance buffer writes recorded");
+            check(frameWrittenInstBuf.get(0) != frameWrittenInstBuf.get(1)
+                && frameWrittenInstBuf.get(1) != frameWrittenInstBuf.get(2)
+                && frameWrittenInstBuf.get(0) != frameWrittenInstBuf.get(2),
+                "frames 0..2 use 3 distinct ring buffers (no WAR hazard)");
+            check(frameWrittenInstBuf.get(3) == frameWrittenInstBuf.get(0),
+                "frame 3 wraps cleanly back to frame 0's ring buffer");
+            // Frames 1 and 2 must still retain their own bytes after frame 3 overwrote frame 0's slot.
+            check(((RecordingBuffer) frameWrittenInstBuf.get(1)).bytes[0] == 0x11
+                && ((RecordingBuffer) frameWrittenInstBuf.get(2)).bytes[0] == 0x12
+                && ((RecordingBuffer) frameWrittenInstBuf.get(3)).bytes[0] == 0x13,
+                "in-flight ring slots are not clobbered by later frames");
+            check(slot1Slices.size() == 8 && drawIndexedCalls.size() == 8, "2 batches per frame recorded");
+            for (int f = 0; f < 4; f++) {
+                GpuBufferSlice s0 = slot1Slices.get(f * 2);
+                GpuBufferSlice s1 = slot1Slices.get(f * 2 + 1);
+                check(s0.buffer() == frameWrittenInstBuf.get(f) && s0.offset() == 0L && s0.length() == 3L * stride,
+                    "frame " + f + " batch 0 slot-1 slice matches");
+                check(s1.buffer() == frameWrittenInstBuf.get(f) && s1.offset() == 3L * stride && s1.length() == 5L * stride,
+                    "frame " + f + " batch 1 slot-1 slice matches");
+                check((s1.offset() & 15L) == 0L, "batch 1 slot-1 offset is 16-byte aligned");
+                int[] d0 = drawIndexedCalls.get(f * 2);
+                int[] d1 = drawIndexedCalls.get(f * 2 + 1);
+                check(d0[0] == 36 && d0[1] == 3 && d0[4] == 0, "batch 0 drawIndexed(36, 3, 0, 0, 0)");
+                check(d1[0] == 12 && d1[1] == 5 && d1[4] == 0, "batch 1 drawIndexed(12, 5, 0, 0, 0)");
+            }
+
+            // Replayer still forwards explicit non-zero firstInstance when a stream requests it.
+            drawIndexedCalls.clear();
+            MemorySegment fInstStream = new MrhiBuilder()
+                .beginColorPass(64, 64, 0, 0f)
+                .setPipeline(pipeH)
+                .setVbo(0, vboH, 0L, 0L)
+                .setIbo(iboH, 1)
+                .setVbo(1, RenderpearlWorldBridge.HANDLE_DYN_INST_VBO, 0L, 10L * stride)
+                .drawIndexed(6, 2, 0, 0, 7)
+                .endPass()
+                .build();
+            bridge.enqueueStream(fInstStream);
+            bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false);
+            check(drawIndexedCalls.size() == 1 && drawIndexedCalls.get(0)[1] == 2 && drawIndexedCalls.get(0)[4] == 7,
+                "replayer forwards explicit firstInstance=7");
+
+            // Out-of-bounds CMD_WRITE_BUFFER into HANDLE_DYN_INST_VBO is quarantined cleanly.
+            int writesBefore = frameWrittenInstBuf.size();
+            MemorySegment oob = new MrhiBuilder()
+                .writeBufAt(RenderpearlWorldBridge.HANDLE_DYN_INST_VBO,
+                    RenderpearlWorldBridge.DYN_INST_VBO_BYTES - 16L, new byte[32])
+                .build();
+            bridge.enqueueStream(oob);
+            bridge.flushQueued(dev, colorView, null, 64, 64, rfs, null, false);
+            check(bridge.failedStreams() == 1L && frameWrittenInstBuf.size() == writesBefore,
+                "OOB DYN_INST_VBO write is quarantined before reaching encoder");
+
+            // resetUserResources preserves host-owned dynInstVboRing.
+            bridge.resetUserResources();
+            for (RecordingBuffer rb : instBufs) {
+                check(!rb.closed, "resetUserResources preserves " + rb.label);
+            }
+        }
+        for (RecordingBuffer rb : instBufs) {
+            check(rb.closed && rb.closeCount == 1, "close() closes " + rb.label + " once");
+        }
+
+        // 3. Embedded v32.vert SPIR-V + shader source validation (Vulkan 1.0 + MSL 3.0 + reflection).
+        byte[] embeddedV32 = RenderpearlBuiltinPipelines.v32VertSpv();
+        check(embeddedV32.length >= 20 && (embeddedV32.length & 3) == 0, "embedded v32.vert SPIR-V aligned");
+        int magic = ByteBuffer.wrap(embeddedV32, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        check(magic == RenderpearlWorldBridge.SPIRV_MAGIC, "embedded v32.vert SPIR-V magic");
+
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        if (glslc == null || spirvVal == null || spirvCross == null) {
+            if ("1".equals(System.getenv("MARROW_REQUIRE_GLSLC"))) {
+                throw new AssertionError("FAIL: MARROW_REQUIRE_GLSLC=1 but glslc/spirv-val/spirv-cross missing");
+            }
+            System.out.println("[RenderpearlWorldBridgeTest] NOTE: glslc/spirv-val/spirv-cross not found; skipped v32 SPIR-V/MSL compile");
+            return;
+        }
+        Path tmp = Files.createTempDirectory("marrow-v32-inst-");
+        try {
+            List<Path> vertSpvs = new ArrayList<>();
+            Path embSpv = tmp.resolve("v32.embedded.vert.spv");
+            Files.write(embSpv, embeddedV32);
+            vertSpvs.add(embSpv);
+
+            Path shDir = Path.of("host", "src", "mc264", "shaders");
+            if (Files.isRegularFile(shDir.resolve("v32.vert"))) {
+                Path srcSpv = tmp.resolve("v32.src.vert.spv");
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",
+                    shDir.resolve("v32.vert").toString(), "-o", srcSpv.toString()), "glslc v32.vert");
+                vertSpvs.add(srcSpv);
+            }
+            if (Files.isRegularFile(shDir.resolve("v32.frag"))) {
+                Path fSpv = tmp.resolve("v32.frag.spv");
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror",
+                    shDir.resolve("v32.frag").toString(), "-o", fSpv.toString()), "glslc v32.frag");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", fSpv.toString()), "spirv-val v32.frag");
+                Path fcSpv = tmp.resolve("v32.cutout.frag.spv");
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror", "-DV32_CUTOUT",
+                    shDir.resolve("v32.frag").toString(), "-o", fcSpv.toString()), "glslc v32.frag -DV32_CUTOUT");
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", fcSpv.toString()), "spirv-val v32.frag cutout");
+            }
+            for (Path spv : vertSpvs) {
+                String tag = spv.getFileName().toString();
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()), "spirv-val " + tag);
+                Path refl = tmp.resolve(tag + ".json");
+                runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", refl.toString()),
+                    "spirv-cross reflect " + tag);
+                String json = Files.readString(refl, StandardCharsets.UTF_8);
+                check(!json.contains("\"push_constants\""), tag + " has zero push constants");
+                for (int loc = 0; loc <= 11; loc++) {
+                    check(json.contains("\"location\" : " + loc) || json.contains("\"location\": " + loc)
+                        || json.contains("\"location\":" + loc),
+                        tag + " exposes input location " + loc);
+                }
+                Path msl = tmp.resolve(tag + ".metal");
+                runTool(List.of(spirvCross.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native", "--flip-vert-y",
+                    spv.toString(), "--output", msl.toString()), "spirv-cross MSL 3.0 " + tag);
+                String mslSrc = Files.readString(msl, StandardCharsets.UTF_8);
+                for (int loc = 0; loc <= 11; loc++) {
+                    check(mslSrc.contains("[[attribute(" + loc + ")]]"), tag + " MSL has [[attribute(" + loc + ")]]");
+                }
+                check(mslSrc.contains("[[buffer(0)]]") && mslSrc.contains("[[buffer(2)]]"),
+                    tag + " MSL binds u0 and u2");
+                check(!mslSrc.contains("[[buffer(16)]]") && !mslSrc.contains("[[buffer(17)]]")
+                    && !mslSrc.contains("[[buffer(30)]]"),
+                    tag + " MSL does not collide with VBO slots 16/17 or push-constant slot 30");
+            }
+        } finally {
+            try (var stream = Files.list(tmp)) {
+                for (Path p : stream.toList()) Files.deleteIfExists(p);
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        testV32InstancedPipelineAndRingedBuffer();
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();
         testPostPassReflectionValidation();

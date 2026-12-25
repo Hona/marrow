@@ -122,6 +122,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_PIPE_VFX_DASH_ALPHA = 0x4000_000CL;
     /** Matches {@code rhi.MRHI_HANDLE_PIPE_VFX_DASH_ADDITIVE}. */
     public static final long HANDLE_PIPE_VFX_DASH_ADDITIVE = 0x4000_000DL;
+    /** Matches {@code rhi.MRHI_HANDLE_DYN_INST_VBO} (3-frame ringed per-instance {@code Vertex32} buffer, slot 1). */
+    public static final long HANDLE_DYN_INST_VBO = 0x4000_000EL;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Upper 4-bit mask selecting disjoint user-handle {@code MRHI} namespaces. */
@@ -150,6 +152,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int DYN_VBO_BYTES = 1024 * 1024;
     /** Per-slot capacity of {@link #HANDLE_DYN_IBO} (1 MiB). */
     public static final int DYN_IBO_BYTES = 1024 * 1024;
+    /** Per-slot capacity of {@link #HANDLE_DYN_INST_VBO} (1 MiB, matches {@code rhi.MRHI_DYN_INST_VBO_BYTES}). */
+    public static final int DYN_INST_VBO_BYTES = 1024 * 1024;
     /** Ring-buffer depth eliminating write-after-read hazards across in-flight frames. */
     private static final int RING_FRAMES = 3;
     /** SPIR-V little-endian magic word. */
@@ -321,6 +325,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final GpuBuffer[] dynVboRing = new GpuBuffer[RING_FRAMES];
     // Dedicated 3-frame VBO ring for post-GUI UI so 3D + UI in the same frame never halves ring depth to 1.5 frames.
     private final GpuBuffer[] uiDynVboRing = new GpuBuffer[RING_FRAMES];
+    // Dedicated 3-frame VBO ring for instanced Vertex32 slot-1 records (112 B each).
+    private final GpuBuffer[] dynInstVboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] dynIboRing = new GpuBuffer[RING_FRAMES];
     private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
     private final boolean[] lightsSlotNonZero = new boolean[RING_FRAMES];
@@ -644,8 +650,15 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         return Float.isFinite(v) ? v : 0.0f;
     }
 
+    private static boolean isBuiltinBuffer(long handle) {
+        return handle == HANDLE_DYN_INST_VBO;
+    }
+
     public void registerBuffer(long handle, GpuBuffer buf) {
         requireUserHandle(handle);
+        if (isBuiltinBuffer(handle)) {
+            throw new IllegalArgumentException("Handle is a built-in MRHI buffer: " + handle);
+        }
         RingedUbo prevUbo = ringedUbos.remove(handle);
         if (prevUbo != null) prevUbo.close();
         GpuBuffer prev = buffers.put(handle, Objects.requireNonNull(buf, "buf"));
@@ -653,7 +666,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     }
 
     public boolean destroyBuffer(long handle) {
-        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0) return false;
+        if (Long.compareUnsigned(handle, FIRST_USER_HANDLE) < 0 || isBuiltinBuffer(handle)) return false;
         RingedUbo prevUbo = ringedUbos.remove(handle);
         if (prevUbo != null) {
             prevUbo.close();
@@ -1230,7 +1243,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         dirtyUbos.add(u);
                         continue;
                     }
-                    if (size == 0L || size > 64L * 1024L * 1024L) continue;
+                    if (isBuiltinBuffer(handle) || size == 0L || size > 64L * 1024L * 1024L) continue;
                     int safeUsage = (usage & (GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_INDEX | GpuBuffer.USAGE_UNIFORM
                         | GpuBuffer.USAGE_COPY_SRC | GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER
                         | GpuBuffer.USAGE_INDIRECT_PARAMETERS))
@@ -2192,6 +2205,17 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             return dynVboRing[s];
         }
+        if (handle == HANDLE_DYN_INST_VBO) {
+            int s = ringSlot;
+            if (dynInstVboRing[s] == null && activeDevice != null) {
+                dynInstVboRing[s] = activeDevice.createBuffer(
+                    () -> "marrow_dyn_inst_vbo_" + s,
+                    GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
+                    DYN_INST_VBO_BYTES
+                );
+            }
+            return dynInstVboRing[s];
+        }
         if (handle == HANDLE_DYN_IBO) {
             if (dynIboRing[ringSlot] == null && activeDevice != null) {
                 dynIboRing[ringSlot] = activeDevice.createBuffer(
@@ -2355,7 +2379,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
      * <p>Every discarded arena-backed stream or resource record advances its slab's
      * {@code host_drained_count} watermark so the shared 3-frame {@code MRHI} arena never stalls.
      * Preserves built-in pipelines, host-owned ring buffers ({@code FRAME_UBO}, {@code DYN_VBO},
-     * {@code DYN_IBO}, {@code LIGHTS_UBO}), built-in samplers, {@code TEX_WHITE},
+     * {@code DYN_INST_VBO}, {@code DYN_IBO}, {@code LIGHTS_UBO}), built-in samplers, {@code TEX_WHITE},
      * {@code SCENE_COLOR_COPY}, {@code layoutCache}, pending {@code /screenshot} requests, the
      * shared {@code MRHI} arena binding, and the {@code ui48} font and kit atlases
      * ({@link #HANDLE_TEX_UI_FONT}, {@link #HANDLE_TEX_UI_KIT}, which {@link #registerTexture}
@@ -2444,6 +2468,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (frameUboRing[i] != null) { frameUboRing[i].close(); frameUboRing[i] = null; }
             if (dynVboRing[i] != null) { dynVboRing[i].close(); dynVboRing[i] = null; }
             if (uiDynVboRing[i] != null) { uiDynVboRing[i].close(); uiDynVboRing[i] = null; }
+            if (dynInstVboRing[i] != null) { dynInstVboRing[i].close(); dynInstVboRing[i] = null; }
             if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
             lightsSlotNonZero[i] = false;

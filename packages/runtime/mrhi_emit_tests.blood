@@ -768,6 +768,8 @@ test "long BEAM_PIXEL_WIDTH lines are split only while the stream of the frame h
     let b: HostBridge = HostBridge.new()
     assert mrhi_split_budget(b, MRHI_ARENA_EMIT_BUF_BYTES) > 0u64
     b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(3000u64, mrhi_test_unit_instance()) })
+    assert mrhi_split_budget(b, MRHI_ARENA_EMIT_BUF_BYTES) > 0u64
+    b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(2000u64, mrhi_test_unit_instance()) })
     assert mrhi_split_budget(b, MRHI_ARENA_EMIT_BUF_BYTES) == 0u64
 }
 
@@ -1381,7 +1383,8 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
         ],
     })
 
-    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    // Pre-fill with 0xAA to confirm reserved flagsPad.zw bytes are explicitly zeroed on reused scratch.
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0xAAu8)
     let n: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), draws.view_of(), indices, flags, binds, no_tf, ready, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf)
     assert n > rhi.MRHI_HEADER_BYTES && (n & 7u64) == 0u64
 
@@ -1390,25 +1393,49 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
     let pc_flags: Vec<u32> = Vec.new<u32>()
     let saw_cutout_uv: bool = false
     let saw_full_uv: bool = false
+    let inst_writes: u32 = 0u32
+    let inst_data_off: u64 = 0u64
+    let inst_data_len: u64 = 0u64
+    let slot1_off: u64 = 0u64
+    let slot1_len: u64 = 0u64
     let draw_cnt: u32 = 0u32
     let cur: u64 = rhi.MRHI_HEADER_BYTES
     while cur < n {
         let op: u16 = wire.get_u16_le(buf, cur)
         let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
         let p: u64 = cur + 8u64
-        if op == rhi.CMD_SET_PIPELINE {
+        if op == rhi.CMD_WRITE_BUFFER && wire.get_u64_le(buf, p) == rhi.MRHI_HANDLE_DYN_INST_VBO {
+            assert wire.get_u64_le(buf, p + 8u64) == 0u64
+            inst_data_len = plen - 24u64
+            assert wire.get_u64_le(buf, p + 16u64) == inst_data_len
+            assert inst_data_len == 4u64 * rhi.MRHI_V32_INSTANCE_BYTES
+            inst_data_off = p + 24u64
+            inst_writes += 1u32
+        } else if op == rhi.CMD_SET_PIPELINE {
             pipes.push(wire.get_u64_le(buf, p))
         } else if op == rhi.CMD_PUSH_CONSTANTS {
-            assert plen == rhi.MRHI_V32_PUSH_BYTES && plen == 112u64
-            let tx: f32 = wire.get_f32_le(buf, p + 48u64)
-            let u0: f32 = wire.get_f32_le(buf, p + 80u64)
-            let v0: f32 = wire.get_f32_le(buf, p + 84u64)
-            let u1: f32 = wire.get_f32_le(buf, p + 88u64)
-            let v1: f32 = wire.get_f32_le(buf, p + 92u64)
-            let fl: u32 = wire.get_u32_le(buf, p + 96u64)
-            assert wire.get_u32_le(buf, p + 100u64) == 0xFF00_F0F0u32
-            assert wire.get_u32_le(buf, p + 104u64) == 0u32
-            assert wire.get_u32_le(buf, p + 108u64) == 0u32
+            assert false
+        } else if op == rhi.CMD_SET_VERTEX_BUFFER && wire.get_u32_le(buf, p) == 1u32 {
+            assert wire.get_u64_le(buf, p + 8u64) == rhi.MRHI_HANDLE_DYN_INST_VBO
+            slot1_off = wire.get_u64_le(buf, p + 16u64)
+            slot1_len = wire.get_u64_le(buf, p + 24u64)
+            assert (slot1_off & 15u64) == 0u64
+            assert slot1_off + slot1_len <= inst_data_len
+        } else if op == rhi.CMD_DRAW_INDEXED {
+            let icnt: u32 = wire.get_u32_le(buf, p + 4u64)
+            let finst: u32 = wire.get_u32_le(buf, p + 16u64)
+            assert icnt == 1u32 && finst == 0u32
+            assert slot1_len == icnt.to_u64() * 112u64
+            let rec: u64 = inst_data_off + slot1_off
+            let tx: f32 = wire.get_f32_le(buf, rec + 48u64)
+            let u0: f32 = wire.get_f32_le(buf, rec + 80u64)
+            let v0: f32 = wire.get_f32_le(buf, rec + 84u64)
+            let u1: f32 = wire.get_f32_le(buf, rec + 88u64)
+            let v1: f32 = wire.get_f32_le(buf, rec + 92u64)
+            let fl: u32 = wire.get_u32_le(buf, rec + 96u64)
+            assert wire.get_u32_le(buf, rec + 100u64) == 0xFF00_F0F0u32
+            assert wire.get_u32_le(buf, rec + 104u64) == 0u32
+            assert wire.get_u32_le(buf, rec + 108u64) == 0u32
             if tx == 10.0f32 {
                 assert u0 == 0.0f32 && v0 == 0.0f32 && u1 == 1.0f32 && v1 == 1.0f32
                 saw_full_uv = true
@@ -1421,12 +1448,11 @@ test "mrhi v32 packs 112B push constants with uv_rect and ORed flags and orders 
             }
             pc_x.push(tx)
             pc_flags.push(fl)
-        } else if op == rhi.CMD_DRAW_INDEXED {
             draw_cnt += 1u32
         }
         cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
     }
-    assert saw_full_uv && saw_cutout_uv && draw_cnt == 4u32
+    assert inst_writes == 1u32 && saw_full_uv && saw_cutout_uv && draw_cnt == 4u32
     assert pipes.len() == 3u64
     assert pipes[0u64] == rhi.MRHI_HANDLE_PIPE_V32_OPAQUE
     assert pipes[1u64] == rhi.MRHI_HANDLE_PIPE_V32_CUTOUT
@@ -1723,6 +1749,7 @@ test "mrhi rt_flush_mrhi_vfx passes camera yaw and pitch and honors upload-time 
         let saw_bb: bool = false
         let saw_bby: bool = false
         let saw_plain: bool = false
+        let draw_inst_counts: Vec<u32> = Vec.new<u32>()
         while dual_ring_cmd_pop(cc, mut out) is .Some((op, fl, len)) {
             if op == wire.CMD_MRHI_SUBMIT && fl == 0u16 {
                 let n: u64 = len.to_u64()
@@ -1732,31 +1759,44 @@ test "mrhi rt_flush_mrhi_vfx passes camera yaw and pitch and honors upload-time 
                     let plen: u64 = wire.get_u32_le(out, cur + 4u64).to_u64()
                     let p: u64 = cur + 8u64
                     if cop == rhi.CMD_PUSH_CONSTANTS {
-                        assert plen == 112u64
-                        let tx: f32 = wire.get_f32_le(out, p + 48u64)
-                        let c1: math.V3 = mrhi_t_mat_col(out.view_of(), p, 1u64)
-                        let c2: math.V3 = mrhi_t_mat_col(out.view_of(), p, 2u64)
-                        if tx == 1.0f32 {
-                            // Upload-time MESH_FLAG_BILLBOARD at yaw=90, pitch=30: back = (cos 30, sin 30, 0).
-                            assert mrhi_t_v3_near(c2, math.v3(0.8660254f32, 0.5f32, 0.0f32), eps)
-                            saw_bb = true
-                        } else if tx == 2.0f32 {
-                            // Instance MESH_FLAG_BILLBOARD_Y at yaw=90, pitch=30: upright, back = (1, 0, 0).
-                            assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
-                            assert mrhi_t_v3_near(c2, math.v3(1.0f32, 0.0f32, 0.0f32), eps)
-                            saw_bby = true
-                        } else if tx == 3.0f32 {
-                            // Unflagged instance keeps identity rotation.
-                            assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
-                            assert mrhi_t_v3_near(c2, math.v3(0.0f32, 0.0f32, 1.0f32), eps)
-                            saw_plain = true
+                        assert false
+                    } else if cop == rhi.CMD_WRITE_BUFFER && wire.get_u64_le(out, p) == rhi.MRHI_HANDLE_DYN_INST_VBO {
+                        let dlen: u64 = plen - 24u64
+                        assert dlen == 3u64 * 112u64
+                        let ri: u64 = 0u64
+                        while ri < 3u64 {
+                            let rec: u64 = p + 24u64 + ri * 112u64
+                            let tx: f32 = wire.get_f32_le(out, rec + 48u64)
+                            let c1: math.V3 = mrhi_t_mat_col(out.view_of(), rec, 1u64)
+                            let c2: math.V3 = mrhi_t_mat_col(out.view_of(), rec, 2u64)
+                            if tx == 1.0f32 {
+                                // Upload-time MESH_FLAG_BILLBOARD at yaw=90, pitch=30: back = (cos 30, sin 30, 0).
+                                assert mrhi_t_v3_near(c2, math.v3(0.8660254f32, 0.5f32, 0.0f32), eps)
+                                saw_bb = true
+                            } else if tx == 2.0f32 {
+                                // Instance MESH_FLAG_BILLBOARD_Y at yaw=90, pitch=30: upright, back = (1, 0, 0).
+                                assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+                                assert mrhi_t_v3_near(c2, math.v3(1.0f32, 0.0f32, 0.0f32), eps)
+                                saw_bby = true
+                            } else if tx == 3.0f32 {
+                                // Unflagged instance keeps identity rotation.
+                                assert mrhi_t_v3_near(c1, math.v3(0.0f32, 1.0f32, 0.0f32), eps)
+                                assert mrhi_t_v3_near(c2, math.v3(0.0f32, 0.0f32, 1.0f32), eps)
+                                saw_plain = true
+                            }
+                            ri += 1u64
                         }
+                    } else if cop == rhi.CMD_DRAW_INDEXED {
+                        draw_inst_counts.push(wire.get_u32_le(out, p + 4u64))
                     }
                     cur += ((8u64 + plen + 7u64) / 8u64) * 8u64
                 }
             }
         }
         assert saw_bb && saw_bby && saw_plain
+        // Mesh 1 (1 inst) + mesh 2 (BILLBOARD_Y + plain batched into 1 draw of 2 insts).
+        assert draw_inst_counts.len() == 2u64
+        assert draw_inst_counts[0u64] == 1u32 && draw_inst_counts[1u64] == 2u32
     }
 }
 
@@ -2907,6 +2947,610 @@ test "world render hook takes the field of view of the frame" {
             assert b.fov_deg == used[i]
             rt_slot_put<HostBridge>(bridge_handle(), move b)
             i += 1u64
+        }
+    }
+}
+
+@derive(Copy)
+priv struct MrhiTStreamDraw {
+    priv pipe: u64,
+    priv vbo0: u64,
+    priv tex: u64,
+    priv samp: u64,
+    priv slot1_off: u64,
+    priv slot1_len: u64,
+    priv index_count: u32,
+    priv inst_count: u32,
+    priv first_inst: u32,
+}
+
+priv struct MrhiTStreamInfo {
+    priv begins: u32,
+    priv ends: u32,
+    priv last_op: u16,
+    priv inst_writes: u32,
+    priv inst_data_off: u64,
+    priv inst_data_len: u64,
+    priv push_consts: u32,
+    priv slot1_binds: u32,
+    priv v32_draws: Vec<MrhiTStreamDraw>,
+    priv other_draws: u32,
+    priv v32_insts_drawn: u64,
+}
+
+priv fn mrhi_t_is_v32_pipe(p: u64) -> bool {
+    p == rhi.MRHI_HANDLE_PIPE_V32_OPAQUE
+        || p == rhi.MRHI_HANDLE_PIPE_V32_CUTOUT
+        || p == rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT
+}
+
+// Strictly validates MRHI v1 framing and returns decoded v32 instancing metadata.
+priv fn mrhi_t_inspect_stream(buf: [u8], n: u64) -> MrhiTStreamInfo {
+    assert n >= rhi.MRHI_HEADER_BYTES && n <= buf.len() && (n & 7u64) == 0u64
+    assert wire.get_u32_le(buf, 0u64) == rhi.MRHI_MAGIC
+    assert wire.get_u16_le(buf, 4u64) == rhi.MRHI_VERSION
+    assert wire.get_u16_le(buf, 6u64) == 0u16
+    let want_cmds: u32 = wire.get_u32_le(buf, 8u64)
+    assert wire.get_u32_le(buf, 12u64).to_u64() == n
+
+    let info: MrhiTStreamInfo = MrhiTStreamInfo {
+        begins: 0u32,
+        ends: 0u32,
+        last_op: 0u16,
+        inst_writes: 0u32,
+        inst_data_off: 0u64,
+        inst_data_len: 0u64,
+        push_consts: 0u32,
+        slot1_binds: 0u32,
+        v32_draws: Vec.new<MrhiTStreamDraw>(),
+        other_draws: 0u32,
+        v32_insts_drawn: 0u64,
+    }
+    let cur_pipe: u64 = 0u64
+    let cur_vbo0: u64 = 0u64
+    let cur_tex: u64 = 0u64
+    let cur_samp: u64 = 0u64
+    let cur_s1_off: u64 = 0u64
+    let cur_s1_len: u64 = 0u64
+    let in_pass: bool = false
+    let seen: u32 = 0u32
+    let cur: u64 = rhi.MRHI_HEADER_BYTES
+    while cur < n {
+        assert n - cur >= rhi.MRHI_RECORD_HEADER_BYTES
+        let op: u16 = wire.get_u16_le(buf, cur)
+        assert wire.get_u16_le(buf, cur + 2u64) == 0u16
+        let plen: u64 = wire.get_u32_le(buf, cur + 4u64).to_u64()
+        let padded: u64 = (plen + 7u64) & (~7u64)
+        let p: u64 = cur + 8u64
+        assert padded <= n - p
+        if op == rhi.CMD_WRITE_BUFFER {
+            assert !in_pass && plen >= 24u64
+            let bh: u64 = wire.get_u64_le(buf, p)
+            let off: u64 = wire.get_u64_le(buf, p + 8u64)
+            let slen: u64 = wire.get_u64_le(buf, p + 16u64)
+            let dlen: u64 = plen - 24u64
+            assert dlen <= slen
+            if bh == rhi.MRHI_HANDLE_DYN_INST_VBO {
+                assert off == 0u64 && (dlen % rhi.MRHI_V32_INSTANCE_BYTES) == 0u64
+                info.inst_writes += 1u32
+                info.inst_data_off = p + 24u64
+                info.inst_data_len = dlen
+            }
+        } else if op == rhi.CMD_BEGIN_PASS {
+            assert !in_pass
+            in_pass = true
+            info.begins += 1u32
+        } else if op == rhi.CMD_END_PASS {
+            assert in_pass && plen == 0u64
+            in_pass = false
+            info.ends += 1u32
+        } else if op == rhi.CMD_SET_PIPELINE {
+            assert in_pass
+            cur_pipe = wire.get_u64_le(buf, p)
+        } else if op == rhi.CMD_SET_UNIFORM_TEXTURE {
+            assert in_pass
+            if wire.get_u32_le(buf, p) == 1u32 {
+                cur_tex = wire.get_u64_le(buf, p + 8u64)
+                cur_samp = wire.get_u64_le(buf, p + 16u64)
+            }
+        } else if op == rhi.CMD_SET_VERTEX_BUFFER {
+            assert in_pass
+            let slot: u32 = wire.get_u32_le(buf, p)
+            let bh: u64 = wire.get_u64_le(buf, p + 8u64)
+            let off: u64 = wire.get_u64_le(buf, p + 16u64)
+            let slen: u64 = wire.get_u64_le(buf, p + 24u64)
+            if slot == 0u32 {
+                cur_vbo0 = bh
+            } else if slot == 1u32 {
+                assert bh == rhi.MRHI_HANDLE_DYN_INST_VBO
+                assert (off & 15u64) == 0u64
+                assert off + slen <= info.inst_data_len
+                cur_s1_off = off
+                cur_s1_len = slen
+                info.slot1_binds += 1u32
+            }
+        } else if op == rhi.CMD_PUSH_CONSTANTS {
+            info.push_consts += 1u32
+        } else if op == rhi.CMD_DRAW_INDEXED {
+            assert in_pass
+            let ic: u32 = wire.get_u32_le(buf, p)
+            let inst_c: u32 = wire.get_u32_le(buf, p + 4u64)
+            let fi: u32 = wire.get_u32_le(buf, p + 16u64)
+            if mrhi_t_is_v32_pipe(cur_pipe) {
+                assert inst_c > 0u32 && fi == 0u32
+                assert cur_s1_len == inst_c.to_u64() * rhi.MRHI_V32_INSTANCE_BYTES
+                assert cur_s1_off + cur_s1_len <= info.inst_data_len
+                info.v32_draws.push(MrhiTStreamDraw {
+                    pipe: cur_pipe,
+                    vbo0: cur_vbo0,
+                    tex: cur_tex,
+                    samp: cur_samp,
+                    slot1_off: cur_s1_off,
+                    slot1_len: cur_s1_len,
+                    index_count: ic,
+                    inst_count: inst_c,
+                    first_inst: fi,
+                })
+                info.v32_insts_drawn += inst_c.to_u64()
+            } else {
+                info.other_draws += 1u32
+            }
+        }
+        info.last_op = op
+        seen += 1u32
+        cur = p + padded
+    }
+    assert !in_pass && cur == n && seen == want_cmds
+    info
+}
+
+test "mrhi v32 batches same (pipeline, mesh, texture) into one GPU-instanced draw and preserves flags" {
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let indices: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = indices.insert(1u32, 36u32)
+    let _ = indices.insert(2u32, 12u32)
+    let _ = indices.insert(3u32, 6u32)
+    let flags: Map<u32, u32> = Map.new<u32, u32>()
+    let binds: [marrow.MeshTexBind; 2] = [
+        marrow.MeshTexBind { mesh_id: 1u32, tex_id: 10u32 },
+        marrow.MeshTexBind { mesh_id: 2u32, tex_id: 20u32 },
+    ]
+    let tf: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = tf.insert(10u32, marrow.TEX_FLAG_LINEAR)
+    let _ = tf.insert(20u32, marrow.TEX_FLAG_REPEAT)
+    let ready: Set<u32> = Set.new<u32>()
+    let _ = ready.insert(rhi.MRHI_NS_TEXTURE | 10u32)
+    let _ = ready.insert(rhi.MRHI_NS_TEXTURE | 20u32)
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+
+    // 1. N=25 instances of the same mesh -> 1 draw_indexed(36, 25, 0, 0, 0), 0 push constants.
+    let many: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let i: u64 = 0u64
+    while i < 25u64 {
+        many.push(mrhi_t_make_inst(i.to_f32(), full_uv, 0xFF00_0000u32 | i.to_u32(), 0u16))
+        i += 1u64
+    }
+    let one_call: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall { mesh_id: 1u32, instances: move many }]
+    let buf: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let n1: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), one_call, indices, flags, binds, tf, ready, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf)
+    let s1: MrhiTStreamInfo = mrhi_t_inspect_stream(buf.view_of(), n1)
+    assert s1.begins == 1u32 && s1.ends == 1u32 && s1.last_op == rhi.CMD_END_PASS
+    assert s1.inst_writes == 1u32 && s1.inst_data_len == 25u64 * 112u64 && s1.push_consts == 0u32
+    assert s1.v32_draws.len() == 1u64
+    assert s1.v32_draws[0u64].index_count == 36u32 && s1.v32_draws[0u64].inst_count == 25u32
+    assert s1.v32_draws[0u64].slot1_off == 0u64 && s1.v32_draws[0u64].first_inst == 0u32
+    assert s1.v32_draws[0u64].tex == (rhi.MRHI_NS_TEXTURE | 10u32).to_u64()
+    assert s1.v32_draws[0u64].samp == rhi.MRHI_HANDLE_SAMPLER_LINEAR
+    let k: u64 = 0u64
+    while k < 25u64 {
+        assert wire.get_f32_le(buf, s1.inst_data_off + k * 112u64 + 48u64) == k.to_f32()
+        k += 1u64
+    }
+
+    // 2. Non-consecutive opaque & cutout merge by (mesh, tex) in first-seen order;
+    //    translucent merges only consecutive calls (ignoring intervening opaque-only calls).
+    let cut: u16 = gpu.MESH_FLAG_CUTOUT
+    let tr: u16 = gpu.MESH_FLAG_TRANSLUCENT
+    let mixed: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(1.0f32, full_uv, 0xFFFF_FFFFu32, 0u16), mrhi_t_make_inst(2.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_t_make_inst(10.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(3.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_t_make_inst(20.0f32, full_uv, 0xFFFF_FFFFu32, cut)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(21.0f32, full_uv, 0xFFFF_FFFFu32, cut)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_t_make_inst(22.0f32, full_uv, 0xFFFF_FFFFu32, cut)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(30.0f32, full_uv, 0x80FF_FFFFu32, tr)] })
+    // Intervening opaque-only call on mesh 3 must not break translucent batching of mesh 1.
+    mixed.push(marrow.MeshDrawCall { mesh_id: 3u32, instances: [mrhi_t_make_inst(15.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(31.0f32, full_uv, 0x80FF_FFFFu32, tr)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_t_make_inst(32.0f32, full_uv, 0x80FF_FFFFu32, tr)] })
+    mixed.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(33.0f32, full_uv, 0x80FF_FFFFu32, tr)] })
+
+    let n2: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), mixed.view_of(), indices, flags, binds, tf, ready, 1280u32, 720u32, 0.0f32, 0.0f32, mut buf)
+    let s2: MrhiTStreamInfo = mrhi_t_inspect_stream(buf.view_of(), n2)
+    // Opaque: m1(3), m2(1), m3(1); Cutout: m2(2), m1(1); Translucent: m1(2), m2(1), m1(1) -> 8 draws, 12 insts.
+    assert s2.v32_draws.len() == 8u64 && s2.v32_insts_drawn == 12u64 && s2.push_consts == 0u32
+    let want_cnts: [u32; 8] = [3u32, 1u32, 1u32, 2u32, 1u32, 2u32, 1u32, 1u32]
+    let want_mids: [u32; 8] = [1u32, 2u32, 3u32, 2u32, 1u32, 1u32, 2u32, 1u32]
+    let exp_off: u64 = 0u64
+    let di: u64 = 0u64
+    while di < 8u64 {
+        let d: MrhiTStreamDraw = s2.v32_draws[di]
+        assert d.inst_count == want_cnts[di]
+        assert d.vbo0 == (rhi.MRHI_NS_MESH_VBO | want_mids[di]).to_u64()
+        assert d.slot1_off == exp_off
+        exp_off += want_cnts[di].to_u64() * 112u64
+        di += 1u64
+    }
+    assert s2.v32_draws[0u64].pipe == rhi.MRHI_HANDLE_PIPE_V32_OPAQUE
+    assert s2.v32_draws[3u64].pipe == rhi.MRHI_HANDLE_PIPE_V32_CUTOUT
+    assert s2.v32_draws[5u64].pipe == rhi.MRHI_HANDLE_PIPE_V32_TRANSLUCENT
+    let want_x: [f32; 12] = [1.0f32, 2.0f32, 3.0f32, 10.0f32, 15.0f32, 20.0f32, 22.0f32, 21.0f32, 30.0f32, 31.0f32, 32.0f32, 33.0f32]
+    let xi: u64 = 0u64
+    while xi < 12u64 {
+        assert wire.get_f32_le(buf, s2.inst_data_off + xi * 112u64 + 48u64) == want_x[xi]
+        xi += 1u64
+    }
+
+    // 3. Mixed BILLBOARD, BILLBOARD_Y, UNSHADED, WORLD_LIT (emissive/AO), and plain in one batch
+    //    match mrhi_pack_instance_push bit-for-bit at non-zero yaw/pitch.
+    let i_bb: marrow.MeshInstance = mrhi_t_make_inst(1.0f32, [100u16, 200u16, 30000u16, 60000u16], 0x1122_3344u32, gpu.MESH_FLAG_BILLBOARD)
+    let i_bby: marrow.MeshInstance = mrhi_t_make_inst(2.0f32, full_uv, 0x5566_7788u32, gpu.MESH_FLAG_BILLBOARD_Y)
+    let i_unsh: marrow.MeshInstance = mrhi_t_make_inst(3.0f32, full_uv, 0xAABB_CCDDu32, gpu.MESH_FLAG_UNSHADED)
+    let i_wl: marrow.MeshInstance = mrhi_t_make_inst(4.0f32, full_uv, 0xFFFF_FFFFu32, 128u16)
+    i_wl.light_mat = [120u8, 200u8, 64u8, 180u8]
+    let i_plain: marrow.MeshInstance = mrhi_t_make_inst(5.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)
+    let fl_arr: [marrow.MeshInstance; 5] = [i_bb, i_bby, i_unsh, i_wl, i_plain]
+    let fl_call: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall {
+        mesh_id: 1u32,
+        instances: [i_bb, i_bby, i_unsh, i_wl, i_plain],
+    }]
+    let yaw: f32 = 137.5f32
+    let pitch: f32 = -28.0f32
+    let n3: u64 = build_mrhi_world_stream(vfx, no_bones.view_of(), fl_call, indices, flags, binds, tf, ready, 640u32, 480u32, yaw, pitch, mut buf)
+    let s3: MrhiTStreamInfo = mrhi_t_inspect_stream(buf.view_of(), n3)
+    assert s3.v32_draws.len() == 1u64 && s3.v32_draws[0u64].inst_count == 5u32
+    let bb: MrhiBillboardBasis = mrhi_billboard_basis(yaw, pitch)
+    let fi: u64 = 0u64
+    while fi < 5u64 {
+        let exp: [u8; 112] = mrhi_pack_instance_push(fl_arr[fi], fl_arr[fi].meta[2u64].to_u32(), bb)
+        let got_off: u64 = s3.inst_data_off + fi * 112u64
+        assert std.bytes.eq(buf.view_of()[got_off..got_off + 112u64], exp)
+        fi += 1u64
+    }
+}
+
+test "mrhi v32 zero-instance frame stays untouched and omits instance buffer" {
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let indices: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = indices.insert(1u32, 6u32)
+    let _ = indices.insert(2u32, 0u32)
+    let flags: Map<u32, u32> = Map.new<u32, u32>()
+    let binds: [marrow.MeshTexBind; 1] = [marrow.MeshTexBind { mesh_id: 3u32, tex_id: 7u32 }]
+    let tf: Map<u32, u32> = Map.new<u32, u32>()
+    let ready: Set<u32> = Set.new<u32>()
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+
+    let empty_draws: [marrow.MeshDrawCall; 2] = [
+        marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.new<marrow.MeshInstance>() },
+        marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_test_unit_instance()] },
+    ]
+    let r0: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx, no_bones.view_of(), empty_draws, indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut buf,
+    )
+    assert r0.byte_len == 0u64 && r0.total_dropped() == 0u64
+
+    // VFX-only frame with 0 ready mesh instances emits zero DYN_INST_VBO writes or slot-1 binds.
+    let verts: [u8; 72] = [0u8; 72]
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_ALPHA, 0u32, verts, [0u32, 1u32, 2u32])
+    let r1: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx, no_bones.view_of(), empty_draws, indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut buf,
+    )
+    assert r1.byte_len > rhi.MRHI_HEADER_BYTES && r1.total_dropped() == 0u64
+    let s1: MrhiTStreamInfo = mrhi_t_inspect_stream(buf.view_of(), r1.byte_len)
+    assert s1.inst_writes == 0u32 && s1.slot1_binds == 0u32 && s1.v32_draws.len() == 0u64 && s1.other_draws == 1u32
+}
+
+test "mrhi v32 overflow draws valid prefix with end_pass and exact dropped counts" {
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let no_bones: Vec<marrow.BoneUpload> = Vec.new<marrow.BoneUpload>()
+    let indices: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = indices.insert(1u32, 6u32)
+    let _ = indices.insert(2u32, 6u32)
+    let _ = indices.insert(3u32, 6u32)
+    let _ = indices.insert(4u32, 6u32)
+    let _ = indices.insert(5u32, 6u32)
+    let flags: Map<u32, u32> = Map.new<u32, u32>()
+    let binds: [marrow.MeshTexBind; 1] = [marrow.MeshTexBind { mesh_id: 5u32, tex_id: 99u32 }] // unready
+    let tf: Map<u32, u32> = Map.new<u32, u32>()
+    let ready: Set<u32> = Set.new<u32>()
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+
+    // 1. Exact byte boundaries for 10 instances of 1 mesh:
+    //    16 (hdr) + 32 (write_buf prefix) + 88 (begin+end) + 136 (pass) + 168 (batch) = 440 + k * 112.
+    let ten: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+    let i: u64 = 0u64
+    while i < 10u64 {
+        ten.push(mrhi_t_make_inst(i.to_f32(), full_uv, 0xFFFF_FFFFu32, 0u16))
+        i += 1u64
+    }
+    let ten_call: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall { mesh_id: 1u32, instances: move ten }]
+    let too_small: [u64; 6] = [0u64, 8u64, 15u64, 16u64, 440u64, 551u64]
+    let si: u64 = 0u64
+    while si < too_small.len() {
+        let b: Vec<u8> = Vec.filled<u8>(too_small[si], 0u8)
+        let r: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+            vfx, no_bones.view_of(), ten_call, indices, flags, binds, tf, ready,
+            640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut b,
+        )
+        assert r.byte_len == 0u64 && r.dropped_instances == 10u64
+        si += 1u64
+    }
+    let b1: Vec<u8> = Vec.filled<u8>(552u64, 0u8)
+    let r1: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx, no_bones.view_of(), ten_call, indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut b1,
+    )
+    assert r1.byte_len == 552u64 && r1.dropped_instances == 9u64
+    let s1: MrhiTStreamInfo = mrhi_t_inspect_stream(b1.view_of(), r1.byte_len)
+    assert s1.v32_insts_drawn == 1u64 && s1.last_op == rhi.CMD_END_PASS
+
+    let caps4: [u64; 2] = [440u64 + 4u64 * 112u64, 440u64 + 4u64 * 112u64 + 111u64]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let b4: Vec<u8> = Vec.filled<u8>(caps4[ci], 0u8)
+        let r4: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+            vfx, no_bones.view_of(), ten_call, indices, flags, binds, tf, ready,
+            640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut b4,
+        )
+        assert r4.byte_len == 440u64 + 4u64 * 112u64 && r4.dropped_instances == 6u64
+        let s4: MrhiTStreamInfo = mrhi_t_inspect_stream(b4.view_of(), r4.byte_len)
+        assert s4.v32_draws.len() == 1u64 && s4.v32_insts_drawn == 4u64 && s4.last_op == rhi.CMD_END_PASS
+        assert wire.get_f32_le(b4, s4.inst_data_off + 3u64 * 112u64 + 48u64) == 3.0f32
+        ci += 1u64
+    }
+
+    // 2. Multi-pass, multi-mesh capacity sweep (11 ready + 5 unready that must not count as dropped).
+    let mp: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+    mp.push(marrow.MeshDrawCall { mesh_id: 1u32, instances: Vec.filled<marrow.MeshInstance>(3u64, mrhi_t_make_inst(1.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) })
+    mp.push(marrow.MeshDrawCall { mesh_id: 2u32, instances: Vec.filled<marrow.MeshInstance>(3u64, mrhi_t_make_inst(2.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) })
+    mp.push(marrow.MeshDrawCall { mesh_id: 3u32, instances: Vec.filled<marrow.MeshInstance>(3u64, mrhi_t_make_inst(3.0f32, full_uv, 0xFFFF_FFFFu32, gpu.MESH_FLAG_CUTOUT)) })
+    mp.push(marrow.MeshDrawCall { mesh_id: 4u32, instances: Vec.filled<marrow.MeshInstance>(2u64, mrhi_t_make_inst(4.0f32, full_uv, 0x80FF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT)) })
+    mp.push(marrow.MeshDrawCall { mesh_id: 5u32, instances: Vec.filled<marrow.MeshInstance>(5u64, mrhi_t_make_inst(5.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)) })
+    let prev_drawn: u64 = 0u64
+    let cap: u64 = 0u64
+    while cap <= 3072u64 {
+        let test_cap: u64 = if (cap & 32u64) != 0u64 { cap + 3u64 } else { cap }
+        let bs: Vec<u8> = Vec.filled<u8>(test_cap, 0u8)
+        let rs: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+            vfx, no_bones.view_of(), mp.view_of(), indices, flags, binds, tf, ready,
+            640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut bs,
+        )
+        let drawn: u64 = if rs.byte_len > 0u64 {
+            let info: MrhiTStreamInfo = mrhi_t_inspect_stream(bs.view_of(), rs.byte_len)
+            assert info.begins == 1u32 && info.ends == 1u32 && info.last_op == rhi.CMD_END_PASS
+            info.v32_insts_drawn
+        } else {
+            0u64
+        }
+        assert drawn + rs.dropped_instances == 11u64
+        assert drawn >= prev_drawn
+        prev_drawn = drawn
+        cap += 16u64
+    }
+    assert prev_drawn == 11u64
+
+    // 3. Instance-buffer cap overflow leaves room in `out` for decals and VFX draws.
+    let vfx2: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let dec: [u8; 64] = [0u8; 64]
+    let verts: [u8; 72] = [0u8; 72]
+    assert marrow.SimGpuVfxState.push_decals(mut vfx2, dec)
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx2, marrow.GPU_MAT_VFX_ALPHA, 0u32, verts, [0u32, 1u32, 2u32])
+    let big: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let ri: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx2, no_bones.view_of(), mp.view_of(), indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, 3u64 * 112u64 + 50u64, mut scratch, mut big,
+    )
+    assert ri.dropped_instances == 8u64 && ri.dropped_decals == 0u64 && ri.dropped_vfx_draws == 0u64
+    let si2: MrhiTStreamInfo = mrhi_t_inspect_stream(big.view_of(), ri.byte_len)
+    assert si2.v32_insts_drawn == 3u64 && si2.other_draws == 2u32 && si2.last_op == rhi.CMD_END_PASS
+
+    // 4. Decal/VFX overflow after a mesh draw keeps the mesh + fitting decal prefix with valid end_pass.
+    let vfx3: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let dec5: [u8; 320] = [0u8; 320]
+    assert marrow.SimGpuVfxState.push_decals(mut vfx3, dec5)
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx3, marrow.GPU_MAT_VFX_ALPHA, 0u32, verts, [0u32, 1u32, 2u32])
+    let one_m: [marrow.MeshDrawCall; 1] = [marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_test_unit_instance()] }]
+    // 552 (1 mesh) + 248 (decal fixed: 32 vbo + 32 ibo + 24 set_ibo + 160 draw) + 2 * 120 (2 decals) = 1040.
+    let bd: Vec<u8> = Vec.filled<u8>(1040u64, 0u8)
+    let rd: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx3, no_bones.view_of(), one_m, indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut bd,
+    )
+    assert rd.byte_len == 1040u64
+    assert rd.dropped_instances == 0u64 && rd.dropped_decals == 3u64 && rd.dropped_vfx_draws == 1u64
+    let sd: MrhiTStreamInfo = mrhi_t_inspect_stream(bd.view_of(), rd.byte_len)
+    assert sd.v32_insts_drawn == 1u64 && sd.other_draws == 1u32 && sd.last_op == rhi.CMD_END_PASS
+
+    // 5. Lights upload fits, mesh does not: keeps valid lights write with no empty render pass.
+    let vfx_l: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let lit: [u8; 32] = [0u8; 32]
+    assert marrow.SimGpuVfxState.push_lights(mut vfx_l, lit)
+    let bl: Vec<u8> = Vec.filled<u8>(640u64, 0u8)
+    let rl: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx_l, no_bones.view_of(), one_m, indices, flags, binds, tf, ready,
+        640u32, 480u32, 0.0f32, 0.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut bl,
+    )
+    assert rl.byte_len == 16u64 + 32u64 + 528u64 && rl.dropped_uploads == 0u64 && rl.dropped_instances == 1u64
+    let sl: MrhiTStreamInfo = mrhi_t_inspect_stream(bl.view_of(), rl.byte_len)
+    assert sl.begins == 0u32 && sl.ends == 0u32 && sl.inst_writes == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrhi_t_encode_warm_zero_alloc(
+    vfx: marrow.SimGpuVfxState,
+    bones: [marrow.BoneUpload],
+    draws: [marrow.MeshDrawCall],
+    indices: Map<u32, u32>,
+    flags: Map<u32, u32>,
+    binds: [marrow.MeshTexBind],
+    tf: Map<u32, u32>,
+    ready: Set<u32>,
+    mut scratch: MrhiWorldScratch,
+    mut out: [u8],
+) -> MrhiWorldStreamResult {
+    build_mrhi_world_stream_ex(
+        vfx, bones, draws, indices, flags, binds, tf, ready,
+        1280u32, 720u32, 45.0f32, -15.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut out,
+    )
+}
+
+test "mrhi v32 warm-frame world stream encoding performs zero heap allocations" {
+    let vfx: marrow.SimGpuVfxState = marrow.SimGpuVfxState.new()
+    let lit: [u8; 32] = [0u8; 32]
+    let dec: [u8; 64] = [0u8; 64]
+    let verts: [u8; 72] = [0u8; 72]
+    assert marrow.SimGpuVfxState.push_lights(mut vfx, lit)
+    assert marrow.SimGpuVfxState.push_decals(mut vfx, dec)
+    assert marrow.SimGpuVfxState.push_vfx(mut vfx, marrow.GPU_MAT_VFX_ALPHA, 0u32, verts, [0u32, 1u32, 2u32])
+    let bones: [marrow.BoneUpload; 1] = [marrow.BoneUpload { first_bone: 0u16, mats_3x4: Vec.filled<f32>(12u64, 1.0f32) }]
+    let indices: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = indices.insert(1u32, 6u32)
+    let _ = indices.insert(2u32, 6u32)
+    let flags: Map<u32, u32> = Map.new<u32, u32>()
+    let binds: [marrow.MeshTexBind; 0] = []
+    let tf: Map<u32, u32> = Map.new<u32, u32>()
+    let ready: Set<u32> = Set.new<u32>()
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+    let draws: [marrow.MeshDrawCall; 3] = [
+        marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(1.0f32, full_uv, 0xFFFF_FFFFu32, gpu.MESH_FLAG_BILLBOARD)] },
+        marrow.MeshDrawCall { mesh_id: 2u32, instances: [mrhi_t_make_inst(2.0f32, full_uv, 0xFFFF_FFFFu32, gpu.MESH_FLAG_TRANSLUCENT)] },
+        marrow.MeshDrawCall { mesh_id: 1u32, instances: [mrhi_t_make_inst(3.0f32, full_uv, 0xFFFF_FFFFu32, 0u16)] },
+    ]
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    // Frame 1 warms scratch capacities; frame 2 must not allocate.
+    let r1: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        vfx, bones, draws, indices, flags, binds, tf, ready,
+        1280u32, 720u32, 45.0f32, -15.0f32, rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut buf,
+    )
+    let r2: MrhiWorldStreamResult = mrhi_t_encode_warm_zero_alloc(
+        vfx, bones, draws, indices, flags, binds, tf, ready, mut scratch, mut buf,
+    )
+    assert r1 == r2 && r2.byte_len > rhi.MRHI_HEADER_BYTES && r2.total_dropped() == 0u64
+}
+
+test "mrhi rt_flush_mrhi_vfx overflow draws prefix and emits edge-triggered rate-limited WARN" {
+    provide { sys.SysC, RtC } {
+        let cc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(131072u64))
+        let dg: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(16384u64))
+        assert cc != 0u64 && dg != 0u64
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(cc, 131072u64)
+        assert dual_ring_init(dg, 16384u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.client_cmd = cc
+        b0.diag_ring_addr = dg
+        let _ = b0.mrhi_mesh_indices.insert(1u32, 6u32)
+        // Inline emit buffer is 61,440 B: fits (61440 - 440) / 112 = 544 instances; 600 drops 56.
+        let fit: u64 = (MRHI_EMIT_BUF_BYTES - 440u64) / 112u64
+        assert fit == 544u64
+        b0.sim.mesh_draws.push(marrow.MeshDrawCall {
+            mesh_id: 1u32,
+            instances: Vec.filled<marrow.MeshInstance>(600u64, mrhi_test_unit_instance()),
+        })
+        let bh: u64 = rt_slot_new<HostBridge>(move b0)
+        defer { let _ = rt_slot_try_drop<HostBridge>(bh) }
+
+        // Frame 1: rising edge -> submits valid 544-instance stream + 1 WARN.
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let out: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+        let .Some((op1, fl1, len1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_MRHI_SUBMIT && fl1 == 0u16
+        let s1: MrhiTStreamInfo = mrhi_t_inspect_stream(out.view_of(), len1.to_u64())
+        assert s1.v32_draws.len() == 1u64 && s1.v32_insts_drawn == 544u64 && s1.last_op == rhi.CMD_END_PASS
+        let dbuf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+        let dlen1: i64 = dual_ring_pop(dg, mut dbuf)
+        assert dlen1 > 8i64 && dbuf[0u64] == DIAG_SEV_WARN
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].mrhi_overflow_active && sl[0u64].mrhi_overflow_dropped_total == 56u64
+            assert sl[0u64].pending_logs.len() == 1u64
+            assert sl[0u64].pending_logs[0u64].level == DIAG_SEV_WARN
+            assert sl[0u64].pending_logs[0u64].msg.contains("MRHI_WORLD_OVERFLOW")
+            assert sl[0u64].pending_logs[0u64].msg.contains("dropped 56 item(s)")
+            sl[0u64].sim.mesh_draws.push(marrow.MeshDrawCall {
+                mesh_id: 1u32,
+                instances: Vec.filled<marrow.MeshInstance>(600u64, mrhi_test_unit_instance()),
+            })
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Frame 2: consecutive overflow is suppressed (no extra WARN), prefix still drawn.
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let .Some((_op2, _fl2, len2)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
+        let s2: MrhiTStreamInfo = mrhi_t_inspect_stream(out.view_of(), len2.to_u64())
+        assert s2.v32_insts_drawn == 544u64
+        assert dual_ring_pop(dg, mut dbuf) <= 0i64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].pending_logs.len() == 1u64
+            assert sl[0u64].mrhi_overflow_dropped_total == 112u64
+            // Advance to rate-limit boundary -> emits reminder WARN.
+            sl[0u64].mrhi_overflow_frames = MRHI_OVERFLOW_WARN_INTERVAL_FRAMES
+            sl[0u64].sim.mesh_draws.push(marrow.MeshDrawCall {
+                mesh_id: 1u32,
+                instances: Vec.filled<marrow.MeshInstance>(600u64, mrhi_test_unit_instance()),
+            })
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let _ = dual_ring_cmd_pop(cc, mut out)
+        assert dual_ring_pop(dg, mut dbuf) > 8i64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].pending_logs.len() == 2u64
+            assert sl[0u64].pending_logs[1u64].msg.contains("total=168")
+            // Clean frame clears active overflow edge.
+            sl[0u64].sim.mesh_draws.push(marrow.MeshDrawCall {
+                mesh_id: 1u32,
+                instances: [mrhi_test_unit_instance(), mrhi_test_unit_instance()],
+            })
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let _ = dual_ring_cmd_pop(cc, mut out)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert !sl[0u64].mrhi_overflow_active && sl[0u64].mrhi_overflow_frames == 0u64
+            assert sl[0u64].pending_logs.len() == 2u64
+            // Next overflow triggers a fresh rising-edge WARN.
+            sl[0u64].sim.mesh_draws.push(marrow.MeshDrawCall {
+                mesh_id: 1u32,
+                instances: Vec.filled<marrow.MeshInstance>(550u64, mrhi_test_unit_instance()),
+            })
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        rt_flush_mrhi_vfx(bh, 640i32, 480i32)
+        let _ = dual_ring_cmd_pop(cc, mut out)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].pending_logs.len() == 3u64
+            assert sl[0u64].pending_logs[2u64].msg.contains("dropped 6 item(s)")
+            rt_box_put<HostBridge>(bh, move bx)
         }
     }
 }
