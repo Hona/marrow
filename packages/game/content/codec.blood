@@ -223,6 +223,7 @@ pub struct ContentPackBuilder {
     priv skulls: Vec<SkullDefEntry>
     priv smithing_tmpls: Vec<SmithingTemplateEntry>
     priv block_tints: Vec<BlockTintEntry>
+    priv block_anim_particles: Vec<BlockAnimParticleEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -266,6 +267,7 @@ pub struct ContentPackView {
     priv skulls: TableSpan
     priv smithing_tmpls: TableSpan
     priv block_tints: TableSpan
+    priv block_anim_particles: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +497,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         skulls: Vec.new<SkullDefEntry>()
         smithing_tmpls: Vec.new<SmithingTemplateEntry>()
         block_tints: Vec.new<BlockTintEntry>()
+        block_anim_particles: Vec.new<BlockAnimParticleEntry>()
     }
 }
 
@@ -4859,6 +4862,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         skulls: trailing.mext.mskl
         smithing_tmpls: trailing.mext.msmt
         block_tints: trailing.mext.mbtn
+        block_anim_particles: trailing.mext.mbap
     }
 }
 

@@ -29,6 +29,8 @@ pub const HC_STORAGE_TRANSFER_EX: u32 = 111u32
 pub const HC_REDSTONE_SET_SIDED: u32 = 112u32
 /// Synchronous host-call opcode: update host `modItemPorts` presence map.
 pub const HC_MOD_ITEM_PORT_MARK: u32 = 113u32
+/// Synchronous host-call opcode: `WorldRead.comparator_signal`.
+pub const HC_COMPARATOR_SIGNAL: u32 = 143u32
 
 priv const PIO1_MAGIC: u32 = 0x314F_4950u32
 priv const PIO1_VERSION: u16 = 1u16
@@ -952,6 +954,24 @@ priv fn rtw_redstone_signal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, fac
     marrow.sim_redstone_signal_locked(b.sim, dim, x, y, z, face)
 }
 
+priv fn rtw_comparator_signal(b: HostBridge, dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8 needs { sys.SysC } {
+    if !marrow.port_be_valid_face(face) { return 0u8 }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 { return 0u8 }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = face
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_read(b, HC_COMPARATOR_SIGNAL, req, mut resp)
+        if rc < 1i32 { return 0u8 }
+        return if resp[0u64] > 15u8 { 15u8 } else { resp[0u64] }
+    }
+    marrow.sim_comparator_signal_locked(b.sim, dim, x, y, z, face)
+}
+
 priv fn rtw_port_slots_query_static(
     b: HostBridge,
     dim: i32,
@@ -1021,7 +1041,7 @@ priv fn rtw_storage_transfer_ex(
     marrow.sim_storage_transfer_ex_locked(mut b.sim, dim, x, y, z, face, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
 }
 
-priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) needs { sys.SysC } {
+priv fn rtw_redstone_set_sided(mut b: HostBridge, slot: u32, dim: i32, x: i32, y: i32, z: i32, weak: [u8; 6], strong: [u8; 6]) needs { sys.SysC } {
     if rt_bridge_uses_live_world(b) {
         if !b.is_server_hook { return }
         if b.sim_cmd_mode == SIM_CMD_FORECAST {
@@ -1030,7 +1050,8 @@ priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i
             }
             return
         }
-        let req: [u8; 28] = [0u8; 28]
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut req, 28u64, slot)
         wire.put_i32_le(mut req, 0u64, dim)
         wire.put_i32_le(mut req, 4u64, x)
         wire.put_i32_le(mut req, 8u64, y)
@@ -1049,7 +1070,10 @@ priv fn rtw_redstone_set_sided(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i
         let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, mx)
         if b.host_sync_call_fn != 0u64 {
             let resp: [u8; 1] = [0u8; 1]
-            let _rc: i32 = rt_host_sync_call_mut(b, HC_REDSTONE_SET_SIDED, req, mut resp)
+            let rc: i32 = rt_host_sync_call_mut(b, HC_REDSTONE_SET_SIDED, req, mut resp)
+            if rc >= 1i32 && resp[0u64] == 1u8 && mx > 0u8 {
+                rt_block_policy_mark_slot(mut b, slot)
+            }
         }
         return
     }
@@ -1308,6 +1332,22 @@ priv fn svc_wr_port_be_ops(
         let out: [u8; 2] = [w, s]
         return svc_reply_bytes(out_ptr, out_cap, out)
     }
+    if op == marrow.OP_WR_COMPARATOR_SIGNAL {
+        if in_bytes.len() != 17u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let sig: u8 = rtw_comparator_signal(
+            b_sl[0u64],
+            wire.get_i32_le(in_bytes, 0u64),
+            wire.get_i32_le(in_bytes, 4u64),
+            wire.get_i32_le(in_bytes, 8u64),
+            wire.get_i32_le(in_bytes, 12u64),
+            in_bytes[16u64],
+        )
+        let out: [u8; 1] = [sig]
+        return svc_reply_bytes(out_ptr, out_cap, out)
+    }
     if op == marrow.OP_WR_PORT_SLOTS_QUERY {
         if in_bytes.len() != marrow.PORT_SLOTS_QUERY_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
@@ -1388,6 +1428,7 @@ priv fn svc_ww_port_be_ops(
         let strong: [u8; 6] = [in_bytes[22u64], in_bytes[23u64], in_bytes[24u64], in_bytes[25u64], in_bytes[26u64], in_bytes[27u64]]
         rtw_redstone_set_sided(
             mut b_sl[0u64],
+            mod_slot,
             wire.get_i32_le(in_bytes, 0u64),
             wire.get_i32_le(in_bytes, 4u64),
             wire.get_i32_le(in_bytes, 8u64),

@@ -119,13 +119,22 @@ public final class Mc264CraftBlockOps {
         }
         if (ex.hasFlag(McntDefs.MBLX_LIGHT_FROM_PROP)) {
             props.lightLevel(state -> {
+                if (state.hasProperty(BlockStateProperties.LIT)
+                    && !Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT))) {
+                    return 0;
+                }
+                net.minecraft.world.level.block.state.properties.IntegerProperty levelProp = null;
                 for (net.minecraft.world.level.block.state.properties.Property<?> prop : state.getProperties()) {
-                    if ("light".equals(prop.getName())
-                        && prop instanceof net.minecraft.world.level.block.state.properties.IntegerProperty ip) {
-                        return Math.clamp(state.getValue(ip).intValue(), 0, 15);
+                    if (prop instanceof net.minecraft.world.level.block.state.properties.IntegerProperty ip) {
+                        if ("light".equals(prop.getName())) {
+                            return Math.clamp(state.getValue(ip).intValue(), 0, 15);
+                        }
+                        if ("level".equals(prop.getName())) {
+                            levelProp = ip;
+                        }
                     }
                 }
-                return 0;
+                return levelProp != null ? Math.clamp(state.getValue(levelProp).intValue(), 0, 15) : 0;
             });
         }
         if (ex.bounceLiving() > 0.0f) {

@@ -202,6 +202,8 @@ public final class HudPhaseCodec {
     // ---- Client-side sound source & local message constants ----
 
     public static final int SOUND_SOURCE_COUNT = 11;
+    /** Convenience {@code CMD_SOUND} / {@code CMD_SERVER_SOUND} flag routing through {@code SoundSource.RECORDS} (ordinal {@code 2}). */
+    public static final int SOUND_SRC_RECORDS = HostAbi.SOUND_HAS_SOURCE | (2 << HostAbi.SOUND_SOURCE_SHIFT);
 
     public static final int CLIENT_MSG_SYSTEM = 0;
     public static final int CLIENT_MSG_DEBUG = 1;

@@ -1993,7 +1993,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 51] = [
+        let read_ops: [u32; 52] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2019,6 +2019,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_BLOCK_ENTITY_INFO,
             HC_BEACON_LEVEL,
             HC_REDSTONE_SIGNAL,
+            HC_COMPARATOR_SIGNAL,
             HC_MATCH_CRAFTING,
             HC_REDSTONE_WIRE_PROBE_BOX,
             HC_REDSTONE_WIRE_PROBE_BATCH,
@@ -2046,7 +2047,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_FLUID_TO_BLOCK,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 89] = [
+        let mut_ops: [u32; 90] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2123,6 +2124,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_ENTITY_TELEPORT,
             HC_FLUID_PICKUP_BLOCK,
             HC_FLUID_PLACE_BLOCK,
+            HC_SET_BLOCK_FLAG_OVERRIDE,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,
@@ -2322,7 +2324,7 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
                 assert rtw_container_drain_deltas_for(mut b_sl[0u64], 0u32, mut deltas) == 0u32
                 assert rtw_storage_transfer_ex(mut b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8, 0u16, TLT_ORE_HASH, 0u32, 1i64, 0u16, false).moved == 0i64
                 let rs6: [u8; 6] = [5u8; 6]
-                rtw_redstone_set_sided(mut b_sl[0u64], 0i32, 1i32, 64i32, 2i32, rs6, rs6)
+                rtw_redstone_set_sided(mut b_sl[0u64], 0u32, 0i32, 1i32, 64i32, 2i32, rs6, rs6)
                 rt_notify_mod_item_port(b_sl[0u64], 0i32, 1i32, 64i32, 2i32, 0u8, 1u8)
                 assert !rtw_redstone_wire_set_handler(mut b_sl[0u64], 0u32, marrow.RWE_MODE_ENABLED)
 

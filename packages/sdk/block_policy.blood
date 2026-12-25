@@ -58,6 +58,15 @@ pub const BLOCK_TINT_BATCH_MAX: u64 = 4096u64
 /// Maximum total active client-side per-position block-tint overrides (`65536`).
 pub const BLOCK_TINT_MAX_ENTRIES: u64 = 65_536u64
 
+/// `WorldWrite.set_block_flag_override` flag bit matching `content.MBLX_CLIMBABLE_PLAYER_DRY` (`1 << 30`).
+pub const BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY: u32 = 1u32 << 30u32
+/// Bitmask of `MBLX_*` flags currently accepted by `WorldWrite.set_block_flag_override`.
+pub const BLOCK_FLAG_OVERRIDE_MASK: u32 = BLOCK_FLAG_OVERRIDE_CLIMBABLE_PLAYER_DRY
+/// Maximum total active per-block runtime flag-disable overrides across all slots (`4096`).
+pub const BLOCK_FLAG_OVERRIDE_MAX_ENTRIES: u64 = 4096u64
+/// Maximum total active non-`MarrowBlock` virtual redstone positions across all slots (`4096`).
+pub const VIRTUAL_REDSTONE_MAX_ENTRIES: u64 = 4096u64
+
 /// One ordered 24-byte rule inside a `WorldWrite.set_collision_policy` table.
 ///
 /// The host evaluates rules in order in pure Java on both server and client with zero per-tick
@@ -208,7 +217,18 @@ pub struct SimBlockTint {
     pub tint_rgba: u32
 }
 
-/// Deterministic `SimHost` state for collision policies, blast-resistance overrides, and block tints.
+/// One simulated per-slot runtime `MBLX_*` flag-disable override for a `MarrowBlock`.
+@derive(Copy, Eq)
+pub struct SimBlockFlagOverride {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// Bitmask of disabled `BLOCK_FLAG_OVERRIDE_*` bits (`!= 0`).
+    pub disabled_mask: u32
+}
+
+/// Deterministic `SimHost` state for collision policies, blast-resistance overrides, block tints, and flag overrides.
 pub struct SimBlockPolicyState {
     /// Active collision policies keyed by `(owner_slot, policy_id)`.
     pub policies: Vec<SimCollisionPolicy>
@@ -218,6 +238,8 @@ pub struct SimBlockPolicyState {
     pub blast_overrides: Vec<SimBlockBlastOverride>
     /// Active client-side per-position block tints.
     pub tints: Vec<SimBlockTint>
+    /// Active per-block runtime `MBLX_*` flag-disable overrides.
+    pub flag_overrides: Vec<SimBlockFlagOverride>
 }
 
 /// Returns an empty `SimBlockPolicyState`.
@@ -227,6 +249,7 @@ pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
         bindings: Vec.new<SimBlockCollisionBinding>(),
         blast_overrides: Vec.new<SimBlockBlastOverride>(),
         tints: Vec.new<SimBlockTint>(),
+        flag_overrides: Vec.new<SimBlockFlagOverride>(),
     }
 }
 
@@ -428,7 +451,53 @@ pub fn sim_set_block_tint_batch_locked(
     applied
 }
 
-/// Clears all server-side collision policies, bindings, and blast overrides owned by `slot`.
+/// Applies `WorldWrite.set_block_flag_override` against `SimBlockPolicyState`.
+pub fn sim_set_block_flag_override_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    block_hash: u64,
+    flag_mask: u32,
+    enabled: bool,
+) -> bool {
+    if block_hash == 0u64 || flag_mask == 0u32 || (flag_mask & (~BLOCK_FLAG_OVERRIDE_MASK)) != 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.flag_overrides.len() {
+        let e: SimBlockFlagOverride = st.flag_overrides[i]
+        if e.owner_slot == slot && e.block_hash == block_hash {
+            let next: u32 = if enabled { e.disabled_mask & (~flag_mask) } else { e.disabled_mask | flag_mask }
+            if next == 0u32 {
+                let _rm = st.flag_overrides.swap_remove(i) ?? SimBlockFlagOverride { owner_slot: 0u32, block_hash: 0u64, disabled_mask: 0u32 }
+            } else {
+                st.flag_overrides[i].disabled_mask = next
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if enabled { return true }
+    if st.flag_overrides.len() >= BLOCK_FLAG_OVERRIDE_MAX_ENTRIES { return false }
+    st.flag_overrides.push(SimBlockFlagOverride { owner_slot: slot, block_hash, disabled_mask: flag_mask })
+    true
+}
+
+/// Returns `true` when any slot currently disables `flag_bit` on `block_hash` in `SimHost`.
+pub fn sim_is_block_flag_disabled(s: std.sync.Shared<std.sync.Mutex<SimState>>, block_hash: u64, flag_bit: u32) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let i: u64 = 0u64
+        while i < st.block_policy.flag_overrides.len() {
+            let e: SimBlockFlagOverride = st.block_policy.flag_overrides[i]
+            if e.block_hash == block_hash && (e.disabled_mask & flag_bit) != 0u32 {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+/// Clears all server-side collision policies, bindings, blast overrides, and block flag overrides owned by `slot`.
 pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32) -> u32 {
     let removed: u32 = 0u32
     let i: u64 = 0u64
@@ -453,6 +522,15 @@ pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32
     while i < st.blast_overrides.len() {
         if st.blast_overrides[i].owner_slot == slot {
             let _rm = st.blast_overrides.swap_remove(i) ?? SimBlockBlastOverride { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, resistance: 0.0f32, flags: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.flag_overrides.len() {
+        if st.flag_overrides[i].owner_slot == slot {
+            let _rm = st.flag_overrides.swap_remove(i) ?? SimBlockFlagOverride { owner_slot: 0u32, block_hash: 0u64, disabled_mask: 0u32 }
             removed += 1u32
         } else {
             i += 1u64

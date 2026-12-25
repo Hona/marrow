@@ -123,6 +123,8 @@ public final class Mc264BlockExtras {
         imitateCount = 0;
         Mc264CollisionPolicy.reset();
         Mc264FakePlayer.reset();
+        Mc264VirtualRedstone.reset();
+        Mc264BlockLifecycle.reset();
     }
 
     static void resetRemoteClient() {
@@ -194,6 +196,7 @@ public final class Mc264BlockExtras {
         }
         burningCount = BURNING_PATH_BLOCKS.size();
         extinguishCount = WATER_EXTINGUISH_BLOCKS.size();
+        Mc264BlockLifecycle.registerBlockFlags(blk, ex);
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {

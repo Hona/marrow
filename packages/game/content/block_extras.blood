@@ -58,14 +58,22 @@ pub const MBLX_LIGHT_DAMPEN_WHEN_ACTIVE: u32 = 1u32 << 21u32
 pub const MBLX_FORCE_SOLID_ON: u32 = 1u32 << 22u32
 /// `MBLX` flag: enable `BlockBehaviour.Properties.noLootTable()`.
 pub const MBLX_NO_LOOT_TABLE: u32 = 1u32 << 23u32
-/// `MBLX` flag: bind `Properties.lightLevel` to the block's integer property named `"light"` (clamped `0..=15`).
+/// `MBLX` flag: bind `Properties.lightLevel` to the block's integer property named `"light"` or `"level"` (clamped `0..=15`, gated by `STATE_LIT` when present).
 pub const MBLX_LIGHT_FROM_PROP: u32 = 1u32 << 24u32
 /// `MBLX` flag: gate `MarrowBlock.isSignalSource` on the block's boolean property named `"can_emit"`.
 pub const MBLX_SIGNAL_SOURCE_PROP: u32 = 1u32 << 25u32
 /// `MBLX` flag: disallow mob spawning on this block (`Properties.isValidSpawn -> false`).
 pub const MBLX_NO_MOB_SPAWN: u32 = 1u32 << 26u32
+/// `MBLX` flag: dispatch `.BlockEvent` (`BEV_FALL_ON`) from `MarrowBlock.fallOn` on the server (supports `BEV_REPLY_CANCEL` and `BEV_REPLY_SET_FALL_DIST`).
+pub const MBLX_FALL_ON_EVENT: u32 = 1u32 << 27u32
+/// `MBLX` flag: refuse waterlogging (`canPlaceLiquid`, `placeLiquid`, and placement) when the state's outline shape is a full cube.
+pub const MBLX_NO_WATERLOG_FULL_CUBE: u32 = 1u32 << 28u32
+/// `MBLX` flag: allow vanilla `VegetationBlock.mayPlaceOn` (flowers, grass, saplings) when the state's outline shape is a full cube.
+pub const MBLX_SUSTAIN_PLANT_WHEN_FULL: u32 = 1u32 << 29u32
+/// `MBLX` flag: treat non-waterlogged states as climbable for non-spectator `Player` entities only (toggleable at runtime via `WorldWrite.set_block_flag_override`).
+pub const MBLX_CLIMBABLE_PLAYER_DRY: u32 = 1u32 << 30u32
 /// Bitmask of all defined `MBLX_*` flags.
-pub const MBLX_FLAGS_MASK: u32 = (1u32 << 27u32) - 1u32
+pub const MBLX_FLAGS_MASK: u32 = (1u32 << 31u32) - 1u32
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8

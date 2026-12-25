@@ -6811,6 +6811,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_redstone_signal_locked(st, dim, x, y, z, face)
         })
     }
+    fn comparator_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> u8 {
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            sim_comparator_signal_locked(st, dim, x, y, z, face)
+        })
+    }
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
         std.sync.Shared.with_mutex<SimState, Option<f64>>(s, |mut st: SimState| -> Option<f64> {
             sim_entity_attr_value_locked(st, entity, attr_hash)
@@ -9900,6 +9905,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 set_block_locked(mut st, dim, x, y, z, sid)
             }
             FLUID_PLACE_PLACED
+        })
+    }
+    fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_block_flag_override_locked(mut st.block_policy, slot, block_hash, flag_mask, enabled)
         })
     }
 

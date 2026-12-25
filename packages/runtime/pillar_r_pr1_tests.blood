@@ -1,0 +1,23 @@
+namespace runtime
+
+test "pillar_r_pr1_sync_op_classification_and_bev_reply_merge" {
+    assert rt_host_sync_op_is_read_only(HC_COMPARATOR_SIGNAL)
+    assert !rt_host_sync_op_is_mutating(HC_COMPARATOR_SIGNAL)
+    assert rt_host_sync_op_is_mutating(HC_SET_BLOCK_FLAG_OVERRIDE)
+    assert !rt_host_sync_op_is_read_only(HC_SET_BLOCK_FLAG_OVERRIDE)
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE)
+    assert !rt_is_ww_block_policy_op(marrow.OP_WR_COMPARATOR_SIGNAL)
+
+    let b: HostBridge = HostBridge.new()
+    b.craft_block.bev_active = true
+    let ev: marrow.BlockHookEvent = marrow.block_hook_event_empty()
+    ev.kind = marrow.BEV_FALL_ON
+    ev.src_x = 10_000i32
+    b.craft_block.bev_cur = ev
+    assert rtw_block_event_reply(mut b, marrow.BEV_REPLY_CANCEL | marrow.BEV_REPLY_SET_FALL_DIST, 6600u32, 0u32)
+    assert rtw_block_event_reply(mut b, marrow.BEV_REPLY_SET_FALL_DIST, 4356u32, 0u32)
+    assert rtw_block_event_reply(mut b, marrow.BEV_REPLY_SET_FALL_DIST, 9000u32, 0u32)
+    assert b.craft_block.bev_reply.damage == 4356u32
+    assert b.craft_block.bev_reply.flags == (marrow.BEV_REPLY_CANCEL | marrow.BEV_REPLY_SET_FALL_DIST)
+    assert !rtw_block_event_reply(mut b, 1u32 << 4u32, 0u32, 0u32)
+}

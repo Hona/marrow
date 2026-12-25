@@ -346,6 +346,8 @@ pub const SOUND_HAS_SOURCE: u16 = 1u16 << 5u16
 pub const SOUND_SOURCE_SHIFT: u16 = 8u16
 /// Bitmask of the 4-bit `SoundSource` ordinal in `CMD_SOUND` flags when `SOUND_HAS_SOURCE` is set.
 pub const SOUND_SOURCE_MASK: u16 = 0x0F00u16
+/// Convenience `CMD_SOUND` / `CMD_SERVER_SOUND` flag routing through `SoundSource.RECORDS` (ordinal `2`) via `SOUND_HAS_SOURCE`.
+pub const SOUND_SRC_RECORDS: u16 = SOUND_HAS_SOURCE | (2u16 << SOUND_SOURCE_SHIFT)
 /// `CMD_CHAT` client-ring flag bit marking a strictly local client-only message (never sent to the server); low 4 bits hold `CLIENT_MSG_*` kind.
 pub const CHAT_FLAG_LOCAL: u16 = 1u16 << 4u16
 /// Bitmask of the local client message kind in `CMD_CHAT` flags when `CHAT_FLAG_LOCAL` is set.

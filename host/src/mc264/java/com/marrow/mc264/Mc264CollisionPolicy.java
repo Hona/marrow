@@ -142,6 +142,7 @@ public final class Mc264CollisionPolicy {
         REMOTE_BLOCK_POLICIES.clear();
         remoteBlockPolicyCount = 0;
         Mc264BlockExtras.resetRemoteClient();
+        Mc264BlockLifecycle.resetRemoteClient();
     }
 
     static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
@@ -150,6 +151,7 @@ public final class Mc264CollisionPolicy {
             case HostCallCodec.HC_SET_BLOCK_COLLISION_POLICY -> hcSetBlockCollisionPolicy(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_BLAST_RESISTANCE -> hcSetBlockBlastResistance(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_POLICY_CLEAR_SLOT -> hcClearSlot(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_SET_BLOCK_FLAG_OVERRIDE -> Mc264BlockLifecycle.hcSetBlockFlagOverride(ad, in, inLen, out, outCap);
             default -> Mc264FakePlayer.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
@@ -366,6 +368,10 @@ public final class Mc264CollisionPolicy {
         if (Mc264BlockExtras.clearImitatesBySlot(slot)) {
             changed = true;
         }
+        if (Mc264BlockLifecycle.clearFlagOverridesBySlot(slot)) {
+            changed = true;
+        }
+        Mc264VirtualRedstone.clearSlot(ad, slot);
         if (changed && ad != null) {
             MinecraftServer srv = ad.server();
             if (srv != null) {
@@ -632,6 +638,27 @@ public final class Mc264CollisionPolicy {
             }
             sendOne(player, frame);
         }
+        List<Mc264BlockLifecycle.FlagOverrideSnapshot> fos = Mc264BlockLifecycle.snapshotFlagOverrides();
+        for (int i = 0; i < fos.size(); i++) {
+            Mc264BlockLifecycle.FlagOverrideSnapshot f = fos.get(i);
+            sendOne(player, encodeBlockFlagSet(f.slot(), f.blockHash(), f.disabledMask()));
+        }
+    }
+
+    static void broadcastBlockFlagDelta(Mc264Adapter ad, int slot, long blockHash, int disabledMask) {
+        if (ad == null) return;
+        MinecraftServer srv = ad.server();
+        if (!hasRemotePlayers(ad, srv)) return;
+        broadcastToRemote(ad, srv, encodeBlockFlagSet(slot, blockHash, disabledMask));
+    }
+
+    static byte[] encodeBlockFlagSet(int slot, long blockHash, int disabledMask) {
+        byte[] b = new byte[MBS1_HEADER_BYTES + 16];
+        writeHeader(b, HostCallCodec.MBS1_BLOCK_FLAG_SET);
+        HostCallCodec.putLe32(b, 8, slot);
+        HostCallCodec.putLe64(b, 12, blockHash);
+        HostCallCodec.putLe32(b, 20, disabledMask);
+        return b;
     }
 
     private static void sendOne(ServerPlayer player, byte[] frame) {
@@ -725,6 +752,7 @@ public final class Mc264CollisionPolicy {
                 REMOTE_BLOCK_POLICIES.entrySet().removeIf(e -> e.getValue().ownerSlot() == slot);
                 remoteBlockPolicyCount = REMOTE_BLOCK_POLICIES.size();
                 Mc264BlockExtras.clearRemoteImitatesBySlot(slot);
+                Mc264BlockLifecycle.clearRemoteFlagOverridesBySlot(slot);
                 return true;
             }
             case HostCallCodec.MBS1_POLICY_SET -> {
@@ -792,6 +820,13 @@ public final class Mc264CollisionPolicy {
                     Mc264BlockExtras.applyRemoteImitate(ad, dim, pl, sid, maxProg, flags, slot);
                 }
                 return true;
+            }
+            case HostCallCodec.MBS1_BLOCK_FLAG_SET -> {
+                if (data.length != MBS1_HEADER_BYTES + 16) return false;
+                int slot = HostCallCodec.getLe32(data, 8);
+                long blockHash = HostCallCodec.getLe64(data, 12);
+                int disabledMask = HostCallCodec.getLe32(data, 20);
+                return Mc264BlockLifecycle.applyRemoteFlagMask(slot, blockHash, disabledMask);
             }
             default -> {
                 return false;

@@ -226,7 +226,11 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     assert MBLX_LIGHT_FROM_PROP == (1u32 << 24u32)
     assert MBLX_SIGNAL_SOURCE_PROP == (1u32 << 25u32)
     assert MBLX_NO_MOB_SPAWN == (1u32 << 26u32)
-    assert MBLX_FLAGS_MASK == ((1u32 << 27u32) - 1u32)
+    assert MBLX_FALL_ON_EVENT == (1u32 << 27u32)
+    assert MBLX_NO_WATERLOG_FULL_CUBE == (1u32 << 28u32)
+    assert MBLX_SUSTAIN_PLANT_WHEN_FULL == (1u32 << 29u32)
+    assert MBLX_CLIMBABLE_PLAYER_DRY == (1u32 << 30u32)
+    assert MBLX_FLAGS_MASK == ((1u32 << 31u32) - 1u32)
 
     let b1: ContentPackBuilder = ContentPackBuilder.new()
     b1.set_block_tint("ma", "inferium_farmland", BLOCK_TINT_CONSTANT, 0xFF111111u32)
@@ -256,6 +260,41 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     let bad_idx: ContentPackBuilder = ContentPackBuilder.new()
     bad_idx.set_block_tint_layer("ma", "bad", 8u8, BLOCK_TINT_FOLIAGE, 0u32)
     assert bad_idx.finish_checked() is .Err(.MalformedPacket)
+}
+
+test "mext_mbap_block_anim_particle_roundtrip_merge_and_validation" {
+    assert BLOCK_ANIM_PARTICLE_MAGIC == 0x5041_424Du32
+    assert STRIDE_BLOCK_ANIM_PARTICLE == 24u32
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.set_block_anim_particle("dt", "cherry_leaves", "minecraft:cherry_leaves", 0.05f32, BLOCK_ANIM_PARTICLE_BELOW)
+    b1.set_block_anim_particle("dt", "cherry_leaves", "minecraft:cherry_leaves", 0.1f32, BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP)
+    b1.set_block_anim_particle("dt", "oak_leaves", "minecraft:tinted_leaves", 0.01f32, BLOCK_ANIM_PARTICLE_TINT_LEAF | BLOCK_ANIM_PARTICLE_BELOW)
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.block_anim_particle_count() == 2u32
+    let .Some(p0) = v1.block_anim_particle_at(r1.view_of(), 0u32) else { assert false; return }
+    let .Some(p1) = v1.block_anim_particle_at(r1.view_of(), 1u32) else { assert false; return }
+    assert p0.block_hash < p1.block_hash
+    let cherry: BlockAnimParticleDef = if p0.block_hash == id_hash("dt", "cherry_leaves") { p0 } else { p1 }
+    assert cherry.chance == 0.1f32 && cherry.flags == (BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP)
+    assert cherry.particle_hash == std.hash.xxh64("minecraft:cherry_leaves", 0u64)
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_block_anim_particle("dt", "pale_oak_leaves", "minecraft:pale_oak_leaves", 0.02f32, BLOCK_ANIM_PARTICLE_BELOW)
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.block_anim_particle_count() == 3u32
+
+    let bad_zero: ContentPackBuilder = ContentPackBuilder.new()
+    bad_zero.set_block_anim_particle("dt", "bad", "minecraft:cherry_leaves", 0.0f32, 0u32)
+    assert bad_zero.finish_checked() is .Err(.MalformedPacket)
+    let bad_hi: ContentPackBuilder = ContentPackBuilder.new()
+    bad_hi.set_block_anim_particle("dt", "bad", "minecraft:cherry_leaves", 1.5f32, 0u32)
+    assert bad_hi.finish_checked() is .Err(.MalformedPacket)
+    let bad_fl: ContentPackBuilder = ContentPackBuilder.new()
+    bad_fl.set_block_anim_particle("dt", "bad", "minecraft:cherry_leaves", 0.1f32, 1u32 << 3u32)
+    assert bad_fl.finish_checked() is .Err(.MalformedPacket)
 }
 
 test "MIT2 max_anvil_name_len and MITX_FLAG_LECTERN_BOOK round-trip and bounds" {

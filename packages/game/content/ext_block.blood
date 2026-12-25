@@ -209,6 +209,24 @@ priv fn validate_mext_block_body(raw: [u8], spans: MextSpans) -> Result<(), Cont
             i += 1u64
         }
     }
+    if spans.has_mbap {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mbap.count {
+            let at: u64 = spans.mbap.off + i * spans.mbap.stride
+            let d: BlockAnimParticleDef = BlockAnimParticleDef {
+                block_hash: wire.get_u64_le(raw, at)
+                particle_hash: wire.get_u64_le(raw, at + 8u64)
+                chance: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
+                flags: wire.get_u32_le(raw, at + 20u64)
+            }
+            if !mbap_valid(d) || (i > 0u64 && d.block_hash <= prev_h) {
+                return .Err(.MalformedPacket)
+            }
+            prev_h = d.block_hash
+            i += 1u64
+        }
+    }
     .Ok(())
 }
 
@@ -218,6 +236,14 @@ priv fn merge_mext_block_tables(raw: [u8], view: ContentPackView, mut b: Content
     while i < n {
         if ContentPackView.block_tint_at(view, raw, i) is .Some(d) {
             add_block_tint_by_hash(mut b, d.block_hash, d.tint_index, d.tint_kind, d.tint_argb)
+        }
+        i += 1u32
+    }
+    let np: u32 = ContentPackView.block_anim_particle_count(view)
+    i = 0u32
+    while i < np {
+        if ContentPackView.block_anim_particle_at(view, raw, i) is .Some(d) {
+            add_block_anim_particle_by_hash(mut b, d.block_hash, d.particle_hash, d.chance, d.flags)
         }
         i += 1u32
     }
@@ -242,5 +268,187 @@ pub fn ContentPackView.block_tint_at(v: ContentPackView, raw: [u8], idx: u32) ->
         tint_index: raw[at + 8u64]
         tint_kind: raw[at + 9u64]
         tint_argb: wire.get_u32_le(raw, at + 12u64)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `MEXT` v1 sub-table `MBAP`: declarative `MarrowBlock.animateTick` particles.
+//
+// `MBAP` v1 record (24 B, LE, sorted strictly ascending by `block_hash`):
+//   0..8   block_hash     u64  `xxh64("ns:path", 0)` (non-zero)
+//   8..16  particle_hash  u64  `xxh64("ns:path", 0)` of `ParticleType` (non-zero)
+//   16..20 chance         f32  finite spawn probability per `animateTick` (`0.0 < chance <= 1.0`)
+//   20..24 flags          u32  `BLOCK_ANIM_PARTICLE_*` bitmask
+// ---------------------------------------------------------------------------
+
+/// `BlockAnimParticleDef.flags` bit 0: tint the particle with `Level.getClientLeafTintColor(pos)`
+/// (used with `minecraft:tinted_leaves` and other `ColorParticleOption` types).
+pub const BLOCK_ANIM_PARTICLE_TINT_LEAF: u32 = 1u32 << 0u32
+/// `BlockAnimParticleDef.flags` bit 1: spawn below the block via `ParticleUtils.spawnParticleBelow`
+/// only when the block directly beneath does not have a full `UP` collision face (matches vanilla
+/// `FallingParticlesLeavesBlock`).
+pub const BLOCK_ANIM_PARTICLE_BELOW: u32 = 1u32 << 1u32
+/// `BlockAnimParticleDef.flags` bit 2: also emit vanilla `minecraft:dripping_water` beneath the
+/// block when raining at `pos.above()` (matches vanilla `LeavesBlock`).
+pub const BLOCK_ANIM_PARTICLE_RAIN_DRIP: u32 = 1u32 << 2u32
+/// Bitmask of all valid `BLOCK_ANIM_PARTICLE_*` flags.
+pub const BLOCK_ANIM_PARTICLE_FLAGS_MASK: u32 = BLOCK_ANIM_PARTICLE_TINT_LEAF | BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP
+
+/// One declarative `MarrowBlock.animateTick` ambient particle binding in `MEXT`/`MBAP` v1 (`24` bytes).
+@derive(Copy, Eq)
+pub struct BlockAnimParticleDef {
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// Target `ParticleType` `xxh64("ns:path", 0)`.
+    pub particle_hash: u64
+    /// Per-`animateTick` spawn probability (`0.0 < chance <= 1.0`).
+    pub chance: f32
+    /// `BLOCK_ANIM_PARTICLE_*` flags.
+    pub flags: u32
+}
+
+@derive(Copy)
+priv struct BlockAnimParticleEntry {
+    pub seq: u64
+    pub def: BlockAnimParticleDef
+}
+
+/// Registers a declarative client-side `animateTick` particle for block `ns:path` (zero FFM per tick).
+pub fn ContentPackBuilder.set_block_anim_particle(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    particle_id: str,
+    chance: f32,
+    flags: u32,
+) {
+    add_block_anim_particle_by_hash(mut b, id_hash(ns, path), std.hash.xxh64(particle_id, 0u64), chance, flags)
+}
+
+/// Registers a declarative client-side `animateTick` particle using precomputed `xxh64("ns:path", 0)` hashes.
+pub fn ContentPackBuilder.set_block_anim_particle_hash(
+    mut b: ContentPackBuilder,
+    block_hash: u64,
+    particle_hash: u64,
+    chance: f32,
+    flags: u32,
+) {
+    add_block_anim_particle_by_hash(mut b, block_hash, particle_hash, chance, flags)
+}
+
+priv fn add_block_anim_particle_by_hash(
+    mut b: ContentPackBuilder,
+    block_hash: u64,
+    particle_hash: u64,
+    chance: f32,
+    flags: u32,
+) {
+    let d: BlockAnimParticleDef = BlockAnimParticleDef {
+        block_hash: block_hash
+        particle_hash: particle_hash
+        chance: chance
+        flags: flags
+    }
+    b.block_anim_particles.push(BlockAnimParticleEntry { seq: b.block_anim_particles.len(), def: d })
+}
+
+priv fn mbap_valid(d: BlockAnimParticleDef) -> bool {
+    d.block_hash != 0u64
+        && d.particle_hash != 0u64
+        && mblx_f32_finite(d.chance)
+        && d.chance > 0.0f32
+        && d.chance <= 1.0f32
+        && (d.flags & (~BLOCK_ANIM_PARTICLE_FLAGS_MASK)) == 0u32
+}
+
+priv fn append_mbap_subtable(
+    mut b: ContentPackBuilder,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.block_anim_particles.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > BLOCK_ANIM_PARTICLE_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !mbap_valid(b.block_anim_particles[i].def) {
+            return .Err(.MalformedPacket)
+        }
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.block_anim_particles.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BlockAnimParticleEntry, c: BlockAnimParticleEntry| -> Ordering {
+            if a.def.block_hash < c.def.block_hash { .Less }
+            else if a.def.block_hash > c.def.block_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<BlockAnimParticleDef> = Vec.with_capacity<BlockAnimParticleDef>(n)
+    i = 0u64
+    while i < n {
+        let d: BlockAnimParticleDef = b.block_anim_particles[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].block_hash == d.block_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(BLOCK_ANIM_PARTICLE_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_BLOCK_ANIM_PARTICLE)
+    out.push_u32_le(BLOCK_ANIM_PARTICLE_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: BlockAnimParticleDef = uniq[i]
+        out.push_u64_le(d.block_hash)
+        out.push_u64_le(d.particle_hash)
+        out.push_u32_le(d.chance.to_bits())
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: BLOCK_ANIM_PARTICLE_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: BLOCK_ANIM_PARTICLE_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+/// Returns the number of declarative `animateTick` particle bindings in this view's `MEXT`/`MBAP` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_anim_particle_count(v: ContentPackView) -> u32 {
+    v.block_anim_particles.count.to_u32()
+}
+
+/// Returns the `BlockAnimParticleDef` at sorted index `idx` from this view's `MEXT`/`MBAP` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.block_anim_particle_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<BlockAnimParticleDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.block_anim_particles.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.block_anim_particles.off + i * v.block_anim_particles.stride
+    .Some(BlockAnimParticleDef {
+        block_hash: wire.get_u64_le(raw, at)
+        particle_hash: wire.get_u64_le(raw, at + 8u64)
+        chance: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
+        flags: wire.get_u32_le(raw, at + 20u64)
     })
 }

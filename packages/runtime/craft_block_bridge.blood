@@ -417,11 +417,7 @@ priv fn rtw_block_event_reply(mut b: HostBridge, flags: u32, damage: u32, shrink
         return false
     }
     let prev: marrow.BlockEventReply = b.craft_block.bev_reply
-    b.craft_block.bev_reply = marrow.BlockEventReply {
-        flags: prev.flags | flags,
-        damage: if damage > prev.damage { damage } else { prev.damage },
-        shrink: if shrink > prev.shrink { shrink } else { prev.shrink },
-    }
+    b.craft_block.bev_reply = marrow.merge_block_event_reply(prev, flags, damage, shrink)
     b.craft_block.bev_replied = true
     true
 }

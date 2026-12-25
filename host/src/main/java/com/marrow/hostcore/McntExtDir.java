@@ -127,6 +127,17 @@ public final class McntExtDir {
     public static final int BLOCK_TINT_MAX = 5;
     public static final int BLOCK_TINT_MAX_INDEX = 7;
 
+    /** Little-endian {@code "MBAP"} magic word ({@code 0x5041424D}) for declarative {@code animateTick} particles. */
+    public static final int MBAP_MAGIC = 0x5041_424D;
+    public static final int MBAP_VERSION = 1;
+    public static final int STRIDE_BLOCK_ANIM_PARTICLE = 24;
+    public static final int BLOCK_ANIM_PARTICLE_MAX_COUNT = 8192;
+    public static final int BLOCK_ANIM_PARTICLE_TINT_LEAF = 1 << 0;
+    public static final int BLOCK_ANIM_PARTICLE_BELOW = 1 << 1;
+    public static final int BLOCK_ANIM_PARTICLE_RAIN_DRIP = 1 << 2;
+    public static final int BLOCK_ANIM_PARTICLE_FLAGS_MASK =
+        BLOCK_ANIM_PARTICLE_TINT_LEAF | BLOCK_ANIM_PARTICLE_BELOW | BLOCK_ANIM_PARTICLE_RAIN_DRIP;
+
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
 
@@ -214,6 +225,9 @@ public final class McntExtDir {
     /** Decoded 16-byte {@code MBTN} declarative static {@code BlockTintSource} binding. */
     public record BlockTintDef(long blockHash, int tintIndex, int tintKind, int tintArgb) {}
 
+    /** Decoded 24-byte {@code MBAP} declarative {@code MarrowBlock.animateTick} particle binding. */
+    public record BlockAnimParticleDef(long blockHash, long particleHash, float chance, int flags) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -224,12 +238,14 @@ public final class McntExtDir {
         ItemAttrModDef[] itemAttrMods,
         SkullDef[] skulls,
         SmithingTemplateDef[] smithingTemplates,
-        BlockTintDef[] blockTints
+        BlockTintDef[] blockTints,
+        BlockAnimParticleDef[] blockAnimParticles
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
             new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
-            new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0]);
+            new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0],
+            new BlockAnimParticleDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -375,13 +391,43 @@ public final class McntExtDir {
             : new SmithingTemplateDef[0];
         DirEntry mbtn = entries.get(Integer.valueOf(MBTN_MAGIC));
         BlockTintDef[] blockTints = mbtn != null ? parseBlockTints(mcnt, mbtn) : new BlockTintDef[0];
+        DirEntry mbap = entries.get(Integer.valueOf(MBAP_MAGIC));
+        BlockAnimParticleDef[] blockAnimParticles = mbap != null ? parseBlockAnimParticles(mcnt, mbap) : new BlockAnimParticleDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
-            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints);
+            projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles);
     }
 
     private static boolean isKnownTag(int tag) {
         return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
-            || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC || tag == MBTN_MAGIC;
+            || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC
+            || tag == MBTN_MAGIC || tag == MBAP_MAGIC;
+    }
+
+    private static BlockAnimParticleDef[] parseBlockAnimParticles(byte[] mcnt, DirEntry e) {
+        if (e.version() != MBAP_VERSION) {
+            throw new IllegalArgumentException("unsupported MBAP version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MBAP_MAGIC, STRIDE_BLOCK_ANIM_PARTICLE, MBAP_VERSION, BLOCK_ANIM_PARTICLE_MAX_COUNT, "MBAP");
+        BlockAnimParticleDef[] out = new BlockAnimParticleDef[cnt];
+        long prevHash = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_BLOCK_ANIM_PARTICLE;
+            long bh = le64(mcnt, at);
+            long ph = le64(mcnt, at + 8);
+            float chance = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
+            int flags = Xxh64.le32(mcnt, at + 20);
+            if (bh == 0L || ph == 0L || !Float.isFinite(chance) || chance <= 0.0f || chance > 1.0f
+                || (flags & ~BLOCK_ANIM_PARTICLE_FLAGS_MASK) != 0) {
+                throw new IllegalArgumentException("MBAP invalid record at " + i);
+            }
+            if (i > 0 && Long.compareUnsigned(bh, prevHash) <= 0) {
+                throw new IllegalArgumentException("MBAP block_hash unsorted or duplicate at " + i);
+            }
+            out[i] = new BlockAnimParticleDef(bh, ph, chance, flags);
+            prevHash = bh;
+        }
+        return out;
     }
 
     private static BlockTintDef[] parseBlockTints(byte[] mcnt, DirEntry e) {

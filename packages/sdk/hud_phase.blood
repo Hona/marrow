@@ -642,6 +642,8 @@ pub const SOUND_SOURCE_VOICE: u8 = 9u8
 pub const SOUND_SOURCE_UI: u8 = 10u8
 /// Total number of `SOUND_SOURCE_*` ordinals (`0..=10`).
 pub const SOUND_SOURCE_COUNT: u8 = 11u8
+/// `WorldWrite.play_sound` flag routing a sound through `SoundSource.RECORDS` (ordinal `2`) via `wire.SOUND_HAS_SOURCE`.
+pub const SOUND_SRC_RECORDS: u16 = wire.SOUND_SRC_RECORDS
 /// Fixed wire byte length of an `OP_UI_PLAY_CLIENT_SOUND` request (`sound_hash: u64`, `pos: Vec3d`, `volume: f32`, `pitch: f32`, `source: u8`, `relative: u8`, `pad: u16`).
 pub const UI_PLAY_CLIENT_SOUND_REQ_WIRE_BYTES: u64 = 44u64
 

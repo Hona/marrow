@@ -209,7 +209,7 @@ public final class Mc264PillarHPr2Test {
     }
 
     private static void testRegistryIdsIncludesAttribute() {
-        check(Mc264RegistryIds.STATIC_REGISTRY_COUNT == 9, "STATIC_REGISTRY_COUNT == 9");
+        check(Mc264RegistryIds.STATIC_REGISTRY_COUNT == 10, "STATIC_REGISTRY_COUNT == 10");
         byte[] mrg = Mc264RegistryIds.buildStaticMrg1(new HostDiagRing());
         check(mrg != null && mrg.length > 0, "buildStaticMrg1 non-empty");
         long attrRegHash = Xxh64.hash(RegistryIdsCodec.REG_ATTRIBUTE);

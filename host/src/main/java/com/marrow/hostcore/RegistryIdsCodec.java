@@ -63,6 +63,8 @@ public final class RegistryIdsCodec {
     public static final String REG_ATTRIBUTE = "minecraft:attribute";
     /** Canonical registry ID for {@code BuiltInRegistries.PARTICLE_TYPE}. */
     public static final String REG_PARTICLE_TYPE = "minecraft:particle_type";
+    /** Canonical registry ID for {@code BuiltInRegistries.SOUND_EVENT}. */
+    public static final String REG_SOUND_EVENT = "minecraft:sound_event";
     /** Canonical identifier for the dynamic world enchantment registry. */
     public static final String REG_ENCHANTMENT = "minecraft:enchantment";
     /** Canonical identifier for the dynamic world biome registry. */
