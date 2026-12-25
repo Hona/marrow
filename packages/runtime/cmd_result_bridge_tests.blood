@@ -1,0 +1,98 @@
+namespace runtime
+
+priv fn crb_take(bh: u64, slot: u32, id: u64, in_addr: u64, out_addr: u64) -> marrow.CmdResult needs { sys.SysC, RtC } {
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, id)
+    sys.SysC.msys_mem_write(in_addr, req)
+    assert svc_dispatch_with_handles(abi_vtable.SVC_ADMIN, abi_vtable.SVC_BIT_ADMIN, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 12u32, 0u64, bh) == 12i32
+    let out: [u8; 12] = [0u8; 12]
+    sys.SysC.msys_mem_copy(out_addr, mut out)
+    marrow.decode_cmd_result(out) ?? marrow.cmd_result_status(255u8)
+}
+
+test "exec_cmd_req and exec_cmd_take dispatch per mod slot, check buffers first, and are forgotten on unload" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        assert in_addr != 0u64 && out_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(in_addr)
+            sys.SysC.msys_mem_free(out_addr)
+        }
+        let b: HostBridge = HostBridge.new()
+        b.is_headless_sim = true
+        while b.mod_ids.len() < 16u64 {
+            b.mod_ids.push("")
+        }
+        b.mod_ids[3u64] = "counter"
+        b.mod_ids[4u64] = "other"
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b)
+        defer {
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+        let adm: u32 = abi_vtable.SVC_ADMIN
+        let cap: u64 = abi_vtable.SVC_BIT_ADMIN
+        let on: u32 = BMOD_SLOT_FLAG_ACTIVE
+        let text: [u8] = "/function demo:count"
+        let req: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut req, 0u64, text.len().to_u32())
+        let _n: u64 = rt_copy_bytes_into(text, mut req[4u64..(4u64 + text.len())])
+        let n: u32 = 4u32 + text.len().to_u32()
+        sys.SysC.msys_mem_write(in_addr, req)
+
+        // Refused calls do not queue the command.
+        assert svc_dispatch_with_handles(adm, 0u64, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 7u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, 0u64, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_REQ, in_addr, n, out_addr, 8u32, 0u64, bh) == 8i32
+        let idb: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(out_addr, mut idb)
+        let id: u64 = wire.get_u64_le(idb, 0u64)
+        assert id != 0u64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].sim.commands.len() == 1u64
+            assert sl[0u64].sim.cmd_results.requests.len() == 1u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Pending for its own mod, missing for another one.
+        assert crb_take(bh, 3u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_PENDING
+        assert crb_take(bh, 4u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_MISSING
+
+        // A take without room for the answer does not lose it.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].sim.cmd_results.requests[0u64].result = marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 7i32, successes: 1u32 }
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        sys.SysC.msys_mem_write(in_addr, idb)
+        assert svc_dispatch_with_handles(adm, cap, on, 0u64, 3u32, marrow.OP_ADMIN_EXEC_CMD_TAKE, in_addr, 8u32, out_addr, 11u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert crb_take(bh, 3u32, id, in_addr, out_addr) == marrow.CmdResult { status: marrow.CMD_RESULT_OK, value: 7i32, successes: 1u32 }
+        assert crb_take(bh, 3u32, id, in_addr, out_addr).status == marrow.CMD_RESULT_MISSING
+
+        // Unloading a mod forgets its requests only.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            let a: u64 = rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed")
+            let c: u64 = rtw_exec_cmd_req_for(mut sl[0u64], 4u32, "/seed")
+            assert a > id && c > a
+            rt_container_unload_slot(mut sl[0u64], 3u32)
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, a).status == marrow.CMD_RESULT_MISSING
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_PENDING
+            rt_container_unload_all(mut sl[0u64], true)
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 4u32, c).status == marrow.CMD_RESULT_MISSING
+
+            // A live bridge without a host refuses instead of pretending that the command runs.
+            sl[0u64].is_headless_sim = false
+            sl[0u64].world_borrowed = true
+            assert rtw_exec_cmd_req_for(mut sl[0u64], 3u32, "/seed") == 0u64
+            assert rtw_exec_cmd_take_for(mut sl[0u64], 3u32, 1u64).status == marrow.CMD_RESULT_MISSING
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+    }
+}

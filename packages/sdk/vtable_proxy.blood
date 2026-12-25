@@ -3631,6 +3631,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.commands.push(text.clone())
         })
     }
+    fn exec_cmd_req(text: str) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            let owner: u64 = spc_active_owner(st)
+            sim_exec_cmd_req_locked(mut st, owner, text)
+        })
+    }
+    fn exec_cmd_take(id: u64) -> CmdResult {
+        std.sync.Shared.with_mutex<SimState, CmdResult>(s, |mut st: SimState| -> CmdResult {
+            let owner: u64 = spc_active_owner(st)
+            sim_exec_cmd_take_locked(mut st, owner, id)
+        })
+    }
     fn set_weather(dim: i32, rain: f32, thunder: f32) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             let r: f32 = if std.f32.is_finite(rain) { std.num.clamp(rain, 0.0f32, 1.0f32) } else { 0.0f32 }

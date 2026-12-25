@@ -1,0 +1,124 @@
+namespace runtime
+
+// Live + simulated runtime bridge and vtable dispatcher for `Admin.exec_cmd_req` and
+// `Admin.exec_cmd_take`. The host keeps the requests (`CommandResults.java`): this side reserves an
+// ID there, then queues the command on the ordinary server command ring, so that it keeps its FIFO
+// order with `Admin.exec_cmd`.
+
+// Reserved CFG_HOST_SYNC_CALL range 800..899 (canonical table in HostCallCodec.java).
+
+/// Synchronous host upcall opcode: reserve a tracked command request.
+pub const SYNC_OP_EXEC_CMD_RESERVE: u32 = 800u32
+/// Synchronous host upcall opcode: give back a request whose command could not be queued.
+pub const SYNC_OP_EXEC_CMD_RELEASE: u32 = 801u32
+/// Synchronous host upcall opcode: take the result of a tracked command.
+pub const SYNC_OP_EXEC_CMD_TAKE: u32 = 802u32
+
+/// `wire.CMD_EXEC` flag: an `id:u64` request ID precedes the command text.
+pub const CMD_EXEC_FLAG_TRACKED: u16 = 1u16
+
+/// Runtime implementation of `Admin.exec_cmd_req` for `mod_slot`.
+pub fn rtw_exec_cmd_req_for(mut b: HostBridge, mod_slot: u32, text: str) -> u64 needs { sys.SysC } {
+    if !marrow.cmd_req_text_is_valid(text) {
+        return 0u64
+    }
+    let owner: u64 = rt_container_owner_for_slot(b, mod_slot)
+    if !rt_bridge_uses_live_world(b) {
+        let sid: u64 = marrow.sim_exec_cmd_req_locked(mut b.sim, owner, text)
+        if sid != 0u64 {
+            rtc_mark_slot_seen(mut b, mod_slot, owner)
+        }
+        return sid
+    }
+    if !rt_host_sync_mut_allowed(b) {
+        return 0u64
+    }
+    // An unload that still waits would otherwise forget this new request of a reloaded mod.
+    let _fl: u64 = rt_flush_pending_container_unloads(mut b)
+    let req: [u8; 16] = [0u8; 16]
+    let resp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, owner)
+    if rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_RESERVE, req[0u64..8u64], mut resp) != 8i32 {
+        return 0u64
+    }
+    let id: u64 = wire.get_u64_le(resp, 0u64)
+    if id == 0u64 {
+        return 0u64
+    }
+    let raw: [u8] = text
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + raw.len())
+    w.push_u64_le(id)
+    w.push_bytes(raw)
+    let payload: Vec<u8> = w.into_vec()
+    if !rt_bridge_cmd_push(b, wire.CMD_EXEC, CMD_EXEC_FLAG_TRACKED, payload.view_of()) {
+        wire.put_u64_le(mut req, 8u64, id)
+        let _rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_RELEASE, req, mut resp)
+        return 0u64
+    }
+    rtc_mark_slot_seen(mut b, mod_slot, owner)
+    id
+}
+
+/// Runtime implementation of `Admin.exec_cmd_take` for `mod_slot`.
+pub fn rtw_exec_cmd_take_for(mut b: HostBridge, mod_slot: u32, id: u64) -> marrow.CmdResult needs { sys.SysC } {
+    let missing: marrow.CmdResult = marrow.cmd_result_status(marrow.CMD_RESULT_MISSING)
+    if id == 0u64 {
+        return missing
+    }
+    let owner: u64 = rt_container_owner_for_slot(b, mod_slot)
+    if !rt_bridge_uses_live_world(b) {
+        return marrow.sim_exec_cmd_take_locked(mut b.sim, owner, id)
+    }
+    if !rt_host_sync_mut_allowed(b) {
+        return missing
+    }
+    let req: [u8; 16] = [0u8; 16]
+    let resp: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, owner)
+    wire.put_u64_le(mut req, 8u64, id)
+    if rt_host_sync_call_mut(b, SYNC_OP_EXEC_CMD_TAKE, req, mut resp) != marrow.CMD_RESULT_WIRE_BYTES.to_i32() {
+        return missing
+    }
+    marrow.decode_cmd_result(resp) ?? missing
+}
+
+/// Vtable dispatcher for `OP_ADMIN_EXEC_CMD_REQ` and `OP_ADMIN_EXEC_CMD_TAKE`.
+priv fn svc_dispatch_admin_cmd_result(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let is_req: bool = op == marrow.OP_ADMIN_EXEC_CMD_REQ
+    let need: u32 = if is_req { 8u32 } else { marrow.CMD_RESULT_WIRE_BYTES.to_u32() }
+    // Checked before running or taking anything, so that no command or answer gets lost.
+    if out_cap > 0u32 && out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < need {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if is_req {
+        let .Some(text) = svc_decode_str_only(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let id: u64 = rtw_exec_cmd_req_for(mut b_sl[0u64], mod_slot, text)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u64(out_ptr, out_cap, id)
+    }
+    if in_bytes.len() != 8u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let r: marrow.CmdResult = rtw_exec_cmd_take_for(mut b_sl[0u64], mod_slot, wire.get_u64_le(in_bytes, 0u64))
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let resp: [u8; 12] = [0u8; 12]
+    let _enc: bool = marrow.encode_cmd_result(mut resp, r)
+    svc_reply_bytes(out_ptr, out_cap, resp)
+}

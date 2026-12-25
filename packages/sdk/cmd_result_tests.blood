@@ -1,0 +1,76 @@
+namespace marrow
+
+test "exec_cmd_req stays pending until answered and is taken once" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        let a: u64 = Admin.exec_cmd_req("/scoreboard players get Steve gold")
+        let b: u64 = Admin.exec_cmd_req("/function demo:count")
+        assert a != 0u64 && b > a
+        assert Admin.exec_cmd_take(a) == cmd_result_status(CMD_RESULT_PENDING)
+        assert sim_cmd_next_pending(s) == .Some((a, "/scoreboard players get Steve gold"))
+
+        assert !sim_cmd_complete(s, a, cmd_result_status(CMD_RESULT_PENDING))
+        assert !sim_cmd_complete(s, 999u64, cmd_result_status(CMD_RESULT_FAILED))
+        assert sim_cmd_complete(s, a, CmdResult { status: CMD_RESULT_OK, value: 12i32, successes: 1u32 })
+        assert !sim_cmd_complete(s, a, cmd_result_status(CMD_RESULT_FAILED))
+        assert Admin.exec_cmd_take(a) == CmdResult { status: CMD_RESULT_OK, value: 12i32, successes: 1u32 }
+        assert Admin.exec_cmd_take(a) == cmd_result_status(CMD_RESULT_MISSING)
+        assert Admin.exec_cmd_take(0u64) == cmd_result_status(CMD_RESULT_MISSING)
+
+        // Both commands are also listed with those of plain exec_cmd, in order.
+        Admin.exec_cmd("/say hi")
+        let n: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.commands.len() })
+        assert n == 3u64
+
+        // A closed world forgets requests, without reusing their IDs.
+        sim_cmd_results_reset(s)
+        assert Admin.exec_cmd_take(b) == cmd_result_status(CMD_RESULT_MISSING)
+        assert Admin.exec_cmd_req("/seed") > b
+    }
+}
+
+test "exec_cmd_req rejects invalid text, is bounded, and is isolated per mod" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        assert Admin.exec_cmd_req("") == 0u64
+        assert Admin.exec_cmd_req("/") == 0u64
+        assert Admin.exec_cmd_req("chat line") == 0u64
+        assert Admin.exec_cmd_req("/say a\nb") == 0u64
+        assert Admin.exec_cmd_req("/say \u{85}") == 0u64
+
+        let first: u64 = Admin.exec_cmd_req("/seed")
+        let i: u32 = 1u32
+        while i < CMD_RESULT_MAX_PER_MOD {
+            assert Admin.exec_cmd_req("/seed") != 0u64
+            i += 1u32
+        }
+        assert Admin.exec_cmd_req("/seed") == 0u64
+        // An answer that nobody took still counts.
+        assert sim_cmd_complete(s, first, cmd_result_status(CMD_RESULT_NONE))
+        assert Admin.exec_cmd_req("/seed") == 0u64
+
+        // Another mod has its own room and cannot take the answers of the first.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () { st.active_mod_slot = st.active_mod_slot + 1u16 })
+        assert Admin.exec_cmd_take(first) == cmd_result_status(CMD_RESULT_MISSING)
+        let other: u64 = Admin.exec_cmd_req("/seed")
+        assert other != 0u64
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () { st.active_mod_slot = st.active_mod_slot - 1u16 })
+        assert Admin.exec_cmd_take(other) == cmd_result_status(CMD_RESULT_MISSING)
+
+        assert Admin.exec_cmd_take(first) == cmd_result_status(CMD_RESULT_NONE)
+        assert Admin.exec_cmd_req("/seed") != 0u64
+    }
+}
+
+test "cmd_result codec round trips and rejects unknown status" {
+    let buf: [u8; 12] = [0u8; 12]
+    let r: CmdResult = CmdResult { status: CMD_RESULT_OK, value: -7i32, successes: 3u32 }
+    assert encode_cmd_result(mut buf, r)
+    assert decode_cmd_result(buf) == .Some(r)
+    assert !encode_cmd_result(mut buf[0u64..11u64], r)
+    assert decode_cmd_result(buf[0u64..11u64]).is_none()
+    buf[0u64] = CMD_RESULT_VETOED + 1u8
+    assert decode_cmd_result(buf).is_none()
+}

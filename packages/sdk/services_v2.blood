@@ -1139,6 +1139,8 @@ pub shareable service Admin {
     /// `@a`, a player name, `execute positioned x y z ...`, or `execute as <player> at @s run ...`).
     /// On a remote client with no local `MinecraftServer`, `/...` is sent over the client
     /// connection as the local player.
+    ///
+    /// Use `exec_cmd_req` to learn the result of a command.
     fn exec_cmd(text: str)
     /// Sets rain and thunder intensities (each clamped to `[0.0, 1.0]`) for dimension `dim`.
     fn set_weather(dim: i32, rain: f32, thunder: f32)
@@ -1146,6 +1148,22 @@ pub shareable service Admin {
     fn set_time(dim: i32, ticks: i64)
     /// Broadcasts a plain message string to all connected players.
     fn broadcast(msg: str)
+    /// Submits a slash command like `exec_cmd` and returns a non-zero request ID for `exec_cmd_take`.
+    ///
+    /// The command keeps its order with those of `exec_cmd` and has the same sender and input rules, but has to
+    /// start with `/`. It runs later on the server thread, so take the result on a later tick. A failure is
+    /// not logged as `CMD_EXEC_FAIL`, and `/time set` and `/difficulty` fail when there is nothing to change, as in vanilla.
+    ///
+    /// Returns `0`, without running the command, for invalid text, when the mod already has
+    /// `CMD_RESULT_MAX_PER_MOD` (`256`) unfinished or untaken requests, when the command queue is full, and on
+    /// a remote client, because a server does not send command results to clients.
+    fn exec_cmd_req(text: str) -> u64
+    /// Returns the result of `exec_cmd_req` request `id` without waiting.
+    ///
+    /// `CMD_RESULT_PENDING` means that it is not known yet: it is ready from the server tick after the one that ran the
+    /// command. Any other status ends the request, and the next call returns `CMD_RESULT_MISSING`. Only the
+    /// mod that made the request can take it. Requests are forgotten when the world closes or the mod is unloaded.
+    fn exec_cmd_take(id: u64) -> CmdResult
 }
 
 /// Service `5` (`abi_vtable.SVC_UI`): unified capability-safe 2D UI service containing

@@ -58,7 +58,8 @@ priv fn rtc_mark_slot_seen(mut b: HostBridge, mod_slot: u32, owner_key: u64) {
 }
 
 /// Stages host-side suspension of all published container slots owned by `slot`,
-/// retaining any undrained hopper/dropper deltas for reload.
+/// retaining any undrained hopper/dropper deltas for reload. Also forgets the owner's
+/// `Admin.exec_cmd_req` requests, which use the same owner key.
 @budget(max_heap_allocs: 0)
 pub fn rt_container_unload_slot(mut b: HostBridge, slot: u32) {
     if slot >= MAX_MOD_SLOTS {
@@ -76,6 +77,7 @@ pub fn rt_container_unload_slot(mut b: HostBridge, slot: u32) {
     }
     if !rt_bridge_uses_live_world(b) {
         let _rm: u32 = marrow.sim_container_unload_owner_locked(mut b.sim, owner)
+        marrow.sim_cmd_results_clear_owner_locked(mut b.sim, owner)
         b.container_slot_owners[slot.to_u64()] = 0u64
         return
     }
@@ -113,6 +115,7 @@ pub fn rt_container_unload_all(mut b: HostBridge, emit_host_unload: bool) {
     b.container_unscoped_seen = false
     if !rt_bridge_uses_live_world(b) {
         let _rm: u32 = marrow.sim_container_unload_all_locked(mut b.sim)
+        b.sim.cmd_results.requests.clear()
         b.pending_container_unload_all = false
         return
     }

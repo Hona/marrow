@@ -1531,6 +1531,10 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_STAGED_SET_LOOT_TABLE
         || op == SYNC_OP_SET_SPAWNER_ENTITY
         || op == SYNC_OP_SET_BIOME
+        // 800..899: CommandResults (3 mutating; take frees the request)
+        || op == SYNC_OP_EXEC_CMD_RESERVE
+        || op == SYNC_OP_EXEC_CMD_RELEASE
+        || op == SYNC_OP_EXEC_CMD_TAKE
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.

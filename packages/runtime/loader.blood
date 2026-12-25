@@ -9313,6 +9313,8 @@ priv fn svc_op_uses_active_mod(svc_id: u32, op: u32) -> bool {
         op == marrow.OP_ADMIN_EXEC_CMD
             || op == marrow.OP_ADMIN_SET_WEATHER
             || op == marrow.OP_ADMIN_SET_TIME
+            || op == marrow.OP_ADMIN_EXEC_CMD_REQ
+            || op == marrow.OP_ADMIN_EXEC_CMD_TAKE
     } else if svc_id == abi_vtable.SVC_SAVE {
         op == marrow.OP_SAVE_SAVE_BLOB
             || op == marrow.OP_SAVE_LOAD_BLOB
@@ -9361,7 +9363,11 @@ priv fn svc_dispatch_decoded(
             svc_dispatch_net(bh, op, in_bytes, out_ptr, out_cap)
         }
     } else if svc_id == abi_vtable.SVC_ADMIN {
-        svc_dispatch_admin(bh, op, in_bytes)
+        if op == marrow.OP_ADMIN_EXEC_CMD_REQ || op == marrow.OP_ADMIN_EXEC_CMD_TAKE {
+            svc_dispatch_admin_cmd_result(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+        } else {
+            svc_dispatch_admin(bh, op, in_bytes)
+        }
     } else if svc_id == abi_vtable.SVC_UI {
         if op == marrow.OP_UI_GUI_SCREEN_OPEN
             || op == marrow.OP_UI_GUI_SCREEN_ID
