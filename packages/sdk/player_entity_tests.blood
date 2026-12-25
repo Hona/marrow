@@ -1,7 +1,7 @@
 namespace marrow
 
 // Tests for `player_entity`, `entity_network_id`, `entity_player_id`, `ENTITY_FLAG_PLAYER`, and
-// `SimHost` parity (#451, #847).
+// `SimHost` parity (#451, #847, #865).
 
 @budget(max_heap_allocs: 0)
 priv fn pe451_round_trip_zero_alloc() -> bool {
@@ -443,4 +443,224 @@ test "issue_847_entity_player_id_sim_host_and_bmod_parity" {
     })
     // 7 gen-1 calls hit entity_get; only the 2 misses (8 and 999) fall back to player_pose.
     assert counts.0 == 7u32 && counts.1 == 2u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pe865_teleport_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    player_id: u32,
+    dim: i32,
+    pos: Vec3d,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    provide { SimHost(s) } {
+        WorldWrite.player_teleport(player_id, dim, pos, yaw, pitch)
+    }
+}
+
+priv fn pe865_vec_eq(a: Vec3d, b: Vec3d) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn pe865_box_around(p: Vec3d, r: f64) -> (Vec3d, Vec3d) {
+    (
+        Vec3d { x: p.x - r, y: p.y - r, z: p.z - r },
+        Vec3d { x: p.x + r, y: p.y + r, z: p.z + r },
+    )
+}
+
+test "issue_865_sim_host_player_teleport_moves_backing_entity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let start: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let p2_start: Vec3d = Vec3d { x: 0.5f64, y: 64.0f64, z: 0.0f64 }
+    let p1_back: ai.EntityId = sim_add_player(s, 1u32, 0i32, start)
+    // Slot 1 is a zombie whose dense slot index collides with player_id 1.
+    let zombie: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, start, 0.3f32, 1.95f32, 20.0f32)
+    assert ai.EntityId.index(zombie) == 1u32
+    let p2_back: ai.EntityId = sim_add_player(s, 2u32, 0i32, p2_start)
+    let p1_live: ai.EntityId = player_entity(1u32)
+    let hw: f64 = 0.3f32.to_f64()
+    let ht: f64 = 1.8f32.to_f64()
+
+    // Clear dirty bits so we can verify player_teleport marks DIRTY_POS on the backing entity.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if ai.EntityWorld.index_of(st.entities, p1_back) is .Some(idx) {
+            st.entities.dirty[idx.to_u64()] = 0u8
+        }
+    })
+
+    // 1. Same-dimension teleport updates player_pose, entity_get (both handles), AABB, and query box
+    //    with zero heap allocations, without moving the colliding zombie or neighbor player.
+    let dst1: Vec3d = Vec3d { x: 100.25f64, y: 72.5f64, z: -48.75f64 }
+    assert pe865_teleport_zero_alloc(s, 1u32, 0i32, dst1, 90.0f32, -15.5f32)
+
+    let dirty_after: u8 = std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+        match ai.EntityWorld.index_of(st.entities, p1_back) {
+            .Some(idx) => st.entities.dirty[idx.to_u64()],
+            .None => 0u8,
+        }
+    })
+    assert (dirty_after & ai.DIRTY_POS) != 0u8
+
+    provide { SimHost(s) } {
+        let .Some((pp, pyaw, ppitch)) = WorldRead.player_pose(1u32) else { assert false; return }
+        assert pe865_vec_eq(pp, dst1) && pyaw == 90.0f32 && ppitch == -15.5f32
+        assert pe865_vec_eq(WorldRead.player_pos(1u32), dst1)
+        assert WorldRead.player_dim(1u32) == 0i32
+
+        let .Some(el) = WorldRead.entity_get(p1_live) else { assert false; return }
+        let .Some(eb) = WorldRead.entity_get(p1_back) else { assert false; return }
+        assert el.dim == 0i32 && pe865_vec_eq(el.pos, dst1) && el.yaw == 90.0f32 && el.pitch == -15.5f32
+        assert eb.dim == 0i32 && pe865_vec_eq(eb.pos, dst1) && eb.yaw == 90.0f32 && eb.pitch == -15.5f32
+        assert el.bb_min.x == dst1.x - hw && el.bb_min.y == dst1.y && el.bb_min.z == dst1.z - hw
+        assert el.bb_max.x == dst1.x + hw && el.bb_max.y == dst1.y + ht && el.bb_max.z == dst1.z + hw
+        let .Some(ep) = entity_pos(p1_live) else { assert false; return }
+        assert pe865_vec_eq(ep, dst1)
+        assert entity_look(p1_live) == .Some((90.0f32, -15.5f32))
+        assert entity_look(p1_back) == .Some((90.0f32, -15.5f32))
+
+        let hits: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        let (old_min, old_max): (Vec3d, Vec3d) = pe865_box_around(start, 2.0f64)
+        let old_n: u32 = WorldRead.entity_query_box(0i32, old_min, old_max, mut hits)
+        assert old_n == 2u32
+        assert hits[0u64] != p1_live && hits[1u64] != p1_live
+        assert hits[0u64] != p1_back && hits[1u64] != p1_back
+
+        let (d1_min, d1_max): (Vec3d, Vec3d) = pe865_box_around(dst1, 2.0f64)
+        let d1_n: u32 = WorldRead.entity_query_box(0i32, d1_min, d1_max, mut hits)
+        assert d1_n == 1u32 && hits[0u64] == p1_live
+
+        let .Some(zi) = WorldRead.entity_get(zombie) else { assert false; return }
+        let .Some(p2i) = WorldRead.entity_get(p2_back) else { assert false; return }
+        assert zi.dim == 0i32 && pe865_vec_eq(zi.pos, start) && zi.yaw == 0.0f32 && zi.pitch == 0.0f32
+        assert p2i.dim == 0i32 && pe865_vec_eq(p2i.pos, p2_start) && p2i.yaw == 0.0f32 && p2i.pitch == 0.0f32
+
+        // 2. Prior entity_set_pose must not shadow yaw/pitch after a subsequent player_teleport.
+        assert WorldWrite.entity_set_pose(p1_live, 12.0f64, 65.0f64, 3.0f64, 45.0f32, 30.0f32)
+        assert entity_look(p1_live) == .Some((45.0f32, 30.0f32))
+    }
+
+    // 3. Cross-dimension teleport (Overworld -> Nether) also resets fall distance, zeroes backing
+    //    entity velocity, and dismounts a riding player (matching Mc264Adapter CMD_TELEPORT).
+    let boat: ai.EntityId = sim_add_entity(s, "minecraft:oak_boat", 0i32, dst1, 0.6875f32, 0.5625f32, 1.0f32)
+    sim_set_player_fall_distance(s, 1u32, 12.5f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert ai.EntityWorld.set_vel(mut st.entities, p1_back, 1.25f32, -0.75f32, 0.5f32)
+    })
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_mount(p1_back, boat, 0u32)
+    }
+
+    let dst2: Vec3d = Vec3d { x: -16.5f64, y: 40.0f64, z: 8.25f64 }
+    assert pe865_teleport_zero_alloc(s, 1u32, -1i32, dst2, -135.0f32, 22.5f32)
+
+    provide { SimHost(s) } {
+        assert WorldRead.player_dim(1u32) == -1i32
+        let .Some((pp, pyaw, ppitch)) = WorldRead.player_pose(1u32) else { assert false; return }
+        assert pe865_vec_eq(pp, dst2) && pyaw == -135.0f32 && ppitch == 22.5f32
+
+        let .Some(el) = WorldRead.entity_get(p1_live) else { assert false; return }
+        assert el.dim == -1i32 && pe865_vec_eq(el.pos, dst2)
+        assert el.yaw == -135.0f32 && el.pitch == 22.5f32
+        assert el.vel.x == 0.0f64 && el.vel.y == 0.0f64 && el.vel.z == 0.0f64
+        assert entity_look(p1_live) == .Some((-135.0f32, 22.5f32))
+        assert WorldRead.player_fall_distance(1u32) == 0.0f32
+
+        let pax: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        assert WorldRead.entity_passengers(boat, mut pax) == 0u32
+
+        let hits: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        let (mid_min, mid_max): (Vec3d, Vec3d) = pe865_box_around(Vec3d { x: 12.0f64, y: 65.0f64, z: 3.0f64 }, 2.0f64)
+        assert WorldRead.entity_query_box(0i32, mid_min, mid_max, mut hits) == 0u32
+        let (d2_min, d2_max): (Vec3d, Vec3d) = pe865_box_around(dst2, 2.0f64)
+        // Same coordinates in the old dimension must not match.
+        assert WorldRead.entity_query_box(0i32, d2_min, d2_max, mut hits) == 0u32
+        assert WorldRead.entity_query_box(-1i32, d2_min, d2_max, mut hits) == 1u32
+        assert hits[0u64] == p1_live
+
+        // Dismount also clears a ride link registered with the live-shaped player_entity handle.
+        assert WorldWrite.entity_mount(p1_live, boat, 0u32)
+        let dst3: Vec3d = Vec3d { x: 64.0f64, y: 50.0f64, z: 64.0f64 }
+        assert WorldWrite.player_teleport(1u32, 1i32, dst3, 180.0f32, 0.0f32)
+        assert WorldRead.entity_passengers(boat, mut pax) == 0u32
+        assert WorldRead.entity_query_box(-1i32, d2_min, d2_max, mut hits) == 0u32
+        let (d3_min, d3_max): (Vec3d, Vec3d) = pe865_box_around(dst3, 2.0f64)
+        assert WorldRead.entity_query_box(1i32, d3_min, d3_max, mut hits) == 1u32
+        assert hits[0u64] == p1_live
+
+        // 4. Non-finite inputs and unknown players return false without mutating state.
+        sim_set_player_fall_distance(s, 1u32, 5.0f32)
+        assert WorldWrite.entity_mount(p1_back, boat, 0u32)
+        let nan64: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+        let pinf64: f64 = std.f64.from_bits(0x7FF0_0000_0000_0000u64)
+        let ninf64: f64 = std.f64.from_bits(0xFFF0_0000_0000_0000u64)
+        let nan32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+        let inf32: f32 = std.f32.from_bits(0x7F80_0000u32)
+        assert !WorldWrite.player_teleport(1u32, 0i32, Vec3d { x: nan64, y: 64.0f64, z: 0.0f64 }, 0.0f32, 0.0f32)
+        assert !WorldWrite.player_teleport(1u32, 0i32, Vec3d { x: 0.0f64, y: pinf64, z: 0.0f64 }, 0.0f32, 0.0f32)
+        assert !WorldWrite.player_teleport(1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: ninf64 }, 0.0f32, 0.0f32)
+        assert !WorldWrite.player_teleport(1u32, 0i32, start, nan32, 0.0f32)
+        assert !WorldWrite.player_teleport(1u32, 0i32, start, 0.0f32, inf32)
+        assert !WorldWrite.player_teleport(999u32, 0i32, start, 0.0f32, 0.0f32)
+        let .Some(keep) = WorldRead.entity_get(p1_live) else { assert false; return }
+        assert keep.dim == 1i32 && pe865_vec_eq(keep.pos, dst3) && keep.yaw == 180.0f32 && keep.pitch == 0.0f32
+        assert WorldRead.player_dim(1u32) == 1i32
+        assert WorldRead.player_fall_distance(1u32) == 5.0f32
+        assert WorldRead.entity_passengers(boat, mut pax) == 1u32
+    }
+    assert sim_entity_velocity(s, p1_back) == .Some((0.0f32, 0.0f32, 0.0f32))
+    // sim_entity_pose stays scoped to the last WorldWrite.entity_set_pose call.
+    let .Some((rec_pos, rec_yaw, rec_pitch)) = sim_entity_pose(s, p1_back) else { assert false; return }
+    assert rec_pos.x == 12.0f64 && rec_pos.y == 65.0f64 && rec_pos.z == 3.0f64
+    assert rec_yaw == 45.0f32 && rec_pitch == 30.0f32
+
+    // 5. Player without a spawned entity (ENTITY_NULL) still teleports cleanly.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players.push(SimPlayer.new(50u32, 0i32, start, ai.ENTITY_NULL))
+    })
+    sim_set_player_fall_distance(s, 50u32, 7.0f32)
+    let dst_null: Vec3d = Vec3d { x: 250.0f64, y: 80.0f64, z: -250.0f64 }
+    assert pe865_teleport_zero_alloc(s, 50u32, -1i32, dst_null, 120.0f32, -20.0f32)
+    provide { SimHost(s) } {
+        let .Some((np, nyaw, npitch)) = WorldRead.player_pose(50u32) else { assert false; return }
+        assert pe865_vec_eq(np, dst_null) && nyaw == 120.0f32 && npitch == -20.0f32
+        assert WorldRead.player_dim(50u32) == -1i32
+        assert WorldRead.player_fall_distance(50u32) == 0.0f32
+        assert WorldRead.entity_get(player_entity(50u32)) is .None
+        let hits: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        let (dn_min, dn_max): (Vec3d, Vec3d) = pe865_box_around(dst_null, 2.0f64)
+        assert WorldRead.entity_query_box(-1i32, dn_min, dn_max, mut hits) == 0u32
+
+        // 6. Despawned backing entity whose slot is reused must not move the new occupant.
+        assert WorldWrite.entity_despawn(p1_live)
+        let reuse_pos: Vec3d = Vec3d { x: 300.0f64, y: 64.0f64, z: 300.0f64 }
+        let reused: ai.EntityId = WorldWrite.spawn_entity(5u32, 0i32, reuse_pos, 0.4f32, 1.0f32, 10.0f32)
+        assert ai.EntityId.index(reused) == ai.EntityId.index(p1_back)
+        let dst_stale: Vec3d = Vec3d { x: -400.0f64, y: 90.0f64, z: 400.0f64 }
+        assert WorldWrite.player_teleport(1u32, -1i32, dst_stale, 10.0f32, -5.0f32)
+        let .Some((sp, syaw, spitch)) = WorldRead.player_pose(1u32) else { assert false; return }
+        assert pe865_vec_eq(sp, dst_stale) && syaw == 10.0f32 && spitch == -5.0f32
+        assert WorldRead.player_dim(1u32) == -1i32
+        assert WorldRead.entity_get(p1_live) is .None
+        let .Some(ri) = WorldRead.entity_get(reused) else { assert false; return }
+        assert ri.dim == 0i32 && pe865_vec_eq(ri.pos, reuse_pos) && ri.yaw == 0.0f32 && ri.pitch == 0.0f32
+    }
+
+    // 7. LOCAL_PLAYER_ID (0) added via sim_add_player also syncs its backing entity.
+    let p0_back: ai.EntityId = sim_add_player(s, LOCAL_PLAYER_ID, 0i32, start)
+    let dst0: Vec3d = Vec3d { x: 500.0f64, y: 70.0f64, z: -10.0f64 }
+    assert pe865_teleport_zero_alloc(s, LOCAL_PLAYER_ID, 1i32, dst0, -45.0f32, 5.0f32)
+    provide { SimHost(s) } {
+        let .Some((p0p, p0y, p0pi)) = WorldRead.player_pose(LOCAL_PLAYER_ID) else { assert false; return }
+        assert pe865_vec_eq(p0p, dst0) && p0y == -45.0f32 && p0pi == 5.0f32
+        let .Some(e0) = WorldRead.entity_get(p0_back) else { assert false; return }
+        assert e0.dim == 1i32 && pe865_vec_eq(e0.pos, dst0) && e0.yaw == -45.0f32 && e0.pitch == 5.0f32
+        let hits: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        let (d0_min, d0_max): (Vec3d, Vec3d) = pe865_box_around(dst0, 2.0f64)
+        assert WorldRead.entity_query_box(1i32, d0_min, d0_max, mut hits) == 1u32
+        assert hits[0u64] == p0_back
+    }
 }

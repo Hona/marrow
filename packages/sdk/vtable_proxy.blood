@@ -9200,12 +9200,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return false
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let .Some(i) = find_player_idx(st, player_id) else { return false }
-            st.players[i].dim = dim
-            st.players[i].pos = pos
-            st.players[i].yaw = yaw
-            st.players[i].pitch = pitch
-            true
+            sim_player_teleport_locked(mut st, player_id, dim, pos, yaw, pitch)
         })
     }
     fn player_set_move(
