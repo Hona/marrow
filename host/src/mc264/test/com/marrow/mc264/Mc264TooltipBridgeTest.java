@@ -6,6 +6,7 @@ import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.Xxh64;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -15,6 +16,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.LongToIntFunction;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.component.DataComponentInitializers;
@@ -30,6 +33,7 @@ import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.TooltipFlag;
 
 /**
  * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link Mc264TooltipBridge}
@@ -321,13 +325,339 @@ public final class Mc264TooltipBridgeTest {
             check(noMod == null, "noMod has no result");
 
             rt.shutdown();
+
+            // 7. Issue #807: post-GUI Ui.tooltip_show_item dispatches HOOK_ITEM_TOOLTIP with
+            // TT_FLAG_SHOW_ITEM when screenExtractDepth is 0, skips during active native dispatch,
+            // restores depth/flags on throw, and blocks recursive Ui.tooltip_show_item loops.
+            runPostGuiShowItemChecks(tmp.resolve("post-gui"), regs, resolver);
+
             return checks;
+        }
+
+        private static void runPostGuiShowItemChecks(
+            Path dir,
+            HolderLookup.Provider regs,
+            java.util.function.LongFunction<Item> resolver
+        ) throws Exception {
+            Files.createDirectories(dir);
+            StubTooltipBackend be = new StubTooltipBackend(NativeBackend.create());
+            HostCoreRuntime rt = new HostCoreRuntime(be, dir, HostAbi.MC_26_4_1, true, false, false);
+            check(rt.init(0L), "i807: runtime init");
+            try {
+                OffHeapRegion fr = rt.hostFrame();
+                fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ITEM_TOOLTIP | HostAbi.HOOK_HUD_2D);
+                rt.syncHooksMask();
+
+                Mc264StackSerializer ser = new Mc264StackSerializer(() -> regs, resolver, rt.diagnostics());
+                java.util.function.ToIntFunction<ItemStack> interner = st -> rt.componentBridge().internStack(st, ser);
+                Mc264ItemComponents ic = new Mc264ItemComponents(
+                    rt, ser, () -> regs, resolver, interner, id -> null, null, null
+                );
+                Mc264TooltipBridge bridge = new Mc264TooltipBridge(interner, rt, ic);
+                bridge.install();
+
+                Item.TooltipContext ttCtx = Item.TooltipContext.EMPTY;
+                long paperH = Xxh64.hash("minecraft:paper");
+                long appleH = Xxh64.hash("minecraft:apple");
+                long swordH = Xxh64.hash("minecraft:diamond_sword");
+                ItemStack template = new ItemStack(Items.PAPER, 1);
+                template.set(DataComponents.CUSTOM_NAME, Component.literal("Template"));
+                int templateMeta = interner.applyAsInt(template);
+                check(templateMeta > 0, "i807: template meta interned");
+
+                byte[] boolOut = new byte[1];
+                int[] tooltipCalls = new int[1];
+
+                // 7a. Outside screen extraction (depth 0), HOOK_ITEM_TOOLTIP stays inactive.
+                checkEq(0, bridge.screenExtractDepth(), "i807: initial depth 0");
+                check(!bridge.canDispatchTooltipLines(), "i807: inactive at depth 0");
+                check(bridge.dispatchTooltipLines(template, ttCtx, null, TooltipFlag.Default.NORMAL, 0) == null,
+                    "i807: dispatchTooltipLines skipped at depth 0");
+                check(Mc264TooltipBridge.onGetTooltipLines(template, ttCtx, null, TooltipFlag.Default.NORMAL) == null,
+                    "i807: onGetTooltipLines skipped at depth 0");
+                checkEq(0, tooltipCalls[0], "i807: zero dispatches at depth 0");
+
+                // 7b. Post-GUI flush elevates screenExtractDepth (0 -> 1 -> 0), dispatches
+                // HOOK_ITEM_TOOLTIP with TT_FLAG_SHOW_ITEM and request coords, and keeps added lines.
+                checkEq(1L, ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                    packShowItem(paperH, templateMeta, 1, 120, 80), boolOut), "i807: queue len");
+                checkEq((byte) 1, boolOut[0], "i807: queue accepted");
+                check(bridge.canFlushPostGuiShowItem(), "i807: pending flush ready");
+                check(!Mc264TooltipBridge.hasPendingPostGuiShowItem(null), "i807: null mc hasPending false");
+                Mc264TooltipBridge.flushPostGuiShowItem(null);
+                check(bridge.canFlushPostGuiShowItem(), "i807: null mc flush preserves request");
+
+                int expectedFlags = HostQueryCodec.TT_FLAG_SHOW_ITEM | HostQueryCodec.TT_FLAG_SHIFT;
+                be.onDispatch = hookBit -> {
+                    if (hookBit != HostAbi.HOOK_ITEM_TOOLTIP) {
+                        return 0;
+                    }
+                    tooltipCalls[0]++;
+                    check(rt.isInNativeDispatch(), "i807: in native dispatch during hook");
+                    checkEq(paperH, fr.getLong(HostAbi.HF_HELD_STACK), "i807: frame item hash");
+                    checkEq(1, fr.getInt(HostAbi.HF_HELD_STACK + 8L), "i807: frame count");
+                    checkEq(templateMeta, fr.getInt(HostAbi.HF_HELD_STACK + 12L), "i807: frame meta");
+                    checkEq(expectedFlags, fr.getInt(HostAbi.HF_INTERACT_FLAGS), "i807: frame flags");
+
+                    byte[] ctxBuf = new byte[HostQueryCodec.TOOLTIP_CONTEXT_BYTES];
+                    checkEq((long) HostQueryCodec.TOOLTIP_CONTEXT_BYTES,
+                        ic.handle(HostQueryCodec.OP_TOOLTIP_CONTEXT, new byte[0], ctxBuf), "i807: ctx len");
+                    ByteBuffer cb = ByteBuffer.wrap(ctxBuf).order(ByteOrder.LITTLE_ENDIAN);
+                    checkEq(paperH, cb.getLong(0), "i807: ctx hash");
+                    checkEq(templateMeta, cb.getInt(8), "i807: ctx meta");
+                    checkEq(1, cb.getInt(12), "i807: ctx count");
+                    checkEq(expectedFlags, cb.getInt(16), "i807: ctx flags");
+                    checkEq(-1, cb.getInt(20), "i807: ctx containerId");
+                    checkEq(-1, cb.getInt(24), "i807: ctx slotIndex");
+                    checkEq(120, cb.getInt(44), "i807: ctx mouseX");
+                    checkEq(80, cb.getInt(48), "i807: ctx mouseY");
+                    checkEq(HostQueryCodec.TT_KIND_LINES, cb.get(52), "i807: ctx kind");
+
+                    byte[] addOut = new byte[1];
+                    checkEq(1L, ic.handle(HostQueryCodec.OP_TOOLTIP_ADD_LINE,
+                        packAddLine("Name: MiniHouse", 0xAAAAAAFF, 0), addOut), "i807: add_line len");
+                    checkEq((byte) 1, addOut[0], "i807: add_line accepted");
+
+                    byte[] supOut = new byte[1];
+                    ByteBuffer supIn = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(HostQueryCodec.TT_SUPPRESS_IMAGE);
+                    checkEq(1L, ic.handle(HostQueryCodec.OP_TOOLTIP_SUPPRESS, supIn.array(), supOut),
+                        "i807: suppress len");
+                    checkEq((byte) 1, supOut[0], "i807: suppress accepted");
+                    return 1;
+                };
+
+                List<List<Component>> captured = new ArrayList<>();
+                ItemStack[] emittedStack = new ItemStack[1];
+                boolean flushed = bridge.flushPendingPostGuiShowItem((stack, x, y) -> {
+                    emittedStack[0] = stack;
+                    checkEq(120, x, "i807: emit x");
+                    checkEq(80, y, "i807: emit y");
+                    checkEq(1, stack.getCount(), "i807: emit count");
+                    checkEq(1, bridge.screenExtractDepth(), "i807: depth elevated to 1");
+                    check(bridge.canDispatchTooltipLines(), "i807: active during post-GUI flush");
+                    List<Component> lines = bridge.dispatchTooltipLines(
+                        stack, ttCtx, null, TooltipFlag.Default.NORMAL, HostQueryCodec.TT_FLAG_SHIFT);
+                    captured.add(lines);
+                    checkEq(Optional.empty(), Mc264TooltipBridge.onGetTooltipImage(stack),
+                        "i807: pendingSession active for image suppression");
+                });
+                check(flushed, "i807: flush ran");
+                checkEq(1, tooltipCalls[0], "i807: HOOK_ITEM_TOOLTIP dispatched once");
+                checkEq(1, captured.size(), "i807: captured 1 tooltip");
+                List<Component> lines = captured.get(0);
+                check(lines != null && lines.size() == 2, "i807: title + mod line returned");
+                checkEq("Template", lines.get(0).getString(), "i807: line 0 title");
+                checkEq("Name: MiniHouse", lines.get(1).getString(), "i807: line 1 mod line");
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth restored to 0");
+                check(!bridge.canDispatchTooltipLines(), "i807: inactive after flush");
+                check(!bridge.canFlushPostGuiShowItem(), "i807: one-shot consumed");
+                check(Mc264TooltipBridge.onGetTooltipImage(emittedStack[0]) == null,
+                    "i807: pendingSession cleared after flush");
+                check(!bridge.flushPendingPostGuiShowItem((s, x, y) -> {
+                    throw new AssertionError("should not re-emit consumed request");
+                }), "i807: second flush is no-op");
+
+                // 7c. Flush must NOT run (or drop pendingShowItem) while a native dispatch is active.
+                int[] hudEmits = new int[1];
+                int[] nestedTooltipCalls = new int[1];
+                be.onDispatch = hookBit -> {
+                    if (hookBit == HostAbi.HOOK_HUD_2D) {
+                        check(rt.isInNativeDispatch(), "i807: inside HOOK_HUD_2D dispatch");
+                        byte[] qOut = new byte[1];
+                        ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                            packShowItem(swordH, 0, 99, 15, 25), qOut);
+                        checkEq((byte) 1, qOut[0], "i807: queue allowed during on_hud_2d");
+                        check(!bridge.canFlushPostGuiShowItem(), "i807: flush blocked in native dispatch");
+                        check(!bridge.flushPendingPostGuiShowItem((s, x, y) -> hudEmits[0]++),
+                            "i807: flushPending returns false in native dispatch");
+                        checkEq(0, rt.dispatchItemTooltip(paperH, 1, templateMeta, 0),
+                            "i807: dispatchItemTooltip blocked in native dispatch");
+                        return 0;
+                    }
+                    if (hookBit == HostAbi.HOOK_ITEM_TOOLTIP) {
+                        nestedTooltipCalls[0]++;
+                        return 1;
+                    }
+                    return 0;
+                };
+                rt.onHud2d(0.5f);
+                check(!rt.isInNativeDispatch(), "i807: exited HOOK_HUD_2D");
+                checkEq(0, hudEmits[0], "i807: emitter not invoked during native dispatch");
+                checkEq(0, nestedTooltipCalls[0], "i807: no nested tooltip dispatch during on_hud_2d");
+                check(bridge.canFlushPostGuiShowItem(), "i807: queued request preserved until after dispatch");
+                check(bridge.flushPendingPostGuiShowItem((stack, x, y) -> {
+                    checkEq(1, stack.getCount(), "i807: count clamped to max stack size");
+                    checkEq(15, x, "i807: preserved x");
+                    checkEq(25, y, "i807: preserved y");
+                    bridge.dispatchTooltipLines(stack, ttCtx, null, TooltipFlag.Default.NORMAL, 0);
+                }), "i807: deferred flush succeeds after native dispatch");
+                checkEq(1, nestedTooltipCalls[0], "i807: deferred tooltip dispatched once");
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth 0 after deferred flush");
+
+                // 7d. Recursive Ui.tooltip_show_item inside HOOK_ITEM_TOOLTIP (and inside post-GUI
+                // flush) is rejected so it cannot loop synchronously or across frames.
+                int[] recCalls = new int[1];
+                int[] recEmits = new int[1];
+                ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                    packShowItem(paperH, templateMeta, 1, 40, 50), boolOut);
+                checkEq((byte) 1, boolOut[0], "i807: rec initial queue accepted");
+                be.onDispatch = hookBit -> {
+                    if (hookBit != HostAbi.HOOK_ITEM_TOOLTIP) {
+                        return 0;
+                    }
+                    recCalls[0]++;
+                    byte[] rOut = new byte[1];
+                    checkEq(1L, ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                        packShowItem(appleH, 0, 1, 60, 70), rOut), "i807: rec show_item len");
+                    checkEq((byte) 0, rOut[0], "i807: rec show_item rejected inside HOOK_ITEM_TOOLTIP");
+                    check(!bridge.canFlushPostGuiShowItem(), "i807: rec canFlush false inside hook");
+                    check(!bridge.flushPendingPostGuiShowItem((s, x, y) -> recEmits[0]++),
+                        "i807: rec flush blocked inside hook");
+                    check(bridge.dispatchTooltipLines(template, ttCtx, null, TooltipFlag.Default.NORMAL, 0) == null,
+                        "i807: nested dispatchTooltipLines blocked inside hook");
+                    return 1;
+                };
+                check(bridge.flushPendingPostGuiShowItem((stack, x, y) -> {
+                    bridge.dispatchTooltipLines(stack, ttCtx, null, TooltipFlag.Default.NORMAL, 0);
+                    byte[] rOut = new byte[1];
+                    ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                        packShowItem(appleH, 0, 1, 60, 70), rOut);
+                    checkEq((byte) 0, rOut[0], "i807: show_item rejected during post-GUI flush");
+                    check(!bridge.flushPendingPostGuiShowItem((s, rx, ry) -> recEmits[0]++),
+                        "i807: re-entrant flush blocked during post-GUI flush");
+                }), "i807: rec outer flush ran");
+                checkEq(1, recCalls[0], "i807: rec hook ran exactly once");
+                checkEq(0, recEmits[0], "i807: rec nested emitter never ran");
+                check(!bridge.canFlushPostGuiShowItem(), "i807: no cross-frame requeue left behind");
+                check(!bridge.flushPendingPostGuiShowItem((s, x, y) -> recEmits[0]++),
+                    "i807: next-frame flush is no-op");
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth 0 after rec flush");
+
+                // 7e. Exception inside emitter or HOOK_ITEM_TOOLTIP restores depth and clears flags.
+                ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                    packShowItem(appleH, 0, 1, 10, 20), boolOut);
+                checkEq((byte) 1, boolOut[0], "i807: fresh queue accepted after rec flush");
+                be.onDispatch = hookBit -> {
+                    throw new IllegalStateException("i807-hook-boom");
+                };
+                boolean threw = false;
+                try {
+                    bridge.flushPendingPostGuiShowItem((stack, x, y) ->
+                        bridge.dispatchTooltipLines(stack, ttCtx, null, TooltipFlag.Default.NORMAL, 0));
+                } catch (IllegalStateException expected) {
+                    threw = true;
+                }
+                check(threw, "i807: hook exception propagated");
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth restored after throw");
+                check(!bridge.canDispatchTooltipLines(), "i807: inactive after throw");
+                check(!bridge.canFlushPostGuiShowItem(), "i807: no pending after throw");
+                check(!rt.isInNativeDispatch(), "i807: native dispatch cleared after throw");
+
+                // Verify emittingShowItem / inPostGuiFlush were cleared and next request succeeds.
+                ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                    packShowItem(appleH, 0, 1, 30, 35), boolOut);
+                checkEq((byte) 1, boolOut[0], "i807: queue accepted after throw");
+                int[] afterThrow = new int[1];
+                be.onDispatch = hookBit -> {
+                    if (hookBit == HostAbi.HOOK_ITEM_TOOLTIP) {
+                        afterThrow[0]++;
+                    }
+                    return 0;
+                };
+                check(bridge.flushPendingPostGuiShowItem((stack, x, y) ->
+                    bridge.dispatchTooltipLines(stack, ttCtx, null, TooltipFlag.Default.NORMAL, 0)),
+                    "i807: flush succeeds after throw");
+                checkEq(1, afterThrow[0], "i807: hook dispatched after throw recovery");
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth 0 after recovery");
+
+                // 7f. Nested depth restore (1 -> 2 -> 1) when an outer screen extract is active.
+                Mc264TooltipBridge.onScreenExtractHead(null, null);
+                try {
+                    checkEq(1, bridge.screenExtractDepth(), "i807: outer depth 1");
+                    ic.handle(HostQueryCodec.OP_TOOLTIP_SHOW_ITEM,
+                        packShowItem(appleH, 0, 1, 5, 6), boolOut);
+                    checkEq((byte) 1, boolOut[0], "i807: nested queue accepted");
+                    boolean nestedThrew = false;
+                    try {
+                        bridge.flushPendingPostGuiShowItem((stack, x, y) -> {
+                            checkEq(2, bridge.screenExtractDepth(), "i807: nested depth 2");
+                            throw new IllegalStateException("i807-nested-boom");
+                        });
+                    } catch (IllegalStateException expected) {
+                        nestedThrew = true;
+                    }
+                    check(nestedThrew, "i807: nested throw propagated");
+                    checkEq(1, bridge.screenExtractDepth(), "i807: outer depth 1 restored");
+                } finally {
+                    Mc264TooltipBridge.onScreenExtractExit();
+                }
+                checkEq(0, bridge.screenExtractDepth(), "i807: depth 0 after outer exit");
+                bridge.reset();
+            } finally {
+                rt.shutdown();
+            }
+        }
+
+        private static byte[] packShowItem(long itemHash, int metaId, int count, int x, int y) {
+            ByteBuffer b = ByteBuffer.allocate(HostQueryCodec.TOOLTIP_SHOW_REQ_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            b.putLong(itemHash).putInt(metaId).putInt(count).putInt(x).putInt(y);
+            return b.array();
+        }
+
+        private static byte[] packAddLine(String text, int rgba, int flags) {
+            byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+            ByteBuffer b = ByteBuffer.allocate(8 + utf8.length).order(ByteOrder.LITTLE_ENDIAN);
+            b.putInt(rgba).put((byte) flags).put((byte) 0).putShort((short) utf8.length).put(utf8);
+            return b.array();
         }
 
         private static byte[] packResult(long sh, int sm, int sc, long oh, int om, int oc) {
             ByteBuffer b = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
             b.putLong(sh).putInt(sm).putInt(sc).putLong(oh).putInt(om).putInt(oc);
             return b.array();
+        }
+
+        private static final class StubTooltipBackend implements NativeBackend {
+            private final NativeBackend delegate;
+            LongToIntFunction onDispatch = hookBit -> 0;
+
+            StubTooltipBackend(NativeBackend delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override public String backendName() { return delegate.backendName(); }
+            @Override public long hostCapBit() { return delegate.hostCapBit(); }
+            @Override public boolean bind(String absDllPath) { return true; }
+            @Override public boolean isBound() { return true; }
+            @Override public OffHeapRegion allocAligned(long bytes, long align) {
+                return delegate.allocAligned(bytes, align);
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+            @Override public void shutdown() {}
+            @Override public int dispatch(long frameAddr, long hookBit) {
+                return onDispatch.applyAsInt(hookBit);
+            }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) {
+                if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                    delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                    return 8L;
+                }
+                return -1L;
+            }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() { delegate.releaseFence(); }
+            @Override public void acquireFence() { delegate.acquireFence(); }
+            @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+            @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
         }
     }
 }

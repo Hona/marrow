@@ -10343,7 +10343,10 @@ public final class HostCoreRuntime {
             return 0;
         }
         int[] depth = itemTooltipGuard.get();
-        if (depth[0] > 0) {
+        if (depth[0] > 0 || isInNativeDispatch()) {
+            if (depth[0] == 0) {
+                warnReentrySkipped("itemTooltip");
+            }
             return 0;
         }
         depth[0]++;
