@@ -1422,6 +1422,38 @@ public final class Mc264RegistrySwapTest {
             check(!gatedRej.ok() && gatedRej.needsRestart(),
                 "removing PART_FLAG_CONFIG_GATED on existing particle requires restart");
 
+            // APPEND_ONLY must not implicitly pair a standalone item with a same-ID LiquidBlock
+            // (for example a fluid block already in BuiltInRegistries.BLOCK), while still pairing
+            // normal same-ID blocks.
+            Identifier waterId = Identifier.parse("minecraft:water");
+            check(!BuiltInRegistries.ITEM.containsKey(waterId), "vanilla has no minecraft:water item");
+            check(!Item.BY_BLOCK.containsKey(Blocks.WATER), "vanilla has no BY_BLOCK entry for Blocks.WATER");
+            byte[] liqAppBytes = new McntBuilder()
+                .block("liqtest:crate", 0)
+                .plainItem("minecraft:water", 64, McntDefs.CREATIVE_TAB_HIDDEN)
+                .plainItem("liqtest:crate", 64, McntDefs.CREATIVE_TAB_HIDDEN)
+                .build();
+            Mc264RegistrySwap.AppendResult liqApp = Mc264ClientRegistrySwap.appendContent(
+                adapter, Mc264RegistrySwap.parseMcnt(liqAppBytes), List.of(), null, reloadableLookup);
+            check(liqApp.ok() && liqApp.addedBlocks() == 1 && liqApp.addedItems() == 2,
+                "appendContent with same-ID LiquidBlock item succeeded: " + liqApp.reason());
+            Item appendedWaterItem = BuiltInRegistries.ITEM.getValue(waterId);
+            check(appendedWaterItem instanceof MarrowItem,
+                "appendContent keeps same-ID LiquidBlock item as MarrowItem (got "
+                    + appendedWaterItem.getClass().getSimpleName() + ")");
+            check(!(appendedWaterItem instanceof net.minecraft.world.item.BlockItem),
+                "appendContent does not wrap same-ID LiquidBlock item in BlockItem");
+            checkEq("item.minecraft.water", appendedWaterItem.getDescriptionId(),
+                "appendContent same-ID LiquidBlock item uses item.* description key");
+            check(!Item.BY_BLOCK.containsKey(Blocks.WATER),
+                "appendContent does not insert LiquidBlock into Item.BY_BLOCK");
+            Block liqCrateBlock = BuiltInRegistries.BLOCK.getValue(Identifier.parse("liqtest:crate"));
+            Item liqCrateItem = BuiltInRegistries.ITEM.getValue(Identifier.parse("liqtest:crate"));
+            check(liqCrateItem instanceof MarrowBlockItem,
+                "appendContent still implicitly pairs same-ID normal block with item");
+            checkEq(liqCrateItem, Item.BY_BLOCK.get(liqCrateBlock),
+                "appendContent still records normal block in Item.BY_BLOCK");
+
             // Restore cleanly to vanilla.
             runtime.clearContentDefs();
             Mc264RegistrySwap.FullRebuildResult resFxClean = Mc264ClientRegistrySwap.fullRebuild(adapter);
