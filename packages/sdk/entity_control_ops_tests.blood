@@ -31,7 +31,7 @@ test "pillar_p_pr3_constants_and_zero_alloc" {
     assert TRAIT_MASK == ((1u32 << 21u32) - 1u32)
     assert TRAIT_STAT_MOB_DETECT_RANGE_MULT == 12u16
     assert TRAIT_STAT_BREAK_SPEED_MULT == 13u16
-    assert TRAIT_STAT_MAX == 13u16
+    assert TRAIT_STAT_MAX == 21u16
     assert content.MITX_FLAG_DYNAMIC_FUEL == (1u32 << 19u32)
     assert content.MITX_FLAG_ITEM_ENTITY_FLUID_EVENT == (1u32 << 20u32)
     assert content.BAR_FLAG_SECONDARY_ROW == (1u8 << 3u8)
