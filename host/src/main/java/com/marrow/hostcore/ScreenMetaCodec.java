@@ -43,6 +43,7 @@ public final class ScreenMetaCodec {
     public static final int KIND_PACK_SELECTION = 11;
     public static final int KIND_CREDITS = 12;
     public static final int KIND_MARROW = 13;
+    public static final int KIND_CREATE_WORLD = 14;
 
     public static final int EV_HAS_PARENT = 1 << 0;
     public static final int EV_IN_WORLD = 1 << 1;
@@ -73,6 +74,7 @@ public final class ScreenMetaCodec {
 
     public static final int TARGET_TITLE = 0;
     public static final int TARGET_PAUSE = 1;
+    public static final int TARGET_CREATE_WORLD_MORE = 2;
 
     public static final int PLACE_ICON_ROW = 0;
     public static final int PLACE_FULL_ROW_AFTER_ICONS = 1;
@@ -86,6 +88,7 @@ public final class ScreenMetaCodec {
     public static final int FOLDER_SHADERPACKS = 3;
     public static final int FOLDER_SCREENSHOTS = 4;
     public static final int FOLDER_MOD_EXPORTS = 5;
+    public static final int FOLDER_MOD_CONFIG = 6;
 
     public static final int VANILLA_OPTIONS = 0;
     public static final int VANILLA_CREDITS = 1;
@@ -359,7 +362,7 @@ public final class ScreenMetaCodec {
                 int arg = bb.get() & 0xFF;
                 bb.get();
                 bb.getShort();
-                if (arg == FOLDER_MOD_EXPORTS) {
+                if (arg == FOLDER_MOD_EXPORTS || arg == FOLDER_MOD_CONFIG) {
                     String modId = readStr(bb, ModExportWriter.MAX_MOD_ID_BYTES);
                     if (modId == null || bb.hasRemaining() || !ModExportWriter.isValidModId(modId)) yield null;
                     yield new ScreenAction(kind, ownerSlot, 0L, arg, modId, null);
@@ -383,7 +386,7 @@ public final class ScreenMetaCodec {
                 || placement == PLACE_REPLACE_BY_KEY
                 || placement == PLACE_SPLIT_RIGHT_OF_KEY;
         }
-        if (target == TARGET_PAUSE) {
+        if (target == TARGET_PAUSE || target == TARGET_CREATE_WORLD_MORE) {
             return placement == PLACE_ICON_ROW || placement == PLACE_FULL_ROW_AFTER_ICONS;
         }
         return false;
@@ -458,6 +461,7 @@ public final class ScreenMetaCodec {
             case FOLDER_SHADERPACKS -> "shaderpacks";
             case FOLDER_SCREENSHOTS -> "screenshots";
             case FOLDER_MOD_EXPORTS -> ModExportWriter.EXPORTS_DIR_NAME;
+            case FOLDER_MOD_CONFIG -> ModExportWriter.CONFIG_DIR_NAME;
             default -> null;
         };
     }

@@ -42,7 +42,8 @@ priv fn me_codecs_zero_alloc() -> bool {
 test "media_extras_codecs_and_export_validation" {
     assert me_codecs_zero_alloc()
     assert KNOWN_FOLDER_MOD_EXPORTS == 5u8
-    assert KNOWN_FOLDER_COUNT == 6u8
+    assert KNOWN_FOLDER_MOD_CONFIG == 6u8
+    assert KNOWN_FOLDER_COUNT == 7u8
     assert capture_world_rect_req_valid(CAPTURE_STAGE_POST_GUI, 0u32, 0u32, 0u32, 0u32, 64u32, 64u32, 0u32)
     assert !capture_world_rect_req_valid(CAPTURE_STAGE_POST_GUI, 1u32, 0u32, 0u32, 10u32, 64u32, 64u32, 0u32)
     assert !capture_world_rect_req_valid(2u32, 0u32, 0u32, 0u32, 0u32, 64u32, 64u32, 0u32)
@@ -60,6 +61,22 @@ test "media_extras_codecs_and_export_validation" {
     assert files_validate_export("C:\\evil.png", png) == FILES_EXPORT_ERR_BAD_PATH
     assert files_validate_export("CON.png", png) == FILES_EXPORT_ERR_BAD_PATH
     assert files_validate_export("a.png:ads", png) == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export_for_side("sub/photo.png", png, false) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_export_for_side("sub/photo.png", png, true) == FILES_EXPORT_OK
+    assert files_validate_export_for_side("sub/part.json", txt, false) == FILES_EXPORT_OK
+    assert files_validate_export_for_side("sub/a.txt", txt, false) == FILES_EXPORT_OK
+    assert files_validate_export_for_side("sub/a.csv", txt, false) == FILES_EXPORT_OK
+    let cfg_ok: [u8] = "{\"k\":1}"
+    let bad_u8: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8]
+    let bad_ol: [u8; 2] = [0xC0u8, 0xAFu8]
+    assert files_validate_config_json("profiles/a.json", cfg_ok) == FILES_EXPORT_OK
+    assert files_validate_config_json("profiles/a.JSON", cfg_ok) == FILES_EXPORT_OK
+    assert files_validate_config_json("profiles/a.txt", cfg_ok) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_config_json("profiles/a.png", png) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_config_json(".json", cfg_ok) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_config_json("../a.json", cfg_ok) == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_config_json("profiles/a.json", bad_u8) == FILES_EXPORT_ERR_BAD_UTF8
+    assert files_validate_config_json("profiles/a.json", bad_ol) == FILES_EXPORT_ERR_BAD_UTF8
 
     assert lectern_redstone_signal(0u32, 4u32) == 1u32
     assert lectern_redstone_signal(3u32, 4u32) == 15u32
@@ -78,6 +95,16 @@ test "media_extras_sim_host_roundtrip_and_slot_isolation" {
     provide { SimHost(s) } {
         assert Files.write_export("sub/p.png", png) == FILES_EXPORT_OK
         assert Files.write_export("bad.exe", png) == FILES_EXPORT_ERR_BAD_EXT
+        let cfg_b: [u8] = "{\"profile\":\"biosphere\"}"
+        let bad_b: [u8; 1] = [0xFFu8]
+        assert Files.write_config_json("profiles/custom.json", cfg_b) == FILES_EXPORT_OK
+        assert Files.write_config_json("profiles/custom.txt", cfg_b) == FILES_EXPORT_ERR_BAD_EXT
+        assert Files.write_config_json("profiles/bad.json", bad_b) == FILES_EXPORT_ERR_BAD_UTF8
+        assert Files.write_config_json("profiles/custom.json/sub.json", cfg_b) == FILES_EXPORT_ERR_NOT_DIR
+        let rbuf: [u8; 64] = [0u8; 64]
+        assert Files.read("profiles/custom.json", mut rbuf) == cfg_b.len().to_i64()
+        let lbuf: [u8; 128] = [0u8; 128]
+        assert Files.list("profiles", mut lbuf) > 0i64
         let tid: u32 = Gpu.texture_upload_rgba8(1u32, 1u32, px, 0u32)
         assert tid != 0u32
         assert Gpu.set_held_canvas(HELD_CANVAS_HAND_MAIN, tid, 0u32, HELD_CANVAS_MODE_TWO_HANDED, 1.0f32, 2u8)

@@ -119,7 +119,7 @@ public final class HostQueryCodec {
     public static final int OP_MENU_CREATIVE_APPLY = 37;
     /** Server: synchronously insert a Blood-range {@code (meta_id, MCP1)} entry into {@link ComponentInternBridge} (1-byte bool result). */
     public static final int OP_COMPONENT_INTERN_BLOOD = 38;
-    /** Client: atomically write a sandboxed export file under {@code <gameDir>/exports/<mod_id>/} (4-byte i32 result). */
+    /** Common: atomically write a sandboxed export file under {@code <gameDir>/exports/<mod_id>/} ({@code .png} client-only; 4-byte i32 result). */
     public static final int OP_FILES_WRITE_EXPORT = 39;
     /** Client: read ordered 20-byte {@code CreativeTabEntry} records for a tab ({@code 0} = search tab; 4-byte i32 total header). */
     public static final int OP_CREATIVE_TAB_STACKS = 40;
@@ -127,6 +127,8 @@ public final class HostQueryCodec {
     public static final int OP_COMPONENT_INTERN_SNBT_CLIENT = 41;
     /** Client: read ordered 16-byte {@code SelectableRecipeEntry} records for an open {@code StonecutterMenu} (4-byte u32 total header). */
     public static final int OP_MENU_SELECTABLE_RECIPES = 42;
+    /** Common: atomically write a sandboxed UTF-8 {@code .json} file ({@code <= 1 MiB}) under {@code <gameDir>/config/<mod_id>/} (4-byte i32 result). */
+    public static final int OP_FILES_WRITE_CONFIG = 43;
 
     /** Byte stride of one {@code (item_hash: u64, meta_id: u32, tab_hash: u64)} record in {@link #OP_CREATIVE_TAB_STACKS}. */
     public static final int CREATIVE_TAB_ENTRY_BYTES = 20;

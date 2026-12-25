@@ -18,11 +18,14 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Pure {@code java.base}, client-only, symlink-refusing sandboxed file writer for
- * {@code Files.write_export} ({@link HostQueryCodec#OP_FILES_WRITE_EXPORT}) and
- * {@link ScreenMetaCodec#FOLDER_MOD_EXPORTS}.
+ * Pure {@code java.base}, symlink-refusing sandboxed file writer for
+ * {@code Files.write_export} ({@link HostQueryCodec#OP_FILES_WRITE_EXPORT}),
+ * {@code Files.write_config_json} ({@link HostQueryCodec#OP_FILES_WRITE_CONFIG}),
+ * {@link ScreenMetaCodec#FOLDER_MOD_EXPORTS}, and {@link ScreenMetaCodec#FOLDER_MOD_CONFIG}.
  *
- * <p>Every write is strictly confined to {@code <gameDir>/exports/<mod_id>/}. Rejects traversal,
+ * <p>Every write is strictly confined to {@code <gameDir>/exports/<mod_id>/} (client and server;
+ * {@code .png} is client-only) or {@code <gameDir>/config/<mod_id>/} ({@code .json}-only, valid
+ * UTF-8, {@code <= 1 MiB}). Rejects traversal,
  * backslashes, absolute paths, colons/NTFS alternate data streams, NUL/control bytes, trailing
  * dots/spaces, Windows reserved device names, non-allowlisted extensions (only {@code .png},
  * {@code .json}, {@code .txt}, {@code .csv}), {@code .png} files missing the 8-byte PNG signature,
@@ -36,13 +39,17 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ModExportWriter {
     /** Fixed subdirectory under {@code <gameDir>} holding per-mod export folders. */
     public static final String EXPORTS_DIR_NAME = "exports";
+    /** Fixed subdirectory under {@code <gameDir>} holding per-mod config folders. */
+    public static final String CONFIG_DIR_NAME = "config";
 
-    /** Maximum UTF-8 byte length of a relative export path (matches {@code FILES_MAX_PATH_BYTES}). */
+    /** Maximum UTF-8 byte length of a relative export or config path (matches {@code FILES_MAX_PATH_BYTES}). */
     public static final int MAX_PATH_BYTES = 1024;
     /** Maximum UTF-8 byte length of a mod identifier. */
     public static final int MAX_MOD_ID_BYTES = 64;
     /** Maximum byte length of a single exported file ({@code 4 MiB}). */
     public static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
+    /** Maximum byte length of a single config JSON file ({@code 1 MiB}, matches {@code FILES_MAX_FILE_BYTES}). */
+    public static final int MAX_CONFIG_FILE_BYTES = 1024 * 1024;
     /** Maximum cumulative regular-file bytes under {@code <gameDir>/exports/<mod_id>/} ({@code 256 MiB}). */
     public static final long MAX_TOTAL_BYTES = 256L * 1024L * 1024L;
     /** Maximum regular files under {@code <gameDir>/exports/<mod_id>/}. */
@@ -74,6 +81,8 @@ public final class ModExportWriter {
     public static final int ERR_QUOTA = -10;
     /** Result code: per-mod rolling 1-second write rate limit exceeded. */
     public static final int ERR_RATE_LIMIT = -11;
+    /** Result code: {@code Files.write_config_json} payload is not valid UTF-8. */
+    public static final int ERR_BAD_UTF8 = -12;
 
     private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
     private static final long RATE_WINDOW_NS = 1_000_000_000L;
@@ -144,55 +153,85 @@ public final class ModExportWriter {
      * Returns {@link #OK}, {@link #ERR_BAD_PATH}, or {@link #ERR_BAD_EXT}.
      */
     public static int validateExportRelPath(String relPath) {
-        if (relPath == null || relPath.isEmpty()) {
+        return validateExportRelPath(relPath, true);
+    }
+
+    /**
+     * Validates a slash-separated relative export path and its extension.
+     * When {@code allowPng} is {@code false} (server side), only {@code .json}, {@code .txt}, and
+     * {@code .csv} are accepted and {@code .png} returns {@link #ERR_BAD_EXT}.
+     */
+    public static int validateExportRelPath(String relPath, boolean allowPng) {
+        String leaf = validateRelPathSegments(relPath);
+        if (leaf == null) {
             return ERR_BAD_PATH;
+        }
+        return hasAllowedExtension(leaf, allowPng) ? OK : ERR_BAD_EXT;
+    }
+
+    /**
+     * Validates a slash-separated relative config path requiring a {@code .json} extension with a
+     * non-empty stem. Returns {@link #OK}, {@link #ERR_BAD_PATH}, or {@link #ERR_BAD_EXT}.
+     */
+    public static int validateConfigJsonRelPath(String relPath) {
+        String leaf = validateRelPathSegments(relPath);
+        if (leaf == null) {
+            return ERR_BAD_PATH;
+        }
+        return hasJsonExtension(leaf) ? OK : ERR_BAD_EXT;
+    }
+
+    private static String validateRelPathSegments(String relPath) {
+        if (relPath == null || relPath.isEmpty()) {
+            return null;
         }
         byte[] utf8 = relPath.getBytes(StandardCharsets.UTF_8);
         if (utf8.length > MAX_PATH_BYTES) {
-            return ERR_BAD_PATH;
+            return null;
         }
         if (relPath.charAt(0) == '/' || relPath.charAt(relPath.length() - 1) == '/') {
-            return ERR_BAD_PATH;
+            return null;
         }
         for (int i = 0; i < relPath.length(); i++) {
             char c = relPath.charAt(i);
             if (c < 0x20 || c == 0x7F || c == '\\' || c == ':'
                 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
-                return ERR_BAD_PATH;
+                return null;
             }
             if (Character.isSurrogate(c)) {
                 if (!Character.isHighSurrogate(c) || i + 1 >= relPath.length()
                     || !Character.isLowSurrogate(relPath.charAt(i + 1))) {
-                    return ERR_BAD_PATH;
+                    return null;
                 }
                 i++;
             }
         }
         String[] parts = relPath.split("/", -1);
         if (parts.length == 0 || parts.length > MAX_DIR_DEPTH) {
-            return ERR_BAD_PATH;
+            return null;
         }
         for (String seg : parts) {
             if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
-                return ERR_BAD_PATH;
+                return null;
             }
             char last = seg.charAt(seg.length() - 1);
             if (last == '.' || last == ' ') {
-                return ERR_BAD_PATH;
+                return null;
             }
             if (isWindowsReservedSegment(seg)) {
-                return ERR_BAD_PATH;
+                return null;
             }
         }
-        String leaf = parts[parts.length - 1];
-        if (!hasAllowedExtension(leaf)) {
-            return ERR_BAD_EXT;
-        }
-        return OK;
+        return parts[parts.length - 1];
     }
 
     /** Returns {@code true} when {@code leaf} has a non-empty stem and an allowlisted extension. */
     public static boolean hasAllowedExtension(String leaf) {
+        return hasAllowedExtension(leaf, true);
+    }
+
+    /** Returns {@code true} when {@code leaf} has a non-empty stem and an allowlisted export extension. */
+    public static boolean hasAllowedExtension(String leaf, boolean allowPng) {
         if (leaf == null) {
             return false;
         }
@@ -201,7 +240,66 @@ public final class ModExportWriter {
             return false;
         }
         String ext = leaf.substring(dot).toLowerCase(Locale.ROOT);
-        return ".png".equals(ext) || ".json".equals(ext) || ".txt".equals(ext) || ".csv".equals(ext);
+        return (allowPng && ".png".equals(ext)) || ".json".equals(ext) || ".txt".equals(ext) || ".csv".equals(ext);
+    }
+
+    /** Returns {@code true} when {@code leaf} has a non-empty stem and a {@code .json} extension. */
+    public static boolean hasJsonExtension(String leaf) {
+        if (leaf == null) {
+            return false;
+        }
+        int dot = leaf.lastIndexOf('.');
+        if (dot <= 0 || dot == leaf.length() - 1) {
+            return false;
+        }
+        return ".json".equals(leaf.substring(dot).toLowerCase(Locale.ROOT));
+    }
+
+    /** Returns {@code true} when {@code data[off..off+len)} is strictly valid RFC 3629 UTF-8. */
+    public static boolean isValidUtf8(byte[] data, int off, int len) {
+        if (data == null || off < 0 || len < 0 || off > data.length - len) {
+            return false;
+        }
+        int i = off;
+        int end = off + len;
+        while (i < end) {
+            int b0 = data[i] & 0xFF;
+            if (b0 <= 0x7F) {
+                i++;
+            } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+                if (i + 1 >= end || (data[i + 1] & 0xC0) != 0x80) return false;
+                i += 2;
+            } else if (b0 == 0xE0) {
+                if (i + 2 >= end) return false;
+                int b1 = data[i + 1] & 0xFF;
+                if (b1 < 0xA0 || b1 > 0xBF || (data[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+                if (i + 2 >= end || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if (b0 == 0xED) {
+                if (i + 2 >= end) return false;
+                int b1 = data[i + 1] & 0xFF;
+                if (b1 < 0x80 || b1 > 0x9F || (data[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if (b0 == 0xF0) {
+                if (i + 3 >= end) return false;
+                int b1 = data[i + 1] & 0xFF;
+                if (b1 < 0x90 || b1 > 0xBF || (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+                if (i + 3 >= end || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else if (b0 == 0xF4) {
+                if (i + 3 >= end) return false;
+                int b1 = data[i + 1] & 0xFF;
+                if (b1 < 0x80 || b1 > 0x8F || (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Returns {@code true} when {@code data[off..off+len)} starts with the 8-byte PNG signature. */
@@ -223,11 +321,21 @@ public final class ModExportWriter {
      * Writes a 4-byte LE {@code i32} result code into {@code out} and returns {@code 4L}.
      */
     public static long handleHostQuery(Path gameDir, boolean dedicatedServer, byte[] in, byte[] out) {
+        return handleScopedHostQuery(gameDir, false, !dedicatedServer, in, out);
+    }
+
+    /**
+     * Handles a {@link HostQueryCodec#OP_FILES_WRITE_CONFIG} request:
+     * {@code [mod_id_len:u32][path_len:u32][data_len:u32][mod_id UTF-8][path UTF-8][data]}.
+     * Writes a 4-byte LE {@code i32} result code into {@code out} and returns {@code 4L}.
+     */
+    public static long handleConfigHostQuery(Path gameDir, byte[] in, byte[] out) {
+        return handleScopedHostQuery(gameDir, true, false, in, out);
+    }
+
+    private static long handleScopedHostQuery(Path gameDir, boolean configJson, boolean allowPng, byte[] in, byte[] out) {
         if (out == null || out.length < 4) {
             return HostQueryCodec.ERR_NOT_FOUND;
-        }
-        if (dedicatedServer) {
-            return writeI32(out, ERR_IO);
         }
         if (in == null || in.length < 12) {
             return writeI32(out, ERR_BAD_PATH);
@@ -240,16 +348,23 @@ public final class ModExportWriter {
             || dataLen < 0) {
             return writeI32(out, ERR_BAD_PATH);
         }
-        if (dataLen > MAX_FILE_BYTES) {
+        int maxBytes = configJson ? MAX_CONFIG_FILE_BYTES : MAX_FILE_BYTES;
+        if (dataLen > maxBytes) {
             return writeI32(out, ERR_TOO_LARGE);
         }
         long total = 12L + modLen + pathLen + dataLen;
         if (total != in.length) {
             return writeI32(out, ERR_BAD_PATH);
         }
+        if (!isValidUtf8(in, 12, modLen) || !isValidUtf8(in, 12 + modLen, pathLen)) {
+            return writeI32(out, ERR_BAD_PATH);
+        }
         String modId = new String(in, 12, modLen, StandardCharsets.UTF_8);
         String relPath = new String(in, 12 + modLen, pathLen, StandardCharsets.UTF_8);
-        int rc = writeExport(gameDir, modId, relPath, in, 12 + modLen + pathLen, dataLen);
+        int dataOff = 12 + modLen + pathLen;
+        int rc = configJson
+            ? writeConfigJson(gameDir, modId, relPath, in, dataOff, dataLen)
+            : writeExport(gameDir, modId, relPath, in, dataOff, dataLen, allowPng);
         return writeI32(out, rc);
     }
 
@@ -258,6 +373,18 @@ public final class ModExportWriter {
      * Returns the normalized directory path, or {@code null} when invalid or unsafe.
      */
     public static Path ensureModExportDir(Path gameDir, String modId) throws IOException {
+        return ensureModScopedDir(gameDir, EXPORTS_DIR_NAME, modId);
+    }
+
+    /**
+     * Ensures {@code <gameDir>/config/<modId>} exists without following symlinks or reparse points.
+     * Returns the normalized directory path, or {@code null} when invalid or unsafe.
+     */
+    public static Path ensureModConfigDir(Path gameDir, String modId) throws IOException {
+        return ensureModScopedDir(gameDir, CONFIG_DIR_NAME, modId);
+    }
+
+    private static Path ensureModScopedDir(Path gameDir, String rootDirName, String modId) throws IOException {
         if (gameDir == null || !isValidModId(modId)) {
             return null;
         }
@@ -266,12 +393,12 @@ public final class ModExportWriter {
             return null;
         }
         Path baseReal = base.toRealPath();
-        Path exportsDir = base.resolve(EXPORTS_DIR_NAME);
-        if (ensureSafeDir(exportsDir, baseReal) != OK) {
+        Path scopeDir = base.resolve(rootDirName);
+        if (ensureSafeDir(scopeDir, baseReal) != OK) {
             return null;
         }
-        Path modDir = exportsDir.resolve(modId);
-        if (ensureSafeDir(modDir, exportsDir.toRealPath()) != OK) {
+        Path modDir = scopeDir.resolve(modId);
+        if (ensureSafeDir(modDir, scopeDir.toRealPath()) != OK) {
             return null;
         }
         return modDir;
@@ -279,13 +406,51 @@ public final class ModExportWriter {
 
     /** Writes {@code data[off..off+len)} atomically to {@code <gameDir>/exports/<modId>/<relPath>}. */
     public static int writeExport(Path gameDir, String modId, String relPath, byte[] data, int off, int len) {
+        return writeExport(gameDir, modId, relPath, data, off, len, true);
+    }
+
+    /**
+     * Writes {@code data[off..off+len)} atomically to {@code <gameDir>/exports/<modId>/<relPath>}.
+     * When {@code allowPng} is {@code false} (server side), {@code .png} returns {@link #ERR_BAD_EXT}.
+     */
+    public static int writeExport(
+        Path gameDir, String modId, String relPath, byte[] data, int off, int len, boolean allowPng
+    ) {
         return writeExportWithLimits(
             gameDir, modId, relPath, data, off, len,
+            MAX_TOTAL_BYTES, MAX_FILES_PER_MOD, RATE_LIMIT_PER_SEC, System.nanoTime(), allowPng
+        );
+    }
+
+    /**
+     * Writes a valid UTF-8 {@code .json} payload ({@code <= 1 MiB}) atomically to
+     * {@code <gameDir>/config/<modId>/<relPath>} with the same traversal, symlink, quota, and
+     * rate-limit guards as {@link #writeExport}.
+     */
+    public static int writeConfigJson(Path gameDir, String modId, String relPath, byte[] data, int off, int len) {
+        if (!isValidModId(modId)) {
+            return ERR_BAD_PATH;
+        }
+        int pathRc = validateConfigJsonRelPath(relPath);
+        if (pathRc != OK) {
+            return pathRc;
+        }
+        if (data == null || off < 0 || len < 0 || off > data.length - len) {
+            return ERR_BAD_PATH;
+        }
+        if (len > MAX_CONFIG_FILE_BYTES) {
+            return ERR_TOO_LARGE;
+        }
+        if (!isValidUtf8(data, off, len)) {
+            return ERR_BAD_UTF8;
+        }
+        return writeScopedWithLimits(
+            gameDir, CONFIG_DIR_NAME, modId, relPath, data, off, len,
             MAX_TOTAL_BYTES, MAX_FILES_PER_MOD, RATE_LIMIT_PER_SEC, System.nanoTime()
         );
     }
 
-    /** Package-private/testable overload with explicit quota and clock parameters. */
+    /** Testable overload with explicit quota and clock parameters. */
     public static int writeExportWithLimits(
         Path gameDir,
         String modId,
@@ -298,10 +463,29 @@ public final class ModExportWriter {
         int rateLimitPerSec,
         long nowNs
     ) {
+        return writeExportWithLimits(
+            gameDir, modId, relPath, data, off, len,
+            maxTotalBytes, maxFiles, rateLimitPerSec, nowNs, true
+        );
+    }
+
+    private static int writeExportWithLimits(
+        Path gameDir,
+        String modId,
+        String relPath,
+        byte[] data,
+        int off,
+        int len,
+        long maxTotalBytes,
+        int maxFiles,
+        int rateLimitPerSec,
+        long nowNs,
+        boolean allowPng
+    ) {
         if (!isValidModId(modId)) {
             return ERR_BAD_PATH;
         }
-        int pathRc = validateExportRelPath(relPath);
+        int pathRc = validateExportRelPath(relPath, allowPng);
         if (pathRc != OK) {
             return pathRc;
         }
@@ -314,6 +498,25 @@ public final class ModExportWriter {
         if (relPath.toLowerCase(Locale.ROOT).endsWith(".png") && !hasPngMagic(data, off, len)) {
             return ERR_BAD_MAGIC;
         }
+        return writeScopedWithLimits(
+            gameDir, EXPORTS_DIR_NAME, modId, relPath, data, off, len,
+            maxTotalBytes, maxFiles, rateLimitPerSec, nowNs
+        );
+    }
+
+    private static int writeScopedWithLimits(
+        Path gameDir,
+        String rootDirName,
+        String modId,
+        String relPath,
+        byte[] data,
+        int off,
+        int len,
+        long maxTotalBytes,
+        int maxFiles,
+        int rateLimitPerSec,
+        long nowNs
+    ) {
         if (gameDir == null) {
             return ERR_NOT_FOUND;
         }
@@ -327,7 +530,7 @@ public final class ModExportWriter {
             }
             try {
                 Path baseReal = base.toRealPath();
-                Path exportsDir = base.resolve(EXPORTS_DIR_NAME);
+                Path exportsDir = base.resolve(rootDirName);
                 int rc = ensureSafeDir(exportsDir, baseReal);
                 if (rc != OK) {
                     return rc;

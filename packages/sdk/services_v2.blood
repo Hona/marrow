@@ -6136,14 +6136,14 @@ pub fn files_is_valid_rel_path(path: str, allow_empty: bool) -> bool {
     !files_is_reserved_segment(raw[start..n])
 }
 
-/// Service `15` (`abi_vtable.SVC_FILES`, client-only, `.Files`): stateless read-only access
-/// to player-edited files under `<gameDir>/config/<mod_id>/`, plus sandboxed export write,
-/// list, and read-back under `<gameDir>/exports/<mod_id>/`.
+/// Service `15` (`abi_vtable.SVC_FILES`, common, `.Files`): sandboxed access to the calling
+/// mod's own `<gameDir>/config/<mod_id>/` and `<gameDir>/exports/<mod_id>/` directories.
 ///
-/// Never provided to `.Server` hooks and denied on dedicated servers. Each list or read
-/// opens, reads, and closes within the call with no persistent handles, watchers, or
-/// threads, and never creates missing directories automatically. Symlinks, junctions, and
-/// reparse points are never followed (for exports, including `exports/` itself).
+/// Available on both client and server hooks (including dedicated servers, where `<gameDir>`
+/// is the server directory). `list`, `read`, `list_exports`, and `read_export` are stateless and never create directories;
+/// `write_export` and `write_config_json` write atomically via a sibling temp file with strict
+/// path, extension, quota, and rate-limit guards. Symlinks, junctions, and reparse points are
+/// never followed. Remains in `CAP_SENSITIVE_MASK` and excluded from remote/workbench masks.
 pub shareable service Files {
     /// Lists direct regular files and directories in `dir` (`""` is `<gameDir>/config/<mod_id>/`),
     /// sorted deterministically by UTF-8 byte order of `name`. Writes one line per entry as
@@ -6163,7 +6163,9 @@ pub shareable service Files {
     /// colons/ADS, control bytes, Windows reserved names, and symlinks/junctions/reparse points on
     /// any ancestor or leaf. Allows only `.png` (must start with the 8-byte PNG signature), `.json`,
     /// `.txt`, and `.csv`. Enforces `4 MiB`/file, `256 MiB` and `4,096` files per mod, and `16`
-    /// writes/s. Returns `FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code. Client-only.
+    /// writes/s. Available on client and server hooks; on server hooks and dedicated servers,
+    /// `.png` is rejected with `FILES_EXPORT_ERR_BAD_EXT` (only `.json`, `.txt`, and `.csv` are
+    /// allowed). Returns `FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code.
     fn write_export(rel_path: str, bytes: [u8]) -> i32
     /// Lists direct allowlisted regular files (`.png`, `.json`, `.txt`, `.csv`) and subdirectories
     /// in `dir` (`""` is `<gameDir>/exports/<mod_id>/`), sorted deterministically by UTF-8 byte
@@ -6184,4 +6186,10 @@ pub shareable service Files {
     /// `FILES_ERR_TOO_LARGE` (`-3`) if the file exceeds `FILES_MAX_EXPORT_BYTES` (`4 MiB`),
     /// `FILES_ERR_BAD_EXT` (`-8`) for disallowed extensions, or another negative `FILES_ERR_*` code.
     fn read_export(path: str, mut out: [u8]) -> i64
+    /// Atomically writes a strictly valid UTF-8 `.json` file (`<= FILES_MAX_FILE_BYTES`, `1 MiB`)
+    /// to `<gameDir>/config/<mod_id>/<rel_path>` (never another mod's folder, `mods/`, or `saves/`),
+    /// readable back via `Files.list` and `Files.read`. Applies the same traversal, symlink,
+    /// reserved-name, quota (`256 MiB` / `4,096` files), and rate-limit (`16/s`) guards as
+    /// `write_export`. Returns `FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code.
+    fn write_config_json(rel_path: str, bytes: [u8]) -> i32
 }

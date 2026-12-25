@@ -111,12 +111,12 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, merchant trade selection, and anvil rename (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`, `menu_rename`, `menu_cancel_quick_craft`, `menu_request_continue`, `menu_select_bundle_item`) |
 | `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_category`, `stream_queued`, `stream_close`); pair with `.AudioTick` to keep sound flowing during frame drops |
 | `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`); pair with `.AudioTick` to read samples off the render thread |
-| `marrow.Files` | `.Files` | Client-only stateless read-only access to `<gameDir>/config/<mod_id>/` (`list`, `read`, 1 MiB / 1,024-entry limits) and sandboxed `.png`/`.json`/`.txt`/`.csv` exports under `<gameDir>/exports/<mod_id>/` (`write_export`, `list_exports`, `read_export`, 4 MiB / 1,024-entry list limits, no symlinks) |
+| `marrow.Files` | `.Files` | Common sandboxed access to `<gameDir>/config/<mod_id>/` (`list`, `read`, and UTF-8 `.json`-only `write_config_json`, 1 MiB / 1,024-entry limits) and `.png`/`.json`/`.txt`/`.csv` exports under `<gameDir>/exports/<mod_id>/` (`write_export`, `list_exports`, `read_export`, 4 MiB / 1,024-entry list limits; `.png` export is client-only; no symlinks) |
 | `marrow.Cache` | `.Cache` | Async, rebuildable per-world `MCH1` disk cache under `<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/` (`get`, `put`, `delete`, `poll`, `take`, `stats`, `clear`, `flush`, 4 MiB entry cap, no symlinks) |
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 719 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 720 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

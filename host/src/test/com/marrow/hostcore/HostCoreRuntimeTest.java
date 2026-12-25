@@ -5107,8 +5107,8 @@ public final class HostCoreRuntimeTest {
 
     private static void testIssue155LiveSdkHostBridges(Path tmp) throws Exception {
         // 1. Host service capability masks for dedicated, remote client-only, and integrated hosts.
-        checkEq(0x1079DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");
-        checkEq(0x1079DL, HostCoreRuntime.computeHostServiceCapsMask(true, true), "dedicated server ignores hasLocalServer");
+        checkEq(0x1879DL, HostCoreRuntime.computeHostServiceCapsMask(true, false), "dedicated server excludes client-only SVC bits");
+        checkEq(0x1879DL, HostCoreRuntime.computeHostServiceCapsMask(true, true), "dedicated server ignores hasLocalServer");
         checkEq(0x1FEEFL, HostCoreRuntime.computeHostServiceCapsMask(false, false), "remote client excludes Admin and WorldWrite");
         checkEq(0x1FFFFL, HostCoreRuntime.computeHostServiceCapsMask(false, true), "integrated host advertises SVC_ALL_MASK");
 
@@ -5118,7 +5118,7 @@ public final class HostCoreRuntimeTest {
             check(srvRt.init(0L), "i155 dedicated init succeeds");
             checkEq(Long.toUnsignedString(HostCoreRuntime.SVC_DEDICATED_SERVER_MASK),
                 srvBackend.configs.get(HostCoreRuntime.CFG_HOST_SVC_CAPS_MASK),
-                "dedicated init publishes 0x1079D host_svc_caps_mask");
+                "dedicated init publishes 0x1879D host_svc_caps_mask");
             int callsBefore = srvBackend.setConfigCalls.get();
             check(srvRt.publishHostServiceCapsMask(HostCoreRuntime.SVC_DEDICATED_SERVER_MASK), "repeat publish returns true");
             checkEq(callsBefore, srvBackend.setConfigCalls.get(), "repeat publish skips redundant setConfig");

@@ -380,14 +380,14 @@ public final class HostCoreRuntime {
     /** Bitmask covering all 17 {@code abi_vtable.SVC_BIT_*} service groups ({@code 0x1FFFF}). */
     public static final long SVC_ALL_MASK = 0x1FFFFL;
 
-    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic|Files}). */
+    /** Client-only {@code abi_vtable.SVC_BIT_*} bits ({@code Input|Ui|Gpu|InputWrite|MenuWrite|Audio|Mic}). */
     public static final long SVC_CLIENT_ONLY_BITS =
-        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14) | (1L << 15);
+        (1L << 1) | (1L << 5) | (1L << 6) | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14);
 
     /** Server-only {@code abi_vtable.SVC_BIT_*} bits ({@code Admin|WorldWrite}). */
     public static final long SVC_SERVER_ONLY_BITS = (1L << 4) | (1L << 8);
 
-    /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x1079D}). */
+    /** {@code Core.host_caps_mask} advertised on a dedicated server ({@code 0x1879D}). */
     public static final long SVC_DEDICATED_SERVER_MASK = SVC_ALL_MASK & ~SVC_CLIENT_ONLY_BITS;
 
     /** {@code Core.host_caps_mask} advertised on a remote client-only session ({@code 0x1FEEF}). */
@@ -10792,6 +10792,9 @@ public final class HostCoreRuntime {
             if (op == HostQueryCodec.OP_FILES_WRITE_EXPORT) {
                 return ModExportWriter.handleHostQuery(gameDir(), isDedicatedServer(), in, out);
             }
+            if (op == HostQueryCodec.OP_FILES_WRITE_CONFIG) {
+                return ModExportWriter.handleConfigHostQuery(gameDir(), in, out);
+            }
             HostQueryCodec.Handler cur = this.hostQueryHandler;
             return cur != null ? cur.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
         });
@@ -16814,7 +16817,7 @@ public final class HostCoreRuntime {
 
     /**
      * Returns the {@code abi_vtable.SVC_BIT_*} mask supported for a host side and local-server
-     * availability: dedicated servers exclude client-only services ({@code 0x1079D}), remote
+     * availability: dedicated servers exclude client-only services ({@code 0x1879D}), remote
      * client-only sessions exclude server-only services ({@code 0x1FEEF}), and integrated hosts
      * advertise {@link #SVC_ALL_MASK} ({@code 0x1FFFF}).
      */
@@ -17934,8 +17937,12 @@ public final class HostCoreRuntime {
                 defId, stateId, blockHash, entityId, itemHash, itemCount, itemMeta
             );
             try {
-                dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT));
+                int out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_BLOCK_EVENT));
                 rep = HostCallCodec.readBlockEventReply(reg);
+                if ((out & HostAbi.OUT_CANCEL_EVENT) != 0 && !rep.cancelled()) {
+                    rep = new HostCallCodec.BlockEventReply(
+                        rep.flags() | HostCallCodec.BEV_REPLY_CANCEL, rep.damage(), rep.shrink());
+                }
             } finally {
                 reg.putIntLE(0L, 0);
             }

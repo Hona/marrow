@@ -1609,7 +1609,7 @@ test "hook side masks match canonical wire ABI and SDK schemas and scope generat
     assert !srv_shim.contains("marrow.MenuWrite =")
     assert !srv_shim.contains("marrow.Audio =")
     assert !srv_shim.contains("marrow.Mic =")
-    assert !srv_shim.contains("marrow.Files =")
+    assert srv_shim.contains("marrow.Files = marrow.BmodFilesLayer(ctx)")
 
     // A .Client hook never receives WorldWrite or Admin even with CAP_ENGINE_MASK.
     let cli_shim: str = emit_bmod_entry_shim("both", HOOK_HUD_2D, CAP_ENGINE_MASK, [])

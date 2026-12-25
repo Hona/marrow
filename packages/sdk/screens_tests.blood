@@ -63,6 +63,17 @@ test "screens codecs round-trip ScreenLifecycleEvent, MenuButtonSpec, and ModUpd
     let bad_spec: MenuButtonSpec = clone_menu_button_spec(spec)
     bad_spec.target = MENU_TARGET_PAUSE
     assert !is_valid_menu_button_spec(bad_spec)
+    let cw_spec: MenuButtonSpec = clone_menu_button_spec(spec)
+    cw_spec.target = MENU_TARGET_CREATE_WORLD_MORE
+    cw_spec.placement = MENU_PLACE_FULL_ROW_AFTER_ICONS
+    cw_spec.anchor_key = ""
+    assert is_valid_menu_button_spec(cw_spec)
+    cw_spec.placement = MENU_PLACE_ICON_ROW
+    assert is_valid_menu_button_spec(cw_spec)
+    cw_spec.placement = MENU_PLACE_REPLACE_BY_KEY
+    cw_spec.anchor_key = "menu.online"
+    assert !is_valid_menu_button_spec(cw_spec)
+    assert is_menu_screen_kind_allowed_over(SCREEN_KIND_CREATE_WORLD)
 
     let upd: ModUpdateInfo = ModUpdateInfo {
         available: true,
@@ -118,6 +129,7 @@ test "SimHost covers mod metadata, screen lifecycle, screen stack, host actions,
         assert !Ui.confirm_open_url("file:///tmp/x")
         assert Ui.open_known_folder(KNOWN_FOLDER_MODS)
         assert Ui.open_known_folder(KNOWN_FOLDER_MOD_EXPORTS)
+        assert Ui.open_known_folder(KNOWN_FOLDER_MOD_CONFIG)
         assert !Ui.open_known_folder(99u8)
         assert Ui.set_accept_mod_drop(true)
         Ui.request_cursor(CURSOR_POINTING_HAND)

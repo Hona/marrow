@@ -46,6 +46,8 @@ pub const SCREEN_KIND_PACK_SELECTION: u32 = 11u32
 pub const SCREEN_KIND_CREDITS: u32 = 12u32
 /// Canonical `screen_kind`: Marrow-owned `MarrowScreen`.
 pub const SCREEN_KIND_MARROW: u32 = 13u32
+/// Canonical `screen_kind`: vanilla `CreateWorldScreen`.
+pub const SCREEN_KIND_CREATE_WORLD: u32 = 14u32
 
 /// `ScreenLifecycleEvent.flags`: a parent/previous screen exists.
 pub const SCREEN_EV_HAS_PARENT: u32 = 1u32 << 0u32
@@ -100,10 +102,12 @@ pub const CONFIG_OPEN_PENDING: i32 = 6i32
 pub const MENU_TARGET_TITLE: u8 = 0u8
 /// `MenuButtonSpec.target`: vanilla `PauseScreen`.
 pub const MENU_TARGET_PAUSE: u8 = 1u8
+/// `MenuButtonSpec.target`: vanilla `CreateWorldScreen`'s `More` tab (`CreateWorldScreen$MoreTab`).
+pub const MENU_TARGET_CREATE_WORLD_MORE: u8 = 2u8
 
-/// `MenuButtonSpec.placement`: `20x20` icon button inside the centered icon row (`TitleScreen` or `PauseScreen`).
+/// `MenuButtonSpec.placement`: `20x20` icon button inside the centered icon row (`TitleScreen`, `PauseScreen`, or `CreateWorldScreen` `More` tab).
 pub const MENU_PLACE_ICON_ROW: u8 = 0u8
-/// `MenuButtonSpec.placement`: `204x20` full-width row inserted after `PauseScreen`'s icon row.
+/// `MenuButtonSpec.placement`: full-width row (`204x20` after `PauseScreen`'s icon row, or `210x20` appended to `CreateWorldScreen`'s `More` tab; supports optional `sprite_enabled` `16x16` icon on `MENU_TARGET_CREATE_WORLD_MORE`).
 pub const MENU_PLACE_FULL_ROW_AFTER_ICONS: u8 = 1u8
 /// `MenuButtonSpec.placement`: `200x20` button below `anchor_key` on `TitleScreen`, shifting surrounding rows by `+-12px`.
 pub const MENU_PLACE_CLASSIC_SHIFT_AFTER_KEY: u8 = 2u8
@@ -133,8 +137,10 @@ pub const KNOWN_FOLDER_SHADERPACKS: u8 = 3u8
 pub const KNOWN_FOLDER_SCREENSHOTS: u8 = 4u8
 /// Known folder: calling mod's sandboxed export directory `<gameDir>/exports/<mod_id>/`.
 pub const KNOWN_FOLDER_MOD_EXPORTS: u8 = 5u8
+/// Known folder: calling mod's sandboxed config directory `<gameDir>/config/<mod_id>/`.
+pub const KNOWN_FOLDER_MOD_CONFIG: u8 = 6u8
 /// Number of `KNOWN_FOLDER_*` variants.
-pub const KNOWN_FOLDER_COUNT: u8 = 6u8
+pub const KNOWN_FOLDER_COUNT: u8 = 7u8
 
 /// `Ui.open_vanilla_screen`: vanilla `OptionsScreen`.
 pub const VANILLA_SCREEN_OPTIONS: u8 = 0u8
@@ -207,7 +213,7 @@ pub struct ScreenLifecycleEvent {
 pub struct MenuButtonSpec {
     /// Stable caller-chosen button key (for example `prim.id_hash_full("modmenu:mods")`).
     pub id_hash: u64
-    /// Target vanilla screen (`MENU_TARGET_TITLE` or `MENU_TARGET_PAUSE`).
+    /// Target vanilla screen (`MENU_TARGET_TITLE`, `MENU_TARGET_PAUSE`, or `MENU_TARGET_CREATE_WORLD_MORE`).
     pub target: u8
     /// Layout placement (`MENU_PLACE_*`).
     pub placement: u8
@@ -276,7 +282,7 @@ pub fn is_valid_menu_button_spec(s: MenuButtonSpec) -> bool {
         {
             return false
         }
-    } else if s.target == MENU_TARGET_PAUSE {
+    } else if s.target == MENU_TARGET_PAUSE || s.target == MENU_TARGET_CREATE_WORLD_MORE {
         if s.placement != MENU_PLACE_ICON_ROW && s.placement != MENU_PLACE_FULL_ROW_AFTER_ICONS {
             return false
         }
@@ -653,6 +659,7 @@ pub fn is_menu_screen_kind_allowed_over(screen_kind: u32) -> bool {
         || screen_kind == SCREEN_KIND_PAUSE
         || screen_kind == SCREEN_KIND_OPTIONS
         || screen_kind == SCREEN_KIND_CONTROLS
+        || screen_kind == SCREEN_KIND_CREATE_WORLD
 }
 
 /// Copies up to `out.len()` bytes of `src` into `out` and returns `src.len().to_i64()`.

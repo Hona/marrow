@@ -3763,6 +3763,9 @@ priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
     if svc_id == abi_vtable.SVC_FILES && op == marrow.OP_FILES_WRITE_EXPORT {
         return (marrow.FILES_MAX_EXPORT_BYTES + marrow.FILES_MAX_PATH_BYTES + 16u64).to_u32()
     }
+    if svc_id == abi_vtable.SVC_FILES && op == marrow.OP_FILES_WRITE_CONFIG {
+        return (marrow.FILES_MAX_FILE_BYTES + marrow.FILES_MAX_PATH_BYTES + 16u64).to_u32()
+    }
     if svc_id == abi_vtable.SVC_GPU {
         if op == marrow.OP_GPU_MESH_UPLOAD_V32 {
             return SVC_MAX_MESH_IN_BYTES
@@ -11128,6 +11131,9 @@ priv fn svc_dispatch_files(
     if op == marrow.OP_FILES_WRITE_EXPORT {
         return svc_dispatch_files_write_export(bh, mod_slot, in_bytes, out_ptr, out_cap)
     }
+    if op == marrow.OP_FILES_WRITE_CONFIG {
+        return svc_dispatch_files_write_config(bh, mod_slot, in_bytes, out_ptr, out_cap)
+    }
     let (is_list, is_exports): (bool, bool) = if op == marrow.OP_FILES_LIST {
         (true, false)
     } else if op == marrow.OP_FILES_READ {
@@ -11157,10 +11163,6 @@ priv fn svc_dispatch_files(
 
     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
-        rt_box_put<HostBridge>(bh, move b_bx)
-        return abi_vtable.SVC_ERR_DENIED
-    }
     let offline: bool = b_sl[0u64].frame_addr == 0u64 && b_sl[0u64].host_sync_call_fn == 0u64
     let game_dir: str = b_sl[0u64].game_dir.clone()
     let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)

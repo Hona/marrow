@@ -1690,7 +1690,7 @@ priv fn svc_dispatch_ui_screen_meta(
             rt_box_put<HostBridge>(bh, move b_bx)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let ok: bool = if kind == marrow.KNOWN_FOLDER_MOD_EXPORTS {
+        let ok: bool = if kind == marrow.KNOWN_FOLDER_MOD_EXPORTS || kind == marrow.KNOWN_FOLDER_MOD_CONFIG {
             let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)
             marrow.files_is_valid_mod_id(mod_id)
                 && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)

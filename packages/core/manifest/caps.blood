@@ -1071,10 +1071,11 @@ pub const SVC_MASK_COMMON: u64 = SVC_BIT_CORE
     | SVC_BIT_WORLD_READ
     | SVC_BIT_SAVE
     | SVC_BIT_DATA
+    | SVC_BIT_FILES
     | SVC_BIT_CACHE
 
 /// Client-only services (matches `wire.SdkSide.Client`). Never provided to `.Server` hooks.
-pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE | SVC_BIT_MENU_WRITE | SVC_BIT_AUDIO | SVC_BIT_MIC | SVC_BIT_FILES
+pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU | SVC_BIT_INPUT_WRITE | SVC_BIT_MENU_WRITE | SVC_BIT_AUDIO | SVC_BIT_MIC
 
 /// Server-only services (matches `wire.SdkSide.Server`). Never provided to `.Client` hooks.
 pub const SVC_MASK_SERVER_ONLY: u64 = SVC_BIT_ADMIN | SVC_BIT_WORLD_WRITE

@@ -15,8 +15,9 @@ priv fn rft_encode_req(offset: u32, max_bytes: u32, path: [u8]) -> Vec<u8> {
 test "svc_files enforces caps, client-only side, isolation, chunked 1 MiB read, and 1024-entry limit" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
         // Capability mask constants and dedicated-server vtable gating.
-        assert (RT_SVC_DEDICATED_SERVER_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
-        assert RT_SVC_DEDICATED_SERVER_MASK == 0x1079Du64
+        assert (RT_SVC_DEDICATED_SERVER_MASK & abi_vtable.SVC_BIT_FILES) != 0u64
+        assert RT_SVC_DEDICATED_SERVER_MASK == 0x1879Du64
+        assert (RT_SVC_REMOTE_BASE_MASK & abi_vtable.SVC_BIT_FILES) == 0u64
         assert (RT_SVC_CLIENT_REMOTE_MASK & abi_vtable.SVC_BIT_FILES) != 0u64
         assert RT_SVC_CLIENT_REMOTE_MASK == 0x1FEEFu64
         let tramps: [u64; 17] = [0u64; 17]
@@ -31,7 +32,7 @@ test "svc_files enforces caps, client-only side, isolation, chunked 1 MiB read, 
             assert false
             return
         }
-        assert vt_ded.fn_files_call == 0u64
+        assert vt_ded.fn_files_call == tramps[abi_vtable.SVC_FILES.to_u64()]
         let .Some((vt_cli, _ec)) = build_slot_vtable(1u32, files_caps, 0u64, RT_SVC_CLIENT_REMOTE_MASK, wire.MC_26_4_1, tramps, 0u64, 0u64) else {
             assert false
             return
@@ -120,16 +121,18 @@ test "svc_files enforces caps, client-only side, isolation, chunked 1 MiB read, 
         b_set.has_game_dir = true
         rt_slot_put<HostBridge>(bh, move b_set)
 
-        // Denied on .Server hook and on dedicated server (HOST_FLAG_SERVER).
+        // Allowed on .Server hook and on dedicated server (HOST_FLAG_SERVER) now that Files is .Common.
         let b_srv: HostBridge = rt_slot_take<HostBridge>(bh)
         b_srv.is_server_hook = true
         rt_slot_put<HostBridge>(bh, move b_srv)
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST, req_root.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
         let b_ded: HostBridge = rt_slot_take<HostBridge>(bh)
         b_ded.is_server_hook = false
         b_ded.host_flags = wire.HOST_FLAG_SERVER
         rt_slot_put<HostBridge>(bh, move b_ded)
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST, req_root.view_of(), mut hdr_out) == 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
         let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
         b_cli.host_flags = 0u32
         rt_slot_put<HostBridge>(bh, move b_cli)
@@ -349,22 +352,26 @@ test "svc_files export list/read enforces caps, remote policy, side, isolation, 
         assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == 20i32
         assert wire.get_i64_le(hdr_out, 0u64) == marrow.FILES_ERR_NOT_FOUND
 
-        // Configure host-owned game_dir and verify .Server hook + dedicated server denial.
+        // Configure host-owned game_dir and verify .Server hook + dedicated server allow list_exports/read_export (Files is .Common).
         let b_set: HostBridge = rt_slot_take<HostBridge>(bh)
         b_set.frame_addr = 0u64
         b_set.game_dir = gdir.clone()
         b_set.has_game_dir = true
         b_set.is_server_hook = true
         rt_slot_put<HostBridge>(bh, move b_set)
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) >= 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) >= 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
 
         let b_ded: HostBridge = rt_slot_take<HostBridge>(bh)
         b_ded.is_server_hook = false
         b_ded.host_flags = wire.HOST_FLAG_SERVER
         rt_slot_put<HostBridge>(bh, move b_ded)
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
-        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_LIST_EXPORTS, req_root.view_of(), mut hdr_out) >= 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
+        assert lt_raw_mrt_call(abi_vtable.SVC_FILES, slot_a, marrow.OP_FILES_READ_EXPORT, req_a.view_of(), mut hdr_out) >= 20i32
+        assert wire.get_i64_le(hdr_out, 0u64) > 0i64
 
         let b_cli: HostBridge = rt_slot_take<HostBridge>(bh)
         b_cli.host_flags = 0u32

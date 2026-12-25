@@ -41,6 +41,8 @@ pub const FILES_EXPORT_ERR_BAD_MAGIC: i32 = -9i32
 pub const FILES_EXPORT_ERR_QUOTA: i32 = -10i32
 /// `Files.write_export` error: per-mod rolling 1-second write rate limit (`16/s`) exceeded.
 pub const FILES_EXPORT_ERR_RATE_LIMIT: i32 = -11i32
+/// `Files.write_config_json` error: payload is not strictly valid RFC 3629 UTF-8.
+pub const FILES_EXPORT_ERR_BAD_UTF8: i32 = -12i32
 
 @budget(max_heap_allocs: 0)
 priv fn me_ends_with_ascii_ci(raw: [u8], suffix: str) -> bool {
@@ -150,6 +152,94 @@ pub fn files_validate_export(rel_path: str, bytes: [u8]) -> i32 {
     let raw: [u8] = rel_path
     if me_ends_with_ascii_ci(raw, ".png") && !files_has_png_magic(bytes) {
         return FILES_EXPORT_ERR_BAD_MAGIC
+    }
+    FILES_EXPORT_OK
+}
+
+/// Validates `Files.write_export` for the calling side; when `allow_png` is `false` (server hooks
+/// and dedicated servers), `.png` paths fail closed with `FILES_EXPORT_ERR_BAD_EXT`.
+@budget(max_heap_allocs: 0)
+pub fn files_validate_export_for_side(rel_path: str, bytes: [u8], allow_png: bool) -> i32 {
+    let prc: i32 = files_validate_export_path(rel_path)
+    if prc != FILES_EXPORT_OK {
+        return prc
+    }
+    let raw: [u8] = rel_path
+    if !allow_png && me_ends_with_ascii_ci(raw, ".png") {
+        return FILES_EXPORT_ERR_BAD_EXT
+    }
+    if bytes.len() > FILES_MAX_EXPORT_BYTES {
+        return FILES_EXPORT_ERR_TOO_LARGE
+    }
+    if me_ends_with_ascii_ci(raw, ".png") && !files_has_png_magic(bytes) {
+        return FILES_EXPORT_ERR_BAD_MAGIC
+    }
+    FILES_EXPORT_OK
+}
+
+/// Returns `true` when `bytes` is strictly valid RFC 3629 UTF-8 (rejects overlongs, UTF-16
+/// surrogates, code points above `U+10FFFF`, truncated sequences, and stray continuation bytes).
+@budget(max_heap_allocs: 0)
+pub fn files_is_valid_utf8(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 <= 0x7Fu8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n || (bytes[i + 1u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 == 0xE0u8 {
+            if i + 2u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0xA0u8 || b1 > 0xBFu8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if (b0 >= 0xE1u8 && b0 <= 0xECu8) || (b0 >= 0xEEu8 && b0 <= 0xEFu8) {
+            if i + 2u64 >= n || (bytes[i + 1u64] & 0xC0u8) != 0x80u8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if b0 == 0xEDu8 {
+            if i + 2u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x9Fu8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if b0 == 0xF0u8 {
+            if i + 3u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x90u8 || b1 > 0xBFu8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 || (bytes[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else if b0 >= 0xF1u8 && b0 <= 0xF3u8 {
+            if i + 3u64 >= n || (bytes[i + 1u64] & 0xC0u8) != 0x80u8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 || (bytes[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else if b0 == 0xF4u8 {
+            if i + 3u64 >= n { return false }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x8Fu8 || (bytes[i + 2u64] & 0xC0u8) != 0x80u8 || (bytes[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a `Files.write_config_json` relative path (`.json`-only with non-empty stem),
+/// payload size (`<= FILES_MAX_FILE_BYTES`, 1 MiB), and strict RFC 3629 UTF-8 encoding.
+@budget(max_heap_allocs: 0)
+pub fn files_validate_config_json(rel_path: str, bytes: [u8]) -> i32 {
+    let prc: i32 = files_validate_export_path(rel_path)
+    if prc != FILES_EXPORT_OK {
+        return prc
+    }
+    let raw: [u8] = rel_path
+    if !me_ends_with_ascii_ci(raw, ".json") {
+        return FILES_EXPORT_ERR_BAD_EXT
+    }
+    if bytes.len() > FILES_MAX_FILE_BYTES {
+        return FILES_EXPORT_ERR_TOO_LARGE
+    }
+    if !files_is_valid_utf8(bytes) {
+        return FILES_EXPORT_ERR_BAD_UTF8
     }
     FILES_EXPORT_OK
 }

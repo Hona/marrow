@@ -11568,6 +11568,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
     }
 
+    fn write_config_json(rel_path: str, bytes: [u8]) -> i32 {
+        let vrc: i32 = files_validate_config_json(rel_path, bytes)
+        if vrc != FILES_EXPORT_OK { return vrc }
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_FILES) == 0u64 { return FILES_EXPORT_ERR_IO }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            let mtime_ms: u64 = st.time_ns / 1_000_000u64
+            sim_files_write_config_json_locked(mut st.files, slot, rel_path, bytes, mtime_ms)
+        })
+    }
+
     // --- 16: Cache ---
     fn get(ns: u64, key: u64) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
@@ -11941,6 +11952,72 @@ pub fn sim_put_file(
         })
         true
     })
+}
+
+/// Writes a validated UTF-8 `.json` file into `fs` for `owner` so subsequent `Files.list` and
+/// `Files.read` calls observe it in `SimHost` and offline runtime tests.
+pub fn sim_files_write_config_json_locked(
+    mut fs: SimFilesState,
+    owner: u32,
+    rel_path: str,
+    bytes: [u8],
+    mtime_ms: u64,
+) -> i32 {
+    let vrc: i32 = files_validate_config_json(rel_path, bytes)
+    if vrc != FILES_EXPORT_OK {
+        return vrc
+    }
+    if sim_files_ancestor_is_file(fs, owner, rel_path) {
+        return FILES_EXPORT_ERR_NOT_DIR
+    }
+    let existing_opt: Option<u64> = sim_files_find(fs, owner, rel_path)
+    let existing_bytes: u64 = 0u64
+    let existed: bool = false
+    if existing_opt is .Some(eidx) {
+        if fs.entries[eidx].is_dir {
+            return FILES_EXPORT_ERR_NOT_FILE
+        }
+        existed = true
+        existing_bytes = fs.entries[eidx].data.len()
+    }
+    let cur_files: u32 = 0u32
+    let cur_bytes: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < fs.entries.len() {
+        if fs.entries[ei].owner_slot == owner && !fs.entries[ei].is_dir {
+            cur_files += 1u32
+            cur_bytes += fs.entries[ei].data.len()
+        }
+        ei += 1u64
+    }
+    let new_files: u32 = if existed { cur_files } else { cur_files + 1u32 }
+    let base_bytes: u64 = if cur_bytes >= existing_bytes { cur_bytes - existing_bytes } else { 0u64 }
+    let new_bytes: u64 = base_bytes + bytes.len()
+    if new_files > FILES_EXPORT_MAX_FILES || new_bytes > FILES_EXPORT_MAX_TOTAL_BYTES {
+        return FILES_EXPORT_ERR_QUOTA
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        buf.push(bytes[i])
+        i += 1u64
+    }
+    if existing_opt is .Some(eidx) {
+        fs.entries[eidx].data = move buf
+        fs.entries[eidx].mtime_ms = mtime_ms
+        return FILES_EXPORT_OK
+    }
+    if !sim_files_ensure_parents(mut fs, owner, rel_path, mtime_ms) {
+        return FILES_EXPORT_ERR_NOT_DIR
+    }
+    fs.entries.push(SimFileEntry {
+        owner_slot: owner
+        path: rel_path.clone()
+        is_dir: false
+        mtime_ms
+        data: move buf
+    })
+    FILES_EXPORT_OK
 }
 
 /// Creates a simulated directory at `dir` (`""` creates the empty mod root folder)
