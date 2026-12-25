@@ -154,3 +154,330 @@ test "block_ops_sim_host_loot_crops_tags_hit_and_placement" {
     assert res[2u64].item_hash == oak_h && res[2u64].count == 1u32
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bot_sim_tag_entries_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    kind: u8,
+    tag_hash: u64,
+    mut out: [u64],
+) -> i64 {
+    provide { SimHost(s) } {
+        Data.tag_entries(kind, tag_hash, mut out)
+    }
+}
+
+test "data_tag_entries_codec_and_sim_host" {
+    // Request wire codec round-trip, reserved-byte zeroing, and short-buffer rejection.
+    let req: [u8; 24] = [0xFFu8; 24]
+    let sample_tag: u64 = 0xFEDC_BA98_7654_3210u64
+    assert encode_tag_entries_req(mut req, TAG_KIND_FLUID, 17u32, 512u32, sample_tag)
+    assert req[1u64] == 0u8 && req[2u64] == 0u8 && req[3u64] == 0u8
+    assert wire.get_u32_le(req, 12u64) == 0u32
+    assert decode_tag_entries_req(req) == .Some((TAG_KIND_FLUID, 17u32, 512u32, sample_tag))
+    let short: [u8; 23] = [0u8; 23]
+    assert !encode_tag_entries_req(mut short, TAG_KIND_ITEM, 0u32, 0u32, sample_tag)
+    assert decode_tag_entries_req(short).is_none()
+    assert TAG_ENTRIES_WIRE_MAX_CHUNK == 8189u64
+    assert REGISTRY_IDS_WIRE_RESP_HDR_BYTES + TAG_ENTRIES_WIRE_MAX_CHUNK * 8u64 <= 65_536u64
+
+    let s = sim_new()
+    // Include high-bit unsigned u64 hashes (> i64::MAX) to verify unsigned sort order.
+    let h_lo: u64 = 0x0000_0000_0000_0042u64
+    let h_mid: u64 = 0x7FFF_FFFF_FFFF_FF00u64
+    let h_hi: u64 = 0x8000_0000_0000_0001u64
+    let h_top: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+    let planks_h: u64 = std.hash.xxh64("minecraft:planks", 0u64)
+    let empty_h: u64 = std.hash.xxh64("c:dusts/coal", 0u64)
+    let absent_h: u64 = std.hash.xxh64("c:gems/unobtainium", 0u64)
+    let raw_iron_h: u64 = std.hash.xxh64("c:raw_materials/iron", 0u64)
+    let mixed_h: u64 = std.hash.xxh64("c:ingots/iron", 0u64)
+    let big_h: u64 = std.hash.xxh64("demo:big_tag", 0u64)
+
+    // Unsorted, duplicate, and zero entries; same tag name registered separately for ITEM and BLOCK.
+    sim_add_named_tag(s, TAG_KIND_ITEM, "minecraft:planks", [h_top, 0u64, h_lo, h_hi, h_lo])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "minecraft:planks", [h_hi])
+    sim_add_named_tag(s, TAG_KIND_BLOCK, "minecraft:planks", [h_mid])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "c:dusts/coal", [])
+
+    // Kind-less sim_add_tag entries (plus 0u64 sentinel ignored).
+    sim_add_tag(s, raw_iron_h, resource.key_from_bits(h_hi))
+    sim_add_tag(s, raw_iron_h, resource.key_from_bits(h_lo))
+    sim_add_tag(s, raw_iron_h, resource.key_from_bits(h_hi))
+    sim_add_tag(s, raw_iron_h, resource.key_empty())
+    sim_add_tag(s, 0u64, resource.key_from_bits(h_lo))
+
+    // Mixed sim_add_named_tag + sim_add_tag: named member stays scoped to ITEM, untyped merges in.
+    sim_add_named_tag(s, TAG_KIND_ITEM, "c:ingots/iron", [h_hi])
+    sim_add_tag(s, mixed_h, resource.key_from_bits(h_lo))
+
+    // > 256 members to exercise the heap-backed SimHost path (with duplicates and reverse order).
+    let big_in: Vec<u64> = Vec.with_capacity<u64>(302u64)
+    let bi: u64 = 300u64
+    while bi > 0u64 {
+        big_in.push(0x1000u64 + bi)
+        bi -= 1u64
+    }
+    big_in.push(0x1001u64)
+    big_in.push(0u64)
+    sim_add_named_tag(s, TAG_KIND_ITEM, "demo:big_tag", big_in.view_of())
+
+    // Zero-alloc empty probe, exact/small read, and oversized caller buffer for a small tag.
+    let probe: [u64; 0] = []
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, planks_h, mut probe) == 3i64
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, empty_h, mut probe) == 0i64
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, absent_h, mut probe) == 0i64
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_FLUID, planks_h, mut probe) == 0i64
+    let small: [u64; 5] = [0xDEADu64; 5]
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, planks_h, mut small) == 3i64
+    assert small[0u64] == h_lo && small[1u64] == h_hi && small[2u64] == h_top
+    assert small[3u64] == 0xDEADu64 && small[4u64] == 0xDEADu64
+    let wide: [u64; 512] = [0xBEEFu64; 512]
+    assert bot_sim_tag_entries_zero_alloc(s, TAG_KIND_ITEM, planks_h, mut wide) == 3i64
+    assert wide[0u64] == h_lo && wide[1u64] == h_hi && wide[2u64] == h_top && wide[3u64] == 0xBEEFu64
+
+    provide { SimHost(s) } {
+        // Truncated buffer copies sorted prefix and still returns full total count.
+        let two: [u64; 2] = [0u64; 2]
+        assert Data.tag_entries(TAG_KIND_ITEM, planks_h, mut two) == 3i64
+        assert two[0u64] == h_lo && two[1u64] == h_hi
+
+        // Kind isolation between ITEM, BLOCK, and FLUID.
+        let blk: [u64; 4] = [0u64; 4]
+        assert Data.tag_entries(TAG_KIND_BLOCK, planks_h, mut blk) == 1i64
+        assert blk[0u64] == h_mid
+        assert Data.tag_entries(TAG_KIND_FLUID, planks_h, mut blk) == 0i64
+
+        // Kind-less sim_add_tag and mixed named + untyped.
+        let ri: [u64; 4] = [0u64; 4]
+        assert Data.tag_entries(TAG_KIND_ITEM, raw_iron_h, mut ri) == 2i64
+        assert ri[0u64] == h_lo && ri[1u64] == h_hi
+        let mx: [u64; 4] = [0u64; 4]
+        assert Data.tag_entries(TAG_KIND_ITEM, mixed_h, mut mx) == 2i64
+        assert mx[0u64] == h_lo && mx[1u64] == h_hi
+        assert Data.tag_entries(TAG_KIND_BLOCK, mixed_h, mut mx) == 1i64
+        assert mx[0u64] == h_lo
+
+        // Invalid kind and zero tag_hash return -1.
+        assert Data.tag_entries(TAG_KIND_COUNT, planks_h, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+        assert Data.tag_entries(255u8, planks_h, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+        assert Data.tag_entries(TAG_KIND_ITEM, 0u64, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+
+        // > 256 members: probe, truncated, and full read.
+        assert Data.tag_entries(TAG_KIND_ITEM, big_h, mut probe) == 300i64
+        let big_part: [u64; 260] = [0u64; 260]
+        assert Data.tag_entries(TAG_KIND_ITEM, big_h, mut big_part) == 300i64
+        assert big_part[0u64] == 0x1001u64 && big_part[259u64] == 0x1000u64 + 260u64
+        let big_out: [u64; 320] = [0u64; 320]
+        assert Data.tag_entries(TAG_KIND_ITEM, big_h, mut big_out) == 300i64
+        let k: u64 = 0u64
+        while k < 300u64 {
+            assert big_out[k] == 0x1001u64 + k
+            k += 1u64
+        }
+        assert big_out[300u64] == 0u64
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
+
+// 0 = normal (600 entries: 0x100 + i)
+// 1 = stamp changes once on call 2 (switches to 0x2000 + i, 600 entries) -> retry succeeds
+// 2 = stamp changes on every call -> -2
+// 3 = total changes on even calls -> -2
+// 4 = zero-length chunk stall on call 2 -> -1
+// 5 = unaligned clen (not multiple of 8) -> -1
+// 6 = oversized clen -> -1
+// 7 = short header (< 20 bytes) -> -1
+// 8 = probe returns non-zero clen -> -1
+// 9 = negative status on call 2 (disappeared mid-transfer) -> -2
+priv struct TagEntriesMockState {
+    priv mode: u32
+    priv calls: u32
+    priv denied: u32
+    priv max_out_seen: u64
+    priv total: u64
+}
+
+priv layer TagEntriesMockInvoker(ms: std.sync.Shared<std.sync.Mutex<TagEntriesMockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, code: i32) {
+        assert code == abi_vtable.SVC_ERR_DENIED
+        std.sync.Shared.with_mutex<TagEntriesMockState, ()>(ms, |mut st: TagEntriesMockState| {
+            st.denied += 1u32
+        })
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_DATA
+        assert op == OP_DATA_TAG_ENTRIES
+        assert in_bytes.len() == TAG_ENTRIES_REQ_WIRE_BYTES
+        assert out_buf.len() <= 4116u64
+        let .Some((kind, off_u32, max_u32, tag_hash)) = decode_tag_entries_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        assert kind == TAG_KIND_ITEM
+        assert tag_hash == 0xAABB_CCDD_EEFF_0011u64
+        let out_len: u64 = out_buf.len()
+        let (mode, cnum, total): (u32, u32, u64) = std.sync.Shared.with_mutex<TagEntriesMockState, (u32, u32, u64)>(
+            ms,
+            |mut st: TagEntriesMockState| -> (u32, u32, u64) {
+                st.calls += 1u32
+                if out_len > st.max_out_seen {
+                    st.max_out_seen = out_len
+                }
+                (st.mode, st.calls, st.total)
+            },
+        )
+        if mode == 7u32 {
+            return 12i32
+        }
+        if mode == 8u32 {
+            wire.put_i64_le(mut out_buf, 0u64, 3i64)
+            wire.put_u64_le(mut out_buf, 8u64, 1u64)
+            wire.put_u32_le(mut out_buf, 16u64, 8u32)
+            return 20i32
+        }
+        if mode == 5u32 {
+            wire.put_i64_le(mut out_buf, 0u64, 2i64)
+            wire.put_u64_le(mut out_buf, 8u64, 1u64)
+            wire.put_u32_le(mut out_buf, 16u64, 5u32)
+            return 25i32
+        }
+        if mode == 6u32 {
+            wire.put_i64_le(mut out_buf, 0u64, 2i64)
+            wire.put_u64_le(mut out_buf, 8u64, 1u64)
+            wire.put_u32_le(mut out_buf, 16u64, 99_992u32)
+            return 20i32
+        }
+        if mode == 9u32 && (cnum % 2u32) == 0u32 {
+            wire.put_i64_le(mut out_buf, 0u64, REGISTRY_IDS_ERR_NOT_FOUND)
+            wire.put_u64_le(mut out_buf, 8u64, 0u64)
+            wire.put_u32_le(mut out_buf, 16u64, 0u32)
+            return 20i32
+        }
+        let use_b: bool = mode == 1u32 && cnum >= 2u32
+        let base: u64 = if use_b { 0x2000u64 } else { 0x100u64 }
+        let stamp: u64 = if mode == 2u32 { cnum.to_u64() } else if use_b { 2u64 } else { 1u64 }
+        let status: i64 = if mode == 3u32 && (cnum % 2u32) == 0u32 {
+            (total + 1u64).to_i64()
+        } else {
+            total.to_i64()
+        }
+        if mode == 4u32 && cnum >= 2u32 {
+            wire.put_i64_le(mut out_buf, 0u64, status)
+            wire.put_u64_le(mut out_buf, 8u64, stamp)
+            wire.put_u32_le(mut out_buf, 16u64, 0u32)
+            return 20i32
+        }
+        let off: u64 = off_u32.to_u64()
+        let fit: u64 = (out_len - REGISTRY_IDS_WIRE_RESP_HDR_BYTES) / 8u64
+        let want: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let cn: u64 = if off >= total { 0u64 } else if total - off < want { total - off } else { want }
+        wire.put_i64_le(mut out_buf, 0u64, status)
+        wire.put_u64_le(mut out_buf, 8u64, stamp)
+        wire.put_u32_le(mut out_buf, 16u64, (cn * 8u64).to_u32())
+        let i: u64 = 0u64
+        while i < cn {
+            wire.put_u64_le(mut out_buf, REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i * 8u64, base + off + i)
+            i += 1u64
+        }
+        (REGISTRY_IDS_WIRE_RESP_HDR_BYTES + cn * 8u64).to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bot_bmod_tag_entries_zero_alloc(
+    ms: std.sync.Shared<std.sync.Mutex<TagEntriesMockState>>,
+    ctx: VtableCallCtx,
+    tag_hash: u64,
+    mut out: [u64],
+) -> i64 {
+    provide { VtableInvoker = TagEntriesMockInvoker(ms) } {
+        provide { Data = BmodDataLayer(ctx) } {
+            Data.tag_entries(TAG_KIND_ITEM, tag_hash, mut out)
+        }
+    }
+}
+
+priv fn bot_reset_mock(ms: std.sync.Shared<std.sync.Mutex<TagEntriesMockState>>, mode: u32, total: u64) {
+    std.sync.Shared.with_mutex<TagEntriesMockState, ()>(ms, |mut st: TagEntriesMockState| {
+        st.mode = mode
+        st.calls = 0u32
+        st.denied = 0u32
+        st.max_out_seen = 0u64
+        st.total = total
+    })
+}
+
+test "bmod_data_tag_entries_chunked_retry_and_validation" {
+    let ms = std.sync.Shared.new_mutex<TagEntriesMockState>(TagEntriesMockState {
+        mode: 0u32, calls: 0u32, denied: 0u32, max_out_seen: 0u64, total: 600u64,
+    })
+    let th: u64 = 0xAABB_CCDD_EEFF_0011u64
+    let ctx_ok: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 1u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_DATA,
+    }
+    let ctx_no: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 2u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+
+    // Zero-alloc empty probe and multi-chunk 600-entry read (2 chunks: 512 + 88).
+    let probe: [u64; 0] = []
+    assert bot_bmod_tag_entries_zero_alloc(ms, ctx_ok, th, mut probe) == 600i64
+    bot_reset_mock(ms, 0u32, 600u64)
+    let buf: [u64; 600] = [0u64; 600]
+    assert bot_bmod_tag_entries_zero_alloc(ms, ctx_ok, th, mut buf) == 600i64
+    assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 2u32
+    let i: u64 = 0u64
+    while i < 600u64 {
+        assert buf[i] == 0x100u64 + i
+        i += 1u64
+    }
+
+    // Large caller buffer with small tag completes in 1 call and 0 heap allocations.
+    bot_reset_mock(ms, 0u32, 3u64)
+    assert bot_bmod_tag_entries_zero_alloc(ms, ctx_ok, th, mut buf) == 3i64
+    assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 1u32
+
+    provide { VtableInvoker = TagEntriesMockInvoker(ms) } {
+        provide { Data = BmodDataLayer(ctx_ok) } {
+            // Single stamp change retries once from offset 0 and returns coherent snapshot B.
+            bot_reset_mock(ms, 1u32, 600u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == 600i64
+            assert buf[0u64] == 0x2000u64 && buf[511u64] == 0x2000u64 + 511u64 && buf[599u64] == 0x2000u64 + 599u64
+
+            // Repeated stamp change, total change, and mid-transfer negative status -> -2.
+            bot_reset_mock(ms, 2u32, 600u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_CHANGED
+            bot_reset_mock(ms, 3u32, 600u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_CHANGED
+            bot_reset_mock(ms, 9u32, 600u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_CHANGED
+
+            // Malformed replies -> -1.
+            bot_reset_mock(ms, 4u32, 600u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_NOT_FOUND
+            bot_reset_mock(ms, 5u32, 2u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_NOT_FOUND
+            bot_reset_mock(ms, 6u32, 2u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_NOT_FOUND
+            bot_reset_mock(ms, 7u32, 2u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut buf) == REGISTRY_IDS_ERR_NOT_FOUND
+            bot_reset_mock(ms, 8u32, 3u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+
+            // Invalid kind / zero tag_hash short-circuit without invoking vtable.
+            bot_reset_mock(ms, 0u32, 3u64)
+            assert Data.tag_entries(TAG_KIND_COUNT, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert Data.tag_entries(TAG_KIND_ITEM, 0u64, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 0u32
+        }
+        provide { Data = BmodDataLayer(ctx_no) } {
+            bot_reset_mock(ms, 0u32, 3u64)
+            assert Data.tag_entries(TAG_KIND_ITEM, th, mut probe) == REGISTRY_IDS_ERR_NOT_FOUND
+            assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.denied }) == 1u32
+            assert std.sync.Shared.with_mutex<TagEntriesMockState, u32>(ms, |mut st: TagEntriesMockState| -> u32 { st.calls }) == 0u32
+        }
+    }
+    std.sync.Shared.release_mutex<TagEntriesMockState>(move ms)
+}

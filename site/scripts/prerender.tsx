@@ -348,7 +348,7 @@ function buildLlmsTxt(): string {
 - Runtime metadata & release list: ${ORIGIN}/registry/v1/runtime.json
 
 ## Public SDK v3 (\`packages/sdk\`, package \`marrow\`)
-17-service capability-split, side-scoped mod SDK v3 (651 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
+17-service capability-split, side-scoped mod SDK v3 (652 opcodes, append-only \`.bmod\` ABI v4 with \`SDK1\` prefix compatibility; declare \`sdk: "^0.3.1"\` and \`mc: ["26.4.1"]\` in \`marrow.blood\`) plus the \`marrow.SimHost\` test layer:
 1. \`marrow.Core\`: timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.
 2. \`marrow.Input\`: keyboard, pointer, buttons, scroll, typed characters, active modifier keys, and typed open-screen mouse events (\`screen_mouse_event\`).
 3. \`marrow.Assets\`: read-only pack assets, localization lookup, and asset existence probes.
@@ -359,7 +359,7 @@ function buildLlmsTxt(): string {
 8. \`marrow.WorldRead\`: read-only dimension-aware blocks, client-only block-action confirmation sequences (\`block_acks\`), client-only baked block appearance and biome tints (\`appearance_epoch\`, \`block_appearance\`, \`biome_tints\`), world info (time, weather, difficulty, height), world and dimension identity (\`world_identity\`, \`dimension_name\`, \`dimension_list\`), bulk \`MCS1\` chunk snapshots, events, and loaded-chunk pagination (\`chunk_snapshot\`, \`chunk_events\`, \`loaded_chunks\`), server-only async saved-chunk reads, region discovery, and ephemeral \`MTS1\`/\`MCS1\` terrain previews (\`saved_regions_req\`, \`saved_region_mask_req\`, \`saved_chunk_req\`, \`world_query_cancel\`, \`world_query_poll\`, \`world_query_take\`, \`terrain_sample_req\`, \`terrain_preview_info\`), sign text, chunk load state, shape-aware raycasts (\`raycast\`, \`raycast_shapes\`), lighting, biomes, redstone, entities (including UUID, custom name, and held or dropped items), players, and inventory slot reads.
 9. \`marrow.WorldWrite\`: mutating blocks, fills, entities, entity velocity, damage, audio, player inventory, storage transfers, dirty chunk sections, and screens.
 10. \`marrow.Save\`: per-world opaque blob persistence, dirty flags, and string config key/value storage.
-11. \`marrow.Data\`: tag checks, recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
+11. \`marrow.Data\`: tag checks and reverse member lookups (\`tag_entries\`), recipe counts, definition IDs, canonical hashes, packed \`.clot\` sections, and registry ID listings.
 12. \`marrow.InputWrite\` (client-only): logical player action holds/clicks, local view turning, death/sleeping screen button presses, vanilla sign/book editor text input, and keybind rebind/reset/save (\`keybind_set\`, \`keybind_reset\`, \`keybind_reset_all\`, \`keybind_save\`).
 13. \`marrow.MenuWrite\` (client-only): queued open-menu slot clicks, buttons, recipe placement, merchant trade selection, anvil item renaming, quick-craft drag cancel, same-event continuation, and bundle item selection.
 14. \`marrow.Audio\` (client-only): streamed 48 kHz mono i16 PCM playback scaled by vanilla Master and each stream's selected category slider (Voice/Speech by default).

@@ -10605,6 +10605,9 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): Data needs { VtableInvoker } {
         if kind >= TAG_KIND_COUNT || entry_hash == 0u64 { return REGISTRY_IDS_ERR_NOT_FOUND }
         bmod_call_tag_lines_chunked(ctx, OP_DATA_ENTRY_TAGS, kind, entry_hash, mut out)
     }
+    fn tag_entries(kind: u8, tag_hash: u64, mut out: [u64]) -> i64 {
+        bmod_call_tag_entries_chunked(ctx, kind, tag_hash, mut out)
+    }
     fn entity_type_categories(mut out: [u8]) -> i64 {
         bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_DATA, OP_DATA_ENTITY_TYPE_CATEGORIES, 0u64, mut out, -1i64)
     }
@@ -10874,6 +10877,120 @@ priv fn bmod_call_tag_lines_chunked(
 }
 
 priv const BMOD_REGISTRY_IDS_STACK_DATA_BYTES: u64 = 4096u64
+priv const BMOD_TAG_ENTRIES_STACK_CHUNK: u64 = 512u64
+
+priv fn bmod_tag_entries_once(
+    ctx: VtableCallCtx,
+    kind: u8,
+    tag_hash: u64,
+    mut resp: [u8],
+    mut out: [u64],
+) -> i64 needs { VtableInvoker } {
+    if resp.len() < REGISTRY_IDS_WIRE_RESP_HDR_BYTES + 8u64 {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    let max_entries: u64 = (resp.len() - REGISTRY_IDS_WIRE_RESP_HDR_BYTES) / 8u64
+    let req: [u8; 24] = [0u8; 24]
+    let copied: u64 = 0u64
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let target: u64 = out.len()
+    let first: bool = true
+    while first || copied < target {
+        if copied > std.u32.MAX.to_u64() {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let rem: u64 = target - copied
+        let want: u64 = if rem < max_entries { rem } else { max_entries }
+        if !encode_tag_entries_req(mut req, kind, copied.to_u32(), want.to_u32(), tag_hash) {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        wire.put_i64_le(mut resp, 0u64, REGISTRY_IDS_ERR_NOT_FOUND)
+        wire.put_u64_le(mut resp, 8u64, 0u64)
+        wire.put_u32_le(mut resp, 16u64, 0u32)
+        let rcap: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + want * 8u64
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_TAG_ENTRIES, req, mut resp[0u64..rcap]) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let clen: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 {
+            return if first { REGISTRY_IDS_ERR_NOT_FOUND } else { REGISTRY_IDS_ERR_CHANGED }
+        }
+        if (clen & 7u64) != 0u64 || clen > used - REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let c_entries: u64 = clen >> 3u64
+        if c_entries > want {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            let tu: u64 = status.to_u64()
+            target = if tu < out.len() { tu } else { out.len() }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return REGISTRY_IDS_ERR_CHANGED
+        }
+        if c_entries > target - copied {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if c_entries > 0u64 {
+            let i: u64 = 0u64
+            while i < c_entries {
+                out[copied + i] = wire.get_u64_le(resp, REGISTRY_IDS_WIRE_RESP_HDR_BYTES + i * 8u64)
+                i += 1u64
+            }
+            copied += c_entries
+        } else if copied < target {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+    }
+    expected_total
+}
+
+priv fn bmod_call_tag_entries_chunked(
+    ctx: VtableCallCtx,
+    kind: u8,
+    tag_hash: u64,
+    mut out: [u64],
+) -> i64 needs { VtableInvoker } {
+    if !bmod_can_call(ctx, abi_vtable.SVC_DATA) || kind >= TAG_KIND_COUNT || tag_hash == 0u64 {
+        return REGISTRY_IDS_ERR_NOT_FOUND
+    }
+    if out.len() == 0u64 {
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_tag_entries_req(mut req, kind, 0u32, 0u32, tag_hash) {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let resp: [u8; 20] = [0u8; 20]
+        wire.put_i64_le(mut resp, 0u64, REGISTRY_IDS_ERR_NOT_FOUND)
+        let .Some(used) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_TAG_ENTRIES, req, mut resp) else {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        if used < REGISTRY_IDS_WIRE_RESP_HDR_BYTES {
+            return REGISTRY_IDS_ERR_NOT_FOUND
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let clen: u32 = wire.get_u32_le(resp, 16u64)
+        return if status < 0i64 || clen != 0u32 { REGISTRY_IDS_ERR_NOT_FOUND } else { status }
+    }
+    // Always stream through a fixed 4 KiB stack buffer (512 u64 entries per chunk) so callers
+    // passing large reusable output buffers never trigger a heap allocation on the hot path.
+    let resp: [u8; 4116] = [0u8; 4116]
+    let chunk_entries: u64 = if out.len() < BMOD_TAG_ENTRIES_STACK_CHUNK { out.len() } else { BMOD_TAG_ENTRIES_STACK_CHUNK }
+    let rlen: u64 = REGISTRY_IDS_WIRE_RESP_HDR_BYTES + chunk_entries * 8u64
+    let rc: i64 = bmod_tag_entries_once(ctx, kind, tag_hash, mut resp[0u64..rlen], mut out)
+    if rc == REGISTRY_IDS_ERR_CHANGED {
+        return bmod_tag_entries_once(ctx, kind, tag_hash, mut resp[0u64..rlen], mut out)
+    }
+    rc
+}
 
 priv fn bmod_registry_ids_chunk_once(
     ctx: VtableCallCtx,

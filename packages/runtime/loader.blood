@@ -9112,6 +9112,8 @@ priv fn svc_dispatch_data(
         }
     } else if op >= marrow.OP_DATA_TAG_IDS && op <= marrow.OP_DATA_ENTRY_TAGS {
         svc_data_tag_strings(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_DATA_TAG_ENTRIES {
+        svc_data_tag_entries(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_DATA_ENTITY_TYPE_CATEGORIES || op == marrow.OP_DATA_FLUID_TINT {
         svc_data_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_DATA_REVISION {

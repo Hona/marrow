@@ -239,39 +239,39 @@ priv fn rt_find_tag_idx(st: marrow.SimState, tag_hash: u64) -> Option<u64> {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn rt_mtag_has_kind(raw: [u8], kind_code: u64, tag_hash: u64, entry_hash: u64) -> bool {
+priv fn rt_mtag_find_member_span(raw: [u8], kind_code: u64, tag_hash: u64) -> Option<(u64, u64)> {
     let n: u64 = raw.len()
-    if n < RT_MTAG_HEADER_BYTES || kind_code >= RT_MTAG_KIND_COUNT || tag_hash == 0u64 || entry_hash == 0u64 {
-        return false
+    if n < RT_MTAG_HEADER_BYTES || kind_code >= RT_MTAG_KIND_COUNT || tag_hash == 0u64 {
+        return .None
     }
     if std.bytes.load_u32_le(raw, 0u64) != RT_MTAG_MAGIC
         || std.bytes.load_u32_le(raw, 4u64) != RT_MTAG_VERSION
     {
-        return false
+        return .None
     }
     let tag_n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
     let mem_n: u64 = std.bytes.load_u32_le(raw, 12u64).to_u64()
     let avail: u64 = n - RT_MTAG_HEADER_BYTES
     if tag_n > avail / RT_MTAG_DEF_BYTES {
-        return false
+        return .None
     }
     let mem_base: u64 = RT_MTAG_HEADER_BYTES + tag_n * RT_MTAG_DEF_BYTES
     let rem: u64 = n - mem_base
     if mem_n > rem / 8u64 {
-        return false
+        return .None
     }
     let mflags: u32 = std.bytes.load_u32_le(raw, 40u64)
     if (mflags & RT_MTAG_FLAG_NAMES) == 0u32 {
         if mem_n * 8u64 != rem {
-            return false
+            return .None
         }
     } else if tag_n > (rem - mem_n * 8u64) / 8u64 {
-        return false
+        return .None
     }
     let start: u64 = std.bytes.load_u32_le(raw, 16u64 + kind_code * 4u64).to_u64()
     let end: u64 = std.bytes.load_u32_le(raw, 20u64 + kind_code * 4u64).to_u64()
     if start > end || end > tag_n {
-        return false
+        return .None
     }
     let lo: u64 = start
     let hi: u64 = end
@@ -287,22 +287,33 @@ priv fn rt_mtag_has_kind(raw: [u8], kind_code: u64, tag_hash: u64, entry_hash: u
             let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
             let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
             if m_off > mem_n || m_len > mem_n - m_off {
-                return false
+                return .None
             }
-            let mlo: u64 = 0u64
-            let mhi: u64 = m_len
-            while mlo < mhi {
-                let mmid: u64 = mlo + ((mhi - mlo) >> 1u64)
-                let v: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + mmid) * 8u64)
-                if v < entry_hash {
-                    mlo = mmid + 1u64
-                } else if v > entry_hash {
-                    mhi = mmid
-                } else {
-                    return true
-                }
-            }
-            return false
+            return .Some((mem_base + m_off * 8u64, m_len))
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_has_kind(raw: [u8], kind_code: u64, tag_hash: u64, entry_hash: u64) -> bool {
+    if entry_hash == 0u64 {
+        return false
+    }
+    let .Some((byte_start, m_len)) = rt_mtag_find_member_span(raw, kind_code, tag_hash) else {
+        return false
+    }
+    let mlo: u64 = 0u64
+    let mhi: u64 = m_len
+    while mlo < mhi {
+        let mmid: u64 = mlo + ((mhi - mlo) >> 1u64)
+        let v: u64 = std.bytes.load_u64_le(raw, byte_start + mmid * 8u64)
+        if v < entry_hash {
+            mlo = mmid + 1u64
+        } else if v > entry_hash {
+            mhi = mmid
+        } else {
+            return true
         }
     }
     false
@@ -410,7 +421,17 @@ priv fn rt_mtag_has_any_std_kind(raw: [u8], tag_hash: u64, entry_hash: u64) -> b
 }
 
 priv fn rtw_sync_vanilla_mtag(mut b: HostBridge) {
-    let .Some(hex) = b.config.lookup(CFG_VANILLA_TAGS_MTAG_HEX) else {
+    let (present, hlen, hdig): (bool, u64, u64) = match b.config.get_view(CFG_VANILLA_TAGS_MTAG_HEX) {
+        .Some(hex) => {
+            if hex.len() == 0u64 {
+                (false, 0u64, 0u64)
+            } else {
+                (true, hex.len(), std.hash.xxh64(hex, 0u64))
+            }
+        },
+        .None => (false, 0u64, 0u64),
+    }
+    if !present {
         if b.vanilla_mtag_len != 0u64 || b.vanilla_mtag.len() != 0u64 {
             b.vanilla_mtag.clear()
             b.vanilla_mtag_len = 0u64
@@ -418,22 +439,16 @@ priv fn rtw_sync_vanilla_mtag(mut b: HostBridge) {
         }
         return
     }
-    if hex.len() == 0u64 {
-        if b.vanilla_mtag_len != 0u64 || b.vanilla_mtag.len() != 0u64 {
-            b.vanilla_mtag.clear()
-            b.vanilla_mtag_len = 0u64
-            b.vanilla_mtag_hash = 0u64
-        }
-        return
-    }
-    let hlen: u64 = hex.len()
-    let hdig: u64 = std.hash.xxh64(hex, 0u64)
     if hlen == b.vanilla_mtag_len && hdig == b.vanilla_mtag_hash {
         return
     }
     b.vanilla_mtag_len = hlen
     b.vanilla_mtag_hash = hdig
-    let .Some(decoded) = decode_hex_strict(hex, MAX_MC_FONT_CFG_VAL_BYTES / 2u64) else {
+    let decoded_opt: Option<Vec<u8>> = match b.config.get_view(CFG_VANILLA_TAGS_MTAG_HEX) {
+        .Some(hex) => decode_hex_strict(hex, MAX_MC_FONT_CFG_VAL_BYTES / 2u64),
+        .None => .None,
+    }
+    let .Some(decoded) = decoded_opt else {
         b.vanilla_mtag.clear()
         return
     }

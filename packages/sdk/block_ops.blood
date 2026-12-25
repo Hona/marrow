@@ -34,6 +34,10 @@ pub const LOOT_EDIT_WIRE_BYTES: u64 = 32u64
 pub const TAG_NAME_REQ_WIRE_BYTES: u64 = 24u64
 /// Fixed wire size in bytes of an `OP_DATA_ENTRY_TAGS` request (`24` bytes).
 pub const ENTRY_TAGS_REQ_WIRE_BYTES: u64 = 24u64
+/// Fixed wire size in bytes of an `OP_DATA_TAG_ENTRIES` request (`24` bytes).
+pub const TAG_ENTRIES_REQ_WIRE_BYTES: u64 = 24u64
+/// Maximum `u64` member hashes transferred in one `OP_DATA_TAG_ENTRIES` vtable chunk (fits 64 KiB with header).
+pub const TAG_ENTRIES_WIRE_MAX_CHUNK: u64 = REGISTRY_IDS_WIRE_MAX_CHUNK_BYTES / 8u64
 /// Maximum number of rolled loot stacks exposed in one `HOOK_LOOT_MODIFY` dispatch.
 pub const LOOT_MAX_STACKS: u64 = 256u64
 /// Maximum number of `LootEdit` operations accepted in one `HOOK_LOOT_MODIFY` dispatch.
@@ -723,7 +727,7 @@ pub struct SimBlockOpsState {
     pub loot_edits: Vec<LootEdit>
     /// Named sub-tables available to `LOOT_EDIT_ADD_TABLE` in `sim_apply_loot_edits`.
     pub named_loot_tables: Map<u64, Vec<LootStack>>
-    /// Simulated named tags for `Data.tag_ids`, `Data.tag_name`, and `Data.entry_tags`.
+    /// Simulated named tags for `Data.tag_ids`, `Data.tag_name`, `Data.entry_tags`, and `Data.tag_entries`.
     pub named_tags: Vec<SimNamedTag>
 }
 
@@ -1172,4 +1176,122 @@ priv fn sim_format_tag_lines_locked(st: SimState, kind: u8, filter_entry: Option
         ni += 1u64
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an `OP_DATA_TAG_ENTRIES` request (`24` bytes: `kind: u8`, 3 reserved zero bytes,
+/// `offset: u32`, `max_entries: u32`, 4 reserved zero bytes, `tag_hash: u64`) into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn encode_tag_entries_req(mut dst: [u8], kind: u8, offset: u32, max_entries: u32, tag_hash: u64) -> bool {
+    if !prim.has_range(dst.len(), 0u64, TAG_ENTRIES_REQ_WIRE_BYTES) {
+        return false
+    }
+    dst[0u64] = kind
+    dst[1u64] = 0u8
+    dst[2u64] = 0u8
+    dst[3u64] = 0u8
+    wire.put_u32_le(mut dst, 4u64, offset)
+    wire.put_u32_le(mut dst, 8u64, max_entries)
+    wire.put_u32_le(mut dst, 12u64, 0u32)
+    wire.put_u64_le(mut dst, 16u64, tag_hash)
+    true
+}
+
+/// Decodes an `OP_DATA_TAG_ENTRIES` request `(kind, offset, max_entries, tag_hash)` from `src` (`24` bytes).
+@budget(max_heap_allocs: 0)
+pub fn decode_tag_entries_req(src: [u8]) -> Option<(u8, u32, u32, u64)> {
+    if !prim.has_range(src.len(), 0u64, TAG_ENTRIES_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        src[0u64],
+        wire.get_u32_le(src, 4u64),
+        wire.get_u32_le(src, 8u64),
+        wire.get_u64_le(src, 16u64),
+    ))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_named_tag_owns_member(st: SimState, tag_hash: u64, member: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].tag_hash == tag_hash && st.block_ops.named_tags[i].members.contains(member) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_tag_entries_fill(st: SimState, kind: u8, tag_hash: u64, mut dst: [u64]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].kind == kind && st.block_ops.named_tags[i].tag_hash == tag_hash {
+            let mems: [u64] = st.block_ops.named_tags[i].members.view_of()
+            let j: u64 = 0u64
+            while j < mems.len() {
+                let m: u64 = mems[j]
+                if m != 0u64 {
+                    if n < dst.len() {
+                        dst[n] = m
+                    }
+                    n += 1u64
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if find_tag_idx(st, tag_hash) is .Some(idx) {
+        if idx < st.tag_members.len() {
+            let items: [u64] = st.tag_members[idx].items_view()
+            let k: u64 = 0u64
+            while k < items.len() {
+                let m: u64 = items[k]
+                if m != 0u64 && !sim_named_tag_owns_member(st, tag_hash, m) {
+                    if n < dst.len() {
+                        dst[n] = m
+                    }
+                    n += 1u64
+                }
+                k += 1u64
+            }
+        }
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_tag_entries_dedup_into(mut vals: [u64], mut out: [u64]) -> i64 {
+    if vals.len() > 1u64 {
+        std.slice.sort_u64(mut vals)
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let v: u64 = vals[i]
+        if v != 0u64 && (i == 0u64 || v != vals[i - 1u64]) {
+            if total < out.len() {
+                out[total] = v
+            }
+            total += 1u64
+        }
+        i += 1u64
+    }
+    total.to_i64()
+}
+
+priv fn sim_tag_entries_locked(st: SimState, kind: u8, tag_hash: u64, mut out: [u64]) -> i64 {
+    let stack_buf: [u64; 256] = [0u64; 256]
+    let raw_n: u64 = sim_tag_entries_fill(st, kind, tag_hash, mut stack_buf)
+    if raw_n == 0u64 {
+        return 0i64
+    }
+    if raw_n <= 256u64 {
+        return sim_tag_entries_dedup_into(mut stack_buf[0u64..raw_n], mut out)
+    }
+    let heap_buf: Vec<u64> = Vec.filled<u64>(raw_n, 0u64)
+    let _filled: u64 = sim_tag_entries_fill(st, kind, tag_hash, mut heap_buf.view_of_mut())
+    sim_tag_entries_dedup_into(mut heap_buf.view_of_mut(), mut out)
 }
