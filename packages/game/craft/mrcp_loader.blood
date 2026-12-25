@@ -1282,6 +1282,23 @@ priv fn dp_decode_pattern(
     })
 }
 
+priv fn dp_slot_cell_count(view: MrcpView, raw: [u8], pat_index: u32, local_slot: u32) -> i64 {
+    if pat_index >= view.patterns_cnt {
+        return 1i64
+    }
+    let off: u64 = view.patterns_off.to_u64() + pat_index.to_u64() * DP_MRCP_SHAPED_STRIDE
+    let cells: u64 = raw[off].to_u64() * raw[off + 1u64].to_u64()
+    let n: i64 = 0i64
+    let c: u64 = 0u64
+    while c < cells {
+        if std.bytes.load_u32_le(raw, off + 4u64 + c * 4u64) == local_slot {
+            n += 1i64
+        }
+        c += 1u64
+    }
+    if n == 0i64 { 1i64 } else { n }
+}
+
 /// Decodes recipe record `index` directly from `raw`, or `.None` if out of bounds. Zero heap allocation.
 pub fn MrcpView.recipe_at(view: MrcpView, raw: [u8], index: u32) -> Option<MrcpRecipe> {
     if index >= view.recipes_cnt || raw.len() != view.total {
@@ -1745,6 +1762,7 @@ priv fn mrcp_load_into_with_limit(
                     mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                     return .Err(MrcpError.TableOutOfBounds)
                 }
+                let cells: i64 = dp_slot_cell_count(verified, raw, rec.pattern_idx, ii)
                 let ai: u32 = 0u32
                 let alt_end: u32 = alt_cnt.to_u32()
                 while ai < alt_end {
@@ -1754,6 +1772,7 @@ priv fn mrcp_load_into_with_limit(
                     }
                     let conv: Ingredient = MrcpIngredient.to_ingredient(ing)
                     conv.slot = slot_id
+                    conv.count = conv.count * cells
                     tmp_ins.push(conv)
                     ai += 1u32
                 }

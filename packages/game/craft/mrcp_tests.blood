@@ -1041,7 +1041,7 @@ test "mrcp_compact_chance_q16_preserves_endpoints_and_clamps_intermediates" {
     let idx_full: RecipeIndex = RecipeIndex.new()
     assert mrcp_load_any_into(full.view_of(), mut idx_full).is_ok()
     assert idx_full.outputs[0u64].chance_bps == CHANCE_FULL_BPS
-    let p_full: CraftPlan = AutocraftSolver.plan(solver, idx_full, tags, [(oak, 1i64)], stick, 4i64)
+    let p_full: CraftPlan = AutocraftSolver.plan(solver, idx_full, tags, [(oak, 2i64)], stick, 4i64)
     assert p_full.ok
     let t_full: CraftTask = CraftTask.from_plan(p_full, stick, 4i64)
     assert CraftTask.start(mut t_full)
@@ -1423,4 +1423,25 @@ test "issue_502_signed_mrcp_preserves_slot_idx_and_or_semantics" {
     let blob3: Vec<u8> = MrcpBuilder.finish(move b3)
     let .Ok(idx3) = mrcp_load(blob3.view_of()) else { assert false; return }
     assert AutocraftSolver.plan(solver, idx3, tags, [(dirt, 1i64), (stick, 1i64)], torch, 1i64).ok
+}
+
+test "compact shaped recipe requires one item per pattern cell" {
+    let blob: Vec<u8> = mrcp_t_build_compact_sample("{}")
+    let q_off: u64 = 64u64 + 56u64 + 8u64 + 16u64 + 12u64
+    blob[q_off] = 0xFFu8
+    blob[q_off + 1u64] = 0xFFu8
+    let oak: u64 = mrcp_t_hash("minecraft:oak_planks")
+    let planks: u64 = mrcp_t_hash("minecraft:planks")
+    let stick: u64 = mrcp_t_hash("minecraft:stick")
+    let idx: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(blob.view_of(), mut idx).is_ok()
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, planks, oak)
+    TagStore.build(mut tags)
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let two: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak, 2i64)], stick, 4i64)
+    assert two.ok
+    let one: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak, 1i64)], stick, 4i64)
+    assert !one.ok
+    assert CraftPlan.reserved_of(two, oak) == 2i64
 }
