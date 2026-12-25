@@ -621,6 +621,8 @@ public final class VirtualPackV2 {
     private static final String NS_MINECRAFT = "minecraft";
     private static final String NS_NEOFORGE = "neoforge";
     private static final String NS_FORGE = "forge";
+    private static final String NS_FABRIC = "fabric";
+    private static final String NS_QUILT = "quilt";
     private static final String NS_COMMON = "c";
     private static final String NS_MARROW = "marrow";
     private static final String PFX_MARROW_ENCHANT_MASK_TAG = PFX_TAGS_ITEM + "enchantable/mask_";
@@ -5484,6 +5486,9 @@ public final class VirtualPackV2 {
         if (isExcludedServerNamespace(namespace)) {
             return "loader-only namespace '" + namespace + "'";
         }
+        if (isLoaderNamespace(namespace) && rel.startsWith("marrow_worldgen/")) {
+            return "loader-only namespace '" + namespace + "' under marrow_worldgen";
+        }
         if (NS_COMMON.equals(namespace) && (rel.startsWith(PFX_DATA_MAPS) || "data_maps".equals(rel))) {
             return "loader-only data_maps entry";
         }
@@ -6793,7 +6798,22 @@ public final class VirtualPackV2 {
         return key != null && (key.startsWith(COLON_NEOFORGE) || key.startsWith(COLON_FORGE));
     }
 
-    private static boolean isLoaderNamespaced(String value) {
+    /**
+     * Returns {@code true} when {@code namespace} is a third-party mod-loader namespace
+     * ({@code neoforge}, {@code forge}, {@code fabric}, or {@code quilt}).
+     */
+    public static boolean isLoaderNamespace(String namespace) {
+        return NS_NEOFORGE.equals(namespace)
+            || NS_FORGE.equals(namespace)
+            || NS_FABRIC.equals(namespace)
+            || NS_QUILT.equals(namespace);
+    }
+
+    /**
+     * Returns {@code true} when {@code value} starts with a third-party mod-loader namespace
+     * prefix ({@code neoforge:}, {@code forge:}, {@code fabric:}, or {@code quilt:}).
+     */
+    public static boolean isLoaderNamespaced(String value) {
         return value != null && (value.startsWith(COLON_NEOFORGE)
             || value.startsWith(COLON_FORGE)
             || value.startsWith(COLON_FABRIC)

@@ -49,8 +49,23 @@ import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.IoSupplier;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.tags.TagKey;
 import net.minecraft.util.Interval;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.random.Weighted;
+import net.minecraft.util.valueproviders.ConstantInt;
+import net.minecraft.util.valueproviders.UniformInt;
+import net.minecraft.world.attribute.EnvironmentAttributeMap;
+import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.attribute.modifier.AttributeModifier;
+import net.minecraft.world.attribute.modifier.MobSpawnSettingsModifier;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctionCompiler;
@@ -131,10 +146,13 @@ public final class Mc264WorldgenAdditionsTest {
                 testGridDensityFunctionSamplingAndRange();
                 testGridDensityFunctionValidationErrors();
                 testGridDensityFunctionCompression();
+                testBiomeModifierAddSpawnsInjectionAndOrdering();
+                testBiomeModifierAddSpawnsFailClosedAndBounds();
             } catch (IOException e) {
                 throw new AssertionError("Unexpected IOException", e);
             } finally {
                 Mc264WorldgenAdditions.reset();
+                Mc264BiomeModifiers.reset();
             }
             return checks;
         }
@@ -962,6 +980,637 @@ public final class Mc264WorldgenAdditionsTest {
                 throw new AssertionError("unexpected GZIPOutputStream failure", e);
             }
             return out.toByteArray();
+        }
+
+        private static void testBiomeModifierAddSpawnsInjectionAndOrdering() {
+            Mc264BiomeModifiers.reset();
+            MappedRegistry<Biome> biomeReg = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+
+            MobSpawnSettings plainsBase = new MobSpawnSettings.Builder()
+                .addSpawn(EntityTypes.ZOMBIE, 90, 4, 4)
+                .addSpawn(EntityTypes.SHEEP, 12, 4, 4)
+                .addMobSpawnCost(EntityTypes.ENDERMAN, 0.12, 1.0)
+                .build();
+            Biome plains = new Biome.BiomeBuilder()
+                .hasPrecipitation(true).temperature(0.8f).downfall(0.4f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .setAttribute(EnvironmentAttributes.CAN_PILLAGER_PATROL_SPAWN, Boolean.FALSE)
+                .mobSpawnSettings(plainsBase)
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build();
+            Biome forest = makeSpawnBiome(new MobSpawnSettings.Builder()
+                .addSpawn(EntityTypes.SPIDER, 100, 4, 4)
+                .build());
+            Biome mushroomFields = makeSpawnBiome(new MobSpawnSettings.Builder()
+                .addSpawn(EntityTypes.BAT, 10, 8, 8)
+                .build());
+            Biome deepDark = makeSpawnBiome(new MobSpawnSettings.Builder()
+                .noSpawns(MobCategory.MONSTER)
+                .noSpawns(MobCategory.AMBIENT)
+                .build());
+            Biome theEnd = makeSpawnBiome(new MobSpawnSettings.Builder()
+                .addSpawn(EntityTypes.ENDERMAN, 10, 4, 4)
+                .build());
+            Biome bareBiome = new Biome.BiomeBuilder()
+                .hasPrecipitation(false).temperature(0.5f).downfall(0.0f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build();
+            Biome overrideBiome = new Biome.BiomeBuilder()
+                .hasPrecipitation(false).temperature(0.5f).downfall(0.0f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .setAttribute(EnvironmentAttributes.NATURAL_MOB_SPAWNS,
+                    new MobSpawnSettings.Builder().addSpawn(EntityTypes.SKELETON, 20, 1, 2).build())
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build();
+
+            Holder.Reference<Biome> hPlains = regBiome(biomeReg, "minecraft:plains", plains);
+            Holder.Reference<Biome> hForest = regBiome(biomeReg, "minecraft:forest", forest);
+            Holder.Reference<Biome> hMushroom = regBiome(biomeReg, "minecraft:mushroom_fields", mushroomFields);
+            Holder.Reference<Biome> hDeepDark = regBiome(biomeReg, "minecraft:deep_dark", deepDark);
+            Holder.Reference<Biome> hEnd = regBiome(biomeReg, "minecraft:the_end", theEnd);
+            regBiome(biomeReg, "mymod:bare_biome", bareBiome);
+            regBiome(biomeReg, "mymod:override_biome", overrideBiome);
+
+            biomeReg.bindTags(Map.of(
+                TagKey.create(Registries.BIOME, Identifier.parse("minecraft:is_overworld")),
+                List.of(hPlains, hForest, hMushroom, hDeepDark),
+                TagKey.create(Registries.BIOME, Identifier.parse("minecraft:is_end")),
+                List.of(hEnd),
+                TagKey.create(Registries.BIOME, Identifier.parse("mymod:no_default_monsters")),
+                List.of(hMushroom, hDeepDark),
+                TagKey.create(Registries.BIOME, Identifier.parse("mymod:empty_tag")),
+                List.of()
+            ));
+            biomeReg.freeze();
+
+            RegistryAccess access = makeAccessWithBiomes(biomeReg);
+
+            // Mount modz before moda to verify ordering depends on (priority, layer, namespace, entry), not slot order.
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountSingle(vp, 0, "data/modz/marrow_worldgen/biome_modifiers.json", """
+                {
+                  "add_spawns": [
+                    {
+                      "type": "marrow:add_spawns",
+                      "priority": 50,
+                      "biomes": "#minecraft:is_overworld",
+                      "exclude_biomes": "#mymod:no_default_monsters",
+                      "category": "MONSTER",
+                      "spawners": [
+                        { "type": "minecraft:slime", "weight": 100, "min_count": 2, "max_count": 4 }
+                      ]
+                    },
+                    {
+                      "priority": 100,
+                      "biomes": ["minecraft:plains"],
+                      "exclude_biomes": [],
+                      "category": "monster",
+                      "spawners": [
+                        { "type": "minecraft:husk", "weight": 15, "min_count": 1, "max_count": 1 }
+                      ]
+                    }
+                  ]
+                }
+                """);
+            mountEntries(vp, 1, List.of(
+                Map.entry("data/moda/marrow_worldgen/biome_modifiers.json", """
+                    {
+                      "add_spawns": [
+                        {
+                          "priority": 100,
+                          "biomes": "#minecraft:is_overworld",
+                          "exclude_biomes": ["minecraft:mushroom_fields", "minecraft:deep_dark"],
+                          "category": "monster",
+                          "spawners": [
+                            { "type": "minecraft:witch", "weight": 5, "min_count": 1, "max_count": 1 },
+                            { "type": "minecraft:zombie", "weight": 90, "min_count": 4, "max_count": 4 }
+                          ]
+                        },
+                        {
+                          "biomes": "#minecraft:is_end",
+                          "exclude_biomes": "#mymod:empty_tag",
+                          "category": "monster",
+                          "spawners": [
+                            { "type": "minecraft:endermite", "weight": 10, "min_count": 2, "max_count": 4 }
+                          ]
+                        },
+                        {
+                          "biomes": "minecraft:plains",
+                          "category": "creature",
+                          "spawners": [
+                            { "type": "minecraft:fox", "weight": 8, "min_count": 2, "max_count": 4 }
+                          ]
+                        },
+                        {
+                          "biomes": "minecraft:plains",
+                          "category": "monster",
+                          "config_key": "moda.extra_spawn",
+                          "config_default": false,
+                          "spawners": [
+                            { "type": "minecraft:blaze", "weight": 10, "min_count": 1, "max_count": 1 }
+                          ]
+                        },
+                        {
+                          "biomes": "minecraft:plains",
+                          "category": "monster",
+                          "config_key": "moda.enabled_spawn",
+                          "config_default": false,
+                          "spawners": [
+                            { "type": "minecraft:stray", "weight": 7, "min_count": 1, "max_count": 3 }
+                          ]
+                        },
+                        {
+                          "biomes": ["mymod:bare_biome", "mymod:override_biome"],
+                          "category": "ambient",
+                          "spawners": [
+                            { "type": "minecraft:bat", "weight": 6, "min_count": 2, "max_count": 2 }
+                          ]
+                        },
+                        {
+                          "biomes": "minecraft:deep_dark",
+                          "category": "creature",
+                          "spawners": [
+                            { "type": "minecraft:wolf", "weight": 3, "min_count": 1, "max_count": 2 }
+                          ]
+                        }
+                      ]
+                    }
+                    """),
+                Map.entry("marrow_layers/1/data/moda/marrow_worldgen/biome_modifiers.json", """
+                    {
+                      "add_spawns": [
+                        {
+                          "priority": 100,
+                          "biomes": "minecraft:plains",
+                          "category": "monster",
+                          "spawners": [
+                            { "type": "minecraft:bogged", "weight": 12, "min_count": 1, "max_count": 2 }
+                          ]
+                        }
+                      ]
+                    }
+                    """),
+                Map.entry("marrow_layers/2/data/modb/marrow_worldgen/biome_modifiers.json", """
+                    {
+                      "add_spawns": [
+                        {
+                          "priority": 10,
+                          "biomes": "minecraft:plains",
+                          "category": "monster",
+                          "spawners": [
+                            { "type": "minecraft:breeze", "weight": 4, "min_count": 1, "max_count": 1 }
+                          ]
+                        }
+                      ]
+                    }
+                    """)
+            ));
+
+            Mc264WorldgenConfig cfg = Mc264WorldgenConfig.fromMap(Map.of("moda.enabled_spawn", "true"));
+            HostDiagRing diag = new HostDiagRing();
+            long epochBefore = Mc264BiomeRegions.featureEpoch();
+            Mc264BiomeModifiers.ApplyResult res = Mc264BiomeModifiers.apply(access, 42L, vp, cfg, diag);
+
+            check(res.biomesModified() == 6, "add_spawns: 6 biomes modified, got " + res.biomesModified());
+            // plains: 6 monster (zombie deduped) + 1 creature; forest: 3 monster; end: 1; bare: 1; override: 1; deep_dark: 1
+            check(res.spawnsAdded() == 14, "add_spawns: 14 spawns added, got " + res.spawnsAdded());
+            check(res.disabled() == 1, "add_spawns: 1 config-disabled entry, got " + res.disabled());
+            check(res.skipped() == 0, "add_spawns: 0 skipped, got " + res.skipped());
+            check(Mc264BiomeRegions.featureEpoch() == epochBefore,
+                "add_spawns: spawn-only modifiers do not bump featureEpoch");
+
+            // Lifecycle.stable() preserved on registry and entries.
+            check(biomeReg.registryLifecycle() == Lifecycle.stable(),
+                "add_spawns: biome registry Lifecycle.stable() preserved");
+            check(biomeReg.registrationInfo(hPlains.key()).orElseThrow().lifecycle() == Lifecycle.stable(),
+                "add_spawns: plains RegistrationInfo Lifecycle.stable() preserved");
+
+            // Verify plains merged order, IntProvider types, preserved spawn_cost, and unrelated attribute.
+            EnvironmentAttributeMap plainsOrig = plains.getAttributes();
+            EnvironmentAttributeMap plainsFiltered = Mc264BiomeModifiers.filterBiomeAttributes(plainsOrig, plains);
+            check(plainsFiltered != plainsOrig, "add_spawns: plains attributes wrapped");
+            check(Mc264BiomeModifiers.filterBiomeAttributes(plainsOrig, plains) == plainsFiltered,
+                "add_spawns: filterBiomeAttributes returns cached map instance");
+            check(Boolean.FALSE.equals(plainsFiltered.applyModifier(
+                EnvironmentAttributes.CAN_PILLAGER_PATROL_SPAWN, Boolean.TRUE)),
+                "add_spawns: unrelated biome attribute preserved");
+            EnvironmentAttributeMap.Entry<MobSpawnSettings, ?> plainsEntry =
+                plainsFiltered.get(EnvironmentAttributes.NATURAL_MOB_SPAWNS);
+            check(plainsEntry != null && plainsEntry.modifier() == MobSpawnSettingsModifier.overlay(),
+                "add_spawns: plains keeps overlay modifier");
+            MobSpawnSettings plainsMerged =
+                plainsFiltered.applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY);
+            check(plainsMerged == plainsEntry.argument(),
+                "add_spawns: overlay over EMPTY returns cached MobSpawnSettings directly");
+            check(plainsMerged.getMobSpawnCost(EntityTypes.ENDERMAN) != null,
+                "add_spawns: plains spawn_cost preserved");
+
+            List<Weighted<MobSpawnSettings.SpawnerData>> pm = plainsMerged.getMobsToSpawn(MobCategory.MONSTER).unwrap();
+            check(pm.size() == 7, "add_spawns: plains monster count=7, got " + pm.size());
+            checkSpawner(pm.get(0), EntityTypes.ZOMBIE, 90, 4, 4, "plains[0] vanilla zombie");
+            checkSpawner(pm.get(1), EntityTypes.BREEZE, 4, 1, 1, "plains[1] prio 10 layer 2 modb breeze");
+            checkSpawner(pm.get(2), EntityTypes.SLIME, 100, 2, 4, "plains[2] prio 50 layer 0 modz slime");
+            checkSpawner(pm.get(3), EntityTypes.WITCH, 5, 1, 1, "plains[3] prio 100 layer 0 moda witch");
+            checkSpawner(pm.get(4), EntityTypes.STRAY, 7, 1, 3, "plains[4] prio 100 layer 0 moda stray");
+            checkSpawner(pm.get(5), EntityTypes.HUSK, 15, 1, 1, "plains[5] prio 100 layer 0 modz husk");
+            checkSpawner(pm.get(6), EntityTypes.BOGGED, 12, 1, 2, "plains[6] prio 100 layer 1 moda bogged");
+            check(pm.get(1).value().count() instanceof ConstantInt, "add_spawns: min==max uses ConstantInt");
+            check(pm.get(2).value().count() instanceof UniformInt, "add_spawns: min<max uses UniformInt");
+
+            List<Weighted<MobSpawnSettings.SpawnerData>> pc = plainsMerged.getMobsToSpawn(MobCategory.CREATURE).unwrap();
+            check(pc.size() == 2, "add_spawns: plains creature count=2");
+            checkSpawner(pc.get(0), EntityTypes.SHEEP, 12, 4, 4, "plains creature[0] sheep");
+            checkSpawner(pc.get(1), EntityTypes.FOX, 8, 2, 4, "plains creature[1] fox");
+
+            // Verify CODEC encodes cleanly and NETWORK_CODEC strips non-syncable NATURAL_MOB_SPAWNS.
+            DataResult<JsonElement> fullEnc = EnvironmentAttributeMap.CODEC.encodeStart(JsonOps.INSTANCE, plainsFiltered);
+            check(fullEnc.result().isPresent(), "add_spawns: EnvironmentAttributeMap.CODEC encodes merged map");
+            DataResult<JsonElement> netEnc =
+                EnvironmentAttributeMap.NETWORK_CODEC.encodeStart(JsonOps.INSTANCE, plainsFiltered);
+            check(netEnc.result().isPresent()
+                && !netEnc.result().get().getAsJsonObject().has("minecraft:gameplay/natural_mob_spawns"),
+                "add_spawns: NETWORK_CODEC omits non-syncable natural_mob_spawns");
+
+            // Forest got slime, witch, and zombie (not deduped on forest).
+            MobSpawnSettings forestMerged = Mc264BiomeModifiers.filterBiomeAttributes(forest.getAttributes(), forest)
+                .applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY);
+            List<Weighted<MobSpawnSettings.SpawnerData>> fm = forestMerged.getMobsToSpawn(MobCategory.MONSTER).unwrap();
+            check(fm.size() == 4, "add_spawns: forest monster count=4, got " + fm.size());
+            checkSpawner(fm.get(0), EntityTypes.SPIDER, 100, 4, 4, "forest[0] spider");
+            checkSpawner(fm.get(1), EntityTypes.SLIME, 100, 2, 4, "forest[1] slime");
+            checkSpawner(fm.get(2), EntityTypes.WITCH, 5, 1, 1, "forest[2] witch");
+            checkSpawner(fm.get(3), EntityTypes.ZOMBIE, 90, 4, 4, "forest[3] zombie");
+
+            // Mushroom fields excluded and untouched.
+            check(Mc264BiomeModifiers.filterBiomeAttributes(mushroomFields.getAttributes(), mushroomFields)
+                == mushroomFields.getAttributes(), "add_spawns: mushroom_fields untouched");
+
+            // Deep dark got creature wolf while preserving explicitly-empty MONSTER and AMBIENT categories.
+            MobSpawnSettings ddMerged = Mc264BiomeModifiers.filterBiomeAttributes(deepDark.getAttributes(), deepDark)
+                .applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY);
+            check(ddMerged.definedCategories().contains(MobCategory.MONSTER)
+                && ddMerged.getMobsToSpawn(MobCategory.MONSTER).isEmpty(),
+                "add_spawns: deep_dark keeps explicit empty MONSTER");
+            check(ddMerged.definedCategories().contains(MobCategory.AMBIENT)
+                && ddMerged.getMobsToSpawn(MobCategory.AMBIENT).isEmpty(),
+                "add_spawns: deep_dark keeps explicit empty AMBIENT");
+            check(ddMerged.getMobsInCategory(MobCategory.WATER_CREATURE) == null,
+                "add_spawns: deep_dark leaves undefined category undefined");
+            check(ddMerged.getMobsToSpawn(MobCategory.CREATURE).unwrap().size() == 1,
+                "add_spawns: deep_dark gained creature wolf");
+
+            // The End got endermite.
+            MobSpawnSettings endMerged = Mc264BiomeModifiers.filterBiomeAttributes(theEnd.getAttributes(), theEnd)
+                .applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY);
+            check(endMerged.getMobsToSpawn(MobCategory.MONSTER).unwrap().size() == 2, "add_spawns: end monster count=2");
+            checkSpawner(endMerged.getMobsToSpawn(MobCategory.MONSTER).unwrap().get(1),
+                EntityTypes.ENDERMITE, 10, 2, 4, "end[1] endermite");
+
+            // Bare biome gained overlay NATURAL_MOB_SPAWNS; override biome preserved AttributeModifier.override().
+            EnvironmentAttributeMap bareFiltered =
+                Mc264BiomeModifiers.filterBiomeAttributes(bareBiome.getAttributes(), bareBiome);
+            EnvironmentAttributeMap.Entry<MobSpawnSettings, ?> bareEntry =
+                bareFiltered.get(EnvironmentAttributes.NATURAL_MOB_SPAWNS);
+            check(bareEntry != null && bareEntry.modifier() == MobSpawnSettingsModifier.overlay(),
+                "add_spawns: bare biome gets overlay modifier");
+            check(bareFiltered.applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY)
+                .getMobsToSpawn(MobCategory.AMBIENT).unwrap().size() == 1,
+                "add_spawns: bare biome gets bat");
+
+            EnvironmentAttributeMap ovFiltered =
+                Mc264BiomeModifiers.filterBiomeAttributes(overrideBiome.getAttributes(), overrideBiome);
+            EnvironmentAttributeMap.Entry<MobSpawnSettings, ?> ovEntry =
+                ovFiltered.get(EnvironmentAttributes.NATURAL_MOB_SPAWNS);
+            check(ovEntry != null && ovEntry.modifier() == AttributeModifier.<MobSpawnSettings>override(),
+                "add_spawns: override biome preserves override modifier");
+            MobSpawnSettings ovMerged = ovFiltered.applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, plainsBase);
+            check(ovMerged.getMobsToSpawn(MobCategory.CREATURE).isEmpty()
+                && ovMerged.getMobsToSpawn(MobCategory.MONSTER).unwrap().size() == 1
+                && ovMerged.getMobsToSpawn(MobCategory.AMBIENT).unwrap().size() == 1,
+                "add_spawns: override biome still overrides base and appends bat");
+
+            // Idempotent re-apply on same RegistryAccess; null-safe; reset restores original unmutated map.
+            Mc264BiomeModifiers.ApplyResult repeat = Mc264BiomeModifiers.apply(access, 42L, vp, cfg, diag);
+            check(repeat.spawnsAdded() == 0 && repeat.biomesModified() == 0, "add_spawns: repeat apply is idempotent");
+            check(Mc264BiomeModifiers.filterBiomeAttributes(plainsOrig, null) == plainsOrig,
+                "add_spawns: null biome returns original");
+            Mc264BiomeModifiers.reset();
+            check(Mc264BiomeModifiers.filterBiomeAttributes(plainsOrig, plains) == plainsOrig,
+                "add_spawns: reset clears snapshot");
+            check(plainsOrig.applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY)
+                .getMobsToSpawn(MobCategory.MONSTER).unwrap().size() == 1,
+                "add_spawns: original Biome attributes never mutated");
+
+            // Extra-layer-only pack (empty layer 0) + wildcard "*" with exclude_biomes.
+            VirtualPackV2 layerOnly = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountSingle(layerOnly, 0, "marrow_layers/1/data/only/marrow_worldgen/biome_modifiers.json", """
+                {
+                  "add_spawns": [
+                    {
+                      "biomes": "*",
+                      "exclude_biomes": ["minecraft:mushroom_fields"],
+                      "category": "ambient",
+                      "spawners": [
+                        { "type": "minecraft:bat", "weight": 3, "min_count": 1, "max_count": 2 }
+                      ]
+                    }
+                  ]
+                }
+                """);
+            Mc264BiomeModifiers.ApplyResult loRes =
+                Mc264BiomeModifiers.apply(access, 42L, layerOnly, Mc264WorldgenConfig.EMPTY, diag);
+            check(loRes.biomesModified() == 6 && loRes.spawnsAdded() == 6,
+                "add_spawns: layer-1-only wildcard excludes mushroom_fields (got " + loRes + ")");
+            check(Mc264BiomeModifiers.filterBiomeAttributes(mushroomFields.getAttributes(), mushroomFields)
+                == mushroomFields.getAttributes(), "add_spawns: wildcard excluded mushroom_fields");
+            Mc264BiomeModifiers.reset();
+        }
+
+        private static void testBiomeModifierAddSpawnsFailClosedAndBounds() {
+            Mc264BiomeModifiers.reset();
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(null), "i914: null entity rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.PLAYER), "i914: player rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.FISHING_BOBBER),
+                "i914: non-summonable fishing_bobber rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.ARMOR_STAND),
+                "i914: MISC armor_stand rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.ITEM), "i914: MISC item rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.COMMAND_BLOCK_MINECART),
+                "i914: command_block_minecart rejected");
+            check(!Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.SPAWNER_MINECART),
+                "i914: spawner_minecart rejected");
+            check(Mc264BiomeModifiers.isAllowedNaturalSpawnEntity(EntityTypes.SLIME), "i914: slime allowed");
+
+            MappedRegistry<Biome> biomeReg = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+            Biome plains = makeSpawnBiome(MobSpawnSettings.EMPTY);
+            Biome heavy = makeSpawnBiome(new MobSpawnSettings.Builder()
+                .addSpawn(EntityTypes.ZOMBIE, Integer.MAX_VALUE - 5, 1, 1)
+                .build());
+            Holder.Reference<Biome> hPlains = regBiome(biomeReg, "minecraft:plains", plains);
+            regBiome(biomeReg, "mymod:heavy", heavy);
+            biomeReg.bindTags(Map.of(
+                TagKey.create(Registries.BIOME, Identifier.parse("minecraft:is_overworld")),
+                List.of(hPlains),
+                TagKey.create(Registries.BIOME, Identifier.parse("mymod:empty_tag")),
+                List.of()
+            ));
+            biomeReg.freeze();
+            RegistryAccess access = makeAccessWithBiomes(biomeReg);
+
+            String okSp = "[{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":2}]";
+            StringBuilder tooManySp = new StringBuilder("[");
+            for (int i = 0; i <= Mc264BiomeModifiers.MAX_SPAWNERS_PER_ENTRY; i++) {
+                if (i > 0) tooManySp.append(',');
+                tooManySp.append("{\"type\":\"minecraft:creeper\",\"weight\":").append(i + 1)
+                    .append(",\"min_count\":1,\"max_count\":1}");
+            }
+            tooManySp.append(']');
+
+            String[] badEntries = new String[] {
+                "\"not_an_object\"",
+                "42",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + ",\"spawn_cost\":{}}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + ",\"neoforge:conditions\":[]}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + ",\"forge:conditions\":[]}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + ",\"fabric:load_conditions\":[]}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + ",\"quilt:load_conditions\":[]}",
+                "{\"type\":\"neoforge:add_spawns\",\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"type\":\"marrow:remove_spawns\",\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"type\":123,\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"type\":null,\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"priority\":1.5,\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"priority\":\"10\",\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"optional\":\"true\",\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"config_key\":5,\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"config_default\":\"no\",\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"invert\":1,\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":null,\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":123,\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"bogus\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"misc\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"MISC\",\"spawners\":" + okSp + "}",
+                "{\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":null,\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":[],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":[123],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\":plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"Bad:Id\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"neoforge:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#neoforge:is_overworld\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#forge:is_plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#fabric:x\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#quilt:x\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:does_not_exist\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#minecraft:does_not_exist\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":[\"minecraft:plains\",\"minecraft:does_not_exist\"],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":[\"*\",\"neoforge:bad\"],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"#mymod:empty_tag\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":null,\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":\"*\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":[\"#neoforge:no_default_monsters\"],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":[\"#minecraft:missing_excl\"],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":[\"#minecraft:missing_excl\"],\"optional\":true,\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":[\"minecraft:missing_excl\"],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":[42],\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":\"\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"exclude_biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\"}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":{}}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":[]}",
+                "{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + tooManySp + "}"
+            };
+
+            String[] badSpawners = new String[] {
+                "\"bad\"",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"minCount\":1,\"maxCount\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":2,\"spawn_cost\":{}}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":2,\"forge:x\":true}",
+                "{\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\":zombie\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"neoforge:mob\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"forge:mob\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"fabric:mob\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"quilt:mob\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"mymod:no_such_mob\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:player\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:fishing_bobber\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:armor_stand\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:item\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:command_block_minecart\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:spawner_minecart\",\"weight\":10,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":0,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":-5,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":1.5,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10.0,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":1e2,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":\"10\",\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":1000001,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":2147483648,\"min_count\":1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":0,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":-1,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":65,\"max_count\":65}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1.5,\"max_count\":2}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":0}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":65}",
+                "{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":4,\"max_count\":2}"
+            };
+
+            StringBuilder mixed = new StringBuilder("{\"add_spawns\":[");
+            for (String be : badEntries) {
+                mixed.append(be).append(',');
+            }
+            mixed.append("{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":[");
+            for (String bs : badSpawners) {
+                mixed.append(bs).append(',');
+            }
+            // Single valid sibling spawner at exact max weight and max group count boundary.
+            mixed.append("{\"type\":\"minecraft:slime\",\"weight\":1000000,\"min_count\":64,\"max_count\":64}");
+            mixed.append("]},");
+            // Total-weight overflow guard on mymod:heavy (base = Integer.MAX_VALUE - 5): +10 rejected, +5 accepted.
+            mixed.append("{\"biomes\":\"mymod:heavy\",\"category\":\"monster\",\"spawners\":[")
+                .append("{\"type\":\"minecraft:creeper\",\"weight\":10,\"min_count\":1,\"max_count\":1},")
+                .append("{\"type\":\"minecraft:slime\",\"weight\":5,\"min_count\":1,\"max_count\":1}")
+                .append("]}]}");
+
+            VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountEntries(vp, 0, List.of(
+                Map.entry("data/badjson/marrow_worldgen/biome_modifiers.json", "{bad"),
+                Map.entry("data/notarr/marrow_worldgen/biome_modifiers.json", "{\"add_spawns\":{}}"),
+                Map.entry("data/rootcond/marrow_worldgen/biome_modifiers.json",
+                    "{\"neoforge:conditions\":[],\"add_spawns\":[{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}]}"),
+                Map.entry("data/rootfab/marrow_worldgen/biome_modifiers.json",
+                    "{\"fabric:load_conditions\":[],\"add_spawns\":[{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}]}"),
+                Map.entry("data/fabric/marrow_worldgen/biome_modifiers.json",
+                    "{\"add_spawns\":[{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}]}"),
+                Map.entry("data/quilt/marrow_worldgen/biome_modifiers.json",
+                    "{\"add_spawns\":[{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":" + okSp + "}]}"),
+                Map.entry("data/mixed/marrow_worldgen/biome_modifiers.json", mixed.toString())
+            ));
+
+            HostDiagRing diag = new HostDiagRing(512, 0L);
+            Mc264BiomeModifiers.ApplyResult res =
+                Mc264BiomeModifiers.apply(access, 7L, vp, Mc264WorldgenConfig.EMPTY, diag);
+            check(res.spawnsAdded() == 2, "i914 fail-closed: only 2 valid spawns added, got " + res.spawnsAdded());
+            int expectedSkipped = 4 + badEntries.length + badSpawners.length + 1; // 4 bad files + entries + spawners + 1 overflow
+            check(res.skipped() == expectedSkipped,
+                "i914 fail-closed: expected skipped=" + expectedSkipped + ", got " + res.skipped());
+            check(diag.snapshot().stream().anyMatch(e -> "WG_BMOD_INVALID".equals(e.code())),
+                "i914 fail-closed: emitted WG_BMOD_INVALID warnings");
+            check(diag.snapshot().stream().anyMatch(e -> "WG_BMOD_MISSING".equals(e.code())),
+                "i914 fail-closed: emitted WG_BMOD_MISSING warnings");
+
+            List<Weighted<MobSpawnSettings.SpawnerData>> pm =
+                Mc264BiomeModifiers.filterBiomeAttributes(plains.getAttributes(), plains)
+                    .applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY)
+                    .getMobsToSpawn(MobCategory.MONSTER).unwrap();
+            check(pm.size() == 1, "i914 fail-closed: plains has only 1 valid spawner (no pig fallback), got " + pm.size());
+            checkSpawner(pm.get(0), EntityTypes.SLIME, 1_000_000, 64, 64, "plains boundary slime");
+
+            List<Weighted<MobSpawnSettings.SpawnerData>> hm =
+                Mc264BiomeModifiers.filterBiomeAttributes(heavy.getAttributes(), heavy)
+                    .applyModifier(EnvironmentAttributes.NATURAL_MOB_SPAWNS, MobSpawnSettings.EMPTY)
+                    .getMobsToSpawn(MobCategory.MONSTER).unwrap();
+            check(hm.size() == 2, "i914 overflow: heavy has base zombie + weight-5 slime, got " + hm.size());
+            checkSpawner(hm.get(1), EntityTypes.SLIME, 5, 1, 1, "heavy exact MAX_VALUE fit");
+
+            // optional: true skips missing biome/entity quietly, but still rejects loader-namespaced and player with WARN.
+            Mc264BiomeModifiers.reset();
+            VirtualPackV2 optVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountSingle(optVp, 0, "data/opt/marrow_worldgen/biome_modifiers.json", """
+                {
+                  "add_spawns": [
+                    {
+                      "optional": true,
+                      "biomes": ["minecraft:plains", "othermod:missing_biome"],
+                      "category": "monster",
+                      "spawners": [
+                        { "type": "othermod:missing_mob", "weight": 5, "min_count": 1, "max_count": 1 },
+                        { "type": "minecraft:player", "weight": 5, "min_count": 1, "max_count": 1 },
+                        { "type": "neoforge:mob", "weight": 5, "min_count": 1, "max_count": 1 },
+                        { "type": "minecraft:witch", "weight": 5, "min_count": 1, "max_count": 1 }
+                      ]
+                    }
+                  ]
+                }
+                """);
+            HostDiagRing optDiag = new HostDiagRing(64, 0L);
+            Mc264BiomeModifiers.ApplyResult optRes =
+                Mc264BiomeModifiers.apply(access, 7L, optVp, Mc264WorldgenConfig.EMPTY, optDiag);
+            check(optRes.spawnsAdded() == 1 && optRes.skipped() == 3,
+                "i914 optional: 1 added, 3 skipped (got " + optRes + ")");
+            check(optDiag.snapshot().stream().noneMatch(e -> "WG_BMOD_MISSING".equals(e.code())),
+                "i914 optional: no WG_BMOD_MISSING emitted");
+            check(optDiag.snapshot().stream().filter(e -> "WG_BMOD_INVALID".equals(e.code())).count() == 2,
+                "i914 optional: player and neoforge:mob still emit WG_BMOD_INVALID");
+
+            // Per-(biome, category) cap of MAX_SPAWNERS_PER_BIOME_CATEGORY (512) across 3 entries of 200 distinct weights.
+            Mc264BiomeModifiers.reset();
+            StringBuilder capJson = new StringBuilder("{\"add_spawns\":[");
+            for (int batch = 0; batch < 3; batch++) {
+                if (batch > 0) capJson.append(',');
+                capJson.append("{\"biomes\":\"minecraft:plains\",\"category\":\"monster\",\"spawners\":[");
+                for (int j = 0; j < 200; j++) {
+                    if (j > 0) capJson.append(',');
+                    int w = batch * 200 + j + 1;
+                    capJson.append("{\"type\":\"minecraft:slime\",\"weight\":").append(w)
+                        .append(",\"min_count\":1,\"max_count\":1}");
+                }
+                capJson.append("]}");
+            }
+            capJson.append("]}");
+            VirtualPackV2 capVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            mountSingle(capVp, 0, "data/cap/marrow_worldgen/biome_modifiers.json", capJson.toString());
+            Mc264BiomeModifiers.ApplyResult capRes =
+                Mc264BiomeModifiers.apply(access, 7L, capVp, Mc264WorldgenConfig.EMPTY, null);
+            check(capRes.spawnsAdded() == Mc264BiomeModifiers.MAX_SPAWNERS_PER_BIOME_CATEGORY
+                && capRes.skipped() == 600 - Mc264BiomeModifiers.MAX_SPAWNERS_PER_BIOME_CATEGORY,
+                "i914 cap: capped at 512 with 88 skipped (got " + capRes + ")");
+            Mc264BiomeModifiers.reset();
+        }
+
+        private static void checkSpawner(
+            Weighted<MobSpawnSettings.SpawnerData> actual,
+            EntityType<?> type,
+            int weight,
+            int minCount,
+            int maxCount,
+            String label
+        ) {
+            check(actual.value().type() == type
+                && actual.weight() == weight
+                && actual.value().count().minInclusive() == minCount
+                && actual.value().count().maxInclusive() == maxCount,
+                label + ": got " + actual);
+        }
+
+        private static Biome makeSpawnBiome(MobSpawnSettings spawns) {
+            return new Biome.BiomeBuilder()
+                .hasPrecipitation(true).temperature(0.6f).downfall(0.6f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .mobSpawnSettings(spawns)
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build();
+        }
+
+        private static Holder.Reference<Biome> regBiome(MappedRegistry<Biome> reg, String id, Biome biome) {
+            return reg.register(ResourceKey.create(Registries.BIOME, Identifier.parse(id)), biome, RegistrationInfo.BUILT_IN);
+        }
+
+        private static RegistryAccess makeAccessWithBiomes(MappedRegistry<Biome> biomeReg) {
+            List<Registry<?>> all = new ArrayList<>();
+            for (Registry<?> r : BuiltInRegistries.REGISTRY) {
+                all.add(r);
+            }
+            all.add(biomeReg);
+            return new RegistryAccess.ImmutableRegistryAccess(all);
         }
 
         private static void mountBinaryEntries(VirtualPackV2 vp, int slot, List<Map.Entry<String, byte[]>> raw) {

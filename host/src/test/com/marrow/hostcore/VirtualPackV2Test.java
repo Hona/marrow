@@ -96,6 +96,7 @@ public final class VirtualPackV2Test {
             testIssue725MtagSlot10AndMalformedMcntSourceLabels();
             testIssue815BiomeAmbientParticles();
             testIssue897InlineMarrowPlacementModifiers();
+            testIssue914BiomeModifiersAndLoaderNamespaces();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -11036,6 +11037,78 @@ public final class VirtualPackV2Test {
                 check(!vpOld.resourceExists(true, rest.substring(0, slash), rest.substring(slash + 1)),
                     "i897: mounted pre-26.4.1 (" + oldVer + ") rejects " + e[0]);
             }
+        }
+    }
+
+    private static void testIssue914BiomeModifiersAndLoaderNamespaces() {
+        for (String loader : new String[] { "neoforge", "forge", "fabric", "quilt" }) {
+            check(VirtualPackV2.isLoaderNamespace(loader), "i914: isLoaderNamespace(" + loader + ")");
+            check(VirtualPackV2.isLoaderNamespaced(loader + ":add_spawns"),
+                "i914: isLoaderNamespaced(" + loader + ":add_spawns)");
+            check(VirtualPackV2.isLoaderNamespaced(loader + ":"),
+                "i914: isLoaderNamespaced(" + loader + ":)");
+            check(!VirtualPackV2.isLoaderNamespaced(loader),
+                "i914: bare " + loader + " has no colon prefix");
+        }
+        for (String ok : new String[] { "minecraft", "marrow", "c", "mymod", "forged", "fabricate", "", null }) {
+            check(!VirtualPackV2.isLoaderNamespace(ok), "i914: !isLoaderNamespace(" + ok + ")");
+        }
+        for (String ok : new String[] { "minecraft:zombie", "marrow:add_spawns", "c:is_overworld",
+            "forged:mob", "fabricate:mob", "", null }) {
+            check(!VirtualPackV2.isLoaderNamespaced(ok), "i914: !isLoaderNamespaced(" + ok + ")");
+        }
+
+        String rel = "marrow_worldgen/biome_modifiers.json";
+        String modJson = "{\"add_spawns\":[{\"type\":\"marrow:add_spawns\",\"biomes\":\"#minecraft:is_overworld\","
+            + "\"exclude_biomes\":[\"minecraft:mushroom_fields\"],\"category\":\"monster\","
+            + "\"spawners\":[{\"type\":\"minecraft:slime\",\"weight\":10,\"min_count\":1,\"max_count\":2}]}]}";
+        String layer1Json = "{\"add_spawns\":[{\"biomes\":\"minecraft:plains\",\"category\":\"monster\","
+            + "\"spawners\":[{\"type\":\"minecraft:witch\",\"weight\":5,\"min_count\":1,\"max_count\":1}]}]}";
+        String layer2Json = "{\"add_spawns\":[{\"biomes\":\"#minecraft:is_end\",\"category\":\"monster\","
+            + "\"spawners\":[{\"type\":\"minecraft:endermite\",\"weight\":4,\"min_count\":1,\"max_count\":2}]}]}";
+        byte[] modBytes = modJson.getBytes(StandardCharsets.UTF_8);
+
+        check(VirtualPackV2.isSafeVanillaServerData("data/mymod/" + rel, modBytes, HostAbi.MC_26_4_1),
+            "i914: data/mymod/marrow_worldgen/biome_modifiers.json accepted");
+        check(!VirtualPackV2.isReloadableDevDataPath("data/mymod/" + rel),
+            "i914: biome_modifiers.json is restart-only");
+        for (String loader : new String[] { "neoforge", "forge", "fabric", "quilt" }) {
+            check(!VirtualPackV2.isSafeVanillaServerData("data/" + loader + "/" + rel, modBytes, HostAbi.MC_26_4_1),
+                "i914: data/" + loader + "/" + rel + " rejected");
+        }
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/neoforge/biome_modifier/spawns.json", modBytes, HostAbi.MC_26_4_1),
+            "i914: data/mymod/neoforge/biome_modifier rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData(
+            "data/mymod/forge/biome_modifier/spawns.json", modBytes, HostAbi.MC_26_4_1),
+            "i914: data/mymod/forge/biome_modifier rejected");
+
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(entry("data/mymod/" + rel, modJson));
+        entries.add(entry("marrow_layers/1/data/mymod/" + rel, layer1Json));
+        entries.add(entry("marrow_layers/2/data/other/" + rel, layer2Json));
+        for (String loader : new String[] { "neoforge", "forge", "fabric", "quilt" }) {
+            entries.add(entry("data/" + loader + "/" + rel, modJson));
+            entries.add(entry("marrow_layers/1/data/" + loader + "/" + rel, layer1Json));
+        }
+        entries.add(entry("marrow_layers/3/data/fabric/" + rel, layer1Json));
+        entries.add(entry("marrow_layers/3/data/quilt/" + rel, layer1Json));
+
+        VfsSection sec = buildVfsList(entries);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, sec.vfs, sec.arena);
+
+        checkStr(modJson, vp.getResource(true, "mymod", rel), "i914: layer 0 serves mymod biome_modifiers.json");
+        checkStr(layer1Json, vp.getExtraDataLayerResource(1, "mymod", rel),
+            "i914: layer 1 serves stacked mymod biome_modifiers.json");
+        checkStr(layer2Json, vp.getExtraDataLayerResource(2, "other", rel),
+            "i914: layer 2 serves other biome_modifiers.json");
+        checkEq(2, vp.extraDataLayerCount(), "i914: trailing loader-only layer 3 trimmed");
+        for (String loader : new String[] { "neoforge", "forge", "fabric", "quilt" }) {
+            check(vp.getResource(true, loader, rel) == null,
+                "i914: layer 0 excludes " + loader + " biome_modifiers.json");
+            check(vp.getExtraDataLayerResource(1, loader, rel) == null,
+                "i914: layer 1 excludes " + loader + " biome_modifiers.json");
         }
     }
 

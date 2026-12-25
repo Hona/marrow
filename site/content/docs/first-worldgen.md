@@ -214,7 +214,23 @@ For worldgen blocks whose color shifts smoothly by block position (such as rainb
 
 ## Biome modifiers, aquifer exclusions, repalettes, and data overlays {#biome-modifiers}
 
-- **`data/<ns>/marrow_worldgen/biome_modifiers.json`:** Supports `add_features` (`biomes`, `step`, `features`, optional `priority`), `replace_features` (`biomes`, optional `step`, `from`, `to` string or array), and `aquifer_exclusions` (wraps `NoiseGeneratorSettings.aquifers().exclusion` with `DensityFunctions.max` using either an inline/referenced `density_function` or a `cell_range` + `cell_size` + `jitter` + `warp` + `salt` + `y_range` mask). Every entry accepts `config_key`, `config_default`, `invert`, and `optional`.
+- **`data/<ns>/marrow_worldgen/biome_modifiers.json`:** Supports `add_features` (`biomes`, `step`, `features`, optional `priority`), `replace_features` (`biomes`, optional `step`, `from`, `to` string or array), `add_spawns` (additive mob spawn injection, detailed below), and `aquifer_exclusions` (wraps `NoiseGeneratorSettings.aquifers().exclusion` with `DensityFunctions.max` using either an inline/referenced `density_function` or a `cell_range` + `cell_size` + `jitter` + `warp` + `salt` + `y_range` mask). Every entry accepts `config_key`, `config_default`, `invert`, and `optional`. Files are read across layer 0 and stacked `marrow_layers/<k>/data/<ns>/` in deterministic `(priority, layer, namespace, entry)` order.
+- **Additive mob spawns (`add_spawns` / `marrow:add_spawns`):** Appends weighted `MobSpawnSettings.SpawnerData` entries to each matching biome's `minecraft:gameplay/natural_mob_spawns` attribute before levels are created, without overriding vanilla biome JSON files or changing registry lifecycle. Both ambient spawning (`ChunkGenerator.getMobsAt`, `WorldRead.biome_mobs_at`) and chunk-generation `creature` spawning see the merged list, while structure spawn overrides and Nether fortress bounds stay exclusive and `MEXT`/`MSPN` `SpawnPlacements` remain the spawn-position check. Each entry takes `biomes` (ID, `#tag`, `"*"`, or array), optional `exclude_biomes` (ID, `#tag`, or array), `category` (any `MobCategory` except `misc`), `spawners` (`[{ "type", "weight", "min_count", "max_count" }]`, `1..256` per entry), optional `type` (must be `"marrow:add_spawns"` when present), and optional `priority` (default `100`). Entries fail closed with a `HostDiagRing` warning on unknown or loader-namespaced IDs/keys, unknown fields, non-integer or out-of-range numbers (`weight` in `1..1000000`, `min_count` in `1..64`, `max_count` in `min_count..64`), `misc`/player/non-summonable entity types, or missing `exclude_biomes` targets (even when `optional: true`, so exclusions never silently widen spawns). Exact duplicate `(type, weight, count)` entries are deduplicated, and each `(biome, category)` list is capped at `512` entries and `Integer.MAX_VALUE` total weight. `spawn_cost` and `remove_spawns` are not part of v1.
+
+```json
+{
+  "add_spawns": [
+    {
+      "biomes": "#minecraft:is_overworld",
+      "exclude_biomes": ["minecraft:mushroom_fields", "minecraft:deep_dark"],
+      "category": "monster",
+      "spawners": [
+        { "type": "mymod:moss_slime", "weight": 100, "min_count": 2, "max_count": 4 }
+      ]
+    }
+  ]
+}
+```
 - **`marrow:cellular` density function:** Registered in `DENSITY_FUNCTION_TYPE` with `cell_size`, `cell_height`, `jitter`, `warp`, `salt`, optional `cell_range`, and optional `y_range`. Uses the exact same Voronoi math as `biome_regions.json` so cave-biome masks and aquifer exclusions align bit-for-bit.
 - **Structure repalettes and `marrow:biome_block_swap`:** `pool_additions.json` and `processor_additions.json` now accept `config_key` / `config_default` / `invert`. The built-in `marrow:biome_block_swap` structure processor swaps blocks (preserving matching `BlockState` properties such as stair `facing` and `half`) with optional `biomes` and `config_key` gating, usable in `worldgen/processor_list/*.json`, `processor_additions.json`, and `data/<ns>/marrow_worldgen/structure_repalettes.json` (which attaches `processor_list` or inline `replacements` to `TemplateStructurePiece` templates such as `minecraft:shipwreck/` and `minecraft:woodland_mansion/`).
 - **Config-gated `data/` overlays (`data/<ns>/marrow_worldgen/data_overlays.json`):** Declares `overlays: [{ "id", "config_key", "config_default", "invert", "priority" }]`. Enabled overlays mount `data/<ns>/marrow_worldgen/overlays/<id>/<target_ns>/<rel_path>.json` as `SERVER_DATA` layers on top of the base pack (each JSON is still checked by `VirtualPackV2.isSafeVanillaServerData`).

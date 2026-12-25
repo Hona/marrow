@@ -7752,6 +7752,10 @@ public final class Mc264HooksTest {
             "server targets ExperimentalRedstoneUtils");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_EXPERIMENTAL_REDSTONE_UTILS, true).size() == 1,
             "ExperimentalRedstoneUtils has 1 common hook");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BIOME, true).size() == 2,
+            "Biome has 2 common hooks on server (getGrassColor, getAttributes)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_BIOME, false).size() == 2,
+            "Biome has 2 common hooks on client (getGrassColor, getAttributes)");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDER_STATE, true),
             "dedicated server skips GuiRenderState");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GUI_RENDERER, true),
@@ -8928,6 +8932,14 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "hasFeature", "(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;)Z")
                                 .contains(Mc264Hooks.BIOME_MODIFIERS + ".filterHasFeature"),
                             "patched 26.4.1 BiomeGenerationSettings.hasFeature calls filterHasFeature");
+                    } else if (Mc264Hooks.CLS_BIOME.equals(internal)) {
+                        check(methodInvokes(patched, "getGrassColor", "(DD)I")
+                                .contains(Mc264Hooks.BLOCK_POLISH + ".filterGrassColor"),
+                            "patched 26.4.1 Biome.getGrassColor calls filterGrassColor");
+                        check(methodInvokes(patched, "getAttributes",
+                                "()Lnet/minecraft/world/attribute/EnvironmentAttributeMap;")
+                                .contains(Mc264Hooks.BIOME_MODIFIERS + ".filterBiomeAttributes"),
+                            "patched 26.4.1 Biome.getAttributes calls filterBiomeAttributes");
                     } else if (Mc264Hooks.CLS_TEMPLATE_STRUCTURE_PIECE.equals(internal)) {
                         Set<String> inv = methodInvokes(patched, "postProcess", Mc264Hooks.DESC_TEMPLATE_PIECE_POST_PROCESS);
                         check(inv.contains(Mc264Hooks.BIOME_MODIFIERS + ".placeTemplateWithRepalettes"),
