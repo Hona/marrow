@@ -1264,19 +1264,22 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         return super.skipRendering(state, adjacentState, side);
     }
 
+    private boolean isActiveOrOpaque(BlockState state) {
+        if (state == null) {
+            return false;
+        }
+        if ((this.stateBits & McntDefs.STATE_ACTIVE) != 0 && Boolean.TRUE.equals(state.getValue(ACTIVE))) {
+            return true;
+        }
+        BooleanProperty oq = this.opaqueProp;
+        return oq != null && Boolean.TRUE.equals(state.getValue(oq));
+    }
+
     @Override
     protected int getLightDampening(BlockState state) {
-        if (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE)) {
-            if (state != null) {
-                if ((this.stateBits & McntDefs.STATE_ACTIVE) != 0 && Boolean.TRUE.equals(state.getValue(ACTIVE))) {
-                    return 15;
-                }
-                BooleanProperty oq = this.opaqueProp;
-                if (oq != null && Boolean.TRUE.equals(state.getValue(oq))) {
-                    return 15;
-                }
-            }
-            return 0;
+        McntDefs.BlockExtras ex = this.extras;
+        if (ex != null && ex.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE)) {
+            return isActiveOrOpaque(state) ? 15 : 0;
         }
         return super.getLightDampening(state);
     }
@@ -1293,7 +1296,14 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     protected boolean propagatesSkylightDown(BlockState state) {
-        if (airLike || (this.extras != null && this.extras.hasFlag(McntDefs.MBLX_PROPAGATES_SKYLIGHT))) {
+        McntDefs.BlockExtras ex = this.extras;
+        // Check active/opaque directly rather than calling getLightDampening(state):
+        // BlockStateBase.initCache() caches propagatesSkylightDown before lightDampening, and
+        // BlockBehaviour.getLightDampening reads the cached state.propagatesSkylightDown() field.
+        if (ex != null && ex.hasFlag(McntDefs.MBLX_LIGHT_DAMPEN_WHEN_ACTIVE) && isActiveOrOpaque(state)) {
+            return false;
+        }
+        if (airLike || (ex != null && ex.hasFlag(McntDefs.MBLX_PROPAGATES_SKYLIGHT))) {
             return state.getFluidState().isEmpty();
         }
         return super.propagatesSkylightDown(state);
