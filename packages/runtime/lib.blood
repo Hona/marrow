@@ -20,6 +20,7 @@ priv const CFG_TOOL_TABLE_REGION: str = "marrow.tool_table_region"
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const CFG_HOST_DIAG: str = "host.diag"
 priv const CFG_AGENT_CLIENT_STATE_JSON: str = "agent.client_state_json"
+priv const CFG_AGENT_WORLD_PROBE_JSON: str = "agent.world_probe_json"
 priv const CFG_AGENT_SERVER_STATE_JSON: str = "agent.server_state_json"
 priv const CFG_AGENT_HOST_SYNTH_INPUT: str = "agent.host_synth_input"
 priv const CFG_AGENT_ASSET_RELOAD_RESULT: str = "agent.asset_reload_result"
@@ -6017,6 +6018,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_CLIENT_STATE_JSON
         || key == CFG_AGENT_SERVER_STATE_JSON
         || key == CFG_AGENT_HOST_SYNTH_INPUT
+        || key == CFG_AGENT_WORLD_PROBE_JSON
         || key == CFG_LOG_LEVEL
         || key == CFG_BLOODSTREAM_GPU_STATS
         || key == CFG_BLOODSTREAM_LOOKS_LIST
@@ -11769,7 +11771,7 @@ priv fn apply_config_inner(
     } else if key == CFG_LOG_LEVEL {
         core.mod_log_min_level = rt_parse_mod_log_level(val)
         return 0i32
-    } else if key == "agent.world_probe_json" {
+    } else if key == CFG_AGENT_WORLD_PROBE_JSON {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == CFG_AGENT_ASSET_RELOAD_RESULT {
         return if agent.complete_asset_reload_result(mut core.agent, val) { 0i32 } else { -2i32 }

@@ -13415,6 +13415,7 @@ test "mc264_agent_host_synth_input_and_state_telemetry" {
             assert !rt_cfg_would_change(CFG_AGENT_CLIENT_STATE_JSON, "{\"ready\":true}")
             assert !rt_cfg_would_change(CFG_AGENT_SERVER_STATE_JSON, "{\"tick\":1}")
             assert !rt_cfg_would_change(CFG_AGENT_HOST_SYNTH_INPUT, "true")
+            assert !rt_cfg_would_change(CFG_AGENT_WORLD_PROBE_JSON, "{\"blocks\":[]}")
 
             let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
             let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
