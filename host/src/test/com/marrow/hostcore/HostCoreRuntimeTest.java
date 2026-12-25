@@ -12086,6 +12086,70 @@ public final class HostCoreRuntimeTest {
         check(chunk.bytes()[0] == 0x00, "DATA_CHUNK bytes() returns defensive copy");
         checkThrowsIae(() -> PackSyncCodec.decodeMps1(chunkRaw, true), "DATA_CHUNK rejected as C2S");
 
+        // 2b. Path B ENTRY_KIND_SOURCE round-trip, companion assets slots (256..511), and strict rejections.
+        PackSyncCodec.OfferManifest srcManifest = new PackSyncCodec.OfferManifest(
+            1, "Friends SMP", "", "",
+            List.of(
+                PackSyncCodec.ManifestEntry.source("tiny_mod", "0.1.0", hex64A.toUpperCase(java.util.Locale.ROOT), 512),
+                PackSyncCodec.ManifestEntry.source("art-mod", "1.2.3", hex64A, 1024, hex64B, 2048, List.of("Hud", "InputWrite")),
+                PackSyncCodec.ManifestEntry.source("zero-cap", "0.0.1", hex64B, 64, null, 0, List.of())
+            )
+        );
+        check(srcManifest.hasSourceEntries(), "srcManifest.hasSourceEntries()");
+        check(!manifest.hasSourceEntries(), "registry/data/unlisted manifest hasSourceEntries() == false");
+        String srcJson = PackSyncCodec.encodeManifestJson(srcManifest);
+        byte[] srcOfferRaw = PackSyncCodec.encodeOffer(77, HostAbi.MC_26_4_1, 4, 1L, 2L, 3L, 4L, srcJson);
+        PackSyncCodec.Offer srcOffer = (PackSyncCodec.Offer) PackSyncCodec.decodeMps1(srcOfferRaw, false);
+        checkEq(3, srcOffer.manifest().entries().size(), "source offer entry count");
+        checkEq(PackSyncCodec.ENTRY_KIND_SOURCE, srcOffer.manifest().entries().get(0).kind(), "source kind");
+        checkEq(hex64A, srcOffer.manifest().entries().get(0).blake3(), "source blake3 lowercased");
+        check(!srcOffer.manifest().entries().get(0).hasAssets() && !srcOffer.manifest().entries().get(0).hasCaps(), "source minimal flags");
+        check(srcOffer.manifest().entries().get(1).hasAssets() && srcOffer.manifest().entries().get(1).totalTransferBytes() == 3072L, "source assets total");
+        checkEq(List.of("Hud", "InputWrite"), srcOffer.manifest().entries().get(1).caps(), "source caps round-trip");
+        check(srcOffer.manifest().entries().get(2).hasCaps() && srcOffer.manifest().entries().get(2).caps().isEmpty(), "source explicit empty caps");
+
+        checkEq(256, PackSyncCodec.sourceAssetsEntryIdx(0), "sourceAssetsEntryIdx(0)");
+        checkEq(511, PackSyncCodec.sourceAssetsEntryIdx(255), "sourceAssetsEntryIdx(255)");
+        check(PackSyncCodec.isSourceAssetsEntryIdx(256) && PackSyncCodec.isSourceAssetsEntryIdx(511), "isSourceAssetsEntryIdx true");
+        check(!PackSyncCodec.isSourceAssetsEntryIdx(255) && !PackSyncCodec.isSourceAssetsEntryIdx(512), "isSourceAssetsEntryIdx false");
+        checkThrowsIae(() -> PackSyncCodec.sourceAssetsEntryIdx(256), "sourceAssetsEntryIdx(256) rejected");
+        byte[] assetReq = PackSyncCodec.encodeDataReq(77, 511, 0);
+        checkEq(new PackSyncCodec.DataReq(77, 511, 0), PackSyncCodec.decodeMps1(assetReq, true), "DATA_REQ slot 511 round-trip");
+        byte[] assetChunk = PackSyncCodec.encodeDataChunk(77, 511, 0, 5, chunkPayload);
+        checkEq(511, ((PackSyncCodec.DataChunk) PackSyncCodec.decodeMps1(assetChunk, false)).entryIdx(), "DATA_CHUNK slot 511 round-trip");
+        checkThrowsIae(() -> PackSyncCodec.encodeDataReq(77, 512, 0), "DATA_REQ slot 512 rejected");
+        checkThrowsIae(() -> PackSyncCodec.encodeDataChunk(77, 512, 0, 5, chunkPayload), "DATA_CHUNK slot 512 rejected");
+        byte[] badSlotReq = assetReq.clone();
+        badSlotReq[12] = 0;
+        badSlotReq[13] = 2; // 512
+        checkThrowsIae(() -> PackSyncCodec.decodeMps1(badSlotReq, true), "DATA_REQ decode slot 512 rejected");
+
+        String[] badSourceManifests = {
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":0}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":33554433}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"assets_blake3\":\"" + hex64B + "\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"assets_size\":10}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"needs_pc_access\":true}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"url\":\"https://evil.example\"}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"marrow\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"clot_path1\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"con\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Host\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Fs\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"NetRaw\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Process\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Mic\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Files\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\".Hud\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"source\",\"id\":\"ab\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":10,\"caps\":[\"Hud\",\"Hud\"]}]}",
+            "{\"schema\":1,\"entries\":[{\"kind\":\"data_only\",\"id\":\"d1\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":1},"
+                + "{\"kind\":\"source\",\"id\":\"s1\",\"version\":\"1.0.0\",\"blake3\":\"" + hex64A + "\",\"size\":33554432,\"assets_blake3\":\"" + hex64B + "\",\"assets_size\":33554432}]}"
+        };
+        for (int i = 0; i < badSourceManifests.length; i++) {
+            final String bm = badSourceManifests[i];
+            checkThrowsIae(() -> PackSyncCodec.parseManifestJson(bm), "bad source manifest #" + i);
+        }
+
         // 3. OFFER manifest URL/registry key & schema rejection (including Unicode escapes).
         String[] badManifests = {
             "{\"schema\":1,\"url\":\"https://evil.example\",\"entries\":[]}",
@@ -12864,6 +12928,84 @@ public final class HostCoreRuntimeTest {
             } finally {
                 rtDev.shutdown();
             }
+
+            // 5b. -Dmarrow.allow-source-mods=true: strict parsing, default-off, immutable, no IGNORED_PROPERTY,
+            //     never forwarded to backend, and fail-closed resolveBloodToolchain().
+            check(HostCoreRuntime.parseStrictTrueProperty("true"), "strict true");
+            check(HostCoreRuntime.parseStrictTrueProperty(" TRUE "), "strict TRUE trimmed");
+            for (String bad : new String[] { null, "", "false", "1", "yes", "on", "true1" }) {
+                check(!HostCoreRuntime.parseStrictTrueProperty(bad), "strict true rejects " + bad);
+            }
+            String prevAllowSrc = System.getProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS);
+            try {
+                System.clearProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS);
+                HostCoreRuntime rtOff = new HostCoreRuntime(new MockBackend(), dir.resolve("src-off"), HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    check(!rtOff.isAllowSourceMods(), "allow-source-mods default off");
+                    System.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, "true");
+                    check(!rtOff.isAllowSourceMods(), "allow-source-mods cannot be enabled after startup");
+                } finally {
+                    rtOff.shutdown();
+                }
+                System.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, "1");
+                HostCoreRuntime rtOne = new HostCoreRuntime(new MockBackend(), dir.resolve("src-one"), HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    check(!rtOne.isAllowSourceMods(), "allow-source-mods=1 stays off");
+                } finally {
+                    rtOne.shutdown();
+                }
+                System.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, "true");
+                MockBackend bSrc = new MockBackend();
+                HostCoreRuntime rtOn = new HostCoreRuntime(bSrc, dir.resolve("src-on"), HostAbi.MC_26_4_1, true, false, false);
+                try {
+                    System.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, "false");
+                    check(rtOn.isAllowSourceMods(), "allow-source-mods=true immutable after startup");
+                    java.util.Properties sp = new java.util.Properties();
+                    sp.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, "true");
+                    rtOn.forwardSystemProperties(sp);
+                    checkEq(0, countDiag(rtOn.diagnostics(), "IGNORED_PROPERTY"),
+                        "marrow.allow-source-mods=true emits zero IGNORED_PROPERTY");
+                    check(!bSrc.configs.containsKey("allow-source-mods")
+                        && !bSrc.configs.containsKey("marrow.allow-source-mods"),
+                        "marrow.allow-source-mods never forwarded to backend");
+                } finally {
+                    rtOn.shutdown();
+                }
+            } finally {
+                if (prevAllowSrc == null) {
+                    System.clearProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS);
+                } else {
+                    System.setProperty(HostCoreRuntime.PROP_ALLOW_SOURCE_MODS, prevAllowSrc);
+                }
+            }
+
+            boolean isWin = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+            String bloodName = isWin ? "blood.exe" : "blood";
+            Path gd = Files.createDirectories(dir.resolve("blood-gd"));
+            Path tcBin = Files.createDirectories(dir.resolve("blood-tc"));
+            Path goodBlood = Files.writeString(tcBin.resolve(bloodName), "fake-blood");
+            goodBlood.toFile().setExecutable(true);
+            Path emptyBlood = Files.writeString(tcBin.resolve("empty-" + bloodName), "");
+            emptyBlood.toFile().setExecutable(true);
+            Path insideGd = Files.writeString(gd.resolve(bloodName), "evil-blood");
+            insideGd.toFile().setExecutable(true);
+            check(HostCoreRuntime.resolveBloodToolchain(null, null, "", null, null, gd, isWin) == null,
+                "resolveBloodToolchain returns null when absent");
+            checkEq(goodBlood.toAbsolutePath().normalize(),
+                HostCoreRuntime.resolveBloodToolchain(goodBlood.toString(), null, "", null, null, gd, isWin),
+                "resolveBloodToolchain finds MARROW_BLOOD");
+            check(HostCoreRuntime.resolveBloodToolchain(tcBin.resolve("missing").toString(), null, tcBin.toString(), null, null, gd, isWin) == null,
+                "invalid MARROW_BLOOD fails closed without PATH fallback");
+            check(HostCoreRuntime.resolveBloodToolchain("relative/" + bloodName, null, tcBin.toString(), null, null, gd, isWin) == null,
+                "relative MARROW_BLOOD rejected");
+            check(HostCoreRuntime.resolveBloodToolchain(emptyBlood.toString(), null, tcBin.toString(), null, null, gd, isWin) == null,
+                "empty MARROW_BLOOD rejected");
+            check(HostCoreRuntime.resolveBloodToolchain(insideGd.toString(), null, tcBin.toString(), null, null, gd, isWin) == null,
+                "MARROW_BLOOD inside gameDir rejected");
+            String sep = isWin ? ";" : ":";
+            checkEq(goodBlood.toAbsolutePath().normalize(),
+                HostCoreRuntime.resolveBloodToolchain(null, null, "." + sep + gd + sep + tcBin, null, null, gd, isWin),
+                "resolveBloodToolchain skips relative and gameDir PATH entries");
 
             // Older mock rejecting marrow.ctl.dev_flags does not fail init().
             System.clearProperty(HostCoreRuntime.PROP_DEV);

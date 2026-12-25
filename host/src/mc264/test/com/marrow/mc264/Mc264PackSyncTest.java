@@ -95,6 +95,7 @@ public final class Mc264PackSyncTest {
             testSamePackRemoteScope(tmp.resolve("samepack"));
             testTransferAddressSamePackSkipAndDisconnect(tmp.resolve("polish"));
             testConsentScreenOverlaySuppression();
+            testOptInSourceModSync(tmp.resolve("source"));
             if (hasResources(REQUIRED_NET_RESOURCES)) {
                 testRealPacketSink(tmp.resolve("pkt"));
             } else {
@@ -1861,6 +1862,339 @@ public final class Mc264PackSyncTest {
         check(classMethodInvokes("com/marrow/mc264/RenderpearlWorldBridge.class",
             "syncCamera", "clearCamera"),
             "RenderpearlWorldBridge.syncCamera clears camera when mc.level is null");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8e. Opt-in Path B remote .marrow source-mod sync (#680)
+    // -------------------------------------------------------------------------
+
+    private static void testOptInSourceModSync(Path dir) throws Exception {
+        Files.createDirectories(dir);
+        String hexA = "a".repeat(64);
+        String hexB = "b".repeat(64);
+        Path fakeBlood = Files.writeString(dir.resolve("blood.bin"), "fake-blood");
+        Path fakeCli = dir.resolve("marrow-cli-does-not-exist");
+
+        // 1. HELLO flag advertisement and offer gate: strictly off by default and requires blood.
+        check(Mc264PackSync.computeClientHelloFlags(false, null) == PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY,
+            "default client does not advertise ALLOW_SOURCE_MODS");
+        check(Mc264PackSync.computeClientHelloFlags(false, fakeBlood) == PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY,
+            "allowSourceMods=false hides ALLOW_SOURCE_MODS even when blood exists");
+        check(Mc264PackSync.computeClientHelloFlags(true, null) == PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY,
+            "missing blood hides ALLOW_SOURCE_MODS even when allowSourceMods=true");
+        check(Mc264PackSync.computeClientHelloFlags(true, fakeBlood)
+                == (PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY | PackSyncCodec.HELLO_FLAG_ALLOW_SOURCE_MODS),
+            "allowSourceMods=true + blood advertises ALLOW_SOURCE_MODS");
+
+        PackSyncCodec.OfferManifest srcMf = new PackSyncCodec.OfferManifest(
+            1, "Dev SMP", "", "",
+            List.of(PackSyncCodec.ManifestEntry.source("custom-mod", "0.1.0", hexA, 128, hexB, 64, List.of("Hud")))
+        );
+        PackSyncCodec.OfferManifest regMf = new PackSyncCodec.OfferManifest(
+            1, "Pub SMP", "", "",
+            List.of(PackSyncCodec.ManifestEntry.registry("enderio", "0.0.5", Map.of()))
+        );
+        check(Mc264PackSync.checkSourceOfferGate(regMf, false, null) == null,
+            "non-source offer passes gate when source mods are off");
+        String offErr = Mc264PackSync.checkSourceOfferGate(srcMf, false, fakeBlood);
+        check(offErr != null && offErr.contains("-Dmarrow.allow-source-mods=true"),
+            "source offer rejected when default-off: " + offErr);
+        String noBloodErr = Mc264PackSync.checkSourceOfferGate(srcMf, true, null);
+        check(noBloodErr != null && noBloodErr.contains("Blood toolchain"),
+            "source offer rejected when blood toolchain is missing: " + noBloodErr);
+        check(Mc264PackSync.checkSourceOfferGate(srcMf, true, fakeBlood) == null,
+            "source offer passes gate when opted in and blood exists");
+
+        // 2. Headless -Dmarrow.packsync.auto NEVER auto-accepts source-mod offers.
+        for (String val : List.of("accept", "ACCEPT", "accept-sensitive", "accept-source", "accept-all", "true", "yes", "1", "all")) {
+            check(Mc264PackSync.resolveHeadlessAutoConsent(true, val, false, true)
+                    == Mc264PackSync.AutoConsentAction.REFUSE_SOURCE,
+                "packsync.auto=" + val + " refused for source offer");
+            check(Mc264PackSync.resolveHeadlessAutoConsent(true, val, true, true)
+                    == Mc264PackSync.AutoConsentAction.REFUSE_SOURCE,
+                "packsync.auto=" + val + " refused for sensitive source offer");
+        }
+        check(Mc264PackSync.resolveHeadlessAutoConsent(true, "decline", false, true)
+                == Mc264PackSync.AutoConsentAction.DECLINE,
+            "packsync.auto=decline still declines source offer");
+        check(Mc264PackSync.resolveHeadlessAutoConsent(true, "", false, true)
+                == Mc264PackSync.AutoConsentAction.PROMPT,
+            "unset packsync.auto stays at PROMPT for source offer");
+        check(Mc264PackSync.resolveHeadlessAutoConsent(false, "accept", false, true)
+                == Mc264PackSync.AutoConsentAction.PROMPT,
+            "non-headless ignores packsync.auto");
+        check(Mc264PackSync.resolveHeadlessAutoConsent(true, "accept", false, false)
+                == Mc264PackSync.AutoConsentAction.ACCEPT,
+            "non-source accept unchanged");
+        check(Mc264PackSync.resolveHeadlessAutoConsent(true, "accept", true, false)
+                == Mc264PackSync.AutoConsentAction.PROMPT,
+            "non-source sensitive requires accept-sensitive");
+        check(Mc264PackSync.resolveHeadlessAutoConsent(true, "accept-sensitive", true, false)
+                == Mc264PackSync.AutoConsentAction.ACCEPT_SENSITIVE,
+            "non-source accept-sensitive unchanged");
+
+        // 3. Consent screen Mode contract (no Screen.<clinit>) + TrustedServersStore refusal.
+        for (MarrowPackConsentScreen.Mode mode : MarrowPackConsentScreen.Mode.values()) {
+            check(!mode.canShowAlwaysTrust(true, false, true), mode + " hides Always Trust for source offers");
+            check(!mode.canAlwaysTrust(false, true, false, true), mode + " disables Always Trust for source offers");
+            check(!mode.canJoin(false, false, false, true, false), mode + " blocks Join without source consent");
+            check(!mode.canJoin(false, true, true, true, false), mode + " blocks Join with sensitive-only consent");
+            check(!mode.canJoin(false, true, false, true, true), mode + " blocks Join with source-only consent when sensitive");
+            boolean isPrompt = mode == MarrowPackConsentScreen.Mode.PROMPT;
+            check(mode.canJoin(false, false, false, true, true) == isPrompt, mode + " allows Join once source consented");
+            check(mode.canJoin(false, true, true, true, true) == isPrompt, mode + " allows Join once both consented");
+            check(!mode.canJoin(true, false, false, true, true), mode + " blocks duplicate Join after dispatch");
+        }
+        check(MarrowPackConsentScreen.Mode.PROMPT.canShowAlwaysTrust(true, false, false),
+            "Always Trust still shown for plain registry offers");
+        check(MarrowPackConsentScreen.Mode.PROMPT.canAlwaysTrust(false, true, false, false),
+            "Always Trust still enabled for plain registry offers");
+        check(classMethodInvokes("com/marrow/mc264/MarrowPackConsentScreen.class", "syncWidgetStates", "canJoin"),
+            "MarrowPackConsentScreen.syncWidgetStates uses Mode.canJoin");
+        check(classMethodInvokes("com/marrow/mc264/MarrowPackConsentScreen.class", "triggerJoin", "canJoin"),
+            "MarrowPackConsentScreen.triggerJoin uses Mode.canJoin");
+        check(classMethodInvokes("com/marrow/mc264/MarrowPackConsentScreen.class", "init", "canShowAlwaysTrust"),
+            "MarrowPackConsentScreen.init uses Mode.canShowAlwaysTrust");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class", "onClientPackSyncPayload", "checkSourceOfferGate"),
+            "Mc264PackSyncClient.onClientPackSyncPayload checks source gate");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class", "onClientPackSyncPayload", "computeClientHelloFlags"),
+            "Mc264PackSyncClient.onClientPackSyncPayload computes gated HELLO flags");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class", "onPlanFinished", "resolveHeadlessAutoConsent"),
+            "Mc264PackSyncClient.onPlanFinished uses resolveHeadlessAutoConsent");
+        // Verify native-code warning constant is compiled into MarrowPackConsentScreen without loading Screen.
+        try (java.io.InputStream in = Mc264PackSyncTest.class.getClassLoader()
+                .getResourceAsStream("com/marrow/mc264/MarrowPackConsentScreen.class")) {
+            String cpText = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+            check(cpText.contains("runs native code on this PC") && cpText.contains("NOT a hard sandbox"),
+                "MarrowPackConsentScreen embeds prominent native-code warning");
+        }
+
+        var srcPlanned = List.of(new TrustedServersStore.PlannedModCaps(
+            "custom-mod", PackSyncCodec.ENTRY_KIND_SOURCE, 0L, List.of(), List.of(), "0.1.0", hexA));
+        check(!TrustedServersStore.canOfferAlwaysTrust(srcPlanned), "TrustedServersStore rejects source Always Trust");
+        TrustedServersStore ts = new TrustedServersStore(dir.resolve("trust-gd"), null);
+        check(!ts.evaluateAutoTrust("friends.example:25565", 1L, 2L, srcPlanned).trusted(),
+            "TrustedServersStore never auto-trusts source offers");
+
+        // 4. buildSyncCommand and parseSyncResult fail-closed defaults.
+        Path mfFile = dir.resolve("offer.json");
+        check(!Mc264PackSync.buildSyncCommand(fakeCli, mfFile, false, null, dir, List.of()).contains("--allow-source-mods"),
+            "6-arg buildSyncCommand omits --allow-source-mods");
+        check(Mc264PackSync.buildSyncCommand(fakeCli, mfFile, false, null, dir, List.of(), true).contains("--allow-source-mods"),
+            "7-arg buildSyncCommand appends --allow-source-mods when true");
+        String srcPlanJson = "{\"event\":\"result\",\"ok\":true,\"mode\":\"plan\",\"server_name\":\"Dev\","
+            + "\"pack_id\":\"\",\"pack_version\":\"\",\"total_download_bytes\":192,\"total_size_bytes\":192,"
+            + "\"total_data_bytes\":192,\"mods\":[{\"id\":\"custom-mod\",\"version\":\"0.1.0\",\"name\":\"custom-mod\","
+            + "\"kind\":\"source\",\"cached\":false,\"size\":192,\"download_bytes\":192,\"blake3\":\"" + hexA + "\","
+            + "\"clot_path\":\"\",\"caps\":[\"Hud\"],\"caps_mask_hex\":\"0x10\",\"sensitive_caps\":[],"
+            + "\"allowed_svc_mask_hex\":\"0x1\",\"sensitive_svc_mask_hex\":\"0x0\",\"required_pack_hash\":\"\","
+            + "\"local_match\":false}],\"errors\":[]}";
+        var defParsed = Mc264PackSync.parseSyncResult(srcPlanJson, 0, "plan");
+        check(!defParsed.ok() && defParsed.policyRejected(), "3-arg parseSyncResult rejects source by default");
+        var okParsed = Mc264PackSync.parseSyncResult(srcPlanJson, 0, "plan", true);
+        check(okParsed.ok() && okParsed.hasSourceMods() && okParsed.mods().size() == 1,
+            "4-arg parseSyncResult accepts source when opted in");
+        String micPlanJson = srcPlanJson.replace("\"0x10\"", "\"0x4000\"");
+        check(!Mc264PackSync.parseSyncResult(micPlanJson, 0, "plan", true).ok(),
+            "parseSyncResult rejects source mod with CAP_MIC");
+        String localMatchJson = srcPlanJson.replace("\"local_match\":false", "\"local_match\":true");
+        check(!Mc264PackSync.parseSyncResult(localMatchJson, 0, "plan", true).ok(),
+            "parseSyncResult rejects source mod claiming local_match=true");
+
+        // 5. Server offer builder (auto marrow-sources/ + override manifest) & MarrowPackSyncTask.
+        Path srvDir = Files.createDirectories(dir.resolve("server"));
+        Path srcDir = Files.createDirectories(srvDir.resolve(Mc264PackSync.SOURCE_MODS_DIR_NAME));
+        byte[] srcBytes = "MRW-SOURCE-ARCHIVE-PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        byte[] astBytes = "ZIP-ASSETS-ARCHIVE-PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        Path srcArch = Files.write(srcDir.resolve("custom-mod-0.1.0.marrow"), srcBytes);
+        String srcB3 = Mc264PackSync.computeFileBlake3Hex(srcArch, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        Path astArch = Files.write(srcDir.resolve("custom-mod-assets-1234abcd.zip"), astBytes);
+        String astB3 = Mc264PackSync.computeFileBlake3Hex(astArch, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        Path customClot = writeClot(srvDir.resolve("custom-mod.clot"), 0x5511L,
+            List.of(new ModSpec("custom-mod", "0.1.0", Mc264PackSync.SIDE_BOTH, 1L << 4, 0L)),
+            0x4E495742, false, false, null);
+        // Host-cap mod with a .marrow in marrow-sources/ must NOT be advertised as source.
+        Files.write(srcDir.resolve("host-mod-0.1.0.marrow"), srcBytes);
+        Path hostClot = writeClot(srvDir.resolve("host-mod.clot"), 0x5522L,
+            List.of(new ModSpec("host-mod", "0.1.0", Mc264PackSync.SIDE_BOTH, TrustedServersStore.CAP_HOST, 0L)),
+            0x4E495742, false, false, null);
+        var autoOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, srvDir, "Dev SMP", List.of(customClot, hostClot), null, 0x5511L, 0x77L, null, null);
+        check(autoOffer.hasSourceEntries(), "auto offer detects marrow-sources/");
+        check(PackSyncCodec.ENTRY_KIND_SOURCE.equals(autoOffer.manifest().entries().get(0).kind()),
+            "custom-mod advertised as source");
+        check(autoOffer.manifest().entries().get(0).hasAssets()
+                && List.of("Hud").equals(autoOffer.manifest().entries().get(0).caps()),
+            "custom-mod carries companion assets and caps");
+        check(PackSyncCodec.ENTRY_KIND_UNLISTED_BINARY.equals(autoOffer.manifest().entries().get(1).kind()),
+            "CAP_HOST mod falls back to unlisted_binary, never source");
+        check(autoOffer.sourceEntries().containsKey(0) && autoOffer.sourceEntries().containsKey(256),
+            "sourceEntries keyed at 0 and 256");
+
+        // Override manifest resolves both archives and rejects missing archive.
+        Path ovFile = srvDir.resolve("override.json");
+        Files.writeString(ovFile, PackSyncCodec.encodeManifestJson(new PackSyncCodec.OfferManifest(
+            1, "Ov", "", "",
+            List.of(PackSyncCodec.ManifestEntry.source("custom-mod", "0.1.0", srcB3, srcBytes.length, astB3, astBytes.length, List.of("Hud")))
+        )));
+        var ovOffer = Mc264PackSync.buildServerOffer(
+            HostAbi.MC_26_4_1, srvDir, "Ov", List.of(customClot), null, 0x5511L, 0x77L, ovFile.toString(), null);
+        check(ovOffer.sourceEntries().size() == 2, "override offer maps source + assets");
+        Path badOv = srvDir.resolve("bad-override.json");
+        Files.writeString(badOv, PackSyncCodec.encodeManifestJson(new PackSyncCodec.OfferManifest(
+            1, "Ov", "", "", List.of(PackSyncCodec.ManifestEntry.source("missing", "0.1.0", hexA, 12)))));
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildServerOffer(HostAbi.MC_26_4_1, srvDir, "Ov", List.of(), null, 0L, 0L, badOv.toString(), null),
+            "override offer rejects missing .marrow archive");
+
+        // MarrowPackSyncTask rejects client without ALLOW_SOURCE_MODS; serves 0 and 256 when opted in.
+        RecordingSink sinkNo = new RecordingSink();
+        var taskNo = new MarrowPackSyncTask(null, 90, ovOffer, null, null, null, null);
+        taskNo.startWithSink(sinkNo);
+        taskNo.handleMessage(new PackSyncCodec.Hello(
+            90, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY, "windows-x86_64"));
+        check(taskNo.state() == MarrowPackSyncTask.State.FAILED
+                && sinkNo.disconnected != null && sinkNo.disconnected.contains("-Dmarrow.allow-source-mods=true"),
+            "server rejects HELLO without ALLOW_SOURCE_MODS");
+
+        RecordingSink sinkYes = new RecordingSink();
+        var taskYes = new MarrowPackSyncTask(null, 91, ovOffer, null, null, null, null);
+        taskYes.startWithSink(sinkYes);
+        taskYes.handleMessage(new PackSyncCodec.Hello(
+            91, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY | PackSyncCodec.HELLO_FLAG_ALLOW_SOURCE_MODS,
+            "windows-x86_64"));
+        check(taskYes.state() == MarrowPackSyncTask.State.AWAITING_SYNC, "server accepts opted-in HELLO");
+        taskYes.handleMessage(new PackSyncCodec.DataReq(91, 0, 0));
+        taskYes.handleMessage(new PackSyncCodec.DataReq(91, 256, 0));
+        taskYes.handleMessage(new PackSyncCodec.Progress(91, PackSyncCodec.PHASE_COMPILING, 84));
+        check(taskYes.lastPhase() == PackSyncCodec.PHASE_COMPILING && sinkYes.packSync.size() == 3,
+            "server served source + assets chunks and accepted PHASE_COMPILING heartbeat");
+
+        // 6. ClientDownload staging, env sanitization, digest-mismatch refusal, parseCompileSourceOutput.
+        Path dlTmp = Files.createDirectories(dir.resolve("dl-tmp"));
+        var c0 = (PackSyncCodec.DataChunk) PackSyncCodec.decodeMps1(sinkYes.packSync.get(1), false);
+        var c1 = (PackSyncCodec.DataChunk) PackSyncCodec.decodeMps1(sinkYes.packSync.get(2), false);
+        Path stagedSrc;
+        Path stagedAst;
+        try (var dl = new Mc264DataClotTransfer.ClientDownload(dlTmp, List.of(
+            new Mc264DataClotTransfer.PendingEntry(0, "custom-mod", "0.1.0", srcB3, srcBytes.length,
+                Mc264DataClotTransfer.EntryRole.SOURCE_CODE),
+            new Mc264DataClotTransfer.PendingEntry(256, "custom-mod", "0.1.0", astB3, astBytes.length,
+                Mc264DataClotTransfer.EntryRole.SOURCE_ASSETS)
+        ))) {
+            var o0 = dl.acceptChunk(c0);
+            check(o0.status() == Mc264DataClotTransfer.ChunkStatus.ENTRY_COMPLETE, "source chunk complete");
+            stagedSrc = o0.tempFile();
+            var next = dl.markEntryStaged(0);
+            check(next != null && next.entryIdx() == 256 && Files.exists(stagedSrc),
+                "markEntryStaged retains .marrow.part while advancing to assets");
+            var o1 = dl.acceptChunk(c1);
+            check(o1.status() == Mc264DataClotTransfer.ChunkStatus.ENTRY_COMPLETE, "assets chunk complete");
+            stagedAst = o1.tempFile();
+        }
+        check(!Files.exists(stagedSrc) && !Files.exists(stagedAst), "ClientDownload.close deletes staged source+assets");
+
+        Map<String, String> env = new java.util.HashMap<>();
+        env.put("MARROW_TOKEN", "s0");
+        env.put("MARROW_AGENT_TOKEN", "s1");
+        env.put("marrow_registry_token", "s2");
+        env.put("BLOOD_OFFLINE", "0");
+        env.put("ALSOFT_DRIVERS", "pulse");
+        env.put("PATH", "/usr/bin");
+        Mc264DataClotTransfer.sanitizeSandboxProcessEnv(env, fakeBlood);
+        check(!env.containsKey("MARROW_TOKEN") && !env.containsKey("MARROW_AGENT_TOKEN")
+                && !env.containsKey("marrow_registry_token"), "sanitizeSandboxProcessEnv strips MARROW_*_TOKEN");
+        check("1".equals(env.get("BLOOD_OFFLINE")) && "0".equals(env.get("BLOOD_TOOLCHAIN_AUTO"))
+                && "local".equals(env.get("BLOOD_TOOLCHAIN")) && "null".equals(env.get("ALSOFT_DRIVERS"))
+                && fakeBlood.toAbsolutePath().normalize().toString().equals(env.get("MARROW_BLOOD")),
+            "sanitizeSandboxProcessEnv pins offline/local/silent-audio/MARROW_BLOOD");
+
+        Path tmpBad = Files.write(dir.resolve("bad.marrow.part"), srcBytes);
+        var badDigestRes = Mc264DataClotTransfer.compileAndStoreSource(
+            fakeCli, fakeBlood, tmpBad, hexA, srcBytes.length, "custom-mod", "0.1.0",
+            null, null, 0, null, false, java.time.Duration.ofSeconds(5), null, null, null);
+        check(!badDigestRes.ok() && badDigestRes.error().contains("BLAKE3") && !Files.exists(tmpBad),
+            "compileAndStoreSource rejects BLAKE3 mismatch before spawning CLI and deletes temp file");
+
+        Path tmpNoBlood = Files.write(dir.resolve("noblood.marrow.part"), srcBytes);
+        var noBloodRes = Mc264DataClotTransfer.compileAndStoreSource(
+            fakeCli, null, tmpNoBlood, srcB3, srcBytes.length, "custom-mod", "0.1.0",
+            null, null, 0, null, false, java.time.Duration.ofSeconds(5), null, null, null);
+        check(!noBloodRes.ok() && noBloodRes.error().contains("Blood toolchain") && !Files.exists(tmpNoBlood),
+            "compileAndStoreSource rejects missing bloodExe and deletes temp file");
+
+        String storePathJson = customClot.toAbsolutePath().normalize().toString().replace("\\", "/");
+        String compOk = "{\"event\":\"result\",\"ok\":true,\"mode\":\"compile_source\",\"id\":\"custom-mod\","
+            + "\"version\":\"0.1.0\",\"blake3\":\"" + srcB3 + "\",\"assets_blake3\":\"" + astB3 + "\","
+            + "\"cache_key\":\"" + hexA + "\",\"clot_blake3\":\"" + hexB + "\",\"clot_size\":" + Files.size(customClot) + ","
+            + "\"cached\":false,\"stored\":true,\"store_path\":\"" + storePathJson + "\","
+            + "\"caps\":[\"Hud\"],\"caps_mask_hex\":\"0x10\",\"sensitive_caps\":[],"
+            + "\"allowed_svc_mask_hex\":\"0x1\",\"sensitive_svc_mask_hex\":\"0x0\",\"errors\":[]}";
+        var crOk = Mc264DataClotTransfer.parseCompileSourceOutput(
+            compOk, 0, "custom-mod", "0.1.0", srcB3, astB3, 0x10L, false);
+        check(crOk.ok() && crOk.capsMask() == 0x10L, "parseCompileSourceOutput happy path");
+        check(!Mc264DataClotTransfer.parseCompileSourceOutput(
+            compOk, 0, "custom-mod", "0.1.0", srcB3, astB3, 0x0L, false).ok(),
+            "parseCompileSourceOutput rejects cap escalation beyond declaredCapsMask");
+        check(!Mc264DataClotTransfer.parseCompileSourceOutput(
+            compOk.replace("\"0x10\"", "\"0x400\""), 0, "custom-mod", "0.1.0", srcB3, astB3, null, false).ok(),
+            "parseCompileSourceOutput rejects unconsented InputWrite");
+        check(!Mc264DataClotTransfer.parseCompileSourceOutput(
+            compOk.replace(storePathJson, "relative/out.clot"), 0, "custom-mod", "0.1.0", srcB3, astB3, 0x10L, false).ok(),
+            "parseCompileSourceOutput rejects relative store_path");
+
+        // 7. buildRemoteSwapPlan: strictly excludes source mods from local_mod_ids (even exact path & BLAKE3 match!),
+        //    emits is_source:true, rejects when allowSourceMods=false, and canSkipSamePack always returns false.
+        var srcReport = okParsed.mods().get(0);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(List.of(srcReport), Map.of(0, customClot), false, true, List.of(customClot)),
+            "5-arg buildRemoteSwapPlan rejects source mod by default");
+        var srcSwap = Mc264PackSync.buildRemoteSwapPlan(
+            List.of(srcReport), Map.of(0, customClot), Map.of(0, crOk), false, true, List.of(customClot), true);
+        check(srcSwap.serverModIds().equals(List.of("custom-mod")), "source mod is in server_mod_ids");
+        check(srcSwap.localModIds().isEmpty(),
+            "source mod is strictly excluded from local_mod_ids even on exact baseline path/BLAKE3 match");
+        check(srcSwap.slots().size() == 1 && srcSwap.slots().get(0).isSource(), "source slot marked isSource");
+        String swapJson = Mc264PackSync.buildSwapBeginJson(
+            true, dir.resolve("rcfg"), srcSwap.serverModIds(), srcSwap.localModIds(), srcSwap.slots());
+        JsonObject swapObj = JsonParser.parseString(swapJson).getAsJsonObject();
+        check(!swapObj.has("local_mod_ids"), "swap_begin omits local_mod_ids for source mod");
+        check(swapObj.getAsJsonArray("slots").get(0).getAsJsonObject().get("is_source").getAsBoolean(),
+            "swap_begin emits is_source:true for source slot");
+
+        Path shClot = writeClot(dir.resolve("sh.clot"), 0x5511L,
+            List.of(new ModSpec("custom-mod", "0.1.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0x4E495742, false, true, null);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(
+                List.of(srcReport), Map.of(0, shClot), Map.of(), false, false, List.of(), true),
+            "buildRemoteSwapPlan rejects source .clot with SECT_SHADER_CACHE");
+
+        Path cpClot = writeClot(dir.resolve("cp.clot"), 0x5511L,
+            List.of(new ModSpec("custom-mod", "0.1.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0x4E495742, true, false, null);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(
+                List.of(srcReport), Map.of(0, cpClot), Map.of(), false, false, List.of(), true),
+            "buildRemoteSwapPlan rejects source .clot with SECT_CLASS_PATCHES");
+
+        Path micClot = writeClot(dir.resolve("mic.clot"), 0x5511L,
+            List.of(new ModSpec("custom-mod", "0.1.0", Mc264PackSync.SIDE_BOTH, TrustedServersStore.CAP_MIC, 0L)),
+            0x4E495742, false, false, null);
+        checkThrows(IllegalArgumentException.class,
+            () -> Mc264PackSync.buildRemoteSwapPlan(
+                List.of(srcReport), Map.of(0, micClot), Map.of(), true, false, List.of(), true),
+            "buildRemoteSwapPlan rejects source .clot with CAP_MIC even when sensitiveConsented");
+
+        PackSyncCodec.Offer sameOffer = new PackSyncCodec.Offer(
+            99, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            0x5511L, ovOffer.canonicalContentHash(), 0x77L, VersionPolicy.SDK_SCHEMA_HASH,
+            ovOffer.manifestJson(), ovOffer.manifest());
+        check(!Mc264PackSyncClient.canSkipSamePack(
+                sameOffer, "srv-a", 0x5511L, ovOffer.canonicalContentHash(), 0x77L, false, false, null, List.of(customClot)),
+            "canSkipSamePack always returns false for offers containing ENTRY_KIND_SOURCE");
     }
 
     // -------------------------------------------------------------------------

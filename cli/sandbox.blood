@@ -1683,7 +1683,23 @@ pub fn check_archive_file_sandbox(
         sb_push(mut out, "archive_invalid", label, 0u64, "expected a .marrow code archive or .zip assets archive")
         return out
     }
+    check_marrow_archive_bytes_sandbox(raw, label, opts)
+}
 
+/// Validates raw `.marrow` source-archive bytes in memory against the strict
+/// archive allowlist, structural ZIP checks, `package.blood`, `marrow.blood`
+/// capability policy, and `.blood` syntax sandbox gates (avoiding path-extension
+/// assumptions and re-read TOCTOU after digest verification).
+pub fn check_marrow_archive_bytes_sandbox(
+    raw: [u8],
+    label: str,
+    opts: SandboxOptions,
+) -> Vec<SandboxViolation> {
+    let out: Vec<SandboxViolation> = Vec.new<SandboxViolation>()
+    if raw.len() > SANDBOX_MAX_ARCHIVE_FILE_BYTES {
+        sb_push(mut out, "file_too_large", label, 0u64, "archive exceeds 72 MiB sandbox file size limit")
+        return out
+    }
     let man_res: Result<manifest.ModManifest, manifest.ManifestError> = try manifest.validate_marrow_archive(raw)
     let man: manifest.ModManifest = match man_res {
         .Ok { value } => move value,
@@ -1868,22 +1884,34 @@ priv fn sb_env_upsert(mut entries: Vec<BenchAbEnvEntry>, key: str, value: str, f
     entries = move kept
 }
 
-/// Applies the offline, local-toolchain sandbox environment overrides to `base`
-/// (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_TOOLCHAIN=local`),
-/// deduplicating keys (ASCII case-insensitively when `fold_case` is `true`) and
-/// dropping invalid empty-key or NUL-containing entries.
+/// Returns `true` when `key` is a Marrow secret token environment variable
+/// (`MARROW_TOKEN` or `MARROW_*_TOKEN`, ASCII case-insensitive) that must be
+/// stripped before launching sandboxed compiler or exporter subprocesses.
+pub fn is_sandbox_stripped_env_key(key: str) -> bool {
+    let klo: str = prim.ascii_to_lower(key)
+    klo == "marrow_token" || (klo.starts_with("marrow_") && klo.ends_with("_token"))
+}
+
+/// Applies the offline, local-toolchain, silent-audio sandbox environment
+/// overrides to `base` (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`,
+/// `BLOOD_TOOLCHAIN=local`, `ALSOFT_DRIVERS=null`), strips `MARROW_TOKEN` and
+/// `MARROW_*_TOKEN`, deduplicates keys (ASCII case-insensitively when
+/// `fold_case` is `true`), and drops invalid empty-key or NUL-containing entries.
 pub fn build_sandbox_blood_env_from(base: Vec<str>, fold_case: bool) -> Vec<str> {
-    let entries: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(base.len() + 3u64)
+    let entries: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(base.len() + 4u64)
     let i: u64 = 0u64
     while i < base.len() {
         let kv: str = base[i].clone()
         if !sb_str_has_nul(kv) {
             if bab_find_substr(kv, "=", 0u64) is .Some(eq) {
                 if eq > 0u64 {
-                    entries.push(BenchAbEnvEntry {
-                        key: kv[0u64..eq].clone()
-                        value: kv[eq + 1u64..kv.len()].clone()
-                    })
+                    let k: str = kv[0u64..eq].clone()
+                    if !is_sandbox_stripped_env_key(k) {
+                        entries.push(BenchAbEnvEntry {
+                            key: move k
+                            value: kv[eq + 1u64..kv.len()].clone()
+                        })
+                    }
                 }
             }
         }
@@ -1892,11 +1920,13 @@ pub fn build_sandbox_blood_env_from(base: Vec<str>, fold_case: bool) -> Vec<str>
     sb_env_upsert(mut entries, "BLOOD_OFFLINE", "1", fold_case)
     sb_env_upsert(mut entries, "BLOOD_TOOLCHAIN_AUTO", "0", fold_case)
     sb_env_upsert(mut entries, "BLOOD_TOOLCHAIN", "local", fold_case)
+    sb_env_upsert(mut entries, "ALSOFT_DRIVERS", "null", fold_case)
     bab_env_entries_to_kv_strs(entries)
 }
 
-/// Returns the current process environment with `BLOOD_OFFLINE=1`,
-/// `BLOOD_TOOLCHAIN_AUTO=0`, and `BLOOD_TOOLCHAIN=local` enforced.
+/// Returns the current process environment with `MARROW_*_TOKEN` stripped and
+/// `BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_TOOLCHAIN=local`, and
+/// `ALSOFT_DRIVERS=null` enforced.
 pub fn sandbox_blood_env() -> Vec<str> needs { std.sys.Env } {
     let cur: Vec<str> = bab_env_entries_to_kv_strs(bab_current_process_env_entries())
     build_sandbox_blood_env_from(cur, is_win())

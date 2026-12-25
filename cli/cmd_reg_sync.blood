@@ -36,7 +36,7 @@ priv const SYNC_MAX_PNG_DIM: u64 = 16384u64
 priv const SYNC_MAX_PNG_PIXELS: u64 = 16_777_216u64
 priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 1024u64
 
-priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]"
+priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--allow-source-mods] [--require-signature] [--registry-pubkey <[key_id:]64-hex>]... [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]\n       marrow sync --compile-source <file.marrow> --blake3 <64-hex> --allow-source-mods [--id <mod_id>] [--version <semver>] [--assets <assets.zip> --assets-blake3 <64-hex>] [--declared-caps <0xHEX>] [--allow-input-write] [--sdk <dir>] [--store] [--home <dir>] [--json]"
 
 /// Entry kind inside an `MPS1` `OFFER.manifest_json` document.
 @derive(Copy, Eq)
@@ -47,6 +47,8 @@ pub enum ServerManifestEntryKind {
     DataOnly,
     /// Unlisted binary mod permitted only when an exact local `.clot` matches.
     UnlistedBinary,
+    /// Opt-in server-transferred `.marrow` source archive compiled locally (Path B).
+    Source,
 }
 
 /// One `(target, blake3)` expectation inside a `registry` manifest entry.
@@ -67,12 +69,20 @@ pub struct ServerManifestEntry {
     pub version: str
     /// Optional per-target BLAKE3 expectations (`Registry` only).
     pub target_blake3: Vec<ServerTargetDigest>
-    /// Expected 64-hex lowercase BLAKE3 digest (`DataOnly` only).
+    /// Expected 64-hex lowercase BLAKE3 digest (`DataOnly` and `Source`).
     pub blake3: str
-    /// Expected byte length (`DataOnly` only).
+    /// Expected byte length (`DataOnly` and `Source` `.marrow` archive).
     pub size: u64
     /// Expected 16-hex lowercase `MMET.required_pack_hash` (`UnlistedBinary` only).
     pub required_pack_hash: str
+    /// Optional 64-hex lowercase BLAKE3 digest of companion `assets.zip` (`Source` only).
+    pub assets_blake3: str = ""
+    /// Optional byte length of companion `assets.zip` (`Source` only).
+    pub assets_size: u64 = 0u64
+    /// `true` when the `Source` entry explicitly declared a `caps` array.
+    pub has_caps: bool = false
+    /// Optional declared canonical capability names (`Source` only).
+    pub caps: Vec<str> = []
 }
 
 /// Validated `MPS1` `OFFER.manifest_json` document (schema 1).
@@ -132,6 +142,22 @@ priv struct SyncCliOpts {
     priv has_server_manifest: bool
     priv verify_data_clot: str
     priv has_verify_data_clot: bool
+    priv compile_source: str
+    priv has_compile_source: bool
+    priv allow_source_mods: bool
+    priv assets_path: str
+    priv has_assets: bool
+    priv assets_blake3: str
+    priv has_assets_blake3: bool
+    priv source_id: str
+    priv has_source_id: bool
+    priv source_version: str
+    priv has_source_version: bool
+    priv declared_caps: str
+    priv has_declared_caps: bool
+    priv allow_input_write: bool
+    priv sdk_dir: str
+    priv has_sdk_dir: bool
     priv blake3: str
     priv has_blake3: bool
     priv store_data: bool
@@ -561,6 +587,11 @@ priv fn sync_parse_manifest_entry(
     let saw_size: bool = false
     let req_hash_raw: str = ""
     let saw_req_hash: bool = false
+    let assets_blake3_raw: str = ""
+    let saw_assets_blake3: bool = false
+    let assets_size: u64 = 0u64
+    let saw_assets_size: bool = false
+    let saw_caps: bool = false
 
     let it: std.json.Cursor = el
     loop {
@@ -590,6 +621,19 @@ priv fn sync_parse_manifest_entry(
         } else if key == "required_pack_hash" {
             req_hash_raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'required_pack_hash' must be a string") }
             saw_req_hash = true
+        } else if key == "assets_blake3" {
+            assets_blake3_raw = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry ${idx}: 'assets_blake3' must be a string") }
+            saw_assets_blake3 = true
+        } else if key == "assets_size" {
+            match sync_json_strict_u64(f.value, "manifest entry ${idx} 'assets_size'") {
+                .Ok { value } => assets_size = value,
+                .Err { error } => return .Err(move error),
+            }
+            saw_assets_size = true
+        } else if key == "caps" {
+            saw_caps = true
+        } else if key == "needs_pc_access" {
+            return .Err("manifest entry ${idx}: forbidden key 'needs_pc_access'")
         } else {
             return .Err("manifest entry ${idx}: unknown key '${key}'")
         }
@@ -612,7 +656,7 @@ priv fn sync_parse_manifest_entry(
         if !is_safe_registry_id(id) {
             return .Err("manifest entry ${idx}: invalid registry id '${id}'")
         }
-        if saw_blake3 || saw_size || saw_req_hash {
+        if saw_blake3 || saw_size || saw_req_hash || saw_assets_blake3 || saw_assets_size || saw_caps {
             return .Err("manifest entry '${id}': unexpected key for kind 'registry'")
         }
         let targets: Vec<ServerTargetDigest> = if saw_targets {
@@ -637,7 +681,7 @@ priv fn sync_parse_manifest_entry(
         if !is_valid_manifest_mod_id(id) {
             return .Err("manifest entry ${idx}: invalid data_only id '${id}'")
         }
-        if saw_targets || saw_req_hash {
+        if saw_targets || saw_req_hash || saw_assets_blake3 || saw_assets_size || saw_caps {
             return .Err("manifest entry '${id}': unexpected key for kind 'data_only'")
         }
         if !saw_blake3 {
@@ -669,7 +713,7 @@ priv fn sync_parse_manifest_entry(
         if !is_valid_manifest_mod_id(id) {
             return .Err("manifest entry ${idx}: invalid unlisted_binary id '${id}'")
         }
-        if saw_targets || saw_blake3 || saw_size {
+        if saw_targets || saw_blake3 || saw_size || saw_assets_blake3 || saw_assets_size || saw_caps {
             return .Err("manifest entry '${id}': unexpected key for kind 'unlisted_binary'")
         }
         if !saw_req_hash {
@@ -686,6 +730,69 @@ priv fn sync_parse_manifest_entry(
             blake3: ""
             size: 0u64
             required_pack_hash: move rh
+        })
+    } else if kind_str == "source" {
+        if !is_valid_manifest_mod_id(id) || is_reserved_remote_mod_id(id) {
+            return .Err("manifest entry ${idx}: invalid or reserved source id '${id}'")
+        }
+        if saw_targets || saw_req_hash {
+            return .Err("manifest entry '${id}': unexpected key for kind 'source'")
+        }
+        if !saw_blake3 {
+            return .Err("manifest entry '${id}': source entry missing 'blake3'")
+        }
+        if !saw_size {
+            return .Err("manifest entry '${id}': source entry missing 'size'")
+        }
+        let .Some(b3) = sync_normalize_hex(blake3_raw, 64u64) else {
+            return .Err("manifest entry '${id}': invalid source blake3 digest")
+        }
+        if size == 0u64 || size > wire.MPS1_MAX_DATA_ENTRY_BYTES {
+            return .Err("manifest entry '${id}': source size ${size} out of range (1..${wire.MPS1_MAX_DATA_ENTRY_BYTES})")
+        }
+        if size > wire.MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+            return .Err("total streamed data_only/source size exceeds ${wire.MPS1_MAX_DATA_TOTAL_BYTES} bytes")
+        }
+        total_data_bytes += size
+        if saw_assets_blake3 != saw_assets_size {
+            return .Err("manifest entry '${id}': 'assets_blake3' and 'assets_size' must be provided together")
+        }
+        let ab3: str = if saw_assets_blake3 {
+            let .Some(norm_ab) = sync_normalize_hex(assets_blake3_raw, 64u64) else {
+                return .Err("manifest entry '${id}': invalid source assets_blake3 digest")
+            }
+            if assets_size == 0u64 || assets_size > wire.MPS1_MAX_DATA_ENTRY_BYTES {
+                return .Err("manifest entry '${id}': source assets_size ${assets_size} out of range (1..${wire.MPS1_MAX_DATA_ENTRY_BYTES})")
+            }
+            if assets_size > wire.MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+                return .Err("total streamed data_only/source size exceeds ${wire.MPS1_MAX_DATA_TOTAL_BYTES} bytes")
+            }
+            total_data_bytes += assets_size
+            move norm_ab
+        } else {
+            ""
+        }
+        let caps: Vec<str> = if saw_caps {
+            let cc: std.json.Cursor = try { el.field("caps")? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': malformed 'caps'") }
+            match sync_parse_source_caps_array(cc, id) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(move error),
+            }
+        } else {
+            Vec.new<str>()
+        }
+        .Ok(ServerManifestEntry {
+            kind: .Source
+            id: move id
+            version: move version
+            target_blake3: Vec.new<ServerTargetDigest>()
+            blake3: move b3
+            size
+            required_pack_hash: ""
+            assets_blake3: move ab3
+            assets_size: if saw_assets_size { assets_size } else { 0u64 }
+            has_caps: saw_caps
+            caps: move caps
         })
     } else {
         .Err("manifest entry ${idx}: unsupported kind '${kind_str}'")
@@ -1438,6 +1545,22 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
         has_server_manifest: false
         verify_data_clot: ""
         has_verify_data_clot: false
+        compile_source: ""
+        has_compile_source: false
+        allow_source_mods: false
+        assets_path: ""
+        has_assets: false
+        assets_blake3: ""
+        has_assets_blake3: false
+        source_id: ""
+        has_source_id: false
+        source_version: ""
+        has_source_version: false
+        declared_caps: ""
+        has_declared_caps: false
+        allow_input_write: false
+        sdk_dir: ""
+        has_sdk_dir: false
         blake3: ""
         has_blake3: false
         store_data: false
@@ -1467,6 +1590,10 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
             opts.allow_pc = true
         } else if a == "--strict-remote" {
             opts.strict_remote = true
+        } else if a == "--allow-source-mods" {
+            opts.allow_source_mods = true
+        } else if a == "--allow-input-write" {
+            opts.allow_input_write = true
         } else if a == "--require-signature" {
             opts.require_signature = true
         } else if a == "--registry-pubkey" {
@@ -1494,6 +1621,34 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
             match sync_take_val(args, i, a) { .Ok { value } => opts.verify_data_clot = move value, .Err { error } => return .Err(move error) }
             opts.has_verify_data_clot = true
             i += 1u64
+        } else if a == "--compile-source" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.compile_source = move value, .Err { error } => return .Err(move error) }
+            opts.has_compile_source = true
+            i += 1u64
+        } else if a == "--assets" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.assets_path = move value, .Err { error } => return .Err(move error) }
+            opts.has_assets = true
+            i += 1u64
+        } else if a == "--assets-blake3" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.assets_blake3 = move value, .Err { error } => return .Err(move error) }
+            opts.has_assets_blake3 = true
+            i += 1u64
+        } else if a == "--id" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.source_id = move value, .Err { error } => return .Err(move error) }
+            opts.has_source_id = true
+            i += 1u64
+        } else if a == "--version" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.source_version = move value, .Err { error } => return .Err(move error) }
+            opts.has_source_version = true
+            i += 1u64
+        } else if a == "--declared-caps" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.declared_caps = move value, .Err { error } => return .Err(move error) }
+            opts.has_declared_caps = true
+            i += 1u64
+        } else if a == "--sdk" {
+            match sync_take_val(args, i, a) { .Ok { value } => opts.sdk_dir = move value, .Err { error } => return .Err(move error) }
+            opts.has_sdk_dir = true
+            i += 1u64
         } else if a == "--blake3" {
             match sync_take_val(args, i, a) { .Ok { value } => opts.blake3 = move value, .Err { error } => return .Err(move error) }
             opts.has_blake3 = true
@@ -1511,14 +1666,17 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
     if opts.help {
         return .Ok(move opts)
     }
-    if opts.has_server_manifest && opts.has_verify_data_clot {
-        return .Err("cannot combine --server-manifest with --verify-data-clot")
+    let mode_count: u32 = (if opts.has_server_manifest { 1u32 } else { 0u32 })
+        + (if opts.has_verify_data_clot { 1u32 } else { 0u32 })
+        + (if opts.has_compile_source { 1u32 } else { 0u32 })
+    if mode_count > 1u32 {
+        return .Err("cannot combine --server-manifest, --verify-data-clot, and --compile-source")
     }
     if opts.plan_only && opts.apply {
         return .Err("cannot combine --plan with --apply")
     }
-    if (opts.strict_remote || opts.has_server_manifest) && opts.allow_pc {
-        return .Err("--allow-pc-access is forbidden with --strict-remote and --server-manifest")
+    if (opts.strict_remote || opts.has_server_manifest || opts.has_compile_source || opts.allow_source_mods) && opts.allow_pc {
+        return .Err("--allow-pc-access is forbidden with --strict-remote, --server-manifest, and --allow-source-mods")
     }
     if opts.has_verify_data_clot {
         if !opts.has_blake3 {
@@ -1530,13 +1688,36 @@ priv fn parse_sync_opts(args: Vec<str>) -> Result<SyncCliOpts, str> {
         if opts.require_signature || !opts.registry_pubkeys.is_empty() {
             return .Err("--require-signature and --registry-pubkey cannot be combined with --verify-data-clot")
         }
+    } else if opts.has_compile_source {
+        if !opts.allow_source_mods {
+            return .Err("--compile-source requires --allow-source-mods (remote source mods are disabled by default)")
+        }
+        if !opts.has_blake3 {
+            return .Err("--compile-source requires --blake3 <64-hex>")
+        }
+        if opts.has_assets != opts.has_assets_blake3 {
+            return .Err("--assets and --assets-blake3 must be passed together")
+        }
+        if opts.require_signature || !opts.registry_pubkeys.is_empty() {
+            return .Err("--require-signature and --registry-pubkey cannot be combined with --compile-source")
+        }
     } else {
         if opts.has_blake3 {
-            return .Err("--blake3 requires --verify-data-clot")
+            return .Err("--blake3 requires --verify-data-clot or --compile-source")
         }
         if opts.store_data {
-            return .Err("--store requires --verify-data-clot")
+            return .Err("--store requires --verify-data-clot or --compile-source")
         }
+    }
+    if !opts.has_compile_source {
+        if opts.has_assets || opts.has_assets_blake3 || opts.has_source_id || opts.has_source_version
+            || opts.has_declared_caps || opts.allow_input_write || opts.has_sdk_dir
+        {
+            return .Err("--assets, --assets-blake3, --id, --version, --declared-caps, --allow-input-write, and --sdk require --compile-source")
+        }
+    }
+    if opts.allow_source_mods && !opts.has_server_manifest && !opts.has_compile_source {
+        return .Err("--allow-source-mods requires --server-manifest or --compile-source")
     }
     if !opts.has_server_manifest && !opts.local_clots.is_empty() {
         return .Err("--local-clot requires --server-manifest")
@@ -2196,6 +2377,9 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
     let total_reg_size_bytes: u64 = 0u64
     let total_size_bytes: u64 = 0u64
     let total_data_bytes: u64 = 0u64
+    let probed_blood: bool = false
+    let blood_ver: str = ""
+    let blood_err: str = ""
 
     let i: u64 = 0u64
     while i < man.entries.len() {
@@ -2542,6 +2726,29 @@ priv fn run_sync_server_manifest(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio,
                             local_match: false
                             pending_layer: .None
                         })
+                    },
+                }
+            },
+            .Source => {
+                match sync_plan_source_entry(
+                    man.entries[i],
+                    home,
+                    host_target,
+                    opts.allow_source_mods,
+                    mut probed_blood,
+                    mut blood_ver,
+                    mut blood_err,
+                ) {
+                    .Ok { value: rep } => {
+                        if !rep.cached {
+                            total_download_bytes += rep.download_bytes
+                        }
+                        total_data_bytes += rep.size
+                        total_size_bytes += rep.size
+                        reports.push(move rep)
+                    },
+                    .Err { error } => {
+                        errors.push(move error)
                     },
                 }
             },

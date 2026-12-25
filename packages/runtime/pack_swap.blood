@@ -110,6 +110,9 @@ pub struct StagedSwapSlot {
     pub is_server: bool
     /// `true` when the slot must contain zero `.bmod` subtables and zero `SECT_CLASS_PATCHES`.
     pub data_only: bool
+    /// `true` when compiled locally from a server-sent `.marrow` source archive (Path B);
+    /// strictly excluded from `local_mod_ids` so it can never read or write `config/<mod_id>.bcfg`.
+    pub is_source: bool = false
     /// `true` when the `.clot` carries a host-platform-loadable `.bmod` subtable.
     pub has_host_bmod: bool
 }
@@ -782,10 +785,12 @@ priv fn ps_validate_remote_mod_id_binding(
     }
     let seen_srv_ids: Set<str> = Set.new<str>()
     let dup_srv_ids: Set<str> = Set.new<str>()
+    let source_srv_ids: Set<str> = Set.new<str>()
     let si: u64 = 0u64
     while si < plan.slots.len() && si < slot_mod_ids.len() {
         if plan.slots[si].is_server {
             let is_do: bool = plan.slots[si].data_only
+            let is_src: bool = plan.slots[si].is_source
             if !is_do && plan.slots[si].has_host_bmod && slot_mod_ids[si].len() == 0u64 {
                 return .Err("remote server .clot in slot ${plan.slots[si].slot} with .bmod must declare a non-empty SECT_MOD_TABLE")
             }
@@ -800,6 +805,9 @@ priv fn ps_validate_remote_mod_id_binding(
                 }
                 if !seen_srv_ids.insert(mid.clone()) {
                     let _d: bool = dup_srv_ids.insert(mid.clone())
+                }
+                if is_src {
+                    let _s: bool = source_srv_ids.insert(mid.clone())
                 }
                 if !is_do {
                     if rt_cfg_is_denied_overlay_mod_id(mid) {
@@ -825,6 +833,9 @@ priv fn ps_validate_remote_mod_id_binding(
         }
         if dup_srv_ids.contains(mid) {
             return .Err("local_mod_ids entry '${mid}' appears in multiple remote server .clot slots")
+        }
+        if source_srv_ids.contains(mid) {
+            return .Err("local_mod_ids must not include server-sent source mod '${mid}'")
         }
         lmi += 1u64
     }
@@ -1558,6 +1569,8 @@ priv fn ps_parse_swap_slot(cur: std.json.Cursor, is_remote: bool) -> Result<Stag
     let mask_hex: str = ""
     let is_server: bool = is_remote
     let data_only: bool = false
+    let is_source: bool = false
+    let saw_is_source: bool = false
     let it: std.json.Cursor = cur
     loop {
         let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
@@ -1584,6 +1597,11 @@ priv fn ps_parse_swap_slot(cur: std.json.Cursor, is_remote: bool) -> Result<Stag
         } else if f.key_eq("data_only") {
             let .Some(b) = ps_json_bool(f.value) else { return .Err(CTL_ERR_INVALID) }
             data_only = b
+        } else if f.key_eq("is_source") {
+            if saw_is_source { return .Err(CTL_ERR_INVALID) }
+            let .Some(b) = ps_json_bool(f.value) else { return .Err(CTL_ERR_INVALID) }
+            is_source = b
+            saw_is_source = true
         } else {
             return .Err(CTL_ERR_INVALID)
         }
@@ -1592,6 +1610,9 @@ priv fn ps_parse_swap_slot(cur: std.json.Cursor, is_remote: bool) -> Result<Stag
         return .Err(CTL_ERR_INVALID)
     }
     if !is_remote && is_server {
+        return .Err(PACK_SWAP_ERR_POLICY)
+    }
+    if is_source && (!is_remote || !is_server || data_only) {
         return .Err(PACK_SWAP_ERR_POLICY)
     }
     let policy: u8 = if is_server { PS_POLICY_REMOTE } else { PS_POLICY_LOCAL }
@@ -1610,12 +1631,17 @@ priv fn ps_parse_swap_slot(cur: std.json.Cursor, is_remote: bool) -> Result<Stag
             .Err { error } => return .Err(error),
         }
     }
+    let src_denied_svc: u64 = abi_vtable.SVC_BIT_ADMIN | abi_vtable.SVC_BIT_MIC | abi_vtable.SVC_BIT_FILES
+    if is_source && (allowed & src_denied_svc) != 0u64 {
+        return .Err(PACK_SWAP_ERR_POLICY)
+    }
     .Ok(StagedSwapSlot {
         slot: slot_u32,
         path: move path,
         allowed_svc_mask: allowed,
         is_server: is_server,
         data_only: data_only,
+        is_source: is_source,
         has_host_bmod: false,
     })
 }

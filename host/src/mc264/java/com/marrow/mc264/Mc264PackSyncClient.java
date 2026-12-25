@@ -19,7 +19,6 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.function.ToIntBiFunction;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -72,6 +71,8 @@ public final class Mc264PackSyncClient {
     private static final Duration PLAN_TIMEOUT = Duration.ofSeconds(120);
     private static final Duration APPLY_TIMEOUT = Duration.ofMinutes(10);
     private static final Duration VERIFY_DATA_TIMEOUT = Duration.ofSeconds(120);
+    /** Outer wall-clock cap for {@code marrow sync --compile-source} (CLI enforces 60 s build / 10 s exporter). */
+    private static final Duration COMPILE_SOURCE_TIMEOUT = Duration.ofSeconds(150);
     private static final int MAX_SYNC_STDOUT_BYTES = 4 * 1024 * 1024;
     private static final int MAX_SYNC_STDERR_BYTES = 262_144;
     /** Heartbeat interval: 80 client ticks (4 s, strictly <= 5 s per MPS1 contract). */
@@ -101,8 +102,12 @@ public final class Mc264PackSyncClient {
         final AtomicBoolean cancelled = new AtomicBoolean();
         final AtomicBoolean chunkViolationReported = new AtomicBoolean();
         final Map<Integer, Path> verifiedDataPaths = new HashMap<>();
+        final Map<Integer, Path> stagedSourceFiles = new HashMap<>();
+        final Map<Integer, Mc264DataClotTransfer.SourceCompileResult> compiledSources = new HashMap<>();
 
         Path cliExe;
+        Path bloodExe;
+        boolean allowSourceMods;
         Path manifestFile;
         MarrowPackConsentScreen screen;
         Mc264PackSync.SyncResult planResult;
@@ -110,6 +115,7 @@ public final class Mc264PackSyncClient {
         volatile Mc264DataClotTransfer.ClientDownload dataDownload;
         boolean keepClientOnlyMods = true;
         boolean sensitiveConsented;
+        boolean sourceConsented;
         boolean saveTrust;
         boolean waitingForReloadToSwap;
         boolean remoteCommitted;
@@ -150,6 +156,10 @@ public final class Mc264PackSyncClient {
                 dataDownload.close();
                 dataDownload = null;
             }
+            for (Path p : stagedSourceFiles.values()) {
+                Mc264DataClotTransfer.deleteQuietly(p);
+            }
+            stagedSourceFiles.clear();
             if (manifestFile != null) {
                 Mc264DataClotTransfer.deleteQuietly(manifestFile);
                 manifestFile = null;
@@ -403,12 +413,29 @@ public final class Mc264PackSyncClient {
                     "Dropped MPS1 OFFER: client offer queue is full.");
                 return;
             }
+            // Fail closed on remote source-mod offers unless -Dmarrow.allow-source-mods=true
+            // AND a local blood toolchain binary is available (no subprocess on the Netty thread).
+            boolean allowSrc = runtime.isAllowSourceMods();
+            Path bloodExe = allowSrc ? runtime.resolveBloodToolchain() : null;
+            String srcGateErr = Mc264PackSync.checkSourceOfferGate(offer.manifest(), allowSrc, bloodExe);
+            if (srcGateErr != null) {
+                runtime.diagnostics().warn("PACK_SYNC_SOURCE_REJECTED", srcGateErr);
+                sendPackSync(cfgListener, PackSyncCodec.encodeDecline(
+                    offer.nonce(),
+                    PackSyncCodec.DECLINE_POLICY_REJECT,
+                    Mc264PackSync.truncateUtf8(srcGateErr, PackSyncCodec.MPS1_MAX_DECLINE_MSG_BYTES)
+                ));
+                executeBounded(mc,
+                    () -> disconnectListener(mc, meta != null ? meta.connection() : null, srcGateErr),
+                    () -> releaseCount(queuedS2cOffers));
+                return;
+            }
             // Send HELLO immediately on the Netty thread, strictly before handlePing runs on packetProcessor.
             byte[] hello = PackSyncCodec.encodeHello(
                 offer.nonce(),
                 runtime.mcVersion(),
                 VersionPolicy.BMOD_ABI_VERSION,
-                PackSyncCodec.HELLO_FLAG_SUPPORTS_DATA_ONLY,
+                Mc264PackSync.computeClientHelloFlags(allowSrc, bloodExe),
                 Mc264PackSync.detectHostTarget()
             );
             sendPackSync(cfgListener, hello);
@@ -691,6 +718,7 @@ public final class Mc264PackSyncClient {
         }
         boolean hasBinaryEntries = false;
         boolean hasUnlistedBinary = false;
+        boolean hasSourceEntries = false;
         for (PackSyncCodec.ManifestEntry e : offer.manifest().entries()) {
             if (!PackSyncCodec.ENTRY_KIND_DATA_ONLY.equals(e.kind())) {
                 hasBinaryEntries = true;
@@ -698,6 +726,20 @@ public final class Mc264PackSyncClient {
             if (PackSyncCodec.ENTRY_KIND_UNLISTED_BINARY.equals(e.kind())) {
                 hasUnlistedBinary = true;
             }
+            if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(e.kind())) {
+                hasSourceEntries = true;
+            }
+        }
+        if (hasSourceEntries) {
+            boolean allowSrc = runtime.isAllowSourceMods();
+            Path bloodExe = allowSrc ? runtime.resolveBloodToolchain() : null;
+            String srcGateErr = Mc264PackSync.checkSourceOfferGate(offer.manifest(), allowSrc, bloodExe);
+            if (srcGateErr != null) {
+                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_POLICY_REJECT, srcGateErr);
+                return;
+            }
+            s.allowSourceMods = true;
+            s.bloodExe = bloodExe;
         }
         if (hasBinaryEntries && offer.sdkSchemaHash() != 0L
             && !VersionPolicy.isCompatibleSdkSchemaHash(offer.sdkSchemaHash())) {
@@ -773,11 +815,11 @@ public final class Mc264PackSyncClient {
             trustKey != null ? trustKey : rawAddr,
             new MarrowPackConsentScreen.Callbacks() {
                 @Override
-                public void onJoin(boolean keepClient, boolean sensOk, boolean alwaysTrust) {
+                public void onJoin(boolean keepClient, boolean sensOk, boolean srcOk, boolean alwaysTrust) {
                     if (!isCurrent(gen)) {
                         return;
                     }
-                    beginApply(mc, s, keepClient, sensOk, alwaysTrust);
+                    beginApply(mc, s, keepClient, sensOk, srcOk, alwaysTrust);
                 }
 
                 @Override
@@ -797,8 +839,10 @@ public final class Mc264PackSyncClient {
 
         String regOverride = localRegistryOverride();
         List<Path> localClots = hasUnlistedBinary ? runtime.localBaselineClots() : List.of();
+        final boolean passAllowSource = hasSourceEntries && s.allowSourceMods && s.bloodExe != null;
+        final Path planBloodExe = s.bloodExe;
         List<String> argv = Mc264PackSync.buildSyncCommand(
-            cli, s.manifestFile, false, regOverride, runtime.gameDir(), localClots
+            cli, s.manifestFile, false, regOverride, runtime.gameDir(), localClots, passAllowSource
         );
         final Path planManifestPath = s.manifestFile;
         submitWorker(() -> {
@@ -806,7 +850,8 @@ public final class Mc264PackSyncClient {
             try {
                 run = Mc264DataClotTransfer.runBoundedCli(
                     argv, PLAN_TIMEOUT, MAX_SYNC_STDOUT_BYTES, MAX_SYNC_STDERR_BYTES,
-                    null, activeProcess, () -> !isCurrent(gen) || s.cancelled.get()
+                    null, activeProcess, () -> !isCurrent(gen) || s.cancelled.get(),
+                    passAllowSource ? (env -> Mc264DataClotTransfer.sanitizeSandboxProcessEnv(env, planBloodExe)) : null
                 );
             } finally {
                 if (s.cancelled.get() || !isCurrent(gen)) {
@@ -835,7 +880,9 @@ public final class Mc264PackSyncClient {
                 "marrow sync --plan output exceeded size limit.");
             return;
         }
-        Mc264PackSync.SyncResult plan = Mc264PackSync.parseSyncResult(run.stdout(), run.exitCode(), "plan");
+        Mc264PackSync.SyncResult plan = Mc264PackSync.parseSyncResult(
+            run.stdout(), run.exitCode(), "plan", s.allowSourceMods
+        );
         if (!plan.ok()) {
             declineAndDisconnect(mc, s, plan.declineReasonCode(), plan.errorSummary());
             return;
@@ -860,18 +907,26 @@ public final class Mc264PackSyncClient {
                     "marrow sync --plan data_only digest/size mismatch for '" + oe.id() + "'.");
                 return;
             }
+            if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(oe.kind())
+                && (!pm.blake3().equalsIgnoreCase(oe.blake3()) || pm.size() != oe.totalTransferBytes())) {
+                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL,
+                    "marrow sync --plan source digest/size mismatch for '" + oe.id() + "'.");
+                return;
+            }
         }
         s.planResult = plan;
 
-        // Check TrustedServersStore auto-trust (Path A only, zero sensitive/denied caps, exact hash + no escalation).
+        // Check TrustedServersStore auto-trust (Path A only, never source mods, zero sensitive/denied caps).
         List<TrustedServersStore.PlannedModCaps> plannedCaps = plan.toPlannedCaps();
-        boolean canAlwaysTrust = s.trustKey != null && TrustedServersStore.canOfferAlwaysTrust(plannedCaps);
+        boolean canAlwaysTrust = s.trustKey != null
+            && !plan.hasSourceMods()
+            && TrustedServersStore.canOfferAlwaysTrust(plannedCaps);
         if (canAlwaysTrust) {
             TrustedServersStore.TrustDecision decision = trustedStore.evaluateAutoTrust(
                 s.trustKey, s.offer.requiredPackHash(), s.offer.canonicalContentHash(), plannedCaps
             );
             if (decision.trusted()) {
-                beginApply(mc, s, decision.keepClientOnlyMods(), false, false);
+                beginApply(mc, s, decision.keepClientOnlyMods(), false, false, false);
                 return;
             }
         }
@@ -887,15 +942,27 @@ public final class Mc264PackSyncClient {
         }
         sendProgress(s, PackSyncCodec.PHASE_PROMPT, 0);
 
-        // Deterministic headless E2E hook (honored strictly when -Dmarrow.headless=true).
-        if (runtime.isHeadless()) {
-            String auto = System.getProperty(Mc264PackSync.PROP_AUTO_CONSENT, "").trim().toLowerCase(Locale.ROOT);
-            if ("decline".equals(auto)) {
-                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_USER_CANCEL, "Modpack sync declined (headless auto).");
-            } else if ("accept".equals(auto) && !plan.hasSensitiveCaps()) {
-                beginApply(mc, s, true, false, false);
-            } else if ("accept-sensitive".equals(auto)) {
-                beginApply(mc, s, true, plan.hasSensitiveCaps(), false);
+        // Deterministic headless E2E hook (honored strictly when -Dmarrow.headless=true;
+        // NEVER auto-accepts offers containing remote source mods).
+        Mc264PackSync.AutoConsentAction autoAction = Mc264PackSync.resolveHeadlessAutoConsent(
+            runtime.isHeadless(),
+            System.getProperty(Mc264PackSync.PROP_AUTO_CONSENT, ""),
+            plan.hasSensitiveCaps(),
+            plan.hasSourceMods()
+        );
+        switch (autoAction) {
+            case DECLINE -> declineAndDisconnect(
+                mc, s, PackSyncCodec.DECLINE_USER_CANCEL, "Modpack sync declined (headless auto)."
+            );
+            case REFUSE_SOURCE -> declineAndDisconnect(
+                mc, s, PackSyncCodec.DECLINE_POLICY_REJECT,
+                "Remote source mods cannot be auto-accepted via -Dmarrow.packsync.auto; "
+                    + "explicit interactive consent is required."
+            );
+            case ACCEPT -> beginApply(mc, s, true, false, false, false);
+            case ACCEPT_SENSITIVE -> beginApply(mc, s, true, true, false, false);
+            case PROMPT -> {
+                // Wait for explicit interactive user consent on MarrowPackConsentScreen.
             }
         }
     }
@@ -905,6 +972,7 @@ public final class Mc264PackSyncClient {
         ActiveSession s,
         boolean keepClientOnlyMods,
         boolean sensitiveConsented,
+        boolean sourceConsented,
         boolean saveTrust
     ) {
         if (!isCurrent(s.gen) || s.planResult == null) {
@@ -913,10 +981,16 @@ public final class Mc264PackSyncClient {
         if (s.planResult.hasSensitiveCaps() && !sensitiveConsented) {
             return;
         }
+        boolean hasSource = s.planResult.hasSourceMods();
+        if (hasSource && (!s.allowSourceMods || s.bloodExe == null || !sourceConsented)) {
+            return;
+        }
         s.keepClientOnlyMods = keepClientOnlyMods;
         s.sensitiveConsented = s.planResult.hasSensitiveCaps() && sensitiveConsented;
+        s.sourceConsented = hasSource && sourceConsented;
         s.saveTrust = saveTrust
             && s.trustKey != null
+            && !hasSource
             && !s.planResult.hasSensitiveCaps()
             && TrustedServersStore.canOfferAlwaysTrust(s.planResult.toPlannedCaps());
 
@@ -931,8 +1005,10 @@ public final class Mc264PackSyncClient {
         }
         String regOverride = localRegistryOverride();
         List<Path> localClots = hasUnlisted ? runtime.localBaselineClots() : List.of();
+        final boolean passAllowSource = hasSource && s.allowSourceMods && s.sourceConsented && s.bloodExe != null;
+        final Path applyBloodExe = s.bloodExe;
         List<String> argv = Mc264PackSync.buildSyncCommand(
-            s.cliExe, s.manifestFile, true, regOverride, runtime.gameDir(), localClots
+            s.cliExe, s.manifestFile, true, regOverride, runtime.gameDir(), localClots, passAllowSource
         );
         long plannedTotal = Math.max(1L, s.planResult.totalSizeBytes());
         HashMap<String, Long> doneByMod = new HashMap<>();
@@ -970,7 +1046,8 @@ public final class Mc264PackSyncClient {
                         });
                     },
                     activeProcess,
-                    () -> !isCurrent(s.gen) || s.cancelled.get()
+                    () -> !isCurrent(s.gen) || s.cancelled.get(),
+                    passAllowSource ? (env -> Mc264DataClotTransfer.sanitizeSandboxProcessEnv(env, applyBloodExe)) : null
                 );
             } finally {
                 if (s.cancelled.get() || !isCurrent(s.gen)) {
@@ -999,7 +1076,9 @@ public final class Mc264PackSyncClient {
                 "marrow sync --apply output exceeded size limit.");
             return;
         }
-        Mc264PackSync.SyncResult applied = Mc264PackSync.parseSyncResult(run.stdout(), run.exitCode(), "apply");
+        Mc264PackSync.SyncResult applied = Mc264PackSync.parseSyncResult(
+            run.stdout(), run.exitCode(), "apply", s.allowSourceMods && s.sourceConsented
+        );
         if (!applied.ok()) {
             declineAndDisconnect(mc, s, applied.declineReasonCode(), applied.errorSummary());
             return;
@@ -1042,8 +1121,38 @@ public final class Mc264PackSyncClient {
                 }
                 if (!am.cached()) {
                     missingData.add(new Mc264DataClotTransfer.PendingEntry(
-                        i, am.id(), am.version(), am.blake3(), (int) am.size()
+                        i, am.id(), am.version(), am.blake3(), (int) am.size(),
+                        Mc264DataClotTransfer.EntryRole.DATA_ONLY
                     ));
+                }
+            } else if (PackSyncCodec.ENTRY_KIND_SOURCE.equals(am.kind())) {
+                if (!s.allowSourceMods || !s.sourceConsented || s.bloodExe == null) {
+                    declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_POLICY_REJECT,
+                        "Remote source mod '" + am.id() + "' requires opt-in and explicit consent.");
+                    return;
+                }
+                PackSyncCodec.ManifestEntry oe = s.offer.manifest().entries().get(i);
+                if (!am.blake3().equalsIgnoreCase(oe.blake3()) || am.size() != oe.totalTransferBytes()) {
+                    declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL,
+                        "source mod '" + am.id() + "' digest or size did not match server offer.");
+                    return;
+                }
+                if (!am.cached()) {
+                    missingData.add(new Mc264DataClotTransfer.PendingEntry(
+                        i, am.id(), am.version(), oe.blake3(), oe.size(),
+                        Mc264DataClotTransfer.EntryRole.SOURCE_CODE
+                    ));
+                    if (oe.hasAssets()) {
+                        missingData.add(new Mc264DataClotTransfer.PendingEntry(
+                            PackSyncCodec.sourceAssetsEntryIdx(i), am.id(), am.version(),
+                            oe.assetsBlake3(), oe.assetsSize(),
+                            Mc264DataClotTransfer.EntryRole.SOURCE_ASSETS
+                        ));
+                    }
+                } else if (am.clotPath().isEmpty()) {
+                    declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL,
+                        "Cached source mod '" + am.id() + "' is missing its store path.");
+                    return;
                 }
             } else if (!am.cached() || am.clotPath().isEmpty()) {
                 declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_FETCH_FAIL,
@@ -1104,20 +1213,146 @@ public final class Mc264PackSyncClient {
             case ENTRY_COMPLETE -> {
                 Mc264DataClotTransfer.PendingEntry done = out.completedEntry();
                 Path tempFile = out.tempFile();
-                updateProgress(s, PackSyncCodec.PHASE_VERIFYING, 85,
-                    "Verifying data pack " + done.id() + "...", true);
-                submitWorker(() -> {
-                    Mc264DataClotTransfer.VerifyResult vr = Mc264DataClotTransfer.verifyAndStore(
-                        s.cliExe, tempFile, done.blake3Hex(), done.expectedSize(),
-                        VERIFY_DATA_TIMEOUT, activeProcess, () -> !isCurrent(s.gen) || s.cancelled.get()
-                    );
-                    mc.execute(() -> onDataEntryVerified(mc, s, done, tempFile, vr));
-                }, () -> {
-                    Mc264DataClotTransfer.deleteQuietly(tempFile);
-                    declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL, "Verifier worker is unavailable.");
-                });
+                switch (done.role()) {
+                    case DATA_ONLY -> {
+                        updateProgress(s, PackSyncCodec.PHASE_VERIFYING, 85,
+                            "Verifying data pack " + done.id() + "...", true);
+                        submitWorker(() -> {
+                            Mc264DataClotTransfer.VerifyResult vr = Mc264DataClotTransfer.verifyAndStore(
+                                s.cliExe, tempFile, done.blake3Hex(), done.expectedSize(),
+                                VERIFY_DATA_TIMEOUT, activeProcess, () -> !isCurrent(s.gen) || s.cancelled.get()
+                            );
+                            mc.execute(() -> onDataEntryVerified(mc, s, done, tempFile, vr));
+                        }, () -> {
+                            Mc264DataClotTransfer.deleteQuietly(tempFile);
+                            declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL, "Verifier worker is unavailable.");
+                        });
+                    }
+                    case SOURCE_CODE -> {
+                        PackSyncCodec.ManifestEntry oe = s.offer.manifest().entries().get(done.entryIdx());
+                        if (oe.hasAssets()) {
+                            s.stagedSourceFiles.put(Integer.valueOf(done.entryIdx()), tempFile);
+                            Mc264DataClotTransfer.NextRequest next = s.dataDownload.markEntryStaged(done.entryIdx());
+                            if (next == null) {
+                                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL,
+                                    "Missing companion assets request for source mod '" + done.id() + "'.");
+                                return;
+                            }
+                            updateProgress(s, PackSyncCodec.PHASE_DOWNLOADING, 80,
+                                "Downloading assets for " + done.id() + "...", false);
+                            sendPackSync(s.listener, PackSyncCodec.encodeDataReq(s.offer.nonce(), next.entryIdx(), next.offset()));
+                        } else {
+                            startSourceCompile(mc, s, done.entryIdx(), done.entryIdx(), tempFile, null);
+                        }
+                    }
+                    case SOURCE_ASSETS -> {
+                        int manifestIdx = done.entryIdx() - PackSyncCodec.MPS1_SOURCE_ASSETS_ENTRY_OFFSET;
+                        Path srcFile = s.stagedSourceFiles.remove(Integer.valueOf(manifestIdx));
+                        if (srcFile == null) {
+                            Mc264DataClotTransfer.deleteQuietly(tempFile);
+                            declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL,
+                                "Missing staged .marrow archive for source mod '" + done.id() + "'.");
+                            return;
+                        }
+                        startSourceCompile(mc, s, manifestIdx, done.entryIdx(), srcFile, tempFile);
+                    }
+                }
             }
         }
+    }
+
+    private void startSourceCompile(
+        Minecraft mc,
+        ActiveSession s,
+        int manifestIdx,
+        int completedDataIdx,
+        Path sourceFile,
+        Path assetsFile
+    ) {
+        if (!s.allowSourceMods || !s.sourceConsented || s.bloodExe == null) {
+            Mc264DataClotTransfer.deleteQuietly(sourceFile);
+            Mc264DataClotTransfer.deleteQuietly(assetsFile);
+            declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_POLICY_REJECT,
+                "Remote source-mod compilation requires opt-in, a local Blood toolchain, and explicit consent.");
+            return;
+        }
+        PackSyncCodec.ManifestEntry oe = s.offer.manifest().entries().get(manifestIdx);
+        Mc264PackSync.SyncModReport pm = s.planResult.mods().get(manifestIdx);
+        Long declaredCaps = oe.hasCaps() ? Long.valueOf(pm.capsMask()) : null;
+        long iwMask = TrustedServersStore.CAP_INPUT_WRITE | TrustedServersStore.CAP_MENU_WRITE;
+        boolean allowInputWrite = s.sensitiveConsented && oe.hasCaps() && (pm.capsMask() & iwMask) != 0L;
+        updateProgress(s, PackSyncCodec.PHASE_COMPILING, 84,
+            "Checking and compiling " + oe.id() + "...", true);
+        final Path bloodExe = s.bloodExe;
+        submitWorker(() -> {
+            Mc264DataClotTransfer.SourceCompileResult cr = Mc264DataClotTransfer.compileAndStoreSource(
+                s.cliExe,
+                bloodExe,
+                sourceFile,
+                oe.blake3(),
+                oe.size(),
+                oe.id(),
+                oe.version(),
+                assetsFile,
+                oe.hasAssets() ? oe.assetsBlake3() : null,
+                oe.hasAssets() ? oe.assetsSize() : 0,
+                declaredCaps,
+                allowInputWrite,
+                COMPILE_SOURCE_TIMEOUT,
+                line -> {
+                    Mc264PackSync.SyncProgressEvent ev = Mc264PackSync.parseProgressLine(line);
+                    if (ev == null) {
+                        return;
+                    }
+                    int phase = "verify".equals(ev.phase())
+                        ? PackSyncCodec.PHASE_VERIFYING
+                        : PackSyncCodec.PHASE_COMPILING;
+                    String text = ("verify".equals(ev.phase()) ? "Verifying " : "Compiling ") + oe.id() + "...";
+                    mc.execute(() -> {
+                        if (isCurrent(s.gen)) {
+                            updateProgress(s, phase, 85, text, true);
+                        }
+                    });
+                },
+                activeProcess,
+                () -> !isCurrent(s.gen) || s.cancelled.get()
+            );
+            mc.execute(() -> onSourceEntryCompiled(mc, s, manifestIdx, completedDataIdx, oe.id(), sourceFile, assetsFile, cr));
+        }, () -> {
+            Mc264DataClotTransfer.deleteQuietly(sourceFile);
+            Mc264DataClotTransfer.deleteQuietly(assetsFile);
+            declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_VERIFY_FAIL, "Source compiler worker is unavailable.");
+        });
+    }
+
+    private void onSourceEntryCompiled(
+        Minecraft mc,
+        ActiveSession s,
+        int manifestIdx,
+        int completedDataIdx,
+        String modId,
+        Path sourceFile,
+        Path assetsFile,
+        Mc264DataClotTransfer.SourceCompileResult cr
+    ) {
+        if (!isCurrent(s.gen) || s.dataDownload == null) {
+            Mc264DataClotTransfer.deleteQuietly(sourceFile);
+            Mc264DataClotTransfer.deleteQuietly(assetsFile);
+            return;
+        }
+        s.dataDownload.releaseTempFile(sourceFile);
+        s.dataDownload.releaseTempFile(assetsFile);
+        if (!cr.ok()) {
+            String err = cr.error() != null ? cr.error() : "source compilation failed";
+            int code = Mc264PackSync.looksLikeVerifyError(err)
+                ? PackSyncCodec.DECLINE_VERIFY_FAIL
+                : PackSyncCodec.DECLINE_POLICY_REJECT;
+            declineAndDisconnect(mc, s, code, "Rejected source mod '" + modId + "': " + err);
+            return;
+        }
+        s.verifiedDataPaths.put(Integer.valueOf(manifestIdx), cr.storePath());
+        s.compiledSources.put(Integer.valueOf(manifestIdx), cr);
+        advanceDataDownload(mc, s, s.dataDownload.markEntryVerified(completedDataIdx, null));
     }
 
     private void onDataEntryVerified(
@@ -1137,11 +1372,17 @@ public final class Mc264PackSyncClient {
             return;
         }
         s.verifiedDataPaths.put(Integer.valueOf(entry.entryIdx()), vr.storePath());
-        Mc264DataClotTransfer.NextRequest next = s.dataDownload.markEntryVerified(entry.entryIdx(), tempFile);
+        advanceDataDownload(mc, s, s.dataDownload.markEntryVerified(entry.entryIdx(), tempFile));
+    }
+
+    private void advanceDataDownload(Minecraft mc, ActiveSession s, Mc264DataClotTransfer.NextRequest next) {
         if (next != null) {
             Mc264DataClotTransfer.PendingEntry cur = s.dataDownload.currentEntry();
+            String prefix = (cur != null && cur.role() != Mc264DataClotTransfer.EntryRole.DATA_ONLY)
+                ? "Downloading source mod "
+                : "Downloading data pack ";
             updateProgress(s, PackSyncCodec.PHASE_DOWNLOADING, 80,
-                "Downloading data pack " + (cur != null ? cur.id() : "") + "...", false);
+                prefix + (cur != null ? cur.id() : "") + "...", false);
             sendPackSync(s.listener, PackSyncCodec.encodeDataReq(s.offer.nonce(), next.entryIdx(), next.offset()));
         } else if (s.dataDownload.isDone()) {
             s.dataDownload.close();
@@ -1179,9 +1420,11 @@ public final class Mc264PackSyncClient {
             plan = Mc264PackSync.buildRemoteSwapPlan(
                 s.applyResult.mods(),
                 s.verifiedDataPaths,
+                s.compiledSources,
                 s.sensitiveConsented,
                 s.keepClientOnlyMods,
-                runtime.localBaselineClots()
+                runtime.localBaselineClots(),
+                s.allowSourceMods && s.sourceConsented
             );
             remoteCfgDir = runtime.remoteServerWorldDir(s.rawAddress, s.fallbackName, s.isLan, s.isRealm)
                 .resolve("config");
@@ -1435,6 +1678,11 @@ public final class Mc264PackSyncClient {
         String activeRemoteServerKey,
         List<Path> mounted
     ) {
+        // Remote source-mod offers always require explicit per-join consent and must never
+        // enter local_mod_ids through the same-pack skip path.
+        if (offer.manifest().hasSourceEntries()) {
+            return false;
+        }
         if (curRegDigest != offer.registryIdDigest()) {
             return false;
         }

@@ -782,18 +782,33 @@ test "cli_sandbox_env_and_timeout" {
         "blood_offline=0",
         "BLOOD_TOOLCHAIN_AUTO=1",
         "BLOOD_TOOLCHAIN=0.0.99",
+        "alsoft_drivers=dsound",
+        "MARROW_TOKEN=secret0",
+        "MARROW_AGENT_TOKEN=secret1",
+        "marrow_registry_token=secret2",
+        "MARROW_BLOOD=/tc/blood",
         "NOEQUALS",
         bytes_to_str_lossy(nul_b),
     ]
     let env_win: Vec<str> = build_sandbox_blood_env_from(base, true)
     assert str_vec_contains(env_win, "PATH=/usr/bin")
+    assert str_vec_contains(env_win, "MARROW_BLOOD=/tc/blood")
     assert str_vec_contains(env_win, "BLOOD_OFFLINE=1")
     assert str_vec_contains(env_win, "BLOOD_TOOLCHAIN_AUTO=0")
     assert str_vec_contains(env_win, "BLOOD_TOOLCHAIN=local")
+    assert str_vec_contains(env_win, "ALSOFT_DRIVERS=null")
     assert !str_vec_contains(env_win, "blood_offline=0")
     assert !str_vec_contains(env_win, "BLOOD_TOOLCHAIN_AUTO=1")
     assert !str_vec_contains(env_win, "BLOOD_TOOLCHAIN=0.0.99")
-    assert env_win.len() == 4u64
+    assert !str_vec_contains(env_win, "alsoft_drivers=dsound")
+    assert !str_vec_contains(env_win, "MARROW_TOKEN=secret0")
+    assert !str_vec_contains(env_win, "MARROW_AGENT_TOKEN=secret1")
+    assert !str_vec_contains(env_win, "marrow_registry_token=secret2")
+    assert env_win.len() == 6u64
+    assert is_sandbox_stripped_env_key("MARROW_TOKEN")
+    assert is_sandbox_stripped_env_key("marrow_custom_token")
+    assert !is_sandbox_stripped_env_key("MARROW_BLOOD")
+    assert !is_sandbox_stripped_env_key("MARROW_TOKEN_HINT")
 
     provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let sb_env: Vec<str> = sandbox_blood_env()

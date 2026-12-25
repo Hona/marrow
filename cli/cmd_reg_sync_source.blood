@@ -1,0 +1,1254 @@
+namespace cli
+
+// Opt-in, fail-closed Path B remote `.marrow` source-mod validation,
+// sandboxed extraction, isolated local compilation, and verified caching
+// (`marrow sync --compile-source` and `.Source` entries in `--server-manifest`).
+//
+// Security invariants:
+// - Strictly off by default: callers must pass `--allow-source-mods` explicitly
+//   (never implied by env vars), and `--allow-pc-access` is always forbidden.
+// - Outer BLAKE3-256 and compressed size (`<= 32 MiB`) are verified on the
+//   exact in-memory bytes BEFORE any ZIP parsing, extraction, or compilation.
+// - `.marrow` and optional `assets.zip` are validated via
+//   `manifest.validate_marrow_archive` / `manifest.validate_assets_archive`
+//   (strict allowlists, no symlinks, no traversal/`..`/absolute paths, no ZIP
+//   bombs, no LFH/CD mismatch, no overlaps, no duplicates) plus Unix
+//   executable/setuid/setgid/sticky bit rejection and confined-path checks.
+// - `check_marrow_archive_bytes_sandbox` and `check_mod_dir_sandbox` reject
+//   `CAP_REMOTE_DENY_MASK`, `CAP_MIC`, `CAP_FILES`, unknown caps, `allow_caps`,
+//   non-empty `package.blood` `caps`/`test_caps`, forbidden keys (including
+//   `src:`), and forbidden `.blood` syntax. `package.blood` is always rewritten
+//   from `synthesize_sandbox_package_blood`.
+// - Compilation runs in an isolated temp directory with a unique `--db`,
+//   `sandbox_blood_env()` (`BLOOD_OFFLINE=1`, `BLOOD_TOOLCHAIN_AUTO=0`,
+//   `BLOOD_TOOLCHAIN=local`, `ALSOFT_DRIVERS=null`, `MARROW_*_TOKEN` stripped),
+//   `60 s` build timeout, `10 s` `content_exporter` timeout, and
+//   `no_vessel_patches: true`.
+// - Note: local compilation on pre-alpha Blood is NOT a hard zero-RCE sandbox;
+//   the host must also require `-Dmarrow.allow-source-mods=true` and explicit
+//   per-join interactive user consent.
+
+/// Maximum compressed byte size of one remote `.marrow` or `assets.zip` archive (`32 MiB`).
+pub const SOURCE_SYNC_MAX_ARCHIVE_BYTES: u64 = wire.MPS1_MAX_DATA_ENTRY_BYTES
+
+/// Maximum uncompressed byte size of one remote `.marrow` or `assets.zip` archive (`64 MiB`).
+pub const SOURCE_SYNC_MAX_UNCOMP_BYTES: u64 = manifest.MAX_ARCHIVE_BYTES
+
+/// Maximum number of capability names in a `source` manifest entry's optional `caps` array.
+pub const SOURCE_SYNC_MAX_CAPS: u64 = 32u64
+
+/// Wall-clock timeout in milliseconds for probing `blood --version`.
+pub const SOURCE_SYNC_VERSION_TIMEOUT_MS: u64 = 10_000u64
+
+/// Domain-separation tag for Path B compiled `.clot` cache keys.
+pub const SOURCE_SYNC_CACHE_TAG: str = "marrow-source-clot-v1"
+
+/// Maximum capability mask ever permitted on a remote source mod (requires explicit
+/// per-join sensitive consent for `.InputWrite` / `.MenuWrite`; `.Host`, `.Fs`,
+/// `.NetRaw`, `.Process`, `.Mic`, and `.Files` are always denied).
+pub const SOURCE_SYNC_ALLOWED_CAPS_MASK: u64 = manifest.CAP_WORKBENCH_DEFAULT_MASK
+    | manifest.CAP_INPUT_WRITE
+    | manifest.CAP_MENU_WRITE
+
+priv const SOURCE_SYNC_UNIX_EXEC_OR_SPECIAL: u32 = 0x0E49u32
+priv const SOURCE_SYNC_UNIX_TYPE_MASK: u32 = 0xF000u32
+priv const SOURCE_SYNC_UNIX_TYPE_REG: u32 = 0x8000u32
+priv const SOURCE_SYNC_UNIX_TYPE_DIR: u32 = 0x4000u32
+priv const SOURCE_SYNC_MAX_VERSION_BYTES: u64 = 256u64
+priv const SOURCE_SYNC_MAX_ERR_VIOLATIONS: u64 = 5u64
+priv const SOURCE_SYNC_SMALL_READ_RATIO: u32 = 100u32
+
+/// Returns `true` when `mod_id` is a reserved or client-owned namespace that a
+/// remote server-sent source mod must never claim.
+pub fn is_reserved_remote_mod_id(mod_id: str) -> bool {
+    mod_id == "marrow"
+        || mod_id == "marrow-server-sync"
+        || mod_id == "ui"
+        || mod_id == "shader"
+        || mod_id == "hud"
+        || mod_id == "agent"
+        || mod_id == "bloodstream"
+        || mod_id == "vessel"
+        || mod_id == "dev"
+        || mod_id == "fuzz"
+        || mod_id == "runtime"
+        || mod_id == "host"
+        || mod_id == "game_dir"
+        || mod_id == "world_dir"
+        || mod_id == "clot_path"
+        || mod_id.starts_with("clot_path")
+}
+
+/// Computes the deterministic 64-hex BLAKE3-256 cache key for a compiled Path B
+/// source-mod `.clot`, covering `src_blake3`, optional `assets_blake3`,
+/// `blood_version`, `sdk_schema_hash`, and host `target`.
+pub fn source_clot_cache_key(
+    src_blake3: str,
+    assets_blake3: str,
+    blood_version: str,
+    sdk_schema_hash: u64,
+    target: str,
+) -> Result<str, str> {
+    let .Some(src_norm) = sync_normalize_hex(src_blake3, 64u64) else {
+        return .Err("invalid source blake3 digest for cache key")
+    }
+    let assets_norm: str = if assets_blake3.len() == 0u64 {
+        ""
+    } else {
+        let .Some(an) = sync_normalize_hex(assets_blake3, 64u64) else {
+            return .Err("invalid assets blake3 digest for cache key")
+        }
+        move an
+    }
+    let bv: str = blood_version.trim()
+    if bv.len() == 0u64 || bv.len() > SOURCE_SYNC_MAX_VERSION_BYTES || sync_has_control_char(bv) {
+        return .Err("invalid blood toolchain version for cache key")
+    }
+    if target.len() == 0u64 || !is_valid_manifest_mod_id(target) {
+        return .Err("invalid host target '${target}' for cache key")
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    src_push_lp(mut b, SOURCE_SYNC_CACHE_TAG)
+    src_push_lp(mut b, src_norm)
+    src_push_lp(mut b, assets_norm)
+    src_push_lp(mut b, bv)
+    src_push_lp(mut b, format_sdk_schema_hash(sdk_schema_hash))
+    src_push_lp(mut b, target)
+    .Ok(fmt_hex_bytes(std.hash.blake3(b.view_of())))
+}
+
+priv fn src_push_lp(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+/// Returns the shared-store path for a locally compiled Path B source `.clot`
+/// (`<home>/store/v1/source/<aa>/<cache_key>.clot`).
+pub fn source_clot_store_path(home: str, cache_key_hex: str) -> Result<str, str> {
+    if !manifest.is_valid_blake3_hex(cache_key_hex) {
+        return .Err("invalid source cache key '${cache_key_hex}'")
+    }
+    let prefix: str = cache_key_hex[0u64..2u64].clone()
+    let dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "source"), prefix)
+    .Ok(pjoin_os(dir, "${cache_key_hex}.clot"))
+}
+
+priv fn src_is_abs_path(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 || sb_str_has_nul(p) {
+        return false
+    }
+    if is_win() {
+        if n >= 3u64 {
+            let c0: u8 = p.byte(0u64)
+            let is_alpha: bool = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+            if is_alpha && p.byte(1u64) == ':' && (p.byte(2u64) == '/' || p.byte(2u64) == '\\') {
+                return true
+            }
+        }
+        return n >= 2u64 && p.byte(0u64) == '\\' && p.byte(1u64) == '\\'
+    }
+    p.byte(0u64) == '/'
+}
+
+priv fn src_is_usable_blood_file(path: str) -> bool needs { std.sys.Fs } {
+    if !src_is_abs_path(path) {
+        return false
+    }
+    match fuse_cache_stat_follow(path) {
+        .Some(st) => st.kind == std.sys.FileKind.File && st.len > 0u64,
+        .None => false,
+    }
+}
+
+/// Strictly resolves a local `blood` compiler binary for Path B source-mod sync.
+///
+/// Checks `MARROW_BLOOD`, then `BLOOD_BIN`, then `PATH` (`BinaryOnly`). If
+/// `MARROW_BLOOD` or `BLOOD_BIN` is explicitly set to a non-empty value that is
+/// relative, missing, or not a regular file, this fails closed without falling
+/// back. Never searches relative `.toolchain/` directories in the current working
+/// directory.
+pub fn sync_resolve_blood_exe() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("MARROW_BLOOD") is .Some(raw_mb) {
+        let mb: str = raw_mb.trim()
+        if mb.len() > 0u64 {
+            if !src_is_usable_blood_file(mb) {
+                return .Err("MARROW_BLOOD is not a usable absolute blood binary")
+            }
+            return .Ok(resolve_abs_path(mb))
+        }
+    }
+    if std.sys.Env.var("BLOOD_BIN") is .Some(raw_bb) {
+        let bb: str = raw_bb.trim()
+        if bb.len() > 0u64 {
+            if !src_is_usable_blood_file(bb) {
+                return .Err("BLOOD_BIN is not a usable absolute blood binary")
+            }
+            return .Ok(resolve_abs_path(bb))
+        }
+    }
+    let exe_name: str = if is_win() { "blood.exe" } else { "blood" }
+    match std.sys.which(exe_name, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => {
+            let abs: str = resolve_abs_path(found)
+            if src_is_usable_blood_file(abs) {
+                .Ok(move abs)
+            } else {
+                .Err("blood binary found on PATH is not a usable regular file")
+            }
+        },
+        .None => .Err("no local blood toolchain found (set MARROW_BLOOD to an absolute path or install blood on PATH)"),
+    }
+}
+
+/// Probes `blood --version` under the offline sandbox environment with a bounded
+/// timeout and returns the validated first output line.
+pub fn sync_probe_blood_version(blood_exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let env: Vec<str> = sandbox_blood_env()
+    let res: TimedCmdResult = run_cmd_capture_env_timeout(
+        blood_exe,
+        ["--version"],
+        "",
+        .Some(move env),
+        SOURCE_SYNC_VERSION_TIMEOUT_MS,
+    )
+    if res.timed_out {
+        return .Err("blood --version timed out")
+    }
+    if res.code != 0u8 {
+        return .Err("blood --version failed (exit ${res.code})")
+    }
+    let first: str = src_first_nonempty_line(res.output)
+    if first.len() == 0u64 || first.len() > SOURCE_SYNC_MAX_VERSION_BYTES {
+        return .Err("blood --version returned empty or oversized output")
+    }
+    if sync_has_control_char(first) || !first.starts_with("blood ") {
+        return .Err("blood --version returned unexpected output")
+    }
+    .Ok(move first)
+}
+
+priv fn src_first_nonempty_line(s: str) -> str {
+    let lines: Vec<str> = s.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 {
+            return t
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Parses a `0x`-prefixed or bare 1..16-digit hexadecimal `u64` capability mask strictly.
+pub fn sync_parse_caps_mask_hex(raw: str) -> Result<u64, str> {
+    let s: str = raw.trim()
+    let body: str = if s.starts_with("0x") || s.starts_with("0X") {
+        s[2u64..s.len()].clone()
+    } else {
+        s
+    }
+    if body.len() == 0u64 || body.len() > 16u64 {
+        return .Err("invalid hex capability mask '${raw}'")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < body.len() {
+        let c: u8 = body.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("invalid hex capability mask '${raw}'")
+        }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+/// Validates a capability mask against the Path B remote source-mod policy.
+pub fn validate_source_caps_mask(caps_mask: u64, allow_input_write: bool) -> Result<(), str> {
+    if manifest.has_unknown_caps(caps_mask) {
+        return .Err("source mod declares unknown capability bits (${sync_format_hex_u64(caps_mask)})")
+    }
+    if manifest.has_remote_denied_caps(caps_mask) {
+        let bad: u64 = caps_mask & manifest.CAP_REMOTE_DENY_MASK
+        return .Err("source mod declares forbidden capability ${manifest.format_caps(bad)} (needs_pc_access / host access denied)")
+    }
+    let always_denied: u64 = caps_mask & (manifest.CAP_MIC | manifest.CAP_FILES)
+    if always_denied != 0u64 {
+        return .Err("source mod declares forbidden sandbox capability ${manifest.format_caps(always_denied)}")
+    }
+    if !allow_input_write {
+        let iw: u64 = caps_mask & (manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE)
+        if iw != 0u64 {
+            return .Err("source mod declares unconsented sensitive capability ${manifest.format_caps(iw)}")
+        }
+    }
+    let extra: u64 = caps_mask & (~SOURCE_SYNC_ALLOWED_CAPS_MASK)
+    if extra != 0u64 {
+        return .Err("source mod declares forbidden capability ${manifest.format_caps(extra)}")
+    }
+    .Ok(())
+}
+
+priv fn src_format_violations_brief(vs: Vec<SandboxViolation>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cap: u64 = if vs.len() < SOURCE_SYNC_MAX_ERR_VIOLATIONS { vs.len() } else { SOURCE_SYNC_MAX_ERR_VIOLATIONS }
+    let i: u64 = 0u64
+    while i < cap {
+        if i > 0u64 {
+            b.push_str("; ")
+        }
+        b.push_str(vs[i].rule)
+        b.push_str(" (")
+        b.push_str(vs[i].path)
+        b.push_str("): ")
+        b.push_str(vs[i].message)
+        i += 1u64
+    }
+    if vs.len() > cap {
+        b.push_str("; +")
+        b.push_u64(vs.len() - cap)
+        b.push_str(" more")
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn src_check_zip_entry_mode_and_path(raw: [u8], e: zip.ZipEntry, is_assets: bool) -> Result<str, str> {
+    if e.is_symlink {
+        return .Err("archive contains a forbidden symlink entry")
+    }
+    let unix_mode: u32 = e.ext_attrs >> 16u32
+    let unix_type: u32 = unix_mode & SOURCE_SYNC_UNIX_TYPE_MASK
+    if e.is_dir {
+        if unix_type != 0u32 && unix_type != SOURCE_SYNC_UNIX_TYPE_DIR {
+            return .Err("archive directory entry has non-directory Unix file type")
+        }
+        if (unix_mode & 0x0E00u32) != 0u32 {
+            return .Err("archive directory entry has forbidden special permission bits")
+        }
+        return .Ok("")
+    }
+    if unix_type != 0u32 && unix_type != SOURCE_SYNC_UNIX_TYPE_REG {
+        return .Err("archive contains a non-regular file entry (symlink or special file)")
+    }
+    if (unix_mode & SOURCE_SYNC_UNIX_EXEC_OR_SPECIAL) != 0u32 {
+        return .Err("archive contains a forbidden executable or special-mode file entry")
+    }
+    let nraw: [u8] = zip.entry_name(raw, e)
+    let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(nraw)
+    let .Ok { value: rel } = name_res else {
+        return .Err("archive contains a non-UTF-8 entry path")
+    }
+    if !is_confined_rel_file_path(rel) || rel.contains("\\") || rel.contains(":") || rel.starts_with("/") {
+        return .Err("archive contains an unsafe or traversal entry path '${rel}'")
+    }
+    if is_assets {
+        if !is_pack_asset_file(rel) || !manifest.is_allowed_asset_entry_path(nraw) {
+            return .Err("assets archive contains a disallowed entry path '${rel}'")
+        }
+    } else if !manifest.is_allowed_marrow_entry_path(nraw) {
+        return .Err("source archive contains a disallowed entry path '${rel}'")
+    }
+    .Ok(move rel)
+}
+
+priv fn src_entry_read_ratio(uncomp_size: u64, is_assets: bool) -> u32 {
+    if uncomp_size <= manifest.ARCHIVE_RATIO_FLOOR_BYTES {
+        SOURCE_SYNC_SMALL_READ_RATIO
+    } else if is_assets && uncomp_size <= manifest.ASSETS_RATIO_FLOOR_BYTES {
+        manifest.MAX_ASSETS_SMALL_ENTRY_RATIO
+    } else {
+        manifest.MAX_ARCHIVE_RATIO
+    }
+}
+
+/// Verifies a remote `.marrow` source archive strictly in memory before any
+/// extraction or compilation: exact size bound, outer BLAKE3-256 digest,
+/// `manifest.validate_marrow_archive`, full sandbox check, Unix executable/symlink
+/// rejection, mod identity/version/reserved-ID checks, and `package.blood` parsing.
+pub fn verify_source_archive_bytes(
+    raw: [u8],
+    expected_blake3_hex: str,
+    expected_id: str,
+    expected_version: str,
+    opts: SandboxOptions,
+) -> Result<(manifest.ModManifest, SandboxPkg), str> {
+    let .Some(want_b3) = sync_normalize_hex(expected_blake3_hex, 64u64) else {
+        return .Err("invalid expected source blake3 digest (expected 64 hex characters)")
+    }
+    if raw.len() == 0u64 || raw.len() > SOURCE_SYNC_MAX_ARCHIVE_BYTES {
+        return .Err("source .marrow archive size ${raw.len()} out of range (1..${SOURCE_SYNC_MAX_ARCHIVE_BYTES})")
+    }
+    let got_b3: str = fmt_hex_bytes(std.hash.blake3(raw))
+    if got_b3 != want_b3 {
+        return .Err("source .marrow BLAKE3 digest mismatch (expected ${want_b3}, got ${got_b3})")
+    }
+    let man_res: Result<manifest.ModManifest, manifest.ManifestError> = try manifest.validate_marrow_archive(raw)
+    let man: manifest.ModManifest = match man_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let msg: str = match error {
+                manifest.ManifestError.MissingField { line } => if line == 0u32 {
+                    "source .marrow archive is missing root marrow.blood"
+                } else {
+                    "source marrow.blood is missing a required field"
+                },
+                manifest.ManifestError.Syntax { line } => if line == 0u32 {
+                    "source .marrow failed strict archive validation (allowlist, symlink, traversal, duplicate, overlap, or zip-bomb ratio check)"
+                } else {
+                    "invalid syntax in source marrow.blood"
+                },
+                _ => sb_format_manifest_err(error).1,
+            }
+            return .Err(move msg)
+        },
+    }
+    let vs: Vec<SandboxViolation> = check_marrow_archive_bytes_sandbox(raw, "source.marrow", opts)
+    if !vs.is_empty() {
+        return .Err("source .marrow sandbox check failed: ${src_format_violations_brief(vs)}")
+    }
+    if !is_valid_manifest_mod_id(man.id) {
+        return .Err("source marrow.blood declares invalid mod id '${man.id}'")
+    }
+    if is_reserved_remote_mod_id(man.id) {
+        return .Err("source marrow.blood declares forbidden reserved mod id '${man.id}'")
+    }
+    if expected_id.len() > 0u64 && man.id != expected_id {
+        return .Err("source marrow.blood id '${man.id}' does not match offered id '${expected_id}'")
+    }
+    if !sync_is_strict_semver(man.version) {
+        return .Err("source marrow.blood declares invalid SemVer version '${man.version}'")
+    }
+    if expected_version.len() > 0u64 && man.version != expected_version {
+        return .Err("source marrow.blood version '${man.version}' does not match offered version '${expected_version}'")
+    }
+    if man.kind != manifest.PkgKind.Mod {
+        return .Err("source marrow.blood must declare kind .Mod")
+    }
+    if man.allow_caps != 0u64 {
+        return .Err("source marrow.blood cannot declare allow_caps")
+    }
+    if validate_source_caps_mask(man.caps_mask, opts.allow_input_write) is .Err { error } {
+        return .Err(move error)
+    }
+    if manifest.has_unknown_hooks(man.hooks_mask) {
+        return .Err("source marrow.blood declares unknown hook bits")
+    }
+
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ARCHIVE_ENTRIES, SOURCE_SYNC_MAX_UNCOMP_BYTES)
+    let .Ok { value: arch } = arch_res else {
+        return .Err("source .marrow failed bounded ZIP open")
+    }
+    let total_uncomp: u64 = 0u64
+    let pkg_opt: Option<SandboxPkg> = .None
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        let rel: str = match src_check_zip_entry_mode_and_path(raw, e, false) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        if e.is_dir {
+            continue
+        }
+        if e.uncomp_size > SOURCE_SYNC_MAX_UNCOMP_BYTES - total_uncomp {
+            return .Err("source .marrow uncompressed size exceeds ${SOURCE_SYNC_MAX_UNCOMP_BYTES} bytes")
+        }
+        total_uncomp += e.uncomp_size
+        if rel == "package.blood" {
+            let rr: u32 = src_entry_read_ratio(e.uncomp_size, false)
+            let dr: Result<Vec<u8>, zip.ZipError> = try zip.read_entry(raw, e, manifest.MAX_MANIFEST_BYTES, rr)
+            let .Ok { value: pdata } = dr else {
+                return .Err("failed reading package.blood from source .marrow archive")
+            }
+            let tr: Result<str, std.Malformed> = try std.text.from_utf8_slice(pdata.view_of())
+            let .Ok { value: psrc } = tr else {
+                return .Err("source package.blood is not valid UTF-8")
+            }
+            let parsed: SandboxPkg = match parse_sandbox_package_blood(psrc) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err("source package.blood rejected by sandbox: ${error}"),
+            }
+            pkg_opt = .Some(move parsed)
+        }
+    }
+    let .Some(pkg) = pkg_opt else {
+        return .Err("source .marrow archive is missing required root package.blood")
+    }
+    .Ok((move man, move pkg))
+}
+
+/// Verifies an optional remote `assets.zip` companion archive strictly in memory
+/// before extraction: exact size bound, outer BLAKE3-256 digest,
+/// `manifest.validate_assets_archive`, `assets/`/`data/`/`resourcepacks/` prefix,
+/// and Unix executable/symlink rejection.
+pub fn verify_source_assets_bytes(raw: [u8], expected_blake3_hex: str) -> Result<u64, str> {
+    let .Some(want_b3) = sync_normalize_hex(expected_blake3_hex, 64u64) else {
+        return .Err("invalid expected assets blake3 digest (expected 64 hex characters)")
+    }
+    if raw.len() == 0u64 || raw.len() > SOURCE_SYNC_MAX_ARCHIVE_BYTES {
+        return .Err("source assets.zip size ${raw.len()} out of range (1..${SOURCE_SYNC_MAX_ARCHIVE_BYTES})")
+    }
+    let got_b3: str = fmt_hex_bytes(std.hash.blake3(raw))
+    if got_b3 != want_b3 {
+        return .Err("source assets.zip BLAKE3 digest mismatch (expected ${want_b3}, got ${got_b3})")
+    }
+    let vres: Result<u64, manifest.ManifestError> = try manifest.validate_assets_archive(raw)
+    let count: u64 = match vres {
+        .Ok { value } => value,
+        .Err { .. } => return .Err("source assets.zip failed strict archive validation (allowlist, symlink, traversal, duplicate, overlap, or zip-bomb ratio check)"),
+    }
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ASSETS_ARCHIVE_ENTRIES, manifest.MAX_ASSETS_ARCHIVE_BYTES)
+    let .Ok { value: arch } = arch_res else {
+        return .Err("source assets.zip failed bounded ZIP open")
+    }
+    let total_uncomp: u64 = 0u64
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        if src_check_zip_entry_mode_and_path(raw, e, true) is .Err { error } {
+            return .Err(move error)
+        }
+        if !e.is_dir {
+            if e.uncomp_size > manifest.MAX_ASSETS_ARCHIVE_BYTES - total_uncomp {
+                return .Err("source assets.zip uncompressed size exceeds ${manifest.MAX_ASSETS_ARCHIVE_BYTES} bytes")
+            }
+            total_uncomp += e.uncomp_size
+        }
+    }
+    .Ok(count)
+}
+
+priv fn src_ensure_real_parent_dirs(abs_root: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    let parts: Vec<str> = rel.split("/")
+    if parts.is_empty() {
+        return .Err("empty archive entry path")
+    }
+    let cur: str = abs_root.clone()
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let seg: str = parts[i].clone()
+        if seg.len() == 0u64 || seg == "." || seg == ".." || is_windows_reserved_device_name(seg) {
+            return .Err("unsafe directory segment in archive entry '${rel}'")
+        }
+        cur = pjoin_os(cur, seg)
+        if !fuse_cache_ensure_real_dir(cur) {
+            return .Err("refusing non-directory or symlinked extraction parent for '${rel}'")
+        }
+        i += 1u64
+    }
+    let leaf: str = parts[parts.len() - 1u64].clone()
+    if leaf.len() == 0u64 || leaf == "." || leaf == ".." || is_windows_reserved_device_name(leaf) {
+        return .Err("unsafe file segment in archive entry '${rel}'")
+    }
+    let out_path: str = pjoin_os(cur, leaf)
+    let resolved: str = parity_resolve_clean_path(out_path)
+    let expected: str = parity_resolve_clean_path(pjoin_os(abs_root, rel))
+    if !parity_paths_equal(resolved, expected) {
+        return .Err("archive entry '${rel}' escaped extraction root")
+    }
+    match parity_lstat_res(out_path) {
+        .Ok(_) => return .Err("duplicate or colliding archive entry '${rel}'"),
+        .Err(ek) => {
+            if ek != std.sys.IoKind.NotFound {
+                return .Err("could not inspect extraction target for '${rel}'")
+            }
+        },
+    }
+    .Ok(move out_path)
+}
+
+/// Extracts an already-verified `.marrow` or `assets.zip` archive into `dst_dir`,
+/// enforcing actual decompressed byte totals and replacing root `package.blood`
+/// with `clean_pkg_blood` for `.marrow` archives.
+pub fn extract_verified_source_zip(
+    raw: [u8],
+    dst_dir: str,
+    is_assets: bool,
+    clean_pkg_blood: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if !fuse_cache_ensure_real_dir(dst_dir) {
+        return .Err("could not create isolated extraction directory")
+    }
+    let abs_root: str = resolve_abs_path(dst_dir)
+    let max_entries: u32 = if is_assets { manifest.MAX_ASSETS_ARCHIVE_ENTRIES } else { manifest.MAX_ARCHIVE_ENTRIES }
+    let max_total: u64 = if is_assets { manifest.MAX_ASSETS_ARCHIVE_BYTES } else { SOURCE_SYNC_MAX_UNCOMP_BYTES }
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, max_total)
+    let .Ok { value: arch } = arch_res else {
+        return .Err("failed to open validated archive for extraction")
+    }
+    let total_written: u64 = 0u64
+    let files_written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        i += 1u64
+        let rel: str = match src_check_zip_entry_mode_and_path(raw, e, is_assets) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        if e.is_dir {
+            continue
+        }
+        let out_path: str = match src_ensure_real_parent_dirs(abs_root, rel) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        if !is_assets && rel == "package.blood" {
+            let pb: [u8] = clean_pkg_blood
+            if pb.len() > max_total - total_written {
+                return .Err("extracted source archive exceeds ${max_total} bytes")
+            }
+            if !fs_write_bytes(out_path, pb) {
+                return .Err("failed writing synthesized package.blood")
+            }
+            total_written += pb.len()
+            files_written += 1u64
+            continue
+        }
+        let room: u64 = max_total - total_written
+        let entry_cap: u64 = if e.uncomp_size < room { e.uncomp_size } else { room }
+        if e.uncomp_size > room {
+            return .Err("extracted archive exceeds ${max_total} bytes")
+        }
+        let rr: u32 = src_entry_read_ratio(e.uncomp_size, is_assets)
+        let dr: Result<Vec<u8>, zip.ZipError> = try zip.read_entry(raw, e, entry_cap, rr)
+        let .Ok { value: data } = dr else {
+            return .Err("failed extracting archive entry '${rel}' (CRC, size, or zip-bomb ratio check)")
+        }
+        if data.len() != e.uncomp_size || data.len() > max_total - total_written {
+            return .Err("extracted archive entry '${rel}' size mismatch or total limit exceeded")
+        }
+        if is_assets && rel.starts_with("resourcepacks/") {
+            let inner: str = rel[14u64..rel.len()].clone()
+            if is_builtin_pack_root_mcmeta(inner) {
+                if validate_builtin_pack_mcmeta(rel, data.view_of()) is .Err { error } {
+                    return .Err(move error)
+                }
+            }
+        }
+        if !fs_write_bytes(out_path, data.view_of()) {
+            return .Err("failed writing extracted archive entry '${rel}'")
+        }
+        total_written += data.len()
+        files_written += 1u64
+    }
+    .Ok(files_written)
+}
+
+/// Strictly verifies a locally compiled (or cached) Path B source-mod `.clot`
+/// against remote policy, zero `SECT_CLASS_PATCHES`, zero `SECT_SHADER_CACHE`,
+/// exact `SDK_SCHEMA_HASH`, allowed capability mask, and expected `id`/`version`.
+pub fn verify_compiled_source_clot_bytes(
+    raw: [u8],
+    expected_id: str,
+    expected_version: str,
+    allowed_caps_mask: u64,
+) -> Result<(ClotMmetInfo, u64), str> {
+    if raw.len() == 0u64 || raw.len() > wire.MPS1_MAX_LAYER_BYTES {
+        return .Err("compiled source .clot size ${raw.len()} out of range (1..${wire.MPS1_MAX_LAYER_BYTES})")
+    }
+    let capped_allowed: u64 = allowed_caps_mask & SOURCE_SYNC_ALLOWED_CAPS_MASK
+    let meta: ClotMmetInfo = match verify_remote_clot_bytes(raw, capped_allowed) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let sh_elems: u32 = pack.section_elem_count(raw, pack.SECT_SHADER_CACHE)
+    let sh_sec: [u8] = pack.section_slice(raw, pack.SECT_SHADER_CACHE)
+    if sh_elems != 0u32 || sh_sec.len() != 0u64 {
+        return .Err("compiled source .clot contains forbidden SECT_SHADER_CACHE")
+    }
+    if meta.sdk_schema_hash != marrow.SDK_SCHEMA_HASH {
+        return .Err("compiled source .clot sdk_schema_hash ${format_sdk_schema_hash(meta.sdk_schema_hash)} does not match host ${format_sdk_schema_hash(marrow.SDK_SCHEMA_HASH)}")
+    }
+    let clot_caps: u64 = match sync_read_and_check_clot_caps(raw) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(move error),
+    }
+    let allow_iw: bool = (capped_allowed & (manifest.CAP_INPUT_WRITE | manifest.CAP_MENU_WRITE)) != 0u64
+    if validate_source_caps_mask(clot_caps, allow_iw) is .Err { error } {
+        return .Err(move error)
+    }
+    let mc: u32 = pack.mod_count(raw)
+    if mc == 0u32 {
+        return .Err("compiled source .clot has an empty SECT_MOD_TABLE")
+    }
+    let mod_sec: [u8] = pack.section_slice(raw, pack.SECT_MOD_TABLE)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    let matched_target: bool = false
+    let i: u32 = 0u32
+    while i < mc {
+        let me: pack.ModEntryView = pack.mod_entry(raw, i)
+        let id_off: u64 = me.id_off.to_u64()
+        let id_len: u64 = me.id_len.to_u64()
+        let mid: str = match try std.text.from_utf8_slice(arena[id_off..(id_off + id_len)]) {
+            .Ok { value } => move value,
+            .Err { .. } => return .Err("compiled source .clot mod_id is not valid UTF-8"),
+        }
+        let mbase: u64 = i.to_u64() * pack.MOD_ENTRY_BYTES
+        let ver_off: u64 = std.bytes.load_u32_le(mod_sec, mbase + 8u64).to_u64()
+        let ver_len: u64 = std.bytes.load_u32_le(mod_sec, mbase + 12u64).to_u64()
+        let mver: str = match try std.text.from_utf8_slice(arena[ver_off..(ver_off + ver_len)]) {
+            .Ok { value } => move value,
+            .Err { .. } => return .Err("compiled source .clot version is not valid UTF-8"),
+        }
+        if !is_valid_manifest_mod_id(mid) || is_reserved_remote_mod_id(mid) {
+            return .Err("compiled source .clot contains invalid or reserved mod_id '${mid}'")
+        }
+        if (expected_id.len() == 0u64 || mid == expected_id)
+            && (expected_version.len() == 0u64 || mver == expected_version)
+        {
+            matched_target = true
+        }
+        i += 1u32
+    }
+    if !matched_target {
+        return .Err("compiled source .clot does not contain expected mod '${expected_id}@${expected_version}'")
+    }
+    .Ok((move meta, clot_caps))
+}
+
+priv fn sync_emit_compile_source_result(
+    as_json: bool,
+    ok: bool,
+    id: str,
+    version: str,
+    src_blake3: str,
+    assets_blake3: str,
+    cache_key: str,
+    clot_blake3: str,
+    clot_size: u64,
+    cached: bool,
+    stored: bool,
+    store_path: str,
+    caps_mask: u64,
+    err_msg: str,
+) needs { std.sys.Stdio } {
+    if !as_json {
+        if ok {
+            let state: str = if cached { "cached" } else { "compiled" }
+            let suffix: str = if stored { " (stored at ${store_path})" } else { "" }
+            out_line("compile-source: ok (${state}), ${id}@${version}, ${clot_size} B, clot_blake3=${clot_blake3}${suffix}")
+        } else {
+            err_line("error: ${err_msg}")
+        }
+        return
+    }
+    let sens_mask: u64 = caps_mask & manifest.CAP_SENSITIVE_MASK
+    let allowed_svc: u64 = if ok { remote_mod_allowed_svc_mask(caps_mask) } else { 0u64 }
+    let sens_svc: u64 = if ok { remote_mod_sensitive_svc_mask(caps_mask) } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"event\":\"result\",\"ok\":")
+    b.push_str(if ok { "true" } else { "false" })
+    b.push_str(",\"mode\":\"compile_source\",\"id\":")
+    json_push_str(mut b, id)
+    b.push_str(",\"version\":")
+    json_push_str(mut b, version)
+    b.push_str(",\"blake3\":")
+    json_push_str(mut b, src_blake3)
+    b.push_str(",\"assets_blake3\":")
+    json_push_str(mut b, assets_blake3)
+    b.push_str(",\"cache_key\":")
+    json_push_str(mut b, cache_key)
+    b.push_str(",\"clot_blake3\":")
+    json_push_str(mut b, clot_blake3)
+    b.push_str(",\"clot_size\":")
+    b.push_u64(clot_size)
+    b.push_str(",\"cached\":")
+    b.push_str(if cached { "true" } else { "false" })
+    b.push_str(",\"stored\":")
+    b.push_str(if stored { "true" } else { "false" })
+    b.push_str(",\"clot_path\":")
+    json_push_str(mut b, store_path)
+    b.push_str(",\"store_path\":")
+    json_push_str(mut b, store_path)
+    b.push_str(",\"caps\":")
+    sync_push_caps_json_array(mut b, caps_mask)
+    b.push_str(",\"caps_mask_hex\":")
+    json_push_str(mut b, sync_format_hex_u64(caps_mask))
+    b.push_str(",\"sensitive_caps\":")
+    sync_push_caps_json_array(mut b, sens_mask)
+    b.push_str(",\"allowed_svc_mask_hex\":")
+    json_push_str(mut b, sync_format_hex_u64(allowed_svc))
+    b.push_str(",\"sensitive_svc_mask_hex\":")
+    json_push_str(mut b, sync_format_hex_u64(sens_svc))
+    b.push_str(",\"errors\":[")
+    if !ok && err_msg.len() > 0u64 {
+        json_push_str(mut b, err_msg)
+    }
+    b.push_str("]}")
+    out_line(bytes_to_str_lossy(b))
+}
+
+priv fn sync_emit_compile_source_err(as_json: bool, err_msg: str) needs { std.sys.Stdio } {
+    sync_emit_compile_source_result(as_json, false, "", "", "", "", "", "", 0u64, false, false, "", 0u64, err_msg)
+}
+
+priv fn sync_parse_source_caps_array(c: std.json.Cursor, id: str) -> Result<Vec<str>, str> {
+    let is_arr: bool = try { c.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return .Err("manifest entry '${id}': 'caps' must be an array of strings")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = c
+    loop {
+        let ne: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': malformed 'caps' array") }
+        let .Some(el) = ne else { break }
+        if out.len() >= SOURCE_SYNC_MAX_CAPS {
+            return .Err("manifest entry '${id}': 'caps' exceeds ${SOURCE_SYNC_MAX_CAPS} items")
+        }
+        let name: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("manifest entry '${id}': 'caps' entries must be strings") }
+        if name.len() == 0u64 || name.starts_with(".") {
+            return .Err("manifest entry '${id}': invalid capability name '${name}'")
+        }
+        if sync_vec_has_str(out.view_of(), name) {
+            return .Err("manifest entry '${id}': duplicate capability '${name}'")
+        }
+        out.push(move name)
+    }
+    let mask: u64 = match parse_registry_caps_strict(out.view_of()) {
+        .Ok { value } => value,
+        .Err { error } => return .Err("manifest entry '${id}': ${error}"),
+    }
+    if validate_source_caps_mask(mask, true) is .Err { error } {
+        return .Err("manifest entry '${id}': ${error}")
+    }
+    .Ok(move out)
+}
+
+priv fn sync_plan_source_entry(
+    entry: ServerManifestEntry,
+    home: str,
+    host_target: str,
+    allow_source_mods: bool,
+    mut probed_blood: bool,
+    mut blood_ver: str,
+    mut blood_err: str,
+) -> Result<SyncModReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let id: str = entry.id.clone()
+    let ver: str = entry.version.clone()
+    if !allow_source_mods {
+        return .Err("${id}@${ver}: remote source mod rejected by policy (disabled by default; pass -Dmarrow.allow-source-mods=true / --allow-source-mods)")
+    }
+    if is_reserved_remote_mod_id(id) {
+        return .Err("${id}@${ver}: remote source mod declares forbidden reserved mod id")
+    }
+    if host_target.len() == 0u64 {
+        return .Err("${id}@${ver}: unsupported host target for remote source-mod compilation")
+    }
+    if !probed_blood {
+        probed_blood = true
+        match sync_resolve_blood_exe() {
+            .Err { error } => blood_err = move error,
+            .Ok { value: exe } => {
+                match sync_probe_blood_version(exe) {
+                    .Ok { value: bv } => blood_ver = move bv,
+                    .Err { error } => blood_err = move error,
+                }
+            },
+        }
+    }
+    if blood_err.len() > 0u64 || blood_ver.len() == 0u64 {
+        let detail: str = if blood_err.len() > 0u64 { blood_err.clone() } else { "no local blood toolchain found" }
+        return .Err("${id}@${ver}: remote source mod rejected (${detail})")
+    }
+    let declared_caps: u64 = if entry.has_caps {
+        let m: u64 = match parse_registry_caps_strict(entry.caps.view_of()) {
+            .Ok { value } => value,
+            .Err { error } => return .Err("${id}@${ver}: ${error}"),
+        }
+        if validate_source_caps_mask(m, true) is .Err { error } {
+            return .Err("${id}@${ver}: ${error}")
+        }
+        m
+    } else {
+        0u64
+    }
+    let allowed_caps: u64 = if entry.has_caps { declared_caps } else { manifest.CAP_WORKBENCH_DEFAULT_MASK }
+    let cache_key: str = match source_clot_cache_key(
+        entry.blake3,
+        entry.assets_blake3,
+        blood_ver,
+        marrow.SDK_SCHEMA_HASH,
+        host_target,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("${id}@${ver}: ${error}"),
+    }
+    let dst: str = match source_clot_store_path(home, cache_key) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err("${id}@${ver}: ${error}"),
+    }
+    let cached: bool = false
+    let report_caps: u64 = declared_caps
+    match parity_lstat_res(dst) {
+        .Err(ek) => {
+            if ek != std.sys.IoKind.NotFound {
+                return .Err("${id}@${ver}: could not inspect cached source .clot '${dst}'")
+            }
+        },
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > wire.MPS1_MAX_LAYER_BYTES {
+                return .Err("${id}@${ver}: cached source .clot ${cache_key} is corrupt or tampered")
+            }
+            let raw: Vec<u8> = match sync_read_regular_file_bounded(dst, wire.MPS1_MAX_LAYER_BYTES, "cached source .clot") {
+                .Ok { value } => move value,
+                .Err { error } => return .Err("${id}@${ver}: ${error}"),
+            }
+            match verify_compiled_source_clot_bytes(raw.view_of(), id, ver, allowed_caps) {
+                .Ok { value } => {
+                    cached = true
+                    report_caps = value.1
+                },
+                .Err { error } => {
+                    return .Err("${id}@${ver}: cached source .clot ${cache_key} is corrupt or tampered: ${error}")
+                },
+            }
+        },
+    }
+    let transfer_sz: u64 = entry.size + entry.assets_size
+    let dl_bytes: u64 = if cached { 0u64 } else { transfer_sz }
+    let abs_dst: str = if cached { prism_fwd_slashes(prism_to_abs_path(dst)) } else { "" }
+    let nm: str = id.clone()
+    .Ok(SyncModReport {
+        id: move id
+        version: move ver
+        name: move nm
+        kind: "source"
+        cached
+        size: transfer_sz
+        download_bytes: dl_bytes
+        blake3: entry.blake3.clone()
+        clot_path: move abs_dst
+        caps_mask: report_caps
+        allowed_svc_mask: remote_mod_allowed_svc_mask(report_caps)
+        sensitive_svc_mask: remote_mod_sensitive_svc_mask(report_caps)
+        required_pack_hash: ""
+        local_match: false
+        pending_layer: .None
+    })
+}
+
+priv fn run_sync_compile_source(opts: SyncCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !opts.allow_source_mods {
+        sync_emit_compile_source_err(opts.as_json, "--compile-source requires --allow-source-mods (remote source mods are disabled by default)")
+        return 2u8
+    }
+    if opts.allow_pc {
+        sync_emit_compile_source_err(opts.as_json, "--allow-pc-access is forbidden with --compile-source")
+        return 2u8
+    }
+    let .Some(want_b3) = sync_normalize_hex(opts.blake3, 64u64) else {
+        sync_emit_compile_source_err(opts.as_json, "invalid --blake3 digest (expected 64 hex characters)")
+        return 2u8
+    }
+    let want_assets_b3: str = if opts.has_assets {
+        let .Some(ab) = sync_normalize_hex(opts.assets_blake3, 64u64) else {
+            sync_emit_compile_source_err(opts.as_json, "invalid --assets-blake3 digest (expected 64 hex characters)")
+            return 2u8
+        }
+        move ab
+    } else {
+        ""
+    }
+    if opts.has_source_id {
+        if !is_valid_manifest_mod_id(opts.source_id) || is_reserved_remote_mod_id(opts.source_id) {
+            sync_emit_compile_source_err(opts.as_json, "invalid or reserved --id '${opts.source_id}'")
+            return 2u8
+        }
+    }
+    if opts.has_source_version && !sync_is_strict_semver(opts.source_version) {
+        sync_emit_compile_source_err(opts.as_json, "invalid SemVer --version '${opts.source_version}'")
+        return 2u8
+    }
+    let declared_caps: u64 = if opts.has_declared_caps {
+        let m: u64 = match sync_parse_caps_mask_hex(opts.declared_caps) {
+            .Ok { value } => value,
+            .Err { error } => {
+                sync_emit_compile_source_err(opts.as_json, error)
+                return 2u8
+            },
+        }
+        if validate_source_caps_mask(m, opts.allow_input_write) is .Err { error } {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        }
+        m
+    } else if opts.allow_input_write {
+        SOURCE_SYNC_ALLOWED_CAPS_MASK
+    } else {
+        manifest.CAP_WORKBENCH_DEFAULT_MASK
+    }
+
+    // 1. Read and strictly verify `.marrow` (BLAKE3 first, then archive + sandbox) BEFORE extracting or compiling.
+    let src_raw: Vec<u8> = match sync_read_regular_file_bounded(
+        opts.compile_source,
+        SOURCE_SYNC_MAX_ARCHIVE_BYTES,
+        "source .marrow archive",
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        },
+    }
+    let sb_opts: SandboxOptions = SandboxOptions { allow_input_write: opts.allow_input_write }
+    let (man, pkg): (manifest.ModManifest, SandboxPkg) = match verify_source_archive_bytes(
+        src_raw.view_of(),
+        want_b3,
+        if opts.has_source_id { opts.source_id } else { "" },
+        if opts.has_source_version { opts.source_version } else { "" },
+        sb_opts,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        },
+    }
+    if (man.caps_mask & (~declared_caps)) != 0u64 {
+        let extra_caps: u64 = man.caps_mask & (~declared_caps)
+        sync_emit_compile_source_err(
+            opts.as_json,
+            "source mod '${man.id}' declares undeclared capability ${manifest.format_caps(extra_caps)}",
+        )
+        return 1u8
+    }
+
+    // 2. Read and strictly verify optional companion `assets.zip` (BLAKE3 first).
+    let assets_raw: Vec<u8> = if opts.has_assets {
+        let ar: Vec<u8> = match sync_read_regular_file_bounded(
+            opts.assets_path,
+            SOURCE_SYNC_MAX_ARCHIVE_BYTES,
+            "source assets.zip archive",
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sync_emit_compile_source_err(opts.as_json, error)
+                return 1u8
+            },
+        }
+        if verify_source_assets_bytes(ar.view_of(), want_assets_b3) is .Err { error } {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        }
+        move ar
+    } else {
+        Vec.new<u8>()
+    }
+
+    // 3. Require a supported host target and a working local `blood` toolchain.
+    let .Some(host_target) = host_sync_target_for(host_os(), host_cpu()) else {
+        sync_emit_compile_source_err(opts.as_json, "unsupported host target for remote source-mod compilation")
+        return 1u8
+    }
+    let blood_exe: str = match sync_resolve_blood_exe() {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        },
+    }
+    let blood_ver: str = match sync_probe_blood_version(blood_exe) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        },
+    }
+    let cache_key: str = match source_clot_cache_key(
+        want_b3,
+        want_assets_b3,
+        blood_ver,
+        marrow.SDK_SCHEMA_HASH,
+        host_target,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        },
+    }
+    let effective_allowed_caps: u64 = man.caps_mask & declared_caps & SOURCE_SYNC_ALLOWED_CAPS_MASK
+
+    // 4. Check and strictly re-verify compiled `.clot` cache hit under `<home>/store/v1/source/`.
+    let home: str = ""
+    let dst: str = ""
+    if opts.store_data {
+        home = match sync_resolve_home(opts.home) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sync_emit_compile_source_err(opts.as_json, error)
+                return 1u8
+            },
+        }
+        dst = match source_clot_store_path(home, cache_key) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                sync_emit_compile_source_err(opts.as_json, error)
+                return 1u8
+            },
+        }
+        match parity_lstat_res(dst) {
+            .Err(ek) => {
+                if ek != std.sys.IoKind.NotFound {
+                    sync_emit_compile_source_err(opts.as_json, "could not inspect cached source .clot '${dst}'")
+                    return 1u8
+                }
+            },
+            .Ok(st) => {
+                if st.kind != std.sys.FileKind.File || st.len == 0u64 || st.len > wire.MPS1_MAX_LAYER_BYTES {
+                    sync_emit_compile_source_err(opts.as_json, "cached source .clot ${cache_key} is corrupt or tampered")
+                    return 1u8
+                }
+                let cached_raw: Vec<u8> = match sync_read_regular_file_bounded(dst, wire.MPS1_MAX_LAYER_BYTES, "cached source .clot") {
+                    .Ok { value } => move value,
+                    .Err { error } => {
+                        sync_emit_compile_source_err(opts.as_json, error)
+                        return 1u8
+                    },
+                }
+                let cached_caps: u64 = match verify_compiled_source_clot_bytes(cached_raw.view_of(), man.id, man.version, effective_allowed_caps) {
+                    .Ok { value } => value.1,
+                    .Err { error } => {
+                        sync_emit_compile_source_err(opts.as_json, "cached source .clot ${cache_key} is corrupt or tampered: ${error}")
+                        return 1u8
+                    },
+                }
+                let cb3: str = fmt_hex_bytes(std.hash.blake3(cached_raw.view_of()))
+                let abs_dst: str = prism_fwd_slashes(prism_to_abs_path(dst))
+                sync_emit_compile_source_result(
+                    opts.as_json, true, man.id, man.version, want_b3, want_assets_b3,
+                    cache_key, cb3, cached_raw.len(), true, true, abs_dst, cached_caps, "",
+                )
+                return 0u8
+            },
+        }
+    }
+
+    // 5. Extract into an isolated temp directory with a synthesized clean `package.blood`
+    //    and a unique private Blood `--db` directory.
+    let pid: u32 = std.sys.Process.pid()
+    let salt: u64 = std.hash.xxh64(cache_key, prim.CANONICAL_SEED)
+        ^ std.sys.Clock.now()
+        ^ (pid.to_u64() << 32u32)
+    let stage_dir: str = temp_stage_dir("sync-src", salt)
+    fs_remove_tree_quiet(stage_dir)
+    let stage_cleanup: str = stage_dir.clone()
+    defer fs_remove_tree_quiet(stage_cleanup)
+    let mod_dir: str = pjoin_os(stage_dir, "mod")
+    let db_dir: str = pjoin_os(stage_dir, "blood-db")
+    if !fuse_cache_ensure_real_dir(stage_dir) || !fuse_cache_ensure_real_dir(mod_dir) {
+        sync_emit_compile_source_err(opts.as_json, "could not create isolated source-mod build directory")
+        return 1u8
+    }
+
+    let clean_pkg: str = synthesize_sandbox_package_blood(pkg)
+    if extract_verified_source_zip(src_raw.view_of(), mod_dir, false, clean_pkg) is .Err { error } {
+        sync_emit_compile_source_err(opts.as_json, error)
+        return 1u8
+    }
+    if opts.has_assets {
+        if extract_verified_source_zip(assets_raw.view_of(), mod_dir, true, "") is .Err { error } {
+            sync_emit_compile_source_err(opts.as_json, error)
+            return 1u8
+        }
+    }
+
+    // 6. Defense-in-depth `marrow check --sandbox` pass on the extracted directory.
+    let dir_vs: Vec<SandboxViolation> = check_mod_dir_sandbox(mod_dir, sb_opts)
+    if !dir_vs.is_empty() {
+        sync_emit_compile_source_err(
+            opts.as_json,
+            "extracted source mod failed sandbox check: ${src_format_violations_brief(dir_vs)}",
+        )
+        return 1u8
+    }
+
+    // 7. Compile via `marrow fuse --compile --sandbox --no-vessel-patches` (60 s build / 10 s exporter).
+    sync_emit_progress(opts.as_json, man.id, "compile", 0u64, src_raw.len() + assets_raw.len())
+    let extra: FuseExtraOptions = FuseExtraOptions {
+        merge_clots: Vec.new<str>()
+        assets_dirs: Vec.new<str>()
+        upstream_dirs: Vec.new<str>()
+        auto_clots: Vec.new<str>()
+        no_export_content: false
+        no_vessel_patches: true
+        sandbox: true
+        allow_input_write: opts.allow_input_write
+    }
+    let sdk_arg: str = if opts.has_sdk_dir { opts.sdk_dir.clone() } else { "" }
+    let fused: FuseRunResult = fuse_compile_mods_dir_with_outputs_and_db(
+        mod_dir,
+        "26.4.1",
+        sdk_arg,
+        false,
+        false,
+        true,
+        extra,
+        Vec.new<str>(),
+        db_dir,
+    )
+    if fused.summary.err.len() > 0u64 || fused.summary.image.is_empty() {
+        let msg: str = if fused.summary.err.len() > 0u64 {
+            fused.summary.err.clone()
+        } else {
+            "source mod compilation produced an empty .clot"
+        }
+        sync_emit_compile_source_err(opts.as_json, msg)
+        return 1u8
+    }
+
+    // 8. Strictly verify the compiled `.clot` (zero SECT_CLASS_PATCHES, caps, MMET, digest, id/version).
+    let clot_caps: u64 = match verify_compiled_source_clot_bytes(
+        fused.summary.image.view_of(),
+        man.id,
+        man.version,
+        effective_allowed_caps,
+    ) {
+        .Ok { value } => value.1,
+        .Err { error } => {
+            sync_emit_compile_source_err(opts.as_json, "compiled source .clot rejected: ${error}")
+            return 1u8
+        },
+    }
+    let clot_b3: str = fmt_hex_bytes(std.hash.blake3(fused.summary.image.view_of()))
+    let clot_size: u64 = fused.summary.image.len()
+
+    // 9. Atomically promote into `<home>/store/v1/source/<aa>/<cache_key>.clot`.
+    let store_path: str = ""
+    let stored: bool = false
+    if opts.store_data {
+        let prefix: str = cache_key[0u64..2u64].clone()
+        let dst_dir: str = pjoin_os(pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "source"), prefix)
+        let tmp_dir: str = pjoin_os(pjoin_os(pjoin_os(home, "store"), "v1"), "tmp")
+        if !fs_mkdir_all(dst_dir) || !fs_mkdir_all(tmp_dir) {
+            sync_emit_compile_source_err(opts.as_json, "could not create source store directories under '${home}'")
+            return 1u8
+        }
+        let part: str = pjoin_os(tmp_dir, "${cache_key}-${pid}.source.part")
+        fs_remove_quiet(part)
+        if !fs_write_bytes(part, fused.summary.image.view_of()) || !reg_rename_replace(part, dst) {
+            fs_remove_quiet(part)
+            sync_emit_compile_source_err(opts.as_json, "failed to promote compiled source .clot into '${dst}'")
+            return 1u8
+        }
+        store_path = prism_fwd_slashes(prism_to_abs_path(dst))
+        stored = true
+    }
+    sync_emit_progress(opts.as_json, man.id, "verify", clot_size, clot_size)
+    sync_emit_compile_source_result(
+        opts.as_json, true, man.id, man.version, want_b3, want_assets_b3,
+        cache_key, clot_b3, clot_size, false, stored, store_path, clot_caps, "",
+    )
+    0u8
+}

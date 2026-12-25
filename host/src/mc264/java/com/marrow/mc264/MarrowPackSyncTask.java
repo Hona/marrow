@@ -94,6 +94,7 @@ public final class MarrowPackSyncTask implements ConfigurationTask {
     private int lastPhase;
     private int lastPct;
     private String clientTarget = "";
+    private boolean clientAllowsSourceMods;
     private String failureReason;
 
     public MarrowPackSyncTask(
@@ -452,6 +453,15 @@ public final class MarrowPackSyncTask implements ConfigurationTask {
             );
             return;
         }
+        if (offer.hasSourceEntries() && !h.allowSourceMods()) {
+            fail(
+                "PACK_SYNC_NO_SOURCE_MODS",
+                "This server offers remote source mods. Only for servers you trust, start Minecraft with "
+                    + "-Dmarrow.allow-source-mods=true and a local Blood toolchain."
+            );
+            return;
+        }
+        this.clientAllowsSourceMods = h.allowSourceMods();
         this.clientTarget = h.target();
         this.state = State.AWAITING_SYNC;
         this.idleTicks = 0;
@@ -471,9 +481,20 @@ public final class MarrowPackSyncTask implements ConfigurationTask {
         if (state != State.AWAITING_SYNC) {
             return;
         }
-        Mc264DataClotTransfer.ServerDataEntry entry = offer.dataEntries().get(Integer.valueOf(r.entryIdx()));
+        Integer key = Integer.valueOf(r.entryIdx());
+        Mc264DataClotTransfer.ServerDataEntry entry = offer.dataEntries().get(key);
         if (entry == null) {
-            fail("PACK_SYNC_DATA_INVALID", "Requested unknown data-only pack entry " + r.entryIdx() + ".");
+            Mc264DataClotTransfer.ServerDataEntry srcEntry = offer.sourceEntries().get(key);
+            if (srcEntry != null) {
+                if (!clientAllowsSourceMods) {
+                    fail("PACK_SYNC_NO_SOURCE_MODS", "Client did not opt in to remote source-mod sync.");
+                    return;
+                }
+                entry = srcEntry;
+            }
+        }
+        if (entry == null) {
+            fail("PACK_SYNC_DATA_INVALID", "Requested unknown pack transfer entry " + r.entryIdx() + ".");
             return;
         }
         Mc264DataClotTransfer.ServeResult res = dataLimiter.submit(nonce, r, entry);
@@ -564,7 +585,7 @@ public final class MarrowPackSyncTask implements ConfigurationTask {
             }
             // A pre-MPS1 client that already matches a non-zero requiredPackHash (with no
             // unverified data-only-only registry entries) can proceed.
-            if (v.ok() && offer.requiredPackHash() != 0L && offer.dataEntries().isEmpty()) {
+            if (v.ok() && offer.requiredPackHash() != 0L && offer.dataEntries().isEmpty() && !offer.hasSourceEntries()) {
                 complete();
                 return;
             }
