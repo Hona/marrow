@@ -1,0 +1,585 @@
+namespace marrow
+
+// `HOOK_XP_ORB` (5 event kinds), `ExperienceOrb` state, overflow-safe Mending
+// batch absorption, XP levels, `spawn_xp_orb`, and mod-scoped per-entity
+// persistent data (`DataComponents.CUSTOM_DATA`) types, codecs, and SimHost helpers.
+
+/// `XpOrbEvent.kind`: `ExperienceOrb.tryMergeToExisting` (cancel to claim merge and skip spawning).
+pub const XP_ORB_EV_TRY_MERGE_SPAWN: u8 = 1u8
+/// `XpOrbEvent.kind`: `ExperienceOrb.merge` (cancel to replace vanilla merge).
+pub const XP_ORB_EV_MERGE: u8 = 2u8
+/// `XpOrbEvent.kind`: `ExperienceOrb.playerTouch` (cancel to replace vanilla pickup).
+pub const XP_ORB_EV_PICKUP: u8 = 3u8
+/// `XpOrbEvent.kind`: `ServerLevel$EntityCallbacks.onTrackingStart` (before client spawn packet).
+pub const XP_ORB_EV_TRACK_START: u8 = 4u8
+/// `XpOrbEvent.kind`: `ServerLevel$EntityCallbacks.onTrackingEnd`.
+pub const XP_ORB_EV_TRACK_END: u8 = 5u8
+
+/// `XpOrbEvent.removal_reason`: `Entity.RemovalReason.KILLED`.
+pub const ENTITY_REMOVAL_KILLED: u8 = 0u8
+/// `XpOrbEvent.removal_reason`: `Entity.RemovalReason.DISCARDED`.
+pub const ENTITY_REMOVAL_DISCARDED: u8 = 1u8
+/// `XpOrbEvent.removal_reason`: `Entity.RemovalReason.UNLOADED_TO_CHUNK`.
+pub const ENTITY_REMOVAL_UNLOADED_TO_CHUNK: u8 = 2u8
+/// `XpOrbEvent.removal_reason`: `Entity.RemovalReason.UNLOADED_WITH_PLAYER`.
+pub const ENTITY_REMOVAL_UNLOADED_WITH_PLAYER: u8 = 3u8
+/// `XpOrbEvent.removal_reason`: `Entity.RemovalReason.CHANGED_DIMENSION`.
+pub const ENTITY_REMOVAL_CHANGED_DIMENSION: u8 = 4u8
+/// `XpOrbEvent.removal_reason`: absent or unknown removal reason.
+pub const ENTITY_REMOVAL_UNKNOWN: u8 = 255u8
+
+/// `XpOrbEvent.flags` bit 0: vanilla `ExperienceOrb.canMerge` would allow merging this pair.
+pub const XP_ORB_FLAG_VANILLA_CAN_MERGE: u32 = 1u32 << 0u32
+/// `XpOrbEvent.flags` bit 1: touching player is alive (`PICKUP`).
+pub const XP_ORB_FLAG_PLAYER_ALIVE: u32 = 1u32 << 1u32
+/// `XpOrbEvent.flags` bit 2: touching player is in spectator mode (`PICKUP`).
+pub const XP_ORB_FLAG_PLAYER_SPECTATOR: u32 = 1u32 << 2u32
+/// `XpOrbEvent.flags` bit 3: primary orb has non-empty `marrow:mods` data in `CUSTOM_DATA`.
+pub const XP_ORB_FLAG_HAS_ENTITY_DATA: u32 = 1u32 << 3u32
+/// Bitmask of all defined `XP_ORB_FLAG_*` bits.
+pub const XP_ORB_FLAG_MASK: u32 = 0x0Fu32
+
+/// Fixed little-endian wire size of one `XpOrbEvent` (`88` bytes).
+pub const XP_ORB_EVENT_WIRE_BYTES: u64 = 88u64
+/// Fixed little-endian wire size of one `XpOrbInfo` (`16` bytes).
+pub const XP_ORB_INFO_WIRE_BYTES: u64 = 16u64
+
+/// `WorldWrite.xp_orb_set` mask bit 0: update synced `DATA_VALUE` (`>= 0`).
+pub const XP_ORB_SET_VALUE: u32 = 1u32 << 0u32
+/// `WorldWrite.xp_orb_set` mask bit 1: update `count` (`>= 1`).
+pub const XP_ORB_SET_COUNT: u32 = 1u32 << 1u32
+/// `WorldWrite.xp_orb_set` mask bit 2: update `age` (`0..=32767`).
+pub const XP_ORB_SET_AGE: u32 = 1u32 << 2u32
+/// Bitmask of all valid `XP_ORB_SET_*` bits.
+pub const XP_ORB_SET_MASK: u32 = XP_ORB_SET_VALUE | XP_ORB_SET_COUNT | XP_ORB_SET_AGE
+
+/// Maximum `(value, count)` buckets accepted by `WorldWrite.player_absorb_xp_batch`.
+pub const XP_ABSORB_MAX_BUCKETS: u64 = 4096u64
+/// Maximum per-entity, per-mod persistent data blob size in bytes (`60 KiB`).
+pub const ENTITY_DATA_MAX_BYTES: u64 = 61440u64
+
+/// Active `HOOK_XP_ORB` event payload returned by `WorldRead.xp_orb_event`.
+@derive(Copy)
+pub struct XpOrbEvent {
+    /// Sub-event discriminant (`XP_ORB_EV_*`).
+    pub kind: u8
+    /// `ENTITY_REMOVAL_*` code (`TRACK_END`; `ENTITY_REMOVAL_UNKNOWN` otherwise).
+    pub removal_reason: u8
+    /// Bitmask of `XP_ORB_FLAG_*` bits.
+    pub flags: u32
+    /// Numeric dimension ID.
+    pub dim: i32
+    /// Primary / target `ExperienceOrb` entity ID.
+    pub orb_id: ai.EntityId
+    /// Secondary `ExperienceOrb` entity ID (`MERGE` only; null otherwise).
+    pub other_orb_id: ai.EntityId
+    /// Touching `ServerPlayer` entity ID (`PICKUP` only; `0` otherwise).
+    pub player_id: u32
+    /// Spawn position (`TRY_MERGE_SPAWN`) or primary orb position.
+    pub pos: Vec3d
+    /// Primary orb `getValue()`.
+    pub orb_value: i32
+    /// Primary orb `count`.
+    pub orb_count: i32
+    /// Primary orb `age`.
+    pub orb_age: i32
+    /// Primary orb `health`.
+    pub orb_health: i32
+    /// Incoming XP value (`TRY_MERGE_SPAWN`) or secondary orb `getValue()` (`MERGE`).
+    pub other_value: i32
+    /// Secondary orb `count` (`MERGE`; `1` on `TRY_MERGE_SPAWN`).
+    pub other_count: i32
+    /// Secondary orb `age` (`MERGE`).
+    pub other_age: i32
+    /// Touching player's `takeXpDelay` (`PICKUP`).
+    pub player_xp_delay: i32
+}
+
+/// Snapshot of an `ExperienceOrb`'s live fields returned by `WorldRead.xp_orb_get`.
+@derive(Copy, Eq)
+pub struct XpOrbInfo {
+    /// Synced `DATA_VALUE` (`ExperienceOrb.getValue`).
+    pub value: i32
+    /// Stacked orb count (`>= 1`).
+    pub count: i32
+    /// Age in ticks (`0..=32767`).
+    pub age: i32
+    /// Orb health points (vanilla default `5`).
+    pub health: i32
+}
+
+/// One `(value, count)` bucket passed to `WorldWrite.player_absorb_xp_batch`.
+@derive(Copy, Eq)
+pub struct XpAbsorbBucket {
+    /// Positive per-orb XP value (`1..=i32.MAX`).
+    pub value: i32
+    /// Positive count of orbs of this value (`>= 1`).
+    pub count: u64
+}
+
+/// Encodes `ev` into `dst[0..88]` in little-endian order; returns `false` if invalid or too small.
+@budget(max_heap_allocs: 0)
+pub fn encode_xp_orb_event(ev: XpOrbEvent, mut dst: [u8]) -> bool {
+    if dst.len() < XP_ORB_EVENT_WIRE_BYTES
+        || ev.kind < XP_ORB_EV_TRY_MERGE_SPAWN
+        || ev.kind > XP_ORB_EV_TRACK_END
+    {
+        return false
+    }
+    dst[0u64] = ev.kind
+    dst[1u64] = ev.removal_reason
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u32_le(mut dst, 4u64, ev.flags & XP_ORB_FLAG_MASK)
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_u32_le(mut dst, 12u64, ev.player_id)
+    wire.put_u64_le(mut dst, 16u64, ev.orb_id.bits)
+    wire.put_u64_le(mut dst, 24u64, ev.other_orb_id.bits)
+    let px: f64 = if std.f64.is_finite(ev.pos.x) { ev.pos.x } else { 0.0f64 }
+    let py: f64 = if std.f64.is_finite(ev.pos.y) { ev.pos.y } else { 0.0f64 }
+    let pz: f64 = if std.f64.is_finite(ev.pos.z) { ev.pos.z } else { 0.0f64 }
+    wire.put_u64_le(mut dst, 32u64, px.to_bits())
+    wire.put_u64_le(mut dst, 40u64, py.to_bits())
+    wire.put_u64_le(mut dst, 48u64, pz.to_bits())
+    wire.put_i32_le(mut dst, 56u64, ev.orb_value)
+    wire.put_i32_le(mut dst, 60u64, ev.orb_count)
+    wire.put_i32_le(mut dst, 64u64, ev.orb_age)
+    wire.put_i32_le(mut dst, 68u64, ev.other_value)
+    wire.put_i32_le(mut dst, 72u64, ev.other_count)
+    wire.put_i32_le(mut dst, 76u64, ev.other_age)
+    wire.put_i32_le(mut dst, 80u64, ev.player_xp_delay)
+    wire.put_i32_le(mut dst, 84u64, ev.orb_health)
+    true
+}
+
+/// Decodes one 88-byte little-endian `XpOrbEvent` from `src[0..88]`, or `.None` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_xp_orb_event(src: [u8]) -> Option<XpOrbEvent> {
+    if src.len() < XP_ORB_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let kind: u8 = src[0u64]
+    if kind < XP_ORB_EV_TRY_MERGE_SPAWN || kind > XP_ORB_EV_TRACK_END {
+        return .None
+    }
+    let rx: f64 = wire.get_f64_le(src, 32u64)
+    let ry: f64 = wire.get_f64_le(src, 40u64)
+    let rz: f64 = wire.get_f64_le(src, 48u64)
+    .Some(XpOrbEvent {
+        kind: kind,
+        removal_reason: src[1u64],
+        flags: wire.get_u32_le(src, 4u64) & XP_ORB_FLAG_MASK,
+        dim: wire.get_i32_le(src, 8u64),
+        player_id: wire.get_u32_le(src, 12u64),
+        orb_id: ai.EntityId { bits: wire.get_u64_le(src, 16u64) },
+        other_orb_id: ai.EntityId { bits: wire.get_u64_le(src, 24u64) },
+        pos: Vec3d {
+            x: if std.f64.is_finite(rx) { rx } else { 0.0f64 },
+            y: if std.f64.is_finite(ry) { ry } else { 0.0f64 },
+            z: if std.f64.is_finite(rz) { rz } else { 0.0f64 },
+        },
+        orb_value: wire.get_i32_le(src, 56u64),
+        orb_count: wire.get_i32_le(src, 60u64),
+        orb_age: wire.get_i32_le(src, 64u64),
+        other_value: wire.get_i32_le(src, 68u64),
+        other_count: wire.get_i32_le(src, 72u64),
+        other_age: wire.get_i32_le(src, 76u64),
+        player_xp_delay: wire.get_i32_le(src, 80u64),
+        orb_health: wire.get_i32_le(src, 84u64),
+    })
+}
+
+/// Validates `WorldWrite.xp_orb_set` arguments against `mask`.
+@budget(max_heap_allocs: 0)
+pub fn xp_orb_set_args_valid(value: i32, count: i32, age: i32, mask: u32) -> bool {
+    if mask == 0u32 || (mask & (~XP_ORB_SET_MASK)) != 0u32 {
+        return false
+    }
+    if (mask & XP_ORB_SET_VALUE) != 0u32 && value < 0i32 { return false }
+    if (mask & XP_ORB_SET_COUNT) != 0u32 && count < 1i32 { return false }
+    if (mask & XP_ORB_SET_AGE) != 0u32 && (age < 0i32 || age > 32767i32) { return false }
+    true
+}
+
+/// Returns vanilla's XP points needed to advance from `level` to `level + 1`.
+@budget(max_heap_allocs: 0)
+pub fn xp_needed_for_next_level(level: i32) -> i64 {
+    let l: i64 = if level < 0i32 { 0i64 } else { level.to_i64() }
+    if l >= 30i64 {
+        112i64 + (l - 30i64) * 9i64
+    } else if l >= 15i64 {
+        37i64 + (l - 15i64) * 5i64
+    } else {
+        7i64 + l * 2i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SimHost state & helpers
+// ---------------------------------------------------------------------------
+
+/// Recorded `WorldWrite.spawn_xp_orb` call in `SimHost`.
+@derive(Copy)
+pub struct SimSpawnedXpOrb {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Spawn world position.
+    pub pos: Vec3d
+    /// Awarded XP amount (`> 0`).
+    pub amount: i32
+}
+
+/// Recorded `WorldWrite.player_take_entity` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimTakeEvent {
+    /// Collecting player ID.
+    pub player_id: u32
+    /// Collected entity ID.
+    pub entity: ai.EntityId
+    /// Pickup count reported to tracking clients.
+    pub amount: i32
+}
+
+/// Simulated per-entity, per-mod persistent data entry.
+pub struct SimEntityDataEntry {
+    /// Target entity ID bits.
+    pub entity_bits: u64
+    /// Owning mod ID string.
+    pub mod_id: str
+    /// Stored opaque bytes.
+    pub data: Vec<u8>
+}
+
+/// Grouped `SimHost` state for XP orbs, pickup events, and per-entity persistent data.
+pub struct SimXpState {
+    /// Active simulated `HOOK_XP_ORB` event.
+    pub current_event: Option<XpOrbEvent>
+    /// Simulated `XpOrbInfo` keyed by `EntityId.bits`.
+    pub orbs: Map<u64, XpOrbInfo>
+    /// Recorded `WorldWrite.spawn_xp_orb` calls.
+    pub spawned_orbs: Vec<SimSpawnedXpOrb>
+    /// Recorded `WorldWrite.player_take_entity` calls.
+    pub take_events: Vec<SimTakeEvent>
+    /// Simulated `Player.takeXpDelay` keyed by `player_id`.
+    pub xp_delays: Map<u32, i32>
+    /// Active mod ID used to scope `entity_data_get`/`entity_data_set` in `SimHost` (defaults to `"sim"`).
+    pub active_mod_id: str
+    /// Simulated mod-scoped per-entity persistent blobs.
+    pub entity_data: Vec<SimEntityDataEntry>
+}
+
+/// Creates an empty `SimXpState`.
+pub fn SimXpState.new() -> SimXpState {
+    SimXpState {
+        current_event: .None,
+        orbs: Map.new<u64, XpOrbInfo>(),
+        spawned_orbs: Vec.new<SimSpawnedXpOrb>(),
+        take_events: Vec.new<SimTakeEvent>(),
+        xp_delays: Map.new<u32, i32>(),
+        active_mod_id: "sim",
+        entity_data: Vec.new<SimEntityDataEntry>(),
+    }
+}
+
+priv fn sxp_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sxp_sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Reads simulated `XpOrbInfo` for `entity` from a locked `SimState`.
+pub fn sim_xp_orb_get_locked(st: SimState, entity: ai.EntityId) -> Option<XpOrbInfo> {
+    if ai.EntityId.is_null(entity) { return .None }
+    st.xp.orbs.lookup(entity.bits)
+}
+
+/// Updates simulated `XpOrbInfo` for `entity` on a locked `SimState`.
+pub fn sim_xp_orb_set_locked(mut st: SimState, entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool {
+    if ai.EntityId.is_null(entity) || !xp_orb_set_args_valid(value, count, age, mask) {
+        return false
+    }
+    let .Some(cur0) = st.xp.orbs.lookup(entity.bits) else {
+        return false
+    }
+    let cur: XpOrbInfo = cur0
+    if (mask & XP_ORB_SET_VALUE) != 0u32 { cur.value = value }
+    if (mask & XP_ORB_SET_COUNT) != 0u32 { cur.count = count }
+    if (mask & XP_ORB_SET_AGE) != 0u32 { cur.age = age }
+    st.xp.orbs.insert(entity.bits, cur)
+    true
+}
+
+/// Reads simulated mod-scoped per-entity data for `(entity, mod_id)` from a locked `SimState`.
+pub fn sim_entity_data_get_locked(st: SimState, entity: ai.EntityId, mod_id: str, mut out: [u8]) -> i64 {
+    if ai.EntityId.is_null(entity) || mod_id.len() == 0u64 {
+        return -2i64
+    }
+    let i: u64 = 0u64
+    while i < st.xp.entity_data.len() {
+        if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == mod_id {
+            let total: u64 = st.xp.entity_data[i].data.len()
+            let n: u64 = if out.len() < total { out.len() } else { total }
+            let k: u64 = 0u64
+            while k < n {
+                out[k] = st.xp.entity_data[i].data[k]
+                k += 1u64
+            }
+            return total.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Writes (or deletes when empty) simulated mod-scoped per-entity data for `(entity, mod_id)` on a locked `SimState`.
+pub fn sim_entity_data_set_locked(mut st: SimState, entity: ai.EntityId, mod_id: str, data: [u8]) -> bool {
+    if ai.EntityId.is_null(entity) || mod_id.len() == 0u64 || data.len() > ENTITY_DATA_MAX_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.xp.entity_data.len() {
+        if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == mod_id {
+            if data.len() == 0u64 {
+                let last: u64 = st.xp.entity_data.len() - 1u64
+                let popped: Option<SimEntityDataEntry> = try { .Some(st.xp.entity_data.pop()?) } catch { std.NotFound { .. } => .None }
+                if popped is .Some(tail) && i < last {
+                    st.xp.entity_data[i] = move tail
+                }
+            } else {
+                st.xp.entity_data[i].data = copy_slice_to_vec(data)
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if data.len() > 0u64 {
+        st.xp.entity_data.push(SimEntityDataEntry {
+            entity_bits: entity.bits,
+            mod_id: mod_id.clone(),
+            data: copy_slice_to_vec(data),
+        })
+    }
+    true
+}
+
+/// Applies simulated `WorldWrite.player_take_entity` on a locked `SimState`.
+pub fn sim_player_take_entity_locked(mut st: SimState, player_id: u32, entity: ai.EntityId, amount: i32) -> bool {
+    if ai.EntityId.is_null(entity) || amount <= 0i32 || find_player_idx(st, player_id).is_none() {
+        return false
+    }
+    st.xp.take_events.push(SimTakeEvent { player_id, entity, amount })
+    true
+}
+
+/// Applies simulated `WorldWrite.player_set_xp_delay` on a locked `SimState`.
+pub fn sim_player_set_xp_delay_locked(mut st: SimState, player_id: u32, ticks: i32) -> bool {
+    if ticks < 0i32 || find_player_idx(st, player_id).is_none() {
+        return false
+    }
+    st.xp.xp_delays.insert(player_id, ticks)
+    true
+}
+
+/// Applies simulated `WorldWrite.player_absorb_xp_batch` on a locked `SimState` (repairs any
+/// damaged `minecraft:mending` slot in `0..=40` at 2 durability/XP, then adds leftover + `direct_xp`
+/// saturating at `i32.MAX`).
+pub fn sim_player_absorb_xp_batch_locked(
+    mut st: SimState,
+    player_id: u32,
+    buckets: [XpAbsorbBucket],
+    direct_xp: u64,
+) -> bool {
+    if buckets.len() > XP_ABSORB_MAX_BUCKETS {
+        return false
+    }
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        if buckets[bi].value <= 0i32 || buckets[bi].count == 0u64 {
+            return false
+        }
+        bi += 1u64
+    }
+    let .Some(pi) = find_player_idx(st, player_id) else {
+        return false
+    }
+    if sim_player_vitals_locked(st, player_id) is .Some(v) {
+        if v.health <= 0.0f32 || (v.flags & PLAYER_FLAG_DEAD) != 0u32 || v.game_mode == GAME_MODE_SPECTATOR {
+            return true
+        }
+    }
+    let mending_hash: u64 = std.hash.xxh64("minecraft:mending", 0u64)
+    let to_give: u64 = direct_xp
+    let mending_done: bool = false
+    bi = 0u64
+    while bi < buckets.len() {
+        let val: u64 = buckets[bi].value.to_u64()
+        let rem_cnt: u64 = buckets[bi].count
+        if mending_done {
+            to_give = sxp_sat_add_u64(to_give, sxp_sat_mul_u64(val, rem_cnt))
+            bi += 1u64
+            continue
+        }
+        while rem_cnt > 0u64 {
+            let rem: u64 = val
+            let found_any: bool = false
+            let sl: u64 = 0u64
+            while sl <= 40u64 && rem > 0u64 {
+                let key: u64 = (player_id.to_u64() << 16u64) | sl
+                let dmg_opt: Option<u32> = match st.player_item_details.get_view(key) {
+                    .Some(dv) => {
+                        let has_m: bool = false
+                        let ei: u64 = 0u64
+                        while ei < dv.enchantments.len() {
+                            if dv.enchantments[ei].hash == mending_hash {
+                                has_m = true
+                                break
+                            }
+                            ei += 1u64
+                        }
+                        if has_m && dv.details.damage > 0u32 { .Some(dv.details.damage) } else { .None }
+                    },
+                    .None => .None,
+                }
+                if dmg_opt is .Some(dmg) {
+                    found_any = true
+                    let cap_rep: u64 = sxp_sat_mul_u64(rem, 2u64)
+                    let rep: u64 = if cap_rep < dmg.to_u64() { cap_rep } else { dmg.to_u64() }
+                    let used: u64 = rep / 2u64
+                    if st.player_item_details.remove(key) is .Some(old) {
+                        let upd: SimItemDetails = move old
+                        upd.details.damage = dmg - rep.to_u32()
+                        st.player_item_details.insert(key, move upd)
+                    }
+                    rem = if used >= rem { 0u64 } else { rem - used }
+                }
+                sl += 1u64
+            }
+            if !found_any {
+                to_give = sxp_sat_add_u64(to_give, sxp_sat_mul_u64(val, rem_cnt))
+                mending_done = true
+                break
+            }
+            to_give = sxp_sat_add_u64(to_give, rem)
+            rem_cnt -= 1u64
+        }
+        bi += 1u64
+    }
+    let cur_tot: u64 = if st.players[pi].xp_total > 0i32 { st.players[pi].xp_total.to_u64() } else { 0u64 }
+    let max_i32: u64 = 2147483647u64
+    let next_u: u64 = sxp_sat_add_u64(cur_tot, to_give)
+    let next_tot: i32 = if next_u > max_i32 { 2147483647i32 } else { next_u.to_i32() }
+    st.players[pi].xp_total = next_tot
+    true
+}
+
+/// Applies simulated `WorldWrite.player_add_xp_levels` on a locked `SimState` (matches vanilla
+/// `Player.giveExperienceLevels`: preserves `xp_progress`, resets progress and total when clamped below `0`).
+pub fn sim_player_add_xp_levels_locked(mut st: SimState, player_id: u32, delta_levels: i32) -> i32 {
+    let .Some(pi) = find_player_idx(st, player_id) else {
+        return -1i32
+    }
+    let next: i64 = st.players[pi].xp_level.to_i64() + delta_levels.to_i64()
+    if next < 0i64 {
+        st.players[pi].xp_level = 0i32
+        st.players[pi].xp_progress = 0.0f32
+        st.players[pi].xp_total = 0i32
+        return 0i32
+    }
+    let lvl: i32 = if next > 2147483647i64 { 2147483647i32 } else { next.to_i32() }
+    st.players[pi].xp_level = lvl
+    lvl
+}
+
+/// Applies simulated `WorldWrite.spawn_xp_orb` on a locked `SimState`.
+pub fn sim_spawn_xp_orb_locked(mut st: SimState, dim: i32, pos: Vec3d, amount: i32) -> bool {
+    if amount <= 0i32
+        || !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || !std.f64.is_finite(pos.z)
+    {
+        return false
+    }
+    st.xp.spawned_orbs.push(SimSpawnedXpOrb { dim, pos, amount })
+    true
+}
+
+/// Sets or clears the active simulated `HOOK_XP_ORB` event on `s`.
+pub fn sim_set_xp_orb_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<XpOrbEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.xp.current_event = ev
+    })
+}
+
+/// Sets or clears simulated `XpOrbInfo` for `entity` on `s`.
+pub fn sim_set_xp_orb_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, info: Option<XpOrbInfo>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match info {
+            .Some(v) => { st.xp.orbs.insert(entity.bits, v) },
+            .None => { let _ = st.xp.orbs.remove(entity.bits) },
+        }
+    })
+}
+
+/// Sets the active mod ID used to scope `entity_data_get`/`entity_data_set` in `SimHost`.
+pub fn sim_set_entity_data_mod_id(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_id: str) {
+    let m: str = mod_id.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.xp.active_mod_id = move m
+    })
+}
+
+/// Sets or deletes simulated per-entity persistent data for `(entity, mod_id)` on `s`.
+pub fn sim_set_entity_data(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    mod_id: str,
+    data: [u8],
+) -> bool {
+    let m: str = mod_id.clone()
+    let d: Vec<u8> = copy_slice_to_vec(data)
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        sim_entity_data_set_locked(mut st, entity, m, d.view_of())
+    })
+}
+
+/// Returns simulated per-entity persistent data for `(entity, mod_id)` on `s`, or `.None` when absent.
+pub fn sim_get_entity_data(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    mod_id: str,
+) -> Option<Vec<u8>> {
+    let m: str = mod_id.clone()
+    std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let i: u64 = 0u64
+        while i < st.xp.entity_data.len() {
+            if st.xp.entity_data[i].entity_bits == entity.bits && st.xp.entity_data[i].mod_id == m {
+                return .Some(st.xp.entity_data[i].data.clone())
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Returns a copy of all `WorldWrite.spawn_xp_orb` calls recorded on `s`.
+pub fn sim_spawned_xp_orbs(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimSpawnedXpOrb> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimSpawnedXpOrb>>(s, |mut st: SimState| -> Vec<SimSpawnedXpOrb> {
+        st.xp.spawned_orbs.clone()
+    })
+}
+
+/// Returns a copy of all `WorldWrite.player_take_entity` calls recorded on `s`.
+pub fn sim_take_events(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimTakeEvent> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimTakeEvent>>(s, |mut st: SimState| -> Vec<SimTakeEvent> {
+        st.xp.take_events.clone()
+    })
+}
+
+/// Returns the simulated `takeXpDelay` for `player_id` on `s` (`0` when unset).
+pub fn sim_player_xp_delay(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32) -> i32 {
+    std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+        st.xp.xp_delays.lookup(player_id) ?? 0i32
+    })
+}

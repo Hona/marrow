@@ -1,0 +1,133 @@
+namespace marrow
+
+test "xp_orb_event_codec_roundtrip_and_bounds" {
+    let ev: XpOrbEvent = XpOrbEvent {
+        kind: XP_ORB_EV_MERGE,
+        removal_reason: ENTITY_REMOVAL_UNKNOWN,
+        flags: XP_ORB_FLAG_VANILLA_CAN_MERGE | XP_ORB_FLAG_HAS_ENTITY_DATA | 0xF0u32,
+        dim: -1i32,
+        orb_id: ai.EntityId { bits: 0x0000_0001_0000_0011u64 },
+        other_orb_id: ai.EntityId { bits: 0x0000_0001_0000_0022u64 },
+        player_id: 99u32,
+        pos: Vec3d { x: 12.5f64, y: -64.25f64, z: 300.0f64 },
+        orb_value: 180600i32,
+        orb_count: 4i32,
+        orb_age: 120i32,
+        orb_health: 5i32,
+        other_value: 73i32,
+        other_count: 2i32,
+        other_age: 40i32,
+        player_xp_delay: 2i32,
+    }
+    let buf: [u8; 88] = [0u8; 88]
+    assert encode_xp_orb_event(ev, mut buf)
+    let short: [u8; 87] = [0u8; 87]
+    assert !encode_xp_orb_event(ev, mut short)
+    assert decode_xp_orb_event(short) is .None
+
+    let .Some(dec) = decode_xp_orb_event(buf) else {
+        assert false
+        return
+    }
+    assert dec.kind == XP_ORB_EV_MERGE
+    assert dec.removal_reason == ENTITY_REMOVAL_UNKNOWN
+    assert dec.flags == (XP_ORB_FLAG_VANILLA_CAN_MERGE | XP_ORB_FLAG_HAS_ENTITY_DATA)
+    assert dec.dim == -1i32
+    assert dec.orb_id.bits == ev.orb_id.bits
+    assert dec.other_orb_id.bits == ev.other_orb_id.bits
+    assert dec.player_id == 99u32
+    assert dec.pos.x == 12.5f64 && dec.pos.y == -64.25f64 && dec.pos.z == 300.0f64
+    assert dec.orb_value == 180600i32 && dec.orb_count == 4i32 && dec.orb_age == 120i32 && dec.orb_health == 5i32
+    assert dec.other_value == 73i32 && dec.other_count == 2i32 && dec.other_age == 40i32
+    assert dec.player_xp_delay == 2i32
+
+    // Invalid kinds 0 and 6 are rejected.
+    buf[0u64] = 0u8
+    assert decode_xp_orb_event(buf) is .None
+    buf[0u64] = 6u8
+    assert decode_xp_orb_event(buf) is .None
+
+    // xp_orb_set_args_valid bounds.
+    assert !xp_orb_set_args_valid(10i32, 1i32, 0i32, 0u32)
+    assert !xp_orb_set_args_valid(10i32, 1i32, 0i32, 8u32)
+    assert !xp_orb_set_args_valid(-1i32, 1i32, 0i32, XP_ORB_SET_VALUE)
+    assert !xp_orb_set_args_valid(0i32, 0i32, 0i32, XP_ORB_SET_COUNT)
+    assert !xp_orb_set_args_valid(0i32, 1i32, -1i32, XP_ORB_SET_AGE)
+    assert !xp_orb_set_args_valid(0i32, 1i32, 32768i32, XP_ORB_SET_AGE)
+    assert xp_orb_set_args_valid(180600i32, 1i32, 32767i32, XP_ORB_SET_MASK)
+    assert xp_orb_set_args_valid(0i32, -9i32, -9i32, XP_ORB_SET_VALUE)
+}
+
+test "sim_host_xp_orb_mending_levels_spawn_and_entity_data" {
+    let s = sim_new()
+    let orb: ai.EntityId = ai.EntityId { bits: 0x0000_0001_0000_0055u64 }
+    let pid: u32 = 1u32
+    let _ = sim_add_player(s, pid, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.players[0u64].xp_level = 5i32
+        st.players[0u64].xp_progress = 0.5f32
+        st.players[0u64].xp_total = 60i32
+    })
+    let mending: [ItemEnchantment; 1] = [ItemEnchantment { hash: std.hash.xxh64("minecraft:mending", 0u64), level: 1u32 }]
+    let pick: SimItemDetails = sim_item_details_new(1u32, 10u32, 100u32, 0u64, 0u32, "Pick", "", mending, [], "", "", [])
+    sim_set_player_item_details(s, pid, 0u16, move pick)
+    sim_set_xp_orb_info(s, orb, .Some(XpOrbInfo { value: 10i32, count: 1i32, age: 50i32, health: 5i32 }))
+    sim_set_entity_data_mod_id(s, "clumps")
+
+    provide { SimHost(s) } {
+        assert WorldRead.xp_orb_event() is .None
+        assert WorldRead.xp_orb_get(orb) == .Some(XpOrbInfo { value: 10i32, count: 1i32, age: 50i32, health: 5i32 })
+        assert WorldWrite.xp_orb_set(orb, 180600i32, 0i32, 0i32, XP_ORB_SET_VALUE | XP_ORB_SET_AGE)
+        assert WorldRead.xp_orb_get(orb) == .Some(XpOrbInfo { value: 180600i32, count: 1i32, age: 0i32, health: 5i32 })
+
+        // Mod-scoped entity data: write, prefix read, isolation, delete.
+        let payload: [u8; 6] = [0x43u8, 0x4Cu8, 0x4Du8, 0x50u8, 1u8, 2u8]
+        assert WorldWrite.entity_data_set(orb, payload)
+        let small: [u8; 4] = [0u8; 4]
+        assert WorldRead.entity_data_get(orb, mut small) == 6i64
+        assert small[0u64] == 0x43u8 && small[3u64] == 0x50u8
+
+        // Overflow-safe O(1) fast-forward batch absorption.
+        let buckets: [XpAbsorbBucket; 2] = [
+            XpAbsorbBucket { value: 1000000i32, count: 1000000000u64 },
+            XpAbsorbBucket { value: 5i32, count: 2u64 },
+        ]
+        assert WorldWrite.player_set_xp_delay(pid, 0i32)
+        assert !WorldWrite.player_set_xp_delay(pid, -1i32)
+        assert WorldWrite.player_take_entity(pid, orb, 1i32)
+        assert WorldWrite.player_absorb_xp_batch(pid, buckets, 100u64)
+        match WorldRead.player_item_details(pid, 0u16) {
+            .Some(det_after) => { assert det_after.damage == 0u32 },
+            .None => { assert false },
+        }
+        let (_lv, _pr, tot_after): (i32, f32, i32) = WorldRead.player_xp(pid)
+        assert tot_after == 2147483647i32
+
+        // Levels preserve progress and clamp below 0 and above i32.MAX.
+        assert WorldWrite.player_add_xp_levels(pid, -2i32) == 3i32
+        assert WorldWrite.player_add_xp_levels(pid, 2147483647i32) == 2147483647i32
+        assert WorldWrite.player_add_xp_levels(pid, -2147483648i32) == 0i32
+
+        // spawn_xp_orb validation.
+        assert WorldWrite.spawn_xp_orb(0i32, Vec3d { x: 1.0f64, y: 65.0f64, z: 2.0f64 }, 15i32)
+        assert !WorldWrite.spawn_xp_orb(0i32, Vec3d { x: 1.0f64, y: 65.0f64, z: 2.0f64 }, 0i32)
+    }
+
+    // Other mod cannot read clumps' entity data.
+    sim_set_entity_data_mod_id(s, "other_mod")
+    provide { SimHost(s) } {
+        let out: [u8; 8] = [0u8; 8]
+        assert WorldRead.entity_data_get(orb, mut out) == -1i64
+    }
+    sim_set_entity_data_mod_id(s, "clumps")
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        assert WorldWrite.entity_data_set(orb, empty)
+        let out: [u8; 8] = [0u8; 8]
+        assert WorldRead.entity_data_get(orb, mut out) == -1i64
+    }
+    assert sim_take_events(s).len() == 1u64
+    assert sim_spawned_xp_orbs(s).len() == 1u64
+    assert sim_player_xp_delay(s, pid) == 0i32
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

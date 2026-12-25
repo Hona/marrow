@@ -538,9 +538,24 @@ public final class ClassFileHooker {
     }
 
     /**
+     * Specification of one public forwarding method invoking an existing non-static (including
+     * {@code private}) method on the target class with {@code invokespecial}.
+     *
+     * @param targetName existing non-static method name on the target class
+     * @param methodDesc JVM method descriptor (for example {@code "(I)V"})
+     * @param bridgeName public forwarding method name to emit
+     */
+    public record MethodInvoker(String targetName, String methodDesc, String bridgeName) {
+        public MethodInvoker {
+            Objects.requireNonNull(targetName, "targetName");
+            Objects.requireNonNull(methodDesc, "methodDesc");
+            Objects.requireNonNull(bridgeName, "bridgeName");
+        }
+    }
+
+    /**
      * Adds {@code interfaceInternalName} and direct {@code getfield}/{@code putfield} accessor
-     * methods to {@code classBytes} at class-load time with zero reflection. Fails loudly when a
-     * requested non-static field is missing or has a different descriptor.
+     * methods to {@code classBytes} at class-load time with zero reflection.
      */
     public static byte[] implementFieldAccessors(
         byte[] classBytes,
@@ -548,9 +563,26 @@ public final class ClassFileHooker {
         List<FieldAccessor> accessors,
         ClassHierarchyResolver resolver
     ) {
+        return implementFieldAccessors(classBytes, interfaceInternalName, accessors, List.of(), resolver);
+    }
+
+    /**
+     * Adds {@code interfaceInternalName}, direct {@code getfield}/{@code putfield} accessors, and
+     * direct {@code invokespecial} forwarding methods for non-static (including {@code private})
+     * target methods at class-load time with zero reflection. Fails loudly when a requested field
+     * or method is missing or has a different descriptor.
+     */
+    public static byte[] implementFieldAccessors(
+        byte[] classBytes,
+        String interfaceInternalName,
+        List<FieldAccessor> accessors,
+        List<MethodInvoker> invokers,
+        ClassHierarchyResolver resolver
+    ) {
         Objects.requireNonNull(classBytes, "classBytes");
         Objects.requireNonNull(interfaceInternalName, "interfaceInternalName");
         Objects.requireNonNull(accessors, "accessors");
+        Objects.requireNonNull(invokers, "invokers");
         ClassHierarchyResolver effResolver = resolver != null ? resolver : resolverFor(null);
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(effResolver));
         ClassModel model = cf.parse(classBytes);
@@ -571,6 +603,23 @@ public final class ClassFileHooker {
             if (!found) {
                 throw new IllegalArgumentException(
                     "Required instance field not found: " + ownerInternal + "." + acc.fieldName() + ":" + acc.fieldDesc()
+                );
+            }
+        }
+
+        for (MethodInvoker inv : invokers) {
+            boolean found = false;
+            for (MethodModel mm : model.methods()) {
+                if (mm.methodName().stringValue().equals(inv.targetName())
+                    && mm.methodType().stringValue().equals(inv.methodDesc())
+                    && !mm.flags().has(AccessFlag.STATIC)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                throw new IllegalArgumentException(
+                    "Required instance method not found: " + ownerInternal + "." + inv.targetName() + inv.methodDesc()
                 );
             }
         }
@@ -598,6 +647,11 @@ public final class ClassFileHooker {
                 anyMethod[0] = true;
             }
             if (acc.setterName() != null && !existingMethods.contains(acc.setterName() + "(" + acc.fieldDesc() + ")V")) {
+                anyMethod[0] = true;
+            }
+        }
+        for (MethodInvoker inv : invokers) {
+            if (!existingMethods.contains(inv.bridgeName() + inv.methodDesc())) {
                 anyMethod[0] = true;
             }
         }
@@ -642,6 +696,22 @@ public final class ClassFileHooker {
                                 code.return_();
                             });
                         }
+                    }
+                }
+                for (MethodInvoker inv : invokers) {
+                    if (existingMethods.add(inv.bridgeName() + inv.methodDesc())) {
+                        MethodTypeDesc mtd = MethodTypeDesc.ofDescriptor(inv.methodDesc());
+                        cb.withMethodBody(inv.bridgeName(), mtd, ClassFile.ACC_PUBLIC, code -> {
+                            code.aload(0);
+                            int slot = 1;
+                            for (int pi = 0; pi < mtd.parameterCount(); pi++) {
+                                TypeKind ptk = TypeKind.from(mtd.parameterType(pi));
+                                code.loadLocal(ptk, slot);
+                                slot += ptk.slotSize();
+                            }
+                            code.invokespecial(ownerDesc, inv.targetName(), mtd);
+                            code.return_(TypeKind.from(mtd.returnType()));
+                        });
                     }
                 }
             }

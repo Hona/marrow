@@ -55,21 +55,63 @@ pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64
 /// to target a single child slot offset (`0..255`) inside a per-slot fused module.
 pub const BMOD_DISPATCH_SLOT_TAG: u64 = 1u64 << 63u64
 
+/// Tag bit (`1 << 62`) set alongside `BMOD_DISPATCH_SLOT_TAG` when bits `0..5` carry a
+/// single hook bit index (`48..62`) instead of an inline 48-bit hook bitmask.
+///
+/// Hook bits `0..47` continue to use the inline bitmask encoding so all previously compiled
+/// ABI v4 `.clot` modules remain bit-identical and compatible.
+pub const BMOD_DISPATCH_INDEX_TAG: u64 = 1u64 << 62u64
+
 /// Bit shift (`48`) placing the 8-bit child slot offset (`0..255`) inside a tagged `a1` word.
 pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64
+
+/// Low 48-bit hook mask (`0..47`) carried inline inside a tagged `BMOD_OP_DISPATCH` `a1` word.
+pub const BMOD_DISPATCH_LOW_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
 
 /// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
 pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
 
-/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..47`).
+/// Bitmask covering all active lifecycle hooks defined by `wire.HOOK_ACTIVE_COUNT` (`0..48`).
 pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
 
 /// Packs a tagged `BMOD_OP_DISPATCH` `a1` argument restricting execution to `slot_offset`
 /// (`0..255`) for `hook_bit` masked to `VALID_HOOKS_MASK`.
+///
+/// Bits `0..47` stay inline as a bitmask; a single hook bit in `48..62` sets
+/// `BMOD_DISPATCH_INDEX_TAG` and stores its 6-bit index in bits `0..5` so it never collides
+/// with the 8-bit child slot offset in bits `48..55`.
 pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
-    BMOD_DISPATCH_SLOT_TAG
+    let base: u64 = BMOD_DISPATCH_SLOT_TAG
         | ((slot_offset.to_u64() & 0xFFu64) << BMOD_DISPATCH_SLOT_SHIFT)
-        | (hook_bit & VALID_HOOKS_MASK)
+    let masked: u64 = hook_bit & VALID_HOOKS_MASK
+    if (masked & (~BMOD_DISPATCH_LOW_MASK)) == 0u64 {
+        return base | masked
+    }
+    if (masked & (masked - 1u64)) == 0u64 {
+        let idx: u64 = 48u64
+        while idx < 63u64 {
+            if masked == (1u64 << idx) {
+                return base | BMOD_DISPATCH_INDEX_TAG | idx
+            }
+            idx += 1u64
+        }
+    }
+    base | (masked & BMOD_DISPATCH_LOW_MASK)
+}
+
+/// Decodes the hook bitmask from a raw or per-slot-tagged `BMOD_OP_DISPATCH` `a1` argument,
+/// masked to `VALID_HOOKS_MASK`.
+pub fn decode_per_slot_dispatch_hook(hook_arg: u64) -> u64 {
+    let raw: u64 = if (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64 {
+        if (hook_arg & BMOD_DISPATCH_INDEX_TAG) != 0u64 {
+            1u64 << (hook_arg & 0x3Fu64)
+        } else {
+            hook_arg & BMOD_DISPATCH_LOW_MASK
+        }
+    } else {
+        hook_arg
+    }
+    raw & VALID_HOOKS_MASK
 }
 
 /// Packs a tagged `BMOD_OP_EXT_HOOK` `a1` argument restricting execution to `slot_offset`

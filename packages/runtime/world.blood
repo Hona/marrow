@@ -3603,7 +3603,7 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
             if delta_points == 0i32 {
                 return p.xp_total
             }
-            if rt_bridge_has_cmd_ring(b_sl27[0u64]) {
+            if rt_bridge_has_server_cmd_ring(b_sl27[0u64]) || rt_bridge_has_cmd_ring(b_sl27[0u64]) {
                 let target_pid: u32 = if player_id != 0u32 { player_id } else { (eid & 0xFFFF_FFFFu64).to_u32() }
                 let payload: [u8; 12] = [0u8; 12]
                 wire.put_u32_le(mut payload, 0u64, target_pid)
@@ -5215,6 +5215,25 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
         rtw_item_text_for(item_hash, meta_id, kind, index, mut out)
     }
+    fn xp_orb_event() -> Option<marrow.XpOrbEvent> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_xp_orb_event(b_sl[0u64])
+    }
+    fn xp_orb_get(entity: ai.EntityId) -> Option<marrow.XpOrbInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_xp_orb_get(b_sl[0u64], entity)
+    }
+    fn entity_data_get(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let mid: str = rtx_resolve_direct_mod_id(b_sl[0u64])
+        rtw_entity_data_get(b_sl[0u64], mid, entity, mut out)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
@@ -6365,6 +6384,49 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     }
     fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 {
         rtw_player_slot_container_extract(h, player_id, slot, item_hash, meta_id, max_count)
+    }
+    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_xp_orb_set(mut b_sl[0u64], entity, value, count, age, mask)
+    }
+    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_take_entity(mut b_sl[0u64], player_id, entity, amount)
+    }
+    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_set_xp_delay(mut b_sl[0u64], player_id, ticks)
+    }
+    fn player_absorb_xp_batch(player_id: u32, buckets: [marrow.XpAbsorbBucket], direct_xp: u64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_absorb_xp_batch(mut b_sl[0u64], player_id, buckets, direct_xp)
+    }
+    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let mid: str = rtx_resolve_direct_mod_id(b_sl[0u64])
+        rtw_entity_data_set(mut b_sl[0u64], mid, entity, data)
+    }
+    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_add_xp_levels(mut b_sl[0u64], player_id, delta_levels)
+    }
+    fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_spawn_xp_orb(mut b_sl[0u64], dim, pos, amount)
     }
 }
 

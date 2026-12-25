@@ -78,6 +78,7 @@ pub fn hook_name(hook_bit: u64) -> str {
     if hook_bit == wire.HOOK_CLIENT_COMMAND { return "ClientCommand" }
     if hook_bit == wire.HOOK_SCREEN_MOUSE { return "ScreenMouse" }
     if hook_bit == wire.HOOK_HUD_PHASE { return "HudPhase" }
+    if hook_bit == wire.HOOK_XP_ORB { return "XpOrb" }
     "Unknown"
 }
 

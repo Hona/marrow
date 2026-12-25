@@ -410,6 +410,10 @@ public final class HostCoreRuntime {
         /** Invoked on the calling render thread outside {@code eventContextLock}. */
         void accept(byte[] buf, int cmdBytes, int cmdCount, int droppedCount);
     }
+    /** Config key publishing the reusable 256-byte {@code MSE1} server-event mailbox region. */
+    public static final String CFG_SERVER_EVENT_REGION = "marrow.server_event_region";
+    /** Exact byte size of the reusable {@code MSE1} server-event mailbox region ({@code 256}). */
+    public static final int SERVER_EVENT_MAILBOX_BYTES = ServerEventCodec.MSE1_MAILBOX_BYTES;
 
     /** Native config key carrying {@code "<addr>:<len>"} of the retained static {@code MRG1} v1 registry ID region. */
     public static final String CFG_REGISTRY_IDS_STATIC_REGION = "marrow.registry_ids_static_region";
@@ -628,7 +632,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0x91BB175C2DA2780DL;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0xFCFF118FD76C8DA1L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -1013,6 +1017,8 @@ public final class HostCoreRuntime {
     private byte[] hudPhaseStreamScratch;
     private int hudBarsSeq;
     private int hudStateResetSeq;
+    private final RetainedRegion serverEventRegion = new RetainedRegion(CFG_SERVER_EVENT_REGION, "SERVER_EVENT");
+    private final ThreadLocal<int[]> serverEventGuard = ThreadLocal.withInitial(() -> new int[1]);
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
@@ -5476,6 +5482,7 @@ public final class HostCoreRuntime {
         screenMouseRegion.clearOnShutdown();
         hudStateRegion.clearOnShutdown();
         hudPhaseRegion.clearOnShutdown();
+        serverEventRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
         hostLocaleRegion.clearOnShutdown();
@@ -6213,6 +6220,79 @@ public final class HostCoreRuntime {
 
     OffHeapRegion hudPhaseRegionForTest() {
         return hudPhaseRegion.current();
+    }
+
+    /**
+     * Dispatches a serialized server-domain hook carrying a typed payload in the reusable
+     * 256-byte {@code MSE1} off-heap mailbox ({@value #CFG_SERVER_EVENT_REGION}). Returns
+     * {@code 0} when unsubscribed, uninitialized, out of bounds, or on same-thread re-entry.
+     * Callers drain {@code server_cmd} after this method returns so cascading hooks (such as
+     * {@code onTrackingEnd} during {@code discard()}) run cleanly without re-entering the mailbox.
+     */
+    public int dispatchServerEvent(long hookBit, int kind, byte[] payload, int len, int dim) {
+        if (shutdownDone || !initialized || kind <= 0 || payload == null
+            || len < 0 || len > payload.length || len > ServerEventCodec.MSE1_MAX_PAYLOAD_BYTES
+            || (activeHooksMask & hookBit) == 0L) {
+            return 0;
+        }
+        int[] depth = serverEventGuard.get();
+        if (depth[0] > 0) {
+            return 0;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                OffHeapRegion frame = this.hostFrame;
+                if (shutdownDone || !initialized || frame == null || (activeHooksMask & hookBit) == 0L) {
+                    return 0;
+                }
+                OffHeapRegion mailbox = ensureServerEventRegion();
+                if (mailbox == null) {
+                    return 0;
+                }
+                int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                try {
+                    mailbox.putInt(4L, kind);
+                    mailbox.putInt(8L, len);
+                    mailbox.putInt(12L, 0);
+                    if (len > 0) {
+                        mailbox.putBytes(ServerEventCodec.MSE1_HEADER_BYTES, payload, 0, len);
+                    }
+                    backend.releaseFence();
+                    mailbox.putInt(0L, ServerEventCodec.MSE1_MAGIC);
+                    backend.releaseFence();
+                    frame.putInt(HostAbi.HF_DIMENSION_ID, dim);
+                    int out = dispatchIfActive(hookBit);
+                    return Math.max(0, out);
+                } finally {
+                    frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                    mailbox.putInt(0L, 0);
+                    mailbox.fillZero(4L, ServerEventCodec.MSE1_HEADER_BYTES - 4 + len);
+                    backend.releaseFence();
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private OffHeapRegion ensureServerEventRegion() {
+        OffHeapRegion existing = serverEventRegion.current();
+        if (existing != null) {
+            return existing;
+        }
+        if (!serverEventRegion.publish(
+            new byte[SERVER_EVENT_MAILBOX_BYTES],
+            SERVER_EVENT_MAILBOX_BYTES,
+            SERVER_EVENT_MAILBOX_BYTES
+        )) {
+            return null;
+        }
+        return serverEventRegion.current();
+    }
+
+    OffHeapRegion serverEventRegionForTest() {
+        return serverEventRegion.current();
     }
 
     /**

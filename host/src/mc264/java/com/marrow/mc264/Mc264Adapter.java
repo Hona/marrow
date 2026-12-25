@@ -428,6 +428,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     /** Does {@code WorldWrite.act}; server thread only. */
     private final WorldActs acts;
     private final Mc264PlayerOps playerOps;
+    private final Mc264XpOrbBridge xpOrbBridge;
     /** Server-safe {@code marrow:bulk} ({@code MBL1}) bridge with isolated server/client schedulers. */
     private final Mc264BulkNet bulkNet;
     /** Server-safe {@code MWQ1} async saved-chunk and ephemeral terrain-preview executor (#363, #364). */
@@ -703,6 +704,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.playerTab = this.runtime.isDedicatedServer() ? null : new Mc264PlayerTab();
         this.acts = new WorldActs(this.runtime);
         this.playerOps = new Mc264PlayerOps(this.runtime);
+        this.xpOrbBridge = new Mc264XpOrbBridge(this.runtime);
         this.bulkNet = new Mc264BulkNet(this.runtime);
         this.worldQuery = new Mc264WorldQuery(this.runtime);
         this.stackSerializer = new Mc264StackSerializer(
@@ -732,6 +734,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
     Mc264PlayerOps playerOps() {
         return this.playerOps;
+    }
+
+    Mc264XpOrbBridge xpOrbBridge() {
+        return this.xpOrbBridge;
     }
 
     public HostCoreRuntime runtime() {
@@ -982,6 +988,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientResourceReloader(null);
         runtime.setHostSyncCallHandler(null);
         playerOps.onDetach();
+        xpOrbBridge.reset();
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
         audio.shutdown();
@@ -1699,7 +1706,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return null;
     }
 
-    private Entity resolveTargetEntity(MinecraftServer srv, long rawIdBits, int lowId) {
+    Entity resolveTargetEntity(MinecraftServer srv, long rawIdBits, int lowId) {
         if (srv == null) {
             return null;
         }
@@ -1715,7 +1722,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             return e;
         }
-        return findEntityByMcId(srv, lowId);
+        Entity found = findEntityByMcId(srv, lowId);
+        return found != null ? found : xpOrbBridge.findActiveOrb(lowId);
     }
 
     private Map<Long, Holder.Reference<DamageType>> ensureDamageTypes(MinecraftServer srv) {
@@ -3034,14 +3042,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
                     if (playerId == 0 || sp.getId() == playerId) {
                         if (mode == HostAbi.PLAYER_XP_MODE_POINTS) {
-                            // Guard vanilla Player.giveExperiencePoints 32-bit totalExperience + delta overflow.
-                            int safeDelta = delta;
-                            if (safeDelta > 0 && sp.totalExperience > 0 && sp.totalExperience > Integer.MAX_VALUE - safeDelta) {
-                                safeDelta = Integer.MAX_VALUE - sp.totalExperience;
-                            }
-                            sp.giveExperiencePoints(safeDelta);
+                            Mc264XpOrbBridge.giveExperiencePointsSafe(sp, delta);
                         } else {
-                            sp.giveExperienceLevels(delta);
+                            Mc264XpOrbBridge.giveExperienceLevelsSafe(sp, delta);
                         }
                         yield true;
                     }

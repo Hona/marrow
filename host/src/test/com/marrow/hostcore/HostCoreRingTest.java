@@ -50,7 +50,7 @@ import java.util.jar.JarFile;
  * JDK 25 forced JNI, and JRE 8 JNI).
  */
 public final class HostCoreRingTest {
-    private static final long EXPECTED_SCHEMA_HASH = 0x91BB175C2DA2780DL;
+    private static final long EXPECTED_SCHEMA_HASH = 0xFCFF118FD76C8DA1L;
     private static final int STRESS_RECORDS = 40_000;
     private static final int STRESS_MAX_PAYLOAD = 512;
     private static final long STRESS_RING_CAP = 4096L;

@@ -109,6 +109,18 @@ pub const SCREEN_MOUSE_MAILBOX_HEADER_BYTES: u64 = 8u64
 /// Exact byte size of the `MSM1` screen-mouse mailbox region (`8 + 40 = 48`).
 pub const SCREEN_MOUSE_MAILBOX_BYTES: u64 = 8u64 + marrow.SCREEN_MOUSE_EVENT_WIRE_BYTES
 
+/// Config key carrying the host-published reusable off-heap server-event mailbox (`MSE1`)
+/// descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
+pub const CFG_SERVER_EVENT_REGION: str = "marrow.server_event_region"
+/// Four-byte little-endian magic `"MSE1"` (`0x3145534D`) for active server-event mailbox payloads.
+pub const MSE1_MAGIC: u32 = 0x3145_534Du32
+/// Header byte size (`magic: u32, kind: u32, len: u32, pad: u32`) of the `MSE1` mailbox region.
+pub const SERVER_EVENT_MAILBOX_HEADER_BYTES: u64 = 16u64
+/// Exact byte size of the reusable `MSE1` server-event mailbox region (`256`).
+pub const SERVER_EVENT_MAILBOX_BYTES: u64 = 256u64
+/// `MSE1` payload kind: `XpOrbEvent` (`88 B`).
+pub const MSE1_KIND_XP_ORB: u32 = 1u32
+
 /// Config key carrying the host-published retained off-heap static built-in registry ID
 /// (`MRG1` v1) region descriptor formatted as `"<unsigned_addr>:<unsigned_len>"` (empty clears).
 pub const CFG_REGISTRY_IDS_STATIC_REGION: str = "marrow.registry_ids_static_region"
@@ -886,6 +898,12 @@ pub struct HostBridge {
     pub screen_mouse_mailbox_addr: u64
     /// Cached byte length of the dedicated `MSM1` screen-mouse mailbox (`0` when unset).
     pub screen_mouse_mailbox_len: u64
+    /// Active `XpOrbEvent` decoded from `CFG_SERVER_EVENT_REGION` during `HOOK_XP_ORB` (`.None` otherwise).
+    pub current_xp_orb_event: Option<marrow.XpOrbEvent>
+    /// Cached off-heap address of the reusable `MSE1` server-event mailbox (`0` when unset).
+    pub server_event_mailbox_addr: u64
+    /// Cached byte length of the reusable `MSE1` server-event mailbox (`0` when unset).
+    pub server_event_mailbox_len: u64
     /// `true` when a mod called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
     pub menu_continue_requested: bool
     /// 256-bit mask of mod slots that called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
@@ -1605,6 +1623,9 @@ pub fn HostBridge.new() -> HostBridge {
         current_screen_mouse_event: .None,
         screen_mouse_mailbox_addr: 0u64,
         screen_mouse_mailbox_len: 0u64,
+        current_xp_orb_event: .None,
+        server_event_mailbox_addr: 0u64,
+        server_event_mailbox_len: 0u64,
         menu_continue_requested: false,
         menu_continue_slots: [0u64; 4],
         hud_phase: hud_phase_state_new(),

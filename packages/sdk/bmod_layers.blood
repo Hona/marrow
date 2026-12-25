@@ -5060,6 +5060,36 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         wire.put_u32_le(mut req, 20u64, max_bytes.to_u32())
         bmod_call_item_text(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_TEXT_FOR, req, max_bytes, mut out)
     }
+    fn xp_orb_event() -> Option<XpOrbEvent> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 0] = []
+        let resp: [u8; 89] = [0u8; 89]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_XP_ORB_EVENT, req, mut resp) else {
+            return .None
+        }
+        if n < 89u64 || resp[0u64] != 1u8 { return .None }
+        decode_xp_orb_event(resp[1u64..89u64])
+    }
+    fn xp_orb_get(entity: ai.EntityId) -> Option<XpOrbInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || ai.EntityId.is_null(entity) { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_XP_ORB_GET, req, mut resp) else {
+            return .None
+        }
+        if n < 17u64 || resp[0u64] != 1u8 { return .None }
+        .Some(XpOrbInfo {
+            value: wire.get_i32_le(resp, 1u64),
+            count: wire.get_i32_le(resp, 5u64),
+            age: wire.get_i32_le(resp, 9u64),
+            health: wire.get_i32_le(resp, 13u64),
+        })
+    }
+    fn entity_data_get(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        if ai.EntityId.is_null(entity) { return -2i64 }
+        bmod_call_read_i64_bytes(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DATA_GET, entity.bits, mut out, -2i64)
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -6370,6 +6400,125 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             return 0u32
         }
         bmod_call_u32_or(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT, req, 0u32)
+    }
+    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || ai.EntityId.is_null(entity)
+            || !xp_orb_set_args_valid(value, count, age, mask)
+        {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_i32_le(mut req, 8u64, value)
+        wire.put_i32_le(mut req, 12u64, count)
+        wire.put_i32_le(mut req, 16u64, age)
+        wire.put_u32_le(mut req, 20u64, mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_XP_ORB_SET, req)
+    }
+    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ai.EntityId.is_null(entity) || amount <= 0i32 {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, amount)
+        wire.put_u64_le(mut req, 8u64, entity.bits)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_TAKE_ENTITY, req)
+    }
+    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || ticks < 0i32 { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SET_XP_DELAY, req)
+    }
+    fn player_absorb_xp_batch(player_id: u32, buckets: [XpAbsorbBucket], direct_xp: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || buckets.len() > XP_ABSORB_MAX_BUCKETS {
+            return false
+        }
+        let total: u64 = 16u64 + buckets.len() * 12u64
+        if buckets.len() <= 32u64 {
+            let sreq: [u8; 400] = [0u8; 400]
+            wire.put_u32_le(mut sreq, 0u64, player_id)
+            wire.put_u32_le(mut sreq, 4u64, buckets.len().to_u32())
+            wire.put_u64_le(mut sreq, 8u64, direct_xp)
+            let i: u64 = 0u64
+            while i < buckets.len() {
+                if buckets[i].value <= 0i32 || buckets[i].count == 0u64 { return false }
+                let at: u64 = 16u64 + i * 12u64
+                wire.put_i32_le(mut sreq, at, buckets[i].value)
+                wire.put_u64_le(mut sreq, at + 4u64, buckets[i].count)
+                i += 1u64
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_ABSORB_XP_BATCH, sreq[0u64..total])
+        }
+        let vreq: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let vm: [u8] = vreq.view_of_mut()
+        wire.put_u32_le(mut vm, 0u64, player_id)
+        wire.put_u32_le(mut vm, 4u64, buckets.len().to_u32())
+        wire.put_u64_le(mut vm, 8u64, direct_xp)
+        let i: u64 = 0u64
+        while i < buckets.len() {
+            if buckets[i].value <= 0i32 || buckets[i].count == 0u64 { return false }
+            let at: u64 = 16u64 + i * 12u64
+            wire.put_i32_le(mut vm, at, buckets[i].value)
+            wire.put_u64_le(mut vm, at + 4u64, buckets[i].count)
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_ABSORB_XP_BATCH, vreq.view_of())
+    }
+    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || ai.EntityId.is_null(entity)
+            || data.len() > ENTITY_DATA_MAX_BYTES
+        {
+            return false
+        }
+        let total: u64 = 12u64 + data.len()
+        if data.len() <= 256u64 {
+            let sreq: [u8; 268] = [0u8; 268]
+            wire.put_u64_le(mut sreq, 0u64, entity.bits)
+            wire.put_u32_le(mut sreq, 8u64, data.len().to_u32())
+            if data.len() > 0u64 {
+                let _: u64 = copy_bytes_into(data, mut sreq[12u64..total])
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_DATA_SET, sreq[0u64..total])
+        }
+        let vreq: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let vm: [u8] = vreq.view_of_mut()
+        wire.put_u64_le(mut vm, 0u64, entity.bits)
+        wire.put_u32_le(mut vm, 8u64, data.len().to_u32())
+        let _: u64 = copy_bytes_into(data, mut vm[12u64..total])
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_DATA_SET, vreq.view_of())
+    }
+    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return -1i32 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_i32_le(mut req, 4u64, delta_levels)
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_ADD_XP_LEVELS, req, mut resp) else {
+            return -1i32
+        }
+        if n < 4u64 { -1i32 } else { wire.get_i32_le(resp, 0u64) }
+    }
+    fn spawn_xp_orb(dim: i32, pos: Vec3d, amount: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || amount <= 0i32
+            || !std.f64.is_finite(pos.x)
+            || !std.f64.is_finite(pos.y)
+            || !std.f64.is_finite(pos.z)
+        {
+            return false
+        }
+        let req: [u8; 32] = [0u8; 32]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, amount)
+        wire.put_u64_le(mut req, 8u64, pos.x.to_bits())
+        wire.put_u64_le(mut req, 16u64, pos.y.to_bits())
+        wire.put_u64_le(mut req, 24u64, pos.z.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_XP_ORB, req)
     }
 }
 

@@ -2163,6 +2163,7 @@ priv fn rt_is_server_hook(hook_bit: u64) -> bool {
         || hook_bit == wire.HOOK_COMMAND_EXEC
         || hook_bit == wire.HOOK_LOOT_MODIFY
         || hook_bit == wire.HOOK_EFFECT_TICK
+        || hook_bit == wire.HOOK_XP_ORB
 }
 
 priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
@@ -2191,6 +2192,7 @@ priv fn rt_is_frame_event_hook(hook_bit: u64) -> bool {
         || hook_bit == wire.HOOK_ITEM_ACTION
         || hook_bit == wire.HOOK_EFFECT_TICK
         || hook_bit == wire.HOOK_COMMAND_EXEC
+        || hook_bit == wire.HOOK_XP_ORB
 }
 
 priv fn rt_i32_pair_to_u64(lo: i32, hi: i32) -> u64 {
@@ -2790,6 +2792,37 @@ priv fn rt_clear_screen_mouse_state() -> bool needs { sys.SysC, RtC } {
         sys.SysC.msys_mem_write(addr, zeros)
     }
     want_cont
+}
+
+priv fn rt_decode_xp_orb_event() -> Option<marrow.XpOrbEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return .None }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].server_event_mailbox_addr
+    let cap: u64 = b_sl[0u64].server_event_mailbox_len
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if addr == 0u64 || cap < SERVER_EVENT_MAILBOX_HEADER_BYTES + marrow.XP_ORB_EVENT_WIRE_BYTES {
+        return .None
+    }
+    let buf: [u8; 104] = [0u8; 104]
+    sys.SysC.msys_mem_copy(addr, mut buf)
+    if wire.get_u32_le(buf, 0u64) != MSE1_MAGIC
+        || wire.get_u32_le(buf, 4u64) != MSE1_KIND_XP_ORB
+        || wire.get_u32_le(buf, 8u64).to_u64() != marrow.XP_ORB_EVENT_WIRE_BYTES
+    {
+        return .None
+    }
+    marrow.decode_xp_orb_event(buf[16u64..104u64])
+}
+
+priv fn rt_set_bridge_xp_orb_event(ev: Option<marrow.XpOrbEvent>) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].current_xp_orb_event = ev
+    rt_box_put<HostBridge>(bh, move b_bx)
 }
 
 priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC } {
@@ -5374,6 +5407,7 @@ priv fn drain_agent_actions(
             && ck != CFG_CLIENT_RECIPES_REGION
             && ck != CFG_CLIENT_COMMAND_REGION
             && ck != CFG_SCREEN_MOUSE_REGION
+            && ck != CFG_SERVER_EVENT_REGION
             && ck != CFG_REGISTRY_IDS_STATIC_REGION
             && ck != CFG_REGISTRY_IDS_DYNAMIC_REGION
             && ck != CFG_HOST_LOCALE_REGION
@@ -6077,6 +6111,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_UI_CLIPBOARD
         || key == CFG_CLIENT_COMMAND_REGION
         || key == CFG_SCREEN_MOUSE_REGION
+        || key == CFG_SERVER_EVENT_REGION
     {
         return false
     }
@@ -9677,6 +9712,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].current_screen_mouse_event = .None
     b_sl62[0u64].screen_mouse_mailbox_addr = 0u64
     b_sl62[0u64].screen_mouse_mailbox_len = 0u64
+    b_sl62[0u64].current_xp_orb_event = .None
+    b_sl62[0u64].server_event_mailbox_addr = 0u64
+    b_sl62[0u64].server_event_mailbox_len = 0u64
     b_sl62[0u64].menu_continue_requested = false
     b_sl62[0u64].menu_continue_slots = [0u64; 4]
     b_sl62[0u64].in_combat_damage = false
@@ -10624,6 +10662,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
         let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
         let is_combat_damage: bool = hook_bit == wire.HOOK_COMBAT_DAMAGE
         let is_cmd_exec: bool = hook_bit == wire.HOOK_COMMAND_EXEC
+        let is_xp_orb: bool = hook_bit == wire.HOOK_XP_ORB
         if has_subscribed_dyn_mods_with(core, hook_bit) {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
@@ -10633,12 +10672,18 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             if is_cmd_exec {
                 rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
             }
+            if is_xp_orb {
+                rt_set_bridge_xp_orb_event(rt_decode_xp_orb_event())
+            }
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             if is_combat_damage {
                 rt_clear_combat_info_state()
             }
             if is_cmd_exec {
                 rt_clear_command_text_state(mut core, frame_addr)
+            }
+            if is_xp_orb {
+                rt_set_bridge_xp_orb_event(.None)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, frame_addr)
@@ -10649,6 +10694,9 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             }
             if is_cmd_exec {
                 rt_clear_command_text_state(mut core, frame_addr)
+            }
+            if is_xp_orb {
+                rt_set_bridge_xp_orb_event(.None)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
@@ -11734,6 +11782,33 @@ priv fn rt_apply_screen_mouse_region(
     true
 }
 
+priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if val.len() == 0u64 || val == "0" {
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].server_event_mailbox_addr = 0u64
+            b_sl[0u64].server_event_mailbox_len = 0u64
+            b_sl[0u64].current_xp_orb_event = .None
+        }
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || (addr & 3u64) != 0u64 || len != SERVER_EVENT_MAILBOX_BYTES || bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].server_event_mailbox_addr = addr
+    b_sl[0u64].server_event_mailbox_len = len
+    true
+}
+
 priv fn rt_apply_client_recipes_region(
     val: str,
 ) -> bool needs { sys.SysC, RtC } {
@@ -12073,6 +12148,8 @@ priv fn apply_config_inner(
         return if rt_apply_hud_region(core, val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_HUD_PHASE_REGION {
         return if rt_apply_hud_region(core, val, true) { 0i32 } else { -2i32 }
+    } else if key == CFG_SERVER_EVENT_REGION {
+        return if rt_apply_server_event_region(val) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_STATIC_REGION {
         return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {
@@ -12640,6 +12717,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_CLIENT_RECIPES_REGION
         && key != CFG_CLIENT_COMMAND_REGION
         && key != CFG_SCREEN_MOUSE_REGION
+        && key != CFG_SERVER_EVENT_REGION
         && key != CFG_REGISTRY_IDS_STATIC_REGION
         && key != CFG_REGISTRY_IDS_DYNAMIC_REGION
         && key != CFG_HOST_LOCALE_REGION

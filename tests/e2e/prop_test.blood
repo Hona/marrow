@@ -11,7 +11,7 @@ namespace e2e_prop
 // Canonical Marrow seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
 priv const PROP_SEED: u64 = 0x6D6172726F77u64
 // Full 48-hook bitmask (bits 0..47, matching manifest.HOOK_COUNT = 48).
-priv const PROP_HOOK_MASK: u64 = 0xFFFF_FFFF_FFFFu64
+priv const PROP_HOOK_MASK: u64 = 0x1_FFFF_FFFF_FFFFu64
 priv const PROP_CASES_WIRE: u64 = 60u64
 priv const PROP_CASES_PACK: u64 = 60u64
 priv const PROP_CASES_MANIFEST: u64 = 50u64
@@ -423,7 +423,7 @@ priv fn find_pos(order: [u32], target: u32) -> u64 {
 }
 
 test "prop_manifest_dag_cycles_and_host_caps" {
-    assert manifest.HOOK_COUNT == 48u32
+    assert manifest.HOOK_COUNT == 49u32
     let r: Rng = rng_new(PROP_SEED, 3u64)
     let c: u64 = 0u64
     while c < PROP_CASES_MANIFEST {

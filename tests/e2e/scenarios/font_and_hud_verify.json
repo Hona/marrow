@@ -75,7 +75,7 @@
     {
       "type": "state_eq",
       "field": "abi_schema_hash",
-      "value": "0x91BB175C2DA2780D"
+      "value": "0xFCFF118FD76C8DA1"
     },
     {
       "phase": "font_logs",
@@ -212,7 +212,7 @@
     {
       "type": "state_eq",
       "field": "abi_schema_hash",
-      "value": "0x91BB175C2DA2780D"
+      "value": "0xFCFF118FD76C8DA1"
     },
     {
       "type": "state_eq",

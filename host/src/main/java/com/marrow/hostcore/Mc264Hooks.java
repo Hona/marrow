@@ -48,6 +48,8 @@ public final class Mc264Hooks {
     public static final String PLAYER_OPS = "com/marrow/mc264/Mc264PlayerOps";
     public static final String IFACE_FOOD_DATA_ACCESS = "com/marrow/bridge/MarrowFoodDataAccess";
     public static final String ITEM_COMPONENTS = "com/marrow/mc264/Mc264ItemComponents";
+    public static final String XP_ORB_BRIDGE = "com/marrow/mc264/Mc264XpOrbBridge";
+    public static final String IFACE_XP_ORB_ACCESS = "com/marrow/bridge/MarrowXpOrbAccess";
 
     public static final String CLS_BOOTSTRAP = "net/minecraft/server/Bootstrap";
     public static final String CLS_REGISTRY_BUILDER = "net/minecraft/core/registries/BuiltinRegistryBuilder";
@@ -138,6 +140,7 @@ public final class Mc264Hooks {
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
+    public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
@@ -479,8 +482,40 @@ public final class Mc264Hooks {
         Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
                 ENTITY_MOVES, "onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
+            Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",
+                XP_ORB_BRIDGE, "onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
-                ENTITY_MOVES, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
+                ENTITY_MOVES, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
+            Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
+                XP_ORB_BRIDGE, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
+        )),
+        Map.entry(CLS_EXPERIENCE_ORB, List.of(
+            Hook.headVeto(
+                "tryMergeToExisting",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;I)Z",
+                XP_ORB_BRIDGE, "onTryMergeToExisting",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/phys/Vec3;I)Z",
+                false, true,
+                Arg.aload(0), Arg.aload(1), Arg.iload(2)),
+            Hook.headVeto(
+                "canMerge",
+                "(Lnet/minecraft/world/entity/ExperienceOrb;)Z",
+                XP_ORB_BRIDGE, "onCanMerge",
+                "(Lnet/minecraft/world/entity/ExperienceOrb;Lnet/minecraft/world/entity/ExperienceOrb;)Z",
+                false, true,
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "merge",
+                "(Lnet/minecraft/world/entity/ExperienceOrb;)V",
+                XP_ORB_BRIDGE, "onMerge",
+                "(Lnet/minecraft/world/entity/ExperienceOrb;Lnet/minecraft/world/entity/ExperienceOrb;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headVeto(
+                "playerTouch",
+                "(Lnet/minecraft/world/entity/player/Player;)V",
+                XP_ORB_BRIDGE, "onPlayerTouch",
+                "(Lnet/minecraft/world/entity/ExperienceOrb;Lnet/minecraft/world/entity/player/Player;)Z",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_ENTITY, List.of(
             // A null answer means "not mine": the game's own code runs as if the hook were not there.
@@ -1541,6 +1576,21 @@ public final class Mc264Hooks {
             return null;
         }
         byte[] patched = ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        if (CLS_EXPERIENCE_ORB.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                IFACE_XP_ORB_ACCESS,
+                List.of(
+                    new ClassFileHooker.FieldAccessor("age", "I", "marrow$getAge", "marrow$setAge"),
+                    new ClassFileHooker.FieldAccessor("count", "I", "marrow$getCount", "marrow$setCount"),
+                    new ClassFileHooker.FieldAccessor("health", "I", "marrow$getHealth", "marrow$setHealth")
+                ),
+                List.of(new ClassFileHooker.MethodInvoker("setValue", "(I)V", "marrow$setValue")),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
         if (!dedicatedServer && CLS_LEVEL_RENDERER.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchLevelRendererMainPass(base, resolver);

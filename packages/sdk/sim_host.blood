@@ -2041,6 +2041,8 @@ pub struct SimState {
     pub faults: SimFaultConfig
     /// Simulated player vitals extensions, game rules, protected boxes, Ender Chests, and write logs.
     pub player_ops: SimPlayerOpsState
+    /// Simulated XP orb events, orb fields, pickup/spawn logs, and mod-scoped entity data.
+    pub xp: SimXpState
 }
 
 /// Simulated UUID, custom name, held or dropped item state, and attack target for one entity in `SimState`.
@@ -2626,6 +2628,7 @@ pub fn SimState.new() -> SimState {
         biome_tints: Map.new<u32, BiomeTint>()
         faults: SimFaultConfig.none()
         player_ops: SimPlayerOpsState.new()
+        xp: SimXpState.new()
     }
 }
 

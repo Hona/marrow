@@ -4288,7 +4288,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0x91BB175C2DA2780DL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0xFCFF118FD76C8DA1L, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -4363,7 +4363,7 @@ public final class Mc264HooksTest {
         // 1. Scan real 26.4.1 HOOK_* dispatch sites (Java + native runtime).
         Set<Integer> dispatchedHooks = new java.util.TreeSet<>();
         java.util.regex.Pattern javaDispatch = java.util.regex.Pattern.compile(
-            "\\b(?:dispatchIfActive|dispatchClientHookWithDimension)\\s*\\(\\s*HostAbi\\.(HOOK_[A-Z0-9_]+)\\s*\\)"
+            "\\b(?:dispatchIfActive|dispatchClientHookWithDimension|dispatchServerEvent)\\s*\\(\\s*HostAbi\\.(HOOK_[A-Z0-9_]+)\\s*[,)]"
         );
         java.util.regex.Pattern mc264EvRef = java.util.regex.Pattern.compile(
             "\\bHostAbi\\.(EV_[A-Z0-9_]+)\\b"
@@ -6200,14 +6200,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 43, "expected 43 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 85,
-            "expected 85 base client target classes when agent=false, got "
+        check(serverTargets.size() == 44, "expected 44 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 86,
+            "expected 86 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 86,
-            "expected 86 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 87,
+            "expected 87 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 87, "expected 87 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 88, "expected 88 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6237,6 +6237,14 @@ public final class Mc264HooksTest {
             check(Mc264Hooks.isTargetClass(swapCls, false, false, false), "base client targets " + swapCls);
         }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FOOD_DATA, true), "server targets FoodData");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPERIENCE_ORB, true), "server targets ExperienceOrb");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_EXPERIENCE_ORB, true).size() == 4, "ExperienceOrb has 4 hooks");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS, true).stream().anyMatch(h ->
+            h.methodName().equals("onTrackingStart") && h.targetOwner().equals(Mc264Hooks.XP_ORB_BRIDGE)),
+            "EntityCallbacks hooks onTrackingStart for XP_ORB_BRIDGE");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS, true).stream().anyMatch(h ->
+            h.methodName().equals("onTrackingEnd") && h.targetOwner().equals(Mc264Hooks.XP_ORB_BRIDGE)),
+            "EntityCallbacks hooks onTrackingEnd for XP_ORB_BRIDGE");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SIMPLE_CONTAINER, true), "server targets SimpleContainer");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_PLAYER, true).stream().anyMatch(h ->
             h.methodName().equals("canEat") && h.targetOwner().equals(Mc264Hooks.PLAYER_OPS)),

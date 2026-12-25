@@ -177,9 +177,9 @@ test "capability bits and helpers" {
     assert has_host_caps(CAP_PROCESS)
 }
 
-test "hook name helpers cover all 48 hooks" {
-    assert HOOK_COUNT == 48u32
-    let names: [str; 48] = [
+test "hook name helpers cover all 49 hooks" {
+    assert HOOK_COUNT == 49u32
+    let names: [str; 49] = [
         ".Init", ".Shutdown", ".ClientTick", ".ServerTick",
         ".FrameBegin", ".WorldPost", ".Hud2d", ".FrameEnd",
         ".Input", ".Resize", ".ChunkGen", ".PlayerJoin",
@@ -191,7 +191,7 @@ test "hook name helpers cover all 48 hooks" {
         ".PortalIgnite", ".EntityTick", ".CombatDamage", ".ItemAction",
         ".EffectTick", ".LootModify", ".ConfigReload", ".CommandExec",
         ".VesselTerrainRebuild", ".VesselTerrainDraw", ".VesselEntityCull", ".VesselHudCache",
-        ".VesselStateDedup", ".ClientCommand", ".ScreenMouse", ".HudPhase",
+        ".VesselStateDedup", ".ClientCommand", ".ScreenMouse", ".HudPhase", ".XpOrb",
     ]
     let i: u32 = 0u32
     while i < HOOK_COUNT {
@@ -214,9 +214,12 @@ test "hook name helpers cover all 48 hooks" {
     assert hook_name(47u32) == "HudPhase"
     assert hook_fn_name(47u32) == "on_hud_phase"
     assert hook_const_name(47u32) == "HOOK_HUD_PHASE"
-    assert hook_name(48u32) == ""
-    assert hook_fn_name(48u32) == ""
-    assert hook_const_name(48u32) == ""
+    assert hook_name(48u32) == "XpOrb"
+    assert hook_fn_name(48u32) == "on_xp_orb"
+    assert hook_const_name(48u32) == "HOOK_XP_ORB"
+    assert hook_name(49u32) == ""
+    assert hook_fn_name(49u32) == ""
+    assert hook_const_name(49u32) == ""
     assert hook_name(63u32) == ""
     assert format_hooks(0u64) == "[]"
     assert format_hooks(HOOK_HUD_2D | HOOK_INIT) == "[.Init, .Hud2d]"
@@ -227,7 +230,7 @@ test "hook name helpers cover all 48 hooks" {
 
 test "hook bits match wire and round-trip through parse_manifest" {
     assert HOOK_COUNT.to_u64() == wire.HOOK_ACTIVE_COUNT
-    let manifest_hooks: [u64; 48] = [
+    let manifest_hooks: [u64; 49] = [
         HOOK_INIT, HOOK_SHUTDOWN, HOOK_CLIENT_TICK, HOOK_SERVER_TICK,
         HOOK_FRAME_BEGIN, HOOK_WORLD_POST, HOOK_HUD_2D, HOOK_FRAME_END,
         HOOK_INPUT, HOOK_RESIZE, HOOK_CHUNK_GEN, HOOK_PLAYER_JOIN,
@@ -239,9 +242,9 @@ test "hook bits match wire and round-trip through parse_manifest" {
         HOOK_PORTAL_IGNITE, HOOK_ENTITY_TICK, HOOK_COMBAT_DAMAGE, HOOK_ITEM_ACTION,
         HOOK_EFFECT_TICK, HOOK_LOOT_MODIFY, HOOK_CONFIG_RELOAD, HOOK_COMMAND_EXEC,
         HOOK_VESSEL_TERRAIN_REBUILD, HOOK_VESSEL_TERRAIN_DRAW, HOOK_VESSEL_ENTITY_CULL, HOOK_VESSEL_HUD_CACHE,
-        HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND, HOOK_SCREEN_MOUSE, HOOK_HUD_PHASE,
+        HOOK_VESSEL_STATE_DEDUP, HOOK_CLIENT_COMMAND, HOOK_SCREEN_MOUSE, HOOK_HUD_PHASE, HOOK_XP_ORB,
     ]
-    let wire_hooks: [u64; 48] = [
+    let wire_hooks: [u64; 49] = [
         wire.HOOK_INIT, wire.HOOK_SHUTDOWN, wire.HOOK_CLIENT_TICK, wire.HOOK_SERVER_TICK,
         wire.HOOK_FRAME_BEGIN, wire.HOOK_WORLD_POST, wire.HOOK_HUD_2D, wire.HOOK_FRAME_END,
         wire.HOOK_INPUT, wire.HOOK_RESIZE, wire.HOOK_CHUNK_GEN, wire.HOOK_PLAYER_JOIN,
@@ -253,9 +256,9 @@ test "hook bits match wire and round-trip through parse_manifest" {
         wire.HOOK_PORTAL_IGNITE, wire.HOOK_ENTITY_TICK, wire.HOOK_COMBAT_DAMAGE, wire.HOOK_ITEM_ACTION,
         wire.HOOK_EFFECT_TICK, wire.HOOK_LOOT_MODIFY, wire.HOOK_CONFIG_RELOAD, wire.HOOK_COMMAND_EXEC,
         wire.HOOK_VESSEL_TERRAIN_REBUILD, wire.HOOK_VESSEL_TERRAIN_DRAW, wire.HOOK_VESSEL_ENTITY_CULL, wire.HOOK_VESSEL_HUD_CACHE,
-        wire.HOOK_VESSEL_STATE_DEDUP, wire.HOOK_CLIENT_COMMAND, wire.HOOK_SCREEN_MOUSE, wire.HOOK_HUD_PHASE,
+        wire.HOOK_VESSEL_STATE_DEDUP, wire.HOOK_CLIENT_COMMAND, wire.HOOK_SCREEN_MOUSE, wire.HOOK_HUD_PHASE, wire.HOOK_XP_ORB,
     ]
-    let expected_names: [str; 48] = [
+    let expected_names: [str; 49] = [
         "Init", "Shutdown", "ClientTick", "ServerTick",
         "FrameBegin", "WorldPost", "Hud2d", "FrameEnd",
         "Input", "Resize", "ChunkGen", "PlayerJoin",
@@ -267,9 +270,9 @@ test "hook bits match wire and round-trip through parse_manifest" {
         "PortalIgnite", "EntityTick", "CombatDamage", "ItemAction",
         "EffectTick", "LootModify", "ConfigReload", "CommandExec",
         "VesselTerrainRebuild", "VesselTerrainDraw", "VesselEntityCull", "VesselHudCache",
-        "VesselStateDedup", "ClientCommand", "ScreenMouse", "HudPhase",
+        "VesselStateDedup", "ClientCommand", "ScreenMouse", "HudPhase", "XpOrb",
     ]
-    let expected_fns: [str; 48] = [
+    let expected_fns: [str; 49] = [
         "on_init", "on_shutdown", "on_client_tick", "on_server_tick",
         "on_frame_begin", "on_world_post", "on_hud_2d", "on_frame_end",
         "on_input", "on_resize", "on_chunk_gen", "on_player_join",
@@ -281,9 +284,9 @@ test "hook bits match wire and round-trip through parse_manifest" {
         "on_portal_ignite", "on_entity_tick", "on_combat_damage", "on_item_action",
         "on_effect_tick", "on_loot_modify", "on_config_reload", "on_command_exec",
         "on_vessel_terrain_rebuild", "on_vessel_terrain_draw", "on_vessel_entity_cull", "on_vessel_hud_cache",
-        "on_vessel_state_dedup", "on_client_command", "on_screen_mouse", "on_hud_phase",
+        "on_vessel_state_dedup", "on_client_command", "on_screen_mouse", "on_hud_phase", "on_xp_orb",
     ]
-    let expected_consts: [str; 48] = [
+    let expected_consts: [str; 49] = [
         "HOOK_INIT", "HOOK_SHUTDOWN", "HOOK_CLIENT_TICK", "HOOK_SERVER_TICK",
         "HOOK_FRAME_BEGIN", "HOOK_WORLD_POST", "HOOK_HUD_2D", "HOOK_FRAME_END",
         "HOOK_INPUT", "HOOK_RESIZE", "HOOK_CHUNK_GEN", "HOOK_PLAYER_JOIN",
@@ -295,7 +298,7 @@ test "hook bits match wire and round-trip through parse_manifest" {
         "HOOK_PORTAL_IGNITE", "HOOK_ENTITY_TICK", "HOOK_COMBAT_DAMAGE", "HOOK_ITEM_ACTION",
         "HOOK_EFFECT_TICK", "HOOK_LOOT_MODIFY", "HOOK_CONFIG_RELOAD", "HOOK_COMMAND_EXEC",
         "HOOK_VESSEL_TERRAIN_REBUILD", "HOOK_VESSEL_TERRAIN_DRAW", "HOOK_VESSEL_ENTITY_CULL", "HOOK_VESSEL_HUD_CACHE",
-        "HOOK_VESSEL_STATE_DEDUP", "HOOK_CLIENT_COMMAND", "HOOK_SCREEN_MOUSE", "HOOK_HUD_PHASE",
+        "HOOK_VESSEL_STATE_DEDUP", "HOOK_CLIENT_COMMAND", "HOOK_SCREEN_MOUSE", "HOOK_HUD_PHASE", "HOOK_XP_ORB",
     ]
     let seen: u64 = 0u64
     let i: u32 = 0u32
@@ -322,7 +325,7 @@ test "hook bits match wire and round-trip through parse_manifest" {
         assert reparsed.hooks_mask == bit
         i += 1u32
     }
-    assert seen == 0x0000_FFFF_FFFF_FFFFu64
+    assert seen == 0x0001_FFFF_FFFF_FFFFu64
     assert seen == HOOK_VALID_MASK
     assert HOOK_REGISTER_CONTENT == 0x0000_0000_0008_0000u64
     assert HOOK_WORLD_RENDER_INSTANCED == 0x0000_0000_0800_0000u64
@@ -337,6 +340,7 @@ test "hook bits match wire and round-trip through parse_manifest" {
     assert HOOK_CLIENT_COMMAND == 0x0000_2000_0000_0000u64
     assert HOOK_SCREEN_MOUSE == 0x0000_4000_0000_0000u64
     assert HOOK_HUD_PHASE == 0x0000_8000_0000_0000u64
+    assert HOOK_XP_ORB == 0x0001_0000_0000_0000u64
 
     let all_mod: ModManifest = make_mod("all_hooks", 0u64, seen, [])
     let all_round: ModManifest = parse_manifest(format_manifest(all_mod))?
@@ -1192,7 +1196,7 @@ priv fn zero_alloc_hardened_validators(
     if !has_unknown_caps(CAP_VALID_MASK) { acc += 8192u64 }
     if has_unknown_caps(1u64 << 20u32) { acc += 16384u64 }
     if !has_unknown_hooks(HOOK_VALID_MASK) { acc += 32768u64 }
-    if has_unknown_hooks(1u64 << 48u32) { acc += 65536u64 }
+    if has_unknown_hooks(1u64 << 49u32) { acc += 65536u64 }
     if has_forbidden_binary_ext(ext_win) { acc += 131072u64 }
     if !has_forbidden_binary_ext(ext_ok) { acc += 262144u64 }
     acc
@@ -1440,7 +1444,8 @@ test "semver overflow integer suffixes and lockfile_v2 digest tamper checks" {
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_2000_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_4000_0000_0000u64 }] }") == .None
     assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0000_8000_0000_0000u64 }] }") == .None
-    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0001_0000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0001_0000_0000_0000u64 }] }") == .None
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", hooks_mask: 0x0002_0000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
 
     // Every truncation prefix before the closing '}' fails cleanly.
     let sample_entries: Vec<LockEntryV2> = [
@@ -1497,7 +1502,7 @@ test "capability firewall blocks Pack bypass self-approval and unknown bits" {
     assert topo_allow_err_of([clone_manifest(unknown_mod)], 0xFFFF_FFFF_FFFF_FFFFu64) == .Some(ManifestError.UnknownCap { line: 0u32 })
 
     // Unknown hook bits are rejected by solve_topo.
-    let unk_hook: ModManifest = make_mod("uh", 0u64, HOOK_INIT | (1u64 << 48u32), [])
+    let unk_hook: ModManifest = make_mod("uh", 0u64, HOOK_INIT | (1u64 << 49u32), [])
     assert topo_err_of([clone_manifest(unk_hook)], true) == .Some(ManifestError.Syntax { line: 0u32 })
 
     // Granular solve_topo_with_allow_caps blocks escalation from CAP_FS to CAP_PROCESS.
@@ -1514,7 +1519,7 @@ test "capability firewall blocks Pack bypass self-approval and unknown bits" {
     assert topo_allow_err_of([clone_manifest(sneaky_pack)], CAP_FS) == .Some(ManifestError.HostCapDenied { mod_idx: 0u32 })
 
     // Codegen deduplicates order, masks unknown bits, and escapes '$' in mod_id_at.
-    let dollar_mod: ModManifest = make_mod("bad$$id", CAP_HUD | (1u64 << 60u32), 1u64 << 48u32, [])
+    let dollar_mod: ModManifest = make_mod("bad$$id", CAP_HUD | (1u64 << 60u32), 1u64 << 49u32, [])
     let dup_order: [u32; 2] = [0u32, 0u32]
     let cg_mods: Vec<ModManifest> = [clone_manifest(dollar_mod)]
     let gen: str = emit_fused_dispatch_v2_ordered(cg_mods, dup_order)
@@ -1937,7 +1942,7 @@ test "bmod shims map hook bits 0..45 including 40..44 and skip unsubscribed slot
         | HOOK_VESSEL_ENTITY_CULL
         | HOOK_VESSEL_HUD_CACHE
         | HOOK_VESSEL_STATE_DEDUP
-    let unassigned: u64 = 1u64 << 48u64
+    let unassigned: u64 = 1u64 << 49u64
     let single: str = emit_bmod_entry_shim("vessel_one", vessel_all | unassigned, CAP_RENDER | CAP_HUD, [])
 
     assert single.contains("pub const BMOD_HOOKS_MASK: u64 = 0x00001f0000000000u64")
@@ -2119,7 +2124,7 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert schema.hooks.len() == wire.HOOK_ACTIVE_COUNT
     assert HOOK_VALID_MASK == ((1u64 << HOOK_COUNT.to_u64()) - 1u64)
 
-    let wire_hooks: [u64; 48] = [
+    let wire_hooks: [u64; 49] = [
         wire.HOOK_INIT, wire.HOOK_SHUTDOWN, wire.HOOK_CLIENT_TICK, wire.HOOK_SERVER_TICK,
         wire.HOOK_FRAME_BEGIN, wire.HOOK_WORLD_POST, wire.HOOK_HUD_2D, wire.HOOK_FRAME_END,
         wire.HOOK_INPUT, wire.HOOK_RESIZE, wire.HOOK_CHUNK_GEN, wire.HOOK_PLAYER_JOIN,
@@ -2131,7 +2136,7 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
         wire.HOOK_PORTAL_IGNITE, wire.HOOK_ENTITY_TICK, wire.HOOK_COMBAT_DAMAGE, wire.HOOK_ITEM_ACTION,
         wire.HOOK_EFFECT_TICK, wire.HOOK_LOOT_MODIFY, wire.HOOK_CONFIG_RELOAD, wire.HOOK_COMMAND_EXEC,
         wire.HOOK_TERRAIN_REBUILD, wire.HOOK_TERRAIN_DRAW, wire.HOOK_ENTITY_CULL, wire.HOOK_HUD_CACHE,
-        wire.HOOK_STATE_DEDUP, wire.HOOK_CLIENT_COMMAND, wire.HOOK_SCREEN_MOUSE, wire.HOOK_HUD_PHASE,
+        wire.HOOK_STATE_DEDUP, wire.HOOK_CLIENT_COMMAND, wire.HOOK_SCREEN_MOUSE, wire.HOOK_HUD_PHASE, wire.HOOK_XP_ORB,
     ]
 
     let i: u32 = 0u32
@@ -2252,7 +2257,8 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
     assert hook_from_name("TerrainDraws") == .None
     assert parse_err_of("Mod { id: \"t\", version: \"1.0.0\", hooks: [.terrainrebuild] }") == .Some(ManifestError.Syntax { line: 1u32 })
     assert !has_unknown_hooks(1u64 << 45u64)
-    assert has_unknown_hooks(1u64 << 48u64)
+    assert !has_unknown_hooks(1u64 << 48u64)
+    assert has_unknown_hooks(1u64 << 49u64)
     assert has_unknown_hooks(1u64 << 63u64)
 }
 
@@ -2731,7 +2737,7 @@ test "archive strict allowlists and ratio and overlap checks" {
 }
 
 test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire BMOD_OP_EXT_HOOK" {
-    assert HOOK_COUNT == 48u32
+    assert HOOK_COUNT == 49u32
     assert EXT_HOOK_COUNT.to_u64() == wire.EXT_HOOK_COUNT
     assert hook_from_name("PlayerDeath") is .None
     assert hook_from_name("PlayerRespawn") is .None

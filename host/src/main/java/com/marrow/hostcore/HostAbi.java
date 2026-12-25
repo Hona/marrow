@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0x91BB175C2DA2780DL;
+    public static final long ABI_SCHEMA_HASH = 0xFCFF118FD76C8DA1L;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -712,19 +712,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 48;
+    public static final int HOOK_ACTIVE_COUNT = 49;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x0000FFFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x0001FFFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
     public static final long HOOK_DOMAIN_CLIENT_MASK = 0x0000FF000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
-    public static final long HOOK_DOMAIN_SERVER_MASK = 0x000000BFF7F03C08L;
+    public static final long HOOK_DOMAIN_SERVER_MASK = 0x000100BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x0000FFDE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x0001FFDE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -826,6 +826,8 @@ public final class HostAbi {
     public static final long HOOK_SCREEN_MOUSE = 1L << 46;
     /** Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside GuiGraphicsExtractor strata. */
     public static final long HOOK_HUD_PHASE = 1L << 47;
+    /** Server hook fired on ExperienceOrb spawn-merge, merge, player pickup, tracking start, and tracking end; set OUT_CANCEL_EVENT to veto. */
+    public static final long HOOK_XP_ORB = 1L << 48;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -1114,6 +1116,7 @@ public final class HostAbi {
             case 45: return CAP_INPUT;
             case 46: return CAP_INPUT;
             case 47: return CAP_HUD;
+            case 48: return CAP_WORLD_READ;
             default: return CAP_NONE;
         }
     }
@@ -1169,6 +1172,7 @@ public final class HostAbi {
             case 45: return "ClientCommand";
             case 46: return "ScreenMouse";
             case 47: return "HudPhase";
+            case 48: return "XpOrb";
             default: return "";
         }
     }
@@ -1224,6 +1228,7 @@ public final class HostAbi {
             case 45: return DOMAIN_CLIENT;
             case 46: return DOMAIN_CLIENT;
             case 47: return DOMAIN_CLIENT;
+            case 48: return DOMAIN_SERVER;
             default: return DOMAIN_SHARED;
         }
     }

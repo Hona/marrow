@@ -1,0 +1,135 @@
+namespace runtime
+
+test "xp_orb MSE1 mailbox, hook classification, mod-scoped entity_data, and client-hook gating" {
+    provide { sys.SysC, RtC } {
+        assert rt_is_server_hook(wire.HOOK_XP_ORB)
+        assert rt_is_frame_event_hook(wire.HOOK_XP_ORB)
+
+        let mb_addr: u64 = sys.SysC.msys_mem_alloc_zero(SERVER_EVENT_MAILBOX_BYTES)
+        let f_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.HOST_FRAME_BYTES)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(1024u64)
+        let ring_addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + 65536u64)
+        assert mb_addr != 0u64 && f_addr != 0u64 && out_addr != 0u64 && ring_addr != 0u64
+        defer {
+            sys.SysC.msys_mem_free(mb_addr)
+            sys.SysC.msys_mem_free(f_addr)
+            sys.SysC.msys_mem_free(out_addr)
+            sys.SysC.msys_mem_free(ring_addr)
+        }
+
+        let b0: HostBridge = HostBridge.new()
+        b0.mod_ids[0u64] = "clumps"
+        b0.mod_ids[1u64] = "other_mod"
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // 1. CFG_SERVER_EVENT_REGION allowed on dedicated server, rejects bad len/align, never stored in b.config.
+        let core: RuntimeCore = RuntimeCore.new()
+        core.host_flags = wire.HOST_FLAG_SERVER
+        assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "${mb_addr}:128") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "${mb_addr + 1u64}:256") == -2i32
+        assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "${mb_addr}:256") == 0i32
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].server_event_mailbox_addr == mb_addr
+            assert sl[0u64].server_event_mailbox_len == 256u64
+            assert !sl[0u64].config.contains(CFG_SERVER_EVENT_REGION)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // 2. Decode MSE1 XpOrbEvent + reject wrong magic/kind/len.
+        let ev: marrow.XpOrbEvent = marrow.XpOrbEvent {
+            kind: marrow.XP_ORB_EV_PICKUP,
+            removal_reason: marrow.ENTITY_REMOVAL_UNKNOWN,
+            flags: marrow.XP_ORB_FLAG_PLAYER_ALIVE | marrow.XP_ORB_FLAG_HAS_ENTITY_DATA,
+            dim: 0i32,
+            orb_id: ai.EntityId { bits: (1u64 << 32u64) | 42u64 },
+            other_orb_id: ai.EntityId { bits: 0u64 },
+            player_id: 7u32,
+            pos: marrow.Vec3d { x: 3.5f64, y: 64.0f64, z: -2.0f64 },
+            orb_value: 180600i32,
+            orb_count: 1i32,
+            orb_age: 12i32,
+            orb_health: 5i32,
+            other_value: 0i32,
+            other_count: 0i32,
+            other_age: 0i32,
+            player_xp_delay: 2i32,
+        }
+        let raw_mb: [u8; 104] = [0u8; 104]
+        wire.put_u32_le(mut raw_mb, 0u64, MSE1_MAGIC)
+        wire.put_u32_le(mut raw_mb, 4u64, MSE1_KIND_XP_ORB)
+        wire.put_u32_le(mut raw_mb, 8u64, 88u32)
+        assert marrow.encode_xp_orb_event(ev, mut raw_mb[16u64..104u64])
+        sys.SysC.msys_mem_write(mb_addr, raw_mb)
+        let .Some(got_ev) = rt_decode_xp_orb_event() else {
+            assert false
+            return
+        }
+        assert got_ev.kind == ev.kind && got_ev.flags == ev.flags && got_ev.orb_id.bits == ev.orb_id.bits
+        assert got_ev.player_id == 7u32 && got_ev.orb_value == 180600i32 && got_ev.player_xp_delay == 2i32
+        assert got_ev.pos.x == 3.5f64 && got_ev.pos.y == 64.0f64 && got_ev.pos.z == -2.0f64
+
+        wire.put_u32_le(mut raw_mb, 4u64, 99u32)
+        sys.SysC.msys_mem_write(mb_addr, raw_mb)
+        assert rt_decode_xp_orb_event() is .None
+
+        // 3. Vtable mod-scoped entity_data_set/get isolation (slot 0 = clumps, slot 1 = other_mod, slot 99 = unscoped).
+        let set_req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut set_req, 0u64, ev.orb_id.bits)
+        wire.put_u32_le(mut set_req, 8u64, 4u32)
+        set_req[12u64] = 0x43u8
+        set_req[13u64] = 0x4Cu8
+        set_req[14u64] = 0x4Du8
+        set_req[15u64] = 0x50u8
+        assert svc_ww_xp_orb(bh, 0u32, marrow.OP_WW_ENTITY_DATA_SET, set_req, out_addr, 16u32) == 1i32
+        let b1: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(out_addr, mut b1)
+        assert b1[0u64] == 1u8
+
+        let get_req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut get_req, 0u64, ev.orb_id.bits)
+        wire.put_u32_le(mut get_req, 8u64, 16u32)
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_ENTITY_DATA_GET, get_req, out_addr, 64u32) == 16i32
+        let g0: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(out_addr, mut g0)
+        assert wire.get_i64_le(g0, 0u64) == 4i64
+        assert wire.get_u32_le(g0, 8u64) == 4u32
+        assert g0[12u64] == 0x43u8 && g0[15u64] == 0x50u8
+
+        // Slot 1 sees absent (-1).
+        assert svc_wr_xp_orb(bh, 1u32, marrow.OP_WR_ENTITY_DATA_GET, get_req, out_addr, 64u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut g0)
+        assert wire.get_i64_le(g0, 0u64) == -1i64
+
+        // Unscoped slot 99 fails closed (-2).
+        assert svc_wr_xp_orb(bh, 99u32, marrow.OP_WR_ENTITY_DATA_GET, get_req, out_addr, 64u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut g0)
+        assert wire.get_i64_le(g0, 0u64) == -2i64
+
+        // 4. Live client-hook denial on OP_WR_XP_ORB_GET and OP_WR_ENTITY_DATA_GET.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].world_borrowed = true
+            sl[0u64].is_headless_sim = false
+            sl[0u64].frame_addr = f_addr
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let req8: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req8, 0u64, ev.orb_id.bits)
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_XP_ORB_GET, req8, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert svc_wr_xp_orb(bh, 0u32, marrow.OP_WR_ENTITY_DATA_GET, get_req, out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+
+        // 5. Clear mailbox config cleanly.
+        assert apply_config_inner(mut core, 0u64, CFG_SERVER_EVENT_REGION.clone(), "") == 0i32
+        assert rt_decode_xp_orb_event() is .None
+    }
+}
