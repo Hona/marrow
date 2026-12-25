@@ -25,7 +25,7 @@ public final class HostCallCodec {
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter; 130..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
-    //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene; 419..499 reserved)
+    //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field; 420..499 reserved)
     //   500..599 CombatEntityCodec  (500..506 cooking/default-snbt/explode/projectiles/attack-strength/start-use; 507..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..603 creative-tab variants, client voices, local velocity, slot clear; 604..699 reserved)
     //   700+     Unassigned (allocate a new 100-wide block here before adding constants)

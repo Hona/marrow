@@ -2495,7 +2495,8 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return -1;
         }
-        if (dedicatedServer && (DebugScreenCodec.isDebugSyncOp(op) || ClientMediaCodec.isClientSyncOp(op))) {
+        if (dedicatedServer && (DebugScreenCodec.isDebugSyncOp(op) || ClientMediaCodec.isClientSyncOp(op)
+            || ClientVfxCodec.isClientSyncOp(op))) {
             return -1;
         }
         if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET) {

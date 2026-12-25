@@ -4524,6 +4524,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_client_particle_wind_locked(mut st, slot, ax, ay, az, flags)
         })
     }
+    fn set_client_particle_wind_field(x0: i32, z0: i32, cell: u32, nx: u32, nz: u32, flow: [f32]) -> bool {
+        if !particle_wind_field_valid(cell, nx, nz, flow) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_client_particle_wind_field_locked(mut st, slot, x0, z0, cell, nx, nz, flow)
+        })
+    }
     fn world_block_draw(instances: [WorldBlockInstance]) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u32 }

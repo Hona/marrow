@@ -48,7 +48,36 @@ public final class Mc264PillarKPrTest {
 
     private static final class DummyParticle extends Particle {
         DummyParticle(double vx, double vy, double vz) {
-            super(null, 0.0, 64.0, 0.0);
+            this(0.0, 64.0, 0.0, vx, vy, vz);
+        }
+
+        DummyParticle(double x, double y, double z, double vx, double vy, double vz) {
+            super(null, x, y, z);
+            this.hasPhysics = false;
+            this.xd = vx;
+            this.yd = vy;
+            this.zd = vz;
+        }
+
+        double px() { return this.x; }
+        double py() { return this.y; }
+        double pz() { return this.z; }
+        double vx() { return this.xd; }
+        double vy() { return this.yd; }
+        double vz() { return this.zd; }
+
+        @Override
+        public ParticleRenderType getGroup() {
+            return null;
+        }
+    }
+
+    private static final class WallParticle extends Particle {
+        int moveCalls;
+
+        WallParticle(double x, double y, double z, double vx, double vy, double vz) {
+            super(null, x, y, z);
+            this.hasPhysics = false;
             this.xd = vx;
             this.yd = vy;
             this.zd = vz;
@@ -57,6 +86,14 @@ public final class Mc264PillarKPrTest {
         double vx() { return this.xd; }
         double vy() { return this.yd; }
         double vz() { return this.zd; }
+
+        @Override
+        public void move(double dx, double dy, double dz) {
+            this.moveCalls++;
+            // Simulate vanilla Particle.move zeroing xd/zd when blocked by a wall.
+            this.xd = 0.0;
+            this.zd = 0.0;
+        }
 
         @Override
         public ParticleRenderType getGroup() {
@@ -352,6 +389,158 @@ public final class Mc264PillarKPrTest {
         Mc264WeatherControl.reset();
     }
 
+    private static void testWindField() {
+        Mc264WeatherControl.reset();
+        check(!Mc264WeatherControl.hasAnyWindField(), "wf initially empty");
+
+        // Codec constants and validation.
+        checkEq(419, ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, "SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD");
+        check(ClientVfxCodec.isClientSyncOp(419), "isClientSyncOp 419");
+        check(!ClientVfxCodec.isCommonSyncOp(419), "!isCommonSyncOp 419");
+        check(!ClientVfxCodec.isClientSyncOp(420), "!isClientSyncOp 420");
+        checkEq(32, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_DIM, "wf max dim");
+        checkEq(64, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_CELL, "wf max cell");
+        checkEq(10, ClientVfxCodec.PARTICLE_WIND_FIELD_TTL_TICKS, "wf ttl");
+        checkEq(24, ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES, "wf hdr bytes");
+        checkEq(8216, ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_MAX_BYTES, "wf max bytes");
+        check(ClientVfxCodec.isValidParticleWindField(0, 0, 0, new float[0]), "empty clears");
+        check(ClientVfxCodec.isValidParticleWindField(4, 2, 2, null), "null clears");
+        check(ClientVfxCodec.isValidParticleWindField(64, 1, 1, new float[] { 4.0f, -4.0f }), "max bounds ok");
+        check(!ClientVfxCodec.isValidParticleWindField(0, 1, 1, new float[] { 0f, 0f }), "cell 0 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(65, 1, 1, new float[] { 0f, 0f }), "cell 65 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(-1, 1, 1, new float[] { 0f, 0f }), "cell -1 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 33, 1, new float[66]), "nx 33 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 1, 33, new float[66]), "nz 33 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 2, 2, new float[6]), "len mismatch rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { 4.01f, 0f }), "flow > 4 rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { Float.NaN, 0f }), "NaN rejected");
+        check(!ClientVfxCodec.isValidParticleWindField(4, 1, 1, new float[] { 0f, Float.NEGATIVE_INFINITY }), "-Inf rejected");
+
+        // Sync framing (including max 32x32 = 8216 B, short/overlong, truncated, bad slot, bad float, clear).
+        byte[] out = new byte[1];
+        byte[] req = new byte[32];
+        checkEq(-1, Mc264WeatherControl.syncSetClientParticleWindField(null, req, 23, out, 1), "short wf -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetClientParticleWindField(null, new byte[8217], 8217, out, 1), "overlong wf -> -1");
+        PlayerOpsCodec.putLe32(req, 0, 2);
+        PlayerOpsCodec.putLe32(req, 4, -10);
+        PlayerOpsCodec.putLe32(req, 8, 10);
+        PlayerOpsCodec.putLe32(req, 12, 4);
+        PlayerOpsCodec.putLe32(req, 16, 1);
+        PlayerOpsCodec.putLe32(req, 20, 1);
+        PlayerOpsCodec.putLe32(req, 24, Float.floatToRawIntBits(2.0f));
+        PlayerOpsCodec.putLe32(req, 28, Float.floatToRawIntBits(-1.0f));
+        checkEq(1, Mc264WeatherControl.syncSetClientParticleWindField(null, req, 24, out, 1), "trunc wf rc");
+        checkEq(0, out[0], "trunc wf rejected");
+        checkEq(1, Mc264WeatherControl.syncSetClientParticleWindField(null, req, 32, out, 1), "1x1 wf rc");
+        checkEq(1, out[0], "1x1 wf ok");
+        check(Mc264WeatherControl.hasAnyWindField(), "hasAnyWindField true");
+        checkEq(10, Mc264WeatherControl.windFieldRemainingTicks(2), "initial ttl 10");
+
+        // 1x1 sampling with negative x0, half-cell smoothstep fade, boundary/outside/NaN = 0.
+        double[] s = new double[2];
+        check(Mc264WeatherControl.sampleWindField(2, -8.0, 12.0, s), "1x1 center hit");
+        check(Math.abs(s[0] - 2.0) < 1e-9 && Math.abs(s[1] - (-1.0)) < 1e-9, "1x1 center exact");
+        check(Mc264WeatherControl.sampleWindField(2, -9.0, 12.0, s), "1x1 half-edge hit");
+        check(Math.abs(s[0] - 1.0) < 1e-9 && Math.abs(s[1] - (-0.5)) < 1e-9, "1x1 half-edge smoothstep 0.5");
+        check(!Mc264WeatherControl.sampleWindField(2, -10.0, 12.0, s) && s[0] == 0.0 && s[1] == 0.0, "1x1 min edge 0");
+        check(!Mc264WeatherControl.sampleWindField(2, -6.0, 12.0, s) && s[0] == 0.0 && s[1] == 0.0, "1x1 max edge 0");
+        check(!Mc264WeatherControl.sampleWindField(2, Double.NaN, 12.0, s), "1x1 NaN 0");
+        check(!Mc264WeatherControl.sampleWindField(99, -8.0, 12.0, s), "other slot 0");
+
+        // Max 32x32 sync packet accepted.
+        byte[] big = new byte[ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_MAX_BYTES];
+        PlayerOpsCodec.putLe32(big, 0, 3);
+        PlayerOpsCodec.putLe32(big, 12, 4);
+        PlayerOpsCodec.putLe32(big, 16, 32);
+        PlayerOpsCodec.putLe32(big, 20, 32);
+        checkEq(1, Mc264WeatherControl.syncSetClientParticleWindField(null, big, big.length, out, 1), "32x32 rc");
+        checkEq(1, out[0], "32x32 ok");
+
+        // Bad float does not replace existing field.
+        PlayerOpsCodec.putLe32(req, 24, Float.floatToRawIntBits(5.0f));
+        checkEq(1, Mc264WeatherControl.syncSetClientParticleWindField(null, req, 32, out, 1), "bad float rc");
+        checkEq(0, out[0], "bad float rejected");
+        check(Mc264WeatherControl.sampleWindField(2, -8.0, 12.0, s) && Math.abs(s[0] - 2.0) < 1e-9, "prior field kept");
+
+        // 10-tick TTL expires even with zero tracked particles.
+        for (int i = 0; i < 9; i++) {
+            Mc264WeatherControl.stepWindTick();
+        }
+        checkEq(1, Mc264WeatherControl.windFieldRemainingTicks(2), "ttl 1 after 9 ticks");
+        Mc264WeatherControl.stepWindTick();
+        checkEq(0, Mc264WeatherControl.windFieldRemainingTicks(2), "expired after 10 ticks");
+        check(!Mc264WeatherControl.hasAnyWindField(), "hasAnyWindField false after expiry");
+
+        // 4x4 bilinear interpolation + 1-cell smoothstep edge fade + sheltered zero cell.
+        float[] g = new float[4 * 4 * 2];
+        g[(1 * 4 + 1) * 2] = 1.0f;
+        g[(1 * 4 + 2) * 2] = 3.0f;
+        g[(2 * 4 + 1) * 2] = 1.0f;
+        g[(2 * 4 + 1) * 2 + 1] = 2.0f;
+        g[(2 * 4 + 2) * 2] = 3.0f;
+        g[(2 * 4 + 2) * 2 + 1] = 2.0f;
+        // Outer cell (0, 1) = (2, 0) to verify 1-cell edge fade (u=0.5 -> 0.5).
+        g[(1 * 4 + 0) * 2] = 2.0f;
+        check(Mc264WeatherControl.setClientParticleWindField(4, 0, 0, 4, 4, 4, g), "set 4x4");
+        // Mutating caller array must not affect stored field.
+        g[(1 * 4 + 1) * 2] = 0.0f;
+        check(Mc264WeatherControl.sampleWindField(4, 7.0, 9.0, s), "4x4 interior bilinear");
+        check(Math.abs(s[0] - 1.5) < 1e-9 && Math.abs(s[1] - 1.5) < 1e-9, "4x4 bilinear exact");
+        check(Mc264WeatherControl.sampleWindField(4, 2.0, 6.0, s), "4x4 outer cell center");
+        check(Math.abs(s[0] - 1.0) < 1e-9 && Math.abs(s[1]) < 1e-9, "4x4 1-cell edge fade 0.5");
+        check(!Mc264WeatherControl.sampleWindField(4, 14.0, 6.0, s), "4x4 sheltered zero cell");
+
+        // Empty sync clear drops only slot 4; clearSlot, onWorldSwap, and reset clear properly.
+        check(Mc264WeatherControl.setClientParticleWindField(5, 0, 0, 4, 1, 1, new float[] { 1f, 0f }), "set slot 5");
+        byte[] clr = new byte[24];
+        PlayerOpsCodec.putLe32(clr, 0, 4);
+        checkEq(1, Mc264WeatherControl.syncSetClientParticleWindField(null, clr, 24, out, 1), "clear rc");
+        checkEq(1, out[0], "clear ok");
+        checkEq(0, Mc264WeatherControl.windFieldRemainingTicks(4), "slot 4 cleared");
+        checkEq(10, Mc264WeatherControl.windFieldRemainingTicks(5), "slot 5 untouched");
+        Mc264WeatherControl.clearSlot(5);
+        check(!Mc264WeatherControl.hasAnyWindField(), "clearSlot clears wind field");
+
+        check(Mc264WeatherControl.setClientParticleWindField(5, 0, 0, 4, 1, 1, new float[] { 1f, 0f }), "set slot 5 again");
+        Mc264WeatherControl.onWorldSwap();
+        check(!Mc264WeatherControl.hasAnyWindField(), "onWorldSwap clears wind field");
+
+        // Real Particle.move(dx, 0, dz) without altering xd/yd/zd (including wall-collision restore).
+        if (hasRuntimeDeps()) {
+            float[] uni = new float[4 * 4 * 2];
+            for (int i = 0; i < 16; i++) {
+                uni[i * 2] = 0.25f;
+                uni[i * 2 + 1] = -0.125f;
+            }
+            check(Mc264WeatherControl.setClientParticleWindField(8, 0, 0, 10, 4, 4, uni), "set slot 8 uniform");
+            DummyParticle p = new DummyParticle(20.0, 64.0, 20.0, 0.05, 0.07, -0.03);
+            DummyParticle other = new DummyParticle(20.0, 64.0, 20.0, 0.0, 0.0, 0.0);
+            WallParticle wall = new WallParticle(20.0, 64.0, 20.0, -0.05, 0.02, 0.04);
+            Mc264WeatherControl.trackWindParticle(8, p, 2.0f);
+            Mc264WeatherControl.trackWindParticle(9, other, 1.0f);
+            Mc264WeatherControl.trackWindParticle(8, wall, 1.0f);
+
+            // 10 ticks of drift (stays inside interior [10, 30] x [10, 30] with fade = 1.0).
+            for (int t = 0; t < 10; t++) {
+                Mc264WeatherControl.stepWindTick();
+            }
+            check(Math.abs(p.px() - 25.0) < 1e-6, "p moved +5.0 in X (got " + p.px() + ")");
+            check(Math.abs(p.py() - 64.0) < 1e-6, "p Y unchanged");
+            check(Math.abs(p.pz() - 17.5) < 1e-6, "p moved -2.5 in Z (got " + p.pz() + ")");
+            check(p.vx() == 0.05 && p.vy() == 0.07 && p.vz() == -0.03, "p velocity unchanged");
+            check(other.px() == 20.0 && other.pz() == 20.0, "slot 9 particle unaffected");
+            check(wall.moveCalls == 10, "wall.move called 10 times");
+            check(wall.vx() == -0.05 && wall.vy() == 0.02 && wall.vz() == 0.04, "wall collision preserves velocity");
+
+            // Tick 11: field expired, no further movement.
+            Mc264WeatherControl.stepWindTick();
+            check(Math.abs(p.px() - 25.0) < 1e-6 && Math.abs(p.pz() - 17.5) < 1e-6, "no drift after expiry");
+            check(wall.moveCalls == 10, "wall.move not called after expiry");
+        }
+        Mc264WeatherControl.reset();
+        check(!Mc264WeatherControl.hasAnyWindField(), "reset clears wind field");
+    }
+
     private static void putWorldItem(ByteBuffer bb, int idx, long hash, int metaId, int flags) {
         int o = WorldRenderCodec.HEADER_BYTES + idx * WorldRenderCodec.WORLD_ITEM_BYTES;
         bb.putLong(o, hash);
@@ -485,6 +674,7 @@ public final class Mc264PillarKPrTest {
         testWeatherSuppressAndSlotIsolation();
         testTintRules();
         testWindTracking();
+        testWindField();
         testWorldRenderBlockStateFlags();
         testMbx1AndMapColorParity();
         testWeatherRadiusOption();

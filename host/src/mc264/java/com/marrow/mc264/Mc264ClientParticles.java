@@ -316,7 +316,8 @@ public final class Mc264ClientParticles {
      * mod has registered a particle filter.
      */
     public static boolean onDoAddParticle(
-        ParticleOptions opts, double x, double y, double z, double xd, double yd, double zd
+        ParticleOptions opts, boolean overrideLimiter, boolean alwaysShow,
+        double x, double y, double z, double xd, double yd, double zd
     ) {
         if (!hasAnyFilter || spawningFromMod || opts == null) {
             return false;
@@ -355,8 +356,10 @@ public final class Mc264ClientParticles {
             int a = Math.clamp(Math.round(cpo.getAlpha() * 255.0f), 0, 255);
             tintRgba = (r << 24) | (g << 16) | (b << 8) | a;
         }
+        int flags = (overrideLimiter ? ClientVfxCodec.PARTICLE_FLAG_OVERRIDE_LIMITER : 0)
+            | (alwaysShow ? ClientVfxCodec.PARTICLE_FLAG_ALWAYS_SHOW : 0);
         return evaluateFilter(
-            pHash, inAnim, inEnt, srcId, srcTypeHash, srcSize, blockStateId, tintRgba, x, y, z, xd, yd, zd
+            pHash, inAnim, inEnt, srcId, srcTypeHash, srcSize, blockStateId, tintRgba, flags, x, y, z, xd, yd, zd
         );
     }
 
@@ -369,6 +372,7 @@ public final class Mc264ClientParticles {
         int srcSize,
         int blockStateId,
         int tintRgba,
+        int flags,
         double x,
         double y,
         double z,
@@ -398,6 +402,7 @@ public final class Mc264ClientParticles {
                 PlayerOpsCodec.putLe32(rec, 36, blockStateId);
                 PlayerOpsCodec.putLe32(rec, 40, tintRgba);
                 rec[44] = (byte) srcKind;
+                rec[45] = (byte) (flags & ClientVfxCodec.INTERCEPTED_PARTICLE_FLAG_MASK);
                 PlayerOpsCodec.putLe64(rec, 48, Double.doubleToRawLongBits(Double.isFinite(x) ? x : 0.0));
                 PlayerOpsCodec.putLe64(rec, 56, Double.doubleToRawLongBits(Double.isFinite(y) ? y : 0.0));
                 PlayerOpsCodec.putLe64(rec, 64, Double.doubleToRawLongBits(Double.isFinite(z) ? z : 0.0));
@@ -502,6 +507,7 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_SET_WEATHER_SUPPRESS -> Mc264WeatherControl.syncSetWeatherSuppress(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_PARTICLE_TINT_RULE -> Mc264WeatherControl.syncSetParticleTintRule(in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND -> Mc264WeatherControl.syncSetClientParticleWind(mc, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD -> Mc264WeatherControl.syncSetClientParticleWindField(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_WORLD_BLOCK_DRAW,
                  ClientVfxCodec.SYNC_OP_BLOCK_SCENE_UPSERT,
                  ClientVfxCodec.SYNC_OP_BLOCK_SCENE_DRAW,

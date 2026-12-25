@@ -36,6 +36,8 @@ pub const SYNC_OP_BIOME_CLIMATE_AT: u32 = 411u32
 pub const SYNC_OP_ENTITY_VISUAL_META: u32 = 412u32
 /// Host sync opcode: query an item's effective `DataComponents.ATTRIBUTE_MODIFIERS` value.
 pub const SYNC_OP_ITEM_ATTRIBUTE_MODIFIER: u32 = 413u32
+/// Host sync opcode: set or clear one mod slot's 2D client particle wind field.
+pub const SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD: u32 = 419u32
 
 priv const CVFX_SLOT_WORDS: u64 = 16u64
 priv const CVFX_MAX_SLOTS: u32 = 1024u32
@@ -79,6 +81,7 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
         b.client_vfx.pending_clear_filters[w] = b.client_vfx.pending_clear_filters[w] | bit
     }
     let _cleared_scenes: u32 = marrow.sim_block_scene_clear_slot_locked(mut b.sim.block_scene, slot)
+    marrow.sim_clear_client_particle_wind_field_locked(mut b.sim.client_vfx, slot)
 }
 
 /// Flushes pending quarantined/unloaded particle-filter clears (host handler is thread-safe).
@@ -112,6 +115,7 @@ pub fn rt_client_vfx_flush_pending(mut b: HostBridge) needs { sys.SysC } {
 pub fn rt_is_gpu_client_vfx_op(op: u32) -> bool {
     (op >= marrow.OP_GPU_SPAWN_CLIENT_PARTICLE && op <= marrow.OP_GPU_PARTICLES_DRAW_TEXTURED)
         || (op >= marrow.OP_GPU_SET_WEATHER_SUPPRESS && op <= marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND)
+        || op == marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD
 }
 
 @budget(max_heap_allocs: 0)
@@ -590,6 +594,80 @@ priv fn rt_dispatch_gpu_client_vfx(
             return svc_reply_bool(out_ptr, out_cap, ok)
         }
         let ok: bool = marrow.sim_set_client_particle_wind_locked(mut b_sl[0u64].sim, mod_slot, ax, ay, az, wflags)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD {
+        let hdr_n: u64 = marrow.PARTICLE_WIND_FIELD_REQ_HDR_WIRE_BYTES
+        if in_bytes.len() < hdr_n || in_bytes.len() > marrow.PARTICLE_WIND_FIELD_MAX_REQ_WIRE_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let x0: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let z0: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let cell: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let nx: u32 = wire.get_u32_le(in_bytes, 12u64)
+        let nz: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let is_clear: bool = nx == 0u32 && nz == 0u32
+        let nfloats: u64 = if is_clear {
+            if in_bytes.len() != hdr_n { return abi_vtable.SVC_ERR_BAD_ARG }
+            0u64
+        } else {
+            if !marrow.particle_wind_field_dims_valid(cell, nx, nz) {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let nf: u64 = nx.to_u64() * nz.to_u64() * 2u64
+            if hdr_n + nf * 4u64 != in_bytes.len() {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let fi: u64 = 0u64
+            while fi < nf {
+                let fv: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, hdr_n + fi * 4u64))
+                if !std.f32.is_finite(fv) || std.f32.abs(fv) > marrow.PARTICLE_WIND_FIELD_MAX_FLOW {
+                    return abi_vtable.SVC_ERR_BAD_ARG
+                }
+                fi += 1u64
+            }
+            nf
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if !rt_host_sync_mut_allowed(b_sl[0u64]) {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i32 = if is_clear {
+                let creq: [u8; 24] = [0u8; 24]
+                wire.put_u32_le(mut creq, 0u64, mod_slot)
+                rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, creq, mut resp)
+            } else {
+                let req: Vec<u8> = Vec.filled<u8>(4u64 + in_bytes.len(), 0u8)
+                let rm: [u8] = req.view_of_mut()
+                wire.put_u32_le(mut rm, 0u64, mod_slot)
+                rtx_copy_bytes(in_bytes, mut rm, 4u64)
+                rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, req.view_of(), mut resp)
+            }
+            let ok: bool = rc == 1i32 && resp[0u64] == 1u8
+            if ok && !is_clear {
+                cvfx_mark_weather_active(mut b_sl[0u64].client_vfx, mod_slot)
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        let flow: Vec<f32> = Vec.with_capacity<f32>(nfloats)
+        let i: u64 = 0u64
+        while i < nfloats {
+            flow.push(std.f32.from_bits(wire.get_u32_le(in_bytes, hdr_n + i * 4u64)))
+            i += 1u64
+        }
+        let ok: bool = marrow.sim_set_client_particle_wind_field_locked(
+            mut b_sl[0u64].sim, mod_slot, x0, z0, cell, nx, nz, flow.view_of()
+        )
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
     }

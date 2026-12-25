@@ -62,11 +62,13 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_BLOCK_SCENE_FREE = 417;
     /** Queue one in-GUI 3D {@code Ui.block_scene} picture-in-picture preview for this frame. */
     public static final int SYNC_OP_UI_BLOCK_SCENE = 418;
+    /** Set or clear one mod slot's 2D client particle wind field. */
+    public static final int SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD = 419;
 
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_UI_BLOCK_SCENE);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -119,6 +121,18 @@ public final class ClientVfxCodec {
     public static final float PARTICLE_WIND_MAX_SCALE = 16.0f;
     public static final int SET_CLIENT_PARTICLE_WIND_SYNC_BYTES = 20;
 
+    // ---- Gpu.set_client_particle_wind_field (419) ----
+
+    public static final int PARTICLE_WIND_FIELD_MAX_DIM = 32;
+    public static final int PARTICLE_WIND_FIELD_MAX_CELL = 64;
+    public static final int PARTICLE_WIND_FIELD_MAX_FLOATS =
+        PARTICLE_WIND_FIELD_MAX_DIM * PARTICLE_WIND_FIELD_MAX_DIM * 2;
+    public static final float PARTICLE_WIND_FIELD_MAX_FLOW = 4.0f;
+    public static final int PARTICLE_WIND_FIELD_TTL_TICKS = 10;
+    public static final int SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES = 24;
+    public static final int SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_MAX_BYTES =
+        SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES + PARTICLE_WIND_FIELD_MAX_FLOATS * 4;
+
     // ---- Gpu.set_particle_filter / poll_intercepted_particles ----
 
     public static final int FILTER_MODE_OFF = 0;
@@ -138,6 +152,9 @@ public final class ClientVfxCodec {
     public static final int INTERCEPT_RING_CAP = 256;
     public static final int INTERCEPT_POLL_MAX = 64;
     public static final int INTERCEPTED_PARTICLE_BYTES = 96;
+    /** Bitmask of {@code PARTICLE_FLAG_*} bits stored in {@code InterceptedParticle} byte 45. */
+    public static final int INTERCEPTED_PARTICLE_FLAG_MASK =
+        PARTICLE_FLAG_OVERRIDE_LIMITER | PARTICLE_FLAG_ALWAYS_SHOW;
 
     // ---- WorldRead.heightmap_y ----
 
@@ -223,6 +240,38 @@ public final class ClientVfxCodec {
             && Float.isFinite(ax) && Math.abs(ax) <= PARTICLE_WIND_MAX_ACCEL
             && Float.isFinite(ay) && Math.abs(ay) <= PARTICLE_WIND_MAX_ACCEL
             && Float.isFinite(az) && Math.abs(az) <= PARTICLE_WIND_MAX_ACCEL;
+    }
+
+    /** Returns {@code true} when {@code (cell, nx, nz)} are valid non-empty wind-field dimensions. */
+    public static boolean isValidParticleWindFieldDims(int cell, int nx, int nz) {
+        return cell >= 1 && cell <= PARTICLE_WIND_FIELD_MAX_CELL
+            && nx >= 1 && nx <= PARTICLE_WIND_FIELD_MAX_DIM
+            && nz >= 1 && nz <= PARTICLE_WIND_FIELD_MAX_DIM;
+    }
+
+    /** Returns {@code true} when one wind-field flow component is finite and within {@code +-4.0}. */
+    public static boolean isValidParticleWindFieldComponent(float v) {
+        return Float.isFinite(v) && Math.abs(v) <= PARTICLE_WIND_FIELD_MAX_FLOW;
+    }
+
+    /**
+     * Returns {@code true} when {@code (cell, nx, nz, flow)} is a valid
+     * {@code Gpu.set_client_particle_wind_field} request. A {@code null} or empty {@code flow}
+     * is valid and clears the calling mod's field.
+     */
+    public static boolean isValidParticleWindField(int cell, int nx, int nz, float[] flow) {
+        if (flow == null || flow.length == 0) {
+            return true;
+        }
+        if (!isValidParticleWindFieldDims(cell, nx, nz) || flow.length != nx * nz * 2) {
+            return false;
+        }
+        for (int i = 0; i < flow.length; i++) {
+            if (!isValidParticleWindFieldComponent(flow[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

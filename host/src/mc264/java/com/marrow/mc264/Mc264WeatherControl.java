@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -20,6 +21,7 @@ import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
+import net.minecraft.world.phys.AABB;
 
 /**
  * Client-only Minecraft {@code 26.4.1} handler for per-mod-slot vanilla weather suppression
@@ -68,6 +70,102 @@ public final class Mc264WeatherControl {
 
     private record WindVec(float ax, float ay, float az) {}
 
+    private static final class WindField {
+        final int x0;
+        final int z0;
+        final int cell;
+        final int nx;
+        final int nz;
+        final float[] flow;
+        int remainingTicks;
+
+        WindField(int x0, int z0, int cell, int nx, int nz, float[] flow, int remainingTicks) {
+            this.x0 = x0;
+            this.z0 = z0;
+            this.cell = cell;
+            this.nx = nx;
+            this.nz = nz;
+            this.flow = flow;
+            this.remainingTicks = remainingTicks;
+        }
+
+        boolean sample(double x, double z, double[] out) {
+            double cf = this.cell;
+            double u = (x - (double) this.x0) / cf;
+            double v = (z - (double) this.z0) / cf;
+            if (!(u > 0.0 && u < this.nx && v > 0.0 && v < this.nz)) {
+                out[0] = 0.0;
+                out[1] = 0.0;
+                return false;
+            }
+            double fade = edgeFade(u, this.nx) * edgeFade(v, this.nz);
+            if (fade <= 0.0) {
+                out[0] = 0.0;
+                out[1] = 0.0;
+                return false;
+            }
+            double gx = u - 0.5;
+            int ix0;
+            int ix1;
+            double tx;
+            if (this.nx == 1 || gx <= 0.0) {
+                ix0 = 0;
+                ix1 = 0;
+                tx = 0.0;
+            } else if (gx >= this.nx - 1) {
+                ix0 = this.nx - 1;
+                ix1 = ix0;
+                tx = 0.0;
+            } else {
+                ix0 = (int) Math.floor(gx);
+                ix1 = ix0 + 1;
+                tx = gx - ix0;
+            }
+            double gz = v - 0.5;
+            int iz0;
+            int iz1;
+            double tz;
+            if (this.nz == 1 || gz <= 0.0) {
+                iz0 = 0;
+                iz1 = 0;
+                tz = 0.0;
+            } else if (gz >= this.nz - 1) {
+                iz0 = this.nz - 1;
+                iz1 = iz0;
+                tz = 0.0;
+            } else {
+                iz0 = (int) Math.floor(gz);
+                iz1 = iz0 + 1;
+                tz = gz - iz0;
+            }
+            int i00 = (iz0 * this.nx + ix0) * 2;
+            int i10 = (iz0 * this.nx + ix1) * 2;
+            int i01 = (iz1 * this.nx + ix0) * 2;
+            int i11 = (iz1 * this.nx + ix1) * 2;
+            float[] f = this.flow;
+            double fx0 = f[i00] + ((double) f[i10] - f[i00]) * tx;
+            double fx1 = f[i01] + ((double) f[i11] - f[i01]) * tx;
+            double fz0 = f[i00 + 1] + ((double) f[i10 + 1] - f[i00 + 1]) * tx;
+            double fz1 = f[i01 + 1] + ((double) f[i11 + 1] - f[i01 + 1]) * tx;
+            out[0] = (fx0 + (fx1 - fx0) * tz) * fade;
+            out[1] = (fz0 + (fz1 - fz0) * tz) * fade;
+            return out[0] != 0.0 || out[1] != 0.0;
+        }
+    }
+
+    private static double edgeFade(double coord, int n) {
+        double dist = Math.min(coord, n - coord);
+        double margin = n == 1 ? 0.5 : 1.0;
+        if (dist >= margin) {
+            return 1.0;
+        }
+        if (dist <= 0.0) {
+            return 0.0;
+        }
+        double t = dist / margin;
+        return t * t * (3.0 - 2.0 * t);
+    }
+
     private static final class TrackedParticle {
         final WeakReference<Particle> ref;
         final float scale;
@@ -88,8 +186,11 @@ public final class Mc264WeatherControl {
     private static volatile boolean hasAnyTintRule;
 
     private static final HashMap<Integer, WindVec> WIND_BY_SLOT = new HashMap<>();
+    private static final HashMap<Integer, WindField> WIND_FIELD_BY_SLOT = new HashMap<>();
     private static final HashMap<Integer, ArrayList<TrackedParticle>> TRACKED_BY_SLOT = new HashMap<>();
+    private static final double[] FLOW_SCRATCH = new double[2];
     private static volatile boolean hasAnyTracked;
+    private static volatile boolean hasAnyWindField;
 
     // Client-thread-only bracket around ClientLevel.addParticle when PARTICLE_FLAG_WIND_COUPLED is set.
     private static int pendingWindSlot = -1;
@@ -121,6 +222,29 @@ public final class Mc264WeatherControl {
         }
     }
 
+    static boolean hasAnyWindField() {
+        return hasAnyWindField;
+    }
+
+    static int windFieldRemainingTicks(int slot) {
+        synchronized (LOCK) {
+            WindField wf = WIND_FIELD_BY_SLOT.get(Integer.valueOf(slot));
+            return wf != null ? wf.remainingTicks : 0;
+        }
+    }
+
+    static boolean sampleWindField(int slot, double x, double z, double[] out) {
+        synchronized (LOCK) {
+            WindField wf = WIND_FIELD_BY_SLOT.get(Integer.valueOf(slot));
+            if (wf == null || wf.remainingTicks <= 0) {
+                out[0] = 0.0;
+                out[1] = 0.0;
+                return false;
+            }
+            return wf.sample(x, z, out);
+        }
+    }
+
     /** Begins tracking the next particle created by {@code ParticleEngine.createParticle} on the client thread. */
     static void beginWindSpawn(int slot, float scale) {
         pendingWindSlot = (slot >= 0 && slot < MAX_MOD_SLOTS) ? slot : -1;
@@ -133,13 +257,15 @@ public final class Mc264WeatherControl {
         pendingWindScale = 1.0f;
     }
 
-    /** Drops transient tracked particles on dimension swap while preserving active per-slot rules. */
+    /** Drops transient tracked particles and world-space wind fields on dimension swap while preserving active per-slot rules. */
     static void onWorldSwap() {
         pendingWindSlot = -1;
         pendingWindScale = 1.0f;
         synchronized (LOCK) {
             TRACKED_BY_SLOT.clear();
             hasAnyTracked = false;
+            WIND_FIELD_BY_SLOT.clear();
+            hasAnyWindField = false;
         }
     }
 
@@ -154,6 +280,9 @@ public final class Mc264WeatherControl {
                 rebuildTintSnapshotLocked();
             }
             WIND_BY_SLOT.remove(key);
+            if (WIND_FIELD_BY_SLOT.remove(key) != null) {
+                hasAnyWindField = !WIND_FIELD_BY_SLOT.isEmpty();
+            }
             if (TRACKED_BY_SLOT.remove(key) != null) {
                 hasAnyTracked = !TRACKED_BY_SLOT.isEmpty();
             }
@@ -171,14 +300,16 @@ public final class Mc264WeatherControl {
             tintSnapshot = new TintRule[0];
             hasAnyTintRule = false;
             WIND_BY_SLOT.clear();
+            WIND_FIELD_BY_SLOT.clear();
+            hasAnyWindField = false;
             TRACKED_BY_SLOT.clear();
             hasAnyTracked = false;
         }
     }
 
-    /** Applies per-slot wind acceleration to tracked particles and prunes dead or expired entries. */
+    /** Applies per-slot wind acceleration and 2D wind fields to tracked particles and prunes expired state. */
     static void onClientTick() {
-        if (!hasAnyTracked) {
+        if (!hasAnyTracked && !hasAnyWindField) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -191,39 +322,90 @@ public final class Mc264WeatherControl {
     static void stepWindTick() {
         boolean canAccel = VH_XD != null && VH_YD != null && VH_ZD != null;
         synchronized (LOCK) {
-            Iterator<Map.Entry<Integer, ArrayList<TrackedParticle>>> it = TRACKED_BY_SLOT.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<Integer, ArrayList<TrackedParticle>> entry = it.next();
-                ArrayList<TrackedParticle> list = entry.getValue();
-                WindVec wind = canAccel ? WIND_BY_SLOT.get(entry.getKey()) : null;
-                int write = 0;
-                for (int i = 0, n = list.size(); i < n; i++) {
-                    TrackedParticle tp = list.get(i);
-                    Particle p = tp.ref.get();
-                    if (p == null || !p.isAlive() || tp.age >= ClientVfxCodec.PARTICLE_WIND_MAX_AGE_TICKS) {
-                        continue;
+            boolean anyField = !WIND_FIELD_BY_SLOT.isEmpty();
+            if (!TRACKED_BY_SLOT.isEmpty()) {
+                Iterator<Map.Entry<Integer, ArrayList<TrackedParticle>>> it = TRACKED_BY_SLOT.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Integer, ArrayList<TrackedParticle>> entry = it.next();
+                    Integer key = entry.getKey();
+                    ArrayList<TrackedParticle> list = entry.getValue();
+                    WindVec wind = canAccel ? WIND_BY_SLOT.get(key) : null;
+                    WindField field = anyField ? WIND_FIELD_BY_SLOT.get(key) : null;
+                    if (field != null && field.remainingTicks <= 0) {
+                        field = null;
                     }
-                    tp.age++;
-                    if (wind != null) {
-                        double s = tp.scale;
-                        double vx = (double) VH_XD.get(p) + wind.ax * s;
-                        double vy = (double) VH_YD.get(p) + wind.ay * s;
-                        double vz = (double) VH_ZD.get(p) + wind.az * s;
-                        if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
-                            VH_XD.set(p, vx);
-                            VH_YD.set(p, vy);
-                            VH_ZD.set(p, vz);
+                    int write = 0;
+                    for (int i = 0, n = list.size(); i < n; i++) {
+                        TrackedParticle tp = list.get(i);
+                        Particle p = tp.ref.get();
+                        if (p == null || !p.isAlive() || tp.age >= ClientVfxCodec.PARTICLE_WIND_MAX_AGE_TICKS) {
+                            continue;
                         }
+                        tp.age++;
+                        if (wind != null) {
+                            double s = tp.scale;
+                            double vx = (double) VH_XD.get(p) + wind.ax * s;
+                            double vy = (double) VH_YD.get(p) + wind.ay * s;
+                            double vz = (double) VH_ZD.get(p) + wind.az * s;
+                            if (Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz)) {
+                                VH_XD.set(p, vx);
+                                VH_YD.set(p, vy);
+                                VH_ZD.set(p, vz);
+                            }
+                        }
+                        if (field != null) {
+                            AABB bb = p.getBoundingBox();
+                            if (bb != null) {
+                                double px = (bb.minX + bb.maxX) * 0.5;
+                                double pz = (bb.minZ + bb.maxZ) * 0.5;
+                                if (field.sample(px, pz, FLOW_SCRATCH)) {
+                                    double s = tp.scale;
+                                    double dx = FLOW_SCRATCH[0] * s;
+                                    double dz = FLOW_SCRATCH[1] * s;
+                                    if ((dx != 0.0 || dz != 0.0) && Double.isFinite(dx) && Double.isFinite(dz)) {
+                                        if (canAccel) {
+                                            double savedXd = (double) VH_XD.get(p);
+                                            double savedYd = (double) VH_YD.get(p);
+                                            double savedZd = (double) VH_ZD.get(p);
+                                            p.move(dx, 0.0, dz);
+                                            if ((double) VH_XD.get(p) != savedXd) {
+                                                VH_XD.set(p, savedXd);
+                                            }
+                                            if ((double) VH_YD.get(p) != savedYd) {
+                                                VH_YD.set(p, savedYd);
+                                            }
+                                            if ((double) VH_ZD.get(p) != savedZd) {
+                                                VH_ZD.set(p, savedZd);
+                                            }
+                                        } else {
+                                            p.move(dx, 0.0, dz);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        list.set(write++, tp);
                     }
-                    list.set(write++, tp);
-                }
-                if (write == 0) {
-                    it.remove();
-                } else if (write < list.size()) {
-                    list.subList(write, list.size()).clear();
+                    if (write == 0) {
+                        it.remove();
+                    } else if (write < list.size()) {
+                        list.subList(write, list.size()).clear();
+                    }
                 }
             }
             hasAnyTracked = !TRACKED_BY_SLOT.isEmpty();
+            if (anyField) {
+                Iterator<Map.Entry<Integer, WindField>> fit = WIND_FIELD_BY_SLOT.entrySet().iterator();
+                while (fit.hasNext()) {
+                    WindField wf = fit.next().getValue();
+                    if (--wf.remainingTicks <= 0) {
+                        fit.remove();
+                    }
+                }
+                hasAnyWindField = !WIND_FIELD_BY_SLOT.isEmpty();
+            } else {
+                hasAnyWindField = false;
+            }
         }
     }
 
@@ -267,6 +449,86 @@ public final class Mc264WeatherControl {
         float az = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 16));
         out[0] = setClientParticleWind(mc, slot, ax, ay, az, flags) ? (byte) 1 : (byte) 0;
         return 1;
+    }
+
+    static int syncSetClientParticleWindField(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null
+            || inLen < ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES
+            || inLen > ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_MAX_BYTES
+            || in.length < inLen
+            || out == null || outCap < 1 || out.length < 1) {
+            return -1;
+        }
+        if (mc != null && !mc.isSameThread()) {
+            out[0] = 0;
+            return 1;
+        }
+        int slot = PlayerOpsCodec.le32(in, 0);
+        int x0 = PlayerOpsCodec.le32(in, 4);
+        int z0 = PlayerOpsCodec.le32(in, 8);
+        int cell = PlayerOpsCodec.le32(in, 12);
+        int nx = PlayerOpsCodec.le32(in, 16);
+        int nz = PlayerOpsCodec.le32(in, 20);
+        if (slot < 0 || slot >= MAX_MOD_SLOTS) {
+            out[0] = 0;
+            return 1;
+        }
+        if (nx == 0 && nz == 0) {
+            if (inLen != ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES) {
+                out[0] = 0;
+                return 1;
+            }
+            out[0] = setClientParticleWindFieldOwned(slot, 0, 0, 0, 0, 0, null) ? (byte) 1 : (byte) 0;
+            return 1;
+        }
+        if (!ClientVfxCodec.isValidParticleWindFieldDims(cell, nx, nz)) {
+            out[0] = 0;
+            return 1;
+        }
+        int nFloats = nx * nz * 2;
+        if (ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES + nFloats * 4 != inLen) {
+            out[0] = 0;
+            return 1;
+        }
+        float[] flow = new float[nFloats];
+        for (int i = 0; i < nFloats; i++) {
+            float v = Float.intBitsToFloat(
+                PlayerOpsCodec.le32(in, ClientVfxCodec.SET_CLIENT_PARTICLE_WIND_FIELD_SYNC_HDR_BYTES + i * 4));
+            if (!ClientVfxCodec.isValidParticleWindFieldComponent(v)) {
+                out[0] = 0;
+                return 1;
+            }
+            flow[i] = v;
+        }
+        out[0] = setClientParticleWindFieldOwned(slot, x0, z0, cell, nx, nz, flow) ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    static boolean setClientParticleWindField(int slot, int x0, int z0, int cell, int nx, int nz, float[] flow) {
+        if (slot < 0 || slot >= MAX_MOD_SLOTS
+            || !ClientVfxCodec.isValidParticleWindField(cell, nx, nz, flow)) {
+            return false;
+        }
+        float[] copy = (flow == null || flow.length == 0) ? null : Arrays.copyOf(flow, flow.length);
+        return setClientParticleWindFieldOwned(slot, x0, z0, cell, nx, nz, copy);
+    }
+
+    private static boolean setClientParticleWindFieldOwned(
+        int slot, int x0, int z0, int cell, int nx, int nz, float[] ownedFlow
+    ) {
+        Integer key = Integer.valueOf(slot);
+        synchronized (LOCK) {
+            if (ownedFlow == null || ownedFlow.length == 0) {
+                if (WIND_FIELD_BY_SLOT.remove(key) != null) {
+                    hasAnyWindField = !WIND_FIELD_BY_SLOT.isEmpty();
+                }
+            } else {
+                WIND_FIELD_BY_SLOT.put(key, new WindField(
+                    x0, z0, cell, nx, nz, ownedFlow, ClientVfxCodec.PARTICLE_WIND_FIELD_TTL_TICKS));
+                hasAnyWindField = true;
+            }
+        }
+        return true;
     }
 
     static boolean setWeatherSuppress(int slot, int mask) {

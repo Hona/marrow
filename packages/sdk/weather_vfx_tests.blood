@@ -82,3 +82,104 @@ test "pillar_k_pr_weather_tint_wind_block_state_map_color_and_opt" {
         assert st.client_vfx.tint_rules.len() == 0u64
     })
 }
+
+@budget(max_heap_allocs: 0)
+priv fn wf_t_zero_alloc_valid_and_sample() -> bool {
+    let empty: [f32; 0] = []
+    if !particle_wind_field_valid(0u32, 0u32, 0u32, empty) { return false }
+    if !particle_wind_field_valid(4u32, 2u32, 2u32, empty) { return false }
+    let one: [f32; 2] = [2.0f32, -1.0f32]
+    if !particle_wind_field_valid(4u32, 1u32, 1u32, one) { return false }
+    if !particle_wind_field_valid(1u32, 1u32, 1u32, one) { return false }
+    if !particle_wind_field_valid(64u32, 1u32, 1u32, one) { return false }
+    if particle_wind_field_valid(0u32, 1u32, 1u32, one) { return false }
+    if particle_wind_field_valid(65u32, 1u32, 1u32, one) { return false }
+    if particle_wind_field_valid(4u32, 0u32, 1u32, one) { return false }
+    if particle_wind_field_valid(4u32, 1u32, 0u32, one) { return false }
+    if particle_wind_field_valid(4u32, 33u32, 1u32, one) { return false }
+    if particle_wind_field_valid(4u32, 1u32, 33u32, one) { return false }
+    if particle_wind_field_valid(4u32, 2u32, 1u32, one) { return false }
+    let edge_ok: [f32; 2] = [4.0f32, -4.0f32]
+    if !particle_wind_field_valid(4u32, 1u32, 1u32, edge_ok) { return false }
+    let too_big: [f32; 2] = [4.01f32, 0.0f32]
+    if particle_wind_field_valid(4u32, 1u32, 1u32, too_big) { return false }
+    let nan_v: [f32; 2] = [std.f32.from_bits(0x7FC0_0000u32), 0.0f32]
+    if particle_wind_field_valid(4u32, 1u32, 1u32, nan_v) { return false }
+    let inf_v: [f32; 2] = [0.0f32, std.f32.from_bits(0x7F80_0000u32)]
+    if particle_wind_field_valid(4u32, 1u32, 1u32, inf_v) { return false }
+
+    // 1x1 cell centered at (-8, 12) for x0=-10, z0=10, cell=4: full strength at center, 0 on/outside edge.
+    let (cx, cz) = sample_particle_wind_field(-10i32, 10i32, 4u32, 1u32, 1u32, one, -8.0f64, 12.0f64)
+    if std.f64.abs(cx - 2.0f64) > 1e-9f64 || std.f64.abs(cz - (-1.0f64)) > 1e-9f64 { return false }
+    let (hx, hz) = sample_particle_wind_field(-10i32, 10i32, 4u32, 1u32, 1u32, one, -9.0f64, 12.0f64)
+    if std.f64.abs(hx - 1.0f64) > 1e-9f64 || std.f64.abs(hz - (-0.5f64)) > 1e-9f64 { return false }
+    let (ox, oz) = sample_particle_wind_field(-10i32, 10i32, 4u32, 1u32, 1u32, one, -10.0f64, 12.0f64)
+    if ox != 0.0f64 || oz != 0.0f64 { return false }
+    let (nx_v, nz_v) = sample_particle_wind_field(-10i32, 10i32, 4u32, 1u32, 1u32, one, f64.from_bits(0x7FF8_0000_0000_0000u64), 12.0f64)
+    if nx_v != 0.0f64 || nz_v != 0.0f64 { return false }
+
+    // 4x4 grid with distinct inner 2x2 cells (1,1)=(1,0), (2,1)=(3,0), (1,2)=(1,2), (2,2)=(3,2).
+    let g: [f32; 32] = [0.0f32; 32]
+    g[(1u64 * 4u64 + 1u64) * 2u64] = 1.0f32
+    g[(1u64 * 4u64 + 2u64) * 2u64] = 3.0f32
+    g[(2u64 * 4u64 + 1u64) * 2u64] = 1.0f32
+    g[(2u64 * 4u64 + 1u64) * 2u64 + 1u64] = 2.0f32
+    g[(2u64 * 4u64 + 2u64) * 2u64] = 3.0f32
+    g[(2u64 * 4u64 + 2u64) * 2u64 + 1u64] = 2.0f32
+    let (bx, bz) = sample_particle_wind_field(0i32, 0i32, 4u32, 4u32, 4u32, g, 7.0f64, 9.0f64)
+    // u=1.75 (tx=0.25 -> fx=1.5), v=2.25 (tz=0.75 -> fz=1.5), interior fade=1.0.
+    std.f64.abs(bx - 1.5f64) < 1e-9f64 && std.f64.abs(bz - 1.5f64) < 1e-9f64
+}
+
+test "issue_766_client_particle_wind_field_sim_and_bounds" {
+    assert wf_t_zero_alloc_valid_and_sample()
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let flow: [f32; 8] = [1.0f32, 0.5f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 1.0f32, 0.5f32]
+    let empty: [f32; 0] = []
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert Gpu.set_client_particle_wind_field(0i32, 0i32, 4u32, 2u32, 2u32, flow)
+        assert !Gpu.set_client_particle_wind_field(0i32, 0i32, 4u32, 2u32, 3u32, flow)
+        assert !Gpu.set_client_particle_wind_field(0i32, 0i32, 0u32, 2u32, 2u32, flow)
+        assert !Gpu.set_client_particle_wind_field(0i32, 0i32, 4u32, 1u32, 1u32, [5.0f32, 0.0f32])
+    }
+    let (sx, sz) = sim_sample_client_particle_wind_field(s, 1u32, 4.0f64, 4.0f64)
+    assert std.f64.abs(sx - 1.0f64) < 1e-9f64 && std.f64.abs(sz - 0.5f64) < 1e-9f64
+    // Slot isolation.
+    let (s2x, s2z) = sim_sample_client_particle_wind_field(s, 2u32, 4.0f64, 4.0f64)
+    assert s2x == 0.0f64 && s2z == 0.0f64
+
+    // Missing .Render capability rejected.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_GPU)
+    })
+    provide { SimHost(s) } {
+        assert !Gpu.set_client_particle_wind_field(0i32, 0i32, 4u32, 2u32, 2u32, flow)
+        assert !Gpu.set_client_particle_wind_field(0i32, 0i32, 0u32, 0u32, 0u32, empty)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_GPU
+    })
+
+    // Expires after 10 client ticks.
+    let t: u32 = 0u32
+    while t < PARTICLE_WIND_FIELD_TTL_TICKS - 1u32 {
+        sim_step_client_particle_wind_fields(s)
+        t += 1u32
+    }
+    let (alive_x, _alive_z) = sim_sample_client_particle_wind_field(s, 1u32, 4.0f64, 4.0f64)
+    assert alive_x == 1.0f64
+    sim_step_client_particle_wind_fields(s)
+    let (dead_x, dead_z) = sim_sample_client_particle_wind_field(s, 1u32, 4.0f64, 4.0f64)
+    assert dead_x == 0.0f64 && dead_z == 0.0f64
+
+    // Empty flow clears cleanly.
+    provide { SimHost(s) } {
+        assert Gpu.set_client_particle_wind_field(0i32, 0i32, 4u32, 2u32, 2u32, flow)
+        assert Gpu.set_client_particle_wind_field(0i32, 0i32, 0u32, 0u32, 0u32, empty)
+    }
+    let (cl_x, cl_z) = sim_sample_client_particle_wind_field(s, 1u32, 4.0f64, 4.0f64)
+    assert cl_x == 0.0f64 && cl_z == 0.0f64
+}

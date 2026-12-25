@@ -2706,6 +2706,28 @@ pub shareable service Gpu {
     /// Frees one retained `block_scene` owned by the calling mod slot (or all scenes owned by this mod
     /// slot when `scene_id == 0`). Returns `true` if at least one scene was removed. Client-only.
     fn block_scene_free(scene_id: u32) -> bool
+    /// Carries this mod's `PARTICLE_FLAG_WIND_COUPLED` particles along a horizontal 2D wind field
+    /// without changing their velocity (`xd`, `yd`, `zd`).
+    ///
+    /// `flow` holds `nx * nz` row-major `(fx, fz)` pairs in blocks per tick for square cells of
+    /// `cell` blocks (`1..=PARTICLE_WIND_FIELD_MAX_CELL`, `64`) starting at `(x0, z0)`, with
+    /// `1 <= nx, nz <= PARTICLE_WIND_FIELD_MAX_DIM` (`32`). Cell `(ix, iz)` is stored at
+    /// `flow[(iz * nx + ix) * 2]` (`fx`) and `+ 1` (`fz`), centered at
+    /// `(x0 + (ix + 0.5) * cell, z0 + (iz + 0.5) * cell)`. Each component must be finite and within
+    /// `[-PARTICLE_WIND_FIELD_MAX_FLOW, PARTICLE_WIND_FIELD_MAX_FLOW]` (`+-4.0`); out-of-range or
+    /// non-finite values are rejected (`false`).
+    ///
+    /// Each client tick, the host samples `(x, z)` bilinearly with a smoothstep edge fade over the
+    /// outer 1 cell (`0.5` cell when `nx == 1` or `nz == 1`; `0` on and outside the grid),
+    /// multiplies by the particle's own wind scale, and calls `Particle.move(dx, 0, dz)` to keep
+    /// vanilla block collisions while restoring `xd`/`yd`/`zd`. Put `(0, 0)` in sheltered cells.
+    ///
+    /// An empty `flow` clears this mod's field. The field expires after
+    /// `PARTICLE_WIND_FIELD_TTL_TICKS` (`10`) client ticks unless sent again, and clears on mod
+    /// disable, reload, unload, quarantine, pack swap, world change, disconnect, and shutdown.
+    /// `set_client_particle_wind` is unchanged and independent. Client-only (`.Render`); returns
+    /// `false` on bad arguments and on server, audio, job, or dedicated-server calls.
+    fn set_client_particle_wind_field(x0: i32, z0: i32, cell: u32, nx: u32, nz: u32, flow: [f32]) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
