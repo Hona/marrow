@@ -1092,6 +1092,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let namespaces: Vec<str> = []
     let raw_commands: Vec<(CommandSpec, bool, u32)> = []
     let client_config: Vec<str> = []
+    let include_c_tags: bool = false
 
     let has_id: bool = false
     let has_name: bool = false
@@ -1129,6 +1130,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_namespaces: bool = false
     let has_commands: bool = false
     let has_client_config: bool = false
+    let has_include_c_tags: bool = false
     let terrain_preview_line: u32 = start_line
     let config_screen_line: u32 = start_line
     let client_config_line: u32 = start_line
@@ -1445,6 +1447,15 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             client_config = move raw_cc
             has_client_config = true
             client_config_line = field_line
+        } else if key == "include_c_tags" {
+            let word: str = read_ident(src, mut pos)
+            if has_include_c_tags { fail_dup_field(collect, mut detail, head, "include_c_tags", field_line)? }
+            if word != "true" && word != "false" {
+                if collect { detail = "invalid include_c_tags value at line ${field_line} (expected true or false)" }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            include_c_tags = word == "true"
+            has_include_c_tags = true
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -1611,6 +1622,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         namespaces: move namespaces
         commands: move commands
         client_config: move client_config
+        include_c_tags: include_c_tags
     }
 }
 
@@ -1689,6 +1701,9 @@ pub fn format_manifest(m: ModManifest) -> str {
         b.push_str("\n    client_config: ")
         push_str_list(mut b, m.client_config)
     }
+    if m.include_c_tags {
+        b.push_str("\n    include_c_tags: true")
+    }
     b.push_str("\n}\n")
     finish_utf8(b)
 }
@@ -1697,7 +1712,7 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config, include_c_tags"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

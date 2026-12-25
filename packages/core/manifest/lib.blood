@@ -152,6 +152,8 @@ pub struct ModManifest {
     pub commands: Vec<CommandSpec> = []
     /// Optional unprefixed `.bcfg` keys owned by the player across remote servers when installed locally.
     pub client_config: Vec<str> = []
+    /// `true` when `marrow fuse` should seed built-in conventional `c:*` tags even without `data/` references.
+    pub include_c_tags: bool = false
 }
 
 /// Errors produced while parsing or resolving Marrow mod manifests.
@@ -408,6 +410,7 @@ pub fn clone_manifest(m: ModManifest) -> ModManifest {
         namespaces: clone_str_vec(m.namespaces)
         commands: clone_command_vec(m.commands)
         client_config: clone_str_vec(m.client_config)
+        include_c_tags: m.include_c_tags
     }
 }
 

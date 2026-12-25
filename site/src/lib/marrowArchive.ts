@@ -660,6 +660,16 @@ export function parseMarrowManifest(src: string): ManifestParseResult {
           }
           break;
         }
+        case "include_c_tags": {
+          const word = cur.readIdent();
+          if (word !== "true" && word !== "false") {
+            throw new ParseError(
+              `invalid include_c_tags value at line ${fieldLine} (expected true or false)`,
+              fieldLine
+            );
+          }
+          break;
+        }
         case "terrain_preview": {
           const word = cur.readIdent();
           if (word !== "true" && word !== "false") {

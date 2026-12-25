@@ -1309,8 +1309,10 @@ priv fn fuse_mods_from_dir_with_outputs(
         hbit += 1u32
     }
 
+    let manifest_c_tags: bool = fuse_any_mod_manifest_wants_c_tags(mods.view_of(), solved.order.view_of())
     let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
-    let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+    let want_c_tags: bool = include_c_tags || manifest_c_tags || policy_c_tags
+    let stage: FuseAssetStage = fuse_stage_new(want_c_tags)
     fuse_stage_seed_mcat(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of())
 
     let ai: u64 = 0u64
@@ -1328,7 +1330,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     }
 
     let c_tag_count: u64 = 0u64
-    if include_c_tags || policy_c_tags || stage.saw_c_tag_ref {
+    if want_c_tags || stage.saw_c_tag_ref {
         c_tag_count = fuse_stage_add_c_tags_vfs(mut stage)
     }
 
@@ -4403,6 +4405,18 @@ priv fn fuse_jar_stem_matches_token(stem_lower: str, raw_tok: str) -> bool {
     false
 }
 
+priv fn fuse_any_mod_manifest_wants_c_tags(mods: [manifest.ModManifest], order: [u32]) -> bool {
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx: u64 = order[oi].to_u64()
+        if idx < mods.len() && mods[idx].include_c_tags {
+            return true
+        }
+        oi += 1u64
+    }
+    false
+}
+
 priv fn fuse_any_mod_policy_wants_c_tags(
     mod_dirs: Vec<str>,
     order: [u32],
@@ -7138,8 +7152,10 @@ priv fn assemble_compiled_clot_with_outputs(
         hbit += 1u32
     }
 
+    let manifest_c_tags: bool = fuse_any_mod_manifest_wants_c_tags(mods.view_of(), solved.order.view_of())
     let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra)
-    let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
+    let want_c_tags: bool = include_c_tags || manifest_c_tags || policy_c_tags
+    let stage: FuseAssetStage = fuse_stage_new(want_c_tags)
     fuse_stage_seed_mcat(mut stage, mods.view_of(), mod_dirs.view_of(), solved.order.view_of())
 
     // Seed SECT_BIN_TABLES (5) first so freshly compiled MMAP + host .bmod (+ BMOD alias)
@@ -7164,7 +7180,7 @@ priv fn assemble_compiled_clot_with_outputs(
     }
 
     let c_tag_count: u64 = 0u64
-    if include_c_tags || policy_c_tags || stage.saw_c_tag_ref {
+    if want_c_tags || stage.saw_c_tag_ref {
         c_tag_count = fuse_stage_add_c_tags_vfs(mut stage)
     }
 
@@ -9061,6 +9077,135 @@ test "cli_fuse_auto_emits_c_tags_on_ref_and_policy_only" {
         assert pol_run.c_tag_count == datapack.C_TAG_COUNT
         assert pack.lookup_asset(pol_run.summary.image.view_of(), "data/c/tags/item/dyes/orange.json").is_some()
         assert datapack.verify_mtag(pack.section_slice(pol_run.summary.image.view_of(), pack.SECT_CONTENT_DEFS))
+    }
+}
+
+test "cli_fuse_manifest_include_c_tags_opt_in" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-manifest-ctags-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let particles_json: str = "{\"biomes\":[\"#c:in_overworld\",\"#c:is_wet\"],\"blocks\":[\"#c:sandstone_blocks\"]}"
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+
+        // 1. .Client mod with zero data/ files and include_c_tags unset does not seed c:* tags.
+        let client_unset: str = pjoin(base, "client_unset")
+        assert fs_mkdir_all(pjoin(client_unset, "assets/rain"))
+        assert fs_write_text(
+            pjoin(client_unset, "marrow.blood"),
+            "Mod {\n    id: \"rain\"\n    version: \"0.0.1\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(client_unset, "assets/rain/particles.json"), particles_json)
+        let unset_run: FuseRunResult = fuse_mods_from_dir_with_outputs(client_unset, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert unset_run.summary.err.len() == 0u64
+        assert unset_run.c_tag_count == 0u64
+        assert pack.lookup_asset(unset_run.summary.image.view_of(), "data/c/tags/worldgen/biome/in_overworld.json") is .None
+        assert pack.lookup_asset(unset_run.summary.image.view_of(), "data/c/tags/block/sandstone_blocks.json") is .None
+        assert pack.lookup_asset(unset_run.summary.image.view_of(), "assets/rain/particles.json").is_some()
+        let unset_json: str = format_fuse_json("rain.clot", "", "", unset_run.summary, unset_run.c_tag_count, false, 1.0f64, 0.001f64)
+        assert unset_json.contains("\"c_tags\":0")
+
+        let .Ok { value: unset_crun } = assemble_compiled_clot(client_unset, "26.4.1", false, false, fake_bmod) else {
+            assert false
+            return
+        }
+        assert unset_crun.c_tag_count == 0u64
+        assert pack.lookup_asset(unset_crun.summary.image.view_of(), "data/c/tags/worldgen/biome/in_overworld.json") is .None
+
+        // 2. Explicit include_c_tags: false also does not seed c:* tags.
+        let client_false: str = pjoin(base, "client_false")
+        assert fs_mkdir_all(client_false)
+        assert fs_write_text(
+            pjoin(client_false, "marrow.blood"),
+            "Mod {\n    id: \"rain\"\n    version: \"0.0.1\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    include_c_tags: false\n}\n",
+        )
+        let false_run: FuseRunResult = fuse_mods_from_dir_with_outputs(client_false, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert false_run.summary.err.len() == 0u64
+        assert false_run.c_tag_count == 0u64
+        assert pack.lookup_asset(false_run.summary.image.view_of(), "data/c/tags/worldgen/biome/in_overworld.json") is .None
+
+        // 3. .Client mod with zero data/ files and include_c_tags: true seeds c:* tags (plain, compiled, and cmd_fuse).
+        let client_on: str = pjoin(base, "client_on")
+        assert fs_mkdir_all(pjoin(client_on, "assets/rain"))
+        assert fs_write_text(
+            pjoin(client_on, "marrow.blood"),
+            "Mod {\n    id: \"rain\"\n    version: \"0.0.1\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    include_c_tags: true\n}\n",
+        )
+        assert fs_write_text(pjoin(client_on, "assets/rain/particles.json"), particles_json)
+        let on_run: FuseRunResult = fuse_mods_from_dir_with_outputs(client_on, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert on_run.summary.err.len() == 0u64
+        assert on_run.c_tag_count == datapack.C_TAG_COUNT
+        let on_raw: [u8] = on_run.summary.image.view_of()
+        assert pack.lookup_asset(on_raw, "assets/rain/particles.json").is_some()
+        assert pack.lookup_asset(on_raw, "data/c/tags/worldgen/biome/in_overworld.json").is_some()
+        assert pack.lookup_asset(on_raw, "data/c/tags/block/sandstone_blocks.json").is_some()
+        assert pack.lookup_asset(on_raw, "data/c/tags/item/ingots/iron.json").is_some()
+        let on_mtag: [u8] = pack.section_slice(on_raw, pack.SECT_CONTENT_DEFS)
+        assert datapack.verify_mtag(on_mtag)
+        assert datapack.tag_exists(on_mtag, .Biome, datapack.id_hash("c:in_overworld"))
+        assert datapack.tag_has(on_mtag, .Block, datapack.id_hash("c:sandstone_blocks"), datapack.id_hash("minecraft:red_sandstone"))
+        let on_json: str = format_fuse_json("rain.clot", "", "", on_run.summary, on_run.c_tag_count, false, 1.0f64, 0.001f64)
+        assert on_json.contains("\"c_tags\":${datapack.C_TAG_COUNT}")
+
+        let .Ok { value: on_crun } = assemble_compiled_clot(client_on, "26.4.1", false, false, fake_bmod) else {
+            assert false
+            return
+        }
+        assert on_crun.c_tag_count == datapack.C_TAG_COUNT
+        let on_craw: [u8] = on_crun.summary.image.view_of()
+        assert pack.lookup_asset(on_craw, "data/c/tags/worldgen/biome/in_overworld.json").is_some()
+        assert datapack.verify_mtag(pack.section_slice(on_craw, pack.SECT_CONTENT_DEFS))
+
+        let cli_out: str = pjoin(pjoin(base, "out"), "rain.clot")
+        assert cmd_fuse(["fuse", client_on.clone(), "-o", cli_out.clone()]) == 0u8
+        let .Some(cli_bytes) = fs_read_bytes(cli_out) else {
+            assert false
+            return
+        }
+        assert pack.lookup_asset(cli_bytes.view_of(), "data/c/tags/worldgen/biome/in_overworld.json").is_some()
+
+        // 4. .Server and .Both mods with zero data/ and zero assets/ files also seed c:* tags (plain and compiled).
+        let sides: Vec<(str, str)> = [("srv", ".Server"), ("both", ".Both")]
+        let si: u64 = 0u64
+        while si < sides.len() {
+            let (sid, sname) = sides[si].clone()
+            let sdir: str = pjoin(base, "side_${sid}")
+            assert fs_mkdir_all(sdir)
+            assert fs_write_text(
+                pjoin(sdir, "marrow.blood"),
+                "Mod {\n    id: \"${sid}\"\n    version: \"0.0.1\"\n    side: ${sname}\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    include_c_tags: true\n}\n",
+            )
+            let srun: FuseRunResult = fuse_mods_from_dir_with_outputs(sdir, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+            assert srun.summary.err.len() == 0u64
+            assert srun.c_tag_count == datapack.C_TAG_COUNT
+            assert datapack.verify_mtag(pack.section_slice(srun.summary.image.view_of(), pack.SECT_CONTENT_DEFS))
+
+            let .Ok { value: scrun } = assemble_compiled_clot(sdir, "26.4.1", false, false, fake_bmod) else {
+                assert false
+                return
+            }
+            assert scrun.c_tag_count == datapack.C_TAG_COUNT
+            assert datapack.verify_mtag(pack.section_slice(scrun.summary.image.view_of(), pack.SECT_CONTENT_DEFS))
+            si += 1u64
+        }
+
+        // 5. Multi-mod pack seeds c:* tags when any resolved mod declares include_c_tags: true.
+        let multi: str = pjoin(base, "multi")
+        assert fs_mkdir_all(pjoin(multi, "alpha"))
+        assert fs_mkdir_all(pjoin(multi, "beta"))
+        assert fs_write_text(
+            pjoin(multi, "alpha/marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    version: \"0.0.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(multi, "beta/marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    version: \"0.0.1\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n    include_c_tags: true\n}\n",
+        )
+        let mrun: FuseRunResult = fuse_mods_from_dir_with_outputs(multi, "", "26.4.1", false, false, fuse_extra_opts_empty(), Vec.new<str>())
+        assert mrun.summary.err.len() == 0u64
+        assert mrun.c_tag_count == datapack.C_TAG_COUNT
+        assert pack.lookup_asset(mrun.summary.image.view_of(), "data/c/tags/worldgen/biome/in_overworld.json").is_some()
     }
 }
 
