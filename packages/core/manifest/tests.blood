@@ -3444,3 +3444,60 @@ test "has_services and EntityTrack parse, round-trip, and wire BMOD_OP_SERVICE_C
     assert fused.contains("marrow.decode_entity_track_event(raw)")
     assert fused.contains("accessories.on_entity_track(ev)")
 }
+
+test "include_c_tags defaults to false, parses across sides, round-trips, and rejects invalid values" {
+    let plain: ModManifest = parse_manifest(
+        "Mod { id: \"rain\", version: \"0.0.1\", side: .Client, caps: [], hooks: [] }",
+    )?
+    assert !plain.include_c_tags && !clone_manifest(plain).include_c_tags
+    assert !format_manifest(plain).contains("include_c_tags")
+
+    let off: ModManifest = parse_manifest(
+        "Mod { id: \"rain\", version: \"0.0.1\", side: .Client, include_c_tags: false }",
+    )?
+    assert !off.include_c_tags && !clone_manifest(off).include_c_tags
+    assert !format_manifest(off).contains("include_c_tags")
+
+    let client_on: ModManifest = parse_manifest(
+        "Mod { id: \"rain\", version: \"0.0.1\", side: .Client, include_c_tags: true }",
+    )?
+    assert client_on.include_c_tags && clone_manifest(client_on).include_c_tags
+    let client_fmt: str = format_manifest(client_on)
+    assert client_fmt.contains("include_c_tags: true")
+    assert parse_manifest(client_fmt)?.include_c_tags
+
+    let server_on: ModManifest = parse_manifest(
+        "Mod { id: \"srv\", version: \"0.0.1\", side: .Server, include_c_tags: true }",
+    )?
+    assert server_on.include_c_tags && parse_manifest(format_manifest(server_on))?.include_c_tags
+
+    let both_on: ModManifest = parse_manifest(
+        "Mod { id: \"common\", version: \"0.0.1\", side: .Both, include_c_tags: true }",
+    )?
+    assert both_on.include_c_tags && parse_manifest(format_manifest(both_on))?.include_c_tags
+
+    let lib_on: ModManifest = parse_manifest(
+        "Library { id: \"taglib\", version: \"0.0.1\", include_c_tags: true }",
+    )?
+    assert lib_on.include_c_tags && parse_manifest(format_manifest(lib_on))?.include_c_tags
+
+    let bad: Vec<str> = [
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: yes }",
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: \"true\" }",
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: 1 }",
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: [] }",
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: .True }",
+        "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: TRUE }",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert parse_err_of(bad[i]) == .Some(ManifestError.Syntax { line: 1u32 })
+        assert explain_of(bad[i]) == "invalid include_c_tags value at line 1 (expected true or false)"
+        i += 1u64
+    }
+
+    let dup: str = "Mod { id: \"x\", version: \"1.0.0\", include_c_tags: true, include_c_tags: false }"
+    assert parse_err_of(dup) == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of(dup) == "duplicate Mod field 'include_c_tags' at line 1"
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("include_c_tags")
+}

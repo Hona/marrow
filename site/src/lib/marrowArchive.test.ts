@@ -364,6 +364,8 @@ describe("parseMarrowManifest", () => {
     expect(tpOk.ok).toBe(true);
     const tpFalse = parseMarrowManifest('Mod { id: "plain" version: "0.1.0" terrain_preview: false }');
     expect(tpFalse.ok).toBe(true);
+    expect(parseMarrowManifest('Mod { id: "rain" version: "0.1.0" side: .Client include_c_tags: true }').ok).toBe(true);
+    expect(parseMarrowManifest('Mod { id: "rain" version: "0.1.0" side: .Client include_c_tags: false }').ok).toBe(true);
 
     const srv = parseMarrowManifest('Mod { id: "guard" version: "0.2.0" side: .Server }');
     expect(srv.ok && srv.manifest.side).toBe("server");
@@ -401,6 +403,9 @@ describe("parseMarrowManifest", () => {
       'Mod { id: "ok" version: "0.1.0" keeps_state: yes }',
       'Mod { id: "ok" version: "0.1.0" has_jobs: yes }',
       'Mod { id: "ok" version: "0.1.0" has_jobs: true has_jobs: true }',
+      'Mod { id: "ok" version: "0.1.0" include_c_tags: yes }',
+      'Mod { id: "ok" version: "0.1.0" include_c_tags: "true" }',
+      'Mod { id: "ok" version: "0.1.0" include_c_tags: true include_c_tags: false }',
       'Mod { id: "ok" version: "0.1.0" caps: [.Gen] terrain_preview: yes }',
       'Mod { id: "ok" version: "0.1.0" caps: [.Gen] terrain_preview: true terrain_preview: false }',
       'Mod { id: "ok" version: "0.1.0" terrain_preview: true }',
