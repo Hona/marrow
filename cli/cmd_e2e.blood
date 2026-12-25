@@ -3712,6 +3712,9 @@ priv fn e2e_apply_http_step_meta(
                 .Ok(_) => (),
                 .Err(msg) => return .Err(msg.clone()),
             }
+            if step.kind == .Screenshot {
+                return .Err("${ctx}.expect_json: GET /screenshot replies with a PNG, not JSON")
+            }
             has_meta = true
         }
     }
@@ -8998,6 +9001,7 @@ priv fn e2e_exec_one_step_with_http(
     let ok: bool = false
     let status: u32 = 0u32
     let detail: str = ""
+    let json_reply: Option<str> = .None
 
     let want_status: u32 = e2e_step_want_status(step)
     let (tok, authed) = e2e_step_auth_token(ctrl, step)
@@ -9026,6 +9030,7 @@ priv fn e2e_exec_one_step_with_http(
                     .Ok((resp, ct)) => {
                         status = resp.status
                         e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                        json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                         if resp.status != want_status {
                             detail = "expected HTTP ${want_status}, got ${resp.status}"
                         } else if resp.status != 200u32 {
@@ -9038,24 +9043,18 @@ priv fn e2e_exec_one_step_with_http(
                             } else {
                                 let fm_val: u64 = eb_json_field_u64(body, "failed_mods") ?? 0u64
                                 let allows_failed: bool = step.spec_json.contains("\"failed_mods\"")
-                                let ej_res: Result<(), str> = if fm_val > 0u64 && !allows_failed {
-                                    .Err("/state reported failed_mods=${fm_val} (check GET /logs)")
-                                } else {
-                                    e2e_check_step_expect_json(step, body)
-                                }
                                 let nbytes: u64 = body.len()
                                 st.last_state_json = move body
                                 st.state_dirty = false
-                                match ej_res {
-                                    .Err(msg) => { detail = msg.clone() },
-                                    .Ok(_) => {
-                                        ok = true
-                                        detail = if step.check_unauth {
-                                            "401 unauth + 200 ok (${nbytes} B)"
-                                        } else {
-                                            "200 ok (${nbytes} B)"
-                                        }
-                                    },
+                                if fm_val > 0u64 && !allows_failed {
+                                    detail = "/state reported failed_mods=${fm_val} (check GET /logs)"
+                                } else {
+                                    ok = true
+                                    detail = if step.check_unauth {
+                                        "401 unauth + 200 ok (${nbytes} B)"
+                                    } else {
+                                        "200 ok (${nbytes} B)"
+                                    }
                                 }
                             }
                         }
@@ -9101,6 +9100,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     if resp.status == 200u32 && e2e_is_quit_action_body(step.body_json) {
                         st.quit_sent = true
                         let rtxt: str = slice_to_str_lossy(resp.body.view_of())
@@ -9137,6 +9137,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     st.state_dirty = true
                     st.logs_dirty = true
                     st.events_dirty = true
@@ -9155,6 +9156,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     st.state_dirty = true
                     st.tree_dirty = true
                     st.logs_dirty = true
@@ -9175,6 +9177,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     if resp.status != want_status {
                         detail = "expected HTTP ${want_status}, got ${resp.status}"
                     } else if resp.status != 200u32 {
@@ -9201,6 +9204,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     if resp.status != want_status {
                         detail = "expected HTTP ${want_status}, got ${resp.status}"
                     } else if resp.status != 200u32 {
@@ -9227,6 +9231,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     if resp.status != want_status {
                         detail = "expected HTTP ${want_status}, got ${resp.status}"
                     } else if resp.status != 200u32 {
@@ -9271,6 +9276,7 @@ priv fn e2e_exec_one_step_with_http(
                 .Ok((resp, ct)) => {
                     status = resp.status
                     e2e_record_http(mut st, idx, step, authed, resp.status, ct)
+                    json_reply = .Some(slice_to_str_lossy(resp.body.view_of()))
                     if resp.status != want_status {
                         detail = "expected HTTP ${want_status}, got ${resp.status}"
                     } else if resp.status != 200u32 {
@@ -9956,6 +9962,15 @@ priv fn e2e_exec_one_step_with_http(
                 },
             }
         },
+    }
+
+    if ok {
+        if json_reply is .Some(reply) {
+            if e2e_check_step_expect_json(step, reply) is .Err(msg) {
+                ok = false
+                detail = move msg
+            }
+        }
     }
 
     let t1: u64 = std.sys.Clock.now()
@@ -12238,4 +12253,47 @@ test "cli_e2e_playtest_mock_http_wait_state_click_node_and_strict_logs" {
         }
         assert act_ok
     }
+}
+
+test "cli_e2e_expect_json_is_checked_on_every_json_route" {
+    let ctrl: ControlInfo = ControlInfo { port: 18091u32, token: "tok" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>> = std.sync.Shared.new_mutex<E2eMockHttpState>(
+        E2eMockHttpState {
+            req_lines: Vec.new<str>(),
+            since2_body: "{\"entries\":[]}",
+            since0_bodies: Vec.new<str>(),
+            since0_idx: 0u64,
+            act_body: "{\"ok\":true}",
+        },
+    )
+    defer std.sync.Shared.release_mutex(move mock)
+    let routes: [str; 8] = [
+        "\"method\":\"GET\",\"path\":\"/state\",\"auth\":true",
+        "\"method\":\"GET\",\"path\":\"/tree\"",
+        "\"method\":\"GET\",\"path\":\"/bench\"",
+        "\"method\":\"GET\",\"path\":\"/logs?since=0\"",
+        "\"method\":\"GET\",\"path\":\"/events?since=0\"",
+        "\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/time set 6000\"}",
+        "\"method\":\"POST\",\"path\":\"/config\",\"body\":{\"key\":\"a\",\"value\":\"b\"}",
+        "\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"tree_has\":\"x\"}",
+    ]
+    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.SysC, E2eMockRawHttp(mock) } {
+        let i: u64 = 0u64
+        while i < routes.len() {
+            let doc: str = "{\"id\":\"ej${i}\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{${routes[i]}},{${routes[i]},\"expect_json\":{\"missing\":1}}],\"assertions\":[]}"
+            match parse_e2e_scenario_json(doc) {
+                .Ok(sc) => {
+                    let st: E2eRunState = e2e_new_run_state("")
+                    let plain: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[0u64], 0u64, ctrl, "", 1000u64, mut st)
+                    let wrong: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[1u64], 1u64, ctrl, "", 1000u64, mut st)
+                    std.r#test.assert_msg(plain.ok, "${routes[i]}: ${plain.detail}")
+                    std.r#test.assert_msg(!wrong.ok && wrong.detail.starts_with("expect_json: "), "${routes[i]}: ${wrong.detail}")
+                },
+                .Err(msg) => std.r#test.assert_msg(false, msg),
+            }
+            i += 1u64
+        }
+    }
+    let shot: str = "{\"id\":\"s\",\"mc_versions\":[\"26.4.1\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/screenshot\",\"expect_json\":{\"ok\":true}}],\"assertions\":[]}"
+    assert parse_e2e_scenario_json(shot) is .Err(_)
 }
