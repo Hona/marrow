@@ -48,7 +48,7 @@ pub const MC_DRIVER_DEFAULT_STACK_ARG: str = "-Xss8m"
 /// Grace window in milliseconds to wait for clean exit after sending `quit`.
 pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 20_000u64
 
-priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>]... [--scenario-dir <dir>] [--prism <dir>] [--world <dir>] [--clot <path>]... [--dll <path>] [--agent-jar <path>] [--agent-port <0..65535>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--contact-sheet <path>] [--strict-input] [--strict-logs] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <26.4.1>] [--versions <list>] [--scenario <path>]... [--scenario-dir <dir>] [--prism <dir>] [--world <dir>] [--clot <path>]... [--dll <path>] [--agent-jar <path>] [--agent-port <0..65535>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--contact-sheet <path>] [--strict-input] [--strict-logs] [--fail-fast] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
 
 priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
 priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
@@ -117,6 +117,8 @@ pub struct McDriverOptions {
     pub strict_input: bool
     /// True when `--strict-logs` was passed (enforces strict log hygiene across all log sources).
     pub strict_logs: bool
+    /// True when `--fail-fast` was passed (treats every scenario step and assertion as `required`).
+    pub fail_fast: bool
     /// Window width in pixels passed via `--width`.
     pub width: u32
     /// Window height in pixels passed via `--height`.
@@ -321,6 +323,7 @@ pub fn mc_driver_default_options() -> McDriverOptions {
         contact_sheet_path: ""
         strict_input: false
         strict_logs: false
+        fail_fast: false
         width: MC_DRIVER_DEFAULT_WIDTH
         height: MC_DRIVER_DEFAULT_HEIGHT
         timeout_sec: MC_DRIVER_DEFAULT_TIMEOUT_SEC
@@ -484,6 +487,8 @@ pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
             opts.strict_input = true
         } else if a == "--strict-logs" {
             opts.strict_logs = true
+        } else if a == "--fail-fast" {
+            opts.fail_fast = true
         } else if a == "--width" {
             let v: str = bab_next_arg(args, mut i, a)?
             opts.width = md_require_u32_range(v, MC_DRIVER_MIN_DIM, MC_DRIVER_MAX_DIM, a)?
@@ -3342,8 +3347,10 @@ priv fn md_auto_quit_with_http(
         return
     }
     let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, timeout_ms)
-    e2e_sync_block_probes_before_quit(sc, ctrl, ltimeout, mut st)
-    md_fetch_assertion_snapshots(sc, ctrl, ltimeout, mut st)
+    if st.aborted_at is .None {
+        e2e_sync_block_probes_before_quit(sc, ctrl, ltimeout, mut st)
+        md_fetch_assertion_snapshots(sc, ctrl, ltimeout, mut st)
+    }
     if sc.forbidden_log_patterns.len() > 0u64 {
         if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
             failures.push("forbidden_log_patterns: ${msg}")
@@ -3405,9 +3412,15 @@ priv fn md_step_failure(step: E2eStep, r: E2eStepResult) -> str {
     "#${r.index} ${r.label}${request}: ${r.detail}"
 }
 
-priv fn md_checks_summary(passed: u64, failures: [str]) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + failures.len() * 96u64)
+priv fn md_checks_summary(passed: u64, failures: [str], skipped: u64, aborted_at: Option<u64>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + failures.len() * 96u64)
     b.push_str("${passed} passed, ${failures.len()} failed")
+    if skipped > 0u64 {
+        b.push_str(", ${skipped} skipped")
+    }
+    if aborted_at is .Some(ai) {
+        b.push_str(", aborted at #${ai}")
+    }
     let i: u64 = 0u64
     while i < failures.len() {
         b.push_str(if i == 0u64 { ": " } else { "; " })
@@ -3427,13 +3440,18 @@ priv fn md_format_simple_detail(rep: E2eScenarioReport, exit_desc: str) -> str {
     let failures: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     while i < rep.results.len() {
-        if !rep.results[i].ok {
+        if !rep.results[i].ok && !rep.results[i].skipped {
             let r: E2eStepResult = rep.results[i]
             failures.push("#${r.index} ${r.label}: ${r.detail}")
         }
         i += 1u64
     }
-    let head: str = "${rep.passed}/${rep.total_steps} passed, ${rep.failed} failed, ${exit_desc}"
+    let skip_part: str = if rep.skipped > 0u64 { ", ${rep.skipped} skipped" } else { "" }
+    let abort_part: str = match rep.aborted_at {
+        .Some(ai) => ", aborted at #${ai}",
+        .None => "",
+    }
+    let head: str = "${rep.passed}/${rep.total_steps} passed, ${rep.failed} failed${skip_part}${abort_part}, ${exit_desc}"
     if failures.len() == 0u64 {
         head
     } else {
@@ -3447,7 +3465,7 @@ priv fn md_nearest_screenshot(results: [E2eStepResult]) -> str {
     let i: u64 = 0u64
     while i < results.len() {
         let r: E2eStepResult = results[i]
-        if !r.ok { break }
+        if !r.ok && !r.skipped { break }
         if r.kind == "screenshot" {
             let pos: u64 = try { r.detail.find(" saved=")? } catch { std.NotFound { .. } => r.detail.len() }
             if pos < r.detail.len() { last = r.detail[(pos + 7u64)..].clone() }
@@ -3952,6 +3970,7 @@ priv fn md_record_child_died(
         kind: "process_exit",
         label: "child_died",
         ok: false,
+        skipped: false,
         status: 0u32,
         elapsed_ms: 0u64,
         detail: move msg,
@@ -3959,7 +3978,63 @@ priv fn md_record_child_died(
     idx += 1u64
 }
 
-priv fn md_exec_wait_state_watched(
+priv fn md_should_relaunch(needs_relaunch: bool, exit1: Option<i64>, aborted_at: Option<u64>) -> bool {
+    needs_relaunch && exit1 == .Some(0i64) && aborted_at is .None
+}
+
+priv fn md_skip_step_list(
+    steps: [E2eStep],
+    abort_idx: u64,
+    mut idx: u64,
+    mut skipped: u64,
+    mut results: Vec<E2eStepResult>,
+) {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        results.push(e2e_make_skipped_step_result(idx, steps[i], abort_idx))
+        skipped += 1u64
+        idx += 1u64
+        i += 1u64
+    }
+}
+
+priv fn md_verify_relaunch_msav(
+    game_dir: str,
+    expected_msav_files: [str],
+    mut st: E2eRunState,
+    mut idx: u64,
+    mut passed: u64,
+    mut skipped: u64,
+    mut failures: Vec<str>,
+    mut results: Vec<E2eStepResult>,
+) needs { std.sys.Fs } {
+    let mi: u64 = 0u64
+    while mi < expected_msav_files.len() {
+        let rel_msav: str = expected_msav_files[mi].clone()
+        if st.aborted_at is .Some(abort_idx) {
+            skipped += 1u64
+            results.push(e2e_make_skipped_result(idx, "msav_exists", "verify_msav ${rel_msav}", abort_idx))
+        } else {
+            match eval_e2e_msav_exists(game_dir, rel_msav, true) {
+                .Ok(okm) => {
+                    passed += 1u64
+                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: true, skipped: false, status: 0u32, elapsed_ms: 0u64, detail: move okm })
+                },
+                .Err(msg) => {
+                    failures.push("#${idx} verify_msav ${rel_msav}: ${msg}")
+                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: false, skipped: false, status: 0u32, elapsed_ms: 0u64, detail: move msg })
+                    if st.fail_fast {
+                        st.aborted_at = .Some(idx)
+                    }
+                },
+            }
+        }
+        idx += 1u64
+        mi += 1u64
+    }
+}
+
+priv fn md_exec_wait_state_watched_with_http(
     sc: E2eScenario,
     step: E2eStep,
     idx: u64,
@@ -3967,10 +4042,10 @@ priv fn md_exec_wait_state_watched(
     out_dir: str,
     timeout_ms: u64,
     mut st: E2eRunState,
-) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let total_ms: u64 = if step.timeout_ms > 0u64 { step.timeout_ms } else { E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS }
     if st.child_pid == 0u64 || st.quit_sent || total_ms <= 1000u64 {
-        return e2e_exec_one_step(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
+        return e2e_exec_one_step_with_http(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
     }
     let t0: u64 = std.sys.Clock.now()
     let slice_step: E2eStep = step.clone()
@@ -3979,7 +4054,7 @@ priv fn md_exec_wait_state_watched(
         let rem: u64 = if total_ms > elapsed { total_ms - elapsed } else { 0u64 }
         let chunk: u64 = if rem > 1000u64 { 1000u64 } else if rem > 0u64 { rem } else { 1u64 }
         slice_step.timeout_ms = chunk
-        let r: E2eStepResult = e2e_exec_one_step(sc, slice_step, idx, ctrl, out_dir, timeout_ms, mut st)
+        let r: E2eStepResult = e2e_exec_one_step_with_http(sc, slice_step, idx, ctrl, out_dir, timeout_ms, mut st)
         if r.ok {
             r.elapsed_ms = e2e_elapsed_ms(t0, std.sys.Clock.now())
             return r
@@ -3995,7 +4070,62 @@ priv fn md_exec_wait_state_watched(
             return r
         }
     }
-    e2e_exec_one_step(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
+    e2e_exec_one_step_with_http(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
+}
+
+priv fn md_exec_step_list_collect_with_http(
+    sc: E2eScenario,
+    steps: [E2eStep],
+    ctrl: ControlInfo,
+    out_dir: str,
+    timeout_ms: u64,
+    mut st: E2eRunState,
+    mut idx: u64,
+    mut passed: u64,
+    mut skipped: u64,
+    mut failures: Vec<str>,
+    mut results: Vec<E2eStepResult>,
+) needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if st.child_died {
+            break
+        }
+        if st.aborted_at is .Some(abort_idx) {
+            if e2e_should_skip_after_abort(steps[i], st.quit_sent) {
+                results.push(e2e_make_skipped_step_result(idx, steps[i], abort_idx))
+                skipped += 1u64
+                idx += 1u64
+                i += 1u64
+                continue
+            }
+        }
+        if st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
+            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
+            break
+        }
+        let r: E2eStepResult = if steps[i].kind is .WaitState {
+            md_exec_wait_state_watched_with_http(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
+        } else {
+            e2e_exec_one_step_with_http(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
+        }
+        let step_ok: bool = r.ok
+        if step_ok {
+            passed += 1u64
+        } else {
+            failures.push(md_step_failure(steps[i], r))
+            if (steps[i].required || st.fail_fast) && st.aborted_at is .None {
+                st.aborted_at = .Some(idx)
+            }
+        }
+        results.push(move r)
+        idx += 1u64
+        i += 1u64
+        if !step_ok && st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
+            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
+            break
+        }
+    }
 }
 
 priv fn md_exec_step_list_collect(
@@ -4007,36 +4137,12 @@ priv fn md_exec_step_list_collect(
     mut st: E2eRunState,
     mut idx: u64,
     mut passed: u64,
+    mut skipped: u64,
     mut failures: Vec<str>,
     mut results: Vec<E2eStepResult>,
 ) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
-    let i: u64 = 0u64
-    while i < steps.len() {
-        if st.child_died {
-            break
-        }
-        if st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
-            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
-            break
-        }
-        let r: E2eStepResult = if steps[i].kind is .WaitState {
-            md_exec_wait_state_watched(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
-        } else {
-            e2e_exec_one_step(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
-        }
-        let step_ok: bool = r.ok
-        if step_ok {
-            passed += 1u64
-        } else {
-            failures.push(md_step_failure(steps[i], r))
-        }
-        results.push(move r)
-        idx += 1u64
-        i += 1u64
-        if !step_ok && st.child_pid != 0u64 && !st.quit_sent && !bab_pid_is_alive(st.child_pid) {
-            md_record_child_died(steps.len() - i, mut st, mut idx, mut failures, mut results)
-            break
-        }
+    provide { E2eSysRawHttp } {
+        md_exec_step_list_collect_with_http(sc, steps, ctrl, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
     }
 }
 
@@ -4077,6 +4183,7 @@ priv fn md_run_strict_logs_check(
                 kind: "strict_logs",
                 label: label.clone(),
                 ok: true,
+                skipped: false,
                 status: 0u32,
                 elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
                 detail: move msg,
@@ -4089,6 +4196,7 @@ priv fn md_run_strict_logs_check(
                 kind: "strict_logs",
                 label: label.clone(),
                 ok: false,
+                skipped: false,
                 status: 0u32,
                 elapsed_ms: e2e_elapsed_ms(sl0, std.sys.Clock.now()),
                 detail: move msg,
@@ -4187,8 +4295,10 @@ priv fn md_run_scenarios_live(
                     total_steps: 1u64,
                     passed: 0u64,
                     failed: 1u64,
+                    skipped: 0u64,
+                    aborted_at: .None,
                     elapsed_ms: el0,
-                    results: [E2eStepResult { index: 0u64, kind: "world_setup", label: "world_setup", ok: false, status: 0u32, elapsed_ms: ws_el, detail: move wmsg }],
+                    results: [E2eStepResult { index: 0u64, kind: "world_setup", label: "world_setup", ok: false, skipped: false, status: 0u32, elapsed_ms: ws_el, detail: move wmsg }],
                 })
                 md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
                 return rows
@@ -4201,6 +4311,7 @@ priv fn md_run_scenarios_live(
                 out_dir,
                 timeout_ms,
                 opts.strict_logs,
+                opts.fail_fast,
                 mut all_keyframes,
             )
             let fail_shot: str = ""
@@ -4232,6 +4343,7 @@ priv fn md_run_scenarios_live(
                             kind: "strict_logs",
                             label: "strict_logs (shutdown)",
                             ok: false,
+                            skipped: false,
                             status: 0u32,
                             elapsed_ms: 0u64,
                             detail: move smsg,
@@ -4272,8 +4384,10 @@ priv fn md_run_scenarios_live(
                 total_steps: 1u64,
                 passed: 0u64,
                 failed: 1u64,
+                skipped: 0u64,
+                aborted_at: .None,
                 elapsed_ms: 0u64,
-                results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
+                results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, skipped: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
             })
             si += 1u64
             continue
@@ -4282,8 +4396,10 @@ priv fn md_run_scenarios_live(
         st.child_pid = child1.pid().to_u64()
         let want_sl: bool = sc.strict_logs || opts.strict_logs
         st.strict_logs = want_sl
+        st.fail_fast = opts.fail_fast
         let idx: u64 = 0u64
         let passed: u64 = 0u64
+        let skipped: u64 = 0u64
         let failures: Vec<str> = Vec.new<str>()
         let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
 
@@ -4296,12 +4412,15 @@ priv fn md_run_scenarios_live(
         let ws_tn: u64 = std.sys.Clock.now()
         if md_apply_world_setup(ctrl1, ptimeout, extra, has_world, md_entry_known_difficulty(staged_difficulty, si), sc.id, mut warnings_out) is .Err(wmsg) {
             failures.push("#${idx} world_setup: ${wmsg}")
-            results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tn, std.sys.Clock.now()), detail: move wmsg })
+            results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, skipped: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tn, std.sys.Clock.now()), detail: move wmsg })
+            if st.fail_fast && st.aborted_at is .None {
+                st.aborted_at = .Some(idx)
+            }
             idx += 1u64
         }
 
-        md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
-        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
         if !st.quit_sent && !st.child_died && sc.forbidden_log_patterns.len() > 0u64 {
             let lt0: u64 = std.sys.Clock.now()
             let fl_res: Result<(), str> = provide { E2eSysRawHttp } {
@@ -4309,11 +4428,11 @@ priv fn md_run_scenarios_live(
             }
             if fl_res is .Err(fmsg) {
                 failures.push("#${idx} forbidden_log_patterns: ${fmsg}")
-                results.push(E2eStepResult { index: idx, kind: "logs_absent", label: "forbidden_log_patterns", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(lt0, std.sys.Clock.now()), detail: move fmsg })
+                results.push(E2eStepResult { index: idx, kind: "logs_absent", label: "forbidden_log_patterns", ok: false, skipped: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(lt0, std.sys.Clock.now()), detail: move fmsg })
                 idx += 1u64
             }
         }
-        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
         if want_sl {
             md_run_strict_logs_check(sc, ctrl1, timeout_ms, !st.child_died, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
         }
@@ -4328,16 +4447,18 @@ priv fn md_run_scenarios_live(
             "${passed}/${passed} checks passed (shared_jvm=true)"
         } else {
             let (fs, fl) = md_failure_context(results.view_of(), ctrl1, timeout_ms, !st.quit_sent && !st.child_died)
-            md_with_failure_context(md_checks_summary(passed, failures.view_of()), fs, fl)
+            md_with_failure_context(md_checks_summary(passed, failures.view_of(), skipped, st.aborted_at), fs, fl)
         }
         rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el, detail))
         reports.push(E2eScenarioReport {
             scenario: sc.id.clone(),
             source: items[si].source.clone(),
             dry_run: false,
-            total_steps: passed + n_fail,
+            total_steps: passed + n_fail + skipped,
             passed: passed,
             failed: n_fail,
+            skipped: skipped,
+            aborted_at: st.aborted_at,
             elapsed_ms: el,
             results: move results,
         })
@@ -4359,8 +4480,10 @@ priv fn md_run_scenarios_live(
             total_steps: 1u64,
             passed: 0u64,
             failed: 1u64,
+            skipped: 0u64,
+            aborted_at: .None,
             elapsed_ms: 0u64,
-            results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
+            results: [E2eStepResult { index: 0u64, kind: "lifecycle", label: "shared_jvm", ok: false, skipped: false, status: 0u32, elapsed_ms: 0u64, detail: move msg }],
         })
         md_write_run_artifacts(plan.version, opts, rows.view_of(), reports.view_of(), all_keyframes.view_of(), mut warnings_out)
         return rows
@@ -4371,8 +4494,10 @@ priv fn md_run_scenarios_live(
     st.child_pid = child1.pid().to_u64()
     let want_sl: bool = sc.strict_logs || opts.strict_logs
     st.strict_logs = want_sl
+    st.fail_fast = opts.fail_fast
     let idx: u64 = 0u64
     let passed: u64 = 0u64
+    let skipped: u64 = 0u64
     let failures: Vec<str> = Vec.new<str>()
     let results: Vec<E2eStepResult> = Vec.new<E2eStepResult>()
 
@@ -4385,12 +4510,15 @@ priv fn md_run_scenarios_live(
     let ws_tl: u64 = std.sys.Clock.now()
     if md_apply_world_setup(ctrl1, ptimeout1, extra, has_world, md_entry_known_difficulty(staged_difficulty, last_idx), sc.id, mut warnings_out) is .Err(wmsg) {
         failures.push("#${idx} world_setup: ${wmsg}")
-        results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tl, std.sys.Clock.now()), detail: move wmsg })
+        results.push(E2eStepResult { index: idx, kind: "world_setup", label: "world_setup", ok: false, skipped: false, status: 0u32, elapsed_ms: e2e_elapsed_ms(ws_tl, std.sys.Clock.now()), detail: move wmsg })
+        if st.fail_fast && st.aborted_at is .None {
+            st.aborted_at = .Some(idx)
+        }
         idx += 1u64
     }
 
-    md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
-    md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+    md_exec_step_list_collect(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+    md_exec_step_list_collect(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
 
     let fail_logs: str = ""
     if failures.len() > 0u64 && !st.quit_sent && !st.child_died {
@@ -4412,32 +4540,22 @@ priv fn md_run_scenarios_live(
         }
         let emsg: str = if tail1.len() > 0u64 { "${base1} | log tail: ${tail1}" } else { base1 }
         failures.push(emsg.clone())
-        results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_1_exit", ok: false, status: 0u32, elapsed_ms: exit1_ms, detail: move emsg })
+        results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_1_exit", ok: false, skipped: false, status: 0u32, elapsed_ms: exit1_ms, detail: move emsg })
         idx += 1u64
     }
 
-    if needs_relaunch && exit1 == .Some(0i64) {
+    let run_launch2: bool = false
+    let checked_launch1_sl: bool = false
+    if md_should_relaunch(needs_relaunch, exit1, st.aborted_at) {
         // Check launch_1 telemetry and latest.log before child2 overwrites snapshots or Log4j rotates latest.log.
         if want_sl {
             md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs (launch_1)", mut st, mut idx, mut passed, mut failures, mut results)
+            checked_launch1_sl = true
         }
-        let mi: u64 = 0u64
-        while mi < extra.relaunch.expected_msav_files.len() {
-            let rel_msav: str = extra.relaunch.expected_msav_files[mi].clone()
-            match eval_e2e_msav_exists(plan.game_dir, rel_msav, true) {
-                .Ok(okm) => {
-                    passed += 1u64
-                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: true, status: 0u32, elapsed_ms: 0u64, detail: move okm })
-                },
-                .Err(msg) => {
-                    failures.push("#${idx} verify_msav ${rel_msav}: ${msg}")
-                    results.push(E2eStepResult { index: idx, kind: "msav_exists", label: "verify_msav ${rel_msav}", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move msg })
-                },
-            }
-            idx += 1u64
-            mi += 1u64
-        }
-
+        md_verify_relaunch_msav(plan.game_dir, extra.relaunch.expected_msav_files.view_of(), mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        run_launch2 = st.aborted_at is .None
+    }
+    if run_launch2 {
         st.quit_sent = false
         st.last_logs_json = ""
         st.last_state_json = ""
@@ -4476,7 +4594,7 @@ priv fn md_run_scenarios_live(
                         e2e_collect_block_state_probes(extra.reload_steps.view_of(), mut probes2)
                         e2e_collect_block_state_probes(sc.assertions.view_of(), mut probes2)
                         md_preregister_probes(ctrl2, ptimeout1, probes2.view_of(), mut st)
-                        md_exec_step_list_collect(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+                        md_exec_step_list_collect(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
                         if failures.len() > 0u64 && !st.quit_sent && !st.child_died && fail_logs.len() == 0u64 {
                             let (_, fl2) = md_failure_context(results.view_of(), ctrl2, timeout_ms, true)
                             fail_logs = move fl2
@@ -4494,10 +4612,10 @@ priv fn md_run_scenarios_live(
                                 .None => "launch_2 did not exit cleanly; killed process tree",
                             }
                             failures.push(emsg2.clone())
-                            results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_2_exit", ok: false, status: 0u32, elapsed_ms: exit2_ms, detail: move emsg2 })
+                            results.push(E2eStepResult { index: idx, kind: "process_exit", label: "launch_2_exit", ok: false, skipped: false, status: 0u32, elapsed_ms: exit2_ms, detail: move emsg2 })
                             idx += 1u64
                         }
-                        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
+                        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
                     },
                     .Err(msg) => {
                         let logs2: MdLaunchLogs = MdLaunchLogs {
@@ -4509,7 +4627,7 @@ priv fn md_run_scenarios_live(
                         let (det2, lived2_ms) = md_finish_failed_start(move child2, self_pid, t_launch2, msg, logs2, opts.out_dir)
                         let rmsg: str = "relaunch: ${det2}"
                         failures.push(rmsg.clone())
-                        results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: lived2_ms, detail: move rmsg })
+                        results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, skipped: false, status: 0u32, elapsed_ms: lived2_ms, detail: move rmsg })
                         idx += 1u64
                     },
                 }
@@ -4517,7 +4635,7 @@ priv fn md_run_scenarios_live(
             .Err(msg) => {
                 let rmsg: str = "relaunch: ${msg}"
                 failures.push(rmsg.clone())
-                results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, status: 0u32, elapsed_ms: 0u64, detail: move rmsg })
+                results.push(E2eStepResult { index: idx, kind: "lifecycle", label: "launch_2", ok: false, skipped: false, status: 0u32, elapsed_ms: 0u64, detail: move rmsg })
                 idx += 1u64
             },
         }
@@ -4525,8 +4643,13 @@ priv fn md_run_scenarios_live(
             md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs (launch_2)", mut st, mut idx, mut passed, mut failures, mut results)
         }
     } else {
-        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures, mut results)
-        if want_sl {
+        if needs_relaunch && !st.child_died {
+            if st.aborted_at is .Some(abort_idx) {
+                md_skip_step_list(extra.reload_steps.view_of(), abort_idx, mut idx, mut skipped, mut results)
+            }
+        }
+        md_exec_step_list_collect(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut skipped, mut failures, mut results)
+        if want_sl && !checked_launch1_sl {
             md_run_strict_logs_check(sc, ctrl1, timeout_ms, false, "strict_logs", mut st, mut idx, mut passed, mut failures, mut results)
         }
     }
@@ -4539,16 +4662,18 @@ priv fn md_run_scenarios_live(
         "${passed}/${passed} checks passed (relaunch=${needs_relaunch})"
     } else {
         let (shot, _) = md_failure_context(results.view_of(), ctrl1, timeout_ms, false)
-        md_with_failure_context(md_checks_summary(passed, failures.view_of()), shot, fail_logs)
+        md_with_failure_context(md_checks_summary(passed, failures.view_of(), skipped, st.aborted_at), shot, fail_logs)
     }
     rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, el_last, detail))
     reports.push(E2eScenarioReport {
         scenario: sc.id.clone(),
         source: items[last_idx].source.clone(),
         dry_run: false,
-        total_steps: passed + n_fail_last,
+        total_steps: passed + n_fail_last + skipped,
         passed: passed,
         failed: n_fail_last,
+        skipped: skipped,
+        aborted_at: st.aborted_at,
         elapsed_ms: el_last,
         results: move results,
     })
