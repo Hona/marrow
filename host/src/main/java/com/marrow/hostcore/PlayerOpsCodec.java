@@ -133,6 +133,20 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_BLOCK_SOUNDS = 11;
     /** Synchronous host upcall opcode: atomically split/take items from a live {@code ItemEntity}. */
     public static final int SYNC_OP_ENTITY_ITEM_TAKE = 12;
+    /** Synchronous host upcall opcode: read loaded {@code BeehiveBlockEntity} state. */
+    public static final int SYNC_OP_BEEHIVE_INFO = 13;
+    /** Synchronous host upcall opcode: read {@code NeutralMob} persistent anger state. */
+    public static final int SYNC_OP_ENTITY_ANGER = 14;
+    /** Synchronous host upcall opcode: read vanilla {@code Bee} nectar, sting, hive, and flower state. */
+    public static final int SYNC_OP_BEE_INFO = 15;
+    /** Synchronous host upcall opcode: steer a live {@code Mob} via {@code PathNavigation.moveTo}. */
+    public static final int SYNC_OP_ENTITY_MOVE_TO = 16;
+    /** Synchronous host upcall opcode: stop a live {@code Mob}'s {@code PathNavigation}. */
+    public static final int SYNC_OP_ENTITY_STOP_NAV = 17;
+    /** Synchronous host upcall opcode: aim a live {@code Mob}'s {@code LookControl.setLookAt}. */
+    public static final int SYNC_OP_ENTITY_LOOK_AT = 18;
+    /** Synchronous host upcall opcode: set or clear {@code NeutralMob} persistent anger. */
+    public static final int SYNC_OP_ENTITY_SET_ANGER = 19;
 
     /** Returns {@code true} when {@code op} falls in {@link PlayerOpsCodec}'s reserved {@code 1..49} sync range. */
     public static boolean isPlayerSyncOp(int op) {

@@ -7201,6 +7201,72 @@ public final class HostCoreRuntimeTest {
             checkEq(0x1111L, frame.getLong(HostAbi.HF_HELD_ITEM_HASH), "survival: throw restores HF_HELD_ITEM_HASH");
             checkEq(0x2222L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "survival: throw restores HF_COMBAT_LOOT_ACTOR");
 
+            // 1b. Vanilla EV_BLOCK_PLACE stages explicit blockHash + blockStateId, restores in finally,
+            //     keeps defId == 0 -> non-zero upgrade, and deduplicates non-zero -> 0 and 0 -> 0.
+            {
+                final int[] seenExplicitSid = new int[1];
+                final int[] seenDim = new int[1];
+                final int[] placeCalls = new int[1];
+                Runnable prevOnDispatch = b.onDispatch;
+                rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                    @Override public int resolveDefId(Object obj) { return "vanilla".equals(obj) ? 0 : 7; }
+                    @Override public int resolveStateMeta(Object obj) { return "vanilla".equals(obj) ? 0 : 3; }
+                });
+                b.onDispatch = () -> {
+                    placeCalls[0]++;
+                    seenTarget[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                    seenExplicitSid[0] = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L);
+                    seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    seenPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    seenDim[0] = frame.getInt(HostAbi.HF_DIMENSION_ID);
+                };
+                long hiveHash = Xxh64.hash("minecraft:beehive");
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0x3333L);
+                frame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, 0x4444);
+                try {
+                    rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 55L, -1, 9, 65, -3, 1,
+                        "vanilla", 1, true, "wrench", WorldEventGate.EV_FLAG_CREATIVE, hiveHash, 18432);
+                    checkEq(1, placeCalls[0], "i592c: vanilla PLACE dispatched once");
+                    checkEq(hiveHash, seenTarget[0], "i592c: vanilla PLACE writes blockHash");
+                    checkEq(18432, seenExplicitSid[0], "i592c: vanilla PLACE writes blockStateId");
+                    checkEq(55L, seenActor[0], "i592c: vanilla PLACE writes actor playerId");
+                    checkEq(-1, seenDim[0], "i592c: vanilla PLACE writes dim");
+                    checkEq(WorldEventGate.packBlockPos(9, 65, -3), seenPos[0], "i592c: vanilla PLACE writes pos64");
+                    checkEq(0x3333L, frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET), "i592c: restores TARGET");
+                    checkEq(0x4444, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L), "i592c: restores DROPS+8");
+
+                    // Duplicate vanilla (0 -> 0) dropped; upgrade (0 -> 7) allowed; follow-up (7 -> 0) dropped.
+                    rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 55L, -1, 9, 65, -3, 1,
+                        "vanilla", 1, true, "wrench", 0, hiveHash, 18432);
+                    checkEq(1, placeCalls[0], "i592c: duplicate vanilla PLACE deduped");
+                    rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 55L, -1, 9, 65, -3, 1,
+                        "blk", 0, false, "wrench", 0);
+                    checkEq(2, placeCalls[0], "i592c: defId 0 -> 7 upgrade preserved");
+                    checkEq(0, seenExplicitSid[0], "i592c: Marrow PLACE clears DROPS+8 during dispatch");
+                    rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 55L, -1, 9, 65, -3, 1,
+                        "vanilla", 0, false, "wrench", 0, hiveHash, 18432);
+                    checkEq(2, placeCalls[0], "i592c: non-zero -> 0 PLACE deduped");
+
+                    // Client-side vanilla PLACE is dropped.
+                    rt.onBlockEvent(true, false, HostAbi.EV_BLOCK_PLACE, 55L, -1, 10, 65, -3, 1,
+                        "vanilla", 0, false, "wrench", 0, hiveHash, 18432);
+                    checkEq(2, placeCalls[0], "i592c: client-side PLACE dropped");
+
+                    // Drain the two pushed PLACE records (plus any prior throw-path record) cleanly.
+                    while (rt.rings().serverEvent.tryPop(evBuf, 0, evBuf.length) > 0) {
+                        // drained
+                    }
+                } finally {
+                    frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, 0L);
+                    frame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, 0);
+                    b.onDispatch = prevOnDispatch;
+                    rt.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
+                        @Override public int resolveDefId(Object obj) { return 7; }
+                        @Override public int resolveStateMeta(Object obj) { return 3; }
+                    });
+                }
+            }
+
             // 2. Scoped playerDestroy drop suppression (one-shot, nested, position- and level-scoped).
             Object lvlA = new Object();
             Object lvlB = new Object();
@@ -12754,6 +12820,7 @@ public final class HostCoreRuntimeTest {
                         && !rt.dispatchItemUseLifecycle(1L, 0, 0, 64, 0, 0, false, false, 3L, 1, 0, HostCoreRuntime.EV_FLAG_ITEM_FINISH_USE, 0)
                         && rt.dispatchChunkGen(-1, 2, 3) == 0
                         && rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 1, 64, 1, 1, "blk", 0, false, null) == 0
+                        && rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 1L, 0, 2, 64, 1, 1, "vanilla", 0, false, null, 0, 0xBEE0L, 1234) == 0
                         && rt.dispatch(HostAbi.HOOK_ITEM_ACTION) == 0
                         && rt.dispatch(HostAbi.HOOK_WORLD_LOAD) == 0
                         && rt.onWorldLoad(dir.resolve("w")) == 0

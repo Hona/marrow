@@ -185,6 +185,7 @@ public final class Mc264Hooks {
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
     public static final String CLS_ITEM = "net/minecraft/world/item/Item";
+    public static final String CLS_BLOCK_ITEM = "net/minecraft/world/item/BlockItem";
     public static final String CLS_ITEM_STACK = "net/minecraft/world/item/ItemStack";
     public static final String CLS_TOOLTIP_FLAG = "net/minecraft/world/item/TooltipFlag";
     public static final String DESC_ADD_DETAILS_TO_TOOLTIP =
@@ -852,6 +853,20 @@ public final class Mc264Hooks {
                 Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "player", "Lnet/minecraft/server/level/ServerPlayer;"),
                 Arg.field(CLS_SERVER_PLAYER_GAME_MODE, "gameModeForPlayer", "Lnet/minecraft/world/level/GameType;"),
                 Arg.aload(1), Arg.aload(2), Arg.aload(3), Arg.iload(4), Arg.iload(5))
+        )),
+        Map.entry(CLS_BLOCK_ITEM, List.of(
+            // Dispatch zero-tax HOOK_BLOCK_PLACE for vanilla block placements right after
+            // Block.setPlacedBy (after block-state/block-entity tag application, before consume).
+            Hook.redirectInvoke(
+                "place",
+                "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/Block",
+                    "setPlacedBy",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V"),
+                ADAPTER, "onBlockItemSetPlacedBy",
+                "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/context/BlockPlaceContext;)V",
+                Arg.aload(1))
         )),
         Map.entry(CLS_LOOT_TABLE, List.of(
             // Zero-tax global loot modifier hook (HOOK_LOOT_MODIFY) wrapping outermost getRandomItemsRaw.

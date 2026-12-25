@@ -113,6 +113,43 @@ pub const ENTITY_DISPLAY_NAME_MAX_BYTES: u64 = 512u64
 /// Maximum UTF-8 bytes returned by `WorldRead.username_for_uuid` (`64`).
 pub const USERNAME_MAX_BYTES: u64 = 64u64
 
+/// Maximum UTF-8 byte length of a `WorldRead.block_state_prop` property name (`64`).
+pub const BLOCK_STATE_PROP_NAME_MAX_BYTES: u64 = 64u64
+/// Maximum UTF-8 byte length of a `WorldRead.block_state_prop` property value (`128`).
+pub const BLOCK_STATE_PROP_VALUE_MAX_BYTES: u64 = 128u64
+
+/// Fixed little-endian wire size of one `BeehiveInfo` (`4` bytes).
+pub const BEEHIVE_INFO_WIRE_BYTES: u64 = 4u64
+/// `BeehiveInfo` wire flag bit 0: `BeehiveBlockEntity.isSedated()`.
+pub const BEEHIVE_FLAG_SEDATED: u8 = 1u8
+
+/// Fixed little-endian wire size of one `AngerInfo` (`16` bytes).
+pub const ANGER_INFO_WIRE_BYTES: u64 = 16u64
+/// `AngerInfo` wire flag bit 0: `NeutralMob.isAngry()`.
+pub const ANGER_FLAG_IS_ANGRY: u32 = 1u32
+
+/// Fixed little-endian wire size of one `BeeInfo` (`28` bytes).
+pub const BEE_INFO_WIRE_BYTES: u64 = 28u64
+/// `BeeInfo` wire flag bit 0: `Bee.hasNectar()`.
+pub const BEE_FLAG_HAS_NECTAR: u32 = 1u32 << 0u32
+/// `BeeInfo` wire flag bit 1: `Bee.hasStung()`.
+pub const BEE_FLAG_HAS_STUNG: u32 = 1u32 << 1u32
+/// `BeeInfo` wire flag bit 2: `Bee.getHivePos()` is present.
+pub const BEE_FLAG_HAS_HIVE: u32 = 1u32 << 2u32
+/// `BeeInfo` wire flag bit 3: `Bee.getSavedFlowerPos()` is present.
+pub const BEE_FLAG_HAS_FLOWER: u32 = 1u32 << 3u32
+
+/// Maximum navigation speed modifier for `WorldWrite.entity_move_to` (`4.0`).
+pub const ENTITY_NAV_MAX_SPEED: f32 = 4.0f32
+/// Maximum `WorldWrite.entity_move_to` pathfinding calls accepted per server tick (`24`).
+pub const ENTITY_NAV_MAX_PATHS_PER_TICK: u32 = 24u32
+/// Maximum absolute X/Z coordinate accepted by mob navigation and look ops (`30_000_000.0`).
+pub const ENTITY_NAV_MAX_XZ: f64 = 30000000.0f64
+/// Maximum absolute Y coordinate accepted by mob navigation and look ops (`20_000_000.0`).
+pub const ENTITY_NAV_MAX_Y: f64 = 20000000.0f64
+/// Maximum persistent anger duration in ticks for `WorldWrite.entity_set_anger` (`72_000`, 1 hour at 20 TPS).
+pub const ENTITY_ANGER_MAX_TICKS: i32 = 72000i32
+
 /// Maximum particle count per `WorldWrite.spawn_particle` call (`1024`).
 pub const PARTICLE_MAX_COUNT: u32 = 1024u32
 /// `WorldWrite.spawn_particle` flag bit 0: emit `ItemParticleOption` using `extra` as `item_hash`.
@@ -486,6 +523,262 @@ pub fn decode_block_sounds(src: [u8]) -> Option<BlockSounds> {
     })
 }
 
+/// Read-only snapshot of a loaded `BeehiveBlockEntity` returned by `WorldRead.beehive_info`.
+@derive(Copy, Eq)
+pub struct BeehiveInfo {
+    /// Number of bees currently stored in the hive (`0..=255`).
+    pub occupant_count: u8
+    /// Current `BeehiveBlock.HONEY_LEVEL` block-state value (`0..=5`, or `0` if absent).
+    pub honey_level: u8
+    /// `true` when smoked by a lit campfire underneath (`BeehiveBlockEntity.isSedated()`).
+    pub is_sedated: bool
+}
+
+/// Returns a zeroed `BeehiveInfo`.
+@budget(max_heap_allocs: 0)
+pub fn beehive_info_empty() -> BeehiveInfo {
+    BeehiveInfo { occupant_count: 0u8, honey_level: 0u8, is_sedated: false }
+}
+
+/// Read-only snapshot of a `NeutralMob`'s persistent anger state returned by `WorldRead.entity_anger`.
+@derive(Copy, Eq)
+pub struct AngerInfo {
+    /// `true` when `NeutralMob.isAngry()` is currently `true`.
+    pub is_angry: bool
+    /// Remaining persistent anger ticks (`0` when not angry; clamped to `i32` max).
+    pub remaining_ticks: i32
+    /// Resolved persistent anger target entity ID (`ai.ENTITY_NULL` when absent or unloaded).
+    pub target: ai.EntityId
+}
+
+/// Returns a calm, untargeted `AngerInfo`.
+@budget(max_heap_allocs: 0)
+pub fn anger_info_empty() -> AngerInfo {
+    AngerInfo { is_angry: false, remaining_ticks: 0i32, target: ai.ENTITY_NULL }
+}
+
+/// Read-only snapshot of a vanilla `Bee` returned by `WorldRead.bee_info`.
+@derive(Copy, Eq)
+pub struct BeeInfo {
+    /// `true` when the bee is carrying nectar (`Bee.hasNectar()`).
+    pub has_nectar: bool
+    /// `true` when the bee has already stung a target (`Bee.hasStung()`).
+    pub has_stung: bool
+    /// `true` when `hive_pos` holds the bee's remembered hive position.
+    pub has_hive: bool
+    /// Remembered hive block position (`(0, 0, 0)` when `!has_hive`).
+    pub hive_pos: prim.BlockPos
+    /// `true` when `flower_pos` holds the bee's remembered flower position.
+    pub has_flower: bool
+    /// Remembered flower block position (`(0, 0, 0)` when `!has_flower`).
+    pub flower_pos: prim.BlockPos
+}
+
+/// Returns a zeroed `BeeInfo` with no hive or flower position.
+@budget(max_heap_allocs: 0)
+pub fn bee_info_empty() -> BeeInfo {
+    BeeInfo {
+        has_nectar: false,
+        has_stung: false,
+        has_hive: false,
+        hive_pos: prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 },
+        has_flower: false,
+        flower_pos: prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 },
+    }
+}
+
+/// Returns `true` when `pos` is finite and within bounded world coordinates for mob navigation/look.
+@budget(max_heap_allocs: 0)
+pub fn entity_nav_pos_valid(pos: Vec3d) -> bool {
+    std.f64.is_finite(pos.x)
+        && std.f64.is_finite(pos.y)
+        && std.f64.is_finite(pos.z)
+        && pos.x >= -ENTITY_NAV_MAX_XZ && pos.x <= ENTITY_NAV_MAX_XZ
+        && pos.z >= -ENTITY_NAV_MAX_XZ && pos.z <= ENTITY_NAV_MAX_XZ
+        && pos.y >= -ENTITY_NAV_MAX_Y && pos.y <= ENTITY_NAV_MAX_Y
+}
+
+/// Clamps a navigation speed modifier to `0.0..=ENTITY_NAV_MAX_SPEED` (`0.0` if non-finite).
+@budget(max_heap_allocs: 0)
+pub fn entity_nav_clamp_speed(speed: f32) -> f32 {
+    if !std.f32.is_finite(speed) || speed <= 0.0f32 {
+        0.0f32
+    } else if speed > ENTITY_NAV_MAX_SPEED {
+        ENTITY_NAV_MAX_SPEED
+    } else {
+        speed
+    }
+}
+
+/// Encodes `info` into `dst[0..4]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_beehive_info(info: BeehiveInfo, mut dst: [u8]) -> bool {
+    if dst.len() < BEEHIVE_INFO_WIRE_BYTES { return false }
+    dst[0u64] = info.occupant_count
+    dst[1u64] = info.honey_level
+    dst[2u64] = if info.is_sedated { BEEHIVE_FLAG_SEDATED } else { 0u8 }
+    dst[3u64] = 0u8
+    true
+}
+
+/// Decodes one 4-byte little-endian `BeehiveInfo` from `src[0..4]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_beehive_info(src: [u8]) -> Option<BeehiveInfo> {
+    if src.len() < BEEHIVE_INFO_WIRE_BYTES { return .None }
+    .Some(BeehiveInfo {
+        occupant_count: src[0u64],
+        honey_level: src[1u64],
+        is_sedated: (src[2u64] & BEEHIVE_FLAG_SEDATED) != 0u8,
+    })
+}
+
+/// Encodes `info` into `dst[0..16]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_anger_info(info: AngerInfo, mut dst: [u8]) -> bool {
+    if dst.len() < ANGER_INFO_WIRE_BYTES { return false }
+    let flags: u32 = if info.is_angry { ANGER_FLAG_IS_ANGRY } else { 0u32 }
+    let rem: i32 = if info.remaining_ticks < 0i32 { 0i32 } else { info.remaining_ticks }
+    wire.put_u32_le(mut dst, 0u64, flags)
+    wire.put_i32_le(mut dst, 4u64, rem)
+    wire.put_u64_le(mut dst, 8u64, info.target.bits)
+    true
+}
+
+/// Decodes one 16-byte little-endian `AngerInfo` from `src[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_anger_info(src: [u8]) -> Option<AngerInfo> {
+    if src.len() < ANGER_INFO_WIRE_BYTES { return .None }
+    let flags: u32 = wire.get_u32_le(src, 0u64)
+    let raw_rem: i32 = wire.get_i32_le(src, 4u64)
+    .Some(AngerInfo {
+        is_angry: (flags & ANGER_FLAG_IS_ANGRY) != 0u32,
+        remaining_ticks: if raw_rem < 0i32 { 0i32 } else { raw_rem },
+        target: ai.EntityId { bits: wire.get_u64_le(src, 8u64) },
+    })
+}
+
+/// Encodes `info` into `dst[0..28]` in little-endian order.
+@budget(max_heap_allocs: 0)
+pub fn encode_bee_info(info: BeeInfo, mut dst: [u8]) -> bool {
+    if dst.len() < BEE_INFO_WIRE_BYTES { return false }
+    let flags: u32 = (if info.has_nectar { BEE_FLAG_HAS_NECTAR } else { 0u32 })
+        | (if info.has_stung { BEE_FLAG_HAS_STUNG } else { 0u32 })
+        | (if info.has_hive { BEE_FLAG_HAS_HIVE } else { 0u32 })
+        | (if info.has_flower { BEE_FLAG_HAS_FLOWER } else { 0u32 })
+    wire.put_u32_le(mut dst, 0u64, flags)
+    wire.put_i32_le(mut dst, 4u64, if info.has_hive { info.hive_pos.x } else { 0i32 })
+    wire.put_i32_le(mut dst, 8u64, if info.has_hive { info.hive_pos.y } else { 0i32 })
+    wire.put_i32_le(mut dst, 12u64, if info.has_hive { info.hive_pos.z } else { 0i32 })
+    wire.put_i32_le(mut dst, 16u64, if info.has_flower { info.flower_pos.x } else { 0i32 })
+    wire.put_i32_le(mut dst, 20u64, if info.has_flower { info.flower_pos.y } else { 0i32 })
+    wire.put_i32_le(mut dst, 24u64, if info.has_flower { info.flower_pos.z } else { 0i32 })
+    true
+}
+
+/// Decodes one 28-byte little-endian `BeeInfo` from `src[0..28]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_bee_info(src: [u8]) -> Option<BeeInfo> {
+    if src.len() < BEE_INFO_WIRE_BYTES { return .None }
+    let flags: u32 = wire.get_u32_le(src, 0u64)
+    let has_hive: bool = (flags & BEE_FLAG_HAS_HIVE) != 0u32
+    let has_flower: bool = (flags & BEE_FLAG_HAS_FLOWER) != 0u32
+    let hive_pos: prim.BlockPos = if has_hive {
+        prim.BlockPos {
+            x: wire.get_i32_le(src, 4u64),
+            y: wire.get_i32_le(src, 8u64),
+            z: wire.get_i32_le(src, 12u64),
+        }
+    } else {
+        prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 }
+    }
+    let flower_pos: prim.BlockPos = if has_flower {
+        prim.BlockPos {
+            x: wire.get_i32_le(src, 16u64),
+            y: wire.get_i32_le(src, 20u64),
+            z: wire.get_i32_le(src, 24u64),
+        }
+    } else {
+        prim.BlockPos { x: 0i32, y: 0i32, z: 0i32 }
+    }
+    .Some(BeeInfo {
+        has_nectar: (flags & BEE_FLAG_HAS_NECTAR) != 0u32,
+        has_stung: (flags & BEE_FLAG_HAS_STUNG) != 0u32,
+        has_hive,
+        hive_pos,
+        has_flower,
+        flower_pos,
+    })
+}
+
+/// Extracts the UTF-8 value of `prop_name` from a canonical block-state name
+/// (`ns:path` or `ns:path[k=v,...]`), copying up to `min(total, out.len())` bytes
+/// into `out` and returning `total` (capped at `BLOCK_STATE_PROP_VALUE_MAX_BYTES`
+/// on a UTF-8 boundary), or `-1` when empty, oversized, or absent.
+@budget(max_heap_allocs: 0)
+pub fn extract_block_state_prop(canonical_name: [u8], prop_name: [u8], mut out: [u8]) -> i32 {
+    let n: u64 = canonical_name.len()
+    let plen: u64 = prop_name.len()
+    if n < 4u64 || plen == 0u64 || plen > BLOCK_STATE_PROP_NAME_MAX_BYTES || canonical_name[n - 1u64] != ']' {
+        return -1i32
+    }
+    let open: u64 = 0u64
+    let found_open: bool = false
+    while open < n {
+        if canonical_name[open] == '[' {
+            found_open = true
+            break
+        }
+        open += 1u64
+    }
+    if !found_open || open + 1u64 >= n - 1u64 {
+        return -1i32
+    }
+    let end: u64 = n - 1u64
+    let cur: u64 = open + 1u64
+    while cur < end {
+        let seg_end: u64 = cur
+        let eq_pos: u64 = end
+        while seg_end < end && canonical_name[seg_end] != ',' {
+            if canonical_name[seg_end] == '=' && eq_pos == end {
+                eq_pos = seg_end
+            }
+            seg_end += 1u64
+        }
+        if eq_pos < seg_end && eq_pos - cur == plen && ei_bytes_eq(canonical_name[cur..eq_pos], prop_name) {
+            return ei_copy_prop_val(canonical_name[(eq_pos + 1u64)..seg_end], mut out)
+        }
+        cur = seg_end + 1u64
+    }
+    -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ei_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ei_copy_prop_val(raw: [u8], mut out: [u8]) -> i32 {
+    let vlen: u64 = raw.len()
+    let total: u64 = if vlen < BLOCK_STATE_PROP_VALUE_MAX_BYTES { vlen } else { BLOCK_STATE_PROP_VALUE_MAX_BYTES }
+    while total > 0u64 && total < vlen && (raw[total] & 0xC0u8) == 0x80u8 {
+        total -= 1u64
+    }
+    let copy_n: u64 = if total < out.len() { total } else { out.len() }
+    let i: u64 = 0u64
+    while i < copy_n {
+        out[i] = raw[i]
+        i += 1u64
+    }
+    total.to_i32()
+}
+
 // ---------------------------------------------------------------------------
 // SimHost state & helpers
 // ---------------------------------------------------------------------------
@@ -545,7 +838,41 @@ pub struct SimUsernameEntry {
     pub name: str
 }
 
-/// Grouped `SimHost` state for PR 3 entity inspection, lifecycle hooks, particles, and item-entity ops.
+/// Simulated explicit `WorldRead.block_state_prop` override entry.
+pub struct SimBlockStateProp {
+    /// Block state ID.
+    pub state_id: u32
+    /// Property name.
+    pub name: str
+    /// Property value.
+    pub value: str
+}
+
+/// Simulated `WorldRead.beehive_info` entry.
+@derive(Copy, Eq)
+pub struct SimBeehiveEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Stored beehive snapshot.
+    pub info: BeehiveInfo
+}
+
+/// Active simulated `WorldWrite.entity_move_to` directive in `SimHost`.
+@derive(Copy)
+pub struct SimNavTarget {
+    /// Requested destination position.
+    pub pos: Vec3d
+    /// Clamped speed modifier in `0.0..=ENTITY_NAV_MAX_SPEED`.
+    pub speed: f32
+}
+
+/// Grouped `SimHost` state for entity inspection, lifecycle hooks, block-state/beehive queries, mob navigation, particles, and item-entity ops.
 pub struct SimEntityInspectState {
     /// Active simulated `HOOK_LIVING_DEATH` event.
     pub current_death_event: Option<LivingDeathEvent>
@@ -575,6 +902,26 @@ pub struct SimEntityInspectState {
     pub heals: Vec<(u64, f32)>
     /// Recorded `(entity_bits, strength, x, z)` `entity_knockback` calls.
     pub knockbacks: Vec<(u64, f32, f64, f64)>
+    /// Explicit simulated `WorldRead.block_state_prop` overrides.
+    pub block_state_props: Vec<SimBlockStateProp>
+    /// Simulated `WorldRead.beehive_info` entries.
+    pub beehives: Vec<SimBeehiveEntry>
+    /// Simulated `NeutralMob` `AngerInfo` keyed by `EntityId.bits`.
+    pub anger: Map<u64, AngerInfo>
+    /// Simulated `BeeInfo` keyed by `EntityId.bits`.
+    pub bees: Map<u64, BeeInfo>
+    /// Simulated `Mob.isNoAi()` set of `EntityId.bits`.
+    pub no_ai: Set<u64>
+    /// Active simulated `WorldWrite.entity_move_to` targets keyed by `EntityId.bits`.
+    pub nav_targets: Map<u64, SimNavTarget>
+    /// Last simulated `WorldWrite.entity_look_at` targets keyed by `EntityId.bits`.
+    pub look_targets: Map<u64, Vec3d>
+    /// `SimState.world_time` of the current navigation path budget window.
+    pub nav_paths_tick: i64
+    /// `SimState.frame` of the current navigation path budget window.
+    pub nav_paths_frame: u64
+    /// Number of `WorldWrite.entity_move_to` calls consumed in the current tick window.
+    pub nav_paths_used: u32
 }
 
 /// Creates an empty `SimEntityInspectState`.
@@ -594,6 +941,16 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         activations: Vec.new<SimItemActivation>(),
         heals: Vec.new<(u64, f32)>(),
         knockbacks: Vec.new<(u64, f32, f64, f64)>(),
+        block_state_props: Vec.new<SimBlockStateProp>(),
+        beehives: Vec.new<SimBeehiveEntry>(),
+        anger: Map.new<u64, AngerInfo>(),
+        bees: Map.new<u64, BeeInfo>(),
+        no_ai: Set.new<u64>(),
+        nav_targets: Map.new<u64, SimNavTarget>(),
+        look_targets: Map.new<u64, Vec3d>(),
+        nav_paths_tick: 0i64,
+        nav_paths_frame: 0u64,
+        nav_paths_used: 0u32,
     }
 }
 
@@ -840,5 +1197,350 @@ pub fn sim_dropped_items_ex(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec
 pub fn sim_item_activations(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimItemActivation> {
     std.sync.Shared.with_mutex<SimState, Vec<SimItemActivation>>(s, |mut st: SimState| -> Vec<SimItemActivation> {
         st.ei.activations.clone()
+    })
+}
+
+priv fn sim_ei_is_dead(st: SimState, resolved: ai.EntityId) -> bool {
+    if st.ei.details.lookup(resolved.bits) is .Some(d) {
+        if d.max_health > 0.0f32 && d.health <= 0.0f32 {
+            return true
+        }
+    }
+    if ai.EntityWorld.index_of(st.entities, resolved) is .Some(idx) {
+        let i: u64 = idx.to_u64()
+        if st.entities.alive[i] == 0u8 || st.entities.hp[i] <= 0.0f32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sim_ei_is_player(st: SimState, resolved: ai.EntityId) -> bool {
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == resolved.bits {
+            return true
+        }
+        pi += 1u64
+    }
+    false
+}
+
+priv fn sim_ei_is_live_mob(st: SimState, resolved: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(resolved) || sim_ei_is_player(st, resolved) || st.ei.no_ai.contains(resolved.bits) {
+        return false
+    }
+    if sim_ei_is_dead(st, resolved) {
+        return false
+    }
+    if st.ei.details.lookup(resolved.bits) is .Some(d) {
+        return (d.flags & ED_FLAG_MOB) != 0u32
+    }
+    if st.ei.bees.contains(resolved.bits) || st.ei.anger.contains(resolved.bits) {
+        return true
+    }
+    if ai.EntityWorld.index_of(st.entities, resolved) is .Some(idx) {
+        return (st.entities.flags[idx.to_u64()] & ENTITY_FLAG_MOB) != 0u32
+    }
+    false
+}
+
+/// Reads a simulated block-state property value by raw UTF-8 `prop_name` bytes from a locked `SimState`.
+pub fn sim_block_state_prop_bytes_locked(st: SimState, state_id: u32, prop_name: [u8], mut out: [u8]) -> i32 {
+    if prop_name.len() == 0u64 || prop_name.len() > BLOCK_STATE_PROP_NAME_MAX_BYTES {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < st.ei.block_state_props.len() {
+        if st.ei.block_state_props[i].state_id == state_id {
+            let k: [u8] = st.ei.block_state_props[i].name
+            if ei_bytes_eq(k, prop_name) {
+                let v: [u8] = st.ei.block_state_props[i].value
+                return ei_copy_prop_val(v, mut out)
+            }
+        }
+        i += 1u64
+    }
+    let .Some(sid) = sim_resolve_block_state_locked(st, state_id) else {
+        return -1i32
+    }
+    if sid != state_id {
+        let j: u64 = 0u64
+        while j < st.ei.block_state_props.len() {
+            if st.ei.block_state_props[j].state_id == sid {
+                let k: [u8] = st.ei.block_state_props[j].name
+                if ei_bytes_eq(k, prop_name) {
+                    let v: [u8] = st.ei.block_state_props[j].value
+                    return ei_copy_prop_val(v, mut out)
+                }
+            }
+            j += 1u64
+        }
+    }
+    let .Some(name) = st.block_state_names.get_view(sid) else {
+        return -1i32
+    }
+    extract_block_state_prop(name, prop_name, mut out)
+}
+
+/// Reads a simulated block-state property value from a locked `SimState`.
+pub fn sim_block_state_prop_locked(st: SimState, state_id: u32, prop_name: str, mut out: [u8]) -> i32 {
+    sim_block_state_prop_bytes_locked(st, state_id, prop_name, mut out)
+}
+
+/// Reads simulated `BeehiveInfo` at `(dim, x, y, z)` from a locked `SimState`.
+pub fn sim_beehive_info_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo> {
+    let i: u64 = 0u64
+    while i < st.ei.beehives.len() {
+        let e: SimBeehiveEntry = st.ei.beehives[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(e.info)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads simulated `AngerInfo` for `entity` from a locked `SimState`.
+pub fn sim_entity_anger_locked(st: SimState, entity: ai.EntityId) -> Option<AngerInfo> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if sim_ei_is_dead(st, resolved) { return .None }
+    if st.ei.anger.lookup(resolved.bits) is .Some(info) {
+        return .Some(info)
+    }
+    if st.ei.bees.contains(resolved.bits) {
+        return .Some(anger_info_empty())
+    }
+    .None
+}
+
+/// Reads simulated `BeeInfo` for `entity` from a locked `SimState`.
+pub fn sim_bee_info_locked(st: SimState, entity: ai.EntityId) -> Option<BeeInfo> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if sim_ei_is_dead(st, resolved) { return .None }
+    st.ei.bees.lookup(resolved.bits)
+}
+
+/// Applies simulated `WorldWrite.entity_move_to` with speed clamping and per-tick budget.
+pub fn sim_entity_move_to_locked(mut st: SimState, entity: ai.EntityId, pos: Vec3d, speed: f32) -> bool {
+    if ai.EntityId.is_null(entity) || !entity_nav_pos_valid(pos) || !std.f32.is_finite(speed) {
+        return false
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if !sim_ei_is_live_mob(st, resolved) {
+        return false
+    }
+    if st.ei.nav_paths_tick != st.world_time || st.ei.nav_paths_frame != st.frame {
+        st.ei.nav_paths_tick = st.world_time
+        st.ei.nav_paths_frame = st.frame
+        st.ei.nav_paths_used = 0u32
+    }
+    if st.ei.nav_paths_used >= ENTITY_NAV_MAX_PATHS_PER_TICK {
+        return false
+    }
+    st.ei.nav_paths_used += 1u32
+    let clamped: f32 = entity_nav_clamp_speed(speed)
+    st.ei.nav_targets.insert(resolved.bits, SimNavTarget { pos, speed: clamped })
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_stop_navigation`.
+pub fn sim_entity_stop_navigation_locked(mut st: SimState, entity: ai.EntityId) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if !sim_ei_is_live_mob(st, resolved) { return false }
+    let _ = st.ei.nav_targets.remove(resolved.bits)
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_look_at`.
+pub fn sim_entity_look_at_locked(mut st: SimState, entity: ai.EntityId, pos: Vec3d) -> bool {
+    if ai.EntityId.is_null(entity) || !entity_nav_pos_valid(pos) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if !sim_ei_is_live_mob(st, resolved) { return false }
+    st.ei.look_targets.insert(resolved.bits, pos)
+    true
+}
+
+/// Applies simulated `WorldWrite.entity_set_anger` for a simulated `NeutralMob` or `Bee`.
+pub fn sim_entity_set_anger_locked(mut st: SimState, entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if sim_ei_is_dead(st, resolved) { return false }
+    if !st.ei.anger.contains(resolved.bits) && !st.ei.bees.contains(resolved.bits) {
+        return false
+    }
+    if ticks <= 0i32 || ai.EntityId.is_null(target) {
+        st.ei.anger.insert(resolved.bits, anger_info_empty())
+        let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, resolved.bits)
+        ex.target = ai.ENTITY_NULL
+        if !sim_entity_extras_is_empty(ex) {
+            st.entity_extras.insert(resolved.bits, move ex)
+        }
+        return true
+    }
+    let rt: ai.EntityId = sim_resolve_entity_locked(st, target)
+    if rt.bits == resolved.bits || sim_ei_is_dead(st, rt) {
+        return false
+    }
+    if st.ei.details.lookup(rt.bits) is .Some(td) {
+        if (td.flags & ED_FLAG_LIVING) == 0u32 {
+            return false
+        }
+    }
+    let clamped: i32 = if ticks > ENTITY_ANGER_MAX_TICKS { ENTITY_ANGER_MAX_TICKS } else { ticks }
+    st.ei.anger.insert(resolved.bits, AngerInfo { is_angry: true, remaining_ticks: clamped, target })
+    let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, resolved.bits)
+    ex.target = target
+    if !sim_entity_extras_is_empty(ex) {
+        st.entity_extras.insert(resolved.bits, move ex)
+    }
+    true
+}
+
+/// Sets or clears an explicit simulated `WorldRead.block_state_prop` override on `s`.
+pub fn sim_set_block_state_prop(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    state_id: u32,
+    prop_name: str,
+    value: Option<str>,
+) {
+    let owned_name: str = prop_name.clone()
+    let owned_val: Option<str> = match value {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match owned_val {
+            .Some(v) => {
+                let i: u64 = 0u64
+                while i < st.ei.block_state_props.len() {
+                    if st.ei.block_state_props[i].state_id == state_id && st.ei.block_state_props[i].name == owned_name {
+                        st.ei.block_state_props[i].value = move v
+                        return
+                    }
+                    i += 1u64
+                }
+                st.ei.block_state_props.push(SimBlockStateProp { state_id, name: move owned_name, value: move v })
+            },
+            .None => {
+                let kept: Vec<SimBlockStateProp> = Vec.with_capacity<SimBlockStateProp>(st.ei.block_state_props.len())
+                let i: u64 = 0u64
+                while i < st.ei.block_state_props.len() {
+                    if !(st.ei.block_state_props[i].state_id == state_id && st.ei.block_state_props[i].name == owned_name) {
+                        kept.push(SimBlockStateProp {
+                            state_id: st.ei.block_state_props[i].state_id,
+                            name: st.ei.block_state_props[i].name.clone(),
+                            value: st.ei.block_state_props[i].value.clone(),
+                        })
+                    }
+                    i += 1u64
+                }
+                st.ei.block_state_props = move kept
+            },
+        }
+    })
+}
+
+/// Sets or clears simulated `BeehiveInfo` at `(dim, x, y, z)` on `s`.
+pub fn sim_set_beehive_info(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    info: Option<BeehiveInfo>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        match info {
+            .Some(v) => {
+                let i: u64 = 0u64
+                while i < st.ei.beehives.len() {
+                    let e: SimBeehiveEntry = st.ei.beehives[i]
+                    if e.dim == dim && e.x == x && e.y == y && e.z == z {
+                        st.ei.beehives[i].info = v
+                        return
+                    }
+                    i += 1u64
+                }
+                st.ei.beehives.push(SimBeehiveEntry { dim, x, y, z, info: v })
+            },
+            .None => {
+                let kept: Vec<SimBeehiveEntry> = Vec.with_capacity<SimBeehiveEntry>(st.ei.beehives.len())
+                let i: u64 = 0u64
+                while i < st.ei.beehives.len() {
+                    let e: SimBeehiveEntry = st.ei.beehives[i]
+                    if !(e.dim == dim && e.x == x && e.y == y && e.z == z) {
+                        kept.push(e)
+                    }
+                    i += 1u64
+                }
+                st.ei.beehives = move kept
+            },
+        }
+    })
+}
+
+/// Sets or clears simulated `NeutralMob` `AngerInfo` for `entity` on `s`.
+pub fn sim_set_entity_anger(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, info: Option<AngerInfo>) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        match info {
+            .Some(v) => { st.ei.anger.insert(resolved.bits, v) },
+            .None => { let _ = st.ei.anger.remove(resolved.bits) },
+        }
+    })
+}
+
+/// Sets or clears simulated `BeeInfo` for `entity` on `s`.
+pub fn sim_set_bee_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, info: Option<BeeInfo>) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        match info {
+            .Some(v) => { st.ei.bees.insert(resolved.bits, v) },
+            .None => { let _ = st.ei.bees.remove(resolved.bits) },
+        }
+    })
+}
+
+/// Sets or clears the simulated `Mob.isNoAi()` flag for `entity` on `s`.
+pub fn sim_set_entity_no_ai(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId, no_ai: bool) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if no_ai {
+            let _ = st.ei.no_ai.insert(resolved.bits)
+        } else {
+            let _ = st.ei.no_ai.remove(resolved.bits)
+        }
+    })
+}
+
+/// Returns the active simulated `WorldWrite.entity_move_to` target for `entity` on `s`, if any.
+pub fn sim_entity_nav_target(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<SimNavTarget> {
+    if ai.EntityId.is_null(entity) { return .None }
+    std.sync.Shared.with_mutex<SimState, Option<SimNavTarget>>(s, |mut st: SimState| -> Option<SimNavTarget> {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        st.ei.nav_targets.lookup(resolved.bits)
+    })
+}
+
+/// Returns the last simulated `WorldWrite.entity_look_at` target for `entity` on `s`, if any.
+pub fn sim_entity_look_target(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<Vec3d> {
+    if ai.EntityId.is_null(entity) { return .None }
+    std.sync.Shared.with_mutex<SimState, Option<Vec3d>>(s, |mut st: SimState| -> Option<Vec3d> {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        st.ei.look_targets.lookup(resolved.bits)
+    })
+}
+
+/// Resets the simulated per-tick `WorldWrite.entity_move_to` pathfinding budget on `s`.
+pub fn sim_reset_entity_nav_budget(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.ei.nav_paths_used = 0u32
     })
 }

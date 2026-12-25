@@ -5334,6 +5334,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.ei.block_sounds.lookup(state)
         })
     }
+    fn block_state_prop(state_id: u32, prop_name: str, mut out: [u8]) -> i32 {
+        let (total, buf): (i32, [u8; 128]) = std.sync.Shared.with_mutex<SimState, (i32, [u8; 128])>(
+            s,
+            |mut st: SimState| -> (i32, [u8; 128]) {
+                let tmp: [u8; 128] = [0u8; 128]
+                let n: i32 = sim_block_state_prop_locked(st, state_id, prop_name, mut tmp)
+                (n, tmp)
+            },
+        )
+        if total > 0i32 {
+            let n: u64 = if total.to_u64() < BLOCK_STATE_PROP_VALUE_MAX_BYTES { total.to_u64() } else { BLOCK_STATE_PROP_VALUE_MAX_BYTES }
+            let _w: u64 = copy_bytes_into(buf[0u64..n], mut out)
+        }
+        total
+    }
+    fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<BeehiveInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<BeehiveInfo>>(s, |mut st: SimState| -> Option<BeehiveInfo> {
+            sim_beehive_info_locked(st, dim, x, y, z)
+        })
+    }
+    fn entity_anger(entity: ai.EntityId) -> Option<AngerInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<AngerInfo>>(s, |mut st: SimState| -> Option<AngerInfo> {
+            sim_entity_anger_locked(st, entity)
+        })
+    }
+    fn bee_info(entity: ai.EntityId) -> Option<BeeInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<BeeInfo>>(s, |mut st: SimState| -> Option<BeeInfo> {
+            sim_bee_info_locked(st, entity)
+        })
+    }
 
     fn entity_spawn_event() -> Option<EntitySpawnEvent> {
         std.sync.Shared.with_mutex<SimState, Option<EntitySpawnEvent>>(s, |mut st: SimState| -> Option<EntitySpawnEvent> { st.spawn.current_event })
@@ -7977,6 +8007,30 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn entity_knockback(entity: ai.EntityId, strength: f32, x: f64, z: f64) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_entity_knockback_locked(mut st, entity, strength, x, z)
+        })
+    }
+    fn entity_move_to(entity: ai.EntityId, pos: Vec3d, speed: f32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_move_to_locked(mut st, entity, pos, speed)
+        })
+    }
+    fn entity_stop_navigation(entity: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_stop_navigation_locked(mut st, entity)
+        })
+    }
+    fn entity_look_at(entity: ai.EntityId, pos: Vec3d) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_look_at_locked(mut st, entity, pos)
+        })
+    }
+    fn entity_set_anger(entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_set_anger_locked(mut st, entity, target, ticks)
         })
     }
 

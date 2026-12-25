@@ -5951,6 +5951,26 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         rtw_block_sounds(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], state)
     }
+    fn block_state_prop(state_id: u32, prop_name: str, mut out: [u8]) -> i32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_block_state_prop(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], state_id, prop_name, mut out)
+    }
+    fn beehive_info(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.BeehiveInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_beehive_info(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], dim, x, y, z)
+    }
+    fn entity_anger(entity: ai.EntityId) -> Option<marrow.AngerInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_entity_anger(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
+    fn bee_info(entity: ai.EntityId) -> Option<marrow.BeeInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        rtw_bee_info(std.Box.view_of_mut<HostBridge>(mut b_bx)[0u64], entity)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {
@@ -7315,6 +7335,30 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_port_io_reply(mut b_sl[0u64], amount_or_total, slots)
+    }
+    fn entity_move_to(entity: ai.EntityId, pos: marrow.Vec3d, speed: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_move_to(mut b_sl[0u64], entity, pos, speed)
+    }
+    fn entity_stop_navigation(entity: ai.EntityId) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_stop_navigation(mut b_sl[0u64], entity)
+    }
+    fn entity_look_at(entity: ai.EntityId, pos: marrow.Vec3d) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_look_at(mut b_sl[0u64], entity, pos)
+    }
+    fn entity_set_anger(entity: ai.EntityId, target: ai.EntityId, ticks: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_anger(mut b_sl[0u64], entity, target, ticks)
     }
 }
 
