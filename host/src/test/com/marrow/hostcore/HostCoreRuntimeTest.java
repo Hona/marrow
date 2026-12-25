@@ -6000,6 +6000,36 @@ public final class HostCoreRuntimeTest {
             }
             for (int k = 0; k < 3; k++) {
                 checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "in-air restores the position after a throw, axis " + k);
+            }
+
+            // Finishing, holding and releasing an item give the player position the same way.
+            int[] uses = {
+                HostCoreRuntime.EV_FLAG_ITEM_FINISH_USE, HostCoreRuntime.EV_FLAG_ITEM_USE_TICK, HostCoreRuntime.EV_FLAG_ITEM_RELEASE_USE
+            };
+            for (int use : uses) {
+                for (int[] at : new int[][] {{120, 70, -45}, {-30000000, 3000, 29999999}, {5, -3000, 5}, {0, 0, 0}}) {
+                    rt.dispatchItemUseLifecycle(50L, 0, at[0], at[1], at[2], 0, false, false, wrenchHash, 1, 0, use, 12);
+                    for (int k = 0; k < 3; k++) {
+                        checkEq(at[k], seenPlayer[k], "item use " + use + " gives the player position, axis " + k);
+                        checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "item use " + use + " restores the position, axis " + k);
+                    }
+                    checkEq(use, seenFlags[0], "item use " + use + " keeps its flag");
+                    checkEq(0L, seenPos[0], "item use " + use + " has no block position");
+                    checkEq(-1, seenFace[0], "item use " + use + " has face -1");
+                }
+                b.dispatchThrow = new IllegalStateException("boom");
+                try {
+                    rt.dispatchItemUseLifecycle(50L, 0, 1, 2, 3, 0, false, false, wrenchHash, 1, 0, use, 12);
+                } catch (IllegalStateException expected) {
+                    // The frame matters here, not who reports the error.
+                } finally {
+                    b.dispatchThrow = null;
+                }
+                for (int k = 0; k < 3; k++) {
+                    checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "item use " + use + " restores the position after a throw, axis " + k);
+                }
+            }
+            for (int k = 0; k < 3; k++) {
                 frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k, 0);
             }
 

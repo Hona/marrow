@@ -21,6 +21,7 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.NonNullList;
@@ -1038,9 +1039,11 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         int metaId = ad.internItemStackMeta(stack);
         ItemStack result = stack.finishUsingItem(level, entity);
         ItemStack handBefore = player.getItemInHand(hand);
+        BlockPos pos = player.blockPosition();
         rt.dispatchItemUseLifecycle(
             player.getId(),
             Mc264Adapter.dimensionId(level),
+            pos.getX(), pos.getY(), pos.getZ(),
             hand.ordinal(),
             player.isShiftKeyDown(),
             player.isCreative(),
@@ -1075,9 +1078,11 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         Mc264Adapter ad = Mc264Adapter.active();
         int metaId = (ad != null && stack != null) ? ad.internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY;
         InteractionHand hand = player.getUsedItemHand();
+        BlockPos pos = player.blockPosition();
         return runtime.dispatchItemUseLifecycle(
             player.getId(),
             Mc264Adapter.dimensionId(level),
+            pos.getX(), pos.getY(), pos.getZ(),
             hand != null ? hand.ordinal() : 0,
             player.isShiftKeyDown(),
             player.isCreative(),
