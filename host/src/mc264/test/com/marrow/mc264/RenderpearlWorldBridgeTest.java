@@ -2254,10 +2254,857 @@ public final class RenderpearlWorldBridgeTest {
         }
     }
 
+    private static byte[] spvWords(int... words) {
+        ByteBuffer bb = ByteBuffer.allocate(words.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int w : words) bb.putInt(w);
+        return bb.array();
+    }
+
+    private static int spvOp(int op, int wc) {
+        return (wc << 16) | (op & 0xFFFF);
+    }
+
+    private static void testPostPassReadsSceneColor() throws IOException, InterruptedException {
+        int uboRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER;
+        int imgRt = org.lwjgl.util.spvc.Spvc.SPVC_RESOURCE_TYPE_SAMPLED_IMAGE;
+        int dim2d = org.lwjgl.util.spvc.Spv.SpvDim2D;
+        int magic = org.lwjgl.util.spvc.Spv.SpvMagicNumber;
+        int opDec = org.lwjgl.util.spvc.Spv.SpvOpDecorate;
+        int opGrp = org.lwjgl.util.spvc.Spv.SpvOpGroupDecorate;
+        int opFn = org.lwjgl.util.spvc.Spv.SpvOpFunction;
+        int opFnEnd = org.lwjgl.util.spvc.Spv.SpvOpFunctionEnd;
+        int opLabel = org.lwjgl.util.spvc.Spv.SpvOpLabel;
+        int opRet = org.lwjgl.util.spvc.Spv.SpvOpReturn;
+        int opLoad = org.lwjgl.util.spvc.Spv.SpvOpLoad;
+        int opLine = org.lwjgl.util.spvc.Spv.SpvOpLine;
+        int decBind = org.lwjgl.util.spvc.Spv.SpvDecorationBinding;
+        int decSet = org.lwjgl.util.spvc.Spv.SpvDecorationDescriptorSet;
+
+        var u1Refl = fakeRefl(List.of(fakeDesc(0, 0, uboRt, 0, 0), fakeDesc(0, 1, imgRt, dim2d, 0)), 0);
+        var noU1Refl = fakeRefl(List.of(
+            fakeDesc(0, 0, uboRt, 0, 0),
+            fakeDesc(0, 2, imgRt, dim2d, 0),
+            fakeDesc(0, 3, uboRt, 0, 0)
+        ), 0);
+        var set1Refl = fakeRefl(List.of(fakeDesc(1, 1, imgRt, dim2d, 0)), 0);
+        var nullDescRefl = fakeRefl(null, 0);
+
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(null), "null reflection is conservative true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(nullDescRefl), "null descriptors is conservative true");
+        check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(fakeRefl(List.of(), 0)), "empty descriptors -> false");
+        check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(noU1Refl), "u0+u2+u3 without u1 -> false");
+        check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(set1Refl), "set 1 binding 1 -> false");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl), "u1 reflected without spv bytes -> true");
+
+        // Header-only and malformed SPIR-V remain conservative when reflection reports u1.
+        byte[] hdrOnly = spvWords(magic, 0x0001_0000, 0, 16, 0);
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, hdrOnly), "header-only spv -> true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, new byte[12]), "short spv -> true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl,
+            spvWords(magic, 0x0001_0000, 0, 16, 0, 0)), "zero word-count spv -> true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl,
+            spvWords(magic, 0x0001_0000, 0, 16, 0,
+                spvOp(opDec, 4), 10, decSet, 0,
+                spvOp(opDec, 4), 10, decBind, 1,
+                spvOp(opFn, 5), 2, 4, 0, 3)), "unterminated OpFunction -> true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl,
+            spvWords(magic, 0x0001_0000, 0, 16, 0,
+                spvOp(opGrp, 3), 9, 10,
+                spvOp(opFn, 5), 2, 4, 0, 3,
+                spvOp(opFnEnd, 1))), "OpGroupDecorate -> conservative true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl,
+            spvWords(magic, 0x0001_0000, 0, 16, 0,
+                spvOp(opDec, 4), 10, decBind, 1,
+                spvOp(opDec, 4), 11, decBind, 1,
+                spvOp(opFn, 5), 2, 4, 0, 3,
+                spvOp(opFnEnd, 1))), "aliased binding 1 IDs -> conservative true");
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl,
+            spvWords(magic, 0x0001_0000, 0, 16, 0,
+                spvOp(opDec, 4), 10, decSet, 1,
+                spvOp(opDec, 4), 10, decBind, 1,
+                spvOp(opFn, 5), 2, 4, 0, 3,
+                spvOp(opFnEnd, 1))), "only set 1 binding 1 found when refl reports (0,1) -> conservative true");
+
+        // Declared u1 never referenced in any function body (ignoring OpLine literals).
+        byte[] unusedSpv = spvWords(
+            magic, 0x0001_0000, 0, 16, 0,
+            spvOp(opDec, 4), 10, decSet, 0,
+            spvOp(opDec, 4), 10, decBind, 1,
+            spvOp(opFn, 5), 2, 4, 0, 3,
+            spvOp(opLabel, 2), 5,
+            spvOp(opLine, 4), 1, 10, 10,
+            spvOp(opRet, 1),
+            spvOp(opFnEnd, 1));
+        check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, unusedSpv),
+            "declared-but-unused u1 (with matching OpLine literal) -> false");
+
+        // Declared u1 loaded in a function body.
+        byte[] usedSpv = spvWords(
+            magic, 0x0001_0000, 0, 16, 0,
+            spvOp(opDec, 4), 10, decSet, 0,
+            spvOp(opDec, 4), 10, decBind, 1,
+            spvOp(opFn, 5), 2, 4, 0, 3,
+            spvOp(opLabel, 2), 5,
+            spvOp(opLoad, 4), 6, 7, 10,
+            spvOp(opRet, 1),
+            spvOp(opFnEnd, 1));
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, usedSpv),
+            "u1 referenced by OpLoad -> true");
+
+        // Real built-in look_grade.frag reads u1.
+        check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(
+            u1Refl, RenderpearlBuiltinPipelines.lookGradeFragSpv()), "look_grade.frag reads u1");
+
+        // Real glslc -O0 / -O checks when Vulkan SDK is installed.
+        Path glslc = findShaderTool("glslc");
+        if (glslc != null) {
+            Path tmp = Files.createTempDirectory("marrow-post-u1-");
+            try {
+                byte[] unusedO0 = compileFragSpv(glslc, tmp, "unused_o0", false, """
+                    #version 450
+                    layout(set = 0, binding = 1) uniform sampler2D u1;
+                    layout(location = 0) out vec4 o;
+                    void main() { o = vec4(1.0, 0.0, 0.0, 0.5); }
+                    """);
+                byte[] unusedO = compileFragSpv(glslc, tmp, "unused_o", true, """
+                    #version 450
+                    layout(set = 0, binding = 1) uniform sampler2D u1;
+                    layout(location = 0) out vec4 o;
+                    void main() { o = vec4(1.0, 0.0, 0.0, 0.5); }
+                    """);
+                byte[] fetchO0 = compileFragSpv(glslc, tmp, "fetch_o0", false, """
+                    #version 450
+                    layout(set = 0, binding = 1) uniform sampler2D scene;
+                    layout(location = 0) out vec4 o;
+                    void main() { o = vec4(1.0 - texelFetch(scene, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
+                    """);
+                byte[] sizeO0 = compileFragSpv(glslc, tmp, "size_o0", false, """
+                    #version 450
+                    layout(set = 0, binding = 1) uniform sampler2D scene;
+                    layout(location = 0) out vec4 o;
+                    void main() { o = vec4(vec2(textureSize(scene, 0)), 0.0, 1.0); }
+                    """);
+                byte[] helperO0 = compileFragSpv(glslc, tmp, "helper_o0", false, """
+                    #version 450
+                    layout(set = 0, binding = 1) uniform sampler2D scene;
+                    layout(location = 0) in vec2 vUv;
+                    layout(location = 0) out vec4 o;
+                    vec4 sampleScene(vec2 uv) { return texture(scene, uv); }
+                    void main() { o = sampleScene(vUv); }
+                    """);
+                check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, unusedO0),
+                    "glslc -O0 unused u1 -> false");
+                check(!RenderpearlBuiltinPipelines.postPassReadsSceneColor(noU1Refl, unusedO),
+                    "glslc -O stripped u1 -> false");
+                check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, fetchO0),
+                    "glslc -O0 texelFetch(u1) -> true");
+                check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, sizeO0),
+                    "glslc -O0 textureSize(u1) -> true");
+                check(RenderpearlBuiltinPipelines.postPassReadsSceneColor(u1Refl, helperO0),
+                    "glslc -O0 helper function sampling u1 -> true");
+            } finally {
+                try (var stream = Files.list(tmp)) {
+                    for (Path fp : stream.toList()) Files.deleteIfExists(fp);
+                }
+                Files.deleteIfExists(tmp);
+            }
+        }
+    }
+
+    private static byte[] compileFragSpv(Path glslc, Path dir, String name, boolean opt, String src)
+        throws IOException, InterruptedException {
+        Path frag = dir.resolve(name + ".frag");
+        Path spv = dir.resolve(name + ".spv");
+        Files.writeString(frag, src, StandardCharsets.UTF_8);
+        List<String> cmd = new ArrayList<>();
+        cmd.add(glslc.toString());
+        cmd.add("--target-env=vulkan1.0");
+        if (opt) cmd.add("-O");
+        cmd.add("-Werror");
+        cmd.add(frag.toString());
+        cmd.add("-o");
+        cmd.add(spv.toString());
+        runTool(cmd, "glslc " + name);
+        return Files.readAllBytes(spv);
+    }
+
+    /** Minimal MRHI v1 stream builder for post-pass replay tests. */
+    private static final class MrhiBuilder {
+        private final ByteBuffer bb = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
+        private int count;
+
+        MrhiBuilder() {
+            bb.position(RenderpearlMrhiReplayer.HEADER_BYTES);
+        }
+
+        private void rec(int op, int plen) {
+            bb.putShort((short) op).putShort((short) 0).putInt(plen);
+            count++;
+        }
+
+        private void pad(int plen) {
+            int rem = ((plen + 7) & ~7) - plen;
+            for (int i = 0; i < rem; i++) bb.put((byte) 0);
+        }
+
+        MrhiBuilder beginColorPass(int w, int h, int loadOp, float clearR) {
+            rec(RenderpearlMrhiReplayer.CMD_BEGIN_PASS, 72);
+            bb.putInt(0).putInt(0).putInt(w).putInt(h);
+            bb.putLong(0L).put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 1).putInt(0).putLong(0L);
+            bb.putLong(RenderpearlWorldBridge.HANDLE_MAIN_COLOR)
+                .put((byte) loadOp).put((byte) 0).putShort((short) 0).putInt(0)
+                .putFloat(clearR).putFloat(0f).putFloat(0f).putFloat(1f);
+            return this;
+        }
+
+        MrhiBuilder endPass() {
+            rec(RenderpearlMrhiReplayer.CMD_END_PASS, 0);
+            return this;
+        }
+
+        MrhiBuilder setPipeline(long handle) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_PIPELINE, 8);
+            bb.putLong(handle);
+            return this;
+        }
+
+        MrhiBuilder setUbo(int slot, long handle, long off, long len) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_UNIFORM_BUFFER, 32);
+            bb.putInt(slot).putInt(0).putLong(handle).putLong(off).putLong(len);
+            return this;
+        }
+
+        MrhiBuilder setTex(int slot, long viewHandle, long sampHandle) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_UNIFORM_TEXTURE, 24);
+            bb.putInt(slot).putInt(0).putLong(viewHandle).putLong(sampHandle);
+            return this;
+        }
+
+        MrhiBuilder push(byte[] bytes) {
+            rec(RenderpearlMrhiReplayer.CMD_PUSH_CONSTANTS, bytes.length);
+            bb.put(bytes);
+            pad(bytes.length);
+            return this;
+        }
+
+        MrhiBuilder viewport(int x, int y, int w, int h) {
+            rec(RenderpearlMrhiReplayer.CMD_SET_VIEWPORT, 16);
+            bb.putInt(x).putInt(y).putInt(w).putInt(h);
+            return this;
+        }
+
+        MrhiBuilder enableScissor(int x, int y, int w, int h) {
+            rec(RenderpearlMrhiReplayer.CMD_ENABLE_SCISSOR, 16);
+            bb.putInt(x).putInt(y).putInt(w).putInt(h);
+            return this;
+        }
+
+        MrhiBuilder disableScissor() {
+            rec(RenderpearlMrhiReplayer.CMD_DISABLE_SCISSOR, 0);
+            return this;
+        }
+
+        MrhiBuilder draw(int vc, int ic) {
+            rec(RenderpearlMrhiReplayer.CMD_DRAW, 16);
+            bb.putInt(vc).putInt(ic).putInt(0).putInt(0);
+            return this;
+        }
+
+        MrhiBuilder writeBuf(long handle, byte[] data) {
+            rec(RenderpearlMrhiReplayer.CMD_WRITE_BUFFER, 24 + data.length);
+            bb.putLong(handle).putLong(0L).putLong(data.length).put(data);
+            pad(24 + data.length);
+            return this;
+        }
+
+        MrhiBuilder postPass(long pipeHandle, boolean readsDepth) {
+            setPipeline(pipeHandle);
+            setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES);
+            setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR);
+            if (readsDepth) {
+                setTex(2, RenderpearlWorldBridge.HANDLE_MAIN_DEPTH, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST);
+            }
+            return draw(3, 1);
+        }
+
+        MemorySegment build() {
+            int total = bb.position();
+            bb.putInt(0, RenderpearlMrhiReplayer.MRHI_MAGIC);
+            bb.putShort(4, (short) RenderpearlMrhiReplayer.MRHI_VERSION);
+            bb.putShort(6, (short) 0);
+            bb.putInt(8, count);
+            bb.putInt(12, total);
+            byte[] out = new byte[total];
+            System.arraycopy(bb.array(), 0, out, 0, total);
+            return MemorySegment.ofArray(out);
+        }
+    }
+
+    @FunctionalInterface
+    private interface PixelOp {
+        float apply(float dst, float sampledU1);
+    }
+
+    private static final class SimPipeline implements CompiledRenderPipeline {
+        final String name;
+        final boolean readsU1;
+        final PixelOp op;
+        boolean closed;
+
+        SimPipeline(String name, boolean readsU1, PixelOp op) {
+            this.name = name;
+            this.readsU1 = readsU1;
+            this.op = op;
+        }
+
+        @Override public boolean isClosed() { return closed; }
+        @Override public void close() { closed = true; }
+    }
+
+    private static final class RecordedDraw {
+        final int passIndex;
+        final String pipeName;
+        final java.util.Map<String, Object> uniforms;
+        final byte[] push;
+        final String viewport;
+        final String scissor;
+
+        RecordedDraw(int passIndex, String pipeName, java.util.Map<String, Object> uniforms,
+                     byte[] push, String viewport, String scissor) {
+            this.passIndex = passIndex;
+            this.pipeName = pipeName;
+            this.uniforms = uniforms;
+            this.push = push;
+            this.viewport = viewport;
+            this.scissor = scissor;
+        }
+    }
+
+    /**
+     * Stateful fake GPU enforcing Vulkan/Metal 3 render-pass invariants and simulating a single
+     * scalar pixel across {@code MAIN_COLOR} and {@code SCENE_COLOR_COPY}.
+     */
+    private static final class PostPassSimGpu {
+        final List<String> events = new ArrayList<>();
+        final List<RecordedDraw> draws = new ArrayList<>();
+        final List<FakeTexture> sceneCopyTextures = new ArrayList<>();
+        final List<com.mojang.renderpearl.api.commands.RenderPassDescriptor> passDescs = new ArrayList<>();
+        FakeTexture mainColorTex;
+        FakeTextureView mainColorView;
+        FakeTexture mainDepthTex;
+        FakeTextureView mainDepthView;
+        FakeTexture whiteTex;
+        float mainPixel;
+        float sceneCopyPixel = Float.NaN;
+        float depthPixel = 0.75f;
+        int copyCount;
+        int passCount;
+        boolean inPass;
+        final com.mojang.renderpearl.api.device.GpuDevice device;
+
+        PostPassSimGpu(int w, int h) {
+            setTarget(w, h);
+            ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+            CommandEncoder enc = (CommandEncoder) Proxy.newProxyInstance(
+                cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> {
+                    String mn = m.getName();
+                    if ("copyTextureToTexture".equals(mn)) {
+                        check(!inPass, "copyTextureToTexture must never run inside an active RenderPass");
+                        GpuTexture src = (GpuTexture) a[0];
+                        GpuTexture dst = (GpuTexture) a[1];
+                        check(src == mainColorTex, "copy src must be MAIN_COLOR, got " + src.getLabel());
+                        check(dst != mainColorTex && dst != mainDepthTex, "copy dst must be SCENE_COLOR_COPY");
+                        check("marrow_scene_color_copy".equals(dst.getLabel()), "copy dst label: " + dst.getLabel());
+                        check(!dst.isClosed(), "copy dst must not be closed");
+                        int cw = (Integer) a[7];
+                        int ch = (Integer) a[8];
+                        check(cw == mainColorTex.getWidth(0) && ch == mainColorTex.getHeight(0),
+                            "copy extent matches target");
+                        sceneCopyPixel = mainPixel;
+                        copyCount++;
+                        events.add("copy");
+                    } else if ("createRenderPass".equals(mn)) {
+                        check(!inPass, "createRenderPass must not nest inside an active RenderPass");
+                        var desc = (com.mojang.renderpearl.api.commands.RenderPassDescriptor) a[0];
+                        check(desc.attachments().size() == 1, "post pass must be color-only (no depth attachment)");
+                        var att = desc.attachments().get(0);
+                        check(att.textureView() == mainColorView, "post pass color attachment is MAIN_COLOR");
+                        check(att.store(), "post pass color attachment must store");
+                        if (att.clearValue() != null && att.clearValue().color() != null) {
+                            mainPixel = att.clearValue().color().x();
+                        }
+                        inPass = true;
+                        int idx = passCount++;
+                        passDescs.add(desc);
+                        events.add(att.clearValue() != null ? "begin(CLEAR)" : (att.load() ? "begin(LOAD)" : "begin(DONT_CARE)"));
+                        return makePassProxy(cl, idx);
+                    }
+                    return null;
+                });
+            this.device = (com.mojang.renderpearl.api.device.GpuDevice) Proxy.newProxyInstance(
+                cl, new Class<?>[] {com.mojang.renderpearl.api.device.GpuDevice.class}, (p, m, a) -> {
+                    String mn = m.getName();
+                    if ("createCommandEncoder".equals(mn)) return enc;
+                    if ("createBuffer".equals(mn)) {
+                        String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                        return new RecordingBuffer(label, (Integer) a[1], ((Long) a[2]).intValue());
+                    }
+                    if ("createTexture".equals(mn)) {
+                        String label = a[0] instanceof java.util.function.Supplier<?> sup ? String.valueOf(sup.get()) : String.valueOf(a[0]);
+                        FakeTexture t = new FakeTexture(label, (Integer) a[3], (Integer) a[4]);
+                        if ("marrow_scene_color_copy".equals(label)) sceneCopyTextures.add(t);
+                        if ("marrow_white_1x1".equals(label)) whiteTex = t;
+                        return t;
+                    }
+                    if ("createTextureView".equals(mn)) return new FakeTextureView((GpuTexture) a[0]);
+                    if ("createSampler".equals(mn)) return new FakeSampler();
+                    return null;
+                });
+        }
+
+        private com.mojang.renderpearl.api.commands.RenderPass makePassProxy(ClassLoader cl, int idx) {
+            final SimPipeline[] bound = {null};
+            final java.util.Map<String, Object> unis = new java.util.HashMap<>();
+            final byte[][] push = {null};
+            final String[] vp = {null};
+            final String[] sc = {null};
+            final boolean[] closed = {false};
+            return (com.mojang.renderpearl.api.commands.RenderPass) Proxy.newProxyInstance(
+                cl, new Class<?>[] {com.mojang.renderpearl.api.commands.RenderPass.class}, (p, m, a) -> {
+                    String mn = m.getName();
+                    if ("close".equals(mn)) {
+                        check(!closed[0], "RenderPass must not be double-closed");
+                        check(inPass, "close called while inPass");
+                        closed[0] = true;
+                        inPass = false;
+                        events.add("end");
+                        return null;
+                    }
+                    check(!closed[0] && inPass, mn + " called on closed RenderPass");
+                    if ("setPipeline".equals(mn)) {
+                        bound[0] = (SimPipeline) a[0];
+                        check(!bound[0].isClosed(), "setPipeline on closed pipeline");
+                        push[0] = null;
+                    } else if ("setUniform".equals(mn)) {
+                        String name = (String) a[0];
+                        if (a.length == 3) {
+                            GpuTextureView v = (GpuTextureView) a[1];
+                            GpuSampler s = (GpuSampler) a[2];
+                            check(v != null && !v.isClosed(), "setUniform " + name + " view live");
+                            check(s != null && !s.isClosed(), "setUniform " + name + " sampler live");
+                            check(v.texture() != mainColorTex, "cannot sample active MAIN_COLOR attachment");
+                            unis.put(name, v);
+                        } else {
+                            GpuBufferSlice sl = (GpuBufferSlice) a[1];
+                            check(sl != null && !sl.buffer().isClosed(), "setUniform " + name + " buffer live");
+                            unis.put(name, sl);
+                        }
+                    } else if ("pushConstants".equals(mn)) {
+                        check(bound[0] != null, "pushConstants requires bound pipeline");
+                        ByteBuffer bb = ((ByteBuffer) a[0]).duplicate();
+                        byte[] copy = new byte[bb.remaining()];
+                        bb.get(copy);
+                        push[0] = copy;
+                    } else if ("setViewport".equals(mn)) {
+                        vp[0] = a[0] + "," + a[1] + "," + a[2] + "," + a[3];
+                    } else if ("enableScissor".equals(mn)) {
+                        sc[0] = a[0] + "," + a[1] + "," + a[2] + "," + a[3];
+                    } else if ("disableScissor".equals(mn)) {
+                        sc[0] = null;
+                    } else if ("draw".equals(mn)) {
+                        SimPipeline sp = bound[0];
+                        check(sp != null, "draw requires bound pipeline");
+                        Object u1Obj = unis.get("u1");
+                        check(u1Obj instanceof GpuTextureView, "u1 must be bound for Renderpearl validation");
+                        GpuTextureView u1 = (GpuTextureView) u1Obj;
+                        float sampled = Float.NaN;
+                        if (sp.readsU1) {
+                            check("marrow_scene_color_copy".equals(u1.texture().getLabel()),
+                                "pass " + sp.name + " reading u1 must bind SCENE_COLOR_COPY, got " + u1.texture().getLabel());
+                            check(!Float.isNaN(sceneCopyPixel), "SCENE_COLOR_COPY populated before read");
+                            sampled = sceneCopyPixel;
+                        } else {
+                            check(u1.texture() == whiteTex,
+                                "pass " + sp.name + " not reading u1 should bind whiteTexView, got " + u1.texture().getLabel());
+                        }
+                        mainPixel = sp.op.apply(mainPixel, sampled);
+                        draws.add(new RecordedDraw(idx, sp.name, new java.util.HashMap<>(unis), push[0], vp[0], sc[0]));
+                        events.add("draw(" + sp.name + ")");
+                    }
+                    return null;
+                });
+        }
+
+        void setTarget(int w, int h) {
+            mainColorTex = new FakeTexture("main_color", w, h);
+            mainColorView = new FakeTextureView(mainColorTex);
+            mainDepthTex = new FakeTexture("main_depth", w, h);
+            mainDepthView = new FakeTextureView(mainDepthTex);
+        }
+
+        void resetFrame(float initialPixel) {
+            events.clear();
+            draws.clear();
+            passDescs.clear();
+            copyCount = 0;
+            passCount = 0;
+            mainPixel = initialPixel;
+            sceneCopyPixel = Float.NaN;
+            depthPixel = 0.75f;
+        }
+    }
+
+    private static boolean approx(float a, float b) {
+        return Math.abs(a - b) < 1e-5f;
+    }
+
+    private static void testPostPassSceneColorCopySplitting() {
+        final int W = 320, H = 200;
+        final long H_INV = 20L;    // A: 1.0 - u1 (reads u1)
+        final long H_HALF = 21L;   // B: 0.5 * u1 (reads u1)
+        final long H_ADD = 22L;    // overlay: dst + 0.1 (no u1)
+        final long H_ADD2 = 23L;   // overlay: dst + 0.3 (no u1)
+        final long H_CLOSED = 24L; // closed pipeline (reads u1)
+        final long H_MISSING = 999L;
+
+        // 1. Fresh bridge: 0 passes (empty stream and empty BEGIN/END) and A(no u1)->B(no u1) allocate 0 copies.
+        PostPassSimGpu gpu0 = new PostPassSimGpu(W, H);
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            bridge.registerPipeline(H_ADD, new SimPipeline("add1", false, (d, s) -> d + 0.1f), false);
+            bridge.registerPipeline(H_ADD2, new SimPipeline("add3", false, (d, s) -> d + 0.3f), false);
+            bridge.registerPipeline(H_INV, new SimPipeline("inv", true, (d, s) -> 1.0f - s), true);
+
+            // 0-command stream.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.copyCount == 0 && gpu0.passCount == 0 && !gpu0.inPass, "empty stream: 0 copies, 0 passes");
+            check(gpu0.sceneCopyTextures.isEmpty(), "empty stream does not allocate SCENE_COLOR_COPY");
+
+            // BEGIN_PASS(LOAD) + END_PASS with 0 draws.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f).endPass().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.copyCount == 0 && gpu0.passCount == 0 && !gpu0.inPass, "0-draw LOAD pass: 0 copies, 0 passes");
+
+            // BEGIN_PASS(CLEAR) + END_PASS with 0 draws still honors the clear without copying.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 1, 0.6f).endPass().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.copyCount == 0 && gpu0.passCount == 1 && approx(gpu0.mainPixel, 0.6f) && !gpu0.inPass,
+                "0-draw CLEAR pass: 0 copies, clear honored");
+
+            // Only missing/failed-compile pass: 0 copies, 0 passes, 0 draws.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f).postPass(H_MISSING, false).endPass().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.copyCount == 0 && gpu0.passCount == 0 && gpu0.draws.isEmpty() && !gpu0.inPass,
+                "single missing pass: 0 copies, 0 passes, 0 draws");
+
+            // A(no u1) -> B(no u1): 0 copies, 1 shared pass, no SCENE_COLOR_COPY allocated.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_ADD, false).postPass(H_ADD2, false).endPass().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.events.equals(List.of("begin(LOAD)", "draw(add1)", "draw(add3)", "end")),
+                "A(no u1)->B(no u1) events: " + gpu0.events);
+            check(gpu0.copyCount == 0 && gpu0.sceneCopyTextures.isEmpty(), "A(no u1)->B(no u1): 0 copies, no alloc");
+            check(approx(gpu0.mainPixel, 0.6f), "A(no u1)->B(no u1) pixel: " + gpu0.mainPixel);
+
+            // A(no u1) -> B(reads u1): 1 copy only between A and B; B sees A's output.
+            gpu0.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_ADD2, false).postPass(H_INV, false).endPass().build(), true);
+            bridge.flushQueued(gpu0.device, gpu0.mainColorView, gpu0.mainDepthView, W, H, null, null, false);
+            check(gpu0.events.equals(List.of("begin(LOAD)", "draw(add3)", "end", "copy", "begin(LOAD)", "draw(inv)", "end")),
+                "A(no u1)->B(u1) events: " + gpu0.events);
+            check(gpu0.copyCount == 1 && approx(gpu0.mainPixel, 0.5f), "A(no u1)->B(u1) pixel: " + gpu0.mainPixel);
+        }
+
+        // 2. Main multi-pass chaining, skipping, post_pass_ex state preservation, resize, and lifecycle.
+        PostPassSimGpu gpu = new PostPassSimGpu(W, H);
+        try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+            bridge.registerPipeline(H_INV, new SimPipeline("inv", true, (d, s) -> 1.0f - s), true);
+            bridge.registerPipeline(H_HALF, new SimPipeline("half", true, (d, s) -> 0.5f * s), true);
+            bridge.registerPipeline(H_ADD, new SimPipeline("add1", false, (d, s) -> d + 0.1f), false);
+            SimPipeline closedPipe = new SimPipeline("closed", true, (d, s) -> 0.0f);
+            bridge.registerPipeline(H_CLOSED, closedPipe, true);
+            closedPipe.close();
+
+            // 1 pass reading u1: 1 copy (no empty pass before it), 1 RenderPass.
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of("copy", "begin(LOAD)", "draw(inv)", "end")),
+                "single u1 pass events: " + gpu.events);
+            check(approx(gpu.mainPixel, 0.8f) && approx(gpu.depthPixel, 0.75f), "single u1 pass pixel");
+
+            // 2 passes both reading u1 (#750): A = 1 - scene, B = 0.5 * scene -> 0.5 * (1 - 0.2) = 0.4 (not 0.1).
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false).postPass(H_HALF, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of(
+                "copy", "begin(LOAD)", "draw(inv)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end")),
+                "two u1 passes events: " + gpu.events);
+            check(gpu.copyCount == 2 && gpu.passCount == 2 && !gpu.inPass, "two u1 passes: 2 copies, 2 passes");
+            check(gpu.passDescs.get(1).attachments().get(0).load()
+                && gpu.passDescs.get(1).attachments().get(0).clearValue() == null,
+                "reopened pass 2 uses LOAD");
+            check(approx(gpu.mainPixel, 0.4f), "pass B sees pass A output (expected 0.4, got " + gpu.mainPixel + ")");
+
+            // Same pipeline drawn twice without a second SET_PIPELINE still splits and re-copies.
+            gpu.resetFrame(0.8f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .setPipeline(H_HALF)
+                .setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .draw(3, 1)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.copyCount == 2 && gpu.passCount == 2 && approx(gpu.mainPixel, 0.2f),
+                "repeated draw on same u1 pipeline splits and re-copies: " + gpu.mainPixel);
+
+            // A(reads u1) -> B(no u1) -> C(reads u1): 2 copies, B shares pass 1 with A, C sees A + B.
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false).postPass(H_ADD, false).postPass(H_HALF, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of(
+                "copy", "begin(LOAD)", "draw(inv)", "draw(add1)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end")),
+                "A(u1)->B(no u1)->C(u1) events: " + gpu.events);
+            check(gpu.draws.get(0).passIndex == 0 && gpu.draws.get(1).passIndex == 0 && gpu.draws.get(2).passIndex == 1,
+                "B shares pass 0 with A; C runs in pass 1");
+            check(approx(gpu.mainPixel, 0.45f), "C sees A and B (expected 0.45, got " + gpu.mainPixel + ")");
+
+            // Middle pass missing (failed compile): A(u1) -> missing -> C(u1) -> 2 copies (not 3), C still runs.
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false).postPass(H_MISSING, false).postPass(H_HALF, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of(
+                "copy", "begin(LOAD)", "draw(inv)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end")),
+                "A(u1)->missing->C(u1) events: " + gpu.events);
+            check(gpu.copyCount == 2 && approx(gpu.mainPixel, 0.4f), "C sees A after skipped missing middle pass");
+
+            // Middle pass closed: A(u1) -> closed -> C(no u1) -> 1 copy (not 2), C shares pass with A.
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false).postPass(H_CLOSED, false).postPass(H_ADD, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of("copy", "begin(LOAD)", "draw(inv)", "draw(add1)", "end")),
+                "A(u1)->closed->C(no u1) events: " + gpu.events);
+            check(gpu.copyCount == 1 && approx(gpu.mainPixel, 0.9f), "closed middle pass triggers no copy");
+
+            // Zero-vertex draw on a u1 pipeline does not trigger a copy or split.
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false)
+                .setPipeline(H_HALF)
+                .setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .draw(0, 1)
+                .postPass(H_ADD, false)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.copyCount == 1 && gpu.passCount == 1 && approx(gpu.mainPixel, 0.9f),
+                "0-vertex draw triggers no copy or split");
+
+            // Invalid/closed UBO on pass B throws MrhiException BEFORE copying for B and closes pass 1 cleanly.
+            long hBadUbo = 300L;
+            RecordingBuffer badUbo = new RecordingBuffer("bad_ubo", GpuBuffer.USAGE_UNIFORM, 64);
+            bridge.registerBuffer(hBadUbo, badUbo);
+            badUbo.close();
+            long failedBefore = bridge.failedStreams();
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f)
+                .postPass(H_INV, false)
+                .setPipeline(H_HALF)
+                .setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setUbo(3, hBadUbo, 0L, 64L)
+                .draw(3, 1)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.copyCount == 1 && !gpu.inPass && bridge.failedStreams() == failedBefore + 1,
+                "invalid UBO on pass B skips copy 2 and closes pass 1 cleanly");
+
+            // post_pass_ex bindings (u0, u1, u2 depth, u3..u6), push constants, viewport, scissor, and CLEAR->LOAD.
+            long hUboA = 301L, hUboB = 302L;
+            long hTexA = RenderpearlWorldBridge.NS_TEXTURE | 11L;
+            long hTexB = RenderpearlWorldBridge.NS_TEXTURE | 12L;
+            long hTexB2 = RenderpearlWorldBridge.NS_TEXTURE | 13L;
+            RecordingBuffer uboA = new RecordingBuffer("uboA", GpuBuffer.USAGE_UNIFORM, 64);
+            RecordingBuffer uboB = new RecordingBuffer("uboB", GpuBuffer.USAGE_UNIFORM, 128);
+            FakeTexture texA = new FakeTexture("texA", 8, 8);
+            FakeTextureView viewA = new FakeTextureView(texA);
+            FakeTexture texB = new FakeTexture("texB", 8, 8);
+            FakeTextureView viewB = new FakeTextureView(texB);
+            FakeTexture texB2 = new FakeTexture("texB2", 8, 8);
+            FakeTextureView viewB2 = new FakeTextureView(texB2);
+            bridge.registerBuffer(hUboA, uboA);
+            bridge.registerBuffer(hUboB, uboB);
+            bridge.registerTexture(hTexA, texA, viewA);
+            bridge.registerTexture(hTexB, texB, viewB);
+            bridge.registerTexture(hTexB2, texB2, viewB2);
+            byte[] pcA = new byte[] {1, 2, 3, 4, 5, 6, 7, 8};
+            byte[] pcB = new byte[] {9, 10, 11, 12};
+
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder()
+                .beginColorPass(W, H, 1, 0.0f) // CLEAR on pass 1 must reopen as LOAD on pass 2
+                .viewport(4, 8, 300, 180)
+                .enableScissor(10, 12, 100, 80)
+                .setPipeline(H_INV)
+                .setUbo(0, RenderpearlWorldBridge.HANDLE_FRAME_UBO, 0L, RenderpearlWorldBridge.FRAME_UBO_BYTES)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setUbo(3, hUboA, 0L, 64L)
+                .setTex(5, hTexA, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .push(pcA)
+                .draw(3, 1)
+                // Pass B omits u0 re-bind to also verify inherited FrameUbo across split; replaces u3 with texture.
+                .setPipeline(H_HALF)
+                .setTex(1, RenderpearlWorldBridge.HANDLE_SCENE_COLOR_COPY, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .setTex(2, RenderpearlWorldBridge.HANDLE_MAIN_DEPTH, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .setTex(3, hTexB, RenderpearlWorldBridge.HANDLE_SAMPLER_NEAREST)
+                .setUbo(4, hUboB, 16L, 64L)
+                .setTex(6, hTexB2, RenderpearlWorldBridge.HANDLE_SAMPLER_LINEAR)
+                .push(pcB)
+                .draw(3, 1)
+                // Pass C disables scissor before another split; pass 3 must not re-enable scissor.
+                .disableScissor()
+                .postPass(H_HALF, false)
+                .endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.events.equals(List.of(
+                "copy", "begin(CLEAR)", "draw(inv)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end",
+                "copy", "begin(LOAD)", "draw(half)", "end")),
+                "post_pass_ex CLEAR->LOAD->LOAD events: " + gpu.events);
+            RecordedDraw dA = gpu.draws.get(0);
+            RecordedDraw dB = gpu.draws.get(1);
+            RecordedDraw dC = gpu.draws.get(2);
+            GpuBuffer frameUbo = bridge.buffer(RenderpearlWorldBridge.HANDLE_FRAME_UBO);
+            check(java.util.Arrays.equals(dA.push, pcA), "pass A push constants");
+            check(((GpuBufferSlice) dA.uniforms.get("u3")).buffer() == uboA, "pass A u3=uboA");
+            check(dA.uniforms.get("u5") == viewA, "pass A u5=texA");
+            check("4,8,300,180".equals(dB.viewport), "pass B preserves viewport across split: " + dB.viewport);
+            check("10,12,100,80".equals(dB.scissor), "pass B preserves scissor across split: " + dB.scissor);
+            check(((GpuBufferSlice) dB.uniforms.get("u0")).buffer() == frameUbo, "pass B preserves FrameUbo u0");
+            check(dB.uniforms.get("u2") == gpu.mainDepthView, "pass B binds MAIN_DEPTH at u2");
+            check(dB.uniforms.get("u3") == viewB, "pass B overwrites u3 with texB");
+            GpuBufferSlice u4 = (GpuBufferSlice) dB.uniforms.get("u4");
+            check(u4.buffer() == uboB && u4.offset() == 16L && u4.length() == 64L, "pass B u4=uboB[16..80]");
+            check(dB.uniforms.get("u5") == viewA, "pass B retains prior u5=texA");
+            check(dB.uniforms.get("u6") == viewB2, "pass B u6=texB2");
+            check(java.util.Arrays.equals(dB.push, pcB), "pass B push constants");
+            check("4,8,300,180".equals(dC.viewport) && dC.scissor == null, "pass C keeps viewport, drops scissor");
+            check(dC.push == null, "pass C does not inherit pass B push constants after setPipeline");
+            check(approx(gpu.mainPixel, 0.2f), "CLEAR->inv(0.2)=0.8->half=0.4->half=0.2: " + gpu.mainPixel);
+            check(gpu.sceneCopyTextures.size() == 1, "SCENE_COLOR_COPY texture reused across all same-size copies");
+
+            // Two queued copySceneColor streams in one flush (e.g. post_passes followed by look_grade).
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f).postPass(H_INV, false).endPass().build(), true);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(W, H, 0, 0f).postPass(H_HALF, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, W, H, null, null, false);
+            check(gpu.copyCount == 2 && approx(gpu.mainPixel, 0.4f), "second queued copySceneColor stream sees first");
+
+            // Resize between frames: A(no u1) uses whiteTexView, B(u1) reallocates SCENE_COLOR_COPY to 640x400.
+            FakeTexture oldCopy = gpu.sceneCopyTextures.get(0);
+            gpu.setTarget(640, 400);
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(640, 400, 0, 0f)
+                .postPass(H_ADD, false).postPass(H_INV, false).endPass().build(), true);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, 640, 400, null, null, false);
+            check(oldCopy.isClosed() && gpu.sceneCopyTextures.size() == 2, "resize replaces SCENE_COLOR_COPY");
+            FakeTexture newCopy = gpu.sceneCopyTextures.get(1);
+            check(newCopy.getWidth(0) == 640 && newCopy.getHeight(0) == 400, "resized SCENE_COLOR_COPY is 640x400");
+            check(((GpuTextureView) gpu.draws.get(0).uniforms.get("u1")).texture() == gpu.whiteTex,
+                "pre-resize A(no u1) did not bind old SCENE_COLOR_COPY");
+            check(((GpuTextureView) gpu.draws.get(1).uniforms.get("u1")).texture() == newCopy,
+                "B(u1) bound new 640x400 SCENE_COLOR_COPY");
+            check(approx(gpu.mainPixel, 0.7f), "resized A(no u1)->B(u1) pixel: " + gpu.mainPixel);
+
+            // Deferred pass state still rejects unclosed BEGIN_PASS and CMD_WRITE_BUFFER inside BEGIN_PASS.
+            long f0 = bridge.failedStreams();
+            gpu.resetFrame(0.2f);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(640, 400, 0, 0f).build(), true);
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(640, 400, 0, 0f)
+                .writeBuf(RenderpearlWorldBridge.HANDLE_FRAME_UBO, new byte[8]).endPass().build(), true);
+            // Non-copySceneColor stream still rejects missing pipeline handle with MrhiException.
+            bridge.enqueueStream(new MrhiBuilder().beginColorPass(640, 400, 0, 0f)
+                .setPipeline(H_MISSING).endPass().build(), false);
+            bridge.flushQueued(gpu.device, gpu.mainColorView, gpu.mainDepthView, 640, 400, null, null, false);
+            check(bridge.failedStreams() == f0 + 3 && !gpu.inPass && gpu.copyCount == 0,
+                "unclosed pass, write-in-pass, and non-post missing pipeline all fail cleanly");
+
+            // Pipeline readsSceneColor metadata lifecycle.
+            check(bridge.pipelineReadsSceneColor(RenderpearlWorldBridge.HANDLE_PIPE_LOOK_GRADE),
+                "HANDLE_PIPE_LOOK_GRADE always reads scene color");
+            boolean reservedRejected = false;
+            try {
+                bridge.registerPipeline(RenderpearlWorldBridge.HANDLE_PIPE_LOOK_GRADE, new FakePipeline(), false);
+            } catch (IllegalArgumentException expected) {
+                reservedRejected = true;
+            }
+            check(reservedRejected, "3-arg registerPipeline rejects reserved HANDLE_PIPE_LOOK_GRADE");
+            check(!bridge.pipelineReadsSceneColor(H_ADD), "H_ADD registered with readsSceneColor=false");
+            bridge.registerPipeline(H_ADD, new FakePipeline());
+            check(bridge.pipelineReadsSceneColor(H_ADD), "2-arg registerPipeline resets readsSceneColor=true");
+            bridge.registerPipeline(H_ADD, new FakePipeline(), false);
+            check(bridge.destroyPipeline(H_ADD) && bridge.pipelineReadsSceneColor(H_ADD),
+                "destroyPipeline clears readsSceneColor=false");
+            bridge.registerPipeline(H_ADD, new FakePipeline(), false);
+            bridge.resetUserResources();
+            check(bridge.pipelineReadsSceneColor(H_ADD), "resetUserResources clears readsSceneColor=false");
+        }
+
+        // 3. Direct replayer callback check: onSkippedPipeline receives missing and closed handles, 0 copies.
+        List<Long> skipped = new ArrayList<>();
+        int[] directCopies = {0};
+        ClassLoader cl = RenderpearlWorldBridgeTest.class.getClassLoader();
+        CommandEncoder noopEnc = (CommandEncoder) Proxy.newProxyInstance(
+            cl, new Class<?>[] {CommandEncoder.class}, (p, m, a) -> null);
+        FakeTextureView cv = new FakeTextureView(new FakeTexture("c", 16, 16));
+        FakeTextureView wv = new FakeTextureView(new FakeTexture("w", 1, 1));
+        var layout = com.mojang.renderpearl.api.pipeline.RenderPassLayout.simple("t", GpuFormat.RGBA8_UNORM);
+        FakePipeline dead = new FakePipeline();
+        dead.close();
+        var rt = new RenderpearlMrhiReplayer.ResourceTable() {
+            @Override public GpuBuffer buffer(long h) { return null; }
+            @Override public GpuTextureView textureView(long h) { return cv; }
+            @Override public GpuSampler sampler(long h) { return new FakeSampler(); }
+            @Override public CompiledRenderPipeline pipeline(long h) { return h == 55L ? dead : null; }
+            @Override public String uniformName(int slot) { return "u" + slot; }
+            @Override public com.mojang.renderpearl.api.pipeline.RenderPassLayout renderPassLayout(GpuTextureView[] c, int n, GpuTextureView d) { return layout; }
+        };
+        var policy = new RenderpearlMrhiReplayer.SceneColorCopy() {
+            @Override public long mainColorHandle() { return 1L; }
+            @Override public long sceneColorCopyHandle() { return 15L; }
+            @Override public boolean pipelineReadsSceneColor(long h) { return true; }
+            @Override public void copySceneColor(CommandEncoder e) { directCopies[0]++; }
+            @Override public GpuTextureView unusedSceneColorView() { return wv; }
+            @Override public void onSkippedPipeline(long h) { skipped.add(h); }
+        };
+        MemorySegment skipStream = new MrhiBuilder().beginColorPass(16, 16, 0, 0f)
+            .postPass(0L, false).postPass(55L, false).postPass(77L, false).endPass().build();
+        RenderpearlMrhiReplayer.replay(skipStream, noopEnc, rt, false, policy);
+        check(skipped.equals(List.of(0L, 55L, 77L)) && directCopies[0] == 0,
+            "onSkippedPipeline notified for 0, closed, and missing handles with 0 copies: " + skipped);
+    }
+
     public static void main(String[] args) throws Exception {
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();
         testPostPassReflectionValidation();
+        testPostPassReadsSceneColor();
+        testPostPassSceneColorCopySplitting();
         testFrameUboAtmosphereLayoutAndReplayerGuards();
         testXrayPipelineReservation();
         testResetUserResourcesAndArenaWatermarks();

@@ -19,6 +19,7 @@ import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.renderpearl.util.ShaderCompileException;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -205,6 +206,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final Long2ObjectOpenHashMap<GpuTextureView> views = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<GpuSampler> samplers = new Long2ObjectOpenHashMap<>();
     private final Long2ObjectOpenHashMap<CompiledRenderPipeline> pipelines = new Long2ObjectOpenHashMap<>();
+    private final LongOpenHashSet pipelinesWithoutSceneColor = new LongOpenHashSet();
+    private final LongOpenHashSet warnedSkippedPipelines = new LongOpenHashSet();
     private final Map<List<GpuFormat>, RenderPassLayout> layoutCache = new HashMap<>();
     private final String[] uniformNames = new String[MAX_UNIFORM_SLOTS];
     /** {@code CMD_MRHI_RESOURCE} sub-op: compile custom 24 B VFX SPIR-V material pipeline. */
@@ -373,6 +376,30 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private int sceneCopyH;
     private GpuFormat sceneCopyFmt;
     private GpuDevice activeDevice;
+    private int activeWidth;
+    private int activeHeight;
+    private HostCoreRuntime activeRuntime;
+    private final RenderpearlMrhiReplayer.SceneColorCopy sceneCopyPolicy = new RenderpearlMrhiReplayer.SceneColorCopy() {
+        @Override public long mainColorHandle() { return HANDLE_MAIN_COLOR; }
+        @Override public long sceneColorCopyHandle() { return HANDLE_SCENE_COLOR_COPY; }
+        @Override public boolean pipelineReadsSceneColor(long pipelineHandle) {
+            return RenderpearlWorldBridge.this.pipelineReadsSceneColor(pipelineHandle);
+        }
+        @Override public void copySceneColor(CommandEncoder encoder) {
+            copyMainColorToSceneCopy(activeDevice, encoder, mainColorView, activeWidth, activeHeight);
+        }
+        @Override public GpuTextureView unusedSceneColorView() {
+            return whiteTexView;
+        }
+        @Override public void onSkippedPipeline(long pipelineHandle) {
+            if (activeRuntime != null && warnedSkippedPipelines.add(pipelineHandle)) {
+                activeRuntime.diagnostics().warn(
+                    "MRHI_POST_SKIP",
+                    "Skipped post pass with missing or closed pipeline handle=" + pipelineHandle
+                );
+            }
+        }
+    };
     private GpuFormat pipeColorFmt;
     private GpuFormat pipeDepthFmt;
     private CompiledRenderPipeline pipeVfxAlpha;
@@ -699,16 +726,37 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     }
 
     public void registerPipeline(long handle, CompiledRenderPipeline pipeline) {
+        registerPipeline(handle, pipeline, true);
+    }
+
+    /**
+     * Registers a user-owned pipeline and records whether its shader may statically read
+     * {@link #HANDLE_SCENE_COLOR_COPY} ({@code u1}).
+     */
+    public void registerPipeline(long handle, CompiledRenderPipeline pipeline, boolean readsSceneColor) {
         requireUserHandle(handle);
         if (isReservedBuiltinPipeline(handle)) {
             throw new IllegalArgumentException("Handle is a built-in MRHI pipeline: " + handle);
         }
         CompiledRenderPipeline prev = pipelines.put(handle, Objects.requireNonNull(pipeline, "pipeline"));
+        if (readsSceneColor) {
+            pipelinesWithoutSceneColor.remove(handle);
+        } else {
+            pipelinesWithoutSceneColor.add(handle);
+        }
+        warnedSkippedPipelines.remove(handle);
         if (prev != null && prev != pipeline) prev.close();
+    }
+
+    /** Returns {@code true} when {@code handle} may statically read {@link #HANDLE_SCENE_COLOR_COPY} ({@code u1}). */
+    public boolean pipelineReadsSceneColor(long handle) {
+        return !pipelinesWithoutSceneColor.contains(handle);
     }
 
     public boolean destroyPipeline(long handle) {
         if (isReservedBuiltinPipeline(handle)) return false;
+        pipelinesWithoutSceneColor.remove(handle);
+        warnedSkippedPipelines.remove(handle);
         CompiledRenderPipeline prev = pipelines.remove(handle);
         if (prev == null) return false;
         prev.close();
@@ -750,7 +798,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         enqueueStream(stream, false);
     }
 
-    /** Queues an {@code MRHI} v1 command stream, optionally copying {@code MAIN_COLOR} first for post passes. */
+    /** Queues an {@code MRHI} v1 command stream, refreshing {@code SCENE_COLOR_COPY} before each draw that reads {@code u1} when {@code copySceneColor} is {@code true}. */
     public void enqueueStream(MemorySegment stream, boolean copySceneColor) {
         enqueueStream(stream, copySceneColor, false);
     }
@@ -1153,9 +1201,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                     boolean readsDepth = (flags & (1 << 8)) != 0;
                     // Color-only layout avoids depth-attachment feedback hazards when sampling MAIN_DEPTH.
                     RenderPassLayout colorOnly = renderPassLayout(new GpuTextureView[] { mainColorView }, 1, null);
-                    CompiledRenderPipeline p = RenderpearlBuiltinPipelines.compilePostPass(
+                    RenderpearlBuiltinPipelines.CompiledPostPass compiled = RenderpearlBuiltinPipelines.compilePostPass(
                         device, "marrow:post_" + handle, colorOnly, fspv, blend, pushBytes, readsDepth, extraLayout);
-                    registerPipeline(handle, p);
+                    registerPipeline(handle, compiled.pipeline(), compiled.readsSceneColor());
                 } else if (subop == RES_DESTROY_PIPELINE) {
                     destroyPipeline(handle);
                 } else if (subop == RES_CREATE_BUFFER) {
@@ -1813,6 +1861,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     ) {
         if (queue.isEmpty() && pendingResources.isEmpty()) return 0;
         activeDevice = device;
+        activeWidth = width;
+        activeHeight = height;
+        activeRuntime = runtime;
         mainColorView = color;
         mainDepthView = depth;
         activeIsUi = isUi;
@@ -1861,10 +1912,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                         encoder.writeToBuffer(lightsUboRing[ringSlot].slice(0L, 16L), zeroLightsHeader);
                         lightsSlotNonZero[ringSlot] = false;
                     }
-                    if (qs.copySceneColor()) {
-                        copyMainColorToSceneCopy(device, encoder, color, width, height);
-                    }
-                    int n = RenderpearlMrhiReplayer.replay(qs.segment(), encoder, this, submit);
+                    int n = RenderpearlMrhiReplayer.replay(
+                        qs.segment(), encoder, this, submit,
+                        qs.copySceneColor() ? sceneCopyPolicy : null);
                     replayedStreams++;
                     replayedCommands += n;
                     totalCmds += n;
@@ -1888,6 +1938,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
         } finally {
             activeDevice = null;
+            activeWidth = 0;
+            activeHeight = 0;
+            activeRuntime = null;
             mainColorView = null;
             mainDepthView = null;
             activeIsUi = false;
@@ -2317,6 +2370,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         discardResources();
         for (CompiledRenderPipeline p : pipelines.values()) p.close();
         pipelines.clear();
+        pipelinesWithoutSceneColor.clear();
+        warnedSkippedPipelines.clear();
         GpuTextureView keepFontView = views.remove(HANDLE_TEX_UI_FONT);
         GpuTexture keepFontTex = textures.remove(HANDLE_TEX_UI_FONT);
         GpuTextureView keepKitView = views.remove(HANDLE_TEX_UI_KIT);
@@ -2369,6 +2424,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         mainDepthView = null;
         for (CompiledRenderPipeline p : pipelines.values()) p.close();
         pipelines.clear();
+        pipelinesWithoutSceneColor.clear();
+        warnedSkippedPipelines.clear();
         for (GpuTextureView v : views.values()) v.close();
         views.clear();
         for (GpuTexture t : textures.values()) t.close();
