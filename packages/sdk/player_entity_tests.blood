@@ -1,6 +1,7 @@
 namespace marrow
 
-// Tests for `player_entity`, `entity_player_id`, and `SimHost` parity (#451).
+// Tests for `player_entity`, `entity_network_id`, `entity_player_id`, `ENTITY_FLAG_PLAYER`, and
+// `SimHost` parity (#451, #847).
 
 @budget(max_heap_allocs: 0)
 priv fn pe451_round_trip_zero_alloc() -> bool {
@@ -16,18 +17,18 @@ priv fn pe451_round_trip_zero_alloc() -> bool {
         if ai.EntityId.gen(eid) != 1u32 || ai.EntityId.index(eid) != pid {
             return false
         }
-        if entity_player_id(eid) != .Some(pid) {
+        if entity_network_id(eid) != .Some(pid) {
             return false
         }
         i += 1u64
     }
     player_entity(LOCAL_PLAYER_ID) == ai.ENTITY_NULL
-        && entity_player_id(ai.ENTITY_NULL) is .None
-        && entity_player_id(ai.EntityId { bits: 7u64 }) is .None
-        && entity_player_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
-        && entity_player_id(ai.EntityId.from_parts(7u32, 2u32)) is .None
-        && entity_player_id(ai.EntityId.from_parts(7u32, 0x8000_0000u32)) is .None
-        && entity_player_id(ai.EntityId.from_parts(7u32, 0xFFFF_FFFFu32)) is .None
+        && entity_network_id(ai.ENTITY_NULL) is .None
+        && entity_network_id(ai.EntityId { bits: 7u64 }) is .None
+        && entity_network_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
+        && entity_network_id(ai.EntityId.from_parts(7u32, 2u32)) is .None
+        && entity_network_id(ai.EntityId.from_parts(7u32, 0x8000_0000u32)) is .None
+        && entity_network_id(ai.EntityId.from_parts(7u32, 0xFFFF_FFFFu32)) is .None
 }
 
 @budget(max_heap_allocs: 0)
@@ -44,7 +45,9 @@ priv fn pe451_sim_lookup_zero_alloc(
         let item: StackHandle = WorldRead.entity_item(eid, ENTITY_HAND_MAIN)
         let det: Option<ItemDetails> = WorldRead.entity_item_details(eid, ENTITY_HAND_MAIN)
         let slot: u32 = WorldRead.player_selected_slot(eid.bits)
-        info.flags == ENTITY_FLAG_SNEAKING
+        let resolved_pid: Option<u32> = entity_player_id(eid)
+        info.flags == (ENTITY_FLAG_SNEAKING | ENTITY_FLAG_PLAYER)
+            && resolved_pid == .Some(pid)
             && u == .Some((0xAAu64, 0xBBu64))
             && n == 4i64
             && stack_is(item, "minecraft:goat_horn")
@@ -60,7 +63,7 @@ test "issue_451_player_entity_and_entity_player_id_layout_and_guards" {
     assert player_entity(42u32).bits == 0x0000_0001_0000_002Au64
     // Negative Java int entity IDs widen unsigned in Mc264Adapter.liveEntityId.
     assert player_entity(0xFFFF_FFFFu32).bits == 0x0000_0001_FFFF_FFFFu64
-    assert entity_player_id(ai.EntityId { bits: 0x0000_0001_FFFF_FFFFu64 }) == .Some(0xFFFF_FFFFu32)
+    assert entity_network_id(ai.EntityId { bits: 0x0000_0001_FFFF_FFFFu64 }) == .Some(0xFFFF_FFFFu32)
 }
 
 test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
@@ -80,10 +83,20 @@ test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
 
     // Backing SimHost handles never carry LIVE_ENTITY_GEN (1), so they never masquerade as
     // another player's network ID.
-    assert entity_player_id(p1_back) is .None
-    assert entity_player_id(p2_back) is .None
-    assert entity_player_id(mob) is .None
-    assert entity_player_id(big_back) is .None
+    assert entity_network_id(p1_back) is .None
+    assert entity_network_id(p2_back) is .None
+    assert entity_network_id(mob) is .None
+    assert entity_network_id(big_back) is .None
+    provide { SimHost(s) } {
+        assert entity_player_id(p1_back) is .None
+        assert entity_player_id(p2_back) is .None
+        assert entity_player_id(mob) is .None
+        assert entity_player_id(big_back) is .None
+        assert entity_player_id(player_entity(1u32)) == .Some(1u32)
+        assert entity_player_id(player_entity(2u32)) == .Some(2u32)
+        assert entity_player_id(player_entity(0x7FFF_FFFFu32)) == .Some(0x7FFF_FFFFu32)
+        assert entity_player_id(player_entity(999u32)) is .None
+    }
 
     let horn: StackHandle = StackHandle {
         key: resource.key_from_bits(prim.id_hash_full("minecraft:goat_horn")),
@@ -147,9 +160,11 @@ test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
         assert WorldRead.entity_uuid(player_entity(1u32)) is .None
         let reused: ai.EntityId = WorldWrite.spawn_entity(5u32, 0i32, mob_pos, 0.4f32, 1.0f32, 10.0f32)
         assert ai.EntityId.index(reused) == ai.EntityId.index(p1_back)
+        assert entity_network_id(reused) is .None
         assert entity_player_id(reused) is .None
         assert WorldRead.entity_get(player_entity(1u32)) is .None
-        assert WorldRead.entity_get(reused).is_some()
+        let .Some(ri) = WorldRead.entity_get(reused) else { assert false; return }
+        assert (ri.flags & ENTITY_FLAG_PLAYER) == 0u32
     }
 }
 
@@ -189,4 +204,243 @@ test "sim_host_player_effect_and_apply_damage_accept_player_entity" {
         (st.players[0u64].hp, st.players[1u64].hp)
     })
     assert hp.0 == 15.0f32 && hp.1 == 20.0f32
+}
+
+@derive(Copy)
+priv struct Pe847MockState {
+    priv entity_get_calls: u32
+    priv player_pose_calls: u32
+}
+
+priv fn pe847_make_info(flags: u32, hp: f32) -> EntityInfo {
+    let zero: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    EntityInfo {
+        type_hash: 0x1234u64
+        dim: 0i32
+        flags: flags
+        pos: zero
+        vel: zero
+        bb_min: zero
+        bb_max: zero
+        yaw: 0.0f32
+        pitch: 0.0f32
+        health: hp
+    }
+}
+
+priv layer Pe847MockInvoker(ms: std.sync.Shared<std.sync.Mutex<Pe847MockState>>): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        assert svc_id == abi_vtable.SVC_WORLD_READ
+        if op == OP_WR_ENTITY_GET {
+            std.sync.Shared.with_mutex<Pe847MockState, ()>(ms, |mut st: Pe847MockState| {
+                st.entity_get_calls += 1u32
+            })
+            let bits: u64 = wire.get_u64_le(in_bytes, 0u64)
+            let info_opt: Option<EntityInfo> = if bits == ((1u64 << 32u64) | 7u64) {
+                .Some(pe847_make_info(ENTITY_FLAG_LIVING | ENTITY_FLAG_PLAYER, 20.0f32))
+            } else if bits == ((1u64 << 32u64) | 42u64) {
+                .Some(pe847_make_info(ENTITY_FLAG_LIVING | ENTITY_FLAG_MOB | ENTITY_FLAG_HOSTILE, 20.0f32))
+            } else if bits == ((1u64 << 32u64) | 43u64) {
+                .Some(pe847_make_info(ENTITY_FLAG_LIVING, 20.0f32))
+            } else if bits == ((1u64 << 32u64) | 44u64) {
+                .Some(pe847_make_info(0u32, 0.0f32))
+            } else if bits == ((1u64 << 32u64) | 45u64) {
+                // Synthetic player: living, never ENTITY_FLAG_PLAYER, never in player_pose.
+                .Some(pe847_make_info(ENTITY_FLAG_LIVING, 20.0f32))
+            } else {
+                .None
+            }
+            let .Some(info) = info_opt else {
+                out_buf[0u64] = 0u8
+                return 1i32
+            }
+            out_buf[0u64] = 1u8
+            assert encode_entity_info(mut out_buf[1u64..125u64], info)
+            return 125i32
+        }
+        if op == OP_WR_PLAYER_POSE {
+            std.sync.Shared.with_mutex<Pe847MockState, ()>(ms, |mut st: Pe847MockState| {
+                st.player_pose_calls += 1u32
+            })
+            let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
+            // Player 8 simulates on_player_join: mirrored in player_pose before the entity mirror tick.
+            if pid == 8u32 {
+                out_buf[0u64] = 1u8
+                return 33i32
+            }
+            out_buf[0u64] = 0u8
+            return 33i32
+        }
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pe847_sim_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    zombie: ai.EntityId,
+    stand: ai.EntityId,
+    item: ai.EntityId,
+) -> bool {
+    provide { SimHost(s) } {
+        entity_player_id(player_entity(7u32)) == .Some(7u32)
+            && entity_player_id(player_entity(0xFFFF_FFFFu32)) == .Some(0xFFFF_FFFFu32)
+            && entity_player_id(zombie) is .None
+            && entity_player_id(stand) is .None
+            && entity_player_id(item) is .None
+            && entity_player_id(ai.EntityId.from_parts(42u32, 1u32)) is .None
+            && entity_player_id(player_entity(999u32)) is .None
+            && entity_player_id(ai.ENTITY_NULL) is .None
+            && entity_player_id(ai.EntityId { bits: 0u64 }) is .None
+            && entity_player_id(ai.EntityId { bits: 7u64 }) is .None
+            && entity_player_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(7u32, 2u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(7u32, 0x8000_0000u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(7u32, 0xFFFF_FFFFu32)) is .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pe847_bmod_zero_alloc(ctx: VtableCallCtx, ctx_no: VtableCallCtx) -> bool needs { VtableInvoker } {
+    let ok_live: bool = provide { WorldRead = BmodWorldReadLayer(ctx) } {
+        entity_player_id(ai.EntityId.from_parts(7u32, 1u32)) == .Some(7u32)
+            && entity_player_id(ai.EntityId.from_parts(8u32, 1u32)) == .Some(8u32)
+            && entity_player_id(ai.EntityId.from_parts(42u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(43u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(44u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(45u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(999u32, 1u32)) is .None
+            && entity_player_id(ai.ENTITY_NULL) is .None
+            && entity_player_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
+            && entity_player_id(ai.EntityId.from_parts(7u32, 0x8000_0000u32)) is .None
+    }
+    let ok_denied: bool = provide { WorldRead = BmodWorldReadLayer(ctx_no) } {
+        entity_player_id(ai.EntityId.from_parts(7u32, 1u32)) is .None
+    }
+    ok_live && ok_denied
+}
+
+test "issue_847_entity_player_id_sim_host_and_bmod_parity" {
+    let prior_mask: u32 = ENTITY_FLAG_ON_GROUND | ENTITY_FLAG_SNEAKING | ENTITY_FLAG_SPRINTING
+        | ENTITY_FLAG_SWIMMING | ENTITY_FLAG_INVISIBLE | ENTITY_FLAG_GLOWING | ENTITY_FLAG_ON_FIRE
+        | ENTITY_FLAG_DEAD | ENTITY_FLAG_HOSTILE | ENTITY_FLAG_TAMED | ENTITY_FLAG_HURT
+        | ENTITY_FLAG_LIVING | ENTITY_FLAG_SPECTATOR | ENTITY_FLAG_MOB | ENTITY_FLAG_TAMABLE
+        | ENTITY_FLAG_AGEABLE | ENTITY_FLAG_BABY | ENTITY_FLAG_POWERED | ENTITY_FLAG_IN_WATER
+        | ENTITY_FLAG_IN_LAVA | ENTITY_FLAG_UNDER_WATER
+    assert ENTITY_FLAG_PLAYER == (1u32 << 21u32)
+    assert (ENTITY_FLAG_PLAYER & prior_mask) == 0u32
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let pos: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let p1_back: ai.EntityId = sim_add_player(s, 1u32, 0i32, pos)
+    // Slot 1 is a zombie whose slot index collides with player_id 1.
+    let zombie: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, pos, 0.3f32, 1.95f32, 20.0f32)
+    assert ai.EntityId.index(zombie) == 1u32
+    let stand: ai.EntityId = sim_add_entity(s, "minecraft:armor_stand", 0i32, pos, 0.25f32, 1.975f32, 20.0f32)
+    let p7_back: ai.EntityId = sim_add_player(s, 7u32, 0i32, pos)
+    let p0_back: ai.EntityId = sim_add_player(s, LOCAL_PLAYER_ID, 0i32, pos)
+    let _pneg: ai.EntityId = sim_add_player(s, 0xFFFF_FFFFu32, -1i32, pos)
+
+    let iron: resource.ResourceKey = resource.key_from_bits(prim.id_hash_full("minecraft:iron_ingot"))
+    let item: ai.EntityId = provide { SimHost(s) } {
+        WorldWrite.drop_item(0i32, pos, resource.stack_new(iron, 1i64))
+    }
+
+    // Default flags and cleared flags both keep ENTITY_FLAG_PLAYER on simulated players.
+    provide { SimHost(s) } {
+        let .Some(i7) = WorldRead.entity_get(p7_back) else { assert false; return }
+        assert i7.flags == ENTITY_FLAG_PLAYER
+        let .Some(iz) = WorldRead.entity_get(zombie) else { assert false; return }
+        assert (iz.flags & ENTITY_FLAG_PLAYER) == 0u32
+        let .Some(is_) = WorldRead.entity_get(stand) else { assert false; return }
+        assert (is_.flags & ENTITY_FLAG_PLAYER) == 0u32
+        let .Some(ii) = WorldRead.entity_get(item) else { assert false; return }
+        assert (ii.flags & ENTITY_FLAG_PLAYER) == 0u32
+    }
+    sim_set_entity_flags(s, p7_back, 0u32)
+    sim_set_entity_flags(s, p1_back, ENTITY_FLAG_SNEAKING)
+    provide { SimHost(s) } {
+        let .Some(i7) = WorldRead.entity_get(player_entity(7u32)) else { assert false; return }
+        assert i7.flags == ENTITY_FLAG_PLAYER
+        let .Some(i1) = WorldRead.entity_get(player_entity(1u32)) else { assert false; return }
+        assert i1.flags == (ENTITY_FLAG_SNEAKING | ENTITY_FLAG_PLAYER)
+    }
+
+    assert pe847_sim_zero_alloc(s, zombie, stand, item)
+
+    // entity_query_box returns live-shaped player_entity(pid) for non-zero players and keeps
+    // LOCAL_PLAYER_ID players non-null, matching a live turret scan.
+    provide { SimHost(s) } {
+        let hits: [ai.EntityId; 16] = [ai.ENTITY_NULL; 16]
+        let n: u32 = WorldRead.entity_query_box(
+            0i32,
+            Vec3d { x: -2.0f64, y: 62.0f64, z: -2.0f64 },
+            Vec3d { x: 2.0f64, y: 68.0f64, z: 2.0f64 },
+            mut hits,
+        )
+        assert n == 6u32
+        let saw_p1: bool = false
+        let saw_p7: bool = false
+        let saw_p0: bool = false
+        let player_hits: u32 = 0u32
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            let h: ai.EntityId = hits[i]
+            assert !ai.EntityId.is_null(h)
+            if h == p0_back {
+                saw_p0 = true
+            }
+            if entity_player_id(h) is .Some(pid) {
+                player_hits += 1u32
+                if pid == 1u32 && h == player_entity(1u32) { saw_p1 = true }
+                if pid == 7u32 && h == player_entity(7u32) { saw_p7 = true }
+            }
+            i += 1u64
+        }
+        assert player_hits == 2u32 && saw_p1 && saw_p7 && saw_p0
+    }
+
+    // While SPAWN_KIND_FINALIZE shadows slot 1 with the zombie, entity_player_id returns .None
+    // even though player 1 exists in player_pose; clearing restores .Some(1).
+    let ev: EntitySpawnEvent = EntitySpawnEvent {
+        kind: SPAWN_KIND_FINALIZE
+        reason: SPAWN_REASON_NATURAL
+        category: MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: ai.EntityId.index(zombie)
+        pad: 0u32
+        entity_type_hash: prim.id_hash_full("minecraft:zombie")
+        x: 0.0f64
+        y: 64.0f64
+        z: 0.0f64
+    }
+    sim_set_entity_spawn_event(s, .Some(ev))
+    provide { SimHost(s) } {
+        assert entity_player_id(spawn_event_entity_id(ev)) is .None
+    }
+    sim_set_entity_spawn_event(s, .None)
+    provide { SimHost(s) } {
+        assert entity_player_id(player_entity(1u32)) == .Some(1u32)
+    }
+
+    // .bmod vtable layer: live generation-1 handles for player, join-only player, mob, armor stand,
+    // item, synthetic player, unknown ID, null/0/transient, and denied WorldRead stay zero-alloc.
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let ms: std.sync.Shared<std.sync.Mutex<Pe847MockState>> = std.sync.Shared.new_mutex<Pe847MockState>(
+        Pe847MockState { entity_get_calls: 0u32, player_pose_calls: 0u32 }
+    )
+    defer std.sync.Shared.release_mutex<Pe847MockState>(move ms)
+    provide { VtableInvoker = Pe847MockInvoker(ms) } {
+        assert pe847_bmod_zero_alloc(ctx, ctx_no)
+    }
+    let counts: (u32, u32) = std.sync.Shared.with_mutex<Pe847MockState, (u32, u32)>(ms, |mut st: Pe847MockState| -> (u32, u32) {
+        (st.entity_get_calls, st.player_pose_calls)
+    })
+    // 7 gen-1 calls hit entity_get; only the 2 misses (8 and 999) fall back to player_pose.
+    assert counts.0 == 7u32 && counts.1 == 2u32
 }

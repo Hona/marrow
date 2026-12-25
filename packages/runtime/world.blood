@@ -593,7 +593,8 @@ priv fn rt_resolve_player_entity_id(b: HostBridge, player_id: u32) -> u64 {
     }
     if b.local_player_entity_id != 0u64
         && (b.local_player_entity_id & 0xFFFF_FFFFu64) == raw
-        && world_mirror.player_exists(b.world_mirror.players, b.local_player_entity_id)
+        && (world_mirror.player_exists(b.world_mirror.players, b.local_player_entity_id)
+            || (!b.is_server_hook && world_mirror.get_own_player(b.world_mirror.players, b.local_player_entity_id).is_some()))
     {
         return b.local_player_entity_id
     }
@@ -1319,7 +1320,7 @@ priv fn rtw_entity_query_box(
                 let py: f64 = b.sim.entities.py[i]
                 let pz: f64 = b.sim.entities.pz[i]
                 if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
-                    out[wi] = ai.EntityId.from_parts(i.to_u32(), b.sim.entities.gen[i])
+                    out[wi] = marrow.sim_public_entity_id_locked(b.sim, ai.EntityId.from_parts(i.to_u32(), b.sim.entities.gen[i]))
                     wi += 1u64
                 }
             }

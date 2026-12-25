@@ -273,7 +273,7 @@ priv fn find_player_idx_u64(st: SimState, player_id: u64) -> Option<u64> {
         }
         i += 1u64
     }
-    if entity_player_id(ai.EntityId { bits: player_id }) is .Some(pid) {
+    if entity_network_id(ai.EntityId { bits: player_id }) is .Some(pid) {
         return find_player_idx(st, pid)
     }
     if player_id <= 0xFFFF_FFFFu64 {
@@ -5099,7 +5099,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return 0u32
         }
         let staged: SimEntityBuf = std.sync.Shared.with_mutex<SimState, SimEntityBuf>(s, |mut st: SimState| -> SimEntityBuf {
-            sim_stage_entities_in_box(st.entities, dim, min_p, max_p, cap)
+            sim_stage_entities_in_box(st, dim, min_p, max_p, cap)
         })
         sim_finish_entities(move staged, mut out)
     }

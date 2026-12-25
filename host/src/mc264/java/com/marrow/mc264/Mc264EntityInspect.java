@@ -99,6 +99,8 @@ public final class Mc264EntityInspect {
     public static final int ENTITY_FLAG_IN_LAVA = 1 << 19;
     /** {@code MEM1} {@code EntityInfo.flags} bit 20: {@link Entity#isUnderWater()} (eye in water). */
     public static final int ENTITY_FLAG_UNDER_WATER = 1 << 20;
+    /** {@code MEM1} {@code EntityInfo.flags} bit 21: real (non-synthetic) {@link Player}. */
+    public static final int ENTITY_FLAG_PLAYER = 1 << 21;
 
     private final HostCoreRuntime runtime;
     private final byte[] deathScratch = new byte[ServerEventCodec.LIVING_DEATH_EVENT_BYTES];
@@ -125,7 +127,12 @@ public final class Mc264EntityInspect {
         this.navPathsThisTick = 0;
     }
 
-    /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..15} for {@code e}. */
+    /** Returns {@code true} when {@code e} is a real (non-synthetic) {@link Player} on client or server. */
+    static boolean isRealPlayer(Entity e) {
+        return e instanceof Player && !Mc264FakePlayer.isSyntheticPlayer(e);
+    }
+
+    /** Computes additive {@code MEM1} {@code ENTITY_FLAG_*} bits {@code 11..21} for {@code e}. */
     static int extraEntityFlags(Entity e) {
         int f = 0;
         if (e instanceof LivingEntity le) {
@@ -157,6 +164,9 @@ public final class Mc264EntityInspect {
         }
         if (e.isUnderWater()) {
             f |= ENTITY_FLAG_UNDER_WATER;
+        }
+        if (isRealPlayer(e)) {
+            f |= ENTITY_FLAG_PLAYER;
         }
         return f;
     }

@@ -367,8 +367,25 @@ priv enum SimEntityBuf {
     }
 }
 
+/// Returns the live-shaped `player_entity(player_id)` handle when `eid` is the non-generation-`1`
+/// backing entity of a `SimPlayer` with a non-zero `id`, or `eid` unchanged otherwise.
+@budget(max_heap_allocs: 0)
+pub fn sim_public_entity_id_locked(st: SimState, eid: ai.EntityId) -> ai.EntityId {
+    if ai.EntityId.gen(eid) == LIVE_ENTITY_GEN {
+        return eid
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == eid.bits && st.players[pi].id != LOCAL_PLAYER_ID {
+            return player_entity(st.players[pi].id)
+        }
+        pi += 1u64
+    }
+    eid
+}
+
 priv fn sim_stage_entities_in_box(
-    entities: ai.EntityWorld,
+    st: SimState,
     dim: i32,
     min_p: Vec3d,
     max_p: Vec3d,
@@ -384,18 +401,19 @@ priv fn sim_stage_entities_in_box(
     let small_len: u64 = 0u64
     let spilled: bool = false
     let large: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
-    let n: u64 = entities.gen.len()
+    let n: u64 = st.entities.gen.len()
     let i: u64 = 0u64
     let found: u64 = 0u64
     while i < n && found < cap {
-        if entities.alive[i] != 0u8 && entities.dim[i] == dim {
-            let hw: f64 = entities.half_w[i].to_f64()
-            let ht: f64 = entities.height[i].to_f64()
-            let px: f64 = entities.px[i]
-            let py: f64 = entities.py[i]
-            let pz: f64 = entities.pz[i]
+        if st.entities.alive[i] != 0u8 && st.entities.dim[i] == dim {
+            let hw: f64 = st.entities.half_w[i].to_f64()
+            let ht: f64 = st.entities.height[i].to_f64()
+            let px: f64 = st.entities.px[i]
+            let py: f64 = st.entities.py[i]
+            let pz: f64 = st.entities.pz[i]
             if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
-                let eid: ai.EntityId = ai.EntityId.from_parts(i.to_u32(), entities.gen[i])
+                let raw_eid: ai.EntityId = ai.EntityId.from_parts(i.to_u32(), st.entities.gen[i])
+                let eid: ai.EntityId = sim_public_entity_id_locked(st, raw_eid)
                 if !spilled && small_len < SIM_STACK_ENTITIES {
                     small[small_len] = eid
                     small_len += 1u64
@@ -4252,7 +4270,7 @@ priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.Entit
     if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .Some(_) {
         return entity
     }
-    if entity_player_id(entity) is .Some(raw_id) {
+    if entity_network_id(entity) is .Some(raw_id) {
         if st.spawn.current_event is .Some(ev) {
             if ev.kind == SPAWN_KIND_FINALIZE && ev.player_id == raw_id {
                 let pinned: ai.EntityId = st.spawn.finalizing_entity
@@ -4278,11 +4296,15 @@ priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.Entit
 /// For non-zero `player_id`, `SimHost` entity reads (`entity_get`, `entity_uuid`,
 /// `entity_custom_name`, `entity_item`, `entity_item_details`), `sim_set_entity_*`,
 /// `entity_set_pose`, `entity_set_velocity`, `entity_despawn`, `apply_damage`, `player_effect`, and
-/// `player_selected_slot` accept
-/// both the returned backing handle and `player_entity(player_id)`.
+/// `player_selected_slot` accept both the returned backing handle and `player_entity(player_id)`,
+/// and `WorldRead.entity_query_box` reports `player_entity(player_id)` to match the live host.
+/// `WorldRead.entity_get` always sets `ENTITY_FLAG_PLAYER` on the player's `EntityInfo.flags`.
 pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, pos: Vec3d) -> ai.EntityId {
     std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
         let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
+        if ai.EntityWorld.index_of(st.entities, eid) is .Some(idx) {
+            st.entities.flags[idx.to_u64()] = ENTITY_FLAG_PLAYER
+        }
         st.players.push(SimPlayer.new(player_id, dim, pos, eid))
         eid
     })
@@ -5974,7 +5996,8 @@ pub fn sim_set_entity_custom_name(
 
 /// Sets the simulated `ENTITY_FLAG_*` bitmask returned in `EntityInfo.flags` by
 /// `WorldRead.entity_get` for `entity` (for example `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`,
-/// `ENTITY_FLAG_SNEAKING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags. Ignores null,
+/// `ENTITY_FLAG_SNEAKING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags (`SimPlayer`
+/// backing entities still report `ENTITY_FLAG_PLAYER` in `WorldRead.entity_get`). Ignores null,
 /// unknown, and despawned entities; flags reset to `0` when a despawned slot is reused.
 @budget(max_heap_allocs: 0)
 pub fn sim_set_entity_flags(
@@ -6145,9 +6168,10 @@ pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u
 
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
 /// hash comes from `sim_add_entity` or `sim_register_def` under `content.TBL_ENTITY`, and `flags`
-/// reflects `sim_set_entity_flags` (`0` by default). Also resolves `player_entity(player_id)` to
-/// the matching `SimPlayer`'s backing entity and an active `SPAWN_KIND_FINALIZE`
-/// `spawn_event_entity_id(ev)` to its backing non-player entity.
+/// reflects `sim_set_entity_flags` (`0` by default for non-players; `SimPlayer` backing entities
+/// always include `ENTITY_FLAG_PLAYER`). Also resolves `player_entity(player_id)` to the matching
+/// `SimPlayer`'s backing entity and an active `SPAWN_KIND_FINALIZE` `spawn_event_entity_id(ev)` to
+/// its backing non-player entity.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<EntityInfo> {
     let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
@@ -6170,10 +6194,15 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
         }
         pi += 1u64
     }
+    let flags: u32 = if sim_ei_is_player(st, resolved) {
+        st.entities.flags[i] | ENTITY_FLAG_PLAYER
+    } else {
+        st.entities.flags[i]
+    }
     .Some(EntityInfo {
         type_hash: st.canonical_hashes.lookup(hash_key) ?? 0u64
         dim: st.entities.dim[i]
-        flags: st.entities.flags[i]
+        flags: flags
         pos: Vec3d { x: x, y: y, z: z }
         vel: Vec3d { x: st.entities.vx[i].to_f64(), y: st.entities.vy[i].to_f64(), z: st.entities.vz[i].to_f64() }
         bb_min: Vec3d { x: x - hw, y: y, z: z - hw }

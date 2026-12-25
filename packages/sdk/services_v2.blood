@@ -4423,6 +4423,8 @@ pub const ENTITY_FLAG_IN_WATER: u32 = 1u32 << 18u32
 pub const ENTITY_FLAG_IN_LAVA: u32 = 1u32 << 19u32
 /// `EntityInfo.flags` bit 20: the entity's eyes are submerged in water (`Entity.isUnderWater()`).
 pub const ENTITY_FLAG_UNDER_WATER: u32 = 1u32 << 20u32
+/// `EntityInfo.flags` bit 21: the entity is a real (non-synthetic) `Player` (server or client).
+pub const ENTITY_FLAG_PLAYER: u32 = 1u32 << 21u32
 
 /// Hand selector for `WorldRead.entity_item` and `entity_item_details`: living entity main hand
 /// or item entity dropped stack (`0`).

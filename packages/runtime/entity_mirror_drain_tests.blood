@@ -478,3 +478,155 @@ test "issue_534_entity_aliases_clear_on_world_change_remote_session_and_cap" {
         assert world_mirror.resolve_entity_id(wm.entities, over_t) == over_t
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_847_warm_zero_alloc(bh: u64) -> bool needs { sys.SysC } {
+    provide { RuntimeWorldRead(bh) } {
+        marrow.entity_player_id(ai.EntityId.from_parts(7u32, 1u32)) == .Some(7u32)
+            && marrow.entity_player_id(ai.EntityId.from_parts(11u32, 1u32)) == .Some(11u32)
+            && marrow.entity_player_id(ai.EntityId.from_parts(1025u32, 1u32)) == .Some(1025u32)
+            && marrow.entity_player_id(ai.EntityId.from_parts(42u32, 1u32)) is .None
+            && marrow.entity_player_id(ai.EntityId.from_parts(43u32, 1u32)) is .None
+            && marrow.entity_player_id(ai.EntityId.from_parts(44u32, 1u32)) is .None
+            && marrow.entity_player_id(ai.EntityId.from_parts(999u32, 1u32)) is .None
+            && marrow.entity_player_id(ai.ENTITY_NULL) is .None
+            && marrow.entity_player_id(ai.EntityId { bits: 7u64 }) is .None
+            && marrow.entity_player_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
+            && marrow.entity_player_id(ai.EntityId.from_parts(7u32, RT_TRANSIENT_ENTITY_GEN)) is .None
+    }
+}
+
+test "issue_847_live_mirror_entity_player_id_and_flag_parity" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 4096u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc_addr: u64 = lt_alloc_ring(2048u64)
+        assert em_addr != 0u64 && sc_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let p_live: u64 = (1u64 << 32u64) | 7u64
+        let p_joined: u64 = (1u64 << 32u64) | 11u64
+        let p_overflow: u64 = (1u64 << 32u64) | 1025u64
+        let z_eid: u64 = (1u64 << 32u64) | 42u64
+        let stand_eid: u64 = (1u64 << 32u64) | 43u64
+        let item_eid: u64 = (1u64 << 32u64) | 44u64
+
+        // 2 players (7, 11) + 5 entities (7, 1025, zombie 42, armor stand 43, item 44) = 824 B.
+        let batch: [u8; 824] = [0u8; 824]
+        let fl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        assert world_mirror.encode_entity_mirror_header(mut batch, 0u64, fl, 2u16, 5u32, 1u32)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 16u64, p_live, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert world_mirror.encode_entity_mirror_player(mut batch, 80u64, p_joined, 3u64, 4u64, 2.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+
+        let e_pl: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(p_live, 0x1111u64, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+        e_pl.flags = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER
+        let e_ov: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(p_overflow, 0x1111u64, 0i32, 1.0f64, 64.0f64, 0.0f64, 0.3f64, 1.8f64, 20.0f32)
+        e_ov.flags = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER
+        let e_z: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(z_eid, 0x2222u64, 0i32, 2.0f64, 64.0f64, 0.0f64, 0.3f64, 1.95f64, 20.0f32)
+        e_z.flags = marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE
+        let e_st: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(stand_eid, 0x3333u64, 0i32, 3.0f64, 64.0f64, 0.0f64, 0.25f64, 1.975f64, 20.0f32)
+        e_st.flags = marrow.ENTITY_FLAG_LIVING
+        let e_it: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(item_eid, 0x4444u64, 0i32, 4.0f64, 64.0f64, 0.0f64, 0.125f64, 0.25f64, 0.0f32)
+        e_it.flags = 0u32
+
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 144u64, e_pl)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 280u64, e_ov)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 416u64, e_z)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 552u64, e_st)
+        assert world_mirror.encode_entity_mirror_entity(mut batch, 688u64, e_it)
+        assert dual_ring_push(em_addr, batch)
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.local_player_entity_id = p_live
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc_addr
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        // Cold call drains the pending MEM1 batch cleanly without trapping on a heap budget.
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.entity_player_id(ai.EntityId { bits: p_live }) == .Some(7u32)
+        }
+        assert emdr_847_warm_zero_alloc(bh)
+
+        // Disconnect snapshot drops player 11 and clears entity 1025 while keeping player 7.
+        let disc: [u8; 80] = [0u8; 80]
+        assert world_mirror.encode_entity_mirror_header(mut disc, 0u64, fl, 1u16, 0u32, 2u32)
+        assert world_mirror.encode_entity_mirror_player(mut disc, 16u64, p_live, 1u64, 2u64, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert dual_ring_push(em_addr, disc)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.entity_player_id(ai.EntityId { bits: p_live }) == .Some(7u32)
+            assert marrow.entity_player_id(ai.EntityId { bits: p_joined }) is .None
+            assert marrow.entity_player_id(ai.EntityId { bits: p_overflow }) is .None
+        }
+
+        // Client own_player-only snapshot resolves the local player on client hooks only.
+        let own_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        assert own_addr != 0u64
+        defer RtC.mrt_free(own_addr)
+        assert dual_ring_init(own_addr, em_cap)
+        let p_own: u64 = (1u64 << 32u64) | 17u64
+        let own_batch: [u8; 80] = [0u8; 80]
+        assert world_mirror.encode_entity_mirror_header(mut own_batch, 0u64, world_mirror.MEM1_FLAG_OWN_PLAYER, 1u16, 0u32, 3u32)
+        assert world_mirror.encode_entity_mirror_player(mut own_batch, 16u64, p_own, 9u64, 10u64, 5.0f64, 64.0f64, 5.0f64, 0.0f32, 0.0f32, 0i32, 0u8, 0u8)
+        assert dual_ring_push(own_addr, own_batch)
+
+        let bc: HostBridge = HostBridge.new()
+        bc.world_borrowed = true
+        bc.is_headless_sim = false
+        bc.is_server_hook = false
+        bc.local_player_entity_id = p_own
+        bc.ring_routes.is_dual = true
+        bc.ring_routes.server_cmd = sc_addr
+        bc.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${own_addr}:${em_len}")
+        let bch: u64 = rt_slot_new<HostBridge>(move bc)
+        defer {
+            let _drop_c: bool = rt_slot_try_drop<HostBridge>(bch)
+        }
+        provide { RuntimeWorldRead(bch) } {
+            assert marrow.entity_player_id(marrow.player_entity(17u32)) == .Some(17u32)
+            assert marrow.entity_player_id(marrow.player_entity(18u32)) is .None
+        }
+        let bc_srv: HostBridge = rt_slot_take<HostBridge>(bch)
+        bc_srv.is_server_hook = true
+        rt_slot_put<HostBridge>(bch, move bc_srv)
+        provide { RuntimeWorldRead(bch) } {
+            assert marrow.entity_player_id(marrow.player_entity(17u32)) is .None
+        }
+
+        // Offline RuntimeWorldRead.entity_query_box maps gen>=2 SimPlayer handles to player_entity(id).
+        let bo: HostBridge = HostBridge.new()
+        let raw_p: ai.EntityId = ai.EntityWorld.spawn(mut bo.sim.entities, 0u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.3f32, 1.8f32, 20.0f32)
+        bo.sim.entities.gen[ai.EntityId.index(raw_p).to_u64()] = 2u32
+        let p_back: ai.EntityId = ai.EntityId.from_parts(ai.EntityId.index(raw_p), 2u32)
+        bo.sim.players.push(marrow.SimPlayer.new(7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, p_back))
+        let raw_m: ai.EntityId = ai.EntityWorld.spawn(mut bo.sim.entities, 1u32, 0i32, 1.0f64, 64.0f64, 0.0f64, 0.3f32, 1.95f32, 20.0f32)
+        bo.sim.entities.gen[ai.EntityId.index(raw_m).to_u64()] = 2u32
+        let boh: u64 = rt_slot_new<HostBridge>(move bo)
+        defer {
+            let _drop_o: bool = rt_slot_try_drop<HostBridge>(boh)
+        }
+        provide { RuntimeWorldRead(boh) } {
+            let hits: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+            let n: u32 = marrow.WorldRead.entity_query_box(
+                0i32,
+                marrow.Vec3d { x: -2.0f64, y: 62.0f64, z: -2.0f64 },
+                marrow.Vec3d { x: 2.0f64, y: 68.0f64, z: 2.0f64 },
+                mut hits,
+            )
+            assert n == 2u32
+            assert hits[0u64] == marrow.player_entity(7u32)
+            assert marrow.entity_player_id(hits[0u64]) == .Some(7u32)
+            assert marrow.entity_player_id(hits[1u64]) is .None
+        }
+    }
+}
