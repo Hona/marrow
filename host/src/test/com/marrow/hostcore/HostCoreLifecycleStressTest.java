@@ -174,6 +174,12 @@ public final class HostCoreLifecycleStressTest {
                     phase8AuditOrderingAndAgent(realBackend, tmpRoot);
                 }
             });
+            runPhase("9:exitOrder", new PhaseAction() {
+                @Override
+                public void run() throws Exception {
+                    phase9ExitOrder(tmpRoot);
+                }
+            });
         } catch (Throwable failure) {
             // Printed before the cleanup, which may need the very lock that made the phase fail.
             failure.printStackTrace();
@@ -2171,6 +2177,126 @@ public final class HostCoreLifecycleStressTest {
         ChunkIngestBridge.resetRing(rec);
         check(rec.releaseStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
                 "ChunkIngestBridge.resetRing release-stores DROPPED");
+    }
+
+    private static void phase9ExitOrder(Path tmpRoot) throws Exception {
+        String[][] cases = {
+            { "game", "exit: save installed=true", "exit: cleanup" },
+            { "gameHookThrows", "exit: save installed=true", "exit: cleanup", "exit: provoked" },
+            { "ownHookStays", "exit: own hook registered=true", "exit: save installed=true", "exit: cleanup" },
+            { "installTwice", "exit: cleanup", "exit: cleanup", "exit: game hook 1", "exit: game hook 2" },
+            { "duringExit", "exit: cleanup", "exit: java.lang.IllegalStateException: Shutdown in progress" },
+            { "beforeGameHook", "exit: cleanup" },
+            { "shutdownFirst", "exit: cleanup", "exit: save installed=false" },
+        };
+        for (String[] c : cases) {
+            String out = HostSuite.runProcess(12L, new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(), "--enable-native-access=ALL-UNNAMED",
+                "-cp", System.getProperty("java.class.path"), GameExit.class.getName(), c[0], tmpRoot.toString()));
+            List<String> seen = new ArrayList<String>();
+            for (String line : out.split("\n")) {
+                if (line.startsWith("exit: ")) {
+                    seen.add(line);
+                }
+            }
+            if ("installTwice".equals(c[0])) {
+                Collections.sort(seen);
+            }
+            checkEq(Arrays.asList(c).subList(1, c.length), seen, "JVM exit order, " + c[0]);
+            step(c[0]);
+        }
+    }
+
+    public static final class GameExit {
+        private GameExit() {}
+
+        public static void main(String[] args) throws Exception {
+            ClassLoader loader = GameExit.class.getClassLoader();
+            Instrumentation inst = (Instrumentation) Proxy.newProxyInstance(
+                loader, new Class<?>[] { Instrumentation.class },
+                (proxy, method, a) -> method.getReturnType() == boolean.class ? Boolean.FALSE : null);
+            HostCoreRuntime runtime =
+                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, Path.of(args[1]), loudBackend(loader));
+            Thread ownHook = (Thread) readStaticField(HostCoreAgent.Boot.class, "activeShutdownHook");
+            if ("installTwice".equals(args[0])) {
+                addPrintingGameHook("game hook 1");
+                HostCoreAgent.Boot.shutdown();
+                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, Path.of(args[1]), loudBackend(loader));
+                addPrintingGameHook("game hook 2");
+                System.exit(0);
+            }
+            if ("duringExit".equals(args[0])) {
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    try {
+                        while (ownHook.getState() == Thread.State.NEW) {
+                            Thread.sleep(1L);
+                        }
+                        ownHook.join();
+                        addPrintingGameHook("too late");
+                    } catch (InterruptedException | IllegalStateException e) {
+                        System.out.println("exit: " + e);
+                    }
+                }));
+                System.exit(0);
+            }
+            CountDownLatch stop = new CountDownLatch(1);
+            Thread server = new Thread(() -> {
+                try {
+                    stop.await();
+                    Thread.sleep(500L);
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                System.out.println("exit: save installed=" + !runtime.isShutdown());
+            }, "server");
+            server.start();
+            if (!"beforeGameHook".equals(args[0])) {
+                Thread gameHook = new Thread("game shutdown") {
+                    @Override
+                    public void run() {
+                        stop.countDown();
+                        try {
+                            server.join();
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                        if ("gameHookThrows".equals(args[0])) {
+                            throw new IllegalStateException("provoked");
+                        }
+                    }
+                };
+                gameHook.setUncaughtExceptionHandler((thread, e) -> System.out.println("exit: " + e.getMessage()));
+                HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), gameHook);
+            }
+            if ("ownHookStays".equals(args[0])) {
+                System.out.println("exit: own hook registered=" + Runtime.getRuntime().removeShutdownHook(ownHook));
+                Runtime.getRuntime().addShutdownHook(ownHook);
+            }
+            if ("shutdownFirst".equals(args[0])) {
+                HostCoreAgent.Boot.shutdown();
+            }
+            System.exit(0);
+        }
+
+        private static void addPrintingGameHook(String name) {
+            HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), new Thread(() -> System.out.println("exit: " + name)));
+        }
+
+        private static NativeBackend loudBackend(ClassLoader loader) {
+            NativeBackend real = NativeBackend.create();
+            return (NativeBackend) Proxy.newProxyInstance(
+                loader, new Class<?>[] { NativeBackend.class },
+                (proxy, method, a) -> {
+                    if ("shutdown".equals(method.getName())) {
+                        System.out.println("exit: cleanup");
+                    }
+                    try {
+                        return method.invoke(real, a);
+                    } catch (InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
+        }
     }
 
     private static Object readStaticField(Class<?> owner, String name) throws Exception {
