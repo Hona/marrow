@@ -7,6 +7,8 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.Msh2ShapeReader;
+import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.PlayerInvSync;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.VirtualPackV2;
@@ -15,14 +17,19 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.zip.CRC32;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.resources.language.ClientLanguage;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
@@ -35,6 +42,7 @@ import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
@@ -42,6 +50,8 @@ import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * Unit tests for Pillar H PR 3: {@code TBL_FLUID} + {@code MFLX} v1 parsing, additive
@@ -81,6 +91,7 @@ public final class Mc264PillarHPr3Test {
             Bootstrap.bootStrap();
             testFourWayRotateMirror();
             testBlockExtrasDescKeyAndClientLanguage();
+            testBlockExtrasOffsetTypeDynamicShape();
             check(!net.minecraft.world.entity.LivingEntity.class.isAssignableFrom(MarrowPlainEntity.class),
                 "MarrowPlainEntity must not extend LivingEntity");
             System.out.println("[Mc264PillarHPr3Test] PASS (" + checks + " checks, including bootstrap)");
@@ -108,6 +119,16 @@ public final class Mc264PillarHPr3Test {
         check(Mc264BlockExtras.isAllowedLevelEvent(2001) && Mc264BlockExtras.isAllowedLevelEvent(1009), "level_event allows 2001/1009");
         check(!Mc264BlockExtras.isAllowedLevelEvent(9999), "level_event rejects 9999");
         check((Mc264BlockExtras.SET_BLOCK_FLAGS_MASK & (2 | 16)) == (2 | 16), "set_block_flags allows 2|16");
+        check(!MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_BUTTON, true), "button base never collides");
+        check(!MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_STANDING_SIGN, true), "standing sign base never collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_WALL, false), "wall base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FENCE, false), "fence base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_FENCE_GATE, false), "fence gate base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PANE, false), "pane base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_WALL_HANGING_SIGN, false), "wall hanging sign base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_SKULL, false), "skull base always collides");
+        check(MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PILLAR, true)
+            && !MarrowBlockBases.hasCollisionShape(McntDefs.BLOCK_BASE_PILLAR, false), "pillar base follows props collision");
     }
 
     private static void testFluidAndMflxParse() {
@@ -332,6 +353,218 @@ public final class Mc264PillarHPr3Test {
                 "ClientLanguage resolves overlay key from slot 0");
             check("Slot0".equals(cl.getOrDefault("block.enderio.shared")),
                 "ClientLanguage preserves slot-0 precedence on duplicate key");
+        }
+    }
+
+    private static McntDefs.BlockDef offsetBlockDef(
+        int defId, String id, int flags, int offsetType, McntDefs.BlockBase base
+    ) {
+        McntDefs.BlockExtras ex = new McntDefs.BlockExtras(
+            0, 0, offsetType, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0L, "", "");
+        return new McntDefs.BlockDef(
+            defId, id, Xxh64.hash(id),
+            1.5f, 3.0f, 0, 0, 0, 0, 0, flags, 0, 0, 0,
+            base, List.of(), 0, ex);
+    }
+
+    /** Builds an MSH2 table for {@code defId} with a {@code [4,0,4]..[12,16,12]} outline and optional matching collision box. */
+    private static Msh2ShapeReader buildSpikeMsh2(int defId, boolean withCollision) {
+        int entryCount = 2;
+        int boxCount = withCollision ? 2 : 1;
+        int poolOff = Msh2ShapeReader.HEADER_BYTES + entryCount * Msh2ShapeReader.INDEX_ENTRY_BYTES;
+        int crcOff = poolOff + boxCount * Msh2ShapeReader.BOX_BYTES;
+        byte[] raw = new byte[crcOff + Msh2ShapeReader.CRC_BYTES];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, Msh2ShapeReader.MAGIC);
+        bb.putShort(4, (short) Msh2ShapeReader.VERSION);
+        bb.putShort(6, (short) 0);
+        bb.putInt(8, entryCount);
+        bb.putInt(12, boxCount);
+
+        int e0 = Msh2ShapeReader.HEADER_BYTES;
+        bb.putInt(e0, defId);
+        bb.putShort(e0 + 4, (short) Msh2ShapeReader.STATE_DEFAULT);
+        bb.put(e0 + 6, (byte) Msh2ShapeReader.OUTLINE);
+        bb.put(e0 + 7, (byte) 0);
+        bb.putInt(e0 + 8, 0);
+        bb.putInt(e0 + 12, 1);
+
+        int e1 = e0 + Msh2ShapeReader.INDEX_ENTRY_BYTES;
+        bb.putInt(e1, defId);
+        bb.putShort(e1 + 4, (short) Msh2ShapeReader.STATE_DEFAULT);
+        bb.put(e1 + 6, (byte) Msh2ShapeReader.COLLISION);
+        bb.put(e1 + 7, (byte) 0);
+        bb.putInt(e1 + 8, withCollision ? 1 : 0);
+        bb.putInt(e1 + 12, withCollision ? 1 : 0);
+
+        for (int i = 0; i < boxCount; i++) {
+            int bo = poolOff + i * Msh2ShapeReader.BOX_BYTES;
+            bb.putShort(bo, (short) 16);
+            bb.putShort(bo + 2, (short) 0);
+            bb.putShort(bo + 4, (short) 16);
+            bb.putShort(bo + 6, (short) 48);
+            bb.putShort(bo + 8, (short) 64);
+            bb.putShort(bo + 10, (short) 48);
+        }
+        CRC32 crc = new CRC32();
+        crc.update(raw, 0, crcOff);
+        bb.putInt(crcOff, (int) crc.getValue());
+        return Msh2ShapeReader.parse(raw);
+    }
+
+    private static boolean near(double a, double b) {
+        return Math.abs(a - b) < 1.0e-9;
+    }
+
+    private static void checkSpikeBounds(VoxelShape shape, Vec3 off, String label) {
+        check(!shape.isEmpty(), label + " non-empty");
+        check(near(shape.min(Direction.Axis.X), 0.25 + off.x)
+            && near(shape.max(Direction.Axis.X), 0.75 + off.x)
+            && near(shape.min(Direction.Axis.Y), 0.0 + off.y)
+            && near(shape.max(Direction.Axis.Y), 1.0 + off.y)
+            && near(shape.min(Direction.Axis.Z), 0.25 + off.z)
+            && near(shape.max(Direction.Axis.Z), 0.75 + off.z),
+            label + " matches [0.25,0,0.25]..[0.75,1,0.75] + offset");
+    }
+
+    /** Regression test for #814: colliding MBLX offset_type blocks must set Properties.dynamicShape(). */
+    private static void testBlockExtrasOffsetTypeDynamicShape() throws Exception {
+        // BuiltInRegistries.BLOCK was unfrozen by testBlockExtrasDescKeyAndClientLanguage().
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), Files.createTempDirectory("mc264-offset-dyn"),
+            HostAbi.MC_26_4_1, true, false, true
+        );
+        try {
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            Map<String, Block> local = new LinkedHashMap<>();
+
+            // 1. Colliding MarrowBlock with OFFSET_XZ and MSH2 [4,0,4]..[12,16,12] (e.g. redstone_spike).
+            McntDefs.BlockDef xzDef = offsetBlockDef(
+                10, "ru_test:redstone_spike", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XZ, McntDefs.BlockBase.NONE);
+            Block xzBlk = adapter.registerBlockDef(
+                xzDef, Identifier.parse(xzDef.id()), buildSpikeMsh2(10, true), local);
+            BlockState xzState = xzBlk.defaultBlockState();
+            check(xzBlk.hasDynamicShape(), "colliding OFFSET_XZ sets dynamicShape");
+            check(xzState.hasOffsetFunction(), "colliding OFFSET_XZ keeps offsetFunction");
+            BlockPos xzPos = new BlockPos(3, 64, 7);
+            Vec3 xzOff = xzState.getOffset(xzPos);
+            check((xzOff.x != 0.0 || xzOff.z != 0.0) && xzOff.y == 0.0, "OFFSET_XZ produces non-zero horizontal offset");
+            checkSpikeBounds(xzState.getShape(EmptyBlockGetter.INSTANCE, xzPos), xzOff, "OFFSET_XZ outline");
+            checkSpikeBounds(xzState.getCollisionShape(EmptyBlockGetter.INSTANCE, xzPos), xzOff, "OFFSET_XZ collision");
+            check(!xzState.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, xzPos), "OFFSET_XZ spike not full block");
+
+            // 2. Colliding MarrowBlock with OFFSET_XYZ and MSH2 [4,0,4]..[12,16,12].
+            McntDefs.BlockDef xyzDef = offsetBlockDef(
+                11, "ru_test:icicle_xyz", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XYZ, McntDefs.BlockBase.NONE);
+            Block xyzBlk = adapter.registerBlockDef(
+                xyzDef, Identifier.parse(xyzDef.id()), buildSpikeMsh2(11, true), local);
+            BlockState xyzState = xyzBlk.defaultBlockState();
+            check(xyzBlk.hasDynamicShape(), "colliding OFFSET_XYZ sets dynamicShape");
+            check(xyzState.hasOffsetFunction(), "colliding OFFSET_XYZ keeps offsetFunction");
+            BlockPos xyzPos = null;
+            Vec3 xyzOff = Vec3.ZERO;
+            for (int x = 1; x < 64; x++) {
+                BlockPos cand = new BlockPos(x, 64, 7);
+                Vec3 off = xyzState.getOffset(cand);
+                if (off.x != 0.0 && off.y != 0.0 && off.z != 0.0) {
+                    xyzPos = cand;
+                    xyzOff = off;
+                    break;
+                }
+            }
+            check(xyzPos != null, "found BlockPos with non-zero OFFSET_XYZ on all axes");
+            checkSpikeBounds(xyzState.getShape(EmptyBlockGetter.INSTANCE, xyzPos), xyzOff, "OFFSET_XYZ outline");
+            checkSpikeBounds(xyzState.getCollisionShape(EmptyBlockGetter.INSTANCE, xyzPos), xyzOff, "OFFSET_XYZ collision");
+
+            // 3. Colliding MarrowBlock with OFFSET_NONE stays statically cached and unshifted.
+            McntDefs.BlockDef noneDef = offsetBlockDef(
+                12, "ru_test:static_spike", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_NONE, McntDefs.BlockBase.NONE);
+            Block noneBlk = adapter.registerBlockDef(
+                noneDef, Identifier.parse(noneDef.id()), buildSpikeMsh2(12, true), local);
+            check(!noneBlk.hasDynamicShape(), "OFFSET_NONE does not set dynamicShape");
+            check(!noneBlk.defaultBlockState().hasOffsetFunction(), "OFFSET_NONE has no offsetFunction");
+            checkSpikeBounds(
+                noneBlk.defaultBlockState().getCollisionShape(EmptyBlockGetter.INSTANCE, xzPos),
+                Vec3.ZERO, "OFFSET_NONE collision");
+
+            // 4. Non-colliding (BLK_NO_COLLISION, BLK_AIR, and empty MSH2 collision) keep static empty cache.
+            McntDefs.BlockDef flowerDef = offsetBlockDef(
+                13, "ru_test:flower_xz", McntDefs.BLK_NO_COLLISION | McntDefs.BLK_TICKLESS,
+                McntDefs.OFFSET_XZ, McntDefs.BlockBase.NONE);
+            Block flowerBlk = adapter.registerBlockDef(
+                flowerDef, Identifier.parse(flowerDef.id()), buildSpikeMsh2(13, true), local);
+            check(!flowerBlk.hasDynamicShape(), "BLK_NO_COLLISION + OFFSET_XZ stays non-dynamic");
+            check(flowerBlk.defaultBlockState().hasOffsetFunction(), "BLK_NO_COLLISION + OFFSET_XZ keeps offsetFunction");
+            check(flowerBlk.defaultBlockState().getCollisionShape(EmptyBlockGetter.INSTANCE, xzPos).isEmpty(),
+                "BLK_NO_COLLISION + OFFSET_XZ collision is empty");
+            check(!flowerBlk.defaultBlockState().hasLargeCollisionShape(),
+                "BLK_NO_COLLISION + OFFSET_XZ keeps cached non-large collision");
+            checkSpikeBounds(
+                flowerBlk.defaultBlockState().getShape(EmptyBlockGetter.INSTANCE, xzPos),
+                Vec3.ZERO, "BLK_NO_COLLISION + OFFSET_XZ outline stays unshifted");
+
+            McntDefs.BlockDef grassDef = offsetBlockDef(
+                14, "ru_test:grass_xyz", McntDefs.BLK_NO_COLLISION | McntDefs.BLK_TICKLESS,
+                McntDefs.OFFSET_XYZ, McntDefs.BlockBase.NONE);
+            Block grassBlk = adapter.registerBlockDef(grassDef, Identifier.parse(grassDef.id()), null, local);
+            check(!grassBlk.hasDynamicShape(), "BLK_NO_COLLISION + OFFSET_XYZ stays non-dynamic");
+
+            McntDefs.BlockDef airDef = offsetBlockDef(
+                15, "ru_test:air_xz", McntDefs.BLK_AIR | McntDefs.BLK_TICKLESS,
+                McntDefs.OFFSET_XZ, McntDefs.BlockBase.NONE);
+            Block airBlk = adapter.registerBlockDef(airDef, Identifier.parse(airDef.id()), null, local);
+            check(!airBlk.hasDynamicShape(), "BLK_AIR + OFFSET_XZ stays non-dynamic");
+
+            McntDefs.BlockDef emptyColDef = offsetBlockDef(
+                16, "ru_test:empty_col_xz", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XZ, McntDefs.BlockBase.NONE);
+            Block emptyColBlk = adapter.registerBlockDef(
+                emptyColDef, Identifier.parse(emptyColDef.id()), buildSpikeMsh2(16, false), local);
+            check(!emptyColBlk.hasDynamicShape(), "empty MSH2 collision + OFFSET_XZ stays non-dynamic");
+            check(emptyColBlk.defaultBlockState().getCollisionShape(EmptyBlockGetter.INSTANCE, xzPos).isEmpty(),
+                "empty MSH2 collision + OFFSET_XZ collision is empty");
+
+            // 5. MarrowBlockBases: colliding, unconditionally-colliding (even with BLK_NO_COLLISION), and non-colliding.
+            McntDefs.BlockDef pillarDef = offsetBlockDef(
+                17, "ru_test:pillar_xz", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XZ,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_PILLAR, 0, ""));
+            Block pillarBlk = adapter.registerBlockDef(pillarDef, Identifier.parse(pillarDef.id()), null, local);
+            check(pillarBlk.hasDynamicShape(), "pillar base + OFFSET_XZ sets dynamicShape");
+
+            McntDefs.BlockDef wallDef = offsetBlockDef(
+                18, "ru_test:wall_nc_xz", McntDefs.BLK_NO_COLLISION | McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XZ,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_WALL, 0, ""));
+            Block wallBlk = adapter.registerBlockDef(wallDef, Identifier.parse(wallDef.id()), null, local);
+            check(wallBlk.hasDynamicShape(), "wall base + BLK_NO_COLLISION + OFFSET_XZ sets dynamicShape");
+
+            McntDefs.BlockDef buttonDef = offsetBlockDef(
+                19, "ru_test:button_xz", McntDefs.BLK_TICKLESS, McntDefs.OFFSET_XZ,
+                new McntDefs.BlockBase(McntDefs.BLOCK_BASE_BUTTON, 0, ""));
+            Block buttonBlk = adapter.registerBlockDef(buttonDef, Identifier.parse(buttonDef.id()), null, local);
+            check(!buttonBlk.hasDynamicShape(), "button base + OFFSET_XZ stays non-dynamic");
+
+            // 6. Negative control: omitting dynamicShape() on a colliding OFFSET_XZ block still triggers 26.4.1's crash.
+            ResourceKey<Block> badKey = ResourceKey.create(Registries.BLOCK, Identifier.parse("ru_test:raw_bad_xz"));
+            Block badBlk = Registry.register(
+                BuiltInRegistries.BLOCK,
+                badKey,
+                new MarrowBlock(
+                    20,
+                    BlockBehaviour.Properties.of().offsetType(BlockBehaviour.OffsetType.XZ).setId(badKey),
+                    false,
+                    Block.box(4, 0, 4, 12, 16, 12),
+                    Block.box(4, 0, 4, 12, 16, 12),
+                    rt
+                )
+            );
+            boolean threw = false;
+            try {
+                badBlk.defaultBlockState().initCache();
+            } catch (IllegalStateException expected) {
+                threw = expected.getMessage() != null && expected.getMessage().contains("dynamicShape");
+            }
+            check(threw, "26.4.1 initCache rejects colliding OFFSET_XZ without dynamicShape");
+        } finally {
+            rt.shutdown();
         }
     }
 }

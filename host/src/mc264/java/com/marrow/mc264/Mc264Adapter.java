@@ -6821,6 +6821,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     static BlockBehaviour.Properties buildBlockProperties(McntDefs.BlockDef bd) {
+        return buildBlockProperties(bd, false);
+    }
+
+    private static BlockBehaviour.Properties buildBlockProperties(McntDefs.BlockDef bd, boolean emptyMsh2Collision) {
         float hardness = Float.isFinite(bd.hardness()) ? bd.hardness() : 1.5f;
         float blastRes = Float.isFinite(bd.blastRes()) && bd.blastRes() >= 0.0f ? bd.blastRes() : Math.max(0.0f, hardness);
         BlockBehaviour.Properties props = BlockBehaviour.Properties.of()
@@ -6877,7 +6881,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         } else {
             MarrowBlockBases.applyBaseProperties(bd.base().kind(), props);
         }
-        Mc264CraftBlockOps.applyBlockExtrasProperties(bd.extras(), props);
+        boolean canCollide = (bd.flags() & (McntDefs.BLK_NO_COLLISION | McntDefs.BLK_AIR)) == 0
+            && !emptyMsh2Collision;
+        if (!bd.base().isNone()) {
+            canCollide = MarrowBlockBases.hasCollisionShape(bd.base().kind(), canCollide);
+        }
+        Mc264CraftBlockOps.applyBlockExtrasProperties(bd.extras(), props, canCollide);
         return props;
     }
 
@@ -7410,13 +7419,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Map<String, Block> localById
     ) {
         boolean isStairs = bd.base().kind() == McntDefs.BLOCK_BASE_STAIRS;
-        BlockBehaviour.Properties props = buildBlockProperties(bd);
         Block blk;
         if (bd.base().isNone()) {
             boolean signalSource = (bd.flags() & McntDefs.BLK_EMITS_REDSTONE) != 0;
             VoxelShape outline = Shapes.block();
             VoxelShape collision = Shapes.block();
             Msh2ShapeReader blockShapes = null;
+            boolean anyNonFull = false;
+            boolean allColEmpty = false;
             if (shapes != null && shapes.hasAnyShape(bd.defId())) {
                 blockShapes = shapes;
                 double[][] defOut = shapes.lookupExact(
@@ -7425,8 +7435,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     bd.defId(), Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.COLLISION);
                 outline = defOut != null ? MarrowBlock.toVoxelShape(defOut) : Shapes.block();
                 collision = defCol != null ? MarrowBlock.toVoxelShape(defCol) : outline;
-                boolean anyNonFull = !Block.isShapeFullBlock(outline) || !Block.isShapeFullBlock(collision);
-                boolean allColEmpty = collision.isEmpty();
+                anyNonFull = !Block.isShapeFullBlock(outline) || !Block.isShapeFullBlock(collision);
+                allColEmpty = collision.isEmpty();
                 for (int sk : shapes.stateKeysForBlock(bd.defId())) {
                     if (sk == Msh2ShapeReader.STATE_DEFAULT) {
                         continue;
@@ -7442,11 +7452,12 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         allColEmpty = false;
                     }
                 }
-                if (allColEmpty) {
-                    props.noCollision();
-                } else if (anyNonFull) {
-                    props.noOcclusion();
-                }
+            }
+            BlockBehaviour.Properties props = buildBlockProperties(bd, allColEmpty);
+            if (allColEmpty) {
+                props.noCollision();
+            } else if (anyNonFull) {
+                props.noOcclusion();
             }
             boolean faceClicked = (bd.flags() & McntDefs.BLK_FACE_CLICKED) != 0;
             if ((bd.flags() & McntDefs.BLK_NO_COLLISION) != 0) {
@@ -7474,6 +7485,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 hasAnyMarrowAir = true;
             }
         } else {
+            BlockBehaviour.Properties props = buildBlockProperties(bd);
             BlockState stairBase = null;
             if (McntDefs.blockBaseRefsBlock(bd.base().kind())) {
                 String of = bd.base().of();

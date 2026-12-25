@@ -127,6 +127,24 @@ public final class MarrowBlockBases {
         }
     }
 
+    /**
+     * Returns whether a block of {@code kind} can return a non-empty collision shape during
+     * {@code BlockStateBase.initCache()}. Accounts for vanilla 26.4.1 bases that force
+     * {@code noCollision()} and bases that override {@code getCollisionShape} without checking
+     * {@code BlockBehaviour.hasCollision}.
+     */
+    static boolean hasCollisionShape(int kind, boolean propsHaveCollision) {
+        return switch (kind) {
+            case McntDefs.BLOCK_BASE_BUTTON, McntDefs.BLOCK_BASE_PRESSURE_PLATE,
+                 McntDefs.BLOCK_BASE_STANDING_SIGN, McntDefs.BLOCK_BASE_WALL_SIGN,
+                 McntDefs.BLOCK_BASE_CEILING_HANGING_SIGN -> false;
+            case McntDefs.BLOCK_BASE_WALL, McntDefs.BLOCK_BASE_FENCE,
+                 McntDefs.BLOCK_BASE_FENCE_GATE, McntDefs.BLOCK_BASE_PANE,
+                 McntDefs.BLOCK_BASE_WALL_HANGING_SIGN, McntDefs.BLOCK_BASE_SKULL -> true;
+            default -> propsHaveCollision;
+        };
+    }
+
     /** Picks a vanilla {@link BlockSetType} from the block's tool mask and minimum tool tier. */
     static BlockSetType blockSetTypeFor(McntDefs.BlockDef bd) {
         if (bd.extras() != null && bd.extras().hasFlag(McntDefs.MBLX_BLOCK_SET_IRON)) {
