@@ -1362,6 +1362,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (active == this) {
             active = null;
         }
+        runtime.drainAllNativeDiag();
         runtime.flushPreBootstrapLogs();
         transientAliases.clear(false);
         transientAliasFullWarned = false;
@@ -13674,14 +13675,18 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.publishedContainers.flushAll();
-        ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
-        ad.timelineSidecar.onServerSave(srv, ad.runtime);
-        if (ad.serverStopping) {
-            ad.serverSavedDuringStop = true;
-            ad.finishServerCommands(srv);
-            if (ad.hasDeferredChunkGenWrites()) {
-                ad.drainDeferredChunkGenWrites(false);
+        try {
+            ad.runtime.onWorldSave(srv.getWorldPath(LevelResource.ROOT));
+            ad.timelineSidecar.onServerSave(srv, ad.runtime);
+            if (ad.serverStopping) {
+                ad.serverSavedDuringStop = true;
+                ad.finishServerCommands(srv);
+                if (ad.hasDeferredChunkGenWrites()) {
+                    ad.drainDeferredChunkGenWrites(false);
+                }
             }
+        } finally {
+            ad.runtime.drainAllNativeDiag();
         }
     }
 
@@ -13699,10 +13704,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopping = true;
         ad.serverSavedDuringStop = false;
         if (srv != null && ad.runtime.isInitialized() && Thread.currentThread() == srv.getRunningThread()) {
-            ad.timelineSidecar.onBeforeServerStop(ad.runtime);
-            ad.finishServerCommands(srv);
-            if (ad.hasDeferredChunkGenWrites()) {
-                ad.drainDeferredChunkGenWrites(false);
+            try {
+                ad.timelineSidecar.onBeforeServerStop(ad.runtime);
+                ad.finishServerCommands(srv);
+                if (ad.hasDeferredChunkGenWrites()) {
+                    ad.drainDeferredChunkGenWrites(false);
+                }
+            } finally {
+                ad.runtime.drainAllNativeDiag();
             }
         }
         Mc264EntityCarrier.reset();
@@ -13819,6 +13828,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.publishSessionState(false, false);
             }
             ad.runtime.resetNetC2sDrainSchedule();
+            ad.runtime.drainAllNativeDiag();
         }
     }
 

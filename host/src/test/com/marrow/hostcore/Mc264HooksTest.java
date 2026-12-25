@@ -3137,9 +3137,11 @@ public final class Mc264HooksTest {
         int idxSaveHook = saveCalls.indexOf("onWorldSave");
         int idxSaveNested = saveCalls.indexOf("isDrainingServerCommands");
         int idxSaveFinish = saveCalls.indexOf("finishServerCommands");
+        int idxSaveChunkWrites = saveCalls.indexOf("drainDeferredChunkGenWrites");
         check(idxSaveNested >= 0 && idxSaveHook > idxSaveNested && idxSaveFinish > idxSaveHook
-                && saveCalls.indexOf("drainDeferredChunkGenWrites") > idxSaveFinish,
-            "Mc264Adapter.onServerSave finishes the commands and deferred chunk-gen writes of the last save hook, and a waiting /save-all does not count as that save");
+                && idxSaveChunkWrites > idxSaveFinish
+                && saveCalls.lastIndexOf("drainAllNativeDiag") > idxSaveChunkWrites,
+            "Mc264Adapter.onServerSave finishes the commands and deferred chunk-gen writes of the last save hook, drains native diagnostics afterward, and a waiting /save-all does not count as that save");
 
         // Verify #283 chunk-gen flush runs in onBeforeServerStop (pre-save) while drop warnings/reset run in onServerStop,
         // onBeforeDestroyBlock discards the shared suppress latch (no nested-break poisoning), and onServerPlayerDie syncs.
@@ -3178,12 +3180,14 @@ public final class Mc264HooksTest {
                 }
             }
         }
-        check(beforeStopInv.contains("finishServerCommands") && beforeStopInv.contains("drainDeferredChunkGenWrites"),
-            "Mc264Adapter.onBeforeServerStop flushes deferred chunk-gen before saveAllChunks");
+        check(beforeStopInv.contains("finishServerCommands") && beforeStopInv.contains("drainDeferredChunkGenWrites")
+                && beforeStopInv.contains("drainAllNativeDiag"),
+            "Mc264Adapter.onBeforeServerStop flushes deferred chunk-gen and drains native diagnostics before saveAllChunks");
         check(!stopInv.contains("finishServerCommands") && !stopInv.contains("drainDeferredChunkGenWrites")
                 && stopInv.contains("resetChunkGenState")
+                && stopInv.contains("drainAllNativeDiag")
                 && stopConsts.contains("CHUNK_GEN_DROPPED") && stopConsts.contains("CHUNK_GEN_WRITES_DROPPED"),
-            "Mc264Adapter.onServerStop warns and resets chunk-gen state at exit");
+            "Mc264Adapter.onServerStop warns, resets chunk-gen state, and drains native diagnostics at exit");
         check(consumeLatchCalls == 2 && consumeLatchPopped == 2,
             "Mc264Adapter.onBeforeDestroyBlock only clears shared suppress latch without ORing it into suppress");
         check(dieInv.contains("broadcastChanges") && dieInv.contains("forceRepublishServerPlayerInventory"),
