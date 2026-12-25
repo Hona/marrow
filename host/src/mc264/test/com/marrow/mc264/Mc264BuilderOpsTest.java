@@ -142,8 +142,9 @@ public final class Mc264BuilderOpsTest {
         testToolTierExemplarBytecodeContract();
         if (hasBootstrapRuntimeDeps()) {
             ToolTierBootstrapChecks.run();
+            AdventurePlaceBootstrapChecks.run();
         } else {
-            System.out.println("[Mc264BuilderOpsTest] NOTE: skipped ToolTierBootstrapChecks (compile-only MARROW_MC264_CP)");
+            System.out.println("[Mc264BuilderOpsTest] NOTE: skipped ToolTierBootstrapChecks and AdventurePlaceBootstrapChecks (compile-only MARROW_MC264_CP)");
         }
 
         System.out.println("[Mc264BuilderOpsTest] PASS (" + checks + " checks)");
@@ -461,6 +462,52 @@ public final class Mc264BuilderOpsTest {
             for (int bad : new int[] { -1, 6, 255 }) {
                 check(!Mc264CraftBlockOps.stackMeetsToolTier(stack, bad), label + " rejects tier=" + bad);
             }
+        }
+    }
+
+    /** {@code place_block_as} in Adventure mode. Isolated for the same reason as {@link ToolTierBootstrapChecks}. */
+    private static final class AdventurePlaceBootstrapChecks {
+        private AdventurePlaceBootstrapChecks() {}
+
+        static void run() {
+            net.minecraft.core.BlockPos pos = new net.minecraft.core.BlockPos(4, 64, 4);
+            net.minecraft.world.item.Item ladder = net.minecraft.world.item.Items.LADDER;
+            net.minecraft.world.item.ItemStack none = net.minecraft.world.item.ItemStack.EMPTY;
+            net.minecraft.world.item.ItemStack plain = new net.minecraft.world.item.ItemStack(ladder);
+            net.minecraft.world.item.ItemStack onStone = new net.minecraft.world.item.ItemStack(ladder);
+            onStone.set(net.minecraft.core.component.DataComponents.CAN_PLACE_ON, new net.minecraft.world.item.AdventureModePredicate(
+                List.of(net.minecraft.advancements.predicates.BlockPredicate.Builder.block()
+                    .of(net.minecraft.core.registries.BuiltInRegistries.BLOCK, net.minecraft.world.level.block.Blocks.STONE)
+                    .build())));
+
+            for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.values()) {
+                net.minecraft.world.level.LevelReader level = levelWith(pos.relative(dir), net.minecraft.world.level.block.Blocks.STONE);
+                check(!Mc264BlockOps.mayPlaceInAdventure(level, pos, ladder, plain, none), "no can_place_on, stone " + dir);
+                check(Mc264BlockOps.mayPlaceInAdventure(level, pos, ladder, onStone, none), "main hand, stone " + dir);
+                check(Mc264BlockOps.mayPlaceInAdventure(level, pos, ladder, plain, onStone), "offhand, stone " + dir);
+                check(!Mc264BlockOps.mayPlaceInAdventure(level, pos, net.minecraft.world.item.Items.TORCH, onStone, none),
+                    "another item than the held one");
+                check(!Mc264BlockOps.mayPlaceInAdventure(level, pos, null, onStone, none), "no item");
+            }
+            net.minecraft.world.level.LevelReader dirt = levelWith(pos.below(), net.minecraft.world.level.block.Blocks.DIRT);
+            check(!Mc264BlockOps.mayPlaceInAdventure(dirt, pos, ladder, onStone, none), "against another block");
+            net.minecraft.world.level.LevelReader far = levelWith(pos.below(2), net.minecraft.world.level.block.Blocks.STONE);
+            check(!Mc264BlockOps.mayPlaceInAdventure(far, pos, ladder, onStone, none), "stone that is not next to it");
+        }
+
+        /** A level of air with one block in it. */
+        private static net.minecraft.world.level.LevelReader levelWith(
+            net.minecraft.core.BlockPos at, net.minecraft.world.level.block.Block block
+        ) {
+            return (net.minecraft.world.level.LevelReader) java.lang.reflect.Proxy.newProxyInstance(
+                Mc264BuilderOpsTest.class.getClassLoader(),
+                new Class<?>[] { net.minecraft.world.level.LevelReader.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "hasChunkAt" -> true;
+                    case "getBlockState" -> (at.equals(args[0]) ? block : net.minecraft.world.level.block.Blocks.AIR).defaultBlockState();
+                    case "getBlockEntity" -> null;
+                    default -> throw new UnsupportedOperationException(method.toString());
+                });
         }
     }
 }

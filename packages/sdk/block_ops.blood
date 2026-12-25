@@ -1032,6 +1032,13 @@ priv fn sim_may_interact_locked(st: SimState, player_id: u32, dim: i32, x: i32, 
     st.block_ops.default_may_interact && sim_player_may_interact_locked(st, player_id, dim, x, y, z)
 }
 
+/// Returns whether `player_id` may place blocks by game mode (`false` in Adventure and Spectator, as `Player.mayBuild`).
+priv fn sim_may_build_locked(st: SimState, player_id: u32) -> bool {
+    let .Some(i) = find_player_idx(st, player_id) else { return true }
+    let .Some(v) = st.players[i].vitals else { return true }
+    v.game_mode != GAME_MODE_ADVENTURE && v.game_mode != GAME_MODE_SPECTATOR
+}
+
 priv fn sim_block_tool_check_locked(st: SimState, player_id: u32, slot: u32, state_id: u32) -> u32 {
     let i: u64 = 0u64
     while i < st.block_ops.tool_checks.len() {

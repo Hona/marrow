@@ -98,6 +98,18 @@ test "block_ops_sim_host_loot_crops_tags_hit_and_placement" {
         assert WorldWrite.place_block_as(1u32, 0i32, 4i32, 64i32, 4i32, 93u32, seeds_h)
         assert WorldRead.get_block(0i32, 4i32, 64i32, 4i32) == 93u32
 
+        // Adventure and Spectator players may interact, but not build.
+        for mode in [GAME_MODE_ADVENTURE, GAME_MODE_SPECTATOR] {
+            let v: PlayerVitals = player_vitals_empty()
+            v.game_mode = mode
+            sim_set_player_vitals(s, 1u32, .Some(v))
+            assert WorldRead.player_may_interact(1u32, 0i32, 5i32, 64i32, 5i32)
+            assert !WorldWrite.place_block_as(1u32, 0i32, 5i32, 64i32, 5i32, 93u32, seeds_h)
+            assert WorldRead.get_block(0i32, 5i32, 64i32, 5i32) == 0u32
+        }
+        assert WorldWrite.place_block_as(0u32, 0i32, 5i32, 64i32, 5i32, 93u32, seeds_h)
+        sim_set_player_vitals(s, 1u32, .None)
+
         // Subtract 1 clone seed from 3 seeds -> 1 wheat + 2 seeds dropped.
         assert WorldWrite.drop_block_loot(0i32, 4i32, 64i32, 4i32, 100u32, 1u32, TOOL_SLOT_MAINHAND, 0u64, 1u32, DROP_LOOT_SUBTRACT_CLONE)
 
