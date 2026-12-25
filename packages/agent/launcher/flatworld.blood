@@ -45,6 +45,12 @@ pub const DEFAULT_ARENA_DAY_TIME: i64 = 6000i64
 /// Default clear-weather countdown in ticks written to arena worlds.
 pub const DEFAULT_CLEAR_WEATHER_TIME: i32 = 1_000_000i32
 
+/// Initial world spawn Y coordinate for `ArenaWorldPreset.Default` before `setInitialSpawn` runs.
+pub const DEFAULT_NOISE_SPAWN_Y: i32 = 64i32
+
+/// Default world spawn Y coordinate for `ArenaWorldPreset.DeepFlat` (`min_y = -64` plus 135 layers; `grass_block` at `y = 70`).
+pub const DEEP_FLAT_SPAWN_Y: i32 = 71i32
+
 priv const DEFAULT_ARENA_NAME: str = "marrow_arena"
 priv const DEFAULT_FLAT_BIOME: str = "minecraft:plains"
 priv const DEFAULT_DIFFICULTY: i8 = 2i8
@@ -53,13 +59,74 @@ priv const SPAWN_X_DEFAULT: i32 = 0i32
 priv const SPAWN_Y_DEFAULT: i32 = -60i32
 priv const SPAWN_Y_1_7_10: i32 = 4i32
 priv const SPAWN_Z_DEFAULT: i32 = 0i32
+priv const DEEP_FLAT_STONE_HEIGHT: i32 = 130i32
+priv const DEEP_FLAT_DIRT_HEIGHT: i32 = 3i32
 
 priv const GZIP_ID1: u8 = 0x1Fu8
 priv const GZIP_ID2: u8 = 0x8Bu8
 priv const GZIP_METHOD_DEFLATE: u8 = 8u8
 priv const GZIP_OS_UNKNOWN: u8 = 0xFFu8
 
-/// Configuration for a deterministic superflat showcase test arena.
+/// Overworld generator preset for deterministic staged modern Minecraft worlds.
+@derive(Copy, Eq)
+pub enum ArenaWorldPreset {
+    /// Classic flat overworld (`1` bedrock, `2` dirt, `1` grass_block; surface `y = -61`, spawn `y = -60`).
+    Superflat,
+    /// Vanilla `minecraft:noise` overworld matching `data/minecraft/worldgen/world_preset/normal.json` (`"default"` or `"normal"`).
+    Default,
+    /// Sea-level flat overworld (`1` bedrock, `130` stone, `3` dirt, `1` grass_block; surface `y = 70`, spawn `y = 71`).
+    DeepFlat,
+}
+
+/// Parses a lowercase preset name (`"superflat"`, `"default"`, `"normal"`, or `"deep_flat"`).
+///
+/// Allocates zero heap memory.
+pub fn ArenaWorldPreset.parse(name: str) -> Option<ArenaWorldPreset> {
+    if bytes_eq(name, "superflat") {
+        .Some(.Superflat)
+    } else if bytes_eq(name, "default") || bytes_eq(name, "normal") {
+        .Some(.Default)
+    } else if bytes_eq(name, "deep_flat") {
+        .Some(.DeepFlat)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical lowercase preset name for `preset`.
+///
+/// Allocates zero heap memory.
+pub fn ArenaWorldPreset.as_str(preset: ArenaWorldPreset) -> str {
+    match preset {
+        .Superflat => "superflat",
+        .Default => "default",
+        .DeepFlat => "deep_flat",
+    }
+}
+
+/// Returns the default initial overworld spawn Y coordinate for `preset` on modern `min_y = -64` worlds.
+///
+/// Allocates zero heap memory.
+pub fn ArenaWorldPreset.default_spawn_y(preset: ArenaWorldPreset) -> i32 {
+    match preset {
+        .Superflat => SPAWN_Y_DEFAULT,
+        .Default => DEFAULT_NOISE_SPAWN_Y,
+        .DeepFlat => DEEP_FLAT_SPAWN_Y,
+    }
+}
+
+/// Returns the default `generate_structures` setting for `preset` (`true` for `.Default`, `false` for flat presets).
+///
+/// Allocates zero heap memory.
+pub fn ArenaWorldPreset.default_generate_structures(preset: ArenaWorldPreset) -> bool {
+    match preset {
+        .Default => true,
+        .Superflat => false,
+        .DeepFlat => false,
+    }
+}
+
+/// Configuration for a deterministic showcase or E2E test arena world.
 pub struct ArenaConfig {
     /// Display name stored in `Data.LevelName` (for example `"marrow_arena"`).
     pub name: str,
@@ -220,17 +287,49 @@ priv fn push_flat_layer(mut doc: nbt.NbtDoc, layers: u32, block: str, height: i3
     push_l(mut doc, layers, entry)
 }
 
+priv fn populate_flat_overworld_generator(
+    mut doc: nbt.NbtDoc,
+    ow_gen: u32,
+    flat_biome: str,
+    deep: bool,
+    generate_structures: bool,
+) {
+    put_s(mut doc, ow_gen, "type", "minecraft:flat")
+    let ow_set: u32 = new_compound_in(mut doc, ow_gen, "settings")
+    put_s(mut doc, ow_set, "biome", flat_biome)
+    put_b(mut doc, ow_set, "features", 0i8)
+    put_b(mut doc, ow_set, "lakes", 0i8)
+    let layers: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    push_flat_layer(mut doc, layers, "minecraft:bedrock", 1i32)
+    if deep {
+        // 1 + 130 + 3 + 1 = 135 layers from min_y = -64: grass_block at y = 70, spawn at y = 71.
+        push_flat_layer(mut doc, layers, "minecraft:stone", DEEP_FLAT_STONE_HEIGHT)
+        push_flat_layer(mut doc, layers, "minecraft:dirt", DEEP_FLAT_DIRT_HEIGHT)
+    } else {
+        push_flat_layer(mut doc, layers, "minecraft:dirt", 2i32)
+    }
+    push_flat_layer(mut doc, layers, "minecraft:grass_block", 1i32)
+    put_c(mut doc, ow_set, "layers", layers)
+    // FlatLevelSource.createState treats an empty list as zero structures and an
+    // omitted `structure_overrides` field as all registered StructureSets.
+    if !generate_structures {
+        let overrides: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+        put_c(mut doc, ow_set, "structure_overrides", overrides)
+    }
+}
+
 priv fn populate_world_gen_settings(
     mut doc: nbt.NbtDoc,
     wgs: u32,
     seed: i64,
     flat_biome: str,
     use_structures_key: bool,
-    normal_overworld: bool,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
 ) {
     put_b(mut doc, wgs, "bonus_chest", 0i8)
     put_l(mut doc, wgs, "seed", seed)
-    let gen_struct: i8 = if normal_overworld { 1i8 } else { 0i8 }
+    let gen_struct: i8 = if generate_structures { 1i8 } else { 0i8 }
     if use_structures_key {
         put_b(mut doc, wgs, "generate_structures", gen_struct)
     } else {
@@ -242,27 +341,17 @@ priv fn populate_world_gen_settings(
     let ow: u32 = new_compound_in(mut doc, dims, "minecraft:overworld")
     put_s(mut doc, ow, "type", "minecraft:overworld")
     let ow_gen: u32 = new_compound_in(mut doc, ow, "generator")
-    if normal_overworld {
-        // Default vanilla Overworld (matches worldgen/world_preset/normal.json).
-        put_s(mut doc, ow_gen, "type", "minecraft:noise")
-        put_s(mut doc, ow_gen, "settings", "minecraft:overworld")
-        let ow_bs: u32 = new_compound_in(mut doc, ow_gen, "biome_source")
-        put_s(mut doc, ow_bs, "type", "minecraft:multi_noise")
-        put_s(mut doc, ow_bs, "preset", "minecraft:overworld")
-    } else {
-        // Classic flat (bedrock + 2 dirt + 1 grass_block), no structures/lakes/features.
-        put_s(mut doc, ow_gen, "type", "minecraft:flat")
-        let ow_set: u32 = new_compound_in(mut doc, ow_gen, "settings")
-        put_s(mut doc, ow_set, "biome", flat_biome)
-        put_b(mut doc, ow_set, "features", 0i8)
-        put_b(mut doc, ow_set, "lakes", 0i8)
-        let layers: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
-        push_flat_layer(mut doc, layers, "minecraft:bedrock", 1i32)
-        push_flat_layer(mut doc, layers, "minecraft:dirt", 2i32)
-        push_flat_layer(mut doc, layers, "minecraft:grass_block", 1i32)
-        put_c(mut doc, ow_set, "layers", layers)
-        let overrides: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
-        put_c(mut doc, ow_set, "structure_overrides", overrides)
+    match preset {
+        .Default => {
+            // Default vanilla Overworld (matches 26.4.1 worldgen/world_preset/normal.json, Lifecycle.stable).
+            put_s(mut doc, ow_gen, "type", "minecraft:noise")
+            put_s(mut doc, ow_gen, "settings", "minecraft:overworld")
+            let ow_bs: u32 = new_compound_in(mut doc, ow_gen, "biome_source")
+            put_s(mut doc, ow_bs, "type", "minecraft:multi_noise")
+            put_s(mut doc, ow_bs, "preset", "minecraft:overworld")
+        },
+        .Superflat => populate_flat_overworld_generator(mut doc, ow_gen, flat_biome, false, generate_structures),
+        .DeepFlat => populate_flat_overworld_generator(mut doc, ow_gen, flat_biome, true, generate_structures),
     }
 
     // Standard Nether and End stems keep `WorldDimensions` lifecycle strictly `stable`.
@@ -328,10 +417,14 @@ priv fn encode_doc_gzip(doc: nbt.NbtDoc) -> Vec<u8> {
     wrap_gzip_deterministic(raw.view_of())
 }
 
-priv fn build_world_gen_settings_dat(cfg: ArenaConfig, normal_overworld: bool) -> Vec<u8> {
+priv fn build_world_gen_settings_dat(
+    cfg: ArenaConfig,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+) -> Vec<u8> {
     let doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let data: u32 = new_compound_in(mut doc, doc.root, "data")
-    populate_world_gen_settings(mut doc, data, cfg.seed, cfg.flat_biome, true, normal_overworld)
+    populate_world_gen_settings(mut doc, data, cfg.seed, cfg.flat_biome, true, preset, generate_structures)
     put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
     encode_doc_gzip(doc)
 }
@@ -465,10 +558,15 @@ pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
 /// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`
 /// with optional `extra` game-rule overrides appended to `Data.GameRules`.
 pub fn build_arena_level_dat_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<u8> {
-    build_level_dat_with_mode(cfg, extra, false)
+    build_level_dat_with_mode(cfg, extra, .Superflat, false)
 }
 
-priv fn build_level_dat_with_mode(cfg: ArenaConfig, extra: ArenaRuleOptions, normal_overworld: bool) -> Vec<u8> {
+priv fn build_level_dat_with_mode(
+    cfg: ArenaConfig,
+    extra: ArenaRuleOptions,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+) -> Vec<u8> {
     if is_mc_1_7_10(cfg.mc_version) {
         return build_arena_level_dat_1_7_10_with_rules(cfg, extra)
     }
@@ -530,7 +628,7 @@ priv fn build_level_dat_with_mode(cfg: ArenaConfig, extra: ArenaRuleOptions, nor
     populate_legacy_game_rules(mut doc, rules, extra)
 
     let wgs: u32 = new_compound_in(mut doc, data, "WorldGenSettings")
-    populate_world_gen_settings(mut doc, wgs, cfg.seed, cfg.flat_biome, false, normal_overworld)
+    populate_world_gen_settings(mut doc, wgs, cfg.seed, cfg.flat_biome, false, preset, generate_structures)
 
     let ver: u32 = new_compound_in(mut doc, data, "Version")
     put_i(mut doc, ver, "Id", cfg.data_version)
@@ -561,31 +659,29 @@ pub fn build_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
 /// game-rule overrides applied to `level.dat` (and `data/minecraft/game_rules.dat` when
 /// `data_version >= 4772`).
 pub fn build_arena_world_files_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<ArenaFile> {
-    build_world_files_with_mode(cfg, extra, false)
+    build_preset_world_files_with_rules(cfg, .Superflat, false, extra)
 }
 
-/// Builds the complete set of gzip-compressed NBT files for a default `normal` (noise-generated
-/// `minecraft:multi_noise` Overworld, Nether, and End with structures enabled) world using `cfg.seed`.
-pub fn build_normal_world_files_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<ArenaFile> {
-    build_world_files_with_mode(cfg, extra, true)
-}
-
-/// Builds a deterministic `normal` world file set with `send_command_feedback` and
-/// `show_advancement_messages` disabled for clean headless E2E capture.
-pub fn build_quiet_normal_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
-    build_world_files_with_mode(cfg, ArenaRuleOptions.quiet_capture(), true)
-}
-
-priv fn build_world_files_with_mode(cfg: ArenaConfig, extra: ArenaRuleOptions, normal_overworld: bool) -> Vec<ArenaFile> {
+/// Builds the complete set of gzip-compressed NBT files for `cfg` using `preset`,
+/// explicit `generate_structures`, and optional `extra` game-rule overrides.
+///
+/// For `data_version >= 4772` (including `26.4.1`), emits `level.dat` plus the four split
+/// `data/minecraft/*.dat` files with matching `WorldGenSettings` and `DataVersion`.
+pub fn build_preset_world_files_with_rules(
+    cfg: ArenaConfig,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+    extra: ArenaRuleOptions,
+) -> Vec<ArenaFile> {
     let files: Vec<ArenaFile> = Vec.new<ArenaFile>()
     files.push(ArenaFile {
         rel_path: "level.dat",
-        bytes: build_level_dat_with_mode(cfg, extra, normal_overworld),
+        bytes: build_level_dat_with_mode(cfg, extra, preset, generate_structures),
     })
     if !is_mc_1_7_10(cfg.mc_version) && uses_split_saved_data(cfg.data_version) {
         files.push(ArenaFile {
             rel_path: "data/minecraft/world_gen_settings.dat",
-            bytes: build_world_gen_settings_dat(cfg, normal_overworld),
+            bytes: build_world_gen_settings_dat(cfg, preset, generate_structures),
         })
         files.push(ArenaFile {
             rel_path: "data/minecraft/game_rules.dat",
@@ -601,6 +697,28 @@ priv fn build_world_files_with_mode(cfg: ArenaConfig, extra: ArenaRuleOptions, n
         })
     }
     files
+}
+
+/// Builds a deterministic world file set for `cfg`, `preset`, and `generate_structures`
+/// with `send_command_feedback` and `show_advancement_messages` disabled for headless E2E capture.
+pub fn build_quiet_preset_world_files(
+    cfg: ArenaConfig,
+    preset: ArenaWorldPreset,
+    generate_structures: bool,
+) -> Vec<ArenaFile> {
+    build_preset_world_files_with_rules(cfg, preset, generate_structures, ArenaRuleOptions.quiet_capture())
+}
+
+/// Builds the complete set of gzip-compressed NBT files for a default `normal` (noise-generated
+/// `minecraft:multi_noise` Overworld, Nether, and End with structures enabled) world using `cfg.seed`.
+pub fn build_normal_world_files_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<ArenaFile> {
+    build_preset_world_files_with_rules(cfg, .Default, true, extra)
+}
+
+/// Builds a deterministic `normal` world file set with `send_command_feedback` and
+/// `show_advancement_messages` disabled for clean headless E2E capture.
+pub fn build_quiet_normal_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
+    build_quiet_preset_world_files(cfg, .Default, true)
 }
 
 /// Builds the complete arena world file set for `cfg` with both `send_command_feedback`

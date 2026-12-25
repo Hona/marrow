@@ -730,3 +730,191 @@ test "normal_world_files_26_4_1_deterministic_and_distinct_from_flat" {
     let norm3: Vec<ArenaFile> = build_quiet_normal_world_files(cfg2)
     assert !std.bytes.eq(norm1[1u64].bytes.view_of(), norm3[1u64].bytes.view_of())
 }
+
+priv fn fw_assert_nether_and_end_stems(doc: nbt.NbtDoc, dims: u32) {
+    let nether: u32 = fw_field(doc, dims, "minecraft:the_nether")
+    assert fw_str(doc, nether, "type") == "minecraft:the_nether"
+    let n_gen: u32 = fw_field(doc, nether, "generator")
+    assert fw_str(doc, n_gen, "type") == "minecraft:noise"
+    assert fw_str(doc, n_gen, "settings") == "minecraft:nether"
+    let n_bs: u32 = fw_field(doc, n_gen, "biome_source")
+    assert fw_str(doc, n_bs, "type") == "minecraft:multi_noise"
+    assert fw_str(doc, n_bs, "preset") == "minecraft:nether"
+
+    let end_dim: u32 = fw_field(doc, dims, "minecraft:the_end")
+    assert fw_str(doc, end_dim, "type") == "minecraft:the_end"
+    let e_gen: u32 = fw_field(doc, end_dim, "generator")
+    assert fw_str(doc, e_gen, "type") == "minecraft:noise"
+    assert fw_str(doc, e_gen, "settings") == "minecraft:end"
+    let e_bs: u32 = fw_field(doc, e_gen, "biome_source")
+    assert fw_str(doc, e_bs, "type") == "minecraft:the_end"
+}
+
+priv fn fw_assert_default_noise_dimensions(doc: nbt.NbtDoc, wgs: u32) {
+    let dims: u32 = fw_field(doc, wgs, "dimensions")
+    let ow: u32 = fw_field(doc, dims, "minecraft:overworld")
+    assert fw_str(doc, ow, "type") == "minecraft:overworld"
+    let gen: u32 = fw_field(doc, ow, "generator")
+    assert fw_str(doc, gen, "type") == "minecraft:noise"
+    assert fw_str(doc, gen, "settings") == "minecraft:overworld"
+    let bs: u32 = fw_field(doc, gen, "biome_source")
+    assert fw_str(doc, bs, "type") == "minecraft:multi_noise"
+    assert fw_str(doc, bs, "preset") == "minecraft:overworld"
+    assert nbt.NbtDoc.get_field(doc, gen, "layers") is .None
+    fw_assert_nether_and_end_stems(doc, dims)
+}
+
+priv fn fw_assert_deep_flat_dimensions(doc: nbt.NbtDoc, wgs: u32, expected_biome: str, expect_empty_overrides: bool) {
+    let dims: u32 = fw_field(doc, wgs, "dimensions")
+    let ow: u32 = fw_field(doc, dims, "minecraft:overworld")
+    assert fw_str(doc, ow, "type") == "minecraft:overworld"
+    let gen: u32 = fw_field(doc, ow, "generator")
+    assert fw_str(doc, gen, "type") == "minecraft:flat"
+    let set: u32 = fw_field(doc, gen, "settings")
+    assert fw_str(doc, set, "biome") == expected_biome
+    assert fw_i64(doc, set, "features", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, set, "lakes", nbt.TAG_BYTE) == 0i64
+
+    let layers: u32 = fw_field(doc, set, "layers")
+    assert nbt.NbtDoc.list_len(doc, layers) == 4u32
+    let .Some(l0) = nbt.NbtDoc.list_at(doc, layers, 0u32) else { assert false; return }
+    let .Some(l1) = nbt.NbtDoc.list_at(doc, layers, 1u32) else { assert false; return }
+    let .Some(l2) = nbt.NbtDoc.list_at(doc, layers, 2u32) else { assert false; return }
+    let .Some(l3) = nbt.NbtDoc.list_at(doc, layers, 3u32) else { assert false; return }
+    assert fw_str(doc, l0, "block") == "minecraft:bedrock"
+    assert fw_i64(doc, l0, "height", nbt.TAG_INT) == 1i64
+    assert fw_str(doc, l1, "block") == "minecraft:stone"
+    assert fw_i64(doc, l1, "height", nbt.TAG_INT) == 130i64
+    assert fw_str(doc, l2, "block") == "minecraft:dirt"
+    assert fw_i64(doc, l2, "height", nbt.TAG_INT) == 3i64
+    assert fw_str(doc, l3, "block") == "minecraft:grass_block"
+    assert fw_i64(doc, l3, "height", nbt.TAG_INT) == 1i64
+
+    if expect_empty_overrides {
+        let overrides: u32 = fw_field(doc, set, "structure_overrides")
+        assert nbt.NbtDoc.list_len(doc, overrides) == 0u32
+    } else {
+        assert nbt.NbtDoc.get_field(doc, set, "structure_overrides") is .None
+    }
+    fw_assert_nether_and_end_stems(doc, dims)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fw_zero_alloc_preset_check() -> u64 {
+    let acc: u64 = 0u64
+    if ArenaWorldPreset.parse("superflat") == .Some(.Superflat) {
+        acc += 1u64
+    }
+    if ArenaWorldPreset.parse("default") == .Some(.Default) && ArenaWorldPreset.parse("normal") == .Some(.Default) {
+        acc += 2u64
+    }
+    if ArenaWorldPreset.parse("deep_flat") == .Some(.DeepFlat) {
+        acc += 4u64
+    }
+    if ArenaWorldPreset.parse("amplified") is .None && ArenaWorldPreset.parse("") is .None {
+        acc += 8u64
+    }
+    if ArenaWorldPreset.as_str(.Superflat) == "superflat"
+        && ArenaWorldPreset.as_str(.Default) == "default"
+        && ArenaWorldPreset.as_str(.DeepFlat) == "deep_flat" {
+        acc += 16u64
+    }
+    if ArenaWorldPreset.default_spawn_y(.Superflat) == -60i32
+        && ArenaWorldPreset.default_spawn_y(.Default) == 64i32
+        && ArenaWorldPreset.default_spawn_y(.DeepFlat) == 71i32 {
+        acc += 32u64
+    }
+    if !ArenaWorldPreset.default_generate_structures(.Superflat)
+        && ArenaWorldPreset.default_generate_structures(.Default)
+        && !ArenaWorldPreset.default_generate_structures(.DeepFlat) {
+        acc += 64u64
+    }
+    acc
+}
+
+test "flatworld_26_4_1_default_and_deep_flat_presets" {
+    assert fw_zero_alloc_preset_check() == 127u64
+
+    // `superflat` preset matches build_quiet_arena_world_files byte-for-byte.
+    let sf_cfg: ArenaConfig = ArenaConfig.default_26_4_1()
+    assert sf_cfg.data_version == 5141i32
+    assert sf_cfg.spawn_y == -60i32
+    let sf_a: Vec<ArenaFile> = build_quiet_arena_world_files(sf_cfg)
+    let sf_b: Vec<ArenaFile> = build_quiet_preset_world_files(sf_cfg, .Superflat, false)
+    assert sf_a.len() == 5u64 && sf_b.len() == 5u64
+    let si: u64 = 0u64
+    while si < 5u64 {
+        assert std.bytes.eq(sf_a[si].bytes.view_of(), sf_b[si].bytes.view_of())
+        si += 1u64
+    }
+
+    // `default` preset matches 26.4.1 normal.json (noise overworld + nether + end),
+    // equals build_quiet_normal_world_files when generate_structures = true, and honors false + negative seeds.
+    let def_cfg: ArenaConfig = ArenaConfig.default_26_4_1()
+    def_cfg.name = "noise_world"
+    def_cfg.spawn_y = ArenaWorldPreset.default_spawn_y(.Default)
+    def_cfg.seed = -1i64
+    let def_files: Vec<ArenaFile> = build_quiet_preset_world_files(def_cfg, .Default, true)
+    let norm_files: Vec<ArenaFile> = build_quiet_normal_world_files(def_cfg)
+    assert def_files.len() == 5u64
+    assert std.bytes.eq(def_files[0u64].bytes.view_of(), norm_files[0u64].bytes.view_of())
+    assert std.bytes.eq(def_files[1u64].bytes.view_of(), norm_files[1u64].bytes.view_of())
+
+    let def_lvl: nbt.NbtDoc = fw_decode(def_files[0u64].bytes.view_of())
+    let def_lvl_data: u32 = fw_field(def_lvl, def_lvl.root, "Data")
+    assert fw_i64(def_lvl, def_lvl_data, "DataVersion", nbt.TAG_INT) == 5141i64
+    assert fw_i64(def_lvl, def_lvl_data, "SpawnY", nbt.TAG_INT) == 64i64
+    assert fw_i64(def_lvl, def_lvl_data, "initialized", nbt.TAG_BYTE) == 0i64
+    let def_spawn: u32 = fw_field(def_lvl, def_lvl_data, "spawn")
+    let .Some(def_pos) = nbt.NbtDoc.as_ints(def_lvl, fw_field(def_lvl, def_spawn, "pos")) else { assert false; return }
+    assert def_pos.len() == 3u64 && def_pos[0u64] == 0i32 && def_pos[1u64] == 64i32 && def_pos[2u64] == 0i32
+    let def_lvl_wgs: u32 = fw_field(def_lvl, def_lvl_data, "WorldGenSettings")
+    assert fw_i64(def_lvl, def_lvl_wgs, "seed", nbt.TAG_LONG) == -1i64
+    assert fw_i64(def_lvl, def_lvl_wgs, "generate_features", nbt.TAG_BYTE) == 1i64
+    assert fw_i64(def_lvl, def_lvl_wgs, "bonus_chest", nbt.TAG_BYTE) == 0i64
+    fw_assert_default_noise_dimensions(def_lvl, def_lvl_wgs)
+
+    assert def_files[1u64].rel_path == "data/minecraft/world_gen_settings.dat"
+    let def_wgs_doc: nbt.NbtDoc = fw_decode(def_files[1u64].bytes.view_of())
+    assert fw_i64(def_wgs_doc, def_wgs_doc.root, "DataVersion", nbt.TAG_INT) == 5141i64
+    let def_wgs: u32 = fw_field(def_wgs_doc, def_wgs_doc.root, "data")
+    assert fw_i64(def_wgs_doc, def_wgs, "seed", nbt.TAG_LONG) == -1i64
+    assert fw_i64(def_wgs_doc, def_wgs, "generate_structures", nbt.TAG_BYTE) == 1i64
+    assert fw_i64(def_wgs_doc, def_wgs, "bonus_chest", nbt.TAG_BYTE) == 0i64
+    fw_assert_default_noise_dimensions(def_wgs_doc, def_wgs)
+
+    let def_nostruct: Vec<ArenaFile> = build_quiet_preset_world_files(def_cfg, .Default, false)
+    let def_ns_doc: nbt.NbtDoc = fw_decode(def_nostruct[1u64].bytes.view_of())
+    let def_ns_wgs: u32 = fw_field(def_ns_doc, def_ns_doc.root, "data")
+    assert fw_i64(def_ns_doc, def_ns_wgs, "generate_structures", nbt.TAG_BYTE) == 0i64
+    fw_assert_default_noise_dimensions(def_ns_doc, def_ns_wgs)
+
+    // `deep_flat` preset writes 1 bedrock + 130 stone + 3 dirt + 1 grass_block (135 layers, y = 70 surface, spawn y = 71).
+    let df_cfg: ArenaConfig = ArenaConfig.default_26_4_1()
+    df_cfg.name = "deep_flat_world"
+    df_cfg.spawn_y = ArenaWorldPreset.default_spawn_y(.DeepFlat)
+    df_cfg.seed = 424242i64
+    let df_files: Vec<ArenaFile> = build_quiet_preset_world_files(df_cfg, .DeepFlat, false)
+    assert df_files.len() == 5u64
+    let df_lvl: nbt.NbtDoc = fw_decode(df_files[0u64].bytes.view_of())
+    let df_lvl_data: u32 = fw_field(df_lvl, df_lvl.root, "Data")
+    assert fw_i64(df_lvl, df_lvl_data, "SpawnY", nbt.TAG_INT) == 71i64
+    let df_spawn: u32 = fw_field(df_lvl, df_lvl_data, "spawn")
+    let .Some(df_pos) = nbt.NbtDoc.as_ints(df_lvl, fw_field(df_lvl, df_spawn, "pos")) else { assert false; return }
+    assert df_pos.len() == 3u64 && df_pos[0u64] == 0i32 && df_pos[1u64] == 71i32 && df_pos[2u64] == 0i32
+    fw_assert_deep_flat_dimensions(df_lvl, fw_field(df_lvl, df_lvl_data, "WorldGenSettings"), "minecraft:plains", true)
+
+    let df_wgs_doc: nbt.NbtDoc = fw_decode(df_files[1u64].bytes.view_of())
+    assert fw_i64(df_wgs_doc, df_wgs_doc.root, "DataVersion", nbt.TAG_INT) == 5141i64
+    let df_wgs: u32 = fw_field(df_wgs_doc, df_wgs_doc.root, "data")
+    assert fw_i64(df_wgs_doc, df_wgs, "seed", nbt.TAG_LONG) == 424242i64
+    assert fw_i64(df_wgs_doc, df_wgs, "generate_structures", nbt.TAG_BYTE) == 0i64
+    fw_assert_deep_flat_dimensions(df_wgs_doc, df_wgs, "minecraft:plains", true)
+
+    // Enabling generate_structures on `deep_flat` omits structure_overrides so registered StructureSets run.
+    let df_struct_files: Vec<ArenaFile> = build_quiet_preset_world_files(df_cfg, .DeepFlat, true)
+    let dfs_wgs_doc: nbt.NbtDoc = fw_decode(df_struct_files[1u64].bytes.view_of())
+    let dfs_wgs: u32 = fw_field(dfs_wgs_doc, dfs_wgs_doc.root, "data")
+    assert fw_i64(dfs_wgs_doc, dfs_wgs, "generate_structures", nbt.TAG_BYTE) == 1i64
+    fw_assert_deep_flat_dimensions(dfs_wgs_doc, dfs_wgs, "minecraft:plains", false)
+}
