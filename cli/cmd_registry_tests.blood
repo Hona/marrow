@@ -809,7 +809,7 @@ test "registry_play_staging_and_prism_e2e_local" {
             let big_b: std.bytes.Bytes = std.bytes.Bytes.new()
             big_b.push_str("{\"schema\":1,\"id\":\"too-big\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"0.1.0\",\"mods\":[")
             let bi: u64 = 0u64
-            while bi < 257u64 {
+            while bi < 1025u64 {
                 if bi > 0u64 { big_b.push_byte(',') }
                 big_b.push_str("{\"id\":\"mod-")
                 big_b.push_u64(bi)
@@ -993,7 +993,7 @@ test "registry_play_staging_and_prism_e2e_local" {
             assert (fs_read_text(pjoin_os(def_mdir, PRISM_BRIDGE_CORE_JAR)) ?? "") == "PK-home-lib-bridge"
             assert (fs_read_text(pjoin_os(def_mdir, runtime_lib_name())) ?? "") == "NATIVE-home-lib"
 
-            // 9. Mismatched mods/<id>.json id, empty pack, and > 256 mods all fail closed.
+            // 9. Mismatched mods/<id>.json id, empty pack, and > 1024 mods all fail closed.
             assert cmd_play(["play", "spoof-pack", "--prism", "--prism-dir", prism_root.clone(), "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
             let spoof_out: str = install_capture_take(out_cap)
             assert spoof_out.contains("mismatched id") && spoof_out.contains("spoof") && spoof_out.contains("alpha")
@@ -1004,7 +1004,8 @@ test "registry_play_staging_and_prism_e2e_local" {
 
             assert cmd_play(["play", "too-big", "--home", home.clone(), "--registry", reg.clone(), "--json"]) == 1u8
             let big_out: str = install_capture_take(out_cap)
-            assert big_out.contains("257") && big_out.contains("256") && big_out.contains("slot limit")
+            assert PLAY_MAX_CLOT_SLOTS == 1024u64 && REG_MAX_PACK_MODS == 1024u64
+            assert big_out.contains("exceeds 1024 mods")
 
             // 10. --prism --instance <dir> with an existing .minecraft dir stays on .minecraft across re-runs
             // and never creates a stray minecraft/ folder.

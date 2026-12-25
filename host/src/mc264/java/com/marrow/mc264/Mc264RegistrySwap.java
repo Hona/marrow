@@ -695,8 +695,9 @@ public final class Mc264RegistrySwap {
      */
     public static SlotContent querySlotContent(HostCoreRuntime runtime, int clotSlot) {
         Objects.requireNonNull(runtime, "runtime");
-        if (clotSlot < 0 || clotSlot > 255) {
-            throw new IllegalArgumentException("clotSlot out of range 0..255: " + clotSlot);
+        if (clotSlot < 0 || clotSlot >= HostCoreRuntime.MAX_CLOT_SLOTS) {
+            throw new IllegalArgumentException(
+                "clotSlot out of range 0.." + (HostCoreRuntime.MAX_CLOT_SLOTS - 1) + ": " + clotSlot);
         }
         NativeBackend backend = runtime.backend();
         if (backend == null || !backend.isBound()) {

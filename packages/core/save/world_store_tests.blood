@@ -171,18 +171,18 @@ priv fn ws_zero_alloc_tracker_probe() -> u64 {
     if !t.any_dirty() && t.dirty_count() == 0u64 && t.next_dirty().is_none() { acc += 1u64 }
     if !t.should_autosave(9999u64, 600u64) { acc += 1u64 }
     if t.mark_dirty(0u64) && t.mark_dirty(5u64) && t.mark_dirty(63u64) { acc += 1u64 }
-    if !t.mark_dirty(256u64) && !t.mark_dirty(std.u64.MAX) { acc += 1u64 }
+    if !t.mark_dirty(1024u64) && !t.mark_dirty(std.u64.MAX) { acc += 1u64 }
     if t.dirty_count() == 3u64 && t.is_dirty(0u64) && t.is_dirty(5u64) && t.is_dirty(63u64) {
         acc += 1u64
     }
-    if !t.is_dirty(1u64) && !t.is_dirty(256u64) { acc += 1u64 }
+    if !t.is_dirty(1u64) && !t.is_dirty(1024u64) { acc += 1u64 }
     if t.next_dirty() == .Some(0u64) { acc += 1u64 }
     if !t.should_autosave(100u64, 0u64) { acc += 1u64 }
     if !t.should_autosave(50u64, 10u64) { acc += 1u64 }
     if !t.should_autosave(699u64, 600u64) { acc += 1u64 }
     if t.should_autosave(700u64, 600u64) { acc += 1u64 }
     if !t.should_autosave(std.u64.MAX, std.u64.MAX) { acc += 1u64 }
-    if t.clear_dirty(0u64) && !t.clear_dirty(256u64) && t.next_dirty() == .Some(5u64) { acc += 1u64 }
+    if t.clear_dirty(0u64) && !t.clear_dirty(1024u64) && t.next_dirty() == .Some(5u64) { acc += 1u64 }
     let drained: u64 = t.take_dirty_mask(700u64)
     if drained == ((1u64 << 5u64) | (1u64 << 63u64)) && !t.any_dirty() && t.last_save_tick() == 700u64 {
         acc += 1u64
@@ -660,7 +660,7 @@ test "crash recovery refuses a newer primary with a damaged body" {
     }
 }
 
-test "DirtySaveTracker covers all 256 slots, bounds, autosave, and overflow" {
+test "DirtySaveTracker covers all 1024 slots, bounds, autosave, and overflow" {
     let t: DirtySaveTracker = DirtySaveTracker.new()
     assert !t.any_dirty()
     assert t.dirty_count() == 0u64
@@ -670,32 +670,34 @@ test "DirtySaveTracker covers all 256 slots, bounds, autosave, and overflow" {
     assert !t.should_autosave(0u64, 1u64)
     assert !t.should_autosave(6000u64, 6000u64)
 
-    // Mark all 256 slots.
+    // Mark all 1024 slots.
     let s: u64 = 0u64
-    while s < 256u64 {
+    while s < 1024u64 {
         assert t.mark_dirty(s)
         assert t.is_dirty(s)
         assert t.dirty_count() == s + 1u64
         s += 1u64
     }
     assert t.mask() == std.u64.MAX
-    assert t.mask_word(1u64) == std.u64.MAX
-    assert t.mask_word(2u64) == std.u64.MAX
-    assert t.mask_word(3u64) == std.u64.MAX
-    assert t.mask_word(4u64) == 0u64
+    let wi: u64 = 0u64
+    while wi < 16u64 {
+        assert t.mask_word(wi) == std.u64.MAX
+        wi += 1u64
+    }
+    assert t.mask_word(16u64) == 0u64
     assert t.any_dirty()
 
     // Out-of-range slots are ignored cleanly.
-    assert !t.mark_dirty(256u64)
-    assert !t.mark_dirty(1000u64)
+    assert !t.mark_dirty(1024u64)
+    assert !t.mark_dirty(4000u64)
     assert !t.mark_dirty(std.u64.MAX)
-    assert !t.clear_dirty(256u64)
-    assert !t.is_dirty(256u64)
-    assert t.dirty_count() == 256u64
+    assert !t.clear_dirty(1024u64)
+    assert !t.is_dirty(1024u64)
+    assert t.dirty_count() == 1024u64
 
     // Drain in ascending order using next_dirty.
     s = 0u64
-    while s < 256u64 {
+    while s < 1024u64 {
         assert t.next_dirty() == .Some(s)
         assert t.clear_dirty(s)
         assert !t.is_dirty(s)

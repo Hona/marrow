@@ -1,4 +1,4 @@
-/* Minimal cross-platform C11 handle table, mutex, scratch buffer, 256-slot
+/* Minimal cross-platform C11 handle table, mutex, scratch buffer, 1024-slot
  * and bmod service vtable/trampoline backing for
  * marrow/runtime. Statically initialized so no DllMain teardown runs on exit. */
 
@@ -32,7 +32,7 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define MRT_SLOT_COUNT 16u
 #define MRT_SCRATCH_CAP 65536u
-#define MRT_MOD_SLOTS 256u
+#define MRT_MOD_SLOTS 1024u
 #define MRT_VTABLE_WORDS 25u // 25 * 8 = 200 bytes
 #define MRT_SVC_COUNT 17u
 #define MRT_SVC_CORE 0u
@@ -186,8 +186,8 @@ void mrt_cache_drop_all_slots(void) {
 /* Strict total lock order (never invert):
  *   1. g_mrt_domain_locks[0]    (client/render domain: hooks, resize, poll)
  *   2. g_mrt_domain_locks[1]    (server/worldgen domain: hooks)
- *   3. g_mrt_domain_locks[2]    (audio-tick domain: BMOD_OP_AUDIO_TICK timer)
- *   4. g_mrt_slot_locks[0..255] (per-logical-slot hook lock for multi-domain mods;
+ *   3. g_mrt_domain_locks[2]     (audio-tick domain: BMOD_OP_AUDIO_TICK timer)
+ *   4. g_mrt_slot_locks[0..1023] (per-logical-slot hook lock for multi-domain mods;
  *                                at most one held per thread, acquired only while
  *                                g_mrt_lock is NOT held by this thread)
  *   5. g_mrt_lock               (short leaf state mutex guarding SLOT_CORE,
@@ -210,9 +210,12 @@ static SRWLOCK g_mrt_domain_locks[MRT_DOMAIN_COUNT] = { SRWLOCK_INIT, SRWLOCK_IN
 #define MRT_SLOT_MTX_4   SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT
 #define MRT_SLOT_MTX_16  MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4
 #define MRT_SLOT_MTX_64  MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16
+#define MRT_SLOT_MTX_256 MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+_Static_assert(MRT_MOD_SLOTS == 1024u, "g_mrt_slot_locks initializer expects 1024 slots");
 static SRWLOCK g_mrt_slot_locks[MRT_MOD_SLOTS] = {
-    MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+    MRT_SLOT_MTX_256, MRT_SLOT_MTX_256, MRT_SLOT_MTX_256, MRT_SLOT_MTX_256
 };
+#undef MRT_SLOT_MTX_256
 #undef MRT_SLOT_MTX_64
 #undef MRT_SLOT_MTX_16
 #undef MRT_SLOT_MTX_4
@@ -232,9 +235,12 @@ static pthread_mutex_t g_mrt_domain_locks[MRT_DOMAIN_COUNT] = {
                          PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
 #define MRT_SLOT_MTX_16  MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4, MRT_SLOT_MTX_4
 #define MRT_SLOT_MTX_64  MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16, MRT_SLOT_MTX_16
+#define MRT_SLOT_MTX_256 MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+_Static_assert(MRT_MOD_SLOTS == 1024u, "g_mrt_slot_locks initializer expects 1024 slots");
 static pthread_mutex_t g_mrt_slot_locks[MRT_MOD_SLOTS] = {
-    MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64, MRT_SLOT_MTX_64
+    MRT_SLOT_MTX_256, MRT_SLOT_MTX_256, MRT_SLOT_MTX_256, MRT_SLOT_MTX_256
 };
+#undef MRT_SLOT_MTX_256
 #undef MRT_SLOT_MTX_64
 #undef MRT_SLOT_MTX_16
 #undef MRT_SLOT_MTX_4
@@ -630,7 +636,7 @@ void mrt_mem_copy_raw(uint64_t dst_addr, uint64_t src_addr, uint64_t len) {
 }
 
 /* -------------------------------------------------------------------------
- * 256-slot vtable backing & lock-free capability double-check state
+ * 1024-slot vtable backing & lock-free capability double-check state
  * ------------------------------------------------------------------------- */
 
 uint64_t mrt_vtable_addr(uint32_t slot) {

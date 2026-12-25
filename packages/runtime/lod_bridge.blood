@@ -119,8 +119,8 @@ pub struct LodBridgeState {
     pub local_touched: bool
     /// `true` when an `MLD1_OP_CLEAR_ALL` must be flushed before any further `MLD1` command.
     pub pending_clear_all: bool
-    /// 256-bit mask of mod slots with a pending `MLD1_OP_CLEAR_MOD` to flush in order.
-    pub pending_clear_slots: [u64; 4]
+    /// 1024-bit mask of mod slots with a pending `MLD1_OP_CLEAR_MOD` to flush in order.
+    pub pending_clear_slots: [u64; 16]
     /// Latest `GpuMemoryInfo` snapshot received from `marrow.gpu_meta_ring`.
     pub host_mem: marrow.GpuMemoryInfo
     /// `true` once at least one `MGM1_OP_MEM_INFO` record has been applied.
@@ -157,8 +157,8 @@ pub struct LodBridgeState {
     pub sections_region_len: u64
     /// Cached raw `CFG_RENDERED_SECTIONS_REGION` descriptor.
     pub sections_region_cfg: str
-    /// 256-bit mask of mod slots that have queried `Gpu.rendered_sections` in the current world.
-    pub seam_query_slots: [u64; 4]
+    /// 1024-bit mask of mod slots that have queried `Gpu.rendered_sections` in the current world.
+    pub seam_query_slots: [u64; 16]
     /// Last `MLD1_OP_SEAM_SUBSCRIBE` active state acknowledged onto `marrow.lod_cmd_ring`.
     pub seam_sent_active: bool
     /// `true` when `MLD1_OP_SEAM_SUBSCRIBE` must be flushed onto `marrow.lod_cmd_ring`.
@@ -186,7 +186,7 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         total_regions: 0u32,
         local_touched: false,
         pending_clear_all: false,
-        pending_clear_slots: [0u64; 4],
+        pending_clear_slots: [0u64; 16],
         host_mem: mem,
         has_host_mem: false,
         world_epoch: 0u32,
@@ -205,7 +205,7 @@ pub fn rt_lod_state_new() -> LodBridgeState {
         sections_region_addr: 0u64,
         sections_region_len: 0u64,
         sections_region_cfg: "",
-        seam_query_slots: [0u64; 4],
+        seam_query_slots: [0u64; 16],
         seam_sent_active: false,
         pending_seam_sync: false,
         cam: rt_cam_state_new(),
@@ -231,11 +231,7 @@ priv fn lod_ensure_slot_vecs(mut st: LodBridgeState) {
 
 @budget(max_heap_allocs: 0)
 priv fn lod_has_pending_clears(st: LodBridgeState) -> bool {
-    st.pending_clear_all
-        || st.pending_clear_slots[0u64] != 0u64
-        || st.pending_clear_slots[1u64] != 0u64
-        || st.pending_clear_slots[2u64] != 0u64
-        || st.pending_clear_slots[3u64] != 0u64
+    st.pending_clear_all || rt_slot_mask_any(st.pending_clear_slots)
 }
 
 @budget(max_heap_allocs: 0)
@@ -420,7 +416,7 @@ pub fn rt_gpu_meta_apply_record(mut st: LodBridgeState, src: [u8]) -> bool {
         if epoch != 0u32 && st.world_epoch != 0u32 && epoch != st.world_epoch {
             lod_drop_local_all(mut st)
             st.pending_clear_all = false
-            st.pending_clear_slots = [0u64; 4]
+            st.pending_clear_slots = [0u64; 16]
             st.local_touched = false
             atmo_drop_all_local(mut st, false)
             rt_cam_drop_all_local(mut st.cam, false)
@@ -749,7 +745,7 @@ pub fn rt_lod_clear_range(mut b: HostBridge, base_slot: u32, count: u32) -> u32 
 pub fn rt_lod_clear_all(mut b: HostBridge, emit_host_clear: bool) {
     let had_any: bool = b.lod.total_regions > 0u32 || lod_has_pending_clears(b.lod)
     lod_drop_local_all(mut b.lod)
-    b.lod.pending_clear_slots = [0u64; 4]
+    b.lod.pending_clear_slots = [0u64; 16]
     if emit_host_clear && (had_any || b.lod_cmd_ring_addr != 0u64) {
         b.lod.pending_clear_all = true
         b.lod.local_touched = true
@@ -786,11 +782,11 @@ pub fn rt_flush_pending_lod(mut b: HostBridge) -> u64 needs { sys.SysC } {
             return pushed
         }
         b.lod.pending_clear_all = false
-        b.lod.pending_clear_slots = [0u64; 4]
+        b.lod.pending_clear_slots = [0u64; 16]
         pushed += 1u64
     }
     let w: u64 = 0u64
-    while w < 4u64 {
+    while w < MOD_SLOT_MASK_WORDS {
         let mask: u64 = b.lod.pending_clear_slots[w]
         if mask != 0u64 {
             let bit_idx: u32 = 0u32
@@ -1291,10 +1287,7 @@ pub fn rt_mrs2_column_offset(meta: marrow.RenderedSectionsMeta, cx: i64, cz: i64
 
 @budget(max_heap_allocs: 0)
 priv fn lod_any_seam_query(st: LodBridgeState) -> bool {
-    st.seam_query_slots[0u64] != 0u64
-        || st.seam_query_slots[1u64] != 0u64
-        || st.seam_query_slots[2u64] != 0u64
-        || st.seam_query_slots[3u64] != 0u64
+    rt_slot_mask_any(st.seam_query_slots)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1415,7 +1408,7 @@ priv fn atmo_drop_all_local(mut st: LodBridgeState, emit_host_clear: bool) {
     st.has_atmosphere = false
     st.sections_meta = marrow.rendered_sections_meta_empty()
     st.has_sections_meta = false
-    st.seam_query_slots = [0u64; 4]
+    st.seam_query_slots = [0u64; 16]
     if emit_host_clear {
         let m: u8 = 0u8
         if had_far { m = m | ATMO_DIRTY_FAR }

@@ -29,10 +29,10 @@ namespace save
 pub const WORLD_SAVE_MAX_MOD_ID_BYTES: u64 = 64u64
 
 /// Maximum number of mod slots tracked by `DirtySaveTracker` (matches `runtime.MAX_MOD_SLOTS`).
-pub const WORLD_SAVE_MAX_SLOTS: u64 = 256u64
+pub const WORLD_SAVE_MAX_SLOTS: u64 = 1024u64
 
-/// Number of 64-bit words backing `DirtySaveTracker` (`4 * 64 = 256` slots).
-pub const WORLD_SAVE_MASK_WORDS: u64 = 4u64
+/// Number of 64-bit words backing `DirtySaveTracker` (`16 * 64 = 1024` slots).
+pub const WORLD_SAVE_MASK_WORDS: u64 = 16u64
 
 /// Source selector returned by `pick_latest_valid_save` when the primary `.msav` file won.
 pub const SAVE_SOURCE_PRIMARY: u8 = 0u8
@@ -112,7 +112,7 @@ pub struct WorldSaveJournalPaths {
 /// Zero-allocation 256-slot bitmask tracking dirty mods and periodic autosave eligibility.
 @derive(Copy, Eq)
 pub struct DirtySaveTracker {
-    priv dirty_mask: [u64; 4],
+    priv dirty_mask: [u64; 16],
     priv last_save_tick: u64,
 }
 
@@ -634,15 +634,15 @@ pub fn pick_latest_valid_save(
 
 /// Creates a clean `DirtySaveTracker` with `last_save_tick = 0`.
 pub fn DirtySaveTracker.new() -> DirtySaveTracker {
-    DirtySaveTracker { dirty_mask: [0u64, 0u64, 0u64, 0u64], last_save_tick: 0u64 }
+    DirtySaveTracker { dirty_mask: [0u64; 16], last_save_tick: 0u64 }
 }
 
 /// Creates a clean `DirtySaveTracker` initialized at `initial_tick`.
 pub fn DirtySaveTracker.at_tick(initial_tick: u64) -> DirtySaveTracker {
-    DirtySaveTracker { dirty_mask: [0u64, 0u64, 0u64, 0u64], last_save_tick: initial_tick }
+    DirtySaveTracker { dirty_mask: [0u64; 16], last_save_tick: initial_tick }
 }
 
-/// Marks `slot` (`0..256`) as dirty. Returns `false` without trapping if `slot >= 256`.
+/// Marks `slot` (`0..1024`) as dirty. Returns `false` without trapping if `slot >= 1024`.
 pub fn DirtySaveTracker.mark_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
     if slot >= WORLD_SAVE_MAX_SLOTS {
         return false
@@ -653,7 +653,7 @@ pub fn DirtySaveTracker.mark_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
     true
 }
 
-/// Clears the dirty bit for `slot` (`0..256`). Returns `false` without trapping if `slot >= 256`.
+/// Clears the dirty bit for `slot` (`0..1024`). Returns `false` without trapping if `slot >= 1024`.
 pub fn DirtySaveTracker.clear_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
     if slot >= WORLD_SAVE_MAX_SLOTS {
         return false
@@ -664,7 +664,7 @@ pub fn DirtySaveTracker.clear_dirty(mut t: DirtySaveTracker, slot: u64) -> bool 
     true
 }
 
-/// Returns `true` when `slot` (`0..256`) is currently marked dirty.
+/// Returns `true` when `slot` (`0..1024`) is currently marked dirty.
 pub fn DirtySaveTracker.is_dirty(t: DirtySaveTracker, slot: u64) -> bool {
     if slot >= WORLD_SAVE_MAX_SLOTS {
         return false
@@ -676,30 +676,40 @@ pub fn DirtySaveTracker.is_dirty(t: DirtySaveTracker, slot: u64) -> bool {
 
 /// Returns `true` when at least one mod slot is marked dirty.
 pub fn DirtySaveTracker.any_dirty(t: DirtySaveTracker) -> bool {
-    (t.dirty_mask[0u64] | t.dirty_mask[1u64] | t.dirty_mask[2u64] | t.dirty_mask[3u64]) != 0u64
+    let w: u64 = 0u64
+    while w < WORLD_SAVE_MASK_WORDS {
+        if t.dirty_mask[w] != 0u64 {
+            return true
+        }
+        w += 1u64
+    }
+    false
 }
 
-/// Returns the number of mod slots currently marked dirty (`0..=256`).
+/// Returns the number of mod slots currently marked dirty (`0..=1024`).
 pub fn DirtySaveTracker.dirty_count(t: DirtySaveTracker) -> u64 {
-    std.u64.popcount(t.dirty_mask[0u64])
-        + std.u64.popcount(t.dirty_mask[1u64])
-        + std.u64.popcount(t.dirty_mask[2u64])
-        + std.u64.popcount(t.dirty_mask[3u64])
+    let total: u64 = 0u64
+    let w: u64 = 0u64
+    while w < WORLD_SAVE_MASK_WORDS {
+        total += std.u64.popcount(t.dirty_mask[w])
+        w += 1u64
+    }
+    total
 }
 
 /// Returns the low 64-bit dirty slot bitmask (slots `0..64`).
 ///
-/// For all 256 slots, prefer `masks` or `mask_word`.
+/// For all 1024 slots, prefer `masks` or `mask_word`.
 pub fn DirtySaveTracker.mask(t: DirtySaveTracker) -> u64 {
     t.dirty_mask[0u64]
 }
 
-/// Returns all four 64-bit dirty slot bitmask words covering slots `0..256`.
-pub fn DirtySaveTracker.masks(t: DirtySaveTracker) -> [u64; 4] {
+/// Returns all 16 64-bit dirty slot bitmask words covering slots `0..1024`.
+pub fn DirtySaveTracker.masks(t: DirtySaveTracker) -> [u64; 16] {
     t.dirty_mask
 }
 
-/// Returns dirty bitmask word `word` (`0..4`), or `0` when `word >= 4`.
+/// Returns dirty bitmask word `word` (`0..16`), or `0` when `word >= 16`.
 pub fn DirtySaveTracker.mask_word(t: DirtySaveTracker, word: u64) -> u64 {
     if word >= WORLD_SAVE_MASK_WORDS {
         return 0u64
@@ -707,7 +717,7 @@ pub fn DirtySaveTracker.mask_word(t: DirtySaveTracker, word: u64) -> u64 {
     t.dirty_mask[word]
 }
 
-/// Returns the lowest-numbered dirty slot index (`0..256`), or `.None` when clean.
+/// Returns the lowest-numbered dirty slot index (`0..1024`), or `.None` when clean.
 pub fn DirtySaveTracker.next_dirty(t: DirtySaveTracker) -> Option<u64> {
     let w: u64 = 0u64
     while w < WORLD_SAVE_MASK_WORDS {
@@ -725,33 +735,33 @@ pub fn DirtySaveTracker.last_save_tick(t: DirtySaveTracker) -> u64 {
     t.last_save_tick
 }
 
-/// Clears all 256 dirty bits without changing `last_save_tick`.
+/// Clears all 1024 dirty bits without changing `last_save_tick`.
 pub fn DirtySaveTracker.clear_all(mut t: DirtySaveTracker) {
-    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
+    t.dirty_mask = [0u64; 16]
 }
 
-/// Clears all 256 dirty bits and records `tick` as the latest save tick.
+/// Clears all 1024 dirty bits and records `tick` as the latest save tick.
 pub fn DirtySaveTracker.mark_saved(mut t: DirtySaveTracker, tick: u64) {
-    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
+    t.dirty_mask = [0u64; 16]
     t.last_save_tick = tick
 }
 
-/// Returns the low 64-bit dirty bitmask (slots `0..64`), clears all 256 dirty bits,
+/// Returns the low 64-bit dirty bitmask (slots `0..64`), clears all 1024 dirty bits,
 /// and sets `last_save_tick = tick`.
 ///
-/// For all 256 slots, use `take_dirty_masks`.
+/// For all 1024 slots, use `take_dirty_masks`.
 pub fn DirtySaveTracker.take_dirty_mask(mut t: DirtySaveTracker, tick: u64) -> u64 {
     let prev: u64 = t.dirty_mask[0u64]
-    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
+    t.dirty_mask = [0u64; 16]
     t.last_save_tick = tick
     prev
 }
 
-/// Returns all four 64-bit dirty bitmask words (slots `0..256`), clears all 256 dirty bits,
+/// Returns all 16 64-bit dirty bitmask words (slots `0..1024`), clears all 1024 dirty bits,
 /// and sets `last_save_tick = tick`.
-pub fn DirtySaveTracker.take_dirty_masks(mut t: DirtySaveTracker, tick: u64) -> [u64; 4] {
-    let prev: [u64; 4] = t.dirty_mask
-    t.dirty_mask = [0u64, 0u64, 0u64, 0u64]
+pub fn DirtySaveTracker.take_dirty_masks(mut t: DirtySaveTracker, tick: u64) -> [u64; 16] {
+    let prev: [u64; 16] = t.dirty_mask
+    t.dirty_mask = [0u64; 16]
     t.last_save_tick = tick
     prev
 }

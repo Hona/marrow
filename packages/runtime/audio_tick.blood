@@ -135,7 +135,7 @@ priv struct RtAudioTickSnap {
     pub q_before: u32
 }
 
-priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 256]) -> RtAudioTickSnap needs { RtC } {
+priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 1024]) -> RtAudioTickSnap needs { RtC } {
     let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
     defer rt_box_put<RuntimeCore>(ch, move core_bx)
     let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
@@ -144,7 +144,7 @@ priv fn rt_audio_tick_snapshot_locked(ch: u64, mut slots: [u32; 256]) -> RtAudio
         return RtAudioTickSnap { run: false, count: 0u64, frame_addr: 0u64, q_before: 0u32 }
     }
     let n: u64 = core_sl[0u64].loader.slots.len()
-    let cap: u64 = if n < 256u64 { n } else { 256u64 }
+    let cap: u64 = if n < MAX_MOD_SLOTS.to_u64() { n } else { MAX_MOD_SLOTS.to_u64() }
     let count: u64 = 0u64
     let i: u64 = 0u64
     while i < cap {
@@ -313,7 +313,7 @@ priv fn rt_audio_tick_step_with(dt_ms: u32) -> i32 needs {
     } else {
         dt_ms
     }
-    let slots: [u32; 256] = [0u32; 256]
+    let slots: [u32; 1024] = [0u32; 1024]
     RtC.mrt_state_lock()
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     if ch == 0u64 {

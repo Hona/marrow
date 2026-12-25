@@ -34,7 +34,7 @@ priv const SYNC_MMET_MAX_VER_BYTES: u64 = 64u64
 priv const SYNC_MAX_VFS_PATH_BYTES: u64 = 512u64
 priv const SYNC_MAX_PNG_DIM: u64 = 16384u64
 priv const SYNC_MAX_PNG_PIXELS: u64 = 16_777_216u64
-priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 256u64
+priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 1024u64
 
 priv const SYNC_USAGE: str = "usage: marrow sync [--instance <dir>] [--plan] [--allow-pc-access] [--strict-remote] [--registry <url|dir>] [--home <dir>] [--offline] [--json]\n       marrow sync --server-manifest <file> [--plan|--apply] --strict-remote [--registry <dir|url>] [--home <dir>] [--instance <dir>] [--local-clot <path>]... [--offline] [--json]\n       marrow sync --verify-data-clot <file> --blake3 <64-hex> [--store] [--home <dir>] [--json]"
 

@@ -45,7 +45,7 @@ pub fn rt_container_owner_for_slot(b: HostBridge, mod_slot: u32) -> u64 {
 
 @budget(max_heap_allocs: 0)
 priv fn rtc_mark_slot_seen(mut b: HostBridge, mod_slot: u32, owner_key: u64) {
-    if mod_slot < 256u32 && mod_slot < MAX_MOD_SLOTS {
+    if mod_slot < MAX_MOD_SLOTS {
         let word: u64 = (mod_slot >> 6u32).to_u64()
         let bit: u64 = 1u64 << (mod_slot & 63u32).to_u64()
         b.container_slots_seen[word] = b.container_slots_seen[word] | bit
@@ -59,7 +59,7 @@ priv fn rtc_mark_slot_seen(mut b: HostBridge, mod_slot: u32, owner_key: u64) {
 /// retaining any undrained hopper/dropper deltas for reload.
 @budget(max_heap_allocs: 0)
 pub fn rt_container_unload_slot(mut b: HostBridge, slot: u32) {
-    if slot >= 256u32 || slot >= MAX_MOD_SLOTS {
+    if slot >= MAX_MOD_SLOTS {
         return
     }
     let word: u64 = (slot >> 6u32).to_u64()
@@ -102,18 +102,12 @@ pub fn rt_container_unload_range(mut b: HostBridge, base_slot: u32, count: u32) 
 @budget(max_heap_allocs: 0)
 pub fn rt_container_unload_all(mut b: HostBridge, emit_host_unload: bool) {
     let had_any: bool = b.container_unscoped_seen
-        || b.container_slots_seen[0u64] != 0u64
-        || b.container_slots_seen[1u64] != 0u64
-        || b.container_slots_seen[2u64] != 0u64
-        || b.container_slots_seen[3u64] != 0u64
-        || b.pending_container_unloads[0u64] != 0u64
-        || b.pending_container_unloads[1u64] != 0u64
-        || b.pending_container_unloads[2u64] != 0u64
-        || b.pending_container_unloads[3u64] != 0u64
+        || rt_slot_mask_any(b.container_slots_seen)
+        || rt_slot_mask_any(b.pending_container_unloads)
         || b.pending_container_unload_all
-    b.container_slots_seen = [0u64; 4]
-    b.pending_container_unloads = [0u64; 4]
-    b.container_slot_owners = [0u64; 256]
+    b.container_slots_seen = [0u64; 16]
+    b.pending_container_unloads = [0u64; 16]
+    rt_fill_u64_vec(mut b.container_slot_owners, 0u64)
     b.container_unscoped_seen = false
     if !rt_bridge_uses_live_world(b) {
         let _rm: u32 = marrow.sim_container_unload_all_locked(mut b.sim)
@@ -126,12 +120,7 @@ pub fn rt_container_unload_all(mut b: HostBridge, emit_host_unload: bool) {
 /// Flushes staged published-container owner unloads through `b.host_sync_call_fn`.
 /// Returns the number of sync calls acknowledged by the host.
 pub fn rt_flush_pending_container_unloads(mut b: HostBridge) -> u64 needs { sys.SysC } {
-    if !b.pending_container_unload_all
-        && b.pending_container_unloads[0u64] == 0u64
-        && b.pending_container_unloads[1u64] == 0u64
-        && b.pending_container_unloads[2u64] == 0u64
-        && b.pending_container_unloads[3u64] == 0u64
-    {
+    if !b.pending_container_unload_all && !rt_slot_mask_any(b.pending_container_unloads) {
         return 0u64
     }
     if b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
@@ -150,13 +139,13 @@ pub fn rt_flush_pending_container_unloads(mut b: HostBridge) -> u64 needs { sys.
             return 0u64
         }
         b.pending_container_unload_all = false
-        b.pending_container_unloads = [0u64; 4]
+        b.pending_container_unloads = [0u64; 16]
         return 1u64
     }
     let sent: u64 = 0u64
     let req: [u8; 8] = [0u8; 8]
     let w: u64 = 0u64
-    while w < 4u64 {
+    while w < MOD_SLOT_MASK_WORDS {
         let mask: u64 = b.pending_container_unloads[w]
         if mask != 0u64 {
             let k: u64 = 0u64
@@ -196,7 +185,7 @@ priv fn rtc_slot_has_pending_unload(b: HostBridge, mod_slot: u32) -> bool {
     if b.pending_container_unload_all {
         return true
     }
-    if mod_slot < 256u32 && mod_slot < MAX_MOD_SLOTS {
+    if mod_slot < MAX_MOD_SLOTS {
         let word: u64 = (mod_slot >> 6u32).to_u64()
         let bit: u64 = 1u64 << (mod_slot & 63u32).to_u64()
         return (b.pending_container_unloads[word] & bit) != 0u64

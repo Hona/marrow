@@ -658,14 +658,14 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
         let b_bx23: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx23)
         let b_sl23: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx23)
-        let rc: i64 = clot_slots_copy_asset(b_sl23[0u64].clot_addrs, b_sl23[0u64].clot_lens, b_sl23[0u64].clot_gens, path_hash, mut out)
+        let rc: i64 = clot_slots_copy_asset(b_sl23[0u64].clot_addrs.view_of(), b_sl23[0u64].clot_lens.view_of(), b_sl23[0u64].clot_gens.view_of(), path_hash, mut out)
         if rc >= 0i64 { rc } else { -1i64 }
     }
     fn asset_to(path_hash: u64, dst_addr: u64, dst_cap: u64) -> i64 {
         let b_bx23b: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx23b)
         let b_sl23b: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx23b)
-        let rc: i64 = clot_slots_copy_asset_to(b_sl23b[0u64].clot_addrs, b_sl23b[0u64].clot_lens, b_sl23b[0u64].clot_gens, path_hash, dst_addr, dst_cap)
+        let rc: i64 = clot_slots_copy_asset_to(b_sl23b[0u64].clot_addrs.view_of(), b_sl23b[0u64].clot_lens.view_of(), b_sl23b[0u64].clot_gens.view_of(), path_hash, dst_addr, dst_cap)
         if rc >= 0i64 { rc } else { -1i64 }
     }
     fn cfg(key: str, fallback: str) -> str {

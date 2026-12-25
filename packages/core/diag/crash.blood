@@ -5,7 +5,7 @@ pub const CRASH_SCHEMA_VERSION: u32 = 1u32
 
 /// Snapshot of a single loaded mod recorded inside a `CrashReport`.
 pub struct CrashModEntry {
-    /// Runtime mod slot index (`0..255`).
+    /// Runtime mod slot index (`0..1023`).
     pub slot: u32
     /// Canonical mod identifier (for example `"siphon"`).
     pub id: str
@@ -34,7 +34,7 @@ pub struct CrashReport {
     pub gpu_vendor: str
     /// Monotonic client frame index at the time of failure.
     pub frame_idx: u64
-    /// Attributed culprit mod slot (`0..255`), or `-1` when no mod was active.
+    /// Attributed culprit mod slot (`0..1023`), or `-1` when no mod was active.
     pub blamed_slot: i32
     /// Identifier of the attributed culprit mod (empty when no mod was active).
     pub blamed_mod: str

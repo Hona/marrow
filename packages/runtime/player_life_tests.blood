@@ -70,7 +70,7 @@ priv layer RtplMockDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
             return 0i64
         }
         let tagged: bool = (a1 & abi_vtable.BMOD_DISPATCH_SLOT_TAG) != 0u64
-        let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64).to_u32()
+        let off: u32 = ((a1 >> abi_vtable.BMOD_DISPATCH_SLOT_SHIFT) & abi_vtable.BMOD_DISPATCH_SLOT_MASK).to_u32()
         let ext_id: u32 = (a1 & wire.EXT_HOOK_ID_MASK).to_u32()
         let st_chk: RtplState = std.hot.box_take<RtplState>(sh)
         let should_trap: bool = st_chk.trap_slot_off == off

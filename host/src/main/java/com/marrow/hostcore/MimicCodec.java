@@ -86,7 +86,7 @@ public final class MimicCodec {
         int b = bb.position();
         if (bb.remaining() != BLOCK_MIMIC_BYTES || bb.getInt(b) != MRHI_RES_BLOCK_MIMIC) return null;
         int slot = bb.getInt(b + 4);
-        if (slot < 0 || slot >= 256) return null;
+        if (slot < 0 || slot >= HostCoreRuntime.MAX_CLOT_SLOTS) return null;
         int stateId = bb.getInt(b + 24);
         if (stateId == -1) return null;
         return new SetMimicCmd(slot, bb.getInt(b + 8), bb.getInt(b + 12), bb.getInt(b + 16), bb.getInt(b + 20), stateId);
@@ -102,7 +102,7 @@ public final class MimicCodec {
         int modSlot = bb.getInt(b + 4);
         int flags = bb.getInt(b + 24);
         int count = bb.getInt(b + 28);
-        if (modSlot < 0 || modSlot >= 256 || (flags & ~FLAG_VALID_MASK) != 0 || count < 0 || count > MAX_SLOTS) {
+        if (modSlot < 0 || modSlot >= HostCoreRuntime.MAX_CLOT_SLOTS || (flags & ~FLAG_VALID_MASK) != 0 || count < 0 || count > MAX_SLOTS) {
             return null;
         }
         if (rem != BLOCK_MATERIALS_HDR_BYTES + count * BLOCK_MATERIAL_SLOT_BYTES) return null;
@@ -128,7 +128,7 @@ public final class MimicCodec {
 
     /**
      * Decodes a 16-byte {@link #MRHI_RES_BLOCK_MIMIC_CLEAR} packet.
-     * Returns {@code modSlot} ({@code 0..255}), {@link #ALL_SLOTS} ({@code -1}), or {@code Integer.MIN_VALUE} if invalid.
+     * Returns {@code modSlot} ({@code 0..1023}), {@link #ALL_SLOTS} ({@code -1}), or {@code Integer.MIN_VALUE} if invalid.
      */
     public static int decodeClearSlot(ByteBuffer src) {
         if (src == null) return Integer.MIN_VALUE;
@@ -138,7 +138,7 @@ public final class MimicCodec {
             return Integer.MIN_VALUE;
         }
         int slot = bb.getInt(b + 4);
-        if (slot == ALL_SLOTS || (slot >= 0 && slot < 256)) return slot;
+        if (slot == ALL_SLOTS || (slot >= 0 && slot < HostCoreRuntime.MAX_CLOT_SLOTS)) return slot;
         return Integer.MIN_VALUE;
     }
 

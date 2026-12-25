@@ -61,10 +61,10 @@ pub fn port_io_target_empty() -> PortIoTarget {
 pub struct PortIoRuntimeState {
     /// Off-heap address of the 4 KiB `PIO1` v1 mailbox (`0` when unset).
     pub mailbox_addr: u64
-    /// Cached per-slot targets (empty when no mod subscribes to `.PortIo`, else length `256`).
+    /// Cached per-slot targets (empty when no mod subscribes to `.PortIo`, else length `1024`).
     pub targets: Vec<PortIoTarget>
-    /// 256-bit mask of mod slots currently executing `on_port_io` on the server thread.
-    pub in_flight: [u64; 4]
+    /// 1024-bit mask of mod slots currently executing `on_port_io` on the server thread.
+    pub in_flight: [u64; 16]
     /// Current nested `on_port_io` depth (capped at `PORT_IO_MAX_DEPTH`).
     pub depth: u32
     /// Active `PortIoRequest` visible to `WorldWrite.port_io_request`.
@@ -84,7 +84,7 @@ pub fn PortIoRuntimeState.new() -> PortIoRuntimeState {
     PortIoRuntimeState {
         mailbox_addr: 0u64,
         targets: Vec.new<PortIoTarget>(),
-        in_flight: [0u64; 4],
+        in_flight: [0u64; 16],
         depth: 0u32,
         active_req: .None,
         reply_set: false,
@@ -97,7 +97,7 @@ pub fn PortIoRuntimeState.new() -> PortIoRuntimeState {
 priv fn rt_pio_reset_on_shutdown(mut st: PortIoRuntimeState) {
     st.mailbox_addr = 0u64
     st.targets.clear()
-    st.in_flight = [0u64; 4]
+    st.in_flight = [0u64; 16]
     st.depth = 0u32
     st.active_req = .None
     st.reply_set = false
@@ -106,14 +106,14 @@ priv fn rt_pio_reset_on_shutdown(mut st: PortIoRuntimeState) {
     st.transfer_gen = 0u64
 }
 
-priv fn rt_pio_is_in_flight(mask: [u64; 4], slot: u32) -> bool {
+priv fn rt_pio_is_in_flight(mask: [u64; 16], slot: u32) -> bool {
     if slot >= MAX_MOD_SLOTS { return true }
     let w: u64 = (slot >> 6u32).to_u64()
     let bit: u64 = 1u64 << (slot & 63u32).to_u64()
     (mask[w] & bit) != 0u64
 }
 
-priv fn rt_pio_set_in_flight(mut mask: [u64; 4], slot: u32, on: bool) {
+priv fn rt_pio_set_in_flight(mut mask: [u64; 16], slot: u32, on: bool) {
     if slot >= MAX_MOD_SLOTS { return }
     let w: u64 = (slot >> 6u32).to_u64()
     let bit: u64 = 1u64 << (slot & 63u32).to_u64()

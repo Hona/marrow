@@ -25,9 +25,9 @@ pub const WORLD_LOAD_NONE: i32 = -1i32
 
 /// Per-slot in-memory blob map persisted to `<world_dir>/data/marrow/<mod_id>.msav`.
 pub struct WorldSaveBlobs {
-    /// Registered validated lowercase ASCII `mod_id` per slot (`0..255`, empty if unused).
+    /// Registered validated lowercase ASCII `mod_id` per slot (`0..1023`, empty if unused).
     pub mod_ids: Vec<str>
-    /// Opaque `u64`-keyed byte blobs per slot (`0..255`).
+    /// Opaque `u64`-keyed byte blobs per slot (`0..1023`).
     pub buckets: Vec<Map<u64, Vec<u8>>>
     priv slot_write_seqs: Vec<u64>
     priv key_write_seqs: Vec<Map<u64, u64>>
@@ -1908,7 +1908,7 @@ pub struct SavedBlobEntry {
 
 /// One non-empty or mod-bound slot captured inside a `WorldSaveBlobsSnap`.
 pub struct SavedBlobSlot {
-    /// Mod slot index (`0..255`).
+    /// Mod slot index (`0..1023`).
     pub slot: u32
     /// Validated lowercase ASCII `mod_id` bound to `slot`.
     pub mod_id: str

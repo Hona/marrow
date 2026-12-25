@@ -154,8 +154,9 @@ pub fn RingStats.copy_chronological(r: RingStats, mut out: [u32; 128]) -> u32 {
     n.to_u32()
 }
 
-/// Per-frame, GPU, server-tick, and 256-slot per-mod timing profiler with active-slot
-/// crash attribution.
+/// Per-frame, GPU, server-tick, and 1024-slot per-mod timing profiler with active-slot
+/// crash attribution. Per-slot arrays are heap-backed to keep stack frames small (`BLD-042`);
+/// recording and query methods perform zero heap allocations after `FrameProfiler.new()`.
 @derive(Eq)
 pub struct FrameProfiler {
     /// Recent total client frame durations in microseconds (128-sample ring).
@@ -164,17 +165,17 @@ pub struct FrameProfiler {
     pub gpu_us: RingStats
     /// Recent server tick (MSPT) durations in microseconds (128-sample ring).
     pub server_tick_us: RingStats
-    /// Most recent recorded hook duration for each mod slot (`0..256`), in microseconds.
-    pub slot_last_us: [u32; 256]
-    /// Peak observed hook duration for each mod slot (`0..256`), in microseconds.
-    pub slot_max_us: [u32; 256]
-    /// Exponentially weighted moving average duration per mod slot (`0..256`), in microseconds.
-    pub slot_ewma_us: [u32; 256]
-    /// Saturating cumulative trap count recorded for each mod slot (`0..256`).
-    pub slot_traps: [u16; 256]
-    /// Bitset marking which mod slots (`0..256`) have received at least one duration sample.
-    priv slot_sampled: [u64; 4]
-    /// Currently executing mod slot (`0..255`), or `-1` (`NO_ACTIVE_SLOT`) when idle.
+    /// Most recent recorded hook duration for each mod slot (`0..1024`), in microseconds.
+    pub slot_last_us: Vec<u32>
+    /// Peak observed hook duration for each mod slot (`0..1024`), in microseconds.
+    pub slot_max_us: Vec<u32>
+    /// Exponentially weighted moving average duration per mod slot (`0..1024`), in microseconds.
+    pub slot_ewma_us: Vec<u32>
+    /// Saturating cumulative trap count recorded for each mod slot (`0..1024`).
+    pub slot_traps: Vec<u16>
+    /// Bitset marking which mod slots (`0..1024`) have received at least one duration sample.
+    priv slot_sampled: [u64; 16]
+    /// Currently executing mod slot (`0..1023`), or `-1` (`NO_ACTIVE_SLOT`) when idle.
     pub active_slot: i32
 }
 
@@ -184,11 +185,11 @@ pub fn FrameProfiler.new() -> FrameProfiler {
         frame_us: RingStats.new(),
         gpu_us: RingStats.new(),
         server_tick_us: RingStats.new(),
-        slot_last_us: [0u32; 256],
-        slot_max_us: [0u32; 256],
-        slot_ewma_us: [0u32; 256],
-        slot_traps: [0u16; 256],
-        slot_sampled: [0u64; 4],
+        slot_last_us: Vec.filled<u32>(MAX_SLOTS, 0u32),
+        slot_max_us: Vec.filled<u32>(MAX_SLOTS, 0u32),
+        slot_ewma_us: Vec.filled<u32>(MAX_SLOTS, 0u32),
+        slot_traps: Vec.filled<u16>(MAX_SLOTS, 0u16),
+        slot_sampled: [0u64; 16],
         active_slot: NO_ACTIVE_SLOT,
     }
 }
@@ -246,7 +247,7 @@ pub fn FrameProfiler.end_slot(mut p: FrameProfiler, prev_slot: i32) {
     p.active_slot = prev_slot
 }
 
-/// Writes the heaviest non-zero mod slots in `0..min(mod_count, 256)` into `out_slots`
+/// Writes the heaviest non-zero mod slots in `0..min(mod_count, 1024)` into `out_slots`
 /// and `out_us`, ordered by `slot_last_us` descending (ties broken by `slot_ewma_us`
 /// descending, then `slot` ascending). Returns the number of entries written (at most
 /// `min(out_slots.len(), out_us.len())`). Zero heap allocation.

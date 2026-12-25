@@ -1,4 +1,4 @@
-/* 256-slot hot-reload dynamic library table with isolated per-run shadow copies.
+/* 1024-slot hot-reload dynamic library table with isolated per-run shadow copies.
  * HARD RULE (BLD-001): never unload a Blood cdylib. Its runtime registers a thread-exit
  * destructor (FlsAlloc, pthread_key_create) and never unregisters it, so after FreeLibrary or
  * dlclose the next exit of a thread that ran the module jumps into unmapped code. The OS handle
@@ -47,7 +47,7 @@ typedef int msys_lock_t;
 #endif
 #endif
 
-#define MSYS_DYN_MAX_SLOTS 256u
+#define MSYS_DYN_MAX_SLOTS 1024u
 #define MSYS_DYN_PATH_CAP 1024u
 #define MSYS_DYN_RUN_TAG_CAP 64u
 #define MSYS_DYN_RUN_DIR_CAP (MSYS_DYN_PATH_CAP + MSYS_DYN_RUN_TAG_CAP)

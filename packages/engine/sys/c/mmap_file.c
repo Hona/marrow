@@ -1,4 +1,4 @@
-/* 256-slot thread-safe read-only 64-bit mmap table plus null-checked copy helpers. */
+/* 1024-slot thread-safe read-only 64-bit mmap table plus null-checked copy helpers. */
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -27,7 +27,7 @@
 #include <unistd.h>
 #endif
 
-#define MSYS_MMAP_MAX_SLOTS 256u
+#define MSYS_MMAP_MAX_SLOTS 1024u
 #define MSYS_MMAP_PATH_CAP 1024u
 #define MSYS_MMAP_MAX_BYTES ((uint64_t)INT64_MAX)
 
@@ -59,6 +59,8 @@ static uint32_t g_mmap_active_count = 0u;
 #endif
 
 static MsysMmapSlot g_maps[MSYS_MMAP_MAX_SLOTS];
+/* One past the highest currently active slot index (guarded by g_mmap_lock). */
+static uint32_t g_mmap_high_water = 0u;
 
 /* Lowest and highest address any mapping has had. The range only grows, so a
  * reader without the lock at worst takes the locked path for nothing. */
@@ -189,6 +191,11 @@ static void msys_mmap_detach_locked(uint32_t slot, MsysMmapSlot *out) {
     uint64_t next_gen = msys_mmap_next_gen(m->gen);
     memset(m, 0, sizeof(*m));
     m->gen = next_gen;
+    if (slot + 1u == g_mmap_high_water) {
+        while (g_mmap_high_water > 0u && g_maps[g_mmap_high_water - 1u].addr == NULL) {
+            g_mmap_high_water--;
+        }
+    }
 }
 
 void msys_mmap_close(uint32_t slot) {
@@ -267,6 +274,7 @@ int64_t msys_mmap_open_ex(uint32_t slot, const uint8_t *path, size_t path_len, u
     g_maps[slot].len = file_len;
     if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
     if (gen_out) *gen_out = g_maps[slot].gen;
+    if (slot + 1u > g_mmap_high_water) g_mmap_high_water = slot + 1u;
     msys_mmap_widen_locked(&g_maps[slot]);
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
@@ -300,6 +308,7 @@ int64_t msys_mmap_open_ex(uint32_t slot, const uint8_t *path, size_t path_len, u
     g_maps[slot].len = file_len;
     if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
     if (gen_out) *gen_out = g_maps[slot].gen;
+    if (slot + 1u > g_mmap_high_water) g_mmap_high_water = slot + 1u;
     msys_mmap_widen_locked(&g_maps[slot]);
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
@@ -415,7 +424,8 @@ void msys_mem_copy(uint64_t src_addr, uint8_t *dst, size_t dst_len) {
         /* Hold the shared table lock while copying from an active mapped range
          * so a concurrent msys_mmap_close cannot unmap pages mid-copy. */
         msys_mmap_rdlock();
-        for (uint32_t i = 0u; i < MSYS_MMAP_MAX_SLOTS; i++) {
+        uint32_t hw = g_mmap_high_water;
+        for (uint32_t i = 0u; i < hw; i++) {
             void *base = g_maps[i].addr;
             uint64_t mlen = g_maps[i].len;
             if (!base || mlen == 0u) continue;

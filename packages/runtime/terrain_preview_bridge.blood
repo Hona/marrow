@@ -9,7 +9,7 @@ namespace runtime
 // `TerrainPreviewReq.seed` is strictly server-side-only and is never copied into
 // `WorldQueryDone`, `world_query_take`, diagnostics, or client-visible buffers.
 
-/// Sentinel `BmodSlot.topo_rank` meaning "use default `slot * 256` ordering".
+/// Sentinel `BmodSlot.topo_rank` meaning "use default `slot * MAX_MOD_SLOTS` ordering".
 pub const TP_TOPO_RANK_DEFAULT: u32 = 0xFFFF_FFFFu32
 
 priv const TP_POLL_BATCH: u64 = 16u64
@@ -19,9 +19,9 @@ priv const TP_MAX_ORPHAN_CANCELS: u64 = 1024u64
 
 /// One registered `terrain_preview: true` provider slot in `TerrainPreviewState`.
 pub struct TpProvider {
-    /// Owning runtime mod slot (`0..255`).
+    /// Owning runtime mod slot (`0..1023`).
     pub mod_slot: u32
-    /// Canonical `SECT_TOPO_ORDER` sort key (`base_slot * 256 + topo_pos`, or `slot * 256`).
+    /// Canonical `SECT_TOPO_ORDER` sort key (`base_slot * 256 + topo_pos`, or `slot * MAX_MOD_SLOTS`).
     pub topo_rank: u32
     /// `true` when the slot is active, enabled, non-quarantined, and holds `gen_preview`.
     pub active: bool
@@ -120,7 +120,7 @@ pub fn rt_terrain_preview_state_new() -> TerrainPreviewState {
 }
 
 priv fn tp_default_rank(slot: u32) -> u32 {
-    slot * 256u32
+    slot * MAX_MOD_SLOTS
 }
 
 priv fn tp_provider_empty() -> TpProvider {
@@ -612,27 +612,27 @@ pub fn rt_tp_apply_loader_topo_order(mut ldr: BmodLoader, base_slot: u32, run_le
     if run_len == 0u32 || base_slot >= MAX_MOD_SLOTS || topo.is_empty() {
         return
     }
-    let seen: [bool; 256] = [false; 256]
+    let seen: [u64; 16] = [0u64; 16]
     let pos: u32 = 0u32
     let i: u64 = 0u64
     while i < topo.len() && pos < run_len {
         let off: u32 = topo[i].to_u32()
-        if off < run_len && off < 256u32 && !seen[off.to_u64()] {
-            seen[off.to_u64()] = true
+        if off < run_len && off < MAX_MOD_SLOTS && !rt_slot_bit_get(seen, off) {
+            seen = rt_slot_bit_set(seen, off)
             let su: u64 = (base_slot + off).to_u64()
             if su < ldr.slots.len() && su < MAX_MOD_SLOTS.to_u64() {
-                ldr.slots[su].topo_rank = base_slot * 256u32 + pos
+                ldr.slots[su].topo_rank = base_slot * MAX_MOD_SLOTS + pos
             }
             pos += 1u32
         }
         i += 1u64
     }
     let k: u32 = 0u32
-    while k < run_len && k < 256u32 {
-        if !seen[k.to_u64()] {
+    while k < run_len && k < MAX_MOD_SLOTS {
+        if !rt_slot_bit_get(seen, k) {
             let su: u64 = (base_slot + k).to_u64()
             if su < ldr.slots.len() && su < MAX_MOD_SLOTS.to_u64() {
-                ldr.slots[su].topo_rank = base_slot * 256u32 + pos
+                ldr.slots[su].topo_rank = base_slot * MAX_MOD_SLOTS + pos
             }
             pos += 1u32
         }
@@ -978,24 +978,28 @@ pub fn rt_tp_pump_in(
 
     // 1. Poll completed internal jobs for every provider slot with an active preview job.
     if jh != 0u64 {
-        let want_slot: [bool; 256] = [false; 256]
-        let any_active: bool = false
+        let want_slot: [u64; 16] = [0u64; 16]
+        let want_hw: u32 = 0u32
         let si: u64 = 0u64
         while si < st.preview.pending.len() {
             if st.preview.pending[si].active_job_id != 0u64 {
                 let ps: u32 = st.preview.pending[si].active_provider_slot
                 if ps < MAX_MOD_SLOTS {
-                    want_slot[ps.to_u64()] = true
-                    any_active = true
+                    want_slot = rt_slot_bit_set(want_slot, ps)
+                    if ps + 1u32 > want_hw { want_hw = ps + 1u32 }
                 }
             }
             si += 1u64
         }
-        if any_active {
+        if want_hw > 0u32 {
             let done_buf: [u8; 384] = [0u8; 384]
             let s: u32 = 0u32
-            while s < MAX_MOD_SLOTS {
-                if want_slot[s.to_u64()] {
+            while s < want_hw {
+                if (s & 63u32) == 0u32 && want_slot[(s >> 6u32).to_u64()] == 0u64 {
+                    s += 64u32
+                    continue
+                }
+                if rt_slot_bit_get(want_slot, s) {
                     let rounds: u32 = 0u32
                     while rounds < 64u32 {
                         let cnt: u32 = sys.SysC.msys_jp_poll_internal(jh, s, mut done_buf)

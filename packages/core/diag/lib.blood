@@ -2,7 +2,7 @@ namespace diag
 
 // Diagnostics primitives for Marrow (Tier 1, `caps: []`, dep `wire`):
 // - `profiler.blood`: zero-allocation `RingStats` (128 samples), `StatSummary`,
-//   and 256-slot `FrameProfiler` with `top_slots` and `/bench`-compatible JSON.
+//   and 1024-slot `FrameProfiler` with `top_slots` and `/bench`-compatible JSON.
 // - `scrub.blood`: `scrub_secrets` single-pass redactor for tokens and home paths.
 // - `crash.blood`: `CrashModEntry`, `CrashReport`, and RFC 8259 `encode_crash_json`
 //   with zero background telemetry.
@@ -12,7 +12,7 @@ namespace diag
 pub const RING_CAP: u64 = 128u64
 
 /// Fixed mod-slot capacity tracked by `FrameProfiler`.
-pub const MAX_SLOTS: u64 = 256u64
+pub const MAX_SLOTS: u64 = 1024u64
 
 /// Fixed event capacity of a `TraceRing` circular buffer.
 pub const TRACE_CAP: u64 = 512u64

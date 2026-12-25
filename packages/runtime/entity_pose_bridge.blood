@@ -29,8 +29,8 @@ pub const ENTITY_POSE_FLAG_VALID_MASK: u32 = ENTITY_POSE_FLAG_CLEAR
 pub struct EntityPoseBridgeState {
     /// Pending unflushed additive pose deltas for the current frame (capped at `POSE_MAX_ENTITIES`).
     pub table: marrow.SimEntityPoseTable
-    /// 256-bit mask of mod slots that contributed a non-zero pose offset in the current frame.
-    pub contrib_slots: [u64; 4]
+    /// 1024-bit mask of mod slots that contributed a non-zero pose offset in the current frame.
+    pub contrib_slots: [u64; 16]
     /// `true` when an `ENTITY_POSE_FLAG_CLEAR` packet must be pushed to `clientCmd`.
     pub pending_clear: bool
     /// `true` once at least one non-empty pose packet was pushed since the last frame end or clear.
@@ -42,19 +42,19 @@ pub struct EntityPoseBridgeState {
 pub fn rt_pose_state_new() -> EntityPoseBridgeState {
     EntityPoseBridgeState {
         table: marrow.sim_entity_pose_table_new(),
-        contrib_slots: [0u64; 4],
+        contrib_slots: [0u64; 16],
         pending_clear: false,
         sent_this_frame: false,
     }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pose_mask_any(m: [u64; 4]) -> bool {
-    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+priv fn pose_mask_any(m: [u64; 16]) -> bool {
+    rt_slot_mask_any(m)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pose_mask_has(m: [u64; 4], slot: u32) -> bool {
+priv fn pose_mask_has(m: [u64; 16], slot: u32) -> bool {
     if slot >= MAX_MOD_SLOTS {
         return false
     }
@@ -64,7 +64,7 @@ priv fn pose_mask_has(m: [u64; 4], slot: u32) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pose_mask_set(mut m: [u64; 4], slot: u32, on: bool) {
+priv fn pose_mask_set(mut m: [u64; 16], slot: u32, on: bool) {
     if slot >= MAX_MOD_SLOTS {
         return
     }
@@ -133,7 +133,7 @@ pub fn rt_mrhi_encode_entity_pose_entry(
 pub fn rt_pose_drop_all_local(mut pose: EntityPoseBridgeState, emit_host_clear: bool) {
     let need_host_clear: bool = pose.sent_this_frame || pose.pending_clear
     marrow.sim_entity_pose_table_clear(mut pose.table)
-    pose.contrib_slots = [0u64; 4]
+    pose.contrib_slots = [0u64; 16]
     pose.sent_this_frame = false
     if emit_host_clear && need_host_clear {
         pose.pending_clear = true
@@ -147,7 +147,7 @@ pub fn rt_pose_drop_all_local(mut pose: EntityPoseBridgeState, emit_host_clear: 
 @budget(max_heap_allocs: 0)
 pub fn rt_pose_end_frame(mut pose: EntityPoseBridgeState) {
     marrow.sim_entity_pose_table_clear(mut pose.table)
-    pose.contrib_slots = [0u64; 4]
+    pose.contrib_slots = [0u64; 16]
     pose.sent_this_frame = false
 }
 

@@ -17,8 +17,8 @@ pub const PROTOCOL_VERSION: u32 = 1u32
 /// Maximum number of log entries retained in the in-memory ring buffer.
 pub const MAX_LOGS: u64 = 512u64
 
-/// Maximum number of tracked mod slots (`0..255`).
-pub const MAX_SLOTS: u64 = 256u64
+/// Maximum number of tracked mod slots (`0..1023`).
+pub const MAX_SLOTS: u64 = 1024u64
 
 /// Maximum number of concurrent asynchronous `POST /wait` clients.
 pub const MAX_WAITS: u64 = 8u64
@@ -220,16 +220,16 @@ pub struct AgentEvent {
 /// Per-slot sliding-window trap tracker implementing the 3-in-60 quarantine rule.
 @derive(Eq)
 pub struct TrapTracker {
-    /// Ring of the last three trap frame indices recorded for each slot.
-    pub frames: [[u64; 3]; 256]
-    /// Next ring write position (`0..3`) for each slot.
-    pub head: [u8; 256]
+    /// Ring of the last three trap frame indices recorded for each slot (heap-backed, length `MAX_SLOTS`).
+    pub frames: Vec<[u64; 3]>
+    /// Next ring write position (`0..3`) for each slot (heap-backed, length `MAX_SLOTS`).
+    pub head: Vec<u8>
     /// Number of traps stored in the active window (`0..3`) since boot or quarantine clear.
-    pub seen: [u8; 256]
-    /// Lifetime trap count recorded for each slot.
-    pub counts: [u32; 256]
-    /// `true` while the corresponding slot is quarantined.
-    pub quarantined: [bool; 256]
+    pub seen: Vec<u8>
+    /// Lifetime trap count recorded for each slot (heap-backed, length `MAX_SLOTS`).
+    pub counts: Vec<u32>
+    /// `true` while the corresponding slot is quarantined (heap-backed, length `MAX_SLOTS`).
+    pub quarantined: Vec<bool>
     /// Total lifetime trap count across all slots.
     pub total_traps: u32
     /// Current number of quarantined slots.
@@ -238,7 +238,7 @@ pub struct TrapTracker {
 
 /// Queued mod hot-reload instruction emitted by `POST /act` (`type: "mod_reload"`).
 pub struct PendingReload {
-    /// Target mod slot index (`0..255`).
+    /// Target mod slot index (`0..1023`).
     pub slot: u32
     /// Optional path to the rebuilt dynamic library resolved under `<game_dir>/.marrow/dev/`
     /// (`""` reloads the existing path).
@@ -441,9 +441,9 @@ pub struct AgentServer {
     /// Per-slot 3-in-60 trap tracking and quarantine table.
     pub traps: TrapTracker
     /// Per-slot enabled flag (`false` when toggled off or quarantined).
-    pub mod_enabled: [bool; 256]
+    pub mod_enabled: Vec<bool>
     /// Most recent per-slot execution time in microseconds.
-    pub mod_last_us: [u32; 256]
+    pub mod_last_us: Vec<u32>
     /// Optional registered mod identifiers indexed by slot.
     pub mod_ids: Vec<str>
     /// Queued hot-reload commands drained by `runtime`.
@@ -1471,11 +1471,11 @@ priv fn clock_mode_code(mode: ClockMode) -> u32 {
 /// Creates an empty, zeroed `TrapTracker` with no recorded traps or quarantines.
 pub fn TrapTracker.new() -> TrapTracker {
     TrapTracker {
-        frames: [[0u64; 3]; 256],
-        head: [0u8; 256],
-        seen: [0u8; 256],
-        counts: [0u32; 256],
-        quarantined: [false; 256],
+        frames: Vec.filled<[u64; 3]>(MAX_SLOTS, [0u64; 3]),
+        head: Vec.filled<u8>(MAX_SLOTS, 0u8),
+        seen: Vec.filled<u8>(MAX_SLOTS, 0u8),
+        counts: Vec.filled<u32>(MAX_SLOTS, 0u32),
+        quarantined: Vec.filled<bool>(MAX_SLOTS, false),
         total_traps: 0u32,
         quarantined_count: 0u32,
     }
@@ -1501,8 +1501,8 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         logs: Vec.with_capacity<LogEntry>(MAX_LOGS),
         next_log_seq: 1u64,
         traps: TrapTracker.new(),
-        mod_enabled: [true; 256],
-        mod_last_us: [0u32; 256],
+        mod_enabled: Vec.filled<bool>(MAX_SLOTS, true),
+        mod_last_us: Vec.filled<u32>(MAX_SLOTS, 0u32),
         mod_ids: Vec.new<str>(),
         pending_reloads: Vec.new<PendingReload>(),
         pending_keys: Vec.new<(u32, u8)>(),

@@ -51,8 +51,11 @@ pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64
 /// This value is never a callable address; consumers must not jump to it.
 pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64
 
+/// Maximum number of runtime mod and `.clot` slots (`1024`, indices `0..1023`).
+pub const BMOD_MAX_MOD_SLOTS: u32 = 1024u32
+
 /// High bit (`1 << 63`) set in `BMOD_OP_DISPATCH` or `BMOD_OP_SERIALIZE` argument `a1`
-/// to target a single child slot offset (`0..255`) inside a per-slot fused module.
+/// to target a single child slot offset (`0..1023`) inside a per-slot fused module.
 pub const BMOD_DISPATCH_SLOT_TAG: u64 = 1u64 << 63u64
 
 /// Tag bit (`1 << 62`) set alongside `BMOD_DISPATCH_SLOT_TAG` when bits `0..5` carry a
@@ -62,8 +65,15 @@ pub const BMOD_DISPATCH_SLOT_TAG: u64 = 1u64 << 63u64
 /// ABI v4 `.clot` modules remain bit-identical and compatible.
 pub const BMOD_DISPATCH_INDEX_TAG: u64 = 1u64 << 62u64
 
-/// Bit shift (`48`) placing the 8-bit child slot offset (`0..255`) inside a tagged `a1` word.
+/// Bit shift (`48`) placing the 14-bit child slot offset (bits `48..61`) inside a tagged `a1` word.
 pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64
+
+/// 14-bit mask (`0x3FFF`, bits `48..61` after shifting) for the child slot offset inside a tagged `a1` word.
+///
+/// Strictly disjoint from `BMOD_DISPATCH_LOW_MASK` (bits `0..47`), `BMOD_DISPATCH_INDEX_TAG` (bit `62`),
+/// and `BMOD_DISPATCH_SLOT_TAG` (bit `63`). Values in `0..255` stay bit-identical to earlier ABI v4 `.bmod`s,
+/// and out-of-range offsets in `1024..16383` do not wrap onto slot `0`.
+pub const BMOD_DISPATCH_SLOT_MASK: u64 = 0x3FFFu64
 
 /// Low 48-bit hook mask (`0..47`) carried inline inside a tagged `BMOD_OP_DISPATCH` `a1` word.
 pub const BMOD_DISPATCH_LOW_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
@@ -75,14 +85,14 @@ pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_
 pub const VALID_HOOKS_MASK: u64 = (1u64 << wire.HOOK_ACTIVE_COUNT) - 1u64
 
 /// Packs a tagged `BMOD_OP_DISPATCH` `a1` argument restricting execution to `slot_offset`
-/// (`0..255`) for `hook_bit` masked to `VALID_HOOKS_MASK`.
+/// (`0..1023`, masked to 14-bit `BMOD_DISPATCH_SLOT_MASK`) for `hook_bit` masked to `VALID_HOOKS_MASK`.
 ///
 /// Bits `0..47` stay inline as a bitmask; a single hook bit in `48..62` sets
 /// `BMOD_DISPATCH_INDEX_TAG` and stores its 6-bit index in bits `0..5` so it never collides
-/// with the 8-bit child slot offset in bits `48..55`.
+/// with the 14-bit child slot offset in bits `48..61`.
 pub fn encode_per_slot_dispatch_arg(slot_offset: u32, hook_bit: u64) -> u64 {
     let base: u64 = BMOD_DISPATCH_SLOT_TAG
-        | ((slot_offset.to_u64() & 0xFFu64) << BMOD_DISPATCH_SLOT_SHIFT)
+        | ((slot_offset.to_u64() & BMOD_DISPATCH_SLOT_MASK) << BMOD_DISPATCH_SLOT_SHIFT)
     let masked: u64 = hook_bit & VALID_HOOKS_MASK
     if (masked & (~BMOD_DISPATCH_LOW_MASK)) == 0u64 {
         return base | masked
@@ -115,11 +125,12 @@ pub fn decode_per_slot_dispatch_hook(hook_arg: u64) -> u64 {
 }
 
 /// Packs a tagged `BMOD_OP_EXT_HOOK` `a1` argument restricting execution to `slot_offset`
-/// (`0..255`) for the 1-based 32-bit `ext_hook_id` without colliding with `BMOD_DISPATCH_SLOT_SHIFT` (`48`).
+/// (`0..1023`, masked to 14-bit `BMOD_DISPATCH_SLOT_MASK`) for the 1-based 32-bit `ext_hook_id`
+/// without colliding with `BMOD_DISPATCH_SLOT_SHIFT` (`48`).
 @budget(max_heap_allocs: 0)
 pub fn encode_per_slot_ext_hook_arg(slot_offset: u32, ext_hook_id: u32) -> u64 {
     BMOD_DISPATCH_SLOT_TAG
-        | ((slot_offset.to_u64() & 0xFFu64) << BMOD_DISPATCH_SLOT_SHIFT)
+        | ((slot_offset.to_u64() & BMOD_DISPATCH_SLOT_MASK) << BMOD_DISPATCH_SLOT_SHIFT)
         | ext_hook_id.to_u64()
 }
 
@@ -477,7 +488,7 @@ pub struct MarrowServiceVtable {
     pub abi_version: u32
     /// Must be at least `VTABLE_BYTES` (`200`) and 8-byte aligned.
     pub struct_size: u32
-    /// Zero-based dynamic mod slot assigned by the runtime (`0..255` in `dynload.c`).
+    /// Zero-based dynamic mod slot assigned by the runtime (`0..1023` in `dynload.c`).
     pub mod_slot: u32
     /// Bitmask of service capabilities (`SVC_BIT_*`) granted to this mod instance.
     pub granted_caps: u64

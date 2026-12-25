@@ -67,8 +67,8 @@ import java.util.zip.ZipFile;
  * contention.
  */
 public final class HostCoreRuntime {
-    /** Maximum number of mounted {@code .clot} image slots ({@code 0..255}). */
-    public static final int MAX_CLOT_SLOTS = 256;
+    /** Maximum number of mounted {@code .clot} image slots ({@code 0..1023}). */
+    public static final int MAX_CLOT_SLOTS = 1024;
 
     /** Maximum byte size for streamed Minecraft font PNG textures (2 MiB, supporting HD 512x512 packs). */
     public static final int MAX_FONT_PNG_BYTES = 2_097_152;
@@ -1259,7 +1259,7 @@ public final class HostCoreRuntime {
     /**
      * Additive {@code marrow_query} opcode returning the 96-byte LE verified {@code .clot} slot
      * span descriptor {@code (gen, vfs_addr, vfs_len, vfs_elems, arena_addr, arena_len, mcnt_addr,
-     * mcnt_len, digest[32])} for one {@code clot_slot} ({@code 0..255}).
+     * mcnt_len, digest[32])} for one {@code clot_slot} ({@code 0..1023}).
      */
     public static final long QUERY_CLOT_SLOT_SPANS = 32L;
     /** Exact byte length of one {@link #QUERY_CLOT_SLOT_SPANS} payload. */
@@ -3249,15 +3249,15 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Parses a host-only {@code clot_path}, {@code clot_path.<1..255>}, or
-     * {@code clot_path_<1..255>} config key to its slot index, matching
+     * Parses a host-only {@code clot_path}, {@code clot_path.<1..1023>}, or
+     * {@code clot_path_<1..1023>} config key to its slot index, matching
      * {@code packages/runtime/lib.blood}, or returns {@code -1} for any other key.
      */
     static int parseClotPathConfigSlot(String key) {
         if ("clot_path".equals(key)) {
             return 0;
         }
-        if (key == null || key.length() <= 10 || key.length() > 13
+        if (key == null || key.length() <= 10 || key.length() > 14
             || (!key.startsWith("clot_path.") && !key.startsWith("clot_path_"))) {
             return -1;
         }
@@ -4197,7 +4197,7 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Parses a {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property (up to 256 slots),
+     * Parses a {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property (up to 1024 slots),
      * falling back to {@code gameDir/pack.clot} or {@code gameDir/.marrow/pack.clot} when blank,
      * and mounts each file into the native backend if bound.
      *
@@ -4209,7 +4209,7 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Mounts up to {@link #MAX_CLOT_SLOTS} (256) {@code .clot} files in slot order {@code 0..255}.
+     * Mounts up to {@link #MAX_CLOT_SLOTS} (1024) {@code .clot} files in slot order {@code 0..1023}.
      * Fails closed with {@link IllegalStateException} and records {@code CLOT_SLOT_LIMIT} naming
      * every skipped file when more than {@link #MAX_CLOT_SLOTS} existing files are supplied.
      */
@@ -4695,7 +4695,7 @@ public final class HostCoreRuntime {
      */
     public synchronized Path unmountVirtualPackSlot(int slot) {
         if (slot < 0 || slot >= MAX_CLOT_SLOTS) {
-            throw new IllegalArgumentException("Clot slot out of range 0..255: " + slot);
+            throw new IllegalArgumentException("Clot slot out of range 0.." + (MAX_CLOT_SLOTS - 1) + ": " + slot);
         }
         Path prev = mountedClots[slot];
         virtualPack.unmountSlot(slot);
@@ -4714,7 +4714,7 @@ public final class HostCoreRuntime {
      */
     public synchronized ClotSlotProbe mountSingleVirtualPackSlot(int slot, Path clotPath) {
         if (slot < 0 || slot >= MAX_CLOT_SLOTS) {
-            throw new IllegalArgumentException("Clot slot out of range 0..255: " + slot);
+            throw new IllegalArgumentException("Clot slot out of range 0.." + (MAX_CLOT_SLOTS - 1) + ": " + slot);
         }
         virtualPack.unmountSlot(slot);
         Path abs = clotPath != null ? clotPath.toAbsolutePath().normalize() : null;

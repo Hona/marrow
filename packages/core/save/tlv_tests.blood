@@ -708,29 +708,32 @@ test "WorldIdMap17 stays inside the 4096 block and 32000 item IDs of Minecraft 1
     assert dec17.remap.max_id(.Item) == 31999u32
 }
 
-test "DirtySaveTracker drains all four mask words at once" {
+test "DirtySaveTracker drains all 16 mask words at once" {
     let t: DirtySaveTracker = DirtySaveTracker.at_tick(10u64)
-    let slots: [u64; 6] = [0u64, 63u64, 64u64, 127u64, 128u64, 255u64]
+    let slots: [u64; 8] = [0u64, 63u64, 64u64, 127u64, 128u64, 255u64, 300u64, 1023u64]
     let i: u64 = 0u64
-    while i < 6u64 {
+    while i < 8u64 {
         assert t.mark_dirty(slots[i])
         i += 1u64
     }
-    assert !t.mark_dirty(256u64)
-    assert t.dirty_count() == 6u64
-    let ms: [u64; 4] = t.masks()
+    assert !t.mark_dirty(1024u64)
+    assert t.dirty_count() == 8u64
+    let ms: [u64; 16] = t.masks()
     assert ms[0u64] == ((1u64 << 0u64) | (1u64 << 63u64))
     assert ms[1u64] == ((1u64 << 0u64) | (1u64 << 63u64))
     assert ms[2u64] == (1u64 << 0u64)
     assert ms[3u64] == (1u64 << 63u64)
+    assert ms[4u64] == (1u64 << 44u64)
+    assert ms[15u64] == (1u64 << 63u64)
     assert t.mask() == ms[0u64]
 
-    // take_dirty_masks drains all 4 words and updates last_save_tick.
-    let taken: [u64; 4] = t.take_dirty_masks(200u64)
-    assert taken[0u64] == ms[0u64]
-    assert taken[1u64] == ms[1u64]
-    assert taken[2u64] == ms[2u64]
-    assert taken[3u64] == ms[3u64]
+    // take_dirty_masks drains all 16 words and updates last_save_tick.
+    let taken: [u64; 16] = t.take_dirty_masks(200u64)
+    let wi: u64 = 0u64
+    while wi < 16u64 {
+        assert taken[wi] == ms[wi]
+        wi += 1u64
+    }
     assert !t.any_dirty()
     assert t.last_save_tick() == 200u64
 }

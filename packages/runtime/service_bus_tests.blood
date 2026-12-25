@@ -10,8 +10,8 @@ priv layer MockServiceBusDyn: LoaderDyn needs { sys.SysC } {
             if a0 == 6u64 && a1 == 0u64 {
                 return (wire.BMOD_SERVICE_LIST_TAG | 1u64).to_i64()
             }
-            if a0 == 7u64 && (a1 & 0xFFu64) == 0u64 && (a1 >> 16u64) == 0u64 {
-                let half: u64 = (a1 >> 8u64) & 0xFFu64
+            if a0 == 7u64 && (a1 & 0xFFFFu64) == 0u64 && (a1 >> 24u64) == 0u64 {
+                let half: u64 = (a1 >> 16u64) & 0xFFu64
                 let word: u64 = if half == 0u64 { h & 0xFFFF_FFFFu64 } else { (h >> 32u64) & 0xFFFF_FFFFu64 }
                 return (wire.BMOD_SERVICE_LIST_TAG | word).to_i64()
             }

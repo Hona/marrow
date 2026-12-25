@@ -5,7 +5,7 @@
  * msys_dyn_call_job in dynload.c.
  *
  * Scheduling:
- *   - Deficit round-robin (DRR) across the 256 mod slots, weighted by elapsed
+ *   - Deficit round-robin (DRR) across the 1024 mod slots, weighted by elapsed
  *     worker microseconds (quantum 10 ms, bounded deficit [-30 ms, +20 ms]).
  *   - Within each mod slot, a lazy binary min-heap orders queued jobs by
  *     (priority ASC [0 highest .. 255 lowest], id ASC [FIFO tie-break]).
@@ -85,7 +85,8 @@ extern int64_t msys_dyn_call_job(
 /* Defined in ipc_win_posix.c (same package: packages/engine/sys). */
 extern uint64_t msys_monotonic_ns(void);
 
-#define MSYS_JP_MAX_SLOTS 256u
+#define MSYS_JP_MAX_SLOTS 1024u
+_Static_assert((MSYS_JP_MAX_SLOTS & (MSYS_JP_MAX_SLOTS - 1u)) == 0u, "MSYS_JP_MAX_SLOTS must be a power of two");
 #define MSYS_JP_MIN_THREADS 1u
 #define MSYS_JP_MAX_THREADS 32u
 #define MSYS_JP_AUTO_MAX_THREADS 8u
@@ -301,6 +302,7 @@ typedef struct MsysJpPool {
     uint32_t live_workers;
     uint32_t total_queued;
     uint32_t rr_cursor;
+    uint32_t slot_high_water; /* one past highest bound mod_slot (protected by lock) */
     uint64_t next_id;
     uint64_t global_bytes;
     int has_dim;
@@ -913,9 +915,12 @@ static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
      * positive deficit whenever at least one slot is eligible. */
     for (uint32_t pass = 0u; pass < 5u; pass++) {
         int any_eligible = 0;
-        uint32_t start = p->rr_cursor;
-        for (uint32_t off = 0u; off < MSYS_JP_MAX_SLOTS; off++) {
-            uint32_t idx = (start + off) & (MSYS_JP_MAX_SLOTS - 1u);
+        uint32_t hw = p->slot_high_water;
+        if (hw == 0u) return NULL;
+        uint32_t start = p->rr_cursor < hw ? p->rr_cursor : 0u;
+        for (uint32_t off = 0u; off < hw; off++) {
+            uint32_t idx = start + off;
+            if (idx >= hw) idx -= hw;
             MsysJpSlot *s = &p->slots[idx];
             if (!msys_jp_slot_eligible(s)) continue;
             any_eligible = 1;
@@ -930,7 +935,7 @@ static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
                 if (s->deficit < MSYS_JP_DRR_MIN_DEFICIT_US) {
                     s->deficit = MSYS_JP_DRR_MIN_DEFICIT_US;
                 }
-                p->rr_cursor = (idx + 1u) & (MSYS_JP_MAX_SLOTS - 1u);
+                p->rr_cursor = (idx + 1u < hw) ? (idx + 1u) : 0u;
                 msys_jp_list_push_front(&s->run_head, j);
                 s->running_count++;
                 if (j->internal) s->int_running_count++;
@@ -1298,6 +1303,7 @@ void msys_jp_bind_slot(uint64_t h, uint32_t mod_slot, uint32_t dyn_slot, uint32_
     s->dyn_slot = dyn_slot;
     s->dyn_gen = dyn_gen;
     s->slot_off = slot_off;
+    if (mod_slot + 1u > p->slot_high_water) p->slot_high_water = mod_slot + 1u;
     msys_jp_unlock(&p->lock);
     msys_jp_unpin(p);
 }

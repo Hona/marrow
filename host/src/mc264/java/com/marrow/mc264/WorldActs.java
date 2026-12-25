@@ -70,9 +70,9 @@ final class WorldActs {
 
     /** {@code CmdHeader.flags} bit requesting cancellation of active acts for an owner (or all when owner is 0). */
     static final int FLAG_CANCEL = 0x8000;
-    /** {@code CmdHeader.flags} mask holding {@code 0} (unscoped / all) or {@code mod_slot + 1} ({@code 1..256}). */
-    static final int FLAG_OWNER_MASK = 0x01FF;
-    private static final int MAX_OWNER = 256;
+    /** {@code CmdHeader.flags} mask holding {@code 0} (unscoped / all) or {@code mod_slot + 1} ({@code 1..1024}). */
+    static final int FLAG_OWNER_MASK = 0x07FF;
+    private static final int MAX_OWNER = HostCoreRuntime.MAX_CLOT_SLOTS;
     private static final int STRIKE_FLAGS_MASK = 0x3F;
     private static final int DIG_FLAGS_MASK = 0x0F;
     private static final int NOISE_LURE = 1;

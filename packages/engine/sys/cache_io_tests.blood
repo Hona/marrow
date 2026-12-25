@@ -70,7 +70,7 @@ test "msys_cache validates ids, refuses symlinks/junctions, and confines dir_lis
             wi += 1u64
         }
         assert SysC.msys_cache_submit(h, 1u32, 2u32, "", "alpha", wk1, 1u64, 0u64, 0u64, "x") == 0u64
-        assert SysC.msys_cache_submit(h, 256u32, 2u32, gdir, "alpha", wk1, 1u64, 0u64, 0u64, "x") == 0u64
+        assert SysC.msys_cache_submit(h, 1024u32, 2u32, gdir, "alpha", wk1, 1u64, 0u64, 0u64, "x") == 0u64
 
         // Valid write creates .marrow/mod-cache/alpha/<wk1>/meta.txt and shard sAF.mch (splitmix64(0) & 0xFF == 0xAF).
         let pid: u64 = SysC.msys_cache_submit(h, 1u32, 2u32, gdir, "alpha", wk1, 5u64, 0u64, 0u64, "hello-cache")

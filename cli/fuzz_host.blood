@@ -2958,8 +2958,8 @@ pub fn FuzzHost.open(
     if clot_paths.len() == 0u64 {
         return .Err("at least one --clot path is required")
     }
-    if clot_paths.len() > 256u64 {
-        return .Err("too many --clot paths (max 256)")
+    if clot_paths.len() > abi_vtable.BMOD_MAX_MOD_SLOTS.to_u64() {
+        return .Err("too many --clot paths (max ${abi_vtable.BMOD_MAX_MOD_SLOTS})")
     }
     let game_dir: str = pjoin(work_dir, "game")
     let world_root: str = pjoin(work_dir, "worlds")

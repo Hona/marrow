@@ -366,7 +366,7 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_CDYLIB_BUDGET, 0u64, 0u64, 0u64) == 16i64
         assert rt_query(QUERY_PACK_SWAP_STATUS_JSON, 0u64, 0u64, 0u64) > 0i64
         assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == 0i64
-        assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 1024u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_XRAY_JSON, 0u64, 0u64, 0u64) > 0i64
         assert rt_query(QUERY_XRAY_SNAP, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_TIMELINE_JSON, 0u64, 0u64, 0u64) > 0i64
@@ -375,7 +375,7 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_CLIENT_NOTICE, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_PORT_BUS_JSON, 0u64, 0u64, 0u64) == 2i64
         assert rt_query(QUERY_CLOT_SLOT_SPANS, 0u64, 0u64, 0u64) == 0i64
-        assert rt_query(QUERY_CLOT_SLOT_SPANS, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_CLOT_SLOT_SPANS, 1024u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(34u64, 0u64, 0u64, 0u64) == -1i64
 
@@ -1297,7 +1297,7 @@ test "query_clot_slot_spans_reports_verified_mmap_sections_and_clears_on_unmap" 
 
             // Unmounted slot returns 0; out-of-range returns -1.
             assert rt_query(QUERY_CLOT_SLOT_SPANS, 2u64, 0u64, 0u64) == 0i64
-            assert rt_query(QUERY_CLOT_SLOT_SPANS, 256u64, 0u64, 0u64) == -1i64
+            assert rt_query(QUERY_CLOT_SLOT_SPANS, 1024u64, 0u64, 0u64) == -1i64
 
             // Pre-init rt_mmap_clot exposes exact verified (gen, vfs, arena, mcnt, digest) spans.
             assert test_mmap(2u64, clot_path) == clot_bytes.len().to_i64()

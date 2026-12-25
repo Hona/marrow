@@ -1815,7 +1815,7 @@ pub const BMOD_OP_SERVICE_CALL: u64 = 12u64
 pub const BMOD_SLOT_FEAT_HAS_SERVICES: u64 = 64u64
 
 /// Upper-32-bit magic tag (`"BMS1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 6, slot_off)` (count)
-/// and `bmod_entry(BMOD_OP_ABI_VER, 7, (idx << 16) | (half << 8) | slot_off)` (32-bit hash half).
+/// and `bmod_entry(BMOD_OP_ABI_VER, 7, (idx << 24) | (half << 16) | slot_off)` (32-bit hash half).
 pub const BMOD_SERVICE_LIST_TAG: u64 = 0x424D_5331_0000_0000u64
 
 /// Maximum manifest `provides` service hashes advertised per slot via `BMOD_SERVICE_LIST_TAG`.

@@ -103,17 +103,19 @@ pub struct HudPhaseState {
     pub slot_saved_count: u32
     /// Saved `stream_dropped` before the currently executing mod slot (for trap rollback).
     pub slot_saved_dropped: u32
-    /// Per-mod-slot `HUD_SUPPRESS_*` bitmasks (indexed by `mod_slot` in `0..256`).
-    pub slot_suppress: [u32; 256]
+    /// Per-mod-slot `HUD_SUPPRESS_*` bitmasks (heap-backed, indexed by `mod_slot` in `0..1024`).
+    pub slot_suppress: Vec<u32>
     /// Per-mod-slot `HUD_INSET_BOSSBAR_TOP` offsets (`0..=2048`).
-    pub slot_inset_bossbar: [i32; 256]
+    pub slot_inset_bossbar: Vec<i32>
     /// Per-mod-slot `HUD_INSET_EFFECTS_TOP` offsets (`0..=2048`).
-    pub slot_inset_effects: [i32; 256]
+    pub slot_inset_effects: Vec<i32>
     /// Per-mod-slot `HUD_INSET_SUBTITLES_BOTTOM` offsets (`0..=2048`).
-    pub slot_inset_subtitles: [i32; 256]
-    /// Combined OR of `slot_suppress` across all 256 slots.
+    pub slot_inset_subtitles: Vec<i32>
+    /// One past the highest mod slot with a non-zero suppress mask or inset (bounds recompute/clear scans).
+    pub ctrl_high_water: u32
+    /// Combined OR of `slot_suppress` across all 1024 slots.
     pub eff_suppress: u32
-    /// Combined max of `slot_inset_*` across all 256 slots.
+    /// Combined max of `slot_inset_*` across all 1024 slots.
     pub eff_insets: [i32; 3]
     /// Monotonic `MHC1` sequence counter published to the host.
     pub ctrl_seq: u32
@@ -140,10 +142,11 @@ pub fn hud_phase_state_new() -> HudPhaseState {
         slot_saved_bytes: 0u64,
         slot_saved_count: 0u32,
         slot_saved_dropped: 0u32,
-        slot_suppress: [0u32; 256],
-        slot_inset_bossbar: [0i32; 256],
-        slot_inset_effects: [0i32; 256],
-        slot_inset_subtitles: [0i32; 256],
+        slot_suppress: Vec.filled<u32>(MAX_MOD_SLOTS.to_u64(), 0u32),
+        slot_inset_bossbar: Vec.filled<i32>(MAX_MOD_SLOTS.to_u64(), 0i32),
+        slot_inset_effects: Vec.filled<i32>(MAX_MOD_SLOTS.to_u64(), 0i32),
+        slot_inset_subtitles: Vec.filled<i32>(MAX_MOD_SLOTS.to_u64(), 0i32),
+        ctrl_high_water: 0u32,
         eff_suppress: 0u32,
         eff_insets: [0i32; 3],
         ctrl_seq: 0u32,
@@ -159,17 +162,24 @@ priv fn hp_recompute_controls(mut st: HudPhaseState) {
     let m0: i32 = 0i32
     let m1: i32 = 0i32
     let m2: i32 = 0i32
+    let lim: u64 = if st.ctrl_high_water < MAX_MOD_SLOTS { st.ctrl_high_water.to_u64() } else { MAX_MOD_SLOTS.to_u64() }
+    let next_hw: u32 = 0u32
     let i: u64 = 0u64
-    while i < 256u64 {
-        sup = sup | st.slot_suppress[i]
+    while i < lim {
+        let sv: u32 = st.slot_suppress[i]
+        sup = sup | sv
         let v0: i32 = st.slot_inset_bossbar[i]
         if v0 > m0 { m0 = v0 }
         let v1: i32 = st.slot_inset_effects[i]
         if v1 > m1 { m1 = v1 }
         let v2: i32 = st.slot_inset_subtitles[i]
         if v2 > m2 { m2 = v2 }
+        if sv != 0u32 || v0 != 0i32 || v1 != 0i32 || v2 != 0i32 {
+            next_hw = (i + 1u64).to_u32()
+        }
         i += 1u64
     }
+    st.ctrl_high_water = next_hw
     if sup != st.eff_suppress
         || m0 != st.eff_insets[0u64]
         || m1 != st.eff_insets[1u64]
@@ -261,17 +271,23 @@ pub fn rt_hud_phase_clear_slot(mut b: HostBridge, slot: u32) {
     }
 }
 
-/// Clears all 256 mod slots' HUD suppress masks, vertical insets, and queued local messages
+/// Clears all 1024 mod slots' HUD suppress masks, vertical insets, and queued local messages
 /// (called on disconnect `MHD1_OP_CLEAR`, full reload, and shutdown).
 pub fn rt_hud_phase_clear_all_controls(mut b: HostBridge) {
     let had: bool = b.hud_phase.eff_suppress != 0u32
         || b.hud_phase.eff_insets[0u64] != 0i32
         || b.hud_phase.eff_insets[1u64] != 0i32
         || b.hud_phase.eff_insets[2u64] != 0i32
-    b.hud_phase.slot_suppress = [0u32; 256]
-    b.hud_phase.slot_inset_bossbar = [0i32; 256]
-    b.hud_phase.slot_inset_effects = [0i32; 256]
-    b.hud_phase.slot_inset_subtitles = [0i32; 256]
+    let lim: u64 = b.hud_phase.slot_suppress.len()
+    let i: u64 = 0u64
+    while i < lim {
+        b.hud_phase.slot_suppress[i] = 0u32
+        b.hud_phase.slot_inset_bossbar[i] = 0i32
+        b.hud_phase.slot_inset_effects[i] = 0i32
+        b.hud_phase.slot_inset_subtitles[i] = 0i32
+        i += 1u64
+    }
+    b.hud_phase.ctrl_high_water = 0u32
     b.hud_phase.eff_suppress = 0u32
     b.hud_phase.eff_insets = [0i32; 3]
     if had {
@@ -312,6 +328,9 @@ pub fn rt_hud_set_suppress(mut b: HostBridge, mod_slot: u32, mask: u32) -> bool 
     let idx: u64 = mod_slot.to_u64()
     if b.hud_phase.slot_suppress[idx] != mask {
         b.hud_phase.slot_suppress[idx] = mask
+        if mask != 0u32 && mod_slot + 1u32 > b.hud_phase.ctrl_high_water {
+            b.hud_phase.ctrl_high_water = mod_slot + 1u32
+        }
         hp_recompute_controls(mut b.hud_phase)
         rt_hud_ctrl_flush(mut b)
     }
@@ -346,6 +365,9 @@ pub fn rt_hud_set_inset(mut b: HostBridge, mod_slot: u32, target: u8, offset_px:
         } else { false }
     }
     if changed {
+        if clamped != 0i32 && mod_slot + 1u32 > b.hud_phase.ctrl_high_water {
+            b.hud_phase.ctrl_high_water = mod_slot + 1u32
+        }
         hp_recompute_controls(mut b.hud_phase)
         rt_hud_ctrl_flush(mut b)
     }

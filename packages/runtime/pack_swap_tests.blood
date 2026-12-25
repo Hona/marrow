@@ -240,7 +240,7 @@ priv struct PstDynState {
 priv fn PstDynState.new() -> PstDynState {
     PstDynState {
         specs: Vec.new<PstModSpec>(),
-        slot_spec: Vec.filled<i32>(256u64, -1i32),
+        slot_spec: Vec.filled<i32>(MAX_MOD_SLOTS.to_u64(), -1i32),
         inits: Vec.new<str>(),
         retires: Vec.new<str>(),
         shutdown_hooks: 0u32,
@@ -348,7 +348,7 @@ priv layer PstMockDyn(h: u64): LoaderDyn needs { sys.SysC } {
         let bx: std.Box<PstDynState> = rt_box_take<PstDynState>(h)
         defer rt_box_put<PstDynState>(h, move bx)
         let sl: [PstDynState] = std.Box.view_of_mut<PstDynState>(mut bx)
-        if dyn_slot < 256u32 {
+        if dyn_slot < MAX_MOD_SLOTS {
             let si_i32: i32 = sl[0u64].slot_spec[dyn_slot.to_u64()]
             if si_i32 >= 0i32 {
                 let tag: str = sl[0u64].specs[si_i32.to_u64()].tag.clone()
@@ -1178,7 +1178,7 @@ test "pack_swap_append_def_table_and_queries_q22_q23_q24" {
         assert q23_s0.contains("\"revs\":[]")
 
         // Q24 bounds and empty slot.
-        assert rt_query(QUERY_CLOT_SLOT_MCNT, 256u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_CLOT_SLOT_MCNT, 1024u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_CLOT_SLOT_MCNT, 0u64, 0u64, 0u64) == 0i64
 
         // Mount base via ctl router (data_only, no .bmod needed).

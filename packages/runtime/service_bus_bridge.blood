@@ -21,7 +21,7 @@ priv const SB_MAX_PROVIDERS: u64 = 4096u64
 /// One mod slot that declared `has_services: true` (exports `wire.BMOD_OP_SERVICE_CALL`).
 @derive(Copy, Eq)
 pub struct ServiceSlotEntry {
-    /// Logical Marrow mod slot (`0..255`).
+    /// Logical Marrow mod slot (`0..1023`).
     pub mod_slot: u32
     /// Backing `dynload.c` module slot.
     pub dyn_slot: u32
@@ -38,7 +38,7 @@ pub struct ServiceSlotEntry {
 pub struct ServiceProviderEntry {
     /// `xxh64(provides_token, 0)`.
     pub service_hash: u64
-    /// Owning logical mod slot (`0..255`).
+    /// Owning logical mod slot (`0..1023`).
     pub mod_slot: u32
     /// Deterministic topological rank of the owning slot.
     pub topo_rank: u32
@@ -49,7 +49,7 @@ pub struct ServiceProviderEntry {
 pub struct ServiceSubEntry {
     /// `xxh64(topic_name, 0)`.
     pub topic_hash: u64
-    /// Subscribed logical mod slot (`0..255`).
+    /// Subscribed logical mod slot (`0..1023`).
     pub mod_slot: u32
 }
 
@@ -101,7 +101,7 @@ priv fn sb_ensure_box(mut b: HostBridge) -> std.Box<ServiceBusState> {
 }
 
 priv fn sb_norm_rank(mod_slot: u32, topo_rank: u32) -> u32 {
-    if topo_rank == TP_TOPO_RANK_DEFAULT { mod_slot * 256u32 } else { topo_rank }
+    if topo_rank == TP_TOPO_RANK_DEFAULT { mod_slot * MAX_MOD_SLOTS } else { topo_rank }
 }
 
 priv fn sb_remove_slot_in(mut sb: ServiceBusState, mod_slot: u32) {
@@ -157,7 +157,7 @@ pub fn rt_sb_close_slot(mut b: HostBridge, mod_slot: u32) {
 /// Queries the manifest `provides` service hashes advertised by `(dyn_slot, slot_off)` via `BMS1`.
 priv fn query_slot_service_hashes(dyn_slot: u32, slot_off: u32) -> Vec<u64> needs { LoaderDyn } {
     let out: Vec<u64> = Vec.new<u64>()
-    if slot_off > 255u32 {
+    if slot_off >= MAX_MOD_SLOTS {
         return out
     }
     let trap_buf: [u8; 256] = [0u8; 256]
@@ -178,8 +178,8 @@ priv fn query_slot_service_hashes(dyn_slot: u32, slot_off: u32) -> Vec<u64> need
     }
     let i: u32 = 0u32
     while i < cnt {
-        let arg_lo: u64 = (i.to_u64() << 16u64) | (slot_off.to_u64() & 0xFFu64)
-        let arg_hi: u64 = (i.to_u64() << 16u64) | (1u64 << 8u64) | (slot_off.to_u64() & 0xFFu64)
+        let arg_lo: u64 = (i.to_u64() << 24u64) | (slot_off.to_u64() & 0xFFFFu64)
+        let arg_hi: u64 = (i.to_u64() << 24u64) | (1u64 << 16u64) | (slot_off.to_u64() & 0xFFFFu64)
         trap_buf[0u64] = 0u8
         let rlo: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 7u64, arg_lo, mut trap_buf)
         if trap_buf[0u64] != 0u8 || rlo <= 0i64 {

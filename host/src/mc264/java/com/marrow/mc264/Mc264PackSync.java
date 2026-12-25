@@ -74,8 +74,8 @@ public final class Mc264PackSync {
     public static final String LOCK_FILE_NAME = "marrow.lock.json";
     public static final int MAX_LOCK_FILE_BYTES = 4 * 1024 * 1024;
     public static final int MAX_CONCURRENT_TASKS = 512;
-    public static final int MAX_CLOT_SLOTS = 256;
-    public static final int MAX_MOD_SLOTS = 256;
+    public static final int MAX_CLOT_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
+    public static final int MAX_MOD_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;
     public static final int MAX_MCNT_INSPECT_BYTES = 64 * 1024 * 1024;
 
     // `SECT_MOD_TABLE` side tags (packages/core/pack/lib.blood).
@@ -1708,7 +1708,7 @@ public final class Mc264PackSync {
                 continue;
             }
             if (slots.size() >= MAX_CLOT_SLOTS) {
-                throw new IllegalArgumentException("Remote pack exceeds 256 .clot slots.");
+                throw new IllegalArgumentException("Remote pack exceeds " + MAX_CLOT_SLOTS + " .clot slots.");
             }
             ClotSummary summary = inspectClot(path);
             if (summary.hasClassPatches()) {
@@ -1758,7 +1758,7 @@ public final class Mc264PackSync {
                 }
             }
             if (serverModIds.size() > MAX_MOD_SLOTS) {
-                throw new IllegalArgumentException("Remote pack exceeds 256 server_mod_ids.");
+                throw new IllegalArgumentException("Remote pack exceeds " + MAX_MOD_SLOTS + " server_mod_ids.");
             }
             int slot = slots.size();
             long svcMask = mod.effectiveAllowedSvcMask(sensitiveConsented);

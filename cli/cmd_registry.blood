@@ -2404,7 +2404,7 @@ priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     0u8
 }
 
-priv const PLAY_MAX_CLOT_SLOTS: u64 = 256u64
+priv const PLAY_MAX_CLOT_SLOTS: u64 = 1024u64
 priv const PLAY_SUPPORTED_MC: str = "26.4.1"
 priv const PLAY_USAGE: str = "usage: marrow play <pack[@ver]> [--instance <dir>] [--prism [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--dll <path>] [--metal-dylib <path>] [--cli <path>]] [--plan] [--allow-pc-access] [--registry <url|dir>] [--home <dir>] [--offline] [--json]"
 

@@ -1546,8 +1546,9 @@ test "emit_fused_bmod_shim_checked emits per-slot dispatch and state filtering w
     assert fused.contains("pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64")
     assert fused.contains("pub const BMOD_DISPATCH_SLOT_TAG: u64 = 0x8000_0000_0000_0000u64")
     assert fused.contains("pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64")
+    assert fused.contains("pub const BMOD_DISPATCH_SLOT_MASK: u64 = 0x3FFFu64")
     assert fused.contains("let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
-    assert fused.contains("let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64")
+    assert fused.contains("let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK")
     assert fused.contains("pub const BMOD_DISPATCH_INDEX_TAG: u64 = 0x4000_0000_0000_0000u64")
     assert fused.contains("let hook_bit: u64 = raw_hook & 0x003fffffffffffffu64")
         || fused.contains("let hook_bit: u64 = raw_hook & 0x003FFFFFFFFFFFFFu64")
@@ -1558,6 +1559,7 @@ test "emit_fused_bmod_shim_checked emits per-slot dispatch and state filtering w
     // Per-slot state save filter decodes cap_arg so quarantined children are skipped.
     assert fused.contains("priv fn bmod_state_save(dst: u64, cap_arg: u64) -> i64 needs { BmodC }")
     assert fused.contains("let filter_slot: bool = (cap_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
+    assert fused.contains("let target_slot: u64 = (cap_arg >> BMOD_DISPATCH_SLOT_SHIFT) & BMOD_DISPATCH_SLOT_MASK")
 
     // Standalone single-mod shim retains BMOD_FN_DISPATCH_VIA_ENTRY (1).
     let single: str = emit_bmod_entry_shim("solo", HOOK_CLIENT_TICK, CAP_HUD, [])
