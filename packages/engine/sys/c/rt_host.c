@@ -512,3 +512,107 @@ MSYS_RT_HIDDEN void msys_mem_free(uint64_t addr) {
     free((void *)(uintptr_t)addr);
 #endif
 }
+
+/* -------------------------------------------------------------------------
+ * Synchronous bounded host-query upcall (registered via host-only
+ * marrow.ctl.host_query_fn; never exported as a marrow_* C ABI symbol).
+ * ------------------------------------------------------------------------- */
+
+typedef int64_t (*msys_host_query_fn)(
+    uint32_t op,
+    uint64_t in_ptr,
+    uint32_t in_len,
+    uint64_t out_ptr,
+    uint32_t out_cap
+);
+
+#if !defined(__STDC_NO_ATOMICS__)
+static _Atomic uint64_t g_msys_host_query_fn = 0u;
+static uint64_t msys_hq_load(void) {
+    return atomic_load_explicit(&g_msys_host_query_fn, memory_order_acquire);
+}
+static void msys_hq_store(uint64_t v) {
+    atomic_store_explicit(&g_msys_host_query_fn, v, memory_order_release);
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static uint64_t g_msys_host_query_fn = 0u;
+static uint64_t msys_hq_load(void) {
+    return __atomic_load_n(&g_msys_host_query_fn, __ATOMIC_ACQUIRE);
+}
+static void msys_hq_store(uint64_t v) {
+    __atomic_store_n(&g_msys_host_query_fn, v, __ATOMIC_RELEASE);
+}
+#elif defined(_WIN64)
+static volatile LONG64 g_msys_host_query_fn = 0;
+static uint64_t msys_hq_load(void) {
+    return (uint64_t)ReadAcquire64((LONG64 const volatile *)&g_msys_host_query_fn);
+}
+static void msys_hq_store(uint64_t v) {
+    WriteRelease64((LONG64 volatile *)&g_msys_host_query_fn, (LONG64)v);
+}
+#else
+#error "C11 atomics or platform acquire/release intrinsics required"
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int32_t g_msys_in_host_query = 0;
+#else
+static _Thread_local int32_t g_msys_in_host_query = 0;
+#endif
+
+#define MSYS_HQ_MAX_BYTES (16u * 1024u * 1024u)
+
+MSYS_RT_HIDDEN void msys_host_query_set_fn(uint64_t fn_addr) {
+    msys_hq_store(fn_addr);
+}
+
+MSYS_RT_HIDDEN uint64_t msys_host_query_get_fn(void) {
+    return msys_hq_load();
+}
+
+MSYS_RT_HIDDEN int64_t msys_host_query_call(
+    uint32_t op,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_len
+) {
+    if (g_msys_in_host_query != 0) return -1;
+    if ((!in_ptr && in_len > 0u) || (!out_ptr && out_len > 0u)) return -1;
+    if (in_len > (size_t)MSYS_HQ_MAX_BYTES || out_len > (size_t)MSYS_HQ_MAX_BYTES) return -1;
+    uint64_t raw = msys_hq_load();
+    if (raw == 0u || (uint64_t)(uintptr_t)raw != raw) return -1;
+    msys_host_query_fn fn = NULL;
+    uintptr_t addr = (uintptr_t)raw;
+    memcpy(&fn, &addr, sizeof(fn));
+    if (!fn) return -1;
+    uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
+    uint64_t out_addr = out_len > 0u ? (uint64_t)(uintptr_t)out_ptr : 0u;
+    g_msys_in_host_query = 1;
+    int64_t rc = fn(op, in_addr, (uint32_t)in_len, out_addr, (uint32_t)out_len);
+    g_msys_in_host_query = 0;
+    return rc;
+}
+
+MSYS_RT_HIDDEN int64_t msys_host_query_call_raw(
+    uint32_t op,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint64_t out_addr,
+    uint32_t out_cap
+) {
+    if (g_msys_in_host_query != 0) return -1;
+    if ((!in_ptr && in_len > 0u) || (out_addr == 0u && out_cap > 0u)) return -1;
+    if (in_len > (size_t)MSYS_HQ_MAX_BYTES || out_cap > MSYS_HQ_MAX_BYTES) return -1;
+    uint64_t raw = msys_hq_load();
+    if (raw == 0u || (uint64_t)(uintptr_t)raw != raw) return -1;
+    msys_host_query_fn fn = NULL;
+    uintptr_t addr = (uintptr_t)raw;
+    memcpy(&fn, &addr, sizeof(fn));
+    if (!fn) return -1;
+    uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
+    g_msys_in_host_query = 1;
+    int64_t rc = fn(op, in_addr, (uint32_t)in_len, out_addr, out_cap);
+    g_msys_in_host_query = 0;
+    return rc;
+}

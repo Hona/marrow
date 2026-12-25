@@ -634,6 +634,21 @@ pub shareable extern service SysC {
     /// Calls `blood_cdylib_last_trap()` on `h` (`0` if absent or no trap,
     /// `-1` if `h` is invalid).
     fn msys_rt_last_trap(h: u64) -> i32 = "msys_rt_last_trap"
+
+    /// Installs (or clears when `0`) the synchronous host-query FFM upcall stub address.
+    /// Registered solely through host-only `marrow.ctl.host_query_fn`.
+    fn msys_host_query_set_fn(fn_addr: u64) = "msys_host_query_set_fn"
+
+    /// Returns the currently installed synchronous host-query upcall stub address (`0` when unbound).
+    fn msys_host_query_get_fn() -> u64 = "msys_host_query_get_fn"
+
+    /// Invokes the installed synchronous host-query upcall with bounded byte slices.
+    /// Returns `-1` when unbound, re-entered on the same thread, or exceeding `16 MiB`.
+    fn msys_host_query_call(op: u32, in_bytes: [u8], mut out_bytes: [u8]) -> i64 = "msys_host_query_call"
+
+    /// Invokes the installed synchronous host-query upcall writing directly to `out_addr[0..out_cap)`.
+    /// Returns `-1` when unbound, re-entered on the same thread, null with non-zero cap, or exceeding `16 MiB`.
+    fn msys_host_query_call_raw(op: u32, in_bytes: [u8], out_addr: u64, out_cap: u32) -> i64 = "msys_host_query_call_raw"
 }
 
 test "pid returns positive process id" {

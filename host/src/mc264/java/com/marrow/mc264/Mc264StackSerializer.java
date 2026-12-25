@@ -483,7 +483,8 @@ public final class Mc264StackSerializer implements ComponentInternBridge.StackSe
             }
             throw new IllegalArgumentException("Expected empty CompoundTag for '" + keyId + "'");
         }
-        if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId)) {
+        if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId)
+            || ComponentInternBridge.KEY_ITEM_NAME.equals(keyId)) {
             if (value instanceof StringTag st && st.value().indexOf('\0') < 0) {
                 String text = st.value();
                 if (hasLoneSurrogate(text)) {
@@ -571,7 +572,8 @@ public final class Mc264StackSerializer implements ComponentInternBridge.StackSe
             CompoundTag ct = readNamedCompoundBounded(payload, 0, payload.length, accounter);
             return (ct != null && ct.isEmpty()) ? ct : null;
         }
-        if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId)) {
+        if (ComponentInternBridge.KEY_CUSTOM_NAME.equals(keyId)
+            || ComponentInternBridge.KEY_ITEM_NAME.equals(keyId)) {
             if (payload.length > 0 && payload[0] == CUSTOM_NAME_NBT_PREFIX) {
                 return readAnyTagBounded(payload, 1, payload.length - 1, accounter);
             }
@@ -624,7 +626,7 @@ public final class Mc264StackSerializer implements ComponentInternBridge.StackSe
         return readAnyTagBounded(payload, 0, payload.length, accounter);
     }
 
-    private static byte[] encodeCanonicalNamedCompound(CompoundTag tag, int maxBytes) {
+    static byte[] encodeCanonicalNamedCompound(CompoundTag tag, int maxBytes) {
         int limit = Math.min(maxBytes, ComponentInternBridge.MAX_PAYLOAD_BYTES);
         if (limit < EMPTY_UNNAMED_COMPOUND_NBT.length) {
             throw new IllegalArgumentException("Encoded MCP1 patch exceeds MAX_PATCH_BYTES");

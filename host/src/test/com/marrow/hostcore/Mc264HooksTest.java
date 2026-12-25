@@ -6085,6 +6085,10 @@ public final class Mc264HooksTest {
                             && methodInvokes(srvPatched, "wrapStreams", "()V")
                                 .contains(Mc264Hooks.ADAPTER + ".onBootstrapStreamsWrapped"),
                             "dedicated server patches 26.4.1 Bootstrap.wrapStreams with onBootstrapStreamsWrapped");
+                    } else if (Mc264Hooks.CLS_LIVING_ENTITY.equals(internal)) {
+                        check(methodInvokes(patched, "completeUsingItem", "()V")
+                                .contains(Mc264Hooks.ITEM_COMPONENTS + ".onFinishUsingItem"),
+                            "patched 26.4.1 LivingEntity.completeUsingItem calls Mc264ItemComponents.onFinishUsingItem");
                     } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
                         check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
                                 .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),

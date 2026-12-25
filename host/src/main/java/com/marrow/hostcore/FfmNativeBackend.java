@@ -865,6 +865,82 @@ final class FfmNativeBackend implements NativeBackend {
         return invokeTwoUtf8("setConfig", h.setCfg, flags, key, val);
     }
 
+    private volatile HostQueryCodec.Handler hostQueryHandler;
+    private volatile long hostQueryStubAddr;
+    private final Object hostQueryStubLock = new Object();
+
+    @Override
+    @SuppressWarnings("restricted")
+    public long installHostQueryHandler(HostQueryCodec.Handler handler) {
+        this.hostQueryHandler = handler;
+        if (handler == null) {
+            return 0L;
+        }
+        long existing = this.hostQueryStubAddr;
+        if (existing != 0L) {
+            return existing;
+        }
+        synchronized (hostQueryStubLock) {
+            if (this.hostQueryStubAddr != 0L) {
+                return this.hostQueryStubAddr;
+            }
+            try {
+                MethodHandle mh = java.lang.invoke.MethodHandles.lookup().bind(
+                    this,
+                    "invokeHostQueryUpcall",
+                    java.lang.invoke.MethodType.methodType(
+                        long.class, int.class, long.class, int.class, long.class, int.class)
+                );
+                FunctionDescriptor desc = FunctionDescriptor.of(
+                    JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+                // Bound in Arena.global() so the stub remains valid for the lifetime of the
+                // never-unloaded Blood cdylib (BLD-001).
+                MemorySegment stub = Linker.nativeLinker().upcallStub(mh, desc, Arena.global());
+                this.hostQueryStubAddr = stub.address();
+                return this.hostQueryStubAddr;
+            } catch (Throwable t) {
+                handleError("installHostQueryHandler", t);
+                return 0L;
+            }
+        }
+    }
+
+    @SuppressWarnings({"unused", "restricted"})
+    private long invokeHostQueryUpcall(int op, long inPtr, int inLen, long outPtr, int outCap) {
+        try {
+            HostQueryCodec.Handler handler = this.hostQueryHandler;
+            if (handler == null) {
+                return HostQueryCodec.ERR_NOT_FOUND;
+            }
+            if (inLen < 0 || inLen > HostQueryCodec.MAX_BUFFER_BYTES
+                || outCap < 0 || outCap > HostQueryCodec.MAX_BUFFER_BYTES
+                || (inLen > 0 && inPtr == 0L)
+                || (outCap > 0 && outPtr == 0L)) {
+                return HostQueryCodec.ERR_NOT_FOUND;
+            }
+            byte[] in = inLen == 0 ? EMPTY_BYTES : new byte[inLen];
+            if (inLen > 0) {
+                MemorySegment inSeg = MemorySegment.ofAddress(inPtr).reinterpret(inLen);
+                MemorySegment.copy(inSeg, JAVA_BYTE, 0L, in, 0, inLen);
+            }
+            byte[] out = outCap == 0 ? EMPTY_BYTES : new byte[outCap];
+            long rc = handler.handle(op, in, out);
+            if (rc > 0L) {
+                if (rc > outCap) {
+                    return HostQueryCodec.ERR_NOT_FOUND;
+                }
+                int n = (int) rc;
+                MemorySegment outSeg = MemorySegment.ofAddress(outPtr).reinterpret(n);
+                MemorySegment.copy(out, 0, outSeg, JAVA_BYTE, 0L, n);
+            }
+            return rc;
+        } catch (Throwable t) {
+            // Never let an exception unwind across a JDK FFM upcall (would terminate the JVM).
+            handleError("hostQueryUpcall(op=" + op + ")", t);
+            return HostQueryCodec.ERR_NOT_FOUND;
+        }
+    }
+
     @Override
     public int setConfigBytes(long flags, String key, byte[] val) {
         Handles h = this.handles;

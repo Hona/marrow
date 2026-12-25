@@ -124,6 +124,26 @@ public final class ComponentInternBridge {
     public static final String KEY_POTION_CONTENTS = "minecraft:potion_contents";
     /** Canonical key for attribute modifiers ({@code minecraft:attribute_modifiers}). */
     public static final String KEY_ATTRIBUTE_MODIFIERS = "minecraft:attribute_modifiers";
+    /** Canonical key for bundle contents ({@code minecraft:bundle_contents}). */
+    public static final String KEY_BUNDLE_CONTENTS = "minecraft:bundle_contents";
+    /** Canonical key for seeded container loot ({@code minecraft:container_loot}). */
+    public static final String KEY_CONTAINER_LOOT = "minecraft:container_loot";
+    /** Canonical key for tooltip display ({@code minecraft:tooltip_display}). */
+    public static final String KEY_TOOLTIP_DISPLAY = "minecraft:tooltip_display";
+    /** Canonical key for food properties ({@code minecraft:food}). */
+    public static final String KEY_FOOD = "minecraft:food";
+    /** Canonical key for consumable properties ({@code minecraft:consumable}). */
+    public static final String KEY_CONSUMABLE = "minecraft:consumable";
+    /** Canonical key for use remainder ({@code minecraft:use_remainder}). */
+    public static final String KEY_USE_REMAINDER = "minecraft:use_remainder";
+    /** Canonical key for equippable properties ({@code minecraft:equippable}). */
+    public static final String KEY_EQUIPPABLE = "minecraft:equippable";
+    /** Canonical key for block transformer ({@code minecraft:block_transformer}). */
+    public static final String KEY_BLOCK_TRANSFORMER = "minecraft:block_transformer";
+    /** Canonical key for Marrow's custom item durability/fill bar ({@code marrow:bar}, 5 bytes: {@code width: u8, rgb: u32 LE}). */
+    public static final String KEY_BAR = "marrow:bar";
+    /** Exact byte length of a {@link #KEY_BAR} payload ({@code 5}). */
+    public static final int BAR_PAYLOAD_BYTES = 5;
 
     private static final int ENCH_KIND_NUMERIC = 0;
     private static final int ENCH_KIND_NAMED = 1;

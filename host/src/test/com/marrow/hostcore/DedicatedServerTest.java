@@ -347,6 +347,24 @@ public final class DedicatedServerTest {
                             }
                         }
                     }
+                    Class.forName("com.marrow.mc264.Mc264ItemComponents", true, serverLoader);
+                    try (java.io.InputStream icIn = serverLoader.getResourceAsStream("com/marrow/mc264/Mc264ItemComponents.class")) {
+                        if (icIn == null) {
+                            throw new AssertionError("Missing Mc264ItemComponents.class");
+                        }
+                        byte[] icBytes = icIn.readAllBytes();
+                        for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(icBytes).methods()) {
+                            if (mm.code().isEmpty()) continue;
+                            for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                    String sig = inv.owner().asInternalName() + "." + inv.name().stringValue();
+                                    if ("net/minecraft/world/item/component/SeededContainerLoot.seed".equals(sig)) {
+                                        throw new AssertionError("Mc264ItemComponents must never call " + sig);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     onChAct.invokeWithArguments(new Object[] { null, null });
                     onChInact.invokeWithArguments(new Object[] { null, null });
                     onPlace.invokeWithArguments(new Object[] { null, null });

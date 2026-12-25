@@ -122,6 +122,8 @@ public final class ItemDef88 {
     public static final int ITEM_CONSUME_USE_CLIENT = 1 << 4;
     /** {@code MarrowBlockItem.useOn} dispatches {@code HOOK_ITEM_ACTION} before placement on all blocks, not only Marrow blocks. */
     public static final int ITEM_USE_ON_HOOK = 1 << 5;
+    /** Item cannot be placed inside vanilla container items (shulker boxes, bundles). */
+    public static final int ITEM_NO_CONTAINER_NEST = 1 << 6;
 
     private static final int MAX_ITEMS = 1_000_000;
 
@@ -154,6 +156,8 @@ public final class ItemDef88 {
     public final int modelId;
     public final int tabId;
     public final int reserved84;
+    /** Optional trailing {@code MITX} v1 extended item properties (never {@code null}). */
+    public final ItemExtras extras;
 
     /** Constructs an immutable {@code ItemDef88} covering all 88 serialized bytes. */
     public ItemDef88(
@@ -211,6 +215,38 @@ public final class ItemDef88 {
         this.modelId = modelId;
         this.tabId = tabId;
         this.reserved84 = reserved84;
+        this.extras = ItemExtras.NONE;
+    }
+
+    private ItemDef88(ItemDef88 src, int newDefId, int newTabId, ItemExtras newExtras) {
+        this.defId = newDefId;
+        this.id = src.id;
+        this.idHash = src.idHash;
+        this.nameOff = src.nameOff;
+        this.nameLen = src.nameLen;
+        this.maxStack = src.maxStack;
+        this.enchantability = src.enchantability;
+        this.durability = src.durability;
+        this.rarity = src.rarity;
+        this.category = src.category;
+        this.harvestTier = src.harvestTier;
+        this.armorSlot = src.armorSlot;
+        this.attackDamage = src.attackDamage;
+        this.attackSpeed = src.attackSpeed;
+        this.miningSpeed = src.miningSpeed;
+        this.armorDefense = src.armorDefense;
+        this.armorToughness = src.armorToughness;
+        this.knockbackRes = src.knockbackRes;
+        this.nutrition = src.nutrition;
+        this.reserved54 = src.reserved54;
+        this.saturation = src.saturation;
+        this.flags = src.flags;
+        this.energyCap = src.energyCap;
+        this.blockId = src.blockId;
+        this.modelId = src.modelId;
+        this.tabId = newTabId;
+        this.reserved84 = src.reserved84;
+        this.extras = newExtras == null ? ItemExtras.NONE : newExtras;
     }
 
     /** Decodes a standalone 88-byte {@code ItemDef} record ({@code defId = -1}, {@code id = ""}). */
@@ -277,11 +313,7 @@ public final class ItemDef88 {
         if (this.defId == newDefId) {
             return this;
         }
-        return new ItemDef88(
-                newDefId, id, idHash, nameOff, nameLen, maxStack, enchantability, durability,
-                rarity, category, harvestTier, armorSlot, attackDamage, attackSpeed, miningSpeed,
-                armorDefense, armorToughness, knockbackRes, nutrition, reserved54, saturation,
-                flags, energyCap, blockId, modelId, tabId, reserved84);
+        return new ItemDef88(this, newDefId, tabId, extras);
     }
 
     /**
@@ -292,11 +324,13 @@ public final class ItemDef88 {
         if (this.tabId == newTabId) {
             return this;
         }
-        return new ItemDef88(
-                defId, id, idHash, nameOff, nameLen, maxStack, enchantability, durability,
-                rarity, category, harvestTier, armorSlot, attackDamage, attackSpeed, miningSpeed,
-                armorDefense, armorToughness, knockbackRes, nutrition, reserved54, saturation,
-                flags, energyCap, blockId, modelId, newTabId, reserved84);
+        return new ItemDef88(this, defId, newTabId, extras);
+    }
+
+    /** Returns a copy of this record with {@link #extras} attached. */
+    public ItemDef88 withExtras(ItemExtras newExtras) {
+        ItemExtras ex = newExtras == null ? ItemExtras.NONE : newExtras;
+        return this.extras == ex ? this : new ItemDef88(this, defId, tabId, ex);
     }
 
     /**
@@ -365,6 +399,7 @@ public final class ItemDef88 {
         for (int i = 0; i < count; i++) {
             out[i] = decodeRecord(mcntRaw, base + i * STRIDE, baseDefIndex + i, mcntRaw, po, pl);
         }
+        ItemExtras.applyFromMcnt(mcntRaw, total, po, pl, out);
         return out;
     }
 

@@ -108,6 +108,36 @@ pub const KEY_POTION_CONTENTS: str = "minecraft:potion_contents"
 /// Canonical key for `ComponentId.AttributeModifiers`.
 pub const KEY_ATTRIBUTE_MODIFIERS: str = "minecraft:attribute_modifiers"
 
+/// Canonical key for `minecraft:bundle_contents`.
+pub const KEY_BUNDLE_CONTENTS: str = "minecraft:bundle_contents"
+
+/// Canonical key for `minecraft:container_loot`.
+pub const KEY_CONTAINER_LOOT: str = "minecraft:container_loot"
+
+/// Canonical key for `minecraft:tooltip_display`.
+pub const KEY_TOOLTIP_DISPLAY: str = "minecraft:tooltip_display"
+
+/// Canonical key for `minecraft:food`.
+pub const KEY_FOOD: str = "minecraft:food"
+
+/// Canonical key for `minecraft:consumable`.
+pub const KEY_CONSUMABLE: str = "minecraft:consumable"
+
+/// Canonical key for `minecraft:use_remainder`.
+pub const KEY_USE_REMAINDER: str = "minecraft:use_remainder"
+
+/// Canonical key for `minecraft:equippable`.
+pub const KEY_EQUIPPABLE: str = "minecraft:equippable"
+
+/// Canonical key for `minecraft:block_transformer`.
+pub const KEY_BLOCK_TRANSFORMER: str = "minecraft:block_transformer"
+
+/// Canonical key for Marrow's custom item durability/fill bar (`width: u8` `0..=13`, `rgb: u32` LE).
+pub const KEY_BAR: str = "marrow:bar"
+
+/// Exact byte length of a `marrow:bar` component payload (`5` bytes).
+pub const BAR_PAYLOAD_BYTES: u64 = 5u64
+
 priv const ENCH_KIND_NUMERIC: u8 = 0u8
 priv const ENCH_KIND_NAMED: u8 = 1u8
 priv const ENTRY_FLAG_RESERVED_MASK: u8 = 0xFEu8
@@ -2218,4 +2248,142 @@ pub fn to_legacy_1710(patch: ComponentPatch) -> (i32, Vec<u8>) {
         .Some(raw) => (damage, move raw),
         .None => (damage, nbt.encode_nbt(work_doc)),
     }
+}
+/// Encodes a 5-byte `marrow:bar` payload (`width` clamped to `0..=13`, `rgb` masked to `0x00RRGGBB`).
+@budget(max_heap_allocs: 0)
+pub fn encode_bar_payload(width: u8, rgb: u32) -> [u8; 5] {
+    let out: [u8; 5] = [0u8; 5]
+    out[0u64] = if width > 13u8 { 13u8 } else { width }
+    wire.put_u32_le(mut out, 1u64, rgb & 0x00FF_FFFFu32)
+    out
+}
+
+/// Decodes a 5-byte `marrow:bar` payload, returning `(width, rgb)` or `.None` when malformed.
+@budget(max_heap_allocs: 0)
+pub fn decode_bar_payload(raw: [u8]) -> Option<(u8, u32)> {
+    if raw.len() != BAR_PAYLOAD_BYTES {
+        return .None
+    }
+    let w: u8 = raw[0u64]
+    if w > 13u8 {
+        return .None
+    }
+    .Some((w, wire.get_u32_le(raw, 1u64) & 0x00FF_FFFFu32))
+}
+
+/// Finds the `(payload_off, payload_len)` byte span of the first present (non-removed) entry
+/// matching `key_hash` inside a validated canonical `MCP1` patch without allocating.
+@budget(max_heap_allocs: 0)
+pub fn find_canonical_entry_span(raw: [u8], key_hash: u64) -> Option<(u64, u64)> {
+    if !is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let pos: u64 = PATCH_HEADER_BYTES
+    let i: u32 = 0u32
+    while i < count {
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let klen: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let eflags: u8 = raw[pos + 10u64]
+        let plen: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        let val_off: u64 = pos + PATCH_ENTRY_HEADER_BYTES + klen
+        if kh == key_hash {
+            if (eflags & ENTRY_FLAG_REMOVED) != 0u8 {
+                return .None
+            }
+            return .Some((val_off, plen))
+        }
+        if kh > key_hash {
+            return .None
+        }
+        pos = val_off + plen
+        i += 1u32
+    }
+    .None
+}
+
+/// Merges canonical `overlay` `MCP1` entries onto canonical `base` `MCP1`, preserving every
+/// untouched sibling entry from `base`. Entries present (or marked removed) in `overlay` replace
+/// matching keys in `base`. Returns `.None` if either input is not canonical or the merged patch
+/// exceeds `MAX_PATCH_ENTRIES` or `MAX_PATCH_BYTES`.
+pub fn merge_canonical_patches(base: [u8], overlay: [u8]) -> Option<Vec<u8>> {
+    if !is_valid_canonical_patch(base) || !is_valid_canonical_patch(overlay) {
+        return .None
+    }
+    let bc: u32 = wire.get_u32_le(base, 8u64)
+    let oc: u32 = wire.get_u32_le(overlay, 8u64)
+    let bi: u32 = 0u32
+    let oi: u32 = 0u32
+    let bp: u64 = PATCH_HEADER_BYTES
+    let op: u64 = PATCH_HEADER_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + overlay.len())
+    out.push_u32_le(PATCH_MAGIC)
+    out.push_u16_le(PATCH_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    let out_count: u32 = 0u32
+    while bi < bc || oi < oc {
+        let take_overlay: bool = false
+        let advance_base: bool = false
+        let advance_overlay: bool = false
+        if bi >= bc {
+            take_overlay = true
+            advance_overlay = true
+        } else if oi >= oc {
+            advance_base = true
+        } else {
+            let bkh: u64 = wire.get_u64_le(base, bp)
+            let bkl: u64 = wire.get_u16_le(base, bp + 8u64).to_u64()
+            let okh: u64 = wire.get_u64_le(overlay, op)
+            let okl: u64 = wire.get_u16_le(overlay, op + 8u64).to_u64()
+            let bk: [u8] = base[bp + PATCH_ENTRY_HEADER_BYTES..bp + PATCH_ENTRY_HEADER_BYTES + bkl]
+            let ok: [u8] = overlay[op + PATCH_ENTRY_HEADER_BYTES..op + PATCH_ENTRY_HEADER_BYTES + okl]
+            let c: i32 = cmp_key_pair(bkh, bk, okh, ok)
+            if c < 0i32 {
+                advance_base = true
+            } else if c > 0i32 {
+                take_overlay = true
+                advance_overlay = true
+            } else {
+                take_overlay = true
+                advance_base = true
+                advance_overlay = true
+            }
+        }
+        if out_count >= MAX_PATCH_ENTRIES {
+            return .None
+        }
+        if take_overlay {
+            let okl: u64 = wire.get_u16_le(overlay, op + 8u64).to_u64()
+            let opl: u64 = wire.get_u32_le(overlay, op + 12u64).to_u64()
+            let elen: u64 = PATCH_ENTRY_HEADER_BYTES + okl + opl
+            if elen > MAX_PATCH_BYTES - out.len() {
+                return .None
+            }
+            out.push_bytes(overlay[op..op + elen])
+        } else {
+            let bkl: u64 = wire.get_u16_le(base, bp + 8u64).to_u64()
+            let bpl: u64 = wire.get_u32_le(base, bp + 12u64).to_u64()
+            let elen: u64 = PATCH_ENTRY_HEADER_BYTES + bkl + bpl
+            if elen > MAX_PATCH_BYTES - out.len() {
+                return .None
+            }
+            out.push_bytes(base[bp..bp + elen])
+        }
+        out_count += 1u32
+        if advance_base {
+            let bkl: u64 = wire.get_u16_le(base, bp + 8u64).to_u64()
+            let bpl: u64 = wire.get_u32_le(base, bp + 12u64).to_u64()
+            bp += PATCH_ENTRY_HEADER_BYTES + bkl + bpl
+            bi += 1u32
+        }
+        if advance_overlay {
+            let okl: u64 = wire.get_u16_le(overlay, op + 8u64).to_u64()
+            let opl: u64 = wire.get_u32_le(overlay, op + 12u64).to_u64()
+            op += PATCH_ENTRY_HEADER_BYTES + okl + opl
+            oi += 1u32
+        }
+    }
+    out.put_u32_le(8u64, out_count)
+    .Some(std.bytes.Bytes.into_vec(move out))
 }

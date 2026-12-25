@@ -95,16 +95,16 @@ public final class McntExtensionsTest {
             WorldEventGate.EV_FLAG_CAN_HARVEST);
         check((place & WorldEventGate.EV_FLAG_CAN_HARVEST) == 0, "CAN_HARVEST stripped on PLACE");
 
-        check(ItemDetailsCodec.FLAG_MASK == 255, "ItemDetails FLAG_MASK=255");
+        check(ItemDetailsCodec.FLAG_MASK == 0x0001_FFFF, "ItemDetails FLAG_MASK=0x1FFFF");
         byte[] sum = new byte[ItemDetailsCodec.SUMMARY_BYTES];
         int inFlags = ItemDetailsCodec.FLAG_GLINT
             | (ItemDetailsCodec.EQUIP_HEAD << ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT)
-            | 0x1000;
+            | (ItemDetailsCodec.FLAG_MASK + 1);
         check(ItemDetailsCodec.encodeSummary(sum, 0, 1, 0, 165, inFlags, 0L, 0, 0, 0) == 36, "encodeSummary");
         int outFlags = Xxh64.le32(sum, 12);
         check(((outFlags & ItemDetailsCodec.FLAG_EQUIP_SLOT_MASK) >>> ItemDetailsCodec.FLAG_EQUIP_SLOT_SHIFT)
             == ItemDetailsCodec.EQUIP_HEAD, "EQUIP_HEAD preserved");
-        check((outFlags & 0x1000) == 0, "reserved flag stripped");
+        check((outFlags & (ItemDetailsCodec.FLAG_MASK + 1)) == 0, "reserved flag stripped");
     }
 
     private static void testMbspMitmAndKeybinds() {

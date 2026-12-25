@@ -1355,6 +1355,16 @@ public final class HostCoreRuntime {
     static final int EV_FLAG_COMMITTED = 1 << 3;
     /** {@code EventContext.flags} bit 5 marking an entity-interact {@link HostAbi#HOOK_ITEM_ACTION}. */
     public static final int EV_FLAG_ENTITY_INTERACT = 1 << 5;
+    /** {@code EventContext.flags} bit 7 marking a finish-using-item {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_FINISH_USE = 1 << 7;
+    /** {@code EventContext.flags} bit 8 marking an on-use-tick {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_USE_TICK = 1 << 8;
+    /** {@code EventContext.flags} bit 9 marking a release-using {@link HostAbi#HOOK_ITEM_ACTION}. */
+    public static final int EV_FLAG_ITEM_RELEASE_USE = 1 << 9;
+    private static final int EV_FLAG_ITEM_USE_MASK =
+        EV_FLAG_ITEM_FINISH_USE | EV_FLAG_ITEM_USE_TICK | EV_FLAG_ITEM_RELEASE_USE;
+    private volatile HostQueryCodec.Handler hostQueryHandler;
+    private volatile boolean hostQueryPublished;
     /** EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK. */
     static final int EV_MOD_CREATIVE = 1 << 5;
     /** EventRecord.mods bit 6 (after EV_MOD_CREATIVE) for committed EV_BLOCK_BREAK. */
@@ -2444,6 +2454,7 @@ public final class HostCoreRuntime {
         }
         this.lastInitGlLoaderAddr = glLoaderAddr;
         initialized = true;
+        publishHostQueryHandler();
         if (this.componentDeltaRing != null) {
             publishComponentDeltaRingIfNeeded();
         }
@@ -5267,10 +5278,14 @@ public final class HostCoreRuntime {
     }
 
     private void clearComponentInterns() {
+        boolean hadComponents = componentBridge != null && componentBridge.size() > 0;
         if (componentBridge != null) {
             componentBridge.clear();
         }
         clearComponentDeltaRing();
+        if (hadComponents) {
+            notifyNativeComponentReset();
+        }
         clearPortMirrorRing();
         clearEntityMirrorRing();
         clearPlayerInventory();
@@ -5364,6 +5379,7 @@ public final class HostCoreRuntime {
             lastNotifiedS2cWriteOff = -1L;
             s2cForwardedWriteOff = 0L;
         }
+        clearHostQueryHandlerOnShutdown();
         clearComponentDeltaRingOnShutdown();
         clearPortMirrorRingOnShutdown();
         clearEntityMirrorRingOnShutdown();
@@ -6389,6 +6405,142 @@ public final class HostCoreRuntime {
         return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
     }
 
+    /**
+     * Dispatches a server-side item-use lifecycle event ({@link #EV_FLAG_ITEM_FINISH_USE},
+     * {@link #EV_FLAG_ITEM_USE_TICK}, or {@link #EV_FLAG_ITEM_RELEASE_USE}) on
+     * {@link HostAbi#HOOK_ITEM_ACTION}, storing {@code remainingTicks} in {@code block_state_id}.
+     */
+    public boolean dispatchItemUseLifecycle(
+        long playerEntityId,
+        int dimId,
+        int handOrdinal,
+        boolean sneaking,
+        boolean creative,
+        long itemHash,
+        int count,
+        int metaId,
+        int lifecycleFlag,
+        int remainingTicks
+    ) {
+        int sub = lifecycleFlag & EV_FLAG_ITEM_USE_MASK;
+        if (shutdownDone || sub == 0) {
+            return false;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        if ((activeHooksMask & HostAbi.HOOK_ITEM_ACTION) == 0L) {
+            return false;
+        }
+        int interactFlags = sub
+            | (sneaking ? WorldEventGate.EV_FLAG_SNEAKING : 0)
+            | ((handOrdinal & 1) != 0 ? WorldEventGate.EV_FLAG_OFFHAND : 0)
+            | (creative ? WorldEventGate.EV_FLAG_CREATIVE : 0);
+        int safeMeta = metaId == ComponentInternBridge.META_ID_INVALID
+            ? ComponentInternBridge.META_ID_EMPTY : metaId;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone) {
+                return false;
+            }
+            int prevDim = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            int prevTargetBlock = frame.getInt(HostAbi.HF_TARGET_BLOCK_ID);
+            byte prevTargetFace = frame.getByte(HostAbi.HF_TARGET_BLOCK_FACE);
+            int prevFace = frame.getInt(HostAbi.HF_CLICKED_FACE);
+            int prevFlags = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+            long prevTargetHash = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+            long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
+            int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
+            int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+            try {
+                frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, Math.max(0, remainingTicks));
+                frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, (byte) 255);
+                writeUseOnTarget(playerEntityId, itemHash, 0L, -1, interactFlags, count, safeMeta, 0L);
+                out = dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+            } finally {
+                pendingItemActionSnapshot.remove();
+                clearUntargetedItemActionMailboxLocked(frame);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, prevTargetHash);
+                frame.putInt(HostAbi.HF_DIMENSION_ID, prevDim);
+                frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, prevTargetBlock);
+                frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, prevTargetFace);
+                frame.putInt(HostAbi.HF_CLICKED_FACE, prevFace);
+                frame.putInt(HostAbi.HF_INTERACT_FLAGS, prevFlags);
+                frame.putLong(HostAbi.HF_HELD_STACK, prevHeldHash);
+                frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldCount);
+                frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
+            }
+        }
+        drainServerCommandsForActor(playerEntityId);
+        return (out & (HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT)) != 0;
+    }
+
+    /** Installs or clears the synchronous host-query handler for native item/tooltip queries. */
+    public void setHostQueryHandler(HostQueryCodec.Handler handler) {
+        this.hostQueryHandler = handler;
+        if (initialized && !shutdownDone) {
+            publishHostQueryHandler();
+        }
+    }
+
+    private void publishHostQueryHandler() {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        HostQueryCodec.Handler h = this.hostQueryHandler;
+        if (h == null && !this.hostQueryPublished) {
+            return;
+        }
+        long addr = backend.installHostQueryHandler(h == null ? null : (op, in, out) -> {
+            if (shutdownDone) {
+                return HostQueryCodec.ERR_NOT_FOUND;
+            }
+            HostQueryCodec.Handler cur = this.hostQueryHandler;
+            return cur != null ? cur.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
+        });
+        byte[] payload;
+        if (addr == 0L) {
+            payload = new byte[0];
+        } else {
+            payload = new byte[8];
+            ComponentInternBridge.putI64Le(payload, 0, addr);
+        }
+        try {
+            backend.setConfigBytes(0L, HostQueryCodec.CTL_HOST_QUERY_FN, payload);
+            this.hostQueryPublished = (addr != 0L);
+        } catch (Throwable t) {
+            diagRing.warn("HOST_QUERY_PUBLISH_FAIL", "Failed publishing host query stub: " + t);
+        }
+    }
+
+    private void clearHostQueryHandlerOnShutdown() {
+        this.hostQueryHandler = null;
+        try {
+            backend.installHostQueryHandler(null);
+            if (this.hostQueryPublished && backend.isBound()) {
+                backend.setConfigBytes(0L, HostQueryCodec.CTL_HOST_QUERY_FN, new byte[0]);
+            }
+            this.hostQueryPublished = false;
+        } catch (Throwable t) {
+            diagRing.warn("HOST_QUERY_CLEAR_FAIL", "Failed clearing host query stub: " + t);
+        }
+    }
+
+    private void notifyNativeComponentReset() {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        byte[] payload = new byte[8];
+        ComponentInternBridge.putI64Le(payload, 0, componentBridgeEpoch());
+        try {
+            backend.setConfigBytes(0L, HostQueryCodec.CTL_COMPONENT_RESET, payload);
+        } catch (Throwable t) {
+            diagRing.warn("COMPONENT_RESET_FAIL", "Failed notifying native component reset: " + t);
+        }
+    }
+
     private static final class ItemActionSnapshot {
         final long actorId;
         final long itemHash;
@@ -6446,7 +6598,7 @@ public final class HostCoreRuntime {
             return;
         }
         int clampedFace = (face >= 0 && face <= 5) ? face : -1;
-        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE);
+        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE | EV_FLAG_ITEM_USE_MASK);
         pendingItemActionSnapshot.set(new ItemActionSnapshot(
             actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId, targetBlockHash
         ));

@@ -2493,10 +2493,17 @@ priv fn rt_event_from_frame(
             ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
         }
         let mb_hash: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
+        let item_use_sub: u32 = marrow.EV_FLAG_ENTITY_INTERACT
+            | marrow.EV_FLAG_ITEM_FINISH_USE
+            | marrow.EV_FLAG_ITEM_USE_TICK
+            | marrow.EV_FLAG_ITEM_RELEASE_USE
         let is_block_item_action: bool = hook_bit == wire.HOOK_ITEM_ACTION
-            && (ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) == 0u32
+            && (ctx.flags & item_use_sub) == 0u32
             && ctx.face != 255u8
         if hook_bit == wire.HOOK_ITEM_ACTION {
+            if frame_bytes.len() >= wire.HF_HELD_STACK + 16u64 {
+                ctx.meta_id = wire.get_u32_le(frame_bytes, wire.HF_HELD_STACK + 12u64)
+            }
             if (ctx.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
                 ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET)
                 ctx.item_hash = mb_hash
@@ -9359,6 +9366,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_world_query_close_all(mut b_sl62[0u64], true)
     let _wq_shut: u64 = rt_flush_pending_world_query(mut b_sl62[0u64])
     rt_world_query_reset_shutdown(mut b_sl62[0u64])
+    rt_item_comp_reset_shutdown(mut b_sl62[0u64])
     rt_cache_shutdown()
     rt_pending_component_interns_clear(mut b_sl62[0u64])
     rt_pending_chunk_forces_clear(mut b_sl62[0u64])
@@ -10444,6 +10452,7 @@ priv fn rt_dispatch_with_core(mut core: RuntimeCore, frame_addr: u64, hook_bit: 
             rt_bulk_net_reset_world(mut b_wl_sl[0u64])
             rt_world_query_reset_world(mut b_wl_sl[0u64])
             rt_tp_flush_cancels(mut b_wl_sl[0u64], job_pool_handle())
+            rt_item_comp_reset_world(mut b_wl_sl[0u64])
             let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
             if was_open_wl || had_prev_drawer || had_builtin_wl {
                 let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])
@@ -12173,6 +12182,7 @@ priv fn apply_config_inner(
             let _bn_wd: u64 = rt_flush_pending_bulk_net(mut b_sl87[0u64])
             rt_world_query_reset_world(mut b_sl87[0u64])
             rt_tp_flush_cancels(mut b_sl87[0u64], job_pool_handle())
+            rt_item_comp_reset_world(mut b_sl87[0u64])
             let _wq_wd: u64 = rt_flush_pending_world_query(mut b_sl87[0u64])
             let had_prev_wd: bool = core.shader_prev_drawer_open
             core.shader_prev_drawer_open = false
@@ -12196,6 +12206,7 @@ priv fn apply_config_inner(
     rt_lod_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_bulk_net_refresh_cfg_key(mut b_sl87[0u64], key, val)
     rt_world_query_refresh_cfg_key(mut b_sl87[0u64], key, val)
+    rt_item_comp_refresh_cfg_key(mut b_sl87[0u64], key, val)
     b_sl87[0u64].config.insert(key, val)
     if clear_stale_look {
         b_sl87[0u64].config.insert("bloodstream.look", "")

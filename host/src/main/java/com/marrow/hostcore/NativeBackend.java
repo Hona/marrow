@@ -102,6 +102,14 @@ public interface NativeBackend {
         return setConfigBytes(0L, key, val);
     }
 
+    /**
+     * Installs (or clears when {@code null}) the synchronous host-query upcall handler and
+     * returns its {@code Arena.global()} native stub address ({@code 0L} when cleared or unsupported).
+     */
+    default long installHostQueryHandler(HostQueryCodec.Handler handler) {
+        return 0L;
+    }
+
     long query(long kind, long arg, long outAddr, long outCap);
     int threadEnter();
     void threadLeave();

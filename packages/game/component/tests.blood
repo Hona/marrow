@@ -1830,3 +1830,39 @@ test "ids sent by a peer count against the byte limit" {
     assert !t.insert_with_id(6u32, second.view_of())
     assert !t.contains(6u32) && t.live_bytes() == first.len()
 }
+
+
+test "bar_payload_find_entry_span_and_merge_canonical_patches" {
+    let b: [u8; 5] = encode_bar_payload(20u8, 0xFF66_66FFu32)
+    assert decode_bar_payload(b) == .Some((13u8, 0x0066_66FFu32))
+    assert decode_bar_payload([14u8, 0u8, 0u8, 0u8, 0u8]) is .None
+    assert decode_bar_payload([1u8, 2u8]) is .None
+
+    let p1: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut p1, KEY_CUSTOM_NAME, "Sword")
+    ComponentPatch.set_key(mut p1, KEY_DAMAGE, encode_i32_payload(5i32).view_of())
+    let r1: Vec<u8> = encode_patch(p1)
+
+    let p2: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut p2, KEY_DAMAGE, encode_i32_payload(9i32).view_of())
+    ComponentPatch.set_key(mut p2, KEY_BAR, b)
+    let r2: Vec<u8> = encode_patch(p2)
+
+    let .Some(merged) = merge_canonical_patches(r1.view_of(), r2.view_of()) else {
+        assert false
+        return
+    }
+    assert is_valid_canonical_patch(merged.view_of())
+    let .Some((no, nl)) = find_canonical_entry_span(merged.view_of(), std.hash.xxh64(KEY_CUSTOM_NAME, 0u64)) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(merged.view_of()[no..no + nl], "Sword")
+    let .Some((doff, dlen)) = find_canonical_entry_span(merged.view_of(), std.hash.xxh64(KEY_DAMAGE, 0u64)) else {
+        assert false
+        return
+    }
+    assert decode_i32_payload(merged.view_of()[doff..doff + dlen]) == .Some(9i32)
+    assert find_canonical_entry_span(merged.view_of(), std.hash.xxh64(KEY_BAR, 0u64)).is_some()
+    assert merge_canonical_patches([1u8, 2u8], r2.view_of()) is .None
+}

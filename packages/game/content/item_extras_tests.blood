@@ -1,0 +1,193 @@
+namespace content
+
+priv fn mitx_test_item() -> ItemDef {
+    ItemDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        max_stack: 16u16, durability: 0u32, rarity: 0u8, category: ITEM_FOOD,
+        attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32, harvest_tier: 0u8,
+        enchantability: 0u16, armor_slot: 0u8, armor_pts: 0.0f32, toughness: 0.0f32,
+        knockback_res: 0.0f32, energy_cap: 0u64, nutrition: 6u16, saturation: 0.6f32,
+        flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn mitx_find_item_idx(v: ContentPackView, raw: [u8], h: u64) -> Option<u32> {
+    let base: u64 = v.tab_off[TBL_ITEM].to_u64()
+    let stride: u64 = v.tab_stride[TBL_ITEM].to_u64()
+    let cnt: u32 = v.count(TBL_ITEM)
+    let i: u32 = 0u32
+    while i < cnt {
+        if wire.get_u64_le(raw, base + i.to_u64() * stride) == h {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+test "MITX omitted on plain packs and when cleared back to empty" {
+    let b0: ContentPackBuilder = ContentPackBuilder.new()
+    b0.add_item("demo", "plain", mitx_test_item())
+    let .Ok(raw0) = b0.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw0.view_of(), 8u64) & CONTENT_FLAG_ITEM_EXTRAS) == 0u32
+    assert wire.get_u32_le(raw0.view_of(), MCNT_MITX_DIR_EXT_OFF) == 0u32
+    let .Ok(v0) = ContentPackView.open(raw0.view_of()) else { assert false; return }
+    assert v0.item_extras_count() == 0u32
+    assert v0.item_extras(raw0.view_of(), 0u32) is .None
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_item("demo", "plain", mitx_test_item())
+    let ex: ItemExtras = item_extras_empty()
+    ex.fuel_burn_ticks = 200u32
+    assert b1.set_item_extras("demo", "plain", ex)
+    assert b1.set_item_extras("demo", "plain", item_extras_empty())
+    assert !b1.set_item_extras("demo", "missing", item_extras_empty())
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_ITEM_EXTRAS) == 0u32
+    assert std.bytes.eq(raw0.view_of(), raw1.view_of())
+}
+
+test "MITX round-trip, armor material helper, and multi-pack merge" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item("fd", "soup", mitx_test_item())
+    let ex: ItemExtras = item_extras_empty()
+    ex.flags = MITX_FLAG_ALWAYS_EDIBLE | MITX_FLAG_HAS_CONSUMABLE | MITX_FLAG_NO_CONSUME_PARTICLES
+    ex.consume_seconds = 0.8f32
+    ex.fuel_burn_ticks = 300u32
+    ex.continuous_use_ticks = 40u32
+    ex.compost_chance_bps = COMPOST_BPS_MEDIUM
+    ex.use_anim = USE_ANIM_DRINK
+    ex.villager_food = 2u8
+    ex.use_remainder = "minecraft:bowl"
+    ex.craft_remainder = "minecraft:glass_bottle"
+    ex.repair_id = "#minecraft:iron_tool_materials"
+    ex.mineable_tag = "fd:mineable/knife"
+    ex.block_id = "fd:cabbages"
+    ex.dispense_behavior = "minecraft:default"
+    ex.desc_key = "item.fd.custom_soup"
+    ex.consume_effects.push(ItemExtraEffect {
+        effect_id: "minecraft:regeneration"
+        duration_ticks: -1i32
+        amplifier: 1u16
+        chance_bps: 7500u16
+        flags: MITX_EFF_AMBIENT | MITX_EFF_HIDE_ICON
+    })
+    ex.stew_effects.push(ItemExtraEffect {
+        effect_id: "minecraft:strength"
+        duration_ticks: 120i32
+        amplifier: 0u16
+        chance_bps: 10000u16
+        flags: 0u8
+    })
+    assert b.set_item_extras("fd", "soup", ex)
+
+    let helm: ItemDef = mitx_test_item()
+    helm.max_stack = 1u16
+    helm.category = ITEM_ARMOR
+    helm.armor_slot = ARMOR_HEAD
+    b.add_item("top", "iron_helmet_probe", helm)
+    let hex: ItemExtras = item_extras_empty()
+    hex.equip_asset = "minecraft:iron"
+    hex.equip_sound = "minecraft:item.armor.equip_iron"
+    hex.repair_id = "#minecraft:repairs_iron_armor"
+    assert b.set_item_extras("top", "iron_helmet_probe", hex)
+    assert b.set_item_armor_material("top", "iron_helmet_probe", "minecraft:iron", "minecraft:item.armor.equip_iron", "#minecraft:repairs_iron_armor")
+
+    let .Ok(raw_a) = b.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw_a.view_of(), 8u64) & CONTENT_FLAG_ITEM_EXTRAS) != 0u32
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_item("fd", "plain_seed", mitx_test_item())
+    let .Ok(raw_b) = b2.finish_checked() else { assert false; return }
+
+    let .Ok(merged) = merge_content_packs_strict([raw_a, raw_b]) else {
+        assert false
+        return
+    }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.item_extras_count() == 2u32
+    let .Some(soup_idx) = mitx_find_item_idx(vm, merged.view_of(), id_hash("fd", "soup")) else {
+        assert false
+        return
+    }
+    let .Some(se) = vm.item_extras(merged.view_of(), soup_idx) else { assert false; return }
+    let dec: ItemExtras = vm.decode_item_extras(merged.view_of(), se)
+    assert dec.flags == (MITX_FLAG_ALWAYS_EDIBLE | MITX_FLAG_HAS_CONSUMABLE | MITX_FLAG_NO_CONSUME_PARTICLES)
+    assert dec.consume_seconds == 0.8f32
+    assert dec.fuel_burn_ticks == 300u32
+    assert dec.continuous_use_ticks == 40u32
+    assert dec.compost_chance_bps == COMPOST_BPS_MEDIUM
+    assert dec.use_anim == USE_ANIM_DRINK
+    assert dec.villager_food == 2u8
+    assert dec.use_remainder == "minecraft:bowl"
+    assert dec.craft_remainder == "minecraft:glass_bottle"
+    assert dec.repair_id == "#minecraft:iron_tool_materials"
+    assert dec.mineable_tag == "fd:mineable/knife"
+    assert dec.block_id == "fd:cabbages"
+    assert dec.dispense_behavior == "minecraft:default"
+    assert dec.desc_key == "item.fd.custom_soup"
+    assert dec.consume_effects.len() == 1u64
+    assert dec.consume_effects[0u64].effect_id == "minecraft:regeneration"
+    assert dec.consume_effects[0u64].duration_ticks == -1i32
+    assert dec.consume_effects[0u64].amplifier == 1u16
+    assert dec.consume_effects[0u64].chance_bps == 7500u16
+    assert dec.consume_effects[0u64].flags == (MITX_EFF_AMBIENT | MITX_EFF_HIDE_ICON)
+    assert dec.stew_effects.len() == 1u64
+    assert dec.stew_effects[0u64].effect_id == "minecraft:strength"
+    assert dec.stew_effects[0u64].duration_ticks == 120i32
+
+    let .Some(helm_idx) = mitx_find_item_idx(vm, merged.view_of(), id_hash("top", "iron_helmet_probe")) else {
+        assert false
+        return
+    }
+    let .Some(he) = vm.item_extras(merged.view_of(), helm_idx) else { assert false; return }
+    let hdec: ItemExtras = vm.decode_item_extras(merged.view_of(), he)
+    assert hdec.equip_asset == "minecraft:iron"
+    assert hdec.equip_sound == "minecraft:item.armor.equip_iron"
+    assert hdec.repair_id == "#minecraft:repairs_iron_armor"
+
+    let .Some(seed_idx) = mitx_find_item_idx(vm, merged.view_of(), id_hash("fd", "plain_seed")) else {
+        assert false
+        return
+    }
+    assert vm.item_extras(merged.view_of(), seed_idx) is .None
+}
+
+test "MITX rejects malformed scalars, IDs, and effects" {
+    let b_flag: ContentPackBuilder = ContentPackBuilder.new()
+    b_flag.add_item("d", "x", mitx_test_item())
+    let e1: ItemExtras = item_extras_empty()
+    e1.flags = MITX_FLAGS_MASK + 1u32
+    assert b_flag.set_item_extras("d", "x", e1)
+    assert b_flag.finish_checked() is .Err(.MalformedPacket)
+
+    let b_comp: ContentPackBuilder = ContentPackBuilder.new()
+    b_comp.add_item("d", "x", mitx_test_item())
+    let e2: ItemExtras = item_extras_empty()
+    e2.compost_chance_bps = 4200u16
+    assert b_comp.set_item_extras("d", "x", e2)
+    assert b_comp.finish_checked() is .Err(.MalformedPacket)
+
+    let b_anim: ContentPackBuilder = ContentPackBuilder.new()
+    b_anim.add_item("d", "x", mitx_test_item())
+    let e3: ItemExtras = item_extras_empty()
+    e3.use_anim = USE_ANIM_MAX + 1u8
+    assert b_anim.set_item_extras("d", "x", e3)
+    assert b_anim.finish_checked() is .Err(.MalformedPacket)
+
+    let b_stew: ContentPackBuilder = ContentPackBuilder.new()
+    b_stew.add_item("d", "x", mitx_test_item())
+    let e4: ItemExtras = item_extras_empty()
+    e4.stew_effects.push(ItemExtraEffect {
+        effect_id: "minecraft:poison", duration_ticks: -1i32, amplifier: 0u16, chance_bps: 10000u16, flags: 0u8,
+    })
+    assert b_stew.set_item_extras("d", "x", e4)
+    assert b_stew.finish_checked() is .Err(.MalformedPacket)
+
+    let b_id: ContentPackBuilder = ContentPackBuilder.new()
+    b_id.add_item("d", "x", mitx_test_item())
+    let e5: ItemExtras = item_extras_empty()
+    e5.use_remainder = "NotValid!"
+    assert b_id.set_item_extras("d", "x", e5)
+    assert b_id.finish_checked() is .Err(.MalformedPacket)
+}

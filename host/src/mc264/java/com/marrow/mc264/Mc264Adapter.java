@@ -234,6 +234,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Mc264CameraOps cameraOps;
     private final MarrowOpenAlAudio audio;
     private final Mc264StackSerializer stackSerializer;
+    private final Mc264ItemComponents itemComponents;
     private static final int PATCH_META_CACHE_MAX = 2048;
     private static final int FAILED_PATCH_CACHE_MAX = 128;
     private final Object patchMetaCacheLock = new Object();
@@ -700,6 +701,16 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             this::resolveItemByHash,
             this.runtime.diagnostics()
         );
+        this.itemComponents = new Mc264ItemComponents(
+            this.runtime,
+            this.stackSerializer,
+            this::resolveRegistryAccess,
+            this::resolveItemByHash,
+            this::internItemStackMeta,
+            this::findServerPlayerOnThread,
+            sp -> forceRepublishServerPlayerInventory(sp, liveEntityId(sp.getId())),
+            this.runtime.isDedicatedServer() ? null : this::queryClientMenuSlotMeta
+        );
     }
 
     public static Mc264Adapter active() {
@@ -810,6 +821,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             runtime.setClientResourceReloader(this::triggerClientResourceReload);
         }
         runtime.setComponentSerializer(stackSerializer);
+        runtime.setHostQueryHandler(itemComponents);
         runtime.setHeldStackMetaResolver(obj ->
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
@@ -5558,28 +5570,35 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         HashMap<Integer, Item> itemsByDefId = new HashMap<>(Math.max(16, items.length * 2));
         ArrayList<RegisteredModItem> registeredModItems = new ArrayList<>(items.length);
-        for (ItemDef88 it : items) {
-            Identifier parsed = Identifier.tryParse(it.id);
-            if (parsed == null) {
-                runtime.diagnostics().warn("MCNT_ITEM_ID", "Skipping invalid item ID: " + it.id);
-                continue;
-            }
-            if (BuiltInRegistries.ITEM.containsKey(parsed)) {
-                Item existing = BuiltInRegistries.ITEM.getValue(parsed);
-                registeredItemsByDefId.put(it.defId, existing);
-                itemsByDefId.put(it.defId, existing);
-                registeredItemsByHash.putIfAbsent(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), existing);
+        // Register items without craft_remainder first so mod-item remainders resolve regardless of order.
+        for (int pass = 0; pass < 2; pass++) {
+            boolean remPass = pass == 1;
+            for (ItemDef88 it : items) {
+                boolean hasRem = it.extras != null && !it.extras.craftRemainder.isEmpty();
+                if (hasRem != remPass) {
+                    continue;
+                }
+                Identifier parsed = Identifier.tryParse(it.id);
+                if (parsed == null) {
+                    runtime.diagnostics().warn("MCNT_ITEM_ID", "Skipping invalid item ID: " + it.id);
+                    continue;
+                }
+                if (BuiltInRegistries.ITEM.containsKey(parsed)) {
+                    Item existing = BuiltInRegistries.ITEM.getValue(parsed);
+                    registeredItemsByDefId.put(it.defId, existing);
+                    itemsByDefId.put(it.defId, existing);
+                    registeredItemsByHash.putIfAbsent(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), existing);
+                    nextItemDefId = Math.max(nextItemDefId, it.defId + 1);
+                    continue;
+                }
+                Item regItem = Mc264ItemProps.registerModItem(it, parsed, byId, byDefId, runtime);
+                registeredItemsByDefId.put(it.defId, regItem);
+                itemsByDefId.put(it.defId, regItem);
+                registeredItemsByHash.put(Mc264RegistrySwap.effectiveHash(it.idHash, it.id), regItem);
                 nextItemDefId = Math.max(nextItemDefId, it.defId + 1);
-                continue;
+                registeredModItems.add(new RegisteredModItem(it, regItem));
+                registered++;
             }
-            Block paired = byId.get(it.id);
-            if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
-                paired = byDefId.get(it.blockId);
-            }
-            Item regItem = registerItemDef(it, parsed, paired, runtime.itemMeta(it.defId));
-            itemsByDefId.put(it.defId, regItem);
-            registeredModItems.add(new RegisteredModItem(it, regItem));
-            registered++;
         }
         McntDefs.EntityDef[] entities = runtime.entityDefs();
         nextEntityDefId = Math.max(nextEntityDefId, entities.length);
@@ -6650,6 +6669,48 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             patchMetaCacheRegistries = null;
             warnedInternCapacity = false;
         }
+        if (itemComponents != null) {
+            itemComponents.clearCaches();
+        }
+    }
+
+    private ServerPlayer findServerPlayerOnThread(int entityId) {
+        MinecraftServer srv = this.server;
+        if (srv == null || !srv.isSameThread()) {
+            return null;
+        }
+        for (ServerPlayer sp : srv.getPlayerList().getPlayers()) {
+            if (sp != null && sp.getId() == entityId) {
+                return sp;
+            }
+        }
+        return null;
+    }
+
+    private int queryClientMenuSlotMeta(int slot) {
+        Minecraft mc = this.client;
+        if (mc == null || !mc.isSameThread()) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        AbstractContainerMenu menu = openClientMenu(mc);
+        if (menu == null) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        ItemStack stack;
+        if (slot == com.marrow.hostcore.HostQueryCodec.MENU_SLOT_CARRIED) {
+            stack = menu.getCarried();
+        } else if (slot >= 0 && slot < menu.slots.size() && slot < MENU_MAX_SLOTS) {
+            Slot s = menu.slots.get(slot);
+            stack = s != null ? s.getItem() : ItemStack.EMPTY;
+        } else {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        if (stack == null || stack.isEmpty()) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        int metaId = internItemStackMeta(stack);
+        itemComponents.noteBundleSelection(metaId, stack);
+        return metaId;
     }
 
     /**

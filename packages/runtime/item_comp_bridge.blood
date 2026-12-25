@@ -1,0 +1,1059 @@
+namespace runtime
+
+// Item data-component (`MCP1`) bridge:
+//   - Drains JVM-published `MCD1` delta frames from `marrow.component_delta_ring`
+//     into a lazily boxed `component.ComponentInternTable` (zero-upcall fast path).
+//   - Falls back synchronously to the host-only FFM upcall registered via
+//     `marrow.ctl.host_query_fn` on cache miss, oversized (>130 KiB) patches,
+//     loot-seed redaction, container/bundle/food/details queries, lazy menu-slot
+//     `meta_id` interning, client-side `MCP1` interning, sibling-preserving merge,
+//     and atomic player-slot container extraction.
+
+/// Config key publishing the off-heap `MCD1` component delta `DualSpscRing` (`"<addr>:<len>"`).
+pub const CFG_COMPONENT_DELTA_RING: str = "marrow.component_delta_ring"
+/// Host-only control key installing (8-byte LE `u64`) or clearing (empty) the host-query upcall.
+pub const CTL_HOST_QUERY_FN: str = "marrow.ctl.host_query_fn"
+/// Host-only control key clearing the cached `MCP1` delta table (empty or 8-byte LE epoch).
+pub const CTL_COMPONENT_RESET: str = "marrow.ctl.component_reset"
+
+/// Synchronous host-query opcodes matching `com.marrow.hostcore.HostQueryCodec`.
+pub const HQ_COMPONENT_READ: u32 = 1u32
+/// Synchronous host-query opcode: `ItemContainerInfo`.
+pub const HQ_ITEM_CONTAINER_INFO: u32 = 2u32
+/// Synchronous host-query opcode: paginated `ContainerSlot` entries.
+pub const HQ_ITEM_CONTAINER_SLOTS: u32 = 3u32
+/// Synchronous host-query opcode: `SeededContainerLoot` loot-table ID (never seed).
+pub const HQ_ITEM_CONTAINER_LOOT_TABLE: u32 = 4u32
+/// Synchronous host-query opcode: `ItemFoodInfo`.
+pub const HQ_ITEM_FOOD: u32 = 5u32
+/// Synchronous host-query opcode: `ItemConsumeEffect` entries.
+pub const HQ_ITEM_CONSUME_EFFECTS: u32 = 6u32
+/// Synchronous host-query opcode: `ItemDetails` for `(item_hash, meta_id)`.
+pub const HQ_ITEM_DETAILS_FOR: u32 = 7u32
+/// Synchronous host-query opcode: `ItemEnchantment` entries for `(item_hash, meta_id)`.
+pub const HQ_ITEM_ENCHANTMENTS_FOR: u32 = 8u32
+/// Synchronous host-query opcode: `ITEM_TEXT_*` for `(item_hash, meta_id)`.
+pub const HQ_ITEM_TEXT_FOR: u32 = 9u32
+/// Synchronous host-query opcode: lazily interned open-menu slot `meta_id`.
+pub const HQ_MENU_ITEM_META: u32 = 10u32
+/// Synchronous host-query opcode: validated client-side `MCP1` intern.
+pub const HQ_COMPONENT_INTERN_CLIENT: u32 = 11u32
+/// Synchronous host-query opcode: validated sibling-preserving `MCP1` merge.
+pub const HQ_COMPONENT_MERGE: u32 = 12u32
+/// Synchronous host-query opcode: atomic player-slot container/bundle extraction.
+pub const HQ_PLAYER_SLOT_CONTAINER_EXTRACT: u32 = 13u32
+
+priv const RT_COMP_DELTA_DRAIN_MAX: u32 = 1024u32
+priv const RT_COMP_DELTA_MAX_FRAME: u64 = component.DELTA_HEADER_BYTES + component.DELTA_MAX_PAYLOAD_BYTES
+
+/// Lazily boxed runtime state for `marrow.component_delta_ring` and cached `MCP1` patches.
+pub struct ItemCompBridgeState {
+    /// Cached raw `marrow.component_delta_ring` descriptor.
+    pub ring_cfg: str
+    /// Cached `marrow.component_delta_ring` native base address (`0` when unbound).
+    pub ring_addr: u64
+    /// Cached `marrow.component_delta_ring` total byte length.
+    pub ring_len: u64
+    /// Bounded canonical `MCP1` cache populated from `MCD1` delta frames.
+    pub table: component.ComponentInternTable
+    /// Monotonic reset epoch (bumped on world change / `marrow.ctl.component_reset`).
+    pub epoch: u64
+}
+
+/// Returns an empty `ItemCompBridgeState`.
+pub fn rt_item_comp_state_new() -> ItemCompBridgeState {
+    ItemCompBridgeState {
+        ring_cfg: ""
+        ring_addr: 0u64
+        ring_len: 0u64
+        table: component.ComponentInternTable.new()
+        epoch: 1u64
+    }
+}
+
+priv fn ic_ensure_box(mut b: HostBridge) -> std.Box<ItemCompBridgeState> {
+    match std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b.item_comp) {
+        .Some(bx) => move bx,
+        .None => std.Box.new<ItemCompBridgeState>(rt_item_comp_state_new()),
+    }
+}
+
+/// Refreshes the cached `marrow.component_delta_ring` descriptor on `marrow_set_config`.
+pub fn rt_item_comp_refresh_cfg_key(mut b: HostBridge, key: str, val: str) {
+    if key != CFG_COMPONENT_DELTA_RING {
+        return
+    }
+    if val.len() == 0u64 && b.item_comp is .None {
+        return
+    }
+    let bx: std.Box<ItemCompBridgeState> = ic_ensure_box(mut b)
+    let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+    ic_refresh_cfg_in(mut sl[0u64], val)
+    b.item_comp = .Some(move bx)
+}
+
+priv fn ic_refresh_cfg_in(mut st: ItemCompBridgeState, val: str) {
+    let prev_addr: u64 = st.ring_addr
+    let prev_len: u64 = st.ring_len
+    rt_refresh_menu_ring_cfg(.Some(val.clone()), mut st.ring_cfg, mut st.ring_addr, mut st.ring_len)
+    if st.ring_addr != prev_addr || st.ring_len != prev_len {
+        st.table = component.ComponentInternTable.new()
+        st.epoch = std.u64.saturating_add(st.epoch, 1u64)
+    }
+}
+
+/// Clears the cached `MCP1` delta table on world change while preserving the ring binding.
+pub fn rt_item_comp_reset_world(mut b: HostBridge) {
+    if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b.item_comp) is .Some(bx) {
+        let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+        sl[0u64].table = component.ComponentInternTable.new()
+        sl[0u64].epoch = std.u64.saturating_add(sl[0u64].epoch, 1u64)
+        b.item_comp = .Some(move bx)
+    }
+}
+
+/// Clears the cached `MCP1` delta table and unbinds the synchronous host-query upcall on shutdown.
+pub fn rt_item_comp_reset_shutdown(mut b: HostBridge) needs { sys.SysC } {
+    sys.SysC.msys_host_query_set_fn(0u64)
+    b.item_comp = .None
+}
+
+/// Handles host-only `marrow.ctl.host_query_fn` (empty clears, 8-byte LE `u64` installs).
+priv fn ctl_handle_host_query_fn(payload: [u8]) -> i32 needs { sys.SysC } {
+    if payload.len() == 0u64 {
+        sys.SysC.msys_host_query_set_fn(0u64)
+        return CTL_OK
+    }
+    if payload.len() != 8u64 {
+        return CTL_ERR_INVALID
+    }
+    let addr: u64 = wire.get_u64_le(payload, 0u64)
+    sys.SysC.msys_host_query_set_fn(addr)
+    CTL_OK
+}
+
+/// Handles host-only `marrow.ctl.component_reset` (empty or 8-byte LE epoch).
+priv fn ctl_handle_component_reset(payload: [u8]) -> i32 needs { RtC } {
+    if payload.len() != 0u64 && payload.len() != 8u64 {
+        return CTL_ERR_INVALID
+    }
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rt_item_comp_reset_world(mut b_sl[0u64])
+        if payload.len() == 8u64 {
+            let ep: u64 = wire.get_u64_le(payload, 0u64)
+            if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b_sl[0u64].item_comp) is .Some(bx) {
+                let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+                if ep > sl[0u64].epoch {
+                    sl[0u64].epoch = ep
+                }
+                b_sl[0u64].item_comp = .Some(move bx)
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    CTL_OK
+}
+
+/// Drains up to `RT_COMP_DELTA_DRAIN_MAX` `MCD1` frames from `marrow.component_delta_ring` into `st.table`.
+priv fn ic_drain_ring_in(mut st: ItemCompBridgeState, cfg_opt: Option<str>) -> u32 needs { sys.SysC } {
+    let prev_addr: u64 = st.ring_addr
+    let prev_len: u64 = st.ring_len
+    rt_refresh_menu_ring_cfg(cfg_opt, mut st.ring_cfg, mut st.ring_addr, mut st.ring_len)
+    if st.ring_addr != prev_addr || st.ring_len != prev_len {
+        st.table = component.ComponentInternTable.new()
+        st.epoch = std.u64.saturating_add(st.epoch, 1u64)
+    }
+    let ring_addr: u64 = st.ring_addr
+    let ring_len: u64 = st.ring_len
+    if ring_addr == 0u64
+        || ring_len < wire.RING_HEADER_BYTES
+        || ring_addr > std.u64.MAX - ring_len
+        || !dual_ring_hdr_valid_addr(ring_addr)
+    {
+        return 0u32
+    }
+    let cap: u64 = dual_ring_cap(ring_addr)
+    if !dual_ring_is_valid_cap(cap) || dual_ring_total_bytes(cap) > ring_len {
+        return 0u32
+    }
+    let first_len: i64 = dual_ring_peek_len(ring_addr)
+    if first_len == DUAL_RING_EMPTY || first_len == DUAL_RING_CORRUPT {
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.new<u8>()
+    let applied: u32 = 0u32
+    let seen: u32 = 0u32
+    let cur_len: i64 = first_len
+    while seen < RT_COMP_DELTA_DRAIN_MAX && cur_len >= 0i64 {
+        seen += 1u32
+        let rec_len: u64 = cur_len.to_u64()
+        if rec_len < component.DELTA_HEADER_BYTES || rec_len > RT_COMP_DELTA_MAX_FRAME {
+            let drop_buf: [u8; 0] = []
+            let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
+        } else {
+            if buf.len() < rec_len {
+                buf = Vec.filled<u8>(rec_len, 0u8)
+            }
+            let bv = buf.view_of_mut()
+            let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
+            if got == cur_len {
+                if component.ComponentInternTable.apply_intern_delta(mut st.table, buf.view_of()[0u64..rec_len]).is_some() {
+                    applied += 1u32
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        }
+        cur_len = dual_ring_peek_len(ring_addr)
+    }
+    applied
+}
+
+/// Synchronizes `b.item_comp` from `marrow.component_delta_ring` when bound (no-op when absent).
+pub fn rt_item_comp_drain_delta_ring(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    let cfg_opt: Option<str> = b.config.lookup(CFG_COMPONENT_DELTA_RING)
+    if b.item_comp is .None {
+        match cfg_opt {
+            .None => return 0u32,
+            .Some(s) => if s.is_empty() { return 0u32 },
+        }
+    }
+    let bx: std.Box<ItemCompBridgeState> = ic_ensure_box(mut b)
+    let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+    let n: u32 = ic_drain_ring_in(mut sl[0u64], b.config.lookup(CFG_COMPONENT_DELTA_RING))
+    b.item_comp = .Some(move bx)
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ic_patch_may_hold_loot_seed(raw: [u8]) -> bool {
+    let h_loot: u64 = std.hash.xxh64(component.KEY_CONTAINER_LOOT, 0u64)
+    let h_cont: u64 = std.hash.xxh64(component.KEY_CONTAINER, 0u64)
+    let h_bund: u64 = std.hash.xxh64(component.KEY_BUNDLE_CONTENTS, 0u64)
+    let h_bed: u64 = std.hash.xxh64(component.KEY_BLOCK_ENTITY_DATA, 0u64)
+    component.find_canonical_entry_span(raw, h_loot).is_some()
+        || component.find_canonical_entry_span(raw, h_cont).is_some()
+        || component.find_canonical_entry_span(raw, h_bund).is_some()
+        || component.find_canonical_entry_span(raw, h_bed).is_some()
+}
+
+/// Copies a slice `[offset .. min(src.len(), offset + out.len()))` and returns `(total, stamp, copied)`.
+@budget(max_heap_allocs: 0)
+priv fn ic_slice_copy(src: [u8], stamp: u64, offset: u64, mut out: [u8]) -> (i64, u64, u64) {
+    if src.len() > marrow.COMPONENT_MAX_PATCH_BYTES {
+        return (marrow.COMPONENT_READ_ERR_OVERSIZED, 0u64, 0u64)
+    }
+    let total: u64 = src.len()
+    if offset >= total || out.len() == 0u64 {
+        return (total.to_i64(), stamp, 0u64)
+    }
+    let rem: u64 = total - offset
+    let cn: u64 = if rem < out.len() { rem } else { out.len() }
+    let i: u64 = 0u64
+    while i < cn {
+        out[i] = src[offset + i]
+        i += 1u64
+    }
+    (total.to_i64(), stamp, cn)
+}
+
+/// Tries to satisfy a `component_read` chunk from the local `MCD1` cache / pending / sim store.
+/// Returns `.Some((status, stamp, copied))` on hit or fail-closed, or `.None` to consult the JVM upcall.
+priv fn ic_try_local_read(
+    mut b: HostBridge,
+    meta_id: u32,
+    component_hash: u64,
+    redact: bool,
+    offset: u64,
+    mut out: [u8],
+) -> Option<(i64, u64, u64)> needs { sys.SysC } {
+    let _dr: u32 = rt_item_comp_drain_delta_ring(mut b)
+    let hq_bound: bool = sys.SysC.msys_host_query_get_fn() != 0u64
+    if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b.item_comp) is .Some(bx) {
+        let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+        let res: Option<(i64, u64, u64)> = match component.ComponentInternTable.lookup_by_id(sl[0u64].table, meta_id) {
+            .Some(raw) => ic_read_from_raw(raw, sl[0u64].epoch, component_hash, redact, hq_bound, offset, mut out),
+            .None => .None,
+        }
+        b.item_comp = .Some(move bx)
+        if res.is_some() {
+            return res
+        }
+    }
+    // Check offline/queued pending Blood-originated component interns.
+    let pi: u64 = 0u64
+    while pi < b.pending_component_interns.len() {
+        if b.pending_component_interns[pi].meta_id == meta_id {
+            let raw: [u8] = b.pending_component_interns[pi].payload.view_of()
+            return ic_read_from_raw(raw, 0u64, component_hash, redact, hq_bound, offset, mut out)
+        }
+        pi += 1u64
+    }
+    if b.frame_addr == 0u64 {
+        if b.sim.interned_components.get_view(meta_id) is .Some(blob) {
+            return ic_read_from_raw(blob.view_of(), 0u64, component_hash, redact, hq_bound, offset, mut out)
+        }
+    }
+    .None
+}
+
+priv fn ic_read_from_raw(
+    raw: [u8],
+    epoch: u64,
+    component_hash: u64,
+    redact: bool,
+    hq_bound: bool,
+    offset: u64,
+    mut out: [u8],
+) -> Option<(i64, u64, u64)> {
+    if redact && ic_patch_may_hold_loot_seed(raw) {
+        if hq_bound {
+            return .None
+        }
+        // Fail closed offline when a patch may contain an unredacted SeededContainerLoot seed.
+        return .Some((marrow.COMPONENT_READ_ERR_NOT_FOUND, 0u64, 0u64))
+    }
+    let stamp: u64 = std.hash.xxh64(raw, epoch)
+    if component_hash == 0u64 {
+        return .Some(ic_slice_copy(raw, stamp, offset, mut out))
+    }
+    let .Some((vo, vl)) = component.find_canonical_entry_span(raw, component_hash) else {
+        return .Some((marrow.COMPONENT_READ_ERR_NOT_FOUND, 0u64, 0u64))
+    }
+    .Some(ic_slice_copy(raw[vo..vo + vl], stamp, offset, mut out))
+}
+
+priv fn ic_reply_comp_read_err(out_ptr: u64, out_cap: u32, code: i64) -> i32 needs { sys.SysC } {
+    if out_cap.to_u64() < marrow.COMPONENT_READ_RESP_HDR_BYTES {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 20] = [0u8; 20]
+    wire.put_i64_le(mut hdr, 0u64, code)
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    20i32
+}
+
+priv fn ic_read_chunk_handle(
+    bh: u64,
+    meta_id: u32,
+    req_flags: u32,
+    component_hash: u64,
+    offset: u32,
+    mut out: [u8],
+) -> (i64, u64, u64) needs { sys.SysC } {
+    if meta_id == marrow.META_ID_INVALID {
+        return (marrow.COMPONENT_READ_ERR_NOT_FOUND, 0u64, 0u64)
+    }
+    if meta_id == marrow.META_ID_EMPTY {
+        if component_hash != 0u64 {
+            return (marrow.COMPONENT_READ_ERR_NOT_FOUND, 0u64, 0u64)
+        }
+        let emp: [u8; 12] = marrow.empty_mcp1_patch()
+        return ic_slice_copy(emp, 0u64, offset.to_u64(), mut out)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let is_srv: bool = b_sl[0u64].is_server_hook
+    let redact: bool = !is_srv || (req_flags & marrow.COMPONENT_READ_FLAG_REDACT_LOOT_SEED) != 0u32
+    let local: Option<(i64, u64, u64)> = ic_try_local_read(
+        mut b_sl[0u64], meta_id, component_hash, redact, offset.to_u64(), mut out,
+    )
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if local is .Some(hit) {
+        return hit
+    }
+    if sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return (marrow.COMPONENT_READ_ERR_NOT_FOUND, 0u64, 0u64)
+    }
+    let eff_flags: u32 = if redact { req_flags | marrow.COMPONENT_READ_FLAG_REDACT_LOOT_SEED } else { req_flags }
+    let want: u64 = if out.len() < marrow.COMPONENT_READ_MAX_CHUNK_BYTES {
+        out.len()
+    } else {
+        marrow.COMPONENT_READ_MAX_CHUNK_BYTES
+    }
+    let req: [u8; 24] = [0u8; 24]
+    let _ok: bool = marrow.encode_component_read_req(mut req, meta_id, eff_flags, component_hash, offset, want.to_u32())
+    if want <= 4096u64 {
+        let resp: [u8; 4116] = [0u8; 4116]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_READ, req, mut resp[0u64..(20u64 + want)])
+        if rc < 20i64 {
+            let err: i64 = if rc == marrow.COMPONENT_READ_ERR_OVERSIZED {
+                marrow.COMPONENT_READ_ERR_OVERSIZED
+            } else {
+                marrow.COMPONENT_READ_ERR_NOT_FOUND
+            }
+            return (err, 0u64, 0u64)
+        }
+        let status: i64 = wire.get_i64_le(resp, 0u64)
+        let stamp: u64 = wire.get_u64_le(resp, 8u64)
+        let cn: u64 = wire.get_u32_le(resp, 16u64).to_u64()
+        if status < 0i64 || cn > want || cn > rc.to_u64() - 20u64 {
+            return (if status == marrow.COMPONENT_READ_ERR_OVERSIZED { status } else { marrow.COMPONENT_READ_ERR_NOT_FOUND }, 0u64, 0u64)
+        }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = resp[20u64 + i]
+            i += 1u64
+        }
+        return (status, stamp, cn)
+    }
+    let resp: Vec<u8> = Vec.filled<u8>(20u64 + want, 0u8)
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_READ, req, mut resp.view_of_mut())
+    if rc < 20i64 {
+        let err: i64 = if rc == marrow.COMPONENT_READ_ERR_OVERSIZED {
+            marrow.COMPONENT_READ_ERR_OVERSIZED
+        } else {
+            marrow.COMPONENT_READ_ERR_NOT_FOUND
+        }
+        return (err, 0u64, 0u64)
+    }
+    let rv: [u8] = resp.view_of()
+    let status: i64 = wire.get_i64_le(rv, 0u64)
+    let stamp: u64 = wire.get_u64_le(rv, 8u64)
+    let cn: u64 = wire.get_u32_le(rv, 16u64).to_u64()
+    if status < 0i64 || cn > want || cn > rc.to_u64() - 20u64 {
+        return (if status == marrow.COMPONENT_READ_ERR_OVERSIZED { status } else { marrow.COMPONENT_READ_ERR_NOT_FOUND }, 0u64, 0u64)
+    }
+    let i: u64 = 0u64
+    while i < cn {
+        out[i] = rv[20u64 + i]
+        i += 1u64
+    }
+    (status, stamp, cn)
+}
+
+// ---------------------------------------------------------------------------
+// Direct RuntimeWorldRead / RuntimeWorldWrite helpers (bh is NOT held across upcalls)
+// ---------------------------------------------------------------------------
+
+priv fn rtw_component_read(bh: u64, meta_id: u32, flags: u32, component_hash: u64, mut out: [u8]) -> i64 needs { sys.SysC } {
+    let copied: u64 = 0u64
+    let target: u64 = out.len()
+    let expected_total: i64 = 0i64
+    let expected_stamp: u64 = 0u64
+    let first: bool = true
+    while first || copied < target {
+        let rem: u64 = target - copied
+        let want: u64 = if rem < marrow.COMPONENT_READ_MAX_CHUNK_BYTES { rem } else { marrow.COMPONENT_READ_MAX_CHUNK_BYTES }
+        let (status, stamp, cn): (i64, u64, u64) = ic_read_chunk_handle(
+            bh, meta_id, flags, component_hash, copied.to_u32(), mut out[copied..(copied + want)],
+        )
+        if status < 0i64 {
+            return if first { status } else { marrow.COMPONENT_READ_ERR_CHANGED }
+        }
+        if first {
+            expected_total = status
+            expected_stamp = stamp
+            if status.to_u64() < target {
+                target = status.to_u64()
+            }
+            first = false
+        } else if status != expected_total || stamp != expected_stamp {
+            return marrow.COMPONENT_READ_ERR_CHANGED
+        }
+        if cn == 0u64 && copied < target {
+            return marrow.COMPONENT_READ_ERR_NOT_FOUND
+        }
+        copied += cn
+    }
+    expected_total
+}
+
+priv fn rtw_item_container_info(meta_id: u32) -> Option<marrow.ItemContainerInfo> needs { sys.SysC } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, meta_id)
+    let resp: [u8; 24] = [0u8; 24]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_CONTAINER_INFO, req, mut resp)
+    if rc != 24i64 { return .None }
+    marrow.decode_item_container_info(resp)
+}
+
+priv fn rtw_item_container_slots(meta_id: u32, start: u32, mut out: [marrow.ContainerSlot]) -> u32 needs { sys.SysC } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return 0u32
+    }
+    let hard: u64 = marrow.ITEM_MAX_CONTAINER_SLOTS.to_u64()
+    let want: u64 = if out.len() < hard { out.len() } else { hard }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut req, 0u64, meta_id)
+    wire.put_u32_le(mut req, 4u64, start)
+    wire.put_u32_le(mut req, 8u64, want.to_u32())
+    let resp: Vec<u8> = Vec.filled<u8>(8u64 + want * marrow.CONTAINER_SLOT_WIRE_BYTES, 0u8)
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_CONTAINER_SLOTS, req, mut resp.view_of_mut())
+    if rc < 8i64 { return 0u32 }
+    let rv: [u8] = resp.view_of()
+    let total: u32 = wire.get_u32_le(rv, 0u64)
+    let copied: u64 = wire.get_u32_le(rv, 4u64).to_u64()
+    if copied > want || copied > (rc.to_u64() - 8u64) / marrow.CONTAINER_SLOT_WIRE_BYTES {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < copied {
+        let off: u64 = 8u64 + i * marrow.CONTAINER_SLOT_WIRE_BYTES
+        if marrow.decode_container_slot(rv[off..off + marrow.CONTAINER_SLOT_WIRE_BYTES]) is .Some(cs) {
+            out[i] = cs
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn rtw_item_container_loot_table(meta_id: u32, mut out: [u8]) -> u32 needs { sys.SysC } {
+    if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+        return 0u32
+    }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut req, 0u64, meta_id)
+    let resp: [u8; 264] = [0u8; 264]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_CONTAINER_LOOT_TABLE, req, mut resp)
+    if rc < 8i64 { return 0u32 }
+    let total: u32 = wire.get_u32_le(resp, 0u64)
+    let avail: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+    if avail > rc.to_u64() - 8u64 { return 0u32 }
+    let cn: u64 = if avail < out.len() { avail } else { out.len() }
+    let i: u64 = 0u64
+    while i < cn { out[i] = resp[8u64 + i]; i += 1u64 }
+    total
+}
+
+priv fn rtw_item_food(item_hash: u64, meta_id: u32) -> Option<marrow.ItemFoodInfo> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    let resp: [u8; 32] = [0u8; 32]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_FOOD, req, mut resp)
+    if rc != 32i64 { return .None }
+    marrow.decode_item_food_info(resp)
+}
+
+priv fn rtw_item_consume_effects(item_hash: u64, meta_id: u32, mut out: [marrow.ItemConsumeEffect]) -> u32 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || out.len() == 0u64 {
+        return 0u32
+    }
+    let hard: u64 = marrow.ITEM_MAX_CONSUME_EFFECTS.to_u64()
+    let want: u64 = if out.len() < hard { out.len() } else { hard }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, want.to_u32())
+    let resp: [u8; 772] = [0u8; 772]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_CONSUME_EFFECTS, req, mut resp[0u64..(4u64 + want * 24u64)])
+    if rc < 4i64 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    if cnt > want || cnt > (rc.to_u64() - 4u64) / 24u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * 24u64
+        if marrow.decode_item_consume_effect(resp[off..off + 24u64]) is .Some(ef) {
+            out[i] = ef
+        }
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+priv fn rtw_item_details_for(item_hash: u64, meta_id: u32) -> Option<marrow.ItemDetails> needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    let resp: [u8; 36] = [0u8; 36]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_DETAILS_FOR, req, mut resp)
+    if rc != 36i64 { return .None }
+    marrow.decode_item_details(resp)
+}
+
+priv fn rtw_item_enchantments_for(item_hash: u64, meta_id: u32, mut out: [marrow.ItemEnchantment]) -> u32 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || out.len() == 0u64 {
+        return 0u32
+    }
+    let hard: u64 = marrow.ITEM_MAX_ENCHANTMENTS.to_u64()
+    let want: u64 = if out.len() < hard { out.len() } else { hard }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    wire.put_u32_le(mut req, 12u64, want.to_u32())
+    let resp: [u8; 772] = [0u8; 772]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_ENCHANTMENTS_FOR, req, mut resp[0u64..(4u64 + want * 12u64)])
+    if rc < 4i64 { return 0u32 }
+    let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+    if cnt > want || cnt > (rc.to_u64() - 4u64) / 12u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = 4u64 + i * 12u64
+        if marrow.decode_item_enchantment(resp[off..off + 12u64]) is .Some(e) {
+            out[i] = e
+        }
+        i += 1u64
+    }
+    cnt.to_u32()
+}
+
+priv fn rtw_item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32 needs { sys.SysC } {
+    if item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || kind >= marrow.ITEM_TEXT_KIND_COUNT {
+        return 0u32
+    }
+    let want: u64 = if out.len() < 1024u64 { out.len() } else { 1024u64 }
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_u64_le(mut req, 0u64, item_hash)
+    wire.put_u32_le(mut req, 8u64, meta_id)
+    req[12u64] = kind
+    wire.put_u32_le(mut req, 16u64, index)
+    wire.put_u32_le(mut req, 20u64, want.to_u32())
+    let resp: [u8; 1032] = [0u8; 1032]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_ITEM_TEXT_FOR, req, mut resp[0u64..(8u64 + want)])
+    if rc < 8i64 { return 0u32 }
+    let total: u32 = wire.get_u32_le(resp, 0u64)
+    let cn: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+    if cn > want || cn > rc.to_u64() - 8u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < cn { out[i] = resp[8u64 + i]; i += 1u64 }
+    total
+}
+
+priv fn ic_call_hq_merge(base_meta_id: u32, overlay: [u8]) -> u32 needs { sys.SysC } {
+    let n: u64 = overlay.len()
+    let resp: [u8; 4] = [0u8; 4]
+    if n <= 252u64 {
+        let req: [u8; 256] = [0u8; 256]
+        wire.put_u32_le(mut req, 0u64, base_meta_id)
+        let i: u64 = 0u64
+        while i < n { req[4u64 + i] = overlay[i]; i += 1u64 }
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_MERGE, req[0u64..(4u64 + n)], mut resp)
+        return if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { marrow.META_ID_INVALID }
+    }
+    let req: Vec<u8> = Vec.filled<u8>(4u64 + n, 0u8)
+    let rv: [u8] = req.view_of_mut()
+    wire.put_u32_le(mut rv, 0u64, base_meta_id)
+    let i: u64 = 0u64
+    while i < n { rv[4u64 + i] = overlay[i]; i += 1u64 }
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_MERGE, req.view_of(), mut resp)
+    if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { marrow.META_ID_INVALID }
+}
+
+priv fn rtw_component_merge(bh: u64, base_meta_id: u32, overlay: [u8]) -> u32 needs { sys.SysC } {
+    if base_meta_id == marrow.META_ID_INVALID || !component.is_valid_canonical_patch(overlay) {
+        return marrow.META_ID_INVALID
+    }
+    let b_bx0: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl0: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx0)
+    let denied: bool = rt_bridge_uses_live_world(b_sl0[0u64]) && !b_sl0[0u64].is_server_hook
+    let is_offline: bool = b_sl0[0u64].frame_addr == 0u64
+    rt_box_put<HostBridge>(bh, move b_bx0)
+    if denied {
+        return marrow.META_ID_INVALID
+    }
+    if sys.SysC.msys_host_query_get_fn() != 0u64 {
+        let got: u32 = ic_call_hq_merge(base_meta_id, overlay)
+        if got != marrow.META_ID_INVALID || base_meta_id == marrow.META_ID_EMPTY {
+            return got
+        }
+        // If base_meta_id is still queued in pending_component_interns, merge locally and intern synchronously.
+        let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+        let merged_opt: Option<Vec<u8>> = .None
+        let pi: u64 = 0u64
+        while pi < b_sl1[0u64].pending_component_interns.len() {
+            if b_sl1[0u64].pending_component_interns[pi].meta_id == base_meta_id {
+                merged_opt = component.merge_canonical_patches(
+                    b_sl1[0u64].pending_component_interns[pi].payload.view_of(),
+                    overlay,
+                )
+                break
+            }
+            pi += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx1)
+        if merged_opt is .Some(merged) {
+            return ic_call_hq_merge(marrow.META_ID_EMPTY, merged.view_of())
+        }
+        return marrow.META_ID_INVALID
+    }
+    if !is_offline {
+        return marrow.META_ID_INVALID
+    }
+    // Offline unit-test mode: merge in-memory using b.item_comp.table / b.sim.interned_components.
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let _dr: u32 = rt_item_comp_drain_delta_ring(mut b_sl[0u64])
+    let bx: std.Box<ItemCompBridgeState> = ic_ensure_box(mut b_sl[0u64])
+    let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+    let merged_opt: Option<Vec<u8>> = if base_meta_id == marrow.META_ID_EMPTY {
+        let emp: [u8; 12] = marrow.empty_mcp1_patch()
+        component.merge_canonical_patches(emp, overlay)
+    } else if component.ComponentInternTable.lookup_by_id(sl[0u64].table, base_meta_id) is .Some(base_raw) {
+        component.merge_canonical_patches(base_raw, overlay)
+    } else if b_sl[0u64].sim.interned_components.get_view(base_meta_id) is .Some(sim_raw) {
+        component.merge_canonical_patches(sim_raw.view_of(), overlay)
+    } else {
+        .None
+    }
+    let out_id: u32 = match merged_opt {
+        .Some(merged) => match component.ComponentInternTable.intern_canonical(mut sl[0u64].table, merged.view_of()) {
+            .Some(id) => id,
+            .None => marrow.META_ID_INVALID,
+        },
+        .None => marrow.META_ID_INVALID,
+    }
+    b_sl[0u64].item_comp = .Some(move bx)
+    rt_box_put<HostBridge>(bh, move b_bx)
+    out_id
+}
+
+priv fn rtw_player_slot_container_extract(
+    bh: u64,
+    player_id: u32,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    max_count: u32,
+) -> u32 needs { sys.SysC } {
+    if max_count == 0u32 || item_hash == 0u64 || meta_id == marrow.META_ID_INVALID || slot.to_u64() >= world_mirror.PLAYER_INV_SLOTS {
+        return 0u32
+    }
+    let b_bx0: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl0: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx0)
+    let live: bool = rt_bridge_uses_live_world(b_sl0[0u64])
+    let denied: bool = live && !b_sl0[0u64].is_server_hook
+    let eid: u64 = rt_resolve_player_entity_id(b_sl0[0u64], player_id)
+    rt_box_put<HostBridge>(bh, move b_bx0)
+    if denied || sys.SysC.msys_host_query_get_fn() == 0u64 {
+        return 0u32
+    }
+    let target_pid: u32 = if eid != 0u64 { (eid & 0xFFFF_FFFFu64).to_u32() } else { player_id }
+    let req: [u8; 24] = [0u8; 24]
+    if !marrow.encode_container_extract_req(mut req, target_pid, slot, item_hash, meta_id, max_count) {
+        return 0u32
+    }
+    let resp: [u8; 8] = [0u8; 8]
+    let rc: i64 = sys.SysC.msys_host_query_call(HQ_PLAYER_SLOT_CONTAINER_EXTRACT, req, mut resp)
+    if rc != 8i64 {
+        return 0u32
+    }
+    let extracted: u32 = wire.get_u32_le(resp, 0u64)
+    let new_meta: u32 = wire.get_u32_le(resp, 4u64)
+    if extracted > 0u32 && live && eid != 0u64 && new_meta != marrow.META_ID_INVALID {
+        let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+        if world_mirror.get_player(b_sl1[0u64].world_mirror.players, eid) is .Some(player) {
+            let su: u64 = slot.to_u64()
+            let cur: world_mirror.MirrorStack = player.slots[su]
+            if !world_mirror.mirror_stack_is_empty(cur) {
+                cur.meta_id = new_meta
+                let _ok: bool = world_mirror.set_player_slot(mut b_sl1[0u64].world_mirror.players, eid, slot.to_u8(), cur, player.inv_gen)
+                rtw_clear_player_slot_mid1(mut b_sl1[0u64].world_mirror.players, eid, slot)
+                if eid == b_sl1[0u64].local_player_entity_id {
+                    b_sl1[0u64].inv.slots[su] = rt_inv_slot_from_mirror(cur)
+                }
+            }
+        }
+        rt_box_put<HostBridge>(bh, move b_bx1)
+    }
+    extracted
+}
+
+// ---------------------------------------------------------------------------
+// Vtable dispatchers (called from loader.blood)
+// ---------------------------------------------------------------------------
+
+priv fn svc_wr_item_comp(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_WR_COMPONENT_READ {
+        let .Some((meta_id, flags, comp_hash, offset, max_u32)) = marrow.decode_component_read_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let hdr_len: u64 = marrow.COMPONENT_READ_RESP_HDR_BYTES
+        if out_cap.to_u64() < hdr_len {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if out_ptr == 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let fit: u64 = out_cap.to_u64() - hdr_len
+        let want0: u64 = if max_u32.to_u64() < fit { max_u32.to_u64() } else { fit }
+        let want: u64 = if want0 < marrow.COMPONENT_READ_MAX_CHUNK_BYTES { want0 } else { marrow.COMPONENT_READ_MAX_CHUNK_BYTES }
+        if want <= 4096u64 {
+            let buf: [u8; 4116] = [0u8; 4116]
+            let (status, stamp, cn): (i64, u64, u64) = ic_read_chunk_handle(
+                bh, meta_id, flags, comp_hash, offset, mut buf[20u64..(20u64 + want)],
+            )
+            if status < 0i64 {
+                return ic_reply_comp_read_err(out_ptr, out_cap, status)
+            }
+            wire.put_i64_le(mut buf, 0u64, status)
+            wire.put_u64_le(mut buf, 8u64, stamp)
+            wire.put_u32_le(mut buf, 16u64, cn.to_u32())
+            return svc_reply_bytes(out_ptr, out_cap, buf[0u64..(20u64 + cn)])
+        }
+        let tmp: Vec<u8> = Vec.filled<u8>(want, 0u8)
+        let (status, stamp, cn): (i64, u64, u64) = ic_read_chunk_handle(
+            bh, meta_id, flags, comp_hash, offset, mut tmp.view_of_mut(),
+        )
+        if status < 0i64 {
+            return ic_reply_comp_read_err(out_ptr, out_cap, status)
+        }
+        let hdr: [u8; 20] = [0u8; 20]
+        wire.put_i64_le(mut hdr, 0u64, status)
+        wire.put_u64_le(mut hdr, 8u64, stamp)
+        wire.put_u32_le(mut hdr, 16u64, cn.to_u32())
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        if cn > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + 20u64, tmp.view_of()[0u64..cn])
+        }
+        return (20u64 + cn).to_i32()
+    }
+    if op == marrow.OP_WR_ITEM_CONTAINER_INFO {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 25u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let out_buf: [u8; 25] = [0u8; 25]
+        if rtw_item_container_info(meta_id) is .Some(info) {
+            out_buf[0u64] = 1u8
+            let _ok: bool = marrow.encode_item_container_info(mut out_buf[1u64..25u64], info)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf)
+    }
+    if op == marrow.OP_WR_ITEM_CONTAINER_SLOTS {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let start: u32 = wire.get_u32_le(in_bytes, 4u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        let hard: u64 = marrow.ITEM_MAX_CONTAINER_SLOTS.to_u64()
+        let want0: u64 = if req_max < hard { req_max } else { hard }
+        let fit: u64 = (out_cap.to_u64() - 8u64) / marrow.CONTAINER_SLOT_WIRE_BYTES
+        if fit < want0 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if meta_id == marrow.META_ID_EMPTY || meta_id == marrow.META_ID_INVALID {
+            let z: [u8; 8] = [0u8; 8]
+            return svc_reply_bytes(out_ptr, out_cap, z)
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        wire.put_u32_le(mut req, 4u64, start)
+        wire.put_u32_le(mut req, 8u64, want0.to_u32())
+        let rcap: u32 = (8u64 + want0 * marrow.CONTAINER_SLOT_WIRE_BYTES).to_u32()
+        let rc: i64 = sys.SysC.msys_host_query_call_raw(HQ_ITEM_CONTAINER_SLOTS, req, out_ptr, rcap)
+        if rc < 8i64 || rc.to_u64() > rcap.to_u64() {
+            let z: [u8; 8] = [0u8; 8]
+            return svc_reply_bytes(out_ptr, out_cap, z)
+        }
+        return rc.to_i32()
+    }
+    if op == marrow.OP_WR_ITEM_CONTAINER_LOOT_TABLE {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        let hard: u64 = marrow.ITEM_MAX_LOOT_TABLE_BYTES.to_u64()
+        let cap: u64 = if req_max < hard { req_max } else { hard }
+        let buf: [u8; 256] = [0u8; 256]
+        let total: u32 = rtw_item_container_loot_table(meta_id, mut buf[0u64..cap])
+        return svc_reply_item_text(out_ptr, out_cap, total, cap, buf[0u64..cap])
+    }
+    if op == marrow.OP_WR_ITEM_FOOD {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 33u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let out_buf: [u8; 33] = [0u8; 33]
+        if rtw_item_food(item_hash, meta_id) is .Some(info) {
+            out_buf[0u64] = 1u8
+            let _ok: bool = marrow.encode_item_food_info(mut out_buf[1u64..33u64], info)
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf)
+    }
+    if op == marrow.OP_WR_ITEM_CONSUME_EFFECTS {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let hard: u64 = marrow.ITEM_MAX_CONSUME_EFFECTS.to_u64()
+        let want: u64 = if req_max < hard { req_max } else { hard }
+        let items: [marrow.ItemConsumeEffect; 32] = [marrow.item_consume_effect_empty(); 32]
+        let cnt: u64 = rtw_item_consume_effects(item_hash, meta_id, mut items[0u64..want]).to_u64()
+        let need: u64 = 4u64 + cnt * marrow.ITEM_CONSUME_EFFECT_WIRE_BYTES
+        if out_cap.to_u64() < need { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out_buf: [u8; 772] = [0u8; 772]
+        wire.put_u32_le(mut out_buf, 0u64, cnt.to_u32())
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * marrow.ITEM_CONSUME_EFFECT_WIRE_BYTES
+            let _ok: bool = marrow.encode_item_consume_effect(mut out_buf[off..off + marrow.ITEM_CONSUME_EFFECT_WIRE_BYTES], items[i])
+            i += 1u64
+        }
+        return svc_reply_bytes(out_ptr, out_cap, out_buf[0u64..need])
+    }
+    if op == marrow.OP_WR_ITEM_DETAILS_FOR {
+        if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 37u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        return svc_reply_item_details(out_ptr, out_cap, rtw_item_details_for(item_hash, meta_id))
+    }
+    if op == marrow.OP_WR_ITEM_ENCHANTMENTS_FOR {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 12u64).to_u64()
+        let hard: u64 = marrow.ITEM_MAX_ENCHANTMENTS.to_u64()
+        let want: u64 = if req_max < hard { req_max } else { hard }
+        let items: [marrow.ItemEnchantment; 64] = [marrow.item_enchantment_empty(); 64]
+        let cnt: u64 = rtw_item_enchantments_for(item_hash, meta_id, mut items[0u64..want]).to_u64()
+        return svc_reply_item_enchantments(out_ptr, out_cap, items, cnt)
+    }
+    if op == marrow.OP_WR_ITEM_TEXT_FOR {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let item_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let meta_id: u32 = wire.get_u32_le(in_bytes, 8u64)
+        let kind: u8 = in_bytes[12u64]
+        if kind >= marrow.ITEM_TEXT_KIND_COUNT { return abi_vtable.SVC_ERR_BAD_ARG }
+        let index: u32 = wire.get_u32_le(in_bytes, 16u64)
+        let req_max: u64 = wire.get_u32_le(in_bytes, 20u64).to_u64()
+        let cap: u64 = if req_max < 1024u64 { req_max } else { 1024u64 }
+        let buf: [u8; 1024] = [0u8; 1024]
+        let total: u32 = rtw_item_text_for(item_hash, meta_id, kind, index, mut buf[0u64..cap])
+        return svc_reply_item_text(out_ptr, out_cap, total, cap, buf[0u64..cap])
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ui_item_comp(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_UI_MENU_ITEM_META {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let denied: bool = b_sl[0u64].is_server_hook || svc_recipes_is_dedicated_server(b_sl[0u64])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if denied {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i64 = sys.SysC.msys_host_query_call(HQ_MENU_ITEM_META, in_bytes, mut resp)
+        let meta_id: u32 = if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { marrow.META_ID_EMPTY }
+        return svc_reply_u32(out_ptr, out_cap, meta_id)
+    }
+    if op == marrow.OP_UI_COMPONENT_INTERN_CLIENT {
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let denied: bool = b_sl[0u64].is_server_hook || svc_recipes_is_dedicated_server(b_sl[0u64])
+        let is_offline: bool = b_sl[0u64].frame_addr == 0u64
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if denied {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if in_bytes.len() < component.PATCH_HEADER_BYTES
+            || in_bytes.len() > marrow.CLIENT_COMPONENT_INTERN_MAX_BYTES
+            || !component.is_valid_canonical_patch(in_bytes)
+        {
+            return svc_reply_u32(out_ptr, out_cap, marrow.META_ID_INVALID)
+        }
+        if component.is_empty_canonical_patch(in_bytes) {
+            return svc_reply_u32(out_ptr, out_cap, marrow.META_ID_EMPTY)
+        }
+        if sys.SysC.msys_host_query_get_fn() != 0u64 {
+            let resp: [u8; 4] = [0u8; 4]
+            let rc: i64 = sys.SysC.msys_host_query_call(HQ_COMPONENT_INTERN_CLIENT, in_bytes, mut resp)
+            let id: u32 = if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { marrow.META_ID_INVALID }
+            return svc_reply_u32(out_ptr, out_cap, id)
+        }
+        if !is_offline {
+            return svc_reply_u32(out_ptr, out_cap, marrow.META_ID_INVALID)
+        }
+        let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl1: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx1)
+        let bx: std.Box<ItemCompBridgeState> = ic_ensure_box(mut b_sl1[0u64])
+        let sl: [ItemCompBridgeState] = std.Box.view_of_mut<ItemCompBridgeState>(mut bx)
+        let id: u32 = match component.ComponentInternTable.intern_canonical(mut sl[0u64].table, in_bytes) {
+            .Some(v) => v,
+            .None => marrow.META_ID_INVALID,
+        }
+        b_sl1[0u64].item_comp = .Some(move bx)
+        rt_box_put<HostBridge>(bh, move b_bx1)
+        return svc_reply_u32(out_ptr, out_cap, id)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+priv fn svc_ww_item_comp(
+    bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_WW_COMPONENT_MERGE {
+        let .Some((base_meta_id, plen)) = marrow.decode_component_intern_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let denied: bool = rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if denied {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if plen < component.PATCH_HEADER_BYTES || plen > marrow.COMPONENT_MAX_PATCH_BYTES {
+            return svc_reply_u32(out_ptr, out_cap, marrow.META_ID_INVALID)
+        }
+        let overlay: [u8] = in_bytes[8u64..(8u64 + plen)]
+        let id: u32 = rtw_component_merge(bh, base_meta_id, overlay)
+        return svc_reply_u32(out_ptr, out_cap, id)
+    }
+    if op == marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT {
+        let .Some((pid, slot, item_hash, meta_id, max_count)) = marrow.decode_container_extract_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let denied: bool = rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if denied {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let taken: u32 = rtw_player_slot_container_extract(bh, pid, slot, item_hash, meta_id, max_count)
+        return svc_reply_u32(out_ptr, out_cap, taken)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}

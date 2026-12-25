@@ -2954,6 +2954,23 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_decode_player_tab_text(resp.view_of()[0u64..n], mut text)
     }
+    fn menu_item_meta(slot: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return META_ID_EMPTY
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, slot)
+        bmod_call_u32_or(ctx, abi_vtable.SVC_UI, OP_UI_MENU_ITEM_META, req, META_ID_EMPTY)
+    }
+    fn component_intern_client(mcp1: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI)
+            || mcp1.len() < 12u64
+            || mcp1.len() > CLIENT_COMPONENT_INTERN_MAX_BYTES
+        {
+            return META_ID_INVALID
+        }
+        bmod_call_u32_or(ctx, abi_vtable.SVC_UI, OP_UI_COMPONENT_INTERN_CLIENT, mcp1, META_ID_INVALID)
+    }
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {
@@ -4708,6 +4725,179 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         if total > ENDER_CHEST_SLOTS { ENDER_CHEST_SLOTS } else { total }
     }
+    fn component_read(meta_id: u32, component_hash: u64, mut out: [u8]) -> i64 {
+        bmod_call_component_read(ctx, meta_id, 0u32, component_hash, mut out)
+    }
+    fn component_export(meta_id: u32, mut out: [u8]) -> i64 {
+        bmod_call_component_read(ctx, meta_id, COMPONENT_READ_FLAG_REDACT_LOOT_SEED, 0u64, mut out)
+    }
+    fn item_container_info(meta_id: u32) -> Option<ItemContainerInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+            return .None
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        let resp: [u8; 25] = [0u8; 25]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CONTAINER_INFO, req, mut resp) else {
+            return .None
+        }
+        if n < 25u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        decode_item_container_info(resp[1u64..25u64])
+    }
+    fn item_container_slots(meta_id: u32, start: u32, mut out: [ContainerSlot]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+            return 0u32
+        }
+        let hard: u64 = ITEM_MAX_CONTAINER_SLOTS.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        wire.put_u32_le(mut req, 4u64, start)
+        wire.put_u32_le(mut req, 8u64, want.to_u32())
+        let rcap: u64 = 8u64 + want * CONTAINER_SLOT_WIRE_BYTES
+        if want <= 32u64 {
+            let resp: [u8; 1032] = [0u8; 1032]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CONTAINER_SLOTS, req, mut resp[0u64..rcap]) else {
+                return 0u32
+            }
+            if n < 8u64 { return 0u32 }
+            let total: u32 = wire.get_u32_le(resp, 0u64)
+            let copied: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+            if copied > want || copied > (n - 8u64) / CONTAINER_SLOT_WIRE_BYTES { return 0u32 }
+            let i: u64 = 0u64
+            while i < copied {
+                let off: u64 = 8u64 + i * CONTAINER_SLOT_WIRE_BYTES
+                if decode_container_slot(resp[off..off + CONTAINER_SLOT_WIRE_BYTES]) is .Some(cs) {
+                    out[i] = cs
+                }
+                i += 1u64
+            }
+            return total
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(rcap, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CONTAINER_SLOTS, req, mut resp.view_of_mut()) else {
+            return 0u32
+        }
+        if n < 8u64 { return 0u32 }
+        let rv: [u8] = resp.view_of()
+        let total: u32 = wire.get_u32_le(rv, 0u64)
+        let copied: u64 = wire.get_u32_le(rv, 4u64).to_u64()
+        if copied > want || copied > (n - 8u64) / CONTAINER_SLOT_WIRE_BYTES { return 0u32 }
+        let i: u64 = 0u64
+        while i < copied {
+            let off: u64 = 8u64 + i * CONTAINER_SLOT_WIRE_BYTES
+            if decode_container_slot(rv[off..off + CONTAINER_SLOT_WIRE_BYTES]) is .Some(cs) {
+                out[i] = cs
+            }
+            i += 1u64
+        }
+        total
+    }
+    fn item_container_loot_table(meta_id: u32, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || meta_id == META_ID_EMPTY || meta_id == META_ID_INVALID {
+            return 0u32
+        }
+        let hard: u64 = ITEM_MAX_LOOT_TABLE_BYTES.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, meta_id)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: [u8; 264] = [0u8; 264]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CONTAINER_LOOT_TABLE, req, mut resp[0u64..(8u64 + want)]) else {
+            return 0u32
+        }
+        if n < 8u64 { return 0u32 }
+        let total: u32 = wire.get_u32_le(resp, 0u64)
+        let cn: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        if cn > want || cn > n - 8u64 { return 0u32 }
+        let i: u64 = 0u64
+        while i < cn {
+            out[i] = resp[8u64 + i]
+            i += 1u64
+        }
+        total
+    }
+    fn item_food(item_hash: u64, meta_id: u32) -> Option<ItemFoodInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID {
+            return .None
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        let resp: [u8; 33] = [0u8; 33]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_FOOD, req, mut resp) else {
+            return .None
+        }
+        if n < 33u64 || resp[0u64] != 1u8 {
+            return .None
+        }
+        decode_item_food_info(resp[1u64..33u64])
+    }
+    fn item_consume_effects(item_hash: u64, meta_id: u32, mut out: [ItemConsumeEffect]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 {
+            return 0u32
+        }
+        let hard: u64 = ITEM_MAX_CONSUME_EFFECTS.to_u64()
+        let want: u64 = if out.len() < hard { out.len() } else { hard }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, want.to_u32())
+        let resp: [u8; 772] = [0u8; 772]
+        let rcap: u64 = 4u64 + want * ITEM_CONSUME_EFFECT_WIRE_BYTES
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_CONSUME_EFFECTS, req, mut resp[0u64..rcap]) else {
+            return 0u32
+        }
+        if n < 4u64 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt > want || cnt > (n - 4u64) / ITEM_CONSUME_EFFECT_WIRE_BYTES { return 0u32 }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * ITEM_CONSUME_EFFECT_WIRE_BYTES
+            if decode_item_consume_effect(resp[off..off + ITEM_CONSUME_EFFECT_WIRE_BYTES]) is .Some(ef) {
+                out[i] = ef
+            }
+            i += 1u64
+        }
+        cnt.to_u32()
+    }
+    fn item_details_for(item_hash: u64, meta_id: u32) -> Option<ItemDetails> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID {
+            return .None
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        bmod_call_item_details(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_DETAILS_FOR, req)
+    }
+    fn item_enchantments_for(item_hash: u64, meta_id: u32, mut out: [ItemEnchantment]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID || out.len() == 0u64 {
+            return 0u32
+        }
+        let cap: u64 = ITEM_MAX_ENCHANTMENTS.to_u64()
+        let want: u64 = if out.len() < cap { out.len() } else { cap }
+        let max_out: u64 = bmod_clamp_items(want, 4u64, ITEM_ENCHANTMENT_WIRE_BYTES)
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        wire.put_u32_le(mut req, 12u64, max_out.to_u32())
+        bmod_call_item_enchantments(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_ENCHANTMENTS_FOR, req, max_out, mut out)
+    }
+    fn item_text_for(item_hash: u64, meta_id: u32, kind: u8, index: u32, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID || kind >= ITEM_TEXT_KIND_COUNT {
+            return 0u32
+        }
+        let max_bytes: u64 = bmod_item_text_req_cap(out.len())
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, item_hash)
+        wire.put_u32_le(mut req, 8u64, meta_id)
+        req[12u64] = kind
+        wire.put_u32_le(mut req, 16u64, index)
+        wire.put_u32_le(mut req, 20u64, max_bytes.to_u32())
+        bmod_call_item_text(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ITEM_TEXT_FOR, req, max_bytes, mut out)
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -5972,6 +6162,52 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             let _: u64 = copy_bytes_into(cb, mut sreq[(8u64 + ab.len())..(8u64 + ab.len() + cb.len())])
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_GRANT_ADVANCEMENT, sreq[0u64..(8u64 + ab.len() + cb.len())])
+    }
+    fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || base_meta_id == META_ID_INVALID
+            || overlay_mcp1.len() < 12u64
+            || overlay_mcp1.len() > COMPONENT_MAX_PATCH_BYTES
+        {
+            return META_ID_INVALID
+        }
+        let n: u64 = overlay_mcp1.len()
+        if n <= 248u64 {
+            let req: [u8; 256] = [0u8; 256]
+            wire.put_u32_le(mut req, 0u64, base_meta_id)
+            wire.put_u32_le(mut req, 4u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                req[8u64 + i] = overlay_mcp1[i]
+                i += 1u64
+            }
+            return bmod_call_u32_or(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPONENT_MERGE, req[0u64..(8u64 + n)], META_ID_INVALID)
+        }
+        let req: Vec<u8> = Vec.filled<u8>(8u64 + n, 0u8)
+        let rv: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rv, 0u64, base_meta_id)
+        wire.put_u32_le(mut rv, 4u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            rv[8u64 + i] = overlay_mcp1[i]
+            i += 1u64
+        }
+        bmod_call_u32_or(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPONENT_MERGE, req.view_of(), META_ID_INVALID)
+    }
+    fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || max_count == 0u32
+            || item_hash == 0u64
+            || meta_id == META_ID_INVALID
+            || slot >= 41u16
+        {
+            return 0u32
+        }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_container_extract_req(mut req, player_id, slot, item_hash, meta_id, max_count) {
+            return 0u32
+        }
+        bmod_call_u32_or(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT, req, 0u32)
     }
 }
 

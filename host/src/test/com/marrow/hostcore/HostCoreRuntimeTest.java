@@ -2058,7 +2058,7 @@ public final class HostCoreRuntimeTest {
         long pot = Xxh64.hash("minecraft:strong_healing");
         int flags = ItemDetailsCodec.FLAG_CUSTOM_NAME | ItemDetailsCodec.FLAG_UNBREAKABLE | ItemDetailsCodec.FLAG_STORED_ENCHANTS;
         int len = ItemDetailsCodec.encodeSet(
-            buf, 0x1_0000_002AL, 3, 1, 9999, 1561, flags | 0x8000, pot,
+            buf, 0x1_0000_002AL, 3, 1, 9999, 1561, flags | (ItemDetailsCodec.FLAG_MASK + 1), pot,
             new long[] { sharp, mend }, new int[] { 5, 1 }, 2,
             "Dawnbreaker", "Dawnbreaker", "Chronicle", "Alex",
             List.of("Line one", "Line two"), List.of("Page 1", "", "Page 3"),
@@ -2257,7 +2257,7 @@ public final class HostCoreRuntimeTest {
         checkEq(0, Xxh64.le32(sum, 32), "i329: summary book pages");
 
         byte[] clamped = new byte[ItemDetailsCodec.SUMMARY_BYTES];
-        checkEq(36, ItemDetailsCodec.encodeSummary(clamped, 0, 64, 999, 100, 0xFFFF, 0L, 99, 0, 0), "i329: clamped summary");
+        checkEq(36, ItemDetailsCodec.encodeSummary(clamped, 0, 64, 999, 100, 0xFFFF_FFFF, 0L, 99, 0, 0), "i329: clamped summary");
         checkEq(100, Xxh64.le32(clamped, 4), "i329: damage clamped");
         checkEq(ItemDetailsCodec.MAX_ENCHANTMENTS, Xxh64.le32(clamped, 24), "i329: ench clamped");
         checkEq(ItemDetailsCodec.FLAG_MASK, Xxh64.le32(clamped, 12), "i329: flags masked + HAS_OTHER");

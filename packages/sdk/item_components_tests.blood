@@ -1,0 +1,214 @@
+namespace marrow
+
+priv fn ic_make_single_mcp1(key: str, payload: [u8]) -> Vec<u8> {
+    let kb: [u8] = key
+    let kh: u64 = std.hash.xxh64(kb, 0u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + 16u64 + kb.len() + payload.len())
+    out.push_u32_le(0x3150_434Du32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    out.push_u64_le(kh)
+    out.push_u16_le(kb.len().to_u16())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(kb)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ic_codecs_zero_alloc() -> bool {
+    let f0: u32 = item_details_with_equippable_slot(ITEM_FLAG_GLINT | ITEM_FLAG_TRANSFORMER_HOE, ITEM_EQUIP_HEAD)
+    if item_equippable_slot(f0) != ITEM_EQUIP_HEAD { return false }
+    if (f0 & ITEM_FLAG_TRANSFORMER_HOE) == 0u32 { return false }
+    if item_equippable_slot(item_details_with_equippable_slot(f0, 99u8)) != ITEM_EQUIP_NONE { return false }
+
+    let ci: ItemContainerInfo = ItemContainerInfo {
+        flags: CONTAINER_INFO_HAS_BUNDLE | CONTAINER_INFO_HIDE_TOOLTIP | 0x8000u32
+        slot_count: 12u32, non_empty_count: 5u32, selected_index: 3i32,
+        loot_table_bytes: 24u32, custom_data_bytes: 64u32,
+    }
+    let cib: [u8; 24] = [0u8; 24]
+    if !encode_item_container_info(mut cib, ci) { return false }
+    let .Some(ci2) = decode_item_container_info(cib) else { return false }
+    if ci2.flags != (CONTAINER_INFO_HAS_BUNDLE | CONTAINER_INFO_HIDE_TOOLTIP) || ci2.selected_index != 3i32 { return false }
+
+    let cs: ContainerSlot = ContainerSlot {
+        slot: 17u16, flags: CONTAINER_SLOT_FLAG_GLINT | CONTAINER_SLOT_FLAG_DEPTH_LIMITED,
+        count: 42u32, item_hash: 0x1122_3344_5566_7788u64, meta_id: META_ID_INVALID,
+        damage: 10u32, max_damage: 250u32, pad0: 99u32,
+    }
+    let csb: [u8; 32] = [0u8; 32]
+    if !encode_container_slot(cs, mut csb) { return false }
+    let .Some(cs2) = decode_container_slot(csb) else { return false }
+    if cs2.slot != 17u16 || cs2.count != 42u32 || cs2.pad0 != 0u32 || cs2.meta_id != META_ID_INVALID { return false }
+
+    let fi: ItemFoodInfo = ItemFoodInfo {
+        flags: FOOD_FLAG_HAS_FOOD | FOOD_FLAG_HAS_CONSUMABLE | FOOD_FLAG_CAN_ALWAYS_EAT
+        nutrition: 4i32, saturation: f32.from_bits(0x7FC0_0000u32),
+        consume_seconds: -2.0f32, effect_count: 99u32, animation: 99u32,
+        use_remainder_hash: 0xABCDu64,
+    }
+    let fib: [u8; 32] = [0u8; 32]
+    if !encode_item_food_info(mut fib, fi) { return false }
+    let .Some(fi2) = decode_item_food_info(fib) else { return false }
+    if fi2.saturation != 0.0f32 || fi2.consume_seconds != 0.0f32 || fi2.effect_count != ITEM_MAX_CONSUME_EFFECTS || fi2.animation != ITEM_USE_ANIM_NONE || fi2.use_remainder_hash != 0xABCDu64 {
+        return false
+    }
+
+    let ce: ItemConsumeEffect = ItemConsumeEffect {
+        effect_hash: 0x99u64, amplifier: 1u32, duration_ticks: -1i32,
+        probability: 1.5f32, category: EFFECT_CAT_HARMFUL, group_index: 2u8, pad: 0u16,
+    }
+    let ceb: [u8; 24] = [0u8; 24]
+    if !encode_item_consume_effect(mut ceb, ce) { return false }
+    let .Some(ce2) = decode_item_consume_effect(ceb) else { return false }
+    if ce2.probability != 1.0f32 || ce2.category != EFFECT_CAT_HARMFUL || ce2.group_index != 2u8 || ce2.duration_ticks != -1i32 {
+        return false
+    }
+
+    let req: [u8; 24] = [0u8; 24]
+    if !encode_component_read_req(mut req, 7u32, COMPONENT_READ_FLAG_REDACT_LOOT_SEED, 0x55u64, 16u32, 128u32) { return false }
+    if decode_component_read_req(req) is .None { return false }
+    wire.put_u32_le(mut req, 4u64, 0x80u32)
+    if decode_component_read_req(req).is_some() { return false }
+
+    let exr: [u8; 24] = [0u8; 24]
+    if !encode_container_extract_req(mut exr, 1u32, 5u16, 0x77u64, 0u32, 32u32) { return false }
+    if decode_container_extract_req(exr) is .None { return false }
+    wire.put_u16_le(mut exr, 6u64, 1u16)
+    decode_container_extract_req(exr) is .None
+}
+
+test "item_components_codecs_zero_alloc" {
+    assert ic_codecs_zero_alloc()
+}
+
+test "item_components_sim_host_round_trip_merge_extract_and_denial" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _pe: ai.EntityId = sim_add_player(s, LOCAL_PLAYER_ID, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let p_name: Vec<u8> = ic_make_single_mcp1("minecraft:custom_name", "Wand")
+    let p_opt: Vec<u8> = ic_make_single_mcp1("cw:options", [1u8, 2u8, 3u8])
+    let h_name: u64 = std.hash.xxh64("minecraft:custom_name", 0u64)
+    let h_opt: u64 = std.hash.xxh64("cw:options", 0u64)
+    let h_stone: u64 = std.hash.xxh64("minecraft:stone", 0u64)
+    let h_dirt: u64 = std.hash.xxh64("minecraft:dirt", 0u64)
+    let h_box: u64 = std.hash.xxh64("minecraft:shulker_box", 0u64)
+    let h_apple: u64 = std.hash.xxh64("minecraft:golden_apple", 0u64)
+
+    sim_set_component_bytes(s, 10u32, 0u64, p_name.view_of())
+    let cinfo: ItemContainerInfo = ItemContainerInfo {
+        flags: CONTAINER_INFO_HAS_CONTAINER, slot_count: 27u32, non_empty_count: 2u32,
+        selected_index: -1i32, loot_table_bytes: 0u32, custom_data_bytes: 0u32,
+    }
+    let s0: ContainerSlot = ContainerSlot { slot: 2u16, flags: 0u16, count: 10u32, item_hash: h_stone, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 }
+    let s1: ContainerSlot = ContainerSlot { slot: 9u16, flags: 0u16, count: 5u32, item_hash: h_dirt, meta_id: 0u32, damage: 0u32, max_damage: 0u32, pad0: 0u32 }
+    sim_set_item_container(s, 20u32, cinfo, [s0, s1], "")
+    sim_set_item_container(s, 21u32, cinfo, [s0], "minecraft:chests/end_city_treasure")
+
+    let food: ItemFoodInfo = ItemFoodInfo {
+        flags: FOOD_FLAG_HAS_FOOD | FOOD_FLAG_HAS_CONSUMABLE | FOOD_FLAG_CAN_ALWAYS_EAT,
+        nutrition: 4i32, saturation: 9.6f32, consume_seconds: 1.6f32,
+        effect_count: 1u32, animation: ITEM_USE_ANIM_EAT, use_remainder_hash: 0u64,
+    }
+    let eff: ItemConsumeEffect = ItemConsumeEffect {
+        effect_hash: std.hash.xxh64("minecraft:regeneration", 0u64),
+        amplifier: 1u32, duration_ticks: 100i32, probability: 1.0f32,
+        category: EFFECT_CAT_BENEFICIAL, group_index: 0u8, pad: 0u16,
+    }
+    sim_set_item_food(s, h_apple, 0u32, food, [eff])
+    let det: SimItemDetails = sim_item_details_new(
+        1u32, 3u32, 100u32, 0u64, item_details_with_equippable_slot(ITEM_FLAG_GLINT, ITEM_EQUIP_HEAD),
+        "Probe Helm", "My Helm", [ItemEnchantment { hash: 0x42u64, level: 3u32 }], ["Line1"], "", "", [],
+    )
+    sim_set_item_details_for(s, h_apple, 10u32, move det)
+
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(h_box), amount: 1i64, aux_val: 0u64 }
+    sim_set_menu(s, 1u64, 7i32, 1i32, 0u32, [sh], stack_handle_empty(), [])
+    sim_set_menu_item_meta(s, 0u32, 20u32)
+    sim_set_menu_item_meta(s, MENU_SLOT_CARRIED, 10u32)
+
+    provide { SimHost(s) } {
+        // Empty & invalid meta_id
+        let buf: [u8; 128] = [0u8; 128]
+        assert WorldRead.component_read(0u32, 0u64, mut buf) == 12i64
+        assert WorldRead.component_read(0u32, h_name, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.component_read(META_ID_INVALID, 0u64, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        // Sizing probe + single entry
+        let empty: [u8; 0] = []
+        assert WorldRead.component_read(10u32, h_name, mut empty) == 4i64
+        assert WorldRead.component_read(10u32, h_name, mut buf) == 4i64
+        assert std.bytes.eq(buf[0u64..4u64], "Wand")
+
+        // Sibling-preserving merge
+        let merged_id: u32 = WorldWrite.component_merge(10u32, p_opt.view_of())
+        assert merged_id != META_ID_EMPTY && merged_id != META_ID_INVALID
+        assert WorldRead.component_read(merged_id, h_name, mut buf) == 4i64
+        assert WorldRead.component_read(merged_id, h_opt, mut buf) == 3i64
+        assert buf[0u64] == 1u8 && buf[2u64] == 3u8
+        assert WorldWrite.component_merge(9999u32, p_opt.view_of()) == META_ID_INVALID
+
+        // Client intern
+        assert Ui.component_intern_client(empty_mcp1_patch()) == META_ID_EMPTY
+        assert Ui.component_intern_client([1u8, 2u8, 3u8]) == META_ID_INVALID
+        let cid: u32 = Ui.component_intern_client(p_opt.view_of())
+        assert cid != META_ID_EMPTY && cid != META_ID_INVALID
+        assert Ui.menu_item_meta(0u32) == 20u32
+        assert Ui.menu_item_meta(MENU_SLOT_CARRIED) == 10u32
+        assert Ui.menu_item_meta(5u32) == META_ID_EMPTY
+
+        // Container info, slots, loot table
+        let .Some(got_ci) = WorldRead.item_container_info(20u32) else { assert false; return }
+        assert got_ci.non_empty_count == 2u32
+        let slots: [ContainerSlot; 1] = [container_slot_empty(); 1]
+        assert WorldRead.item_container_slots(20u32, 1u32, mut slots) == 2u32
+        assert slots[0u64].slot == 9u16 && slots[0u64].item_hash == h_dirt
+        let ltb: [u8; 64] = [0u8; 64]
+        let ltn: u32 = WorldRead.item_container_loot_table(21u32, mut ltb)
+        assert std.bytes.eq(ltb[0u64..ltn.to_u64()], "minecraft:chests/end_city_treasure")
+
+        // Food & details_for
+        let .Some(gf) = WorldRead.item_food(h_apple, 0u32) else { assert false; return }
+        assert gf.nutrition == 4i32 && gf.effect_count == 1u32
+        let eout: [ItemConsumeEffect; 4] = [item_consume_effect_empty(); 4]
+        assert WorldRead.item_consume_effects(h_apple, 0u32, mut eout) == 1u32
+        let .Some(gd) = WorldRead.item_details_for(h_apple, 10u32) else { assert false; return }
+        assert item_equippable_slot(gd.flags) == ITEM_EQUIP_HEAD
+        let en: [ItemEnchantment; 4] = [item_enchantment_empty(); 4]
+        assert WorldRead.item_enchantments_for(h_apple, 10u32, mut en) == 1u32
+        assert WorldRead.item_text_for(h_apple, 10u32, ITEM_TEXT_LORE, 0u32, mut buf) == 5u32
+
+        // Atomic container extract on player slot (refuses loot box and count != 1)
+        assert WorldWrite.set_player_slot(LOCAL_PLAYER_ID, 0u16, StackHandle { key: resource.key_from_bits(h_box), amount: 1i64, aux_val: 20u64 })
+        assert WorldWrite.set_player_slot(LOCAL_PLAYER_ID, 1u16, StackHandle { key: resource.key_from_bits(h_box), amount: 1i64, aux_val: 21u64 })
+        assert WorldWrite.set_player_slot(LOCAL_PLAYER_ID, 2u16, StackHandle { key: resource.key_from_bits(h_box), amount: 2i64, aux_val: 20u64 })
+        assert WorldWrite.player_slot_container_extract(LOCAL_PLAYER_ID, 1u16, h_stone, 0u32, 4u32) == 0u32
+        assert WorldWrite.player_slot_container_extract(LOCAL_PLAYER_ID, 2u16, h_stone, 0u32, 4u32) == 0u32
+        assert WorldWrite.player_slot_container_extract(LOCAL_PLAYER_ID, 0u16, h_stone, 0u32, 6u32) == 6u32
+        let after: StackHandle = WorldRead.player_slot_get(LOCAL_PLAYER_ID, 0u16)
+        let after_meta: u32 = after.aux_val.to_u32()
+        assert after_meta != 20u32
+        let s2: [ContainerSlot; 4] = [container_slot_empty(); 4]
+        assert WorldRead.item_container_slots(after_meta, 0u32, mut s2) == 2u32
+        assert s2[0u64].slot == 2u16 && s2[0u64].count == 4u32
+        assert s2[1u64].slot == 9u16 && s2[1u64].count == 5u32
+    }
+
+    // Capability denial
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE
+    })
+    provide { SimHost(s) } {
+        let buf: [u8; 32] = [0u8; 32]
+        assert WorldRead.component_read(10u32, 0u64, mut buf) == COMPONENT_READ_ERR_NOT_FOUND
+        assert WorldRead.item_container_info(20u32) is .None
+        assert WorldRead.item_food(h_apple, 0u32) is .None
+        assert Ui.menu_item_meta(0u32) == META_ID_EMPTY
+        assert Ui.component_intern_client(p_opt.view_of()) == META_ID_INVALID
+        assert WorldWrite.component_merge(0u32, p_opt.view_of()) == META_ID_INVALID
+        assert WorldWrite.player_slot_container_extract(LOCAL_PLAYER_ID, 0u16, h_stone, 0u32, 1u32) == 0u32
+    }
+}

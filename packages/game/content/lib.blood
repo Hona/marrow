@@ -147,6 +147,34 @@ pub const STRIDE_CUSTOM_STAT: u32 = 24u32
 /// Maximum number of custom statistics allowed in one `MCST` table (`4096`).
 pub const CUSTOM_STAT_MAX_COUNT: u64 = 4096u64
 
+/// Header flag bit indicating an optional trailing `MITX` extended item-properties table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x9C` (`TBL_ENCHANTMENT` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MITX` CSR table within `total_bytes`.
+/// When clear, no `MITX` bytes are emitted and `STRIDE_ITEM` (`88`) remains unchanged.
+pub const CONTENT_FLAG_ITEM_EXTRAS: u32 = 1u32 << 8u32
+
+/// Little-endian 4-byte magic word (`"MITX"`, `0x5854494D`) starting the optional item-extras table.
+pub const ITEM_EXTRAS_MAGIC: u32 = 0x5854494Du32
+
+/// Binary format version of the optional trailing `MITX` item-extras table (`1`).
+pub const ITEM_EXTRAS_VERSION: u16 = 1u16
+
+/// Fixed header size in bytes of the optional trailing `MITX` item-extras table (`16` bytes).
+pub const ITEM_EXTRAS_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sparse `MITX` item-extras entry (`104` bytes).
+pub const STRIDE_ITEM_EXTRAS: u16 = 104u16
+
+/// Fixed byte stride of one serialized `MITX` effect pool entry (`20` bytes).
+pub const STRIDE_ITEM_EXTRA_EFFECT: u64 = 20u64
+
+/// Maximum number of consume or suspicious-stew effects per `MITX` item (`32` each).
+pub const MAX_ITEM_EXTRA_EFFECTS: u64 = 32u64
+
+/// Most total effect entries one `MITX` table can hold, because `effect_start` is a `u16`.
+pub const ITEM_EXTRA_EFFECT_MAX_TOTAL: u64 = 65535u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 
