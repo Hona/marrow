@@ -682,8 +682,8 @@ pub shareable service Core {
     /// when `-Dmarrow.agent=false`. Forwarded lines are sanitized to one line (up
     /// to 1024 bytes/chars), prefixed with `[Marrow/<mod_id> INFO|WARN|ERROR]`,
     /// filtered by `-Dmarrow.log.level=info|warn|error|off` (default `info`), and
-    /// rate-limited to 20 lines per second per mod with a suppressed-count warning
-    /// when the window rolls over.
+    /// rate-limited to 20 lines per second per mod per severity (`INFO`, `WARN`,
+    /// `ERROR`) with a suppressed-count warning when the window rolls over.
     fn log(level: LogLevel, msg: str)
     /// Returns metadata for loaded mod `slot`, or a zeroed disabled `ModInfo` if out of range.
     fn mod_meta(slot: u32) -> ModInfo

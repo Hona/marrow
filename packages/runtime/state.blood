@@ -738,7 +738,7 @@ pub struct ModMeta {
 pub const DIAG_MOD_LOG: str = "MOD_LOG"
 /// Duration of each per-mod `MOD_LOG` rate-limit window in nanoseconds (1 second).
 pub const MOD_LOG_RATE_WINDOW_NS: u64 = 1_000_000_000u64
-/// Maximum `MOD_LOG` lines forwarded per mod within one `MOD_LOG_RATE_WINDOW_NS` window.
+/// Maximum `MOD_LOG` lines forwarded per mod per severity (`INFO`, `WARN`, `ERROR`) within one `MOD_LOG_RATE_WINDOW_NS` window.
 pub const MOD_LOG_MAX_PER_WINDOW: u32 = 20u32
 /// Maximum distinct mod IDs tracked simultaneously by the `MOD_LOG` rate limiter.
 pub const MOD_LOG_MAX_TRACKED_MODS: u64 = 1024u64
@@ -761,8 +761,12 @@ pub struct ModLogRateEntry {
     pub mod_id: str
     /// Monotonic start timestamp of the active window in nanoseconds.
     pub window_start_ns: u64
-    /// Number of log lines forwarded during the active window.
-    pub sent: u32
+    /// Number of `INFO` log lines forwarded during the active window.
+    pub sent_info: u32
+    /// Number of `WARN` log lines forwarded during the active window.
+    pub sent_warn: u32
+    /// Number of `ERROR` log lines forwarded during the active window.
+    pub sent_error: u32
     /// Number of log lines suppressed during the active window (rate limit or ring headroom).
     pub suppressed: u64
 }
