@@ -563,7 +563,8 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
     as_cg_blood_const_u64_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
-    as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_ACT (opcode 41) payload.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Base byte size of one CMD_ACT (opcode 41) payload without trailing tag hashes.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
+    as_cg_blood_const_u64_dec(mut out, "Extended byte size of one CMD_ACT (opcode 41) payload with three trailing u64 tag hashes.", "CMD_ACT_TAGGED_BYTES", CMD_ACT_TAGGED_BYTES)
     as_cg_blood_const_u64_dec(mut out, "Exact byte size of one CMD_SYNTH_KEY (opcode 42) payload.", "CMD_SYNTH_KEY_BYTES", CMD_SYNTH_KEY_BYTES)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of key: u32 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_KEY", CMD_SYNTH_KEY_OFF_KEY)
     as_cg_blood_const_u64_dec(mut out, "Byte offset of action: u8 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_ACTION", CMD_SYNTH_KEY_OFF_ACTION)
@@ -843,7 +844,7 @@ pub fn emit_blood_abi(schema: AbiSchema) -> str {
             out.push_str("u16\n")
         }
         if schema.cmds[i].opcode == 0xFFFFu16 && !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
-            out.push_str("/// [Server, min 96 B] 96 B: player_id:u32@0, act:92B@4 (opcode 41, additive).\n")
+            out.push_str("/// [Server, min 96 B] 96 B or 120 B: player_id:u32@0, act:92B@4, optional tags:[u64;3]@96 (opcode 41, additive).\n")
             out.push_str("pub const CMD_ACT: u16 = ")
             out.push_u64(CMD_ACT.to_u64())
             out.push_str("u16\n")
@@ -1311,7 +1312,8 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
     as_cg_java_int_dec(mut out, "Byte offset of click_mask: u32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_CLICK_MASK", CMD_INPUT_WRITE_OFF_CLICK_MASK)
     as_cg_java_int_dec(mut out, "Byte offset of delta_yaw: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_YAW", CMD_INPUT_WRITE_OFF_DELTA_YAW)
     as_cg_java_int_dec(mut out, "Byte offset of delta_pitch: f32 inside a CMD_INPUT_WRITE payload.", "CMD_INPUT_WRITE_OFF_DELTA_PITCH", CMD_INPUT_WRITE_OFF_DELTA_PITCH)
-    as_cg_java_int_dec(mut out, "Exact byte size of one CMD_ACT (opcode 41) payload.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
+    as_cg_java_int_dec(mut out, "Base byte size of one CMD_ACT (opcode 41) payload without trailing tag hashes.", "CMD_ACT_BYTES", CMD_ACT_BYTES)
+    as_cg_java_int_dec(mut out, "Extended byte size of one CMD_ACT (opcode 41) payload with three trailing u64 tag hashes.", "CMD_ACT_TAGGED_BYTES", CMD_ACT_TAGGED_BYTES)
     as_cg_java_int_dec(mut out, "Exact byte size of one CMD_SYNTH_KEY (opcode 42) payload.", "CMD_SYNTH_KEY_BYTES", CMD_SYNTH_KEY_BYTES)
     as_cg_java_int_dec(mut out, "Byte offset of key: u32 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_KEY", CMD_SYNTH_KEY_OFF_KEY)
     as_cg_java_int_dec(mut out, "Byte offset of action: u8 inside a CMD_SYNTH_KEY payload.", "CMD_SYNTH_KEY_OFF_ACTION", CMD_SYNTH_KEY_OFF_ACTION)
@@ -1547,7 +1549,7 @@ pub fn emit_java_host_abi(schema: AbiSchema) -> str {
                 as_cg_java_int_dec(mut out, "16 B: hold_mask:u32@0, click_mask:u32@4, delta_yaw:f32@8, delta_pitch:f32@12 (opcode 40, additive).", "CMD_INPUT_WRITE", CMD_INPUT_WRITE.to_u64())
             }
             if !as_cg_has_cmd(schema, "CMD_ACT", CMD_ACT) {
-                as_cg_java_int_dec(mut out, "96 B: player_id:u32@0, act:92B@4 (opcode 41, additive).", "CMD_ACT", CMD_ACT.to_u64())
+                as_cg_java_int_dec(mut out, "96 B or 120 B: player_id:u32@0, act:92B@4, optional tags:[u64;3]@96 (opcode 41, additive).", "CMD_ACT", CMD_ACT.to_u64())
             }
             if !as_cg_has_cmd(schema, "CMD_SYNTH_KEY", CMD_SYNTH_KEY) {
                 as_cg_java_int_dec(mut out, "16 B: key:u32@0, action:u8@4, mods:u8@5, flags:u16@6, hold_ticks:u32@8, reserved:u32@12 (opcode 42, additive).", "CMD_SYNTH_KEY", CMD_SYNTH_KEY.to_u64())

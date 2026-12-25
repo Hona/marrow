@@ -433,8 +433,10 @@ pub const CMD_INPUT_WRITE_OFF_DELTA_YAW: u64 = 8u64
 /// Byte offset of `delta_pitch: f32` inside a `CMD_INPUT_WRITE` payload.
 pub const CMD_INPUT_WRITE_OFF_DELTA_PITCH: u64 = 12u64
 
-/// Exact byte size of one `CMD_ACT` (`opcode = 41`) payload: `player_id: u32 @ 0` and the 92 bytes of a `marrow.Act`.
+/// Base byte size of one `CMD_ACT` (`opcode = 41`) payload: `player_id: u32 @ 0` and the 92 bytes of an untagged `marrow.Act`.
 pub const CMD_ACT_BYTES: u64 = 96u64
+/// Extended byte size of one `CMD_ACT` (`opcode = 41`) payload: `CMD_ACT_BYTES` plus three trailing `u64` block-tag hashes (`only @ 96`, `never @ 104`, `drops @ 112`) for `Act.dig`.
+pub const CMD_ACT_TAGGED_BYTES: u64 = 120u64
 
 /// Exact byte size of one `CMD_SYNTH_KEY` (`opcode = 42`) payload.
 pub const CMD_SYNTH_KEY_BYTES: u64 = 16u64
@@ -1664,7 +1666,7 @@ pub const CMD_MRHI_RESOURCE: u16 = 39u16
 /// Additive constant using opcode `40` (first free after `CMD_MRHI_RESOURCE = 39`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_INPUT_WRITE: u16 = 40u16
 
-/// Command opcode: do one `WorldWrite.act` deed for a player (`96 B` payload, server-only).
+/// Command opcode: do one `WorldWrite.act` deed for a player (`96 B` or `120 B` payload, server-only).
 /// Additive constant using opcode `41` (first free after `CMD_INPUT_WRITE = 40`); preserves `ABI_SCHEMA_HASH`.
 pub const CMD_ACT: u16 = 41u16
 

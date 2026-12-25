@@ -1,12 +1,33 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.Xxh64;
+import com.mojang.serialization.Lifecycle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntArrayTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.tags.TagKey;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Pure unit tests for {@link Mc264WorldOps} (SNBT lexical &amp; parsed-tag bounds, forbidden
@@ -105,8 +126,296 @@ public final class Mc264WorldOpsTest {
         checkNear(0.5f, south[2], "south z0");
         checkNear(1.0f, south[5], "south z1");
 
+        // 9. Act.dig tag-filter wire decoding, Refusal ordinals, TagFilter, and DropBag (pure).
+        runDigTagPureChecks();
+
+        // 10. Real Minecraft 26.4.1 registry tag resolution and Digging block-state checks.
+        boolean ranDigBoot = false;
+        if (hasBootstrapRuntimeDeps()) {
+            DigBootstrapChecks.run();
+            ranDigBoot = true;
+        }
+
         System.out.println("[Mc264WorldOpsTest] PASS (" + checks + " checks"
-            + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP") + ")");
+            + (ranNbt ? ", incl. NBT" : "; NBT skipped on compile-only CP")
+            + (ranDigBoot ? ", incl. DigBootstrap" : "; DigBootstrap skipped on compile-only CP") + ")");
+    }
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264WorldOpsTest.class.getClassLoader();
+        String[] req = {
+            "org/slf4j/LoggerFactory.class",
+            "com/mojang/logging/LogUtils.class",
+            "org/apache/logging/log4j/LogManager.class",
+            "org/apache/commons/lang3/StringUtils.class",
+            "com/mojang/authlib/GameProfile.class"
+        };
+        for (String res : req) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] encodeActPayload(int kind, int id, int flags, int crust,
+                                           boolean extended, long only, long never, long drops) {
+        int len = extended ? HostAbi.CMD_ACT_TAGGED_BYTES : HostAbi.CMD_ACT_BYTES;
+        byte[] raw = new byte[len];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(7); // player_id
+        bb.putInt(kind);
+        bb.putInt(id);
+        bb.putDouble(1.0).putDouble(64.0).putDouble(-2.0);
+        bb.putFloat(0.0f).putFloat(1.0f).putFloat(0.0f);
+        bb.putFloat(4.0f).putFloat(10.0f).putFloat(2.0f).putFloat(0.12f);
+        bb.putFloat(0.0f).putFloat(0.0f).putFloat(0.0f).putFloat(0.0f);
+        bb.putInt(0).putInt(flags).putInt(crust).putInt(3);
+        if (extended) {
+            bb.putLong(only).putLong(never).putLong(drops);
+        }
+        return raw;
+    }
+
+    private static void runDigTagPureChecks() {
+        // Refusal enum ordinals match packages/sdk/act.blood (0..7 unchanged, UNKNOWN_TAG == 8).
+        checkEq(0, WorldActs.No.NONE.ordinal(), "No.NONE == 0");
+        checkEq(1, WorldActs.No.DEAD.ordinal(), "No.DEAD == 1");
+        checkEq(2, WorldActs.No.TOO_FAR.ordinal(), "No.TOO_FAR == 2");
+        checkEq(3, WorldActs.No.PROTECTED.ordinal(), "No.PROTECTED == 3");
+        checkEq(4, WorldActs.No.BUSY.ordinal(), "No.BUSY == 4");
+        checkEq(5, WorldActs.No.NOT_ALONE.ordinal(), "No.NOT_ALONE == 5");
+        checkEq(6, WorldActs.No.MISSING.ordinal(), "No.MISSING == 6");
+        checkEq(7, WorldActs.No.NO_ROOM.ordinal(), "No.NO_ROOM == 7");
+        checkEq(8, WorldActs.No.UNKNOWN_TAG.ordinal(), "No.UNKNOWN_TAG == 8");
+
+        // Payload length checks: normal accepts 96/120, cancel accepts only 96.
+        check(WorldActs.isValidPayloadLength(0, 96), "normal 96 B valid");
+        check(WorldActs.isValidPayloadLength(1, 120), "normal 120 B valid");
+        check(!WorldActs.isValidPayloadLength(0, 95), "normal 95 B invalid");
+        check(!WorldActs.isValidPayloadLength(0, 97), "normal 97 B invalid");
+        check(!WorldActs.isValidPayloadLength(0, 119), "normal 119 B invalid");
+        check(!WorldActs.isValidPayloadLength(0, 121), "normal 121 B invalid");
+        check(WorldActs.isValidPayloadLength(WorldActs.FLAG_CANCEL, 96), "cancel 96 B valid");
+        check(!WorldActs.isValidPayloadLength(WorldActs.FLAG_CANCEL, 120), "cancel 120 B invalid");
+
+        // Default-zero resolveDigTags does not touch the registry; null registry fails closed on non-zero.
+        check(WorldActs.resolveDigTags(null, 0L, 0L, 0L) == Digging.TagFilter.NONE, "all-zero -> NONE");
+        check(WorldActs.resolveDigTags(null, 1L, 0L, 0L) == null, "null reg + only -> null");
+        check(WorldActs.resolveDigTags(null, 0L, 1L, 0L) == null, "null reg + never -> null");
+        check(WorldActs.resolveDigTags(null, 0L, 0L, 1L) == null, "null reg + drops -> null");
+
+        // Legacy 96 B vs tagged 120 B Act.read (including NaN-like and high-bit-set u64 hashes).
+        byte[] legacy = encodeActPayload(2, 5, 2, 1, false, 0L, 0L, 0L);
+        ByteBuffer lbuf = ByteBuffer.wrap(legacy).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(7, lbuf.getInt(), "legacy player_id");
+        WorldActs.Act la = WorldActs.Act.read(lbuf);
+        check(la.isValid() && !la.extended(), "legacy dig valid and not extended");
+        check(la.only() == 0L && la.never() == 0L && la.drops() == 0L, "legacy dig tags are 0");
+
+        long hOnly = Xxh64.hash("minecraft:base_stone_overworld");
+        long hNever = 0x7FF8_0000_0000_0001L;
+        long hDrops = 0xFFFF_FFFF_FFFF_FFFFL;
+        byte[] tagged = encodeActPayload(2, 6, 2, 1, true, hOnly, hNever, hDrops);
+        ByteBuffer tbuf = ByteBuffer.wrap(tagged).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(7, tbuf.getInt(), "tagged player_id");
+        WorldActs.Act ta = WorldActs.Act.read(tbuf);
+        check(ta.isValid() && ta.extended(), "tagged dig valid and extended");
+        checkEq(hOnly, ta.only(), "tagged only preserved");
+        checkEq(hNever, ta.never(), "tagged never (NaN bits) preserved");
+        checkEq(hDrops, ta.drops(), "tagged drops (all-ones) preserved");
+
+        // Extended 120 B non-dig is rejected even when trailing 24 bytes are zero.
+        byte[] badBolt = encodeActPayload(3, 0, 0, 0, true, 0L, 0L, 0L);
+        ByteBuffer bbuf = ByteBuffer.wrap(badBolt).order(ByteOrder.LITTLE_ENDIAN);
+        bbuf.getInt();
+        check(!WorldActs.Act.read(bbuf).isValid(), "extended non-dig rejected");
+
+        // Extended 120 B dig with all-zero tags is valid and equivalent to untagged.
+        byte[] zeroExt = encodeActPayload(2, 8, 0, 0, true, 0L, 0L, 0L);
+        ByteBuffer zbuf = ByteBuffer.wrap(zeroExt).order(ByteOrder.LITTLE_ENDIAN);
+        zbuf.getInt();
+        WorldActs.Act za = WorldActs.Act.read(zbuf);
+        check(za.isValid() && za.only() == 0L && za.never() == 0L && za.drops() == 0L, "zero-ext dig valid");
+
+        // TagFilter boolean matrix (default, only, never, only+never).
+        check(Digging.TagFilter.allows(false, false, false), "no filter allows");
+        check(!Digging.TagFilter.allows(false, false, true), "never excludes");
+        check(Digging.TagFilter.allows(true, true, false), "only allows member");
+        check(!Digging.TagFilter.allows(true, false, false), "only excludes non-member");
+        check(!Digging.TagFilter.allows(true, true, true), "only+never: never wins");
+        check(!Digging.TagFilter.allows(true, false, true), "only+never: outside and in never");
+
+        // TagFilter dropMode and dropsDependent matrix.
+        checkEq(Digging.DROP_NONE, Digging.TagFilter.dropMode(false, 3, true, true), "gamerule off -> none");
+        checkEq(Digging.DROP_NONE, Digging.TagFilter.dropMode(true, 0, true, false), "no flags/tag -> none");
+        checkEq(Digging.DROP_PRIORITY, Digging.TagFilter.dropMode(true, 0, false, true), "drops tag alone -> priority");
+        checkEq(Digging.DROP_OTHER, Digging.TagFilter.dropMode(true, 2, true, false), "DIG_ORES ore -> other");
+        checkEq(Digging.DROP_NONE, Digging.TagFilter.dropMode(true, 2, false, false), "DIG_ORES non-ore -> none");
+        checkEq(Digging.DROP_PRIORITY, Digging.TagFilter.dropMode(true, 2, true, true), "DIG_ORES + drops -> priority");
+        checkEq(Digging.DROP_PRIORITY, Digging.TagFilter.dropMode(true, 1, false, true), "DIG_DROPS + drops -> priority");
+        checkEq(Digging.DROP_OTHER, Digging.TagFilter.dropMode(true, 1, false, false), "DIG_DROPS untagged -> other");
+        check(!Digging.TagFilter.dropsDependent(true, false), "dependent untagged does not drop");
+        check(Digging.TagFilter.dropsDependent(true, true), "dependent in drops tag drops");
+        check(!Digging.TagFilter.dropsDependent(false, true), "dependent respects gamerule");
+
+        // DropBag: drops-tagged items come first under the 48-stack cap, even if met after 50 stacks of stone.
+        Digging.DropBag<String> bag = new Digging.DropBag<>();
+        bag.add("cobblestone", 50 * 64, false);
+        bag.add("oak_door", 2, true);
+        bag.add("torch", 100, true); // 2 stacks of 64 + 36
+        List<String> emitted = new ArrayList<>();
+        int count = bag.emit(Digging.MOST_STACKS, k -> "oak_door".equals(k) ? 1 : 64,
+            (k, n) -> emitted.add(k + ":" + n));
+        checkEq(Digging.MOST_STACKS, count, "DropBag caps at 48 stacks");
+        check("oak_door:1".equals(emitted.get(0)) && "oak_door:1".equals(emitted.get(1)),
+            "DropBag emits prioritized doors first");
+        check("torch:64".equals(emitted.get(2)) && "torch:36".equals(emitted.get(3)),
+            "DropBag emits prioritized torches before stone");
+        check("cobblestone:64".equals(emitted.get(4)) && "cobblestone:64".equals(emitted.get(47)),
+            "DropBag fills remaining 44 stacks with cobblestone");
+
+        // DropBag: 96 untagged kinds cannot crowd out a prioritized drops-tagged kind.
+        bag.clear();
+        check(bag.isEmpty(), "DropBag clear empties both buckets");
+        for (int i = 0; i < Digging.MOST_KINDS + 10; i++) {
+            bag.add("junk_" + i, 1, false);
+        }
+        bag.add("oak_door", 3, true);
+        emitted.clear();
+        int c2 = bag.emit(Digging.MOST_STACKS, k -> 64, (k, n) -> emitted.add(k + ":" + n));
+        checkEq(Digging.MOST_STACKS, c2, "DropBag full bucket caps at 48");
+        check("oak_door:3".equals(emitted.get(0)), "prioritized kind survives 96+ junk kinds");
+        check("junk_0:1".equals(emitted.get(1)), "other bucket preserves encounter order");
+
+        // DropBag: legacy parity when nothing is prioritized, plus per-item saturation.
+        bag.clear();
+        bag.add("a", Integer.MAX_VALUE, false);
+        bag.add("a", Integer.MAX_VALUE, false);
+        bag.add("b", 1, false);
+        emitted.clear();
+        int c3 = bag.emit(100, k -> 64, (k, n) -> emitted.add(k + ":" + n));
+        checkEq(Digging.MOST_STACKS + 1, c3, "per-item count saturates at MOST_DROPS_PER_ITEM");
+        check("b:1".equals(emitted.get(Digging.MOST_STACKS)), "second item follows saturated first");
+    }
+
+    /** Isolated so compile-only MARROW_MC264_CP never loads Bootstrap or Blocks. */
+    private static final class DigBootstrapChecks {
+        private DigBootstrapChecks() {}
+
+        static void run() {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+
+            // Unbound MappedRegistry fails closed with null.
+            MappedRegistry<Block> unbound = new MappedRegistry<>(Registries.BLOCK, Lifecycle.stable());
+            check(WorldActs.resolveDigTags(unbound, Xxh64.hash("arcana:natural"), 0L, 0L) == null,
+                "unbound registry fails closed");
+
+            TagKey<Block> natural = TagKey.create(Registries.BLOCK, Identifier.parse("arcana:natural"));
+            TagKey<Block> kept = TagKey.create(Registries.BLOCK, Identifier.parse("arcana:kept"));
+            TagKey<Block> loot = TagKey.create(Registries.BLOCK, Identifier.parse("arcana:loot"));
+            TagKey<Block> empty = TagKey.create(Registries.BLOCK, Identifier.parse("arcana:empty"));
+
+            Holder<Block> stone = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.STONE);
+            Holder<Block> sand = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.SAND);
+            Holder<Block> ironOre = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.IRON_ORE);
+            Holder<Block> planks = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.OAK_PLANKS);
+            Holder<Block> door = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.OAK_DOOR);
+            Holder<Block> torch = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.TORCH);
+            Holder<Block> water = BuiltInRegistries.BLOCK.wrapAsHolder(Blocks.WATER);
+
+            BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(
+                Registries.BLOCK,
+                Map.of(
+                    natural, List.of(stone, sand, ironOre, torch, door),
+                    kept, List.of(planks, torch, sand, water),
+                    loot, List.of(door, torch),
+                    empty, List.of()
+                )
+            )).apply();
+
+            long hNatural = Xxh64.hash("arcana:natural");
+            long hKept = Xxh64.hash("arcana:kept");
+            long hLoot = Xxh64.hash("arcana:loot");
+            long hEmpty = Xxh64.hash("arcana:empty");
+            long hMissing = Xxh64.hash("arcana:typo_missing");
+            long hWithHash = Xxh64.hash("#arcana:natural");
+
+            // Exact hash parity with Mc264BlockOps.collectRegistryTags (backs Data.entry_tags / tag_name).
+            Map<Long, String> names = new HashMap<>();
+            Map<Long, long[]> collected = Mc264BlockOps.collectRegistryTags(BuiltInRegistries.BLOCK, names);
+            check(collected.containsKey(hNatural) && "arcana:natural".equals(names.get(hNatural)),
+                "hash matches collectRegistryTags for arcana:natural");
+            check(collected.containsKey(hEmpty) && collected.get(hEmpty).length == 0,
+                "empty tag present in collectRegistryTags");
+
+            // Unknown tag in any of only / never / drops fails closed (returns null -> No.UNKNOWN_TAG).
+            check(WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hMissing, 0L, 0L) == null, "unknown only -> null");
+            check(WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, 0L, hMissing, 0L) == null, "unknown never -> null");
+            check(WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, 0L, 0L, hMissing) == null, "unknown drops -> null");
+            check(WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hNatural, hKept, hMissing) == null,
+                "valid only+never with unknown drops -> null");
+            check(WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hWithHash, 0L, 0L) == null,
+                "leading '#' tag hash is not matched");
+
+            // Known empty tag is accepted (not refused) and matches nothing.
+            Digging.TagFilter emptyOnly = WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hEmpty, 0L, 0L);
+            check(emptyOnly != null && !emptyOnly.allows(Blocks.STONE), "empty only allows nothing");
+            Digging.TagFilter emptyNever = WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, 0L, hEmpty, 0L);
+            check(emptyNever != null && emptyNever.allows(Blocks.STONE), "empty never allows stone");
+
+            // Same tag in both only and never matches nothing (never wins).
+            Digging.TagFilter same = WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hNatural, hNatural, 0L);
+            check(same != null && !same.allows(Blocks.STONE), "only == never allows nothing");
+
+            // Combined only + never + drops on real BlockStates (shared by dig, crust, fling, dependent, cone).
+            Digging.TagFilter f = WorldActs.resolveDigTags(BuiltInRegistries.BLOCK, hNatural, hKept, hLoot);
+            check(f != null, "valid only+never+drops resolves");
+            BlockState stoneSt = Blocks.STONE.defaultBlockState();
+            BlockState planksSt = Blocks.OAK_PLANKS.defaultBlockState();
+            BlockState torchSt = Blocks.TORCH.defaultBlockState();
+            BlockState doorSt = Blocks.OAK_DOOR.defaultBlockState();
+            BlockState sandSt = Blocks.SAND.defaultBlockState();
+            BlockState oreSt = Blocks.IRON_ORE.defaultBlockState();
+            BlockState waterSt = Blocks.WATER.defaultBlockState();
+            BlockState chestSt = Blocks.CHEST.defaultBlockState();
+            BlockState furnaceSt = Blocks.FURNACE.defaultBlockState();
+            BlockState bedrockSt = Blocks.BEDROCK.defaultBlockState();
+
+            check(Digging.givesState(stoneSt, f, 10.0f, 1.5f), "stone allowed (in only, not in never)");
+            check(Digging.givesState(doorSt, f, 10.0f, 3.0f), "door allowed (in only, not in never)");
+            check(Digging.givesState(oreSt, f, 10.0f, 3.0f), "iron ore allowed");
+            check(!Digging.givesState(planksSt, f, 10.0f, 2.0f), "planks spared (outside only and in never)");
+            check(!Digging.givesState(torchSt, f, 10.0f, 0.0f), "torch spared (in only AND never)");
+            check(!Digging.givesState(sandSt, f, 10.0f, 0.5f), "sand spared (in only AND never)");
+            check(!Digging.canScheduleFall(sandSt, f), "protected sand not scheduled to fall");
+            check(Digging.canScheduleFall(sandSt, Digging.TagFilter.NONE), "unfiltered sand may fall");
+            check(!Digging.givesState(waterSt, f, 50.0f, 100.0f), "protected water spared even at force 50");
+            check(Digging.givesState(waterSt, Digging.TagFilter.NONE, 50.0f, 100.0f), "unfiltered water dug at force 50");
+            check(!Digging.givesState(chestSt, Digging.TagFilter.NONE, 100.0f, 2.5f), "chest (BE) always spared");
+            check(!Digging.givesState(furnaceSt, Digging.TagFilter.NONE, 100.0f, 3.5f), "furnace (BE) always spared");
+            check(!Digging.givesState(bedrockSt, Digging.TagFilter.NONE, 1200.0f, -1.0f), "bedrock always spared");
+
+            // drops alone vs drops + DIG_ORES with real Digging.isOre.
+            check(Digging.isOre(oreSt) && !Digging.isOre(stoneSt) && !Digging.isOre(doorSt), "isOre classification");
+            checkEq(Digging.DROP_PRIORITY,
+                Digging.TagFilter.dropMode(true, 0, Digging.isOre(doorSt), f.dropsTagged(Blocks.OAK_DOOR)),
+                "door drops with priority from drops tag alone");
+            checkEq(Digging.DROP_NONE,
+                Digging.TagFilter.dropMode(true, 0, Digging.isOre(oreSt), f.dropsTagged(Blocks.IRON_ORE)),
+                "ore does not drop with drops tag alone");
+            checkEq(Digging.DROP_OTHER,
+                Digging.TagFilter.dropMode(true, 2, Digging.isOre(oreSt), f.dropsTagged(Blocks.IRON_ORE)),
+                "ore drops alongside drops tag when DIG_ORES is set");
+            checkEq(Digging.DROP_NONE,
+                Digging.TagFilter.dropMode(true, 2, Digging.isOre(stoneSt), f.dropsTagged(Blocks.STONE)),
+                "stone does not drop under drops + DIG_ORES");
+            check(Digging.TagFilter.dropsDependent(true, f.dropsTagged(Blocks.OAK_DOOR)),
+                "detached door in drops tag drops");
+            check(!Digging.TagFilter.dropsDependent(true, f.dropsTagged(Blocks.STONE)),
+                "detached block outside drops tag does not drop");
+        }
     }
 
     private static boolean hasRuntimeLogging() {

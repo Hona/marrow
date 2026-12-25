@@ -1461,9 +1461,21 @@ public final class CrossLangWireTest {
             "TERRAIN_PASS_BIT_TRANSLUCENT", "TERRAIN_PASS_BIT_TRIPWIRE");
         p = checkHostAbiConstants(c, p, 8, "QUERY_SHADER_STAGE_FBOS", "SHADER_STAGE_FBOS_COUNT", "SHADER_STAGE_FBOS_BYTES");
         p = checkHostAbiConstants(c, p, 4, "OUT_CANCEL_INTERACT", "OUT_SUPPRESS_VANILLA_DROPS", "OUT_TEXT_INPUT");
-        p = checkHostAbiConstants(c, p, 2, "CMD_COMPONENT_INTERN", "CMD_CHUNK_FORCE");
+        p = checkHostAbiConstants(c, p, 2, "CMD_COMPONENT_INTERN", "CMD_CHUNK_FORCE", "CMD_ACT");
         p = checkHostAbiConstants(c, p, 8, "CMD_CHUNK_FORCE_BYTES", "CMD_CHUNK_FORCE_OFF_DIM", "CMD_CHUNK_FORCE_OFF_CX",
-            "CMD_CHUNK_FORCE_OFF_CZ", "CMD_CHUNK_FORCE_OFF_FORCE", "CMD_CHUNK_FORCE_OFF_PAD", "ABI_SCHEMA_HASH");
+            "CMD_CHUNK_FORCE_OFF_CZ", "CMD_CHUNK_FORCE_OFF_FORCE", "CMD_CHUNK_FORCE_OFF_PAD",
+            "CMD_ACT_BYTES", "CMD_ACT_TAGGED_BYTES", "ABI_SCHEMA_HASH");
+        String[] tagIds = {
+            "minecraft:base_stone_overworld",
+            "minecraft:planks",
+            "minecraft:doors",
+            "arcana:natural_ground"
+        };
+        java.nio.ByteBuffer c7Buf = java.nio.ByteBuffer.wrap(c).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (String tagId : tagIds) {
+            checkEqHex64(c7Buf.getLong(p), Xxh64.hash(tagId), "C7 prim.id_hash_full == Xxh64.hash(" + tagId + ")");
+            p += 8;
+        }
         checkEq(c.length, p, "C7 c7_consts.bin exact size");
         check(HostAbi.QUERY_SHADER_STATE != HostCoreRuntime.QUERY_ABI_SCHEMA_HASH
             && HostAbi.QUERY_SHADER_STAGE_FBOS != HostCoreRuntime.QUERY_ABI_SCHEMA_HASH,
@@ -1589,6 +1601,9 @@ public final class CrossLangWireTest {
             { "packages/runtime/acts.blood", "pub const ACT_CMD_OWNER_MASK: u16 = 0x07FFu16" },
             { "host/src/mc264/java/com/marrow/mc264/WorldActs.java", "static final int FLAG_OWNER_MASK = 0x07FF;" },
             { "host/src/mc264/java/com/marrow/mc264/WorldActs.java", "private static final int MAX_OWNER = HostCoreRuntime.MAX_CLOT_SLOTS;" },
+            { "host/src/mc264/java/com/marrow/mc264/WorldActs.java", "enum No { NONE, DEAD, TOO_FAR, PROTECTED, BUSY, NOT_ALONE, MISSING, NO_ROOM, UNKNOWN_TAG }" },
+            { "packages/sdk/act.blood", ".UnknownTag => 8u32," },
+            { "packages/sdk/act.blood", "8u32 => .UnknownTag," },
             { "host/src/mc264/java/com/marrow/mc264/Mc264PackSync.java", "public static final int MAX_CLOT_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;" },
             { "host/src/mc264/java/com/marrow/mc264/Mc264PackSync.java", "public static final int MAX_MOD_SLOTS = HostCoreRuntime.MAX_CLOT_SLOTS;" }
         };
@@ -2534,13 +2549,20 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u32_le(mut c7, wire.OUT_TEXT_INPUT)\n");
         s.append("    prim.push_u16_le(mut c7, wire.CMD_COMPONENT_INTERN)\n");
         s.append("    prim.push_u16_le(mut c7, wire.CMD_CHUNK_FORCE)\n");
+        s.append("    prim.push_u16_le(mut c7, wire.CMD_ACT)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_BYTES)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_DIM)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_CX)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_CZ)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_FORCE)\n");
         s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_PAD)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_ACT_BYTES)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_ACT_TAGGED_BYTES)\n");
         s.append("    prim.push_u64_le(mut c7, wire.ABI_SCHEMA_HASH)\n");
+        s.append("    prim.push_u64_le(mut c7, prim.id_hash_full(\"minecraft:base_stone_overworld\"))\n");
+        s.append("    prim.push_u64_le(mut c7, prim.id_hash_full(\"minecraft:planks\"))\n");
+        s.append("    prim.push_u64_le(mut c7, prim.id_hash_full(\"minecraft:doors\"))\n");
+        s.append("    prim.push_u64_le(mut c7, prim.id_hash_full(\"arcana:natural_ground\"))\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_consts.bin\", c7.view_of())?\n");
 
         s.append("    let aj_canon_s: str = wire.emit_java_host_abi(schema)\n");

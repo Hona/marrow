@@ -8568,10 +8568,13 @@ priv fn svc_dispatch_world_write(
         }
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_ACT {
-        if in_bytes.len() != wire.CMD_ACT_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ilen: u64 = in_bytes.len()
+        if ilen != wire.CMD_ACT_BYTES && ilen != wire.CMD_ACT_TAGGED_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let pid: u32 = wire.get_u32_le(in_bytes, 0u64)
-        let .Some(a) = marrow.decode_act(in_bytes[4u64..wire.CMD_ACT_BYTES]) else {
+        let .Some(a) = marrow.decode_act(in_bytes[4u64..ilen]) else {
             return svc_reply_u8(out_ptr, out_cap, marrow.act_reply_id(.Invalid))
         }
         let r: marrow.ActReply = provide { RuntimeWorldWrite(bh) } { marrow.WorldWrite.act(pid, a) }
