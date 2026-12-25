@@ -76,3 +76,153 @@ test "block_policy_codecs_flags_and_simhost" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "issue_910_collision_policy_tag_matchers_and_block_type_defaults" {
+    assert COLL_MATCH_ENTITY_TAG == 9u8
+    assert COLL_MATCH_ITEM_TAG == 10u8
+    assert COLL_MATCH_MAX == 10u8
+    assert COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT == 4096u64
+
+    let ent_tag_h: u64 = std.hash.xxh64("example:can_pass_leaves", 0u64)
+    let item_tag_h: u64 = std.hash.xxh64("example:seeds", 0u64)
+    let shared_tag_h: u64 = std.hash.xxh64("example:shared", 0u64)
+    let unknown_tag_h: u64 = std.hash.xxh64("example:missing", 0u64)
+    let bee_h: u64 = std.hash.xxh64("minecraft:bee", 0u64)
+    let cow_h: u64 = std.hash.xxh64("minecraft:cow", 0u64)
+    let seed_h: u64 = std.hash.xxh64("minecraft:wheat_seeds", 0u64)
+    let stone_h: u64 = std.hash.xxh64("minecraft:stone", 0u64)
+    let leaves_h: u64 = std.hash.xxh64("example:oak_leaves", 0u64)
+    let other_leaves_h: u64 = std.hash.xxh64("example:birch_leaves", 0u64)
+
+    // Codec round-trip and validation for COLL_MATCH_ENTITY_TAG / COLL_MATCH_ITEM_TAG.
+    let r_ent: CollisionRule = collision_rule_keyed(COLL_MATCH_ENTITY_TAG, false, 0u64, ent_tag_h)
+    let r_item: CollisionRule = collision_rule_keyed(COLL_MATCH_ITEM_TAG, false, 0u64, item_tag_h)
+    let r_bad_ent: CollisionRule = collision_rule_keyed(COLL_MATCH_ENTITY_TAG, false, 1u64, ent_tag_h)
+    let r_bad_item: CollisionRule = collision_rule_keyed(COLL_MATCH_ITEM_TAG, false, 1u64, item_tag_h)
+    let r_bad_kind: CollisionRule = collision_rule(11u8, false)
+    assert collision_rule_valid(r_ent)
+    assert collision_rule_valid(r_item)
+    assert !collision_rule_valid(r_bad_ent)
+    assert !collision_rule_valid(r_bad_item)
+    assert !collision_rule_valid(r_bad_kind)
+
+    let buf: [u8; 24] = [0u8; 24]
+    assert encode_collision_rule(mut buf, 0u64, r_ent)
+    assert decode_collision_rule(buf, 0u64) == .Some(r_ent)
+    assert encode_collision_rule(mut buf, 0u64, r_item)
+    assert decode_collision_rule(buf, 0u64) == .Some(r_item)
+    assert !encode_collision_rule(mut buf, 0u64, r_bad_ent)
+    assert !encode_collision_rule(mut buf, 0u64, r_bad_item)
+    // Non-zero key_hi in raw wire bytes is rejected on decode for tag matchers.
+    wire.put_u64_le(mut buf, 8u64, 1u64)
+    assert decode_collision_rule(buf, 0u64) is .None
+    wire.put_u64_le(mut buf, 8u64, 0u64)
+    buf[0u64] = 11u8
+    assert decode_collision_rule(buf, 0u64) is .None
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    sim_add_named_tag(s, TAG_KIND_ENTITY_TYPE, "example:can_pass_leaves", [bee_h])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "example:seeds", [seed_h])
+    sim_add_named_tag(s, TAG_KIND_ITEM, "example:shared", [bee_h])
+
+    provide { SimHost(s) } {
+        let r_zero: CollisionRule = collision_rule_keyed(COLL_MATCH_ENTITY_TAG, false, 0u64, 0u64)
+        let r_unknown: CollisionRule = collision_rule_keyed(COLL_MATCH_ITEM_TAG, false, 0u64, unknown_tag_h)
+        let r_shared_ent: CollisionRule = collision_rule_keyed(COLL_MATCH_ENTITY_TAG, false, 0u64, shared_tag_h)
+        let leaf_rules: [CollisionRule; 4] = [r_ent, r_item, r_zero, r_unknown]
+        assert WorldWrite.set_collision_policy(1u32, COLL_POLICY_DEFAULT_SOLID, leaf_rules)
+        let bad_rules: [CollisionRule; 1] = [r_bad_ent]
+        assert !WorldWrite.set_collision_policy(2u32, COLL_POLICY_DEFAULT_SOLID, bad_rules)
+
+        // Solid-for-all policy for per-position precedence check.
+        let solid_rules: [CollisionRule; 1] = [collision_rule(COLL_MATCH_ALL, true)]
+        assert WorldWrite.set_collision_policy(2u32, COLL_POLICY_DEFAULT_SOLID | COLL_POLICY_INSET_CONTACT, solid_rules)
+
+        // Bind per-block-type default policy.
+        assert !WorldWrite.set_block_type_collision_policy(0u64, 1u32)
+        assert !WorldWrite.set_block_type_collision_policy(0u64, 0u32)
+        assert !WorldWrite.set_block_type_collision_policy(leaves_h, 99u32)
+        // Idempotent clear when unbound.
+        assert WorldWrite.set_block_type_collision_policy(leaves_h, 0u32)
+        assert WorldWrite.set_block_type_collision_policy(leaves_h, 1u32)
+        assert sim_block_type_collision_policy(s, leaves_h) == .Some((0u32, 1u32))
+        assert sim_block_type_collision_policy(s, other_leaves_h) is .None
+
+        // Unbound position falls back to block-type default; tag matchers filter accurately.
+        assert sim_eval_collision_policy(s, 0i32, 5i32, 70i32, 5i32, COLL_MATCH_PASSIVE, 0u64, 0u64) is .None
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, bee_h, 0u64) == .Some((false, false))
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, cow_h, 0u64) == .Some((true, false))
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_ITEM_ENTITY, 0u64, 0u64, 0u64, seed_h) == .Some((false, false))
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_ITEM_ENTITY, 0u64, 0u64, 0u64, stone_h) == .Some((true, false))
+        // Non-item entity never matches COLL_MATCH_ITEM_TAG even with a tagged item_hash.
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, cow_h, seed_h) == .Some((true, false))
+        // Direct tag-hash sample works, zero tag hash fails closed.
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_ENTITY_TAG, 0u64, ent_tag_h, 0u64, 0u64) == .Some((false, false))
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_ENTITY_TAG, 0u64, 0u64, 0u64, 0u64) == .Some((true, false))
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_ITEM_TAG, 0u64, item_tag_h, 0u64, 0u64) == .Some((false, false))
+
+        // Cross-kind tag isolation: ITEM tag "example:shared" must not satisfy COLL_MATCH_ENTITY_TAG.
+        let shared_rules: [CollisionRule; 1] = [r_shared_ent]
+        assert WorldWrite.set_collision_policy(3u32, COLL_POLICY_DEFAULT_SOLID, shared_rules)
+        assert WorldWrite.set_block_type_collision_policy(other_leaves_h, 3u32)
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, other_leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, bee_h, 0u64) == .Some((true, false))
+
+        // Per-position binding takes precedence over per-block-type default.
+        let pos: [i32; 3] = [5i32, 70i32, 5i32]
+        assert WorldWrite.set_block_collision_policy(0i32, 2u32, pos) == 1u32
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, bee_h, 0u64) == .Some((true, true))
+        assert sim_eval_collision_policy_ex(s, 0i32, 6i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, bee_h, 0u64) == .Some((false, false))
+        assert WorldWrite.set_block_collision_policy(0i32, 0u32, pos) == 1u32
+        assert sim_eval_collision_policy_ex(s, 0i32, 5i32, 70i32, 5i32, leaves_h, COLL_MATCH_PASSIVE, 0u64, 0u64, bee_h, 0u64) == .Some((false, false))
+
+        // Cross-slot isolation: slot 1 cannot bind slot 0's policy, overwrite, or clear slot 0's block-type binding.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_mod_slot = 1u16
+        })
+        assert !WorldWrite.set_block_type_collision_policy(leaves_h, 0u32)
+        assert !WorldWrite.set_block_type_collision_policy(leaves_h, 1u32)
+        assert WorldWrite.set_collision_policy(1u32, COLL_POLICY_DEFAULT_SOLID, solid_rules)
+        assert !WorldWrite.set_block_type_collision_policy(leaves_h, 1u32)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_mod_slot = 0u16
+        })
+
+        // Cap-mask denial.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+        })
+        assert !WorldWrite.set_block_type_collision_policy(leaves_h, 2u32)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+        })
+
+        // Deleting policy 1 clears its block-type binding; explicit clear removes policy 3's binding.
+        let empty_rules: [CollisionRule; 0] = []
+        assert WorldWrite.set_collision_policy(1u32, 0u32, empty_rules)
+        assert sim_block_type_collision_policy(s, leaves_h) is .None
+        assert WorldWrite.set_block_type_collision_policy(other_leaves_h, 0u32)
+        assert sim_block_type_collision_policy(s, other_leaves_h) is .None
+    }
+
+    // Per-slot cap (4096), replace-at-cap, other-slot independence, and slot clear.
+    let st: SimBlockPolicyState = sim_block_policy_state_new()
+    let one_rule: [CollisionRule; 1] = [collision_rule(COLL_MATCH_ALL, false)]
+    assert sim_set_collision_policy_locked(mut st, 3u32, 1u32, 0u32, one_rule)
+    assert sim_set_collision_policy_locked(mut st, 3u32, 2u32, COLL_POLICY_DEFAULT_SOLID, one_rule)
+    assert sim_set_collision_policy_locked(mut st, 4u32, 1u32, 0u32, one_rule)
+    let i: u64 = 0u64
+    while i < COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT - 1u64 {
+        st.type_bindings.push(SimBlockTypeCollisionBinding { owner_slot: 3u32, block_hash: 10_000u64 + i, policy_id: 1u32 })
+        i += 1u64
+    }
+    assert sim_set_block_type_collision_policy_locked(mut st, 3u32, 99_999u64, 1u32)
+    assert !sim_set_block_type_collision_policy_locked(mut st, 3u32, 100_000u64, 1u32)
+    // Replacing an existing binding at cap still succeeds, and slot 4 is unaffected.
+    assert sim_set_block_type_collision_policy_locked(mut st, 3u32, 99_999u64, 2u32)
+    assert sim_set_block_type_collision_policy_locked(mut st, 4u32, 100_000u64, 1u32)
+    let _rm: u32 = sim_block_policy_clear_slot_locked(mut st, 3u32)
+    assert st.type_bindings.len() == 1u64
+    assert st.type_bindings[0u64].owner_slot == 4u32
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

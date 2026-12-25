@@ -8070,6 +8070,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_set_block_collision_policy(mut b_sl[0u64], slot, dim, policy_id, coords)
     }
+    fn set_block_type_collision_policy(block_hash: u64, policy_id: u32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let slot: u32 = b_sl[0u64].active_mod_slot
+        rtw_set_block_type_collision_policy(mut b_sl[0u64], slot, block_hash, policy_id)
+    }
     fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
         if h == 0u64 { return false }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)

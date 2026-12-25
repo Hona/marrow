@@ -11016,6 +11016,15 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_COLLISION_POLICY, buf.view_of(), mut out)
         if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
     }
+    fn set_block_type_collision_policy(block_hash: u64, policy_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || block_hash == 0u64 {
+            return false
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, block_hash)
+        wire.put_u32_le(mut req, 8u64, policy_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_TYPE_COLLISION_POLICY, req)
+    }
     fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
             || !resistance.is_finite()

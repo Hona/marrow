@@ -21,8 +21,12 @@ pub const COLL_MATCH_ITEM_ENTITY: u8 = 6u8
 pub const COLL_MATCH_NON_LIVING: u8 = 7u8
 /// `CollisionRule.match_kind`: matches `Projectile` entities.
 pub const COLL_MATCH_PROJECTILE: u8 = 8u8
+/// `CollisionRule.match_kind`: matches an entity whose `EntityType` is in the tag with `xxh64("ns:path", 0) == key_lo` (`key_hi` must be `0`; unknown or unbound tags do not match).
+pub const COLL_MATCH_ENTITY_TAG: u8 = 9u8
+/// `CollisionRule.match_kind`: matches a dropped `ItemEntity` whose non-empty stack is in the item tag with `xxh64("ns:path", 0) == key_lo` (`key_hi` must be `0`; unknown or unbound tags do not match).
+pub const COLL_MATCH_ITEM_TAG: u8 = 10u8
 /// Highest valid `COLL_MATCH_*` discriminant.
-pub const COLL_MATCH_MAX: u8 = 8u8
+pub const COLL_MATCH_MAX: u8 = 10u8
 
 /// `WorldWrite.set_collision_policy` flag bit 0: treat unmatched entities (and null-entity contexts) as solid.
 pub const COLL_POLICY_DEFAULT_SOLID: u32 = 1u32 << 0u32
@@ -42,6 +46,8 @@ pub const COLL_POLICY_MAX_PER_SLOT: u64 = 4096u64
 pub const COLL_POLICY_BATCH_MAX: u64 = 4096u64
 /// Maximum total active per-position collision-policy bindings across all slots (`65536`).
 pub const COLL_POLICY_MAX_BLOCKS: u64 = 65_536u64
+/// Maximum active per-block-type default collision-policy bindings allowed per mod slot (`4096`).
+pub const COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT: u64 = 4096u64
 
 /// `WorldWrite.set_block_blast_resistance` flag bit 0: block `WitherBoss`, `EnderDragon`, and
 /// dangerous (blue) `WitherSkull` block destruction at this position.
@@ -89,7 +95,8 @@ pub struct CollisionRule {
     pub reserved: u32
     /// High 64 bits of player UUID for `COLL_MATCH_PLAYER_UUID` (`0` otherwise).
     pub key_hi: u64
-    /// Low 64 bits of player UUID (`COLL_MATCH_PLAYER_UUID`) or `xxh64(name, 0)` (`COLL_MATCH_PLAYER_NAME_HASH`).
+    /// Low 64 bits of player UUID (`COLL_MATCH_PLAYER_UUID`), `xxh64(name, 0)` (`COLL_MATCH_PLAYER_NAME_HASH`),
+    /// or `xxh64("ns:path", 0)` (`COLL_MATCH_ENTITY_TAG` / `COLL_MATCH_ITEM_TAG`).
     pub key_lo: u64
 }
 
@@ -106,7 +113,8 @@ pub fn collision_rule(match_kind: u8, solid: bool) -> CollisionRule {
     }
 }
 
-/// Builds a keyed `CollisionRule` for `COLL_MATCH_PLAYER_NAME_HASH` or `COLL_MATCH_PLAYER_UUID`.
+/// Builds a keyed `CollisionRule` for `COLL_MATCH_PLAYER_NAME_HASH`, `COLL_MATCH_PLAYER_UUID`,
+/// `COLL_MATCH_ENTITY_TAG`, or `COLL_MATCH_ITEM_TAG` (pass `key_hi = 0` for non-UUID matchers).
 @budget(max_heap_allocs: 0)
 pub fn collision_rule_keyed(match_kind: u8, solid: bool, key_hi: u64, key_lo: u64) -> CollisionRule {
     CollisionRule {
@@ -119,10 +127,17 @@ pub fn collision_rule_keyed(match_kind: u8, solid: bool, key_hi: u64, key_lo: u6
     }
 }
 
-/// Returns `true` when `r` has a valid `match_kind`, `solid` in `0..=1`, and zeroed padding fields.
+/// Returns `true` when `r` has a valid `match_kind`, `solid` in `0..=1`, zeroed padding fields,
+/// and `key_hi == 0` for `COLL_MATCH_ENTITY_TAG` and `COLL_MATCH_ITEM_TAG`.
 @budget(max_heap_allocs: 0)
 pub fn collision_rule_valid(r: CollisionRule) -> bool {
-    r.match_kind <= COLL_MATCH_MAX && r.solid <= 1u8 && r.pad == 0u16 && r.reserved == 0u32
+    if r.match_kind > COLL_MATCH_MAX || r.solid > 1u8 || r.pad != 0u16 || r.reserved != 0u32 {
+        return false
+    }
+    if (r.match_kind == COLL_MATCH_ENTITY_TAG || r.match_kind == COLL_MATCH_ITEM_TAG) && r.key_hi != 0u64 {
+        return false
+    }
+    true
 }
 
 /// Encodes one `CollisionRule` into `dst[off .. off + 24]`.
@@ -187,6 +202,17 @@ pub struct SimBlockCollisionBinding {
     pub policy_id: u32
 }
 
+/// Recorded per-block-type default collision-policy binding in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimBlockTypeCollisionBinding {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Target block `xxh64("ns:path", 0)`.
+    pub block_hash: u64
+    /// Bound `policy_id` (`!= 0`).
+    pub policy_id: u32
+}
+
 /// Recorded per-position blast-resistance override in `SimHost`.
 @derive(Copy)
 pub struct SimBlockBlastOverride {
@@ -240,6 +266,8 @@ pub struct SimBlockPolicyState {
     pub policies: Vec<SimCollisionPolicy>
     /// Active per-position collision-policy bindings.
     pub bindings: Vec<SimBlockCollisionBinding>
+    /// Active per-block-type default collision-policy bindings.
+    pub type_bindings: Vec<SimBlockTypeCollisionBinding>
     /// Active per-position blast-resistance overrides.
     pub blast_overrides: Vec<SimBlockBlastOverride>
     /// Active client-side per-position block tints.
@@ -533,6 +561,7 @@ pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
     SimBlockPolicyState {
         policies: Vec.new<SimCollisionPolicy>(),
         bindings: Vec.new<SimBlockCollisionBinding>(),
+        type_bindings: Vec.new<SimBlockTypeCollisionBinding>(),
         blast_overrides: Vec.new<SimBlockBlastOverride>(),
         tints: Vec.new<SimBlockTint>(),
         flag_overrides: Vec.new<SimBlockFlagOverride>(),
@@ -568,6 +597,14 @@ pub fn sim_set_collision_policy_locked(
                 let _rm = st.bindings.swap_remove(j) ?? SimBlockCollisionBinding { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, policy_id: 0u32 }
             } else {
                 j += 1u64
+            }
+        }
+        let t: u64 = 0u64
+        while t < st.type_bindings.len() {
+            if st.type_bindings[t].owner_slot == slot && st.type_bindings[t].policy_id == policy_id {
+                let _rm = st.type_bindings.swap_remove(t) ?? SimBlockTypeCollisionBinding { owner_slot: 0u32, block_hash: 0u64, policy_id: 0u32 }
+            } else {
+                t += 1u64
             }
         }
         return true
@@ -653,6 +690,75 @@ pub fn sim_set_block_collision_policy_locked(
         i += 1u64
     }
     applied
+}
+
+/// Applies `WorldWrite.set_block_type_collision_policy` against `SimBlockPolicyState`.
+pub fn sim_set_block_type_collision_policy_locked(
+    mut st: SimBlockPolicyState,
+    slot: u32,
+    block_hash: u64,
+    policy_id: u32,
+) -> bool {
+    if block_hash == 0u64 { return false }
+    if policy_id != 0u32 {
+        let exists: bool = false
+        let p: u64 = 0u64
+        while p < st.policies.len() {
+            if st.policies[p].owner_slot == slot && st.policies[p].policy_id == policy_id {
+                exists = true
+                break
+            }
+            p += 1u64
+        }
+        if !exists { return false }
+    }
+    let found: Option<u64> = .None
+    let slot_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.type_bindings.len() {
+        let b: SimBlockTypeCollisionBinding = st.type_bindings[i]
+        if b.owner_slot == slot {
+            slot_count += 1u64
+        }
+        if b.block_hash == block_hash {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    if policy_id == 0u32 {
+        if found is .Some(idx) {
+            if st.type_bindings[idx].owner_slot != slot { return false }
+            let _rm = st.type_bindings.swap_remove(idx) ?? SimBlockTypeCollisionBinding { owner_slot: 0u32, block_hash: 0u64, policy_id: 0u32 }
+        }
+        return true
+    }
+    if found is .Some(idx) {
+        if st.type_bindings[idx].owner_slot != slot { return false }
+        st.type_bindings[idx].policy_id = policy_id
+        return true
+    }
+    if slot_count >= COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT { return false }
+    st.type_bindings.push(SimBlockTypeCollisionBinding { owner_slot: slot, block_hash, policy_id })
+    true
+}
+
+/// Returns the simulated per-block-type default collision policy `(owner_slot, policy_id)` for `block_hash`, if any.
+pub fn sim_block_type_collision_policy(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    block_hash: u64,
+) -> Option<(u32, u32)> {
+    if block_hash == 0u64 { return .None }
+    std.sync.Shared.with_mutex<SimState, Option<(u32, u32)>>(s, |mut st: SimState| -> Option<(u32, u32)> {
+        let i: u64 = 0u64
+        while i < st.block_policy.type_bindings.len() {
+            let b: SimBlockTypeCollisionBinding = st.block_policy.type_bindings[i]
+            if b.block_hash == block_hash {
+                return .Some((b.owner_slot, b.policy_id))
+            }
+            i += 1u64
+        }
+        .None
+    })
 }
 
 /// Applies `WorldWrite.set_block_blast_resistance` against `SimBlockPolicyState`.
@@ -802,6 +908,15 @@ pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32
     while i < st.bindings.len() {
         if st.bindings[i].owner_slot == slot {
             let _rm = st.bindings.swap_remove(i) ?? SimBlockCollisionBinding { owner_slot: 0u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32, policy_id: 0u32 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < st.type_bindings.len() {
+        if st.type_bindings[i].owner_slot == slot {
+            let _rm = st.type_bindings.swap_remove(i) ?? SimBlockTypeCollisionBinding { owner_slot: 0u32, block_hash: 0u64, policy_id: 0u32 }
             removed += 1u32
         } else {
             i += 1u64
@@ -1005,17 +1120,44 @@ pub fn sim_block_tint_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32) 
     removed
 }
 
-/// Evaluates the `SimHost` collision policy bound at `(dim, x, y, z)` for a synthetic entity sample.
+@budget(max_heap_allocs: 0)
+priv fn sim_coll_tag_contains_locked(st: SimState, kind: u8, tag_hash: u64, member: u64) -> bool {
+    if tag_hash == 0u64 || member == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < st.block_ops.named_tags.len() {
+        if st.block_ops.named_tags[i].kind == kind
+            && st.block_ops.named_tags[i].tag_hash == tag_hash
+            && st.block_ops.named_tags[i].members.contains(member)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    if find_tag_idx(st, tag_hash) is .Some(idx) {
+        if idx < st.tag_members.len() && st.tag_members[idx].contains(member) {
+            return !sim_named_tag_owns_member(st, tag_hash, member)
+        }
+    }
+    false
+}
+
+/// Evaluates the `SimHost` collision policy at `(dim, x, y, z)` (with optional `block_hash`
+/// default fallback when no per-position binding exists) for a synthetic entity sample.
+/// Pass `entity_type_hash` / `item_hash` (or `0`) to resolve `COLL_MATCH_ENTITY_TAG` and
+/// `COLL_MATCH_ITEM_TAG` against `SimHost` tags registered via `sim_add_named_tag` / `sim_add_tag`.
 /// Returns `.None` when no policy is bound, or `.Some((solid, inset_contact))`.
-pub fn sim_eval_collision_policy(
+pub fn sim_eval_collision_policy_ex(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     dim: i32,
     x: i32,
     y: i32,
     z: i32,
+    block_hash: u64,
     match_kind: u8,
     key_hi: u64,
     key_lo: u64,
+    entity_type_hash: u64,
+    item_hash: u64,
 ) -> Option<(bool, bool)> {
     std.sync.Shared.with_mutex<SimState, Option<(bool, bool)>>(s, |mut st: SimState| -> Option<(bool, bool)> {
         let owner: u32 = 0u32
@@ -1029,6 +1171,18 @@ pub fn sim_eval_collision_policy(
                 break
             }
             i += 1u64
+        }
+        if pid == 0u32 && block_hash != 0u64 {
+            let t: u64 = 0u64
+            while t < st.block_policy.type_bindings.len() {
+                let tb: SimBlockTypeCollisionBinding = st.block_policy.type_bindings[t]
+                if tb.block_hash == block_hash {
+                    owner = tb.owner_slot
+                    pid = tb.policy_id
+                    break
+                }
+                t += 1u64
+            }
         }
         if pid == 0u32 { return .None }
         let p: u64 = 0u64
@@ -1045,6 +1199,16 @@ pub fn sim_eval_collision_policy(
                         (match_kind == COLL_MATCH_PLAYER || match_kind == COLL_MATCH_PLAYER_NAME_HASH) && rule.key_lo == key_lo
                     } else if rule.match_kind == COLL_MATCH_PLAYER_UUID {
                         (match_kind == COLL_MATCH_PLAYER || match_kind == COLL_MATCH_PLAYER_UUID) && rule.key_hi == key_hi && rule.key_lo == key_lo
+                    } else if rule.match_kind == COLL_MATCH_ENTITY_TAG {
+                        rule.key_lo != 0u64 && (
+                            (match_kind == COLL_MATCH_ENTITY_TAG && rule.key_lo == key_lo)
+                            || sim_coll_tag_contains_locked(st, TAG_KIND_ENTITY_TYPE, rule.key_lo, entity_type_hash)
+                        )
+                    } else if rule.match_kind == COLL_MATCH_ITEM_TAG {
+                        rule.key_lo != 0u64 && (
+                            (match_kind == COLL_MATCH_ITEM_TAG && rule.key_lo == key_lo)
+                            || (match_kind == COLL_MATCH_ITEM_ENTITY && sim_coll_tag_contains_locked(st, TAG_KIND_ITEM, rule.key_lo, item_hash))
+                        )
                     } else {
                         rule.match_kind == match_kind
                     }
@@ -1059,4 +1223,19 @@ pub fn sim_eval_collision_policy(
         }
         .None
     })
+}
+
+/// Evaluates the `SimHost` collision policy bound at `(dim, x, y, z)` for a synthetic entity sample.
+/// Returns `.None` when no policy is bound, or `.Some((solid, inset_contact))`.
+pub fn sim_eval_collision_policy(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    match_kind: u8,
+    key_hi: u64,
+    key_lo: u64,
+) -> Option<(bool, bool)> {
+    sim_eval_collision_policy_ex(s, dim, x, y, z, 0u64, match_kind, key_hi, key_lo, 0u64, 0u64)
 }

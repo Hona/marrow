@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops, 31 open menu, 32 spawn entity NBT)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate, 169 chunk block entities; 170..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate, 169 chunk block entities, 170 entity bind home, 171 block type collision policy; 172..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -138,6 +138,8 @@ public final class HostCallCodec {
     public static final int HC_BLOCK_ENTITIES = 169;
     /** Bind or unbind a vanilla {@code Creaking} to an {@code MBLX_HI_CREAKING_HEART} {@code MarrowBlock}. */
     public static final int HC_ENTITY_BIND_HOME = 170;
+    /** Bind, replace, or clear a per-block-type default selective collision policy. */
+    public static final int HC_SET_BLOCK_TYPE_COLLISION_POLICY = 171;
     /** Maximum total active {@link #HC_ENTITY_BIND_HOME} bindings across all mod slots. */
     public static final int ENTITY_HOME_BIND_MAX_ENTRIES = 4096;
     public static final int ENTITY_CONTAINER_MAX_PAGE = 64;
@@ -270,7 +272,9 @@ public final class HostCallCodec {
     public static final int COLL_MATCH_ITEM_ENTITY = 6;
     public static final int COLL_MATCH_NON_LIVING = 7;
     public static final int COLL_MATCH_PROJECTILE = 8;
-    public static final int COLL_MATCH_MAX = 8;
+    public static final int COLL_MATCH_ENTITY_TAG = 9;
+    public static final int COLL_MATCH_ITEM_TAG = 10;
+    public static final int COLL_MATCH_MAX = 10;
     public static final int COLL_POLICY_DEFAULT_SOLID = 1 << 0;
     public static final int COLL_POLICY_INSET_CONTACT = 1 << 1;
     public static final int COLL_POLICY_FLAGS_MASK = COLL_POLICY_DEFAULT_SOLID | COLL_POLICY_INSET_CONTACT;
@@ -279,6 +283,7 @@ public final class HostCallCodec {
     public static final int COLL_POLICY_MAX_PER_SLOT = 4096;
     public static final int COLL_POLICY_BATCH_MAX = 4096;
     public static final int COLL_POLICY_MAX_BLOCKS = 65_536;
+    public static final int COLL_POLICY_MAX_BLOCK_TYPES_PER_SLOT = 4096;
     public static final int BLAST_FLAG_NO_ENTITY_DESTROY = 1 << 0;
     public static final int BLAST_FLAGS_MASK = BLAST_FLAG_NO_ENTITY_DESTROY;
     public static final float BLAST_RESISTANCE_MAX = 3_600_000.0f;
@@ -303,6 +308,7 @@ public final class HostCallCodec {
     public static final int MBS1_BLOCK_SHAPE_SET = 7;
     public static final int MBS1_CARRIER_SET = 8;
     public static final int MBS1_CARRIER_FRAME_BYTES = 84;
+    public static final int MBS1_BLOCK_TYPE_POLICY_SET = 9;
 
     /** Returns {@code true} when {@code channel} is the reserved {@link #CHANNEL_BLOCK_SYNC} channel. */
     public static boolean isReservedChannel(String channel) {
