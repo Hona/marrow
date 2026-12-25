@@ -65,6 +65,27 @@ export interface RegistryModVersion {
 }
 
 const SITE_DIR = resolve(import.meta.dir, "..");
+const MIRROR_RETRY_DELAYS_MS = [500, 1500] as const;
+
+class RetryableMirrorError extends Error {}
+
+function isRetryableMirrorStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+async function withMirrorRetry<T>(
+  fn: () => Promise<T>,
+  delaysMs: readonly number[] = MIRROR_RETRY_DELAYS_MS,
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!(err instanceof RetryableMirrorError) || attempt >= delaysMs.length) throw err;
+      if (delaysMs[attempt] > 0) await Bun.sleep(delaysMs[attempt]);
+    }
+  }
+}
 
 if (process.argv.includes("--self-test")) {
   const tmp = mkdtempSync(join(tmpdir(), "marrow-gen-reg-test-"));
@@ -474,6 +495,48 @@ if (process.argv.includes("--self-test")) {
       } else if ("upstream" in idxSeedMod) {
         throw new Error(`offline seed index.json should omit upstream for ${seedMod.id}: ${JSON.stringify(idxSeedMod.upstream)}`);
       }
+    }
+    // Media-mirror retry policy: retry 429, 5xx, and network errors up to 3 attempts; never retry 404/4xx.
+    for (const code of [429, 500, 502, 503, 504, 599]) {
+      if (!isRetryableMirrorStatus(code)) throw new Error(`expected HTTP ${code} to be retryable`);
+    }
+    for (const code of [200, 302, 400, 401, 403, 404, 410]) {
+      if (isRetryableMirrorStatus(code)) throw new Error(`expected HTTP ${code} not to be retryable`);
+    }
+    {
+      let tries = 0;
+      const ok = await withMirrorRetry(async () => {
+        tries++;
+        if (tries < 3) throw new RetryableMirrorError("HTTP 503");
+        return "ok";
+      }, [0, 0]);
+      if (ok !== "ok" || tries !== 3) throw new Error(`expected retry success on attempt 3, got ${ok} (${tries})`);
+    }
+    {
+      let tries = 0;
+      let failed = false;
+      try {
+        await withMirrorRetry(async () => {
+          tries++;
+          throw new RetryableMirrorError("HTTP 503");
+        }, [0, 0]);
+      } catch (err) {
+        failed = err instanceof Error && err.message === "HTTP 503";
+      }
+      if (!failed || tries !== 3) throw new Error(`expected retry exhaustion after 3 attempts, got failed=${failed} tries=${tries}`);
+    }
+    {
+      let tries = 0;
+      let failed = false;
+      try {
+        await withMirrorRetry(async () => {
+          tries++;
+          throw new Error("HTTP 404");
+        }, [0, 0]);
+      } catch (err) {
+        failed = err instanceof Error && err.message === "HTTP 404";
+      }
+      if (!failed || tries !== 1) throw new Error(`expected no retry on 404, got failed=${failed} tries=${tries}`);
     }
     console.log("gen_registry self-test ok");
     process.exit(0);
@@ -1560,16 +1623,21 @@ function encodeWebpVariant(
   }
 }
 
-async function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
+async function fetchBoundedImageOnce(startUrl: string): Promise<Uint8Array> {
   let current = startUrl;
   for (let hop = 0; hop <= MAX_MIRROR_REDIRECTS; hop++) {
     const parsed = isAllowedImageUrl(current);
     if (!parsed) throw new Error(`disallowed image URL: ${current}`);
-    const res = await fetch(parsed.href, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-      headers: { accept: "image/webp,image/png,image/jpeg" },
-    });
+    let res: Response;
+    try {
+      res = await fetch(parsed.href, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(15000),
+        headers: { accept: "image/webp,image/png,image/jpeg" },
+      });
+    } catch (err) {
+      throw new RetryableMirrorError(err instanceof Error ? err.message : String(err));
+    }
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       await res.body?.cancel().catch(() => {});
@@ -1579,7 +1647,8 @@ async function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      throw new Error(`HTTP ${res.status} for ${current}`);
+      const msg = `HTTP ${res.status} for ${current}`;
+      throw isRetryableMirrorStatus(res.status) ? new RetryableMirrorError(msg) : new Error(msg);
     }
     const cl = Number(res.headers.get("content-length") ?? "0");
     if (Number.isFinite(cl) && cl > MAX_MIRROR_BYTES) {
@@ -1591,7 +1660,13 @@ async function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
     const chunks: Uint8Array[] = [];
     let total = 0;
     while (true) {
-      const { done, value } = await reader.read();
+      let next: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        next = await reader.read();
+      } catch (err) {
+        throw new RetryableMirrorError(err instanceof Error ? err.message : String(err));
+      }
+      const { done, value } = next;
       if (done) break;
       total += value.byteLength;
       if (total > MAX_MIRROR_BYTES) {
@@ -1609,6 +1684,10 @@ async function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
     return out;
   }
   throw new Error(`too many redirects for ${startUrl}`);
+}
+
+function fetchBoundedImage(startUrl: string): Promise<Uint8Array> {
+  return withMirrorRetry(() => fetchBoundedImageOnce(startUrl));
 }
 
 const mirroredCache = new Map<string, string>();
