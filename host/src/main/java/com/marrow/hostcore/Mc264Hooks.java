@@ -1660,6 +1660,10 @@ public final class Mc264Hooks {
                 DETACHED_CAM, "shouldVetoSetCameraType", "()Z")
         )),
         Map.entry(CLS_MULTI_PLAYER_GAME_MODE, List.of(
+            Hook.headOverrideRef("useItem",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;",
+                DETACHED_CAM, "overrideUseItemOn",
+                "()Lnet/minecraft/world/InteractionResult;"),
             Hook.headOverrideRef("useItemOn",
                 "(Lnet/minecraft/client/player/LocalPlayer;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
                 DETACHED_CAM, "overrideUseItemOn",

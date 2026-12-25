@@ -59,6 +59,7 @@ public final class Mc264PillarKFcTest {
         check(Mc264DetachedCamera.overrideFogType() == null, "no fog override when inactive");
         check(!Mc264DetachedCamera.shouldHideInBlockOverlay(), "no in-block override when inactive");
         check(!Mc264DetachedCamera.shouldVetoSetCameraType(), "no cameraType veto when inactive");
+        check(!Mc264DetachedCamera.shouldHideHand(), "hand drawn when inactive");
 
         Mc264CameraOps ops = new Mc264CameraOps();
         byte[] dbuf = new byte[80];
@@ -73,6 +74,10 @@ public final class Mc264PillarKFcTest {
         check(Mc264DetachedCamera.shouldVetoSetCameraType(), "cameraType locked");
         check(Mc264DetachedCamera.overrideFogType() == FogType.NONE, "fog override NONE");
         check(Mc264DetachedCamera.shouldHideInBlockOverlay(), "in-block overlay hidden");
+        check(Mc264DetachedCamera.shouldHideHand(), "hand hidden while it does not follow the camera");
+        LodBridgeCodec.encodeDetachedCamera(dbuf, 0, fl | LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA, 0, 65, 0, 0, 65, 4, 180f, 10f, 0, 0, 0, 0);
+        check(ops.applyResourcePacket(ByteBuffer.wrap(dbuf).order(ByteOrder.LITTLE_ENDIAN), null, null), "apply hand follow");
+        check(!Mc264DetachedCamera.shouldHideHand(), "hand drawn when it follows the camera");
 
         byte[] ebuf = new byte[16];
         LodBridgeCodec.encodeCameraExt(ebuf, 0,
