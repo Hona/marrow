@@ -13,12 +13,16 @@ import {
   REGISTRY_SHADERS,
 } from "../generated/registry";
 import { hasHostCaps, resolveDisplayPermissions } from "../lib/capabilities";
+import { collectMcVersions } from "../lib/modFilters";
 import {
   CATALOG_MC_VERSION,
   clampLookParams,
+  isModCategory,
   MOD_CATEGORY_LABELS,
   MOD_SIDE_LABELS,
+  normalizeModCategories,
   PACK_BANNERS,
+  resolveModMcVersions,
   SEED_MODS,
   SEED_PACKS,
   SEED_SHADERS,
@@ -61,10 +65,9 @@ function mergeMods(): CatalogMod[] {
   const out: CatalogMod[] = [];
   for (const r of REGISTRY_MODS as readonly any[]) {
     const seed = seedModMap.get(r.id);
-    const cat: ModCategory =
-      typeof r.category === "string" && Object.hasOwn(MOD_CATEGORY_LABELS, r.category)
-        ? (r.category as ModCategory)
-        : "utility";
+    const cat: ModCategory = isModCategory(r.category) ? r.category : "utility";
+    const categories = normalizeModCategories(cat, r.categories ?? seed?.categories);
+    const categoryLabels = categories.map((c) => MOD_CATEGORY_LABELS[c]);
     const latest = latestNonYanked(r.versions);
     const latestCaps = Array.isArray(latest?.caps)
       ? latest.caps.filter((c: unknown): c is string => typeof c === "string")
@@ -117,19 +120,25 @@ function mergeMods(): CatalogMod[] {
             .reverse()
         : seed?.versions ?? [];
 
+    const mc = String(latest?.mc ?? seed?.mc ?? CATALOG_MC_VERSION);
+    const mcVersions = resolveModMcVersions(r.mc_versions, r.versions, mc);
+
     out.push({
       id: r.id,
       name: r.name,
       summary: r.summary,
       category: cat,
       categoryLabel: MOD_CATEGORY_LABELS[cat],
+      categories,
+      categoryLabels,
       author: r.author ?? "Community",
       official: Boolean(r.official),
       upstream: r.upstream ?? seed?.upstream,
       license: r.license ?? seed?.license ?? "MIT",
       side: MOD_SIDE_LABELS[sideKey],
       version: latest?.version ?? seed?.version ?? "0.0.1",
-      mc: latest?.mc ?? seed?.mc ?? CATALOG_MC_VERSION,
+      mc,
+      mcVersions,
       repoUrl: r.repo ?? seed?.repoUrl ?? `https://github.com/MarrowMC/${r.id}`,
       ...(latestCaps ? { caps: latestCaps } : {}),
       permissions: resolveDisplayPermissions(latestCaps, legacyPermissions),
@@ -214,6 +223,7 @@ function mergeShaders(): CatalogShader[] {
 }
 
 export const CATALOG_MODS: readonly CatalogMod[] = mergeMods();
+export const CATALOG_MC_VERSIONS: readonly string[] = collectMcVersions(CATALOG_MODS, CATALOG_MC_VERSION);
 export const MOD_BY_ID: Record<string, CatalogMod> = Object.fromEntries(CATALOG_MODS.map((m) => [m.id, m]));
 
 export const CATALOG_PACKS: readonly CatalogPack[] = mergePacks();

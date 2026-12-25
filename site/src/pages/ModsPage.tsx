@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
-  CATALOG_MC_VERSION,
+  CATALOG_MC_VERSIONS,
   CATALOG_MODS,
   CATALOG_PACKS,
   DETAIL_MEDIA_SIZES,
@@ -11,22 +11,23 @@ import {
   MOD_CATEGORIES,
   MOD_CATEGORY_LABELS,
   type CatalogMod,
-  type ModCategory,
 } from "../data/catalogData";
 import { DetailStageVideo } from "../components/DetailStageVideo";
 import { IconGitHub } from "../components/Icons";
 import { InstallModal, type InstallTarget } from "../components/InstallModal";
 import { PxBook, PxCheck, PxCopy, PxPlay, PxSearch } from "../components/PixelIcons";
-import { Link } from "../lib/router";
+import {
+  buildModFilterSearch,
+  filterMods,
+  formatCardMcVersions,
+  hasActiveModFilters,
+  parseModFilterParams,
+  toggleCategory,
+  toggleMcVersion,
+  type ModFilterState,
+} from "../lib/modFilters";
+import { Link, useRoute } from "../lib/router";
 import { NotFoundPage } from "./NotFoundPage";
-
-const FILTERS: readonly { id: "all" | ModCategory; label: string }[] = [
-  { id: "all", label: "All" },
-  ...MOD_CATEGORIES.map((id) => ({
-    id,
-    label: id === "library" ? "Libraries" : MOD_CATEGORY_LABELS[id],
-  })),
-];
 
 export function ModCard({
   mod,
@@ -34,11 +35,14 @@ export function ModCard({
   eager,
   priority,
 }: {
-  mod: Pick<CatalogMod, "id" | "name" | "summary" | "cover">;
+  mod: Pick<CatalogMod, "id" | "name" | "summary" | "cover"> &
+    Partial<Pick<CatalogMod, "categoryLabels" | "mcVersions">>;
   href?: string;
   eager?: boolean;
   priority?: boolean;
 }) {
+  const labels = mod.categoryLabels ?? [];
+  const mcBadge = mod.mcVersions ? formatCardMcVersions(mod.mcVersions) : null;
   const inner = (
     <>
       <div className="mod-card-slot">
@@ -70,6 +74,24 @@ export function ModCard({
       <div className="mod-card-body">
         <h2 className="mod-card-name">{mod.name || "Untitled"}</h2>
         <p className="mod-card-desc">{mod.summary}</p>
+        {(labels.length > 0 || mcBadge) && (
+          <div className="mod-card-meta">
+            {labels.length > 0 && (
+              <div className="mod-card-tags">
+                {labels.map((label) => (
+                  <span key={label} className="mod-card-tag">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            )}
+            {mcBadge && (
+              <span className="mod-card-mc tnum" title={mcBadge.title}>
+                {mcBadge.label}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </>
   );
@@ -92,21 +114,46 @@ export function ModsPage({ slug }: { slug?: string }) {
 }
 
 function ModsCatalog() {
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | ModCategory>("all");
+  const { path, navigate } = useRoute();
+  const qIdx = path.indexOf("?");
+  const routeSearch = qIdx >= 0 ? path.slice(qIdx) : "";
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return CATALOG_MODS.filter((m) => {
-      if (filter !== "all" && m.category !== filter) return false;
-      if (!q) return true;
-      return (
-        m.name.toLowerCase().includes(q) ||
-        m.summary.toLowerCase().includes(q) ||
-        m.categoryLabel.toLowerCase().includes(q)
-      );
+  const [filters, setFilters] = useState<ModFilterState>(() =>
+    parseModFilterParams(routeSearch, CATALOG_MC_VERSIONS)
+  );
+
+  useEffect(() => {
+    const parsed = parseModFilterParams(routeSearch, CATALOG_MC_VERSIONS);
+    setFilters((prev) => {
+      const sameQuery = prev.query.trim() === parsed.query.trim();
+      const sameCats =
+        prev.categories.length === parsed.categories.length &&
+        prev.categories.every((c, i) => c === parsed.categories[i]);
+      const sameMc =
+        prev.mcVersions.length === parsed.mcVersions.length &&
+        prev.mcVersions.every((v, i) => v === parsed.mcVersions[i]);
+      if (sameQuery && sameCats && sameMc) return prev;
+      return {
+        query: sameQuery ? prev.query : parsed.query,
+        categories: parsed.categories,
+        mcVersions: parsed.mcVersions,
+      };
     });
-  }, [query, filter]);
+  }, [routeSearch]);
+
+  const applyFilters = (next: ModFilterState) => {
+    setFilters(next);
+    navigate(`/mods/${buildModFilterSearch(next)}`, { replace: true, preserveScroll: true });
+  };
+
+  const clearAll = () => {
+    applyFilters({ query: "", categories: [], mcVersions: [] });
+  };
+
+  const filtered = useMemo(() => filterMods(CATALOG_MODS, filters), [filters]);
+  const isFiltered = hasActiveModFilters(filters);
+  const hasTagFilters = filters.categories.length > 0 || filters.mcVersions.length > 0;
+  const trimmedQuery = filters.query.trim();
 
   return (
     <div className="cat-shell">
@@ -114,27 +161,13 @@ function ModsCatalog() {
         <div className="cat-head">
           <div>
             <h1 className="cat-title">Mods</h1>
-            <p className="cat-sub">Minecraft {CATALOG_MC_VERSION}. Shared across every pack.</p>
+            <p className="cat-sub">
+              Minecraft {CATALOG_MC_VERSIONS.join(", ")}. Shared across every pack.
+            </p>
           </div>
           <Link href="/submit/" className="mc-btn mc-btn-sm">
             Submit
           </Link>
-        </div>
-
-        <div className="mc-tabs" role="tablist" aria-label="Category">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              role="tab"
-              aria-selected={filter === f.id}
-              className="mc-tab"
-              data-active={filter === f.id || undefined}
-              onClick={() => setFilter(f.id)}
-            >
-              {f.label}
-            </button>
-          ))}
         </div>
 
         <div className="mc-panel cat-frame">
@@ -144,36 +177,94 @@ function ModsCatalog() {
               <input
                 type="search"
                 className="mc-input"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                value={filters.query}
+                onChange={(e) => applyFilters({ ...filters, query: e.target.value })}
                 placeholder="Search mods..."
                 aria-label="Search mods"
               />
             </label>
-            <span className="cat-count">
-              {filtered.length} {filtered.length === 1 ? "mod" : "mods"}
-            </span>
+            <div className="cat-frame-status">
+              {isFiltered && (
+                <>
+                  <button type="button" className="mc-link-btn cat-clear-btn" onClick={clearAll}>
+                    Clear
+                  </button>
+                  <span className="cat-status-sep" aria-hidden="true" />
+                </>
+              )}
+              <span className="cat-count tnum" aria-live="polite">
+                {isFiltered
+                  ? `${filtered.length} of ${CATALOG_MODS.length} ${CATALOG_MODS.length === 1 ? "mod" : "mods"}`
+                  : `${filtered.length} ${filtered.length === 1 ? "mod" : "mods"}`}
+              </span>
+            </div>
+          </div>
+
+          <div className="cat-filters">
+            <div className="cat-tag-group" role="group" aria-label="Filter by category">
+              <button
+                type="button"
+                className="mc-tag-btn"
+                aria-pressed={filters.categories.length === 0}
+                onClick={() => applyFilters({ ...filters, categories: [] })}
+              >
+                All
+              </button>
+              {MOD_CATEGORIES.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="mc-tag-btn"
+                  aria-pressed={filters.categories.includes(id)}
+                  onClick={() =>
+                    applyFilters({ ...filters, categories: toggleCategory(filters.categories, id) })
+                  }
+                >
+                  {MOD_CATEGORY_LABELS[id]}
+                </button>
+              ))}
+            </div>
+
+            <div className="cat-tag-group cat-mc-group" role="group" aria-label="Filter by Minecraft version">
+              <span className="cat-filter-label" aria-hidden="true">
+                MC
+              </span>
+              {CATALOG_MC_VERSIONS.map((ver) => (
+                <button
+                  key={ver}
+                  type="button"
+                  className="mc-tag-btn tnum"
+                  aria-pressed={filters.mcVersions.includes(ver)}
+                  onClick={() =>
+                    applyFilters({ ...filters, mcVersions: toggleMcVersion(filters.mcVersions, ver) })
+                  }
+                >
+                  {ver}
+                </button>
+              ))}
+            </div>
           </div>
 
           {filtered.length === 0 ? (
             <div className="mc-well cat-empty">
               <p style={{ margin: 0 }}>
-                {query.trim()
-                  ? <>No mods match &ldquo;{query}&rdquo;.</>
-                  : filter !== "all"
-                    ? `No ${MOD_CATEGORY_LABELS[filter].toLowerCase()} mods yet.`
-                    : "No mods yet."}
+                {trimmedQuery ? (
+                  hasTagFilters ? (
+                    <>No mods match &ldquo;{trimmedQuery}&rdquo; with the selected tags.</>
+                  ) : (
+                    <>No mods match &ldquo;{trimmedQuery}&rdquo;.</>
+                  )
+                ) : hasTagFilters ? (
+                  "No mods match the selected tags."
+                ) : (
+                  "No mods yet."
+                )}
               </p>
-              <button
-                type="button"
-                className="mc-btn mc-btn-sm"
-                onClick={() => {
-                  setQuery("");
-                  setFilter("all");
-                }}
-              >
-                Clear
-              </button>
+              {isFiltered && (
+                <button type="button" className="mc-btn mc-btn-sm" onClick={clearAll}>
+                  Clear
+                </button>
+              )}
             </div>
           ) : (
             <div className="mod-grid">
@@ -226,7 +317,7 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
             <div className="detail-title-row">
               <h1 className="detail-title">{mod.name}</h1>
               {mod.upstream && <span className="mc-tag">Unofficial port</span>}
-              {mod.category === "library" && <span className="mc-tag">Library</span>}
+              {mod.categories.includes("library") && <span className="mc-tag">Library</span>}
             </div>
             <p className="detail-sub">{mod.summary}</p>
           </div>
@@ -438,9 +529,23 @@ function ModDetail({ mod }: { mod: CatalogMod }) {
                 <dt>Version</dt>
                 <dd className="tnum">{mod.version}</dd>
                 <dt>Minecraft</dt>
-                <dd className="tnum">{mod.mc}</dd>
-                <dt>Category</dt>
-                <dd>{mod.categoryLabel}</dd>
+                <dd className="tnum">
+                  {mod.mcVersions.map((ver, idx) => (
+                    <Fragment key={ver}>
+                      {idx > 0 && ", "}
+                      <Link href={`/mods/?mc=${encodeURIComponent(ver)}`}>{ver}</Link>
+                    </Fragment>
+                  ))}
+                </dd>
+                <dt>{mod.categories.length > 1 ? "Categories" : "Category"}</dt>
+                <dd>
+                  {mod.categories.map((cat, idx) => (
+                    <Fragment key={cat}>
+                      {idx > 0 && ", "}
+                      <Link href={`/mods/?cat=${encodeURIComponent(cat)}`}>{MOD_CATEGORY_LABELS[cat]}</Link>
+                    </Fragment>
+                  ))}
+                </dd>
                 <dt>Runs on</dt>
                 <dd>{mod.side}</dd>
                 <dt>Author</dt>

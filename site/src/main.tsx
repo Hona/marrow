@@ -266,7 +266,10 @@ const isNonDefaultApi =
 
 const isQueryDrivenRoute =
   window.location.search.length > 1 &&
-  (currentPath === "/submit" || currentPath === "/packs/shared" || currentPath === "/shaders/shared");
+  (currentPath === "/mods" ||
+    currentPath === "/submit" ||
+    currentPath === "/packs/shared" ||
+    currentPath === "/shaders/shared");
 
 if (hasPrerenderedDom && ssrPath !== "" && ssrPath === currentPath && !isNonDefaultApi && !isQueryDrivenRoute) {
   releaseApiPending();
