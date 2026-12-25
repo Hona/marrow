@@ -724,6 +724,27 @@ priv fn stage_rewrite_unloaded_entry(
     pjoin(member_rel, pbase(val_n))
 }
 
+/// A `batches` path starts at the workspace root, so it moves with its package. A package outside
+/// a workspace writes it from its own folder.
+priv fn stage_rewrite_batch_entry(val: str, member_rel: str, src_member_rel: str) -> str {
+    let val_n: str = doc_normalize_path(val)
+    if val_n == member_rel || val_n.starts_with("${member_rel}/") {
+        return val_n
+    }
+    if src_member_rel.len() == 0u64 {
+        return pjoin(member_rel, val_n)
+    }
+    let src_norm: str = doc_normalize_path(src_member_rel)
+    if val_n == src_norm {
+        return member_rel.clone()
+    }
+    let spfx: str = "${src_norm}/"
+    if val_n.starts_with(spfx) {
+        return pjoin(member_rel, val_n[spfx.len()..val_n.len()].clone())
+    }
+    val_n
+}
+
 priv fn rewrite_pkg_unloaded_from(
     src: str,
     member_rel: str,
@@ -753,7 +774,8 @@ priv fn rewrite_pkg_unloaded_from(
             }
             let ident: str = src[start..pos]
             out.push_str(ident)
-            if ident == "unloaded" {
+            let batch_key: bool = ident == "include" || ident == "exclude"
+            if ident == "unloaded" || batch_key {
                 let save: u64 = pos
                 let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
                 stage_copy_trivia(src, mut pos, mut tmp)
@@ -775,7 +797,11 @@ priv fn rewrite_pkg_unloaded_from(
                                 break
                             } else if ec == '"' {
                                 let val: str = stage_read_quoted(src, mut pos)
-                                let rewritten: str = stage_rewrite_unloaded_entry(val, member_rel, src_member_rel, src_mod_dir)
+                                let rewritten: str = if batch_key {
+                                    stage_rewrite_batch_entry(val, member_rel, src_member_rel)
+                                } else {
+                                    stage_rewrite_unloaded_entry(val, member_rel, src_member_rel, src_mod_dir)
+                                }
                                 json_push_str(mut out, rewritten)
                             } else {
                                 out.push_byte(ec)
@@ -797,7 +823,7 @@ priv fn rewrite_pkg_unloaded_from(
     bytes_to_str_lossy(out)
 }
 
-/// Rewrites `unloaded: [...]` paths inside a staged `package.blood` to be relative
+/// Rewrites the `unloaded`, `include` and `exclude` paths inside a staged `package.blood` to be relative
 /// to the staging workspace root (for example `"marrow.blood"` -> `"mods/<name>/marrow.blood"`).
 pub fn rewrite_pkg_unloaded(src: str, member_rel: str, src_mod_dir: str) -> str needs { std.sys.Fs } {
     rewrite_pkg_unloaded_from(src, member_rel, "", src_mod_dir)
@@ -2652,6 +2678,14 @@ test "util_sdk_staging_and_unloaded_rewrite" {
         assert rw.contains("// unloaded: [\"ignored\"]")
         assert rw.contains("unloaded: [\"mods/ext_probe/marrow.blood\", \"mods/ext_probe/extra.blood\"]")
         assert rewrite_pkg_unloaded(rw, "mods/ext_probe", "") == rw
+
+        let batched: str = "Package {\n    name: \"dep\"\n    batches: [\n        Batch { name: \"dep\", include: [\"pkg/dep/*.blood\"], exclude: [\"pkg/dep/*_tests.blood\"] }\n        Batch { name: \"all\", include: [\"pkg/dep\"] }\n    ]\n}\n"
+        let moved: str = rewrite_pkg_unloaded_from(batched, "sdk/pkg/dep", "pkg/dep", "")
+        assert moved.contains("include: [\"sdk/pkg/dep/*.blood\"], exclude: [\"sdk/pkg/dep/*_tests.blood\"]")
+        assert moved.contains("include: [\"sdk/pkg/dep\"]")
+        assert rewrite_pkg_unloaded_from(moved, "sdk/pkg/dep", "pkg/dep", "") == moved
+        let own: str = "Package { name: \"a\" batches: [Batch { name: \"a\", include: [\"*.blood\"] }] }\n"
+        assert rewrite_pkg_unloaded(own, "mods/a", "").contains("include: [\"mods/a/*.blood\"]")
 
         // Minimal synthetic SDK root containing all 13 transitive packages.
         let fake_sdk: str = pjoin(base, "sdk_root")
