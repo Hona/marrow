@@ -1469,8 +1469,8 @@ pub fn rt_drain_entity_mirror_ring(
             let drop_buf: [u8; 0] = []
             let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
         } else {
-            while buf.len() < rec_len {
-                buf.push(0u8)
+            if buf.len() < rec_len {
+                buf = Vec.filled<u8>(rec_len, 0u8)
             }
             let bv = buf.view_of_mut()
             let got: i64 = dual_ring_pop(ring_addr, mut bv[0u64..rec_len])
