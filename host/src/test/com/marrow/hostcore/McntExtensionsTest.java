@@ -59,6 +59,7 @@ public final class McntExtensionsTest {
         testMblxV1AndV2DescKey();
         testMblxFlagsHi();
         testMvprV1AndV2HeroGift();
+        testMitxKeepCraftRemainderComponentsFlag();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -1112,5 +1113,81 @@ public final class McntExtensionsTest {
             byte[] raw = buildMvprMcnt(2, 2, 56, 56, bad, -1, Integer.MIN_VALUE, false, false);
             checkThrows(() -> McntExtDir.parse(raw), "MVPR v2 invalid Identifier: " + bad);
         }
+    }
+
+    private static byte[] buildSingleItemMitxMcnt(String itemId, int mitxFlags, String craftRemainder) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sId = addStr(pool, itemId);
+        int[] sRem = craftRemainder.isEmpty() ? new int[] { 0, 0 } : addStr(pool, craftRemainder);
+        byte[] poolBytes = pool.toByteArray();
+
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itemOff = align8(poolOff + poolBytes.length);
+        int mitxOff = align8(itemOff + ItemDef88.STRIDE);
+        int total = mitxOff + ItemExtras.HEADER_BYTES + ItemExtras.ENTRY_STRIDE;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, ItemExtras.CONTENT_FLAG_ITEM_EXTRAS);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        putDir(bb, ItemDef88.TBL_ITEM, itemOff, 1, ItemDef88.STRIDE, 0);
+        putDir(bb, ItemExtras.TBL_ENCHANTMENT, 0, 0, 0, mitxOff);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+
+        bb.putLong(itemOff + ItemDef88.OFF_ID_HASH, Xxh64.hash(itemId));
+        bb.putInt(itemOff + ItemDef88.OFF_NAME_OFF, sId[0]);
+        bb.putInt(itemOff + ItemDef88.OFF_NAME_LEN, sId[1]);
+        bb.putShort(itemOff + ItemDef88.OFF_MAX_STACK, (short) 1);
+        bb.putInt(itemOff + ItemDef88.OFF_DURABILITY, 64);
+        raw[itemOff + ItemDef88.OFF_CATEGORY] = (byte) ItemDef88.ITEM_TOOL;
+
+        bb.putInt(mitxOff, ItemExtras.MAGIC);
+        bb.putShort(mitxOff + 4, (short) ItemExtras.VERSION);
+        bb.putShort(mitxOff + 6, (short) ItemExtras.ENTRY_STRIDE);
+        bb.putInt(mitxOff + 8, 1);
+        bb.putInt(mitxOff + 12, 0);
+
+        int rec = mitxOff + ItemExtras.HEADER_BYTES;
+        bb.putInt(rec, 0);
+        bb.putInt(rec + 4, mitxFlags);
+        // String slot 1 is craft_remainder (offset 32 + 1 * 8 = 40).
+        bb.putInt(rec + 40, sRem[0]);
+        bb.putInt(rec + 44, sRem[1]);
+        return raw;
+    }
+
+    private static void testMitxKeepCraftRemainderComponentsFlag() {
+        check(ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS == (1 << 21),
+            "FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS is bit 21");
+        check(ItemExtras.FLAGS_MASK == ((1 << 22) - 1), "ItemExtras.FLAGS_MASK covers 22 bits");
+        check((ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS & ((1 << 21) - 1)) == 0,
+            "FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS disjoint from bits 0..20");
+
+        ItemDef88[] withSelf = ItemDef88.decodeTableFromMcnt(
+            buildSingleItemMitxMcnt("hc:mortar", ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS, "hc:mortar"));
+        check(withSelf.length == 1
+            && withSelf[0].extras.hasFlag(ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS)
+            && "hc:mortar".equals(withSelf[0].extras.craftRemainder),
+            "MITX decodes FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS with self craft_remainder");
+
+        ItemDef88[] withEmpty = ItemDef88.decodeTableFromMcnt(
+            buildSingleItemMitxMcnt("hc:pestle", ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS, ""));
+        check(withEmpty.length == 1
+            && withEmpty[0].extras.hasFlag(ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS)
+            && withEmpty[0].extras.craftRemainder.isEmpty(),
+            "MITX decodes FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS with empty craft_remainder");
+
+        checkThrows(
+            () -> ItemDef88.decodeTableFromMcnt(buildSingleItemMitxMcnt("hc:bad", 1 << 22, "hc:bad")),
+            "MITX rejects reserved bit 22");
+        checkThrows(
+            () -> ItemDef88.decodeTableFromMcnt(buildSingleItemMitxMcnt(
+                "hc:bad2", ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS | (1 << 22), "")),
+            "MITX rejects reserved bit 22 combined with bit 21");
     }
 }

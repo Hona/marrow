@@ -394,6 +394,7 @@ public final class Mc264Hooks {
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
     public static final String CLS_ITEM = "net/minecraft/world/item/Item";
+    public static final String CLS_CRAFTING_RECIPE = "net/minecraft/world/item/crafting/CraftingRecipe";
     public static final String CLS_BLOCK_ITEM = "net/minecraft/world/item/BlockItem";
     public static final String CLS_ITEM_STACK = "net/minecraft/world/item/ItemStack";
     public static final String CLS_CROSSBOW_ITEM = "net/minecraft/world/item/CrossbowItem";
@@ -2577,6 +2578,15 @@ public final class Mc264Hooks {
                 ITEM_PROPS, "filterCraftingRemainder",
                 "(Lnet/minecraft/world/item/ItemStackTemplate;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/ItemStackTemplate;",
                 Arg.THIS)
+        )),
+        // Component-preserving self crafting remainders (MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS).
+        Map.entry(CLS_CRAFTING_RECIPE, List.of(
+            Hook.tailFilterReturn(
+                "defaultCraftingReminder",
+                "(Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;",
+                ITEM_PROPS, "filterDefaultCraftingRemainder",
+                "(Lnet/minecraft/core/NonNullList;Lnet/minecraft/world/item/crafting/CraftingInput;)Lnet/minecraft/core/NonNullList;",
+                Arg.aload(0))
         )),
         // MIT2 v2 crossbow draw_speed_mult / draw_ticks scaling.
         Map.entry(CLS_CROSSBOW_ITEM, List.of(

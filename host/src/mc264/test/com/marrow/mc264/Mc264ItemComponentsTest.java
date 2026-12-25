@@ -1,5 +1,6 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ClassFileHooker;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.HostAbi;
@@ -9,12 +10,16 @@ import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.ItemExtras;
+import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.Xxh64;
+import java.io.InputStream;
+import java.lang.classfile.ClassFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -104,7 +109,14 @@ import net.minecraft.world.item.component.TooltipDisplay;
 import net.minecraft.world.item.component.TypedEntityData;
 import net.minecraft.world.item.component.Weapon;
 import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
+import net.minecraft.world.item.crafting.CraftingInput;
+import net.minecraft.world.item.crafting.CraftingRecipe;
+import net.minecraft.world.item.crafting.ShapedRecipe;
+import net.minecraft.world.item.crafting.ShapelessRecipe;
+import net.minecraft.world.item.crafting.TransmuteRecipe;
+import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.item.equipment.EquipmentAssets;
 import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.world.level.Level;
@@ -203,6 +215,7 @@ public final class Mc264ItemComponentsTest {
             testComponentQueriesMergeExtractAndBounds(worldLookup, byHash);
             testMitxItemProps(reloadable);
             testSkipImplicitLiquidBlockPairing();
+            testKeepCraftRemainderComponents(worldLookup, reloadable);
             testMarrowItemHandledUseSyncsInventory();
             return checks;
         }
@@ -775,6 +788,293 @@ public final class Mc264ItemComponentsTest {
                     "explicit MITX.block_id still pairs with targeted block");
             } finally {
                 rt.shutdown();
+            }
+        }
+
+        private static ItemDef88 toolItemDef(int defId, String id, int maxStack, int durability, int category) {
+            return new ItemDef88(
+                defId, id, Xxh64.hash(id), 0, 0, maxStack, 14, durability,
+                ItemDef88.RARITY_COMMON, category, 0, ItemDef88.ARMOR_NONE,
+                0f, 0f, 0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0,
+                McntDefs.CREATIVE_TAB_UNASSIGNED, 0
+            );
+        }
+
+        private static ItemExtras craftRemainderExtras(int flags, String craftRemainder) {
+            return new ItemExtras(
+                flags, 0f, 0, 0, 0, ItemExtras.USE_ANIM_NONE, 0, 0, 0,
+                "", craftRemainder, "", "", "", "", "", "", "", List.of(), List.of()
+            );
+        }
+
+        private static void testKeepCraftRemainderComponents(
+            HolderLookup.Provider lookup,
+            HolderLookup.Provider reloadable
+        ) throws Exception {
+            unfreezeRegistry(BuiltInRegistries.ITEM);
+
+            // Shaped, shapeless, and transmute recipes all inherit CraftingRecipe.getRemainingItems,
+            // which delegates to CraftingRecipe.defaultCraftingReminder.
+            checkEq(CraftingRecipe.class,
+                ShapedRecipe.class.getMethod("getRemainingItems", CraftingInput.class).getDeclaringClass(),
+                "ShapedRecipe inherits CraftingRecipe.getRemainingItems");
+            checkEq(CraftingRecipe.class,
+                ShapelessRecipe.class.getMethod("getRemainingItems", CraftingInput.class).getDeclaringClass(),
+                "ShapelessRecipe inherits CraftingRecipe.getRemainingItems");
+            checkEq(CraftingRecipe.class,
+                TransmuteRecipe.class.getMethod("getRemainingItems", CraftingInput.class).getDeclaringClass(),
+                "TransmuteRecipe inherits CraftingRecipe.getRemainingItems");
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-craft-rem-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                int keep = ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS;
+                String mortarId = "crtest:mortar_keep";
+                String pestleId = "crtest:pestle_keep_implicit";
+                String plainMortarId = "crtest:mortar_plain";
+                String soupId = "crtest:soup_bowl";
+                String bucketId = "crtest:fluid_bucket";
+                String reusableBucketId = "crtest:reusable_bucket";
+                String grainId = "crtest:grain";
+
+                Item mortarKeep = Mc264ItemProps.registerModItem(
+                    toolItemDef(0, mortarId, 1, 64, ItemDef88.ITEM_TOOL)
+                        .withExtras(craftRemainderExtras(keep, mortarId)),
+                    Identifier.parse(mortarId), Map.of(), Map.of(), rt);
+                Item pestleKeep = Mc264ItemProps.registerModItem(
+                    toolItemDef(1, pestleId, 16, 0, ItemDef88.ITEM_PLAIN)
+                        .withExtras(craftRemainderExtras(keep, "")),
+                    Identifier.parse(pestleId), Map.of(), Map.of(), rt);
+                Item mortarPlain = Mc264ItemProps.registerModItem(
+                    toolItemDef(2, plainMortarId, 1, 64, ItemDef88.ITEM_TOOL)
+                        .withExtras(craftRemainderExtras(0, plainMortarId)),
+                    Identifier.parse(plainMortarId), Map.of(), Map.of(), rt);
+                Item soupBowl = Mc264ItemProps.registerModItem(
+                    toolItemDef(3, soupId, 1, 0, ItemDef88.ITEM_FOOD)
+                        .withExtras(craftRemainderExtras(keep, "minecraft:bowl")),
+                    Identifier.parse(soupId), Map.of(), Map.of(), rt);
+                Item fluidBucket = Mc264ItemProps.registerModItem(
+                    toolItemDef(4, bucketId, 1, 0, ItemDef88.ITEM_BUCKET)
+                        .withExtras(craftRemainderExtras(keep, "")),
+                    Identifier.parse(bucketId), Map.of(), Map.of(), rt);
+                Item reusableBucket = Mc264ItemProps.registerModItem(
+                    toolItemDef(5, reusableBucketId, 1, 0, ItemDef88.ITEM_BUCKET)
+                        .withExtras(craftRemainderExtras(keep, reusableBucketId)),
+                    Identifier.parse(reusableBucketId), Map.of(), Map.of(), rt);
+                Item grain = Mc264ItemProps.registerModItem(
+                    simpleItemDef(6, grainId, 64, ItemDef88.ITEM_PLAIN, 0),
+                    Identifier.parse(grainId), Map.of(), Map.of(), rt);
+                Mc264ItemProps.resolveDeferredCraftRemainders(rt.diagnostics());
+                for (DataComponentInitializers.PendingComponents<?> p
+                    : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadable)) {
+                    p.apply();
+                }
+
+                check(Mc264ItemProps.keepsCraftRemainderComponents(mortarKeep), "mortar_keep enabled");
+                check(Mc264ItemProps.keepsCraftRemainderComponents(pestleKeep), "pestle_keep_implicit enabled");
+                check(Mc264ItemProps.keepsCraftRemainderComponents(reusableBucket), "reusable_bucket enabled");
+                check(!Mc264ItemProps.keepsCraftRemainderComponents(mortarPlain), "mortar_plain disabled");
+                check(!Mc264ItemProps.keepsCraftRemainderComponents(soupBowl), "non-self soup_bowl disabled");
+                check(!Mc264ItemProps.keepsCraftRemainderComponents(fluidBucket), "default-bucket fluid_bucket disabled");
+                check(!Mc264ItemProps.keepsCraftRemainderComponents(grain), "plain grain disabled");
+                check(!Mc264ItemProps.keepsCraftRemainderComponents(Items.MILK_BUCKET), "vanilla milk bucket disabled");
+
+                // Self-remainder template is populated for both explicit self and empty craft_remainder.
+                ItemStackTemplate mortarTmpl = Mc264ItemProps.filterCraftingRemainder(null, mortarKeep);
+                check(mortarTmpl != null && mortarTmpl.item().value() == mortarKeep,
+                    "mortar_keep registers self template");
+                ItemStackTemplate pestleTmpl = Mc264ItemProps.filterCraftingRemainder(null, pestleKeep);
+                check(pestleTmpl != null && pestleTmpl.item().value() == pestleKeep,
+                    "pestle_keep_implicit registers self template for recipe display");
+
+                // Non-self remainders emit MITX_CRAFT_REMAINDER warnings instead of silently overriding.
+                boolean warnedSoup = false;
+                boolean warnedBucket = false;
+                for (HostDiagRing.Entry entry : rt.diagnostics().snapshot()) {
+                    if ("MITX_CRAFT_REMAINDER".equals(entry.code())) {
+                        if (entry.message().contains(soupId)) warnedSoup = true;
+                        if (entry.message().contains(bucketId)) warnedBucket = true;
+                    }
+                }
+                check(warnedSoup, "warned for non-self craft_remainder on soup_bowl");
+                check(warnedBucket, "warned for default non-self craft_remainder on fluid_bucket");
+
+                net.minecraft.core.Holder<Enchantment> unbreaking =
+                    lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.UNBREAKING);
+                net.minecraft.core.Holder<Enchantment> mending =
+                    lookup.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.MENDING);
+
+                CompoundTag mortarTag = new CompoundTag();
+                mortarTag.putInt("uses", 7);
+                ItemStack mortarIn = new ItemStack(mortarKeep);
+                mortarIn.set(DataComponents.CUSTOM_NAME, Component.literal("Grandma's Mortar"));
+                mortarIn.enchant(unbreaking, 3);
+                mortarIn.enchant(mending, 1);
+                mortarIn.setDamageValue(19);
+                mortarIn.set(DataComponents.CUSTOM_DATA, CustomData.of(mortarTag));
+
+                ItemStack mortarOverstacked = mortarIn.copy();
+                mortarOverstacked.setCount(3);
+
+                CompoundTag pestleTag = new CompoundTag();
+                pestleTag.putInt("tier", 2);
+                ItemStack pestleIn = new ItemStack(pestleKeep, 5);
+                pestleIn.set(DataComponents.CUSTOM_NAME, Component.literal("Stone Pestle"));
+                pestleIn.enchant(unbreaking, 2);
+                pestleIn.set(DataComponents.CUSTOM_DATA, CustomData.of(pestleTag));
+
+                ItemStack soupIn = new ItemStack(soupBowl);
+                soupIn.set(DataComponents.CUSTOM_NAME, Component.literal("Named Soup"));
+
+                ItemStack bucketIn = new ItemStack(fluidBucket);
+                bucketIn.set(DataComponents.CUSTOM_NAME, Component.literal("Named Bucket"));
+
+                ItemStack reusableIn = new ItemStack(reusableBucket);
+                reusableIn.set(DataComponents.CUSTOM_NAME, Component.literal("Everfull Pail"));
+
+                ItemStack milkIn = new ItemStack(Items.MILK_BUCKET);
+                milkIn.set(DataComponents.CUSTOM_NAME, Component.literal("Named Milk"));
+
+                ItemStack grainIn = new ItemStack(grain, 8);
+
+                CraftingInput input = CraftingInput.of(3, 3, List.of(
+                    mortarIn, mortarOverstacked, pestleIn,
+                    soupIn, bucketIn, reusableIn,
+                    milkIn, grainIn, ItemStack.EMPTY
+                ));
+                checkEq(9, input.size(), "3x3 CraftingInput keeps all 9 slots");
+
+                // Apply the real Mc264Hooks entry to real 26.4.1 CraftingRecipe.class, verify bytecode,
+                // define it in a child loader so the JVM verifier runs on the interface, and invoke it.
+                ClassLoader parent = Mc264ItemComponentsTest.class.getClassLoader();
+                byte[] origBytes;
+                try (InputStream is = parent.getResourceAsStream(Mc264Hooks.CLS_CRAFTING_RECIPE + ".class")) {
+                    check(is != null, "CraftingRecipe.class resource present");
+                    origBytes = is.readAllBytes();
+                }
+                var resolver = ClassFileHooker.resolverFor(parent);
+                byte[] hookedBytes = ClassFileHooker.apply(
+                    origBytes,
+                    Mc264Hooks.hooksFor(Mc264Hooks.CLS_CRAFTING_RECIPE, true),
+                    List.of(),
+                    resolver
+                );
+                check(hookedBytes != null && hookedBytes.length > origBytes.length,
+                    "CraftingRecipe.class transformed by Mc264Hooks");
+                var verifyErrors = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver))
+                    .verify(hookedBytes);
+                check(verifyErrors.isEmpty(), "hooked CraftingRecipe verifies cleanly: " + verifyErrors);
+
+                String binaryName = Mc264Hooks.CLS_CRAFTING_RECIPE.replace('/', '.');
+                ClassLoader child = new ClassLoader(parent) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        if (binaryName.equals(name)) {
+                            Class<?> loaded = findLoadedClass(name);
+                            if (loaded == null) {
+                                loaded = defineClass(name, hookedBytes, 0, hookedBytes.length);
+                            }
+                            if (resolve) {
+                                resolveClass(loaded);
+                            }
+                            return loaded;
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+                Class<?> hookedRecipe = child.loadClass(binaryName);
+                Method defaultRem = hookedRecipe.getMethod("defaultCraftingReminder", CraftingInput.class);
+                List<?> rems = (List<?>) defaultRem.invoke(null, input);
+                checkEq(9, rems.size(), "hooked defaultCraftingReminder returns 9 slots");
+
+                // Slot 0: mortar_keep (count 1) preserves name, enchantments, damage, custom_data.
+                ItemStack r0 = (ItemStack) rems.get(0);
+                check(r0 != mortarIn && r0.getItem() == mortarKeep, "mortar_keep returns distinct copy");
+                checkEq(1, r0.getCount(), "mortar_keep remainder count == 1");
+                checkEq("Grandma's Mortar", r0.get(DataComponents.CUSTOM_NAME).getString(),
+                    "mortar_keep keeps custom name");
+                ItemEnchantments r0Ench = r0.get(DataComponents.ENCHANTMENTS);
+                check(r0Ench != null && r0Ench.getLevel(unbreaking) == 3 && r0Ench.getLevel(mending) == 1,
+                    "mortar_keep keeps enchantments");
+                checkEq(19, r0.getDamageValue(), "mortar_keep keeps damage");
+                checkEq(mortarTag, r0.get(DataComponents.CUSTOM_DATA).copyTag(), "mortar_keep keeps custom_data");
+                check(ItemStack.isSameItemSameComponents(mortarIn, r0), "mortar_keep matches input components");
+
+                // Mutating the returned stack must not alias the input stack.
+                r0.setDamageValue(42);
+                r0.set(DataComponents.CUSTOM_NAME, Component.literal("Changed"));
+                checkEq(19, mortarIn.getDamageValue(), "mutating remainder does not alter input damage");
+                checkEq("Grandma's Mortar", mortarIn.get(DataComponents.CUSTOM_NAME).getString(),
+                    "mutating remainder does not alter input name");
+
+                // Slot 1: overstacked mortar_keep (count 3) still returns count == 1 (no dupe).
+                ItemStack r1 = (ItemStack) rems.get(1);
+                check(r1 != mortarOverstacked && r1.getItem() == mortarKeep, "overstacked mortar returns copy");
+                checkEq(1, r1.getCount(), "overstacked mortar remainder count == 1");
+                checkEq(19, r1.getDamageValue(), "overstacked mortar keeps damage");
+                checkEq(3, r1.get(DataComponents.ENCHANTMENTS).getLevel(unbreaking),
+                    "overstacked mortar keeps Unbreaking III");
+
+                // Slot 2: stackable pestle_keep_implicit (count 5) returns count == 1; ResultSlot math stays 5.
+                ItemStack r2 = (ItemStack) rems.get(2);
+                check(r2 != pestleIn && r2.getItem() == pestleKeep, "pestle returns distinct copy");
+                checkEq(1, r2.getCount(), "stacked pestle remainder count == 1");
+                checkEq("Stone Pestle", r2.get(DataComponents.CUSTOM_NAME).getString(), "pestle keeps custom name");
+                checkEq(2, r2.get(DataComponents.ENCHANTMENTS).getLevel(unbreaking), "pestle keeps Unbreaking II");
+                checkEq(pestleTag, r2.get(DataComponents.CUSTOM_DATA).copyTag(), "pestle keeps custom_data");
+                ItemStack remainingInSlot = pestleIn.copy();
+                remainingInSlot.shrink(1);
+                check(ItemStack.isSameItemSameComponents(remainingInSlot, r2), "pestle merges back cleanly");
+                r2.grow(remainingInSlot.getCount());
+                checkEq(5, r2.getCount(), "ResultSlot merge keeps exact stack count 5 (no dupe)");
+
+                // Slots 3-8: non-self, default bucket, explicit reusable bucket, vanilla, plain, empty.
+                ItemStack r3 = (ItemStack) rems.get(3);
+                check(r3.getItem() == Items.BOWL && r3.getCount() == 1 && !r3.has(DataComponents.CUSTOM_NAME),
+                    "soup_bowl keeps template Items.BOWL remainder");
+                ItemStack r4 = (ItemStack) rems.get(4);
+                check(r4.getItem() == Items.BUCKET && r4.getCount() == 1 && !r4.has(DataComponents.CUSTOM_NAME),
+                    "fluid_bucket keeps default Items.BUCKET remainder");
+                ItemStack r5 = (ItemStack) rems.get(5);
+                check(r5.getItem() == reusableBucket && r5.getCount() == 1
+                        && "Everfull Pail".equals(r5.get(DataComponents.CUSTOM_NAME).getString()),
+                    "reusable_bucket with explicit self craft_remainder keeps components");
+                ItemStack r6 = (ItemStack) rems.get(6);
+                check(r6.getItem() == Items.BUCKET && r6.getCount() == 1 && !r6.has(DataComponents.CUSTOM_NAME),
+                    "vanilla milk bucket returns plain Items.BUCKET");
+                check(((ItemStack) rems.get(7)).isEmpty(), "plain ingredient has empty remainder");
+                check(((ItemStack) rems.get(8)).isEmpty(), "empty slot has empty remainder");
+
+                // Unflagged self-remainder item keeps returning a fresh template without input components.
+                ItemStack plainIn = new ItemStack(mortarPlain);
+                plainIn.set(DataComponents.CUSTOM_NAME, Component.literal("Should Reset"));
+                plainIn.enchant(unbreaking, 1);
+                plainIn.setDamageValue(12);
+                ItemStackTemplate plainTmpl = Mc264ItemProps.filterCraftingRemainder(null, mortarPlain);
+                check(plainTmpl != null && plainTmpl.item().value() == mortarPlain, "mortar_plain has self template");
+                NonNullList<ItemStack> plainOrig = NonNullList.withSize(1, ItemStack.EMPTY);
+                plainOrig.set(0, plainTmpl.create());
+                NonNullList<ItemStack> plainOut = Mc264ItemProps.filterDefaultCraftingRemainder(
+                    plainOrig, CraftingInput.of(1, 1, List.of(plainIn)));
+                ItemStack rp = plainOut.get(0);
+                check(rp.getItem() == mortarPlain && rp.getCount() == 1
+                        && !rp.has(DataComponents.CUSTOM_NAME)
+                        && rp.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY).isEmpty()
+                        && rp.getDamageValue() == 0,
+                    "unflagged mortar_plain still returns a fresh mortar");
+
+                // Empty CraftingInput is a safe no-op.
+                NonNullList<ItemStack> emptyOut = Mc264ItemProps.filterDefaultCraftingRemainder(
+                    NonNullList.create(), CraftingInput.EMPTY);
+                check(emptyOut.isEmpty(), "empty CraftingInput stays empty");
+            } finally {
+                rt.shutdown();
+                try (var walk = Files.walk(tmp)) {
+                    for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(p);
+                    }
+                }
             }
         }
 

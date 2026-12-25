@@ -213,7 +213,56 @@ test "MITX_FLAG_NO_REEQUIP_ANIM round-trips and rejects bit 12" {
     let bad: ContentPackBuilder = ContentPackBuilder.new()
     bad.add_item("inmis", "bad_bag", mitx_test_item())
     let bex: ItemExtras = item_extras_empty()
-    bex.flags = 1u32 << 21u32
+    bex.flags = 1u32 << 22u32
     assert bad.set_item_extras("inmis", "bad_bag", bex)
     assert bad.finish_checked() is .Err(.MalformedPacket)
+}
+
+test "MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS round-trips, merges, and rejects bit 22" {
+    assert MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS == (1u32 << 21u32)
+    assert MITX_FLAGS_MASK == ((1u32 << 22u32) - 1u32)
+    assert (MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS & ((1u32 << 21u32) - 1u32)) == 0u32
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    let mortar: ItemDef = mitx_test_item()
+    mortar.max_stack = 1u16
+    mortar.durability = 64u32
+    mortar.category = ITEM_TOOL
+    b1.add_item("hc", "mortar", mortar)
+    let mex: ItemExtras = item_extras_empty()
+    mex.flags = MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS
+    mex.craft_remainder = "hc:mortar"
+    assert !item_extras_is_empty(mex)
+    assert b1.set_item_extras("hc", "mortar", mex)
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_item("hc", "pestle", mitx_test_item())
+    let pex: ItemExtras = item_extras_empty()
+    pex.flags = MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS
+    assert !item_extras_is_empty(pex)
+    assert b2.set_item_extras("hc", "pestle", pex)
+    let .Ok(raw2) = b2.finish_checked() else { assert false; return }
+
+    let .Ok(merged) = merge_content_packs_strict([raw1, raw2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.item_extras_count() == 2u32
+
+    let .Some(mi) = mitx_find_item_idx(vm, merged.view_of(), id_hash("hc", "mortar")) else { assert false; return }
+    let .Some(me) = vm.item_extras(merged.view_of(), mi) else { assert false; return }
+    let mdec: ItemExtras = vm.decode_item_extras(merged.view_of(), me)
+    assert mdec.flags == MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS
+    assert mdec.craft_remainder == "hc:mortar"
+
+    let .Some(pi) = mitx_find_item_idx(vm, merged.view_of(), id_hash("hc", "pestle")) else { assert false; return }
+    let .Some(pe) = vm.item_extras(merged.view_of(), pi) else { assert false; return }
+    let pdec: ItemExtras = vm.decode_item_extras(merged.view_of(), pe)
+    assert pdec.flags == MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS
+    assert pdec.craft_remainder == ""
+
+    // Corrupting the encoded MITX flags word with reserved bit 22 fails closed on decode.
+    let corrupt: Vec<u8> = merged
+    let mitx_off: u64 = wire.get_u32_le(corrupt.view_of(), MCNT_MITX_DIR_EXT_OFF).to_u64()
+    wire.put_u32_le(mut corrupt.view_of_mut(), mitx_off + ITEM_EXTRAS_HEADER_BYTES + 4u64, 1u32 << 22u32)
+    assert ContentPackView.open_fast(corrupt.view_of()) is .Err(.MalformedPacket)
 }

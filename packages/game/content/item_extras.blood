@@ -90,8 +90,12 @@ pub const MITX_FLAG_NO_BREAK_RESET: u32 = 1u32 << 18u32
 pub const MITX_FLAG_DYNAMIC_FUEL: u32 = 1u32 << 19u32
 /// `ItemExtras.flags` bit 20: dispatch `.EntityEvent` (`ENTITY_EVENT_ITEM_IN_FLUID`) every 5 server ticks while an `ItemEntity` of this item is in water or lava.
 pub const MITX_FLAG_ITEM_ENTITY_FLUID_EVENT: u32 = 1u32 << 20u32
+/// `ItemExtras.flags` bit 21: return one copy of the input stack (`copyWithCount(1)`), keeping its data components, as the default crafting remainder.
+/// Works when `craft_remainder` matches this item's own ID or is empty (which also registers this item as its own crafting remainder).
+/// Ignored with a warning when a non-self `craft_remainder` applies; explicit `marrow:custom_crafting` remainders still take precedence.
+pub const MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS: u32 = 1u32 << 21u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 21u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 22u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8
@@ -190,7 +194,7 @@ pub struct ItemExtras {
     pub attack_knockback_milli: i16
     /// `DataComponents.USE_REMAINDER` item ID (`"ns:path"`, empty when absent).
     pub use_remainder: str
-    /// Crafting remainder item ID (`"ns:path"`, empty when absent).
+    /// Crafting remainder item ID (`"ns:path"`, empty when absent; set `MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS` to keep input stack components on self-remainders).
     pub craft_remainder: str
     /// `DataComponents.REPAIRABLE` item tag (`"#ns:path"`) or item ID (`"ns:path"`), empty when absent.
     pub repair_id: str

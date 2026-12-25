@@ -395,13 +395,22 @@ public final class Mc264CropQueryOps {
         long remHash = 0L;
         int remCount = 0;
         int remMeta = ComponentInternBridge.META_ID_EMPTY;
-        ItemStackTemplate rem = stack.getItem().getCraftingRemainder();
-        if (rem != null && rem.count() > 0) {
-            Item remItem = rem.item().value();
-            if (remItem != null && remItem != Items.AIR) {
-                remHash = Mc264PortBeOps.itemHashOf(remItem);
-                remCount = Math.clamp(rem.count(), 0, 0xFFFF);
-                remMeta = internRemainderMeta(ad, rem);
+        if (Mc264ItemProps.keepsCraftRemainderComponents(stack.getItem())) {
+            remHash = Mc264PortBeOps.itemHashOf(stack.getItem());
+            remCount = 1;
+            if (!stack.getComponentsPatch().isEmpty()) {
+                int m = ad.internItemStackMeta(stack);
+                remMeta = m == ComponentInternBridge.META_ID_INVALID ? ComponentInternBridge.META_ID_EMPTY : m;
+            }
+        } else {
+            ItemStackTemplate rem = stack.getItem().getCraftingRemainder();
+            if (rem != null && rem.count() > 0) {
+                Item remItem = rem.item().value();
+                if (remItem != null && remItem != Items.AIR) {
+                    remHash = Mc264PortBeOps.itemHashOf(remItem);
+                    remCount = Math.clamp(rem.count(), 0, 0xFFFF);
+                    remMeta = internRemainderMeta(ad, rem);
+                }
             }
         }
 

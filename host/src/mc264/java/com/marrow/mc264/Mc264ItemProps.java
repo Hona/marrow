@@ -14,6 +14,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -31,6 +32,7 @@ import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.Items;
@@ -46,6 +48,7 @@ import net.minecraft.world.item.component.UseRemainder;
 import net.minecraft.world.item.component.Weapon;
 import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
 import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.enchantment.Repairable;
 import net.minecraft.world.item.equipment.EquipmentAssets;
 import net.minecraft.world.item.equipment.Equippable;
@@ -82,6 +85,9 @@ public final class Mc264ItemProps {
     private static final java.util.concurrent.ConcurrentHashMap<Item, net.minecraft.world.item.ItemStackTemplate>
         RESOLVED_CRAFT_REMAINDERS = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile boolean hasResolvedCraftRemainders;
+    private static final java.util.Set<Item> KEEP_CRAFT_REMAINDER_ITEMS =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static volatile boolean hasKeepCraftRemainderItems;
 
     private Mc264ItemProps() {
     }
@@ -98,6 +104,37 @@ public final class Mc264ItemProps {
             return orig;
         }
         return RESOLVED_CRAFT_REMAINDERS.get(self);
+    }
+
+    /**
+     * Returns {@code true} when {@code item} was registered with
+     * {@link ItemExtras#FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS} and a self (or empty) crafting remainder.
+     */
+    static boolean keepsCraftRemainderComponents(Item item) {
+        return hasKeepCraftRemainderItems && item != null && KEEP_CRAFT_REMAINDER_ITEMS.contains(item);
+    }
+
+    /**
+     * {@code tailFilterReturn} on {@code CraftingRecipe.defaultCraftingReminder(CraftingInput)}
+     * returning {@code copyWithCount(1)} of the input stack (keeping its data components without
+     * duplicating stacked inputs) for items with
+     * {@link ItemExtras#FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS}.
+     */
+    public static NonNullList<ItemStack> filterDefaultCraftingRemainder(
+        NonNullList<ItemStack> orig,
+        CraftingInput input
+    ) {
+        if (!hasKeepCraftRemainderItems || orig == null || input == null) {
+            return orig;
+        }
+        int n = Math.min(orig.size(), input.size());
+        for (int i = 0; i < n; i++) {
+            ItemStack in = input.getItem(i);
+            if (in != null && !in.isEmpty() && KEEP_CRAFT_REMAINDER_ITEMS.contains(in.getItem())) {
+                orig.set(i, in.copyWithCount(1));
+            }
+        }
+        return orig;
     }
 
     /** Resolves any queued self- or forward-referencing {@code MITX.craft_remainder} entries. */
@@ -268,6 +305,28 @@ public final class Mc264ItemProps {
                             PENDING_CRAFT_REMAINDERS.add(new PendingCraftRemainder(reg, it.id, crId));
                         }
                     }
+                }
+            }
+            if (ex.hasFlag(ItemExtras.FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS)) {
+                HostDiagRing diag = runtime != null ? runtime.diagnostics() : null;
+                if (!ex.craftRemainder.isEmpty()) {
+                    Identifier crId = Identifier.tryParse(ex.craftRemainder);
+                    if (crId != null && crId.equals(parsed)) {
+                        KEEP_CRAFT_REMAINDER_ITEMS.add(reg);
+                        hasKeepCraftRemainderItems = true;
+                    } else if (diag != null) {
+                        diag.warn("MITX_CRAFT_REMAINDER",
+                            "Item " + it.id + " sets MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS with non-self craft_remainder "
+                                + ex.craftRemainder + "; keeping template remainder");
+                    }
+                } else if (reg.getCraftingRemainder() == null) {
+                    RESOLVED_CRAFT_REMAINDERS.put(reg, new ItemStackTemplate(reg));
+                    hasResolvedCraftRemainders = true;
+                    KEEP_CRAFT_REMAINDER_ITEMS.add(reg);
+                    hasKeepCraftRemainderItems = true;
+                } else if (diag != null) {
+                    diag.warn("MITX_CRAFT_REMAINDER",
+                        "Item " + it.id + " sets MITX_FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS with a default non-self craft_remainder; keeping template remainder");
                 }
             }
             if (runtime != null) {

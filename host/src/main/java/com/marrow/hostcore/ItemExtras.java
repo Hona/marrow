@@ -60,7 +60,9 @@ public final class ItemExtras {
     public static final int FLAG_NO_BREAK_RESET = 1 << 18;
     public static final int FLAG_DYNAMIC_FUEL = 1 << 19;
     public static final int FLAG_ITEM_ENTITY_FLUID_EVENT = 1 << 20;
-    public static final int FLAGS_MASK = (1 << 21) - 1;
+    /** Return {@code copyWithCount(1)} of the input stack (keeping data components) as the default crafting remainder. */
+    public static final int FLAG_KEEP_CRAFT_REMAINDER_COMPONENTS = 1 << 21;
+    public static final int FLAGS_MASK = (1 << 22) - 1;
 
     public static final int EFF_AMBIENT = 1 << 0;
     public static final int EFF_HIDE_PARTICLES = 1 << 1;

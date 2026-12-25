@@ -8539,17 +8539,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 147, "expected 147 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 148, "expected 148 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 240,
-            "expected 240 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 241,
+            "expected 241 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 241,
-            "expected 241 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 242,
+            "expected 242 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 242, "expected 242 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 243, "expected 243 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -8603,6 +8603,15 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM, true), "server targets Item");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CRAFTING_RECIPE, true), "server targets CraftingRecipe");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CRAFTING_RECIPE, false, false, false),
+            "base client targets CraftingRecipe");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CRAFTING_RECIPE, true).stream().anyMatch(hook ->
+            hook.methodName().equals("defaultCraftingReminder")
+                && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
+                && hook.targetOwner().equals(Mc264Hooks.ITEM_PROPS)
+                && hook.targetName().equals("filterDefaultCraftingRemainder")),
+            "server hooks CraftingRecipe.defaultCraftingReminder tailFilterReturn");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CROSSBOW_ITEM, true), "server targets CrossbowItem");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FISHING_HOOK, true), "server targets FishingHook");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SHEEP, true), "server targets Sheep");
