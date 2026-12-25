@@ -7685,13 +7685,17 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 236,
-            "expected 236 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 237,
+            "expected 237 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 237,
-            "expected 237 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 238,
+            "expected 238 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 238, "expected 238 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 239, "expected 239 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPECIAL_MODEL_RENDERERS, false),
+            "client targets SpecialModelRenderers");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SPECIAL_MODEL_RENDERERS, true),
+            "server skips SpecialModelRenderers");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");
@@ -9486,6 +9490,13 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ItemModels.bootstrap calls onItemModelsBootstrap: " + imInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ItemModels");
+                    } else if (Mc264Hooks.CLS_SPECIAL_MODEL_RENDERERS.equals(internal)) {
+                        var smrInv = methodInvokes(patched, "bootstrap",
+                            "(Lnet/minecraft/core/WritableRegistry;)V");
+                        check(smrInv.contains(Mc264Hooks.ENTITY_ITEM_RENDERER + ".onSpecialModelRenderersBootstrap"),
+                            "patched 26.4.1 SpecialModelRenderers.bootstrap calls onSpecialModelRenderersBootstrap: " + smrInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SpecialModelRenderers");
                     } else if (Mc264Hooks.CLS_SERVER_COMMON_NET.equals(internal)) {
                         check(methodInvokes(patched, "<init>",
                                 "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/network/CommonListenerCookie;)V")
