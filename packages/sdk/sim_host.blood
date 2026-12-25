@@ -2144,6 +2144,8 @@ pub struct SimState {
     pub client_opt_hide_lightning_flashes: i32
     /// Simulated read-only `Options.weatherRadius()` (`3..=10`, default `10`).
     pub client_opt_weather_radius: i32
+    /// Simulated creative-tab variant overrides, client `SoundEvent` voices, and predicted local velocity.
+    pub client_media: SimClientMediaState
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2856,6 +2858,7 @@ pub fn SimState.new() -> SimState {
         client_opt_biome_blend: 2i32
         client_opt_hide_lightning_flashes: 0i32
         client_opt_weather_radius: 10i32
+        client_media: SimClientMediaState.new()
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

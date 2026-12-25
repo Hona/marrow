@@ -370,6 +370,44 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
         if (has_pat || has_key || has_res) && !(has_pat && has_key && has_res) {
             fuse_push_diag(mut out, pack_path, "marrow:custom_crafting shaped display requires all three of 'pattern', 'key', and 'result'", true)
         }
+        if root.get("require_non_empty_tags") is .Some(rnt) {
+            if rnt.as_bool().is_none() {
+                fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'require_non_empty_tags' must be a boolean", true)
+            }
+        }
+        if root.get("display_key") is .Some(dk_node) {
+            if !(has_pat && has_key && has_res) {
+                fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'display_key' requires 'pattern', 'key', and 'result'", true)
+            } else if !dk_node.is_object() {
+                fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'display_key' must be an object", true)
+            } else {
+                let dit: std.json.DocFields = dk_node.fields()
+                loop {
+                    let .Some(df) = dit.next(dk_node) else { break }
+                    let dk: str = df.key_str()
+                    if dk.len() != 1u64 || dk == " " {
+                        fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'display_key.${dk}' must be a single non-space character", true)
+                    }
+                    if root.get("key") is .Some(kn) {
+                        if kn.is_object() && kn.get(dk).is_none() {
+                            fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'display_key.${dk}' is not defined in 'key'", true)
+                        }
+                    }
+                    let dv_ok: bool = if df.value.is_object() {
+                        df.value.get("id").is_some()
+                    } else if df.value.as_str().is_some() {
+                        true
+                    } else if df.value.is_array() {
+                        df.value.len() >= 1u64 && df.value.len() <= 64u64
+                    } else {
+                        false
+                    }
+                    if !dv_ok {
+                        fuse_push_diag(mut out, pack_path, "marrow:custom_crafting 'display_key.${dk}' must be an item stack template or array of 1..64 templates", true)
+                    }
+                }
+            }
+        }
     } else if fuse_is_non_minecraft_id(rtype) {
         fuse_push_diag(mut out, pack_path, "custom recipe type '${rtype}' will not be loaded as a vanilla recipe", false)
         return out

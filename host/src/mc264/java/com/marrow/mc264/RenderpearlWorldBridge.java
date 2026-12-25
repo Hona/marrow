@@ -760,7 +760,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             discardStreams(pendingStreams);
         }
         java.util.function.BooleanSupplier ovPending = this.postGuiOverlayPending;
-        boolean hasOverlay = ovPending != null && ovPending.getAsBoolean();
+        boolean hasOverlay = (ovPending != null && ovPending.getAsBoolean())
+            || Mc264TooltipBridge.hasPendingPostGuiShowItem(mc);
         if (pendingUiStreams.isEmpty() && pendingResources.isEmpty() && pendingScreenshots.isEmpty() && !iconBaker.hasPending() && !hasOverlay) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
@@ -796,6 +797,9 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         java.util.function.BiConsumer<Minecraft, HostCoreRuntime> ov = this.postGuiOverlay;
         if (ov != null) {
             ov.accept(mc, runtime);
+        }
+        if (Mc264TooltipBridge.hasPendingPostGuiShowItem(mc)) {
+            Mc264TooltipBridge.flushPostGuiShowItem(mc);
         }
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
@@ -2344,6 +2348,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         discardResources();
         pendingScreenshots.clear();
         iconBaker.close();
+        Mc264TooltipBridge.closePostGuiRenderer();
         mainColorView = null;
         mainDepthView = null;
         for (CompiledRenderPipeline p : pipelines.values()) p.close();

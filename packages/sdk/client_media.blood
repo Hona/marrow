@@ -1,0 +1,658 @@
+namespace marrow
+
+// Client-side creative-tab variant stacks (`Ui.creative_tab_set_stacks`),
+// per-mod-slot looping/modulated/stoppable `SoundEvent` voices (`Ui.play_client_sound_voice`),
+// and bounded client-side `LocalPlayer` velocity prediction (`InputWrite.local_player_set_velocity`).
+
+/// Byte stride of one encoded `CreativeTabStack` entry (`item_hash:u64, meta_id:u32, flags:u32`).
+pub const CREATIVE_TAB_STACK_WIRE_BYTES: u64 = 16u64
+/// Fixed header byte length of an `OP_UI_CREATIVE_TAB_SET_STACKS` request.
+pub const CREATIVE_TAB_SET_HDR_WIRE_BYTES: u64 = 28u64
+/// Maximum `CreativeTabStack` entries accepted by a single `Ui.creative_tab_set_stacks` call.
+pub const MAX_CREATIVE_TAB_STACKS: u32 = 1024u32
+
+/// `CreativeTabStack.flags` bit: include in the parent tab only (omit from Creative search).
+pub const CREATIVE_TAB_STACK_PARENT_ONLY: u32 = 1u32 << 0u32
+/// `CreativeTabStack.flags` bit: include in Creative search only (omit from the parent tab).
+pub const CREATIVE_TAB_STACK_SEARCH_ONLY: u32 = 1u32 << 1u32
+/// Bitmask of valid `CreativeTabStack.flags` bits (both bits may not be set together).
+pub const CREATIVE_TAB_STACK_FLAG_MASK: u32 = CREATIVE_TAB_STACK_PARENT_ONLY | CREATIVE_TAB_STACK_SEARCH_ONLY
+
+/// `Ui.creative_tab_set_stacks` flag: skip the tab's bare `MCNT` items and show only `stacks` in order.
+pub const CREATIVE_TAB_FLAG_REPLACE: u32 = 1u32 << 0u32
+/// `Ui.creative_tab_set_stacks` flag: clear the override for `tab_hash` (or all caller overrides when `tab_hash == 0`).
+pub const CREATIVE_TAB_FLAG_CLEAR: u32 = 1u32 << 1u32
+/// Bitmask of valid `Ui.creative_tab_set_stacks` flags.
+pub const CREATIVE_TAB_FLAG_MASK: u32 = CREATIVE_TAB_FLAG_REPLACE | CREATIVE_TAB_FLAG_CLEAR
+
+/// One `(item_hash, meta_id, flags)` variant entry for `Ui.creative_tab_set_stacks` (16 B LE).
+@derive(Copy, Eq)
+pub struct CreativeTabStack {
+    /// Canonical `xxh64("ns:path")` item registry hash (must be non-zero).
+    pub item_hash: u64
+    /// Interned `MCP1` component handle (`0` for bare stack; must not be `META_ID_INVALID`).
+    pub meta_id: u32
+    /// Visibility flags: `0` (parent + search), `CREATIVE_TAB_STACK_PARENT_ONLY`, or `CREATIVE_TAB_STACK_SEARCH_ONLY`.
+    pub flags: u32
+}
+
+/// Maximum concurrent active client `SoundEvent` voices owned by one mod slot.
+pub const CLIENT_VOICE_MAX_PER_SLOT: u32 = 32u32
+/// Bitmask of valid `flags` for `Ui.play_client_sound_voice` (`wire.SOUND_LOOP | SOUND_UPDATE | SOUND_STOP | SOUND_UI_2D`).
+pub const CLIENT_VOICE_FLAG_MASK: u16 = wire.SOUND_LOOP | wire.SOUND_UPDATE | wire.SOUND_STOP | wire.SOUND_UI_2D
+/// Fixed wire byte length of an `OP_UI_PLAY_CLIENT_SOUND_VOICE` request.
+pub const UI_PLAY_CLIENT_SOUND_VOICE_REQ_WIRE_BYTES: u64 = 52u64
+/// Maximum volume multiplier applied by the host for a client voice (`[0.0, 64.0]`).
+pub const CLIENT_VOICE_MAX_VOLUME: f32 = 64.0f32
+/// Maximum pitch multiplier applied by the host for a client voice (`[0.0, 8.0]`).
+pub const CLIENT_VOICE_MAX_PITCH: f32 = 8.0f32
+
+/// `InputWrite.local_player_set_velocity` flag: replace `LocalPlayer` velocity with clamped `(vx, vy, vz)`.
+pub const LOCAL_VEL_SET: u32 = 1u32 << 0u32
+/// `InputWrite.local_player_set_velocity` flag: add clamped `(vx, vy, vz)` to `LocalPlayer` velocity and clamp the result.
+pub const LOCAL_VEL_ADD: u32 = 1u32 << 1u32
+/// `InputWrite.local_player_set_velocity` flag: call `LocalPlayer.stopFallFlying()` when currently fall-flying.
+pub const LOCAL_VEL_STOP_FALL_FLYING: u32 = 1u32 << 2u32
+/// `InputWrite.local_player_set_velocity` flag: call `LocalPlayer.resetFallDistance()` on the local player.
+pub const LOCAL_VEL_RESET_FALL_DISTANCE: u32 = 1u32 << 3u32
+/// Bitmask of valid `InputWrite.local_player_set_velocity` flags (`SET` and `ADD` are mutually exclusive).
+pub const LOCAL_VEL_FLAG_MASK: u32 = LOCAL_VEL_SET | LOCAL_VEL_ADD | LOCAL_VEL_STOP_FALL_FLYING | LOCAL_VEL_RESET_FALL_DISTANCE
+/// Per-axis velocity clamp applied by `InputWrite.local_player_set_velocity` (`[-3.9, 3.9]` blocks/tick).
+pub const LOCAL_VEL_MAX_COMPONENT: f32 = 3.9f32
+/// Fixed wire byte length of an `OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY` request.
+pub const LOCAL_VEL_REQ_WIRE_BYTES: u64 = 16u64
+
+/// Returns `true` when `flags` is a valid `CreativeTabStack.flags` value (`0`, `1`, or `2`).
+@budget(max_heap_allocs: 0)
+pub fn creative_tab_stack_flags_valid(flags: u32) -> bool {
+    (flags & (~CREATIVE_TAB_STACK_FLAG_MASK)) == 0u32 && flags != CREATIVE_TAB_STACK_FLAG_MASK
+}
+
+/// Returns `true` when `entry` is a valid `CreativeTabStack`.
+@budget(max_heap_allocs: 0)
+pub fn creative_tab_stack_valid(entry: CreativeTabStack) -> bool {
+    entry.item_hash != 0u64
+        && entry.meta_id != META_ID_INVALID
+        && creative_tab_stack_flags_valid(entry.flags)
+}
+
+/// Returns `true` when the header arguments to `Ui.creative_tab_set_stacks` are valid.
+@budget(max_heap_allocs: 0)
+pub fn creative_tab_set_hdr_valid(
+    tab_hash: u64,
+    icon_item_hash: u64,
+    icon_meta_id: u32,
+    flags: u32,
+    count: u64,
+) -> bool {
+    if (flags & (~CREATIVE_TAB_FLAG_MASK)) != 0u32 || count > MAX_CREATIVE_TAB_STACKS.to_u64() {
+        return false
+    }
+    let clear: bool = (flags & CREATIVE_TAB_FLAG_CLEAR) != 0u32
+    if !clear && tab_hash == 0u64 {
+        return false
+    }
+    if !clear && icon_item_hash != 0u64 && icon_meta_id == META_ID_INVALID {
+        return false
+    }
+    true
+}
+
+/// Encodes the 28-byte `OP_UI_CREATIVE_TAB_SET_STACKS` header plus `stacks` into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_creative_tab_set_req(
+    mut out: [u8],
+    tab_hash: u64,
+    icon_item_hash: u64,
+    icon_meta_id: u32,
+    flags: u32,
+    stacks: [CreativeTabStack],
+) -> bool {
+    let n: u64 = stacks.len()
+    if !creative_tab_set_hdr_valid(tab_hash, icon_item_hash, icon_meta_id, flags, n) {
+        return false
+    }
+    let need: u64 = CREATIVE_TAB_SET_HDR_WIRE_BYTES + n * CREATIVE_TAB_STACK_WIRE_BYTES
+    if out.len() < need {
+        return false
+    }
+    let clear: bool = (flags & CREATIVE_TAB_FLAG_CLEAR) != 0u32
+    let i: u64 = 0u64
+    while i < n {
+        if !clear && !creative_tab_stack_valid(stacks[i]) {
+            return false
+        }
+        let off: u64 = CREATIVE_TAB_SET_HDR_WIRE_BYTES + i * CREATIVE_TAB_STACK_WIRE_BYTES
+        wire.put_u64_le(mut out, off, stacks[i].item_hash)
+        wire.put_u32_le(mut out, off + 8u64, stacks[i].meta_id)
+        wire.put_u32_le(mut out, off + 12u64, stacks[i].flags)
+        i += 1u64
+    }
+    wire.put_u64_le(mut out, 0u64, tab_hash)
+    wire.put_u64_le(mut out, 8u64, icon_item_hash)
+    wire.put_u32_le(mut out, 16u64, icon_meta_id)
+    wire.put_u32_le(mut out, 20u64, flags)
+    wire.put_u32_le(mut out, 24u64, n.to_u32())
+    true
+}
+
+/// Decodes and validates the 28-byte header of an `OP_UI_CREATIVE_TAB_SET_STACKS` request,
+/// returning `(tab_hash, icon_item_hash, icon_meta_id, flags, count)` when exact length and entries match.
+@budget(max_heap_allocs: 0)
+pub fn decode_creative_tab_set_hdr(src: [u8]) -> Option<(u64, u64, u32, u32, u32)> {
+    if src.len() < CREATIVE_TAB_SET_HDR_WIRE_BYTES {
+        return .None
+    }
+    let tab_hash: u64 = wire.get_u64_le(src, 0u64)
+    let icon_item_hash: u64 = wire.get_u64_le(src, 8u64)
+    let icon_meta_id: u32 = wire.get_u32_le(src, 16u64)
+    let flags: u32 = wire.get_u32_le(src, 20u64)
+    let count: u32 = wire.get_u32_le(src, 24u64)
+    let n: u64 = count.to_u64()
+    if !creative_tab_set_hdr_valid(tab_hash, icon_item_hash, icon_meta_id, flags, n) {
+        return .None
+    }
+    if src.len() != CREATIVE_TAB_SET_HDR_WIRE_BYTES + n * CREATIVE_TAB_STACK_WIRE_BYTES {
+        return .None
+    }
+    if (flags & CREATIVE_TAB_FLAG_CLEAR) == 0u32 {
+        let i: u64 = 0u64
+        while i < n {
+            let off: u64 = CREATIVE_TAB_SET_HDR_WIRE_BYTES + i * CREATIVE_TAB_STACK_WIRE_BYTES
+            let e: CreativeTabStack = CreativeTabStack {
+                item_hash: wire.get_u64_le(src, off),
+                meta_id: wire.get_u32_le(src, off + 8u64),
+                flags: wire.get_u32_le(src, off + 12u64),
+            }
+            if !creative_tab_stack_valid(e) {
+                return .None
+            }
+            i += 1u64
+        }
+    }
+    .Some((tab_hash, icon_item_hash, icon_meta_id, flags, count))
+}
+
+/// Encodes a 52-byte `OP_UI_PLAY_CLIENT_SOUND_VOICE` request into `out[0..52]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_play_client_sound_voice_req(
+    mut out: [u8],
+    sound_hash: u64,
+    voice_id: u64,
+    source: u8,
+    volume: f32,
+    pitch: f32,
+    flags: u16,
+    pos: Vec3d,
+) -> bool {
+    if out.len() < UI_PLAY_CLIENT_SOUND_VOICE_REQ_WIRE_BYTES
+        || source >= SOUND_SOURCE_COUNT
+        || (flags & (~CLIENT_VOICE_FLAG_MASK)) != 0u16
+        || !std.f32.is_finite(volume)
+        || !std.f32.is_finite(pitch)
+        || volume < 0.0f32
+        || pitch < 0.0f32
+        || !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || !std.f64.is_finite(pos.z)
+    {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, sound_hash)
+    wire.put_u64_le(mut out, 8u64, voice_id)
+    wire.put_u64_le(mut out, 16u64, pos.x.to_bits())
+    wire.put_u64_le(mut out, 24u64, pos.y.to_bits())
+    wire.put_u64_le(mut out, 32u64, pos.z.to_bits())
+    wire.put_u32_le(mut out, 40u64, volume.to_bits())
+    wire.put_u32_le(mut out, 44u64, pitch.to_bits())
+    out[48u64] = source
+    out[49u64] = 0u8
+    wire.put_u16_le(mut out, 50u64, flags)
+    true
+}
+
+/// Decodes a 52-byte `OP_UI_PLAY_CLIENT_SOUND_VOICE` request, rejecting non-finite numbers,
+/// negative gain/pitch, unknown `source`, reserved padding, or unknown `flags`.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_play_client_sound_voice_req(
+    src: [u8],
+) -> Option<(u64, u64, u8, f32, f32, u16, Vec3d)> {
+    if src.len() != UI_PLAY_CLIENT_SOUND_VOICE_REQ_WIRE_BYTES {
+        return .None
+    }
+    let source: u8 = src[48u64]
+    let pad: u8 = src[49u64]
+    let flags: u16 = wire.get_u16_le(src, 50u64)
+    if source >= SOUND_SOURCE_COUNT || pad != 0u8 || (flags & (~CLIENT_VOICE_FLAG_MASK)) != 0u16 {
+        return .None
+    }
+    let sound_hash: u64 = wire.get_u64_le(src, 0u64)
+    let voice_id: u64 = wire.get_u64_le(src, 8u64)
+    let px: f64 = std.f64.from_bits(wire.get_u64_le(src, 16u64))
+    let py: f64 = std.f64.from_bits(wire.get_u64_le(src, 24u64))
+    let pz: f64 = std.f64.from_bits(wire.get_u64_le(src, 32u64))
+    let volume: f32 = wire.get_f32_le(src, 40u64)
+    let pitch: f32 = wire.get_f32_le(src, 44u64)
+    if !std.f32.is_finite(volume)
+        || !std.f32.is_finite(pitch)
+        || volume < 0.0f32
+        || pitch < 0.0f32
+        || !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+    {
+        return .None
+    }
+    .Some((sound_hash, voice_id, source, volume, pitch, flags, Vec3d { x: px, y: py, z: pz }))
+}
+
+/// Returns `true` when `flags` is a valid `InputWrite.local_player_set_velocity` mask.
+@budget(max_heap_allocs: 0)
+pub fn local_vel_flags_valid(flags: u32) -> bool {
+    if flags == 0u32 || (flags & (~LOCAL_VEL_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    (flags & (LOCAL_VEL_SET | LOCAL_VEL_ADD)) != (LOCAL_VEL_SET | LOCAL_VEL_ADD)
+}
+
+/// Clamps a finite velocity component into `[-LOCAL_VEL_MAX_COMPONENT, LOCAL_VEL_MAX_COMPONENT]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_local_velocity(v: f32) -> f32 {
+    if v > LOCAL_VEL_MAX_COMPONENT {
+        LOCAL_VEL_MAX_COMPONENT
+    } else if v < -LOCAL_VEL_MAX_COMPONENT {
+        -LOCAL_VEL_MAX_COMPONENT
+    } else {
+        v
+    }
+}
+
+/// Encodes a 16-byte `OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY` request into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_local_player_vel_req(mut out: [u8], vx: f32, vy: f32, vz: f32, flags: u32) -> bool {
+    if out.len() < LOCAL_VEL_REQ_WIRE_BYTES
+        || !std.f32.is_finite(vx)
+        || !std.f32.is_finite(vy)
+        || !std.f32.is_finite(vz)
+        || !local_vel_flags_valid(flags)
+    {
+        return false
+    }
+    wire.put_f32_le(mut out, 0u64, vx)
+    wire.put_f32_le(mut out, 4u64, vy)
+    wire.put_f32_le(mut out, 8u64, vz)
+    wire.put_u32_le(mut out, 12u64, flags)
+    true
+}
+
+/// Decodes a 16-byte `OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY` request.
+@budget(max_heap_allocs: 0)
+pub fn decode_local_player_vel_req(src: [u8]) -> Option<(f32, f32, f32, u32)> {
+    if src.len() != LOCAL_VEL_REQ_WIRE_BYTES {
+        return .None
+    }
+    let vx: f32 = wire.get_f32_le(src, 0u64)
+    let vy: f32 = wire.get_f32_le(src, 4u64)
+    let vz: f32 = wire.get_f32_le(src, 8u64)
+    let flags: u32 = wire.get_u32_le(src, 12u64)
+    if !std.f32.is_finite(vx)
+        || !std.f32.is_finite(vy)
+        || !std.f32.is_finite(vz)
+        || !local_vel_flags_valid(flags)
+    {
+        return .None
+    }
+    .Some((vx, vy, vz, flags))
+}
+
+// ---------------------------------------------------------------------------
+// SimHost in-memory state
+// ---------------------------------------------------------------------------
+
+/// Simulated creative-tab variant override recorded by `SimHost`.
+pub struct SimCreativeTabOverride {
+    /// Owning mod slot index.
+    pub owner_slot: u32
+    /// Target creative-tab registry hash.
+    pub tab_hash: u64
+    /// Optional dynamic icon item hash (`0` keeps static `MCNT` icon).
+    pub icon_item_hash: u64
+    /// Optional dynamic icon `meta_id`.
+    pub icon_meta_id: u32
+    /// `true` when `CREATIVE_TAB_FLAG_REPLACE` was set.
+    pub replace_base: bool
+    /// Ordered variant stacks submitted by the mod.
+    pub stacks: Vec<CreativeTabStack>
+}
+
+/// Simulated active client `SoundEvent` voice tracked by `SimHost`.
+@derive(Copy)
+pub struct SimClientVoice {
+    /// Owning mod slot index.
+    pub owner_slot: u32
+    /// Caller-chosen voice identifier (namespaced by `owner_slot`).
+    pub voice_id: u64
+    /// Active `SoundEvent` registry hash.
+    pub sound_hash: u64
+    /// `SOUND_SOURCE_*` ordinal.
+    pub source: u8
+    /// `true` when looping (`wire.SOUND_LOOP`).
+    pub looping: bool
+    /// `true` when non-attenuated 2D (`wire.SOUND_UI_2D`).
+    pub ui_2d: bool
+    /// Current clamped volume multiplier.
+    pub volume: f32
+    /// Current clamped pitch multiplier.
+    pub pitch: f32
+    /// Current world-space position (`(0, 0, 0)` when `ui_2d`).
+    pub pos: Vec3d
+}
+
+/// Simulated client-media state stored on `SimState`.
+pub struct SimClientMediaState {
+    /// Active per-tab variant overrides installed via `Ui.creative_tab_set_stacks`.
+    pub creative_tabs: Vec<SimCreativeTabOverride>
+    /// Monotonic counter bumped whenever a simulated creative-tab override changes.
+    pub creative_tabs_reset_count: u64
+    /// Active per-slot client voices installed via `Ui.play_client_sound_voice`.
+    pub voices: Vec<SimClientVoice>
+    /// Simulated client pause flag (`true` rejects looping/3D voice starts and velocity prediction).
+    pub paused: bool
+    /// Last simulated `LocalPlayer` predicted velocity `(vx, vy, vz)`.
+    pub local_vel: (f32, f32, f32)
+    /// Last `LOCAL_VEL_*` flags applied by `InputWrite.local_player_set_velocity`.
+    pub local_vel_flags: u32
+    /// Count of `LOCAL_VEL_STOP_FALL_FLYING` applications in `SimHost`.
+    pub stop_fall_flying_count: u64
+    /// Count of `LOCAL_VEL_RESET_FALL_DISTANCE` applications in `SimHost`.
+    pub reset_fall_distance_count: u64
+}
+
+/// Creates an empty `SimClientMediaState`.
+pub fn SimClientMediaState.new() -> SimClientMediaState {
+    SimClientMediaState {
+        creative_tabs: Vec.new<SimCreativeTabOverride>(),
+        creative_tabs_reset_count: 0u64,
+        voices: Vec.new<SimClientVoice>(),
+        paused: false,
+        local_vel: (0.0f32, 0.0f32, 0.0f32),
+        local_vel_flags: 0u32,
+        stop_fall_flying_count: 0u64,
+        reset_fall_distance_count: 0u64,
+    }
+}
+
+/// Applies `Ui.creative_tab_set_stacks` into `cm` for `slot`.
+pub fn sim_creative_tab_set_stacks_locked(
+    mut cm: SimClientMediaState,
+    slot: u32,
+    tab_hash: u64,
+    icon_item_hash: u64,
+    icon_meta_id: u32,
+    flags: u32,
+    stacks: [CreativeTabStack],
+) -> bool {
+    if !creative_tab_set_hdr_valid(tab_hash, icon_item_hash, icon_meta_id, flags, stacks.len()) {
+        return false
+    }
+    let clear: bool = (flags & CREATIVE_TAB_FLAG_CLEAR) != 0u32
+    if clear && tab_hash == 0u64 {
+        let old: Vec<SimCreativeTabOverride> = std.mem.replace<Vec<SimCreativeTabOverride>>(
+            mut cm.creative_tabs,
+            Vec.new<SimCreativeTabOverride>(),
+        )
+        let keep: Vec<SimCreativeTabOverride> = Vec.with_capacity<SimCreativeTabOverride>(old.len())
+        let removed: bool = false
+        let i: u64 = 0u64
+        while i < old.len() {
+            if old[i].owner_slot == slot {
+                removed = true
+            } else {
+                let st_copy: Vec<CreativeTabStack> = std.mem.replace<Vec<CreativeTabStack>>(
+                    mut old[i].stacks,
+                    Vec.new<CreativeTabStack>(),
+                )
+                keep.push(SimCreativeTabOverride {
+                    owner_slot: old[i].owner_slot,
+                    tab_hash: old[i].tab_hash,
+                    icon_item_hash: old[i].icon_item_hash,
+                    icon_meta_id: old[i].icon_meta_id,
+                    replace_base: old[i].replace_base,
+                    stacks: move st_copy,
+                })
+            }
+            i += 1u64
+        }
+        cm.creative_tabs = move keep
+        if removed {
+            cm.creative_tabs_reset_count += 1u64
+        }
+        return true
+    }
+    let found: Option<u64> = .None
+    let fi: u64 = 0u64
+    while fi < cm.creative_tabs.len() {
+        if cm.creative_tabs[fi].tab_hash == tab_hash {
+            found = .Some(fi)
+            break
+        }
+        fi += 1u64
+    }
+    if found is .Some(idx) {
+        if cm.creative_tabs[idx].owner_slot != slot {
+            return false
+        }
+        if clear {
+            let old: Vec<SimCreativeTabOverride> = std.mem.replace<Vec<SimCreativeTabOverride>>(
+                mut cm.creative_tabs,
+                Vec.new<SimCreativeTabOverride>(),
+            )
+            let keep: Vec<SimCreativeTabOverride> = Vec.with_capacity<SimCreativeTabOverride>(old.len())
+            let i: u64 = 0u64
+            while i < old.len() {
+                if i != idx {
+                    let st_copy: Vec<CreativeTabStack> = std.mem.replace<Vec<CreativeTabStack>>(
+                        mut old[i].stacks,
+                        Vec.new<CreativeTabStack>(),
+                    )
+                    keep.push(SimCreativeTabOverride {
+                        owner_slot: old[i].owner_slot,
+                        tab_hash: old[i].tab_hash,
+                        icon_item_hash: old[i].icon_item_hash,
+                        icon_meta_id: old[i].icon_meta_id,
+                        replace_base: old[i].replace_base,
+                        stacks: move st_copy,
+                    })
+                }
+                i += 1u64
+            }
+            cm.creative_tabs = move keep
+            cm.creative_tabs_reset_count += 1u64
+            return true
+        }
+    } else if clear {
+        return true
+    }
+    let copied: Vec<CreativeTabStack> = Vec.with_capacity<CreativeTabStack>(stacks.len())
+    let si: u64 = 0u64
+    while si < stacks.len() {
+        if !creative_tab_stack_valid(stacks[si]) {
+            return false
+        }
+        copied.push(stacks[si])
+        si += 1u64
+    }
+    let entry: SimCreativeTabOverride = SimCreativeTabOverride {
+        owner_slot: slot,
+        tab_hash,
+        icon_item_hash,
+        icon_meta_id,
+        replace_base: (flags & CREATIVE_TAB_FLAG_REPLACE) != 0u32,
+        stacks: move copied,
+    }
+    if found is .Some(idx) {
+        let _prev: SimCreativeTabOverride = std.mem.replace<SimCreativeTabOverride>(mut cm.creative_tabs[idx], move entry)
+    } else {
+        cm.creative_tabs.push(move entry)
+    }
+    cm.creative_tabs_reset_count += 1u64
+    true
+}
+
+/// Applies `Ui.play_client_sound_voice` into `cm` (and appends to `sounds` log) for `slot`.
+pub fn sim_play_client_sound_voice_locked(
+    mut cm: SimClientMediaState,
+    mut sounds: Vec<SoundEvent>,
+    slot: u32,
+    sound_hash: u64,
+    voice_id: u64,
+    source: u8,
+    volume: f32,
+    pitch: f32,
+    flags: u16,
+    pos: Vec3d,
+) -> bool {
+    if source >= SOUND_SOURCE_COUNT
+        || (flags & (~CLIENT_VOICE_FLAG_MASK)) != 0u16
+        || !std.f32.is_finite(volume)
+        || !std.f32.is_finite(pitch)
+        || volume < 0.0f32
+        || pitch < 0.0f32
+        || !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || !std.f64.is_finite(pos.z)
+    {
+        return false
+    }
+    let stop: bool = (flags & wire.SOUND_STOP) != 0u16
+    let looping: bool = (flags & wire.SOUND_LOOP) != 0u16
+    let update: bool = (flags & wire.SOUND_UPDATE) != 0u16
+    let ui_2d: bool = (flags & wire.SOUND_UI_2D) != 0u16
+    let cvol: f32 = if volume > CLIENT_VOICE_MAX_VOLUME { CLIENT_VOICE_MAX_VOLUME } else { volume }
+    let cpit: f32 = if pitch > CLIENT_VOICE_MAX_PITCH { CLIENT_VOICE_MAX_PITCH } else { pitch }
+    let cpos: Vec3d = if ui_2d { Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 } } else { pos }
+    let wire_flags: u16 = flags | wire.SOUND_HAS_SOURCE | (source.to_u16() << wire.SOUND_SOURCE_SHIFT)
+
+    if stop {
+        let old: Vec<SimClientVoice> = std.mem.replace<Vec<SimClientVoice>>(mut cm.voices, Vec.new<SimClientVoice>())
+        let keep: Vec<SimClientVoice> = Vec.with_capacity<SimClientVoice>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            let match_slot: bool = old[i].owner_slot == slot
+            let match_id: bool = voice_id == 0u64 || old[i].voice_id == voice_id
+            if !(match_slot && match_id) {
+                keep.push(old[i])
+            }
+            i += 1u64
+        }
+        cm.voices = move keep
+        sounds.push(SoundEvent { sound_hash, voice_id, dim: 0i32, pos: cpos, volume: cvol, pitch: cpit, flags: wire_flags })
+        return true
+    }
+    if voice_id == 0u64 || (cm.paused && (looping || !ui_2d)) {
+        return false
+    }
+    let found: Option<u64> = .None
+    let slot_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < cm.voices.len() {
+        if cm.voices[i].owner_slot == slot {
+            slot_count += 1u32
+            if cm.voices[i].voice_id == voice_id {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    if update {
+        if found is .Some(idx) {
+            cm.voices[idx].volume = cvol
+            cm.voices[idx].pitch = cpit
+            cm.voices[idx].pos = if cm.voices[idx].ui_2d { Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 } } else { pos }
+            sounds.push(SoundEvent { sound_hash, voice_id, dim: 0i32, pos: cm.voices[idx].pos, volume: cvol, pitch: cpit, flags: wire_flags })
+            return true
+        }
+        if !looping {
+            return false
+        }
+    }
+    if sound_hash == 0u64 {
+        return false
+    }
+    let v: SimClientVoice = SimClientVoice {
+        owner_slot: slot,
+        voice_id,
+        sound_hash,
+        source,
+        looping,
+        ui_2d,
+        volume: cvol,
+        pitch: cpit,
+        pos: cpos,
+    }
+    if found is .Some(idx) {
+        cm.voices[idx] = v
+    } else {
+        if slot_count >= CLIENT_VOICE_MAX_PER_SLOT {
+            return false
+        }
+        cm.voices.push(v)
+    }
+    sounds.push(SoundEvent { sound_hash, voice_id, dim: 0i32, pos: cpos, volume: cvol, pitch: cpit, flags: wire_flags })
+    true
+}
+
+/// Applies `InputWrite.local_player_set_velocity` into `cm`.
+@budget(max_heap_allocs: 0)
+pub fn sim_local_player_set_velocity_locked(
+    mut cm: SimClientMediaState,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    flags: u32,
+) -> bool {
+    if !std.f32.is_finite(vx)
+        || !std.f32.is_finite(vy)
+        || !std.f32.is_finite(vz)
+        || !local_vel_flags_valid(flags)
+        || cm.paused
+    {
+        return false
+    }
+    if (flags & LOCAL_VEL_STOP_FALL_FLYING) != 0u32 {
+        cm.stop_fall_flying_count += 1u64
+    }
+    if (flags & LOCAL_VEL_RESET_FALL_DISTANCE) != 0u32 {
+        cm.reset_fall_distance_count += 1u64
+    }
+    if (flags & LOCAL_VEL_SET) != 0u32 {
+        cm.local_vel = (clamp_local_velocity(vx), clamp_local_velocity(vy), clamp_local_velocity(vz))
+    } else if (flags & LOCAL_VEL_ADD) != 0u32 {
+        let (cx, cy, cz) = cm.local_vel
+        cm.local_vel = (
+            clamp_local_velocity(cx + clamp_local_velocity(vx)),
+            clamp_local_velocity(cy + clamp_local_velocity(vy)),
+            clamp_local_velocity(cz + clamp_local_velocity(vz)),
+        )
+    }
+    cm.local_vel_flags = flags
+    true
+}
+
+/// Clears all simulated creative-tab overrides and active client voices owned by `slot`.
+pub fn sim_client_media_clear_slot_locked(mut cm: SimClientMediaState, slot: u32) {
+    let empty: [CreativeTabStack; 0] = []
+    let _c: bool = sim_creative_tab_set_stacks_locked(mut cm, slot, 0u64, 0u64, 0u32, CREATIVE_TAB_FLAG_CLEAR, empty)
+    if cm.voices.len() > 0u64 {
+        let old: Vec<SimClientVoice> = std.mem.replace<Vec<SimClientVoice>>(mut cm.voices, Vec.new<SimClientVoice>())
+        let keep: Vec<SimClientVoice> = Vec.with_capacity<SimClientVoice>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            if old[i].owner_slot != slot {
+                keep.push(old[i])
+            }
+            i += 1u64
+        }
+        cm.voices = move keep
+    }
+}

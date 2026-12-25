@@ -199,7 +199,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 86] = [
+    let ops: [u32; 90] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -295,6 +295,11 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_CLIPBOARD_SET,
         // 500..599: combat/entity ops (CombatEntityCodec)
         SYNC_OP_EXPLODE,
+        // 600..603: ClientMediaCodec (600..699)
+        SYNC_OP_CREATIVE_TAB_SET_STACKS,
+        SYNC_OP_CLIENT_SOUND_VOICE,
+        SYNC_OP_LOCAL_PLAYER_SET_VELOCITY,
+        SYNC_OP_CLIENT_MEDIA_CLEAR_SLOT,
     ]
     for i in 0u64..ops.len() {
         assert ops[i] > 0u32

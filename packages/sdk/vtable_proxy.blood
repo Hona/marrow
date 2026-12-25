@@ -8400,6 +8400,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn creative_tab_set_stacks(tab_hash: u64, icon_item_hash: u64, icon_meta_id: u32, flags: u32, stacks: [CreativeTabStack]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_creative_tab_set_stacks_locked(mut st.client_media, slot, tab_hash, icon_item_hash, icon_meta_id, flags, stacks)
+        })
+    }
+    fn play_client_sound_voice(sound_hash: u64, voice_id: u64, source: u8, volume: f32, pitch: f32, flags: u16, pos: Vec3d) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_play_client_sound_voice_locked(mut st.client_media, mut st.sounds, slot, sound_hash, voice_id, source, volume, pitch, flags, pos)
+        })
+    }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
         let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
         if !client_option_int_is_writable(opt_id) { return false }
@@ -9839,6 +9857,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 st.captured_look_pitch = 0.0f32
             }
             true
+        })
+    }
+    fn local_player_set_velocity(vx: f32, vy: f32, vz: f32, flags: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            sim_local_player_set_velocity_locked(mut st.client_media, vx, vy, vz, flags)
         })
     }
     fn keybind_save() -> bool {

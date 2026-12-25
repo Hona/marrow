@@ -1311,6 +1311,8 @@ pub struct HostBridge {
     pub wearables: WearablesBridgeState
     /// Per-slot ownership/cleanup bitmasks for client particle filters.
     pub client_vfx: ClientVfxBridgeState
+    /// Per-slot ownership/cleanup bitmasks for creative-tab variant overrides and client sound voices.
+    pub client_media: ClientMediaBridgeState
     /// Exclusive owner slot and active dispatch state for `RWE1` batched redstone wire evaluation.
     pub redstone_wire: RedstoneWireRuntimeState
     /// Latest server tick counter synced from `wire.HF_SERVER_TICK` (returned by `OP_CORE_TICK` on server hooks).
@@ -2234,6 +2236,7 @@ pub fn HostBridge.new() -> HostBridge {
         data_revision: 0u64,
         wearables: wearables_bridge_state_new(),
         client_vfx: client_vfx_bridge_state_new(),
+        client_media: client_media_bridge_state_new(),
         redstone_wire: redstone_wire_runtime_state_new(),
         server_tick: 0u64,
         sim_sink_handle: 0u64,

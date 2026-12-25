@@ -4,6 +4,7 @@ import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.Xxh64;
+import com.mojang.datafixers.util.Either;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
@@ -11,10 +12,14 @@ import com.mojang.serialization.MapCodec;
 import com.mojang.serialization.MapLike;
 import com.mojang.serialization.RecordBuilder;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -46,16 +51,28 @@ import net.minecraft.world.level.Level;
  * Reusable server-safe {@link CustomRecipe} backing {@code {"type":"marrow:custom_crafting","id":"<ns>:<path>"}}.
  *
  * <p>Optionally accepts {@code pattern}, {@code key}, and {@code result} (plus optional {@code category},
- * {@code group}, and {@code show_notification}) to expose a {@link ShapedCraftingRecipeDisplay} and
- * {@link PlacementInfo} to the vanilla recipe book while still evaluating {@code matches},
- * {@code assemble}, and {@code getRemainingItems} via {@link HostCoreRuntime#invokeCraftEval}
- * ({@code .CraftEval}, {@code CRF1} v1) on the server thread. Uses a single-entry same-tick cache so
- * {@code matches -> assemble -> getRemainingItems} dispatches into Blood once. Fails closed to
- * {@code false} / {@link ItemStack#EMPTY} / {@link CraftingRecipe#defaultCraftingReminder} on unmatched,
- * invalid, client-side, or re-entrant calls.
+ * {@code group}, {@code show_notification}, {@code display_key}, and {@code require_non_empty_tags}) to expose
+ * a {@link ShapedCraftingRecipeDisplay} and {@link PlacementInfo} to the vanilla recipe book while still
+ * evaluating {@code matches}, {@code assemble}, and {@code getRemainingItems} via
+ * {@link HostCoreRuntime#invokeCraftEval} ({@code .CraftEval}, {@code CRF1} v1) on the server thread.
+ *
+ * <p>{@code display_key} maps single-character symbols from {@code key} to a single
+ * {@link ItemStackTemplate} or a bounded list ({@code 1..64}) of {@link ItemStackTemplate}s so
+ * component-bearing ingredients (tinted variants, tiered parts, dyed items) render accurately in the
+ * recipe book and ghost slots while {@code key} stays a vanilla {@link ShapedRecipePattern} for
+ * {@link PlacementInfo}. When {@code require_non_empty_tags} is {@code true}, a recipe referencing an
+ * empty or missing {@code #ns:path} item tag decodes cleanly as an inactive special recipe (no recipe-book
+ * entry and no parse error) until a pack populates that tag.
+ *
+ * <p>Uses a single-entry same-tick cache so {@code matches -> assemble -> getRemainingItems} dispatches
+ * into Blood once. Fails closed to {@code false} / {@link ItemStack#EMPTY} /
+ * {@link CraftingRecipe#defaultCraftingReminder} on unmatched, invalid, client-side, or re-entrant calls.
  */
 public final class MarrowCustomRecipe extends CustomRecipe {
     public static final Identifier SERIALIZER_ID = Identifier.fromNamespaceAndPath("marrow", "custom_crafting");
+
+    /** Maximum {@link ItemStackTemplate} alternatives allowed per {@code display_key} symbol. */
+    public static final int MAX_DISPLAY_KEY_ALTERNATIVES = 64;
 
     /** Optional shaped recipe-book display metadata attached to a {@code marrow:custom_crafting} recipe. */
     public record ShapedDisplay(
@@ -63,50 +80,243 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         String group,
         boolean showNotification,
         ShapedRecipePattern pattern,
-        ItemStackTemplate result
-    ) {}
+        ItemStackTemplate result,
+        Map<Character, List<ItemStackTemplate>> displayKey,
+        List<List<ItemStackTemplate>> slotDisplays,
+        boolean requireNonEmptyTags
+    ) {
+        public ShapedDisplay {
+            displayKey = displayKey == null || displayKey.isEmpty()
+                ? Map.of()
+                : java.util.Collections.unmodifiableMap(new LinkedHashMap<>(displayKey));
+            slotDisplays = slotDisplays == null || slotDisplays.isEmpty()
+                ? List.of()
+                : List.copyOf(slotDisplays);
+        }
+
+        /** Source-compatible 5-argument constructor with no {@code display_key} overrides. */
+        public ShapedDisplay(
+            CraftingBookCategory category,
+            String group,
+            boolean showNotification,
+            ShapedRecipePattern pattern,
+            ItemStackTemplate result
+        ) {
+            this(category, group, showNotification, pattern, result, Map.of(), List.of(), false);
+        }
+    }
+
+    private record DecodedPattern(
+        ShapedRecipePattern pattern,
+        ShapedRecipePattern.Data data,
+        boolean skippedEmptyTag
+    ) {
+        static final DecodedPattern SKIPPED = new DecodedPattern(null, null, true);
+    }
 
     private record RawSpec(
         Identifier id,
         CraftingBookCategory category,
         String group,
         boolean showNotification,
-        Optional<ShapedRecipePattern> pattern,
-        Optional<ItemStackTemplate> result
+        boolean requireNonEmptyTags,
+        Optional<DecodedPattern> pattern,
+        Optional<ItemStackTemplate> result,
+        Map<Character, List<ItemStackTemplate>> displayKey
     ) {}
 
-    private static final MapCodec<Optional<ShapedRecipePattern>> OPTIONAL_PATTERN_CODEC = new MapCodec<>() {
+    private static final Codec<Character> SYMBOL_CODEC = Codec.STRING.comapFlatMap(
+        s -> {
+            if (s.length() != 1) {
+                return DataResult.error(() -> "Invalid display_key symbol: '" + s + "' must be a single character");
+            }
+            char c = s.charAt(0);
+            if (c == ShapedRecipePattern.EMPTY_SLOT) {
+                return DataResult.error(() -> "Invalid display_key symbol: ' ' is reserved for empty slots");
+            }
+            return DataResult.success(c);
+        },
+        String::valueOf
+    );
+
+    private static final Codec<List<ItemStackTemplate>> DISPLAY_ENTRY_CODEC = Codec.either(
+        ItemStackTemplate.CODEC,
+        ItemStackTemplate.CODEC.listOf(1, MAX_DISPLAY_KEY_ALTERNATIVES)
+    ).xmap(
+        either -> either.map(List::of, List::copyOf),
+        list -> list.size() == 1 ? Either.left(list.getFirst()) : Either.right(list)
+    );
+
+    private static final Codec<Map<Character, List<ItemStackTemplate>>> DISPLAY_KEY_CODEC =
+        Codec.unboundedMap(SYMBOL_CODEC, DISPLAY_ENTRY_CODEC);
+
+    private static final MapCodec<Optional<DecodedPattern>> OPTIONAL_PATTERN_CODEC = new MapCodec<>() {
         @Override
         public <T> Stream<T> keys(DynamicOps<T> ops) {
             return ShapedRecipePattern.MAP_CODEC.keys(ops);
         }
 
         @Override
-        public <T> DataResult<Optional<ShapedRecipePattern>> decode(DynamicOps<T> ops, MapLike<T> input) {
-            if (input.get("pattern") == null && input.get("key") == null) {
+        public <T> DataResult<Optional<DecodedPattern>> decode(DynamicOps<T> ops, MapLike<T> input) {
+            T patElem = input.get("pattern");
+            T keyElem = input.get("key");
+            if (patElem == null && keyElem == null) {
                 return DataResult.success(Optional.empty());
             }
-            return ShapedRecipePattern.MAP_CODEC.decode(ops, input).map(Optional::of);
+            boolean reqNonEmpty = false;
+            T reqElem = input.get("require_non_empty_tags");
+            if (reqElem != null) {
+                reqNonEmpty = ops.getBooleanValue(reqElem).result().orElse(false);
+            }
+            if (reqNonEmpty && keyElem != null && hasEmptyOrMissingTag(ops, keyElem)) {
+                return DataResult.success(Optional.of(DecodedPattern.SKIPPED));
+            }
+            DataResult<ShapedRecipePattern.Data> dataRes = ShapedRecipePattern.Data.MAP_CODEC.decode(ops, input);
+            DataResult<ShapedRecipePattern> patRes = ShapedRecipePattern.MAP_CODEC.decode(ops, input);
+            return patRes.map(pat -> Optional.of(new DecodedPattern(pat, dataRes.result().orElse(null), false)));
         }
 
         @Override
         public <T> RecordBuilder<T> encode(
-            Optional<ShapedRecipePattern> input, DynamicOps<T> ops, RecordBuilder<T> prefix
+            Optional<DecodedPattern> input, DynamicOps<T> ops, RecordBuilder<T> prefix
         ) {
-            if (input.isEmpty()) {
+            if (input.isEmpty() || input.get().pattern() == null) {
                 return prefix;
             }
-            return ShapedRecipePattern.MAP_CODEC.encode(input.get(), ops, prefix);
+            return ShapedRecipePattern.MAP_CODEC.encode(input.get().pattern(), ops, prefix);
         }
     };
+
+    private static <T> boolean hasEmptyOrMissingTag(DynamicOps<T> ops, T keyElem) {
+        Optional<MapLike<T>> mapOpt = ops.getMap(keyElem).result();
+        if (mapOpt.isEmpty()) {
+            return false;
+        }
+        var entries = mapOpt.get().entries().toList();
+        for (var pair : entries) {
+            T val = pair.getSecond();
+            Optional<String> strOpt = ops.getStringValue(val).result();
+            if (strOpt.isEmpty()) {
+                continue;
+            }
+            String raw = strOpt.get();
+            if (!raw.startsWith("#")) {
+                continue;
+            }
+            // Keep malformed tag identifiers failing loudly instead of silently skipping.
+            if (Identifier.tryParse(raw.substring(1)) == null) {
+                return false;
+            }
+            DataResult<HolderSet<Item>> hsRes = Ingredient.NON_AIR_HOLDER_SET_CODEC.parse(ops, val);
+            if (hsRes.isError()) {
+                return true;
+            }
+            HolderSet<Item> hs = hsRes.result().orElse(null);
+            if (hs == null) {
+                return true;
+            }
+            if (!(hs instanceof HolderSet.Named<?> named) || named.isBound()) {
+                if (hs.size() == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Shrinks leading/trailing blank rows and columns to match {@code ShapedRecipePattern.shrink}. */
+    static String[] shrinkPattern(List<String> rows) {
+        int firstCol = Integer.MAX_VALUE;
+        int lastCol = 0;
+        int leadingBlank = 0;
+        int trailingBlank = 0;
+        for (int r = 0; r < rows.size(); r++) {
+            String line = rows.get(r);
+            int first = firstNonSpace(line);
+            firstCol = Math.min(firstCol, first);
+            int last = lastNonSpace(line);
+            lastCol = Math.max(lastCol, last);
+            if (last < 0) {
+                if (leadingBlank == r) {
+                    leadingBlank++;
+                }
+                trailingBlank++;
+            } else {
+                trailingBlank = 0;
+            }
+        }
+        if (rows.size() == trailingBlank) {
+            return new String[0];
+        }
+        int outH = rows.size() - trailingBlank - leadingBlank;
+        String[] out = new String[outH];
+        for (int r = 0; r < outH; r++) {
+            out[r] = rows.get(r + leadingBlank).substring(firstCol, lastCol + 1);
+        }
+        return out;
+    }
+
+    private static int firstNonSpace(String s) {
+        int i = 0;
+        while (i < s.length() && s.charAt(i) == ShapedRecipePattern.EMPTY_SLOT) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int lastNonSpace(String s) {
+        int i = s.length() - 1;
+        while (i >= 0 && s.charAt(i) == ShapedRecipePattern.EMPTY_SLOT) {
+            i--;
+        }
+        return i;
+    }
+
+    private static DataResult<List<List<ItemStackTemplate>>> buildSlotDisplays(
+        ShapedRecipePattern pat,
+        ShapedRecipePattern.Data data,
+        Map<Character, List<ItemStackTemplate>> displayKey
+    ) {
+        if (displayKey == null || displayKey.isEmpty()) {
+            return DataResult.success(List.of());
+        }
+        if (data == null) {
+            return DataResult.error(() -> "marrow:custom_crafting display_key requires pattern data");
+        }
+        for (Character sym : displayKey.keySet()) {
+            if (!data.key().containsKey(sym)) {
+                return DataResult.error(
+                    () -> "marrow:custom_crafting display_key symbol '" + sym + "' is not defined in 'key'"
+                );
+            }
+        }
+        String[] shrunk = shrinkPattern(data.pattern());
+        int w = pat.width();
+        int h = pat.height();
+        if (shrunk.length != h || (h > 0 && shrunk[0].length() != w)) {
+            return DataResult.error(() -> "marrow:custom_crafting display_key pattern dimensions mismatch");
+        }
+        ArrayList<List<ItemStackTemplate>> slots = new ArrayList<>(w * h);
+        for (int r = 0; r < h; r++) {
+            String row = shrunk[r];
+            for (int c = 0; c < w; c++) {
+                char ch = row.charAt(c);
+                List<ItemStackTemplate> override = ch == ShapedRecipePattern.EMPTY_SLOT ? null : displayKey.get(ch);
+                slots.add(override != null ? List.copyOf(override) : List.of());
+            }
+        }
+        return DataResult.success(List.copyOf(slots));
+    }
 
     private static final MapCodec<RawSpec> RAW_MAP_CODEC = RecordCodecBuilder.mapCodec(inst -> inst.group(
         Identifier.CODEC.fieldOf("id").forGetter(RawSpec::id),
         CraftingBookCategory.CODEC.optionalFieldOf("category", CraftingBookCategory.MISC).forGetter(RawSpec::category),
         Codec.STRING.optionalFieldOf("group", "").forGetter(RawSpec::group),
         Codec.BOOL.optionalFieldOf("show_notification", true).forGetter(RawSpec::showNotification),
+        Codec.BOOL.optionalFieldOf("require_non_empty_tags", false).forGetter(RawSpec::requireNonEmptyTags),
         OPTIONAL_PATTERN_CODEC.forGetter(RawSpec::pattern),
-        ItemStackTemplate.CODEC.optionalFieldOf("result").forGetter(RawSpec::result)
+        ItemStackTemplate.CODEC.optionalFieldOf("result").forGetter(RawSpec::result),
+        DISPLAY_KEY_CODEC.optionalFieldOf("display_key", Map.of()).forGetter(RawSpec::displayKey)
     ).apply(inst, RawSpec::new));
 
     public static final MapCodec<MarrowCustomRecipe> MAP_CODEC = RAW_MAP_CODEC.flatXmap(
@@ -116,30 +326,48 @@ public final class MarrowCustomRecipe extends CustomRecipe {
                     () -> "marrow:custom_crafting shaped display requires pattern, key, and result together"
                 );
             }
-            if (raw.pattern().isPresent()) {
-                return DataResult.success(new MarrowCustomRecipe(
+            if (raw.pattern().isEmpty()) {
+                if (!raw.displayKey().isEmpty()) {
+                    return DataResult.error(
+                        () -> "marrow:custom_crafting display_key requires pattern, key, and result"
+                    );
+                }
+                return DataResult.success(new MarrowCustomRecipe(raw.id(), null, false));
+            }
+            DecodedPattern dp = raw.pattern().get();
+            if (dp.skippedEmptyTag()) {
+                return DataResult.success(new MarrowCustomRecipe(raw.id(), null, true));
+            }
+            return buildSlotDisplays(dp.pattern(), dp.data(), raw.displayKey()).map(slotDisplays ->
+                new MarrowCustomRecipe(
                     raw.id(),
                     new ShapedDisplay(
                         raw.category(),
                         raw.group(),
                         raw.showNotification(),
-                        raw.pattern().get(),
-                        raw.result().get()
-                    )
-                ));
-            }
-            return DataResult.success(new MarrowCustomRecipe(raw.id(), null));
+                        dp.pattern(),
+                        raw.result().get(),
+                        raw.displayKey(),
+                        slotDisplays,
+                        raw.requireNonEmptyTags()
+                    ),
+                    false
+                )
+            );
         },
         rec -> {
             ShapedDisplay d = rec.shapedDisplay;
             if (d == null) {
                 return DataResult.success(new RawSpec(
-                    rec.recipeId, CraftingBookCategory.MISC, "", true, Optional.empty(), Optional.empty()
+                    rec.recipeId, CraftingBookCategory.MISC, "", true, rec.disabled,
+                    Optional.empty(), Optional.empty(), Map.of()
                 ));
             }
             return DataResult.success(new RawSpec(
-                rec.recipeId, d.category(), d.group(), d.showNotification(),
-                Optional.of(d.pattern()), Optional.of(d.result())
+                rec.recipeId, d.category(), d.group(), d.showNotification(), d.requireNonEmptyTags(),
+                Optional.of(new DecodedPattern(d.pattern(), null, false)),
+                Optional.of(d.result()),
+                d.displayKey()
             ));
         }
     );
@@ -148,27 +376,70 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         StreamCodec.of(
             (buf, rec) -> {
                 Identifier.STREAM_CODEC.encode(buf, rec.recipeId);
+                buf.writeBoolean(rec.disabled);
                 ShapedDisplay d = rec.shapedDisplay;
                 buf.writeBoolean(d != null);
                 if (d != null) {
                     CraftingBookCategory.STREAM_CODEC.encode(buf, d.category());
                     ByteBufCodecs.STRING_UTF8.encode(buf, d.group());
                     buf.writeBoolean(d.showNotification());
+                    buf.writeBoolean(d.requireNonEmptyTags());
                     ShapedRecipePattern.STREAM_CODEC.encode(buf, d.pattern());
                     ItemStackTemplate.STREAM_CODEC.encode(buf, d.result());
+                    List<List<ItemStackTemplate>> slots = d.slotDisplays();
+                    buf.writeVarInt(slots.size());
+                    for (List<ItemStackTemplate> alts : slots) {
+                        buf.writeVarInt(alts.size());
+                        for (ItemStackTemplate tpl : alts) {
+                            ItemStackTemplate.STREAM_CODEC.encode(buf, tpl);
+                        }
+                    }
                 }
             },
             buf -> {
                 Identifier id = Identifier.STREAM_CODEC.decode(buf);
+                boolean disabled = buf.readBoolean();
                 if (!buf.readBoolean()) {
-                    return new MarrowCustomRecipe(id, null);
+                    return new MarrowCustomRecipe(id, null, disabled);
                 }
                 CraftingBookCategory cat = CraftingBookCategory.STREAM_CODEC.decode(buf);
                 String grp = ByteBufCodecs.STRING_UTF8.decode(buf);
                 boolean notif = buf.readBoolean();
+                boolean reqNonEmpty = buf.readBoolean();
                 ShapedRecipePattern pat = ShapedRecipePattern.STREAM_CODEC.decode(buf);
                 ItemStackTemplate res = ItemStackTemplate.STREAM_CODEC.decode(buf);
-                return new MarrowCustomRecipe(id, new ShapedDisplay(cat, grp, notif, pat, res));
+                int slotCount = buf.readVarInt();
+                int expected = pat.width() * pat.height();
+                if (slotCount != 0 && slotCount != expected) {
+                    throw new IllegalArgumentException(
+                        "Invalid MarrowCustomRecipe slotDisplays count " + slotCount + " (expected 0 or " + expected + ")"
+                    );
+                }
+                List<List<ItemStackTemplate>> slots;
+                if (slotCount == 0) {
+                    slots = List.of();
+                } else {
+                    ArrayList<List<ItemStackTemplate>> list = new ArrayList<>(slotCount);
+                    for (int i = 0; i < slotCount; i++) {
+                        int altCount = buf.readVarInt();
+                        if (altCount < 0 || altCount > MAX_DISPLAY_KEY_ALTERNATIVES) {
+                            throw new IllegalArgumentException("Invalid display_key alternative count: " + altCount);
+                        }
+                        if (altCount == 0) {
+                            list.add(List.of());
+                        } else {
+                            ArrayList<ItemStackTemplate> alts = new ArrayList<>(altCount);
+                            for (int j = 0; j < altCount; j++) {
+                                alts.add(ItemStackTemplate.STREAM_CODEC.decode(buf));
+                            }
+                            list.add(List.copyOf(alts));
+                        }
+                    }
+                    slots = List.copyOf(list);
+                }
+                return new MarrowCustomRecipe(
+                    id, new ShapedDisplay(cat, grp, notif, pat, res, Map.of(), slots, reqNonEmpty), disabled
+                );
             }
         );
 
@@ -196,17 +467,23 @@ public final class MarrowCustomRecipe extends CustomRecipe {
     private final Identifier recipeId;
     private final long recipeHash;
     private final ShapedDisplay shapedDisplay;
+    private final boolean disabled;
     private volatile PlacementInfo cachedPlacement;
 
     public MarrowCustomRecipe(Identifier recipeId) {
-        this(recipeId, null);
+        this(recipeId, null, false);
     }
 
     public MarrowCustomRecipe(Identifier recipeId, ShapedDisplay shapedDisplay) {
+        this(recipeId, shapedDisplay, false);
+    }
+
+    private MarrowCustomRecipe(Identifier recipeId, ShapedDisplay shapedDisplay, boolean disabled) {
         super();
         this.recipeId = recipeId;
         this.recipeHash = Xxh64.hash(recipeId.toString());
         this.shapedDisplay = shapedDisplay;
+        this.disabled = disabled;
     }
 
     /** Registers {@code marrow:custom_crafting} into {@link BuiltInRegistries#RECIPE_SERIALIZER} once before freeze. */
@@ -225,29 +502,44 @@ public final class MarrowCustomRecipe extends CustomRecipe {
         return recipeHash;
     }
 
-    /** Returns {@code true} when optional shaped recipe-book display metadata is present. */
+    /** Returns {@code true} when this recipe was skipped due to {@code require_non_empty_tags}. */
+    public boolean isDisabledByEmptyTag() {
+        if (disabled) {
+            return true;
+        }
+        if (shapedDisplay != null && shapedDisplay.requireNonEmptyTags()) {
+            for (Optional<Ingredient> opt : shapedDisplay.pattern().ingredients()) {
+                if (opt.isPresent() && opt.get().isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Returns {@code true} when active optional shaped recipe-book display metadata is present. */
     public boolean hasShapedDisplay() {
-        return shapedDisplay != null;
+        return shapedDisplay != null && !isDisabledByEmptyTag();
     }
 
     /** Returns the optional shaped display pattern width, or {@code 0} when absent. */
     public int displayWidth() {
-        return shapedDisplay != null ? shapedDisplay.pattern().width() : 0;
+        return hasShapedDisplay() ? shapedDisplay.pattern().width() : 0;
     }
 
     /** Returns the optional shaped display pattern height, or {@code 0} when absent. */
     public int displayHeight() {
-        return shapedDisplay != null ? shapedDisplay.pattern().height() : 0;
+        return hasShapedDisplay() ? shapedDisplay.pattern().height() : 0;
     }
 
     @Override
     public boolean isSpecial() {
-        return shapedDisplay == null;
+        return !hasShapedDisplay();
     }
 
     @Override
     public boolean showNotification() {
-        return shapedDisplay != null && shapedDisplay.showNotification();
+        return hasShapedDisplay() && shapedDisplay.showNotification();
     }
 
     @Override
@@ -262,7 +554,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public PlacementInfo placementInfo() {
-        if (shapedDisplay == null) {
+        if (!hasShapedDisplay()) {
             return PlacementInfo.NOT_PLACEABLE;
         }
         PlacementInfo pi = this.cachedPlacement;
@@ -275,14 +567,37 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public List<RecipeDisplay> display() {
-        if (shapedDisplay == null) {
+        if (!hasShapedDisplay()) {
             return List.of();
         }
         ShapedRecipePattern pat = shapedDisplay.pattern();
+        List<Optional<Ingredient>> ings = pat.ingredients();
+        List<List<ItemStackTemplate>> overrides = shapedDisplay.slotDisplays();
+        List<SlotDisplay> rendered;
+        if (overrides.isEmpty() || overrides.size() != ings.size()) {
+            rendered = ings.stream().map(Ingredient::optionalIngredientToDisplay).toList();
+        } else {
+            ArrayList<SlotDisplay> list = new ArrayList<>(ings.size());
+            for (int i = 0; i < ings.size(); i++) {
+                List<ItemStackTemplate> alts = overrides.get(i);
+                if (alts.isEmpty()) {
+                    list.add(Ingredient.optionalIngredientToDisplay(ings.get(i)));
+                } else if (alts.size() == 1) {
+                    list.add(new SlotDisplay.ItemStackSlotDisplay(alts.getFirst()));
+                } else {
+                    ArrayList<SlotDisplay> comp = new ArrayList<>(alts.size());
+                    for (ItemStackTemplate tpl : alts) {
+                        comp.add(new SlotDisplay.ItemStackSlotDisplay(tpl));
+                    }
+                    list.add(new SlotDisplay.Composite(List.copyOf(comp)));
+                }
+            }
+            rendered = List.copyOf(list);
+        }
         return List.of(new ShapedCraftingRecipeDisplay(
             pat.width(),
             pat.height(),
-            pat.ingredients().stream().map(Ingredient::optionalIngredientToDisplay).toList(),
+            rendered,
             new SlotDisplay.ItemStackSlotDisplay(shapedDisplay.result()),
             new SlotDisplay.ItemSlotDisplay(Items.CRAFTING_TABLE)
         ));
@@ -295,7 +610,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public boolean matches(CraftingInput input, Level level) {
-        if (level == null || level.isClientSide() || input == null || input.isEmpty()) {
+        if (level == null || level.isClientSide() || input == null || input.isEmpty() || isDisabledByEmptyTag()) {
             return false;
         }
         CachedEval ev = evaluate(input);
@@ -304,7 +619,7 @@ public final class MarrowCustomRecipe extends CustomRecipe {
 
     @Override
     public ItemStack assemble(CraftingInput input) {
-        if (input == null || input.isEmpty()) {
+        if (input == null || input.isEmpty() || isDisabledByEmptyTag()) {
             return ItemStack.EMPTY;
         }
         CachedEval ev = evaluate(input);

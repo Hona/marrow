@@ -204,6 +204,28 @@ public final class CreativeTabPages {
     }
 
     /**
+     * Rebuilds an already-open {@link CreativeModeInventoryScreen} in place on the current page
+     * so cached {@code ItemTabButton.icon} snapshots pick up dynamic {@link Mc264CreativeVariants}
+     * icon overrides (and reverts on clear) without switching tabs or pages.
+     */
+    static void rebuildForVariantChange(CreativeModeInventoryScreen screen) {
+        if (screen == null || rebuilding) {
+            return;
+        }
+        pageFlipPending = true;
+        selectFirstOnFlip = false;
+        deferSelectionToCaller = false;
+        rebuilding = true;
+        try {
+            screen.init(screen.width, screen.height);
+        } finally {
+            rebuilding = false;
+            pageFlipPending = false;
+            selectFirstOnFlip = false;
+        }
+    }
+
+    /**
      * {@code afterInvoke} hook on {@code selectTab} at the end of
      * {@code CreativeModeInventoryScreen.init()} (skipping the early return when the player lacks
      * infinite materials).

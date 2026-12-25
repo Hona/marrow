@@ -2484,7 +2484,7 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return -1;
         }
-        if (dedicatedServer && DebugScreenCodec.isDebugSyncOp(op)) {
+        if (dedicatedServer && (DebugScreenCodec.isDebugSyncOp(op) || ClientMediaCodec.isClientSyncOp(op))) {
             return -1;
         }
         if (op == DebugScreenCodec.SYNC_OP_CLIENT_OPTION_INT_SET) {
@@ -10144,6 +10144,9 @@ public final class HostCoreRuntime {
             if (shutdownDone) {
                 return HostQueryCodec.ERR_NOT_FOUND;
             }
+            if (op == HostQueryCodec.OP_COMPONENT_INTERN_BLOOD) {
+                return handleComponentInternBloodQuery(in, out);
+            }
             HostQueryCodec.Handler cur = this.hostQueryHandler;
             return cur != null ? cur.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
         });
@@ -10160,6 +10163,39 @@ public final class HostCoreRuntime {
         } catch (Throwable t) {
             diagRing.warn("HOST_QUERY_PUBLISH_FAIL", "Failed publishing host query stub: " + t);
         }
+    }
+
+    /**
+     * Synchronously imports a Blood-range {@code (meta_id, canonical_mcp1)} pair into
+     * {@link #componentBridge} so any {@code meta_id} returned by {@code WorldWrite.component_intern}
+     * is immediately visible to {@link ComponentInternBridge#lookupBytes(int)} on both server and
+     * render threads without waiting for {@code server_cmd} to drain.
+     */
+    public long handleComponentInternBloodQuery(byte[] in, byte[] out) {
+        if (out == null || out.length < 1) {
+            return HostQueryCodec.ERR_NOT_FOUND;
+        }
+        if (in == null || in.length <= 4) {
+            out[0] = 0;
+            return 1L;
+        }
+        int metaId = Xxh64.le32(in, 0);
+        int compLen = in.length - 4;
+        if (!ComponentInternBridge.isBloodMetaId(metaId)
+            || metaId == ComponentInternBridge.META_ID_INVALID
+            || compLen > ComponentInternBridge.MAX_PATCH_BYTES) {
+            out[0] = 0;
+            return 1L;
+        }
+        boolean inserted = componentBridge.insertWithId(metaId, in, 4, compLen);
+        if (!inserted) {
+            diagRing.warn(
+                "CMD_COMPONENT_INTERN_REJECTED",
+                "ComponentInternBridge rejected sync metaId=0x" + Integer.toHexString(metaId) + " len=" + compLen
+            );
+        }
+        out[0] = inserted ? (byte) 1 : (byte) 0;
+        return 1L;
     }
 
     private void clearHostQueryHandlerOnShutdown() {

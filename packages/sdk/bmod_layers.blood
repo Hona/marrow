@@ -4324,6 +4324,38 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let req: Vec<u8> = w.into_vec()
         bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_ITEM_EX, req.view_of())
     }
+    fn creative_tab_set_stacks(tab_hash: u64, icon_item_hash: u64, icon_meta_id: u32, flags: u32, stacks: [CreativeTabStack]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let n: u64 = stacks.len()
+        if !creative_tab_set_hdr_valid(tab_hash, icon_item_hash, icon_meta_id, flags, n) {
+            return false
+        }
+        let need: u64 = CREATIVE_TAB_SET_HDR_WIRE_BYTES + n * CREATIVE_TAB_STACK_WIRE_BYTES
+        if need <= 256u64 {
+            let req: [u8; 256] = [0u8; 256]
+            if !encode_creative_tab_set_req(mut req[0u64..need], tab_hash, icon_item_hash, icon_meta_id, flags, stacks) {
+                return false
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_CREATIVE_TAB_SET_STACKS, req[0u64..need])
+        }
+        let req: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if !encode_creative_tab_set_req(mut req.view_of_mut(), tab_hash, icon_item_hash, icon_meta_id, flags, stacks) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_CREATIVE_TAB_SET_STACKS, req.view_of())
+    }
+    fn play_client_sound_voice(sound_hash: u64, voice_id: u64, source: u8, volume: f32, pitch: f32, flags: u16, pos: Vec3d) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let req: [u8; 52] = [0u8; 52]
+        if !encode_ui_play_client_sound_voice_req(mut req, sound_hash, voice_id, source, volume, pitch, flags, pos) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_PLAY_CLIENT_SOUND_VOICE, req)
+    }
 }
 
 priv fn bmod_call_debug_blob(
@@ -10631,6 +10663,16 @@ pub layer BmodInputWriteLayer(ctx: VtableCallCtx): InputWrite needs { VtableInvo
         let req: [u8; 4] = [0u8; 4]
         wire.put_u32_le(mut req, 0u64, flags)
         bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE, req)
+    }
+    fn local_player_set_velocity(vx: f32, vy: f32, vz: f32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_INPUT_WRITE) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_local_player_vel_req(mut req, vx, vy, vz, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_INPUT_WRITE, OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY, req)
     }
 }
 
