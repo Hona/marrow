@@ -5582,6 +5582,14 @@ pub shareable service WorldWrite {
     /// Puts a live adult `Animal` into love mode (`player_id == 0` passes `null`; `ticks > 0` overrides
     /// `setInLoveTime`, max `72000`). Server-only.
     fn animal_set_in_love(entity: ai.EntityId, player_id: u32, ticks: i32) -> bool
+    /// Sets a live `AgeableMob`'s growing or breeding age in ticks (matching `EntityDetails.age`:
+    /// negative for babies, `0` for ready adults, positive for breeding cooldowns), updating the
+    /// synced baby flag and calling `ageBoundaryReached()` when crossing `0`. Clears active love
+    /// mode on an `Animal` when `age != 0`, and leaves `AGE_LOCKED` unchanged. Returns `false` if
+    /// the entity is null, unknown, dead, removed, not an `AgeableMob`, cannot be a baby when
+    /// `age < 0` (for example frogs, parrots, camel husks, and zombie nautiluses), or is called
+    /// off the server thread or from a client hook. Server-only.
+    fn entity_set_age(entity: ai.EntityId, age: i32) -> bool
     /// Reads a page of snapshotted targets during `.ExplosionDetonate` (`EXPLOSION_TARGET_BLOCKS = 0`:
     /// `i32[3]` 12 B each, max `4096`; `EXPLOSION_TARGET_ENTITIES = 1`: `u64` `EntityId` 8 B each, max `512`).
     /// Writes up to `min(out.len() / stride, 256)` entries starting at `start` and returns total count. Server-only.

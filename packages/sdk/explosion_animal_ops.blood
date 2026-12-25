@@ -7,6 +7,7 @@ namespace marrow
 //   - `WorldWrite.animal_set_in_love` (`OP_WW_ANIMAL_SET_IN_LOVE = 0x0892`)
 //   - `WorldWrite.explosion_targets` (`OP_WW_EXPLOSION_TARGETS = 0x0893`)
 //   - `WorldWrite.explosion_remove` (`OP_WW_EXPLOSION_REMOVE = 0x0894`)
+//   - `WorldWrite.entity_set_age` (`OP_WW_ENTITY_SET_AGE = 0x08A6`)
 
 /// `WorldWrite.explosion_targets` / `explosion_remove` kind: affected `BlockPos` (`i32[3]`, `12` B each).
 pub const EXPLOSION_TARGET_BLOCKS: u8 = 0u8
@@ -273,6 +274,71 @@ pub fn sim_animal_set_in_love_locked(mut ea: SimExplosionAnimalState, entity: ai
         i += 1u64
     }
     false
+}
+
+/// Locked `SimHost` implementation of `WorldWrite.entity_set_age`.
+/// Resolves `entity` via `sim_resolve_entity_locked`, rejects null, player, dead, unknown, and
+/// non-ageable entities, and updates `EntityDetails.age` and `ED_FLAG_BABY`, `ENTITY_FLAG_BABY`
+/// on any matching `SimState.entities` slot, and `ready` / `love_ticks` on any matching
+/// `SimAnimalBreedEntry`.
+pub fn sim_entity_set_age_locked(mut st: SimState, entity: ai.EntityId, age: i32) -> bool {
+    if ai.EntityId.is_null(entity) { return false }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) || sim_ei_is_player(st, resolved) || sim_ei_is_dead(st, resolved) {
+        return false
+    }
+    let has_details: bool = false
+    let details_ageable: bool = false
+    let cur_details: EntityDetails = entity_details_empty()
+    if st.ei.details.lookup(resolved.bits) is .Some(d0) {
+        has_details = true
+        cur_details = d0
+        details_ageable = (d0.flags & ED_FLAG_AGEABLE) != 0u32 && (d0.flags & ED_FLAG_IS_PLAYER) == 0u32
+    }
+    let animal_idx: Option<u64> = .None
+    let ai_i: u64 = 0u64
+    while ai_i < st.expl_animal.animals.len() {
+        if st.expl_animal.animals[ai_i].entity_bits == resolved.bits {
+            animal_idx = .Some(ai_i)
+            break
+        }
+        ai_i += 1u64
+    }
+    let world_idx: Option<u32> = ai.EntityWorld.index_of(st.entities, resolved)
+    let is_ageable: bool = if has_details {
+        details_ageable
+    } else if animal_idx is .Some(_) {
+        true
+    } else if world_idx is .Some(wi) {
+        (st.entities.flags[wi.to_u64()] & ENTITY_FLAG_AGEABLE) != 0u32
+    } else {
+        false
+    }
+    if !is_ageable { return false }
+    let baby: bool = age < 0i32
+    if has_details {
+        cur_details.age = age
+        cur_details.flags = if baby {
+            cur_details.flags | ED_FLAG_BABY
+        } else {
+            cur_details.flags & (~ED_FLAG_BABY)
+        }
+        st.ei.details.insert(resolved.bits, cur_details)
+    }
+    if world_idx is .Some(wi) {
+        let i: u64 = wi.to_u64()
+        let f: u32 = st.entities.flags[i]
+        st.entities.flags[i] = if baby { f | ENTITY_FLAG_BABY } else { f & (~ENTITY_FLAG_BABY) }
+    }
+    if animal_idx is .Some(i) {
+        if age == 0i32 {
+            st.expl_animal.animals[i].ready = true
+        } else {
+            st.expl_animal.animals[i].ready = false
+            st.expl_animal.animals[i].love_ticks = 0i32
+        }
+    }
+    true
 }
 
 /// Locked `SimExplosionAnimalState` implementation of `WorldWrite.explosion_targets`.

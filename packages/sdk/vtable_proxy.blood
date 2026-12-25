@@ -10410,6 +10410,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_animal_set_in_love_locked(mut st.expl_animal, resolved, ticks)
         })
     }
+    fn entity_set_age(entity: ai.EntityId, age: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_entity_set_age_locked(mut st, entity, age)
+        })
+    }
     fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
         if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }
         let stride: u64 = if kind == EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }
