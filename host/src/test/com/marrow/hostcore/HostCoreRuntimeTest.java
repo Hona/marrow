@@ -4924,9 +4924,9 @@ public final class HostCoreRuntimeTest {
                 }
                 System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
 
-                // marrow.log.level is host-only (no IGNORED_PROPERTY, not forwarded); typo warns once (no dup).
+                // marrow.log.level is forwarded normalized (no IGNORED_PROPERTY); typo warns once (no dup).
                 java.util.Properties props = new java.util.Properties();
-                props.setProperty("marrow.log.level", "warn");
+                props.setProperty("marrow.log.level", " WARN ");
                 props.setProperty("marrow.log.levle", "warn");
                 ByteArrayOutputStream pb = new ByteArrayOutputStream();
                 System.setErr(new java.io.PrintStream(pb, true, StandardCharsets.UTF_8));
@@ -4936,10 +4936,19 @@ public final class HostCoreRuntimeTest {
                     System.setErr(prevErr);
                 }
                 String pt = pb.toString(StandardCharsets.UTF_8);
-                check(!bSrv.configs.containsKey("log.level"), "i354: marrow.log.level not forwarded to backend");
+                checkEq("warn", bSrv.configs.get("log.level"), "i354: marrow.log.level forwarded normalized");
+                check(!bSrv.configs.containsKey("log.levle"), "i354: marrow.log.levle typo not forwarded");
                 check(!pt.contains("marrow.log.level"), "i354: marrow.log.level does not trigger IGNORED_PROPERTY");
                 checkEq(1, countOccurrences(pt, "IGNORED_PROPERTY"),
                     "i354: IGNORED_PROPERTY printed once without duplicate: " + pt);
+
+                // Invalid and other valid values normalize cleanly to info/error/off.
+                for (String[] pair : new String[][] { { "Error", "error" }, { "OFF", "off" }, { "bogus", "info" } }) {
+                    java.util.Properties np = new java.util.Properties();
+                    np.setProperty("marrow.log.level", pair[0]);
+                    rtSrv.forwardSystemProperties(np);
+                    checkEq(pair[1], bSrv.configs.get("log.level"), "i354: log.level normalized " + pair[0]);
+                }
 
                 // AGENT_PORT_FALLBACK keeps its single [Marrow] WARN: line with no [Marrow WARN] duplicate.
                 rtSrv.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
@@ -5046,6 +5055,269 @@ public final class HostCoreRuntimeTest {
                 "i354-warn: tracked code map bounded");
             ring.clear();
             checkEq(0, ring.trackedWarnEchoCodeCount(), "i354-warn: clear resets tracked code map");
+
+            // 5. init() forwards -Dmarrow.log.level before backend.init() (so on_init sees it),
+            //    and does not overwrite an explicit forwardSystemProperties(props) value.
+            System.setProperty(HostDiagRing.PROP_LOG_LEVEL, " WARN ");
+            MockBackend bInitLvl = new MockBackend();
+            final String[] seenAtInit = new String[1];
+            bInitLvl.onInit = () -> seenAtInit[0] = bInitLvl.configs.get("log.level");
+            HostCoreRuntime rtInitLvl = new HostCoreRuntime(
+                bInitLvl, dir.resolve("init-lvl"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rtInitLvl.init(0L), "i354-init-lvl: init succeeds");
+                checkEq("warn", seenAtInit[0], "i354-init-lvl: log.level forwarded before backend.init");
+                checkEq(0, countDiag(rtInitLvl.diagnostics(), "IGNORED_PROPERTY"),
+                    "i354-init-lvl: no IGNORED_PROPERTY");
+            } finally {
+                rtInitLvl.shutdown();
+            }
+            MockBackend bPreLvl = new MockBackend();
+            final String[] seenPreInit = new String[1];
+            bPreLvl.onInit = () -> seenPreInit[0] = bPreLvl.configs.get("log.level");
+            HostCoreRuntime rtPreLvl = new HostCoreRuntime(
+                bPreLvl, dir.resolve("pre-lvl"), HostAbi.MC_26_4_1, true, false, true);
+            try {
+                java.util.Properties preProps = new java.util.Properties();
+                preProps.setProperty("marrow.log.level", "error");
+                rtPreLvl.forwardSystemProperties(preProps);
+                check(rtPreLvl.init(0L), "i354-pre-lvl: init succeeds");
+                checkEq("error", seenPreInit[0], "i354-pre-lvl: explicit forwarded log.level preserved across init");
+            } finally {
+                rtPreLvl.shutdown();
+                System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+            }
+
+            // 6. HostDiagRing WARN rate limiter ignores hidden WARNs when log.level=error or off
+            //    (no tracked slot, no budget consumed, no suppressed summary on rollover).
+            for (String hiddenLvl : new String[] { "error", "off" }) {
+                final long[] hNow = new long[] { 2_000_000_000L };
+                HostDiagRing hRing = new HostDiagRing(64, 5_000L, () -> 1_000L, () -> hNow[0]);
+                ByteArrayOutputStream hb = new ByteArrayOutputStream();
+                System.setErr(new java.io.PrintStream(hb, true, StandardCharsets.UTF_8));
+                try {
+                    System.setProperty(HostDiagRing.PROP_LOG_LEVEL, hiddenLvl);
+                    for (int i = 0; i < 20; i++) {
+                        hRing.warn("HIDDEN_CODE", "h-" + i);
+                    }
+                    checkEq(0, hRing.trackedWarnEchoCodeCount(),
+                        "i354-hidden[" + hiddenLvl + "]: hidden WARNs not tracked");
+                    hNow[0] += HostDiagRing.WARN_ECHO_WINDOW_NS;
+                    System.setProperty(HostDiagRing.PROP_LOG_LEVEL, "warn");
+                    for (int i = 0; i < HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i++) {
+                        hRing.warn("HIDDEN_CODE", "vis-" + i);
+                    }
+                    // Also check an existing WarnEchoState is untouched by hidden WARNs.
+                    hRing.warn("ACTIVE_CODE", "first");
+                    System.setProperty(HostDiagRing.PROP_LOG_LEVEL, hiddenLvl);
+                    for (int i = 0; i < 20; i++) {
+                        hRing.warn("ACTIVE_CODE", "skip-" + i);
+                    }
+                    System.setProperty(HostDiagRing.PROP_LOG_LEVEL, "warn");
+                    for (int i = 1; i < HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i++) {
+                        hRing.warn("ACTIVE_CODE", "rest-" + i);
+                    }
+                    hNow[0] += HostDiagRing.WARN_ECHO_WINDOW_NS;
+                    hRing.warn("ACTIVE_CODE", "after");
+                } finally {
+                    System.setErr(prevErr);
+                    System.clearProperty(HostDiagRing.PROP_LOG_LEVEL);
+                }
+                String ht = hb.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                checkEq(0, countOccurrences(ht, "suppressed"),
+                    "i354-hidden[" + hiddenLvl + "]: zero suppressed summaries: " + ht);
+                checkEq(0, countOccurrences(ht, "h-"),
+                    "i354-hidden[" + hiddenLvl + "]: hidden WARNs not printed");
+                checkEq(0, countOccurrences(ht, "skip-"),
+                    "i354-hidden[" + hiddenLvl + "]: hidden active-code WARNs not printed");
+                for (int i = 0; i < HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i++) {
+                    checkEq(1, countOccurrences(ht, "[Marrow WARN] HIDDEN_CODE: vis-" + i + "\n"),
+                        "i354-hidden[" + hiddenLvl + "]: full budget vis-" + i);
+                }
+                for (int i = 1; i < HostDiagRing.WARN_ECHO_MAX_PER_WINDOW; i++) {
+                    checkEq(1, countOccurrences(ht, "[Marrow WARN] ACTIVE_CODE: rest-" + i + "\n"),
+                        "i354-hidden[" + hiddenLvl + "]: remaining budget rest-" + i);
+                }
+                checkEq(1, countOccurrences(ht, "[Marrow WARN] ACTIVE_CODE: after\n"),
+                    "i354-hidden[" + hiddenLvl + "]: post-rollover active-code WARN");
+            }
+
+            // 7. Pre-bootstrap buffering: dedicated server on_init MOD_LOG and host WARN wait for
+            //    Bootstrap.wrapStreams(), flush in FIFO order to wrapped streams, while host ERROR prints immediately.
+            {
+                ByteArrayOutputStream rawOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream rawErrB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapErrB = new ByteArrayOutputStream();
+                java.io.PrintStream rawOut = new java.io.PrintStream(rawOutB, true, StandardCharsets.UTF_8);
+                java.io.PrintStream rawErr = new java.io.PrintStream(rawErrB, true, StandardCharsets.UTF_8);
+                java.io.PrintStream wrapOut = new java.io.PrintStream(wrapOutB, true, StandardCharsets.UTF_8);
+                java.io.PrintStream wrapErr = new java.io.PrintStream(wrapErrB, true, StandardCharsets.UTF_8);
+                MockBackend bBoot = new MockBackend();
+                HostCoreRuntime rtBoot = new HostCoreRuntime(
+                    bBoot, dir.resolve("pre-boot"), HostAbi.MC_26_4_1, true, false, true);
+                bBoot.onInit = () -> {
+                    rtBoot.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.INFO, -1, "MOD_LOG", "logprobe\tLGP init info"));
+                    rtBoot.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.WARN, -1, "MOD_LOG", "logprobe\tLGP init warn"));
+                    rtBoot.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG", "logprobe\tLGP init error"));
+                };
+                System.setOut(rawOut);
+                System.setErr(rawErr);
+                try {
+                    rtBoot.beginPreBootstrapLogBuffering();
+                    rtBoot.beginPreBootstrapLogBuffering(); // idempotent
+                    check(rtBoot.ensureServerInitialized(), "i354-boot: ensureServerInitialized");
+                    rtBoot.diagnostics().warn("PRE_BOOT_WARN", "before wrap");
+                    rtBoot.diagnostics().error("PRE_BOOT_ERR", "immediate");
+
+                    checkEq("", rawOutB.toString(StandardCharsets.UTF_8),
+                        "i354-boot: raw stdout stays empty before wrapStreams");
+                    String rawErrText = rawErrB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq("[Marrow ERROR] PRE_BOOT_ERR: immediate\n", rawErrText,
+                        "i354-boot: only host ERROR hits raw stderr before wrapStreams");
+                    checkEq(4, rtBoot.diagnostics().bufferedPreBootstrapLogCount(),
+                        "i354-boot: 3 MOD_LOG + 1 host WARN buffered");
+
+                    // Simulate Bootstrap.wrapStreams() replacing stderr then stdout, then tail hook flushing.
+                    System.setErr(wrapErr);
+                    rtBoot.drainNativeDiag(); // only stderr replaced so far: must keep buffering
+                    checkEq(4, rtBoot.diagnostics().bufferedPreBootstrapLogCount(),
+                        "i354-boot: waits until both stdout and stderr are wrapped");
+                    System.setOut(wrapOut);
+                    rtBoot.flushPreBootstrapLogs();
+
+                    checkEq(0, rtBoot.diagnostics().bufferedPreBootstrapLogCount(),
+                        "i354-boot: buffer drained after flush");
+                    checkEq("[Marrow/logprobe INFO] LGP init info\n",
+                        wrapOutB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "i354-boot: on_init INFO flushed to wrapped stdout");
+                    checkEq(
+                        "[Marrow/logprobe WARN] LGP init warn\n"
+                            + "[Marrow/logprobe ERROR] LGP init error\n"
+                            + "[Marrow WARN] PRE_BOOT_WARN: before wrap\n",
+                        wrapErrB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "i354-boot: on_init WARN/ERROR and host WARN flushed FIFO to wrapped stderr");
+
+                    // Re-calling beginPreBootstrapLogBuffering() after flush is a no-op; new lines print directly.
+                    rtBoot.beginPreBootstrapLogBuffering();
+                    rtBoot.diagnostics().warn("POST_BOOT_WARN", "live");
+                    checkEq(0, rtBoot.diagnostics().bufferedPreBootstrapLogCount(),
+                        "i354-boot: post-flush begin is a no-op");
+                    check(wrapErrB.toString(StandardCharsets.UTF_8).contains("[Marrow WARN] POST_BOOT_WARN: live"),
+                        "i354-boot: post-flush WARN printed directly");
+                    checkEq("", rawOutB.toString(StandardCharsets.UTF_8),
+                        "i354-boot: raw stdout never received buffered INFO");
+                } finally {
+                    rtBoot.shutdown();
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                }
+            }
+
+            // 8. Stream-identity auto-flush fallback when both streams change without explicit hook call.
+            {
+                ByteArrayOutputStream rawOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream rawErrB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapErrB = new ByteArrayOutputStream();
+                MockBackend bAuto = new MockBackend();
+                HostCoreRuntime rtAuto = new HostCoreRuntime(
+                    bAuto, dir.resolve("auto-boot"), HostAbi.MC_26_4_1, true, false, true);
+                System.setOut(new java.io.PrintStream(rawOutB, true, StandardCharsets.UTF_8));
+                System.setErr(new java.io.PrintStream(rawErrB, true, StandardCharsets.UTF_8));
+                try {
+                    rtAuto.beginPreBootstrapLogBuffering();
+                    check(rtAuto.init(0L), "i354-auto: init");
+                    rtAuto.diagnostics().warn("AUTO_WARN", "first");
+                    System.setOut(new java.io.PrintStream(wrapOutB, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(wrapErrB, true, StandardCharsets.UTF_8));
+                    rtAuto.diagnostics().warn("AUTO_WARN", "second");
+                    checkEq(0, rtAuto.diagnostics().bufferedPreBootstrapLogCount(), "i354-auto: auto-flushed");
+                    checkEq(
+                        "[Marrow WARN] AUTO_WARN: first\n[Marrow WARN] AUTO_WARN: second\n",
+                        wrapErrB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "i354-auto: FIFO order preserved on auto-flush");
+                    checkEq("", rawErrB.toString(StandardCharsets.UTF_8), "i354-auto: raw stderr empty");
+                } finally {
+                    rtAuto.shutdown();
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                }
+            }
+
+            // 9. Early-shutdown flush: if wrapStreams() never runs, shutdown() flushes to raw streams.
+            {
+                ByteArrayOutputStream rawOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream rawErrB = new ByteArrayOutputStream();
+                MockBackend bEarly = new MockBackend();
+                HostCoreRuntime rtEarly = new HostCoreRuntime(
+                    bEarly, dir.resolve("early-shut"), HostAbi.MC_26_4_1, true, false, true);
+                bEarly.onInit = () -> rtEarly.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                    HostDiagRing.Severity.INFO, -1, "MOD_LOG", "crashmod\tstarting up"));
+                System.setOut(new java.io.PrintStream(rawOutB, true, StandardCharsets.UTF_8));
+                System.setErr(new java.io.PrintStream(rawErrB, true, StandardCharsets.UTF_8));
+                try {
+                    rtEarly.beginPreBootstrapLogBuffering();
+                    check(rtEarly.ensureServerInitialized(), "i354-early: init");
+                    rtEarly.diagnostics().warn("EARLY_WARN", "before crash");
+                    rtEarly.rings().diag.tryPush(HostCoreRuntime.encodeNativeDiagRecord(
+                        HostDiagRing.Severity.ERROR, -1, "MOD_LOG", "crashmod\taborting"));
+                    checkEq("", rawOutB.toString(StandardCharsets.UTF_8), "i354-early: buffered before shutdown");
+                    rtEarly.shutdown();
+                    checkEq(0, rtEarly.diagnostics().bufferedPreBootstrapLogCount(),
+                        "i354-early: buffer empty after shutdown");
+                    checkEq("[Marrow/crashmod INFO] starting up\n",
+                        rawOutB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "i354-early: INFO flushed to raw stdout on shutdown");
+                    checkEq(
+                        "[Marrow WARN] EARLY_WARN: before crash\n[Marrow/crashmod ERROR] aborting\n",
+                        rawErrB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n"),
+                        "i354-early: WARN and shutdown MOD_LOG flushed FIFO to raw stderr");
+                } finally {
+                    rtEarly.shutdown();
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                }
+            }
+
+            // 10. Pre-bootstrap buffer is bounded at MAX_PRE_BOOTSTRAP_LOG_LINES (256) with overflow notice.
+            for (int extra : new int[] { 1, 5 }) {
+                ByteArrayOutputStream rawOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream rawErrB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapOutB = new ByteArrayOutputStream();
+                ByteArrayOutputStream wrapErrB = new ByteArrayOutputStream();
+                HostDiagRing ovRing = new HostDiagRing(16, 0L);
+                System.setOut(new java.io.PrintStream(rawOutB, true, StandardCharsets.UTF_8));
+                System.setErr(new java.io.PrintStream(rawErrB, true, StandardCharsets.UTF_8));
+                try {
+                    ovRing.beginPreBootstrapLogBuffering();
+                    int total = HostDiagRing.MAX_PRE_BOOTSTRAP_LOG_LINES + extra;
+                    for (int i = 0; i < total; i++) {
+                        ovRing.emitLogLine(false, "[Marrow/m INFO] line-" + i);
+                    }
+                    checkEq(HostDiagRing.MAX_PRE_BOOTSTRAP_LOG_LINES, ovRing.bufferedPreBootstrapLogCount(),
+                        "i354-ov[" + extra + "]: capped at 256");
+                    checkEq("", rawOutB.toString(StandardCharsets.UTF_8),
+                        "i354-ov[" + extra + "]: nothing leaked to raw stdout");
+                    System.setOut(new java.io.PrintStream(wrapOutB, true, StandardCharsets.UTF_8));
+                    System.setErr(new java.io.PrintStream(wrapErrB, true, StandardCharsets.UTF_8));
+                    ovRing.flushPreBootstrapLogs();
+                    String wot = wrapOutB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    String wet = wrapErrB.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+                    checkEq(HostDiagRing.MAX_PRE_BOOTSTRAP_LOG_LINES, countOccurrences(wot, "[Marrow/m INFO] line-"),
+                        "i354-ov[" + extra + "]: all 256 kept lines flushed");
+                    String noun = extra == 1 ? "line" : "lines";
+                    checkEq("[Marrow WARN] PRE_BOOTSTRAP_LOG_OVERFLOW: (dropped " + extra
+                        + " pre-bootstrap log " + noun + ")\n", wet,
+                        "i354-ov[" + extra + "]: overflow summary emitted");
+                } finally {
+                    System.setOut(prevOut);
+                    System.setErr(prevErr);
+                }
+            }
 
             checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
         } finally {

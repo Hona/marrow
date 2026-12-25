@@ -3,6 +3,7 @@ package com.marrow.hostcore;
 import java.io.PrintStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -43,6 +44,8 @@ public final class HostDiagRing {
     static final long WARN_ECHO_WINDOW_NS = TimeUnit.SECONDS.toNanos(10L);
     /** Maximum distinct diagnostic codes tracked in the warning echo rate-limit map. */
     static final int MAX_WARN_ECHO_CODES = 512;
+    /** Maximum {@code MOD_LOG} and echoed {@link Severity#WARN} lines buffered before {@code Bootstrap.wrapStreams()}. */
+    static final int MAX_PRE_BOOTSTRAP_LOG_LINES = 256;
 
     private static final int MAX_MESSAGE_CHARS = 4096;
     private static final int MAX_ECHO_CODE_CHARS = 128;
@@ -210,6 +213,8 @@ public final class HostDiagRing {
         long suppressed;
     }
 
+    private record BufferedLogLine(boolean toStderr, String line) {}
+
     private final Slot[] slots;
     private final long dedupeWindowNs;
     private final LongSupplier wallClockMs;
@@ -217,6 +222,13 @@ public final class HostDiagRing {
     private final LinkedHashMap<DedupeKey, DedupeState> dedupe;
     private final LinkedHashMap<String, WarnEchoState> warnEchoStates;
     private final Set<String> echoedErrorCodes = new HashSet<String>();
+    private final Object logBufferLock = new Object();
+    private volatile boolean deferLogsUntilStreamsWrapped;
+    private volatile boolean preBootstrapFlushed;
+    private PrintStream preWrapOut;
+    private PrintStream preWrapErr;
+    private ArrayDeque<BufferedLogLine> preBootstrapLogs;
+    private long preBootstrapDropped;
     private int head;
     private int count;
     private long lastSeq;
@@ -446,18 +458,170 @@ public final class HostDiagRing {
                     + ": " + sanitizeLogLine(safeMsg, MAX_MESSAGE_CHARS, ""));
             }
         } else if (echoWarn) {
-            PrintStream err = System.err;
-            if (err != null) {
-                if (echoWarnSuppressed > 0L) {
-                    String noun = echoWarnSuppressed == 1L ? " warning" : " warnings";
-                    err.println("[Marrow WARN] " + warnCodeKey
-                        + ": (suppressed " + echoWarnSuppressed + noun + " in the last 10s)");
-                }
-                err.println("[Marrow WARN] " + warnCodeKey
-                    + ": " + sanitizeLogLine(safeMsg, MAX_ECHO_WARN_CHARS, ""));
+            if (echoWarnSuppressed > 0L) {
+                String noun = echoWarnSuppressed == 1L ? " warning" : " warnings";
+                emitLogLine(true, "[Marrow WARN] " + warnCodeKey
+                    + ": (suppressed " + echoWarnSuppressed + noun + " in the last 10s)");
             }
+            emitLogLine(true, "[Marrow WARN] " + warnCodeKey
+                + ": " + sanitizeLogLine(safeMsg, MAX_ECHO_WARN_CHARS, ""));
         }
         return inserted;
+    }
+
+    /**
+     * Buffers {@code MOD_LOG} and echoed {@link Severity#WARN} lines in a bounded FIFO queue
+     * ({@value #MAX_PRE_BOOTSTRAP_LOG_LINES} lines) until Minecraft replaces {@code System.out}
+     * and {@code System.err} in {@code Bootstrap.wrapStreams()}, or until
+     * {@link #flushPreBootstrapLogs()} is called (including on shutdown).
+     *
+     * <p>Idempotent; a no-op once {@link #flushPreBootstrapLogs()} has already completed.
+     */
+    public void beginPreBootstrapLogBuffering() {
+        synchronized (logBufferLock) {
+            if (deferLogsUntilStreamsWrapped || preBootstrapFlushed) {
+                return;
+            }
+            preWrapOut = System.out;
+            preWrapErr = System.err;
+            if (preBootstrapLogs == null) {
+                preBootstrapLogs = new ArrayDeque<BufferedLogLine>();
+            }
+            deferLogsUntilStreamsWrapped = true;
+        }
+    }
+
+    /**
+     * Flushes any buffered pre-bootstrap log lines in FIFO order to the current
+     * {@code System.out}/{@code System.err} and disables further buffering.
+     */
+    public void flushPreBootstrapLogs() {
+        if (preBootstrapFlushed && !deferLogsUntilStreamsWrapped) {
+            return;
+        }
+        List<BufferedLogLine> toFlush;
+        long dropped;
+        synchronized (logBufferLock) {
+            preBootstrapFlushed = true;
+            if (!deferLogsUntilStreamsWrapped) {
+                return;
+            }
+            toFlush = takeBufferedLogsLocked();
+            dropped = preBootstrapDropped;
+            preBootstrapDropped = 0L;
+            deferLogsUntilStreamsWrapped = false;
+            preWrapOut = null;
+            preWrapErr = null;
+        }
+        writeBufferedLogs(toFlush, dropped);
+    }
+
+    /**
+     * Flushes buffered pre-bootstrap log lines if both {@code System.out} and {@code System.err}
+     * have been replaced since {@link #beginPreBootstrapLogBuffering()} was called.
+     */
+    void flushPreBootstrapLogsIfStreamsWrapped() {
+        if (!deferLogsUntilStreamsWrapped) {
+            return;
+        }
+        List<BufferedLogLine> toFlush;
+        long dropped;
+        synchronized (logBufferLock) {
+            if (!deferLogsUntilStreamsWrapped || !streamsReplacedLocked()) {
+                return;
+            }
+            preBootstrapFlushed = true;
+            toFlush = takeBufferedLogsLocked();
+            dropped = preBootstrapDropped;
+            preBootstrapDropped = 0L;
+            deferLogsUntilStreamsWrapped = false;
+            preWrapOut = null;
+            preWrapErr = null;
+        }
+        writeBufferedLogs(toFlush, dropped);
+    }
+
+    /**
+     * Writes one already-sanitized log line to {@code System.out} or {@code System.err}, or
+     * appends it to the bounded pre-bootstrap buffer while awaiting {@code Bootstrap.wrapStreams()}.
+     */
+    void emitLogLine(boolean toStderr, String line) {
+        if (deferLogsUntilStreamsWrapped) {
+            List<BufferedLogLine> toFlush = null;
+            long dropped = 0L;
+            boolean buffered = false;
+            synchronized (logBufferLock) {
+                if (deferLogsUntilStreamsWrapped) {
+                    if (streamsReplacedLocked()) {
+                        preBootstrapFlushed = true;
+                        toFlush = takeBufferedLogsLocked();
+                        dropped = preBootstrapDropped;
+                        preBootstrapDropped = 0L;
+                        deferLogsUntilStreamsWrapped = false;
+                        preWrapOut = null;
+                        preWrapErr = null;
+                    } else {
+                        if (preBootstrapLogs.size() < MAX_PRE_BOOTSTRAP_LOG_LINES) {
+                            preBootstrapLogs.addLast(new BufferedLogLine(toStderr, line));
+                        } else {
+                            preBootstrapDropped++;
+                        }
+                        buffered = true;
+                    }
+                }
+            }
+            if (buffered) {
+                return;
+            }
+            if (toFlush != null) {
+                writeBufferedLogs(toFlush, dropped);
+            }
+        }
+        printLogLine(toStderr, line);
+    }
+
+    /** Returns the number of lines currently queued in the pre-bootstrap log buffer. */
+    int bufferedPreBootstrapLogCount() {
+        synchronized (logBufferLock) {
+            return preBootstrapLogs == null ? 0 : preBootstrapLogs.size();
+        }
+    }
+
+    private boolean streamsReplacedLocked() {
+        PrintStream out = System.out;
+        PrintStream err = System.err;
+        return out != null && err != null && out != preWrapOut && err != preWrapErr;
+    }
+
+    private List<BufferedLogLine> takeBufferedLogsLocked() {
+        if (preBootstrapLogs == null || preBootstrapLogs.isEmpty()) {
+            preBootstrapLogs = null;
+            return Collections.emptyList();
+        }
+        List<BufferedLogLine> out = new ArrayList<BufferedLogLine>(preBootstrapLogs);
+        preBootstrapLogs = null;
+        return out;
+    }
+
+    private static void writeBufferedLogs(List<BufferedLogLine> lines, long dropped) {
+        if (lines != null) {
+            for (int i = 0; i < lines.size(); i++) {
+                BufferedLogLine entry = lines.get(i);
+                printLogLine(entry.toStderr(), entry.line());
+            }
+        }
+        if (dropped > 0L) {
+            String noun = dropped == 1L ? " line" : " lines";
+            printLogLine(true, "[Marrow WARN] PRE_BOOTSTRAP_LOG_OVERFLOW: (dropped "
+                + dropped + " pre-bootstrap log" + noun + ")");
+        }
+    }
+
+    private static void printLogLine(boolean toStderr, String line) {
+        PrintStream target = toStderr ? System.err : System.out;
+        if (target != null) {
+            target.println(line);
+        }
     }
 
     /** Returns the number of warning codes currently tracked by the per-code echo limiter. */
@@ -673,6 +837,16 @@ public final class HostDiagRing {
             case "error" -> Severity.ERROR.level();
             case "off" -> LOG_LEVEL_OFF;
             default -> Severity.INFO.level();
+        };
+    }
+
+    /** Returns the canonical lowercase {@value #PROP_LOG_LEVEL} token ({@code info|warn|error|off}). */
+    static String canonicalLogLevelName(String raw) {
+        return switch (parseLogLevel(raw)) {
+            case 1 -> "warn";
+            case 2 -> "error";
+            case LOG_LEVEL_OFF -> "off";
+            default -> "info";
         };
     }
 

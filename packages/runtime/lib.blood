@@ -1518,6 +1518,42 @@ priv fn rt_recompute_mod_log_has_suppressed(mut core: RuntimeCore) {
     core.mod_log_has_suppressed = any
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_eq_ascii_lower(s: str, lower: str) -> bool {
+    let sb: [u8] = s
+    let lb: [u8] = lower
+    if sb.len() != lb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if rt_ascii_lower_byte(sb[i]) != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_parse_mod_log_level(raw: str) -> u8 {
+    let t: str = raw.trim()
+    if rt_eq_ascii_lower(t, "warn") {
+        DIAG_SEV_WARN
+    } else if rt_eq_ascii_lower(t, "error") {
+        DIAG_SEV_ERROR
+    } else if rt_eq_ascii_lower(t, "off") {
+        MOD_LOG_LEVEL_OFF
+    } else {
+        DIAG_SEV_INFO
+    }
+}
+
 priv fn rt_reset_mod_log_rates(mut core: RuntimeCore) {
     core.mod_log_rates.clear()
     core.mod_log_has_suppressed = false
@@ -1580,8 +1616,13 @@ priv fn rt_flush_expired_mod_log_summaries_at(
         if sup > 0u64 {
             let ws: u64 = core.mod_log_rates[i].window_start_ns
             if now_ns >= ws && now_ns - ws >= MOD_LOG_RATE_WINDOW_NS {
-                let cid: str = core.mod_log_rates[i].mod_id.clone()
-                if rt_push_mod_log_suppressed_summary(diag_addr, cid, sup) {
+                let cleared: bool = if core.mod_log_min_level > DIAG_SEV_WARN {
+                    true
+                } else {
+                    let cid: str = core.mod_log_rates[i].mod_id.clone()
+                    rt_push_mod_log_suppressed_summary(diag_addr, cid, sup)
+                }
+                if cleared {
                     core.mod_log_rates[i].suppressed = 0u64
                     core.mod_log_rates[i].sent = 0u32
                     core.mod_log_rates[i].window_start_ns = now_ns
@@ -1650,7 +1691,7 @@ priv fn rt_forward_mod_log_at(
     msg: str,
     now_ns: u64,
 ) needs { sys.SysC } {
-    if diag_addr == 0u64 || level > DIAG_SEV_ERROR {
+    if diag_addr == 0u64 || level > DIAG_SEV_ERROR || level < core.mod_log_min_level {
         return
     }
     let clean_msg: str = rt_sanitize_bs_zip_line(msg, MOD_LOG_MAX_MSG_BYTES)
@@ -1665,9 +1706,13 @@ priv fn rt_forward_mod_log_at(
     if sent == 0u32 && sup == 0u64 {
         core.mod_log_rates[idx].window_start_ns = now_ns
     } else if now_ns >= ws && now_ns - ws >= MOD_LOG_RATE_WINDOW_NS {
-        if sup > 0u64 && rt_push_mod_log_suppressed_summary(diag_addr, clean_id, sup) {
-            core.mod_log_rates[idx].suppressed = 0u64
-            rt_recompute_mod_log_has_suppressed(mut core)
+        if sup > 0u64 {
+            let cleared: bool = core.mod_log_min_level > DIAG_SEV_WARN
+                || rt_push_mod_log_suppressed_summary(diag_addr, clean_id, sup)
+            if cleared {
+                core.mod_log_rates[idx].suppressed = 0u64
+                rt_recompute_mod_log_has_suppressed(mut core)
+            }
         }
         core.mod_log_rates[idx].window_start_ns = now_ns
         core.mod_log_rates[idx].sent = 0u32
@@ -1698,7 +1743,11 @@ priv fn flush_pending_logs_vec_at(
     while li < logs.len() {
         let mid: str = attribute_pending_log_mod_id(core, logs[li].mod_id, logs[li].msg)
         agent.record_log(mut core.agent, logs[li].level, mid.clone(), logs[li].msg.clone(), "")
-        if diag_addr != 0u64 && !logs[li].diag_emitted && logs[li].level <= DIAG_SEV_ERROR {
+        if diag_addr != 0u64
+            && !logs[li].diag_emitted
+            && logs[li].level <= DIAG_SEV_ERROR
+            && logs[li].level >= core.mod_log_min_level
+        {
             rt_forward_mod_log_at(mut core, diag_addr, logs[li].level, mid, logs[li].msg, now_ns)
         }
         li += 1u64
@@ -5876,6 +5925,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_CLIENT_STATE_JSON
         || key == CFG_AGENT_SERVER_STATE_JSON
         || key == CFG_AGENT_HOST_SYNTH_INPUT
+        || key == CFG_LOG_LEVEL
         || key == CFG_BLOODSTREAM_GPU_STATS
         || key == CFG_BLOODSTREAM_LOOKS_LIST
         || key == CFG_BLOODSTREAM_ZIPS_LIST
@@ -9017,6 +9067,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].diag_ring_addr = 0u64
     wire.put_u64_le(mut core_sl59[0u64].frame.bytes, wire.HF_DIAG_RING_ADDR, 0u64)
     rt_reset_mod_log_rates(mut core_sl59[0u64])
+    core_sl59[0u64].mod_log_min_level = DIAG_SEV_INFO
     core_sl59[0u64].local_player_entity_id = 0u64
     core_sl59[0u64].inv = RtInvState.new()
     core_sl59[0u64].pending_server_events.clear()
@@ -11524,6 +11575,9 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.agent.host_synth_input = enabled
+        return 0i32
+    } else if key == CFG_LOG_LEVEL {
+        core.mod_log_min_level = rt_parse_mod_log_level(val)
         return 0i32
     } else if key == "agent.world_probe_json" {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }

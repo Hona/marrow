@@ -1291,6 +1291,9 @@ public final class HostCoreAgent {
             boolean server = boolOption("marrow.server", parsedArgs, "server");
 
             HostCoreRuntime runtime = new HostCoreRuntime(backend, gameDir, mcVersion, headless, agent, server);
+            if (mcVersion == HostAbi.MC_26_4_1) {
+                runtime.beginPreBootstrapLogBuffering();
+            }
             boolean installed = false;
             ClassFileTransformer registeredAdapterTx = null;
             CoreClassTransformer registeredCoreTx = null;

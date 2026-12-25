@@ -13968,3 +13968,188 @@ test "issue 354: MOD_LOG per-mod rate limit, suppressed summary, headroom guard,
         }
     }
 }
+
+test "issue 354: log.level filters MOD_LOG before rate limit and keeps agent logs complete" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        {
+            // 1. Parser matches HostDiagRing.parseLogLevel (trimmed, ASCII case-insensitive, default info).
+            assert rt_parse_mod_log_level("") == DIAG_SEV_INFO
+            assert rt_parse_mod_log_level("info") == DIAG_SEV_INFO
+            assert rt_parse_mod_log_level("INFO") == DIAG_SEV_INFO
+            assert rt_parse_mod_log_level(" WARN ") == DIAG_SEV_WARN
+            assert rt_parse_mod_log_level("Error") == DIAG_SEV_ERROR
+            assert rt_parse_mod_log_level("OFF") == MOD_LOG_LEVEL_OFF
+            assert rt_parse_mod_log_level("bogus") == DIAG_SEV_INFO
+            assert !rt_cfg_would_change(CFG_LOG_LEVEL, "warn")
+
+            let dg: u64 = test_glue_alloc_dual_ring(16384u64)
+            defer RtC.mrt_free(dg)
+            let t0: u64 = 10_000_000_000u64
+            let empty: Vec<PendingLog> = Vec.new<PendingLog>()
+
+            // 2. log.level=warn: 500 .Info + 5 .Warn from the same mod emits all 5 .Warn,
+            //    0 .Info, 0 suppressed summaries, and records all 505 lines in agent.logs (GET /logs).
+            let wcore: RuntimeCore = RuntimeCore.new()
+            assert apply_config_inner(mut wcore, 0u64, CFG_LOG_LEVEL.clone(), " WARN ") == 0i32
+            assert wcore.mod_log_min_level == DIAG_SEV_WARN
+            let wburst: Vec<PendingLog> = Vec.new<PendingLog>()
+            let wi: u32 = 0u32
+            while wi < 500u32 {
+                wburst.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "noisy", msg: "i${wi}", diag_emitted: false })
+                wi += 1u32
+            }
+            let wj: u32 = 0u32
+            while wj < 5u32 {
+                wburst.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "noisy", msg: "w${wj}", diag_emitted: false })
+                wj += 1u32
+            }
+            flush_pending_logs_vec_at(mut wcore, wburst, dg, t0)
+            let warn_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, code, msg)) {
+                assert code == DIAG_MOD_LOG
+                assert sev == DIAG_SEV_WARN
+                assert msg == "noisy\tw${warn_seen}"
+                warn_seen += 1u32
+            }
+            assert warn_seen == 5u32
+            assert !wcore.mod_log_has_suppressed
+            assert wcore.mod_log_rates.len() == 1u64
+            assert wcore.mod_log_rates[0u64].sent == 5u32
+            assert wcore.mod_log_rates[0u64].suppressed == 0u64
+            // Rollover emits no suppressed summary.
+            flush_pending_logs_vec_at(mut wcore, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS)
+            assert test_pop_diag_record_large(dg) is .None
+            assert !wcore.mod_log_has_suppressed
+            // Agent log ring (backing GET /logs) still recorded all 500 .Info and 5 .Warn lines.
+            assert wcore.agent.logs.len() == 505u64
+            let ag_info: u32 = 0u32
+            let ag_warn: u32 = 0u32
+            for entry in wcore.agent.logs {
+                if entry.level == DIAG_SEV_INFO { ag_info += 1u32 }
+                if entry.level == DIAG_SEV_WARN { ag_warn += 1u32 }
+            }
+            assert ag_info == 500u32 && ag_warn == 5u32
+
+            // 500 .Info lines over 5 seconds from an info-only mod emit 0 records, 0 summaries,
+            // and never allocate a rate-limit slot.
+            let sec: u64 = 0u64
+            while sec < 5u64 {
+                let ib: Vec<PendingLog> = Vec.new<PendingLog>()
+                let k: u32 = 0u32
+                while k < 100u32 {
+                    ib.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "infoonly", msg: "s${sec}_${k}", diag_emitted: false })
+                    k += 1u32
+                }
+                flush_pending_logs_vec_at(mut wcore, ib, dg, t0 + (sec + 2u64) * MOD_LOG_RATE_WINDOW_NS)
+                assert test_pop_diag_record_large(dg) is .None
+                sec += 1u64
+            }
+            flush_pending_logs_vec_at(mut wcore, empty, dg, t0 + 8u64 * MOD_LOG_RATE_WINDOW_NS)
+            assert test_pop_diag_record_large(dg) is .None
+            assert !wcore.mod_log_has_suppressed
+            assert wcore.mod_log_rates.len() == 1u64
+
+            // 3. log.level=error: hidden .Info and .Warn never starve .Error or emit summaries.
+            let ecore: RuntimeCore = RuntimeCore.new()
+            assert apply_config_inner(mut ecore, 0u64, CFG_LOG_LEVEL.clone(), "error") == 0i32
+            let eburst: Vec<PendingLog> = Vec.new<PendingLog>()
+            let ei: u32 = 0u32
+            while ei < 50u32 {
+                eburst.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "errmod", msg: "i${ei}", diag_emitted: false })
+                eburst.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "errmod", msg: "w${ei}", diag_emitted: false })
+                ei += 1u32
+            }
+            let ej: u32 = 0u32
+            while ej < 4u32 {
+                eburst.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "errmod", msg: "e${ej}", diag_emitted: false })
+                ej += 1u32
+            }
+            flush_pending_logs_vec_at(mut ecore, eburst, dg, t0)
+            let err_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, code, msg)) {
+                assert code == DIAG_MOD_LOG && sev == DIAG_SEV_ERROR
+                assert msg == "errmod\te${err_seen}"
+                err_seen += 1u32
+            }
+            assert err_seen == 4u32
+            assert !ecore.mod_log_has_suppressed
+            assert ecore.agent.logs.len() == 104u64
+            flush_pending_logs_vec_at(mut ecore, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS)
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 25 .Error lines at log.level=error still cap at 20, and rollover clears suppressed
+            // without pushing a filtered DIAG_SEV_WARN summary into HF_DIAG_RING_ADDR.
+            let espam: Vec<PendingLog> = Vec.new<PendingLog>()
+            let es: u32 = 0u32
+            while es < 25u32 {
+                espam.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "errspam", msg: "x${es}", diag_emitted: false })
+                es += 1u32
+            }
+            let te: u64 = t0 + 2u64 * MOD_LOG_RATE_WINDOW_NS
+            flush_pending_logs_vec_at(mut ecore, espam, dg, te)
+            let espam_seen: u32 = 0u32
+            while test_pop_diag_record_large(dg) is .Some((sev, _, _, _)) {
+                assert sev == DIAG_SEV_ERROR
+                espam_seen += 1u32
+            }
+            assert espam_seen == MOD_LOG_MAX_PER_WINDOW
+            assert ecore.mod_log_has_suppressed
+            flush_pending_logs_vec_at(mut ecore, empty, dg, te + MOD_LOG_RATE_WINDOW_NS)
+            assert test_pop_diag_record_large(dg) is .None
+            assert !ecore.mod_log_has_suppressed
+
+            // 4. log.level=off: emits 0 records and 0 summaries while keeping all agent.logs entries.
+            let ocore: RuntimeCore = RuntimeCore.new()
+            assert apply_config_inner(mut ocore, 0u64, CFG_LOG_LEVEL.clone(), "off") == 0i32
+            let oburst: Vec<PendingLog> = Vec.new<PendingLog>()
+            let oi: u32 = 0u32
+            while oi < 30u32 {
+                oburst.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "offmod", msg: "i${oi}", diag_emitted: false })
+                oburst.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "offmod", msg: "w${oi}", diag_emitted: false })
+                oburst.push(PendingLog { level: DIAG_SEV_ERROR, mod_id: "offmod", msg: "e${oi}", diag_emitted: false })
+                oi += 1u32
+            }
+            flush_pending_logs_vec_at(mut ocore, oburst, dg, t0)
+            assert test_pop_diag_record_large(dg) is .None
+            assert ocore.mod_log_rates.len() == 0u64
+            assert !ocore.mod_log_has_suppressed
+            assert ocore.agent.logs.len() == 90u64
+            flush_pending_logs_vec_at(mut ocore, empty, dg, t0 + MOD_LOG_RATE_WINDOW_NS)
+            assert test_pop_diag_record_large(dg) is .None
+
+            // 5. Pre-init rt_set_config("log.level", ...) survives rt_init (for on_init),
+            //    and rt_shutdown resets mod_log_min_level back to DIAG_SEV_INFO.
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            rt_shutdown()
+            assert test_set_cfg(0u64, "log.level", "warn") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].mod_log_min_level == DIAG_SEV_WARN
+            let init_logs: Vec<PendingLog> = Vec.new<PendingLog>()
+            let ii: u32 = 0u32
+            while ii < 25u32 {
+                init_logs.push(PendingLog { level: DIAG_SEV_INFO, mod_id: "bootmod", msg: "i${ii}", diag_emitted: false })
+                ii += 1u32
+            }
+            init_logs.push(PendingLog { level: DIAG_SEV_WARN, mod_id: "bootmod", msg: "ready", diag_emitted: false })
+            flush_pending_logs_vec_at(mut c_sl[0u64], init_logs, dg, t0)
+            let .Some((bs, _, bc, bm)) = test_pop_diag_record_large(dg) else { assert false; return }
+            assert bs == DIAG_SEV_WARN && bc == DIAG_MOD_LOG && bm == "bootmod\tready"
+            assert test_pop_diag_record_large(dg) is .None
+            assert !c_sl[0u64].mod_log_has_suppressed
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+
+            rt_shutdown()
+            let c_bx2: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl2: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx2)
+            assert c_sl2[0u64].mod_log_min_level == DIAG_SEV_INFO
+            rt_box_put<RuntimeCore>(ch, move c_bx2)
+            assert wire.ABI_SCHEMA_HASH == 0x5127_BA9F_851A_3F1Eu64
+        }
+    }
+}
