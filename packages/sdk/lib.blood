@@ -793,6 +793,44 @@ pub fn player_add_impulse(player_id: u32, ix: f32, iy: f32, iz: f32) -> bool nee
     WorldWrite.player_set_move(player_id, MOVE_ADD_IMPULSE, 0.0f32, 0.0f32, 0.0f32, ix, iy, iz)
 }
 
+// Generation tag used by the live host (`Mc264Adapter.liveEntityId`) when packing a 32-bit
+// Minecraft entity ID into `ai.EntityId`.
+priv const LIVE_ENTITY_GEN: u32 = 1u32
+
+/// Converts a non-zero player network ID (from `WorldRead.player_list` or `EventContext.player_id`)
+/// into its `ai.EntityId` for `WorldRead.entity_get`, `entity_uuid`, `entity_custom_name`,
+/// `entity_item`, and `entity_item_details`.
+///
+/// Matches the live host layout (`(1 << 32) | player_id`, generation `1`). Returns `ai.ENTITY_NULL`
+/// when `player_id == LOCAL_PLAYER_ID` (`0`), because `0` is the local-player sentinel rather than
+/// a concrete network entity ID.
+@budget(max_heap_allocs: 0)
+pub fn player_entity(player_id: u32) -> ai.EntityId {
+    if player_id == LOCAL_PLAYER_ID {
+        return ai.ENTITY_NULL
+    }
+    ai.EntityId.from_parts(player_id, LIVE_ENTITY_GEN)
+}
+
+/// Extracts the non-zero 32-bit player network ID from a live `ai.EntityId` produced by
+/// `player_entity` or the live host (generation `1`, non-zero low 32 bits).
+///
+/// Returns `.None` for `ai.ENTITY_NULL`, any handle whose generation is not `1` (such as transient
+/// `WorldWrite.spawn_entity` handles or `SimHost` backing slot handles), and any handle whose low
+/// 32 bits are `0` (`LOCAL_PLAYER_ID`). This only unpacks the ID layout; it does not check whether
+/// the entity is currently an online player rather than a mob or item.
+@budget(max_heap_allocs: 0)
+pub fn entity_player_id(id: ai.EntityId) -> Option<u32> {
+    if ai.EntityId.gen(id) != LIVE_ENTITY_GEN {
+        return .None
+    }
+    let pid: u32 = ai.EntityId.index(id)
+    if pid == LOCAL_PLAYER_ID {
+        return .None
+    }
+    .Some(pid)
+}
+
 /// Returns the feet-center position of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.
 pub fn entity_pos(entity: ai.EntityId) -> Option<Vec3d> needs { WorldRead } {
     let .Some(e) = WorldRead.entity_get(entity) else { return .None }

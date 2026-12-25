@@ -1,0 +1,150 @@
+namespace marrow
+
+// Tests for `player_entity`, `entity_player_id`, and `SimHost` parity (#451).
+
+@budget(max_heap_allocs: 0)
+priv fn pe451_round_trip_zero_alloc() -> bool {
+    let ids: [u32; 6] = [1u32, 7u32, 42u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xFFFF_FFFFu32]
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let pid: u32 = ids[i]
+        let eid: ai.EntityId = player_entity(pid)
+        let want_bits: u64 = (1u64 << 32u64) | pid.to_u64()
+        if eid.bits != want_bits {
+            return false
+        }
+        if ai.EntityId.gen(eid) != 1u32 || ai.EntityId.index(eid) != pid {
+            return false
+        }
+        if entity_player_id(eid) != .Some(pid) {
+            return false
+        }
+        i += 1u64
+    }
+    player_entity(LOCAL_PLAYER_ID) == ai.ENTITY_NULL
+        && entity_player_id(ai.ENTITY_NULL) is .None
+        && entity_player_id(ai.EntityId { bits: 7u64 }) is .None
+        && entity_player_id(ai.EntityId.from_parts(0u32, 1u32)) is .None
+        && entity_player_id(ai.EntityId.from_parts(7u32, 2u32)) is .None
+        && entity_player_id(ai.EntityId.from_parts(7u32, 0x8000_0000u32)) is .None
+        && entity_player_id(ai.EntityId.from_parts(7u32, 0xFFFF_FFFFu32)) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pe451_sim_lookup_zero_alloc(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    pid: u32,
+    mut name_buf: [u8],
+) -> bool {
+    let eid: ai.EntityId = player_entity(pid)
+    provide { SimHost(s) } {
+        let .Some(info) = WorldRead.entity_get(eid) else { return false }
+        let u: Option<(u64, u64)> = WorldRead.entity_uuid(eid)
+        let n: i64 = WorldRead.entity_custom_name(eid, mut name_buf)
+        let item: StackHandle = WorldRead.entity_item(eid, ENTITY_HAND_MAIN)
+        let det: Option<ItemDetails> = WorldRead.entity_item_details(eid, ENTITY_HAND_MAIN)
+        let slot: u32 = WorldRead.player_selected_slot(eid.bits)
+        info.flags == ENTITY_FLAG_SNEAKING
+            && u == .Some((0xAAu64, 0xBBu64))
+            && n == 4i64
+            && stack_is(item, "minecraft:goat_horn")
+            && det.is_some()
+            && slot == 3u32
+    }
+}
+
+test "issue_451_player_entity_and_entity_player_id_layout_and_guards" {
+    assert pe451_round_trip_zero_alloc()
+    assert player_entity(0u32).bits == 0u64
+    assert ai.EntityId.is_null(player_entity(0u32))
+    assert player_entity(42u32).bits == 0x0000_0001_0000_002Au64
+    // Negative Java int entity IDs widen unsigned in Mc264Adapter.liveEntityId.
+    assert player_entity(0xFFFF_FFFFu32).bits == 0x0000_0001_FFFF_FFFFu64
+    assert entity_player_id(ai.EntityId { bits: 0x0000_0001_FFFF_FFFFu64 }) == .Some(0xFFFF_FFFFu32)
+}
+
+test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    // Player IDs 1 and 2 intentionally overlap dense slot indices 0, 1, 2.
+    let p1_pos: Vec3d = Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 }
+    let p2_pos: Vec3d = Vec3d { x: 20.0f64, y: 65.0f64, z: 0.0f64 }
+    let mob_pos: Vec3d = Vec3d { x: 30.0f64, y: 66.0f64, z: 0.0f64 }
+    let big_pos: Vec3d = Vec3d { x: 40.0f64, y: 67.0f64, z: 0.0f64 }
+
+    let p1_back: ai.EntityId = sim_add_player(s, 1u32, 0i32, p1_pos)
+    let p2_back: ai.EntityId = sim_add_player(s, 2u32, 0i32, p2_pos)
+    let mob: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, mob_pos, 0.3f32, 1.95f32, 20.0f32)
+    let big_back: ai.EntityId = sim_add_player(s, 0x7FFF_FFFFu32, -1i32, big_pos)
+
+    // Backing SimHost handles never carry LIVE_ENTITY_GEN (1), so they never masquerade as
+    // another player's network ID.
+    assert entity_player_id(p1_back) is .None
+    assert entity_player_id(p2_back) is .None
+    assert entity_player_id(mob) is .None
+    assert entity_player_id(big_back) is .None
+
+    let horn: StackHandle = StackHandle {
+        key: resource.key_from_bits(prim.id_hash_full("minecraft:goat_horn")),
+        amount: 1i64,
+        aux_val: 0u64,
+    }
+    let det: ItemDetails = ItemDetails {
+        max_stack: 1u32, damage: 0u32, max_damage: 0u32, potion_hash: 0u64,
+        enchant_count: 0u32, lore_lines: 0u32, book_pages: 0u32, flags: 0u32,
+    }
+
+    // Mix setting via backing handle and via player_entity(1).
+    sim_set_entity_flags(s, p1_back, ENTITY_FLAG_SNEAKING)
+    sim_set_entity_uuid(s, player_entity(1u32), .Some((0xAAu64, 0xBBu64)))
+    sim_set_entity_custom_name(s, p1_back, .Some("Alex"))
+    sim_set_entity_item(s, player_entity(1u32), ENTITY_HAND_MAIN, horn)
+    sim_set_entity_item_details(s, p1_back, ENTITY_HAND_MAIN, .Some(det))
+    sim_set_player_selected_slot(s, player_entity(1u32).bits, 3u32)
+
+    let name_buf: [u8; 16] = [0u8; 16]
+    assert pe451_sim_lookup_zero_alloc(s, 1u32, mut name_buf)
+    assert std.bytes.eq(name_buf[0u64..4u64], "Alex")
+
+    provide { SimHost(s) } {
+        // player_list -> player_entity -> entity_get hits each distinct player, never the neighbor slot.
+        let plist: [u32; 8] = [0u32; 8]
+        let n: u32 = WorldRead.player_list(mut plist)
+        assert n == 3u32
+        let .Some(i1) = WorldRead.entity_get(player_entity(1u32)) else { assert false; return }
+        let .Some(i2) = WorldRead.entity_get(player_entity(2u32)) else { assert false; return }
+        let .Some(im) = WorldRead.entity_get(mob) else { assert false; return }
+        let .Some(ib) = WorldRead.entity_get(player_entity(0x7FFF_FFFFu32)) else { assert false; return }
+        assert i1.pos.x == 10.0f64 && i2.pos.x == 20.0f64 && im.pos.x == 30.0f64 && ib.pos.x == 40.0f64
+        assert ib.dim == -1i32
+        assert im.type_hash == prim.id_hash_full("minecraft:zombie")
+        assert WorldRead.entity_uuid(p1_back) == .Some((0xAAu64, 0xBBu64))
+        assert WorldRead.entity_uuid(player_entity(2u32)) is .None
+        assert WorldRead.entity_item(p1_back, ENTITY_HAND_MAIN) == horn
+        assert WorldRead.player_selected_slot(1u64) == 3u32
+        assert WorldRead.player_selected_slot(p1_back.bits) == 3u32
+
+        // Pose update via player_entity is visible via both handles; velocity still rejects players.
+        assert WorldWrite.entity_set_pose(player_entity(2u32), 21.0f64, 65.0f64, 1.0f64, 45.0f32, -10.0f32)
+        assert entity_look(p2_back) == .Some((45.0f32, -10.0f32))
+        assert entity_look(player_entity(2u32)) == .Some((45.0f32, -10.0f32))
+        assert !WorldWrite.entity_set_velocity(player_entity(2u32), 1.0f32, 0.0f32, 0.0f32)
+
+        // Unknown, LOCAL_PLAYER_ID, and wrong-generation handles do not resolve.
+        assert WorldRead.entity_get(player_entity(LOCAL_PLAYER_ID)) is .None
+        assert WorldRead.entity_get(player_entity(999u32)) is .None
+        assert WorldRead.entity_get(ai.EntityId.from_parts(1u32, 99u32)) is .None
+
+        // Despawning via player_entity clears extras and prevents stale resolution after slot reuse.
+        assert WorldWrite.entity_despawn(player_entity(1u32))
+        assert WorldRead.entity_get(player_entity(1u32)) is .None
+        assert WorldRead.entity_get(p1_back) is .None
+        assert WorldRead.entity_uuid(player_entity(1u32)) is .None
+        let reused: ai.EntityId = WorldWrite.spawn_entity(5u32, 0i32, mob_pos, 0.4f32, 1.0f32, 10.0f32)
+        assert ai.EntityId.index(reused) == ai.EntityId.index(p1_back)
+        assert entity_player_id(reused) is .None
+        assert WorldRead.entity_get(player_entity(1u32)) is .None
+        assert WorldRead.entity_get(reused).is_some()
+    }
+}

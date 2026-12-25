@@ -3765,10 +3765,54 @@ pub fn sim_push_packet(s: std.sync.Shared<std.sync.Mutex<SimState>>, channel: u6
     })
 }
 
-/// Adds a simulated player with a backing entity in `SimState.entities` and returns the entity handle.
+// Spawns into `st.entities` while skipping `LIVE_ENTITY_GEN` (`1`) so `SimHost` slot handles never
+// collide with live-shaped `player_entity(player_id)` handles (`(1 << 32) | player_id`).
+priv fn sim_spawn_entity_locked(
+    mut st: SimState,
+    def_id: u32,
+    dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+    half_w: f32,
+    height: f32,
+    max_hp: f32,
+) -> ai.EntityId {
+    let eid: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, def_id, dim, px, py, pz, half_w, height, max_hp)
+    if ai.EntityId.gen(eid) == LIVE_ENTITY_GEN {
+        let idx: u32 = ai.EntityId.index(eid)
+        let next_g: u32 = LIVE_ENTITY_GEN + 1u32
+        st.entities.gen[idx.to_u64()] = next_g
+        return ai.EntityId.from_parts(idx, next_g)
+    }
+    eid
+}
+
+// Resolves a `player_entity(player_id)` handle to the matching `SimPlayer`'s backing handle in
+// `st.entities` when `entity` is not itself a live `st.entities` slot handle.
+@budget(max_heap_allocs: 0)
+priv fn sim_resolve_entity_locked(st: SimState, entity: ai.EntityId) -> ai.EntityId {
+    if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .Some(_) {
+        return entity
+    }
+    if entity_player_id(entity) is .Some(pid) {
+        if find_player_idx(st, pid) is .Some(pi) {
+            return st.players[pi].entity_id
+        }
+    }
+    entity
+}
+
+/// Adds a simulated player with a backing entity in `SimState.entities` and returns that backing
+/// entity handle (generation `>= 2`, so it never collides with `player_entity(id)`).
+///
+/// For non-zero `player_id`, `SimHost` entity reads (`entity_get`, `entity_uuid`,
+/// `entity_custom_name`, `entity_item`, `entity_item_details`), `sim_set_entity_*`,
+/// `entity_set_pose`, `entity_set_velocity`, `entity_despawn`, and `player_selected_slot` accept
+/// both the returned backing handle and `player_entity(player_id)`.
 pub fn sim_add_player(s: std.sync.Shared<std.sync.Mutex<SimState>>, player_id: u32, dim: i32, pos: Vec3d) -> ai.EntityId {
     std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
-        let eid: ai.EntityId = ai.EntityWorld.spawn(mut st.entities, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
+        let eid: ai.EntityId = sim_spawn_entity_locked(mut st, 0u32, dim, pos.x, pos.y, pos.z, 0.3f32, 1.8f32, 20.0f32)
         st.players.push(SimPlayer.new(player_id, dim, pos, eid))
         eid
     })
@@ -5200,8 +5244,8 @@ pub fn sim_add_entity(
         let .Some((def_id, needs_reg)) = sim_alloc_entity_def_id_locked(st, type_hash) else {
             return ai.ENTITY_NULL
         }
-        let eid: ai.EntityId = ai.EntityWorld.spawn(
-            mut st.entities,
+        let eid: ai.EntityId = sim_spawn_entity_locked(
+            mut st,
             def_id,
             dim,
             pos.x,
@@ -5233,8 +5277,8 @@ pub fn sim_set_entity_uuid(
     if entity.bits == 0u64 {
         return
     }
-    let bits: u64 = entity.bits
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
         ex.uuid = uuid
         if !sim_entity_extras_is_empty(ex) {
@@ -5254,7 +5298,6 @@ pub fn sim_set_entity_custom_name(
     if entity.bits == 0u64 {
         return
     }
-    let bits: u64 = entity.bits
     let has_name: bool = name is .Some(_)
     let bytes: Vec<u8> = match name {
         .Some(text) => sim_copy_utf8_clamped(text, ENTITY_CUSTOM_NAME_MAX_BYTES),
@@ -5262,6 +5305,7 @@ pub fn sim_set_entity_custom_name(
     }
     let holder: Option<Vec<u8>> = .Some(move bytes)
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
         ex.has_custom_name = has_name
         ex.custom_name = match std.mem.take(mut holder) {
@@ -5288,7 +5332,8 @@ pub fn sim_set_entity_flags(
         return
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-        if ai.EntityWorld.index_of(st.entities, entity) is .Some(idx) {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityWorld.index_of(st.entities, resolved) is .Some(idx) {
             st.entities.flags[idx.to_u64()] = flags
         }
     })
@@ -5306,10 +5351,10 @@ pub fn sim_set_entity_item(
     if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
         return
     }
-    let bits: u64 = entity.bits
     let clean: StackHandle = if stack_handle_is_empty(stack) { stack_handle_empty() } else { stack }
     let empty: bool = stack_handle_is_empty(clean)
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
         if hand == ENTITY_HAND_MAIN {
             ex.main_item = clean
@@ -5339,8 +5384,8 @@ pub fn sim_set_entity_item_details(
     if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
         return
     }
-    let bits: u64 = entity.bits
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let bits: u64 = sim_resolve_entity_locked(st, entity).bits
         let ex: SimEntityExtras = sim_take_or_empty_entity_extras(mut st, bits)
         if hand == ENTITY_HAND_MAIN {
             ex.main_details = details
@@ -5356,10 +5401,11 @@ pub fn sim_set_entity_item_details(
 /// Returns the simulated `(uuid_hi, uuid_lo)` for `entity`, or `.None` when null, dead, or unset.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_uuid_locked(st: SimState, entity: ai.EntityId) -> Option<(u64, u64)> {
-    if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .None {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return .None
     }
-    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+    let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return .None
     }
     ex.uuid
@@ -5369,10 +5415,11 @@ pub fn sim_entity_uuid_locked(st: SimState, entity: ai.EntityId) -> Option<(u64,
 /// returns the full retained byte length, or `-1` when null, dead, or unnamed.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_custom_name_locked(st: SimState, entity: ai.EntityId, mut out: [u8]) -> i64 {
-    if entity.bits == 0u64 || ai.EntityWorld.index_of(st.entities, entity) is .None {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return -1i64
     }
-    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+    let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return -1i64
     }
     if !ex.has_custom_name {
@@ -5392,10 +5439,11 @@ pub fn sim_entity_custom_name_locked(st: SimState, entity: ai.EntityId, mut out:
 /// dead, `hand >= ENTITY_HAND_COUNT`, or empty.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_item_locked(st: SimState, entity: ai.EntityId, hand: u8) -> StackHandle {
-    if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, entity) is .None {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return stack_handle_empty()
     }
-    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+    let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return stack_handle_empty()
     }
     if hand == ENTITY_HAND_MAIN { ex.main_item } else { ex.off_item }
@@ -5405,10 +5453,11 @@ pub fn sim_entity_item_locked(st: SimState, entity: ai.EntityId, hand: u8) -> St
 /// `hand >= ENTITY_HAND_COUNT`, or unset.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
-    if entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, entity) is .None {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if resolved.bits == 0u64 || hand >= ENTITY_HAND_COUNT || ai.EntityWorld.index_of(st.entities, resolved) is .None {
         return .None
     }
-    let .Some(ex) = st.entity_extras.get_view(entity.bits) else {
+    let .Some(ex) = st.entity_extras.get_view(resolved.bits) else {
         return .None
     }
     if hand == ENTITY_HAND_MAIN { ex.main_details } else { ex.off_details }
@@ -5416,10 +5465,12 @@ pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u
 
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
 /// hash comes from `sim_add_entity` or `sim_register_def` under `content.TBL_ENTITY`, and `flags`
-/// reflects `sim_set_entity_flags` (`0` by default).
+/// reflects `sim_set_entity_flags` (`0` by default). Also resolves `player_entity(player_id)` to
+/// the matching `SimPlayer`'s backing entity.
 @budget(max_heap_allocs: 0)
 pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<EntityInfo> {
-    let .Some(idx) = ai.EntityWorld.index_of(st.entities, entity) else {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    let .Some(idx) = ai.EntityWorld.index_of(st.entities, resolved) else {
         return .None
     }
     let i: u64 = idx.to_u64()
@@ -5432,7 +5483,7 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
     let pitch: f32 = st.entities.pitch[i]
     let pi: u64 = 0u64
     while pi < st.entity_poses.len() {
-        if st.entity_poses[pi].entity.bits == entity.bits {
+        if st.entity_poses[pi].entity.bits == resolved.bits {
             yaw = st.entity_poses[pi].yaw
             pitch = st.entity_poses[pi].pitch
         }
@@ -5469,13 +5520,14 @@ pub fn sim_entity_set_pose_locked(
     {
         return false
     }
-    if !ai.EntityWorld.set_pos(mut st.entities, entity, x, y, z) {
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if !ai.EntityWorld.set_pos(mut st.entities, resolved, x, y, z) {
         return false
     }
-    let rec: SimEntityPose = SimEntityPose { entity: entity, x: x, y: y, z: z, yaw: yaw, pitch: pitch }
+    let rec: SimEntityPose = SimEntityPose { entity: resolved, x: x, y: y, z: z, yaw: yaw, pitch: pitch }
     let i: u64 = 0u64
     while i < st.entity_poses.len() {
-        if st.entity_poses[i].entity.bits == entity.bits {
+        if st.entity_poses[i].entity.bits == resolved.bits {
             st.entity_poses[i] = rec
             return true
         }
@@ -5499,20 +5551,22 @@ pub fn sim_entity_set_velocity_locked(
     {
         return false
     }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
     let pi: u64 = 0u64
     while pi < st.players.len() {
-        if st.players[pi].entity_id.bits == entity.bits {
+        if st.players[pi].entity_id.bits == resolved.bits {
             return false
         }
         pi += 1u64
     }
-    ai.EntityWorld.set_vel(mut st.entities, entity, vx, vy, vz)
+    ai.EntityWorld.set_vel(mut st.entities, resolved, vx, vy, vz)
 }
 
 /// Returns the simulated velocity of `entity` from `EntityWorld`, or `.None` when absent.
 pub fn sim_entity_velocity(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: ai.EntityId) -> Option<(f32, f32, f32)> {
     std.sync.Shared.with_mutex<SimState, Option<(f32, f32, f32)>>(s, |mut st: SimState| -> Option<(f32, f32, f32)> {
-        let .Some(idx) = ai.EntityWorld.index_of(st.entities, entity) else {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        let .Some(idx) = ai.EntityWorld.index_of(st.entities, resolved) else {
             return .None
         }
         let i: u64 = idx.to_u64()

@@ -273,15 +273,11 @@ priv fn find_player_idx_u64(st: SimState, player_id: u64) -> Option<u64> {
         }
         i += 1u64
     }
+    if entity_player_id(ai.EntityId { bits: player_id }) is .Some(pid) {
+        return find_player_idx(st, pid)
+    }
     if player_id <= 0xFFFF_FFFFu64 {
-        let j: u64 = 0u64
-        let id32: u32 = player_id.to_u32()
-        while j < st.players.len() {
-            if st.players[j].id == id32 {
-                return .Some(j)
-            }
-            j += 1u64
-        }
+        return find_player_idx(st, player_id.to_u32())
     }
     .None
 }
@@ -5048,7 +5044,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn spawn_entity(def_id: u32, dim: i32, pos: Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
         std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
-            ai.EntityWorld.spawn(mut st.entities, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
+            sim_spawn_entity_locked(mut st, def_id, dim, pos.x, pos.y, pos.z, half_w, height, max_hp)
         })
     }
     fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> DamageEvent {
@@ -5195,8 +5191,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if sim_consume_fault_locked(mut st, SIM_FAULT_DROP_ITEM) {
                 return ai.ENTITY_NULL
             }
-            let eid: ai.EntityId = ai.EntityWorld.spawn(
-                mut st.entities,
+            let eid: ai.EntityId = sim_spawn_entity_locked(
+                mut st,
                 SIM_ENTITY_DROPPED_ITEM,
                 dim,
                 pos.x,
@@ -6207,10 +6203,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn entity_despawn(id: ai.EntityId) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let ok: bool = ai.EntityWorld.despawn(mut st.entities, id)
+            let resolved: ai.EntityId = sim_resolve_entity_locked(st, id)
+            let ok: bool = ai.EntityWorld.despawn(mut st.entities, resolved)
             if ok {
-                sim_remove_ride_links_for_locked(mut st, id)
-                sim_remove_entity_extras_locked(mut st, id)
+                sim_remove_ride_links_for_locked(mut st, resolved)
+                sim_remove_entity_extras_locked(mut st, resolved)
             }
             ok
         })

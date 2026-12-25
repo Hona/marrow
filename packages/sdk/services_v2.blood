@@ -1671,6 +1671,9 @@ pub shareable service WorldRead {
     /// `WORLD_ENTITY_MIRROR_UNWIRED` warning.
     fn entity_query_box(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32
     /// Copies up to `out.len()` active player identifiers into `out` and returns count written.
+    /// Convert a returned non-zero ID with `player_entity` to pass it to `entity_get`,
+    /// `entity_uuid`, `entity_custom_name`, `entity_item`, or `entity_item_details` (and use
+    /// `entity_player_id` for the inverse).
     fn player_list(mut out: [u32]) -> u32
     /// Returns the `StackHandle` in `slot` of `player_id`'s inventory, or `stack_handle_empty()` if invalid.
     fn player_slot_get(player_id: u32, slot: u16) -> StackHandle
@@ -1722,7 +1725,7 @@ pub shareable service WorldRead {
     fn player_effects(player_id: u32, mut out: [ActiveEffect]) -> u32
     /// Returns the latest mirrored state of `entity` (players included), or `.None` when it is null,
     /// unknown, or not mirrored: on a client, outside what the client has loaded. Ids come from
-    /// `entity_query_box`, `PlayerVitals.target_entity` and the like. An entity spawned by
+    /// `entity_query_box`, `player_entity`, `PlayerVitals.target_entity` and the like. An entity spawned by
     /// `WorldWrite.spawn_entity` is not known under its returned id until the host mirrors it.
     fn entity_get(entity: ai.EntityId) -> Option<EntityInfo>
     /// Returns how the `WorldWrite.act` deeds of `player_id` went and what the sky above is like (see
