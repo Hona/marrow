@@ -63,7 +63,7 @@ public final class Mc264CraftBlockOps {
             case HostCallCodec.HC_MATCH_CRAFTING -> hcMatchCrafting(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_APPLY_BONEMEAL -> hcApplyBonemeal(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_SET_BLOCK_MINING -> hcSetBlockMining(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264BlockExtras.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 
@@ -86,9 +86,21 @@ public final class Mc264CraftBlockOps {
         if (ex.hasFlag(McntDefs.MBLX_RANDOM_TICKS)) {
             props.randomTicks();
         }
+        if (ex.hasFlag(McntDefs.MBLX_IGNITED_BY_LAVA)) {
+            props.ignitedByLava();
+        }
+        if (ex.hasFlag(McntDefs.MBLX_INSTRUMENT_BASS)) {
+            props.instrument(net.minecraft.world.level.block.state.properties.NoteBlockInstrument.BASS);
+        }
         if (ex.bounceLiving() > 0.0f) {
             props.bounceRestitution(ex.bounceLiving());
         }
+    }
+
+    /** Registers {@code FireBlock} ignite/burn odds for a block (shared with {@link Mc264Fluids}). */
+    static void registerFireOdds(Block blk, int ignite, int burn) {
+        if (blk == null) return;
+        FIRE_ODDS.put(blk, (ignite & 0xFFFF) | ((burn & 0xFFFF) << 16));
     }
 
     /** Records per-block flammability, campfire smoke, and dispenser-target metadata for fast hook lookup. */
@@ -101,8 +113,11 @@ public final class Mc264CraftBlockOps {
             DISPENSER_TARGET_BLOCKS.remove(blk);
         }
         McntDefs.BlockExtras ex = bd.extras();
+        if (ex != null) {
+            Mc264BlockExtras.registerBlockFlags(blk, ex);
+        }
         if (ex != null && (ex.fireIgnite() > 0 || ex.fireBurn() > 0)) {
-            FIRE_ODDS.put(blk, (ex.fireIgnite() & 0xFFFF) | ((ex.fireBurn() & 0xFFFF) << 16));
+            registerFireOdds(blk, ex.fireIgnite(), ex.fireBurn());
         } else {
             FIRE_ODDS.remove(blk);
         }
@@ -252,6 +267,8 @@ public final class Mc264CraftBlockOps {
         if (e instanceof LivingEntity) f |= HostCallCodec.BEV_FLAG_LIVING;
         if (e instanceof Player) f |= HostCallCodec.BEV_FLAG_PLAYER;
         if (e.isSteppingCarefully()) f |= HostCallCodec.BEV_FLAG_STEPPING_CAREFULLY;
+        if (e.isOnFire()) f |= HostCallCodec.BEV_FLAG_ON_FIRE;
+        if (Mc264BlockExtras.hasFrostWalker(e)) f |= HostCallCodec.BEV_FLAG_FROST_WALKER;
         return f;
     }
 

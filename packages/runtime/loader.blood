@@ -4428,7 +4428,9 @@ priv fn loader_read_combat_info_from_frame(frame_addr: u64) -> marrow.CombatEven
         target_id: raw_read_u64(frame_addr + wire.HF_COMBAT_LOOT_TARGET),
         weapon_hash: raw_read_u64(frame_addr + wire.HF_COMBAT_LOOT_HASH),
         damage_in: if std.f32.is_finite(raw_dmg) { raw_dmg } else { 0.0f32 },
-        flags: loader_mem_u8(frame_addr + wire.HF_COMBAT_LOOT_FLAGS).to_u32(),
+        flags: loader_mem_u8(frame_addr + wire.HF_COMBAT_LOOT_FLAGS).to_u32()
+            | (loader_mem_u8(frame_addr + wire.HF_COMBAT_LOOT_TICKS_HELD).to_u32() << 8u32)
+            | (loader_mem_u8(frame_addr + wire.HF_COMBAT_LOOT_TICKS_HELD + 1u64).to_u32() << 16u32),
     }
 }
 
@@ -8621,6 +8623,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if rt_is_ww_wearables_op(op) {
         rt_dispatch_ww_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_ww_fluid_block_op(op) {
+        rt_dispatch_ww_fluid_block(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

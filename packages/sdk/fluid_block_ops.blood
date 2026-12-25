@@ -1,0 +1,248 @@
+namespace marrow
+
+// Pillar H PR 3 SDK constants, `ClientBlockBreakEvent` (`MCB1`, `EXT_HOOK_ID_CLIENT_BLOCK_BREAK = 9`),
+// `WorldWrite.{set_block_flags, level_event, set_block_imitate}`, and `SimHost` state.
+
+/// `WorldWrite.set_block_flags` bit: notify neighbor blocks (`Block.UPDATE_NEIGHBORS = 1`).
+pub const SET_BLOCK_UPDATE_NEIGHBORS: u32 = 1u32
+/// `WorldWrite.set_block_flags` bit: send block update packet to tracking clients (`Block.UPDATE_CLIENTS = 2`).
+pub const SET_BLOCK_UPDATE_CLIENTS: u32 = 2u32
+/// `WorldWrite.set_block_flags` bit: skip neighbor `updateShape` cascades (`Block.UPDATE_KNOWN_SHAPE = 16`).
+pub const SET_BLOCK_KNOWN_SHAPE: u32 = 16u32
+/// `WorldWrite.set_block_flags` bit: suppress block drops (`Block.UPDATE_SUPPRESS_DROPS = 32`).
+pub const SET_BLOCK_SUPPRESS_DROPS: u32 = 32u32
+/// Bitmask of all allowlisted `SET_BLOCK_*` flags.
+pub const SET_BLOCK_FLAGS_MASK: u32 = SET_BLOCK_UPDATE_NEIGHBORS | SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_KNOWN_SHAPE | SET_BLOCK_SUPPRESS_DROPS
+
+/// Vanilla `LevelEvent.SOUND_EXTINGUISH_FIRE` (`1009`).
+pub const LEVEL_EVENT_EXTINGUISH_FIRE: u32 = 1009u32
+/// Vanilla `LevelEvent.PARTICLES_DESTROY_BLOCK` (`2001`, `data` = `state_id`).
+pub const LEVEL_EVENT_DESTROY_BLOCK: u32 = 2001u32
+
+/// `WorldWrite.set_block_imitate` flag bit 0: delegate `MarrowBlock.getCloneItemStack` (pick-block).
+pub const IMITATE_CLONE_ITEM: u32 = 1u32 << 0u32
+/// `WorldWrite.set_block_imitate` flag bit 1: delegate `MarrowBlock.getDestroyProgress` (capped by `max_destroy_progress` when `> 0.0`).
+pub const IMITATE_DESTROY_PROGRESS: u32 = 1u32 << 1u32
+/// Bitmask of all valid `IMITATE_*` flags.
+pub const IMITATE_FLAGS_MASK: u32 = IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS
+
+/// Returns `true` when `BlockFacts.flags` marks `face` (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`) sturdy (`SupportType.FULL`).
+@budget(max_heap_allocs: 0)
+pub fn block_face_sturdy(facts_flags: u32, face: u8) -> bool {
+    if face > 5u8 { return false }
+    (facts_flags & (BLOCK_STURDY_DOWN << face.to_u32())) != 0u32
+}
+
+/// Extracts `DataComponents.TOOL.damagePerBlock()` (`0..=255`) from a `WorldRead.block_tool_check` bitmask.
+@budget(max_heap_allocs: 0)
+pub fn tool_check_damage_per_block(mask: u32) -> u32 {
+    (mask & TOOL_CHECK_DAMAGE_MASK) >> TOOL_CHECK_DAMAGE_SHIFT
+}
+
+/// Fixed little-endian byte size of one `MCB1` client block-break prediction payload (`72` bytes).
+pub const CLIENT_BLOCK_BREAK_BYTES: u64 = wire.CLIENT_BLOCK_BREAK_BYTES
+
+/// Typed client-side event passed to `pub fn on_client_block_break(ev: marrow.ClientBlockBreakEvent)`.
+///
+/// Fired at `HEAD` of `MultiPlayerGameMode.destroyBlock(BlockPos)`. Call `Core.cancel_event()` to
+/// suppress local client-side block clearing and break particles while the destroy packet is still
+/// sent to the authoritative server (preventing 1-2 frame flicker on partial-break mods like TreeChop).
+@derive(Copy, Eq)
+pub struct ClientBlockBreakEvent {
+    /// Client dimension ID.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+    /// Live `Block.getId(state)` of the targeted block.
+    pub block_state_id: u32
+    /// `xxh64("ns:path", 0)` of the targeted block.
+    pub block_hash: u64
+    /// `xxh64("ns:path", 0)` of the player's main-hand item (`0` when empty).
+    pub item_hash: u64
+    /// `true` when the local player is sneaking.
+    pub sneaking: bool
+    /// `true` when the local player has `instabuild` (Creative mode).
+    pub creative: bool
+}
+
+/// Encodes a `ClientBlockBreakEvent` into a 72-byte little-endian `MCB1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_client_block_break_event(mut dst: [u8], ev: ClientBlockBreakEvent) -> bool {
+    if dst.len() < wire.CLIENT_BLOCK_BREAK_BYTES { return false }
+    let i: u64 = 0u64
+    while i < wire.CLIENT_BLOCK_BREAK_BYTES { dst[i] = 0u8; i += 1u64 }
+    let flags: u32 = (if ev.sneaking { wire.CLIENT_BLOCK_BREAK_FLAG_SNEAKING } else { 0u32 })
+        | (if ev.creative { wire.CLIENT_BLOCK_BREAK_FLAG_CREATIVE } else { 0u32 })
+    wire.put_u32_le(mut dst, 0u64, wire.CLIENT_BLOCK_BREAK_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.CLIENT_BLOCK_BREAK_VERSION)
+    wire.put_u32_le(mut dst, 8u64, flags)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_i32_le(mut dst, 16u64, ev.x)
+    wire.put_i32_le(mut dst, 20u64, ev.y)
+    wire.put_i32_le(mut dst, 24u64, ev.z)
+    wire.put_u32_le(mut dst, 28u64, ev.block_state_id)
+    wire.put_u64_le(mut dst, 32u64, ev.block_hash)
+    wire.put_u64_le(mut dst, 40u64, ev.item_hash)
+    true
+}
+
+/// Decodes and validates a 72-byte little-endian `MCB1` v1 `ClientBlockBreakEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_client_block_break_event(src: [u8]) -> Option<ClientBlockBreakEvent> {
+    if src.len() < wire.CLIENT_BLOCK_BREAK_BYTES { return .None }
+    if wire.get_u32_le(src, 0u64) != wire.CLIENT_BLOCK_BREAK_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.CLIENT_BLOCK_BREAK_VERSION
+    {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    if (flags & (~wire.CLIENT_BLOCK_BREAK_FLAG_MASK)) != 0u32 { return .None }
+    .Some(ClientBlockBreakEvent {
+        dim: wire.get_i32_le(src, 12u64),
+        x: wire.get_i32_le(src, 16u64),
+        y: wire.get_i32_le(src, 20u64),
+        z: wire.get_i32_le(src, 24u64),
+        block_state_id: wire.get_u32_le(src, 28u64),
+        block_hash: wire.get_u64_le(src, 32u64),
+        item_hash: wire.get_u64_le(src, 40u64),
+        sneaking: (flags & wire.CLIENT_BLOCK_BREAK_FLAG_SNEAKING) != 0u32,
+        creative: (flags & wire.CLIENT_BLOCK_BREAK_FLAG_CREATIVE) != 0u32,
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_client_block_break` runs.
+@budget(max_heap_allocs: 0)
+pub fn client_block_break_event_context(ev: ClientBlockBreakEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_CLIENT_BLOCK_BREAK.to_u16()
+    ctx.flags = (if ev.sneaking { wire.CLIENT_BLOCK_BREAK_FLAG_SNEAKING } else { 0u32 })
+        | (if ev.creative { wire.CLIENT_BLOCK_BREAK_FLAG_CREATIVE } else { 0u32 })
+    ctx.dim = ev.dim
+    ctx.x = ev.x
+    ctx.y = ev.y
+    ctx.z = ev.z
+    ctx.cx = pl_floor_div16(ev.x)
+    ctx.cz = pl_floor_div16(ev.z)
+    ctx.block_state_id = ev.block_state_id
+    ctx.block_hash = ev.block_hash
+    ctx.item_hash = ev.item_hash
+    ctx
+}
+
+/// Recorded `WorldWrite.level_event` call in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimLevelEvent {
+    /// Dimension ID.
+    pub dim: i32
+    /// Vanilla `LevelEvent` ID.
+    pub event_id: u32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Event data (`state_id` for `2001`).
+    pub data: u32
+}
+
+/// Recorded `WorldWrite.set_block_imitate` entry in `SimHost`.
+@derive(Copy)
+pub struct SimBlockImitate {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Imitated `state_id` (`0` = cleared).
+    pub state_id: u32
+    /// Maximum destroy progress cap (`0.0` = uncapped).
+    pub max_destroy_progress: f32
+    /// `IMITATE_*` flags.
+    pub flags: u32
+}
+
+/// Deterministic `SimHost` state for `set_block_flags`, `level_event`, and `set_block_imitate`.
+pub struct SimFluidBlockState {
+    /// Last `flags` passed to `WorldWrite.set_block_flags`.
+    pub last_set_block_flags: Option<u32>
+    /// Recorded `WorldWrite.level_event` calls.
+    pub level_events: Vec<SimLevelEvent>
+    /// Recorded `WorldWrite.set_block_imitate` entries.
+    pub imitates: Vec<SimBlockImitate>
+}
+
+/// Returns an empty `SimFluidBlockState`.
+pub fn sim_fluid_block_state_new() -> SimFluidBlockState {
+    SimFluidBlockState {
+        last_set_block_flags: .None,
+        level_events: Vec.new<SimLevelEvent>(),
+        imitates: Vec.new<SimBlockImitate>(),
+    }
+}
+
+/// Returns `true` when `event_id` is in the `WorldWrite.level_event` allowlist.
+@budget(max_heap_allocs: 0)
+pub fn is_allowed_level_event(event_id: u32) -> bool {
+    (event_id >= 1000u32 && event_id <= 1004u32)
+        || event_id == 1009u32
+        || event_id == 1010u32
+        || event_id == 1500u32
+        || event_id == 1505u32
+        || event_id == 2000u32
+        || event_id == 2001u32
+        || event_id == 2004u32
+        || event_id == 2009u32
+        || event_id == 2011u32
+        || (event_id >= 3003u32 && event_id <= 3005u32)
+}
+
+test "fluid_block_ops_codecs_flags_and_simhost" {
+    assert PLAYER_FLAG_LEFT_HANDED == (1u32 << 14u32)
+    assert COMBAT_FLAG_ITEM_ENTITY == (1u32 << 8u32)
+    assert RAYCAST_FLUID_SOURCE_ONLY == 4u32 && RAYCAST_VALID_MASK == 7u32
+    assert TOOL_CHECK_FAST_TOOL == 16u32
+    assert tool_check_damage_per_block(TOOL_CHECK_KNOWN | TOOL_CHECK_FAST_TOOL | (2u32 << TOOL_CHECK_DAMAGE_SHIFT)) == 2u32
+    assert PARTICLE_FLAG_BLOCK == (1u32 << 2u32)
+    assert block_face_sturdy(BLOCK_STURDY_UP | BLOCK_STURDY_EAST, 1u8)
+    assert block_face_sturdy(BLOCK_STURDY_UP | BLOCK_STURDY_EAST, 5u8)
+    assert !block_face_sturdy(BLOCK_STURDY_UP, 0u8)
+    assert !block_face_sturdy(0xFFFF_FFFFu32, 6u8)
+    assert BLOCK_CONNECT_EXCEPTION == (1u32 << 23u32)
+
+    let ev: ClientBlockBreakEvent = ClientBlockBreakEvent {
+        dim: 0i32, x: -5i32, y: 70i32, z: 19i32,
+        block_state_id: 123u32,
+        block_hash: std.hash.xxh64("minecraft:oak_log", 0u64),
+        item_hash: std.hash.xxh64("minecraft:iron_axe", 0u64),
+        sneaking: true, creative: false,
+    }
+    let buf: [u8; 72] = [0u8; 72]
+    assert !encode_client_block_break_event(mut buf[0u64..71u64], ev)
+    assert encode_client_block_break_event(mut buf, ev)
+    assert decode_client_block_break_event(buf) == .Some(ev)
+    let ctx: EventContext = client_block_break_event_context(ev)
+    assert ctx.hook_id == wire.EXT_HOOK_EVENT_ID_BASE + 9u16 && ctx.cx == -1i32 && ctx.cz == 1i32
+    buf[8u64] = 0x04u8
+    assert decode_client_block_break_event(buf) is .None
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        assert WorldWrite.set_block_flags(0i32, 1i32, 64i32, 2i32, 10u32, SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_KNOWN_SHAPE)
+        assert !WorldWrite.set_block_flags(0i32, 1i32, 64i32, 2i32, 10u32, 0x800u32)
+        assert WorldRead.get_block(0i32, 1i32, 64i32, 2i32) == 10u32
+        assert WorldWrite.level_event(0i32, LEVEL_EVENT_DESTROY_BLOCK, 1i32, 64i32, 2i32, 10u32)
+        assert !WorldWrite.level_event(0i32, 9999u32, 1i32, 64i32, 2i32, 0u32)
+        assert WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 2i32, 10u32, 0.35f32, IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS)
+        assert !WorldWrite.set_block_imitate(0i32, 1i32, 64i32, 2i32, 10u32, -1.0f32, IMITATE_CLONE_ITEM)
+        assert WorldWrite.spawn_particle(0i32, 0u64, Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 }, Vec3d { x: 0.2f64, y: 0.2f64, z: 0.2f64 }, 0.1f32, 6u32, 10u64, PARTICLE_FLAG_BLOCK)
+    }
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

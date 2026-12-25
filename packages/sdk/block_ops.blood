@@ -75,6 +75,12 @@ pub const TOOL_CHECK_CAN_HARVEST: u32 = 2u32
 pub const TOOL_CHECK_ITEM_CORRECT: u32 = 4u32
 /// `WorldRead.block_tool_check` bit 3: `BlockState.requiresCorrectToolForDrops()` is `true`.
 pub const TOOL_CHECK_NEEDS_TOOL: u32 = 8u32
+/// `WorldRead.block_tool_check` bit 4: held stack breaks `state_id` faster than bare hands (`getDestroySpeed(state) > 1.0`).
+pub const TOOL_CHECK_FAST_TOOL: u32 = 16u32
+/// Bit shift of the 8-bit `DataComponents.TOOL.damagePerBlock()` field inside `WorldRead.block_tool_check`.
+pub const TOOL_CHECK_DAMAGE_SHIFT: u32 = 8u32
+/// Bitmask of the 8-bit `DataComponents.TOOL.damagePerBlock()` field inside `WorldRead.block_tool_check`.
+pub const TOOL_CHECK_DAMAGE_MASK: u32 = 0xFF00u32
 
 /// `tool_slot` sentinel selecting the acting player's offhand stack.
 pub const TOOL_SLOT_OFFHAND: u16 = 0xFFFDu16

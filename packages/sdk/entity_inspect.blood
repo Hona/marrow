@@ -156,8 +156,10 @@ pub const PARTICLE_MAX_COUNT: u32 = 1024u32
 pub const PARTICLE_FLAG_ITEM: u32 = 1u32 << 0u32
 /// `WorldWrite.spawn_particle` flag bit 1: set `overrideLimiter` and `alwaysShow`.
 pub const PARTICLE_FLAG_FORCE: u32 = 1u32 << 1u32
+/// `WorldWrite.spawn_particle` flag bit 2: emit `BlockParticleOption(ParticleTypes.BLOCK, state)` with `extra = state_id`.
+pub const PARTICLE_FLAG_BLOCK: u32 = 1u32 << 2u32
 /// Bitmask of all valid `PARTICLE_FLAG_*` bits.
-pub const PARTICLE_FLAG_MASK: u32 = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE
+pub const PARTICLE_FLAG_MASK: u32 = PARTICLE_FLAG_ITEM | PARTICLE_FLAG_FORCE | PARTICLE_FLAG_BLOCK
 
 /// Active `HOOK_LIVING_DEATH` event payload returned by `WorldRead.living_death_event`.
 @derive(Copy)
@@ -1042,7 +1044,7 @@ pub fn sim_spawn_particle_locked(
 ) -> bool {
     if count > PARTICLE_MAX_COUNT
         || (flags & (~PARTICLE_FLAG_MASK)) != 0u32
-        || (particle_hash == 0u64 && (flags & PARTICLE_FLAG_ITEM) == 0u32)
+        || (particle_hash == 0u64 && (flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)) == 0u32)
         || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
         || !std.f64.is_finite(delta.x) || !std.f64.is_finite(delta.y) || !std.f64.is_finite(delta.z)
         || !std.f32.is_finite(speed)

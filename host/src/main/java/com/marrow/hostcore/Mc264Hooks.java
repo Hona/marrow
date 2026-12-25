@@ -35,6 +35,8 @@ public final class Mc264Hooks {
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
+    public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
+    public static final String FLUIDS_CLIENT = "com/marrow/mc264/Mc264FluidsClient";
     public static final String MOUNT_SCREEN_ACCESS = "com/marrow/hostcore/MountScreenAccess";
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
     public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
@@ -99,6 +101,8 @@ public final class Mc264Hooks {
         "net/minecraft/client/renderer/entity/LivingEntityRenderer";
     public static final String CLS_AVATAR_RENDERER =
         "net/minecraft/client/renderer/entity/player/AvatarRenderer";
+    public static final String CLS_FLUID_STATE_MODEL_SET =
+        "net/minecraft/client/renderer/block/FluidStateModelSet";
     public static final String CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN =
         "net/minecraft/client/gui/screens/inventory/AbstractMountInventoryScreen";
     public static final String CLS_MODEL_FEATURE_RENDERER =
@@ -186,6 +190,10 @@ public final class Mc264Hooks {
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_PIGLIN_AI = "net/minecraft/world/entity/monster/piglin/PiglinAi";
     public static final String CLS_POWDER_SNOW_BLOCK = "net/minecraft/world/level/block/PowderSnowBlock";
+    public static final String CLS_ITEM_ENTITY = "net/minecraft/world/entity/item/ItemEntity";
+    public static final String CLS_NODE_EVALUATOR = "net/minecraft/world/level/pathfinder/NodeEvaluator";
+    public static final String CLS_ABSTRACT_THROWN_POTION =
+        "net/minecraft/world/entity/projectile/throwableitemprojectile/AbstractThrownPotion";
     public static final String CLS_APPLY_BONUS_COUNT =
         "net/minecraft/world/level/storage/loot/functions/ApplyBonusCount";
     public static final String CLS_ENCHANTED_COUNT_INCREASE =
@@ -588,6 +596,30 @@ public final class Mc264Hooks {
                 ATTRIBUTES, "filterPiglinSafe",
                 "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
                 Arg.aload(0))
+        )),
+        Map.entry(CLS_ITEM_ENTITY, List.of(
+            Hook.headFilterFloatOrVeto(
+                "hurtServer",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                BLOCK_EXTRAS, "onItemEntityHurt",
+                "(Lnet/minecraft/world/entity/item/ItemEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)F",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+        )),
+        Map.entry(CLS_NODE_EVALUATOR, List.of(
+            Hook.tailFilterReturn(
+                "isBurningBlock",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                BLOCK_EXTRAS, "filterIsBurningBlock",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_ABSTRACT_THROWN_POTION, List.of(
+            Hook.tail(
+                "douseFire",
+                "(Lnet/minecraft/core/BlockPos;)V",
+                BLOCK_EXTRAS, "onPotionDouseFire",
+                "(Lnet/minecraft/world/entity/projectile/throwableitemprojectile/AbstractThrownPotion;Lnet/minecraft/core/BlockPos;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_POWDER_SNOW_BLOCK, List.of(
             Hook.tailFilterReturn(
@@ -1103,7 +1135,16 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V",
                 ADAPTER, "onServerCustomPayload",
                 "(Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)Z",
-                Arg.THIS, Arg.aload(1))
+                Arg.THIS, Arg.aload(1)),
+            // Suppress vanilla 26.4.1's spurious build.tooHigh overlay in the awaitingPositionFromClient
+            // branch (for example, back-to-back OFF_HAND packet after MAIN_HAND mounts a seat at y < maxY).
+            Hook.redirectInvoke(
+                "handleUseItemOn",
+                "(Lnet/minecraft/network/protocol/game/ServerboundUseItemOnPacket;)V",
+                InvokeMatch.all("net/minecraft/server/level/ServerPlayer", "sendBuildLimitMessage", "(ZI)V"),
+                BLOCK_EXTRAS, "onSendBuildLimitMessage",
+                "(Lnet/minecraft/server/level/ServerPlayer;ZILnet/minecraft/network/protocol/game/ServerboundUseItemOnPacket;)V",
+                Arg.aload(1))
         )),
         Map.entry(CLS_CONNECTION, List.of(
             // Track Connection -> Netty Channel weakly without reflection (Connection.channel is private).
@@ -1459,6 +1500,14 @@ public final class Mc264Hooks {
                 Arg.aload(3),
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "model", "Lnet/minecraft/client/model/EntityModel;"),
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "layers", "Ljava/util/List;"))
+        )),
+        Map.entry(CLS_FLUID_STATE_MODEL_SET, List.of(
+            Hook.tailFilterReturn(
+                "bake",
+                "(Lnet/minecraft/client/resources/model/sprite/MaterialBaker;)Ljava/util/Map;",
+                FLUIDS_CLIENT, "onBakeFluidModels",
+                "(Ljava/util/Map;Lnet/minecraft/client/resources/model/sprite/MaterialBaker;)Ljava/util/Map;",
+                Arg.aload(0))
         )),
         Map.entry(CLS_AVATAR_RENDERER, List.of(
             Hook.tail(

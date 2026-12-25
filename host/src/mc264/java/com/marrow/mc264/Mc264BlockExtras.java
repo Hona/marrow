@@ -1,0 +1,403 @@
+package com.marrow.mc264;
+
+import com.marrow.hostcore.HostAbi;
+import com.marrow.hostcore.HostCallCodec;
+import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.McntDefs;
+import com.marrow.hostcore.Xxh64;
+import java.util.Collections;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.projectile.throwableitemprojectile.AbstractThrownPotion;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelAccessor;
+import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Mirror;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.Property;
+
+/**
+ * Dedicated-server-safe helpers and {@link com.marrow.hostcore.Mc264Hooks} callbacks for Pillar H
+ * PR 3: {@code HC_SET_BLOCK_FLAGS}, {@code HC_LEVEL_EVENT}, {@code HC_SET_BLOCK_IMITATE},
+ * {@link ItemEntity#hurtServer} forwarding to {@code HOOK_COMBAT_DAMAGE}, spurious
+ * {@code build.tooHigh} suppression, {@code NodeEvaluator.isBurningBlock},
+ * {@link AbstractThrownPotion} fire dousing, water-extinguish, burning-projectile relight, and
+ * 4-way {@code north/east/south/west} rotation/mirroring.
+ */
+public final class Mc264BlockExtras {
+    private static final int MAX_IMITATE_ENTRIES = 65_536;
+
+    /** Allowlisted {@code WorldWrite.set_block_flags} bits: UPDATE_NEIGHBORS(1), UPDATE_CLIENTS(2), UPDATE_KNOWN_SHAPE(16), UPDATE_SUPPRESS_DROPS(32). */
+    public static final int SET_BLOCK_FLAGS_MASK = 1 | 2 | 16 | 32;
+
+    /** {@code WorldWrite.set_block_imitate} flag bits. */
+    public static final int IMITATE_CLONE_ITEM = 1 << 0;
+    public static final int IMITATE_DESTROY_PROGRESS = 1 << 1;
+    public static final int IMITATE_FLAGS_MASK = IMITATE_CLONE_ITEM | IMITATE_DESTROY_PROGRESS;
+
+    record DimPos(int dim, long posLong) {}
+    record ImitateEntry(BlockState state, float maxDestroyProgress, int flags) {}
+
+    private static final Set<Block> BURNING_PATH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Block> WATER_EXTINGUISH_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ConcurrentHashMap<DimPos, ImitateEntry> IMITATES = new ConcurrentHashMap<>();
+    private static volatile int burningCount;
+    private static volatile int extinguishCount;
+    private static volatile int imitateCount;
+    private static volatile boolean hasPlainEntities;
+
+    private Mc264BlockExtras() {}
+
+    static void markPlainEntityRegistered() {
+        hasPlainEntities = true;
+    }
+
+    static boolean hasPlainEntities() {
+        return hasPlainEntities;
+    }
+
+    static void reset() {
+        IMITATES.clear();
+        imitateCount = 0;
+    }
+
+    static void registerBlockFlags(Block blk, McntDefs.BlockExtras ex) {
+        if (blk == null || ex == null) return;
+        if (ex.hasFlag(McntDefs.MBLX_BURNING_PATH)) {
+            BURNING_PATH_BLOCKS.add(blk);
+        } else {
+            BURNING_PATH_BLOCKS.remove(blk);
+        }
+        if (ex.hasFlag(McntDefs.MBLX_WATER_EXTINGUISHES)) {
+            WATER_EXTINGUISH_BLOCKS.add(blk);
+        } else {
+            WATER_EXTINGUISH_BLOCKS.remove(blk);
+        }
+        burningCount = BURNING_PATH_BLOCKS.size();
+        extinguishCount = WATER_EXTINGUISH_BLOCKS.size();
+    }
+
+    static int handleHostCall(Mc264Adapter ad, int op, byte[] in, int inLen, byte[] out, int outCap) {
+        return switch (op) {
+            case HostCallCodec.HC_SET_BLOCK_FLAGS -> hcSetBlockFlags(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_LEVEL_EVENT -> hcLevelEvent(ad, in, inLen, out, outCap);
+            case HostCallCodec.HC_SET_BLOCK_IMITATE -> hcSetBlockImitate(ad, in, inLen, out, outCap);
+            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+        };
+    }
+
+    private static int replyBool(byte[] out, int outCap, boolean ok) {
+        if (outCap < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = (byte) (ok ? 1 : 0);
+        return 1;
+    }
+
+    private static int hcSetBlockFlags(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 24) return HostCallCodec.HC_ERR_BAD_ARG;
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) return replyBool(out, outCap, false);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int stateId = HostCallCodec.getLe32(in, 16);
+        int flags = HostCallCodec.getLe32(in, 20);
+        if ((flags & ~SET_BLOCK_FLAGS_MASK) != 0) return replyBool(out, outCap, false);
+        ServerLevel lvl = ad.levelForDim(dim);
+        if (lvl == null) return replyBool(out, outCap, false);
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!lvl.isInValidBounds(pos) || !lvl.hasChunk(x >> 4, z >> 4)) return replyBool(out, outCap, false);
+        BlockState state = ad.resolveBlockState(stateId, "set_block_flags");
+        if (state == null) return replyBool(out, outCap, false);
+        boolean ok = lvl.setBlock(pos, state, flags, 512);
+        return replyBool(out, outCap, ok);
+    }
+
+    /** Returns {@code true} when {@code eventId} is in the safe {@code WorldWrite.level_event} allowlist. */
+    static boolean isAllowedLevelEvent(int eventId) {
+        return (eventId >= 1000 && eventId <= 1004)
+            || eventId == 1009
+            || eventId == 1010
+            || eventId == 1500
+            || eventId == 1505
+            || eventId == 2000
+            || eventId == 2001
+            || eventId == 2004
+            || eventId == 2009
+            || eventId == 2011
+            || (eventId >= 3003 && eventId <= 3005);
+    }
+
+    private static int hcLevelEvent(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 24) return HostCallCodec.HC_ERR_BAD_ARG;
+        MinecraftServer srv = ad.server();
+        if (srv == null || !srv.isSameThread()) return replyBool(out, outCap, false);
+        int dim = HostCallCodec.getLe32(in, 0);
+        int eventId = HostCallCodec.getLe32(in, 4);
+        int x = HostCallCodec.getLe32(in, 8);
+        int y = HostCallCodec.getLe32(in, 12);
+        int z = HostCallCodec.getLe32(in, 16);
+        int data = HostCallCodec.getLe32(in, 20);
+        if (!isAllowedLevelEvent(eventId)) return replyBool(out, outCap, false);
+        ServerLevel lvl = ad.levelForDim(dim);
+        if (lvl == null) return replyBool(out, outCap, false);
+        BlockPos pos = new BlockPos(x, y, z);
+        if (!lvl.isInValidBounds(pos)) return replyBool(out, outCap, false);
+        int resolvedData = data;
+        if (eventId == 2001) {
+            BlockState bs = ad.resolveBlockState(data, "level_event_2001");
+            if (bs == null || bs.isAir()) return replyBool(out, outCap, false);
+            resolvedData = Block.getId(bs);
+        }
+        lvl.levelEvent(null, eventId, pos, resolvedData);
+        return replyBool(out, outCap, true);
+    }
+
+    private static int hcSetBlockImitate(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
+        if (inLen != 28) return HostCallCodec.HC_ERR_BAD_ARG;
+        int dim = HostCallCodec.getLe32(in, 0);
+        int x = HostCallCodec.getLe32(in, 4);
+        int y = HostCallCodec.getLe32(in, 8);
+        int z = HostCallCodec.getLe32(in, 12);
+        int stateId = HostCallCodec.getLe32(in, 16);
+        float maxProg = Float.intBitsToFloat(HostCallCodec.getLe32(in, 20));
+        int flags = HostCallCodec.getLe32(in, 24);
+        if (!Float.isFinite(maxProg) || maxProg < 0.0f || (flags & ~IMITATE_FLAGS_MASK) != 0) {
+            return replyBool(out, outCap, false);
+        }
+        DimPos key = new DimPos(dim, BlockPos.asLong(x, y, z));
+        if (stateId == 0 || flags == 0) {
+            if (IMITATES.remove(key) != null) imitateCount = IMITATES.size();
+            return replyBool(out, outCap, true);
+        }
+        BlockState target = ad.resolveBlockState(stateId, "set_block_imitate");
+        if (target == null || target.isAir() || target.getBlock() instanceof MarrowBlock) {
+            return replyBool(out, outCap, false);
+        }
+        if (!IMITATES.containsKey(key) && IMITATES.size() >= MAX_IMITATE_ENTRIES) {
+            return replyBool(out, outCap, false);
+        }
+        IMITATES.put(key, new ImitateEntry(target, maxProg, flags));
+        imitateCount = IMITATES.size();
+        return replyBool(out, outCap, true);
+    }
+
+    static void clearImitate(int dim, BlockPos pos) {
+        if (imitateCount == 0 || pos == null) return;
+        if (IMITATES.remove(new DimPos(dim, pos.asLong())) != null) {
+            imitateCount = IMITATES.size();
+        }
+    }
+
+    static ItemStack resolveImitateClone(LevelReader level, BlockPos pos, boolean includeData) {
+        if (imitateCount == 0 || pos == null || !(level instanceof Level lvl)) return null;
+        ImitateEntry e = IMITATES.get(new DimPos(Mc264Adapter.dimensionId(lvl), pos.asLong()));
+        if (e == null || (e.flags & IMITATE_CLONE_ITEM) == 0) return null;
+        return e.state.getCloneItemStack(level, pos, includeData);
+    }
+
+    static float applyImitateDestroyProgress(BlockGetter level, BlockPos pos, Player player, float fallback) {
+        if (imitateCount == 0 || pos == null || player == null || !(level instanceof Level lvl)) return fallback;
+        ImitateEntry e = IMITATES.get(new DimPos(Mc264Adapter.dimensionId(lvl), pos.asLong()));
+        if (e == null || (e.flags & IMITATE_DESTROY_PROGRESS) == 0) return fallback;
+        float p = e.state.getDestroyProgress(player, level, pos);
+        if (e.maxDestroyProgress > 0.0f && p > e.maxDestroyProgress) {
+            p = e.maxDestroyProgress;
+        }
+        return p;
+    }
+
+    /** Returns {@code true} when {@code entity} is a {@link LivingEntity} wearing {@code minecraft:frost_walker}. */
+    static boolean hasFrostWalker(Entity entity) {
+        if (!(entity instanceof LivingEntity le) || le.level() == null) return false;
+        Optional<Holder.Reference<Enchantment>> fw =
+            le.level().registryAccess().lookup(Registries.ENCHANTMENT).flatMap(r -> r.get(Enchantments.FROST_WALKER));
+        return fw.isPresent() && EnchantmentHelper.getEnchantmentLevel(fw.get(), le) > 0;
+    }
+
+    /**
+     * {@code headFilterFloatOrVeto} hook on {@code ItemEntity.hurtServer(ServerLevel, DamageSource, float)}.
+     * Reuses {@code HOOK_COMBAT_DAMAGE} with {@link HostCoreRuntime#COMBAT_FLAG_ITEM_ENTITY}.
+     */
+    public static float onItemEntityHurt(ItemEntity victim, ServerLevel level, DamageSource source, float amount) {
+        float safeAmount = Float.isFinite(amount) && amount > 0.0f ? amount : 0.0f;
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        if (ad == null || victim == null || level == null) return safeAmount;
+        HostCoreRuntime rt = ad.runtime();
+        if ((rt.activeHooksMask() & HostAbi.HOOK_COMBAT_DAMAGE) == 0L) return safeAmount;
+        Entity attacker = source != null ? source.getEntity() : null;
+        long dtHash = 0L;
+        int flags = HostCoreRuntime.COMBAT_FLAG_ITEM_ENTITY;
+        if (source != null) {
+            Optional<ResourceKey<DamageType>> dtKey = source.typeHolder().unwrapKey();
+            if (dtKey.isPresent()) {
+                dtHash = Xxh64.hash(dtKey.get().identifier().toString());
+            }
+            flags |= Mc264Adapter.combatFlagsFor(source, attacker);
+        }
+        ItemStack stack = victim.getItem();
+        long itemHash = 0L;
+        if (stack != null && !stack.isEmpty()) {
+            Identifier iid = BuiltInRegistries.ITEM.getKey(stack.getItem());
+            if (iid != null) itemHash = Xxh64.hash(iid.toString());
+        }
+        BlockPos bp = victim.blockPosition();
+        return rt.dispatchItemEntityHurt(
+            attacker != null ? Mc264Adapter.liveEntityId(attacker.getId()) : 0L,
+            Mc264Adapter.liveEntityId(victim.getId()),
+            dtHash,
+            itemHash,
+            Mc264Adapter.dimensionId(level),
+            bp.getX(), bp.getY(), bp.getZ(),
+            safeAmount,
+            flags
+        );
+    }
+
+    /**
+     * Redirects {@code ServerPlayer.sendBuildLimitMessage(boolean, int)} inside
+     * {@code ServerGamePacketListenerImpl.handleUseItemOn}.
+     *
+     * <p>Vanilla {@code 26.4.1} unconditionally calls {@code sendBuildLimitMessage(true, maxY)} in
+     * the {@code awaitingPositionFromClient != null} branch even when the clicked block is far
+     * below {@code maxY} (for example, a back-to-back client-predicted {@code OFF_HAND} packet
+     * right after {@code MAIN_HAND} mounts a player onto a seat).
+     */
+    public static void onSendBuildLimitMessage(
+        ServerPlayer player, boolean tooHigh, int limit, ServerboundUseItemOnPacket packet
+    ) {
+        if (player == null) return;
+        if (tooHigh && packet != null && packet.hitResult() != null) {
+            int y = packet.hitResult().getBlockPos().getY();
+            if (y < limit) {
+                return;
+            }
+            if (player.isPassenger() && packet.hand() == InteractionHand.OFF_HAND) {
+                return;
+            }
+        }
+        player.sendBuildLimitMessage(tooHigh, limit);
+    }
+
+    /** {@code tailFilterReturn} hook on {@code NodeEvaluator.isBurningBlock(BlockState)}. */
+    public static boolean filterIsBurningBlock(boolean orig, BlockState state) {
+        if (orig || burningCount == 0 || state == null) return orig;
+        if (!BURNING_PATH_BLOCKS.contains(state.getBlock())) return false;
+        if (state.hasProperty(BlockStateProperties.LIT)) {
+            return Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT));
+        }
+        return true;
+    }
+
+    /** {@code tail} hook on {@code AbstractThrownPotion.douseFire(BlockPos)}. */
+    public static void onPotionDouseFire(AbstractThrownPotion potion, BlockPos pos) {
+        if (extinguishCount == 0 || potion == null || pos == null) return;
+        Level level = potion.level();
+        if (level == null || level.isClientSide()) return;
+        BlockState state = level.getBlockState(pos);
+        if (!WATER_EXTINGUISH_BLOCKS.contains(state.getBlock())) return;
+        if (state.hasProperty(BlockStateProperties.LIT)) {
+            if (Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT))) {
+                level.setBlock(pos, state.setValue(BlockStateProperties.LIT, Boolean.FALSE), 3);
+                level.playSound(null, pos, SoundEvents.GENERIC_EXTINGUISH_FIRE, SoundSource.BLOCKS, 0.8f, 1.0f);
+            }
+        } else {
+            extinguishUnlitToAir(level, pos);
+        }
+    }
+
+    /** Extinguishes a non-waterloggable {@code MBLX_WATER_EXTINGUISHES} block (such as a bonfire) to air. */
+    static void extinguishUnlitToAir(LevelAccessor level, BlockPos pos) {
+        level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+        level.playSound(null, pos, SoundEvents.FIRE_EXTINGUISH, SoundSource.BLOCKS, 1.2f, 0.6f);
+        if (level instanceof ServerLevel sl) {
+            sl.sendParticles(ParticleTypes.CLOUD, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, 5, 0.25, 0.2, 0.25, 0.02);
+            sl.sendParticles(ParticleTypes.SMOKE, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, 2, 0.2, 0.2, 0.2, 0.01);
+        }
+    }
+
+    /** Relights an unlit, non-waterlogged {@code LIT} block when hit by a burning projectile. */
+    static void tryProjectileRelight(ServerLevel level, BlockPos pos, BlockState state, Projectile projectile) {
+        if (projectile == null || !projectile.isOnFire() || !projectile.mayInteract(level, pos)) return;
+        if (!state.hasProperty(BlockStateProperties.LIT) || Boolean.TRUE.equals(state.getValue(BlockStateProperties.LIT))) return;
+        if (state.hasProperty(BlockStateProperties.WATERLOGGED) && Boolean.TRUE.equals(state.getValue(BlockStateProperties.WATERLOGGED))) return;
+        level.setBlock(pos, state.setValue(BlockStateProperties.LIT, Boolean.TRUE), 11);
+    }
+
+    /** Rotates 4-way boolean {@code north/east/south/west} properties when all four exist on {@code state}. */
+    static BlockState rotateFourWay(BlockState state, Rotation rotation) {
+        if (rotation == Rotation.NONE) return state;
+        BooleanProperty n = findBool(state, "north");
+        BooleanProperty e = findBool(state, "east");
+        BooleanProperty s = findBool(state, "south");
+        BooleanProperty w = findBool(state, "west");
+        if (n == null || e == null || s == null || w == null) return state;
+        boolean vn = state.getValue(n);
+        boolean ve = state.getValue(e);
+        boolean vs = state.getValue(s);
+        boolean vw = state.getValue(w);
+        return switch (rotation) {
+            case CLOCKWISE_90 -> state.setValue(n, vw).setValue(e, vn).setValue(s, ve).setValue(w, vs);
+            case CLOCKWISE_180 -> state.setValue(n, vs).setValue(e, vw).setValue(s, vn).setValue(w, ve);
+            case COUNTERCLOCKWISE_90 -> state.setValue(n, ve).setValue(e, vs).setValue(s, vw).setValue(w, vn);
+            default -> state;
+        };
+    }
+
+    /** Mirrors 4-way boolean {@code north/east/south/west} properties when the mirrored pair exists. */
+    static BlockState mirrorFourWay(BlockState state, Mirror mirror) {
+        if (mirror == Mirror.LEFT_RIGHT) {
+            BooleanProperty n = findBool(state, "north");
+            BooleanProperty s = findBool(state, "south");
+            if (n != null && s != null) {
+                boolean vn = state.getValue(n);
+                return state.setValue(n, state.getValue(s)).setValue(s, vn);
+            }
+        } else if (mirror == Mirror.FRONT_BACK) {
+            BooleanProperty e = findBool(state, "east");
+            BooleanProperty w = findBool(state, "west");
+            if (e != null && w != null) {
+                boolean ve = state.getValue(e);
+                return state.setValue(e, state.getValue(w)).setValue(w, ve);
+            }
+        }
+        return state;
+    }
+
+    private static BooleanProperty findBool(BlockState state, String name) {
+        Property<?> p = state.getBlock().getStateDefinition().getProperty(name);
+        return p instanceof BooleanProperty bp ? bp : null;
+    }
+}

@@ -214,6 +214,7 @@ pub struct ContentPackBuilder {
     priv entity_bases: Vec<EntityBaseStaged>
     priv block_extras: Vec<BlockExtrasStaged>
     priv criterion_triggers: Vec<CriterionTriggerEntry>
+    priv fluid_extras: Vec<FluidExtrasStaged>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -248,6 +249,7 @@ pub struct ContentPackView {
     priv entity_bases: TableSpan
     priv block_extras: TableSpan
     priv criterion_triggers: TableSpan
+    priv fluid_extras: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +470,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         entity_bases: Vec.new<EntityBaseStaged>()
         block_extras: Vec.new<BlockExtrasStaged>()
         criterion_triggers: Vec.new<CriterionTriggerEntry>()
+        fluid_extras: Vec.new<FluidExtrasStaged>()
     }
 }
 
@@ -2857,6 +2860,11 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         .Err { error } => return .Err(error),
         .Ok { value } => value,
     }
+    // 3o. Append optional trailing MFLX sparse fluid-extras table (TBL_SOUND dir +12).
+    let mflx_off: u32 = match append_mflx_table(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
@@ -2875,6 +2883,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     if menb_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_ENTITY_BASES }
     if mblx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_BLOCK_EXTRAS }
     if mcrt_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_CRITERION_TRIGGERS }
+    if mflx_off > 0u32 { header_flags = header_flags | CONTENT_FLAG_FLUID_EXTRAS }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
     out.put_u32_le(8u64, header_flags)
@@ -2904,6 +2913,8 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
             mcst_off
         } else if i == TBL_ENCHANTMENT {
             mitx_off
+        } else if i == TBL_SOUND {
+            mflx_off
         } else if i == TBL_PARTICLE {
             mcrt_off
         } else if i == TBL_BIOME {
@@ -3137,6 +3148,10 @@ priv struct TrailingSpans {
     pub mcrt_off: u64
     pub mcrt_end: u64
     pub mcrt: TableSpan
+    pub has_mflx: bool
+    pub mflx_off: u64
+    pub mflx_end: u64
+    pub mflx: TableSpan
 }
 
 @derive(Copy, Eq)
@@ -3539,6 +3554,7 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
     let has_menb: bool = (layout.flags & CONTENT_FLAG_ENTITY_BASES) != 0u32
     let has_mblx: bool = (layout.flags & CONTENT_FLAG_BLOCK_EXTRAS) != 0u32
     let has_mcrt: bool = (layout.flags & CONTENT_FLAG_CRITERION_TRIGGERS) != 0u32
+    let has_mflx: bool = (layout.flags & CONTENT_FLAG_FLUID_EXTRAS) != 0u32
     let mshp_off: u64 = 0u64
     let mshp_end: u64 = 0u64
     let mshp: TableSpan = empty_span()
@@ -3866,6 +3882,36 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
             return .Err(.TableOutOfBounds)
         }
     }
+    let mflx_off: u64 = 0u64
+    let mflx_end: u64 = 0u64
+    let mflx: TableSpan = empty_span()
+    if has_mflx {
+        match validate_mflx_header(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => {
+                mflx_off = value.0
+                mflx_end = value.1
+                mflx = value.2
+            },
+        }
+        if (has_mshp && ranges_overlap(mshp_off, mshp_end, mflx_off, mflx_end))
+            || (msh2.present && ranges_overlap(msh2.off, msh2.off + msh2.len, mflx_off, mflx_end))
+            || (mbsp.present && ranges_overlap(mbsp.off, mbsp.off + mbsp.len, mflx_off, mflx_end))
+            || (has_mblb && ranges_overlap(mblb_off, mblb_end, mflx_off, mflx_end))
+            || (mset.present && ranges_overlap(mset.off, mset.off + mset.len, mflx_off, mflx_end))
+            || (has_mitm && ranges_overlap(mitm_off, mitm_end, mflx_off, mflx_end))
+            || (has_mcst && ranges_overlap(mcst_off, mcst_end, mflx_off, mflx_end))
+            || (mitx.present && ranges_overlap(mitx.off, mitx.off + mitx.len, mflx_off, mflx_end))
+            || (mitd.present && ranges_overlap(mitd.off, mitd.off + mitd.len, mflx_off, mflx_end))
+            || (mttp.present && ranges_overlap(mttp.off, mttp.off + mttp.len, mflx_off, mflx_end))
+            || (has_mgrl && ranges_overlap(mgrl_off, mgrl_end, mflx_off, mflx_end))
+            || (has_menb && ranges_overlap(menb_off, menb_end, mflx_off, mflx_end))
+            || (has_mblx && ranges_overlap(mblx_off, mblx_end, mflx_off, mflx_end))
+            || (has_mcrt && ranges_overlap(mcrt_off, mcrt_end, mflx_off, mflx_end))
+        {
+            return .Err(.TableOutOfBounds)
+        }
+    }
     .Ok(TrailingSpans {
         has_mshp: has_mshp
         mshp_off: mshp_off
@@ -3903,6 +3949,10 @@ priv fn validate_trailing_headers(raw: [u8], layout: DirLayout) -> Result<Traili
         mcrt_off: mcrt_off
         mcrt_end: mcrt_end
         mcrt: mcrt
+        has_mflx: has_mflx
+        mflx_off: mflx_off
+        mflx_end: mflx_end
+        mflx: mflx
     })
 }
 
@@ -4094,6 +4144,12 @@ priv fn validate_trailing_bodies(raw: [u8], layout: DirLayout, tr: TrailingSpans
     }
     if tr.has_mcrt {
         match validate_mcrt_body(raw, layout, tr.mcrt) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    if tr.has_mflx {
+        match validate_mflx_body(raw, layout, tr.mflx) {
             .Err { error } => return .Err(error),
             .Ok { value } => { let _ = value },
         }
@@ -4509,6 +4565,7 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         entity_bases: trailing.menb
         block_extras: trailing.mblx
         criterion_triggers: trailing.mcrt
+        fluid_extras: trailing.mflx
     }
 }
 

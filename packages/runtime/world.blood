@@ -7647,6 +7647,44 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_TRIGGER_CRITERION, req.view_of(), mut out)
         rc == 1i32 && out[0u64] == 1u8
     }
+    fn set_block_flags(dim: i32, x: i32, y: i32, z: i32, state_id: u32, flags: u32) -> bool {
+        if h == 0u64 || (flags & (~marrow.SET_BLOCK_FLAGS_MASK)) != 0u32 { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, flags)
+        rtw_hc_bool(wb_sync_fn(h), HC_SET_BLOCK_FLAGS, req)
+    }
+    fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool {
+        if h == 0u64 || !marrow.is_allowed_level_event(event_id) { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, event_id)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        wire.put_u32_le(mut req, 20u64, data)
+        rtw_hc_bool(wb_sync_fn(h), HC_LEVEL_EVENT, req)
+    }
+    fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
+        if h == 0u64 || !max_destroy_progress.is_finite() || max_destroy_progress < 0.0f32
+            || (flags & (~marrow.IMITATE_FLAGS_MASK)) != 0u32
+        {
+            return false
+        }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, max_destroy_progress.to_bits())
+        wire.put_u32_le(mut req, 24u64, flags)
+        rtw_hc_bool(wb_sync_fn(h), HC_SET_BLOCK_IMITATE, req)
+    }
     fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool {
         if h == 0u64 || count > 99u32 { return false }
         let fn_addr: u64 = wb_sync_fn(h)

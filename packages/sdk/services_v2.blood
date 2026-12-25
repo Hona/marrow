@@ -502,6 +502,9 @@ pub const COMBAT_FLAG_IS_FIRE: u32 = 1u32 << 5u32
 pub const COMBAT_FLAG_IS_FALL: u32 = 1u32 << 6u32
 /// `CombatEventInfo.flags` bit: damage source is tagged `#minecraft:is_explosion`.
 pub const COMBAT_FLAG_IS_EXPLOSION: u32 = 1u32 << 7u32
+/// `CombatEventInfo.flags` bit 8: victim is an `ItemEntity` (`ItemEntity.hurtServer`); `weapon_hash` holds
+/// `damage_type_hash`, and `Core.event_context()` carries `(dim, x, y, z)`, `item_hash`, and `block_hash = damage_type_hash`.
+pub const COMBAT_FLAG_ITEM_ENTITY: u32 = 1u32 << 8u32
 
 /// Compact snapshot of the active `HOOK_COMBAT_DAMAGE` mailbox (`32` bytes, `@repr(C)`).
 @repr(C)
@@ -3292,8 +3295,10 @@ pub const RAYCAST_COLLISION: u32 = 0u32
 pub const RAYCAST_OUTLINE: u32 = 1u32
 /// `WorldRead.raycast_shapes` flag bit 1 enabling hits on fluid states (`BLOCK_FLUID_WATER | BLOCK_FLUID_LAVA`).
 pub const RAYCAST_HIT_FLUIDS: u32 = 2u32
-/// Bitmask of all valid `WorldRead.raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS`).
-pub const RAYCAST_VALID_MASK: u32 = 3u32
+/// `WorldRead.raycast_shapes` flag bit 2: hit only fluid source states (`BLOCK_FLUID_SOURCE`, matching `ClipContext.Fluid.SOURCE_ONLY`).
+pub const RAYCAST_FLUID_SOURCE_ONLY: u32 = 4u32
+/// Bitmask of all valid `WorldRead.raycast_shapes` flag bits (`RAYCAST_OUTLINE | RAYCAST_HIT_FLUIDS | RAYCAST_FLUID_SOURCE_ONLY`).
+pub const RAYCAST_VALID_MASK: u32 = 7u32
 
 /// `ItemDetails.flags` bit 0: stack has an explicit custom name (`DataComponents.CUSTOM_NAME`).
 pub const ITEM_FLAG_CUSTOM_NAME: u32 = 1u32
@@ -3488,6 +3493,24 @@ pub const BLOCK_BONEMEALABLE: u32 = 4096u32
 pub const BLOCK_OCCLUDES: u32 = 8192u32
 /// `BlockFacts.flags` bit 14: state's outline shape is a full `1x1x1` cube (`Block.isShapeFullBlock(outline)`).
 pub const BLOCK_FULL_CUBE: u32 = 16384u32
+/// `BlockFacts.flags` bit 15: `DOWN` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_DOWN: u32 = 1u32 << 15u32
+/// `BlockFacts.flags` bit 16: `UP` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_UP: u32 = 1u32 << 16u32
+/// `BlockFacts.flags` bit 17: `NORTH` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_NORTH: u32 = 1u32 << 17u32
+/// `BlockFacts.flags` bit 18: `SOUTH` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_SOUTH: u32 = 1u32 << 18u32
+/// `BlockFacts.flags` bit 19: `WEST` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_WEST: u32 = 1u32 << 19u32
+/// `BlockFacts.flags` bit 20: `EAST` face is sturdy (`SupportType.FULL`).
+pub const BLOCK_STURDY_EAST: u32 = 1u32 << 20u32
+/// `BlockFacts.flags` bit 21: `DOWN` face supports center (`SupportType.CENTER`, e.g. hanging lantern/chain).
+pub const BLOCK_SUPPORT_CENTER_DOWN: u32 = 1u32 << 21u32
+/// `BlockFacts.flags` bit 22: `UP` face supports center (`SupportType.CENTER`, e.g. torch/lantern).
+pub const BLOCK_SUPPORT_CENTER_UP: u32 = 1u32 << 22u32
+/// `BlockFacts.flags` bit 23: `Block.isExceptionForConnection(state)` is `true`.
+pub const BLOCK_CONNECT_EXCEPTION: u32 = 1u32 << 23u32
 
 /// Sentinel block-state ID written by `WorldRead.get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32
@@ -3701,6 +3724,8 @@ pub const PLAYER_FLAG_INVULNERABLE: u32 = 1u32 << 11u32
 pub const PLAYER_FLAG_FULLY_FROZEN: u32 = 1u32 << 12u32
 /// `PlayerVitals.flags` bit 13: player is currently fall-flying / gliding (`LivingEntity.isFallFlying`).
 pub const PLAYER_FLAG_FALL_FLYING: u32 = 1u32 << 13u32
+/// `PlayerVitals.flags` bit 14: player's main arm is left (`Player.getMainArm() == HumanoidArm.LEFT`).
+pub const PLAYER_FLAG_LEFT_HANDED: u32 = 1u32 << 14u32
 
 /// Vanilla survival game mode discriminant (`0`).
 pub const GAME_MODE_SURVIVAL: u8 = 0u8
@@ -4433,6 +4458,16 @@ pub shareable service WorldWrite {
     /// Stages the replacement stack (or empty when `count == 0`) written back into the active
     /// dispenser slot during `on_dispense`, skipping vanilla `DispenseBehavior`.
     fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool
+    /// Synchronously sets a loaded block state with allowlisted vanilla update flags (`SET_BLOCK_*`,
+    /// for example `SET_BLOCK_UPDATE_CLIENTS | SET_BLOCK_KNOWN_SHAPE` = `2 | 16` to skip neighbor shape updates).
+    fn set_block_flags(dim: i32, x: i32, y: i32, z: i32, state_id: u32, flags: u32) -> bool
+    /// Broadcasts an allowlisted vanilla `ServerLevel.levelEvent` (including `LEVEL_EVENT_DESTROY_BLOCK = 2001`,
+    /// where `data` is resolved as a `state_id`, and `LEVEL_EVENT_EXTINGUISH_FIRE = 1009`).
+    fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool
+    /// Delegates a `MarrowBlock`'s `getCloneItemStack` and/or `getDestroyProgress` at `(dim, x, y, z)`
+    /// to `state_id` (capped by `max_destroy_progress` when `> 0.0`). Pass `state_id = 0` to clear.
+    /// Rejects `MarrowBlock` self-imitation and clears automatically when the block is removed.
+    fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

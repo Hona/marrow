@@ -200,7 +200,7 @@ pub fn rtw_spawn_particle(
 ) -> bool needs { sys.SysC } {
     if count > marrow.PARTICLE_MAX_COUNT
         || (flags & (~marrow.PARTICLE_FLAG_MASK)) != 0u32
-        || (particle_hash == 0u64 && (flags & marrow.PARTICLE_FLAG_ITEM) == 0u32)
+        || (particle_hash == 0u64 && (flags & (marrow.PARTICLE_FLAG_ITEM | marrow.PARTICLE_FLAG_BLOCK)) == 0u32)
         || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
         || !std.f64.is_finite(delta.x) || !std.f64.is_finite(delta.y) || !std.f64.is_finite(delta.z)
         || !std.f32.is_finite(speed)

@@ -20,8 +20,32 @@ pub const MBLX_PLACE_CHECK: u32 = 1u32 << 3u32
 pub const MBLX_BOUNCE_SUPPRESS_FALL: u32 = 1u32 << 4u32
 /// `MBLX` flag: treat this block as a campfire signal-smoke source (like `minecraft:hay_block`).
 pub const MBLX_CAMPFIRE_SIGNAL_SMOKE: u32 = 1u32 << 5u32
+/// `MBLX` flag: default `STATE_LIT` to `true` (and set `lit = !waterlogged` on placement when `MBLX_WATER_EXTINGUISHES` is also set).
+pub const MBLX_DEFAULT_LIT: u32 = 1u32 << 6u32
+/// `MBLX` flag: enable `BlockBehaviour.Properties.ignitedByLava()`.
+pub const MBLX_IGNITED_BY_LAVA: u32 = 1u32 << 7u32
+/// `MBLX` flag: force `BlockSetType.IRON` on `MBLB` doors/trapdoors/buttons/plates regardless of `min_tool_tier`.
+pub const MBLX_BLOCK_SET_IRON: u32 = 1u32 << 8u32
+/// `MBLX` flag: `BlockBehaviour.isPathfindable` always returns `false`.
+pub const MBLX_NOT_PATHFINDABLE: u32 = 1u32 << 9u32
+/// `MBLX` flag: `BlockBehaviour.propagatesSkylightDown` returns `true` when not waterlogged.
+pub const MBLX_PROPAGATES_SKYLIGHT: u32 = 1u32 << 10u32
+/// `MBLX` flag: `NodeEvaluator.isBurningBlock` returns `true` (when `LIT` is absent or `true`).
+pub const MBLX_BURNING_PATH: u32 = 1u32 << 11u32
+/// `MBLX` flag: dispatch `.BlockEvent` (`BEV_ENTITY_INSIDE`) when an entity intersects this block on the server.
+pub const MBLX_ENTITY_INSIDE_EVENT: u32 = 1u32 << 12u32
+/// `MBLX` flag: waterlogging or splash/lingering water potions (`AbstractThrownPotion.douseFire`) extinguish this block.
+pub const MBLX_WATER_EXTINGUISHES: u32 = 1u32 << 13u32
+/// `MBLX` flag: burning projectiles (with `mayInteract`) relight an unlit, non-waterlogged `STATE_LIT` block.
+pub const MBLX_PROJECTILE_RELIGHT: u32 = 1u32 << 14u32
+/// `MBLX` flag: dispatch `.BlockEvent` (`BEV_PROJECTILE_HIT`) from `onProjectileHit` on the server.
+pub const MBLX_PROJECTILE_HIT_EVENT: u32 = 1u32 << 15u32
+/// `MBLX` flag: dispatch synchronous `.BlockEvent` (`BEV_NEIGHBOR_CHANGED`) from `neighborChanged` on the server.
+pub const MBLX_NEIGHBOR_EVENT: u32 = 1u32 << 16u32
+/// `MBLX` flag: set `BlockBehaviour.Properties.instrument(NoteBlockInstrument.BASS)`.
+pub const MBLX_INSTRUMENT_BASS: u32 = 1u32 << 17u32
 /// Bitmask of all defined `MBLX_*` flags.
-pub const MBLX_FLAGS_MASK: u32 = (1u32 << 6u32) - 1u32
+pub const MBLX_FLAGS_MASK: u32 = (1u32 << 18u32) - 1u32
 
 /// `BlockExtras.push_reaction`: keep the default `MarrowBlock` rule (`IMMOVEABLE` unless `BLK_TICKLESS`).
 pub const PUSH_DEFAULT: u8 = 0u8

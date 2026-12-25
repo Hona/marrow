@@ -68,6 +68,24 @@ public final class BlockFactsCodec {
     public static final int BLOCK_OCCLUDES = 8192;
     /** {@code BlockFacts.flags} bit 14: state's outline shape is a full {@code 1x1x1} cube ({@code Block.isShapeFullBlock}). */
     public static final int BLOCK_FULL_CUBE = 16384;
+    /** {@code BlockFacts.flags} bit 15: {@code DOWN} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_DOWN = 1 << 15;
+    /** {@code BlockFacts.flags} bit 16: {@code UP} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_UP = 1 << 16;
+    /** {@code BlockFacts.flags} bit 17: {@code NORTH} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_NORTH = 1 << 17;
+    /** {@code BlockFacts.flags} bit 18: {@code SOUTH} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_SOUTH = 1 << 18;
+    /** {@code BlockFacts.flags} bit 19: {@code WEST} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_WEST = 1 << 19;
+    /** {@code BlockFacts.flags} bit 20: {@code EAST} face is sturdy ({@code SupportType.FULL}). */
+    public static final int BLOCK_STURDY_EAST = 1 << 20;
+    /** {@code BlockFacts.flags} bit 21: {@code DOWN} face supports center ({@code SupportType.CENTER}). */
+    public static final int BLOCK_SUPPORT_CENTER_DOWN = 1 << 21;
+    /** {@code BlockFacts.flags} bit 22: {@code UP} face supports center ({@code SupportType.CENTER}). */
+    public static final int BLOCK_SUPPORT_CENTER_UP = 1 << 22;
+    /** {@code BlockFacts.flags} bit 23: {@code Block.isExceptionForConnection(state)} is {@code true}. */
+    public static final int BLOCK_CONNECT_EXCEPTION = 1 << 23;
     /** Sentinel block-state ID for unloaded sections or coordinates outside build height. */
     public static final int BLOCK_UNLOADED = 0xFFFF_FFFF;
 

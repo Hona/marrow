@@ -8542,6 +8542,28 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn set_block_flags(dim: i32, x: i32, y: i32, z: i32, state_id: u32, flags: u32) -> bool {
+        if (flags & (~SET_BLOCK_FLAGS_MASK)) != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            set_block_locked(mut st, dim, x, y, z, state_id)
+            st.fluid_block.last_set_block_flags = .Some(flags)
+            true
+        })
+    }
+    fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool {
+        if !is_allowed_level_event(event_id) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.fluid_block.level_events.push(SimLevelEvent { dim, event_id, x, y, z, data })
+            true
+        })
+    }
+    fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
+        if !max_destroy_progress.is_finite() || max_destroy_progress < 0.0f32 || (flags & (~IMITATE_FLAGS_MASK)) != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.fluid_block.imitates.push(SimBlockImitate { dim, x, y, z, state_id, max_destroy_progress, flags })
+            true
+        })
+    }
     fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool {
         if count > 99u32 { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {

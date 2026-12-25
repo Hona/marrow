@@ -8378,7 +8378,7 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
             || count > PARTICLE_MAX_COUNT
             || (flags & (~PARTICLE_FLAG_MASK)) != 0u32
-            || (particle_hash == 0u64 && (flags & PARTICLE_FLAG_ITEM) == 0u32)
+            || (particle_hash == 0u64 && (flags & (PARTICLE_FLAG_ITEM | PARTICLE_FLAG_BLOCK)) == 0u32)
             || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
             || !std.f64.is_finite(delta.x) || !std.f64.is_finite(delta.y) || !std.f64.is_finite(delta.z)
             || !std.f32.is_finite(speed)
@@ -8849,6 +8849,44 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 8u64, meta_id)
         wire.put_u32_le(mut req, 12u64, count)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_DISPENSE_SET_RESULT, req)
+    }
+    fn set_block_flags(dim: i32, x: i32, y: i32, z: i32, state_id: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || (flags & (~SET_BLOCK_FLAGS_MASK)) != 0u32 { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_FLAGS, req)
+    }
+    fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !is_allowed_level_event(event_id) { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u32_le(mut req, 4u64, event_id)
+        wire.put_i32_le(mut req, 8u64, x)
+        wire.put_i32_le(mut req, 12u64, y)
+        wire.put_i32_le(mut req, 16u64, z)
+        wire.put_u32_le(mut req, 20u64, data)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LEVEL_EVENT, req)
+    }
+    fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !max_destroy_progress.is_finite()
+            || max_destroy_progress < 0.0f32 || (flags & (~IMITATE_FLAGS_MASK)) != 0u32
+        {
+            return false
+        }
+        let req: [u8; 28] = [0u8; 28]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u32_le(mut req, 16u64, state_id)
+        wire.put_u32_le(mut req, 20u64, max_destroy_progress.to_bits())
+        wire.put_u32_le(mut req, 24u64, flags)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_IMITATE, req)
     }
 }
 
