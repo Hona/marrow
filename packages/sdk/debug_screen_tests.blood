@@ -1,0 +1,153 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn dbg_t_zero_alloc_codecs() -> bool {
+    let ev: DebugKeyEvent = DebugKeyEvent { key: KEY_M, scancode: 16u32, mods: MOD_SHIFT | MOD_CTRL, flags: DEBUG_KEY_FLAG_CONSUMED }
+    let kb: [u8; 12] = [0u8; 12]
+    if !encode_debug_key_event(mut kb, ev) { return false }
+    if decode_debug_key_event(kb) != .Some(ev) { return false }
+
+    let st: DebugOverlayState = DebugOverlayState {
+        flags: DEBUG_STATE_OVERLAY_VISIBLE | DEBUG_STATE_FPS_CHARTS | DEBUG_STATE_IN_LEVEL,
+        gui_scale: 3u32, debug_gui_scale: 2u32, debug_width: 640u32, debug_height: 360u32,
+        window_w: 1280u32, window_h: 720u32, reset_seq: 4u32,
+    }
+    let sb: [u8; 32] = [0u8; 32]
+    if !encode_debug_overlay_state(mut sb, st) { return false }
+    decode_debug_overlay_state(sb) == .Some(st)
+}
+
+priv fn dbg_t_push_u16_str(mut w: prim.ByteWriter, s: str) {
+    let b: [u8] = s
+    w.push_u16_le(b.len().to_u16())
+    w.push_bytes(b)
+}
+
+test "debug_screen_codecs_keys_and_sim_host" {
+    assert dbg_t_zero_alloc_codecs()
+    assert KEY_F2 == 291u32 && KEY_F3 == 292u32 && KEY_F4 == 293u32 && KEY_F5 == 294u32
+    assert KEY_F10 == 299u32 && KEY_F11 == 300u32 && KEY_F12 == 301u32
+    assert debug_entry_flags_valid(DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY | DEBUG_ENTRY_FLAG_PREFER_RIGHT)
+    assert !debug_entry_flags_valid(DEBUG_ENTRY_FLAG_PREFER_LEFT | DEBUG_ENTRY_FLAG_PREFER_RIGHT)
+    assert !debug_entry_flags_valid(0x10u8)
+    assert client_option_int_bounds(CLIENT_OPT_RENDER_DISTANCE) == .Some((2i32, 32i32))
+    assert client_option_int_bounds(CLIENT_OPT_SIMULATION_DISTANCE) == .Some((5i32, 32i32))
+    assert client_option_int_bounds(99u32) is .None
+
+    // Build and decode MDE1.
+    let ew: prim.ByteWriter = prim.ByteWriter.with_capacity(128u64)
+    ew.push_u32_le(MDE1_MAGIC)
+    ew.push_u16_le(MDE1_VERSION)
+    ew.push_u16_le(0u16)
+    ew.push_u32_le(1u32)
+    ew.push_u8(DEBUG_SIDE_LEFT)
+    ew.push_u8(0u8)
+    ew.push_u16_le(1u16)
+    ew.push_u16_le(1u16)
+    dbg_t_push_u16_str(mut ew, "appleskin:food_stats")
+    dbg_t_push_u16_str(mut ew, "Food Stats")
+    dbg_t_push_u16_str(mut ew, "line0")
+    dbg_t_push_u16_str(mut ew, "Hunger")
+    dbg_t_push_u16_str(mut ew, "20")
+    let mde: Vec<u8> = ew.into_vec()
+    let .Some(snap) = decode_debug_entries(mde.view_of()) else { assert false; return }
+    assert snap.groups.len() == 1u64
+    assert snap.groups[0u64].entry_id == "appleskin:food_stats"
+    assert snap.groups[0u64].facts[0u64].label == "Hunger" && snap.groups[0u64].facts[0u64].value == "20"
+
+    // Build and decode MDG1.
+    let gw: prim.ByteWriter = prim.ByteWriter.with_capacity(128u64)
+    gw.push_u32_le(MDG1_MAGIC)
+    gw.push_u16_le(MDG1_VERSION)
+    gw.push_u16_le(MDG1_FLAG_HAS_BLOCK)
+    gw.push_i32_le(1i32)
+    gw.push_i32_le(63i32)
+    gw.push_i32_le(-2i32)
+    dbg_t_push_u16_str(mut gw, "minecraft:grass_block")
+    gw.push_u16_le(1u16)
+    dbg_t_push_u16_str(mut gw, "snowy")
+    dbg_t_push_u16_str(mut gw, "false")
+    gw.push_u8(DEBUG_PROP_FALSE)
+    gw.push_u16_le(1u16)
+    dbg_t_push_u16_str(mut gw, "minecraft:dirt")
+    let mdg: Vec<u8> = gw.into_vec()
+    let .Some(tgt) = decode_debug_target(mdg.view_of()) else { assert false; return }
+    let .Some(tb) = tgt.block else { assert false; return }
+    assert tb.x == 1i32 && tb.y == 63i32 && tb.z == -2i32 && tb.id == "minecraft:grass_block"
+    assert tb.props[0u64].bool_kind == DEBUG_PROP_FALSE && tb.tags[0u64] == "minecraft:dirt"
+
+    // Build and decode MDT1.
+    let tw: prim.ByteWriter = prim.ByteWriter.with_capacity(512u64)
+    let fixed: [u8; 376] = [0u8; 376]
+    wire.put_u32_le(mut fixed, 0u64, MDT1_MAGIC)
+    wire.put_u16_le(mut fixed, 4u64, MDT1_VERSION)
+    wire.put_u16_le(mut fixed, 6u64, MDT1_FIXED_BYTES.to_u16())
+    wire.put_i32_le(mut fixed, 12u64, 120i32)
+    fixed[31u64] = MDT1_STRING_COUNT
+    wire.put_i32_le(mut fixed, 360u64, 2026i32)
+    tw.push_bytes(fixed)
+    let si: u8 = 0u8
+    while si < MDT1_STRING_COUNT {
+        dbg_t_push_u16_str(mut tw, if si == 0u8 { "26.4.1" } else if si == 13u8 { "Vulkan" } else { "" })
+        si += 1u8
+    }
+    let mdt: Vec<u8> = tw.into_vec()
+    let .Some(tel) = decode_debug_telemetry(mdt.view_of()) else { assert false; return }
+    assert tel.fps == 120i32 && tel.clock_year == 2026i32 && tel.mc_version == "26.4.1" && tel.graphics_api == "Vulkan"
+
+    // SimHost behavior, reducedDebugInfo redaction on debug_target, and cap denial.
+    let s = sim_new()
+    defer sim_close(move s)
+    let ds: DebugOverlayState = debug_overlay_state_empty()
+    sim_set_debug_overlay_state(s, .Some(ds))
+    sim_set_debug_key_event(s, .Some(DebugKeyEvent { key: KEY_F, scancode: 9u32, mods: MOD_SHIFT, flags: 0u8 }))
+    sim_set_debug_entries(s, .Some(mde))
+    sim_set_debug_telemetry(s, .Some(mdt))
+    sim_set_debug_target(s, .Some(mdg))
+
+    let buf: [u8; 1024] = [0u8; 1024]
+    let tiny: [u8; 4] = [0u8; 4]
+    provide { SimHost(s) } {
+        assert Input.debug_key_event() is .Some(ke) && ke.key == KEY_F && ke.mods == MOD_SHIFT
+        assert Ui.debug_overlay_control(DEBUG_CTRL_OVERLAY_VISIBLE | DEBUG_CTRL_FPS_CHARTS, DEBUG_CTRL_OVERLAY_VISIBLE | DEBUG_CTRL_FPS_CHARTS)
+        assert Ui.debug_overlay_state() is .Some(cur) && (cur.flags & DEBUG_STATE_FPS_CHARTS) != 0u32
+        assert Ui.debug_overlay_control(DEBUG_CTRL_NETWORK_CHARTS, DEBUG_CTRL_NETWORK_CHARTS)
+        assert Ui.debug_overlay_state() is .Some(cur2) && (cur2.flags & DEBUG_STATE_FPS_CHARTS) == 0u32 && (cur2.flags & DEBUG_STATE_NETWORK_CHARTS) != 0u32
+        assert !Ui.debug_register_entry("minecraft:fps", "Bad", 0u8)
+        assert Ui.debug_register_entry("appleskin:food_stats", "Food Stats", DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY)
+        let eh: u64 = std.hash.xxh64("appleskin:food_stats", 0u64)
+        assert Ui.debug_set_fact(eh, "Hunger", "20")
+        assert Ui.debug_set_fact(eh, "Hunger", "18")
+        assert Ui.debug_clear(eh)
+        let need: i64 = Ui.debug_telemetry(mut tiny)
+        assert need > 376i64 && tiny[0u64] == 0u8
+        assert Ui.debug_telemetry(mut buf) == need
+        assert Ui.debug_entries_snapshot(false, mut buf) > 12i64
+        assert Ui.debug_target(20.0f32, mut buf) > 8i64
+        assert Ui.client_option_int_get(CLIENT_OPT_RENDER_DISTANCE) == .Some(12i32)
+        assert Ui.client_option_int_set(CLIENT_OPT_RENDER_DISTANCE, 99i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_RENDER_DISTANCE) == .Some(32i32)
+        assert Ui.client_option_int_set(CLIENT_OPT_SIMULATION_DISTANCE, 1i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_SIMULATION_DISTANCE) == .Some(5i32)
+        assert !Ui.client_option_int_set(99u32, 10i32)
+        assert Ui.set_hud_suppress(HUD_SUPPRESS_DEBUG_TEXT)
+    }
+
+    // Under reducedDebugInfo, debug_target returns 0.
+    let ds_red: DebugOverlayState = debug_overlay_state_empty()
+    ds_red.flags = DEBUG_STATE_REDUCED_DEBUG_INFO
+    sim_set_debug_overlay_state(s, .Some(ds_red))
+    provide { SimHost(s) } {
+        assert Ui.debug_target(20.0f32, mut buf) == 0i64
+    }
+
+    // Without CAP_WORLD_READ, debug_target is denied (-1).
+    sim_set_debug_overlay_state(s, .Some(debug_overlay_state_empty()))
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_READ)
+    })
+    provide { SimHost(s) } {
+        assert Ui.debug_target(20.0f32, mut buf) == -1i64
+        assert Ui.debug_telemetry(mut buf) > 376i64
+    }
+}

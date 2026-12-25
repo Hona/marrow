@@ -4329,6 +4329,7 @@ priv fn loader_fill_event_from_frame(
     if hook_id == loader_hook_bit_id(wire.HOOK_CLIENT_COMMAND)
         || hook_id == loader_hook_bit_id(wire.HOOK_SCREEN_MOUSE)
         || hook_id == loader_hook_bit_id(wire.HOOK_HUD_PHASE)
+        || hook_id == loader_hook_bit_id(wire.HOOK_DEBUG_KEY)
     {
         let ent: u64 = if bridge_player_entity != 0u64 {
             bridge_player_entity
@@ -4779,6 +4780,31 @@ priv fn svc_dispatch_input(
         let pitch: f32 = if b_sl35[0u64].has_view_angles { b_sl35[0u64].view_pitch } else { b_sl35[0u64].cam_pitch }
         rt_box_put<HostBridge>(bh, move b_bx35)
         svc_reply_f32_pair(out_ptr, out_cap, yaw, pitch)
+    } else if op == marrow.OP_INPUT_DEBUG_KEY_EVENT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 13u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx_dk: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl_dk: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_dk)
+        if b_sl_dk[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx_dk)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ev_opt: Option<marrow.DebugKeyEvent> = if b_sl_dk[0u64].debug_screen.current_key_event.is_some() {
+            b_sl_dk[0u64].debug_screen.current_key_event
+        } else if b_sl_dk[0u64].frame_addr == 0u64 {
+            b_sl_dk[0u64].sim.current_debug_key_event
+        } else {
+            .None
+        }
+        rt_box_put<HostBridge>(bh, move b_bx_dk)
+        let out_buf: [u8; 13] = [0u8; 13]
+        if ev_opt is .Some(ev) {
+            if marrow.encode_debug_key_event(mut out_buf[1u64..13u64], ev) {
+                out_buf[0u64] = 1u8
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
     } else if op == marrow.OP_INPUT_SCREEN_MOUSE_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -10533,6 +10559,9 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG {
         return rt_tp_dispatch_core_cfg(bh, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
+        return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT

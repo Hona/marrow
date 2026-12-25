@@ -590,7 +590,7 @@ pub struct AbiSchema {
     pub fields: Vec<AbiFieldSpec>
     /// Explicit union or enclosing aggregate aliases over `fields`.
     pub field_aliases: Vec<AbiFieldAlias>
-    /// Active hook bit specifications (`0..49`).
+    /// Active hook bit specifications (`0..53`).
     pub hooks: Vec<AbiHookSpec>
     /// `CmdRing` opcode specifications (`1..35` + `0xFFFF`).
     pub cmds: Vec<AbiCmdSpec>
@@ -1324,7 +1324,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_field(schema, "HF_OUT_MOVE_BLOCK", HF_OUT_MOVE_BLOCK) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_field(schema, "HF_COMBAT_LOOT_MAILBOX", HF_COMBAT_LOOT_MAILBOX) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
-    // All 50 canonical hook bits 0..49 (checked via legacy names for 40..44 too).
+    // All 54 canonical hook bits 0..53 (checked via legacy names for 40..44 too).
     match as_expect_hook(schema, "HOOK_INIT", HOOK_INIT) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_SHUTDOWN", HOOK_SHUTDOWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_CLIENT_TICK", HOOK_CLIENT_TICK) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1378,6 +1378,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_ITEM_TOOLTIP", HOOK_ITEM_TOOLTIP) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_LIVING_DEATH", HOOK_LIVING_DEATH) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_ENTITY_INTERACT", HOOK_ENTITY_INTERACT) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_DEBUG_KEY", HOOK_DEBUG_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -1497,7 +1498,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
 /// - Hook bits in `0..63`, zero duplicate bits/names/legacy aliases/`fn_name`s, and valid `required_caps`.
 /// - Zero duplicate command or event opcodes/names, non-zero opcodes, and valid `required_cap`.
 /// - No emitted schema constant uses the six reserved generated `CMD_CHUNK_FORCE_*` layout names.
-/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..49`, events `1..23`,
+/// - Exact parity against all existing `wire/lib.blood` offsets, hooks `0..53`, events `1..23`,
 ///   commands `1..31` + `0xFFFF`, host/out flags, `BMOD_OP_*`, and `QUERY_*`.
 ///
 /// Returns the deterministic 64-bit `abi_schema_hash` on success.
@@ -2059,6 +2060,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 50u8, "HOOK_ITEM_TOOLTIP", "", "on_item_tooltip", .Client, ABI_CAP_HUD, .Wired, "Client hook fired when building a visible vanilla item tooltip or resolving a dynamic Marrow item name.")
     as_push_h(mut h, 51u8, "HOOK_LIVING_DEATH", "", "on_living_death", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on LivingEntity totem death-protection check, death, and player respawn; set OUT_CANCEL_EVENT on totem check to save the entity.")
     as_push_h(mut h, 52u8, "HOOK_ENTITY_INTERACT", "", "on_entity_interact", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on Player.interactOn and MarrowItem.interactLivingEntity; set OUT_CANCEL_EVENT to consume.")
+    as_push_h(mut h, 53u8, "HOOK_DEBUG_KEY", "", "on_debug_key", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired at KeyboardHandler.handleDebugKeys for F3+<key> combos; set OUT_CANCEL_EVENT to consume and mark usedDebugKeyAsModifier.")
     h
 }
 
@@ -2208,7 +2210,7 @@ priv fn as_build_queries() -> Vec<AbiOpSpec> {
 }
 
 /// Returns the canonical Marrow v2 ABI schema covering all `HostFrame` fields, aliases,
-/// hooks (`0..49`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
+/// hooks (`0..53`), commands (`1..35` + `0xFFFF`), events (`1..23`), host capabilities,
 /// host/out flags, `bmod_entry` opcodes, and `marrow_query` kinds.
 pub fn canonical_abi_schema() -> AbiSchema {
     AbiSchema {

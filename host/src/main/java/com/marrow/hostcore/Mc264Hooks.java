@@ -26,6 +26,7 @@ public final class Mc264Hooks {
     public static final String CONTAINER_SCREEN = "com/marrow/mc264/Mc264ContainerScreen";
     public static final String HUD_PHASES = "com/marrow/mc264/Mc264HudPhases";
     public static final String ITEM_TOOLTIPS = "com/marrow/mc264/Mc264ItemTooltips";
+    public static final String DEBUG_SCREEN = "com/marrow/mc264/Mc264DebugScreen";
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
@@ -103,6 +104,12 @@ public final class Mc264Hooks {
     public static final String CLS_SUBTITLE_OVERLAY = "net/minecraft/client/gui/components/SubtitleOverlay";
     public static final String CLS_DEBUG_SCREEN_ENTRY_LIST =
         "net/minecraft/client/gui/components/debug/DebugScreenEntryList";
+    public static final String CLS_DEBUG_SCREEN_OVERLAY =
+        "net/minecraft/client/gui/components/DebugScreenOverlay";
+    public static final String CLS_DEBUG_COLUMN =
+        "net/minecraft/client/gui/components/debug/DebugColumn";
+    public static final String CLS_DEBUG_SCREEN_ENTRIES =
+        "net/minecraft/client/gui/components/debug/DebugScreenEntries";
     public static final String CLS_KEYBOARD = "net/minecraft/client/KeyboardHandler";
     public static final String CLS_MOUSE = "net/minecraft/client/MouseHandler";
     public static final String CLS_SERVER = "net/minecraft/server/MinecraftServer";
@@ -1363,7 +1370,28 @@ public final class Mc264Hooks {
         Map.entry(CLS_DEBUG_SCREEN_ENTRY_LIST, List.of(
             Hook.headVeto("isCurrentlyEnabled", "(Lnet/minecraft/resources/ResourceKey;)Z",
                 HUD_PHASES, "shouldSuppressDebugEntry", "(Lnet/minecraft/resources/ResourceKey;)Z",
+                Arg.aload(1)),
+            Hook.head("rebuildCurrentList", "()V",
+                DEBUG_SCREEN, "onBeforeRebuildEntryList", "(Ljava/util/Map;)V",
+                Arg.field(CLS_DEBUG_SCREEN_ENTRY_LIST, "allStatuses", "Ljava/util/Map;"))
+        )),
+        Map.entry(CLS_DEBUG_SCREEN_OVERLAY, List.of(
+            Hook.tail("<init>", "(Lnet/minecraft/client/Minecraft;)V",
+                DEBUG_SCREEN, "onDebugOverlayReset", "()V"),
+            Hook.tail("reset", "()V",
+                DEBUG_SCREEN, "onDebugOverlayReset", "()V")
+        )),
+        Map.entry(CLS_DEBUG_COLUMN, List.of(
+            Hook.headVeto("add",
+                "(Lnet/minecraft/client/gui/components/debug/DebugGroupContents;Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;I)V",
+                DEBUG_SCREEN, "shouldSuppressDebugColumnAdd",
+                "(Lnet/minecraft/client/gui/components/debug/DebugGroupContents;)Z",
                 Arg.aload(1))
+        )),
+        Map.entry(CLS_DEBUG_SCREEN_ENTRIES, List.of(
+            Hook.tail("bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V",
+                DEBUG_SCREEN, "onDebugEntriesBootstrap", "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
         )),
         Map.entry(CLS_KEYBOARD, List.of(
             Hook.headVeto("keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V",
@@ -1371,7 +1399,11 @@ public final class Mc264Hooks {
                 Arg.lload(1), Arg.iload(3), Arg.aload(4)),
             Hook.headVeto("charTyped", "(JLnet/minecraft/client/input/CharacterEvent;)V",
                 ADAPTER, "onCharTyped", "(JLnet/minecraft/client/input/CharacterEvent;)Z",
-                Arg.lload(1), Arg.aload(3))
+                Arg.lload(1), Arg.aload(3)),
+            Hook.headVeto("handleDebugKeys", "(Lnet/minecraft/client/input/KeyEvent;)Z",
+                DEBUG_SCREEN, "onDebugKey", "(Lnet/minecraft/client/input/KeyEvent;)Z",
+                false, true,
+                Arg.aload(1))
         )),
         Map.entry(CLS_MOUSE, List.of(
             Hook.headVeto("onButton", "(JLnet/minecraft/client/input/MouseButtonInfo;I)V",

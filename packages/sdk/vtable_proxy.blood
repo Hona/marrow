@@ -2900,6 +2900,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         items.len().to_u32()
     }
+    fn debug_key_event() -> Option<DebugKeyEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<DebugKeyEvent>>(s, |mut st: SimState| -> Option<DebugKeyEvent> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+                return .None
+            }
+            st.current_debug_key_event
+        })
+    }
 
     // --- 2: Assets ---
     fn read_asset(path_hash: u64, mut out: [u8]) -> i64 {
@@ -6917,6 +6925,197 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn debug_overlay_state() -> Option<DebugOverlayState> {
+        std.sync.Shared.with_mutex<SimState, Option<DebugOverlayState>>(s, |mut st: SimState| -> Option<DebugOverlayState> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            st.debug_overlay_state
+        })
+    }
+    fn debug_overlay_control(set_mask: u32, values: u32) -> bool {
+        if (set_mask & (~DEBUG_CTRL_MASK)) != 0u32 || (values & (~DEBUG_CTRL_MASK)) != 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            st.debug_overlay_controls.push((set_mask, values))
+            if st.debug_overlay_state is .Some(cur) {
+                let next: DebugOverlayState = cur
+                if (set_mask & DEBUG_CTRL_OVERLAY_VISIBLE) != 0u32 {
+                    if (values & DEBUG_CTRL_OVERLAY_VISIBLE) != 0u32 {
+                        next.flags = next.flags | DEBUG_STATE_OVERLAY_VISIBLE | DEBUG_STATE_SHOW_DEBUG_SCREEN
+                    } else {
+                        next.flags = next.flags & (~(DEBUG_STATE_OVERLAY_VISIBLE | DEBUG_STATE_SHOW_DEBUG_SCREEN))
+                    }
+                }
+                if (set_mask & DEBUG_CTRL_PROFILER_CHART) != 0u32 {
+                    if (values & DEBUG_CTRL_PROFILER_CHART) != 0u32 {
+                        next.flags = next.flags | DEBUG_STATE_PROFILER_CHART
+                    } else {
+                        next.flags = next.flags & (~DEBUG_STATE_PROFILER_CHART)
+                    }
+                }
+                if (set_mask & DEBUG_CTRL_FPS_CHARTS) != 0u32 {
+                    if (values & DEBUG_CTRL_FPS_CHARTS) != 0u32 {
+                        next.flags = (next.flags | DEBUG_STATE_FPS_CHARTS) & (~DEBUG_STATE_NETWORK_CHARTS)
+                    } else {
+                        next.flags = next.flags & (~DEBUG_STATE_FPS_CHARTS)
+                    }
+                }
+                if (set_mask & DEBUG_CTRL_NETWORK_CHARTS) != 0u32 {
+                    if (values & DEBUG_CTRL_NETWORK_CHARTS) != 0u32 {
+                        next.flags = (next.flags | DEBUG_STATE_NETWORK_CHARTS) & (~DEBUG_STATE_FPS_CHARTS)
+                    } else {
+                        next.flags = next.flags & (~DEBUG_STATE_NETWORK_CHARTS)
+                    }
+                }
+                st.debug_overlay_state = .Some(next)
+            }
+            true
+        })
+    }
+    fn debug_register_entry(entry_id: str, group_title: str, flags: u8) -> bool {
+        if !debug_entry_flags_valid(flags)
+            || entry_id.len() < 3u64
+            || entry_id.len() > DEBUG_ENTRY_MAX_ID_BYTES
+            || group_title.len() > DEBUG_ENTRY_MAX_TITLE_BYTES
+            || !entry_id.contains(":")
+            || entry_id.starts_with("minecraft:")
+        {
+            return false
+        }
+        let h: u64 = std.hash.xxh64(entry_id, 0u64)
+        let id_c: str = entry_id.clone()
+        let ti_c: str = group_title.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.debug_entries_reg.len() {
+                if st.debug_entries_reg[i].entry_hash == h {
+                    st.debug_entries_reg[i].group_title = move ti_c
+                    st.debug_entries_reg[i].flags = flags
+                    return true
+                }
+                i += 1u64
+            }
+            if st.debug_entries_reg.len() >= DEBUG_ENTRY_MAX_COUNT { return false }
+            st.debug_entries_reg.push(SimDebugEntry {
+                entry_hash: h, entry_id: move id_c, group_title: move ti_c, flags,
+                facts: Vec.new<DebugEntryFact>(),
+            })
+            true
+        })
+    }
+    fn debug_set_fact(entry_hash: u64, label: str, value: str) -> bool {
+        if entry_hash == 0u64 || label.len() == 0u64
+            || label.len() > DEBUG_FACT_MAX_LABEL_BYTES
+            || value.len() > DEBUG_FACT_MAX_VALUE_BYTES
+        {
+            return false
+        }
+        let lc: str = label.clone()
+        let vc: str = value.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.debug_entries_reg.len() {
+                if st.debug_entries_reg[i].entry_hash == entry_hash {
+                    let fi: u64 = 0u64
+                    while fi < st.debug_entries_reg[i].facts.len() {
+                        if st.debug_entries_reg[i].facts[fi].label == lc {
+                            st.debug_entries_reg[i].facts[fi].value = move vc
+                            return true
+                        }
+                        fi += 1u64
+                    }
+                    if st.debug_entries_reg[i].facts.len() >= DEBUG_ENTRY_MAX_FACTS { return false }
+                    st.debug_entries_reg[i].facts.push(DebugEntryFact { label: move lc, value: move vc })
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+    }
+    fn debug_clear(entry_hash: u64) -> bool {
+        if entry_hash == 0u64 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let i: u64 = 0u64
+            while i < st.debug_entries_reg.len() {
+                if st.debug_entries_reg[i].entry_hash == entry_hash {
+                    st.debug_entries_reg[i].facts.clear()
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+    }
+    fn debug_entries_snapshot(_include_vanilla: bool, mut out: [u8]) -> i64 {
+        let copy: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            if st.debug_entries_blob is .Some(b) { .Some(b.clone()) } else { .None }
+        })
+        let .Some(blob) = copy else { return -1i64 }
+        if out.len() >= blob.len() {
+            let _w: u64 = copy_bytes_into(blob.view_of(), mut out)
+        }
+        blob.len().to_i64()
+    }
+    fn debug_telemetry(mut out: [u8]) -> i64 {
+        let copy: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            if st.debug_telemetry_blob is .Some(b) { .Some(b.clone()) } else { .None }
+        })
+        let .Some(blob) = copy else { return -1i64 }
+        if out.len() >= blob.len() {
+            let _w: u64 = copy_bytes_into(blob.view_of(), mut out)
+        }
+        blob.len().to_i64()
+    }
+    fn debug_target(max_dist: f32, mut out: [u8]) -> i64 {
+        if !std.f32.is_finite(max_dist) { return -1i64 }
+        let (ok, copy): (bool, Option<Vec<u8>>) = std.sync.Shared.with_mutex<SimState, (bool, Option<Vec<u8>>)>(s, |mut st: SimState| -> (bool, Option<Vec<u8>>) {
+            let need: u64 = abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ
+            if (st.host_caps_mask & need) != need { return (false, .None) }
+            if st.debug_overlay_state is .Some(ds) {
+                if (ds.flags & DEBUG_STATE_REDUCED_DEBUG_INFO) != 0u32 {
+                    return (true, .None)
+                }
+            }
+            if st.debug_target_blob is .Some(b) { (true, .Some(b.clone())) } else { (true, .None) }
+        })
+        if !ok { return -1i64 }
+        let .Some(blob) = copy else { return 0i64 }
+        if out.len() >= blob.len() {
+            let _w: u64 = copy_bytes_into(blob.view_of(), mut out)
+        }
+        blob.len().to_i64()
+    }
+    fn client_option_int_get(opt_id: u32) -> Option<i32> {
+        if client_option_int_bounds(opt_id).is_none() { return .None }
+        std.sync.Shared.with_mutex<SimState, Option<i32>>(s, |mut st: SimState| -> Option<i32> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return .None }
+            if opt_id == CLIENT_OPT_RENDER_DISTANCE {
+                .Some(st.client_opt_render_dist)
+            } else {
+                .Some(st.client_opt_sim_dist)
+            }
+        })
+    }
+    fn client_option_int_set(opt_id: u32, val: i32) -> bool {
+        let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
+        let clamped: i32 = if val < lo { lo } else if val > hi { hi } else { val }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            if opt_id == CLIENT_OPT_RENDER_DISTANCE {
+                st.client_opt_render_dist = clamped
+            } else {
+                st.client_opt_sim_dist = clamped
+            }
+            true
+        })
+    }
     fn close_screen(_player_id: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             st.gui_screen_open = false
@@ -10064,6 +10263,31 @@ pub fn sim_hud_inset(s: std.sync.Shared<std.sync.Mutex<SimState>>, target: u8) -
     std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
         st.hud_insets[target.to_u64()]
     })
+}
+
+/// Sets or clears the simulated `DebugKeyEvent` returned by `Input.debug_key_event()`.
+pub fn sim_set_debug_key_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: Option<DebugKeyEvent>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.current_debug_key_event = ev })
+}
+
+/// Sets or clears the simulated `DebugOverlayState` returned by `Ui.debug_overlay_state()`.
+pub fn sim_set_debug_overlay_state(s: std.sync.Shared<std.sync.Mutex<SimState>>, state: Option<DebugOverlayState>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.debug_overlay_state = state })
+}
+
+/// Sets or clears the simulated `MDE1` blob returned by `Ui.debug_entries_snapshot`.
+pub fn sim_set_debug_entries(s: std.sync.Shared<std.sync.Mutex<SimState>>, move blob: Option<Vec<u8>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.debug_entries_blob = move blob })
+}
+
+/// Sets or clears the simulated `MDT1` blob returned by `Ui.debug_telemetry`.
+pub fn sim_set_debug_telemetry(s: std.sync.Shared<std.sync.Mutex<SimState>>, move blob: Option<Vec<u8>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.debug_telemetry_blob = move blob })
+}
+
+/// Sets or clears the simulated `MDG1` blob returned by `Ui.debug_target`.
+pub fn sim_set_debug_target(s: std.sync.Shared<std.sync.Mutex<SimState>>, move blob: Option<Vec<u8>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.debug_target_blob = move blob })
 }
 
 /// Sets or clears the simulated physical player hold for logical `action` (`ACTION_*`) on `SimHost`.

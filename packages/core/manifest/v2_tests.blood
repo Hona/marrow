@@ -52,7 +52,7 @@ priv fn dep(id: str, req: str) -> DepSpec {
     DepSpec { id: id.clone(), req: req.clone() }
 }
 
-test "hook_required_caps covers all 50 hooks and matches canonical Cap Gate" {
+test "hook_required_caps covers all 54 hooks and matches canonical Cap Gate" {
     assert hook_required_caps(0u32) == 0u64
     assert hook_required_caps(1u32) == 0u64
     assert hook_required_caps(2u32) == 0u64
@@ -108,7 +108,8 @@ test "hook_required_caps covers all 50 hooks and matches canonical Cap Gate" {
     assert hook_required_caps(50u32) == CAP_HUD
     assert hook_required_caps(51u32) == CAP_WORLD_READ
     assert hook_required_caps(52u32) == CAP_WORLD_READ
-    assert hook_required_caps(53u32) == 0u64
+    assert hook_required_caps(53u32) == CAP_INPUT
+    assert hook_required_caps(54u32) == 0u64
     assert hook_required_caps(99u32) == 0u64
     let bit: u32 = 0u32
     while bit < HOOK_COUNT {
@@ -1446,8 +1447,9 @@ test "host_dispatched_and_unwired_hooks_masks" {
         | HOOK_ITEM_TOOLTIP
         | HOOK_LIVING_DEATH
         | HOOK_ENTITY_INTERACT
+        | HOOK_DEBUG_KEY
 
-    // 1.21.1 and 26.1.2 share the exact same 31 dispatched / 17 unwired hook set.
+    // 1.21.1 and 26.1.2 share the exact same 31 dispatched / 23 unwired hook set.
     let m21: u64 = host_dispatched_hooks_mask(wire.MC_1_21_1)
     let m26: u64 = host_dispatched_hooks_mask(wire.MC_26_1_2)
     assert m21 == m26
@@ -1473,9 +1475,9 @@ test "host_dispatched_and_unwired_hooks_masks" {
         bit += 1u32
     }
     assert disp_21 == 31u32
-    assert unw_21 == 22u32
+    assert unw_21 == 23u32
 
-    // 1.7.10 also maps ChunkDecorate and VesselTerrainRebuild (plus CombatDamage and CommandExec): 33 dispatched / 17 unwired.
+    // 1.7.10 also maps ChunkDecorate and VesselTerrainRebuild (plus CombatDamage and CommandExec): 33 dispatched / 21 unwired.
     let legacy_unwired: u64 = modern_unwired & (~(HOOK_CHUNK_DECORATE | HOOK_VESSEL_TERRAIN_REBUILD))
     let m17: u64 = host_dispatched_hooks_mask(wire.MC_1_7_10)
     assert unwired_host_hooks(HOOK_VALID_MASK, wire.MC_1_7_10) == legacy_unwired
@@ -1508,13 +1510,14 @@ test "host_dispatched_and_unwired_hooks_masks" {
     assert (m264 & HOOK_LIVING_DEATH) == HOOK_LIVING_DEATH
     assert (m264 & HOOK_ENTITY_INTERACT) == HOOK_ENTITY_INTERACT
     assert (m264 & HOOK_LOOT_MODIFY) == HOOK_LOOT_MODIFY
+    assert (m264 & HOOK_DEBUG_KEY) == HOOK_DEBUG_KEY
     assert (m264 & HOOK_CHUNK_DECORATE) == 0u64
     assert (m264 & HOOK_EFFECT_TICK) == HOOK_EFFECT_TICK
     assert unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_ENTITY_TICK | HOOK_EFFECT_TICK, wire.MC_26_4_1) == 0u64
     assert format_hooks(unwired_host_hooks(HOOK_INIT | HOOK_CHUNK_GEN | HOOK_CHUNK_DECORATE | HOOK_ENTITY_TICK | HOOK_EFFECT_TICK, wire.MC_26_4_1)) == "[.ChunkDecorate]"
 
     // Unassigned high bits are masked off, and unknown/future MC codes fail closed.
-    let high_bits: u64 = (1u64 << 53u64) | (1u64 << 63u64)
+    let high_bits: u64 = (1u64 << 54u64) | (1u64 << 63u64)
     assert unwired_host_hooks(high_bits | HOOK_INIT, wire.MC_1_21_1) == 0u64
     assert unwired_host_hooks(high_bits | HOOK_CHUNK_GEN, wire.MC_1_21_1) == HOOK_CHUNK_GEN
     assert !has_host_hook_table(260500u32)
@@ -1546,8 +1549,8 @@ test "emit_fused_bmod_shim_checked emits per-slot dispatch and state filtering w
     assert fused.contains("let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64")
     assert fused.contains("let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64")
     assert fused.contains("pub const BMOD_DISPATCH_INDEX_TAG: u64 = 0x4000_0000_0000_0000u64")
-    assert fused.contains("let hook_bit: u64 = raw_hook & 0x001fffffffffffffu64")
-        || fused.contains("let hook_bit: u64 = raw_hook & 0x001FFFFFFFFFFFFFu64")
+    assert fused.contains("let hook_bit: u64 = raw_hook & 0x003fffffffffffffu64")
+        || fused.contains("let hook_bit: u64 = raw_hook & 0x003FFFFFFFFFFFFFu64")
     assert fused.contains("if !filter_slot || target_slot == 0u64 {")
     assert fused.contains("if !filter_slot || target_slot == 1u64 {")
     // Unfiltered BMOD_OP_INIT continues to invoke all subscribed children.

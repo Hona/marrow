@@ -177,7 +177,7 @@ priv fn zero_alloc_additive_codecs_probe(mut ring: [u8]) -> bool {
 
 test "checks CMD_SYNTH_MOUSE, QUERY_SHADER_STATE, and HF_DEPTHTEX1_FBO preserve ABI_SCHEMA_HASH and are disjoint" {
     assert HOST_FRAME_BYTES == 4096u64
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
 
     let schema: AbiSchema = canonical_abi_schema()
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
@@ -408,7 +408,7 @@ test "checks zero heap allocations across CMD_SYNTH_MOUSE and ShaderStateWire co
 
 test "checks emit_blood_abi and emit_java_host_abi emit HF_RENDER_DISTANCE matching wire constant" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
     assert HF_RENDER_DISTANCE == 0x1F8u64
@@ -459,8 +459,8 @@ priv fn wire_test_count_substr(hay: str, needle: str) -> u64 {
 
 test "checks HF_RENDER_DISTANCE codegen guard prevents duplicates on extended schema" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
-    assert compute_abi_schema_hash(schema) == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
+    assert compute_abi_schema_hash(schema) == 0xC71B16CA7CAEF953u64
     assert find_field_offset(schema, "HF_RENDER_DISTANCE") is .None
 
     let blood_canon: str = emit_blood_abi(schema)
@@ -488,7 +488,7 @@ test "checks HF_RENDER_DISTANCE codegen guard prevents duplicates on extended sc
 
 test "checks emit_blood_abi and emit_java_host_abi emit HF_OUT_RIGHT_EXCL_X matching wire constant" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
     assert HF_OUT_RIGHT_EXCL_X == 0x3F8u64
@@ -529,8 +529,8 @@ test "checks emit_blood_abi and emit_java_host_abi emit HF_OUT_RIGHT_EXCL_X matc
 
 test "checks HF_OUT_RIGHT_EXCL_X codegen guard prevents duplicates on extended schema" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
-    assert compute_abi_schema_hash(schema) == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
+    assert compute_abi_schema_hash(schema) == 0xC71B16CA7CAEF953u64
     assert find_field_offset(schema, "HF_OUT_RIGHT_EXCL_X") is .None
 
     let blood_canon: str = emit_blood_abi(schema)
@@ -559,8 +559,8 @@ test "checks HF_OUT_RIGHT_EXCL_X codegen guard prevents duplicates on extended s
 
 test "checks codegen skips HF_OUT_RIGHT_EXCL_X and HF_RENDER_DISTANCE on overlapping field or alias" {
     let canon: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
-    assert compute_abi_schema_hash(canon) == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
+    assert compute_abi_schema_hash(canon) == 0xC71B16CA7CAEF953u64
     assert !has_overlapping_field(canon, HF_OUT_RIGHT_EXCL_X, 4u64)
     assert !has_overlapping_field(canon, HF_RENDER_DISTANCE, 4u64)
     assert has_overlapping_field(canon, HF_DIAG_RING_ADDR, 8u64)
@@ -721,7 +721,7 @@ test "checks codegen skips HF_OUT_RIGHT_EXCL_X and HF_RENDER_DISTANCE on overlap
 
 test "checks QUERY_SHADER_STAGE_FBOS constants, disjointness, codegen parity, and ABI_SCHEMA_HASH" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
 
@@ -787,7 +787,7 @@ test "checks QUERY_SHADER_STAGE_FBOS constants, disjointness, codegen parity, an
 
 test "checks HF_TERRAIN_DRAW_PASS_MASK and TERRAIN_PASS_BIT_* constants, layout, and codegen parity" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
     assert HF_TERRAIN_DRAW_PASS_MASK == 0x3FCu64
@@ -983,7 +983,7 @@ test "checks HF_TERRAIN_DRAW_PASS_MASK codegen guards against duplicates and ove
 
 test "checks HF_TERRAIN_REQ_PASS_MASK and UBO_EXTRA_TERRAIN_FOG_* layout and codegen guards" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
 
@@ -1097,7 +1097,7 @@ test "checks HF_TERRAIN_REQ_PASS_MASK and UBO_EXTRA_TERRAIN_FOG_* layout and cod
 
 test "checks OUT_SUPPRESS_VANILLA_DROPS, CMD_COMPONENT_INTERN, and CMD_CHUNK_FORCE parity and codegen guards" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
 
@@ -1326,9 +1326,9 @@ test "checks CMD_CHUNK_FORCE byte-exact codec, pad zeroing, signed coords, and i
 
 test "checks emit_blood_abi and emit_java_host_abi emit and guard additive CMD_SYNTH_MOUSE" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     let checked_hash: Result<u64, str> = validate_abi_schema(schema)
-    assert checked_hash == .Ok(0xE88039713AC2C40Fu64)
+    assert checked_hash == .Ok(0xC71B16CA7CAEF953u64)
 
     let mouse_doc: str = "16 B: x:f32, y:f32, button:u8, action:u8, pad:u16, flags:u32 (opcode 36; 26..35 are assigned)."
     let blood_src: str = emit_blood_abi(schema)
@@ -1452,7 +1452,7 @@ priv fn wire_test_pack_meta_zero_alloc() -> bool {
 
 test "checks QUERY_SHADER_PACK_META and QUERY_SHADER_BLOCK_ENTITY_LUT preserve ABI_SCHEMA_HASH" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert check_abi_schema_hash(schema) is .Ok(_)
     assert SHADER_STATE_WIRE_BYTES == 124u64
@@ -1560,7 +1560,7 @@ priv fn wire_test_input_write_zero_alloc() -> bool {
 
 test "CMD_INPUT_WRITE, EV_ACTION_STATE, and ABI_CAP_INPUT_WRITE preserve ABI_SCHEMA_HASH and validate strictly" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert ABI_CAP_INPUT_WRITE == (1u64 << 10u64)
     assert ABI_CAP_MENU_WRITE == (1u64 << 11u64)
@@ -1658,7 +1658,7 @@ priv fn wire_test_synth_key_zero_alloc() -> bool {
 
 test "CMD_SYNTH_KEY and extended CMD_SYNTH_MOUSE constants preserve ABI_SCHEMA_HASH and validate strictly" {
     let schema: AbiSchema = canonical_abi_schema()
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
     assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
     assert CMD_SYNTH_KEY == 42u16 && CMD_SYNTH_KEY_BYTES == 16u64
     assert SYNTH_MOUSE_ACTION_SCROLL == 3u8
@@ -1758,12 +1758,12 @@ test "MPS1, MCS1, and MXR1 wire constants match LE FourCCs, bounds, and frozen A
 
     // Strictly outside AbiSchema: ABI_SCHEMA_HASH stays frozen.
     let s: AbiSchema = canonical_abi_schema()
-    assert compute_abi_schema_hash(s) == 0xE88039713AC2C40Fu64
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert compute_abi_schema_hash(s) == 0xC71B16CA7CAEF953u64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
 }
 
 test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_SCHEMA_HASH" {
-    assert HOOK_ACTIVE_COUNT == 53u64
+    assert HOOK_ACTIVE_COUNT == 54u64
     assert BMOD_OP_EXT_HOOK == 10u64
     assert BMOD_SLOT_FEAT_EXT_HOOKS == 16u64
     assert (BMOD_SLOT_FEAT_EXT_HOOKS & (BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW)) == 0u64
@@ -1800,6 +1800,6 @@ test "BMOD_OP_EXT_HOOK and MPL1 constants preserve HOOK_ACTIVE_COUNT=48 and ABI_
 
     let s: AbiSchema = canonical_abi_schema()
     assert s.hooks.len() == HOOK_ACTIVE_COUNT
-    assert compute_abi_schema_hash(s) == 0xE88039713AC2C40Fu64
-    assert ABI_SCHEMA_HASH == 0xE88039713AC2C40Fu64
+    assert compute_abi_schema_hash(s) == 0xC71B16CA7CAEF953u64
+    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
 }

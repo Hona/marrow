@@ -766,6 +766,9 @@ pub shareable service Input {
     /// Copies up to `out.len()` `RawInputEvent` records drained for the active `HOOK_INPUT` dispatch
     /// in FIFO order and returns the count written (`0` outside `HOOK_INPUT`). Denied on `.Server` hooks.
     fn raw_events(mut out: [RawInputEvent]) -> u32
+    /// Returns the active normalized `DebugKeyEvent` during `HOOK_DEBUG_KEY` (`F3+<key>`),
+    /// or `.None` outside `HOOK_DEBUG_KEY` and on dedicated servers.
+    fn debug_key_event() -> Option<DebugKeyEvent>
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -1292,6 +1295,47 @@ pub shareable service Ui {
     /// Plays vanilla's floating totem-style item activation animation (`LocalPlayer.displayItemActivation`)
     /// for `(item_hash, meta_id)` on the next client tick. Client-only.
     fn display_item_activation(item_hash: u64, meta_id: u32) -> bool
+    /// Returns the current `DebugScreenOverlay` visibility, chart flags, `reducedDebugInfo`,
+    /// resolved `debugGuiScale`, and `reset_seq`, or `.None` when unavailable.
+    fn debug_overlay_state() -> Option<DebugOverlayState>
+    /// Updates `DebugScreenOverlay` visibility and chart toggles selected by `set_mask`
+    /// (`DEBUG_CTRL_*`) to the corresponding bits in `values`. Fails with `SVC_ERR_BAD_ARG`
+    /// on unknown bits.
+    fn debug_overlay_control(set_mask: u32, values: u32) -> bool
+    /// Registers a mod `DebugScreenEntry` in `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY`
+    /// (`entry_id` must be a valid non-`minecraft:` `"ns:path"`, up to `128` B; `group_title`
+    /// up to `128` B, empty for titleless; `flags` from `DEBUG_ENTRY_FLAG_*`). Safe to call
+    /// from `on_init` (queued until the host upcall binds) or later client hooks.
+    fn debug_register_entry(entry_id: str, group_title: str, flags: u8) -> bool
+    /// Sets or updates a live `(label, value)` fact (up to `16` facts per entry, `128` B label,
+    /// `256` B value) on a mod-owned `DEBUG_SCREEN_ENTRY` identified by `xxh64(entry_id, 0)`.
+    fn debug_set_fact(entry_hash: u64, label: str, value: str) -> bool
+    /// Clears all live facts on a mod-owned `DEBUG_SCREEN_ENTRY` identified by `xxh64(entry_id, 0)`.
+    fn debug_clear(entry_hash: u64) -> bool
+    /// Snapshots currently enabled `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` groups (respecting
+    /// `preferredColumn()` and `isAllowed(reducedDebug)`) as an `MDE1` blob (max `16 KiB`).
+    /// Returns the total encoded byte length (copying into `out` only when `out.len() >= total`),
+    /// or `-1` when unavailable. Decode with `decode_debug_entries`.
+    fn debug_entries_snapshot(include_vanilla: bool, mut out: [u8]) -> i64
+    /// Lazily samples an `MDT1` debug telemetry snapshot (zero cost when not called; cached per
+    /// render frame; max `16 KiB`). Host-redacted whenever `Minecraft.showOnlyReducedInfo()` is
+    /// `true`, and world/camera/location fields are also redacted when the caller lacks
+    /// `CAP_WORLD_READ`. Returns total encoded byte length (copying into `out` when
+    /// `out.len() >= total`), or `-1` when unavailable. Decode with `decode_debug_telemetry`.
+    fn debug_telemetry(mut out: [u8]) -> i64
+    /// Lazily picks the targeted block, fluid (`Entity.pick(max_dist, 0.0, false/true)`), and
+    /// `Minecraft.crosshairPickEntity` with state properties and `TypedInstance.tags()` as an
+    /// `MDG1` blob (max `8 KiB`; `max_dist` clamped to `0.0..=64.0`). Requires both `CAP_HUD`
+    /// and `CAP_WORLD_READ`. Returns `0` (empty) whenever `showOnlyReducedInfo()` is `true`
+    /// or nothing is hit, total byte length when present, or `-1` when unavailable.
+    fn debug_target(max_dist: f32, mut out: [u8]) -> i64
+    /// Reads a supported bounded client integer option (`CLIENT_OPT_RENDER_DISTANCE` or
+    /// `CLIENT_OPT_SIMULATION_DISTANCE`). Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
+    fn client_option_int_get(opt_id: u32) -> Option<i32>
+    /// Sets a supported client integer option (`CLIENT_OPT_RENDER_DISTANCE` or
+    /// `CLIENT_OPT_SIMULATION_DISTANCE`), clamped strictly to vanilla `OptionInstance` bounds.
+    /// Fails with `SVC_ERR_BAD_ARG` on unknown `opt_id`.
+    fn client_option_int_set(opt_id: u32, val: i32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).

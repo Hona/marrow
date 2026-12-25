@@ -1,0 +1,636 @@
+namespace runtime
+
+// Client-only F3 debug screen bridge:
+// - `HOOK_DEBUG_KEY` (`MDK1` 24-byte off-heap mailbox, `marrow.debug_key_region`)
+// - Lazy synchronous host upcalls (`CFG_HOST_SYNC_CALL`, ops 200..210) for
+//   `DebugOverlayState`, `debug_overlay_control`, `DEBUG_SCREEN_ENTRY` register/
+//   set_fact/clear/snapshot (`MDE1`), `MDT1` telemetry, `MDG1` target pick, and
+//   bounded client integer options (render/simulation distance).
+// - Queues `debug_register_entry` / `debug_set_fact` / `debug_clear` called during
+//   `on_init` before `CFG_HOST_SYNC_CALL` is bound, and flushes them as soon as
+//   the host upcall pointer arrives.
+
+/// Config key carrying the 24-byte `MDK1` off-heap `HOOK_DEBUG_KEY` mailbox (`"<addr>:<len>"`).
+pub const CFG_DEBUG_KEY_REGION: str = "marrow.debug_key_region"
+/// Little-endian magic `"MDK1"` (`0x314B444D`).
+pub const MDK1_MAGIC: u32 = 0x314B_444Du32
+/// Header size (`magic: u32, reserved: u32`) of the `MDK1` mailbox.
+pub const MDK1_HEADER_BYTES: u64 = 8u64
+/// Exact byte size of `CFG_DEBUG_KEY_REGION` (`8 + 12 + 4 pad = 24`).
+pub const DEBUG_KEY_MAILBOX_BYTES: u64 = 24u64
+
+/// `CFG_HOST_SYNC_CALL` opcode: read 32-byte `DebugOverlayState`.
+pub const SYNC_OP_DEBUG_OVERLAY_STATE: u32 = 200u32
+/// `CFG_HOST_SYNC_CALL` opcode: apply `debug_overlay_control(set_mask, values)`.
+pub const SYNC_OP_DEBUG_OVERLAY_CONTROL: u32 = 201u32
+/// `CFG_HOST_SYNC_CALL` opcode: register a mod `DEBUG_SCREEN_ENTRY`.
+pub const SYNC_OP_DEBUG_REGISTER_ENTRY: u32 = 202u32
+/// `CFG_HOST_SYNC_CALL` opcode: set/update a live fact on a mod `DEBUG_SCREEN_ENTRY`.
+pub const SYNC_OP_DEBUG_SET_FACT: u32 = 203u32
+/// `CFG_HOST_SYNC_CALL` opcode: clear all live facts on a mod `DEBUG_SCREEN_ENTRY`.
+pub const SYNC_OP_DEBUG_CLEAR_ENTRY: u32 = 204u32
+/// `CFG_HOST_SYNC_CALL` opcode: deactivate/clear all `DEBUG_SCREEN_ENTRY` facts owned by `mod_slot`.
+pub const SYNC_OP_DEBUG_CLEAR_SLOT: u32 = 205u32
+/// `CFG_HOST_SYNC_CALL` opcode: snapshot enabled `DEBUG_SCREEN_ENTRY` groups (`MDE1`).
+pub const SYNC_OP_DEBUG_ENTRIES_SNAPSHOT: u32 = 206u32
+/// `CFG_HOST_SYNC_CALL` opcode: lazily sample `MDT1` debug telemetry (host-redacted under `reducedDebugInfo`).
+pub const SYNC_OP_DEBUG_TELEMETRY: u32 = 207u32
+/// `CFG_HOST_SYNC_CALL` opcode: lazily pick targeted block/fluid/entity (`MDG1`, empty under `reducedDebugInfo`).
+pub const SYNC_OP_DEBUG_TARGET: u32 = 208u32
+/// `CFG_HOST_SYNC_CALL` opcode: read bounded client integer option.
+pub const SYNC_OP_CLIENT_OPTION_INT_GET: u32 = 209u32
+/// `CFG_HOST_SYNC_CALL` opcode: set bounded client integer option.
+pub const SYNC_OP_CLIENT_OPTION_INT_SET: u32 = 210u32
+
+priv const DBG_MAX_PENDING_OPS: u64 = 128u64
+priv const DBG_MAX_REQ_BYTES: u32 = 1024u32
+priv const DBG_BLOB_RESP_HDR: u64 = 12u64
+
+/// One deferred `SYNC_OP_DEBUG_{REGISTER_ENTRY,SET_FACT,CLEAR_ENTRY}` payload queued before `host_sync_call_fn` is bound.
+pub struct PendingDebugSyncOp {
+    /// Owning mod slot.
+    pub slot: u32
+    /// `SYNC_OP_DEBUG_*` opcode.
+    pub sync_op: u32
+    /// Encoded request bytes for `msys_host_sync_call`.
+    pub payload: Vec<u8>
+}
+
+/// Per-runtime state for `HOOK_DEBUG_KEY` and deferred `DEBUG_SCREEN_ENTRY` sync operations.
+pub struct DebugScreenState {
+    /// Cached off-heap address of `CFG_DEBUG_KEY_REGION` (`0` when unbound).
+    pub key_mailbox_addr: u64
+    /// Cached byte length of `CFG_DEBUG_KEY_REGION` (`0` when unbound).
+    pub key_mailbox_len: u64
+    /// Active `DebugKeyEvent` strictly while dispatching `HOOK_DEBUG_KEY`.
+    pub current_key_event: Option<marrow.DebugKeyEvent>
+    /// Deferred `on_init` entry registrations / fact updates awaiting `host_sync_call_fn`.
+    pub pending_ops: Vec<PendingDebugSyncOp>
+    /// 256-bit mask of mod slots that registered at least one `DEBUG_SCREEN_ENTRY`.
+    pub active_entry_slots: [u64; 4]
+    /// 256-bit mask of mod slots awaiting `SYNC_OP_DEBUG_CLEAR_SLOT` on the next client flush.
+    pub pending_clear_slots: [u64; 4]
+}
+
+/// Constructs an empty `DebugScreenState`.
+pub fn debug_screen_state_new() -> DebugScreenState {
+    DebugScreenState {
+        key_mailbox_addr: 0u64,
+        key_mailbox_len: 0u64,
+        current_key_event: .None,
+        pending_ops: Vec.new<PendingDebugSyncOp>(),
+        active_entry_slots: [0u64; 4],
+        pending_clear_slots: [0u64; 4],
+    }
+}
+
+/// Drops deferred debug-entry ops for `slot` and schedules `SYNC_OP_DEBUG_CLEAR_SLOT` if `slot` registered entries.
+pub fn rt_debug_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let word: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if (b.debug_screen.active_entry_slots[word] & bit) != 0u64 {
+        b.debug_screen.active_entry_slots[word] = b.debug_screen.active_entry_slots[word] & (~bit)
+        b.debug_screen.pending_clear_slots[word] = b.debug_screen.pending_clear_slots[word] | bit
+    }
+    if b.debug_screen.pending_ops.len() > 0u64 {
+        let old: Vec<PendingDebugSyncOp> = std.mem.replace<Vec<PendingDebugSyncOp>>(
+            mut b.debug_screen.pending_ops,
+            Vec.new<PendingDebugSyncOp>(),
+        )
+        let keep: Vec<PendingDebugSyncOp> = Vec.with_capacity<PendingDebugSyncOp>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            if old[i].slot != slot {
+                let p: Vec<u8> = std.mem.replace<Vec<u8>>(mut old[i].payload, Vec.new<u8>())
+                keep.push(PendingDebugSyncOp { slot: old[i].slot, sync_op: old[i].sync_op, payload: move p })
+            }
+            i += 1u64
+        }
+        b.debug_screen.pending_ops = move keep
+    }
+}
+
+/// Resets `DebugScreenState` on runtime shutdown.
+pub fn rt_debug_reset_shutdown(mut b: HostBridge) {
+    b.debug_screen.key_mailbox_addr = 0u64
+    b.debug_screen.key_mailbox_len = 0u64
+    b.debug_screen.current_key_event = .None
+    b.debug_screen.pending_ops.clear()
+    b.debug_screen.active_entry_slots = [0u64; 4]
+    b.debug_screen.pending_clear_slots = [0u64; 4]
+}
+
+/// Flushes deferred `DEBUG_SCREEN_ENTRY` registrations/facts and quarantined-slot clears on the client thread.
+/// Strictly a no-op (never invokes `host_sync_call_fn`) when nothing is pending.
+pub fn rt_debug_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    let fn_addr: u64 = b.host_sync_call_fn
+    if fn_addr == 0u64 || b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return
+    }
+    let has_clears: bool = b.debug_screen.pending_clear_slots[0u64] != 0u64
+        || b.debug_screen.pending_clear_slots[1u64] != 0u64
+        || b.debug_screen.pending_clear_slots[2u64] != 0u64
+        || b.debug_screen.pending_clear_slots[3u64] != 0u64
+    if has_clears {
+        let req: [u8; 4] = [0u8; 4]
+        let out: [u8; 1] = [0u8; 1]
+        let w: u64 = 0u64
+        while w < 4u64 {
+            let mask: u64 = b.debug_screen.pending_clear_slots[w]
+            if mask != 0u64 {
+                let k: u64 = 0u64
+                while k < 64u64 {
+                    let bit: u64 = 1u64 << k
+                    if (mask & bit) != 0u64 {
+                        let sl: u32 = (w * 64u64 + k).to_u32()
+                        wire.put_u32_le(mut req, 0u64, sl)
+                        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_CLEAR_SLOT, req, mut out)
+                    }
+                    k += 1u64
+                }
+                b.debug_screen.pending_clear_slots[w] = 0u64
+            }
+            w += 1u64
+        }
+    }
+    if b.debug_screen.pending_ops.len() == 0u64 {
+        return
+    }
+    let ops: Vec<PendingDebugSyncOp> = std.mem.replace<Vec<PendingDebugSyncOp>>(
+        mut b.debug_screen.pending_ops,
+        Vec.new<PendingDebugSyncOp>(),
+    )
+    let out1: [u8; 1] = [0u8; 1]
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, ops[i].sync_op, ops[i].payload.view_of(), mut out1)
+        i += 1u64
+    }
+}
+
+/// Binds or clears `CFG_DEBUG_KEY_REGION` (`24 B`).
+pub fn rt_apply_debug_key_region(core: RuntimeCore, val: str) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].debug_screen.key_mailbox_addr = 0u64
+            b_sl[0u64].debug_screen.key_mailbox_len = 0u64
+            b_sl[0u64].debug_screen.current_key_event = .None
+        }
+        return true
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else { return false }
+    if addr == 0u64 || (addr & 3u64) != 0u64 || len != DEBUG_KEY_MAILBOX_BYTES {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return false }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    b_sl[0u64].debug_screen.key_mailbox_addr = addr
+    b_sl[0u64].debug_screen.key_mailbox_len = len
+    true
+}
+
+/// Decodes and installs the active `DebugKeyEvent` from `CFG_DEBUG_KEY_REGION`.
+pub fn rt_begin_debug_key_state() -> Option<marrow.DebugKeyEvent> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return .None }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].debug_screen.key_mailbox_addr
+    if addr == 0u64 || b_sl[0u64].debug_screen.key_mailbox_len < DEBUG_KEY_MAILBOX_BYTES {
+        b_sl[0u64].debug_screen.current_key_event = .None
+        return .None
+    }
+    let buf: [u8; 24] = [0u8; 24]
+    sys.SysC.msys_mem_copy(addr, mut buf)
+    if wire.get_u32_le(buf, 0u64) != MDK1_MAGIC {
+        b_sl[0u64].debug_screen.current_key_event = .None
+        return .None
+    }
+    let ev: Option<marrow.DebugKeyEvent> = marrow.decode_debug_key_event(buf[MDK1_HEADER_BYTES..20u64])
+    b_sl[0u64].debug_screen.current_key_event = ev
+    ev
+}
+
+/// Marks the active `DebugKeyEvent` as consumed after an earlier mod cancelled it.
+pub fn rt_mark_debug_key_consumed() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].debug_screen.current_key_event is .Some(ev) {
+        let next: marrow.DebugKeyEvent = ev
+        next.flags = next.flags | marrow.DEBUG_KEY_FLAG_CONSUMED
+        b_sl[0u64].debug_screen.current_key_event = .Some(next)
+    }
+}
+
+/// Clears the active `DebugKeyEvent` and zeroes `CFG_DEBUG_KEY_REGION`.
+pub fn rt_clear_debug_key_state() needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 { return }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].debug_screen.current_key_event = .None
+    let addr: u64 = b_sl[0u64].debug_screen.key_mailbox_addr
+    if addr != 0u64 && b_sl[0u64].debug_screen.key_mailbox_len >= DEBUG_KEY_MAILBOX_BYTES {
+        let zeros: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_write(addr, zeros)
+    }
+}
+
+/// Returns `true` when `op` is one of the 10 `SVC_UI` F3 debug-screen or client-option opcodes.
+pub fn rt_is_ui_debug_op(op: u32) -> bool {
+    op >= marrow.OP_UI_DEBUG_OVERLAY_STATE && op <= marrow.OP_UI_CLIENT_OPTION_INT_SET
+}
+
+priv fn dbg_valid_mod_entry_id(id: str) -> bool {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    if n < 3u64 || n > marrow.DEBUG_ENTRY_MAX_ID_BYTES {
+        return false
+    }
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 58u8 { // ':'
+            if colon != n { return false }
+            colon = i
+        } else {
+            let is_lo: bool = c >= 97u8 && c <= 122u8
+            let is_dig: bool = c >= 48u8 && c <= 57u8
+            let is_sym: bool = c == 95u8 || c == 45u8 || c == 46u8 || (colon != n && c == 47u8)
+            if !is_lo && !is_dig && !is_sym { return false }
+        }
+        i += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return false
+    }
+    // Reject the reserved `minecraft:` namespace.
+    if colon == 9u64 && id.starts_with("minecraft:") {
+        return false
+    }
+    true
+}
+
+priv fn dbg_reply_blob(out_ptr: u64, out_cap: u32, max_want: u64, total: i64, data: [u8]) -> i32 needs { sys.SysC } {
+    if out_cap.to_u64() < DBG_BLOB_RESP_HDR {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let hdr: [u8; 12] = [0u8; 12]
+    wire.put_i64_le(mut hdr, 0u64, total)
+    let copied: u64 = if total > 0i64 {
+        let tu: u64 = total.to_u64()
+        if tu <= data.len() && tu <= max_want && DBG_BLOB_RESP_HDR + tu <= out_cap.to_u64() {
+            tu
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    wire.put_u32_le(mut hdr, 8u64, copied.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    if copied > 0u64 {
+        sys.SysC.msys_mem_write(out_ptr + DBG_BLOB_RESP_HDR, data[0u64..copied])
+    }
+    (DBG_BLOB_RESP_HDR + copied).to_i32()
+}
+
+priv fn dbg_call_sync_blob(
+    fn_addr: u64,
+    sync_op: u32,
+    req: [u8],
+    max_blob: u64,
+    max_want: u64,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if out_cap.to_u64() < DBG_BLOB_RESP_HDR {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let empty: [u8; 0] = []
+    if fn_addr == 0u64 {
+        return dbg_reply_blob(out_ptr, out_cap, max_want, -1i64, empty)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(max_blob, 0u8)
+    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, sync_op, req, mut buf.view_of_mut())
+    if rc < 0i32 {
+        return dbg_reply_blob(out_ptr, out_cap, max_want, -1i64, empty)
+    }
+    let n: u64 = rc.to_u64()
+    if n > max_blob {
+        return dbg_reply_blob(out_ptr, out_cap, max_want, -1i64, empty)
+    }
+    dbg_reply_blob(out_ptr, out_cap, max_want, n.to_i64(), buf.view_of()[0u64..n])
+}
+
+priv fn dbg_reply_opt_blob(
+    opt: Option<Vec<u8>>,
+    missing_rc: i64,
+    out_ptr: u64,
+    out_cap: u32,
+    max_want: u64,
+) -> i32 needs { sys.SysC } {
+    if opt is .Some(blob) {
+        let n: i64 = blob.len().to_i64()
+        return dbg_reply_blob(out_ptr, out_cap, max_want, n, blob.view_of())
+    }
+    let empty: [u8; 0] = []
+    dbg_reply_blob(out_ptr, out_cap, max_want, missing_rc, empty)
+}
+
+priv fn dbg_mark_slot_active(mut st: DebugScreenState, slot: u32) {
+    if slot < MAX_MOD_SLOTS {
+        let w: u64 = (slot / 64u32).to_u64()
+        let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+        st.active_entry_slots[w] = st.active_entry_slots[w] | bit
+    }
+}
+
+priv fn dbg_queue_or_call(mut b: HostBridge, slot: u32, sync_op: u32, move payload: Vec<u8>) -> bool needs { sys.SysC } {
+    if b.host_sync_call_fn != 0u64 {
+        rt_debug_flush_pending(mut b)
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, sync_op, payload.view_of(), mut out)
+        return rc == 1i32 && out[0u64] == 1u8
+    }
+    // During on_init (before HostCoreRuntime publishes CFG_HOST_SYNC_CALL), queue for immediate flush.
+    if b.debug_screen.pending_ops.len() >= DBG_MAX_PENDING_OPS {
+        return false
+    }
+    b.debug_screen.pending_ops.push(PendingDebugSyncOp { slot, sync_op, payload: move payload })
+    true
+}
+
+/// Dispatches `OP_UI_DEBUG_*` and `OP_UI_CLIENT_OPTION_INT_*` directly from `svc_dispatch_with_handles_aux`.
+pub fn rt_dispatch_ui_debug_svc(
+    bh: u64,
+    granted_caps: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_UI_DEBUG_TARGET && (granted_caps & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 {
+        note_denied_service(bh, mod_slot, abi_vtable.SVC_WORLD_READ)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_len > DBG_MAX_REQ_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let in_buf: [u8; 1024] = [0u8; 1024]
+    let ilen: u64 = in_len.to_u64()
+    if ilen > 0u64 {
+        sys.SysC.msys_mem_copy(in_ptr, mut in_buf[0u64..ilen])
+    }
+    let in_bytes: [u8] = in_buf[0u64..ilen]
+
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+    let offline: bool = b_sl[0u64].frame_addr == 0u64 && fn_addr == 0u64
+
+    if op == marrow.OP_UI_DEBUG_OVERLAY_STATE {
+        if ilen != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 33u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out_buf: [u8; 33] = [0u8; 33]
+        if offline {
+            if b_sl[0u64].sim.debug_overlay_state is .Some(st) {
+                if marrow.encode_debug_overlay_state(mut out_buf[1u64..33u64], st) {
+                    out_buf[0u64] = 1u8
+                }
+            }
+        } else if fn_addr != 0u64 {
+            let empty: [u8; 0] = []
+            let raw: [u8; 32] = [0u8; 32]
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_OVERLAY_STATE, empty, mut raw)
+            if rc == 32i32 && marrow.decode_debug_overlay_state(raw).is_some() {
+                out_buf[0u64] = 1u8
+                let i: u64 = 0u64
+                while i < 32u64 { out_buf[1u64 + i] = raw[i]; i += 1u64 }
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_DEBUG_OVERLAY_CONTROL {
+        if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let set_mask: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let values: u32 = wire.get_u32_le(in_bytes, 4u64)
+        if (set_mask & (~marrow.DEBUG_CTRL_MASK)) != 0u32 || (values & (~marrow.DEBUG_CTRL_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if offline {
+            b_sl[0u64].sim.debug_overlay_controls.push((set_mask, values))
+            return svc_reply_bool(out_ptr, out_cap, true)
+        }
+        if fn_addr == 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let out1: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DEBUG_OVERLAY_CONTROL, in_bytes, mut out1)
+        svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out1[0u64] == 1u8)
+    } else if op == marrow.OP_UI_DEBUG_REGISTER_ENTRY {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(flags) = r.read_u8() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(entry_id) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(group_title) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 || !marrow.debug_entry_flags_valid(flags) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if !dbg_valid_mod_entry_id(entry_id) || group_title.len() > marrow.DEBUG_ENTRY_MAX_TITLE_BYTES {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let id_b: [u8] = entry_id
+        let ti_b: [u8] = group_title
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + id_b.len() + ti_b.len())
+        w.push_u32_le(mod_slot)
+        w.push_u8(flags)
+        w.push_u8(0u8)
+        w.push_u16_le(id_b.len().to_u16())
+        w.push_u16_le(ti_b.len().to_u16())
+        w.push_u16_le(0u16)
+        w.push_bytes(id_b)
+        w.push_bytes(ti_b)
+        let ok: bool = dbg_queue_or_call(mut b_sl[0u64], mod_slot, SYNC_OP_DEBUG_REGISTER_ENTRY, w.into_vec())
+        if ok {
+            dbg_mark_slot_active(mut b_sl[0u64].debug_screen, mod_slot)
+        }
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_DEBUG_SET_FACT {
+        let r: prim.ByteReader = prim.ByteReader.new(in_bytes)
+        let .Some(entry_hash) = r.read_u64_le() else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(label) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some(value) = svc_take_str(mut r) else { return abi_vtable.SVC_ERR_BAD_ARG }
+        if r.remaining() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if entry_hash == 0u64
+            || label.len() == 0u64
+            || label.len() > marrow.DEBUG_FACT_MAX_LABEL_BYTES
+            || value.len() > marrow.DEBUG_FACT_MAX_VALUE_BYTES
+        {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let lb: [u8] = label
+        let vb: [u8] = value
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(16u64 + lb.len() + vb.len())
+        w.push_u32_le(mod_slot)
+        w.push_u16_le(lb.len().to_u16())
+        w.push_u16_le(vb.len().to_u16())
+        w.push_u64_le(entry_hash)
+        w.push_bytes(lb)
+        w.push_bytes(vb)
+        let ok: bool = dbg_queue_or_call(mut b_sl[0u64], mod_slot, SYNC_OP_DEBUG_SET_FACT, w.into_vec())
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_DEBUG_CLEAR {
+        if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let entry_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+        if entry_hash == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64)
+        w.push_u32_le(mod_slot)
+        w.push_u64_le(entry_hash)
+        let ok: bool = dbg_queue_or_call(mut b_sl[0u64], mod_slot, SYNC_OP_DEBUG_CLEAR_ENTRY, w.into_vec())
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_DEBUG_ENTRIES_SNAPSHOT {
+        if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let inc_v: u8 = in_bytes[0u64]
+        if inc_v > 1u8 || in_bytes[1u64] != 0u8 || in_bytes[2u64] != 0u8 || in_bytes[3u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let max_want: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if offline {
+            let copy: Option<Vec<u8>> = if b_sl[0u64].sim.debug_entries_blob is .Some(blob) { .Some(blob.clone()) } else { .None }
+            return dbg_reply_opt_blob(copy, -1i64, out_ptr, out_cap, max_want)
+        }
+        rt_debug_flush_pending(mut b_sl[0u64])
+        let req: [u8; 4] = [inc_v, 0u8, 0u8, 0u8]
+        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_ENTRIES_SNAPSHOT, req, marrow.MDE1_MAX_BYTES, max_want, out_ptr, out_cap)
+    } else if op == marrow.OP_UI_DEBUG_TELEMETRY {
+        if ilen != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let max_want: u64 = wire.get_u32_le(in_bytes, 0u64).to_u64()
+        if offline {
+            let copy: Option<Vec<u8>> = if b_sl[0u64].sim.debug_telemetry_blob is .Some(blob) { .Some(blob.clone()) } else { .None }
+            return dbg_reply_opt_blob(copy, -1i64, out_ptr, out_cap, max_want)
+        }
+        let has_wr: u8 = if (granted_caps & abi_vtable.SVC_BIT_WORLD_READ) != 0u64 { 1u8 } else { 0u8 }
+        let req: [u8; 4] = [has_wr, 0u8, 0u8, 0u8]
+        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_TELEMETRY, req, marrow.MDT1_MAX_BYTES, max_want, out_ptr, out_cap)
+    } else if op == marrow.OP_UI_DEBUG_TARGET {
+        if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let raw_dist: f32 = wire.get_f32_le(in_bytes, 0u64)
+        if !std.f32.is_finite(raw_dist) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let dist: f32 = if raw_dist <= 0.0f32 {
+            0.0f32
+        } else if raw_dist > marrow.DEBUG_TARGET_MAX_DIST {
+            marrow.DEBUG_TARGET_MAX_DIST
+        } else {
+            raw_dist
+        }
+        let max_want: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if offline {
+            let is_red: bool = if b_sl[0u64].sim.debug_overlay_state is .Some(ds) {
+                (ds.flags & marrow.DEBUG_STATE_REDUCED_DEBUG_INFO) != 0u32
+            } else {
+                false
+            }
+            if is_red {
+                let empty: [u8; 0] = []
+                return dbg_reply_blob(out_ptr, out_cap, max_want, 0i64, empty)
+            }
+            let copy: Option<Vec<u8>> = if b_sl[0u64].sim.debug_target_blob is .Some(blob) { .Some(blob.clone()) } else { .None }
+            return dbg_reply_opt_blob(copy, 0i64, out_ptr, out_cap, max_want)
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, dist.to_bits())
+        dbg_call_sync_blob(fn_addr, SYNC_OP_DEBUG_TARGET, req, marrow.MDG1_MAX_BYTES, max_want, out_ptr, out_cap)
+    } else if op == marrow.OP_UI_CLIENT_OPTION_INT_GET {
+        if ilen != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let opt_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if marrow.client_option_int_bounds(opt_id).is_none() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 5u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out_buf: [u8; 5] = [0u8; 5]
+        if offline {
+            let v: i32 = if opt_id == marrow.CLIENT_OPT_RENDER_DISTANCE {
+                b_sl[0u64].sim.client_opt_render_dist
+            } else {
+                b_sl[0u64].sim.client_opt_sim_dist
+            }
+            out_buf[0u64] = 1u8
+            wire.put_i32_le(mut out_buf, 1u64, v)
+        } else if fn_addr != 0u64 {
+            let raw: [u8; 4] = [0u8; 4]
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_OPTION_INT_GET, in_bytes, mut raw)
+            if rc == 4i32 {
+                out_buf[0u64] = 1u8
+                out_buf[1u64] = raw[0u64]
+                out_buf[2u64] = raw[1u64]
+                out_buf[3u64] = raw[2u64]
+                out_buf[4u64] = raw[3u64]
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_CLIENT_OPTION_INT_SET {
+        if ilen != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let opt_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let val: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let .Some((lo, hi)) = marrow.client_option_int_bounds(opt_id) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let clamped: i32 = if val < lo { lo } else if val > hi { hi } else { val }
+        if offline {
+            if opt_id == marrow.CLIENT_OPT_RENDER_DISTANCE {
+                b_sl[0u64].sim.client_opt_render_dist = clamped
+            } else {
+                b_sl[0u64].sim.client_opt_sim_dist = clamped
+            }
+            return svc_reply_bool(out_ptr, out_cap, true)
+        }
+        if fn_addr == 0u64 {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, opt_id)
+        wire.put_i32_le(mut req, 4u64, clamped)
+        let out1: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_CLIENT_OPTION_INT_SET, req, mut out1)
+        svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out1[0u64] == 1u8)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}

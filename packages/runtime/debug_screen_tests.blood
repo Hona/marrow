@@ -1,0 +1,198 @@
+namespace runtime
+
+priv struct DkTestState {
+    priv cancel_slot: u32
+    priv seen_slots: Vec<u32>
+    priv seen_key: u32
+    priv seen_mods: u8
+}
+
+priv layer DkTestDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_DEBUG_KEY {
+            return 0i64
+        }
+        let st_in: DkTestState = std.hot.box_take<DkTestState>(sh)
+        let do_cancel: bool = slot == st_in.cancel_slot
+        std.hot.box_put<DkTestState>(sh, move st_in)
+
+        let seen_ops: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen_ops)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot,
+            granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT,
+        }
+        let k: u32 = 0u32
+        let m: u8 = 0u8
+        provide { LiveMrtInvoker(seen_ops) } {
+            provide { marrow.BmodCoreLayer(vctx), marrow.BmodInputLayer(vctx) } {
+                if marrow.Input.debug_key_event() is .Some(ev) {
+                    k = ev.key
+                    m = ev.mods
+                }
+                if do_cancel {
+                    marrow.Core.cancel_event()
+                }
+            }
+        }
+        let st_out: DkTestState = std.hot.box_take<DkTestState>(sh)
+        st_out.seen_slots.push(slot)
+        st_out.seen_key = k
+        st_out.seen_mods = m
+        std.hot.box_put<DkTestState>(sh, move st_out)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "rt_debug_screen_caps_deferred_queue_and_redaction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let in_s: u64 = RtC.mrt_alloc_zero(1024u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(2048u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let s_full: u32 = BUILTIN_MOD_COUNT
+        let s_hud: u32 = BUILTIN_MOD_COUNT + 1u32
+        let s_none: u32 = BUILTIN_MOD_COUNT + 2u32
+        RtC.mrt_slot_caps_set(s_full, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_INPUT, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s_hud, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s_none, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(s_full, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s_hud, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s_none, 0u64, 0u32)
+        }
+
+        let nb: HostBridge = HostBridge.new()
+        let tgt: Vec<u8> = Vec.filled<u8>(16u64, 0x42u8)
+        nb.sim.debug_target_blob = .Some(move tgt)
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let vf: marrow.VtableCallCtx = lt_mock_vctx(s_full, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_WORLD_READ)
+        let buf: [u8; 64] = [0u8; 64]
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vf) } {
+                assert marrow.Ui.debug_register_entry("appleskin:food_stats", "Food Stats", marrow.DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY)
+                assert !marrow.Ui.debug_register_entry("minecraft:fps", "Nope", 0u8)
+                assert !marrow.Ui.debug_register_entry("BadUpper:id", "Nope", 0u8)
+                assert marrow.Ui.debug_set_fact(std.hash.xxh64("appleskin:food_stats", 0u64), "Hunger", "20")
+                assert marrow.Ui.debug_target(20.0f32, mut buf) == 16i64
+                assert buf[0u64] == 0x42u8
+                assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_RENDER_DISTANCE, 1i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_RENDER_DISTANCE) == .Some(2i32)
+                assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_SIMULATION_DISTANCE, 99i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_SIMULATION_DISTANCE) == .Some(32i32)
+            }
+        }
+
+        // Deferred ops queued for s_full; clearing slot drops them and marks pending_clear_slots.
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b1.debug_screen.pending_ops.len() == 2u64
+        rt_hud_phase_clear_slot(mut b1, s_full)
+        assert b1.debug_screen.pending_ops.len() == 0u64
+        let w: u64 = (s_full / 64u32).to_u64()
+        let bit: u64 = 1u64 << (s_full % 64u32).to_u64()
+        assert (b1.debug_screen.pending_clear_slots[w] & bit) != 0u64
+        // Enable reducedDebugInfo -> debug_target returns 0.
+        let ds: marrow.DebugOverlayState = marrow.debug_overlay_state_empty()
+        ds.flags = marrow.DEBUG_STATE_REDUCED_DEBUG_INFO
+        b1.sim.debug_overlay_state = .Some(ds)
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vf) } {
+                assert marrow.Ui.debug_target(20.0f32, mut buf) == 0i64
+            }
+        }
+
+        // OP_UI_DEBUG_TARGET denied without CAP_WORLD_READ (even with CAP_HUD!).
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_hud, marrow.OP_UI_DEBUG_TARGET, in_s, 8u32, out_s, 64u32) == abi_vtable.SVC_ERR_DENIED
+        // Denied without CAP_HUD / CAP_INPUT.
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_none, marrow.OP_UI_DEBUG_OVERLAY_STATE, 0u64, 0u32, out_s, 33u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, s_none, marrow.OP_INPUT_DEBUG_KEY_EVENT, 0u64, 0u32, out_s, 13u32) == abi_vtable.SVC_ERR_DENIED
+        // Server hook denial.
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.is_server_hook = true
+        rt_slot_put<HostBridge>(bh, move b2)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_DEBUG_TELEMETRY, in_s, 4u32, out_s, 64u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, s_full, marrow.OP_UI_CLIENT_OPTION_INT_GET, in_s, 4u32, out_s, 5u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, s_full, marrow.OP_INPUT_DEBUG_KEY_EVENT, 0u64, 0u32, out_s, 13u32) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "rt_debug_key_hook_dispatch_cancel_and_mailbox_clear" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let mb_addr: u64 = RtC.mrt_alloc_zero(DEBUG_KEY_MAILBOX_BYTES)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(mb_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        assert test_set_cfg(0u64, CFG_DEBUG_KEY_REGION, "${mb_addr}:8") == -2i32
+        assert test_set_cfg(0u64, CFG_DEBUG_KEY_REGION, "${mb_addr}:${DEBUG_KEY_MAILBOX_BYTES}") == 0i32
+
+        let s0: u32 = BUILTIN_MOD_COUNT
+        let s1: u32 = BUILTIN_MOD_COUNT + 1u32
+        RtC.mrt_slot_caps_set(s0, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(s1, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(s0, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(s1, 0u64, 0u32)
+        }
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut c0, mut b0, (s1 + 1u32).to_u64())
+        c0.mod_count = s1 + 1u32
+        test_mount_module(mut c0, s0, wire.HOOK_DEBUG_KEY)
+        test_mount_module(mut c0, s1, wire.HOOK_DEBUG_KEY)
+        c0.agent.mod_enabled[s0.to_u64()] = true
+        c0.agent.mod_enabled[s1.to_u64()] = true
+        b0.mods[s0.to_u64()].hooks_mask = wire.HOOK_DEBUG_KEY
+        b0.mods[s1.to_u64()].hooks_mask = wire.HOOK_DEBUG_KEY
+        sync_mod_tables(mut c0, mut b0)
+        c0.active_hooks_mask = compute_active_hooks(c0, b0.mods)
+        assert (c0.active_hooks_mask & wire.HOOK_DEBUG_KEY) != 0u64
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        let mb: [u8; 24] = [0u8; 24]
+        wire.put_u32_le(mut mb, 0u64, MDK1_MAGIC)
+        assert marrow.encode_debug_key_event(mut mb[8u64..20u64], marrow.DebugKeyEvent {
+            key: marrow.KEY_M, scancode: 16u32, mods: marrow.MOD_CTRL, flags: 0u8,
+        })
+        sys.SysC.msys_mem_write(mb_addr, mb)
+
+        let sh: u64 = std.hot.box_new<DkTestState>(DkTestState {
+            cancel_slot: s0, seen_slots: Vec.new<u32>(), seen_key: 0u32, seen_mods: 0u8,
+        })
+        defer { let _d: DkTestState = std.hot.box_take<DkTestState>(sh) }
+
+        let rc: u32 = 0u32
+        provide { DkTestDyn(sh) } {
+            rc = rt_dispatch_inner(f_addr, wire.HOOK_DEBUG_KEY)
+        }
+        assert (rc & wire.OUT_CANCEL_EVENT) != 0u32
+        assert raw_read_u32(mb_addr) == 0u32
+        let st: DkTestState = std.hot.box_take<DkTestState>(sh)
+        assert st.seen_slots.len() == 1u64 && st.seen_slots[0u64] == s0
+        assert st.seen_key == marrow.KEY_M && st.seen_mods == marrow.MOD_CTRL
+        std.hot.box_put<DkTestState>(sh, move st)
+    }
+}

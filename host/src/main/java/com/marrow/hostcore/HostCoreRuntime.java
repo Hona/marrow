@@ -446,6 +446,9 @@ public final class HostCoreRuntime {
     /** Native config key carrying {@code "<addr>:<len>"} of the reusable 128 KiB {@code MHP1} HUD phase draw region. */
     public static final String CFG_HUD_PHASE_REGION = "marrow.hud_phase_region";
 
+    /** Native config key carrying {@code "<addr>:<len>"} of the reusable 24-byte {@code MDK1} debug-key mailbox region. */
+    public static final String CFG_DEBUG_KEY_REGION = "marrow.debug_key_region";
+
     /** Callback receiving a validated copy of the {@code MHP1} draw stream produced by {@link #dispatchHudPhase}. */
     @FunctionalInterface
     public interface HudPhaseStreamConsumer {
@@ -691,7 +694,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0xE88039713AC2C40FL;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0xC71B16CA7CAEF953L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
@@ -1133,6 +1136,9 @@ public final class HostCoreRuntime {
     private static final int MAX_WARNED_REENTRY_KINDS = 64;
     private final Set<String> warnedReentryKinds =
         Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final RetainedRegion debugKeyRegion = new RetainedRegion(CFG_DEBUG_KEY_REGION, "DEBUG_KEY");
+    private final ThreadLocal<int[]> debugKeyGuard = ThreadLocal.withInitial(() -> new int[1]);
+    private final byte[] debugKeyScratch = new byte[DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES];
     private final RetainedRegion registryIdsStaticRegion = new RetainedRegion(CFG_REGISTRY_IDS_STATIC_REGION, "REGISTRY_IDS_STATIC");
     private final RetainedRegion registryIdsDynamicRegion = new RetainedRegion(CFG_REGISTRY_IDS_DYNAMIC_REGION, "REGISTRY_IDS_DYNAMIC");
     private final RetainedRegion hostLocaleRegion = new RetainedRegion(CFG_HOST_LOCALE_REGION, "HOST_LOCALE");
@@ -6605,6 +6611,7 @@ public final class HostCoreRuntime {
         hudStateRegion.clearOnShutdown();
         hudPhaseRegion.clearOnShutdown();
         serverEventRegion.clearOnShutdown();
+        debugKeyRegion.clearOnShutdown();
         registryIdsStaticRegion.clearOnShutdown();
         registryIdsDynamicRegion.clearOnShutdown();
         hostLocaleRegion.clearOnShutdown();
@@ -7541,6 +7548,70 @@ public final class HostCoreRuntime {
 
     OffHeapRegion serverEventRegionForTest() {
         return serverEventRegion.current();
+    }
+
+    /**
+     * Dispatches client-only {@link HostAbi#HOOK_DEBUG_KEY} using {@value #CFG_DEBUG_KEY_REGION}.
+     * Returns {@code 0} immediately on dedicated servers, when unsubscribed, or on re-entry.
+     */
+    public int dispatchDebugKey(int key, int scancode, int mods) {
+        if (shutdownDone || dedicatedServer || !initialized || key < 0
+            || (activeHooksMask & HostAbi.HOOK_DEBUG_KEY) == 0L) {
+            return 0;
+        }
+        int[] depth = debugKeyGuard.get();
+        if (depth[0] > 0 || isInNativeDispatch()) {
+            if (depth[0] == 0) {
+                warnReentrySkipped("debugKey");
+            }
+            return 0;
+        }
+        depth[0]++;
+        try {
+            synchronized (eventContextLock) {
+                if (shutdownDone || !initialized || this.hostFrame == null
+                    || (activeHooksMask & HostAbi.HOOK_DEBUG_KEY) == 0L) {
+                    return 0;
+                }
+                OffHeapRegion mb = debugKeyRegion.current();
+                if (mb == null) {
+                    if (!debugKeyRegion.publish(
+                        new byte[DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES],
+                        DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES,
+                        DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES
+                    )) {
+                        return 0;
+                    }
+                    mb = debugKeyRegion.current();
+                    if (mb == null) {
+                        return 0;
+                    }
+                }
+                if (!DebugScreenCodec.encodeDebugKeyMailbox(debugKeyScratch, key, scancode, mods)) {
+                    return 0;
+                }
+                try {
+                    mb.putBytes(4L, debugKeyScratch, 4, DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                    mb.putInt(0L, DebugScreenCodec.MDK1_MAGIC);
+                    backend.releaseFence();
+                    if (clientDimensionSet) {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+                    }
+                    return dispatchIfActive(HostAbi.HOOK_DEBUG_KEY);
+                } finally {
+                    mb.putInt(0L, 0);
+                    mb.fillZero(4L, DebugScreenCodec.DEBUG_KEY_MAILBOX_BYTES - 4);
+                    backend.releaseFence();
+                }
+            }
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    OffHeapRegion debugKeyRegionForTest() {
+        return debugKeyRegion.current();
     }
 
     /**

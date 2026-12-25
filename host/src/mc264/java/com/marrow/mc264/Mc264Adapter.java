@@ -995,12 +995,20 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setHeldStackMetaResolver(obj ->
             obj instanceof ItemStack stack ? internItemStackMeta(stack) : ComponentInternBridge.META_ID_EMPTY);
         runtime.setServerCommandListener(this);
-        runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) ->
-            op >= com.marrow.hostcore.HostCallCodec.HC_BLOCK_OPS_BASE
-                ? Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap)
-                : PublishedSlotTable.isContainerSyncOp(op)
-                ? publishedContainers.handleSyncCall(this.server, this, op, in, inLen, out, outCap)
-                : playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap));
+        runtime.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+            if (com.marrow.hostcore.DebugScreenCodec.isDebugSyncOp(op)) {
+                return runtime.isDedicatedServer()
+                    ? -1
+                    : Mc264DebugScreen.handleSyncCall(this, op, in, inLen, out, outCap);
+            }
+            if (op >= com.marrow.hostcore.HostCallCodec.HC_BLOCK_OPS_BASE) {
+                return Mc264BlockOps.handleHostCall(this, op, in, inLen, out, outCap);
+            }
+            if (PublishedSlotTable.isContainerSyncOp(op)) {
+                return publishedContainers.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
+            return playerOps.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+        });
         runtime.installDefaultNetS2cSender(defaultNetS2cSender);
         if (!runtime.isDedicatedServer()) {
             runtime.installDefaultNetC2sSender(defaultNetC2sSender);
@@ -1254,6 +1262,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             Mc264HostAssets.reset();
             Mc264HudPhases.resetAll();
             Mc264Keybinds.reset();
+            Mc264DebugScreen.resetAll();
         }
         stopActiveSoundVoices();
         damageTypeByHash = null;
@@ -8447,6 +8456,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ContainerScreen.reset();
         Mc264HudPhases.reset();
         Mc264ItemTooltips.reset();
+        Mc264DebugScreen.onDisconnect();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -8994,6 +9004,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ContainerScreen.reset();
         Mc264HudPhases.reset();
         Mc264ItemTooltips.reset();
+        Mc264DebugScreen.onDisconnect();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -9115,6 +9126,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264HostAssets.reset();
         Mc264HudPhases.resetAll();
         Mc264Keybinds.reset();
+        Mc264DebugScreen.resetAll();
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();

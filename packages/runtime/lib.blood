@@ -2174,7 +2174,7 @@ priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
 }
 
 // Canonical domain bitmasks matching HostAbi.HOOK_DOMAIN_CLIENT_MASK / HOOK_DOMAIN_SERVER_MASK.
-priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x0004_FF00_0807_C3F4u64
+priv const RT_HOOK_DOMAIN_CLIENT_MASK: u64 = 0x0024_FF00_0807_C3F4u64
 priv const RT_HOOK_DOMAIN_SERVER_MASK: u64 = 0x0003_00BF_F7F0_3C08u64
 // HOOK_WORLD_LOAD and HOOK_WORLD_SAVE stay exclusive (domain 0 -> domain 1 -> g_mrt_lock)
 // because they reset or serialize the shared live WorldMirror and save blobs.
@@ -2647,7 +2647,7 @@ priv fn rt_event_from_frame(
         ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
         ctx.y = 0i32
         ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
-    } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE {
+    } else if hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || hook_bit == wire.HOOK_DEBUG_KEY {
         ctx.flags = 0u32
         ctx.hand = 0u8
         ctx.block_state_id = 0u32
@@ -3000,7 +3000,7 @@ priv fn rt_server_domain_in_command_exec() -> bool needs { RtC } {
 
 priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC, RtC } {
     // HOOK_CLIENT_COMMAND and HOOK_SCREEN_MOUSE read their own off-heap mailboxes and never touch HF_STATUS_LEN.
-    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || hook_bit == wire.HOOK_ITEM_TOOLTIP || frame_addr == 0u64 {
+    if hook_bit == wire.HOOK_COMMAND_EXEC || hook_bit == wire.HOOK_CLIENT_COMMAND || hook_bit == wire.HOOK_SCREEN_MOUSE || hook_bit == wire.HOOK_HUD_PHASE || hook_bit == wire.HOOK_ITEM_TOOLTIP || hook_bit == wire.HOOK_DEBUG_KEY || frame_addr == 0u64 {
         return 0u32
     }
     // Never zero HF_STATUS_LEN from a concurrent client hook while the server domain is inside
@@ -5915,6 +5915,7 @@ priv fn flush_bridge_outputs(
         }
         let _lmsg_n: u64 = rt_flush_pending_local_msgs(mut b_sl37[0u64])
         rt_hud_ctrl_flush(mut b_sl37[0u64])
+        rt_debug_flush_pending(mut b_sl37[0u64])
         let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
         let _kb_n: u64 = rt_flush_pending_keybind_actions(mut b_sl37[0u64])
         let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
@@ -6610,6 +6611,7 @@ priv fn dispatch_dynamic_mods_mode(
     let out_flags: u32 = 0u32
     let track_cancel: bool = hook_bit == wire.HOOK_INPUT
         || hook_bit == wire.HOOK_SCREEN_MOUSE
+        || hook_bit == wire.HOOK_DEBUG_KEY
         || hook_bit == wire.HOOK_CLIENT_TICK
         || hook_bit == wire.HOOK_HUD_2D
     let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
@@ -6797,6 +6799,9 @@ priv fn dispatch_dynamic_mods_mode(
                     if mod_cancelled {
                         if hook_bit == wire.HOOK_SCREEN_MOUSE {
                             rt_mark_screen_mouse_consumed()
+                        } else if hook_bit == wire.HOOK_DEBUG_KEY {
+                            rt_mark_debug_key_consumed()
+                            break
                         } else {
                             rt_clear_consumed_escape_keys(mut core)
                             if hook_bit == wire.HOOK_INPUT {
@@ -7016,6 +7021,7 @@ priv fn rt_dyn_init_boxed(
     clear_dynamic_mod_context(hook_bit)
     let track_cancel: bool = hook_bit == wire.HOOK_INPUT
         || hook_bit == wire.HOOK_SCREEN_MOUSE
+        || hook_bit == wire.HOOK_DEBUG_KEY
         || hook_bit == wire.HOOK_CLIENT_TICK
         || hook_bit == wire.HOOK_HUD_2D
     let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
@@ -7329,6 +7335,9 @@ priv fn rt_dyn_finish_slot_boxed(
             if mod_cancelled {
                 if hook_bit == wire.HOOK_SCREEN_MOUSE {
                     rt_mark_screen_mouse_consumed()
+                } else if hook_bit == wire.HOOK_DEBUG_KEY {
+                    rt_mark_debug_key_consumed()
+                    should_break = true
                 } else {
                     rt_clear_consumed_escape_keys(mut core_sl[0u64])
                     if hook_bit == wire.HOOK_INPUT {
@@ -10686,6 +10695,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_menu_close_local(mut b_sl62[0u64])
     rt_hud_clear_local(mut b_sl62[0u64])
     rt_hud_phase_reset_shutdown(mut b_sl62[0u64])
+    rt_debug_reset_shutdown(mut b_sl62[0u64])
     rt_recipes_reset_shutdown(mut b_sl62[0u64])
     rt_registry_ids_reset_shutdown(mut b_sl62[0u64])
     rt_host_assets_reset_shutdown(mut b_sl62[0u64])
@@ -12679,6 +12689,45 @@ priv fn rt_dispatch_boxed(
             rt_box_put<RuntimeCore>(ch, move core_bx)
         }
         dyn_dispatched = true
+    } else if hook_bit == wire.HOOK_DEBUG_KEY {
+        let (want_flush, want_dyn): (bool, bool) = {
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move core_bx)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            if ((core_sl[0u64].host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
+                let frame_player: u64 = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+                let ev_ctx: marrow.EventContext = rt_event_from_frame(core_sl[0u64].frame.bytes, hook_bit, frame_player)
+                if has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
+                    sync_bridge_from_core(mut core_sl[0u64], false, false, frame_addr)
+                    let dk_opt: Option<marrow.DebugKeyEvent> = rt_begin_debug_key_state()
+                    if dk_opt is .Some(dke) {
+                        ev_ctx.flags = dke.mods.to_u32()
+                        ev_ctx.x = if dke.key <= 0x7FFF_FFFFu32 { dke.key.to_i32() } else { 0i32 }
+                        rt_set_bridge_current_event(ev_ctx)
+                        (true, true)
+                    } else {
+                        (true, false)
+                    }
+                } else {
+                    rt_clear_debug_key_state()
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            }
+        }
+        if want_dyn {
+            out_flags = out_flags | rt_dispatch_dyn_boxed(ch, domain, frame_addr, hook_bit, false)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+        }
+        if want_flush {
+            rt_clear_debug_key_state()
+            let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let core_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut core_bx)
+            out_flags = out_flags | flush_bridge_outputs(mut core_sl[0u64], frame_addr)
+            rt_box_put<RuntimeCore>(ch, move core_bx)
+        }
+        dyn_dispatched = true
     } else if hook_bit == wire.HOOK_HUD_PHASE {
         let (want_flush, want_dyn): (bool, bool) = {
             let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
@@ -14020,6 +14069,8 @@ priv fn apply_config_inner(
         return if rt_apply_hud_region(core, val, true) { 0i32 } else { -2i32 }
     } else if key == CFG_SERVER_EVENT_REGION {
         return if rt_apply_server_event_region(val) { 0i32 } else { -2i32 }
+    } else if key == CFG_DEBUG_KEY_REGION {
+        return if rt_apply_debug_key_region(core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_STATIC_REGION {
         return if rt_apply_registry_ids_region(val, false) { 0i32 } else { -2i32 }
     } else if key == CFG_REGISTRY_IDS_DYNAMIC_REGION {
@@ -14246,6 +14297,9 @@ priv fn apply_config_inner(
             let b_bx_sc: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_sc)
             let b_sl_sc: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx_sc)
             b_sl_sc[0u64].host_sync_call_fn = fn_addr
+            if fn_addr != 0u64 {
+                rt_debug_flush_pending(mut b_sl_sc[0u64])
+            }
             rt_box_put<HostBridge>(bh_sc, move b_bx_sc)
         }
         return 0i32
