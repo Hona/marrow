@@ -2276,3 +2276,277 @@ test "pack_swap_teardown_clears_tooltips_and_resets_lossy_net_keeping_rings" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn pst_verify_mtag_no_alloc(raw: [u8]) -> bool {
+    rt_verify_mtag(raw)
+}
+
+priv fn pst_build_empty_mtag() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RT_MTAG_HEADER_BYTES)
+    b.push_u32_le(RT_MTAG_MAGIC)
+    b.push_u32_le(RT_MTAG_VERSION)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        b.push_u32_le(0u32)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_build_one_item_mtag(name: [u8], with_names: bool) -> Vec<u8> {
+    let trailer: u64 = if with_names { 8u64 + name.len() } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + 16u64 + 16u64 + trailer)
+    b.push_u32_le(RT_MTAG_MAGIC)
+    b.push_u32_le(RT_MTAG_VERSION)
+    b.push_u32_le(1u32)
+    b.push_u32_le(2u32)
+    // kind_offs: Block [0,0), Item [0,1), Fluid..Biome [1,1).
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(if with_names { RT_MTAG_FLAG_NAMES } else { 0u32 })
+    b.push_u32_le(0u32)
+    // TagDef 0
+    b.push_u64_le(0x1122_3344_5566_7788u64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(2u32)
+    // Members strictly ascending as unsigned u64.
+    b.push_u64_le(0x10u64)
+    b.push_u64_le(0x8000_0000_0000_0001u64)
+    if with_names {
+        b.push_u32_le(0u32)
+        b.push_u32_le(name.len().to_u32())
+        b.push_bytes(name)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_build_custom_mtag() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + 16u64 + 8u64)
+    b.push_u32_le(RT_MTAG_MAGIC)
+    b.push_u32_le(RT_MTAG_VERSION)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        b.push_u32_le(0u32)
+        i += 1u64
+    }
+    b.push_u32_le(RT_MTAG_FLAG_CUSTOM)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0xAABB_CCDD_EEFF_0011u64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0x42u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pst_build_overlap_mtag() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64 + 32u64 + 8u64)
+    b.push_u32_le(RT_MTAG_MAGIC)
+    b.push_u32_le(RT_MTAG_VERSION)
+    b.push_u32_le(2u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        b.push_u32_le(2u32)
+        i += 1u64
+    }
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u64_le(1u64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(2u64)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0x99u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "pack_swap_slot10_mtag_valid_and_corrupt_fail_closed" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let empty_mtag: Vec<u8> = pst_build_empty_mtag()
+        let one_mtag: Vec<u8> = pst_build_one_item_mtag("", false)
+        let named_mtag: Vec<u8> = pst_build_one_item_mtag("c:ingots/iron", true)
+        let custom_mtag: Vec<u8> = pst_build_custom_mtag()
+        let overlap_mtag: Vec<u8> = pst_build_overlap_mtag()
+
+        assert pst_verify_mtag_no_alloc(empty_mtag.view_of())
+        assert pst_verify_mtag_no_alloc(one_mtag.view_of())
+        assert pst_verify_mtag_no_alloc(named_mtag.view_of())
+        assert pst_verify_mtag_no_alloc(custom_mtag.view_of())
+        assert !pst_verify_mtag_no_alloc(overlap_mtag.view_of())
+        assert !pst_verify_mtag_no_alloc(empty_mtag.view_of()[0u64..47u64])
+        assert !pst_verify_mtag_no_alloc("JUNK")
+
+        let trailing: Vec<u8> = empty_mtag.clone()
+        trailing.push(0u8)
+        assert !pst_verify_mtag_no_alloc(trailing.view_of())
+
+        let bad_ver: Vec<u8> = empty_mtag.clone()
+        bad_ver[4u64] = 2u8
+        assert !pst_verify_mtag_no_alloc(bad_ver.view_of())
+
+        let bad_flag: Vec<u8> = empty_mtag.clone()
+        bad_flag[40u64] = 16u8
+        assert !pst_verify_mtag_no_alloc(bad_flag.view_of())
+
+        let empty_custom: Vec<u8> = empty_mtag.clone()
+        empty_custom[40u64] = 4u8
+        assert !pst_verify_mtag_no_alloc(empty_custom.view_of())
+
+        let bad_cend: Vec<u8> = empty_mtag.clone()
+        bad_cend[44u64] = 1u8
+        assert !pst_verify_mtag_no_alloc(bad_cend.view_of())
+
+        let bad_ko0: Vec<u8> = empty_mtag.clone()
+        bad_ko0[16u64] = 1u8
+        assert !pst_verify_mtag_no_alloc(bad_ko0.view_of())
+
+        let bad_cnt: Vec<u8> = empty_mtag.clone()
+        bad_cnt[8u64] = 1u8
+        assert !pst_verify_mtag_no_alloc(bad_cnt.view_of())
+
+        let unsorted: Vec<u8> = one_mtag.clone()
+        wire.put_u64_le(mut unsorted.view_of_mut(), 64u64, 0x8000_0000_0000_0001u64)
+        wire.put_u64_le(mut unsorted.view_of_mut(), 72u64, 0x10u64)
+        assert !pst_verify_mtag_no_alloc(unsorted.view_of())
+
+        let bad_utf8_bytes: [u8; 2] = [0x61u8, 0xFFu8]
+        let bad_utf8: Vec<u8> = pst_build_one_item_mtag(bad_utf8_bytes, true)
+        assert !pst_verify_mtag_no_alloc(bad_utf8.view_of())
+
+        let nl_name: Vec<u8> = pst_build_one_item_mtag("a\nb", true)
+        assert !pst_verify_mtag_no_alloc(nl_name.view_of())
+
+        let bad_span: Vec<u8> = named_mtag.clone()
+        bad_span[80u64] = 1u8
+        assert !pst_verify_mtag_no_alloc(bad_span.view_of())
+
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_mtag_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let mmet: Vec<u8> = pst_default_mmet()
+        let no_bmod: [u8; 0] = []
+        let m_optic: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "optic", caps_mask: 0u64, hooks_mask: 0u64 }]
+        let m_tags: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "tagonly", caps_mask: 0u64, hooks_mask: 0u64 }]
+        let m_bad: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "badmtag", caps_mask: 0u64, hooks_mask: 0u64 }]
+        let m_unk: [FusedSiblingEntry; 1] = [FusedSiblingEntry { id: "unkmagic", caps_mask: 0u64, hooks_mask: 0u64 }]
+
+        let c_empty: Vec<u8> = pst_build_clot(m_optic, 0u8, mmet.view_of(), 0u32, no_bmod, empty_mtag.view_of(), false)
+        let c_one: Vec<u8> = pst_build_clot(m_tags, 2u8, mmet.view_of(), 0u32, no_bmod, one_mtag.view_of(), false)
+        let c_bad: Vec<u8> = pst_build_clot(m_bad, 2u8, mmet.view_of(), 0u32, no_bmod, bad_ver.view_of(), false)
+        let c_unk: Vec<u8> = pst_build_clot(m_unk, 2u8, mmet.view_of(), 0u32, no_bmod, "JUNKDATA", false)
+
+        let p_empty: str = path_join(gdir, "optic.clot")
+        let p_one: str = path_join(gdir, "tagonly.clot")
+        let p_bad: str = path_join(gdir, "badmtag.clot")
+        let p_unk: str = path_join(gdir, "unkmagic.clot")
+        pst_write_file(p_empty, c_empty.view_of())
+        pst_write_file(p_one, c_one.view_of())
+        pst_write_file(p_bad, c_bad.view_of())
+        pst_write_file(p_unk, c_unk.view_of())
+
+        // Raw-pointer helper (gen == 0).
+        let a_empty: u64 = test_alloc_copy(c_empty.view_of())
+        let a_one: u64 = test_alloc_copy(c_one.view_of())
+        let a_bad: u64 = test_alloc_copy(c_bad.view_of())
+        let a_unk: u64 = test_alloc_copy(c_unk.view_of())
+        defer {
+            RtC.mrt_free(a_empty)
+            RtC.mrt_free(a_one)
+            RtC.mrt_free(a_bad)
+            RtC.mrt_free(a_unk)
+        }
+        assert !ps_slot10_has_mcnt_raw(a_empty, c_empty.len())
+        assert !ps_slot10_has_mcnt_raw(a_one, c_one.len())
+        assert ps_slot10_has_mcnt_raw(a_bad, c_bad.len())
+        assert ps_slot10_has_mcnt_raw(a_unk, c_unk.len())
+
+        // File pre-probe reports has_mcnt=false only for valid MTAG; fails closed otherwise.
+        let .Ok { value: pi_empty } = ps_probe_clot_file(p_empty, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false) else { assert false; return }
+        let .Ok { value: pi_one } = ps_probe_clot_file(p_one, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false) else { assert false; return }
+        let .Ok { value: pi_bad } = ps_probe_clot_file(p_bad, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false) else { assert false; return }
+        let .Ok { value: pi_unk } = ps_probe_clot_file(p_unk, wire.MC_26_4_1, PS_POLICY_LOCAL, abi_vtable.SVC_ALL_MASK, false) else { assert false; return }
+        assert !pi_empty.has_mcnt
+        assert !pi_one.has_mcnt
+        assert pi_bad.has_mcnt
+        assert pi_unk.has_mcnt
+
+        pst_reset_runtime(f_addr, gdir)
+
+        // Direct ps_append_mcnt_apply skips valid MTAG without enabling def_id_append_mode,
+        // and rejects corrupt MTAG and unknown magic.
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let .Ok { value: u0 } = ps_append_mcnt_apply(mut b_sl[0u64], empty_mtag.view_of()) else {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                assert false
+                return
+            }
+            assert !u0.applied
+            let .Ok { value: u1 } = ps_append_mcnt_apply(mut b_sl[0u64], one_mtag.view_of()) else {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                assert false
+                return
+            }
+            assert !u1.applied
+            assert ps_append_mcnt_apply(mut b_sl[0u64], bad_ver.view_of()) is .Err { .. }
+            assert ps_append_mcnt_apply(mut b_sl[0u64], "JUNKDATA") is .Err { .. }
+            assert !b_sl[0u64].def_id_append_mode
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Live stage_single + commit_single(append_mcnt: true) + unload_single(keep_mcnt: true).
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            let s_empty: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_empty)},\"policy\":\"workbench\",\"rev\":1}", pst_ample_budget())
+            assert s_empty >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${s_empty},\"append_mcnt\":true,\"rev\":1}") >= 0i32
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"optic\",\"keep_mcnt\":true}") == 0i32
+
+            let s_one: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_one)},\"policy\":\"workbench\",\"rev\":1}", pst_ample_budget())
+            assert s_one >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${s_one},\"append_mcnt\":true,\"rev\":1}") >= 0i32
+            assert rt_pack_unload_single_with(mut c_sl[0u64], "{\"mod_id\":\"tagonly\",\"keep_mcnt\":true}") == 0i32
+
+            let s_bad: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_bad)},\"policy\":\"workbench\",\"rev\":1}", pst_ample_budget())
+            assert s_bad >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${s_bad},\"append_mcnt\":true,\"rev\":1}") == PACK_SWAP_ERR_VERIFY
+
+            let s_unk: i32 = rt_pack_stage_single_with(mut c_sl[0u64], "{\"path\":${pst_json_escape(p_unk)},\"policy\":\"workbench\",\"rev\":1}", pst_ample_budget())
+            assert s_unk >= 0i32
+            assert rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${s_unk},\"append_mcnt\":true,\"rev\":1}") == PACK_SWAP_ERR_VERIFY
+
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].def_id_append_mode
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}

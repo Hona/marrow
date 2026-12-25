@@ -1331,8 +1331,11 @@ public final class Mc264PackSync {
         if (raw == null || raw.length == 0) {
             return false;
         }
+        if (HostCoreRuntime.isEmptyMtagV1(raw)) {
+            return false;
+        }
         if (raw.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || le32(raw, 0) != ItemDef88.MCNT_MAGIC) {
-            return true; // Fail closed on unrecognised MCNT payload.
+            return true; // Fail closed on non-empty MTAG, corrupt MTAG, or unrecognised payload.
         }
         try {
             if (!Mc264RegistrySwap.parseMcnt(raw).isEmpty()) {
@@ -1350,7 +1353,7 @@ public final class Mc264PackSync {
     /**
      * Returns {@code true} iff a baseline {@code .clot} may be retained as a local client-only mod
      * across a remote pack swap: {@code required_pack_hash == 0}, every {@code SECT_MOD_TABLE}
-     * entry has {@code side == SIDE_CLIENT}, zero {@code MCNT} content, zero
+     * entry has {@code side == SIDE_CLIENT}, zero {@code MCNT} content (a valid 0-tag {@code MTAG} v1 counts as empty), zero
      * {@code SECT_CLASS_PATCHES}, and zero {@code mod_id} collision with {@code serverSlotModIds}.
      */
     public static boolean isRetainableClientOnly(ClotSummary summary, Set<String> serverSlotModIds) {

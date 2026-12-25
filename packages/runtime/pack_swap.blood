@@ -150,7 +150,7 @@ pub struct StagedSingle {
     pub reset_state: bool
     /// `true` when the `.clot` carries a host-platform-loadable `.bmod` subtable.
     pub has_host_bmod: bool
-    /// `true` when the `.clot` carries a non-empty `SECT_CONTENT_DEFS` section.
+    /// `true` when the `.clot` carries a non-empty, non-`MTAG` `SECT_CONTENT_DEFS` section (fails closed on corrupt or unknown payloads).
     pub has_mcnt: bool
 }
 
@@ -478,7 +478,7 @@ priv fn ps_ensure_append_snapshot(mut b: HostBridge) needs { sys.SysC, RtC } {
 /// Appends any brand-new `id_hash` entries from `mcnt_raw` into `AppendDefTable` without shifting
 /// existing `def_id`s, returning an undo record in case `commit_single` fails.
 priv fn ps_append_mcnt_apply(mut b: HostBridge, mcnt_raw: [u8]) -> Result<AppendUndo, str> needs { sys.SysC, RtC } {
-    if mcnt_raw.len() == 0u64 {
+    if mcnt_raw.len() == 0u64 || rt_verify_mtag(mcnt_raw) {
         return .Ok(ps_append_undo_none())
     }
     let view: content.ContentPackView = match content.ContentPackView.open(mcnt_raw) {
@@ -884,6 +884,268 @@ priv fn ps_copy_hdr_320(src: [u8], mut dst: [u8; 320]) {
     }
 }
 
+priv const RT_MTAG_KNOWN_FLAGS: u32 = 0x0Fu32
+priv const PS_MAX_MTAG_PROBE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Validates a 48-byte `MTAG` v1 header against `total_len` (no extra `runtime -> datapack` DAG edge).
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_header_ok(hdr: [u8], total_len: u64) -> Option<(u64, u64, u64, u32)> {
+    if hdr.len() < RT_MTAG_HEADER_BYTES || total_len < RT_MTAG_HEADER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(hdr, 0u64) != RT_MTAG_MAGIC
+        || std.bytes.load_u32_le(hdr, 4u64) != RT_MTAG_VERSION
+    {
+        return .None
+    }
+    let flags: u32 = std.bytes.load_u32_le(hdr, 40u64)
+    if (flags & (0xFFFF_FFFFu32 ^ RT_MTAG_KNOWN_FLAGS)) != 0u32 {
+        return .None
+    }
+    let tag_n: u64 = std.bytes.load_u32_le(hdr, 8u64).to_u64()
+    let mem_n: u64 = std.bytes.load_u32_le(hdr, 12u64).to_u64()
+    let avail: u64 = total_len - RT_MTAG_HEADER_BYTES
+    if tag_n > avail / RT_MTAG_DEF_BYTES {
+        return .None
+    }
+    let mem_base: u64 = RT_MTAG_HEADER_BYTES + tag_n * RT_MTAG_DEF_BYTES
+    let rem: u64 = total_len - mem_base
+    if mem_n > rem / 8u64 {
+        return .None
+    }
+    let mem_bytes: u64 = mem_n * 8u64
+    if (flags & RT_MTAG_FLAG_NAMES) == 0u32 {
+        if mem_bytes != rem {
+            return .None
+        }
+    } else {
+        let after_mem: u64 = rem - mem_bytes
+        if tag_n > after_mem / 8u64 {
+            return .None
+        }
+        if tag_n == 0u64 && after_mem != 0u64 {
+            return .None
+        }
+    }
+    let prev_ko: u64 = std.bytes.load_u32_le(hdr, 16u64).to_u64()
+    if prev_ko != 0u64 {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < RT_MTAG_KIND_COUNT {
+        let next_ko: u64 = std.bytes.load_u32_le(hdr, 20u64 + k * 4u64).to_u64()
+        if next_ko < prev_ko || next_ko > tag_n {
+            return .None
+        }
+        prev_ko = next_ko
+        k += 1u64
+    }
+    let custom_end: u64 = std.bytes.load_u32_le(hdr, 44u64).to_u64()
+    if (flags & RT_MTAG_FLAG_CUSTOM) == 0u32 {
+        if prev_ko != tag_n || custom_end != 0u64 {
+            return .None
+        }
+    } else if custom_end <= prev_ko || custom_end != tag_n {
+        return .None
+    }
+    .Some((tag_n, mem_n, mem_base, flags))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_verify_def_range(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    mem_n: u64,
+    mem_base: u64,
+    mut checked_members: u64,
+) -> bool {
+    let prev_th: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let off: u64 = RT_MTAG_HEADER_BYTES + i * RT_MTAG_DEF_BYTES
+        let th: u64 = std.bytes.load_u64_le(raw, off)
+        if i > start && th <= prev_th {
+            return false
+        }
+        prev_th = th
+        let m_off: u64 = std.bytes.load_u32_le(raw, off + 8u64).to_u64()
+        let m_len: u64 = std.bytes.load_u32_le(raw, off + 12u64).to_u64()
+        if m_off > mem_n || m_len > mem_n - m_off || m_len > mem_n - checked_members {
+            return false
+        }
+        checked_members += m_len
+        let prev_m: u64 = 0u64
+        let j: u64 = 0u64
+        while j < m_len {
+            let mv: u64 = std.bytes.load_u64_le(raw, mem_base + (m_off + j) * 8u64)
+            if j > 0u64 && mv <= prev_m {
+                return false
+            }
+            prev_m = mv
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_mtag_valid_name_bytes(raw: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates an entire `MTAG` v1 CSR buffer matching `datapack.verify_mtag`, also rejecting
+/// unknown header flag bits and overlapping member-slice totals in linear time.
+@budget(max_heap_allocs: 0)
+priv fn rt_verify_mtag(raw: [u8]) -> bool {
+    let .Some((tag_n, mem_n, mem_base, flags)) = rt_mtag_header_ok(raw, raw.len()) else {
+        return false
+    }
+    let prev_ko: u64 = 0u64
+    let checked_members: u64 = 0u64
+    let k: u64 = 0u64
+    while k < RT_MTAG_KIND_COUNT {
+        let next_ko: u64 = std.bytes.load_u32_le(raw, 20u64 + k * 4u64).to_u64()
+        if !rt_mtag_verify_def_range(raw, prev_ko, next_ko, mem_n, mem_base, mut checked_members) {
+            return false
+        }
+        prev_ko = next_ko
+        k += 1u64
+    }
+    if (flags & RT_MTAG_FLAG_CUSTOM) != 0u32 {
+        let custom_end: u64 = std.bytes.load_u32_le(raw, 44u64).to_u64()
+        if !rt_mtag_verify_def_range(raw, prev_ko, custom_end, mem_n, mem_base, mut checked_members) {
+            return false
+        }
+    }
+    if (flags & RT_MTAG_FLAG_NAMES) != 0u32 {
+        let spans_base: u64 = mem_base + mem_n * 8u64
+        let pool_base: u64 = spans_base + tag_n * 8u64
+        let pool_len: u64 = raw.len() - pool_base
+        let cursor: u64 = 0u64
+        let i: u64 = 0u64
+        while i < tag_n {
+            let so: u64 = spans_base + i * 8u64
+            let noff: u64 = std.bytes.load_u32_le(raw, so).to_u64()
+            let nlen: u64 = std.bytes.load_u32_le(raw, so + 4u64).to_u64()
+            if noff != cursor || nlen > pool_len - cursor {
+                return false
+            }
+            if nlen > 0u64 && !rt_mtag_valid_name_bytes(raw[(pool_base + noff)..(pool_base + noff + nlen)]) {
+                return false
+            }
+            cursor += nlen
+            i += 1u64
+        }
+        if cursor != pool_len {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when slot 10 (`SECT_CONTENT_DEFS`) is present and not a valid `MTAG` v1 table.
+/// Fails closed (`true`) on `MCNT`, corrupt `MTAG`, unknown magic, read failures, or sections above
+/// `PS_MAX_MTAG_PROBE_BYTES` so callers still validate or reject the payload.
+priv fn ps_slot10_has_mcnt_fd(
+    fd: std.os.Fd,
+    hdr: [u8; 320],
+    file_len: u64,
+    mut scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let .Some((sec_off, _elem, sec_len)) = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_CONTENT_DEFS) else {
+        return false
+    }
+    if sec_len == 0u64 {
+        return false
+    }
+    if sec_len < RT_MTAG_HEADER_BYTES || sec_len > PS_MAX_MTAG_PROBE_BYTES {
+        return true
+    }
+    if !ps_read_exact_at(fd, sec_off, RT_MTAG_HEADER_BYTES, mut scratch) {
+        return true
+    }
+    if rt_mtag_header_ok(scratch.view_of(), sec_len) is .None {
+        return true
+    }
+    if sec_len == RT_MTAG_HEADER_BYTES {
+        return false
+    }
+    if !ps_read_exact_at(fd, sec_off, sec_len, mut scratch) {
+        return true
+    }
+    !rt_verify_mtag(scratch.view_of())
+}
+
+/// Generation-checked `msys_mmap` counterpart to `ps_slot10_has_mcnt_fd`.
+priv fn ps_slot10_has_mcnt_mmap(
+    slot: u32,
+    gen: u64,
+    len: u64,
+    hdr: [u8; 320],
+) -> Result<bool, str> needs { sys.SysC } {
+    let .Some((sec_off, _elem, sec_len)) = clot_section_bounds_from_hdr(hdr, len, pack.SECT_CONTENT_DEFS) else {
+        return .Ok(false)
+    }
+    if sec_len == 0u64 {
+        return .Ok(false)
+    }
+    if sec_len < RT_MTAG_HEADER_BYTES || sec_len > MAX_CONTENT_SECTION_BYTES {
+        return .Ok(true)
+    }
+    let mhdr: [u8; 48] = [0u8; 48]
+    if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut mhdr) != RT_MTAG_HEADER_BYTES.to_i64() {
+        return .Err("mapped .clot generation became stale")
+    }
+    if rt_mtag_header_ok(mhdr, sec_len) is .None {
+        return .Ok(true)
+    }
+    if sec_len == RT_MTAG_HEADER_BYTES {
+        return .Ok(false)
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(sec_len, 0u8)
+    if sys.SysC.msys_mmap_copy(slot, gen, sec_off, mut buf.view_of_mut()) != sec_len.to_i64() {
+        return .Err("mapped .clot generation became stale")
+    }
+    .Ok(!rt_verify_mtag(buf.view_of()))
+}
+
+/// Raw-pointer counterpart to `ps_slot10_has_mcnt_mmap` for non-mmap slots (`gen == 0`).
+priv fn ps_slot10_has_mcnt_raw(addr: u64, len: u64) -> bool needs { sys.SysC } {
+    let .Some((sec_off, _elem, sec_len)) = clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) else {
+        return false
+    }
+    if sec_len == 0u64 {
+        return false
+    }
+    if sec_len < RT_MTAG_HEADER_BYTES || sec_len > MAX_CONTENT_SECTION_BYTES {
+        return true
+    }
+    let mhdr: [u8; 48] = [0u8; 48]
+    sys.SysC.msys_mem_copy(addr + sec_off, mut mhdr)
+    if rt_mtag_header_ok(mhdr, sec_len) is .None {
+        return true
+    }
+    if sec_len == RT_MTAG_HEADER_BYTES {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(sec_len, 0u8)
+    sys.SysC.msys_mem_copy(addr + sec_off, mut buf.view_of_mut())
+    !rt_verify_mtag(buf.view_of())
+}
+
 /// Pre-teardown probe of a `.clot` file on disk using bounded `read_at` calls (no mmap, no teardown).
 /// Returns `(err_code, err_msg)` on failure or `ClotProbeInfo` on success.
 priv fn ps_probe_clot_file(
@@ -940,7 +1202,7 @@ priv fn ps_probe_clot_fd(
         return .Err((PACK_SWAP_ERR_VERIFY, "invalid .clot header"))
     }
     let has_class_patches: bool = ps_hdr_has_section(hdr, file_len, pack.SECT_CLASS_PATCHES)
-    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, file_len, pack.SECT_CONTENT_DEFS).is_some()
+    let has_mcnt: bool = ps_slot10_has_mcnt_fd(fd, hdr, file_len, mut scratch)
     if has_class_patches && (data_only || policy != PS_POLICY_LOCAL) {
         return .Err((PACK_SWAP_ERR_POLICY, "SECT_CLASS_PATCHES is forbidden by pack policy"))
     }
@@ -1117,7 +1379,10 @@ priv fn ps_verify_mapped_clot(
         return .Err((PACK_SWAP_ERR_VERIFY, "invalid mapped .clot header"))
     }
     let has_class_patches: bool = ps_hdr_has_section(hdr, len, pack.SECT_CLASS_PATCHES)
-    let has_mcnt: bool = clot_section_bounds_from_hdr(hdr, len, pack.SECT_CONTENT_DEFS).is_some()
+    let has_mcnt: bool = match ps_slot10_has_mcnt_mmap(slot, gen, len, hdr) {
+        .Ok { value } => value,
+        .Err { error } => return .Err((PACK_SWAP_ERR_VERIFY, move error)),
+    }
     if has_class_patches && (data_only || policy != PS_POLICY_LOCAL) {
         return .Err((PACK_SWAP_ERR_POLICY, "SECT_CLASS_PATCHES is forbidden by pack policy"))
     }
@@ -3545,9 +3810,17 @@ priv fn rt_pack_unload_single_with(
     if keep_mcnt && owner.clot_slot != NO_ACTIVE_MOD_SLOT {
         let ci: u64 = owner.clot_slot.to_u64()
         let has_mcnt: bool = if core.clot_gens[ci] != 0u64 {
-            clot_section_bounds_mmap(owner.clot_slot, core.clot_gens[ci], core.clot_lens[ci], pack.SECT_CONTENT_DEFS).is_some()
+            let uhdr: [u8; 320] = [0u8; 320]
+            if mmap_slot_read_hdr(owner.clot_slot, core.clot_gens[ci], core.clot_lens[ci], mut uhdr) == 0i64 {
+                match ps_slot10_has_mcnt_mmap(owner.clot_slot, core.clot_gens[ci], core.clot_lens[ci], uhdr) {
+                    .Ok { value } => value,
+                    .Err { .. } => false,
+                }
+            } else {
+                false
+            }
         } else {
-            clot_section_bounds(core.clot_addrs[ci], core.clot_lens[ci], pack.SECT_CONTENT_DEFS).is_some()
+            ps_slot10_has_mcnt_raw(core.clot_addrs[ci], core.clot_lens[ci])
         }
         if has_mcnt {
             let bh_s: u64 = bridge_handle()

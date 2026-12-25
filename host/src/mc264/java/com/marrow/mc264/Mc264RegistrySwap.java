@@ -660,9 +660,11 @@ public final class Mc264RegistrySwap {
     /**
      * Parses a single slot's raw {@code SECT_CONTENT_DEFS} ({@code MCNT} v1) bytes, including
      * optional {@code MBLB}, {@code MSET}, {@code MSHP}, {@code MSH2}, and the {@code MBSP} flag.
+     * Returns {@link SlotContent#EMPTY} for empty input or a valid {@code MTAG} v1 tag table,
+     * and throws {@link IllegalArgumentException} on corrupt or unknown payloads.
      */
     public static SlotContent parseMcnt(byte[] mcntRaw) {
-        if (mcntRaw == null || mcntRaw.length == 0) {
+        if (mcntRaw == null || mcntRaw.length == 0 || HostCoreRuntime.isValidMtagV1(mcntRaw)) {
             return SlotContent.EMPTY;
         }
         if (mcntRaw.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
@@ -691,7 +693,7 @@ public final class Mc264RegistrySwap {
      *
      * <p>Fails closed with {@link IllegalStateException} when the native backend is unbound, when
      * the sizing probe returns a negative error code, or when a non-empty section cannot be read.
-     * Only a probe result of {@code 0} returns {@link SlotContent#EMPTY}.
+     * Only a probe result of {@code 0} or a valid {@code MTAG} v1 table returns {@link SlotContent#EMPTY}.
      */
     public static SlotContent querySlotContent(HostCoreRuntime runtime, int clotSlot) {
         Objects.requireNonNull(runtime, "runtime");
@@ -1884,11 +1886,16 @@ public final class Mc264RegistrySwap {
      * {@code (id, version)} pairs followed by merged {@code SECT_CONTENT_DEFS} bytes, so a
      * single fused {@code pack.clot} matches a multi-{@code .clot} layout with identical content.
      *
+     * <p>Valid {@code MTAG} v1 payloads (returned by {@code QUERY_CLOT_SECTION} when no mounted
+     * slot carries {@code MCNT}) are treated as empty {@code MCNT} so contentless and
+     * client-only mods do not skew the hash; corrupt or unknown bytes remain hashed.
+     *
      * <p>Returns {@code 0L} when both inputs are empty (and maps an accidental {@code 0L} hash
      * of non-empty input to {@code 1L}).
      */
     public static long computeCanonicalContentHash(Collection<ModIdVersion> bothMods, byte[] mergedMcntBytes) {
-        int mcntLen = mergedMcntBytes == null ? 0 : mergedMcntBytes.length;
+        int mcntLen = (mergedMcntBytes == null || HostCoreRuntime.isValidMtagV1(mergedMcntBytes))
+            ? 0 : mergedMcntBytes.length;
         if ((bothMods == null || bothMods.isEmpty()) && mcntLen == 0) {
             return 0L;
         }
