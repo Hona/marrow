@@ -964,7 +964,7 @@ priv fn cmd_drive(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
 // 8. `marrow dev <mod-dir> [--game-dir <dir>] [--sdk <dir>] [--slot <n>] [--once]`
 // ---------------------------------------------------------------------------
 
-priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--slot <n>] [--once] [--poll] [--poll-ms 200] [--json]"
+priv const DEV_USAGE: str = "usage: marrow dev <mod-or-mods-dir> [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--slot <n>] [--once] [--poll] [--poll-ms 200] [--json]\n       marrow dev --workbench [--game-dir <dir>] [--sdk <dir>] [--db <dir>] [--agent <bin|opencode|none>] [--mock-agent-run [mode|dir]] [--once] [--max-jobs <n>] [--json]"
 
 priv fn fingerprint_blood_sources(dir: str, rel: str, seed: u64) -> u64 needs { std.sys.Fs } {
     let cur: str = if rel.len() == 0u64 { dir.clone() } else { pjoin(dir, rel) }
@@ -1072,6 +1072,33 @@ priv fn dev_reload(
         },
         .Err { error } => .Err(move error),
     }
+}
+
+priv fn dev_reload_or_autoload(
+    ci: ControlInfo,
+    slot_arg: Option<u32>,
+    mod_ids: Vec<str>,
+    rel_path: str,
+    mod_dir: str,
+    sdk_dir: str,
+    db_dir: str,
+    game_dir: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    if slot_arg is .Some(_) {
+        return dev_reload(ci, slot_arg, mod_ids[0u64], rel_path)
+    }
+    let bench_resp: HttpResp = match http_local_request(ci.port, ci.token, "GET", "/bench?frames=1", "", 262144u64, 5000u32) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let bench: str = slice_to_str_lossy(bench_resp.body.view_of())
+    if find_mod_slot(bench, mod_ids[0u64]) is .Some(s) {
+        return dev_reload(ci, .Some(s), mod_ids[0u64], rel_path)
+    }
+    if bench_resp.status == 200u32 && mod_ids.len() == 1u64 {
+        return dev_autoload_new_mod(ci, mod_dir, sdk_dir, db_dir, game_dir, mod_ids[0u64])
+    }
+    .Err("${mod_ids[0u64]} is not loaded in this game. Start the game with a pack that contains it: marrow fuse --compile <mod-dir> -o pack.clot")
 }
 
 priv struct DevRebuildOutcome {
@@ -1270,7 +1297,17 @@ priv fn dev_rebuild_once(
     if dev_fetch_log_seq_opt(ci) is .Some(ns) {
         log_seq = ns
     }
-    match dev_reload(ci, slot_arg, mod_ids[0u64], lib_name) {
+    let reload_res: Result<str, str> = dev_reload_or_autoload(
+        ci,
+        slot_arg,
+        mod_ids,
+        lib_name,
+        mod_dir,
+        sdk_dir,
+        db_dir,
+        game_dir,
+    )
+    match reload_res {
         .Ok { value } => {
             if as_json {
                 let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1498,6 +1535,12 @@ priv fn dev_wait_next_cycle(
 }
 
 priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    if has_flag(args, "--workbench") {
+        return cmd_dev_workbench(args)
+    }
+    if has_flag(args, "--mock-agent-run") {
+        return cmd_dev_mock_agent_run(args)
+    }
     let pre_json: bool = has_flag(args, "--json")
     let opts: DevOptions = match parse_dev_args(args, default_game_dir()) {
         .Ok { value } => move value,

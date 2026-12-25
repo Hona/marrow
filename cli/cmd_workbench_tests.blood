@@ -1,0 +1,1360 @@
+namespace cli
+
+// Unit and integration tests for `marrow dev --workbench`, `--mock-agent-run`,
+// and `marrow dev` auto-load (`cli/cmd_workbench.blood`).
+
+priv struct WbTestReq {
+    priv method: str
+    priv path: str
+    priv body: str
+}
+
+priv struct WbTestHttpState {
+    priv reqs: Vec<WbTestReq>
+    priv hb_status: u32
+    priv hb_body: str
+    priv hb_err: str
+    priv claim_status: u32
+    priv claim_body: str
+    priv claim_queue: Vec<str>
+    priv cancel_after_updates: u64
+    priv update_status_on_phase: str
+    priv update_status_code: u32
+    priv update_count: u64
+    priv last_phase: str
+    priv last_error: str
+    priv phases: Vec<str>
+    priv pack_load_status: u32
+    priv pack_load_body: str
+    priv pack_load_slot: i64
+    priv pack_load_count: u64
+    priv rollback_status: u32
+    priv rollback_body: str
+    priv rollback_count: u64
+    priv last_rollback_body: str
+    priv unload_count: u64
+    priv last_unload_body: str
+    priv bench_pre_body: str
+    priv bench_post_body: str
+    priv loaded_this_job: bool
+    priv logs_post_body: str
+    priv world_time: i64
+    priv world_time_step: i64
+    priv frame: u64
+    priv next_log_seq: u64
+}
+
+priv fn wb_test_http_new() -> WbTestHttpState {
+    WbTestHttpState {
+        reqs: Vec.new<WbTestReq>(),
+        hb_status: 200u32,
+        hb_body: "{\"ok\":true,\"dev_mode\":true,\"local_singleplayer\":true}",
+        hb_err: "",
+        claim_status: 200u32,
+        claim_body: "{\"ok\":true,\"job\":null}",
+        claim_queue: Vec.new<str>(),
+        cancel_after_updates: 0u64,
+        update_status_on_phase: "",
+        update_status_code: 200u32,
+        update_count: 0u64,
+        last_phase: "",
+        last_error: "",
+        phases: Vec.new<str>(),
+        pack_load_status: 200u32,
+        pack_load_body: "",
+        pack_load_slot: 3i64,
+        pack_load_count: 0u64,
+        rollback_status: 200u32,
+        rollback_body: "",
+        rollback_count: 0u64,
+        last_rollback_body: "",
+        unload_count: 0u64,
+        last_unload_body: "",
+        bench_pre_body: "{\"mods\":[]}",
+        bench_post_body: "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"last_us\":10,\"traps\":0,\"quarantined\":false}]}",
+        loaded_this_job: false,
+        logs_post_body: "{\"next_seq\":10,\"entries\":[]}",
+        world_time: 100i64,
+        world_time_step: 10i64,
+        frame: 500u64,
+        next_log_seq: 10u64,
+    }
+}
+
+priv fn wb_test_mk_resp(status: u32, body: str) -> HttpResp {
+    HttpResp { status: status, body: std.bytes.of_str(body) }
+}
+
+priv layer WbTestHttpLayer(
+    st: std.sync.Shared<std.sync.Mutex<WbTestHttpState>>,
+): WbHttp {
+    fn request(
+        _port: u32,
+        _token: str,
+        method: str,
+        path: str,
+        body: str,
+        _max_resp: u64,
+        _timeout_ms: u32,
+    ) -> Result<HttpResp, str> {
+        let (is_err, err_msg, status, resp_body): (bool, str, u32, str) =
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.reqs.push(WbTestReq {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body: body.clone(),
+                })
+                if path == "/mod/workbench/heartbeat" {
+                    if s.hb_err.len() > 0u64 {
+                        (true, s.hb_err.clone(), 0u32, "")
+                    } else {
+                        (false, "", s.hb_status, s.hb_body.clone())
+                    }
+                } else if path == "/mod/jobs/claim" {
+                    if s.claim_status != 200u32 {
+                        (false, "", s.claim_status, s.claim_body.clone())
+                    } else if s.claim_queue.len() > 0u64 {
+                        let next_j: str = try { s.claim_queue.remove(0u64)? } catch { std.NotFound { .. } => "null" }
+                        s.loaded_this_job = false
+                        (false, "", 200u32, "{\"ok\":true,\"job\":${next_j}}")
+                    } else {
+                        (false, "", 200u32, s.claim_body.clone())
+                    }
+                } else if path == "/mod/jobs/update" {
+                    s.update_count += 1u64
+                    if eb_json_field_str(body, "phase") is .Some(ph) {
+                        if s.phases.is_empty() || s.phases[s.phases.len() - 1u64] != ph {
+                            s.phases.push(ph.clone())
+                        }
+                        s.last_phase = move ph
+                    }
+                    if eb_json_field_str(body, "error") is .Some(er) {
+                        s.last_error = move er
+                    }
+                    if s.update_status_code != 200u32 && s.update_status_on_phase.len() > 0u64 && s.last_phase == s.update_status_on_phase {
+                        let code: u32 = s.update_status_code
+                        let em: str = if code == 404u32 { "job_not_found" } else { "invalid_phase_transition" }
+                        (false, "", code, "{\"error\":\"${em}\"}")
+                    } else {
+                        let cancel: bool = s.cancel_after_updates > 0u64 && s.update_count >= s.cancel_after_updates
+                        let cstr: str = if cancel { "true" } else { "false" }
+                        (false, "", 200u32, "{\"ok\":true,\"cancel_requested\":${cstr}}")
+                    }
+                } else if path == "/pack/load" {
+                    s.pack_load_count += 1u64
+                    if s.pack_load_body.len() > 0u64 {
+                        if s.pack_load_status == 200u32 {
+                            s.loaded_this_job = true
+                        }
+                        (false, "", s.pack_load_status, s.pack_load_body.clone())
+                    } else if s.pack_load_status == 200u32 {
+                        s.loaded_this_job = true
+                        let rev: u64 = eb_json_field_u64(body, "rev") ?? 1u64
+                        let mid: str = eb_json_field_str(body, "mod_id") ?? "grapple"
+                        let r: str = "{\"ok\":true,\"slot\":${s.pack_load_slot},\"clot_slot\":2,\"mod_id\":\"${mid}\",\"rev\":${rev},\"state_bytes\":0,\"needs_restart\":false,\"retained_ids\":[]}"
+                        (false, "", 200u32, move r)
+                    } else {
+                        (false, "", s.pack_load_status, "{\"ok\":false,\"needs_restart\":false,\"error\":\"rejected\"}")
+                    }
+                } else if path == "/pack/rollback" {
+                    s.rollback_count += 1u64
+                    s.last_rollback_body = body.clone()
+                    if s.rollback_status != 200u32 {
+                        let rb: str = if s.rollback_body.len() > 0u64 { s.rollback_body.clone() } else { "{\"ok\":false,\"error\":\"rollback_failed\"}" }
+                        (false, "", s.rollback_status, move rb)
+                    } else {
+                        let rev: u64 = eb_json_field_u64(body, "rev") ?? 1u64
+                        let mid: str = eb_json_field_str(body, "mod_id") ?? "grapple"
+                        (false, "", 200u32, "{\"ok\":true,\"mod_id\":\"${mid}\",\"rev\":${rev},\"slot\":${s.pack_load_slot},\"clot_slot\":2,\"retained_ids\":[]}")
+                    }
+                } else if path == "/pack/unload" {
+                    s.unload_count += 1u64
+                    s.last_unload_body = body.clone()
+                    let mid: str = eb_json_field_str(body, "mod_id") ?? "grapple"
+                    (false, "", 200u32, "{\"ok\":true,\"mod_id\":\"${mid}\",\"kept_mcnt\":false,\"retained_ids\":[]}")
+                } else if path.starts_with("/bench") {
+                    let b: str = if s.loaded_this_job { s.bench_post_body.clone() } else { s.bench_pre_body.clone() }
+                    (false, "", 200u32, move b)
+                } else if path.starts_with("/logs") {
+                    if path.contains("18446744073709551615") {
+                        (false, "", 200u32, "{\"next_seq\":${s.next_log_seq},\"entries\":[]}")
+                    } else {
+                        (false, "", 200u32, s.logs_post_body.clone())
+                    }
+                } else if path == "/state" {
+                    let wt: i64 = s.world_time
+                    let fr: u64 = s.frame
+                    s.world_time += s.world_time_step
+                    s.frame += 10u64
+                    (false, "", 200u32, "{\"world_time\":${wt},\"frame\":${fr},\"trap_count\":0,\"quarantined_count\":0}")
+                } else {
+                    (false, "", 404u32, "{\"error\":\"not_found\"}")
+                }
+            }
+        if is_err {
+            .Err(move err_msg)
+        } else {
+            .Ok(wb_test_mk_resp(status, resp_body))
+        }
+    }
+}
+
+priv struct WbTestCompilerState {
+    priv calls: u64
+    priv fail_remaining: u64
+    priv fail_msg: str
+    priv last_db_dir: str
+    priv last_mod_dir: str
+}
+
+priv layer WbTestCompilerLayer(
+    st: std.sync.Shared<std.sync.Mutex<WbTestCompilerState>>,
+): WbCompiler {
+    fn try_compile(
+        mod_dir: str,
+        _sdk_dir: str,
+        db_dir: str,
+        _allow_input_write: bool,
+    ) -> Option<WbCompileOutput> {
+        let (should_fail, msg, call_no): (bool, str, u64) =
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.calls += 1u64
+                s.last_db_dir = db_dir.clone()
+                s.last_mod_dir = mod_dir.clone()
+                if s.fail_remaining > 0u64 {
+                    s.fail_remaining -= 1u64
+                    (true, s.fail_msg.clone(), s.calls)
+                } else {
+                    (false, "", s.calls)
+                }
+            }
+        if should_fail {
+            return .Some(WbCompileOutput {
+                ok: false,
+                image: Vec.new<u8>(),
+                mod_count: 0u64,
+                asset_count: 0u64,
+                auto_mcnt_count: 0u64,
+                elapsed_ms: 1.5f64,
+                warnings: Vec.new<str>(),
+                error: move msg,
+            })
+        }
+        let payload: str = "PACK_TEST_${call_no}"
+        .Some(WbCompileOutput {
+            ok: true,
+            image: std.bytes.of_str(payload),
+            mod_count: 1u64,
+            asset_count: 5u64,
+            auto_mcnt_count: 1u64,
+            elapsed_ms: 4.2f64,
+            warnings: Vec.new<str>(),
+            error: "",
+        })
+    }
+    fn self_is_cli() -> bool {
+        false
+    }
+}
+
+priv fn wb_test_write_control(game_dir: str, port: u32, token: str) needs { std.sys.Fs } {
+    let mdir: str = pjoin(game_dir, ".marrow")
+    assert fs_mkdir_all(mdir)
+    assert fs_write_text(control_json_path(game_dir), "{\"port\":${port},\"token\":\"${token}\",\"pid\":1234}")
+}
+
+priv fn wb_test_temp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let d: str = temp_stage_dir(tag, std.sys.Clock.now())
+    assert fs_mkdir_all(d)
+    d
+}
+
+test "workbench_parse_args_and_defaults" {
+    let .Ok { value: def } = parse_workbench_args(["dev", "--workbench"], "./mc") else {
+        assert false
+        return
+    }
+    assert def.game_dir == "./mc"
+    assert def.max_retries == 2u32 && !def.max_retries_explicit
+    assert def.agent_timeout_sec == 180u64
+    assert def.verify_ticks == 20u64
+    assert !def.once && def.max_jobs == 0u64 && !def.allow_input_write && !def.verify_shot
+
+    let .Ok { value: full } = parse_workbench_args([
+        "dev", "--workbench",
+        "--game-dir", "/tmp/gd",
+        "--sdk", "/tmp/sdk",
+        "--db=/tmp/db",
+        "--port", "48123",
+        "--token-file", "/tmp/tok",
+        "--agent", "opencode",
+        "--agent-arg", "--standalone",
+        "--agent-arg", "{prompt_file}",
+        "--max-retries", "5",
+        "--timeout-s", "45",
+        "--verify-ticks", "12",
+        "--verify-shot",
+        "--allow-input-write",
+        "--once",
+        "--max-jobs", "3",
+        "--poll-ms", "100",
+        "--json",
+    ], ".") else {
+        assert false
+        return
+    }
+    assert full.game_dir == "/tmp/gd"
+    assert full.sdk_dir == "/tmp/sdk"
+    assert full.db_dir == "/tmp/db"
+    assert full.port_override == .Some(48123u32)
+    assert full.token_file == "/tmp/tok"
+    assert full.agent == "opencode"
+    assert full.agent_args.len() == 2u64
+    assert full.max_retries == 5u32 && full.max_retries_explicit
+    assert full.agent_timeout_sec == 45u64
+    assert full.verify_ticks == 12u64
+    assert full.verify_shot && full.allow_input_write && full.once && full.max_jobs == 3u64 && full.as_json
+
+    // `--mock-agent-run` defaults to `auto` when followed by a flag, or takes explicit mode.
+    let .Ok { value: m_auto } = parse_workbench_args(["dev", "--workbench", "--mock-agent-run", "--once"], ".") else {
+        assert false
+        return
+    }
+    assert m_auto.mock_agent == "auto" && m_auto.once
+    let .Ok { value: m_grp } = parse_workbench_args(["dev", "--workbench", "--mock-agent-run", "grapple"], ".") else {
+        assert false
+        return
+    }
+    assert m_grp.mock_agent == "grapple"
+
+    // Validation bounds.
+    assert parse_workbench_args(["dev", "--workbench", "--max-retries", "6"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--port", "0"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--port", "70000"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--agent-timeout-sec", "0"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--max-jobs", "0"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--verify-ticks", "601"], ".") is .Err { .. }
+    assert parse_workbench_args(["dev", "--workbench", "--bogus"], ".") is .Err { .. }
+    assert DEV_USAGE.contains("--workbench") && DEV_USAGE.contains("--poll") && DEV_USAGE.contains("--poll-ms 200")
+}
+
+test "workbench_argv_safety_shell_metacharacters_and_env_strip" {
+    let hostile_prompt: str = "add hook; rm -rf / && echo $(id) `whoami` | cat \"x\" 'y' & del *.*\nsecond line"
+    let oc_cfg: WbAgentConfig = WbAgentConfig {
+        kind: WbAgentKind.Opencode,
+        program: "/usr/local/bin/opencode",
+        extra_args: Vec.new<str>(),
+        mock_mode: "",
+        mock_fixture_dir: "",
+        label: "opencode",
+        missing_reason: "",
+    }
+    let oc_argv: Vec<str> = wb_build_agent_argv(
+        oc_cfg, "new", "grapple", "/gd/.marrow/dev/grapple",
+        "/gd/.marrow/dev/grapple/.marrow-job/prompt.txt",
+        "/gd/.marrow/dev/grapple/MARROW_SDK_GUIDE.md",
+    )
+    assert oc_argv.len() == 6u64
+    assert oc_argv[0u64] == "run"
+    assert oc_argv[1u64] == "--archived"
+    assert oc_argv[2u64] == "--auto"
+    assert oc_argv[3u64] == "--file"
+    assert oc_argv[4u64] == ".marrow-job/prompt.txt"
+    let oi: u64 = 0u64
+    while oi < oc_argv.len() {
+        assert !oc_argv[oi].contains("--model")
+        assert !oc_argv[oi].contains("rm -rf")
+        assert !oc_argv[oi].contains("$(id)")
+        assert !oc_argv[oi].contains("`whoami`")
+        oi += 1u64
+    }
+
+    // Whole-token substitution only; `{prompt}` and embedded `{mod_dir}` are never expanded.
+    let gen_cfg: WbAgentConfig = WbAgentConfig {
+        kind: WbAgentKind.Generic,
+        program: "/bin/custom-agent",
+        extra_args: [
+            "{mode}", "{mod_id}", "{mod_dir}", "{prompt_file}", "{guide_file}",
+            "{prompt}", "--dir={mod_dir}", hostile_prompt.clone(),
+        ],
+        mock_mode: "",
+        mock_fixture_dir: "",
+        label: "custom-agent",
+        missing_reason: "",
+    }
+    let g_argv: Vec<str> = wb_build_agent_argv(
+        gen_cfg, "edit", "grapple", "/gd/grapple", "/gd/grapple/.marrow-job/prompt.txt", "/gd/grapple/MARROW_SDK_GUIDE.md",
+    )
+    assert g_argv.len() == 8u64
+    assert g_argv[0u64] == "edit"
+    assert g_argv[1u64] == "grapple"
+    assert g_argv[2u64] == "/gd/grapple"
+    assert g_argv[3u64] == "/gd/grapple/.marrow-job/prompt.txt"
+    assert g_argv[4u64] == "/gd/grapple/MARROW_SDK_GUIDE.md"
+    assert g_argv[5u64] == "{prompt}"
+    assert g_argv[6u64] == "--dir={mod_dir}"
+    // Passed strictly as one untouched literal argv element (no splitting/shell expansion).
+    assert g_argv[7u64] == hostile_prompt
+
+    // Default generic argv has [mode, mod_dir, prompt_file] only.
+    let gen_def: WbAgentConfig = WbAgentConfig {
+        kind: WbAgentKind.Generic,
+        program: "/bin/runner",
+        extra_args: Vec.new<str>(),
+        mock_mode: "",
+        mock_fixture_dir: "",
+        label: "runner",
+        missing_reason: "",
+    }
+    let d_argv: Vec<str> = wb_build_agent_argv(gen_def, "new", "hook", "/gd/hook", "/gd/hook/.marrow-job/prompt.txt", "/gd/hook/MARROW_SDK_GUIDE.md")
+    assert d_argv.len() == 3u64
+    assert d_argv[0u64] == "new" && d_argv[1u64] == "/gd/hook" && d_argv[2u64] == "/gd/hook/.marrow-job/prompt.txt"
+
+    // MARROW_MOD_AGENT_ARGS strict JSON array parser.
+    let .Ok { value: parsed } = wb_parse_agent_args_json("[\"dev\",\"--mock-agent-run\",\"{mode}\"]") else {
+        assert false
+        return
+    }
+    assert parsed.len() == 3u64 && parsed[2u64] == "{mode}"
+    assert wb_parse_agent_args_json("{\"a\":1}") is .Err { .. }
+    assert wb_parse_agent_args_json("[1,2]") is .Err { .. }
+    assert wb_parse_agent_args_json("not json") is .Err { .. }
+    assert wb_parse_agent_args_json("[\"ok\"] trailing") is .Err { .. }
+
+    // Env builder strips Marrow bearer tokens (case-insensitive) and injects MARROW_JOB_*.
+    let env: Vec<str> = wb_build_agent_env_from(
+        [
+            "PATH=/usr/bin",
+            "MARROW_AGENT_TOKEN=secret1",
+            "marrow_control_token=secret2",
+            "MARROW_TOKEN=secret3",
+            "MARROW_REGISTRY_TOKEN=secret4",
+            "MARROW_BEARER_TOKEN=secret5",
+            "KEEP_ME=yes",
+        ],
+        true,
+        "new", "grapple", "/gd/grapple", "/gd/p.txt", "/gd/g.md", "/sdk", "/bin/marrow",
+    )
+    let ei: u64 = 0u64
+    let saw_keep: bool = false
+    let saw_job_id: bool = false
+    let saw_bin: bool = false
+    while ei < env.len() {
+        assert !env[ei].contains("secret1")
+        assert !env[ei].contains("secret2")
+        assert !env[ei].contains("secret3")
+        assert !env[ei].contains("secret4")
+        assert !env[ei].contains("secret5")
+        if env[ei] == "KEEP_ME=yes" { saw_keep = true }
+        if env[ei] == "MARROW_JOB_MOD_ID=grapple" { saw_job_id = true }
+        if env[ei] == "MARROW_BIN=/bin/marrow" { saw_bin = true }
+        ei += 1u64
+    }
+    assert saw_keep && saw_job_id && saw_bin
+
+    // Prompt file preserves hostile metacharacters verbatim, and slug derivation strips them safely.
+    let ptxt: str = wb_build_prompt_file_text("new", "hook", hostile_prompt, "", 0u32)
+    assert ptxt == hostile_prompt
+    let slug: str = wb_derive_mod_id_base(hostile_prompt, 7u64, "")
+    assert wb_is_safe_mod_id(slug)
+    assert !slug.contains(";") && !slug.contains("/") && !slug.contains("$")
+}
+
+test "workbench_safe_dev_clot_rel_path_and_mod_id_matrix" {
+    assert wb_is_safe_dev_clot_rel_path("foo.clot")
+    assert wb_is_safe_dev_clot_rel_path("revs/grapple/r1.clot")
+    assert wb_is_safe_dev_clot_rel_path("revs/my-mod_2/r12.CLOT")
+    assert wb_is_safe_dev_clot_rel_path("revs/a..b/r1.clot")
+
+    let bad: Vec<str> = [
+        "", ".clot", "a.dll", "/revs/grapple/r1.clot", "-flag.clot",
+        "../a.clot", "revs/../r1.clot", "revs/./r1.clot", "revs/.hidden/r1.clot",
+        ".marrow/dev/a.clot", "revs//r1.clot", "revs\\a.clot", "C:/a.clot",
+        "revs/a:b.clot", "revs/a\nb.clot", "revs/a\tb.clot", "revs/a*.clot",
+        "revs/a?.clot", "revs/a .clot/", "revs/dir /r1.clot", "revs/dir./r1.clot",
+        "CON.clot", "nul.clot", "revs/NUL/r1.clot", "revs/AUX/r1.clot",
+        "revs/com0/r1.clot", "revs/com3/r1.clot", "revs/lpt0/r1.clot", "revs/lpt9/r1.clot",
+        "conin$.clot", "conout$.clot", "clock$.clot",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        assert !wb_is_safe_dev_clot_rel_path(bad[i])
+        i += 1u64
+    }
+    let nul_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_b.push_str("revs/a")
+    nul_b.push_byte(0u8)
+    nul_b.push_str("b.clot")
+    assert !wb_is_safe_dev_clot_rel_path(bytes_to_str_lossy(nul_b))
+
+    // Mod ID confinement & reserved names.
+    assert wb_is_safe_mod_id("grapple")
+    assert wb_is_safe_mod_id("my_hook")
+    assert wb_is_safe_mod_id("my-hook-2")
+    assert !wb_is_safe_mod_id("")
+    assert !wb_is_safe_mod_id("../grapple")
+    assert !wb_is_safe_mod_id("a/b")
+    assert !wb_is_safe_mod_id("_work")
+    assert !wb_is_safe_mod_id("revs")
+    assert !wb_is_safe_mod_id("assets")
+    assert !wb_is_safe_mod_id("data")
+    assert !wb_is_safe_mod_id("marrow")
+    assert !wb_is_safe_mod_id("sys")
+    assert !wb_is_safe_mod_id("runtime")
+    assert !wb_is_safe_mod_id("cli")
+    assert !wb_is_safe_mod_id("con")
+    assert !wb_is_safe_mod_id("com0")
+    assert !wb_is_safe_mod_id("lpt0")
+    assert !wb_is_safe_mod_id("1abc")
+    assert !wb_is_safe_mod_id("Grapple")
+
+    let .Ok { value: rel } = wb_rev_rel_path("grapple", 1u32) else { assert false; return }
+    assert rel == "revs/grapple/r1.clot"
+    assert wb_rev_rel_path("grapple", 0u32) is .Err { .. }
+    assert wb_rev_rel_path("com0", 1u32) is .Err { .. }
+
+    // Word-boundary mock action resolution (no false positives on "change", "efficient", "strap").
+    assert wb_resolve_mock_action("edit", "change rope color to cyan and make it efficient", true) == "edit"
+    assert wb_resolve_mock_action("new", "add a grappling hook with a leather strap", false) == "grapple"
+    assert wb_resolve_mock_action("edit", "make it trap on server tick", true) == "trap"
+    assert wb_resolve_mock_action("new", "add a forbidden .Host mod", false) == "forbidden-cap"
+    assert wb_resolve_mock_action("new", "call ffi and std.sys", false) == "forbidden-ffi"
+    assert wb_resolve_mock_action("new", "please hang forever", false) == "hang"
+    // Retry diagnostics after `---` do not override the user prompt's mock action.
+    let retry_prompt: str = wb_build_prompt_file_text("edit", "grapple", "change rope color", "note: extern ffi trap hang", 1u32)
+    assert wb_resolve_mock_action("edit", retry_prompt, true) == "edit"
+
+    // `--allow-input-write` mask never includes ADMIN, MIC, or FILES.
+    let m: u64 = wb_input_write_svc_mask()
+    assert (m & abi_vtable.SVC_BIT_ADMIN) == 0u64
+    assert (m & abi_vtable.SVC_BIT_MIC) == 0u64
+    assert (m & abi_vtable.SVC_BIT_FILES) == 0u64
+    assert (m & abi_vtable.SVC_BIT_INPUT_WRITE) != 0u64
+    assert (m & abi_vtable.SVC_BIT_MENU_WRITE) != 0u64
+}
+
+test "workbench_rev_ring_k8_pruning" {
+    provide { std.sys.Host } {
+        let dir: str = wb_test_temp_dir("wb-revs")
+        defer { fs_remove_tree_quiet(dir) }
+
+        assert wb_parse_rev_filename("r1.clot") == .Some(1u32)
+        assert wb_parse_rev_filename("r42.clot") == .Some(42u32)
+        assert wb_parse_rev_filename("r0.clot") is .None
+        assert wb_parse_rev_filename("r01.clot") is .None
+        assert wb_parse_rev_filename("rx.clot") is .None
+        assert wb_parse_rev_filename("r1.clot.tmp") is .None
+
+        let .Ok { value: p0 } = wb_plan_next_rev(dir) else { assert false; return }
+        assert p0.0 == 0u32 && p0.1 == 1u32
+
+        let r: u32 = 1u32
+        while r <= 11u32 {
+            assert fs_write_text(pjoin(dir, "r${r}.clot"), "rev-${r}")
+            r += 1u32
+        }
+        assert fs_write_text(pjoin(dir, "r01.clot"), "ignored")
+        assert fs_write_text(pjoin(dir, "notes.txt"), "keep")
+
+        let .Ok { value: p11 } = wb_plan_next_rev(dir) else { assert false; return }
+        assert p11.0 == 11u32 && p11.1 == 12u32
+
+        let removed: u64 = wb_prune_revs(dir, WB_MAX_REVS)
+        assert removed == 3u64
+        let kept: Vec<u32> = wb_list_revs(dir)
+        assert kept.len() == 8u64
+        assert kept[0u64] == 4u32 && kept[7u64] == 11u32
+        assert !fs_exists(pjoin(dir, "r1.clot"))
+        assert !fs_exists(pjoin(dir, "r2.clot"))
+        assert !fs_exists(pjoin(dir, "r3.clot"))
+        assert fs_exists(pjoin(dir, "r4.clot"))
+        assert fs_exists(pjoin(dir, "r11.clot"))
+        assert fs_exists(pjoin(dir, "notes.txt"))
+        assert wb_prune_revs(dir, WB_MAX_REVS) == 0u64
+    }
+}
+
+test "workbench_source_backup_and_restore" {
+    provide { std.sys.Host } {
+        let root: str = wb_test_temp_dir("wb-bak")
+        defer { fs_remove_tree_quiet(root) }
+
+        let mod_dir: str = pjoin(root, "demo")
+        let bak_dir: str = pjoin(root, "backup")
+        assert fs_mkdir_all(pjoin(pjoin(mod_dir, "assets"), "demo"))
+        assert fs_mkdir_all(pjoin(mod_dir, ".marrow-job"))
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace demo\n// v1\n")
+        assert fs_write_text(pjoin(pjoin(pjoin(mod_dir, "assets"), "demo"), "a.json"), "{\"v\":1}")
+        assert fs_write_text(pjoin(pjoin(mod_dir, ".marrow-job"), "prompt.txt"), "keep-meta")
+
+        let .Ok { value: copied } = wb_backup_mod_source(mod_dir, bak_dir) else { assert false; return }
+        assert copied == 2u64
+        assert !fs_exists(pjoin(bak_dir, ".marrow-job"))
+
+        // Simulate a destructive failed edit.
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace demo\n// broken\n")
+        fs_remove_quiet(pjoin(pjoin(pjoin(mod_dir, "assets"), "demo"), "a.json"))
+        assert fs_write_text(pjoin(mod_dir, "added.blood"), "bad")
+        assert fs_mkdir_all(pjoin(mod_dir, "extra"))
+        assert fs_write_text(pjoin(pjoin(mod_dir, "extra"), "sub.txt"), "junk")
+
+        let .Ok { value: restored } = wb_restore_mod_source(mod_dir, bak_dir) else { assert false; return }
+        assert restored == 2u64
+        assert (fs_read_text(pjoin(mod_dir, "lib.blood")) ?? "") == "namespace demo\n// v1\n"
+        assert (fs_read_text(pjoin(pjoin(pjoin(mod_dir, "assets"), "demo"), "a.json")) ?? "") == "{\"v\":1}"
+        assert !fs_exists(pjoin(mod_dir, "added.blood"))
+        assert !fs_exists(pjoin(mod_dir, "extra"))
+        assert (fs_read_text(pjoin(pjoin(mod_dir, ".marrow-job"), "prompt.txt")) ?? "") == "keep-meta"
+    }
+}
+
+test "workbench_mock_agent_modes_and_sandbox_gate" {
+    provide { std.sys.Host } {
+        let root: str = wb_test_temp_dir("wb-mock")
+        defer { fs_remove_tree_quiet(root) }
+
+        // 1. PNG header sanity (16x16 RGBA8).
+        let png: Vec<u8> = wb_mock_grappling_hook_png()
+        assert png.len() > 32u64
+        assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+        assert png[19u64] == 16u8 && png[23u64] == 16u8
+
+        // 2. grapple v1 -> sandbox clean.
+        let gdir: str = pjoin(root, "grapple")
+        assert wb_apply_mock_agent("grapple", gdir, "add a grappling hook", "") is .Ok { .. }
+        assert wb_check_mod_dir(gdir, "grapple", false).ok
+        let g1: str = fs_read_text(pjoin(gdir, "lib.blood")) ?? ""
+        assert g1.contains("MAX_RANGE: f32 = 32.0f32")
+        assert g1.contains("ROPE_RGBA_START: u32 = 0xC8A26BFFu32")
+        assert fs_exists(pjoin(gdir, "assets/grapple/textures/item/grappling_hook.png"))
+        assert fs_exists(pjoin(gdir, "data/grapple/recipe/grappling_hook.json"))
+
+        // 3. edit -> grapple v2 (range 48, cyan rope), sandbox clean.
+        assert wb_apply_mock_agent("edit", gdir, "change rope color and range", "") is .Ok { .. }
+        assert wb_check_mod_dir(gdir, "grapple", false).ok
+        let g2: str = fs_read_text(pjoin(gdir, "lib.blood")) ?? ""
+        assert g2.contains("MAX_RANGE: f32 = 48.0f32")
+        assert g2.contains("ROPE_RGBA_START: u32 = 0x38D9FFFFu32")
+
+        // 4. trap on grapple preserves register_content and stays sandbox-clean (so runtime catches it).
+        assert wb_apply_mock_agent("trap", gdir, "trap", "") is .Ok { .. }
+        assert wb_check_mod_dir(gdir, "grapple", false).ok
+        let gt: str = fs_read_text(pjoin(gdir, "lib.blood")) ?? ""
+        assert gt.contains("register_content") && gt.contains("assert t == 0xFFFF_FFFF_FFFF_FFFFu64")
+
+        // 5. valid / compass -> sandbox clean, and id-hijack rejected.
+        let vdir: str = pjoin(root, "compass_demo")
+        assert wb_apply_mock_agent("valid", vdir, "hello", "") is .Ok { .. }
+        assert wb_check_mod_dir(vdir, "compass_demo", false).ok
+        let hijack: WbCheckResult = wb_check_mod_dir(vdir, "other_id", false)
+        assert !hijack.ok && hijack.has_forbidden_policy
+
+        // 6. forbidden-cap (.Host) -> rejected by sandbox.
+        let fcdir: str = pjoin(root, "bad_cap")
+        assert wb_apply_mock_agent("forbidden-cap", fcdir, "x", "") is .Ok { .. }
+        let fc: WbCheckResult = wb_check_mod_dir(fcdir, "bad_cap", false)
+        assert !fc.ok && fc.has_forbidden_policy && fc.summary.contains("forbidden_cap")
+
+        // 7. forbidden-ffi (ffi + std.sys) -> rejected by sandbox.
+        let ffdir: str = pjoin(root, "bad_ffi")
+        assert wb_apply_mock_agent("forbidden-ffi", ffdir, "x", "") is .Ok { .. }
+        let ff: WbCheckResult = wb_check_mod_dir(ffdir, "bad_ffi", false)
+        assert !ff.ok && ff.has_forbidden_policy
+    }
+}
+
+test "workbench_403_standby_and_backoff_and_no_agent_error" {
+    assert wb_next_standby_ms(0i64) == 1000i64
+    assert wb_next_standby_ms(1000i64) == 1500i64
+    assert wb_next_standby_ms(1500i64) == 2000i64
+    assert wb_next_standby_ms(2000i64) == 2000i64
+
+    provide { std.sys.Host } {
+        let gd: str = wb_test_temp_dir("wb-403")
+        defer { fs_remove_tree_quiet(gd) }
+        let tok: str = "supersecret_tok_999"
+
+        let hs = std.sync.Shared.new_mutex<WbTestHttpState>(wb_test_http_new())
+        let cs = std.sync.Shared.new_mutex<WbTestCompilerState>(WbTestCompilerState {
+            calls: 0u64, fail_remaining: 0u64, fail_msg: "", last_db_dir: "", last_mod_dir: "",
+        })
+        defer {
+            std.sync.Shared.release_mutex(move hs)
+            std.sync.Shared.release_mutex(move cs)
+        }
+
+        let opts: WorkbenchOptions = wb_default_options(gd)
+        opts.agent = "none"
+        opts.once = true
+        opts.verify_ticks = 0u64
+        let no_agent: WbAgentConfig = wb_resolve_agent_config(opts)
+        assert no_agent.kind == WbAgentKind.None
+        assert no_agent.missing_reason.contains("MARROW_MOD_AGENT")
+
+        provide { WbTestHttpLayer(hs), WbTestCompilerLayer(cs) } {
+            // 1. Missing control.json -> Standby.
+            let s1: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s1.kind == WbStepKind.Standby
+
+            // 2. Connection refused -> Standby (token redacted).
+            wb_test_write_control(gd, 48123u32, tok)
+            std.sync.Shared.with_mutex(hs) { mut s => s.hb_err = "connection refused ${tok}" }
+            let s2: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s2.kind == WbStepKind.Standby && !s2.reason.contains(tok)
+
+            // 3. 403 on heartbeat (title screen / LAN / remote) -> Standby.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.hb_err = ""
+                s.hb_status = 403u32
+                s.hb_body = "{\"error\":\"local_singleplayer_required\",\"message\":\"title screen ${tok}\"}"
+            }
+            let s3: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s3.kind == WbStepKind.Standby && s3.reason.contains("403") && !s3.reason.contains(tok)
+
+            // 4. 403 on claim -> Standby.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.hb_status = 200u32
+                s.hb_body = "{\"ok\":true,\"dev_mode\":true,\"local_singleplayer\":true}"
+                s.claim_status = 403u32
+                s.claim_body = "{\"error\":\"remote_session_forbidden\"}"
+            }
+            let s4: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s4.kind == WbStepKind.Standby && s4.reason.contains("403")
+
+            // 5. Claimed `new` job with no agent -> clean `failed` update with actionable error, no crash.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.claim_status = 200u32
+                s.claim_body = "{\"ok\":true,\"job\":null}"
+                s.claim_queue.push("{\"id\":1,\"kind\":\"new\",\"mod_id\":\"\",\"prompt\":\"add a grappling hook\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let s5: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s5.kind == WbStepKind.RanJob && s5.job_phase == "failed"
+            let err5: str = std.sync.Shared.with_mutex(hs) { mut s => s.last_error.clone() }
+            assert err5.contains("No mod agent configured") && err5.contains("MARROW_MOD_AGENT")
+            assert !fs_exists(wb_mod_src_dir(gd, "grapple"))
+
+            // 6. Offline `reload` still succeeds with NO agent configured.
+            let mdir: str = wb_mod_src_dir(gd, "offline_mod")
+            assert wb_apply_mock_agent("valid", mdir, "ok", "") is .Ok { .. }
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.bench_post_body = "{\"mods\":[{\"slot\":3,\"id\":\"offline_mod\",\"enabled\":true,\"traps\":0,\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":2,\"kind\":\"reload\",\"mod_id\":\"offline_mod\",\"prompt\":\"\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let s6: WbStepOutcome = wb_run_one_step(opts, no_agent, "", true, 77u64)
+            assert s6.kind == WbStepKind.RanJob && s6.job_phase == "ready"
+        }
+    }
+}
+
+test "workbench_pipeline_new_edit_retry_trap_rollback_and_unload" {
+    provide { std.sys.Host } {
+        let gd: str = wb_test_temp_dir("wb-pipe")
+        defer { fs_remove_tree_quiet(gd) }
+        wb_test_write_control(gd, 48124u32, "tok_pipe_123")
+
+        let hs = std.sync.Shared.new_mutex<WbTestHttpState>(wb_test_http_new())
+        let cs = std.sync.Shared.new_mutex<WbTestCompilerState>(WbTestCompilerState {
+            calls: 0u64, fail_remaining: 0u64, fail_msg: "", last_db_dir: "", last_mod_dir: "",
+        })
+        defer {
+            std.sync.Shared.release_mutex(move hs)
+            std.sync.Shared.release_mutex(move cs)
+        }
+
+        let opts: WorkbenchOptions = wb_default_options(gd)
+        opts.mock_agent = "auto"
+        opts.verify_ticks = 20u64
+        opts.verify_poll_ms = 1i64
+        let agent_cfg: WbAgentConfig = wb_resolve_agent_config(opts)
+        assert agent_cfg.kind == WbAgentKind.Mock
+
+        provide { WbTestHttpLayer(hs), WbTestCompilerLayer(cs) } {
+            // 1. `new` grapple (with shell metacharacters in prompt) -> r1 ready.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.phases.clear()
+                s.claim_queue.push("{\"id\":1,\"kind\":\"new\",\"mod_id\":\"\",\"prompt\":\"add a grappling hook; echo $(id) && `true` | cat\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r1: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r1.kind == WbStepKind.RanJob && r1.job_phase == "ready"
+            assert fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r1.clot"))
+            let db_used: str = std.sync.Shared.with_mutex(cs) { mut c => c.last_db_dir.clone() }
+            assert db_used.contains("_work") && !db_used.contains("dev/grapple/db")
+            let ph1: Vec<str> = std.sync.Shared.with_mutex(hs) { mut s => s.phases.clone() }
+            assert ph1.len() == 7u64
+            assert ph1[0u64] == "scaffolding" && ph1[1u64] == "generating" && ph1[2u64] == "checking"
+            assert ph1[3u64] == "compiling" && ph1[4u64] == "loading" && ph1[5u64] == "verifying" && ph1[6u64] == "ready"
+
+            // 2. `edit` grapple (r1 -> r2) with "change" (must NOT match "hang").
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.bench_pre_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":0,\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":2,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"change rope color to cyan and increase range\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r2: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r2.job_phase == "ready"
+            assert fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+            let v2_lib: str = fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? ""
+            assert v2_lib.contains("MAX_RANGE: f32 = 48.0f32")
+            assert !fs_exists(wb_mod_backup_dir(gd, "grapple"))
+
+            // 3. `edit` with 1 transient compile error -> retries and succeeds as r3.
+            std.sync.Shared.with_mutex(cs) { mut c =>
+                c.fail_remaining = 1u64
+                c.fail_msg = "type mismatch on line 12"
+            }
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.claim_queue.push("{\"id\":3,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"tweak grapple\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r3: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r3.job_phase == "ready"
+            assert fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r3.clot"))
+            let last_err_txt: str = fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), ".marrow-job/last_error.txt")) ?? ""
+            assert last_err_txt.contains("type mismatch on line 12")
+
+            // 4. `edit` with persistent compile error -> exhausts retries, restores source backup, no r4.clot.
+            let opts_r1: WorkbenchOptions = wb_default_options(gd)
+            opts_r1.mock_agent = "auto"
+            opts_r1.max_retries = 1u32
+            opts_r1.max_retries_explicit = true
+            opts_r1.verify_ticks = 5u64
+            opts_r1.verify_poll_ms = 1i64
+            let before_calls: u64 = std.sync.Shared.with_mutex(cs) { mut c =>
+                c.fail_remaining = 5u64
+                c.fail_msg = "syntax error"
+                c.calls
+            }
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.claim_queue.push("{\"id\":4,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"make it trap\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r4_fail: WbStepOutcome = wb_run_one_step(opts_r1, agent_cfg, "", true, 88u64)
+            assert r4_fail.job_phase == "failed"
+            let after_calls: u64 = std.sync.Shared.with_mutex(cs) { mut c =>
+                c.fail_remaining = 0u64
+                c.calls
+            }
+            assert after_calls - before_calls == 2u64
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r4.clot"))
+            let restored_lib: str = fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? ""
+            assert restored_lib.contains("MAX_RANGE: f32 = 48.0f32")
+
+            // 5. `edit` trapping build -> loads r4, detects slot trap increment, auto-rolls back to r3, restores source!
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.bench_pre_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":1,\"quarantined\":false}]}"
+                s.bench_post_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":2,\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":5,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"make it trap on tick\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r5_trap: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r5_trap.job_phase == "failed"
+            let (rb_cnt, rb_body, err5) = std.sync.Shared.with_mutex(hs) { mut s =>
+                (s.rollback_count, s.last_rollback_body.clone(), s.last_error.clone())
+            }
+            assert rb_cnt == 1u64
+            assert rb_body.contains("\"rev\":3")
+            assert err5.contains("trapped during verification; rolled back to r3")
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r4.clot"))
+            let post_rb_lib: str = fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? ""
+            assert post_rb_lib.contains("MAX_RANGE: f32 = 48.0f32")
+
+            // 6. `new` brand-new r1 trapping build -> calls POST /pack/unload and cleans up source dir.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.pack_load_slot = 4i64
+                s.bench_pre_body = "{\"mods\":[]}"
+                s.bench_post_body = "{\"mods\":[{\"slot\":4,\"id\":\"boom_mod\",\"enabled\":false,\"traps\":3,\"quarantined\":true}]}"
+                s.claim_queue.push("{\"id\":6,\"kind\":\"new\",\"mod_id\":\"boom_mod\",\"prompt\":\"trap immediately\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r6_trap: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r6_trap.job_phase == "failed"
+            let (ul_cnt, err6) = std.sync.Shared.with_mutex(hs) { mut s => (s.unload_count, s.last_error.clone()) }
+            assert ul_cnt == 1u64 && err6.contains("trapped during verification; unloaded r1")
+            assert !fs_exists(wb_mod_src_dir(gd, "boom_mod"))
+
+            // 7. `new` forbidden-cap & forbidden-ffi -> rejected without compiling or loading or retrying mock.
+            let c_pre: u64 = std.sync.Shared.with_mutex(cs) { mut c => c.calls }
+            let l_pre: u64 = std.sync.Shared.with_mutex(hs) { mut s =>
+                s.phases.clear()
+                s.claim_queue.push("{\"id\":7,\"kind\":\"new\",\"mod_id\":\"evil_cap\",\"prompt\":\"forbidden .Host\",\"target\":\"\",\"cancel_requested\":false}")
+                s.pack_load_count
+            }
+            let r7: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r7.job_phase == "failed"
+            let ph7: Vec<str> = std.sync.Shared.with_mutex(hs) { mut s => s.phases.clone() }
+            // Only one generating -> checking -> failed pass (no wasted mock retry).
+            assert ph7.len() == 4u64 && ph7[1u64] == "generating" && ph7[2u64] == "checking" && ph7[3u64] == "failed"
+
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.claim_queue.push("{\"id\":8,\"kind\":\"new\",\"mod_id\":\"evil_ffi\",\"prompt\":\"use ffi\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r8: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r8.job_phase == "failed"
+            assert std.sync.Shared.with_mutex(cs) { mut c => c.calls } == c_pre
+            assert std.sync.Shared.with_mutex(hs) { mut s => s.pack_load_count } == l_pre
+
+            // 8. `edit` where POST /pack/load returns 409 needs_restart -> restores backup and removes staged .clot.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.pack_load_status = 409u32
+                s.pack_load_body = "{\"ok\":false,\"needs_restart\":true,\"error\":\"new effect requires restart\"}"
+                s.claim_queue.push("{\"id\":9,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"make it trap\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let r9: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 88u64)
+            assert r9.job_phase == "failed"
+            assert std.sync.Shared.with_mutex(hs) { mut s => s.last_error.clone() }.contains("restart required")
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r4.clot"))
+            assert (fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? "").contains("MAX_RANGE: f32 = 48.0f32")
+
+            // 9. `marrow dev` auto-load helper: 200 succeeds with policy "local"; 403 cleans up staged .clot.
+            let ci: ControlInfo = ControlInfo { port: 48124u32, token: "tok_pipe_123" }
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.pack_load_status = 200u32
+                s.pack_load_body = ""
+                s.pack_load_slot = 5i64
+                s.reqs.clear()
+            }
+            let .Ok { value: al_ok } = dev_autoload_new_mod_with_http(ci, wb_mod_src_dir(gd, "grapple"), "", "", gd, "fresh_mod") else {
+                assert false
+                return
+            }
+            assert al_ok.contains("auto-loaded slot 5 (r1)")
+            assert fs_exists(pjoin(wb_mod_revs_dir(gd, "fresh_mod"), "r1.clot"))
+            let saw_local_policy: bool = std.sync.Shared.with_mutex(hs) { mut s =>
+                s.reqs.len() > 0u64 && s.reqs[0u64].body.contains("\"policy\":\"local\"")
+            }
+            assert saw_local_policy
+
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.pack_load_status = 403u32
+                s.pack_load_body = "{\"error\":\"dev_mode_required\"}"
+            }
+            let .Err { error: al_err } = dev_autoload_new_mod_with_http(ci, wb_mod_src_dir(gd, "grapple"), "", "", gd, "fresh_mod") else {
+                assert false
+                return
+            }
+            assert al_err.contains("-Dmarrow.dev=true")
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "fresh_mod"), "r2.clot"))
+        }
+    }
+}
+
+test "workbench_spawn_stream_cancel_and_timeout_tree_kill" {
+    provide { std.sys.Host } {
+        let dir: str = wb_test_temp_dir("wb-kill")
+        defer { fs_remove_tree_quiet(dir) }
+
+        let (prog, args): (str, Vec<str>) = if is_win() {
+            ("ping.exe", ["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", ["30"])
+        }
+        let .Some(resolved) = wb_which_binary(prog) else {
+            // Skip if minimal container lacks ping/sleep.
+            return
+        }
+        let ci: ControlInfo = ControlInfo { port: 48125u32, token: "tok_kill" }
+        let self_pid: u64 = std.sys.Process.pid().to_u64()
+        let cfg: WbAgentConfig = WbAgentConfig {
+            kind: WbAgentKind.Generic,
+            program: resolved.clone(),
+            extra_args: Vec.new<str>(),
+            mock_mode: "",
+            mock_fixture_dir: "",
+            label: "test-sleeper",
+            missing_reason: "",
+        }
+        let hs = std.sync.Shared.new_mutex<WbTestHttpState>(wb_test_http_new())
+        defer { std.sync.Shared.release_mutex(move hs) }
+
+        provide { WbTestHttpLayer(hs) } {
+            // (a) Timeout kills child process tree cleanly.
+            let t_res: WbAgentRunResult = wb_spawn_and_stream_agent(
+                resolved, args, dir, .None, 400u64, ci, 1u64, "generating", .None, true, WB_MAX_AGENT_CAPTURE_BYTES, "demo", self_pid, cfg, true,
+            )
+            assert t_res.timed_out && !t_res.cancelled && t_res.code == 124u8
+            assert t_res.pid != 0u64 && t_res.pid != self_pid
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            assert !bab_pid_is_alive(t_res.pid)
+
+            // (b) `cancel_requested: true` kills child process tree well before the 15 s timeout.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.update_count = 0u64
+                s.cancel_after_updates = 1u64
+            }
+            let c0: u64 = std.sys.Clock.now()
+            let c_res: WbAgentRunResult = wb_spawn_and_stream_agent(
+                resolved, args, dir, .None, 15_000u64, ci, 2u64, "compiling", .Some(1u32), false, WB_MAX_FUSE_CAPTURE_BYTES, "demo", self_pid, cfg, true,
+            )
+            let elapsed_ms: u64 = (std.sys.Clock.now() - c0) / 1_000_000u64
+            assert c_res.cancelled && !c_res.timed_out && c_res.code == 130u8
+            assert elapsed_ms < 10_000u64
+            assert c_res.pid != 0u64 && c_res.pid != self_pid
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            assert !bab_pid_is_alive(c_res.pid)
+        }
+    }
+}
+
+test "workbench_review_guards_fuse_argv_tail_win_scripts_and_fixture_edit" {
+    // 1. Windows .bat/.cmd/script wrapper rejection (cross-platform predicate).
+    assert wb_is_allowed_agent_binary_name("C:\\tools\\agent.exe", true)
+    assert wb_is_allowed_agent_binary_name("C:\\tools\\AGENT.EXE", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.bat", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.BAT", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.cmd", true)
+    assert !wb_is_allowed_agent_binary_name("./agent.CMD", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.ps1", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.vbs", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.js", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.wsf", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent.com", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\agent", true)
+    assert !wb_is_allowed_agent_binary_name("C:\\tools\\.exe", true)
+    assert wb_is_allowed_agent_binary_name("/usr/local/bin/agent", false)
+
+    // 2. Idle sleep slice stays <= 2000 ms (below 5 s heartbeat TTL).
+    assert wb_idle_sleep_slice_ms(0i64) == 0i64
+    assert wb_idle_sleep_slice_ms(500i64) == 500i64
+    assert wb_idle_sleep_slice_ms(2000i64) == 2000i64
+    assert wb_idle_sleep_slice_ms(10_000i64) == 2000i64
+
+    // 3. Sandbox forbidden-policy rule names match cli/sandbox.blood.
+    assert wb_is_forbidden_policy_rule("pkg_caps")
+    assert wb_is_forbidden_policy_rule("pkg_test_caps")
+    assert wb_is_forbidden_policy_rule("sensitive_cap")
+    assert wb_is_forbidden_policy_rule("forbidden_cap")
+    assert !wb_is_forbidden_policy_rule("pkg_forbidden_cap")
+
+    // 4. Env stripping removes any MARROW_*_TOKEN while keeping MARROW_BLOOD and BLOOD_STD_STORE.
+    let env: Vec<str> = wb_build_agent_env_from(
+        [
+            "MARROW_BLOOD=/tc/blood",
+            "BLOOD_STD_STORE=/tc/std",
+            "MARROW_CUSTOM_TOKEN=leak_me",
+            "marrow_token=leak_me2",
+        ],
+        true, "compile", "grapple", "/gd/grapple", "", "", "/sdk", "/bin/marrow-renamed",
+    )
+    let saw_blood: bool = false
+    let saw_std: bool = false
+    let ei: u64 = 0u64
+    while ei < env.len() {
+        assert !env[ei].contains("leak_me")
+        if env[ei] == "MARROW_BLOOD=/tc/blood" { saw_blood = true }
+        if env[ei] == "BLOOD_STD_STORE=/tc/std" { saw_std = true }
+        ei += 1u64
+    }
+    assert saw_blood && saw_std
+
+    // 5. Subprocess fuse argv and tail-preserving JSON line parser.
+    let fa: Vec<str> = wb_build_fuse_argv("/m", "/sdk", "/db", "/w/r1.clot.tmp", "/w/marrow.lock", "/w/generated_dispatch.blood", true)
+    assert fa[0u64] == "fuse" && fa[1u64] == "--compile" && fa[2u64] == "/m"
+    assert str_vec_contains(fa, "--dev") && str_vec_contains(fa, "--sandbox") && str_vec_contains(fa, "--allow-input-write")
+    assert str_vec_contains(fa, "--mc") && str_vec_contains(fa, "26.4.1") && str_vec_contains(fa, "--json")
+
+    let tail_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let noise: str = "noise line 0123456789abcdef0123456789abcdef\n"
+    let ni: u32 = 0u32
+    while ni < 20u32 {
+        wb_append_tail(mut tail_buf, noise, 160u64)
+        ni += 1u32
+    }
+    let jline: str = "{\"ok\":true,\"mods\":1,\"assets\":5,\"auto_exported_mcnt_mods\":[\"grapple\"],\"warnings\":[\"w1\"]}\n"
+    wb_append_tail(mut tail_buf, jline, 160u64)
+    assert tail_buf.len() == 160u64
+    let pj: WbParsedFuseJson = wb_parse_fuse_json_output(bytes_to_str_lossy(tail_buf))
+    assert pj.found && pj.ok && pj.mod_count == 1u64 && pj.asset_count == 5u64
+    assert pj.auto_mcnt_count == 1u64 && pj.warnings.len() == 1u64 && pj.warnings[0u64] == "w1"
+
+    let pj_err: WbParsedFuseJson = wb_parse_fuse_json_output("warn\n{\"ok\":false,\"error\":\"boom\"}\n")
+    assert pj_err.found && !pj_err.ok && pj_err.error == "boom"
+
+    // 6. `wb_parse_pack_load_reply` validates `mod_id` and drops unsafe values.
+    let rep_ok: WbPackLoadReply = wb_parse_pack_load_reply(200u32, "{\"ok\":true,\"mod_id\":\"grapple\",\"slot\":7,\"rev\":2}", "")
+    assert rep_ok.ok && rep_ok.mod_id == "grapple" && rep_ok.slot == 7i64 && rep_ok.rev == 2u32
+    let rep_bad: WbPackLoadReply = wb_parse_pack_load_reply(200u32, "{\"ok\":true,\"mod_id\":\"../evil\",\"slot\":7,\"rev\":2}", "")
+    assert rep_bad.ok && rep_bad.mod_id == ""
+
+    provide { std.sys.Host } {
+        let root: str = wb_test_temp_dir("wb-revfix")
+        defer { fs_remove_tree_quiet(root) }
+
+        // 7. On Windows, explicit .bat and .cmd paths are rejected even when the file exists.
+        if is_win() {
+            let bat: str = pjoin(root, "agent.bat")
+            let cmdf: str = pjoin(root, "agent.cmd")
+            assert fs_write_text(bat, "@echo off\r\n")
+            assert fs_write_text(cmdf, "@echo off\r\n")
+            let ob: WorkbenchOptions = wb_default_options(root)
+            ob.agent = bat
+            let cb: WbAgentConfig = wb_resolve_agent_config(ob)
+            assert cb.kind == WbAgentKind.None && cb.missing_reason.contains(".exe")
+            let oc: WorkbenchOptions = wb_default_options(root)
+            oc.agent = cmdf
+            let cc: WbAgentConfig = wb_resolve_agent_config(oc)
+            assert cc.kind == WbAgentKind.None && cc.missing_reason.contains(".exe")
+        }
+
+        // 8. `wb_prune_revs` enforces `keep >= 2`.
+        let rdir: str = pjoin(root, "revs")
+        assert fs_mkdir_all(rdir)
+        assert fs_write_text(pjoin(rdir, "r1.clot"), "1")
+        assert fs_write_text(pjoin(rdir, "r2.clot"), "2")
+        assert fs_write_text(pjoin(rdir, "r3.clot"), "3")
+        assert wb_prune_revs(rdir, 0u64) == 1u64
+        let rem: Vec<u32> = wb_list_revs(rdir)
+        assert rem.len() == 2u64 && rem[0u64] == 2u32 && rem[1u64] == 3u32
+
+        // 9. `--mock-fixture-dir` (with `assets.blood` + `tests.blood`) followed by `edit` and `trap`
+        //    removes stale `assets.blood` and `tests.blood` and writes `grappling_hook.png`.
+        let fix_src: str = if fs_is_dir("examples/grapple") {
+            "examples/grapple"
+        } else {
+            let f: str = pjoin(root, "fake_fix")
+            assert wb_apply_mock_agent("grapple", f, "grapple", "") is .Ok { .. }
+            assert fs_write_text(pjoin(f, "assets.blood"), "namespace grapple\n// stale\n")
+            assert fs_write_text(pjoin(f, "tests.blood"), "namespace grapple\n// stale\n")
+            f
+        }
+        let g_edit: str = pjoin(root, "grapple")
+        assert wb_apply_mock_agent("grapple", g_edit, "add a grappling hook", fix_src) is .Ok { .. }
+        assert fs_exists(pjoin(g_edit, "assets.blood"))
+        assert fs_exists(pjoin(g_edit, "tests.blood"))
+        assert wb_apply_mock_agent("edit", g_edit, "change rope color", "") is .Ok { .. }
+        assert !fs_exists(pjoin(g_edit, "assets.blood"))
+        assert !fs_exists(pjoin(g_edit, "tests.blood"))
+        assert fs_exists(pjoin(g_edit, "assets/grapple/textures/item/grappling_hook.png"))
+        assert wb_check_mod_dir(g_edit, "grapple", false).ok
+
+        let g_trap_parent: str = pjoin(root, "tp")
+        assert fs_mkdir_all(g_trap_parent)
+        let g_trap: str = pjoin(g_trap_parent, "grapple")
+        assert wb_apply_mock_agent("grapple", g_trap, "add a grappling hook", fix_src) is .Ok { .. }
+        assert fs_exists(pjoin(g_trap, "assets.blood"))
+        assert wb_apply_mock_agent("trap", g_trap, "trap", "") is .Ok { .. }
+        assert !fs_exists(pjoin(g_trap, "assets.blood"))
+        assert !fs_exists(pjoin(g_trap, "tests.blood"))
+        assert fs_exists(pjoin(g_trap, "assets/grapple/textures/item/grappling_hook.png"))
+        assert wb_check_mod_dir(g_trap, "grapple", false).ok
+    }
+}
+
+test "workbench_404_409_reap_rollback_failure_and_direct_clot_load" {
+    provide { std.sys.Host } {
+        let gd: str = wb_test_temp_dir("wb-reap")
+        defer { fs_remove_tree_quiet(gd) }
+        wb_test_write_control(gd, 48126u32, "tok_reap_1")
+
+        let hs = std.sync.Shared.new_mutex<WbTestHttpState>(wb_test_http_new())
+        let cs = std.sync.Shared.new_mutex<WbTestCompilerState>(WbTestCompilerState {
+            calls: 0u64, fail_remaining: 0u64, fail_msg: "", last_db_dir: "", last_mod_dir: "",
+        })
+        defer {
+            std.sync.Shared.release_mutex(move hs)
+            std.sync.Shared.release_mutex(move cs)
+        }
+
+        let opts: WorkbenchOptions = wb_default_options(gd)
+        opts.mock_agent = "auto"
+        opts.verify_ticks = 10u64
+        opts.verify_poll_ms = 1i64
+        let agent_cfg: WbAgentConfig = wb_resolve_agent_config(opts)
+
+        provide { WbTestHttpLayer(hs), WbTestCompilerLayer(cs) } {
+            // Seed grapple r1.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.claim_queue.push("{\"id\":1,\"kind\":\"new\",\"mod_id\":\"grapple\",\"prompt\":\"add a grappling hook\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            assert wb_run_one_step(opts, agent_cfg, "", true, 91u64).job_phase == "ready"
+            let r1_lib: str = fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? ""
+            assert r1_lib.contains("MAX_RANGE: f32 = 32.0f32")
+
+            // 1. 409 on `loading` (reaped/cancelled while compiling) -> skips POST /pack/load, restores backup.
+            let loads_before: u64 = std.sync.Shared.with_mutex(hs) { mut s =>
+                s.bench_pre_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":0,\"quarantined\":false}]}"
+                s.update_status_on_phase = "loading"
+                s.update_status_code = 409u32
+                s.claim_queue.push("{\"id\":2,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"change rope color\",\"target\":\"\",\"cancel_requested\":false}")
+                s.pack_load_count
+            }
+            let o409: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o409.job_phase == "cancelled"
+            assert std.sync.Shared.with_mutex(hs) { mut s => s.pack_load_count } == loads_before
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+            assert (fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? "").contains("MAX_RANGE: f32 = 32.0f32")
+
+            // 2. 404 on `checking` (job evicted / server restarted) -> skips POST /pack/load, restores backup.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.update_status_on_phase = "checking"
+                s.update_status_code = 404u32
+                s.claim_queue.push("{\"id\":3,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"change rope color\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let o404: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o404.job_phase == "cancelled"
+            assert std.sync.Shared.with_mutex(hs) { mut s => s.pack_load_count } == loads_before
+            assert (fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? "").contains("MAX_RANGE: f32 = 32.0f32")
+
+            // 3. 409 on `verifying` (parked /pack/load finished after reap) -> rolls back to r1;
+            //    if rollback fails, keeps r2.clot on disk so the still-mounted file is not deleted.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.update_status_on_phase = "verifying"
+                s.update_status_code = 409u32
+                s.rollback_status = 409u32
+                s.rollback_body = "{\"ok\":false,\"error\":\"rev_busy\"}"
+                s.claim_queue.push("{\"id\":4,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"change rope color\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let o_ver: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o_ver.job_phase == "cancelled"
+            assert std.sync.Shared.with_mutex(hs) { mut s => s.rollback_count } == 1u64
+            assert fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+            fs_remove_quiet(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+
+            // 4. Trap when POST /pack/rollback fails -> reports "rollback to r1 failed" and restores source.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.update_status_on_phase = ""
+                s.update_status_code = 200u32
+                s.rollback_status = 409u32
+                s.rollback_body = "{\"ok\":false,\"error\":\"missing_rev\"}"
+                s.bench_pre_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":0,\"quarantined\":false}]}"
+                s.bench_post_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":1,\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":5,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"make it trap\",\"target\":\"\",\"cancel_requested\":false}")
+            }
+            let o_rbf: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o_rbf.job_phase == "failed"
+            let err_rbf: str = std.sync.Shared.with_mutex(hs) { mut s => s.last_error.clone() }
+            assert err_rbf.contains("rollback to r1 failed") && err_rbf.contains("missing_rev")
+            assert (fs_read_text(pjoin(wb_mod_src_dir(gd, "grapple"), "lib.blood")) ?? "").contains("MAX_RANGE: f32 = 32.0f32")
+            fs_remove_quiet(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+
+            // 5. Post-restart `edit` (r1.clot on disk, `was_loaded == false`) trapping -> calls /pack/unload, NOT /pack/rollback.
+            let rb_pre: u64 = std.sync.Shared.with_mutex(hs) { mut s =>
+                s.rollback_status = 200u32
+                s.rollback_body = ""
+                s.bench_pre_body = "{\"mods\":[]}"
+                s.bench_post_body = "{\"mods\":[{\"slot\":3,\"id\":\"grapple\",\"enabled\":true,\"traps\":1,\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":6,\"kind\":\"edit\",\"mod_id\":\"grapple\",\"prompt\":\"make it trap\",\"target\":\"\",\"cancel_requested\":false}")
+                s.rollback_count
+            }
+            let o_pr: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o_pr.job_phase == "failed"
+            let (rb_post, ul_post, err_pr) = std.sync.Shared.with_mutex(hs) { mut s =>
+                (s.rollback_count, s.unload_count, s.last_error.clone())
+            }
+            assert rb_post == rb_pre && ul_post == 1u64 && err_pr.contains("unloaded r2")
+            assert !fs_exists(pjoin(wb_mod_revs_dir(gd, "grapple"), "r2.clot"))
+
+            // 6. Direct `.clot` load with empty `job.mod_id` reads `mod_id` from POST /pack/load reply,
+            //    detects trap in GET /logs?since=, and calls POST /pack/unload with that `mod_id`.
+            std.sync.Shared.with_mutex(hs) { mut s =>
+                s.bench_pre_body = "{\"mods\":[]}"
+                s.bench_post_body = "{\"mods\":[{\"slot\":6,\"id\":\"direct_hook\",\"enabled\":true,\"traps\":0,\"quarantined\":false}]}"
+                s.pack_load_status = 200u32
+                s.pack_load_body = "{\"ok\":true,\"slot\":6,\"clot_slot\":2,\"mod_id\":\"direct_hook\",\"rev\":1,\"state_bytes\":0,\"needs_restart\":false,\"retained_ids\":[]}"
+                s.logs_post_body = "{\"next_seq\":11,\"entries\":[{\"seq\":10,\"level\":2,\"mod_id\":\"direct_hook\",\"msg\":\"mod trap\",\"trap_msg\":\"boom\",\"quarantined\":false}]}"
+                s.claim_queue.push("{\"id\":7,\"kind\":\"load\",\"mod_id\":\"\",\"prompt\":\"\",\"target\":\"revs/direct_hook/r1.clot\",\"cancel_requested\":false}")
+            }
+            let o_dir: WbStepOutcome = wb_run_one_step(opts, agent_cfg, "", true, 91u64)
+            assert o_dir.job_phase == "failed"
+            let (ul_dir, ul_body, err_dir) = std.sync.Shared.with_mutex(hs) { mut s =>
+                (s.unload_count, s.last_unload_body.clone(), s.last_error.clone())
+            }
+            assert ul_dir == 2u64 && ul_body.contains("\"mod_id\":\"direct_hook\"")
+            assert err_dir.contains("unloaded r1") && err_dir.contains("boom")
+        }
+    }
+}
+
+test "workbench_symlink_and_junction_guards_backup_restore_and_job_meta" {
+    provide { std.sys.Host } {
+        let root_raw: str = wb_test_temp_dir("wb-sym")
+        defer { fs_remove_tree_quiet(root_raw) }
+        let root: str = parity_resolve_clean_path(root_raw)
+        let ci: bool = is_win()
+
+        let mod_dir: str = pjoin(root, "demo")
+        let bak_dir: str = pjoin(root, "backup")
+        let outside: str = pjoin(root, "outside")
+        let meta_dir: str = pjoin(mod_dir, ".marrow-job")
+        assert fs_mkdir_all(meta_dir)
+        assert fs_mkdir_all(outside)
+        assert fs_write_text(pjoin(mod_dir, "lib.blood"), "namespace demo\n// orig\n")
+        assert fs_write_text(pjoin(outside, "precious.txt"), "do-not-delete")
+        assert fs_write_text(pjoin(meta_dir, "prompt.txt"), "old")
+        assert fs_write_text(pjoin(mod_dir, "MARROW_SDK_GUIDE.md"), "old-guide")
+
+        // Take a real clean backup first.
+        assert wb_backup_mod_source_checked(mod_dir, mod_dir, bak_dir, bak_dir) is .Ok { .. }
+
+        // 1. Symlinked mod_dir is rejected by backup, and symlinked backup_dir is rejected by restore.
+        let st_sym = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: [
+                parity_link_key(mod_dir, ci),
+                parity_link_key(bak_dir, ci),
+            ],
+            resolve_from_keys: Vec.new<str>(),
+            resolve_to_paths: Vec.new<str>(),
+            blocked_prefix_key: "",
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st_sym) }
+        provide { ParityLinkFs(st_sym) } {
+            assert wb_backup_mod_source_checked(mod_dir, mod_dir, bak_dir, bak_dir) is .Err { .. }
+            assert wb_restore_mod_source_checked(mod_dir, mod_dir, bak_dir, bak_dir) is .Err { .. }
+        }
+        assert fs_exists(pjoin(outside, "precious.txt"))
+
+        // 2. Junction-redirected mod_dir: backup rejects, restore refuses to recurse into target
+        //    (non-empty dir cannot be unlinked by single Fs.remove, so restore returns Err and keeps files intact),
+        //    and wb_cleanup_on_abort never deletes files inside the redirected target!
+        let st_junc = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: Vec.new<str>(),
+            resolve_from_keys: [parity_link_key(mod_dir, ci)],
+            resolve_to_paths: [outside.clone()],
+            blocked_prefix_key: "",
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st_junc) }
+        provide { ParityLinkFs(st_junc) } {
+            assert wb_backup_mod_source_checked(mod_dir, mod_dir, bak_dir, bak_dir) is .Err { .. }
+            assert wb_restore_mod_source_checked(mod_dir, mod_dir, bak_dir, bak_dir) is .Err { .. }
+            let _ = wb_cleanup_on_abort(mod_dir, bak_dir, false, true)
+        }
+        assert fs_exists(pjoin(outside, "precious.txt"))
+        assert fs_exists(pjoin(mod_dir, "lib.blood"))
+
+        // 3. Symlinked `.marrow-job`, `prompt.txt`, and `MARROW_SDK_GUIDE.md` are refused without mutating.
+        let prompt_p: str = pjoin(meta_dir, "prompt.txt")
+        let guide_p: str = pjoin(mod_dir, "MARROW_SDK_GUIDE.md")
+        let st_meta = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: [
+                parity_link_key(prompt_p, ci),
+                parity_link_key(guide_p, ci),
+            ],
+            resolve_from_keys: Vec.new<str>(),
+            resolve_to_paths: Vec.new<str>(),
+            blocked_prefix_key: parity_link_key(mod_dir, ci),
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st_meta) }
+        provide { ParityLinkFs(st_meta) } {
+            assert wb_write_text_no_symlink(meta_dir, "prompt.txt", "new") is .Err { .. }
+            assert wb_write_text_no_symlink(mod_dir, "MARROW_SDK_GUIDE.md", "new") is .Err { .. }
+        }
+        assert std.sync.Shared.with_mutex(st_meta) { mut s => s.blocked_mutations } == 0u64
+        assert (fs_read_text(prompt_p) ?? "") == "old"
+        assert (fs_read_text(guide_p) ?? "") == "old-guide"
+
+        // 4. Redirected `.marrow-job` directory is refused by `wb_ensure_confined_dir` and `wb_write_text_no_symlink`.
+        let st_mdir = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: Vec.new<str>(),
+            resolve_from_keys: [parity_link_key(meta_dir, ci)],
+            resolve_to_paths: [outside.clone()],
+            blocked_prefix_key: "",
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st_mdir) }
+        provide { ParityLinkFs(st_mdir) } {
+            assert wb_ensure_confined_dir(mod_dir, [".marrow-job"], true) is .Err { .. }
+            assert wb_write_text_no_symlink(meta_dir, "last_error.txt", "err") is .Err { .. }
+        }
+    }
+}

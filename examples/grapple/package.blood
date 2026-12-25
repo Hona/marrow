@@ -1,0 +1,11 @@
+Package {
+    name: "grapple"
+    caps: []
+    unloaded: ["examples/grapple/marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "image", caps: [] },
+        Dep { name: "pack", caps: [] },
+    ]
+}

@@ -1,0 +1,301 @@
+namespace grapple
+
+priv fn make_use_event(player_id: u32, dim: i32, item_hash: u64, flags: u32) -> marrow.EventContext {
+    marrow.EventContext {
+        hook_id: 35u16,
+        face: 255u8,
+        hand: 0u8,
+        flags: flags,
+        dim: dim,
+        player_id: player_id,
+        item_hash: item_hash,
+        ..marrow.event_context_empty()
+    }
+}
+
+priv fn set_player_pose(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    pos: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+) {
+    std.sync.Shared.with_mutex(s) { mut st =>
+        let i: u64 = 0u64
+        while i < st.players.len() {
+            if st.players[i].id == player_id {
+                st.players[i].pos = pos
+                st.players[i].yaw = yaw
+                st.players[i].pitch = pitch
+                return
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn read_player_move(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+) -> (u32, f32, f32, f32) {
+    std.sync.Shared.with_mutex(s) { mut st =>
+        let i: u64 = 0u64
+        while i < st.players.len() {
+            if st.players[i].id == player_id {
+                return (
+                    st.players[i].move_flags,
+                    st.players[i].thrust_x,
+                    st.players[i].thrust_y,
+                    st.players[i].thrust_z,
+                )
+            }
+            i += 1u64
+        }
+        (0u32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_math_zero_alloc() -> bool {
+    let .Some(d) = look_dir_from_angles(0.0f32, 0.0f32) else { return false }
+    if std.f64.abs(d.z - 1.0f64) > 1.0e-6f64 { return false }
+    let from: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let anchor: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 68.0f64, z: 12.0f64 }
+    let .Some((vx, vy, vz)) = compute_pull_velocity(from, anchor, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) else {
+        return false
+    }
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 10_000_000.0f64,
+        y: 65.0f64,
+        z: -10_000_000.0f64,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        partial_tick: 0.0f32,
+        dim: 0i32,
+        pad: 0u64,
+    }
+    let s_w: marrow.Vec3d = marrow.Vec3d { x: 10_000_000.3f64, y: 64.7f64, z: -9_999_999.5f64 }
+    let e_w: marrow.Vec3d = marrow.Vec3d { x: 10_000_000.0f64, y: 68.0f64, z: -9_999_988.0f64 }
+    let .Some(seg) = build_rope_segment(cam, s_w, e_w, ROPE_RGBA_START, ROPE_RGBA_END) else {
+        return false
+    }
+    std.f32.abs(vx) < 1.0e-5f32 && vy > 0.2f32 && vz > 0.5f32 && std.f32.abs(seg.rel_end[2] - 12.0f32) < 1.0e-4f32
+}
+
+test "grapple_register_content_emits_single_unstackable_item" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    let .Ok { value: view } = content.ContentPackView.open(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert content.ContentPackView.count(view, content.TBL_ITEM) == 1u32
+    let .Some(def) = content.item_at(raw.view_of(), 0u32) else {
+        assert false
+        return
+    }
+    assert def.id_hash == grappling_hook_id()
+    assert def.max_stack == 1u16
+    assert def.category == content.ITEM_TOOL
+    assert (def.flags & content.ITEM_CONSUME_USE_CLIENT) != 0u32
+    assert (def.flags & content.ITEM_CONSUME_USE_ON_CLIENT) != 0u32
+
+    // Companion .clot carries both the 16x16 RGBA8 PNG texture and MCNT item def.
+    let png: Vec<u8> = grappling_hook_png()
+    assert png.len() > 32u64
+    assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+    assert png[19u64] == 16u8 && png[23u64] == 16u8
+    let comp: Vec<u8> = build_grapple_companion_clot()
+    assert pack.verify_header(comp.view_of()) is .Ok { .. }
+    assert pack.verify_digest(comp.view_of()) is .Ok { .. }
+    let s10: [u8] = pack.section_slice(comp.view_of(), pack.SECT_CONTENT_DEFS)
+    assert s10.len() == raw.len()
+    let .Some(tex_bytes) = pack.lookup_asset(comp.view_of(), TEX_GRAPPLING_HOOK_PATH) else {
+        assert false
+        return
+    }
+    assert tex_bytes.len() == png.len()
+    assert std.bytes.eq(tex_bytes, png.view_of())
+}
+
+test "grapple_math_nan_safe_clamped_and_zero_alloc" {
+    assert check_math_zero_alloc()
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let inf64: f64 = 1.0f64 / 0.0f64
+
+    assert look_dir_from_angles(nan32, 0.0f32) is .None
+    assert look_dir_from_angles(0.0f32, inf32) is .None
+    let .Some(west) = look_dir_from_angles(90.0f32, 0.0f32) else { assert false; return }
+    assert std.f64.abs(west.x + 1.0f64) < 1.0e-6f64
+    let .Some(up) = look_dir_from_angles(0.0f32, -90.0f32) else { assert false; return }
+    assert std.f64.abs(up.y - 1.0f64) < 1.0e-6f64
+
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let bad: marrow.Vec3d = marrow.Vec3d { x: nan64, y: 64.0f64, z: 10.0f64 }
+    let far: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 100.0f64 }
+    let near: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 1.5f64 }
+    let target: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 80.0f64, z: 10.0f64 }
+    assert compute_pull_velocity(origin, bad, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) is .None
+    assert compute_pull_velocity(origin, target, inf64, UPWARD_LIFT, MAX_SPEED) is .None
+    assert compute_pull_velocity(origin, far, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) is .None
+    assert compute_pull_velocity(origin, near, PULL_SPEED, UPWARD_LIFT, MAX_SPEED) is .None
+
+    // Huge requested pull speed is clamped strictly to MAX_SPEED.
+    let .Some((vx, vy, vz)) = compute_pull_velocity(origin, target, 50.0f64, 5.0f64, MAX_SPEED) else {
+        assert false
+        return
+    }
+    let spd: f64 = std.f64.sqrt((vx * vx + vy * vy + vz * vz).to_f64())
+    assert spd <= MAX_SPEED + 1.0e-4f64
+    assert vy > 0.0f32 && vz > 0.0f32
+
+    // Large world coordinates preserve f64 camera-relative precision.
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 25_000_000.25f64,
+        y: 70.0f64,
+        z: 25_000_000.5f64,
+        ..marrow.camera_pose_empty()
+    }
+    let sw: marrow.Vec3d = marrow.Vec3d { x: 25_000_000.25f64, y: 69.5f64, z: 25_000_001.0f64 }
+    let ew: marrow.Vec3d = marrow.Vec3d { x: 25_000_000.25f64, y: 74.0f64, z: 25_000_010.5f64 }
+    let .Some(seg) = build_rope_segment(cam, sw, ew, ROPE_RGBA_START, ROPE_RGBA_END) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(seg.rel_start[0]) < 1.0e-5f32
+    assert std.f32.abs(seg.rel_end[2] - 10.0f32) < 1.0e-5f32
+    assert seg.uv_flags[0] == marrow.BEAM_WORLD_WIDTH
+    assert seg.rgba_start == marrow.pack_rgba_le(ROPE_RGBA_START)
+    assert build_rope_segment(cam, sw, sw, ROPE_RGBA_START, ROPE_RGBA_END) is .None
+}
+
+test "grapple_simhost_latch_pull_render_and_release_paths" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let pid: u32 = 42u32
+    let _eid = marrow.sim_add_player(s, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    set_player_pose(s, pid, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }, 0.0f32, 0.0f32)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        // Idle ticks and renders do not allocate state.
+        assert on_server_tick() == 0u32
+        assert on_world_render_instanced() == 0u32
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Place a solid stone-like block 12 blocks south (+Z) at eye level (y = 65).
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 1u32)
+
+        // Unrelated item and ignored flags do nothing.
+        marrow.sim_set_event_context(s, make_use_event(pid, 0i32, 0x1234u64, 0u32))
+        assert !on_item_action()
+        marrow.sim_set_event_context(s, make_use_event(pid, 0i32, grappling_hook_id(), marrow.EV_FLAG_ITEM_STACK_ON_ME))
+        assert !on_item_action()
+
+        // Right-click latches onto (0, 65, 12), applies forward + upward pull, and cancels vanilla use.
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, make_use_event(pid, 0i32, grappling_hook_id(), 0u32))
+        assert on_item_action()
+        assert marrow.sim_event_cancelled(s)
+        let .Some(latch) = active_latch_for(pid) else { assert false; return }
+        assert latch.active && latch.dim == 0i32 && latch.ticks_left == MAX_LATCH_TICKS
+        assert std.f64.abs(latch.anchor_z - 12.0f64) < 0.01f64
+
+        let (mf, _vx, vy, vz) = read_player_move(s, pid)
+        assert (mf & marrow.MOVE_SET_THRUST) != 0u32
+        assert (mf & marrow.MOVE_NO_FALL_DAMAGE) != 0u32
+        assert vy > 0.0f32 && vz > 0.8f32
+
+        // Render emits exactly one camera-relative 3D rope beam in matching dim, 0 in Nether.
+        marrow.sim_set_camera_pose(s, marrow.CameraPose {
+            x: 0.5f64,
+            y: 65.62f64,
+            z: 0.5f64,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            partial_tick: 0.0f32,
+            dim: 0i32,
+            pad: 0u64,
+        })
+        assert on_world_render_instanced() == 1u32
+        let (draw_count, seg_count, is_add) = std.sync.Shared.with_mutex(s) { mut st =>
+            let n: u64 = st.volumetric_beams.len()
+            if n > 0u64 {
+                (n, st.volumetric_beams[0u64].segments.len(), st.volumetric_beams[0u64].additive)
+            } else {
+                (0u64, 0u64, true)
+            }
+        }
+        assert draw_count == 1u64 && seg_count == 1u64 && !is_add
+
+        marrow.sim_set_camera_pose(s, marrow.CameraPose {
+            x: 0.5f64,
+            y: 65.62f64,
+            z: 0.5f64,
+            dim: -1i32,
+            ..marrow.camera_pose_empty()
+        })
+        assert on_world_render_instanced() == 0u32
+
+        // Server tick keeps pulling and decrements ticks_left.
+        assert on_server_tick() == 1u32
+        let .Some(l2) = active_latch_for(pid) else { assert false; return }
+        assert l2.ticks_left == MAX_LATCH_TICKS - 1u32
+
+        // Re-click releases cleanly.
+        marrow.sim_set_event_context(s, make_use_event(pid, 0i32, grappling_hook_id(), 0u32))
+        assert on_item_action()
+        assert active_latch_for(pid) is .None
+
+        // Re-latch and release on arrival.
+        assert on_item_action()
+        set_player_pose(s, pid, marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 11.0f64 }, 0.0f32, 0.0f32)
+        assert on_server_tick() == 0u32
+        assert active_latch_for(pid) is .None
+
+        // Re-latch and release on sneak.
+        set_player_pose(s, pid, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }, 0.0f32, 0.0f32)
+        assert on_item_action()
+        marrow.sim_set_player_vitals(s, pid, .Some(marrow.PlayerVitals {
+            flags: marrow.PLAYER_FLAG_SNEAKING,
+            ..marrow.player_vitals_empty()
+        }))
+        assert on_server_tick() == 0u32
+        assert active_latch_for(pid) is .None
+        marrow.sim_set_player_vitals(s, pid, .Some(marrow.player_vitals_empty()))
+
+        // Re-latch and release on timeout.
+        assert on_item_action()
+        let t: u32 = 0u32
+        while t < MAX_LATCH_TICKS {
+            let _ = on_server_tick()
+            t += 1u32
+        }
+        assert active_latch_for(pid) is .None
+
+        // Re-latch and release on player leave.
+        assert on_item_action()
+        marrow.sim_set_event_context(s, marrow.EventContext { player_id: pid, ..marrow.event_context_empty() })
+        assert on_player_leave()
+        assert active_latch_for(pid) is .None
+
+        // Re-latch and release on world load.
+        marrow.sim_set_event_context(s, make_use_event(pid, 0i32, grappling_hook_id(), 0u32))
+        assert on_item_action()
+        on_world_load()
+        assert active_latch_for(pid) is .None
+
+        // Out-of-range block (> 32 blocks) does not latch.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 12i32, 0u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 40i32, 1u32)
+        assert !on_item_action()
+        assert active_latch_for(pid) is .None
+
+        // Clean shutdown clears resident state handle.
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    marrow.sim_close(move s)
+}

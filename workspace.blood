@@ -66,6 +66,7 @@ Workspace {
         "examples/vitals",
         "examples/optic",
         "examples/probe",
-        "examples/siphon"
+        "examples/siphon",
+        "examples/grapple"
     ]
 }
