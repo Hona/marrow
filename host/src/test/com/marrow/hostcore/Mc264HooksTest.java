@@ -6487,13 +6487,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 48, "expected 48 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 96,
-            "expected 96 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 98,
+            "expected 98 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 97,
-            "expected 97 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 99,
+            "expected 99 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 98, "expected 98 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 100, "expected 100 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -6866,8 +6866,8 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CHUNK_MAP, true), "server targets ChunkMap");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, false), "client targets ClientLevel");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_LEVEL, true), "dedicated server skips ClientLevel");
-        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 5,
-            "ClientLevel has 5 client hooks (incl. block-ack prediction hooks)");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, false, false, false).size() == 7,
+            "ClientLevel has 7 client hooks (incl. block-ack prediction and mimic particle hooks)");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_LEVEL, true, false, false).isEmpty(),
             "dedicated server has 0 ClientLevel hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_CHUNK_CACHE, false), "client targets ClientChunkCache");
@@ -7633,6 +7633,20 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ModelManager.apply calls onModelManagerApply");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ModelManager");
+                    } else if (Mc264Hooks.CLS_SECTION_COMPILER.equals(internal)) {
+                        var scInv = methodInvokes(patched, "compile",
+                            "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;");
+                        check(scInv.contains(Mc264Hooks.MIMIC_MODELS + ".onTesselateBlock"),
+                            "patched 26.4.1 SectionCompiler.compile redirects tesselateBlock -> onTesselateBlock: " + scInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 SectionCompiler");
+                    } else if (Mc264Hooks.CLS_ITEM_MODELS.equals(internal)) {
+                        var imInv = methodInvokes(patched, "bootstrap",
+                            "(Lnet/minecraft/core/WritableRegistry;)V");
+                        check(imInv.contains(Mc264Hooks.MIMIC_MODELS + ".onItemModelsBootstrap"),
+                            "patched 26.4.1 ItemModels.bootstrap calls onItemModelsBootstrap: " + imInv);
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ItemModels");
                     } else if (Mc264Hooks.CLS_OPTIONS.equals(internal)) {
                         check(methodInvokes(patched, "<init>",
                                 "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V")

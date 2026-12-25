@@ -65,6 +65,10 @@ pub const BLOCK_INFESTED: u32 = 1024u32
 pub const BLOCK_CROP: u32 = 2048u32
 /// `MirroredBlockFacts.flags` bit 12: block implements `BonemealableBlock`.
 pub const BLOCK_BONEMEALABLE: u32 = 4096u32
+/// `MirroredBlockFacts.flags` bit 13: state occludes adjacent faces (`BlockState.canOcclude`).
+pub const BLOCK_OCCLUDES: u32 = 8192u32
+/// `MirroredBlockFacts.flags` bit 14: state's outline shape is a full `1x1x1` cube (`Block.isShapeFullBlock`).
+pub const BLOCK_FULL_CUBE: u32 = 16384u32
 
 /// Sentinel block-state ID written by `get_blocks` for unloaded sections or coordinates outside build height.
 pub const BLOCK_UNLOADED: u32 = 0xFFFF_FFFFu32

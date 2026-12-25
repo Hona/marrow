@@ -192,6 +192,12 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int RES_UI_ENTITY = com.marrow.hostcore.WorldRenderCodec.MRHI_RES_UI_ENTITY;
     /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame additive entity pose offsets. */
     public static final int RES_ENTITY_POSE = com.marrow.hostcore.LodBridgeCodec.MRHI_RES_ENTITY_POSE;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: set or clear full {@code BlockState} mimic ({@code 32} B). */
+    public static final int RES_BLOCK_MIMIC = com.marrow.hostcore.MimicCodec.MRHI_RES_BLOCK_MIMIC;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: set or clear multi-slot block material overrides. */
+    public static final int RES_BLOCK_MATERIALS = com.marrow.hostcore.MimicCodec.MRHI_RES_BLOCK_MATERIALS;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: clear block mimic/material overrides ({@code 16} B). */
+    public static final int RES_BLOCK_MIMIC_CLEAR = com.marrow.hostcore.MimicCodec.MRHI_RES_BLOCK_MIMIC_CLEAR;
     private static final int MAX_MOD_LIGHTS = 16;
     private static final ValueLayout.OfShort I16_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt I32_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
@@ -247,6 +253,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private volatile java.util.function.Consumer<ByteBuffer> cameraSink;
     private volatile java.util.function.Consumer<ByteBuffer> worldRenderSink;
     private volatile java.util.function.Consumer<ByteBuffer> entityPoseSink;
+    private volatile java.util.function.Consumer<ByteBuffer> mimicSink;
     private volatile java.util.function.BooleanSupplier postGuiOverlayPending;
     private volatile java.util.function.BiConsumer<Minecraft, HostCoreRuntime> postGuiOverlay;
     private float worldSkyDarken;
@@ -328,6 +335,11 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     /** Installs the immediate sink for {@link #RES_ENTITY_POSE}. */
     public void setEntityPoseSink(java.util.function.Consumer<ByteBuffer> sink) {
         this.entityPoseSink = sink;
+    }
+
+    /** Installs the immediate sink for {@link #RES_BLOCK_MIMIC}, {@link #RES_BLOCK_MATERIALS}, and {@link #RES_BLOCK_MIMIC_CLEAR}. */
+    public void setMimicSink(java.util.function.Consumer<ByteBuffer> sink) {
+        this.mimicSink = sink;
     }
 
     /** Installs a callback invoked after {@code ui48} replay and before {@code /screenshot} readback. */
@@ -819,6 +831,14 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             }
             if (subAtmo == RES_ENTITY_POSE) {
                 java.util.function.Consumer<ByteBuffer> sink = this.entityPoseSink;
+                if (sink != null) {
+                    sink.accept(bbAtmo);
+                }
+                markArenaConsumed(record);
+                return;
+            }
+            if (subAtmo == RES_BLOCK_MIMIC || subAtmo == RES_BLOCK_MATERIALS || subAtmo == RES_BLOCK_MIMIC_CLEAR) {
+                java.util.function.Consumer<ByteBuffer> sink = this.mimicSink;
                 if (sink != null) {
                     sink.accept(bbAtmo);
                 }
