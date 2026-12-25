@@ -1044,6 +1044,8 @@ pub struct HostBridge {
     pub sim_cmd_mode: u8
     /// `true` when zero-alloc `PortBus` telemetry recording is active in `SLOT_PORT_TELEM`.
     pub port_telem_enabled: bool
+    /// Cached `SLOT_PORT_TELEM` box handle while enabled (`0` when off) so pure `rtw_port_*` hooks avoid `needs { RtC }`.
+    pub port_telem_handle: u64
     /// `true` when mid-world `APPEND_ONLY` `MCNT` definition IDs are active in `SLOT_PACK_SWAP`.
     pub def_id_append_mode: bool
     /// Headless-only fault-injection bitmask (`FUZZ_FAULT_*`; `0` when disabled).
@@ -1664,6 +1666,7 @@ pub fn HostBridge.new() -> HostBridge {
         server_tick: 0u64,
         sim_cmd_mode: SIM_CMD_LIVE,
         port_telem_enabled: false,
+        port_telem_handle: 0u64,
         def_id_append_mode: false,
         fuzz_fault_mask: 0u8,
         fuzz_fault_skip: 0u16,

@@ -413,6 +413,7 @@ priv fn rt_builtin_ui_draw(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Gate strictly on core.xray_enabled && !hud_hidden.
     // =========================================================================
+    if core.xray_enabled && !hud_hidden { rt_xray_draw_hud(core, mut ctx, log_w, log_h) }
 
     // =========================================================================
     // [SECTION: SIM] - Built-in Timeline / Catch-Up screen (SCREEN_TIMELINE).

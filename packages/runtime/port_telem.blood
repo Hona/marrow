@@ -1,0 +1,2984 @@
+namespace runtime
+
+// Zero-allocation (once enabled), zero-tax-when-off rolling telemetry for
+// `PortBus` and mirrored vanilla containers (`world_mirror.ports`), plus `MXR1`
+// snapshot encoding/decoding, `XrayRemoteView`, `marrow.xray*` config handling,
+// and `QUERY_XRAY_JSON` (25) / `QUERY_XRAY_SNAP` (26) / `QUERY_PORT_BUS_JSON` (31).
+//
+// All state lives lazily in `SLOT_PORT_TELEM` (13) as `std.Box<PortTelemBox>`
+// accessed strictly through `rt_box_take` / `rt_box_put` (with the handle mirrored
+// onto `HostBridge.port_telem_handle` while active so pure `rtw_port_*` hooks stay `RtC`-free).
+// Tables are heap-backed `Vec`s of fixed length 4,096 and never grow on hot paths.
+
+/// Fixed slot capacity for the open-addressed port and edge telemetry tables.
+pub const PORT_TELEM_CAP: u64 = 4096u64
+
+/// Bitmask for `PORT_TELEM_CAP` (`4096 - 1`).
+priv const PORT_TELEM_MASK: u64 = 4095u64
+
+/// Server ticks per rolling telemetry bucket (1 second at 20 TPS).
+pub const PORT_TELEM_BUCKET_TICKS: u64 = 20u64
+
+/// Tick window during which recent starved/backstuffed/edge states stay visible (2 seconds).
+pub const PORT_TELEM_STATE_WINDOW_TICKS: u64 = 40u64
+
+/// Tick window during which an intra-mod `port_sync_state` fill delta pulses a node (1 second).
+pub const PORT_TELEM_SYNC_PULSE_TICKS: u64 = 20u64
+
+/// Tick window treating a port as recently active for `port_query_neighbor` pre-checks (10 seconds).
+pub const PORT_TELEM_RECENT_ACTIVE_TICKS: u64 = 200u64
+
+/// Sentinel tick meaning an event has never been observed (distinguishes tick 0 from never).
+pub const PORT_TELEM_NO_TICK: u64 = std.u64.MAX
+
+/// Synthetic `owner_slot` recorded for mirrored vanilla containers.
+pub const PORT_TELEM_VANILLA_OWNER: u16 = 0xFFFFu16
+
+/// Sentinel caller slot when no dynamic mod slot (`0..255`) is active on `HostBridge`.
+pub const PORT_TELEM_NO_CALLER: u16 = 0xFFFEu16
+
+/// Minimum allowed client X-Ray radius in blocks.
+pub const XRAY_MIN_RADIUS: u32 = 8u32
+
+/// Maximum allowed client X-Ray radius in blocks.
+pub const XRAY_MAX_RADIUS: u32 = 128u32
+
+/// Default client X-Ray radius in blocks.
+pub const XRAY_DEFAULT_RADIUS: u32 = 48u32
+
+/// Default GLFW key code for toggling X-Ray (`KEY_F8`).
+pub const XRAY_DEFAULT_KEY: u32 = 297u32
+
+/// Lowest accepted GLFW key code for `marrow.xray.key` (`KEY_SPACE`).
+pub const XRAY_MIN_KEY: u32 = 32u32
+
+/// Highest accepted GLFW key code for `marrow.xray.key` (`KEY_MENU`).
+pub const XRAY_MAX_KEY: u32 = 348u32
+
+/// Standard X-Ray domain index for items.
+pub const XRAY_DOMAIN_ITEM: u8 = 0u8
+
+/// Standard X-Ray domain index for fluids.
+pub const XRAY_DOMAIN_FLUID: u8 = 1u8
+
+/// Standard X-Ray domain index for energy (FE).
+pub const XRAY_DOMAIN_ENERGY: u8 = 2u8
+
+/// Standard X-Ray domain index for chemicals.
+pub const XRAY_DOMAIN_CHEMICAL: u8 = 3u8
+
+/// Number of standard `MXR1` domains (`0..=3`).
+pub const XRAY_DOMAIN_COUNT: u64 = 4u64
+
+/// Bitmask selecting all four standard X-Ray domains.
+pub const XRAY_DOMAIN_MASK_ALL: u16 = 0x000Fu16
+
+/// Exact byte length of a `marrow.ctl.xray.snap_build` request payload.
+pub const XRAY_SNAP_BUILD_REQ_BYTES: u64 = 24u64
+
+/// Valid `MXR1` port record flags bitmask (bit 0 vanilla, bits 1..2 access).
+priv const MXR1_PORT_FLAGS_VALID_MASK: u8 = 0x07u8
+
+/// Lookup key for one tracked `PortBus` or mirrored vanilla container port.
+@derive(Copy, Eq)
+pub struct PortTelemKey {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Exposed face (`0..=5` or `FACE_NONE = 255`).
+    pub face: u8
+    /// Standard domain (`0..=3`).
+    pub domain: u8
+    /// `true` for mirrored vanilla containers, `false` for `PortBus` endpoints.
+    pub is_vanilla: bool
+}
+
+/// One open-addressed slot in the 4,096-entry per-port rolling telemetry table.
+@derive(Copy, Eq)
+pub struct PortTelemEntry {
+    /// `true` when this slot holds a live key.
+    pub occupied: bool
+    /// Endpoint key.
+    pub key: PortTelemKey
+    /// Bucket epoch (`tick / 20`) of the `*_cur` accumulators.
+    pub cur_epoch: u64
+    /// Inserted volume in the current 20-tick bucket.
+    pub in_cur: u64
+    /// Inserted volume in the previous 20-tick bucket.
+    pub in_prev: u64
+    /// Extracted volume in the current 20-tick bucket.
+    pub out_cur: u64
+    /// Extracted volume in the previous 20-tick bucket.
+    pub out_prev: u64
+    /// Absolute `port_sync_state` fill delta in the current 20-tick bucket.
+    pub sync_cur: u64
+    /// Absolute `port_sync_state` fill delta in the previous 20-tick bucket.
+    pub sync_prev: u64
+    /// Cumulative saturating absolute `port_sync_state` fill delta.
+    pub sync_delta_abs: u64
+    /// Most recent server tick touching this slot (used for oldest-slot eviction).
+    pub last_seen_tick: u64
+    /// Most recent server tick with non-zero committed transfer volume, or `PORT_TELEM_NO_TICK`.
+    pub last_active_tick: u64
+    /// Most recent server tick with non-zero `port_sync_state` delta, or `PORT_TELEM_NO_TICK`.
+    pub last_sync_tick: u64
+    /// Most recent server tick flagged backstuffed/full, or `PORT_TELEM_NO_TICK`.
+    pub last_full_tick: u64
+    /// Most recent server tick flagged starved/empty, or `PORT_TELEM_NO_TICK`.
+    pub last_empty_tick: u64
+    /// Saturating count of ticks where an insert was rejected because the port was full.
+    pub insert_rejected_full: u32
+    /// Saturating count of ticks where an extract saw an empty port.
+    pub extract_empty: u32
+    /// Most recent external caller mod slot (`PORT_TELEM_NO_CALLER` if unknown).
+    pub last_caller_slot: u16
+    /// Low 32 bits of the most recent resource hash observed on this port.
+    pub last_res_hash_lo: u32
+}
+
+/// Lookup key for one directed same-dimension transfer edge.
+@derive(Copy, Eq)
+pub struct EdgeTelemKey {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Source block X coordinate.
+    pub sx: i32
+    /// Source block Y coordinate.
+    pub sy: i32
+    /// Source block Z coordinate.
+    pub sz: i32
+    /// Destination block X coordinate.
+    pub dx: i32
+    /// Destination block Y coordinate.
+    pub dy: i32
+    /// Destination block Z coordinate.
+    pub dz: i32
+    /// Source face (`0..=5` or `255`).
+    pub sface: u8
+    /// Destination face (`0..=5` or `255`).
+    pub dface: u8
+    /// Standard domain (`0..=3`).
+    pub domain: u8
+}
+
+/// One open-addressed slot in the 4,096-entry directed edge rolling telemetry table.
+@derive(Copy, Eq)
+pub struct EdgeTelemEntry {
+    /// `true` when this slot holds a live edge key.
+    pub occupied: bool
+    /// Directed edge key.
+    pub key: EdgeTelemKey
+    /// Bucket epoch (`tick / 20`) of `moved_cur`.
+    pub cur_epoch: u64
+    /// Volume moved in the current 20-tick bucket.
+    pub moved_cur: u64
+    /// Volume moved in the previous 20-tick bucket.
+    pub moved_prev: u64
+    /// Most recent server tick touching this slot (used for oldest-slot eviction).
+    pub last_seen_tick: u64
+    /// Most recent server tick with non-zero committed transfer, or `PORT_TELEM_NO_TICK`.
+    pub last_active_tick: u64
+    /// Most recent server tick updating `last_state`, or `PORT_TELEM_NO_TICK`.
+    pub last_state_tick: u64
+    /// Most recent `wire.MXR1_STATE_*` classification for this edge.
+    pub last_state: u8
+}
+
+/// First-observed bottleneck event snapshot (for catch-up and forecast receipts).
+@derive(Copy, Eq)
+pub struct PortTelemEvent {
+    /// `true` when an event has been captured since the last reset.
+    pub present: bool
+    /// Server tick when the event first occurred.
+    pub tick: u64
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Port face (`0..=5` or `255`).
+    pub face: u8
+    /// Standard domain (`0..=3`).
+    pub domain: u8
+    /// `true` when the port is a mirrored vanilla container.
+    pub is_vanilla: bool
+    /// Owning mod slot, or `PORT_TELEM_VANILLA_OWNER`.
+    pub owner_slot: u16
+    /// Low 32 bits of the observed resource hash.
+    pub res_hash_lo: u32
+}
+
+/// Summary snapshot of first-starved, first-full, and cumulative moved totals.
+@derive(Copy, Eq)
+pub struct PortTelemReceipt {
+    /// First starved port observed since the last clear/reset.
+    pub first_starved: PortTelemEvent
+    /// First backstuffed/full port observed since the last clear/reset.
+    pub first_full: PortTelemEvent
+    /// Cumulative saturating moved volume per standard domain (`0..=3`).
+    pub total_moved: [u64; 4]
+    /// Number of port entries evicted due to the 4,096-slot cap.
+    pub evicted_ports: u64
+    /// Number of edge entries evicted due to the 4,096-slot cap.
+    pub evicted_edges: u64
+}
+
+/// Fixed-capacity, lazily allocated rolling `PortBus` and vanilla-container telemetry store.
+pub struct PortTelemetry {
+    /// 4,096-slot open-addressed port table (empty until `ensure_allocated`).
+    pub ports: Vec<PortTelemEntry>
+    /// 4,096-slot open-addressed edge table (empty until `ensure_allocated`).
+    pub edges: Vec<EdgeTelemEntry>
+    /// Number of occupied slots in `ports`.
+    pub port_count: u64
+    /// Number of occupied slots in `edges`.
+    pub edge_count: u64
+    /// Cumulative evicted port entries.
+    pub evicted_ports: u64
+    /// Cumulative evicted edge entries.
+    pub evicted_edges: u64
+    /// First starved port observed since last clear/reset.
+    pub first_starved: PortTelemEvent
+    /// First backstuffed port observed since last clear/reset.
+    pub first_full: PortTelemEvent
+    /// Cumulative saturating moved volume per standard domain (`0..=3`).
+    pub total_moved: [u64; 4]
+    /// Highest server tick seen by any record call.
+    pub last_tick: u64
+}
+
+/// User-facing X-Ray overlay and server sync configuration.
+@derive(Copy, Eq)
+pub struct XrayConfig {
+    /// Active domain bitmask (bits `0..3` = Item/Fluid/Energy/Chemical).
+    pub domain_mask: u16
+    /// Client overlay radius in blocks (`8..=128`).
+    pub radius: u32
+    /// GLFW toggle key code (default `297` = `KEY_F8`).
+    pub key_code: u32
+    /// When `true`, dedicated servers allow non-op players to subscribe to `marrow:xray`.
+    pub allow_all: bool
+}
+
+/// Unified port snapshot record shared by local inspection, `MXR1`, 3D overlay, and HUD.
+@derive(Copy, Eq)
+pub struct XrayPortSample {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Exposed face (`0..=5` or `255`).
+    pub face: u8
+    /// Standard domain (`0..=3`).
+    pub domain: u8
+    /// `wire.MXR1_STATE_*` classification (`0..=4`).
+    pub state: u8
+    /// `MXR1` flags (bit 0 = vanilla, bits 1..2 = access).
+    pub flags: u8
+    /// Normalized fill level in `0..=1000`.
+    pub fill_permille: u16
+    /// Owning mod slot, or `PORT_TELEM_VANILLA_OWNER` for vanilla containers.
+    pub owner_slot: u16
+    /// Saturating inbound rate in units per second.
+    pub in_rate_per_s: u32
+    /// Saturating outbound rate in units per second.
+    pub out_rate_per_s: u32
+    /// Low 32 bits of the resource hash.
+    pub res_hash_lo: u32
+    /// `true` when the node should pulse (recent `sync_delta_abs` or quarantined).
+    pub pulsing: bool
+    /// Exact stored amount when local, or `-1` when decoded from a remote `MXR1` snapshot.
+    pub amount: i64
+    /// Exact capacity when local, or `0` when decoded from a remote `MXR1` snapshot.
+    pub capacity: i64
+    /// Saturating intra-mod `port_sync_state` fill-delta rate in units per second.
+    pub sync_rate_per_s: u32
+}
+
+/// Unified directed edge snapshot record shared by local telemetry, `MXR1`, and 3D overlay.
+@derive(Copy, Eq)
+pub struct XrayEdgeSample {
+    /// Source block X coordinate.
+    pub sx: i32
+    /// Source block Y coordinate.
+    pub sy: i32
+    /// Source block Z coordinate.
+    pub sz: i32
+    /// Destination block X coordinate.
+    pub dx: i32
+    /// Destination block Y coordinate.
+    pub dy: i32
+    /// Destination block Z coordinate.
+    pub dz: i32
+    /// Source face (`0..=5` or `255`).
+    pub sface: u8
+    /// Destination face (`0..=5` or `255`).
+    pub dface: u8
+    /// Standard domain (`0..=3`).
+    pub domain: u8
+    /// `wire.MXR1_STATE_*` classification (`0..=4`).
+    pub state: u8
+    /// Saturating transfer rate in units per second.
+    pub rate_per_s: u32
+}
+
+/// Read-only snapshot received from a remote dedicated server over `marrow:xray`.
+pub struct XrayRemoteView {
+    /// `true` once a valid `MXR1` snapshot has been applied and not cleared.
+    pub active: bool
+    /// Server tick carried by the snapshot header.
+    pub server_tick: u64
+    /// Dimension identifier carried by the snapshot header.
+    pub dim: i32
+    /// Decoded port samples (`<= 512`).
+    pub ports: Vec<XrayPortSample>
+    /// Decoded edge samples (`<= 512`).
+    pub edges: Vec<XrayEdgeSample>
+}
+
+/// Aggregated counts and per-domain throughput totals for a collected X-Ray view.
+@derive(Copy, Eq)
+pub struct XraySummary {
+    /// Total visible `PortBus` (non-vanilla) port records.
+    pub port_count: u64
+    /// Total visible mirrored vanilla container port records.
+    pub vanilla_port_count: u64
+    /// Total visible active or bottlenecked edges.
+    pub edge_count: u64
+    /// Visible ports in `MXR1_STATE_FLOWING`.
+    pub flowing: u64
+    /// Visible ports in `MXR1_STATE_STARVED`.
+    pub starved: u64
+    /// Visible ports in `MXR1_STATE_BACKSTUFFED`.
+    pub backstuffed: u64
+    /// Visible ports in `MXR1_STATE_IDLE`.
+    pub idle: u64
+    /// Visible ports in `MXR1_STATE_QUARANTINED`.
+    pub quarantined: u64
+    /// Aggregate non-double-counted throughput in units per second per domain (`0..=3`).
+    pub rate_per_s: [u64; 4]
+}
+
+/// Crosshair-targeted port block hit produced by ray-AABB intersection.
+@derive(Copy, Eq)
+pub struct XrayTargetHit {
+    /// `true` when a visible port block was intersected.
+    pub hit: bool
+    /// Dimension identifier.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Ray distance in blocks from the camera origin.
+    pub dist: f64
+}
+
+/// Boxed runtime extension state stored in `SLOT_PORT_TELEM` (`13`).
+pub struct PortTelemBox {
+    /// Local rolling telemetry tables (lazily allocated to 4,096 slots each).
+    pub telem: PortTelemetry
+    /// Active X-Ray configuration.
+    pub cfg: XrayConfig
+    /// Remote dedicated-server `MXR1` view.
+    pub remote: XrayRemoteView
+    /// Cached `MXR1` `SNAPSHOT` bytes returned by `QUERY_XRAY_SNAP`.
+    pub snap_buf: Vec<u8>
+    /// `true` while at least one remote server subscriber is requesting snapshots.
+    pub server_sub_active: bool
+    /// `true` while an offline catch-up or forecast run requests telemetry capture.
+    pub sim_capture_active: bool
+}
+
+/// Returns an empty `PortTelemEvent` with `present = false`.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemEvent.empty() -> PortTelemEvent {
+    PortTelemEvent {
+        present: false,
+        tick: 0u64,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        face: world_mirror.FACE_NONE,
+        domain: 0u8,
+        is_vanilla: false,
+        owner_slot: 0u16,
+        res_hash_lo: 0u32,
+    }
+}
+
+/// Returns a default `XrayConfig` (`all` domains, `48`-block radius, `KEY_F8`, op-only).
+@budget(max_heap_allocs: 0)
+pub fn XrayConfig.default() -> XrayConfig {
+    XrayConfig {
+        domain_mask: XRAY_DOMAIN_MASK_ALL,
+        radius: XRAY_DEFAULT_RADIUS,
+        key_code: XRAY_DEFAULT_KEY,
+        allow_all: false,
+    }
+}
+
+/// Returns an empty, unallocated `PortTelemetry` (zero heap bytes).
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.new() -> PortTelemetry {
+    PortTelemetry {
+        ports: Vec.new<PortTelemEntry>(),
+        edges: Vec.new<EdgeTelemEntry>(),
+        port_count: 0u64,
+        edge_count: 0u64,
+        evicted_ports: 0u64,
+        evicted_edges: 0u64,
+        first_starved: PortTelemEvent.empty(),
+        first_full: PortTelemEvent.empty(),
+        total_moved: [0u64; 4],
+        last_tick: 0u64,
+    }
+}
+
+/// Returns an empty `XrayRemoteView`.
+@budget(max_heap_allocs: 0)
+pub fn XrayRemoteView.new() -> XrayRemoteView {
+    XrayRemoteView {
+        active: false,
+        server_tick: 0u64,
+        dim: 0i32,
+        ports: Vec.new<XrayPortSample>(),
+        edges: Vec.new<XrayEdgeSample>(),
+    }
+}
+
+/// Returns a zeroed `XraySummary`.
+@budget(max_heap_allocs: 0)
+pub fn XraySummary.empty() -> XraySummary {
+    XraySummary {
+        port_count: 0u64,
+        vanilla_port_count: 0u64,
+        edge_count: 0u64,
+        flowing: 0u64,
+        starved: 0u64,
+        backstuffed: 0u64,
+        idle: 0u64,
+        quarantined: 0u64,
+        rate_per_s: [0u64; 4],
+    }
+}
+
+/// Returns a miss `XrayTargetHit`.
+@budget(max_heap_allocs: 0)
+pub fn XrayTargetHit.none() -> XrayTargetHit {
+    XrayTargetHit {
+        hit: false,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        dist: 0.0f64,
+    }
+}
+
+/// Returns a fresh `PortTelemBox` with unallocated telemetry tables.
+pub fn PortTelemBox.new() -> PortTelemBox {
+    PortTelemBox {
+        telem: PortTelemetry.new(),
+        cfg: XrayConfig.default(),
+        remote: XrayRemoteView.new(),
+        snap_buf: Vec.new<u8>(),
+        server_sub_active: false,
+        sim_capture_active: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_empty_port_entry() -> PortTelemEntry {
+    PortTelemEntry {
+        occupied: false,
+        key: PortTelemKey {
+            dim: 0i32,
+            x: 0i32,
+            y: 0i32,
+            z: 0i32,
+            face: world_mirror.FACE_NONE,
+            domain: 0u8,
+            is_vanilla: false,
+        },
+        cur_epoch: 0u64,
+        in_cur: 0u64,
+        in_prev: 0u64,
+        out_cur: 0u64,
+        out_prev: 0u64,
+        sync_cur: 0u64,
+        sync_prev: 0u64,
+        sync_delta_abs: 0u64,
+        last_seen_tick: 0u64,
+        last_active_tick: PORT_TELEM_NO_TICK,
+        last_sync_tick: PORT_TELEM_NO_TICK,
+        last_full_tick: PORT_TELEM_NO_TICK,
+        last_empty_tick: PORT_TELEM_NO_TICK,
+        insert_rejected_full: 0u32,
+        extract_empty: 0u32,
+        last_caller_slot: PORT_TELEM_NO_CALLER,
+        last_res_hash_lo: 0u32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_empty_edge_entry() -> EdgeTelemEntry {
+    EdgeTelemEntry {
+        occupied: false,
+        key: EdgeTelemKey {
+            dim: 0i32,
+            sx: 0i32,
+            sy: 0i32,
+            sz: 0i32,
+            dx: 0i32,
+            dy: 0i32,
+            dz: 0i32,
+            sface: world_mirror.FACE_NONE,
+            dface: world_mirror.FACE_NONE,
+            domain: 0u8,
+        },
+        cur_epoch: 0u64,
+        moved_cur: 0u64,
+        moved_prev: 0u64,
+        last_seen_tick: 0u64,
+        last_active_tick: PORT_TELEM_NO_TICK,
+        last_state_tick: PORT_TELEM_NO_TICK,
+        last_state: wire.MXR1_STATE_IDLE,
+    }
+}
+
+/// Allocates the fixed 4,096-slot port and edge `Vec` tables once if not yet allocated.
+pub fn PortTelemetry.ensure_allocated(mut t: PortTelemetry) {
+    if t.ports.len() != PORT_TELEM_CAP {
+        t.ports = Vec.filled<PortTelemEntry>(PORT_TELEM_CAP, pt_empty_port_entry())
+        t.port_count = 0u64
+    }
+    if t.edges.len() != PORT_TELEM_CAP {
+        t.edges = Vec.filled<EdgeTelemEntry>(PORT_TELEM_CAP, pt_empty_edge_entry())
+        t.edge_count = 0u64
+    }
+}
+
+/// Returns `true` when both 4,096-slot tables are allocated and ready for zero-alloc recording.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.is_allocated(t: PortTelemetry) -> bool {
+    t.ports.len() == PORT_TELEM_CAP && t.edges.len() == PORT_TELEM_CAP
+}
+
+/// Clears all recorded port/edge entries and event receipts in place without allocating.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.clear(mut t: PortTelemetry) {
+    let ep: PortTelemEntry = pt_empty_port_entry()
+    let i: u64 = 0u64
+    while i < t.ports.len() {
+        if t.ports[i].occupied {
+            t.ports[i] = ep
+        }
+        i += 1u64
+    }
+    let ee: EdgeTelemEntry = pt_empty_edge_entry()
+    let j: u64 = 0u64
+    while j < t.edges.len() {
+        if t.edges[j].occupied {
+            t.edges[j] = ee
+        }
+        j += 1u64
+    }
+    t.port_count = 0u64
+    t.edge_count = 0u64
+    t.evicted_ports = 0u64
+    t.evicted_edges = 0u64
+    t.first_starved = PortTelemEvent.empty()
+    t.first_full = PortTelemEvent.empty()
+    t.total_moved = [0u64; 4]
+    t.last_tick = 0u64
+}
+
+/// Clears only `first_starved`, `first_full`, and `total_moved` without wiping rolling rates.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.clear_events(mut t: PortTelemetry) {
+    t.first_starved = PortTelemEvent.empty()
+    t.first_full = PortTelemEvent.empty()
+    t.total_moved = [0u64; 4]
+}
+
+/// Returns a copy of the current `first_starved`, `first_full`, and cumulative totals.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.receipt(t: PortTelemetry) -> PortTelemReceipt {
+    PortTelemReceipt {
+        first_starved: t.first_starved,
+        first_full: t.first_full,
+        total_moved: t.total_moved,
+        evicted_ports: t.evicted_ports,
+        evicted_edges: t.evicted_edges,
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt_sat_add_u32(a: u32, b: u32) -> u32 {
+    if b > std.u32.MAX - a {
+        std.u32.MAX
+    } else {
+        a + b
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt_sat_u32(v: u64) -> u32 {
+    if v > 0xFFFF_FFFFu64 {
+        0xFFFF_FFFFu32
+    } else {
+        v.to_u32()
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt_sat_add_i64_pos(a: i64, b: i64) -> i64 {
+    if b <= 0i64 {
+        return a
+    }
+    if a >= 0i64 && b > std.i64.MAX - a {
+        std.i64.MAX
+    } else {
+        a + b
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt_i32_bits(v: i32) -> u64 {
+    if v < 0i32 {
+        (v.to_i64() + 4_294_967_296i64).to_u64()
+    } else {
+        v.to_u64()
+    }
+}
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pt_mix64(x: u64) -> u64 {
+    let z: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pt_hash_port_key(k: PortTelemKey) -> u64 {
+    let h: u64 = pt_i32_bits(k.dim) * 0x9E37_79B9_7F4A_7C15u64
+    h = pt_mix64(h ^ (pt_i32_bits(k.x) | (pt_i32_bits(k.y) << 32u64)))
+    let meta: u64 = k.face.to_u64()
+        | (k.domain.to_u64() << 8u64)
+        | (if k.is_vanilla { 1u64 << 16u64 } else { 0u64 })
+    pt_mix64(h ^ (pt_i32_bits(k.z) | (meta << 32u64)))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn pt_hash_edge_key(k: EdgeTelemKey) -> u64 {
+    let h: u64 = pt_i32_bits(k.dim) * 0x9E37_79B9_7F4A_7C15u64
+    h = pt_mix64(h ^ (pt_i32_bits(k.sx) | (pt_i32_bits(k.sy) << 32u64)))
+    h = pt_mix64(h ^ (pt_i32_bits(k.sz) | (pt_i32_bits(k.dx) << 32u64)))
+    h = pt_mix64(h ^ (pt_i32_bits(k.dy) | (pt_i32_bits(k.dz) << 32u64)))
+    let meta: u64 = k.sface.to_u64() | (k.dface.to_u64() << 8u64) | (k.domain.to_u64() << 16u64)
+    pt_mix64(h ^ meta)
+}
+
+/// Returns `true` when `face` is a valid `MXR1` face (`0..=5` or `FACE_NONE = 255`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn xray_is_valid_face(face: u8) -> bool {
+    face < world_mirror.FACE_COUNT || face == world_mirror.FACE_NONE
+}
+
+/// Returns `true` when `domain` is a standard `MXR1` domain (`0..=3`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn xray_is_valid_domain(domain: u8) -> bool {
+    domain <= XRAY_DOMAIN_CHEMICAL
+}
+
+/// Returns `true` when `domain` (`0..=3`) is enabled in `domain_mask`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn xray_domain_matches(domain: u8, domain_mask: u16) -> bool {
+    if domain > XRAY_DOMAIN_CHEMICAL {
+        return false
+    }
+    let bit: u16 = 1u16 << domain.to_u16()
+    (domain_mask & bit) != 0u16
+}
+
+/// Returns `true` when `event_tick` is valid and within `window` ticks at or before `now_tick`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn pt_tick_within(event_tick: u64, now_tick: u64, window: u64) -> bool {
+    if event_tick == PORT_TELEM_NO_TICK || now_tick < event_tick {
+        return false
+    }
+    (now_tick - event_tick) <= window
+}
+
+/// Computes the effective per-second rate from a 2-bucket 20-tick rolling window.
+///
+/// Inside the active epoch, returns `max(prev, cur)` so steady flow stays locked to the
+/// completed bucket while the first second and sudden bursts appear immediately. One epoch
+/// later, returns `cur` (the just-completed bucket). Two or more epochs later (or after a
+/// backward tick jump), returns `0`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn pt_bucket_rate_per_s(cur: u64, prev: u64, cur_epoch: u64, now_tick: u64) -> u64 {
+    let now_epoch: u64 = now_tick / PORT_TELEM_BUCKET_TICKS
+    if now_epoch == cur_epoch {
+        if cur > prev { cur } else { prev }
+    } else if cur_epoch < std.u64.MAX && now_epoch == cur_epoch + 1u64 {
+        cur
+    } else {
+        0u64
+    }
+}
+
+/// Computes `0..=1000` normalized fill permille without integer overflow.
+@budget(max_heap_allocs: 0)
+pub fn pt_fill_permille(amount: i64, capacity: i64) -> u16 {
+    if amount <= 0i64 || capacity <= 0i64 {
+        return 0u16
+    }
+    if amount >= capacity {
+        return wire.MXR1_FILL_PERMILLE_MAX
+    }
+    let a: u64 = amount.to_u64()
+    let c: u64 = capacity.to_u64()
+    if a <= std.u64.MAX / 1000u64 {
+        let p: u64 = (a * 1000u64) / c
+        if p > 1000u64 { 1000u16 } else { p.to_u16() }
+    } else {
+        let ratio: f64 = (a.to_f64() / c.to_f64()) * 1000.0f64
+        if !std.f64.is_finite(ratio) || ratio <= 0.0f64 {
+            0u16
+        } else if ratio >= 1000.0f64 {
+            1000u16
+        } else {
+            ratio.to_u64().to_u16()
+        }
+    }
+}
+
+/// Returns `true` when block `(x, y, z)` lies within Euclidean `radius` of `(cx, cy, cz)`.
+@budget(max_heap_allocs: 0)
+pub fn pt_within_radius_i32(x: i32, y: i32, z: i32, cx: i32, cy: i32, cz: i32, radius: u32) -> bool {
+    let ru: u64 = radius.to_u64()
+    let dx: i64 = x.to_i64() - cx.to_i64()
+    let ax: u64 = if dx < 0i64 { (-dx).to_u64() } else { dx.to_u64() }
+    if ax > ru { return false }
+    let dy: i64 = y.to_i64() - cy.to_i64()
+    let ay: u64 = if dy < 0i64 { (-dy).to_u64() } else { dy.to_u64() }
+    if ay > ru { return false }
+    let dz: i64 = z.to_i64() - cz.to_i64()
+    let az: u64 = if dz < 0i64 { (-dz).to_u64() } else { dz.to_u64() }
+    if az > ru { return false }
+    // ru <= u32::MAX implies ru * ru <= u64::MAX; compare by subtraction so sums never overflow.
+    let rem1: u64 = ru * ru - ax * ax
+    let ay2: u64 = ay * ay
+    if ay2 > rem1 { return false }
+    az * az <= rem1 - ay2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_roll_port(mut e: PortTelemEntry, tick: u64) {
+    let ep: u64 = tick / PORT_TELEM_BUCKET_TICKS
+    if ep == e.cur_epoch {
+        return
+    }
+    if e.cur_epoch < std.u64.MAX && ep == e.cur_epoch + 1u64 {
+        e.in_prev = e.in_cur
+        e.out_prev = e.out_cur
+        e.sync_prev = e.sync_cur
+    } else {
+        e.in_prev = 0u64
+        e.out_prev = 0u64
+        e.sync_prev = 0u64
+    }
+    e.in_cur = 0u64
+    e.out_cur = 0u64
+    e.sync_cur = 0u64
+    e.cur_epoch = ep
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_roll_edge(mut e: EdgeTelemEntry, tick: u64) {
+    let ep: u64 = tick / PORT_TELEM_BUCKET_TICKS
+    if ep == e.cur_epoch {
+        return
+    }
+    if e.cur_epoch < std.u64.MAX && ep == e.cur_epoch + 1u64 {
+        e.moved_prev = e.moved_cur
+    } else {
+        e.moved_prev = 0u64
+    }
+    e.moved_cur = 0u64
+    e.cur_epoch = ep
+}
+
+/// Finds an existing port telemetry slot without inserting or allocating.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.lookup_port(t: PortTelemetry, key: PortTelemKey) -> Option<PortTelemEntry> {
+    if t.ports.len() != PORT_TELEM_CAP {
+        return .None
+    }
+    let start: u64 = pt_hash_port_key(key) & PORT_TELEM_MASK
+    let step: u64 = 0u64
+    while step < PORT_TELEM_CAP {
+        let idx: u64 = (start + step) & PORT_TELEM_MASK
+        if !t.ports[idx].occupied {
+            return .None
+        }
+        if t.ports[idx].key == key {
+            return .Some(t.ports[idx])
+        }
+        step += 1u64
+    }
+    .None
+}
+
+/// Finds an existing edge telemetry slot without inserting or allocating.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.lookup_edge(t: PortTelemetry, key: EdgeTelemKey) -> Option<EdgeTelemEntry> {
+    if t.edges.len() != PORT_TELEM_CAP {
+        return .None
+    }
+    let start: u64 = pt_hash_edge_key(key) & PORT_TELEM_MASK
+    let step: u64 = 0u64
+    while step < PORT_TELEM_CAP {
+        let idx: u64 = (start + step) & PORT_TELEM_MASK
+        if !t.edges[idx].occupied {
+            return .None
+        }
+        if t.edges[idx].key == key {
+            return .Some(t.edges[idx])
+        }
+        step += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_upsert_port_idx(mut t: PortTelemetry, key: PortTelemKey, tick: u64) -> u64 {
+    let start: u64 = pt_hash_port_key(key) & PORT_TELEM_MASK
+    let oldest_idx: u64 = start
+    let oldest_tick: u64 = std.u64.MAX
+    let step: u64 = 0u64
+    while step < PORT_TELEM_CAP {
+        let idx: u64 = (start + step) & PORT_TELEM_MASK
+        if !t.ports[idx].occupied {
+            let fresh: PortTelemEntry = pt_empty_port_entry()
+            fresh.occupied = true
+            fresh.key = key
+            fresh.cur_epoch = tick / PORT_TELEM_BUCKET_TICKS
+            fresh.last_seen_tick = tick
+            t.ports[idx] = fresh
+            t.port_count += 1u64
+            return idx
+        }
+        if t.ports[idx].key == key {
+            return idx
+        }
+        let seen: u64 = t.ports[idx].last_seen_tick
+        if seen < oldest_tick {
+            oldest_tick = seen
+            oldest_idx = idx
+        }
+        step += 1u64
+    }
+    // Table is completely full: overwrite the oldest slot (keeps probe chains intact).
+    let fresh: PortTelemEntry = pt_empty_port_entry()
+    fresh.occupied = true
+    fresh.key = key
+    fresh.cur_epoch = tick / PORT_TELEM_BUCKET_TICKS
+    fresh.last_seen_tick = tick
+    t.ports[oldest_idx] = fresh
+    t.evicted_ports = pt_sat_add_u64(t.evicted_ports, 1u64)
+    oldest_idx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_upsert_edge_idx(mut t: PortTelemetry, key: EdgeTelemKey, tick: u64) -> u64 {
+    let start: u64 = pt_hash_edge_key(key) & PORT_TELEM_MASK
+    let oldest_idx: u64 = start
+    let oldest_tick: u64 = std.u64.MAX
+    let step: u64 = 0u64
+    while step < PORT_TELEM_CAP {
+        let idx: u64 = (start + step) & PORT_TELEM_MASK
+        if !t.edges[idx].occupied {
+            let fresh: EdgeTelemEntry = pt_empty_edge_entry()
+            fresh.occupied = true
+            fresh.key = key
+            fresh.cur_epoch = tick / PORT_TELEM_BUCKET_TICKS
+            fresh.last_seen_tick = tick
+            t.edges[idx] = fresh
+            t.edge_count += 1u64
+            return idx
+        }
+        if t.edges[idx].key == key {
+            return idx
+        }
+        let seen: u64 = t.edges[idx].last_seen_tick
+        if seen < oldest_tick {
+            oldest_tick = seen
+            oldest_idx = idx
+        }
+        step += 1u64
+    }
+    let fresh: EdgeTelemEntry = pt_empty_edge_entry()
+    fresh.occupied = true
+    fresh.key = key
+    fresh.cur_epoch = tick / PORT_TELEM_BUCKET_TICKS
+    fresh.last_seen_tick = tick
+    t.edges[oldest_idx] = fresh
+    t.evicted_edges = pt_sat_add_u64(t.evicted_edges, 1u64)
+    oldest_idx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_note_first_event(
+    mut dst: PortTelemEvent,
+    key: PortTelemKey,
+    tick: u64,
+    owner_slot: u16,
+    res_hash_lo: u32,
+) {
+    if dst.present {
+        return
+    }
+    dst = PortTelemEvent {
+        present: true,
+        tick,
+        dim: key.dim,
+        x: key.x,
+        y: key.y,
+        z: key.z,
+        face: key.face,
+        domain: key.domain,
+        is_vanilla: key.is_vanilla,
+        owner_slot,
+        res_hash_lo,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_mark_full(
+    mut t: PortTelemetry,
+    key: PortTelemKey,
+    tick: u64,
+    owner_slot: u16,
+    caller_slot: u16,
+    res_hash_lo: u32,
+) {
+    let idx: u64 = pt_upsert_port_idx(mut t, key, tick)
+    let e: PortTelemEntry = t.ports[idx]
+    pt_roll_port(mut e, tick)
+    e.last_seen_tick = tick
+    e.last_caller_slot = caller_slot
+    if res_hash_lo != 0u32 {
+        e.last_res_hash_lo = res_hash_lo
+    }
+    if e.last_full_tick != tick {
+        e.insert_rejected_full = pt_sat_add_u32(e.insert_rejected_full, 1u32)
+        e.last_full_tick = tick
+    }
+    t.ports[idx] = e
+    pt_note_first_event(mut t.first_full, key, tick, owner_slot, res_hash_lo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_mark_empty(
+    mut t: PortTelemetry,
+    key: PortTelemKey,
+    tick: u64,
+    owner_slot: u16,
+    caller_slot: u16,
+    res_hash_lo: u32,
+) {
+    let idx: u64 = pt_upsert_port_idx(mut t, key, tick)
+    let e: PortTelemEntry = t.ports[idx]
+    pt_roll_port(mut e, tick)
+    e.last_seen_tick = tick
+    e.last_caller_slot = caller_slot
+    if res_hash_lo != 0u32 {
+        e.last_res_hash_lo = res_hash_lo
+    }
+    if e.last_empty_tick != tick {
+        e.extract_empty = pt_sat_add_u32(e.extract_empty, 1u32)
+        e.last_empty_tick = tick
+    }
+    t.ports[idx] = e
+    pt_note_first_event(mut t.first_starved, key, tick, owner_slot, res_hash_lo)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_add_port_flow(
+    mut t: PortTelemetry,
+    key: PortTelemKey,
+    tick: u64,
+    in_delta: u64,
+    out_delta: u64,
+    caller_slot: u16,
+    res_hash_lo: u32,
+) {
+    let idx: u64 = pt_upsert_port_idx(mut t, key, tick)
+    let e: PortTelemEntry = t.ports[idx]
+    pt_roll_port(mut e, tick)
+    if in_delta > 0u64 {
+        e.in_cur = pt_sat_add_u64(e.in_cur, in_delta)
+    }
+    if out_delta > 0u64 {
+        e.out_cur = pt_sat_add_u64(e.out_cur, out_delta)
+    }
+    e.last_seen_tick = tick
+    e.last_active_tick = tick
+    e.last_caller_slot = caller_slot
+    if res_hash_lo != 0u32 {
+        e.last_res_hash_lo = res_hash_lo
+    }
+    t.ports[idx] = e
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_record_edge(mut t: PortTelemetry, key: EdgeTelemKey, tick: u64, moved: u64, state: u8) {
+    if !xray_is_valid_face(key.sface) || !xray_is_valid_face(key.dface) || !xray_is_valid_domain(key.domain) {
+        return
+    }
+    if key.sx == key.dx && key.sy == key.dy && key.sz == key.dz && key.sface == key.dface {
+        return
+    }
+    let idx: u64 = pt_upsert_edge_idx(mut t, key, tick)
+    let e: EdgeTelemEntry = t.edges[idx]
+    pt_roll_edge(mut e, tick)
+    if moved > 0u64 {
+        e.moved_cur = pt_sat_add_u64(e.moved_cur, moved)
+        e.last_active_tick = tick
+    }
+    e.last_seen_tick = tick
+    e.last_state = state
+    e.last_state_tick = tick
+    t.edges[idx] = e
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_record_inferred_edge(
+    mut t: PortTelemetry,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    into_port: bool,
+    tick: u64,
+    moved: u64,
+    state: u8,
+) {
+    if face >= world_mirror.FACE_COUNT {
+        return
+    }
+    let np: (i32, i32, i32, i32) = world_mirror.neighbor_pos(dim, x, y, z, face)
+    if np.1 == x && np.2 == y && np.3 == z {
+        return
+    }
+    let opp: u8 = world_mirror.opposite_face(face)
+    let ek: EdgeTelemKey = if into_port {
+        EdgeTelemKey { dim, sx: np.1, sy: np.2, sz: np.3, dx: x, dy: y, dz: z, sface: opp, dface: face, domain }
+    } else {
+        EdgeTelemKey { dim, sx: x, sy: y, sz: z, dx: np.1, dy: np.2, dz: np.3, sface: face, dface: opp, domain }
+    }
+    pt_record_edge(mut t, ek, tick, moved, state)
+}
+
+/// Records a `port_insert` call (both `simulate = true` and `false`) with self-staging filtering.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_insert(
+    mut t: PortTelemetry,
+    tick: u64,
+    caller_slot: u16,
+    pre: world_mirror.PortEndpointView,
+    res_hash: u64,
+    amount: i64,
+    accepted: i64,
+    simulate: bool,
+) {
+    if !PortTelemetry.is_allocated(t) || amount <= 0i64 {
+        return
+    }
+    let dom_u64: u64 = world_mirror.PortDomain.to_u64(pre.key.domain)
+    if dom_u64 >= XRAY_DOMAIN_COUNT || !xray_is_valid_face(pre.key.face) {
+        return
+    }
+    // Self-staging filter: skip a mod inserting into its own endpoint (prevents double-counting
+    // before a follow-up `port_transfer`).
+    if caller_slot == pre.owner_mod_slot {
+        return
+    }
+    if tick > t.last_tick { t.last_tick = tick }
+    let dom: u8 = dom_u64.to_u8()
+    let pk: PortTelemKey = PortTelemKey {
+        dim: pre.key.dim,
+        x: pre.key.x,
+        y: pre.key.y,
+        z: pre.key.z,
+        face: pre.key.face,
+        domain: dom,
+        is_vanilla: false,
+    }
+    let rlo: u32 = (res_hash & 0xFFFF_FFFFu64).to_u32()
+    if !simulate && accepted > 0i64 {
+        let mv: u64 = accepted.to_u64()
+        pt_add_port_flow(mut t, pk, tick, mv, 0u64, caller_slot, rlo)
+        t.total_moved[dom_u64] = pt_sat_add_u64(t.total_moved[dom_u64], mv)
+        pt_record_inferred_edge(mut t, pk.dim, pk.x, pk.y, pk.z, pk.face, dom, true, tick, mv, wire.MXR1_STATE_FLOWING)
+    }
+    if world_mirror.PortAccess.allows_insert(pre.access) && accepted < amount && pre.capacity > 0i64 {
+        let acc_pos: i64 = if accepted > 0i64 { accepted } else { 0i64 }
+        let post_amt: i64 = pt_sat_add_i64_pos(pre.amount, acc_pos)
+        if pre.amount >= pre.capacity || post_amt >= pre.capacity {
+            pt_mark_full(mut t, pk, tick, pre.owner_mod_slot, caller_slot, rlo)
+            if accepted <= 0i64 {
+                pt_record_inferred_edge(mut t, pk.dim, pk.x, pk.y, pk.z, pk.face, dom, true, tick, 0u64, wire.MXR1_STATE_BACKSTUFFED)
+            }
+        }
+    }
+}
+
+/// Records a `port_extract` call (both `simulate = true` and `false`) with self-staging filtering.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_extract(
+    mut t: PortTelemetry,
+    tick: u64,
+    caller_slot: u16,
+    pre: world_mirror.PortEndpointView,
+    res_hash: u64,
+    max_amount: i64,
+    taken: i64,
+    simulate: bool,
+) {
+    if !PortTelemetry.is_allocated(t) || max_amount <= 0i64 {
+        return
+    }
+    let dom_u64: u64 = world_mirror.PortDomain.to_u64(pre.key.domain)
+    if dom_u64 >= XRAY_DOMAIN_COUNT || !xray_is_valid_face(pre.key.face) {
+        return
+    }
+    if caller_slot == pre.owner_mod_slot {
+        return
+    }
+    if tick > t.last_tick { t.last_tick = tick }
+    let dom: u8 = dom_u64.to_u8()
+    let pk: PortTelemKey = PortTelemKey {
+        dim: pre.key.dim,
+        x: pre.key.x,
+        y: pre.key.y,
+        z: pre.key.z,
+        face: pre.key.face,
+        domain: dom,
+        is_vanilla: false,
+    }
+    let eff_hash: u64 = if res_hash != 0u64 { res_hash } else { pre.resource_hash }
+    let rlo: u32 = (eff_hash & 0xFFFF_FFFFu64).to_u32()
+    if !simulate && taken > 0i64 {
+        let mv: u64 = taken.to_u64()
+        pt_add_port_flow(mut t, pk, tick, 0u64, mv, caller_slot, rlo)
+        t.total_moved[dom_u64] = pt_sat_add_u64(t.total_moved[dom_u64], mv)
+        pt_record_inferred_edge(mut t, pk.dim, pk.x, pk.y, pk.z, pk.face, dom, false, tick, mv, wire.MXR1_STATE_FLOWING)
+    }
+    if world_mirror.PortAccess.allows_extract(pre.access) && taken <= 0i64 && pre.amount <= 0i64 {
+        pt_mark_empty(mut t, pk, tick, pre.owner_mod_slot, caller_slot, rlo)
+        pt_record_inferred_edge(mut t, pk.dim, pk.x, pk.y, pk.z, pk.face, dom, false, tick, 0u64, wire.MXR1_STATE_STARVED)
+    }
+}
+
+/// Records an atomic `port_transfer` between two distinct endpoints, including same-owner moves.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_transfer(
+    mut t: PortTelemetry,
+    tick: u64,
+    caller_slot: u16,
+    src: world_mirror.PortEndpointKey,
+    dst: world_mirror.PortEndpointKey,
+    pre_src: Option<world_mirror.PortEndpointView>,
+    pre_dst: Option<world_mirror.PortEndpointView>,
+    res_hash: u64,
+    max_amount: i64,
+    moved: i64,
+) {
+    if !PortTelemetry.is_allocated(t) || max_amount <= 0i64 || src == dst {
+        return
+    }
+    let dom_u64: u64 = world_mirror.PortDomain.to_u64(src.domain)
+    if dom_u64 >= XRAY_DOMAIN_COUNT || !xray_is_valid_face(src.face) || !xray_is_valid_face(dst.face) {
+        return
+    }
+    if tick > t.last_tick { t.last_tick = tick }
+    let dom: u8 = dom_u64.to_u8()
+    let sk: PortTelemKey = PortTelemKey { dim: src.dim, x: src.x, y: src.y, z: src.z, face: src.face, domain: dom, is_vanilla: false }
+    let dk: PortTelemKey = PortTelemKey { dim: dst.dim, x: dst.x, y: dst.y, z: dst.z, face: dst.face, domain: dom, is_vanilla: false }
+    let eff_hash: u64 = if res_hash != 0u64 {
+        res_hash
+    } else if pre_src is .Some(sv) {
+        sv.resource_hash
+    } else {
+        0u64
+    }
+    let rlo: u32 = (eff_hash & 0xFFFF_FFFFu64).to_u32()
+    let same_dim: bool = src.dim == dst.dim
+    let ek: EdgeTelemKey = EdgeTelemKey {
+        dim: src.dim,
+        sx: src.x, sy: src.y, sz: src.z,
+        dx: dst.x, dy: dst.y, dz: dst.z,
+        sface: src.face, dface: dst.face,
+        domain: dom,
+    }
+    if moved > 0i64 {
+        let mv: u64 = moved.to_u64()
+        pt_add_port_flow(mut t, sk, tick, 0u64, mv, caller_slot, rlo)
+        pt_add_port_flow(mut t, dk, tick, mv, 0u64, caller_slot, rlo)
+        t.total_moved[dom_u64] = pt_sat_add_u64(t.total_moved[dom_u64], mv)
+        if same_dim {
+            pt_record_edge(mut t, ek, tick, mv, wire.MXR1_STATE_FLOWING)
+        }
+        return
+    }
+    if pre_src is .Some(sv) {
+        if world_mirror.PortAccess.allows_extract(sv.access) && sv.amount <= 0i64 {
+            pt_mark_empty(mut t, sk, tick, sv.owner_mod_slot, caller_slot, rlo)
+            if same_dim {
+                pt_record_edge(mut t, ek, tick, 0u64, wire.MXR1_STATE_STARVED)
+            }
+            return
+        }
+        if sv.amount > 0i64 {
+            if pre_dst is .Some(dv) {
+                if world_mirror.PortAccess.allows_insert(dv.access) && dv.capacity > 0i64 && dv.amount >= dv.capacity {
+                    pt_mark_full(mut t, dk, tick, dv.owner_mod_slot, caller_slot, rlo)
+                    if same_dim {
+                        pt_record_edge(mut t, ek, tick, 0u64, wire.MXR1_STATE_BACKSTUFFED)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Records starved/backstuffed pre-check observations from `port_query_neighbor` (deduped once/tick/port).
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_query_neighbor(
+    mut t: PortTelemetry,
+    tick: u64,
+    caller_slot: u16,
+    view: world_mirror.PortEndpointView,
+    querier_can_extract: bool,
+    querier_can_insert: bool,
+) {
+    if !PortTelemetry.is_allocated(t) || caller_slot == view.owner_mod_slot {
+        return
+    }
+    let dom_u64: u64 = world_mirror.PortDomain.to_u64(view.key.domain)
+    if dom_u64 >= XRAY_DOMAIN_COUNT || !xray_is_valid_face(view.key.face) || view.capacity <= 0i64 {
+        return
+    }
+    let dom: u8 = dom_u64.to_u8()
+    let pk: PortTelemKey = PortTelemKey {
+        dim: view.key.dim,
+        x: view.key.x,
+        y: view.key.y,
+        z: view.key.z,
+        face: view.key.face,
+        domain: dom,
+        is_vanilla: false,
+    }
+    let is_full: bool = world_mirror.PortAccess.allows_insert(view.access) && view.amount >= view.capacity
+    let is_empty_ext: bool = world_mirror.PortAccess.allows_extract(view.access) && view.amount <= 0i64
+    let is_empty_ins: bool = world_mirror.PortAccess.allows_insert(view.access) && view.amount <= 0i64
+    if !is_full && !is_empty_ext && !is_empty_ins {
+        return
+    }
+    let recent: bool = match PortTelemetry.lookup_port(t, pk) {
+        .Some(e) => pt_tick_within(e.last_active_tick, tick, PORT_TELEM_RECENT_ACTIVE_TICKS)
+            || pt_tick_within(e.last_sync_tick, tick, PORT_TELEM_RECENT_ACTIVE_TICKS),
+        .None => false,
+    }
+    let rlo: u32 = (view.resource_hash & 0xFFFF_FFFFu64).to_u32()
+    if is_full && (recent || querier_can_extract) {
+        if tick > t.last_tick { t.last_tick = tick }
+        pt_mark_full(mut t, pk, tick, view.owner_mod_slot, caller_slot, rlo)
+    } else if is_empty_ext && (recent || querier_can_insert) {
+        if tick > t.last_tick { t.last_tick = tick }
+        pt_mark_empty(mut t, pk, tick, view.owner_mod_slot, caller_slot, rlo)
+    } else if is_empty_ins && recent {
+        if tick > t.last_tick { t.last_tick = tick }
+        pt_mark_empty(mut t, pk, tick, view.owner_mod_slot, caller_slot, rlo)
+    }
+}
+
+/// Records an intra-mod `port_sync_state` fill change (`sync_delta_abs`) for node pulsing.
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_sync_delta(
+    mut t: PortTelemetry,
+    tick: u64,
+    key: world_mirror.PortEndpointKey,
+    prev_amount: i64,
+    new_amount: i64,
+    res_hash: u64,
+) {
+    if !PortTelemetry.is_allocated(t) || prev_amount == new_amount {
+        return
+    }
+    let dom_u64: u64 = world_mirror.PortDomain.to_u64(key.domain)
+    if dom_u64 >= XRAY_DOMAIN_COUNT || !xray_is_valid_face(key.face) {
+        return
+    }
+    let pa: i64 = if prev_amount > 0i64 { prev_amount } else { 0i64 }
+    let na: i64 = if new_amount > 0i64 { new_amount } else { 0i64 }
+    if pa == na {
+        return
+    }
+    let delta: u64 = if na > pa { (na - pa).to_u64() } else { (pa - na).to_u64() }
+    if tick > t.last_tick { t.last_tick = tick }
+    let pk: PortTelemKey = PortTelemKey {
+        dim: key.dim,
+        x: key.x,
+        y: key.y,
+        z: key.z,
+        face: key.face,
+        domain: dom_u64.to_u8(),
+        is_vanilla: false,
+    }
+    let idx: u64 = pt_upsert_port_idx(mut t, pk, tick)
+    let e: PortTelemEntry = t.ports[idx]
+    pt_roll_port(mut e, tick)
+    e.sync_cur = pt_sat_add_u64(e.sync_cur, delta)
+    e.sync_delta_abs = pt_sat_add_u64(e.sync_delta_abs, delta)
+    e.last_sync_tick = tick
+    e.last_seen_tick = tick
+    let rlo: u32 = (res_hash & 0xFFFF_FFFFu64).to_u32()
+    if rlo != 0u32 {
+        e.last_res_hash_lo = rlo
+    }
+    t.ports[idx] = e
+}
+
+/// Records a mirrored vanilla container `storage_transfer` (both `simulate = true` and `false`).
+@budget(max_heap_allocs: 0)
+pub fn PortTelemetry.record_storage_transfer(
+    mut t: PortTelemetry,
+    tick: u64,
+    caller_slot: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    req_face: u8,
+    eff_face: u8,
+    domain: u8,
+    res_hash: u64,
+    signed_delta: i64,
+    signed_moved: i64,
+    simulate: bool,
+    container_full: bool,
+    container_empty: bool,
+) {
+    if !PortTelemetry.is_allocated(t) || signed_delta == 0i64 || !xray_is_valid_domain(domain) {
+        return
+    }
+    let port_face: u8 = if xray_is_valid_face(eff_face) { eff_face } else { world_mirror.FACE_NONE }
+    let edge_face: u8 = if req_face < world_mirror.FACE_COUNT { req_face } else { port_face }
+    if tick > t.last_tick { t.last_tick = tick }
+    let pk: PortTelemKey = PortTelemKey { dim, x, y, z, face: port_face, domain, is_vanilla: true }
+    let rlo: u32 = (res_hash & 0xFFFF_FFFFu64).to_u32()
+    if signed_delta > 0i64 {
+        if !simulate && signed_moved > 0i64 {
+            let mv: u64 = signed_moved.to_u64()
+            pt_add_port_flow(mut t, pk, tick, mv, 0u64, caller_slot, rlo)
+            t.total_moved[domain.to_u64()] = pt_sat_add_u64(t.total_moved[domain.to_u64()], mv)
+            pt_record_inferred_edge(mut t, dim, x, y, z, edge_face, domain, true, tick, mv, wire.MXR1_STATE_FLOWING)
+        }
+        if signed_moved < signed_delta && container_full {
+            pt_mark_full(mut t, pk, tick, PORT_TELEM_VANILLA_OWNER, caller_slot, rlo)
+            if signed_moved <= 0i64 {
+                pt_record_inferred_edge(mut t, dim, x, y, z, edge_face, domain, true, tick, 0u64, wire.MXR1_STATE_BACKSTUFFED)
+            }
+        }
+    } else {
+        let taken: u64 = if signed_moved < 0i64 {
+            if signed_moved == std.i64.MIN { std.i64.MAX.to_u64() } else { (-signed_moved).to_u64() }
+        } else {
+            0u64
+        }
+        if !simulate && taken > 0u64 {
+            pt_add_port_flow(mut t, pk, tick, 0u64, taken, caller_slot, rlo)
+            t.total_moved[domain.to_u64()] = pt_sat_add_u64(t.total_moved[domain.to_u64()], taken)
+            pt_record_inferred_edge(mut t, dim, x, y, z, edge_face, domain, false, tick, taken, wire.MXR1_STATE_FLOWING)
+        }
+        if taken == 0u64 && container_empty {
+            pt_mark_empty(mut t, pk, tick, PORT_TELEM_VANILLA_OWNER, caller_slot, rlo)
+            pt_record_inferred_edge(mut t, dim, x, y, z, edge_face, domain, false, tick, 0u64, wire.MXR1_STATE_STARVED)
+        }
+    }
+}
+
+/// Classifies a port into `wire.MXR1_STATE_*` and returns `(state, pulsing, in_per_s, out_per_s, sync_per_s)`.
+@budget(max_heap_allocs: 0)
+pub fn pt_classify_port(
+    entry: Option<PortTelemEntry>,
+    now_tick: u64,
+    amount: i64,
+    capacity: i64,
+    owner_quarantined: bool,
+) -> (u8, bool, u32, u32, u32) {
+    let in_r: u64 = 0u64
+    let out_r: u64 = 0u64
+    let sync_r: u64 = 0u64
+    let full_recent: bool = false
+    let empty_recent: bool = false
+    let sync_recent: bool = false
+    let last_act: u64 = PORT_TELEM_NO_TICK
+    let last_full: u64 = PORT_TELEM_NO_TICK
+    let last_empty: u64 = PORT_TELEM_NO_TICK
+    if entry is .Some(e) {
+        in_r = pt_bucket_rate_per_s(e.in_cur, e.in_prev, e.cur_epoch, now_tick)
+        out_r = pt_bucket_rate_per_s(e.out_cur, e.out_prev, e.cur_epoch, now_tick)
+        sync_r = pt_bucket_rate_per_s(e.sync_cur, e.sync_prev, e.cur_epoch, now_tick)
+        full_recent = pt_tick_within(e.last_full_tick, now_tick, PORT_TELEM_STATE_WINDOW_TICKS)
+        empty_recent = pt_tick_within(e.last_empty_tick, now_tick, PORT_TELEM_STATE_WINDOW_TICKS)
+        sync_recent = pt_tick_within(e.last_sync_tick, now_tick, PORT_TELEM_SYNC_PULSE_TICKS)
+        last_act = e.last_active_tick
+        last_full = e.last_full_tick
+        last_empty = e.last_empty_tick
+    }
+    let in_u32: u32 = pt_sat_u32(in_r)
+    let out_u32: u32 = pt_sat_u32(out_r)
+    let sync_u32: u32 = pt_sat_u32(sync_r)
+    if owner_quarantined {
+        return (wire.MXR1_STATE_QUARANTINED, true, in_u32, out_u32, sync_u32)
+    }
+    let st: u8 = if full_recent
+        && (last_act == PORT_TELEM_NO_TICK || last_full >= last_act)
+        && (capacity <= 0i64 || amount >= capacity)
+    {
+        wire.MXR1_STATE_BACKSTUFFED
+    } else if empty_recent
+        && (last_act == PORT_TELEM_NO_TICK || last_empty >= last_act)
+        && amount <= 0i64
+    {
+        wire.MXR1_STATE_STARVED
+    } else if in_r > 0u64 || out_r > 0u64 {
+        wire.MXR1_STATE_FLOWING
+    } else if full_recent {
+        wire.MXR1_STATE_BACKSTUFFED
+    } else if empty_recent {
+        wire.MXR1_STATE_STARVED
+    } else if sync_recent {
+        wire.MXR1_STATE_FLOWING
+    } else {
+        wire.MXR1_STATE_IDLE
+    }
+    (st, sync_recent, in_u32, out_u32, sync_u32)
+}
+
+/// Classifies an edge entry at `now_tick`, returning `.Some((state, rate_per_s))` when visible.
+@budget(max_heap_allocs: 0)
+pub fn pt_classify_edge(e: EdgeTelemEntry, now_tick: u64) -> Option<(u8, u32)> {
+    if !e.occupied {
+        return .None
+    }
+    let rate: u64 = pt_bucket_rate_per_s(e.moved_cur, e.moved_prev, e.cur_epoch, now_tick)
+    let st_recent: bool = pt_tick_within(e.last_state_tick, now_tick, PORT_TELEM_STATE_WINDOW_TICKS)
+    if rate == 0u64 && !st_recent {
+        return .None
+    }
+    let st: u8 = if st_recent
+        && (e.last_state == wire.MXR1_STATE_BACKSTUFFED || e.last_state == wire.MXR1_STATE_STARVED)
+        && (e.last_active_tick == PORT_TELEM_NO_TICK || e.last_state_tick > e.last_active_tick)
+    {
+        e.last_state
+    } else if rate > 0u64 {
+        wire.MXR1_STATE_FLOWING
+    } else if st_recent {
+        e.last_state
+    } else {
+        wire.MXR1_STATE_IDLE
+    }
+    if st == wire.MXR1_STATE_IDLE && rate == 0u64 {
+        return .None
+    }
+    .Some((st, pt_sat_u32(rate)))
+}
+
+// ---------------------------------------------------------------------------
+// SLOT_PORT_TELEM (13) lifecycle & zero-alloc hooks invoked from world.blood
+// ---------------------------------------------------------------------------
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_caller_slot(b: HostBridge) -> u16 {
+    if b.active_mod_slot < MAX_MOD_SLOTS {
+        b.active_mod_slot.to_u16()
+    } else {
+        PORT_TELEM_NO_CALLER
+    }
+}
+
+/// Returns the `SLOT_PORT_TELEM` handle without allocating (`0` when absent).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn rt_port_telem_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_PORT_TELEM)
+}
+
+/// Lazily allocates `std.Box<PortTelemBox>` in `SLOT_PORT_TELEM` (without allocating the 4,096-slot tables).
+priv fn rt_pt_ensure_box() -> u64 needs { RtC } {
+    let cur: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if cur != 0u64 {
+        return cur
+    }
+    let h: u64 = rt_slot_new<PortTelemBox>(PortTelemBox.new())
+    RtC.mrt_slot_set(SLOT_PORT_TELEM, h)
+    h
+}
+
+/// Synchronizes `HostBridge.port_telem_enabled` and allocates the 4,096-slot tables when turning on.
+priv fn rt_pt_sync_bridge_flag(xray_enabled: bool) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    let is_remote: bool = if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let r: bool = b_sl[0u64].mod_cfg.remote_session
+        rt_box_put<HostBridge>(bh, move b_bx)
+        r
+    } else {
+        false
+    }
+    let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    let sub_or_sim: bool = if ph != 0u64 {
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        let on: bool = p_sl[0u64].server_sub_active || p_sl[0u64].sim_capture_active
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        on
+    } else {
+        false
+    }
+    let want: bool = (xray_enabled && !is_remote) || sub_or_sim
+    let active_h: u64 = 0u64
+    if want {
+        let eh: u64 = rt_pt_ensure_box()
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(eh)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        PortTelemetry.ensure_allocated(mut p_sl[0u64].telem)
+        rt_box_put<PortTelemBox>(eh, move p_bx)
+        active_h = eh
+    }
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].port_telem_enabled = want
+        b_sl[0u64].port_telem_handle = active_h
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+}
+
+/// Clears all recorded `PortTelemetry` entries, cached `MXR1` snapshot, and `XrayRemoteView`
+/// in place while preserving `XrayConfig`. Safe to call on `pack_swap` or `timeline` rewind.
+pub fn rt_port_telem_reset() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if h == 0u64 {
+        return
+    }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.clear(mut p_sl[0u64].telem)
+    p_sl[0u64].remote.active = false
+    p_sl[0u64].remote.server_tick = 0u64
+    p_sl[0u64].remote.dim = 0i32
+    p_sl[0u64].remote.ports.clear()
+    p_sl[0u64].remote.edges.clear()
+    p_sl[0u64].snap_buf.clear()
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+/// Drops and zeroes `SLOT_PORT_TELEM` (and clears the cached handle on `HostBridge`) during `rt_shutdown`.
+pub fn rt_port_telem_shutdown() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].port_telem_enabled = false
+        b_sl[0u64].port_telem_handle = 0u64
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if h == 0u64 {
+        return
+    }
+    RtC.mrt_slot_set(SLOT_PORT_TELEM, 0u64)
+    let _dropped: bool = rt_slot_try_drop<PortTelemBox>(h)
+}
+
+/// Enables or disables headless telemetry capture for offline catch-up and forecast runs
+/// without enabling the client 3D X-Ray overlay.
+pub fn rt_port_telem_set_sim_capture(core_xray_enabled: bool, active: bool) needs { RtC } {
+    if !active && RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64 {
+        return
+    }
+    let h: u64 = rt_pt_ensure_box()
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    p_sl[0u64].sim_capture_active = active
+    rt_box_put<PortTelemBox>(h, move p_bx)
+    rt_pt_sync_bridge_flag(core_xray_enabled)
+}
+
+/// Clears `first_starved`, `first_full`, and cumulative moved totals before a catch-up/forecast run.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_telem_clear_events() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if h == 0u64 {
+        return
+    }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.clear_events(mut p_sl[0u64].telem)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+/// Returns the current `first_starved` / `first_full` / cumulative moved receipt without allocating.
+@budget(max_heap_allocs: 0)
+pub fn rt_port_telem_receipt() -> PortTelemReceipt needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if h == 0u64 {
+        return PortTelemReceipt {
+            first_starved: PortTelemEvent.empty(),
+            first_full: PortTelemEvent.empty(),
+            total_moved: [0u64; 4],
+            evicted_ports: 0u64,
+            evicted_edges: 0u64,
+        }
+    }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    let r: PortTelemReceipt = PortTelemetry.receipt(p_sl[0u64].telem)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_insert(
+    b: HostBridge,
+    pre: Option<world_mirror.PortEndpointView>,
+    res_hash: u64,
+    amount: i64,
+    accepted: i64,
+    simulate: bool,
+) {
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let .Some(pv) = pre else { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_insert(mut p_sl[0u64].telem, b.server_tick, rt_pt_caller_slot(b), pv, res_hash, amount, accepted, simulate)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_extract(
+    b: HostBridge,
+    pre: Option<world_mirror.PortEndpointView>,
+    res_hash: u64,
+    max_amount: i64,
+    taken: i64,
+    simulate: bool,
+) {
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let .Some(pv) = pre else { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_extract(mut p_sl[0u64].telem, b.server_tick, rt_pt_caller_slot(b), pv, res_hash, max_amount, taken, simulate)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_transfer(
+    b: HostBridge,
+    src: world_mirror.PortEndpointKey,
+    dst: world_mirror.PortEndpointKey,
+    pre_src: Option<world_mirror.PortEndpointView>,
+    pre_dst: Option<world_mirror.PortEndpointView>,
+    res_hash: u64,
+    max_amount: i64,
+    moved: i64,
+) {
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_transfer(mut p_sl[0u64].telem, b.server_tick, rt_pt_caller_slot(b), src, dst, pre_src, pre_dst, res_hash, max_amount, moved)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_query_neighbor(
+    b: HostBridge,
+    src_dim: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+    src_face: u8,
+    view: world_mirror.PortEndpointView,
+) {
+    let caller: u16 = rt_pt_caller_slot(b)
+    if caller == view.owner_mod_slot || view.capacity <= 0i64 {
+        return
+    }
+    if view.amount > 0i64 && view.amount < view.capacity {
+        return
+    }
+    let q_ext: bool = false
+    let q_ins: bool = false
+    let qk: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(src_dim, src_x, src_y, src_z, src_face, view.key.domain)
+    if world_mirror.PortBus.get_port(b.port_bus, qk) is .Some(qv) {
+        q_ext = world_mirror.PortAccess.allows_extract(qv.access)
+        q_ins = world_mirror.PortAccess.allows_insert(qv.access)
+    } else if src_face != world_mirror.FACE_NONE {
+        let qkn: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(src_dim, src_x, src_y, src_z, world_mirror.FACE_NONE, view.key.domain)
+        if world_mirror.PortBus.get_port(b.port_bus, qkn) is .Some(qv) {
+            q_ext = world_mirror.PortAccess.allows_extract(qv.access)
+            q_ins = world_mirror.PortAccess.allows_insert(qv.access)
+        }
+    }
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_query_neighbor(mut p_sl[0u64].telem, b.server_tick, caller, view, q_ext, q_ins)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_sync_state(
+    b: HostBridge,
+    key: world_mirror.PortEndpointKey,
+    prev_amount: i64,
+    new_amount: i64,
+    res_hash: u64,
+) {
+    if prev_amount == new_amount {
+        return
+    }
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_sync_delta(mut p_sl[0u64].telem, b.server_tick, key, prev_amount, new_amount, res_hash)
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_on_storage_transfer(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    req_face: u8,
+    eff_face: u8,
+    sc: u32,
+    pkind: u8,
+    slot_hash: u64,
+    signed_delta: i64,
+    signed_moved: i64,
+    simulate: bool,
+) {
+    if !xray_is_valid_domain(pkind) {
+        return
+    }
+    let is_full: bool = false
+    let is_empty: bool = false
+    if (signed_delta > 0i64 && signed_moved < signed_delta) || (signed_delta < 0i64 && signed_moved == 0i64) {
+        let occ: u32 = 0u32
+        let tot_amt: i64 = 0i64
+        let tot_cap: i64 = 0i64
+        let si: u32 = 0u32
+        while si < sc {
+            if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, si.to_u16()) is .Some(d) {
+                if d.amount > 0i64 && d.resource_hash != 0u64 {
+                    occ += 1u32
+                    tot_amt = pt_sat_add_i64_pos(tot_amt, d.amount)
+                }
+                if d.capacity > 0i64 {
+                    tot_cap = pt_sat_add_i64_pos(tot_cap, d.capacity)
+                }
+            }
+            si += 1u32
+        }
+        is_empty = tot_amt == 0i64
+        is_full = (tot_cap > 0i64 && tot_amt >= tot_cap) || (sc > 0u32 && occ >= sc && signed_moved == 0i64)
+    }
+    let h: u64 = b.port_telem_handle
+    if h == 0u64 { return }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    PortTelemetry.record_storage_transfer(
+        mut p_sl[0u64].telem,
+        b.server_tick,
+        rt_pt_caller_slot(b),
+        dim,
+        x,
+        y,
+        z,
+        req_face,
+        eff_face,
+        pkind,
+        slot_hash,
+        signed_delta,
+        signed_moved,
+        simulate,
+        is_full,
+        is_empty,
+    )
+    rt_box_put<PortTelemBox>(h, move p_bx)
+}
+
+// ---------------------------------------------------------------------------
+// Collecting unified local / remote X-Ray samples, summaries, and MXR1 codec
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_slot_quarantined(core: RuntimeCore, owner_slot: u16) -> bool {
+    let s: u64 = owner_slot.to_u64()
+    if s >= MAX_MOD_SLOTS.to_u64() {
+        return false
+    }
+    let lq: bool = if s < core.loader.slots.len() { core.loader.slots[s].quarantined } else { false }
+    lq || core.agent.traps.quarantined[s]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_effective_tick(core: RuntimeCore, b: HostBridge) -> u64 {
+    let hf: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
+    if hf > b.server_tick { hf } else { b.server_tick }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_vanilla_domain(kind_mask: u8) -> u8 {
+    if (kind_mask & world_mirror.PORT_MASK_ITEM) != 0u8 {
+        XRAY_DOMAIN_ITEM
+    } else if (kind_mask & world_mirror.PORT_MASK_FLUID) != 0u8 {
+        XRAY_DOMAIN_FLUID
+    } else if (kind_mask & world_mirror.PORT_MASK_ENERGY) != 0u8 {
+        XRAY_DOMAIN_ENERGY
+    } else if (kind_mask & world_mirror.PORT_MASK_CHEMICAL) != 0u8 {
+        XRAY_DOMAIN_CHEMICAL
+    } else {
+        XRAY_DOMAIN_ITEM
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_pt_floor_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let fl: f64 = std.f64.floor(v)
+    if fl <= -2_147_483_648.0f64 {
+        std.i32.MIN
+    } else if fl >= 2_147_483_647.0f64 {
+        std.i32.MAX
+    } else {
+        fl.to_i64().to_i32()
+    }
+}
+
+/// Collects visible local ports from `bus` and `vanilla_ports` within `radius` of `(cx, cy, cz)`.
+priv fn rt_pt_collect_local_ports(
+    core: RuntimeCore,
+    bus: world_mirror.PortBus,
+    vanilla_ports: world_mirror.PortMirrorArena,
+    telem: PortTelemetry,
+    now_tick: u64,
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    radius: u32,
+    domain_mask: u16,
+    max_ports: u64,
+    mut out: Vec<XrayPortSample>,
+) {
+    let bn: u64 = world_mirror.PortBus.len(bus)
+    let i: u64 = 0u64
+    while i < bn && out.len() < max_ports {
+        if world_mirror.PortBus.get_at(bus, i) is .Some(v) {
+            let dom_u64: u64 = world_mirror.PortDomain.to_u64(v.key.domain)
+            if v.key.dim == dim
+                && dom_u64 < XRAY_DOMAIN_COUNT
+                && xray_is_valid_face(v.key.face)
+                && xray_domain_matches(dom_u64.to_u8(), domain_mask)
+                && pt_within_radius_i32(v.key.x, v.key.y, v.key.z, cx, cy, cz, radius)
+            {
+                let dom: u8 = dom_u64.to_u8()
+                let pk: PortTelemKey = PortTelemKey {
+                    dim: v.key.dim,
+                    x: v.key.x,
+                    y: v.key.y,
+                    z: v.key.z,
+                    face: v.key.face,
+                    domain: dom,
+                    is_vanilla: false,
+                }
+                let ent: Option<PortTelemEntry> = PortTelemetry.lookup_port(telem, pk)
+                let q: bool = rt_pt_slot_quarantined(core, v.owner_mod_slot)
+                let cls: (u8, bool, u32, u32, u32) = pt_classify_port(ent, now_tick, v.amount, v.capacity, q)
+                let acc: u8 = world_mirror.PortAccess.to_u8(v.access) & 0x03u8
+                let flags: u8 = (acc << wire.MXR1_PORT_FLAG_ACCESS_SHIFT) & wire.MXR1_PORT_FLAG_ACCESS_MASK
+                let rlo: u32 = if v.resource_hash != 0u64 {
+                    (v.resource_hash & 0xFFFF_FFFFu64).to_u32()
+                } else if ent is .Some(e) {
+                    e.last_res_hash_lo
+                } else {
+                    0u32
+                }
+                out.push(XrayPortSample {
+                    dim: v.key.dim,
+                    x: v.key.x,
+                    y: v.key.y,
+                    z: v.key.z,
+                    face: v.key.face,
+                    domain: dom,
+                    state: cls.0,
+                    flags,
+                    fill_permille: pt_fill_permille(v.amount, v.capacity),
+                    owner_slot: v.owner_mod_slot,
+                    in_rate_per_s: cls.2,
+                    out_rate_per_s: cls.3,
+                    res_hash_lo: rlo,
+                    pulsing: cls.1,
+                    amount: v.amount,
+                    capacity: v.capacity,
+                    sync_rate_per_s: cls.4,
+                })
+            }
+        }
+        i += 1u64
+    }
+
+    let vn: u64 = world_mirror.port_count(vanilla_ports)
+    let vi: u64 = 0u64
+    while vi < vn && out.len() < max_ports {
+        if world_mirror.port_at(vanilla_ports, vi) is .Some(d) {
+            let dom: u8 = rt_pt_vanilla_domain(d.kind_mask)
+            if d.dim == dim
+                && xray_is_valid_face(d.side)
+                && xray_domain_matches(dom, domain_mask)
+                && pt_within_radius_i32(d.x, d.y, d.z, cx, cy, cz, radius)
+            {
+                let fs: world_mirror.PortFillSummary = world_mirror.port_fill_summary(vanilla_ports, vi)
+                let pk: PortTelemKey = PortTelemKey {
+                    dim: d.dim,
+                    x: d.x,
+                    y: d.y,
+                    z: d.z,
+                    face: d.side,
+                    domain: dom,
+                    is_vanilla: true,
+                }
+                let ent: Option<PortTelemEntry> = PortTelemetry.lookup_port(telem, pk)
+                let cls: (u8, bool, u32, u32, u32) = pt_classify_port(ent, now_tick, fs.total_count, fs.total_capacity, false)
+                let acc: u8 = 3u8 // PortAccess.Both for mirrored vanilla containers
+                let flags: u8 = wire.MXR1_PORT_FLAG_VANILLA | ((acc << wire.MXR1_PORT_FLAG_ACCESS_SHIFT) & wire.MXR1_PORT_FLAG_ACCESS_MASK)
+                let rlo: u32 = match ent {
+                    .Some(e) => e.last_res_hash_lo,
+                    .None => 0u32,
+                }
+                out.push(XrayPortSample {
+                    dim: d.dim,
+                    x: d.x,
+                    y: d.y,
+                    z: d.z,
+                    face: d.side,
+                    domain: dom,
+                    state: cls.0,
+                    flags,
+                    fill_permille: pt_fill_permille(fs.total_count, fs.total_capacity),
+                    owner_slot: PORT_TELEM_VANILLA_OWNER,
+                    in_rate_per_s: cls.2,
+                    out_rate_per_s: cls.3,
+                    res_hash_lo: rlo,
+                    pulsing: cls.1,
+                    amount: fs.total_count,
+                    capacity: fs.total_capacity,
+                    sync_rate_per_s: cls.4,
+                })
+            }
+        }
+        vi += 1u64
+    }
+}
+
+/// Collects active or recently bottlenecked local edges within `radius` of `(cx, cy, cz)`.
+priv fn rt_pt_collect_local_edges(
+    telem: PortTelemetry,
+    now_tick: u64,
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    radius: u32,
+    domain_mask: u16,
+    max_edges: u64,
+    mut out: Vec<XrayEdgeSample>,
+) {
+    if telem.edges.len() != PORT_TELEM_CAP || telem.edge_count == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < PORT_TELEM_CAP && out.len() < max_edges {
+        let e: EdgeTelemEntry = telem.edges[i]
+        if e.occupied
+            && e.key.dim == dim
+            && xray_is_valid_domain(e.key.domain)
+            && xray_is_valid_face(e.key.sface)
+            && xray_is_valid_face(e.key.dface)
+            && xray_domain_matches(e.key.domain, domain_mask)
+        {
+            let in_range: bool = pt_within_radius_i32(e.key.sx, e.key.sy, e.key.sz, cx, cy, cz, radius)
+                || pt_within_radius_i32(e.key.dx, e.key.dy, e.key.dz, cx, cy, cz, radius)
+            if in_range {
+                if pt_classify_edge(e, now_tick) is .Some((st, rate)) {
+                    out.push(XrayEdgeSample {
+                        sx: e.key.sx, sy: e.key.sy, sz: e.key.sz,
+                        dx: e.key.dx, dy: e.key.dy, dz: e.key.dz,
+                        sface: e.key.sface, dface: e.key.dface,
+                        domain: e.key.domain,
+                        state: st,
+                        rate_per_s: rate,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Collects the active X-Ray view (remote `XrayRemoteView` when active, else local `PortBus` + `world_mirror.ports`).
+/// Returns `(cfg, is_remote_view, now_tick)`.
+priv fn rt_pt_collect_view(
+    core: RuntimeCore,
+    b: HostBridge,
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    max_ports: u64,
+    max_edges: u64,
+    mut out_ports: Vec<XrayPortSample>,
+    mut out_edges: Vec<XrayEdgeSample>,
+) -> (XrayConfig, bool, u64) needs { RtC } {
+    let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    let now_tick: u64 = rt_pt_effective_tick(core, b)
+    let use_bridge_wm: bool = (core.world_borrowed_to_bridge && b.world_borrowed)
+        || (world_mirror.port_count(core.world_mirror.ports) == 0u64 && world_mirror.port_count(b.world_mirror.ports) > 0u64)
+    if ph == 0u64 {
+        let cfg: XrayConfig = XrayConfig.default()
+        if b.mod_cfg.remote_session {
+            return (cfg, true, now_tick)
+        }
+        let empty_t: PortTelemetry = PortTelemetry.new()
+        if use_bridge_wm {
+            rt_pt_collect_local_ports(core, b.port_bus, b.world_mirror.ports, empty_t, now_tick, dim, cx, cy, cz, cfg.radius, cfg.domain_mask, max_ports, mut out_ports)
+        } else {
+            rt_pt_collect_local_ports(core, b.port_bus, core.world_mirror.ports, empty_t, now_tick, dim, cx, cy, cz, cfg.radius, cfg.domain_mask, max_ports, mut out_ports)
+        }
+        return (cfg, false, now_tick)
+    }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    let cfg: XrayConfig = p_sl[0u64].cfg
+    if p_sl[0u64].remote.active || b.mod_cfg.remote_session {
+        let rtick: u64 = p_sl[0u64].remote.server_tick
+        if p_sl[0u64].remote.active && p_sl[0u64].remote.dim == dim {
+            let pi: u64 = 0u64
+            while pi < p_sl[0u64].remote.ports.len() && out_ports.len() < max_ports {
+                let ps: XrayPortSample = p_sl[0u64].remote.ports[pi]
+                if xray_domain_matches(ps.domain, cfg.domain_mask)
+                    && pt_within_radius_i32(ps.x, ps.y, ps.z, cx, cy, cz, cfg.radius)
+                {
+                    out_ports.push(ps)
+                }
+                pi += 1u64
+            }
+            let ei: u64 = 0u64
+            while ei < p_sl[0u64].remote.edges.len() && out_edges.len() < max_edges {
+                let es: XrayEdgeSample = p_sl[0u64].remote.edges[ei]
+                if xray_domain_matches(es.domain, cfg.domain_mask)
+                    && (pt_within_radius_i32(es.sx, es.sy, es.sz, cx, cy, cz, cfg.radius)
+                        || pt_within_radius_i32(es.dx, es.dy, es.dz, cx, cy, cz, cfg.radius))
+                {
+                    out_edges.push(es)
+                }
+                ei += 1u64
+            }
+        }
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        return (cfg, true, rtick)
+    }
+    if use_bridge_wm {
+        rt_pt_collect_local_ports(core, b.port_bus, b.world_mirror.ports, p_sl[0u64].telem, now_tick, dim, cx, cy, cz, cfg.radius, cfg.domain_mask, max_ports, mut out_ports)
+    } else {
+        rt_pt_collect_local_ports(core, b.port_bus, core.world_mirror.ports, p_sl[0u64].telem, now_tick, dim, cx, cy, cz, cfg.radius, cfg.domain_mask, max_ports, mut out_ports)
+    }
+    rt_pt_collect_local_edges(p_sl[0u64].telem, now_tick, dim, cx, cy, cz, cfg.radius, cfg.domain_mask, max_edges, mut out_edges)
+    rt_box_put<PortTelemBox>(ph, move p_bx)
+    (cfg, false, now_tick)
+}
+
+/// Aggregates port/edge counts and non-double-counted per-domain throughput totals.
+@budget(max_heap_allocs: 0)
+pub fn xray_summarize(ports: [XrayPortSample], edges: [XrayEdgeSample]) -> XraySummary {
+    let s: XraySummary = XraySummary.empty()
+    let sum_in: [u64; 4] = [0u64; 4]
+    let sum_out: [u64; 4] = [0u64; 4]
+    let i: u64 = 0u64
+    while i < ports.len() {
+        let p: XrayPortSample = ports[i]
+        if (p.flags & wire.MXR1_PORT_FLAG_VANILLA) != 0u8 {
+            s.vanilla_port_count += 1u64
+        } else {
+            s.port_count += 1u64
+        }
+        if p.state == wire.MXR1_STATE_FLOWING {
+            s.flowing += 1u64
+        } else if p.state == wire.MXR1_STATE_STARVED {
+            s.starved += 1u64
+        } else if p.state == wire.MXR1_STATE_BACKSTUFFED {
+            s.backstuffed += 1u64
+        } else if p.state == wire.MXR1_STATE_QUARANTINED {
+            s.quarantined += 1u64
+        } else {
+            s.idle += 1u64
+        }
+        if p.domain <= XRAY_DOMAIN_CHEMICAL {
+            let di: u64 = p.domain.to_u64()
+            sum_in[di] = pt_sat_add_u64(sum_in[di], p.in_rate_per_s.to_u64())
+            sum_out[di] = pt_sat_add_u64(sum_out[di], p.out_rate_per_s.to_u64())
+        }
+        i += 1u64
+    }
+    let d: u64 = 0u64
+    while d < XRAY_DOMAIN_COUNT {
+        s.rate_per_s[d] = if sum_in[d] >= sum_out[d] { sum_in[d] } else { sum_out[d] }
+        d += 1u64
+    }
+    s.edge_count = edges.len()
+    s
+}
+
+/// Encodes an `MXR1` `SNAPSHOT` frame (`<= 512` ports, `<= 512` edges, `<= 32,792` B) into `out`.
+pub fn mxr1_encode_snapshot(
+    server_tick: u64,
+    dim: i32,
+    ports: [XrayPortSample],
+    edges: [XrayEdgeSample],
+    mut out: Vec<u8>,
+) -> bool {
+    if ports.len() > wire.MXR1_MAX_PORTS || edges.len() > wire.MXR1_MAX_EDGES {
+        out.clear()
+        return false
+    }
+    let total: u64 = wire.MXR1_SNAPSHOT_HEADER_BYTES
+        + ports.len() * wire.MXR1_PORT_RECORD_BYTES
+        + edges.len() * wire.MXR1_EDGE_RECORD_BYTES
+    if total > wire.MXR1_MAX_SNAPSHOT_BYTES {
+        out.clear()
+        return false
+    }
+    out = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out, 0u64, wire.MXR1_MAGIC)
+    wire.put_u16_le(mut out, 4u64, wire.MXR1_PROTO_VER)
+    out[6u64] = wire.MXR1_MSG_SNAPSHOT
+    out[7u64] = 0u8
+    wire.put_u64_le(mut out, 8u64, server_tick)
+    wire.put_i32_le(mut out, 16u64, dim)
+    wire.put_u16_le(mut out, 20u64, ports.len().to_u16())
+    wire.put_u16_le(mut out, 22u64, edges.len().to_u16())
+    let pos: u64 = wire.MXR1_SNAPSHOT_HEADER_BYTES
+    let pi: u64 = 0u64
+    while pi < ports.len() {
+        let p: XrayPortSample = ports[pi]
+        if !xray_is_valid_face(p.face)
+            || !xray_is_valid_domain(p.domain)
+            || p.state > wire.MXR1_STATE_QUARANTINED
+            || (p.flags & (~MXR1_PORT_FLAGS_VALID_MASK)) != 0u8
+            || p.fill_permille > wire.MXR1_FILL_PERMILLE_MAX
+        {
+            out.clear()
+            return false
+        }
+        wire.put_i32_le(mut out, pos, p.x)
+        wire.put_i32_le(mut out, pos + 4u64, p.y)
+        wire.put_i32_le(mut out, pos + 8u64, p.z)
+        out[pos + 12u64] = p.face
+        out[pos + 13u64] = p.domain
+        out[pos + 14u64] = p.state
+        out[pos + 15u64] = p.flags
+        wire.put_u16_le(mut out, pos + 16u64, p.fill_permille)
+        wire.put_u16_le(mut out, pos + 18u64, p.owner_slot)
+        wire.put_u32_le(mut out, pos + 20u64, p.in_rate_per_s)
+        wire.put_u32_le(mut out, pos + 24u64, p.out_rate_per_s)
+        wire.put_u32_le(mut out, pos + 28u64, p.res_hash_lo)
+        pos += wire.MXR1_PORT_RECORD_BYTES
+        pi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < edges.len() {
+        let e: XrayEdgeSample = edges[ei]
+        if !xray_is_valid_face(e.sface)
+            || !xray_is_valid_face(e.dface)
+            || !xray_is_valid_domain(e.domain)
+            || e.state > wire.MXR1_STATE_QUARANTINED
+        {
+            out.clear()
+            return false
+        }
+        wire.put_i32_le(mut out, pos, e.sx)
+        wire.put_i32_le(mut out, pos + 4u64, e.sy)
+        wire.put_i32_le(mut out, pos + 8u64, e.sz)
+        wire.put_i32_le(mut out, pos + 12u64, e.dx)
+        wire.put_i32_le(mut out, pos + 16u64, e.dy)
+        wire.put_i32_le(mut out, pos + 20u64, e.dz)
+        out[pos + 24u64] = e.sface
+        out[pos + 25u64] = e.dface
+        out[pos + 26u64] = e.domain
+        out[pos + 27u64] = e.state
+        wire.put_u32_le(mut out, pos + 28u64, e.rate_per_s)
+        pos += wire.MXR1_EDGE_RECORD_BYTES
+        ei += 1u64
+    }
+    true
+}
+
+/// Strictly validates and decodes an `MXR1` `SNAPSHOT` frame into `dst` (atomic on error).
+pub fn mxr1_decode_snapshot(raw: [u8], mut dst: XrayRemoteView) -> bool {
+    if raw.len() < wire.MXR1_SNAPSHOT_HEADER_BYTES || raw.len() > wire.MXR1_MAX_SNAPSHOT_BYTES {
+        return false
+    }
+    if wire.get_u32_le(raw, 0u64) != wire.MXR1_MAGIC {
+        return false
+    }
+    if wire.get_u16_le(raw, 4u64) != wire.MXR1_PROTO_VER {
+        return false
+    }
+    if raw[6u64] != wire.MXR1_MSG_SNAPSHOT || raw[7u64] != 0u8 {
+        return false
+    }
+    let server_tick: u64 = wire.get_u64_le(raw, 8u64)
+    let dim: i32 = wire.get_i32_le(raw, 16u64)
+    let pcnt: u64 = wire.get_u16_le(raw, 20u64).to_u64()
+    let ecnt: u64 = wire.get_u16_le(raw, 22u64).to_u64()
+    if pcnt > wire.MXR1_MAX_PORTS || ecnt > wire.MXR1_MAX_EDGES {
+        return false
+    }
+    let expected: u64 = wire.MXR1_SNAPSHOT_HEADER_BYTES
+        + pcnt * wire.MXR1_PORT_RECORD_BYTES
+        + ecnt * wire.MXR1_EDGE_RECORD_BYTES
+    if raw.len() != expected {
+        return false
+    }
+    // Pass 1: validate every record before touching `dst` or allocating.
+    let pos: u64 = wire.MXR1_SNAPSHOT_HEADER_BYTES
+    let pi: u64 = 0u64
+    while pi < pcnt {
+        let face: u8 = raw[pos + 12u64]
+        let dom: u8 = raw[pos + 13u64]
+        let st: u8 = raw[pos + 14u64]
+        let fl: u8 = raw[pos + 15u64]
+        let fill: u16 = wire.get_u16_le(raw, pos + 16u64)
+        if !xray_is_valid_face(face)
+            || !xray_is_valid_domain(dom)
+            || st > wire.MXR1_STATE_QUARANTINED
+            || (fl & (~MXR1_PORT_FLAGS_VALID_MASK)) != 0u8
+            || fill > wire.MXR1_FILL_PERMILLE_MAX
+        {
+            return false
+        }
+        pos += wire.MXR1_PORT_RECORD_BYTES
+        pi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < ecnt {
+        let sf: u8 = raw[pos + 24u64]
+        let df: u8 = raw[pos + 25u64]
+        let dom: u8 = raw[pos + 26u64]
+        let st: u8 = raw[pos + 27u64]
+        if !xray_is_valid_face(sf)
+            || !xray_is_valid_face(df)
+            || !xray_is_valid_domain(dom)
+            || st > wire.MXR1_STATE_QUARANTINED
+        {
+            return false
+        }
+        pos += wire.MXR1_EDGE_RECORD_BYTES
+        ei += 1u64
+    }
+    // Pass 2: populate `dst`.
+    dst.ports.clear()
+    dst.edges.clear()
+    pos = wire.MXR1_SNAPSHOT_HEADER_BYTES
+    pi = 0u64
+    while pi < pcnt {
+        let st: u8 = raw[pos + 14u64]
+        dst.ports.push(XrayPortSample {
+            dim,
+            x: wire.get_i32_le(raw, pos),
+            y: wire.get_i32_le(raw, pos + 4u64),
+            z: wire.get_i32_le(raw, pos + 8u64),
+            face: raw[pos + 12u64],
+            domain: raw[pos + 13u64],
+            state: st,
+            flags: raw[pos + 15u64],
+            fill_permille: wire.get_u16_le(raw, pos + 16u64),
+            owner_slot: wire.get_u16_le(raw, pos + 18u64),
+            in_rate_per_s: wire.get_u32_le(raw, pos + 20u64),
+            out_rate_per_s: wire.get_u32_le(raw, pos + 24u64),
+            res_hash_lo: wire.get_u32_le(raw, pos + 28u64),
+            pulsing: st == wire.MXR1_STATE_QUARANTINED,
+            amount: -1i64,
+            capacity: 0i64,
+            sync_rate_per_s: 0u32,
+        })
+        pos += wire.MXR1_PORT_RECORD_BYTES
+        pi += 1u64
+    }
+    ei = 0u64
+    while ei < ecnt {
+        dst.edges.push(XrayEdgeSample {
+            sx: wire.get_i32_le(raw, pos),
+            sy: wire.get_i32_le(raw, pos + 4u64),
+            sz: wire.get_i32_le(raw, pos + 8u64),
+            dx: wire.get_i32_le(raw, pos + 12u64),
+            dy: wire.get_i32_le(raw, pos + 16u64),
+            dz: wire.get_i32_le(raw, pos + 20u64),
+            sface: raw[pos + 24u64],
+            dface: raw[pos + 25u64],
+            domain: raw[pos + 26u64],
+            state: raw[pos + 27u64],
+            rate_per_s: wire.get_u32_le(raw, pos + 28u64),
+        })
+        pos += wire.MXR1_EDGE_RECORD_BYTES
+        ei += 1u64
+    }
+    dst.active = true
+    dst.server_tick = server_tick
+    dst.dim = dim
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Control keys, public config keys, and marrow_query opcodes 25, 26, 31
+// ---------------------------------------------------------------------------
+
+/// Handles `marrow.ctl.xray.snap_build` (24 B LE request, or empty to clear and release server telemetry).
+priv fn rt_xray_ctl_snap_build(core: RuntimeCore, payload: [u8]) -> i32 needs { RtC } {
+    if payload.len() == 0u64 {
+        let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+        if h != 0u64 {
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            p_sl[0u64].snap_buf.clear()
+            p_sl[0u64].server_sub_active = false
+            rt_box_put<PortTelemBox>(h, move p_bx)
+            rt_pt_sync_bridge_flag(core.xray_enabled)
+        }
+        return 0i32
+    }
+    if payload.len() != XRAY_SNAP_BUILD_REQ_BYTES {
+        return CTL_ERR_INVALID
+    }
+    let dim: i32 = wire.get_i32_le(payload, 0u64)
+    let cx: i32 = wire.get_i32_le(payload, 4u64)
+    let cy: i32 = wire.get_i32_le(payload, 8u64)
+    let cz: i32 = wire.get_i32_le(payload, 12u64)
+    let raw_r: u32 = wire.get_u32_le(payload, 16u64)
+    let raw_mask: u32 = wire.get_u32_le(payload, 20u64)
+    if (raw_mask & (~0x0Fu32)) != 0u32 {
+        return CTL_ERR_INVALID
+    }
+    let min_r: u32 = wire.MXR1_MIN_RADIUS.to_u32()
+    let max_r: u32 = wire.MXR1_MAX_SERVER_RADIUS.to_u32()
+    let radius: u32 = if raw_r < min_r { min_r } else if raw_r > max_r { max_r } else { raw_r }
+    let domain_mask: u16 = if raw_mask == 0u32 { XRAY_DOMAIN_MASK_ALL } else { raw_mask.to_u16() }
+
+    let ph: u64 = rt_pt_ensure_box()
+    {
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        p_sl[0u64].server_sub_active = true
+        PortTelemetry.ensure_allocated(mut p_sl[0u64].telem)
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+    }
+    let bh: u64 = bridge_handle()
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let now_tick: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_SERVER_TICK)
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].port_telem_enabled = true
+        b_sl[0u64].port_telem_handle = ph
+        now_tick = rt_pt_effective_tick(core, b_sl[0u64])
+        let use_bridge_wm: bool = (core.world_borrowed_to_bridge && b_sl[0u64].world_borrowed)
+            || (world_mirror.port_count(core.world_mirror.ports) == 0u64 && world_mirror.port_count(b_sl[0u64].world_mirror.ports) > 0u64)
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        if use_bridge_wm {
+            rt_pt_collect_local_ports(core, b_sl[0u64].port_bus, b_sl[0u64].world_mirror.ports, p_sl[0u64].telem, now_tick, dim, cx, cy, cz, radius, domain_mask, wire.MXR1_MAX_PORTS, mut ports)
+        } else {
+            rt_pt_collect_local_ports(core, b_sl[0u64].port_bus, core.world_mirror.ports, p_sl[0u64].telem, now_tick, dim, cx, cy, cz, radius, domain_mask, wire.MXR1_MAX_PORTS, mut ports)
+        }
+        rt_pt_collect_local_edges(p_sl[0u64].telem, now_tick, dim, cx, cy, cz, radius, domain_mask, wire.MXR1_MAX_EDGES, mut edges)
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let p_bx2: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+    let p_sl2: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx2)
+    let ok: bool = mxr1_encode_snapshot(now_tick, dim, ports.view_of(), edges.view_of(), mut p_sl2[0u64].snap_buf)
+    let out_len: u64 = p_sl2[0u64].snap_buf.len()
+    rt_box_put<PortTelemBox>(ph, move p_bx2)
+    if !ok {
+        return CTL_ERR_INVALID
+    }
+    out_len.to_i32()
+}
+
+/// Handles `marrow.ctl.xray.remote_apply` (raw `MXR1` `SNAPSHOT`, or empty to clear `XrayRemoteView`).
+priv fn rt_xray_ctl_remote_apply(payload: [u8]) -> i32 needs { RtC } {
+    if payload.len() == 0u64 {
+        let h: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+        if h != 0u64 {
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(h)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            p_sl[0u64].remote.active = false
+            p_sl[0u64].remote.server_tick = 0u64
+            p_sl[0u64].remote.dim = 0i32
+            p_sl[0u64].remote.ports.clear()
+            p_sl[0u64].remote.edges.clear()
+            rt_box_put<PortTelemBox>(h, move p_bx)
+        }
+        return CTL_OK
+    }
+    if payload.len() < wire.MXR1_SNAPSHOT_HEADER_BYTES || payload.len() > wire.MXR1_MAX_SNAPSHOT_BYTES {
+        return CTL_ERR_INVALID
+    }
+    // Validate header before lazily allocating SLOT_PORT_TELEM on malformed input.
+    let tmp: XrayRemoteView = XrayRemoteView.new()
+    if !mxr1_decode_snapshot(payload, mut tmp) {
+        return CTL_ERR_INVALID
+    }
+    let ph: u64 = rt_pt_ensure_box()
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    p_sl[0u64].remote = move tmp
+    rt_box_put<PortTelemBox>(ph, move p_bx)
+    CTL_OK
+}
+
+/// Cycles the X-Ray domain mask: `All -> Item -> Fluid -> Energy -> Chemical -> All`.
+@budget(max_heap_allocs: 0)
+pub fn xray_next_domain_mask(cur: u16) -> u16 {
+    if cur == XRAY_DOMAIN_MASK_ALL {
+        1u16
+    } else if cur == 1u16 {
+        2u16
+    } else if cur == 2u16 {
+        4u16
+    } else if cur == 4u16 {
+        8u16
+    } else {
+        XRAY_DOMAIN_MASK_ALL
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_parse_domain_mask(v: str, cur: u16) -> Option<u16> {
+    if v == "all" { return .Some(XRAY_DOMAIN_MASK_ALL) }
+    if v == "item" { return .Some(1u16) }
+    if v == "fluid" { return .Some(2u16) }
+    if v == "energy" { return .Some(4u16) }
+    if v == "chemical" { return .Some(8u16) }
+    if v == "cycle" { return .Some(xray_next_domain_mask(cur)) }
+    if v.len() == 3u64 && v.byte(0u64) == '0' && (v.byte(1u64) == 'x' || v.byte(1u64) == 'X') {
+        let c: u8 = v.byte(2u64)
+        let nib: u16 = if c >= '1' && c <= '9' {
+            (c - '0').to_u16()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u16()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u16()
+        } else {
+            return .None
+        }
+        return .Some(nib)
+    }
+    if parse_u32_strict(v) is .Some(n) {
+        if n >= 1u32 && n <= 15u32 {
+            return .Some(n.to_u16())
+        }
+    }
+    .None
+}
+
+/// Applies public `marrow.xray*` configuration keys from `rt_apply_feature_cfg`.
+priv fn rt_xray_apply_cfg(mut core: RuntimeCore, key: str, raw_val: str) -> i32 needs { sys.SysC, RtC } {
+    let val: str = raw_val.trim()
+    if key == "marrow.xray" {
+        let next_en: bool = core.xray_enabled
+        let set_mask: Option<u16> = .None
+        let do_cycle: bool = false
+        if val == "0" || val == "off" || val == "false" {
+            next_en = false
+        } else if val == "1" || val == "on" || val == "true" {
+            next_en = true
+        } else if val == "toggle" {
+            next_en = !core.xray_enabled
+        } else if val == "cycle" {
+            do_cycle = true
+        } else if val == "all" {
+            next_en = true
+            set_mask = .Some(XRAY_DOMAIN_MASK_ALL)
+        } else if val == "item" {
+            next_en = true
+            set_mask = .Some(1u16)
+        } else if val == "fluid" {
+            next_en = true
+            set_mask = .Some(2u16)
+        } else if val == "energy" {
+            next_en = true
+            set_mask = .Some(4u16)
+        } else if val == "chemical" {
+            next_en = true
+            set_mask = .Some(8u16)
+        } else {
+            return CTL_ERR_INVALID
+        }
+        if do_cycle || set_mask.is_some() || next_en {
+            let ph: u64 = rt_pt_ensure_box()
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            if do_cycle {
+                p_sl[0u64].cfg.domain_mask = xray_next_domain_mask(p_sl[0u64].cfg.domain_mask)
+            } else if set_mask is .Some(m) {
+                p_sl[0u64].cfg.domain_mask = m
+            }
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+        let changed: bool = core.xray_enabled != next_en
+        core.xray_enabled = next_en
+        rt_pt_sync_bridge_flag(next_en)
+        if changed && core.initialized {
+            rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+        }
+        return CTL_OK
+    }
+    if key == "marrow.xray.domain" {
+        let cur_mask: u16 = {
+            let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+            if ph == 0u64 {
+                XRAY_DOMAIN_MASK_ALL
+            } else {
+                let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+                let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+                let m: u16 = p_sl[0u64].cfg.domain_mask
+                rt_box_put<PortTelemBox>(ph, move p_bx)
+                m
+            }
+        }
+        let .Some(mask) = pt_parse_domain_mask(val, cur_mask) else {
+            return CTL_ERR_INVALID
+        }
+        let ph: u64 = rt_pt_ensure_box()
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        p_sl[0u64].cfg.domain_mask = mask
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        return CTL_OK
+    }
+    if key == "marrow.xray.radius" {
+        let .Some(r) = parse_u32_strict(val) else {
+            return CTL_ERR_INVALID
+        }
+        if r < XRAY_MIN_RADIUS || r > XRAY_MAX_RADIUS {
+            return CTL_ERR_INVALID
+        }
+        let ph: u64 = rt_pt_ensure_box()
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        p_sl[0u64].cfg.radius = r
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        return CTL_OK
+    }
+    if key == "marrow.xray.key" {
+        let .Some(k) = parse_u32_strict(val) else {
+            return CTL_ERR_INVALID
+        }
+        if k < XRAY_MIN_KEY || k > XRAY_MAX_KEY {
+            return CTL_ERR_INVALID
+        }
+        let ph: u64 = rt_pt_ensure_box()
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        p_sl[0u64].cfg.key_code = k
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        return CTL_OK
+    }
+    if key == "marrow.xray.allow_all" {
+        let allow: bool = if val == "1" || val == "true" || val == "on" {
+            true
+        } else if val == "0" || val == "false" || val == "off" {
+            false
+        } else {
+            return CTL_ERR_INVALID
+        }
+        if !allow && RtC.mrt_slot_get(SLOT_PORT_TELEM) == 0u64 {
+            return CTL_OK
+        }
+        let ph: u64 = rt_pt_ensure_box()
+        let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+        let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+        p_sl[0u64].cfg.allow_all = allow
+        rt_box_put<PortTelemBox>(ph, move p_bx)
+        return CTL_OK
+    }
+    CTL_ERR_UNSUPPORTED
+}
+
+priv fn pt_push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let shift: i32 = 60i32
+    while shift >= 0i32 {
+        let nib: u8 = ((v >> shift.to_u64()) & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        out.push_byte(ch)
+        shift -= 4i32
+    }
+}
+
+priv fn pt_push_f64_1dec(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        out.push_str("0.0")
+        return
+    }
+    let tenths: u64 = if v >= 1_000_000_000.0f64 {
+        10_000_000_000u64
+    } else {
+        (v * 10.0f64 + 0.5f64).to_u64()
+    }
+    out.push_u64(tenths / 10u64)
+    out.push_byte('.')
+    out.push_u64(tenths % 10u64)
+}
+
+/// Builds the UTF-8 JSON response for `QUERY_XRAY_JSON` (`25`).
+priv fn rt_xray_build_json(core: RuntimeCore) -> Vec<u8> needs { RtC } {
+    let bh: u64 = bridge_handle()
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let cfg: XrayConfig = XrayConfig.default()
+    let is_remote: bool = false
+    let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+    let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+    let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+    let cam_yaw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)
+    let cam_pitch: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH)
+    let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if !std.f64.is_finite(cam_x) || (cam_x == 0.0f64 && cam_y == 0.0f64 && cam_z == 0.0f64 && (b_sl[0u64].cam_x != 0.0f64 || b_sl[0u64].cam_y != 0.0f64 || b_sl[0u64].cam_z != 0.0f64)) {
+            cam_x = b_sl[0u64].cam_x
+            cam_y = b_sl[0u64].cam_y
+            cam_z = b_sl[0u64].cam_z
+            cam_yaw = b_sl[0u64].cam_yaw
+            cam_pitch = b_sl[0u64].cam_pitch
+            dim = b_sl[0u64].dim
+        }
+        let cx: i32 = rt_pt_floor_i32(cam_x)
+        let cy: i32 = rt_pt_floor_i32(cam_y)
+        let cz: i32 = rt_pt_floor_i32(cam_z)
+        let info: (XrayConfig, bool, u64) = rt_pt_collect_view(
+            core, b_sl[0u64], dim, cx, cy, cz, PORT_TELEM_CAP, PORT_TELEM_CAP, mut ports, mut edges,
+        )
+        cfg = info.0
+        is_remote = info.1
+        let sum: XraySummary = xray_summarize(ports.view_of(), edges.view_of())
+        let target: XrayTargetHit = xray_pick_target(ports.view_of(), cam_x, cam_y, cam_z, cam_yaw, cam_pitch, cfg.radius.to_f64())
+        pt_write_xray_json_body(mut out, core, b_sl[0u64], cfg, is_remote, sum, target, ports.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx)
+    } else {
+        let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+        if ph != 0u64 {
+            let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+            let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+            cfg = p_sl[0u64].cfg
+            is_remote = p_sl[0u64].remote.active
+            rt_box_put<PortTelemBox>(ph, move p_bx)
+        }
+        let sum: XraySummary = XraySummary.empty()
+        pt_write_xray_json_head(mut out, core.xray_enabled, cfg, is_remote, sum)
+        out.push_str(",\"target\":null,\"mods\":[]}")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pt_write_xray_json_head(
+    mut out: std.bytes.Bytes,
+    enabled: bool,
+    cfg: XrayConfig,
+    is_remote: bool,
+    sum: XraySummary,
+) {
+    out.push_str("{\"enabled\":")
+    out.push_str(if enabled { "true" } else { "false" })
+    out.push_str(",\"domain_mask\":")
+    out.push_u64(cfg.domain_mask.to_u64())
+    out.push_str(",\"radius\":")
+    out.push_u64(cfg.radius.to_u64())
+    out.push_str(",\"key\":")
+    out.push_u64(cfg.key_code.to_u64())
+    out.push_str(",\"allow_all\":")
+    out.push_str(if cfg.allow_all { "true" } else { "false" })
+    out.push_str(",\"remote_view\":")
+    out.push_str(if is_remote { "true" } else { "false" })
+    out.push_str(",\"port_count\":")
+    out.push_u64(sum.port_count)
+    out.push_str(",\"vanilla_port_count\":")
+    out.push_u64(sum.vanilla_port_count)
+    out.push_str(",\"edge_count\":")
+    out.push_u64(sum.edge_count)
+    out.push_str(",\"flowing\":")
+    out.push_u64(sum.flowing)
+    out.push_str(",\"starved\":")
+    out.push_u64(sum.starved)
+    out.push_str(",\"backstuffed\":")
+    out.push_u64(sum.backstuffed)
+    out.push_str(",\"idle\":")
+    out.push_u64(sum.idle)
+    out.push_str(",\"totals\":{\"items_per_s\":")
+    out.push_u64(sum.rate_per_s[0u64])
+    out.push_str(",\"fluid_mb_per_t\":")
+    out.push_u64(sum.rate_per_s[1u64] / PORT_TELEM_BUCKET_TICKS)
+    out.push_str(",\"energy_fe_per_t\":")
+    out.push_u64(sum.rate_per_s[2u64] / PORT_TELEM_BUCKET_TICKS)
+    out.push_str(",\"chem_mb_per_t\":")
+    out.push_u64(sum.rate_per_s[3u64] / PORT_TELEM_BUCKET_TICKS)
+    out.push_byte('}')
+}
+
+priv fn pt_write_xray_json_body(
+    mut out: std.bytes.Bytes,
+    core: RuntimeCore,
+    b: HostBridge,
+    cfg: XrayConfig,
+    is_remote: bool,
+    sum: XraySummary,
+    target: XrayTargetHit,
+    ports: [XrayPortSample],
+) {
+    pt_write_xray_json_head(mut out, core.xray_enabled, cfg, is_remote, sum)
+    out.push_str(",\"target\":")
+    if !target.hit {
+        out.push_str("null")
+    } else {
+        out.push_str("{\"dim\":")
+        out.push_i64(target.dim.to_i64())
+        out.push_str(",\"x\":")
+        out.push_i64(target.x.to_i64())
+        out.push_str(",\"y\":")
+        out.push_i64(target.y.to_i64())
+        out.push_str(",\"z\":")
+        out.push_i64(target.z.to_i64())
+        out.push_str(",\"dist_m\":")
+        pt_push_f64_1dec(mut out, target.dist)
+        out.push_str(",\"ports\":[")
+        let first_p: bool = true
+        let pi: u64 = 0u64
+        while pi < ports.len() {
+            let p: XrayPortSample = ports[pi]
+            if p.x == target.x && p.y == target.y && p.z == target.z && p.dim == target.dim {
+                if !first_p { out.push_byte(',') }
+                first_p = false
+                let is_van: bool = (p.flags & wire.MXR1_PORT_FLAG_VANILLA) != 0u8
+                let acc: u8 = (p.flags & wire.MXR1_PORT_FLAG_ACCESS_MASK) >> wire.MXR1_PORT_FLAG_ACCESS_SHIFT
+                out.push_str("{\"face\":")
+                out.push_u64(p.face.to_u64())
+                out.push_str(",\"domain\":")
+                out.push_u64(p.domain.to_u64())
+                out.push_str(",\"state\":")
+                out.push_u64(p.state.to_u64())
+                out.push_str(",\"is_vanilla\":")
+                out.push_str(if is_van { "true" } else { "false" })
+                out.push_str(",\"access\":")
+                out.push_u64(acc.to_u64())
+                out.push_str(",\"fill_permille\":")
+                out.push_u64(p.fill_permille.to_u64())
+                out.push_str(",\"owner_slot\":")
+                out.push_u64(p.owner_slot.to_u64())
+                out.push_str(",\"in_rate_per_s\":")
+                out.push_u64(p.in_rate_per_s.to_u64())
+                out.push_str(",\"out_rate_per_s\":")
+                out.push_u64(p.out_rate_per_s.to_u64())
+                out.push_str(",\"res_hash_lo\":")
+                out.push_u64(p.res_hash_lo.to_u64())
+                out.push_byte('}')
+            }
+            pi += 1u64
+        }
+        out.push_str("]}")
+    }
+    out.push_str(",\"mods\":[")
+    let first_m: bool = true
+    let mi: u64 = 0u64
+    while mi < b.mods.len() {
+        let slot_u: u32 = b.mods[mi].slot
+        if slot_u < MAX_MOD_SLOTS {
+            if !first_m { out.push_byte(',') }
+            first_m = false
+            let s: u64 = slot_u.to_u64()
+            let l_active: bool = s < core.loader.slots.len() && core.loader.slots[s].active
+            let l_quar: bool = s < core.loader.slots.len() && core.loader.slots[s].quarantined
+            let l_en: bool = if l_active { core.loader.slots[s].enabled } else { true }
+            let l_traps: u32 = if s < core.loader.slots.len() { core.loader.slots[s].trap_count } else { 0u32 }
+            let a_traps: u32 = core.agent.traps.counts[s]
+            let traps: u32 = if l_traps > a_traps { l_traps } else { a_traps }
+            let quar: bool = l_quar || core.agent.traps.quarantined[s]
+            let en: bool = core.agent.mod_enabled[s] && l_en
+            out.push_str("{\"id\":")
+            json_push_str(mut out, b.mods[mi].id)
+            out.push_str(",\"slot\":")
+            out.push_u64(s)
+            out.push_str(",\"last_tick_us\":")
+            out.push_u64(core.agent.profiler.slot_last_us[s].to_u64())
+            out.push_str(",\"ewma_tick_us\":")
+            out.push_u64(core.agent.profiler.slot_ewma_us[s].to_u64())
+            out.push_str(",\"max_tick_us\":")
+            out.push_u64(core.agent.profiler.slot_max_us[s].to_u64())
+            out.push_str(",\"traps\":")
+            out.push_u64(traps.to_u64())
+            out.push_str(",\"quarantined\":")
+            out.push_str(if quar { "true" } else { "false" })
+            out.push_str(",\"enabled\":")
+            out.push_str(if en { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        mi += 1u64
+    }
+    out.push_str("]}")
+}
+
+/// Answers `QUERY_XRAY_JSON` (`25`).
+priv fn rt_query_xray_json(core: RuntimeCore, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
+    let bytes: Vec<u8> = rt_xray_build_json(core)
+    write_query_bytes(bytes.view_of(), out_ptr, out_len)
+}
+
+/// Answers `QUERY_XRAY_SNAP` (`26`) without mutating or popping the cached snapshot.
+priv fn rt_query_xray_snap(out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
+    let ph: u64 = RtC.mrt_slot_get(SLOT_PORT_TELEM)
+    if ph == 0u64 {
+        return 0i64
+    }
+    let p_bx: std.Box<PortTelemBox> = rt_box_take<PortTelemBox>(ph)
+    let p_sl: [PortTelemBox] = std.Box.view_of_mut<PortTelemBox>(mut p_bx)
+    let rc: i64 = write_query_bytes(p_sl[0u64].snap_buf.view_of(), out_ptr, out_len)
+    rt_box_put<PortTelemBox>(ph, move p_bx)
+    rc
+}
+
+/// Answers `QUERY_PORT_BUS_JSON` (`31`) with a UTF-8 JSON array of all live `b.port_bus` endpoints.
+priv fn rt_query_port_bus_json(out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte('[')
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let n: u64 = world_mirror.PortBus.len(b_sl[0u64].port_bus)
+        let first: bool = true
+        let i: u64 = 0u64
+        while i < n {
+            if world_mirror.PortBus.get_at(b_sl[0u64].port_bus, i) is .Some(v) {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"dim\":")
+                out.push_i64(v.key.dim.to_i64())
+                out.push_str(",\"x\":")
+                out.push_i64(v.key.x.to_i64())
+                out.push_str(",\"y\":")
+                out.push_i64(v.key.y.to_i64())
+                out.push_str(",\"z\":")
+                out.push_i64(v.key.z.to_i64())
+                out.push_str(",\"face\":")
+                out.push_u64(v.key.face.to_u64())
+                out.push_str(",\"domain\":")
+                out.push_u64(world_mirror.PortDomain.to_u64(v.key.domain))
+                out.push_str(",\"owner_slot\":")
+                out.push_u64(v.owner_mod_slot.to_u64())
+                out.push_str(",\"access\":")
+                out.push_u64(world_mirror.PortAccess.to_u8(v.access).to_u64())
+                out.push_str(",\"resource_hash_hex\":\"")
+                pt_push_hex_u64(mut out, v.resource_hash)
+                out.push_str("\",\"meta_id\":")
+                out.push_u64(v.meta_id.to_u64())
+                out.push_str(",\"amount\":")
+                out.push_i64(v.amount)
+                out.push_str(",\"capacity\":")
+                out.push_i64(v.capacity)
+                out.push_str(",\"gen\":")
+                out.push_u64(v.generation)
+                out.push_byte('}')
+            }
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    out.push_byte(']')
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    write_query_bytes(bytes.view_of(), out_ptr, out_len)
+}

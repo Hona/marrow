@@ -1,0 +1,1525 @@
+namespace runtime
+
+// Live 3D through-wall `MRHI` Factory X-Ray overlay and native 0px Jade/F3-style
+// HUD inspect plate for `PortBus` and mirrored vanilla containers.
+//
+// Two-pass depth cue (24 B `RibbonVertex`, camera-relative `f64` subtraction):
+//   Pass 1: `MRHI_HANDLE_PIPE_VFX_XRAY` (0x4000_000B, ALWAYS_PASS) at 0.38 alpha.
+//   Pass 2: `MRHI_HANDLE_PIPE_VFX_ALPHA` (6, GREATER_THAN_OR_EQUAL) at 0.95 alpha.
+// Hard cap: 4,096 total emitted quads/frame (2,048 logical quads per pass =
+// 384 KiB VBO + 96 KiB IBO, keeping > 50% of the 1 MiB `DYN_VBO` for mod VFX).
+
+/// Hard cap on total emitted X-Ray quads across both depth-cue passes per frame.
+pub const XRAY_MAX_TOTAL_QUADS: u64 = 4096u64
+
+/// Hard cap on logical quads per pass (`XRAY_MAX_TOTAL_QUADS / 2`).
+pub const XRAY_MAX_PASS_QUADS: u64 = 2048u64
+
+/// Pass 1 (through-wall `PIPE_VFX_XRAY`) base alpha multiplier.
+pub const XRAY_ALPHA_OCCLUDED: f32 = 0.38f32
+
+/// Pass 2 (unoccluded `PIPE_VFX_ALPHA`) base alpha multiplier.
+pub const XRAY_ALPHA_VISIBLE: f32 = 0.95f32
+
+/// Canonical `0xRRGGBBAA` domain accent for items (`#D8A25E`).
+pub const XRAY_COL_DOMAIN_ITEM: u32 = 0xD8A25EFFu32
+
+/// Canonical `0xRRGGBBAA` domain accent for fluids (`#5BA4E5`).
+pub const XRAY_COL_DOMAIN_FLUID: u32 = 0x5BA4E5FFu32
+
+/// Canonical `0xRRGGBBAA` domain accent for energy (`#E54B4B`).
+pub const XRAY_COL_DOMAIN_ENERGY: u32 = 0xE54B4BFFu32
+
+/// Canonical `0xRRGGBBAA` domain accent for chemicals (`#C77DFF`).
+pub const XRAY_COL_DOMAIN_CHEMICAL: u32 = 0xC77DFFFFu32
+
+/// Canonical `0xRRGGBBAA` corner pip accent for mirrored vanilla containers (`#F2F2EF`).
+pub const XRAY_COL_VANILLA_PIP: u32 = 0xF2F2EFFFu32
+
+/// Maximum 3D-to-2D projected floating rate labels drawn per HUD frame.
+pub const XRAY_MAX_PROJECTED_LABELS: u64 = 6u64
+
+/// Maximum port rows shown inside the `xray.target` HUD plate.
+priv const XRAY_HUD_MAX_TARGET_ROWS: u64 = 8u64
+
+/// Maximum mod rows shown inside the `xray.mods` HUD plate.
+priv const XRAY_HUD_MAX_MOD_ROWS: u64 = 8u64
+
+/// One hour in nanoseconds used to wrap `HF_WALL_TIME_NS` before converting to `f64`.
+priv const XRAY_TIME_WRAP_NS: u64 = 3_600_000_000_000u64
+
+/// Degrees-to-radians constant.
+priv const XRAY_DEG_TO_RAD: f64 = 0.017453292519943295f64
+
+/// Two-pass 24-byte `RibbonVertex` quad batcher for the 3D X-Ray overlay.
+pub struct XrayBatch {
+    /// Pass 1 (`PIPE_VFX_XRAY`, `0.38` alpha) packed 24-byte `RibbonVertex` stream.
+    pub xray_verts: Vec<u8>
+    /// Pass 2 (`PIPE_VFX_ALPHA`, `0.95` alpha) packed 24-byte `RibbonVertex` stream.
+    pub alpha_verts: Vec<u8>
+    /// Shared triangle index list (`6 * quads` `u32` entries).
+    pub indices: Vec<u32>
+    /// Number of logical quads currently queued (total emitted = `2 * quads`).
+    pub quads: u64
+    /// Maximum logical quads accepted by this batch (`<= XRAY_MAX_PASS_QUADS`).
+    pub max_pass_quads: u64
+}
+
+/// Aggregated per-block X-Ray metadata so multi-face machines emit one wireframe box.
+@derive(Copy, Eq)
+priv struct XrayBlockGroup {
+    priv x: i32
+    priv y: i32
+    priv z: i32
+    priv state: u8
+    priv domain_mask: u8
+    priv primary_domain: u8
+    priv has_mod_port: bool
+    priv has_vanilla_port: bool
+    priv pulsing: bool
+    priv is_target: bool
+    priv fill_permille: u16
+    priv has_fill: bool
+    priv peak_rate_per_s: u32
+    priv dist_sq: f64
+}
+
+/// Per-mod tick timing row collected for the `xray.mods` HUD plate.
+priv struct XrayModRow {
+    priv id: str
+    priv ewma_us: u32
+    priv last_us: u32
+    priv traps: u32
+    priv quarantined: bool
+    priv enabled: bool
+}
+
+/// Creates an empty `XrayBatch` clamped to `XRAY_MAX_PASS_QUADS` logical quads.
+pub fn XrayBatch.new(max_pass_quads: u64) -> XrayBatch {
+    let cap: u64 = if max_pass_quads > XRAY_MAX_PASS_QUADS { XRAY_MAX_PASS_QUADS } else { max_pass_quads }
+    let reserve: u64 = if cap > 256u64 { 256u64 } else { cap }
+    XrayBatch {
+        xray_verts: Vec.with_capacity<u8>(reserve * 96u64),
+        alpha_verts: Vec.with_capacity<u8>(reserve * 96u64),
+        indices: Vec.with_capacity<u32>(reserve * 6u64),
+        quads: 0u64,
+        max_pass_quads: cap,
+    }
+}
+
+/// Returns total emitted quads across both depth-cue passes (`2 * quads`, always `<= 4096`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn XrayBatch.total_quads(b: XrayBatch) -> u64 {
+    b.quads * 2u64
+}
+
+/// Returns the canonical `0xRRGGBBAA` color for a `wire.MXR1_STATE_*` value.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn xray_state_color(state: u8) -> u32 {
+    if state == wire.MXR1_STATE_FLOWING {
+        BUILTIN_COL_STATUS_OK
+    } else if state == wire.MXR1_STATE_STARVED {
+        BUILTIN_COL_STATUS_WARN
+    } else if state == wire.MXR1_STATE_BACKSTUFFED {
+        BUILTIN_COL_STATUS_ERR
+    } else if state == wire.MXR1_STATE_QUARANTINED {
+        BUILTIN_COL_STATUS_QUARANTINED
+    } else {
+        BUILTIN_COL_STATUS_IDLE
+    }
+}
+
+/// Returns the canonical `0xRRGGBBAA` accent color for a standard domain (`0..=3`).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn xray_domain_color(domain: u8) -> u32 {
+    if domain == XRAY_DOMAIN_FLUID {
+        XRAY_COL_DOMAIN_FLUID
+    } else if domain == XRAY_DOMAIN_ENERGY {
+        XRAY_COL_DOMAIN_ENERGY
+    } else if domain == XRAY_DOMAIN_CHEMICAL {
+        XRAY_COL_DOMAIN_CHEMICAL
+    } else {
+        XRAY_COL_DOMAIN_ITEM
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_pack_color_alpha(rgba: u32, alpha: f32) -> u32 {
+    let a: u32 = mrhi_clamp_u8(alpha)
+    let c: u32 = (rgba & 0xFFFF_FF00u32) | (a & 0xFFu32)
+    marrow.pack_rgba_le(c)
+}
+
+/// Appends one quad to both the through-wall (`0.38`) and unoccluded (`0.95`) streams.
+/// Returns `false` once `max_pass_quads` is reached.
+pub fn XrayBatch.push_quad(
+    mut b: XrayBatch,
+    p0: math.V3,
+    p1: math.V3,
+    p2: math.V3,
+    p3: math.V3,
+    rgba: u32,
+    alpha_mul: f32,
+) -> bool {
+    if b.quads >= b.max_pass_quads
+        || !xr_v3_finite(p0)
+        || !xr_v3_finite(p1)
+        || !xr_v3_finite(p2)
+        || !xr_v3_finite(p3)
+    {
+        return false
+    }
+    let am: f32 = if !std.f32.is_finite(alpha_mul) || alpha_mul <= 0.0f32 {
+        0.0f32
+    } else if alpha_mul > 1.0f32 {
+        1.0f32
+    } else {
+        alpha_mul
+    }
+    let cx: u32 = xr_pack_color_alpha(rgba, XRAY_ALPHA_OCCLUDED * am)
+    let ca: u32 = xr_pack_color_alpha(rgba, XRAY_ALPHA_VISIBLE * am)
+    let bv: u32 = (b.quads * 4u64).to_u32()
+    mrhi_put_vfx_vert(mut b.xray_verts, p0.x, p0.y, p0.z, 0.0f32, 0.0f32, cx)
+    mrhi_put_vfx_vert(mut b.xray_verts, p1.x, p1.y, p1.z, 0.0f32, 1.0f32, cx)
+    mrhi_put_vfx_vert(mut b.xray_verts, p2.x, p2.y, p2.z, 1.0f32, 1.0f32, cx)
+    mrhi_put_vfx_vert(mut b.xray_verts, p3.x, p3.y, p3.z, 1.0f32, 0.0f32, cx)
+    mrhi_put_vfx_vert(mut b.alpha_verts, p0.x, p0.y, p0.z, 0.0f32, 0.0f32, ca)
+    mrhi_put_vfx_vert(mut b.alpha_verts, p1.x, p1.y, p1.z, 0.0f32, 1.0f32, ca)
+    mrhi_put_vfx_vert(mut b.alpha_verts, p2.x, p2.y, p2.z, 1.0f32, 1.0f32, ca)
+    mrhi_put_vfx_vert(mut b.alpha_verts, p3.x, p3.y, p3.z, 1.0f32, 0.0f32, ca)
+    b.indices.push(bv)
+    b.indices.push(bv + 1u32)
+    b.indices.push(bv + 2u32)
+    b.indices.push(bv)
+    b.indices.push(bv + 2u32)
+    b.indices.push(bv + 3u32)
+    b.quads += 1u64
+    true
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_v3_finite(v: math.V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_v3_safe_norm(v: math.V3) -> Option<math.V3> {
+    if !xr_v3_finite(v) {
+        return .None
+    }
+    // Scale by max-abs component before squaring so extreme coordinates never overflow f32.
+    let ax: f32 = std.f32.abs(v.x)
+    let ay: f32 = std.f32.abs(v.y)
+    let az: f32 = std.f32.abs(v.z)
+    let m: f32 = if ax >= ay && ax >= az { ax } else if ay >= az { ay } else { az }
+    if !(m > 1.0e-12f32) || !std.f32.is_finite(m) {
+        return .None
+    }
+    let s: math.V3 = math.v3(v.x / m, v.y / m, v.z / m)
+    let l: f32 = math.v3_len(s)
+    if !(l > 1.0e-6f32) || !std.f32.is_finite(l) {
+        return .None
+    }
+    let out: math.V3 = math.v3(s.x / l, s.y / l, s.z / l)
+    if xr_v3_finite(out) { .Some(out) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_ribbon_side(dir: math.V3, mid_to_cam: math.V3) -> math.V3 {
+    let .Some(nd) = xr_v3_safe_norm(dir) else {
+        return math.v3(0.0f32, 1.0f32, 0.0f32)
+    }
+    if xr_v3_safe_norm(mid_to_cam) is .Some(mc) {
+        let sr: math.V3 = math.v3_cross(nd, mc)
+        let sl: f32 = math.v3_len(sr)
+        if sl > 1.0e-5f32 && std.f32.is_finite(sl) {
+            if xr_v3_safe_norm(sr) is .Some(ns) {
+                return ns
+            }
+        }
+    }
+    let alt: math.V3 = if std.f32.abs(nd.y) < 0.9f32 {
+        math.v3(0.0f32, 1.0f32, 0.0f32)
+    } else {
+        math.v3(1.0f32, 0.0f32, 0.0f32)
+    }
+    let sr2: math.V3 = math.v3_cross(nd, alt)
+    let sl2: f32 = math.v3_len(sr2)
+    if sl2 > 1.0e-5f32 && std.f32.is_finite(sl2) {
+        xr_v3_safe_norm(sr2) ?? math.v3(0.0f32, 1.0f32, 0.0f32)
+    } else {
+        math.v3(0.0f32, 1.0f32, 0.0f32)
+    }
+}
+
+priv fn xr_push_line(mut b: XrayBatch, p0: math.V3, p1: math.V3, hw: f32, rgba: u32, alpha_mul: f32) -> bool {
+    if !xr_v3_finite(p0) || !xr_v3_finite(p1) || !std.f32.is_finite(hw) || !(hw > 0.0f32) {
+        return true
+    }
+    let dir: math.V3 = math.v3_sub(p1, p0)
+    let len: f32 = math.v3_len(dir)
+    if !(len > 1.0e-5f32) || !std.f32.is_finite(len) {
+        return true
+    }
+    let mid_to_cam: math.V3 = math.v3(
+        -0.5f32 * p0.x - 0.5f32 * p1.x,
+        -0.5f32 * p0.y - 0.5f32 * p1.y,
+        -0.5f32 * p0.z - 0.5f32 * p1.z,
+    )
+    let side: math.V3 = xr_ribbon_side(dir, mid_to_cam)
+    let off: math.V3 = math.v3_scale(side, hw)
+    XrayBatch.push_quad(
+        mut b,
+        math.v3_sub(p0, off),
+        math.v3_add(p0, off),
+        math.v3_add(p1, off),
+        math.v3_sub(p1, off),
+        rgba,
+        alpha_mul,
+    )
+}
+
+priv fn xr_push_wire_box(
+    mut b: XrayBatch,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    hw: f32,
+    rgba: u32,
+    alpha_mul: f32,
+) {
+    if b.quads + 12u64 > b.max_pass_quads {
+        return
+    }
+    let c000: math.V3 = math.v3(x0, y0, z0)
+    let c100: math.V3 = math.v3(x1, y0, z0)
+    let c101: math.V3 = math.v3(x1, y0, z1)
+    let c001: math.V3 = math.v3(x0, y0, z1)
+    let c010: math.V3 = math.v3(x0, y1, z0)
+    let c110: math.V3 = math.v3(x1, y1, z0)
+    let c111: math.V3 = math.v3(x1, y1, z1)
+    let c011: math.V3 = math.v3(x0, y1, z1)
+    // Bottom ring
+    let _ = xr_push_line(mut b, c000, c100, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c100, c101, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c101, c001, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c001, c000, hw, rgba, alpha_mul)
+    // Top ring
+    let _ = xr_push_line(mut b, c010, c110, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c110, c111, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c111, c011, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c011, c010, hw, rgba, alpha_mul)
+    // Vertical pillars
+    let _ = xr_push_line(mut b, c000, c010, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c100, c110, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c101, c111, hw, rgba, alpha_mul)
+    let _ = xr_push_line(mut b, c001, c011, hw, rgba, alpha_mul)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_face_basis(face: u8) -> (math.V3, math.V3, math.V3) {
+    if face == world_mirror.FACE_DOWN {
+        (math.v3(0.0f32, -1.0f32, 0.0f32), math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 1.0f32))
+    } else if face == world_mirror.FACE_UP {
+        (math.v3(0.0f32, 1.0f32, 0.0f32), math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 1.0f32))
+    } else if face == world_mirror.FACE_NORTH {
+        (math.v3(0.0f32, 0.0f32, -1.0f32), math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    } else if face == world_mirror.FACE_SOUTH {
+        (math.v3(0.0f32, 0.0f32, 1.0f32), math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    } else if face == world_mirror.FACE_WEST {
+        (math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 1.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    } else {
+        (math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 1.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    }
+}
+
+priv fn xr_push_face_quad(mut b: XrayBatch, center: math.V3, u: math.V3, v: math.V3, half: f32, rgba: u32, alpha_mul: f32) {
+    let du: math.V3 = math.v3_scale(u, half)
+    let dv: math.V3 = math.v3_scale(v, half)
+    let _ = XrayBatch.push_quad(
+        mut b,
+        math.v3_sub(math.v3_sub(center, du), dv),
+        math.v3_sub(math.v3_add(center, du), dv),
+        math.v3_add(math.v3_add(center, du), dv),
+        math.v3_add(math.v3_sub(center, du), dv),
+        rgba,
+        alpha_mul,
+    )
+}
+
+priv fn xr_push_face_badge(
+    mut b: XrayBatch,
+    rx: f32, ry: f32, rz: f32,
+    face: u8,
+    domain: u8,
+    access: u8,
+    multi_domain: bool,
+) {
+    if face >= world_mirror.FACE_COUNT || b.quads + 2u64 > b.max_pass_quads {
+        return
+    }
+    let (n, u, v): (math.V3, math.V3, math.V3) = xr_face_basis(face)
+    let base: math.V3 = math.v3_add(math.v3(rx + 0.5f32, ry + 0.5f32, rz + 0.5f32), math.v3_scale(n, 0.512f32))
+    let center: math.V3 = if multi_domain {
+        let ox: f32 = if (domain & 1u8) == 0u8 { -0.11f32 } else { 0.11f32 }
+        let oy: f32 = if (domain & 2u8) == 0u8 { 0.11f32 } else { -0.11f32 }
+        math.v3_add(math.v3_add(base, math.v3_scale(u, ox)), math.v3_scale(v, oy))
+    } else {
+        base
+    }
+    let half: f32 = if multi_domain { 0.075f32 } else { 0.10f32 }
+    xr_push_face_quad(mut b, center, u, v, half, xray_domain_color(domain), 0.92f32)
+    // Inner directional I/O pip: Insert = green, Extract = amber, Both = bone white, None = dark.
+    let pip_col: u32 = if access == 1u8 {
+        BUILTIN_COL_STATUS_OK
+    } else if access == 2u8 {
+        BUILTIN_COL_STATUS_WARN
+    } else if access == 3u8 {
+        BUILTIN_COL_INK_PRIMARY
+    } else {
+        BUILTIN_COL_INPUT_BG
+    }
+    let pip_c: math.V3 = math.v3_add(center, math.v3_scale(n, 0.004f32))
+    xr_push_face_quad(mut b, pip_c, u, v, half * 0.42f32, pip_col, 0.98f32)
+}
+
+priv fn xr_push_fill_bar(
+    mut b: XrayBatch,
+    rx: f32, ry: f32, rz: f32,
+    fill_permille: u16,
+    domain: u8,
+) {
+    if b.quads + 2u64 > b.max_pass_quads {
+        return
+    }
+    let cx: f32 = rx + 0.5f32
+    let cz: f32 = rz + 0.5f32
+    let to_cam_xz: math.V3 = math.v3(-cx, 0.0f32, -cz)
+    let len_xz: f32 = math.v3_len(to_cam_xz)
+    let fwd: math.V3 = if len_xz > 1.0e-4f32 && std.f32.is_finite(len_xz) {
+        math.v3_scale(to_cam_xz, 1.0f32 / len_xz)
+    } else {
+        math.v3(0.0f32, 0.0f32, 1.0f32)
+    }
+    let right: math.V3 = math.v3(fwd.z, 0.0f32, -fwd.x)
+    let anchor: math.V3 = math.v3_add(
+        math.v3_add(math.v3(cx, ry, cz), math.v3_scale(right, 0.58f32)),
+        math.v3_scale(fwd, 0.12f32),
+    )
+    let hw: math.V3 = math.v3_scale(right, 0.04f32)
+    let y0: f32 = 0.12f32
+    let y1: f32 = 0.88f32
+    let _ = XrayBatch.push_quad(
+        mut b,
+        math.v3(anchor.x - hw.x, anchor.y + y0, anchor.z - hw.z),
+        math.v3(anchor.x + hw.x, anchor.y + y0, anchor.z + hw.z),
+        math.v3(anchor.x + hw.x, anchor.y + y1, anchor.z + hw.z),
+        math.v3(anchor.x - hw.x, anchor.y + y1, anchor.z - hw.z),
+        BUILTIN_COL_INPUT_BG,
+        0.78f32,
+    )
+    if fill_permille > 0u16 {
+        let frac: f32 = (fill_permille.to_f32()) / 1000.0f32
+        let clamped: f32 = if frac < 0.04f32 { 0.04f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+        let yf: f32 = y0 + (y1 - y0) * clamped
+        let fa: math.V3 = math.v3_add(anchor, math.v3_scale(fwd, 0.004f32))
+        let fhw: math.V3 = math.v3_scale(right, 0.03f32)
+        let _ = XrayBatch.push_quad(
+            mut b,
+            math.v3(fa.x - fhw.x, fa.y + y0, fa.z - fhw.z),
+            math.v3(fa.x + fhw.x, fa.y + y0, fa.z + fhw.z),
+            math.v3(fa.x + fhw.x, fa.y + yf, fa.z + fhw.z),
+            math.v3(fa.x - fhw.x, fa.y + yf, fa.z - fhw.z),
+            xray_domain_color(domain),
+            0.96f32,
+        )
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_edge_anchor(x: i32, y: i32, z: i32, face: u8, cam_x: f64, cam_y: f64, cam_z: f64) -> math.V3 {
+    let cx: f32 = (x.to_f64() + 0.5f64 - cam_x).to_f32()
+    let cy: f32 = (y.to_f64() + 0.5f64 - cam_y).to_f32()
+    let cz: f32 = (z.to_f64() + 0.5f64 - cam_z).to_f32()
+    if face >= world_mirror.FACE_COUNT {
+        return math.v3(cx, cy, cz)
+    }
+    // Pull 0.20 inside the face so adjacent touching blocks keep a visible 0.40-block chevron span.
+    let (n, _u, _v): (math.V3, math.V3, math.V3) = xr_face_basis(face)
+    math.v3_add(math.v3(cx, cy, cz), math.v3_scale(n, 0.30f32))
+}
+
+priv fn xr_push_edge_with_chevrons(
+    mut b: XrayBatch,
+    e: XrayEdgeSample,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    time_s: f64,
+) {
+    let p0: math.V3 = xr_edge_anchor(e.sx, e.sy, e.sz, e.sface, cam_x, cam_y, cam_z)
+    let p1: math.V3 = xr_edge_anchor(e.dx, e.dy, e.dz, e.dface, cam_x, cam_y, cam_z)
+    if !xr_v3_finite(p0) || !xr_v3_finite(p1) {
+        return
+    }
+    let delta: math.V3 = math.v3_sub(p1, p0)
+    let len: f32 = math.v3_len(delta)
+    if !(len > 0.05f32) || !std.f32.is_finite(len) {
+        return
+    }
+    let .Some(dir) = xr_v3_safe_norm(delta) else {
+        return
+    }
+    let col: u32 = xray_state_color(e.state)
+    let _ = xr_push_line(mut b, p0, p1, 0.014f32, col, 0.85f32)
+    let count: u64 = if len < 1.2f32 {
+        1u64
+    } else if len < 4.0f32 {
+        2u64
+    } else if len < 10.0f32 {
+        3u64
+    } else {
+        4u64
+    }
+    let flowing: bool = e.state == wire.MXR1_STATE_FLOWING && e.rate_per_s > 0u32
+    let speed: f64 = if !flowing {
+        0.0f64
+    } else if e.rate_per_s >= 1000u32 {
+        2.6f64
+    } else if e.rate_per_s >= 100u32 {
+        1.8f64
+    } else if e.rate_per_s >= 20u32 {
+        1.2f64
+    } else {
+        0.8f64
+    }
+    let wing_len: f32 = if len < 0.6f32 { 0.085f32 } else { 0.12f32 }
+    let wing_w: f32 = wing_len * 0.72f32
+    let k: u64 = 0u64
+    while k < count {
+        if b.quads + 2u64 > b.max_pass_quads {
+            return
+        }
+        let base_t: f64 = (k.to_f64() + 0.5f64) / count.to_f64()
+        let raw_t: f64 = if flowing { base_t + time_s * speed } else { base_t }
+        let frac: f64 = raw_t - std.f64.floor(raw_t)
+        let t: f32 = (0.12f64 + frac * 0.76f64).to_f32()
+        let tip: math.V3 = math.v3_add(p0, math.v3_scale(delta, t))
+        let to_cam: math.V3 = math.v3_scale(tip, -1.0f32)
+        let side: math.V3 = xr_ribbon_side(dir, to_cam)
+        let back: math.V3 = math.v3_sub(tip, math.v3_scale(dir, wing_len))
+        let left: math.V3 = math.v3_sub(back, math.v3_scale(side, wing_w))
+        let right: math.V3 = math.v3_add(back, math.v3_scale(side, wing_w))
+        let _ = xr_push_line(mut b, left, tip, 0.014f32, col, 1.0f32)
+        let _ = xr_push_line(mut b, right, tip, 0.014f32, col, 1.0f32)
+        k += 1u64
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_state_rank(state: u8) -> u8 {
+    if state == wire.MXR1_STATE_QUARANTINED {
+        4u8
+    } else if state == wire.MXR1_STATE_BACKSTUFFED {
+        3u8
+    } else if state == wire.MXR1_STATE_STARVED {
+        2u8
+    } else if state == wire.MXR1_STATE_FLOWING {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_lowest_domain(mask: u8) -> u8 {
+    if (mask & 1u8) != 0u8 {
+        XRAY_DOMAIN_ITEM
+    } else if (mask & 2u8) != 0u8 {
+        XRAY_DOMAIN_FLUID
+    } else if (mask & 4u8) != 0u8 {
+        XRAY_DOMAIN_ENERGY
+    } else {
+        XRAY_DOMAIN_CHEMICAL
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_is_multi_domain(mask: u8) -> bool {
+    mask != 0u8 && (mask & (mask - 1u8)) != 0u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_block_key(x: i32, y: i32, z: i32) -> u64 {
+    world_mirror.pack_port_pos64(x, y, z)
+}
+
+priv fn xr_group_blocks(
+    ports: [XrayPortSample],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    target: XrayTargetHit,
+) -> (Vec<XrayBlockGroup>, Map<u64, u64>) {
+    let groups: Vec<XrayBlockGroup> = Vec.new<XrayBlockGroup>()
+    let index: Map<u64, u64> = Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < ports.len() {
+        let p: XrayPortSample = ports[i]
+        let is_van: bool = (p.flags & wire.MXR1_PORT_FLAG_VANILLA) != 0u8
+        let dbit: u8 = if p.domain <= XRAY_DOMAIN_CHEMICAL { 1u8 << p.domain } else { 0u8 }
+        let prate: u32 = if p.in_rate_per_s >= p.out_rate_per_s { p.in_rate_per_s } else { p.out_rate_per_s }
+        let has_fill: bool = p.capacity > 0i64 || p.fill_permille > 0u16
+        let bk: u64 = xr_block_key(p.x, p.y, p.z)
+        let found: Option<u64> = index.lookup(bk)
+        let matched: bool = if found is .Some(gi) {
+            groups[gi].x == p.x && groups[gi].y == p.y && groups[gi].z == p.z
+        } else {
+            false
+        }
+        if matched {
+            if found is .Some(gi) {
+                let g: XrayBlockGroup = groups[gi]
+                if xr_state_rank(p.state) > xr_state_rank(g.state) {
+                    g.state = p.state
+                    g.primary_domain = p.domain
+                }
+                g.domain_mask = g.domain_mask | dbit
+                if is_van { g.has_vanilla_port = true } else { g.has_mod_port = true }
+                if p.pulsing { g.pulsing = true }
+                if p.fill_permille > g.fill_permille {
+                    g.fill_permille = p.fill_permille
+                    if g.state == wire.MXR1_STATE_IDLE {
+                        g.primary_domain = p.domain
+                    }
+                }
+                if has_fill { g.has_fill = true }
+                if prate > g.peak_rate_per_s {
+                    g.peak_rate_per_s = prate
+                    g.primary_domain = p.domain
+                }
+                groups[gi] = g
+            }
+        } else {
+            let dx: f64 = p.x.to_f64() + 0.5f64 - cam_x
+            let dy: f64 = p.y.to_f64() + 0.5f64 - cam_y
+            let dz: f64 = p.z.to_f64() + 0.5f64 - cam_z
+            let is_tgt: bool = target.hit && target.x == p.x && target.y == p.y && target.z == p.z
+            let gi: u64 = groups.len()
+            groups.push(XrayBlockGroup {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                state: p.state,
+                domain_mask: dbit,
+                primary_domain: p.domain,
+                has_mod_port: !is_van,
+                has_vanilla_port: is_van,
+                pulsing: p.pulsing,
+                is_target: is_tgt,
+                fill_permille: p.fill_permille,
+                has_fill,
+                peak_rate_per_s: prate,
+                dist_sq: dx * dx + dy * dy + dz * dz,
+            })
+            let _ = index.insert(bk, gi)
+        }
+        i += 1u64
+    }
+    (move groups, move index)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_group_better(a: XrayBlockGroup, b: XrayBlockGroup) -> bool {
+    if a.is_target != b.is_target {
+        return a.is_target
+    }
+    let ra: u8 = xr_state_rank(a.state)
+    let rb: u8 = xr_state_rank(b.state)
+    if ra != rb {
+        return ra > rb
+    }
+    a.dist_sq < b.dist_sq
+}
+
+priv fn xr_sort_group_order(groups: [XrayBlockGroup]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(groups.len())
+    let i: u64 = 0u64
+    while i < groups.len() {
+        order.push(i)
+        i += 1u64
+    }
+    // Insertion sort (bounded by visible port blocks, typically < 256).
+    let k: u64 = 1u64
+    while k < order.len() {
+        let cur: u64 = order[k]
+        let j: u64 = k
+        while j > 0u64 && xr_group_better(groups[cur], groups[order[j - 1u64]]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = cur
+        k += 1u64
+    }
+    order
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_has_edge_between(edges: [XrayEdgeSample], ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> bool {
+    let i: u64 = 0u64
+    while i < edges.len() {
+        let e: XrayEdgeSample = edges[i]
+        if (e.sx == ax && e.sy == ay && e.sz == az && e.dx == bx && e.dy == by && e.dz == bz)
+            || (e.sx == bx && e.sy == by && e.sz == bz && e.dx == ax && e.dy == ay && e.dz == az)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Builds the two-pass 3D X-Ray `XrayBatch` from unified port and edge samples.
+/// All vertex positions use camera-relative `f64` subtraction to avoid jitter at large coordinates.
+pub fn xray_build_3d_batch(
+    ports: [XrayPortSample],
+    edges: [XrayEdgeSample],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    radius: u32,
+    wall_time_ns: u64,
+    max_pass_quads: u64,
+) -> XrayBatch {
+    let batch: XrayBatch = XrayBatch.new(max_pass_quads)
+    if batch.max_pass_quads == 0u64
+        || (ports.len() == 0u64 && edges.len() == 0u64)
+        || !std.f64.is_finite(cam_x)
+        || !std.f64.is_finite(cam_y)
+        || !std.f64.is_finite(cam_z)
+    {
+        return batch
+    }
+    let time_s: f64 = (wall_time_ns % XRAY_TIME_WRAP_NS).to_f64() * 1.0e-9f64
+    let pulse_q: f32 = (0.72f64 + 0.28f64 * std.f64.sin(time_s * 6.2831853f64)).to_f32()
+    let pulse_s: f32 = (0.76f64 + 0.24f64 * std.f64.sin(time_s * 4.0f64)).to_f32()
+    let target: XrayTargetHit = xray_pick_target(ports, cam_x, cam_y, cam_z, cam_yaw, cam_pitch, radius.to_f64())
+    let (groups, index): (Vec<XrayBlockGroup>, Map<u64, u64>) = xr_group_blocks(ports, cam_x, cam_y, cam_z, target)
+    let order: Vec<u64> = xr_sort_group_order(groups.view_of())
+
+    // 1. Active edges + animated directional flow chevrons (highest diagnostic clarity).
+    let ei: u64 = 0u64
+    while ei < edges.len() && batch.quads < batch.max_pass_quads {
+        xr_push_edge_with_chevrons(mut batch, edges[ei], cam_x, cam_y, cam_z, time_s)
+        ei += 1u64
+    }
+
+    // 2. Per-block wireframe boxes, vanilla corner pips, and compact vertical fill bars.
+    let oi: u64 = 0u64
+    while oi < order.len() && batch.quads + 12u64 <= batch.max_pass_quads {
+        let g: XrayBlockGroup = groups[order[oi]]
+        let rx: f32 = (g.x.to_f64() - cam_x).to_f32()
+        let ry: f32 = (g.y.to_f64() - cam_y).to_f32()
+        let rz: f32 = (g.z.to_f64() - cam_z).to_f32()
+        let dist: f32 = std.f64.sqrt(g.dist_sq).to_f32()
+        if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rz) || !std.f32.is_finite(dist) {
+            oi += 1u64
+            continue
+        }
+        let base_hw: f32 = 0.008f32 + dist * 0.00045f32
+        let clamped_hw: f32 = if base_hw > 0.028f32 { 0.028f32 } else { base_hw }
+        let hw: f32 = if g.is_target {
+            clamped_hw * 1.65f32
+        } else if g.state >= wire.MXR1_STATE_STARVED {
+            clamped_hw * 1.25f32
+        } else {
+            clamped_hw
+        }
+        let col: u32 = xray_state_color(g.state)
+        let am: f32 = if g.state == wire.MXR1_STATE_QUARANTINED {
+            pulse_q
+        } else if g.pulsing {
+            pulse_s
+        } else if g.state == wire.MXR1_STATE_IDLE && !g.is_target {
+            0.72f32
+        } else {
+            1.0f32
+        }
+        let pad: f32 = 0.006f32
+        xr_push_wire_box(mut batch, rx - pad, ry - pad, rz - pad, rx + 1.0f32 + pad, ry + 1.0f32 + pad, rz + 1.0f32 + pad, hw, col, am)
+        if g.has_vanilla_port && !g.has_mod_port && batch.quads + 2u64 <= batch.max_pass_quads {
+            let u: math.V3 = math.v3(1.0f32, 0.0f32, 0.0f32)
+            let v: math.V3 = math.v3(0.0f32, 0.0f32, 1.0f32)
+            xr_push_face_quad(mut batch, math.v3(rx + 0.08f32, ry + 1.012f32, rz + 0.08f32), u, v, 0.055f32, XRAY_COL_VANILLA_PIP, 0.92f32)
+            xr_push_face_quad(mut batch, math.v3(rx + 0.92f32, ry + 1.012f32, rz + 0.92f32), u, v, 0.055f32, XRAY_COL_DOMAIN_ITEM, 0.85f32)
+        }
+        if g.has_fill && dist <= 32.0f32 {
+            xr_push_fill_bar(mut batch, rx, ry, rz, g.fill_permille, g.primary_domain)
+        }
+        oi += 1u64
+    }
+
+    // 3. Directional face I/O badges on sided ports.
+    let pi: u64 = 0u64
+    while pi < ports.len() && batch.quads + 2u64 <= batch.max_pass_quads {
+        let p: XrayPortSample = ports[pi]
+        if p.face < world_mirror.FACE_COUNT {
+            let multi: bool = match index.lookup(xr_block_key(p.x, p.y, p.z)) {
+                .Some(gi) => xr_is_multi_domain(groups[gi].domain_mask),
+                .None => false,
+            }
+            let rx: f32 = (p.x.to_f64() - cam_x).to_f32()
+            let ry: f32 = (p.y.to_f64() - cam_y).to_f32()
+            let rz: f32 = (p.z.to_f64() - cam_z).to_f32()
+            let acc: u8 = (p.flags & wire.MXR1_PORT_FLAG_ACCESS_MASK) >> wire.MXR1_PORT_FLAG_ACCESS_SHIFT
+            xr_push_face_badge(mut batch, rx, ry, rz, p.face, p.domain, acc, multi)
+        }
+        pi += 1u64
+    }
+
+    // 4. Dim connecting struts between adjacent touching same-domain `PortBus` blocks
+    //    (keeps steady-100%-fill single-mod chains visually connected).
+    let gi: u64 = 0u64
+    while gi < groups.len() && batch.quads < batch.max_pass_quads {
+        let a: XrayBlockGroup = groups[gi]
+        if a.has_mod_port {
+            let axis: u32 = 0u32
+            while axis < 3u32 && batch.quads < batch.max_pass_quads {
+                let nx: i32 = if axis == 0u32 && a.x < std.i32.MAX { a.x + 1i32 } else { a.x }
+                let ny: i32 = if axis == 1u32 && a.y < std.i32.MAX { a.y + 1i32 } else { a.y }
+                let nz: i32 = if axis == 2u32 && a.z < std.i32.MAX { a.z + 1i32 } else { a.z }
+                if nx != a.x || ny != a.y || nz != a.z {
+                    if index.lookup(xr_block_key(nx, ny, nz)) is .Some(ni) {
+                        let nb: XrayBlockGroup = groups[ni]
+                        let shared: u8 = a.domain_mask & nb.domain_mask
+                        if nb.has_mod_port
+                            && nb.x == nx && nb.y == ny && nb.z == nz
+                            && shared != 0u8
+                            && !xr_has_edge_between(edges, a.x, a.y, a.z, nx, ny, nz)
+                        {
+                            let ax: f32 = (a.x.to_f64() + 0.5f64 - cam_x).to_f32()
+                            let ay: f32 = (a.y.to_f64() + 0.5f64 - cam_y).to_f32()
+                            let az: f32 = (a.z.to_f64() + 0.5f64 - cam_z).to_f32()
+                            let bx: f32 = (nx.to_f64() + 0.5f64 - cam_x).to_f32()
+                            let by: f32 = (ny.to_f64() + 0.5f64 - cam_y).to_f32()
+                            let bz: f32 = (nz.to_f64() + 0.5f64 - cam_z).to_f32()
+                            let s0: math.V3 = math.v3(ax + (bx - ax) * 0.25f32, ay + (by - ay) * 0.25f32, az + (bz - az) * 0.25f32)
+                            let s1: math.V3 = math.v3(ax + (bx - ax) * 0.75f32, ay + (by - ay) * 0.75f32, az + (bz - az) * 0.75f32)
+                            let _ = xr_push_line(mut batch, s0, s1, 0.010f32, xray_domain_color(xr_lowest_domain(shared)), 0.35f32)
+                        }
+                    }
+                }
+                axis += 1u32
+            }
+        }
+        gi += 1u64
+    }
+    batch
+}
+
+/// Emits the 3D X-Ray two-pass draws into `HostBridge.sim.vfx` right before `rt_flush_mrhi_vfx`.
+/// Called from `HOOK_WORLD_RENDER_INSTANCED` only when `core.xray_enabled` is `true`.
+priv fn rt_xray_emit_3d(core: RuntimeCore, bh: u64, fbw: i32, fbh: i32) needs { RtC } {
+    if bh == 0u64 || fbw <= 0i32 || fbh <= 0i32 || (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let cam_x: f64 = b_sl[0u64].cam_x
+    let cam_y: f64 = b_sl[0u64].cam_y
+    let cam_z: f64 = b_sl[0u64].cam_z
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return
+    }
+    let budget: u64 = mrhi_xray_prepare_and_budget(mut b_sl[0u64], fbh)
+    if budget == 0u64 {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return
+    }
+    let cam_yaw: f32 = b_sl[0u64].cam_yaw
+    let cam_pitch: f32 = b_sl[0u64].cam_pitch
+    let dim: i32 = b_sl[0u64].dim
+    let cx: i32 = rt_pt_floor_i32(cam_x)
+    let cy: i32 = rt_pt_floor_i32(cam_y)
+    let cz: i32 = rt_pt_floor_i32(cam_z)
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let info: (XrayConfig, bool, u64) = rt_pt_collect_view(
+        core, b_sl[0u64], dim, cx, cy, cz, 1024u64, 1024u64, mut ports, mut edges,
+    )
+    if ports.len() > 0u64 || edges.len() > 0u64 {
+        let wall_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
+        let batch: XrayBatch = xray_build_3d_batch(
+            ports.view_of(), edges.view_of(), cam_x, cam_y, cam_z, cam_yaw, cam_pitch, info.0.radius, wall_ns, budget,
+        )
+        if batch.quads > 0u64 {
+            let _ok: bool = mrhi_append_xray_draws(mut b_sl[0u64].sim.vfx, move batch.xray_verts, move batch.alpha_verts, move batch.indices)
+        }
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+// ---------------------------------------------------------------------------
+// Crosshair ray-AABB picking & 3D -> 2D reverse-Z projection
+// ---------------------------------------------------------------------------
+
+/// Computes the Minecraft unit look direction `(fx, fy, fz)` from `yaw` and `pitch` in degrees.
+@budget(max_heap_allocs: 0)
+pub fn xray_look_dir(yaw_deg: f32, pitch_deg: f32) -> (f64, f64, f64) {
+    let yr: f64 = if std.f32.is_finite(yaw_deg) { yaw_deg.to_f64() * XRAY_DEG_TO_RAD } else { 0.0f64 }
+    let pr: f64 = if std.f32.is_finite(pitch_deg) { pitch_deg.to_f64() * XRAY_DEG_TO_RAD } else { 0.0f64 }
+    let cp: f64 = std.f64.cos(pr)
+    (-std.f64.sin(yr) * cp, -std.f64.sin(pr), std.f64.cos(yr) * cp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_slab(min_v: f64, max_v: f64, dir: f64, tmin: f64, tmax: f64) -> Option<(f64, f64)> {
+    if std.f64.abs(dir) < 1.0e-12f64 {
+        if 0.0f64 < min_v || 0.0f64 > max_v {
+            return .None
+        }
+        return .Some((tmin, tmax))
+    }
+    let inv: f64 = 1.0f64 / dir
+    let t0: f64 = min_v * inv
+    let t1: f64 = max_v * inv
+    let lo: f64 = if t0 < t1 { t0 } else { t1 }
+    let hi: f64 = if t0 < t1 { t1 } else { t0 }
+    let nmin: f64 = if lo > tmin { lo } else { tmin }
+    let nmax: f64 = if hi < tmax { hi } else { tmax }
+    if nmax < nmin {
+        .None
+    } else {
+        .Some((nmin, nmax))
+    }
+}
+
+/// Intersects the camera crosshair ray against unit block AABBs of `ports` up to `max_dist`.
+@budget(max_heap_allocs: 0)
+pub fn xray_pick_target(
+    ports: [XrayPortSample],
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    max_dist: f64,
+) -> XrayTargetHit {
+    if ports.len() == 0u64 || !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) || max_dist <= 0.0f64 {
+        return XrayTargetHit.none()
+    }
+    let (dx, dy, dz): (f64, f64, f64) = xray_look_dir(cam_yaw, cam_pitch)
+    let best: XrayTargetHit = XrayTargetHit.none()
+    let best_t: f64 = max_dist + 1.0e-6f64
+    let i: u64 = 0u64
+    while i < ports.len() {
+        let p: XrayPortSample = ports[i]
+        let rx: f64 = p.x.to_f64() - cam_x
+        let ry: f64 = p.y.to_f64() - cam_y
+        let rz: f64 = p.z.to_f64() - cam_z
+        if xr_slab(rx, rx + 1.0f64, dx, 0.0f64, best_t) is .Some((tx0, tx1)) {
+            if xr_slab(ry, ry + 1.0f64, dy, tx0, tx1) is .Some((ty0, ty1)) {
+                if xr_slab(rz, rz + 1.0f64, dz, ty0, ty1) is .Some((tz0, tz1)) {
+                    if tz1 >= 0.0f64 && tz0 < best_t && tz0 <= max_dist {
+                        best_t = tz0
+                        best = XrayTargetHit { hit: true, dim: p.dim, x: p.x, y: p.y, z: p.z, dist: tz0 }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Projects a camera-relative 3D point `(rx, ry, rz)` using column-major `mv` and reverse-Z `proj`
+/// (`HF_GBUFFER_MV` / `HF_GBUFFER_PROJ`, `w > 0`, `ndc.z` in `[0, 1]`) into logical GUI pixels.
+@budget(max_heap_allocs: 0)
+pub fn xray_project_to_screen(
+    mv: [f32; 16],
+    proj: [f32; 16],
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    log_w: f32,
+    log_h: f32,
+) -> Option<(f32, f32)> {
+    if log_w <= 0.0f32 || log_h <= 0.0f32 || !std.f32.is_finite(log_w) || !std.f32.is_finite(log_h) {
+        return .None
+    }
+    let vx: f64 = mv[0u64].to_f64() * rx + mv[4u64].to_f64() * ry + mv[8u64].to_f64() * rz + mv[12u64].to_f64()
+    let vy: f64 = mv[1u64].to_f64() * rx + mv[5u64].to_f64() * ry + mv[9u64].to_f64() * rz + mv[13u64].to_f64()
+    let vz: f64 = mv[2u64].to_f64() * rx + mv[6u64].to_f64() * ry + mv[10u64].to_f64() * rz + mv[14u64].to_f64()
+    let vw: f64 = mv[3u64].to_f64() * rx + mv[7u64].to_f64() * ry + mv[11u64].to_f64() * rz + mv[15u64].to_f64()
+
+    let cx: f64 = proj[0u64].to_f64() * vx + proj[4u64].to_f64() * vy + proj[8u64].to_f64() * vz + proj[12u64].to_f64() * vw
+    let cy: f64 = proj[1u64].to_f64() * vx + proj[5u64].to_f64() * vy + proj[9u64].to_f64() * vz + proj[13u64].to_f64() * vw
+    let cz: f64 = proj[2u64].to_f64() * vx + proj[6u64].to_f64() * vy + proj[10u64].to_f64() * vz + proj[14u64].to_f64() * vw
+    let cw: f64 = proj[3u64].to_f64() * vx + proj[7u64].to_f64() * vy + proj[11u64].to_f64() * vz + proj[15u64].to_f64() * vw
+
+    if !std.f64.is_finite(cw) || cw <= 0.05f64 || !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) {
+        return .None
+    }
+    let nx: f64 = cx / cw
+    let ny: f64 = cy / cw
+    let nz: f64 = cz / cw
+    if nx < -0.98f64 || nx > 0.98f64 || ny < -0.95f64 || ny > 0.95f64 || nz < 0.0f64 || nz > 1.0f64 {
+        return .None
+    }
+    // Map +Y in view space to the top of the screen for both GL-style (m11 > 0) and Y-flipped (m11 < 0) matrices.
+    let sy_ndc: f64 = if proj[5u64] < 0.0f32 { ny } else { -ny }
+    let sx: f32 = ((nx * 0.5f64 + 0.5f64) * log_w.to_f64()).to_f32()
+    let sy: f32 = ((sy_ndc * 0.5f64 + 0.5f64) * log_h.to_f64()).to_f32()
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) {
+        return .None
+    }
+    .Some((sx, sy))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_read_mat4(frame_bytes: [u8], off: u64) -> [f32; 16] {
+    let m: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        m[i] = wire.get_f32_le(frame_bytes, off + i * 4u64)
+        i += 1u64
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Native 0px Jade/F3-style HUD inspect plate (xray.plate, xray.target, xray.mods)
+// ---------------------------------------------------------------------------
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn xr_snap(v: f32) -> f32 {
+    std.f32.floor(v + 0.5f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_domain_mask_label(mask: u16) -> str {
+    if mask == XRAY_DOMAIN_MASK_ALL {
+        "ALL"
+    } else if mask == 1u16 {
+        "ITEM"
+    } else if mask == 2u16 {
+        "FLUID"
+    } else if mask == 4u16 {
+        "ENERGY"
+    } else if mask == 8u16 {
+        "CHEM"
+    } else {
+        "MIX"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_domain_short(dom: u8) -> str {
+    if dom == XRAY_DOMAIN_FLUID {
+        "FLD"
+    } else if dom == XRAY_DOMAIN_ENERGY {
+        "FE"
+    } else if dom == XRAY_DOMAIN_CHEMICAL {
+        "CHM"
+    } else {
+        "ITM"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_face_short(face: u8) -> str {
+    if face == world_mirror.FACE_DOWN {
+        "D"
+    } else if face == world_mirror.FACE_UP {
+        "U"
+    } else if face == world_mirror.FACE_NORTH {
+        "N"
+    } else if face == world_mirror.FACE_SOUTH {
+        "S"
+    } else if face == world_mirror.FACE_WEST {
+        "W"
+    } else if face == world_mirror.FACE_EAST {
+        "E"
+    } else {
+        "*"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_access_short(acc: u8) -> str {
+    if acc == 1u8 {
+        "IN"
+    } else if acc == 2u8 {
+        "OUT"
+    } else if acc == 3u8 {
+        "IO"
+    } else {
+        "--"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_state_short(state: u8) -> str {
+    if state == wire.MXR1_STATE_FLOWING {
+        "FLOW"
+    } else if state == wire.MXR1_STATE_STARVED {
+        "STARV"
+    } else if state == wire.MXR1_STATE_BACKSTUFFED {
+        "FULL"
+    } else if state == wire.MXR1_STATE_QUARANTINED {
+        "QUAR"
+    } else {
+        "IDLE"
+    }
+}
+
+priv fn xr_fmt_compact_u64(v: u64) -> str {
+    if v >= 1_000_000u64 {
+        let whole: u64 = v / 1_000_000u64
+        let frac: u64 = (v % 1_000_000u64) / 100_000u64
+        if frac == 0u64 { "${whole}M" } else { "${whole}.${frac}M" }
+    } else if v >= 1_000u64 {
+        let whole: u64 = v / 1_000u64
+        let frac: u64 = (v % 1_000u64) / 100u64
+        if frac == 0u64 { "${whole}k" } else { "${whole}.${frac}k" }
+    } else {
+        "${v}"
+    }
+}
+
+priv fn xr_fmt_domain_rate(dom: u8, per_s: u64) -> str {
+    if dom == XRAY_DOMAIN_ITEM {
+        let n: str = xr_fmt_compact_u64(per_s)
+        return "${n} items/s"
+    }
+    let unit: str = if dom == XRAY_DOMAIN_FLUID {
+        "mB/t"
+    } else if dom == XRAY_DOMAIN_ENERGY {
+        "FE/t"
+    } else {
+        "chem mB/t"
+    }
+    if per_s > 0u64 && per_s < PORT_TELEM_BUCKET_TICKS {
+        return "<1 ${unit}"
+    }
+    let n: str = xr_fmt_compact_u64(per_s / PORT_TELEM_BUCKET_TICKS)
+    "${n} ${unit}"
+}
+
+priv fn xr_fmt_short_rate(dom: u8, per_s: u64) -> str {
+    if dom == XRAY_DOMAIN_ITEM {
+        let n: str = xr_fmt_compact_u64(per_s)
+        return "${n}/s"
+    }
+    let unit: str = if dom == XRAY_DOMAIN_FLUID {
+        "mB/t"
+    } else if dom == XRAY_DOMAIN_ENERGY {
+        "FE/t"
+    } else {
+        "ch/t"
+    }
+    if per_s > 0u64 && per_s < PORT_TELEM_BUCKET_TICKS {
+        return "<1${unit}"
+    }
+    let n: str = xr_fmt_compact_u64(per_s / PORT_TELEM_BUCKET_TICKS)
+    "${n}${unit}"
+}
+
+priv fn xr_draw_plate_bg(mut ctx: ui.UiContext, r: marrow.Rect, border_col: u32) {
+    ui.rect_fill(mut ctx, r, BUILTIN_COL_HUD_PLATE, 0u8)
+    ui.rect_border(mut ctx, r, border_col, 0u8, 1u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xr_rects_overlap(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+priv fn xr_collect_mod_rows(core: RuntimeCore, b: HostBridge) -> (Vec<XrayModRow>, u32) {
+    let rows: Vec<XrayModRow> = Vec.new<XrayModRow>()
+    let q_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.mods.len() {
+        let su: u32 = b.mods[i].slot
+        if su < MAX_MOD_SLOTS {
+            let s: u64 = su.to_u64()
+            let l_active: bool = s < core.loader.slots.len() && core.loader.slots[s].active
+            let l_quar: bool = s < core.loader.slots.len() && core.loader.slots[s].quarantined
+            let l_en: bool = if l_active { core.loader.slots[s].enabled } else { true }
+            let l_traps: u32 = if s < core.loader.slots.len() { core.loader.slots[s].trap_count } else { 0u32 }
+            let a_traps: u32 = core.agent.traps.counts[s]
+            let traps: u32 = if l_traps > a_traps { l_traps } else { a_traps }
+            let quar: bool = l_quar || core.agent.traps.quarantined[s]
+            let en: bool = core.agent.mod_enabled[s] && l_en
+            let ewma: u32 = core.agent.profiler.slot_ewma_us[s]
+            let last: u32 = core.agent.profiler.slot_last_us[s]
+            if quar { q_count += 1u32 }
+            let has_srv_tick: bool = (b.mods[i].hooks_mask & wire.HOOK_SERVER_TICK) != 0u64
+            if quar || has_srv_tick || ewma > 0u32 || last > 0u32 || traps > 0u32 {
+                rows.push(XrayModRow {
+                    id: b.mods[i].id.clone(),
+                    ewma_us: ewma,
+                    last_us: last,
+                    traps,
+                    quarantined: quar,
+                    enabled: en,
+                })
+            }
+        }
+        i += 1u64
+    }
+    // Sort quarantined first, then highest ewma_us.
+    let k: u64 = 1u64
+    while k < rows.len() {
+        let j: u64 = k
+        while j > 0u64 {
+            let cur_q: bool = rows[j].quarantined
+            let prev_q: bool = rows[j - 1u64].quarantined
+            let better: bool = if cur_q != prev_q {
+                cur_q
+            } else {
+                rows[j].ewma_us > rows[j - 1u64].ewma_us
+            }
+            if !better { break }
+            let tmp_id: str = rows[j].id.clone()
+            let tmp_ew: u32 = rows[j].ewma_us
+            let tmp_la: u32 = rows[j].last_us
+            let tmp_tr: u32 = rows[j].traps
+            let tmp_qu: bool = rows[j].quarantined
+            let tmp_en: bool = rows[j].enabled
+            rows[j].id = rows[j - 1u64].id.clone()
+            rows[j].ewma_us = rows[j - 1u64].ewma_us
+            rows[j].last_us = rows[j - 1u64].last_us
+            rows[j].traps = rows[j - 1u64].traps
+            rows[j].quarantined = rows[j - 1u64].quarantined
+            rows[j].enabled = rows[j - 1u64].enabled
+            rows[j - 1u64].id = move tmp_id
+            rows[j - 1u64].ewma_us = tmp_ew
+            rows[j - 1u64].last_us = tmp_la
+            rows[j - 1u64].traps = tmp_tr
+            rows[j - 1u64].quarantined = tmp_qu
+            rows[j - 1u64].enabled = tmp_en
+            j -= 1u64
+        }
+        k += 1u64
+    }
+    (move rows, q_count)
+}
+
+/// Renders the projected 3D->2D floating rate labels and the native 0px Jade/F3 HUD plates
+/// (`xray.plate`, `xray.target`, `xray.mods`). Never sets `ctx.capture_mouse`.
+priv fn rt_xray_draw_hud(core: RuntimeCore, mut ctx: ui.UiContext, log_w: f32, log_h: f32) needs { RtC } {
+    if !std.f32.is_finite(log_w) || !std.f32.is_finite(log_h) || log_w < 80.0f32 || log_h < 40.0f32 || (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let ports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+    let edges: Vec<XrayEdgeSample> = Vec.new<XrayEdgeSample>()
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let cam_x: f64 = b_sl[0u64].cam_x
+    let cam_y: f64 = b_sl[0u64].cam_y
+    let cam_z: f64 = b_sl[0u64].cam_z
+    let cam_yaw: f32 = b_sl[0u64].cam_yaw
+    let cam_pitch: f32 = b_sl[0u64].cam_pitch
+    let dim: i32 = b_sl[0u64].dim
+    let cx: i32 = rt_pt_floor_i32(cam_x)
+    let cy: i32 = rt_pt_floor_i32(cam_y)
+    let cz: i32 = rt_pt_floor_i32(cam_z)
+    let info: (XrayConfig, bool, u64) = rt_pt_collect_view(
+        core, b_sl[0u64], dim, cx, cy, cz, 1024u64, 1024u64, mut ports, mut edges,
+    )
+    let (mod_rows, q_mods): (Vec<XrayModRow>, u32) = xr_collect_mod_rows(core, b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+
+    let cfg: XrayConfig = info.0
+    let is_remote: bool = info.1
+    let sum: XraySummary = xray_summarize(ports.view_of(), edges.view_of())
+    let target: XrayTargetHit = xray_pick_target(ports.view_of(), cam_x, cam_y, cam_z, cam_yaw, cam_pitch, cfg.radius.to_f64())
+    let mv: [f32; 16] = xr_read_mat4(core.frame.bytes, wire.HF_GBUFFER_MV)
+    let proj: [f32; 16] = xr_read_mat4(core.frame.bytes, wire.HF_GBUFFER_PROJ)
+
+    let pad: f32 = 4.0f32
+    let line_h: f32 = 10.0f32
+    let plate_x: f32 = 4.0f32
+    let avail_w: f32 = if log_w > 8.0f32 { log_w - 8.0f32 } else { 0.0f32 }
+    let max_plate_w: f32 = xr_snap(if avail_w > 220.0f32 { 220.0f32 } else { avail_w })
+
+    // Build summary plate lines first so projected labels avoid overlapping the left stack.
+    let mask_lbl: str = xr_domain_mask_label(cfg.domain_mask)
+    let hdr: str = if is_remote {
+        "X-RAY [${mask_lbl}] ${cfg.radius}m REMOTE"
+    } else {
+        "X-RAY [${mask_lbl}] ${cfg.radius}m"
+    }
+    let total_ports: u64 = sum.port_count + sum.vanilla_port_count
+    let c_pe: str = "P:${total_ports} E:${sum.edge_count}"
+    let c_f: str = "F:${sum.flowing}"
+    let c_s: str = "S:${sum.starved}"
+    let c_b: str = "B:${sum.backstuffed}"
+    let c_i: str = "I:${sum.idle}"
+    let q_badge: str = if q_mods > 0u32 { "QUAR:${q_mods}" } else if sum.quarantined > 0u64 { "QUAR:${sum.quarantined}" } else { "" }
+
+    let rate_lines: Vec<(u8, str)> = Vec.new<(u8, str)>()
+    let di: u8 = 0u8
+    while di <= XRAY_DOMAIN_CHEMICAL {
+        let r: u64 = sum.rate_per_s[di.to_u64()]
+        if r > 0u64 {
+            rate_lines.push((di, xr_fmt_domain_rate(di, r)))
+        }
+        di += 1u8
+    }
+
+    let hdr_w: f32 = ui.measure_text_ctx(ctx, hdr, 1.0f32)
+        + (if q_badge.len() > 0u64 { ui.measure_text_ctx(ctx, q_badge, 1.0f32) + 8.0f32 } else { 0.0f32 })
+    let cnt_w: f32 = ui.measure_text_ctx(ctx, c_pe, 1.0f32)
+        + ui.measure_text_ctx(ctx, c_f, 1.0f32)
+        + ui.measure_text_ctx(ctx, c_s, 1.0f32)
+        + ui.measure_text_ctx(ctx, c_b, 1.0f32)
+        + ui.measure_text_ctx(ctx, c_i, 1.0f32)
+        + 20.0f32
+    let content_w: f32 = if hdr_w > cnt_w { hdr_w } else { cnt_w }
+    if rate_lines.len() == 0u64 {
+        let iw: f32 = ui.measure_text_ctx(ctx, "0 items/s (no active flow)", 1.0f32)
+        if iw > content_w { content_w = iw }
+    }
+    let rli: u64 = 0u64
+    while rli < rate_lines.len() {
+        let rw: f32 = ui.measure_text_ctx(ctx, rate_lines[rli].1, 1.0f32) + 8.0f32
+        if rw > content_w { content_w = rw }
+        rli += 1u64
+    }
+    let plate_w: f32 = xr_snap(if content_w + pad * 2.0f32 > max_plate_w { max_plate_w } else { content_w + pad * 2.0f32 })
+    let rate_rows: u64 = if rate_lines.len() == 0u64 { 1u64 } else { rate_lines.len() }
+    let plate_h: f32 = xr_snap(pad * 2.0f32 + (2u64 + rate_rows).to_f32() * line_h - 1.0f32)
+    let plate_rect: marrow.Rect = marrow.Rect { x: plate_x, y: 4.0f32, w: plate_w, h: plate_h }
+
+    // 0. Projected 3D->2D floating labels for top N active/bottlenecked blocks (drawn behind HUD plates).
+    let (groups, _idx): (Vec<XrayBlockGroup>, Map<u64, u64>) = xr_group_blocks(ports.view_of(), cam_x, cam_y, cam_z, target)
+    let order: Vec<u64> = xr_sort_group_order(groups.view_of())
+    let placed: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < order.len() && placed < XRAY_MAX_PROJECTED_LABELS {
+        let g: XrayBlockGroup = groups[order[oi]]
+        if g.state != wire.MXR1_STATE_IDLE {
+            let rx: f64 = g.x.to_f64() + 0.5f64 - cam_x
+            let ry: f64 = g.y.to_f64() + 1.15f64 - cam_y
+            let rz: f64 = g.z.to_f64() + 0.5f64 - cam_z
+            if xray_project_to_screen(mv, proj, rx, ry, rz, log_w, log_h) is .Some((sx, sy)) {
+                let lbl: str = if g.state == wire.MXR1_STATE_FLOWING && g.peak_rate_per_s > 0u32 {
+                    xr_fmt_short_rate(g.primary_domain, g.peak_rate_per_s.to_u64())
+                } else {
+                    xr_state_short(g.state)
+                }
+                let tw: f32 = ui.measure_text_ctx(ctx, lbl, 1.0f32)
+                let lw: f32 = xr_snap(tw + 6.0f32)
+                let lh: f32 = 11.0f32
+                let lr: marrow.Rect = marrow.Rect {
+                    x: xr_snap(sx - lw * 0.5f32),
+                    y: xr_snap(sy - lh),
+                    w: lw,
+                    h: lh,
+                }
+                if lr.x >= 2.0f32 && lr.y >= 2.0f32 && lr.x + lr.w <= log_w - 2.0f32 && lr.y + lr.h <= log_h - 2.0f32 && !xr_rects_overlap(lr, plate_rect) {
+                    let scol: u32 = xray_state_color(g.state)
+                    ui.rect_fill(mut ctx, lr, BUILTIN_COL_BACKDROP, 0u8)
+                    ui.rect_border(mut ctx, lr, scol, 0u8, 1u8)
+                    ui.draw_text_shadow(mut ctx, lbl, lr.x + 3.0f32, lr.y + 2.0f32, 1.0f32, scol)
+                    placed += 1u64
+                }
+            }
+        }
+        oi += 1u64
+    }
+
+    // 1. Top-left summary plate (`xray.plate`).
+    let plate_border: u32 = if q_badge.len() > 0u64 { BUILTIN_COL_STATUS_QUARANTINED } else { BUILTIN_COL_HUD_BORDER }
+    xr_draw_plate_bg(mut ctx, plate_rect, plate_border)
+    let ty: f32 = plate_rect.y + pad
+    ui.draw_text_shadow(mut ctx, hdr, plate_x + pad, ty, 1.0f32, BUILTIN_COL_INK_PRIMARY)
+    if q_badge.len() > 0u64 {
+        let qw: f32 = xr_snap(ui.measure_text_ctx(ctx, q_badge, 1.0f32) + 4.0f32)
+        let qx: f32 = plate_rect.x + plate_rect.w - pad - qw
+        let qr: marrow.Rect = marrow.Rect { x: qx, y: ty - 1.0f32, w: qw, h: 9.0f32 }
+        ui.rect_fill(mut ctx, qr, BUILTIN_COL_STATUS_QUARANTINED, 0u8)
+        ui.draw_text_shadow(mut ctx, q_badge, qx + 2.0f32, ty, 1.0f32, BUILTIN_COL_INK_PRIMARY)
+    }
+    ty += line_h
+    let px: f32 = plate_x + pad
+    ui.draw_text_shadow(mut ctx, c_pe, px, ty, 1.0f32, BUILTIN_COL_INK_SECONDARY)
+    px += xr_snap(ui.measure_text_ctx(ctx, c_pe, 1.0f32) + 5.0f32)
+    ui.draw_text_shadow(mut ctx, c_f, px, ty, 1.0f32, BUILTIN_COL_STATUS_OK)
+    px += xr_snap(ui.measure_text_ctx(ctx, c_f, 1.0f32) + 5.0f32)
+    ui.draw_text_shadow(mut ctx, c_s, px, ty, 1.0f32, BUILTIN_COL_STATUS_WARN)
+    px += xr_snap(ui.measure_text_ctx(ctx, c_s, 1.0f32) + 5.0f32)
+    ui.draw_text_shadow(mut ctx, c_b, px, ty, 1.0f32, BUILTIN_COL_STATUS_ERR)
+    px += xr_snap(ui.measure_text_ctx(ctx, c_b, 1.0f32) + 5.0f32)
+    ui.draw_text_shadow(mut ctx, c_i, px, ty, 1.0f32, BUILTIN_COL_STATUS_IDLE)
+    ty += line_h
+    if rate_lines.len() == 0u64 {
+        ui.draw_text_shadow(mut ctx, "0 items/s (no active flow)", plate_x + pad, ty, 1.0f32, BUILTIN_COL_INK_MUTED)
+    } else {
+        let ri: u64 = 0u64
+        while ri < rate_lines.len() {
+            let sw: marrow.Rect = marrow.Rect { x: plate_x + pad, y: ty + 2.0f32, w: 4.0f32, h: 4.0f32 }
+            ui.rect_fill(mut ctx, sw, xray_domain_color(rate_lines[ri].0), 0u8)
+            ui.draw_text_shadow(mut ctx, rate_lines[ri].1, plate_x + pad + 7.0f32, ty, 1.0f32, BUILTIN_COL_INK_PRIMARY)
+            ty += line_h
+            ri += 1u64
+        }
+    }
+    ui.push_ui_node(mut ctx, "xray.plate", marrow.UiRole.Panel, hdr, total_ports.to_f32(), true, true, false, plate_rect)
+    let cursor_y: f32 = plate_rect.y + plate_rect.h + 2.0f32
+
+    // 2. Crosshair-targeted block port table (`xray.target`).
+    if target.hit && cursor_y + 24.0f32 < log_h {
+        let tports: Vec<XrayPortSample> = Vec.new<XrayPortSample>()
+        let pi: u64 = 0u64
+        let any_van: bool = false
+        let any_mod: bool = false
+        let any_q: bool = false
+        while pi < ports.len() {
+            let p: XrayPortSample = ports[pi]
+            if p.x == target.x && p.y == target.y && p.z == target.z && p.dim == target.dim {
+                if (p.flags & wire.MXR1_PORT_FLAG_VANILLA) != 0u8 { any_van = true } else { any_mod = true }
+                if p.state == wire.MXR1_STATE_QUARANTINED { any_q = true }
+                tports.push(p)
+            }
+            pi += 1u64
+        }
+        if tports.len() > 0u64 {
+            let dist_tenths: u64 = (target.dist * 10.0f64 + 0.5f64).to_u64()
+            let dw: u64 = dist_tenths / 10u64
+            let df: u64 = dist_tenths % 10u64
+            let tag: str = if any_q { " QUAR" } else if any_van && !any_mod { " VANILLA" } else { "" }
+            let thdr: str = "AT ${target.x},${target.y},${target.z} ${dw}.${df}m${tag}"
+            let show_n: u64 = if tports.len() > XRAY_HUD_MAX_TARGET_ROWS { XRAY_HUD_MAX_TARGET_ROWS } else { tports.len() }
+            let extra_n: u64 = tports.len() - show_n
+            let row_texts: Vec<(u8, u8, str, str)> = Vec.with_capacity<(u8, u8, str, str)>(show_n)
+            let tw_max: f32 = ui.measure_text_ctx(ctx, thdr, 1.0f32)
+            let ti: u64 = 0u64
+            while ti < show_n {
+                let p: XrayPortSample = tports[ti]
+                let acc: u8 = (p.flags & wire.MXR1_PORT_FLAG_ACCESS_MASK) >> wire.MXR1_PORT_FLAG_ACCESS_SHIFT
+                let pct: u16 = p.fill_permille / 10u16
+                let fs: str = xr_face_short(p.face)
+                let ds: str = xr_domain_short(p.domain)
+                let as_: str = xr_access_short(acc)
+                let in_s: str = xr_fmt_short_rate(p.domain, p.in_rate_per_s.to_u64())
+                let out_s: str = xr_fmt_short_rate(p.domain, p.out_rate_per_s.to_u64())
+                let left: str = if p.in_rate_per_s > 0u32 || p.out_rate_per_s > 0u32 {
+                    "${fs} ${ds} ${as_} ${pct}% +${in_s} -${out_s}"
+                } else {
+                    "${fs} ${ds} ${as_} ${pct}%"
+                }
+                let st_s: str = xr_state_short(p.state)
+                let rw: f32 = 7.0f32 + ui.measure_text_ctx(ctx, left, 1.0f32) + 6.0f32 + ui.measure_text_ctx(ctx, st_s, 1.0f32)
+                if rw > tw_max { tw_max = rw }
+                row_texts.push((p.domain, p.state, move left, move st_s))
+                ti += 1u64
+            }
+            let total_rows: u64 = 1u64 + show_n + (if extra_n > 0u64 { 1u64 } else { 0u64 })
+            let tr_w: f32 = xr_snap(if tw_max + pad * 2.0f32 > max_plate_w { max_plate_w } else { tw_max + pad * 2.0f32 })
+            let tr_h: f32 = xr_snap(pad * 2.0f32 + total_rows.to_f32() * line_h - 1.0f32)
+            let tr: marrow.Rect = marrow.Rect { x: plate_x, y: cursor_y, w: tr_w, h: tr_h }
+            xr_draw_plate_bg(mut ctx, tr, if any_q { BUILTIN_COL_STATUS_QUARANTINED } else { BUILTIN_COL_HUD_BORDER })
+            let ry: f32 = tr.y + pad
+            let shown_hdr: str = ui.truncate_text_ctx(ctx, thdr, tr_w - pad * 2.0f32, 1.0f32)
+            ui.draw_text_shadow(mut ctx, shown_hdr, plate_x + pad, ry, 1.0f32, BUILTIN_COL_INK_PRIMARY)
+            ry += line_h
+            let rj: u64 = 0u64
+            while rj < row_texts.len() {
+                let sw: marrow.Rect = marrow.Rect { x: plate_x + pad, y: ry + 2.0f32, w: 4.0f32, h: 4.0f32 }
+                ui.rect_fill(mut ctx, sw, xray_domain_color(row_texts[rj].0), 0u8)
+                let st_w: f32 = ui.measure_text_ctx(ctx, row_texts[rj].3, 1.0f32)
+                let avail_l: f32 = tr_w - pad * 2.0f32 - 7.0f32 - st_w - 4.0f32
+                if avail_l > 8.0f32 {
+                    let lt: str = ui.truncate_text_ctx(ctx, row_texts[rj].2, avail_l, 1.0f32)
+                    ui.draw_text_shadow(mut ctx, lt, plate_x + pad + 7.0f32, ry, 1.0f32, BUILTIN_COL_INK_SECONDARY)
+                }
+                ui.draw_text_shadow(mut ctx, row_texts[rj].3, tr.x + tr.w - pad - st_w, ry, 1.0f32, xray_state_color(row_texts[rj].1))
+                ry += line_h
+                rj += 1u64
+            }
+            if extra_n > 0u64 {
+                let more: str = "+${extra_n} more"
+                ui.draw_text_shadow(mut ctx, more, plate_x + pad, ry, 1.0f32, BUILTIN_COL_INK_MUTED)
+            }
+            ui.push_ui_node(mut ctx, "xray.target", marrow.UiRole.Panel, thdr, tports.len().to_f32(), true, true, false, tr)
+            cursor_y = tr.y + tr.h + 2.0f32
+        }
+    }
+
+    // 3. Per-mod `HOOK_SERVER_TICK` us/t & quarantine plate (`xray.mods`).
+    if mod_rows.len() > 0u64 && cursor_y + 24.0f32 < log_h {
+        let show_m: u64 = if mod_rows.len() > XRAY_HUD_MAX_MOD_ROWS { XRAY_HUD_MAX_MOD_ROWS } else { mod_rows.len() }
+        let mhdr: str = if q_mods > 0u32 { "MOD TICK us/t [QUAR:${q_mods}]" } else { "MOD TICK us/t" }
+        let mw_max: f32 = ui.measure_text_ctx(ctx, mhdr, 1.0f32)
+        let m_right: Vec<str> = Vec.with_capacity<str>(show_m)
+        let mi: u64 = 0u64
+        while mi < show_m {
+            let rs: str = if mod_rows[mi].quarantined {
+                "QUARANTINED"
+            } else if !mod_rows[mi].enabled {
+                "OFF"
+            } else {
+                "${mod_rows[mi].ewma_us} us/t"
+            }
+            let rw: f32 = ui.measure_text_ctx(ctx, mod_rows[mi].id, 1.0f32) + 8.0f32 + ui.measure_text_ctx(ctx, rs, 1.0f32)
+            if rw > mw_max { mw_max = rw }
+            m_right.push(move rs)
+            mi += 1u64
+        }
+        let mr_w: f32 = xr_snap(if mw_max + pad * 2.0f32 > max_plate_w { max_plate_w } else { mw_max + pad * 2.0f32 })
+        let mr_h: f32 = xr_snap(pad * 2.0f32 + (1u64 + show_m).to_f32() * line_h - 1.0f32)
+        let mr: marrow.Rect = marrow.Rect { x: plate_x, y: cursor_y, w: mr_w, h: mr_h }
+        xr_draw_plate_bg(mut ctx, mr, if q_mods > 0u32 { BUILTIN_COL_STATUS_QUARANTINED } else { BUILTIN_COL_HUD_BORDER })
+        let my: f32 = mr.y + pad
+        ui.draw_text_shadow(mut ctx, mhdr, plate_x + pad, my, 1.0f32, if q_mods > 0u32 { BUILTIN_COL_STATUS_ERR } else { BUILTIN_COL_INK_PRIMARY })
+        my += line_h
+        let mj: u64 = 0u64
+        while mj < show_m {
+            let rw: f32 = ui.measure_text_ctx(ctx, m_right[mj], 1.0f32)
+            let avail: f32 = mr_w - pad * 2.0f32 - rw - 6.0f32
+            if avail > 8.0f32 {
+                let mid_s: str = ui.truncate_text_ctx(ctx, mod_rows[mj].id, avail, 1.0f32)
+                ui.draw_text_shadow(mut ctx, mid_s, plate_x + pad, my, 1.0f32, BUILTIN_COL_INK_SECONDARY)
+            }
+            let rcol: u32 = if mod_rows[mj].quarantined {
+                BUILTIN_COL_STATUS_QUARANTINED
+            } else if !mod_rows[mj].enabled {
+                BUILTIN_COL_INK_MUTED
+            } else if mod_rows[mj].ewma_us >= 5000u32 {
+                BUILTIN_COL_STATUS_ERR
+            } else if mod_rows[mj].ewma_us >= 1000u32 {
+                BUILTIN_COL_STATUS_WARN
+            } else {
+                BUILTIN_COL_STATUS_OK
+            }
+            if mod_rows[mj].quarantined {
+                let br: marrow.Rect = marrow.Rect { x: mr.x + mr.w - pad - rw - 2.0f32, y: my - 1.0f32, w: rw + 4.0f32, h: 9.0f32 }
+                ui.rect_fill(mut ctx, br, BUILTIN_COL_STATUS_QUARANTINED, 0u8)
+                ui.draw_text_shadow(mut ctx, m_right[mj], mr.x + mr.w - pad - rw, my, 1.0f32, BUILTIN_COL_INK_PRIMARY)
+            } else {
+                ui.draw_text_shadow(mut ctx, m_right[mj], mr.x + mr.w - pad - rw, my, 1.0f32, rcol)
+            }
+            my += line_h
+            mj += 1u64
+        }
+        ui.push_ui_node(mut ctx, "xray.mods", marrow.UiRole.Panel, mhdr, show_m.to_f32(), true, true, false, mr)
+    }
+}

@@ -2372,6 +2372,9 @@ priv fn rtw_storage_transfer(
                 let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
             }
         }
+        if b.port_telem_enabled {
+            rt_pt_on_storage_transfer(b, dim, x, y, z, face, eff_face, sc, pkind, slot_hash, signed_delta, signed_moved, simulate)
+        }
         return marrow.TransferResult {
             moved: signed_moved,
             remaining: resource.sat_sub_i64(signed_delta, signed_moved),
@@ -4033,6 +4036,9 @@ pub fn rtw_port_query_neighbor(
     let .Some(v) = world_mirror.PortBus.query_neighbor_ports(b.port_bus, dim, x, y, z, face, dom) else {
         return marrow.port_view_empty()
     }
+    if b.port_telem_enabled {
+        rt_pt_on_query_neighbor(b, dim, x, y, z, face, v)
+    }
     rtw_port_view_from_mirror(v)
 }
 
@@ -4245,7 +4251,7 @@ pub fn rtw_port_sync_state_for(
     if clamped > 0i64 && resource_hash == 0u64 {
         return false
     }
-    world_mirror.PortBus.register_port(
+    let ok: bool = world_mirror.PortBus.register_port(
         mut b.port_bus,
         key,
         owner_mod_slot,
@@ -4256,6 +4262,10 @@ pub fn rtw_port_sync_state_for(
         cur.capacity,
         cur.flags,
     )
+    if ok && b.port_telem_enabled {
+        rt_pt_on_sync_state(b, key, cur.amount, clamped, resource_hash)
+    }
+    ok
 }
 
 /// Registers or updates a `PortBus` endpoint on `b.port_bus` enforcing `owner_mod_slot` ownership.
@@ -4329,7 +4339,13 @@ pub fn rtw_port_insert(
 ) -> i64 {
     let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
     let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
-    world_mirror.PortBus.insert(mut b.port_bus, key, resource_hash, meta_id, amount, simulate)
+    if !b.port_telem_enabled {
+        return world_mirror.PortBus.insert(mut b.port_bus, key, resource_hash, meta_id, amount, simulate)
+    }
+    let pre: Option<world_mirror.PortEndpointView> = world_mirror.PortBus.get_port(b.port_bus, key)
+    let accepted: i64 = world_mirror.PortBus.insert(mut b.port_bus, key, resource_hash, meta_id, amount, simulate)
+    rt_pt_on_insert(b, pre, resource_hash, amount, accepted, simulate)
+    accepted
 }
 
 /// Extracts up to `max_amount` units of `(resource_hash, meta_id)` from the `PortBus` endpoint at `(dim, x, y, z, face, domain)`.
@@ -4348,7 +4364,13 @@ pub fn rtw_port_extract(
 ) -> i64 {
     let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
     let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
-    world_mirror.PortBus.extract(mut b.port_bus, key, resource_hash, meta_id, max_amount, simulate)
+    if !b.port_telem_enabled {
+        return world_mirror.PortBus.extract(mut b.port_bus, key, resource_hash, meta_id, max_amount, simulate)
+    }
+    let pre: Option<world_mirror.PortEndpointView> = world_mirror.PortBus.get_port(b.port_bus, key)
+    let taken: i64 = world_mirror.PortBus.extract(mut b.port_bus, key, resource_hash, meta_id, max_amount, simulate)
+    rt_pt_on_extract(b, pre, resource_hash, max_amount, taken, simulate)
+    taken
 }
 
 /// Atomically transfers up to `max_amount` units of `(resource_hash, meta_id)` between two distinct `PortBus` endpoints.
@@ -4372,7 +4394,14 @@ pub fn rtw_port_transfer(
     let dom: world_mirror.PortDomain = world_mirror.PortDomain.from_u64(domain)
     let src: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(src_dim, sx, sy, sz, sface, dom)
     let dst: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dst_dim, dx, dy, dz, dface, dom)
-    world_mirror.PortBus.transfer(mut b.port_bus, src, dst, resource_hash, meta_id, max_amount)
+    if !b.port_telem_enabled {
+        return world_mirror.PortBus.transfer(mut b.port_bus, src, dst, resource_hash, meta_id, max_amount)
+    }
+    let pre_src: Option<world_mirror.PortEndpointView> = world_mirror.PortBus.get_port(b.port_bus, src)
+    let pre_dst: Option<world_mirror.PortEndpointView> = world_mirror.PortBus.get_port(b.port_bus, dst)
+    let moved: i64 = world_mirror.PortBus.transfer(mut b.port_bus, src, dst, resource_hash, meta_id, max_amount)
+    rt_pt_on_transfer(b, src, dst, pre_src, pre_dst, resource_hash, max_amount, moved)
+    moved
 }
 
 priv fn rtw_upsert_player_effect_record(
