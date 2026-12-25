@@ -956,7 +956,7 @@ public final class HostAbi {
     public static final int CMD_WORLD_MIRROR_SYNC = 33;
     /** v2 header (16 B + component bytes): meta_id:u32, codec_flags:u32, blob_hash:u64. */
     public static final int CMD_COMPONENT_INTERN = 34;
-    /** v2 header (24 B + slot_count * 24 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64. */
+    /** v2 header (24 B + slot_count * 40 B): dim:i32, face:u8, kind:u8, slot_count:u16, pos64:u64, gen:u64. */
     public static final int CMD_PORT_MIRROR_SYNC = 35;
     /** 16 B: x:f32, y:f32, button:u8, action:u8, pad:u16, flags:u32 (opcode 36; 26..35 are assigned). */
     public static final int CMD_SYNTH_MOUSE = 36;

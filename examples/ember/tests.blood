@@ -577,10 +577,12 @@ test "ember_manifest_parses_cleanly" {
         | manifest.HOOK_SERVER_TICK
         | manifest.HOOK_CLIENT_TICK
         | manifest.HOOK_HUD_2D
+        | manifest.HOOK_PLAYER_LEAVE
         | manifest.HOOK_BLOCK_PLACE
         | manifest.HOOK_BLOCK_BREAK
         | manifest.HOOK_BLOCK_INTERACT
         | manifest.HOOK_WORLD_LOAD
+        | manifest.HOOK_WORLD_SAVE
         | manifest.HOOK_COMBAT_DAMAGE
         | manifest.HOOK_ITEM_ACTION
         | manifest.HOOK_WORLD_RENDER_INSTANCED
@@ -600,4 +602,223 @@ test "ember_base_content_pack_includes_pedestal_shape" {
     assert content.find_block_shape(bytes, pedestal_id()) != .Some(content.BlockShapeBox.full_cube())
     assert content.find_block_shape(bytes, forge_id()) == .Some(content.BlockShapeBox.full_cube())
     assert content.find_block_shape(bytes, emberite_ore_id()) == .Some(content.BlockShapeBox.full_cube())
+}
+
+test "ember_forge_switch_with_only_stack_carried_flushes_back_to_host" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let dirt_hash: u64 = content.id_hash("minecraft", "dirt")
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert marrow.WorldWrite.set_player_slot(pid, 24u16, marrow.StackHandle {
+            key: resource.key_from_bits(dirt_hash)
+            amount: 64i64
+            aux_val: 0u64
+        })
+    }
+
+    // Open forge A, pick up the player's only stack (MC slot 24 -> UI inv_15),
+    // then immediately interact with forge B on the same tick.
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 0i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHost(sim) } {
+        assert on_block_interact_v2()
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_15", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+    }
+
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 2i32, 64i32, 2i32))
+    provide { marrow.SimHost(sim) } {
+        assert on_block_interact_v2()
+        let total: i64 = 0i64
+        let sl: u16 = 0u16
+        while sl < 36u16 {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, sl)
+            if !marrow.stack_handle_is_empty(sh) && sh.key.bits == dirt_hash {
+                total += sh.amount
+            }
+            sl += 1u16
+        }
+        assert total == 64i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.synced_player_inv
+                assert box_val.state.screen.session_returns.len() == 0u64
+                assert box_val.state.screen.pending_returns.len() == 0u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+priv fn et_sample_mcp1_damage_patch(dmg: u32) -> Vec<u8> {
+    let key: str = "minecraft:damage"
+    let kb: [u8] = key
+    let kh: u64 = std.hash.xxh64(kb, 0u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + 16u64 + kb.len() + 4u64)
+    out.push_u32_le(EHK_MCP1_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(1u32)
+    out.push_u64_le(kh)
+    out.push_u16_le(kb.len().to_u16())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(4u32)
+    out.push_bytes(kb)
+    out.push_u32_le(dmg)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "ember_forge_player_leave_and_world_save_preserve_or_defer_meta_id" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let gate: std.sync.Shared<std.sync.Mutex<V2tCloseGate>> = std.sync.Shared.new_mutex<V2tCloseGate>(V2tCloseGate {
+        reject_close: false
+        close_calls: 0u64
+        reject_drop: false
+    })
+    defer {
+        std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+            g.reject_drop = false
+            g.transient_drop = false
+        })
+        provide { marrow.SimHost(sim) } {
+            on_shutdown()
+            reset_live_state()
+        }
+        std.sync.Shared.release_mutex(move gate)
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let pick_hash: u64 = content.id_hash("minecraft", "diamond_pickaxe")
+    let patch: Vec<u8> = et_sample_mcp1_damage_patch(42u32)
+    let orig_meta: u32 = 0x8000_0055u32
+    let unexportable_meta: u32 = 7u32
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/meta_reopen")
+    })
+
+    // 1. on_player_leave returns a carried stateful stack directly to the player's inventory.
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        assert on_world_load()
+        assert marrow.WorldWrite.component_intern(orig_meta, patch.view_of())
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(pick_hash)
+            amount: 1i64
+            aux_val: orig_meta.to_u64()
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 0i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHost(sim) } { assert on_block_interact_v2() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        let _ = on_server_tick()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+    }
+    let lv_ev: marrow.EventContext = marrow.event_context_empty()
+    lv_ev.player_id = pid
+    marrow.sim_set_event_context(sim, lv_ev)
+    provide { marrow.SimHost(sim) } {
+        assert on_player_leave()
+        let back: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert back.key.bits == pick_hash && back.amount == 1i64 && back.aux_val == orig_meta.to_u64()
+        assert !live_state_snapshot().forge_screen_open
+    }
+
+    // 2. When drop_item is blocked during on_world_save, exportable MCP1 is persisted and
+    //    re-interned across same-JVM world close/reopen (after clearing interned_components),
+    //    while unexportable non-zero meta_id stays meta_unresolved = true even though
+    //    world_dir and saved_pending_hash match.
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = true })
+    provide { marrow.SimHost(sim) } {
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: pid.to_u64(), dim: 0i32, bx: 0i32, by: 64i32, bz: 2i32, slot_id: -1i32,
+                        stack: storage.SlotStack.new(pick_hash, 1i32, 1i32, orig_meta),
+                        retry_drop: true,
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                assert ehk_push_pending_entry(
+                    mut box_val.state.screen.pending_returns,
+                    EmberPendingReturn {
+                        owner_id: pid.to_u64(), dim: 0i32, bx: 0i32, by: 64i32, bz: 2i32, slot_id: -1i32,
+                        stack: storage.SlotStack.new(pick_hash, 1i32, 1i32, unexportable_meta),
+                        retry_drop: true,
+                    },
+                    EHK_PENDING_RETURNS_MAX,
+                )
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            assert on_world_save()
+        }
+    }
+    // Simulate Mc264Adapter.onServerStop clearing ComponentInternBridge without HOOK_SHUTDOWN.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.interned_components.clear()
+        s.interned_component_bytes = 0u64
+    })
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
+    provide { marrow.SimHost(sim) } {
+        assert on_world_load()
+        let new_meta: u32 = 0u32
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 2u64
+                let e0: EmberPendingReturn = box_val.state.screen.pending_returns[0u64]
+                let e1: EmberPendingReturn = box_val.state.screen.pending_returns[1u64]
+                assert !e0.meta_unresolved && e0.retry_drop
+                assert e0.stack.meta_id >= EHK_REINTERN_META_ID_BASE && e0.stack.meta_id != orig_meta
+                new_meta = e0.stack.meta_id
+                assert e1.meta_unresolved && !e1.retry_drop && e1.stack.meta_id == unexportable_meta
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        let rbuf: Vec<u8> = Vec.filled<u8>(patch.len(), 0u8)
+        assert marrow.WorldRead.component_read(new_meta, 0u64, mut rbuf.view_of_mut()) == patch.len().to_i64()
+        assert std.slice.eq<u8>(rbuf.view_of(), patch.view_of())
+
+        // 3. on_world_save flushes the re-interned entry while leaving the deferred entry untouched.
+        assert on_world_save()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].meta_unresolved
+                assert box_val.state.screen.pending_returns[0u64].stack.meta_id == unexportable_meta
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        let want_drop: u64 = resource.key_new(.Item, content.canonical_fold_id28(pick_hash), new_meta).bits
+        assert v2t_count_dropped_item(sim, want_drop) == 1i64
+    }
 }
