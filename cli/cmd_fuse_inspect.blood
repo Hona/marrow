@@ -13,6 +13,10 @@ priv struct FusedPackSummary {
     pub clot_bytes: u64
     /// Bitwise union of all fused mod hook masks.
     pub union_hooks: u64
+    /// Bitwise union of all fused mod extended hook masks (`EXT_HOOK_*`).
+    pub union_ext_hooks: u64
+    /// `true` when any fused mod subscribes to `.AudioTick`.
+    pub has_audio_tick: bool
     /// Bitwise union of all fused mod capability masks.
     pub union_caps: u64
     /// Elapsed manifest parsing time in nanoseconds.
@@ -46,6 +50,8 @@ priv fn empty_fuse_err(msg: str) -> FusedPackSummary {
         asset_count: 0u64
         clot_bytes: 0u64
         union_hooks: 0u64
+        union_ext_hooks: 0u64
+        has_audio_tick: false
         union_caps: 0u64
         parse_ns: 0u64
         solve_ns: 0u64
@@ -105,6 +111,8 @@ pub const FOURCC_MCAT: u32 = wire.FOURCC_MCAT
 pub const FOURCC_MCMD: u32 = wire.FOURCC_MCMD
 /// Little-endian FourCC for the declarative player-owned `client_config` subtable (`"MCFG"`, v1).
 pub const FOURCC_MCFG: u32 = wire.FOURCC_MCFG
+/// Little-endian FourCC for the optional per-mod extended-hook metadata subtable (`"MEHK"`, v1).
+pub const FOURCC_MEHK: u32 = wire.FOURCC_MEHK
 
 priv fn mmet_data_version_for_mc(mc_code: u32) -> u32 {
     if mc_code == wire.MC_26_4_1 {
@@ -1334,6 +1342,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     let img_len: u64 = image.len()
     let m_len: u64 = resolved_n
     let union_hooks: u64 = solved.union_hooks_mask
+    let (union_ext_hooks, has_audio_tick): (u64, bool) = fuse_union_extra_hooks(mods.view_of(), solved.order.view_of())
     let union_caps: u64 = solved.union_caps_mask
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
@@ -1357,6 +1366,8 @@ priv fn fuse_mods_from_dir_with_outputs(
             asset_count: fin.asset_count
             clot_bytes: img_len
             union_hooks: union_hooks
+            union_ext_hooks: union_ext_hooks
+            has_audio_tick: has_audio_tick
             union_caps: union_caps
             parse_ns: parse_ns
             solve_ns: solve_ns
@@ -1405,6 +1416,8 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
             asset_count: 1u64 + c_tag_count
             clot_bytes: img_len
             union_hooks: 0u64
+            union_ext_hooks: 0u64
+            has_audio_tick: false
             union_caps: 0u64
             parse_ns: 0u64
             solve_ns: 0u64
@@ -2680,6 +2693,10 @@ priv struct FuseAssetStage {
     pub mcmd: manifest.McmdTable
     /// Structured `MCFG` v1 player-owned `client_config` keys merged across manifests and `--merge-clot`.
     pub mcfg: manifest.McfgTable
+    /// Structured `MEHK` v1 per-mod extended-hook metadata merged across manifests and `--merge-clot`.
+    pub mehk: manifest.MehkTable
+    /// Mod IDs seeded from the current pack's manifests so `--merge-clot` cannot leak stale `MEHK` entries onto them.
+    pub mehk_seeded_ids: Map<str, bool>
     /// Extra loaded mod ID hashes unlocked by imported companion addon JARs.
     pub extra_loaded_mods: Vec<u64>
     /// Count of external `.clot` images ingested.
@@ -2789,6 +2806,8 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         mcat: manifest.McatTable { records: Vec.new<manifest.CatalogRecord>(), config_providers: Vec.new<manifest.CatalogConfigProvider>() }
         mcmd: manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
         mcfg: manifest.McfgTable { mods: Vec.new<manifest.McfgModEntry>() }
+        mehk: manifest.MehkTable { mods: Vec.new<manifest.MehkModEntry>() }
+        mehk_seeded_ids: Map.new<str, bool>()
         extra_loaded_mods: Vec.new<u64>()
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
@@ -4045,6 +4064,24 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
             if manifest.decode_mcfg_v1(payload) is .Ok(ftbl) {
                 manifest.merge_mcfg_into(mut st.mcfg, ftbl)
             }
+        } else if sub.fourcc == FOURCC_MEHK {
+            if manifest.decode_mehk_v1(payload) is .Ok(htbl) {
+                let kept: Vec<manifest.MehkModEntry> = Vec.new<manifest.MehkModEntry>()
+                let hi: u64 = 0u64
+                while hi < htbl.mods.len() {
+                    if !st.mehk_seeded_ids.contains(htbl.mods[hi].mod_id) {
+                        kept.push(manifest.MehkModEntry {
+                            mod_id: htbl.mods[hi].mod_id.clone(),
+                            ext_hooks_mask: htbl.mods[hi].ext_hooks_mask,
+                            audio_tick: htbl.mods[hi].audio_tick,
+                        })
+                    }
+                    hi += 1u64
+                }
+                if kept.len() > 0u64 {
+                    manifest.merge_mehk_into(mut st.mehk, manifest.MehkTable { mods: move kept })
+                }
+            }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
                 deferred_bmod = .Some(sub)
@@ -4802,6 +4839,14 @@ priv fn fuse_stage_finalize_sections(
         bin_tags.push(FOURCC_MCFG)
         bin_payloads.push(move mcfg_bytes)
     }
+    if st.mehk.mods.len() > 0u64 {
+        let mehk_bytes: Vec<u8> = manifest.encode_mehk_v1(st.mehk.mods.view_of())
+        if mehk_bytes.len() > manifest.MEHK_MAX_BYTES {
+            return .Err("MEHK extended-hook subtable exceeds 512 KiB limit (${mehk_bytes.len()} bytes)")
+        }
+        bin_tags.push(FOURCC_MEHK)
+        bin_payloads.push(move mehk_bytes)
+    }
     if mc_code != 0u32 {
         let mmet: Vec<u8> = encode_mmet_v1(mc_code, both_mods_hash, mcnt_bytes.view_of())
         bin_tags.push(FOURCC_MMET)
@@ -4950,6 +4995,43 @@ priv fn fuse_stage_seed_mcat(
     if cfg_mods.len() > 0u64 {
         manifest.merge_mcfg_into(mut st.mcfg, manifest.McfgTable { mods: move cfg_mods })
     }
+    let mehk_mods: Vec<manifest.MehkModEntry> = Vec.new<manifest.MehkModEntry>()
+    let ei: u64 = 0u64
+    while ei < order.len() {
+        let oi: u64 = order[ei].to_u64()
+        if oi < mods.len() {
+            st.mehk_seeded_ids.insert(mods[oi].id.clone(), true)
+            let em: u64 = mods[oi].ext_hooks_mask & manifest.EXT_HOOK_VALID_MASK
+            if em != 0u64 || mods[oi].audio_tick {
+                mehk_mods.push(manifest.MehkModEntry {
+                    mod_id: mods[oi].id.clone(),
+                    ext_hooks_mask: em,
+                    audio_tick: mods[oi].audio_tick,
+                })
+            }
+        }
+        ei += 1u64
+    }
+    if mehk_mods.len() > 0u64 {
+        manifest.merge_mehk_into(mut st.mehk, manifest.MehkTable { mods: move mehk_mods })
+    }
+}
+
+priv fn fuse_union_extra_hooks(mods: [manifest.ModManifest], order: [u32]) -> (u64, bool) {
+    let ext_mask: u64 = 0u64
+    let audio_tick: bool = false
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i].to_u64()
+        if idx < mods.len() {
+            ext_mask = ext_mask | (mods[idx].ext_hooks_mask & manifest.EXT_HOOK_VALID_MASK)
+            if mods[idx].audio_tick {
+                audio_tick = true
+            }
+        }
+        i += 1u64
+    }
+    (ext_mask, audio_tick)
 }
 
 priv fn nonzero_u32(v: u32) -> u32 {
@@ -7115,6 +7197,7 @@ priv fn assemble_compiled_clot_with_outputs(
         total_ns: total_ns
     }
 
+    let (union_ext_hooks, has_audio_tick): (u64, bool) = fuse_union_extra_hooks(mods.view_of(), solved.order.view_of())
     .Ok(FuseRunResult {
         summary: FusedPackSummary {
             mc_ver: mc_ver.clone()
@@ -7122,6 +7205,8 @@ priv fn assemble_compiled_clot_with_outputs(
             asset_count: fin.asset_count
             clot_bytes: img_len
             union_hooks: solved.union_hooks_mask
+            union_ext_hooks: union_ext_hooks
+            has_audio_tick: has_audio_tick
             union_caps: solved.union_caps_mask
             parse_ns: parse_ns
             solve_ns: solve_ns
@@ -7634,6 +7719,10 @@ priv fn format_fuse_json_full(
     jb.push_u64(res.union_hooks)
     jb.push_str(",\"union_caps_mask\":")
     jb.push_u64(res.union_caps)
+    jb.push_str(",\"union_ext_hooks_mask\":")
+    jb.push_u64(res.union_ext_hooks)
+    jb.push_str(",\"audio_tick\":")
+    jb.push_str(if res.has_audio_tick { "true" } else { "false" })
     jb.push_str(",\"total_us\":")
     json_push_f64(mut jb, total_us, 2u8)
     jb.push_str(",\"merged_clot_count\":")
@@ -7989,10 +8078,6 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 
     let total_us: f64 = res.total_ns.to_f64() / 1000.0f64
     let total_ms: f64 = total_us / 1000.0f64
-    let hooks_hex: str = "0x"
-    hooks_hex.push_hex_u64(res.union_hooks, 16u64)
-    let caps_hex: str = "0x"
-    caps_hex.push_hex_u64(res.union_caps, 16u64)
 
     if as_json {
         out_line(format_fuse_json_full(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, upstream_summary, warnings, timings, largest_inputs))
@@ -8031,7 +8116,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                     out_line("  top data:   ${fuse_format_input_list(largest_inputs.asset_data_dirs)}")
                 }
             }
-            out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
+            out_line(format_fuse_hooks_line(res.union_hooks, res.union_ext_hooks, res.has_audio_tick, res.union_caps))
             if c_tag_count > 0u64 {
                 out_line("  c_tags:   ${c_tag_count}")
             }
@@ -8128,6 +8213,35 @@ priv fn inspect_mmet_summary(raw: [u8]) -> Option<(str, u32, u64, u64)> {
         ""
     }
     .Some((move ver, bmod_abi, schema_hash, req_hash))
+}
+
+priv fn format_fuse_hooks_line(union_hooks: u64, union_ext_hooks: u64, has_audio_tick: bool, union_caps: u64) -> str {
+    let out: str = "  hooks:    0x"
+    out.push_hex_u64(union_hooks, 16u64)
+    if union_ext_hooks != 0u64 {
+        out.push("  ext_hooks: 0x")
+        out.push_hex_u64(union_ext_hooks, 16u64)
+    }
+    if has_audio_tick {
+        out.push("  audio_tick: true")
+    }
+    out.push("  caps: 0x")
+    out.push_hex_u64(union_caps, 16u64)
+    out
+}
+
+priv fn inspect_mehk_table(raw: [u8]) -> manifest.MehkTable {
+    let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+    let .Some((off, len)) = lookup_bin_subtable(s5, FOURCC_MEHK) else {
+        return manifest.MehkTable { mods: Vec.new<manifest.MehkModEntry>() }
+    }
+    if off > s5.len() || len > s5.len() - off {
+        return manifest.MehkTable { mods: Vec.new<manifest.MehkModEntry>() }
+    }
+    match manifest.decode_mehk_v1(s5[off..off + len]) {
+        .Ok(tbl) => move tbl,
+        .Err { .. } => manifest.MehkTable { mods: Vec.new<manifest.MehkModEntry>() },
+    }
 }
 
 priv fn inspect_status_line(path: str, digest_ok: bool, digest_err: str) -> str {
@@ -8253,12 +8367,14 @@ priv fn format_inspect_json(
         jb.push_byte('}')
     }
     jb.push_str("],\"mods\":[")
+    let mehk: manifest.MehkTable = inspect_mehk_table(raw)
     let m: u32 = 0u32
     while m < shown_mods {
         if m > 0u32 { jb.push_byte(',') }
         let ev: pack.ModEntryView = pack.mod_entry(raw, m)
         let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
         let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
+        let (ext_mask, audio_tick): (u64, bool) = manifest.mehk_lookup(mehk, mid) ?? (0u64, false)
         jb.push_str("{\"id\":")
         json_push_str(mut jb, mid)
         jb.push_str(",\"version\":")
@@ -8272,7 +8388,13 @@ priv fn format_inspect_json(
         jb.push_str(",\"hooks_mask\":")
         jb.push_u64(ev.hooks_mask)
         jb.push_str(",\"hooks\":")
-        json_push_str(mut jb, manifest.format_hooks(ev.hooks_mask))
+        json_push_str(mut jb, manifest.format_hooks_with_audio(ev.hooks_mask, ext_mask, audio_tick))
+        jb.push_str(",\"ext_hooks_mask\":")
+        jb.push_u64(ext_mask)
+        jb.push_str(",\"ext_hooks\":")
+        json_push_str(mut jb, manifest.format_hooks_all(0u64, ext_mask))
+        jb.push_str(",\"audio_tick\":")
+        jb.push_str(if audio_tick { "true" } else { "false" })
         jb.push_byte('}')
         m += 1u32
     }
@@ -8415,14 +8537,22 @@ priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             }
         }
         out_line("mods (${mcount}):")
+        let mehk: manifest.MehkTable = inspect_mehk_table(raw)
         let m: u32 = 0u32
         while m < shown_mods {
             let ev: pack.ModEntryView = pack.mod_entry(raw, m)
             let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
             let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
+            let (ext_mask, audio_tick): (u64, bool) = manifest.mehk_lookup(mehk, mid) ?? (0u64, false)
             let caps_s: str = manifest.format_caps(ev.caps_mask)
-            let hooks_s: str = manifest.format_hooks(ev.hooks_mask)
-            out_line("  - ${mid} ${mver} (${side_u8_name(ev.side)}) caps=${caps_s} hooks=${hooks_s}")
+            let hooks_s: str = manifest.format_hooks_with_audio(ev.hooks_mask, ext_mask, audio_tick)
+            if manifest.has_unknown_ext_hooks(ext_mask) {
+                let ext_hex: str = "0x"
+                ext_hex.push_hex_u64(ext_mask, 16u64)
+                out_line("  - ${mid} ${mver} (${side_u8_name(ev.side)}) caps=${caps_s} hooks=${hooks_s} ext_hooks=${ext_hex}")
+            } else {
+                out_line("  - ${mid} ${mver} (${side_u8_name(ev.side)}) caps=${caps_s} hooks=${hooks_s}")
+            }
             m += 1u32
         }
     }
@@ -11397,6 +11527,7 @@ test "cli_fuse_warns_on_unwired_host_hooks_non_fatal" {
         assert r_ee_264.summary.err.len() == 0u64
         assert r_ee_264.warnings.len() == 0u64
         assert r_ee_264.summary.union_hooks == 0u64
+        assert r_ee_264.summary.union_ext_hooks == manifest.EXT_HOOK_ENTITY_EVENT
         let r_ee_21: FuseRunResult = fuse_mods_from_dir_with_opts(ee_dir, "", "1.21.1", false, false, fuse_extra_opts_empty())
         assert r_ee_21.summary.err.len() == 0u64
         assert r_ee_21.warnings.len() == 1u64
@@ -12464,5 +12595,289 @@ test "cli_builtin_resourcepacks_pack_sandbox_fuse_merge_and_strict_logs" {
         assert pack_mod_layers(mod_dir, pjoin(base, "packed-badmeta")) is .Err
         let badmeta_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
         assert badmeta_run.summary.err.contains("marrow.activation")
+    }
+}
+
+test "cli_fuse_inspect_ext_hooks_and_audio_tick" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-ext-hooks-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 1. ext_hooks == 0 and !audio_tick: omits MEHK and keeps plain-text lines unchanged.
+        let plain_dir: str = pjoin(base, "plain")
+        assert fs_mkdir_all(plain_dir)
+        assert fs_write_text(
+            pjoin(plain_dir, "marrow.blood"),
+            "Mod {\n    id: \"plain\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: [.Init, .Shutdown]\n    deps: []\n}\n",
+        )
+        let plain_clot: str = pjoin(base, "out/plain.clot")
+        assert cmd_fuse(["fuse", plain_dir.clone(), "-o", plain_clot.clone()]) == 0u8
+        let plain_fuse_txt: str = install_capture_take(out_cap)
+        assert plain_fuse_txt.contains("  hooks:    0x0000000000000003  caps: 0x0000000000000000\n")
+        assert !plain_fuse_txt.contains("ext_hooks")
+        assert !plain_fuse_txt.contains("audio_tick")
+
+        assert cmd_fuse(["fuse", plain_dir, "-o", plain_clot.clone(), "--json"]) == 0u8
+        let plain_fuse_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(plain_fuse_json)
+        assert plain_fuse_json.contains("\"union_hooks_mask\":3,\"union_caps_mask\":0,\"union_ext_hooks_mask\":0,\"audio_tick\":false")
+
+        let .Some(plain_bytes) = fs_read_bytes(plain_clot) else { assert false; return }
+        let plain_s5: [u8] = pack.section_slice(plain_bytes.view_of(), pack.SECT_BIN_TABLES)
+        assert lookup_bin_subtable(plain_s5, FOURCC_MEHK).is_none()
+
+        assert cmd_inspect(["inspect", plain_clot.clone()]) == 0u8
+        let plain_ins_txt: str = install_capture_take(out_cap)
+        assert plain_ins_txt.contains("  - plain 0.1.0 (both) caps=[] hooks=[.Init, .Shutdown]\n")
+        assert !plain_ins_txt.contains("MEHK")
+        assert !plain_ins_txt.contains("ext_hooks")
+
+        assert cmd_inspect(["inspect", plain_clot, "--json"]) == 0u8
+        let plain_ins_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(plain_ins_json)
+        assert plain_ins_json.contains("\"hooks_mask\":3,\"hooks\":\"[.Init, .Shutdown]\",\"ext_hooks_mask\":0,\"ext_hooks\":\"[]\",\"audio_tick\":false")
+
+        // 2. Single mod declaring .RedstoneWire (matches issue #719).
+        let ac_dir: str = pjoin(base, "alternatecurrent")
+        assert fs_mkdir_all(ac_dir)
+        assert fs_write_text(
+            pjoin(ac_dir, "marrow.blood"),
+            "Mod {\n    id: \"alternatecurrent\"\n    version: \"0.0.1\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldRead, .WorldWrite, .Save]\n    hooks: [.Init, .Shutdown, .WorldLoad, .WorldSave, .ConfigReload, .CommandExec, .RedstoneWire]\n    deps: []\n}\n",
+        )
+        let ac_clot: str = pjoin(base, "out/alternatecurrent.clot")
+        assert cmd_fuse(["fuse", ac_dir.clone(), "-o", ac_clot.clone()]) == 0u8
+        let ac_fuse_txt: str = install_capture_take(out_cap)
+        assert ac_fuse_txt.contains("  ext_hooks: 0x0000000000000200  caps: 0x")
+        assert !ac_fuse_txt.contains("audio_tick")
+
+        assert cmd_fuse(["fuse", ac_dir, "-o", ac_clot.clone(), "--json"]) == 0u8
+        let ac_fuse_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(ac_fuse_json)
+        assert ac_fuse_json.contains("\"union_ext_hooks_mask\":512,\"audio_tick\":false")
+
+        let .Some(ac_bytes) = fs_read_bytes(ac_clot) else { assert false; return }
+        let ac_raw: [u8] = ac_bytes.view_of()
+        assert !manifest.has_unknown_hooks(pack.mod_entry(ac_raw, 0u32).hooks_mask)
+        let ac_s5: [u8] = pack.section_slice(ac_raw, pack.SECT_BIN_TABLES)
+        assert parse_bin_subtables_strict(ac_s5) is .Ok { .. }
+        assert lookup_bin_subtable(ac_s5, FOURCC_MEHK).is_some()
+
+        assert cmd_inspect(["inspect", ac_clot.clone()]) == 0u8
+        let ac_ins_txt: str = install_capture_take(out_cap)
+        assert ac_ins_txt.contains("  - MEHK  off=")
+        assert ac_ins_txt.contains("  - alternatecurrent 0.0.1 (server) caps=[.WorldRead, .WorldWrite, .Save] hooks=[.Init, .Shutdown, .WorldLoad, .WorldSave, .ConfigReload, .CommandExec, .RedstoneWire]\n")
+
+        assert cmd_inspect(["inspect", ac_clot, "--json"]) == 0u8
+        let ac_ins_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(ac_ins_json)
+        assert ac_ins_json.contains("\"hooks\":\"[.Init, .Shutdown, .WorldLoad, .WorldSave, .ConfigReload, .CommandExec, .RedstoneWire]\",\"ext_hooks_mask\":512,\"ext_hooks\":\"[.RedstoneWire]\",\"audio_tick\":false")
+
+        // 3. Multi-mod pack combining .RedstoneWire, .PlayerDeath, .AudioTick, and a plain mod.
+        let multi_dir: str = pjoin(base, "multi")
+        assert fs_mkdir_all(pjoin(multi_dir, "ac"))
+        assert fs_mkdir_all(pjoin(multi_dir, "graves"))
+        assert fs_mkdir_all(pjoin(multi_dir, "earshot"))
+        assert fs_mkdir_all(pjoin(multi_dir, "quiet"))
+        assert fs_write_text(
+            pjoin(multi_dir, "ac/marrow.blood"),
+            "Mod {\n    id: \"ac\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldWrite]\n    hooks: [.RedstoneWire]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(multi_dir, "graves/marrow.blood"),
+            "Mod {\n    id: \"graves\"\n    version: \"0.2.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldRead]\n    hooks: [.Init, .PlayerDeath]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(multi_dir, "earshot/marrow.blood"),
+            "Mod {\n    id: \"earshot\"\n    version: \"0.3.0\"\n    side: .Client\n    mc: [\"26.4.1\"]\n    caps: [.Audio]\n    hooks: [.AudioTick]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(multi_dir, "quiet/marrow.blood"),
+            "Mod {\n    id: \"quiet\"\n    version: \"0.4.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: [.Init]\n    deps: []\n}\n",
+        )
+        let multi_clot: str = pjoin(base, "out/multi.clot")
+        assert cmd_fuse(["fuse", multi_dir.clone(), "-o", multi_clot.clone()]) == 0u8
+        let multi_fuse_txt: str = install_capture_take(out_cap)
+        assert multi_fuse_txt.contains("  hooks:    0x0000000000000001  ext_hooks: 0x0000000000000201  audio_tick: true  caps: 0x")
+
+        assert cmd_fuse(["fuse", multi_dir.clone(), "-o", multi_clot.clone(), "--json"]) == 0u8
+        let multi_fuse_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(multi_fuse_json)
+        assert multi_fuse_json.contains("\"union_ext_hooks_mask\":513,\"audio_tick\":true")
+
+        assert cmd_inspect(["inspect", multi_clot.clone()]) == 0u8
+        let multi_ins_txt: str = install_capture_take(out_cap)
+        assert multi_ins_txt.contains("  - ac 0.1.0 (server) caps=[.WorldWrite] hooks=[.RedstoneWire]\n")
+        assert multi_ins_txt.contains("  - graves 0.2.0 (server) caps=[.WorldRead] hooks=[.Init, .PlayerDeath]\n")
+        assert multi_ins_txt.contains("  - earshot 0.3.0 (client) caps=[.Audio] hooks=[.AudioTick]\n")
+        assert multi_ins_txt.contains("  - quiet 0.4.0 (both) caps=[] hooks=[.Init]\n")
+
+        assert cmd_inspect(["inspect", multi_clot, "--json"]) == 0u8
+        let multi_ins_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(multi_ins_json)
+        assert multi_ins_json.contains("\"id\":\"ac\",\"version\":\"0.1.0\",\"side\":\"server\"")
+        assert multi_ins_json.contains("\"hooks_mask\":0,\"hooks\":\"[.RedstoneWire]\",\"ext_hooks_mask\":512,\"ext_hooks\":\"[.RedstoneWire]\",\"audio_tick\":false")
+        assert multi_ins_json.contains("\"hooks_mask\":1,\"hooks\":\"[.Init, .PlayerDeath]\",\"ext_hooks_mask\":1,\"ext_hooks\":\"[.PlayerDeath]\",\"audio_tick\":false")
+        assert multi_ins_json.contains("\"hooks_mask\":0,\"hooks\":\"[.AudioTick]\",\"ext_hooks_mask\":0,\"ext_hooks\":\"[]\",\"audio_tick\":true")
+        assert multi_ins_json.contains("\"hooks_mask\":1,\"hooks\":\"[.Init]\",\"ext_hooks_mask\":0,\"ext_hooks\":\"[]\",\"audio_tick\":false")
+
+        // 4. Compiled assembly path carries union_ext_hooks, has_audio_tick, and MEHK.
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let .Ok { value: comp } = assemble_compiled_clot(multi_dir, "26.4.1", false, false, fake_bmod) else {
+            assert false
+            return
+        }
+        assert comp.summary.union_ext_hooks == (manifest.EXT_HOOK_PLAYER_DEATH | manifest.EXT_HOOK_REDSTONE_WIRE)
+        assert comp.summary.has_audio_tick
+        let comp_clot: str = pjoin(base, "out/multi_compiled.clot")
+        assert fs_write_bytes(comp_clot, comp.summary.image.view_of())
+        assert cmd_inspect(["inspect", comp_clot]) == 0u8
+        let comp_ins_txt: str = install_capture_take(out_cap)
+        assert comp_ins_txt.contains("hooks=[.RedstoneWire]\n")
+        assert comp_ins_txt.contains("hooks=[.Init, .PlayerDeath]\n")
+        assert comp_ins_txt.contains("hooks=[.AudioTick]\n")
+
+        // 5. Legacy .clot without MEHK still inspects cleanly.
+        let leg_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ls: u32 = leg_cb.add_mod("legacy", "1.0.0", 1u8, 0u64, manifest.HOOK_INIT)
+        leg_cb.set_topo_order([0u16])
+        let leg_img: Vec<u8> = pack.ClotBuilder.finish(move leg_cb)
+        let leg_clot: str = pjoin(base, "out/legacy.clot")
+        assert fs_write_bytes(leg_clot, leg_img.view_of())
+        assert cmd_inspect(["inspect", leg_clot, "--json"]) == 0u8
+        let leg_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(leg_json)
+        assert leg_json.contains("\"hooks_mask\":1,\"hooks\":\"[.Init]\",\"ext_hooks_mask\":0,\"ext_hooks\":\"[]\",\"audio_tick\":false")
+
+        // 6. Future unknown ext_hooks_mask bit is surfaced in plain text and preserved in JSON.
+        let fut_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _fs: u32 = fut_cb.add_mod("future", "1.0.0", 1u8, 0u64, 0u64)
+        fut_cb.set_topo_order([0u16])
+        let fut_mehk: Vec<u8> = manifest.encode_mehk_v1([
+            manifest.MehkModEntry { mod_id: "future", ext_hooks_mask: 1u64 << 40u64, audio_tick: false },
+        ])
+        let fut_bt: Vec<u8> = encode_bin_tables_dir([FOURCC_MEHK], [move fut_mehk], 0u32, -1i64)
+        fut_cb.set_bin_tables(fut_bt.view_of())
+        let fut_clot: str = pjoin(base, "out/future.clot")
+        assert fs_write_bytes(fut_clot, pack.ClotBuilder.finish(move fut_cb).view_of())
+        assert cmd_inspect(["inspect", fut_clot.clone()]) == 0u8
+        let fut_txt: str = install_capture_take(out_cap)
+        assert fut_txt.contains("  - future 1.0.0 (server) caps=[] hooks=[] ext_hooks=0x0000010000000000\n")
+        assert cmd_inspect(["inspect", fut_clot, "--json"]) == 0u8
+        let fut_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(fut_json)
+        assert fut_json.contains("\"ext_hooks_mask\":1099511627776,\"ext_hooks\":\"[]\",\"audio_tick\":false")
+
+        // 7. Corrupt MEHK subtable degrades cleanly without trapping.
+        let bad_cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _bs: u32 = bad_cb.add_mod("broken", "1.0.0", 1u8, 0u64, manifest.HOOK_INIT)
+        bad_cb.set_topo_order([0u16])
+        let bad_payload: Vec<u8> = [0x4Du8, 0x45u8, 0x48u8, 0x4Bu8, 0xFFu8]
+        let bad_bt: Vec<u8> = encode_bin_tables_dir([FOURCC_MEHK], [move bad_payload], 0u32, -1i64)
+        bad_cb.set_bin_tables(bad_bt.view_of())
+        let bad_clot: str = pjoin(base, "out/bad_mehk.clot")
+        assert fs_write_bytes(bad_clot, pack.ClotBuilder.finish(move bad_cb).view_of())
+        assert cmd_inspect(["inspect", bad_clot, "--json"]) == 0u8
+        let bad_json: str = install_capture_take(out_cap)
+        assert_valid_json_str(bad_json)
+        assert bad_json.contains("\"hooks_mask\":1,\"hooks\":\"[.Init]\",\"ext_hooks_mask\":0,\"ext_hooks\":\"[]\",\"audio_tick\":false")
+    }
+}
+
+test "cli_fuse_merge_clot_merges_mehk_without_duplicates_or_stale_leak" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-mehk-merge-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let a_dir: str = pjoin(base, "a")
+        assert fs_mkdir_all(a_dir)
+        assert fs_write_text(
+            pjoin(a_dir, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldWrite]\n    hooks: [.RedstoneWire]\n    deps: []\n}\n",
+        )
+        let a_run: FuseRunResult = fuse_mods_from_dir_with_opts(a_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert a_run.summary.err.len() == 0u64
+        let a_clot: str = pjoin(base, "alpha.clot")
+        assert fs_write_bytes(a_clot, a_run.summary.image.view_of())
+
+        // 1. Merging alpha.clot (.RedstoneWire) into beta (.PlayerDeath) yields one sorted MEHK subtable.
+        let b_dir: str = pjoin(base, "b")
+        assert fs_mkdir_all(b_dir)
+        assert fs_write_text(
+            pjoin(b_dir, "marrow.blood"),
+            "Mod {\n    id: \"beta\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldRead]\n    hooks: [.PlayerDeath]\n    deps: []\n}\n",
+        )
+        let opts_b: FuseExtraOptions = fuse_extra_opts_empty()
+        opts_b.merge_clots.push(a_clot.clone())
+        let b_run: FuseRunResult = fuse_mods_from_dir_with_opts(b_dir, "", "26.4.1", false, false, opts_b)
+        assert b_run.summary.err.len() == 0u64
+        assert b_run.summary.union_ext_hooks == manifest.EXT_HOOK_PLAYER_DEATH
+        let b_s5: [u8] = pack.section_slice(b_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        assert parse_bin_subtables_strict(b_s5) is .Ok { .. }
+        let .Some((off_b, len_b)) = lookup_bin_subtable(b_s5, FOURCC_MEHK) else { assert false; return }
+        let .Ok(dec_b) = manifest.decode_mehk_v1(b_s5[off_b..off_b + len_b]) else { assert false; return }
+        assert dec_b.mods.len() == 2u64
+        assert dec_b.mods[0u64].mod_id == "alpha" && dec_b.mods[0u64].ext_hooks_mask == manifest.EXT_HOOK_REDSTONE_WIRE
+        assert dec_b.mods[1u64].mod_id == "beta" && dec_b.mods[1u64].ext_hooks_mask == manifest.EXT_HOOK_PLAYER_DEATH
+
+        // 2. Current manifest wins even when a re-fused mod drops all extended hooks (no stale leak).
+        let a_new_dir: str = pjoin(base, "a_new")
+        assert fs_mkdir_all(a_new_dir)
+        assert fs_write_text(
+            pjoin(a_new_dir, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    version: \"0.2.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: [.Init]\n    deps: []\n}\n",
+        )
+        let opts_a: FuseExtraOptions = fuse_extra_opts_empty()
+        opts_a.merge_clots.push(a_clot.clone())
+        let a_new_run: FuseRunResult = fuse_mods_from_dir_with_opts(a_new_dir, "", "26.4.1", false, false, opts_a)
+        assert a_new_run.summary.err.len() == 0u64
+        assert a_new_run.summary.union_ext_hooks == 0u64
+        let a_new_s5: [u8] = pack.section_slice(a_new_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        assert lookup_bin_subtable(a_new_s5, FOURCC_MEHK).is_none()
+
+        // 3. Two merged .clot inputs with the same mod_id resolve first-wins.
+        let a2_dir: str = pjoin(base, "a2")
+        assert fs_mkdir_all(a2_dir)
+        assert fs_write_text(
+            pjoin(a2_dir, "marrow.blood"),
+            "Mod {\n    id: \"alpha\"\n    version: \"0.1.0\"\n    side: .Server\n    mc: [\"26.4.1\"]\n    caps: [.WorldRead]\n    hooks: [.PlayerDeath]\n    deps: []\n}\n",
+        )
+        let a2_run: FuseRunResult = fuse_mods_from_dir_with_opts(a2_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert a2_run.summary.err.len() == 0u64
+        let a2_clot: str = pjoin(base, "alpha2.clot")
+        assert fs_write_bytes(a2_clot, a2_run.summary.image.view_of())
+
+        let c_dir: str = pjoin(base, "c")
+        assert fs_mkdir_all(c_dir)
+        assert fs_write_text(
+            pjoin(c_dir, "marrow.blood"),
+            "Mod {\n    id: \"gamma\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let opts_c: FuseExtraOptions = fuse_extra_opts_empty()
+        opts_c.merge_clots.push(a_clot)
+        opts_c.merge_clots.push(a2_clot)
+        let c_run: FuseRunResult = fuse_mods_from_dir_with_opts(c_dir, "", "26.4.1", false, false, opts_c)
+        assert c_run.summary.err.len() == 0u64
+        let c_s5: [u8] = pack.section_slice(c_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        assert parse_bin_subtables_strict(c_s5) is .Ok { .. }
+        let .Some((off_c, len_c)) = lookup_bin_subtable(c_s5, FOURCC_MEHK) else { assert false; return }
+        let .Ok(dec_c) = manifest.decode_mehk_v1(c_s5[off_c..off_c + len_c]) else { assert false; return }
+        assert dec_c.mods.len() == 1u64
+        assert dec_c.mods[0u64].mod_id == "alpha" && dec_c.mods[0u64].ext_hooks_mask == manifest.EXT_HOOK_REDSTONE_WIRE
+        assert manifest.mehk_lookup(dec_c, "gamma") is .None
     }
 }
