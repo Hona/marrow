@@ -83,6 +83,7 @@ import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.BlockSetType;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.SlabType;
@@ -168,7 +169,7 @@ public final class Mc264DoubleHighItemTest {
             }
         }
 
-        private static final class TestPlaceContext extends BlockPlaceContext {
+        private static class TestPlaceContext extends BlockPlaceContext {
             private final BlockPos exactPos;
 
             TestPlaceContext(Level level, BlockPos pos, ItemStack stack) {
@@ -248,6 +249,12 @@ public final class Mc264DoubleHighItemTest {
                 Block cube = new MarrowBlock(0, props("cube"), true, null, null, rt);
                 Block door = new MarrowBlockBases.MarrowDoorBlock(1, BlockSetType.STONE, props("door"), rt, null);
                 Block tall = new MarrowBlock(2, props("tall"), true, null, null, rt);
+                MarrowBlock axisClicked = new MarrowBlock(
+                    5, McntDefs.STATE_AXIS, false, props("axis_clicked"), false, null, null, null, rt);
+                MarrowBlock axisLook = new MarrowBlock(
+                    6, McntDefs.STATE_AXIS, false, props("axis_look"), false, null, null, null, rt);
+                axisClicked.configureExtras(1L, 0, null);
+                axisLook.configureExtras(2L, McntDefs.BLK_AXIS_FROM_LOOK, null);
                 byId.put("dh:cube", cube);
                 byId.put("dh:door", door);
                 byId.put("dh:tall", tall);
@@ -291,6 +298,25 @@ public final class Mc264DoubleHighItemTest {
                 placeBlock.setAccessible(true);
 
                 BlockPos origin = new BlockPos(10, 64, 10);
+                for (Direction face : Direction.values()) {
+                    for (Direction look : Direction.values()) {
+                        BlockPlaceContext ctx = new TestPlaceContext(lvl, null, origin, face, new ItemStack(cubeItem)) {
+                            @Override
+                            public Direction getNearestLookingDirection() {
+                                return look;
+                            }
+
+                            @Override
+                            public Direction getHorizontalDirection() {
+                                return Direction.NORTH;
+                            }
+                        };
+                        checkEq(face.getAxis(), axisClicked.getStateForPlacement(ctx).getValue(BlockStateProperties.AXIS),
+                            "STATE_AXIS follows the clicked face by default");
+                        checkEq(look.getAxis(), axisLook.getStateForPlacement(ctx).getValue(BlockStateProperties.AXIS),
+                            "BLK_AXIS_FROM_LOOK follows the looking direction");
+                    }
+                }
                 lvl.waterAbove = false;
                 TestPlaceContext ctxAir = new TestPlaceContext(lvl, origin, new ItemStack(doorItem));
                 check(Boolean.TRUE.equals(placeBlock.invoke(doorItem, ctxAir, door.defaultBlockState())), "placeBlock air succeeds");

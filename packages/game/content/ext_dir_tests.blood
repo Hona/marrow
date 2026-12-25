@@ -249,6 +249,7 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     assert (MBLX_FLAGS_MASK & MBLX_DYNAMIC_SHAPE) == MBLX_DYNAMIC_SHAPE
     assert BLK_CROP == (1u32 << 21u32)
     assert BLK_EXPLOSION_IMMUNE == (1u32 << 22u32)
+    assert BLK_AXIS_FROM_LOOK == (1u32 << 23u32)
 
     let b1: ContentPackBuilder = ContentPackBuilder.new()
     b1.set_block_tint("ma", "inferium_farmland", BLOCK_TINT_CONSTANT, 0xFF111111u32)

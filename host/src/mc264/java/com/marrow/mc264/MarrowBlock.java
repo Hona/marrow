@@ -91,6 +91,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile boolean dynamicSignalSource;
     private volatile boolean dynamicAnalogOutput;
     private volatile boolean faceClickedOutward;
+    private volatile boolean axisFromLook;
     private volatile boolean alwaysWaterlogged;
     private volatile long blockHash;
     private volatile McntDefs.BlockExtras extras = McntDefs.BlockExtras.NONE;
@@ -565,6 +566,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     void configureExtras(long hash, int blockFlags, McntDefs.BlockExtras ex) {
         this.blockHash = hash;
         this.faceClickedOutward = (blockFlags & McntDefs.BLK_FACE_CLICKED_OUTWARD) != 0;
+        this.axisFromLook = (blockFlags & McntDefs.BLK_AXIS_FROM_LOOK) != 0;
         this.alwaysWaterlogged = (blockFlags & McntDefs.BLK_ALWAYS_WATERLOGGED) != 0
             && (this.stateBits & McntDefs.STATE_WATERLOGGED) != 0;
         if (this.alwaysWaterlogged) {
@@ -850,7 +852,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                 state = state.setValue(BlockStateProperties.HORIZONTAL_FACING, horizFacing);
             }
             if ((stateBits & McntDefs.STATE_AXIS) != 0) {
-                state = state.setValue(BlockStateProperties.AXIS, ctx.getClickedFace().getAxis());
+                Direction along = axisFromLook ? ctx.getNearestLookingDirection() : ctx.getClickedFace();
+                state = state.setValue(BlockStateProperties.AXIS, along.getAxis());
             }
             if ((stateBits & McntDefs.STATE_WATERLOGGED) != 0) {
                 FluidState fluid = ctx.getLevel().getFluidState(ctx.getClickedPos());

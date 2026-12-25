@@ -130,6 +130,8 @@ pub const BLK_PROTECT_FROM_END_PLATFORM: u32 = 1u32 << 20u32
 pub const BLK_CROP: u32 = 1u32 << 21u32
 /// Block flag: block cannot be destroyed or dropped by explosions (`shouldBlockExplode -> false`, `dropFromExplosion -> false`).
 pub const BLK_EXPLOSION_IMMUNE: u32 = 1u32 << 22u32
+/// Block flag: with `STATE_AXIS`, take `axis` from the player's nearest looking direction (shafts, gears) instead of the clicked face (logs).
+pub const BLK_AXIS_FROM_LOOK: u32 = 1u32 << 23u32
 
 /// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16
@@ -137,7 +139,7 @@ pub const STATE_FACING: u16 = 1u16 << 0u16
 pub const STATE_LIT: u16 = 1u16 << 1u16
 /// `BlockDef.state_bits`: block carries a `tier` state property.
 pub const STATE_TIER: u16 = 1u16 << 2u16
-/// `BlockDef.state_bits`: block carries an `axis` state property (`x`, `y`, `z`).
+/// `BlockDef.state_bits`: block carries an `axis` state property (`x`, `y`, `z`), placed along the clicked face unless `BLK_AXIS_FROM_LOOK` is set.
 pub const STATE_AXIS: u16 = 1u16 << 3u16
 /// `BlockDef.state_bits`: block carries an `open` boolean state property.
 pub const STATE_OPEN: u16 = 1u16 << 4u16

@@ -60,6 +60,8 @@ public final class McntDefs {
     public static final int BLK_CROP = 1 << 21;
     /** Block cannot be destroyed or dropped by explosions ({@code shouldBlockExplode -> false}, {@code dropFromExplosion -> false}). */
     public static final int BLK_EXPLOSION_IMMUNE = 1 << 22;
+    /** Take {@code STATE_AXIS} from {@code ctx.getNearestLookingDirection()} instead of the clicked face. */
+    public static final int BLK_AXIS_FROM_LOOK = 1 << 23;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;
