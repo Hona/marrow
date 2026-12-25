@@ -4292,11 +4292,17 @@ priv fn sync_bridge_from_core(
         b_sl21[0u64].mouse_buttons = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
         b_sl21[0u64].scroll_y = core.scroll_y
 
+        let hide_builtin_keys: bool = core.builtin_screen != 0u16
         let i: u64 = 0u64
         while i < 8u64 {
-            let host_word: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_KEY_BITMAP + i * 8u64)
-            b_sl21[0u64].keys_down[i] = (core.keys_down[i] | host_word) & (~core.focused_suppressed_keys[i])
-            b_sl21[0u64].keys_tapped[i] = if use_frame_taps { core.keys_tapped_frame[i] } else { core.keys_tapped_tick[i] }
+            if hide_builtin_keys {
+                b_sl21[0u64].keys_down[i] = 0u64
+                b_sl21[0u64].keys_tapped[i] = 0u64
+            } else {
+                let host_word: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_KEY_BITMAP + i * 8u64)
+                b_sl21[0u64].keys_down[i] = (core.keys_down[i] | host_word) & (~core.focused_suppressed_keys[i])
+                b_sl21[0u64].keys_tapped[i] = if use_frame_taps { core.keys_tapped_frame[i] } else { core.keys_tapped_tick[i] }
+            }
             i += 1u64
         }
 
@@ -4306,7 +4312,7 @@ priv fn sync_bridge_from_core(
         b_sl21[0u64].view_yaw = core.view_yaw
         b_sl21[0u64].view_pitch = core.view_pitch
         b_sl21[0u64].has_view_angles = core.has_view_angles
-        b_sl21[0u64].key_mods = core.key_mods
+        b_sl21[0u64].key_mods = if hide_builtin_keys { 0u8 } else { core.key_mods }
         if !is_server {
             let _kb_dr: u32 = rt_drain_keybind_state_if_bound(mut b_sl21[0u64])
             let _sn_dr: u32 = rt_drain_screen_notifies_if_bound(mut b_sl21[0u64])
@@ -5352,6 +5358,10 @@ priv fn rt_finish_escape_press(
         if had_builtin {
             core.builtin_screen = 0u16
             core.pending_builtin_screen = 0u16
+            core.typed_chars.clear()
+            core.typed_keys.clear()
+            core.keys_tapped_frame = [0u64; 8]
+            core.keys_tapped_tick = [0u64; 8]
         }
         rt_sync_agent_state_telemetry(mut core)
     }

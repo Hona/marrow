@@ -339,6 +339,56 @@ test "mod_jobs_heartbeat_ttl_consent_state_machine_ring_and_cancel" {
     assert ev_b.contains("mod_job")
 }
 
+test "mod_jobs_cancel_reaps_active_job_when_companion_heartbeat_expired" {
+    let port: u32 = 40319u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    set_dev_session_gate(mut srv, true, true, true, false)
+    let t0: u64 = 10_000_000_000u64
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "POST", "/mod/workbench/heartbeat", t0,
+        "{\"pid\":888,\"agent_configured\":true,\"agent_label\":\"local\",\"sdk_ready\":true}",
+    ).0 == 200u16
+
+    // 1) Active job cancelled while companion is alive stays active with cancel_requested=true,
+    //    then re-cancelling after the 5 s heartbeat TTL expires transitions straight to cancelled.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", t0 + 100u64, "{\"kind\":\"reload\",\"mod_id\":\"grapple\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", t0 + 200u64, "{\"pid\":888}").0 == 200u16
+    let (c1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/1/cancel", t0 + WORKBENCH_HEARTBEAT_TTL_NS, "")
+    assert c1 == 200u16
+    assert b1.contains("\"phase\":\"scaffolding\"")
+    assert b1.contains("\"cancel_requested\":true")
+
+    let t_dead: u64 = t0 + WORKBENCH_HEARTBEAT_TTL_NS + 1u64
+    let (c2, b2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/1/cancel", t_dead, "")
+    assert c2 == 200u16
+    assert b2.contains("\"phase\":\"cancelled\"")
+    assert b2.contains("\"cancel_requested\":true")
+    assert srv.wb_ext[0u64].jobs[0u64].phase == "cancelled"
+    assert srv.wb_ext[0u64].jobs[0u64].error.contains("companion offline")
+
+    // 2) First cancel of an active job after heartbeat expiry reaps immediately.
+    let t1: u64 = 30_000_000_000u64
+    assert send_pure(
+        mut srv, mut frame, mut ui_ctx, gpu_ctx,
+        "POST", "/mod/workbench/heartbeat", t1,
+        "{\"pid\":888,\"agent_configured\":true,\"agent_label\":\"local\",\"sdk_ready\":true}",
+    ).0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs", t1 + 100u64, "{\"kind\":\"new\",\"prompt\":\"add compass\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/claim", t1 + 200u64, "{\"pid\":888}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", t1 + 300u64, "{\"id\":2,\"phase\":\"compiling\"}").0 == 200u16
+    let (c3, b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/cancel", t1 + WORKBENCH_HEARTBEAT_TTL_NS + 500u64, "{}")
+    assert c3 == 200u16
+    assert b3.contains("\"id\":2")
+    assert b3.contains("\"phase\":\"cancelled\"")
+    // Stale companion update after reap is rejected (409).
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/mod/jobs/update", t1 + WORKBENCH_HEARTBEAT_TTL_NS + 600u64, "{\"id\":2,\"phase\":\"ready\"}").0 == 409u16
+}
+
 test "mod_jobs_claim_skips_new_and_edit_when_consent_revoked" {
     let port: u32 = 40318u32
     let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)

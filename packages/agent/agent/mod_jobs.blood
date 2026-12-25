@@ -828,8 +828,10 @@ pub fn enqueue_mod_job(
 /// Requests cancellation of job `id_opt` (or the newest active/queued job when `.None`).
 ///
 /// A `queued` job transitions straight to `cancelled`. An active job sets
-/// `cancel_requested = true` so the companion stops its child process and reports
-/// `cancelled`. Returns `.Some((id, phase, cancel_requested))` or `.None` when not found.
+/// `cancel_requested = true` so a live companion stops its child process and reports
+/// `cancelled`, or transitions straight to `cancelled` when the companion heartbeat
+/// TTL has already expired. Returns `.Some((id, phase, cancel_requested))` or `.None`
+/// when not found.
 pub fn cancel_mod_job(
     mut srv: AgentServer,
     id_opt: Option<u64>,
@@ -888,6 +890,25 @@ pub fn cancel_mod_job(
         return .Some((jid, "cancelled", true))
     }
     if is_active_mod_job_phase(cur_phase) {
+        let companion_expired: bool = if srv.wb_ext[0u64].companion.seen {
+            !is_companion_connected(srv, now_ns)
+        } else {
+            let upd: u64 = srv.wb_ext[0u64].jobs[idx].updated_ns
+            now_ns >= upd && (now_ns - upd) > WORKBENCH_HEARTBEAT_TTL_NS
+        }
+        if companion_expired {
+            srv.wb_ext[0u64].jobs[idx].cancel_requested = true
+            srv.wb_ext[0u64].jobs[idx].phase = "cancelled"
+            srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns
+            if srv.wb_ext[0u64].jobs[idx].error.len() == 0u64 {
+                srv.wb_ext[0u64].jobs[idx].error = "Cancelled (companion offline)."
+            }
+            let seq: u64 = bump_job_seq(mut srv)
+            srv.wb_ext[0u64].jobs[idx].seq = seq
+            emit_mod_job_event(mut srv, idx)
+            push_mod_notice(mut srv, MOD_NOTICE_WARN, "Job #${jid} cancelled (companion offline).")
+            return .Some((jid, "cancelled", true))
+        }
         if !srv.wb_ext[0u64].jobs[idx].cancel_requested {
             srv.wb_ext[0u64].jobs[idx].cancel_requested = true
             srv.wb_ext[0u64].jobs[idx].updated_ns = now_ns

@@ -255,6 +255,10 @@ priv fn rt_builtin_ui_request_close(mut core: RuntimeCore) -> bool needs { sys.S
         }
     }
     core.builtin_screen = 0u16
+    core.typed_chars.clear()
+    core.typed_keys.clear()
+    core.keys_tapped_frame = [0u64; 8]
+    core.keys_tapped_tick = [0u64; 8]
     let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
     wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
     rt_clear_ui_focus()
@@ -282,6 +286,10 @@ priv fn rt_builtin_ui_sync_from_bridge(mut core: RuntimeCore, frame_addr: u64) n
         && b_sl[0u64].active_screen_id == core.builtin_screen.to_u32()
     if !still_open {
         core.builtin_screen = 0u16
+        core.typed_chars.clear()
+        core.typed_keys.clear()
+        core.keys_tapped_frame = [0u64; 8]
+        core.keys_tapped_tick = [0u64; 8]
         let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bx)
         if next_mask != core.active_hooks_mask {
@@ -333,6 +341,10 @@ priv fn rt_builtin_ui_tick(mut core: RuntimeCore, frame_addr: u64) -> u32 needs 
         rt_box_put<HostBridge>(bh, move b_cl_bx)
         if closed {
             core.builtin_screen = 0u16
+            core.typed_chars.clear()
+            core.typed_keys.clear()
+            core.keys_tapped_frame = [0u64; 8]
+            core.keys_tapped_tick = [0u64; 8]
             let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
             wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
             rt_clear_ui_focus()
@@ -383,7 +395,7 @@ priv fn rt_builtin_ui_draw(
     log_w: f32,
     log_h: f32,
     push_deferred_input: bool,
-) needs { sys.SysC, RtC } {
+) needs { sys.SysC, RtC, std.sys.Clock } {
     if push_deferred_input {
         let tci: u64 = 0u64
         while tci < core.typed_chars.len() {
@@ -420,7 +432,7 @@ priv fn rt_builtin_ui_draw(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Gate strictly on core.builtin_screen == SCREEN_TIMELINE (0xFF02).
     // =========================================================================
-    if core.builtin_screen == SCREEN_TIMELINE && !hud_hidden { rt_timeline_ui_draw(mut core, mut ctx, log_w, log_h) }
+    if core.builtin_screen == SCREEN_TIMELINE { rt_timeline_ui_draw(mut core, mut ctx, log_w, log_h) }
 
     // =========================================================================
     // [SECTION: MOD] - Built-in overlays for /mod command status.
@@ -433,6 +445,11 @@ priv fn rt_builtin_ui_draw(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Gate on core.builtin_screen == SCREEN_WORKBENCH or core.wb_toast_active.
     // =========================================================================
+    if core.builtin_screen == SCREEN_WORKBENCH {
+        rt_workbench_ui_draw(mut core, mut ctx, log_w, log_h)
+    } else if core.wb_toast_active {
+        rt_workbench_draw_toast(mut core, mut ctx, hud_hidden, log_w, log_h)
+    }
 
     ui.set_owner_mod(mut ctx, prev_owner)
 }

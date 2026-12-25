@@ -767,6 +767,7 @@ priv fn rt_poll_ext(
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Must stay zero-alloc when no request is parked.
     // =========================================================================
+    rt_workbench_poll_ext(mut _core, _frame_addr)
 }
 
 /// Resets lazily allocated extension `std.Box` slots (`9..13`) during `rt_shutdown`.
@@ -804,6 +805,7 @@ priv fn rt_shutdown_ext_slots() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Drop and zero SLOT_WORKBENCH when allocated.
     // =========================================================================
+    rt_workbench_ui_shutdown()
 }
 
 /// Resets pack-scoped state inside extension slots (`9..13`) during `marrow.ctl.pack.swap_begin`.
@@ -841,4 +843,5 @@ priv fn rt_reset_ext_for_pack_swap() needs { RtC } {
     // Keep this 5-line divider intact so parallel subsystem merges stay clean.
     // Clear any transient pack-scoped Workbench selection here.
     // =========================================================================
+    rt_workbench_ui_reset()
 }

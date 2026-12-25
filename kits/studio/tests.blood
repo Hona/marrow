@@ -1231,3 +1231,136 @@ test "mod_list_view scrollbar thumb drag tracks pointer delta releases outside t
     assert ui.scroll_offset(ctx, "mld") == 0.0f32
     assert ui.find_node_bounds(ctx, "mld.mod_8.row") is .Some(_)
 }
+
+test "mod_list_view_ex renders rev tags badges rollback read_only and clamped bounds" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let th: StudioTheme = StudioTheme.dark()
+    let rows: Vec<ModRowDataEx> = [
+        ModRowDataEx {
+            slot: 0u32, id: "grapple", name: "Grapple", version: "0.2.0",
+            caps_label: "on", has_host_caps: false, enabled: true, quarantined: false,
+            server_owned: false, traps: 0u32, last_us: 34u32, has_rev: true, rev: 3u32, can_rollback: true,
+        },
+        ModRowDataEx {
+            slot: 1u32, id: "buggy", name: "", version: "v1.0.0",
+            caps_label: "on", has_host_caps: false, enabled: true, quarantined: true,
+            server_owned: false, traps: 3u32, last_us: 0u32, has_rev: true, rev: 1u32, can_rollback: false,
+        },
+        ModRowDataEx {
+            slot: 2u32, id: "quiet", name: "Quiet", version: "",
+            caps_label: "on", has_host_caps: false, enabled: false, quarantined: false,
+            server_owned: false, traps: 0u32, last_us: 0u32, has_rev: false, rev: 0u32, can_rollback: false,
+        },
+        ModRowDataEx {
+            slot: 3u32, id: "srvpack", name: "SrvPack", version: "2.1.0",
+            caps_label: "on", has_host_caps: false, enabled: true, quarantined: false,
+            server_owned: true, traps: 0u32, last_us: 12u32, has_rev: false, rev: 0u32, can_rollback: true,
+        },
+    ]
+    let area: layout.Rect = layout.rect(10.0f32, 10.0f32, 360.0f32, 90.0f32)
+    let opts: ModListViewOpts = ModListViewOpts {
+        read_only: false,
+        show_inline_actions: true,
+        show_rollback: true,
+        selected_slot: .Some(0u32),
+    }
+
+    // Default frame: rev tags, badges, optional rollback only on can_rollback && !server_owned.
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let a0: ModListActionEx = mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "", area, opts)
+    assert a0 == ModListActionEx.None
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.rev") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.rollback") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.reload") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.toggle") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.buggy.rev") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.buggy.rollback") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.quiet.rev") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.srvpack.rollback") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.srvpack.reload") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.srvpack.toggle") is .None
+
+    // Verify badge labels and selection checked flag.
+    let saw_quar: bool = false
+    let saw_off: bool = false
+    let saw_srv: bool = false
+    let saw_sel: bool = false
+    let ni: u64 = 0u64
+    while ni < ctx.nodes.len() {
+        let id: str = ctx.nodes[ni].id
+        let lbl: str = ctx.nodes[ni].label
+        if id == "wb.mods.buggy.badge" && lbl == "quar" { saw_quar = true }
+        if id == "wb.mods.quiet.badge" && lbl == "off" { saw_off = true }
+        if id == "wb.mods.srvpack.badge" && lbl == "server" { saw_srv = true }
+        if id == "wb.mods.grapple" && ctx.nodes[ni].checked && lbl.contains("r3") && lbl.contains("v0.2.0") { saw_sel = true }
+        let b: marrow.Rect = ctx.nodes[ni].bounds
+        assert b.x >= area.x && b.y >= area.y && b.w > 0.0f32 && b.h > 0.0f32
+        assert b.x + b.w <= area.x + area.w && b.y + b.h <= area.y + area.h
+        ni += 1u64
+    }
+    assert saw_quar && saw_off && saw_srv && saw_sel
+    assert_valid_sharp_instances(mut ctx)
+
+    // Inline Rollback, Reload, Toggle (quarantined -> requests enabled=true), and Select.
+    ui.inject_click(mut ctx, "wb.mods.grapple.rollback")
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "", area, opts) == ModListActionEx.Rollback { slot: 0u32 }
+
+    ui.inject_click(mut ctx, "wb.mods.grapple.reload")
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "", area, opts) == ModListActionEx.Reload { slot: 0u32 }
+
+    ui.inject_click(mut ctx, "wb.mods.buggy.toggle")
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "", area, opts) == ModListActionEx.Toggle { slot: 1u32, enabled: true }
+
+    ui.inject_click(mut ctx, "wb.mods.quiet")
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "", area, opts) == ModListActionEx.Select { slot: 2u32 }
+
+    // Filter matches revision tag ("r3") and badge ("quar").
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _af1: ModListActionEx = mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "r3", area, opts)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.buggy") is .None
+
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _af2: ModListActionEx = mod_list_view_ex(mut ctx, th, "wb.mods", std.Vec.view_of(rows), "QUAR", area, opts)
+    assert ui.find_node_bounds(ctx, "wb.mods.buggy") is .Some(_)
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple") is .None
+
+    // Read-only hides all inline mutating controls and ignores injected clicks on them.
+    let ro_opts: ModListViewOpts = ModListViewOpts {
+        read_only: true,
+        show_inline_actions: true,
+        show_rollback: true,
+        selected_slot: .None,
+    }
+    ui.inject_click(mut ctx, "wb.mods.grapple.rollback")
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, StudioTheme.high_contrast(), "wb.mods", std.Vec.view_of(rows), "", area, ro_opts) == ModListActionEx.None
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.rollback") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.reload") is .None
+    assert ui.find_node_bounds(ctx, "wb.mods.grapple.toggle") is .None
+    assert_valid_sharp_instances(mut ctx)
+
+    // Short well with partial scroll keeps every emitted node clamped inside `short_area`.
+    let short_area: layout.Rect = layout.rect(10.0f32, 10.0f32, 360.0f32, 30.0f32)
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 50.0f32, 20.0f32, false, false, -1.0f32)
+    let _as: ModListActionEx = mod_list_view_ex(mut ctx, th, "wb.short", std.Vec.view_of(rows), "", short_area, opts)
+    let si: u64 = 0u64
+    while si < ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[si].bounds
+        assert b.x >= short_area.x && b.y >= short_area.y && b.w > 0.0f32 && b.h > 0.0f32
+        assert b.x + b.w <= short_area.x + short_area.w && b.y + b.h <= short_area.y + short_area.h
+        si += 1u64
+    }
+    assert_valid_sharp_instances(mut ctx)
+
+    // Empty list renders cleanly without crashing.
+    let empty: Vec<ModRowDataEx> = []
+    ui.begin_frame(mut ctx, 400i32, 160i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert mod_list_view_ex(mut ctx, th, "wb.empty", std.Vec.view_of(empty), "", area, ModListViewOpts.default()) == ModListActionEx.None
+    assert_valid_sharp_instances(mut ctx)
+}
