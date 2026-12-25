@@ -3718,11 +3718,7 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
                 let g_opt: Option<GlyphUv> = lookup_glyph_uv_or_tofu(ctx.font_bridge, cp)
                 if g_opt is .Some(g) {
                     if g.w > 0u16 && g.h > 0u16 {
-                        let g_scale: f32 = if g.h > 8u16 {
-                            scale * (FONT_CELL_H.to_f32() / g.h.to_f32())
-                        } else {
-                            scale
-                        }
+                        let g_scale: f32 = scale * (g.height.to_f32() / g.h.to_f32())
                         let qw: f32 = g.w.to_f32() * g_scale
                         let qh: f32 = g.h.to_f32() * g_scale
                         let gy: f32 = snap_text_px(ctx, pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale, scale)

@@ -8030,12 +8030,17 @@ priv fn is_valid_mc_font_nonlatin_dims(w: u32, h: u32) -> bool {
     h >= (w / 16u32) * 9u32
 }
 
+priv fn is_valid_mc_font_accented_dims(w: u32, h: u32) -> bool {
+    w >= 16u32 && h >= 12u32 && w <= 4096u32 && h <= 4096u32
+}
+
 priv const RT_FONT_INC_KEEP: u8 = 0u8
 priv const RT_FONT_INC_SET: u8 = 1u8
 priv const RT_FONT_INC_CLEAR: u8 = 2u8
 priv const RT_FONT_INC_DEFAULT_ID: str = "minecraft:include/default"
 priv const RT_FONT_ASCII_FILE: str = "minecraft:font/ascii.png"
 priv const RT_FONT_NONLATIN_FILE: str = "minecraft:font/nonlatin_european.png"
+priv const RT_FONT_ACCENTED_FILE: str = "minecraft:font/accented.png"
 
 priv fn rt_norm_mc_font_id(id: str) -> str {
     let raw: [u8] = id
@@ -8206,175 +8211,6 @@ priv fn rt_restage_legacy_mc_fonts_if_needed(core: RuntimeCore, mut ctx: ui.UiCo
     }
 }
 
-priv fn rt_mc_font_json_active_ref_ids(
-    json_bytes: [u8],
-    opt_uniform: bool,
-    opt_jp: bool,
-) -> Option<Vec<str>> {
-    try {
-        let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
-        let provs: std.json.Cursor = root.field("providers")?
-        let out: Vec<str> = Vec.new<str>()
-        loop {
-            match provs.next_elem()? {
-                .None => break,
-                .Some(el) => {
-                    let it: std.json.Cursor = el
-                    let is_ref: bool = false
-                    let ref_id: str = ""
-                    let has_id: bool = false
-                    let active: bool = true
-                    loop {
-                        match it.next_field()? {
-                            .None => break,
-                            .Some(f) => {
-                                if f.key_eq("type") {
-                                    is_ref = f.value.as_str()? == "reference"
-                                } else if f.key_eq("id") {
-                                    if f.value.kind()? is .Str {
-                                        ref_id = f.value.as_str()?
-                                        has_id = true
-                                    }
-                                } else if f.key_eq("filter") {
-                                    let fit: std.json.Cursor = f.value
-                                    loop {
-                                        match fit.next_field()? {
-                                            .None => break,
-                                            .Some(ff) => {
-                                                if ff.key_eq("uniform") {
-                                                    if ff.value.as_bool()? != opt_uniform {
-                                                        active = false
-                                                    }
-                                                } else if ff.key_eq("jp") {
-                                                    if ff.value.as_bool()? != opt_jp {
-                                                        active = false
-                                                    }
-                                                }
-                                            },
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    }
-                    if is_ref && active {
-                        if !has_id {
-                            return .None
-                        }
-                        out.push(rt_norm_mc_font_id(ref_id))
-                    }
-                },
-            }
-        }
-        .Some(move out)
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-}
-
-priv fn rt_mc_font_find_norm_def(norm_ids: [str], root_norm: str, target: str) -> Option<u64> {
-    if std.bytes.eq(target, root_norm) {
-        return .Some(norm_ids.len())
-    }
-    let i: u64 = norm_ids.len()
-    while i > 0u64 {
-        let idx: u64 = i - 1u64
-        if std.bytes.eq(norm_ids[idx], target) {
-            return .Some(idx)
-        }
-        i = idx
-    }
-    .None
-}
-
-priv fn rt_mc_font_has_known_cycle(bridge: ui.UiFontBridge, json_bytes: [u8]) -> bool {
-    let opt_uniform: bool = bridge.system.opts.uniform
-    let opt_jp: bool = bridge.system.opts.jp
-    let .Some(root_refs) = rt_mc_font_json_active_ref_ids(json_bytes, opt_uniform, opt_jp) else {
-        return true
-    }
-    let n: u64 = bridge.system.defs.len()
-    let norm_ids: Vec<str> = Vec.with_capacity<str>(n)
-    let di: u64 = 0u64
-    while di < n {
-        norm_ids.push(rt_norm_mc_font_id(bridge.system.defs[di].id))
-        di += 1u64
-    }
-    let root_norm: str = rt_norm_mc_font_id(bridge.root_id)
-    // 0 = unvisited, 1 = on stack, 2 = verified acyclic.
-    let color: Vec<u8> = Vec.filled<u8>(n + 1u64, 0u8)
-    let stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
-    color[n] = 1u8
-    stack.push((n, 0u64))
-    while stack.len() > 0u64 {
-        let top: u64 = stack.len() - 1u64
-        let (u, ei): (u64, u64) = stack[top]
-        if u == n {
-            if ei >= root_refs.len() {
-                color[n] = 2u8
-                let _ = try {
-                    let _p = stack.pop()?
-                    true
-                } catch {
-                    std.NotFound { .. } => false,
-                }
-                continue
-            }
-            stack[top] = (u, ei + 1u64)
-            if rt_mc_font_find_norm_def(norm_ids.view_of(), root_norm, root_refs[ei]) is .Some(next) {
-                if color[next] == 1u8 {
-                    return true
-                }
-                if color[next] == 0u8 {
-                    color[next] = 1u8
-                    stack.push((next, 0u64))
-                }
-            }
-        } else {
-            let p_len: u64 = bridge.system.defs[u].def.providers.len()
-            if ei >= p_len {
-                color[u] = 2u8
-                let _ = try {
-                    let _p = stack.pop()?
-                    true
-                } catch {
-                    std.NotFound { .. } => false,
-                }
-                continue
-            }
-            stack[top] = (u, ei + 1u64)
-            let u_ok: bool = match bridge.system.defs[u].def.providers[ei].filter.uniform {
-                .Any => true,
-                .RequireTrue => opt_uniform,
-                .RequireFalse => !opt_uniform,
-            }
-            let j_ok: bool = match bridge.system.defs[u].def.providers[ei].filter.jp {
-                .Any => true,
-                .RequireTrue => opt_jp,
-                .RequireFalse => !opt_jp,
-            }
-            if u_ok && j_ok {
-                match bridge.system.defs[u].def.providers[ei].kind {
-                    .Reference(rp) => {
-                        let target: str = rt_norm_mc_font_id(rp.id)
-                        if rt_mc_font_find_norm_def(norm_ids.view_of(), root_norm, target) is .Some(next) {
-                            if color[next] == 1u8 {
-                                return true
-                            }
-                            if color[next] == 0u8 {
-                                color[next] = 1u8
-                                stack.push((next, 0u64))
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
-    }
-    false
-}
-
 priv fn rt_font_pack_sheet(
     mut bridge: ui.UiFontBridge,
     file: str,
@@ -8431,7 +8267,17 @@ priv fn rt_font_pack_staged_sheets(core: RuntimeCore, mut bridge: ui.UiFontBridg
         core.mc_font_nonlatin_w,
         core.mc_font_nonlatin_h,
     )
-    ok_nonlatin && rt_font_has_visible_glyph(bridge)
+    if !ok_nonlatin {
+        return false
+    }
+    let ok_accented: bool = rt_font_pack_sheet(
+        mut bridge,
+        RT_FONT_ACCENTED_FILE,
+        core.mc_font_accented_rgba.view_of(),
+        core.mc_font_accented_w,
+        core.mc_font_accented_h,
+    )
+    ok_accented && rt_font_has_visible_glyph(bridge)
 }
 
 // Transactionally stages include/root font definition updates, reference resolution,
@@ -8500,11 +8346,20 @@ priv fn rt_font_apply_staged(
     }
 
     let res = try {
-        ui.load_default_json(mut staged, root_bytes)?
+        ui.load_default_json_partial(mut staged, root_bytes)?
     }
     match res {
         .Ok { .. } => {
             let has_visible: bool = rt_font_pack_staged_sheets(core, mut staged)
+            if has_visible {
+                let _ = try {
+                    let _ = ui.ensure_tofu_fallback(mut staged)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                ui.sync_glyph_advances_into_ctx(mut staged, mut ctx)
+            }
             let dirty: u32 = staged.dirty_mask | staged.system.atlas.dirty_mask | prev_dirty
             staged.dirty_mask = dirty
             staged.system.atlas.dirty_mask = dirty
@@ -8516,32 +8371,10 @@ priv fn rt_font_apply_staged(
             }
             true
         },
-        .Err(err) => {
-            // Minecraft 1.20+ default.json delegates to include/* via "reference" providers
-            // whose target JSONs are not always streamed yet. Accept valid descriptors whose
-            // only error is MissingReference, after verifying no cycle exists among registered
-            // definitions.
-            let allowed_missing: bool = match err {
-                .MissingReference => ui.is_valid_mc_font_json_with_references(root_bytes)
-                    && !rt_mc_font_has_known_cycle(staged, root_bytes),
-                _ => false,
-            }
-            if allowed_missing {
-                staged.system.providers.clear()
-                staged.dirty_mask = staged.dirty_mask | prev_dirty
-                staged.system.atlas.dirty_mask = staged.system.atlas.dirty_mask | prev_dirty
-                let was_uni: bool = ctx.use_unicode_atlas
-                let _old: ui.UiFontBridge = std.mem.replace<ui.UiFontBridge>(mut ctx.font_bridge, move staged)
-                ctx.use_unicode_atlas = false
-                if was_uni {
-                    rt_restage_legacy_mc_fonts_if_needed(core, mut ctx)
-                }
-                true
-            } else {
-                rt_font_truncate_defs(mut staged, kept_len)
-                rt_font_restore_defs(mut ctx.font_bridge, tags.view_of(), mut staged, mut backup)
-                false
-            }
+        .Err(_) => {
+            rt_font_truncate_defs(mut staged, kept_len)
+            rt_font_restore_defs(mut ctx.font_bridge, tags.view_of(), mut staged, mut backup)
+            false
         },
     }
 }
@@ -8635,6 +8468,8 @@ pub fn apply_pending_mc_fonts(core: RuntimeCore) needs { sys.SysC, RtC } {
     let has_clot: bool = has_any_clot_slot(core)
     if core.mc_font_ascii_rgba.len() == 0u64
         && core.mc_font_nonlatin_rgba.len() == 0u64
+        && core.mc_font_accented_rgba.len() == 0u64
+        && core.mc_font_include_default_json.len() == 0u64
         && core.mc_font_default_json.len() == 0u64
         && !has_clot
     {
@@ -8657,6 +8492,16 @@ pub fn apply_pending_mc_fonts(core: RuntimeCore) needs { sys.SysC, RtC } {
             core.mc_font_nonlatin_rgba.view_of(),
             core.mc_font_nonlatin_w,
             core.mc_font_nonlatin_h,
+        )
+    }
+    if core.mc_font_include_default_json.len() > 0u64 {
+        let empty: [u8; 0] = []
+        let _ok_inc: bool = rt_font_apply_staged(
+            core,
+            mut ctx_sl52[0u64],
+            RT_FONT_INC_SET,
+            core.mc_font_include_default_json.view_of(),
+            empty,
         )
     }
     if core.mc_font_default_json.len() > 0u64 {
@@ -14588,6 +14433,45 @@ priv fn apply_config_inner(
             core.mc_font_nonlatin_h = img.height
             core.mc_font_nonlatin_rgba = move img.pixels
         }
+    } else if key == "ui.mc_font_accented_hex" {
+        if val.len() == 0u64 {
+            core.mc_font_accented_w = 0u32
+            core.mc_font_accented_h = 0u32
+            core.mc_font_accented_rgba.clear()
+            let uh_f: u64 = ui_handle()
+            if uh_f != 0u64 {
+                let ctx_f_bx83a: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh_f)
+                let ctx_f_sl83a: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_f_bx83a)
+                if ctx_f_sl83a[0u64].font_bridge.system.providers.len() > 0u64 {
+                    rt_font_reapply_active_root(core, mut ctx_f_sl83a[0u64])
+                }
+                rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx83a)
+            }
+        } else {
+            let .Some(png_bytes) = decode_hex_strict(val, MAX_MC_FONT_PNG_BYTES) else {
+                return -2i32
+            }
+            let img: image.RgbaImage = try {
+                image.decode_png_rgba8(png_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => return -2i32,
+            }
+            if !is_valid_mc_font_accented_dims(img.width, img.height) {
+                return -2i32
+            }
+            core.mc_font_accented_w = img.width
+            core.mc_font_accented_h = img.height
+            core.mc_font_accented_rgba = move img.pixels
+            let uh_f: u64 = ui_handle()
+            if uh_f != 0u64 {
+                let ctx_f_bx83b: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh_f)
+                let ctx_f_sl83b: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut ctx_f_bx83b)
+                if ctx_f_sl83b[0u64].font_bridge.system.providers.len() > 0u64 {
+                    rt_font_reapply_active_root(core, mut ctx_f_sl83b[0u64])
+                }
+                rt_box_put<ui.UiContext>(uh_f, move ctx_f_bx83b)
+            }
+        }
     } else if key == "ui.mc_font_include_default_json_hex" {
         if val.len() == 0u64 {
             let uh_f: u64 = ui_handle()
@@ -14606,6 +14490,7 @@ priv fn apply_config_inner(
                     return -2i32
                 }
             }
+            core.mc_font_include_default_json.clear()
         } else {
             let .Some(json_bytes) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
                 return -2i32
@@ -14625,6 +14510,7 @@ priv fn apply_config_inner(
                     return -2i32
                 }
             }
+            core.mc_font_include_default_json = move json_bytes
         }
     } else if key == "ui.mc_font_default_json" || key == "ui.mc_font_default_json_hex" {
         let json_bytes: Vec<u8> = if key == "ui.mc_font_default_json_hex" {
@@ -15041,6 +14927,7 @@ priv fn rt_set_config_apply_locked(
     }
     let max_val_bytes: u64 = if key == "ui.mc_font_ascii_hex"
         || key == "ui.mc_font_nonlatin_hex"
+        || key == "ui.mc_font_accented_hex"
         || key == "ui.mc_font_include_default_json_hex"
         || key == "ui.mc_font_default_json_hex"
         || key == "ui.mc_font_default_json"

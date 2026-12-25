@@ -82,6 +82,8 @@ public final class HostCoreRuntime {
     /** Native config key carrying lowercase hex of {@code assets/minecraft/textures/font/nonlatin_european.png}. */
     public static final String CFG_MC_FONT_NONLATIN_HEX = "ui.mc_font_nonlatin_hex";
 
+    public static final String CFG_MC_FONT_ACCENTED_HEX = "ui.mc_font_accented_hex";
+
     /** Native config key carrying lowercase hex of {@code assets/minecraft/font/default.json}. */
     public static final String CFG_MC_FONT_DEFAULT_JSON_HEX = "ui.mc_font_default_json_hex";
 
@@ -522,6 +524,7 @@ public final class HostCoreRuntime {
     private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
+    private static final String FONT_ACCENTED_REL_PATH = "textures/font/accented.png";
     private static final String FONT_DEFAULT_JSON_REL_PATH = "font/default.json";
     private static final String FONT_INCLUDE_DEFAULT_JSON_REL_PATH = "font/include/default.json";
     private static final String MOJANG_MINECRAFT = "net/minecraft/client/Minecraft";
@@ -1837,6 +1840,8 @@ public final class HostCoreRuntime {
     private long lastAsciiFontHash;
     private boolean hasNonlatinFontHash;
     private long lastNonlatinFontHash;
+    private boolean hasAccentedFontHash;
+    private long lastAccentedFontHash;
     private boolean hasDefaultFontJsonHash;
     private long lastDefaultFontJsonHash;
     private boolean hasIncludeDefaultFontJsonHash;
@@ -3936,6 +3941,37 @@ public final class HostCoreRuntime {
                 diagRing.warn(
                     "MC_FONT_MISSING",
                     "Previously loaded assets/minecraft/" + FONT_NONLATIN_REL_PATH
+                        + " is now missing; cleared stale font hash and config"
+                );
+            }
+
+            byte[] accented = readMinecraftAsset(
+                loader, resourceManager, resolvedJar, FONT_ACCENTED_REL_PATH, MAX_FONT_PNG_BYTES
+            );
+            if (accented != null) {
+                long h = Xxh64.hash(accented, 0, accented.length, 0L);
+                if (!hasAccentedFontHash || h != lastAccentedFontHash) {
+                    int rc = backend.setConfig(0L, CFG_MC_FONT_ACCENTED_HEX, toLowerHex(accented));
+                    if (rc == 0) {
+                        lastAccentedFontHash = h;
+                        hasAccentedFontHash = true;
+                        sent++;
+                    } else if (rc < 0) {
+                        diagRing.warn(
+                            "MC_FONT_CONFIG_REJECTED",
+                            "setConfig rejected key='" + CFG_MC_FONT_ACCENTED_HEX + "' len=" + accented.length + " rc=" + rc
+                        );
+                    }
+                }
+            } else if (hasAccentedFontHash) {
+                hasAccentedFontHash = false;
+                lastAccentedFontHash = 0L;
+                if (clearFontConfigKey(CFG_MC_FONT_ACCENTED_HEX)) {
+                    sent++;
+                }
+                diagRing.warn(
+                    "MC_FONT_MISSING",
+                    "Previously loaded assets/minecraft/" + FONT_ACCENTED_REL_PATH
                         + " is now missing; cleared stale font hash and config"
                 );
             }
@@ -6812,6 +6848,8 @@ public final class HostCoreRuntime {
             lastAsciiFontHash = 0L;
             hasNonlatinFontHash = false;
             lastNonlatinFontHash = 0L;
+            hasAccentedFontHash = false;
+            lastAccentedFontHash = 0L;
             hasDefaultFontJsonHash = false;
             lastDefaultFontJsonHash = 0L;
             hasIncludeDefaultFontJsonHash = false;

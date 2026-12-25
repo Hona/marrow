@@ -262,6 +262,8 @@ pub struct GlyphEntry {
     pub w: u16,
     /// Packed bitmap height in texels (`0` for invisible space glyphs).
     pub h: u16,
+    /// Logical rendered height in GUI pixels (`0` for invisible space glyphs).
+    pub height: u16,
     /// Vertical baseline offset in logical pixels.
     pub ascent: i16,
     /// Horizontal pen advance in logical pixels (excluding bold `+1px`).
@@ -1337,6 +1339,7 @@ priv fn resolve_font_rec(
     norm_ids: [str],
     opts: FontOptions,
     depth: u32,
+    skip_missing: bool,
     mut visits: u64,
     mut on_stack: Vec<u8>,
     mut out: Vec<McFontProvider>,
@@ -1361,9 +1364,14 @@ priv fn resolve_font_rec(
                 let target: str = normalize_font_id(rp.id)
                 let next_idx: u64 = match find_norm_def(norm_ids, target) {
                     .Some(idx) => idx,
-                    .None => fail .MissingReference,
+                    .None => {
+                        if skip_missing {
+                            continue
+                        }
+                        fail .MissingReference
+                    },
                 }
-                resolve_font_rec(next_idx, defs, norm_ids, opts, depth + 1u32, mut visits, mut on_stack, mut out)?
+                resolve_font_rec(next_idx, defs, norm_ids, opts, depth + 1u32, skip_missing, mut visits, mut on_stack, mut out)?
             },
             .Space(_) => {
                 if out.len() >= MAX_RESOLVED_PROVIDERS {
@@ -1395,16 +1403,11 @@ priv fn resolve_font_rec(
     stack_end[def_idx] = 0u8
 }
 
-/// Flattens `root_id` and all active `reference` sub-fonts from `defs` under `opts`.
-///
-/// Providers whose `filter` does not match `opts` are skipped before recursing. Diamond DAG
-/// sharing is allowed, while direct and indirect cycles fail with `McFontError.ReferenceCycle`
-/// and unresolved IDs fail with `McFontError.MissingReference`. Resource IDs without a namespace
-/// normalize to `"minecraft:<id>"`; when duplicate IDs exist in `defs`, the last entry wins.
-pub fn resolve_font_def(
+priv fn resolve_font_def_impl(
     root_id: str,
     defs: [NamedFontDef],
     opts: FontOptions,
+    skip_missing: bool,
 ) -> Vec<McFontProvider> fails { McFontError } {
     let n: u64 = defs.len()
     let norm_ids: Vec<str> = Vec.with_capacity<str>(n)
@@ -1419,8 +1422,32 @@ pub fn resolve_font_def(
     let on_stack: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let out: Vec<McFontProvider> = Vec.new<McFontProvider>()
     let visits: u64 = 0u64
-    resolve_font_rec(root_idx, defs, norm_ids.view_of(), opts, 0u32, mut visits, mut on_stack, mut out)?
+    resolve_font_rec(root_idx, defs, norm_ids.view_of(), opts, 0u32, skip_missing, mut visits, mut on_stack, mut out)?
     out
+}
+
+/// Flattens `root_id` and all active `reference` sub-fonts from `defs` under `opts`.
+///
+/// Providers whose `filter` does not match `opts` are skipped before recursing. Diamond DAG
+/// sharing is allowed, while direct and indirect cycles fail with `McFontError.ReferenceCycle`
+/// and unresolved IDs fail with `McFontError.MissingReference`. Resource IDs without a namespace
+/// normalize to `"minecraft:<id>"`; when duplicate IDs exist in `defs`, the last entry wins.
+pub fn resolve_font_def(
+    root_id: str,
+    defs: [NamedFontDef],
+    opts: FontOptions,
+) -> Vec<McFontProvider> fails { McFontError } {
+    resolve_font_def_impl(root_id, defs, opts, false)?
+}
+
+/// Flattens `root_id` and all available active `reference` sub-fonts from `defs` under `opts`,
+/// skipping unregistered child references while still failing on missing `root_id`, cycles, or limits.
+pub fn resolve_font_def_partial(
+    root_id: str,
+    defs: [NamedFontDef],
+    opts: FontOptions,
+) -> Vec<McFontProvider> fails { McFontError } {
+    resolve_font_def_impl(root_id, defs, opts, true)?
 }
 
 /// Scans a single RGBA8 glyph cell (`cell_x, cell_y, cell_w, cell_h`) in a sheet of width `sheet_w`
@@ -1918,6 +1945,7 @@ priv fn insert_space_glyph_ranked(
         v1: 0u16,
         w: 0u16,
         h: 0u16,
+        height: 0u16,
         ascent: 0i16,
         advance: advance,
     }
@@ -1941,6 +1969,7 @@ priv fn pack_glyph_rgba_ranked(
     cp: u32,
     w: u16,
     h: u16,
+    logical_h: u16,
     ascent: i16,
     advance: u16,
     rgba: [u8],
@@ -1990,6 +2019,7 @@ priv fn pack_glyph_rgba_ranked(
         v1: norm_uv(dy.to_u64() + h64, total),
         w: w,
         h: h,
+        height: logical_h,
         ascent: ascent,
         advance: advance,
     }
@@ -2016,7 +2046,8 @@ pub fn pack_glyph_rgba(
     advance: u16,
     rgba: [u8],
 ) -> GlyphEntry fails { McFontError } {
-    pack_glyph_rgba_ranked(mut atlas, cp, w, h, ascent, advance, rgba, 0u32, false)?
+    let logical_h: u16 = if h > 8u16 { 8u16 } else { h }
+    pack_glyph_rgba_ranked(mut atlas, cp, w, h, logical_h, ascent, advance, rgba, 0u32, false)?
 }
 
 /// Shelf-packs a `w x h` 8-bit alpha mask into `atlas` as white RGB `(255, 255, 255, a)` RGBA8
@@ -2073,6 +2104,7 @@ pub fn pack_glyph_alpha(
         v1: norm_uv(dy.to_u64() + h64, total),
         w: w,
         h: h,
+        height: if h > 8u16 { 8u16 } else { h },
         ascent: ascent,
         advance: advance,
     }
@@ -2401,6 +2433,7 @@ priv fn ingest_bitmap_sheet_impl(
                 cp,
                 actual.to_u16(),
                 cell_h.to_u16(),
+                clamp_u16_i32(provider.height),
                 ascent,
                 adv,
                 scratch.view_of(),
