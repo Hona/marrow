@@ -6321,6 +6321,13 @@ priv fn flush_bridge_outputs(
         let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
         let _kb_n: u64 = rt_flush_pending_keybind_actions(mut b_sl37[0u64])
         let _sa_n: u64 = rt_flush_pending_screen_actions(mut b_sl37[0u64])
+        if !is_srv_flush
+            && (b_sl37[0u64].host_flags & wire.HOST_FLAG_SERVER) == 0u32
+            && b_sl37[0u64].sim_cmd_mode == SIM_CMD_LIVE
+            && rt_audio_has_pending(b_sl37[0u64].audio)
+        {
+            let _am_n: u32 = rt_sync_audio_mirror_from_bridge(mut b_sl37[0u64])
+        }
         let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
         if !b_sl37[0u64].is_server_hook {
             b_sl37[0u64].audio_c2s_bell_pending = false

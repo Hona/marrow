@@ -280,7 +280,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private volatile Mc264Atmosphere atmosphere;
     private volatile Mc264CameraOps cameraOps;
     private volatile Mc264WorldItemText worldItemText;
-    private final MarrowOpenAlAudio audio;
+    final MarrowOpenAlAudio audio;
     private volatile Connection cachedClientConn;
     private volatile boolean cachedClientLocalOnly = true;
     private final Mc264StackSerializer stackSerializer;
@@ -9970,7 +9970,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.cachedClientConn = null;
         ad.cachedClientLocalOnly = true;
         ad.runtime.setClientAudioConnected(false);
-        ad.audio.onWorldClosed();
         ad.bulkNet.onClientDisconnect();
         ad.lossyNet.onClientDisconnect();
         ad.hasSentActionState = false;
@@ -9982,6 +9981,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         ad.leaveRemoteServer();
+        // Skip on the no-op disconnect that Minecraft.doWorldLoad and ConnectScreen run from the
+        // title screen so streams opened on the title screen stay alive into the world. On a real
+        // disconnect, run after leaveRemoteServer() so world_dir="" teardown completes first and
+        // MAM1_OP_RESET_ALL remains at the head of the audio mirror ring.
+        if (hadClientSession) {
+            ad.audio.onWorldClosed();
+        }
         ad.runtime.clearWorldFramePose();
         if (ad.packSyncClient != null) {
             ad.packSyncClient.onClientDisconnect(mc);

@@ -7575,8 +7575,10 @@ public final class HostCoreRuntime {
         clearItemDetailsRingAndNotify(menuItemDetails);
         clearRedstoneMirror();
         redstoneAction.clear();
-        audioMirror.clear();
-        audioCmd.clear();
+        // Client-only audioMirror (MAM1) and audioCmd (MAU1) are owned by the client audio bridge
+        // (reset alongside OpenAL streams via clearAudioRings, and cleared on shutdown). Clearing
+        // them here drops in-flight title-screen audio records and wipes MAM1_OP_RESET_ALL pushed
+        // during disconnect, and can race the client-side SPSC consumer from onServerStop.
         clearHudMirror();
         clearClientRecipesRegion();
         clearRegistryIdsDynamicRegion();
@@ -17423,6 +17425,46 @@ public final class HostCoreRuntime {
     /** Discards all unread {@code MAU1} records from {@value #CFG_AUDIO_CMD_RING}. */
     public void clearAudioCmdRing() {
         audioCmd.clear();
+    }
+
+    /**
+     * Discards unread {@code MAU1} commands and, when {@value #CFG_AUDIO_MIRROR_RING} is already
+     * allocated, enqueues a {@code MAM1_OP_RESET_ALL} record so the native runtime drops its
+     * matching stream and microphone state. Never allocates either ring and never invokes
+     * {@code setConfig} synchronously (any pending descriptor publish flushes before the next hook
+     * dispatch), so callers may invoke it while holding an outer audio lock.
+     *
+     * <p>When {@code allowClearMirror} is {@code true} (caller is on the client thread) and no
+     * native consumer can concurrently pop from {@value #CFG_AUDIO_MIRROR_RING} (outside native
+     * dispatch, with {@code .AudioTick} inactive or paused and no active {@code world_dir}), stale
+     * unread {@code MAM1} records are cleared first so the reset marker cannot be dropped on a full
+     * ring or delayed behind the per-call drain cap. Otherwise the marker is appended without
+     * modifying the consumer-owned tail cursor.
+     *
+     * @return {@code true} if the reset marker was enqueued or no marker was needed (mirror ring
+     *     unallocated or runtime shut down); {@code false} if the mirror ring was full while a
+     *     native consumer may still be active.
+     */
+    public boolean clearAudioRings(boolean allowClearMirror) {
+        if (audioCmd.isAllocated()) {
+            audioCmd.clear();
+        }
+        if (shutdownDone || !audioMirror.isAllocated()) {
+            return true;
+        }
+        byte[] rst = new byte[8];
+        int len = AudioBridgeCodec.encodeResetAll(rst);
+        if (len <= 0) {
+            return true;
+        }
+        boolean quiescent = allowClearMirror
+            && !isInNativeDispatch()
+            && (!hasActiveAudioTick()
+                || (!clientAudioConnected && lastPublishedAudioConnected == 0 && this.worldDir == null));
+        if (quiescent) {
+            audioMirror.clear();
+        }
+        return audioMirror.tryPushNoPublish(rst, 0, len) || shutdownDone;
     }
 
     /**

@@ -273,6 +273,7 @@ public final class Mc264HostSpineTest {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
             Runner.testMarrowMobEffectAndParticleHandles();
+            testIssue978AdapterDisconnectAudioLifecycle();
 
             // 1. Verify VirtualPackV2 standalone 26.4.1 defaults match live 26.4.1 registries 1:1.
             Set<String> expectedDirs = new LinkedHashSet<>();
@@ -801,6 +802,111 @@ public final class Mc264HostSpineTest {
                 (WorldDimensions.Complete) bakeMethod.invoke(patchedWd, datapackDims);
             check(liveNoAdapter.lifecycle() == Lifecycle.experimental(),
                 "i728 patched 26.4.1 WorldDimensions.bake returns experimental when no adapter is active");
+        }
+
+        /**
+         * Issue #978: exercises {@link Mc264Adapter#onClientDisconnect} across title-screen first
+         * join, real singleplayer disconnect, title-screen reopen + rejoin, and remote-style
+         * disconnect without a prior {@code onServerStop}.
+         */
+        private static void testIssue978AdapterDisconnectAudioLifecycle() throws IOException {
+            Path tmp = Files.createTempDirectory("marrow-i978-adapter-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false
+            );
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            try {
+                adapter.install();
+                OffHeapRegion amReg = rt.audioMirrorRing();
+                OffHeapRegion acReg = rt.audioCmdRing();
+                check(amReg != null && acReg != null, "i978 adapter: audio rings allocated");
+                com.marrow.hostcore.DualSpscRing amView = com.marrow.hostcore.DualSpscRing.attach(amReg);
+                com.marrow.hostcore.DualSpscRing acView = com.marrow.hostcore.DualSpscRing.attach(acReg);
+
+                // 1. Title screen opens stream 1 (AMBIENT) with in-flight MAU1/MAM1 records.
+                //    doWorldLoad's no-op disconnect (clientHadSession == false) must keep it alive.
+                adapter.audio.handleStreamOpen(1, false, null);
+                byte[] catRaw = new byte[16];
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(catRaw, 0, com.marrow.hostcore.AudioBridgeCodec.MAU1_MAGIC);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(catRaw, 4, com.marrow.hostcore.AudioBridgeCodec.MAU1_OP_STREAM_CATEGORY);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(catRaw, 8, 1);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(catRaw, 12, com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_AMBIENT);
+                adapter.audio.handleStreamCategory(
+                    com.marrow.hostcore.AudioBridgeCodec.decodeCommand(catRaw, 16), false, null);
+
+                byte[] wcmd = new byte[20];
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(wcmd, 0, com.marrow.hostcore.AudioBridgeCodec.MAU1_MAGIC);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(wcmd, 4, com.marrow.hostcore.AudioBridgeCodec.MAU1_OP_STREAM_WRITE);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(wcmd, 8, 1);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(wcmd, 12, 2);
+                check(acView.tryPush(wcmd, 0, wcmd.length), "i978 adapter: push in-flight MAU1 write");
+
+                byte[] prog = new byte[20];
+                check(com.marrow.hostcore.AudioBridgeCodec.encodeStreamProgress(prog, 1, 480L) == 20,
+                    "i978 adapter: encode progress");
+                check(rt.publishAudioMirrorRecord(prog, 0, prog.length), "i978 adapter: push in-flight progress");
+
+                check(!adapter.clientHadSession, "i978 adapter: no client session on title screen");
+                Mc264Adapter.onClientDisconnect(null);
+                check(adapter.audio.streamCategory(1) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_AMBIENT,
+                    "i978 adapter: title-screen stream 1 survives no-op disconnect");
+                byte[] out = new byte[64];
+                check(rt.pollAudioCommand(out) == 20
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 4) == com.marrow.hostcore.AudioBridgeCodec.MAU1_OP_STREAM_WRITE,
+                    "i978 adapter: in-flight MAU1 write survives no-op disconnect");
+                check(amView.tryPop(out) == 20
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 4) == com.marrow.hostcore.AudioBridgeCodec.MAM1_OP_STREAM_PROGRESS,
+                    "i978 adapter: in-flight MAM1 progress survives no-op disconnect");
+                check(amView.tryPop(out) == -1, "i978 adapter: no RESET_ALL on no-op disconnect");
+
+                // 2. Real singleplayer leave: onWorldLoad -> onServerStop -> onClientDisconnect.
+                Path w1 = Files.createDirectories(tmp.resolve("w1"));
+                rt.onWorldLoad(w1);
+                adapter.clientHadSession = true;
+                adapter.audio.setHadWorldForTest(true);
+                adapter.audio.setDevicesPublishedForTest(true);
+                check(acView.tryPush(wcmd, 0, wcmd.length), "i978 adapter: push stale MAU1");
+                check(rt.publishAudioMirrorRecord(prog, 0, prog.length), "i978 adapter: push stale MAM1");
+                rt.onServerStop();
+                Mc264Adapter.onClientDisconnect(null);
+                check(!adapter.clientHadSession, "i978 adapter: real disconnect clears clientHadSession");
+                check(adapter.audio.streamCategory(1) == -1, "i978 adapter: real disconnect closes stream 1");
+                check(!adapter.audio.hadWorld(), "i978 adapter: real disconnect clears hadWorld");
+                check(!adapter.audio.isDevicesPublished(), "i978 adapter: real disconnect resets devicesPublished");
+                check(rt.pollAudioCommand(out) == -1, "i978 adapter: real disconnect clears audioCmd");
+                check(amView.tryPop(out) == 8
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 0) == com.marrow.hostcore.AudioBridgeCodec.MAM1_MAGIC
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 4) == com.marrow.hostcore.AudioBridgeCodec.MAM1_OP_RESET_ALL,
+                    "i978 adapter: MAM1_OP_RESET_ALL survives leaveRemoteServer on real disconnect");
+                check(amView.tryPop(out) == -1, "i978 adapter: only RESET_ALL remains in mirror ring");
+
+                // 3. Rejoin: stream 2 opened on title screen between worlds survives doWorldLoad's disconnect.
+                adapter.audio.handleStreamOpen(2, false, null);
+                Mc264Adapter.onClientDisconnect(null);
+                check(adapter.audio.streamCategory(2) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE,
+                    "i978 adapter: title-screen stream 2 survives rejoin no-op disconnect");
+                check(amView.tryPop(out) == -1, "i978 adapter: no RESET_ALL on rejoin no-op disconnect");
+
+                // 4. Remote-style disconnect without prior onServerStop clears worldDir and keeps RESET_ALL.
+                Path w2 = Files.createDirectories(tmp.resolve("w2"));
+                rt.onWorldLoad(w2);
+                adapter.clientHadSession = true;
+                Mc264Adapter.onClientDisconnect(null);
+                check(rt.worldDir() == null, "i978 adapter: remote disconnect clears worldDir");
+                check(adapter.audio.streamCategory(2) == -1, "i978 adapter: remote disconnect closes stream 2");
+                check(amView.tryPop(out) == 8
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 4) == com.marrow.hostcore.AudioBridgeCodec.MAM1_OP_RESET_ALL,
+                    "i978 adapter: remote disconnect leaves MAM1_OP_RESET_ALL intact");
+                check(amView.tryPop(out) == -1, "i978 adapter: mirror empty after remote disconnect pop");
+            } finally {
+                adapter.uninstall();
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmp)) {
+                    for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
         }
     }
 
@@ -3456,7 +3562,7 @@ public final class Mc264HostSpineTest {
     private static final class AudioCategoryPureChecks {
         private AudioCategoryPureChecks() {}
 
-        static void runAll() {
+        static void runAll() throws IOException {
             net.minecraft.sounds.SoundSource[] expected = {
                 net.minecraft.sounds.SoundSource.VOICE,
                 net.minecraft.sounds.SoundSource.MUSIC,
@@ -3524,6 +3630,137 @@ public final class Mc264HostSpineTest {
             audio.handleStreamOpen(1, false, null);
             check(audio.streamCategory(1) == com.marrow.hostcore.AudioBridgeCodec.AUDIO_CAT_VOICE,
                 "reused stream ID resets to VOICE");
+
+            testIssue978WorldClosedResetAndDisconnectBytecode();
+        }
+
+        /**
+         * Issue #978 pure checks (runs on the 18-JAR compile-only {@code MARROW_MC264_CP} without
+         * initializing {@link Mc264Adapter} or {@link Bootstrap}).
+         */
+        private static void testIssue978WorldClosedResetAndDisconnectBytecode() throws IOException {
+            Path tmp = Files.createTempDirectory("marrow-i978-pure-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, false
+            );
+            try {
+                MarrowOpenAlAudio audio = new MarrowOpenAlAudio(rt);
+                audio.setHadWorldForTest(true);
+                audio.setDevicesPublishedForTest(true);
+                audio.onWorldClosed();
+                check(!audio.hadWorld(), "i978 pure: onWorldClosed clears hadWorld before ring alloc");
+                check(!audio.isDevicesPublished(), "i978 pure: onWorldClosed resets devicesPublished");
+                check(!audio.hasPendingReset(), "i978 pure: no pending reset when unallocated");
+                check(rt.audioMirrorRingAddress() == 0L && rt.audioCmdRingAddress() == 0L,
+                    "i978 pure: onWorldClosed stays zero-tax when rings are unallocated");
+
+                OffHeapRegion amReg = rt.audioMirrorRing();
+                OffHeapRegion acReg = rt.audioCmdRing();
+                check(amReg != null && acReg != null, "i978 pure: audio rings allocated");
+                com.marrow.hostcore.DualSpscRing amView = com.marrow.hostcore.DualSpscRing.attach(amReg);
+                com.marrow.hostcore.DualSpscRing acView = com.marrow.hostcore.DualSpscRing.attach(acReg);
+
+                audio.handleStreamOpen(1, false, null);
+                audio.setHadWorldForTest(true);
+                audio.setDevicesPublishedForTest(true);
+                byte[] openCmd = new byte[12];
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(openCmd, 0, com.marrow.hostcore.AudioBridgeCodec.MAU1_MAGIC);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(openCmd, 4, com.marrow.hostcore.AudioBridgeCodec.MAU1_OP_STREAM_OPEN);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(openCmd, 8, 1);
+                check(acView.tryPush(openCmd, 0, openCmd.length), "i978 pure: push stale MAU1");
+
+                byte[] filler = new byte[4092];
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(filler, 0, com.marrow.hostcore.AudioBridgeCodec.MAM1_MAGIC);
+                com.marrow.hostcore.AudioBridgeCodec.putLe32(filler, 4, com.marrow.hostcore.AudioBridgeCodec.MAM1_OP_MIC_PCM);
+                while (amView.freeBytes() >= 4 + filler.length) {
+                    check(rt.publishAudioMirrorRecord(filler, 0, filler.length), "i978 pure: fill mirror");
+                }
+                check(amView.freeBytes() < 12L, "i978 pure: mirror ring full");
+
+                audio.onWorldClosed();
+                // Subsequent runtime.onDisconnect / onServerStop must not wipe MAM1_OP_RESET_ALL.
+                rt.onDisconnect();
+                rt.onServerStop();
+
+                check(audio.streamCategory(1) == -1 && audio.usedCategoryMask() == 0,
+                    "i978 pure: onWorldClosed drops open streams");
+                check(!audio.hadWorld() && !audio.isDevicesPublished() && !audio.hasPendingReset(),
+                    "i978 pure: onWorldClosed clears flags with no pending reset");
+                byte[] out = new byte[64];
+                check(rt.pollAudioCommand(out) == -1, "i978 pure: audioCmd cleared");
+                check(amView.tryPop(out) == 8
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 0) == com.marrow.hostcore.AudioBridgeCodec.MAM1_MAGIC
+                    && com.marrow.hostcore.AudioBridgeCodec.getLe32(out, 4) == com.marrow.hostcore.AudioBridgeCodec.MAM1_OP_RESET_ALL,
+                    "i978 pure: MAM1_OP_RESET_ALL delivered from full ring and survives onDisconnect");
+                check(amView.tryPop(out) == -1, "i978 pure: stale MAM1 records dropped before RESET_ALL");
+            } finally {
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmp)) {
+                    for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+
+            // Bytecode contract on Mc264Adapter.onClientDisconnect: setClientAudioConnected ->
+            // leaveRemoteServer -> conditional branch guarding MarrowOpenAlAudio.onWorldClosed.
+            byte[] clsBytes;
+            try (java.io.InputStream in = Mc264HostSpineTest.class.getClassLoader()
+                .getResourceAsStream("com/marrow/mc264/Mc264Adapter.class")) {
+                check(in != null, "i978 pure: Mc264Adapter.class resource present");
+                clsBytes = in.readAllBytes();
+            }
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(clsBytes);
+            java.lang.classfile.CodeModel code = null;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                if ("onClientDisconnect".equals(mm.methodName().stringValue())
+                    && "(Lnet/minecraft/client/Minecraft;)V".equals(mm.methodType().stringValue())) {
+                    code = mm.code().orElse(null);
+                    break;
+                }
+            }
+            check(code != null, "i978 pure: onClientDisconnect code present");
+            List<java.lang.classfile.CodeElement> elems = code.elementList();
+            java.util.IdentityHashMap<java.lang.classfile.Label, Integer> labelPos =
+                new java.util.IdentityHashMap<>();
+            int setConnIdx = -1;
+            int leaveIdx = -1;
+            int closeIdx = -1;
+            int closeCount = 0;
+            for (int i = 0; i < elems.size(); i++) {
+                java.lang.classfile.CodeElement el = elems.get(i);
+                if (el instanceof java.lang.classfile.instruction.LabelTarget lt) {
+                    labelPos.put(lt.label(), i);
+                } else if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                    String owner = inv.owner().asInternalName();
+                    String name = inv.name().stringValue();
+                    if ("setClientAudioConnected".equals(name)) {
+                        setConnIdx = i;
+                    } else if ("leaveRemoteServer".equals(name)) {
+                        leaveIdx = i;
+                    } else if ("com/marrow/mc264/MarrowOpenAlAudio".equals(owner)
+                        && "onWorldClosed".equals(name)) {
+                        closeIdx = i;
+                        closeCount++;
+                    }
+                }
+            }
+            check(closeCount == 1, "i978 pure: onClientDisconnect calls audio.onWorldClosed once");
+            check(setConnIdx >= 0 && setConnIdx < leaveIdx,
+                "i978 pure: setClientAudioConnected runs before leaveRemoteServer");
+            check(leaveIdx >= 0 && leaveIdx < closeIdx,
+                "i978 pure: audio.onWorldClosed runs after leaveRemoteServer");
+            boolean guarded = false;
+            for (int i = leaveIdx + 1; i < closeIdx; i++) {
+                if (elems.get(i) instanceof java.lang.classfile.instruction.BranchInstruction br) {
+                    Integer target = labelPos.get(br.target());
+                    if (target != null && target > closeIdx) {
+                        guarded = true;
+                        break;
+                    }
+                }
+            }
+            check(guarded, "i978 pure: audio.onWorldClosed is guarded by a conditional branch");
         }
     }
 }
