@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.ToIntFunction;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -74,7 +75,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
 
     private static volatile Mc264TooltipBridge activeInstance;
 
-    private final Mc264Adapter adapter;
+    private final ToIntFunction<ItemStack> metaInterner;
     private final HostCoreRuntime runtime;
     private final Mc264ItemComponents itemComponents;
 
@@ -134,6 +135,11 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         boolean keyboardFocus, boolean locked
     ) {}
     private record ShowItemReq(long itemHash, int metaId, int count, int x, int y) {}
+
+    @FunctionalInterface
+    interface PostGuiEmitter {
+        void emit(ItemStack stack, int x, int y);
+    }
 
     private static final class TooltipSession {
         final ItemStack stack;
@@ -196,7 +202,15 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
     }
 
     Mc264TooltipBridge(Mc264Adapter adapter, HostCoreRuntime runtime, Mc264ItemComponents itemComponents) {
-        this.adapter = adapter;
+        this(adapter::internItemStackMeta, runtime, itemComponents);
+    }
+
+    Mc264TooltipBridge(
+        ToIntFunction<ItemStack> metaInterner,
+        HostCoreRuntime runtime,
+        Mc264ItemComponents itemComponents
+    ) {
+        this.metaInterner = metaInterner;
         this.runtime = runtime;
         this.itemComponents = itemComponents;
     }
@@ -445,6 +459,23 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         b.pendingSession = null;
     }
 
+    private boolean isRuntimeDispatchActive() {
+        return runtime != null && (runtime.isInNativeDispatch() || runtime.isInHostCall());
+    }
+
+    int screenExtractDepth() {
+        return screenExtractDepth;
+    }
+
+    boolean canDispatchTooltipLines() {
+        return screenExtractDepth > 0
+            && suppressHookDepth <= 0
+            && !inGetTooltipLines
+            && runtime != null
+            && (runtime.activeHooksMask() & HostAbi.HOOK_ITEM_TOOLTIP) != 0L
+            && !isRuntimeDispatchActive();
+    }
+
     /**
      * Head-override hook on {@code ItemStack.getTooltipLines(Item.TooltipContext, Player, TooltipFlag)}.
      * Returns {@code null} to let vanilla execute unchanged when inactive, off-thread, or unmodified.
@@ -456,27 +487,37 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         TooltipFlag flag
     ) {
         Mc264TooltipBridge b = activeInstance;
-        if (b == null || b.screenExtractDepth <= 0 || b.suppressHookDepth > 0 || b.inGetTooltipLines
+        if (b == null || !b.canDispatchTooltipLines()
             || stack == null || stack.isEmpty() || player == null || flag == null) {
-            return null;
-        }
-        if ((b.runtime.activeHooksMask() & HostAbi.HOOK_ITEM_TOOLTIP) == 0L) {
             return null;
         }
         Minecraft mc = Minecraft.getInstance();
         if (!isClientRenderThread(mc)) {
             return null;
         }
-        b.pendingSession = null;
+        return b.dispatchTooltipLines(stack, ctx, player, flag, modifierFlags(mc));
+    }
+
+    List<Component> dispatchTooltipLines(
+        ItemStack stack,
+        Item.TooltipContext ctx,
+        Player player,
+        TooltipFlag flag,
+        int baseModFlags
+    ) {
+        if (!canDispatchTooltipLines() || stack == null || stack.isEmpty() || flag == null) {
+            return null;
+        }
+        pendingSession = null;
         long itemHash = Mc264ItemComponents.hashOfItem(stack.getItem());
         if (itemHash == 0L) {
             return null;
         }
-        int metaId = b.adapter.internItemStackMeta(stack);
-        b.itemComponents.noteBundleSelection(metaId, stack);
+        int metaId = metaInterner.applyAsInt(stack);
+        itemComponents.noteBundleSelection(metaId, stack);
 
         TooltipDisplay display = stack.getOrDefault(DataComponents.TOOLTIP_DISPLAY, TooltipDisplay.DEFAULT);
-        int flags = modifierFlags(mc);
+        int flags = baseModFlags;
         if (flag.isAdvanced()) {
             flags |= HostQueryCodec.TT_FLAG_ADVANCED;
         }
@@ -486,7 +527,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         if (display.hideTooltip()) {
             flags |= HostQueryCodec.TT_FLAG_HIDE_TOOLTIP;
         }
-        SlotScope sc = b.activeSlot;
+        SlotScope sc = activeSlot;
         int cid = -1;
         int sidx = -1;
         int sx = 0;
@@ -508,36 +549,36 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
             sw = sc.w();
             sh = sc.h();
         }
-        if (b.emittingShowItem) {
+        if (emittingShowItem) {
             flags |= HostQueryCodec.TT_FLAG_SHOW_ITEM;
         }
 
         TooltipSession session = new TooltipSession(
             stack, itemHash, metaId, stack.getCount(), flags,
             cid, sidx, sx, sy, sw, sh,
-            b.activeMouseX, b.activeMouseY,
+            activeMouseX, activeMouseY,
             HostQueryCodec.TT_KIND_LINES
         );
-        TooltipSession prev = b.activeSession;
-        b.activeSession = session;
-        b.suppressHookDepth++;
+        TooltipSession prev = activeSession;
+        activeSession = session;
+        suppressHookDepth++;
         try {
-            b.runtime.dispatchItemTooltip(itemHash, stack.getCount(), metaId, flags);
+            runtime.dispatchItemTooltip(itemHash, stack.getCount(), metaId, flags);
         } finally {
-            b.suppressHookDepth--;
-            b.activeSession = prev;
+            suppressHookDepth--;
+            activeSession = prev;
         }
 
         if (session.isUnchanged()) {
             return null;
         }
         if ((session.suppressMask & HostQueryCodec.TT_SUPPRESS_ALL) != 0) {
-            b.pendingSession = session;
+            pendingSession = session;
             return new ArrayList<>();
         }
 
         List<Component> list;
-        b.inGetTooltipLines = true;
+        inGetTooltipLines = true;
         try {
             if (!flag.isCreative() && display.hideTooltip()) {
                 list = new ArrayList<>(stack.getTooltipLines(ctx, player, flag));
@@ -557,7 +598,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
                 stack.addDetailsToTooltip(ctx, eff, player, flag, list::add);
             }
         } finally {
-            b.inGetTooltipLines = false;
+            inGetTooltipLines = false;
         }
 
         if (!session.afterTitleLines.isEmpty()) {
@@ -570,7 +611,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         if ((session.suppressMask & HostQueryCodec.TT_SUPPRESS_IMAGE) != 0
             || !session.addedComponents.isEmpty()
             || !session.trackerTags.isEmpty()) {
-            b.pendingSession = session;
+            pendingSession = session;
         }
         return list;
     }
@@ -694,63 +735,127 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         }
     }
 
+    boolean canFlushPostGuiShowItem() {
+        return pendingShowItem != null
+            && !lockActive
+            && !resetPending
+            && !inPostGuiFlush
+            && !emittingShowItem
+            && !isRuntimeDispatchActive();
+    }
+
     /** Returns {@code true} when a {@code Ui.tooltip_show_item} request awaits post-GUI rendering over {@link MarrowScreen}. */
     static boolean hasPendingPostGuiShowItem(Minecraft mc) {
         Mc264TooltipBridge b = activeInstance;
-        return b != null && b.pendingShowItem != null && !b.lockActive
+        return b != null && b.canFlushPostGuiShowItem()
             && mc != null && mc.gui != null && MarrowScreen.isInstance(mc.gui.screen());
     }
 
     /**
      * Renders a queued {@code Ui.tooltip_show_item} tooltip after MRHI {@link MarrowScreen} UI
      * streams (and before {@code /screenshot} readback) so it draws on top of active mod screens.
+     * Skips without consuming the queued request while re-entering or while a native dispatch is active.
      */
     static void flushPostGuiShowItem(Minecraft mc) {
         Mc264TooltipBridge b = activeInstance;
-        if (b == null || mc == null || mc.gui == null || !MarrowScreen.isInstance(mc.gui.screen())) {
+        if (b == null || mc == null || mc.gui == null || !MarrowScreen.isInstance(mc.gui.screen())
+            || !isClientRenderThread(mc)) {
             return;
         }
-        ShowItemReq req = b.pendingShowItem;
-        b.pendingShowItem = null;
-        if (req == null || b.lockActive || mc.font == null || mc.gameRenderer == null) {
+        if (b.inPostGuiFlush || b.emittingShowItem || b.isRuntimeDispatchActive()) {
+            return;
+        }
+        if (b.resetPending) {
+            b.reset();
+            return;
+        }
+        if (b.pendingShowItem == null) {
+            return;
+        }
+        if (b.lockActive || mc.font == null || mc.gameRenderer == null) {
+            b.pendingShowItem = null;
             return;
         }
         FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
         if (frd == null) {
+            b.pendingShowItem = null;
             return;
         }
-        ItemStack stack = b.itemComponents.resolveStack(req.itemHash(), req.metaId());
+        b.flushPendingPostGuiShowItem((stack, x, y) -> {
+            if (b.postGuiRenderer == null || b.postGuiBoundFrd != frd) {
+                if (b.postGuiRenderer != null) {
+                    b.postGuiRenderer.close();
+                }
+                b.postGuiState = new GuiRenderState();
+                b.postGuiRenderer = new GuiRenderer(b.postGuiState, frd, List.of());
+                b.postGuiBoundFrd = frd;
+            }
+            RenderSystem.backupProjectionMatrix();
+            try {
+                b.postGuiState.reset();
+                GuiGraphicsExtractor gge = new GuiGraphicsExtractor(mc, b.postGuiState, x, y);
+                gge.setTooltipForNextFrame(mc.font, stack, x, y);
+                gge.extractDeferredElements();
+                b.postGuiRenderer.render();
+                b.postGuiRenderer.endFrame();
+            } catch (RuntimeException ex) {
+                if (b.postGuiState != null) {
+                    b.postGuiState.reset();
+                }
+            } finally {
+                RenderSystem.restoreProjectionMatrix();
+            }
+        });
+    }
+
+    /**
+     * Pops and emits one queued {@code Ui.tooltip_show_item} request inside a scoped extraction
+     * depth so {@link #onGetTooltipLines} dispatches {@link HostAbi#HOOK_ITEM_TOOLTIP} with
+     * {@link HostQueryCodec#TT_FLAG_SHOW_ITEM} after {@code Screen.extractRenderState} has exited.
+     */
+    boolean flushPendingPostGuiShowItem(PostGuiEmitter emitter) {
+        if (inPostGuiFlush || emittingShowItem || isRuntimeDispatchActive()) {
+            return false;
+        }
+        if (resetPending) {
+            reset();
+            return false;
+        }
+        ShowItemReq req = pendingShowItem;
+        pendingShowItem = null;
+        if (req == null || lockActive || emitter == null) {
+            return false;
+        }
+        ItemStack stack = itemComponents.resolveStack(req.itemHash(), req.metaId());
         if (stack == null || stack.isEmpty()) {
-            return;
+            return false;
         }
         stack.setCount(Math.max(1, Math.min(req.count(), stack.getMaxStackSize())));
-        if (b.postGuiRenderer == null || b.postGuiBoundFrd != frd) {
-            if (b.postGuiRenderer != null) {
-                b.postGuiRenderer.close();
-            }
-            b.postGuiState = new GuiRenderState();
-            b.postGuiRenderer = new GuiRenderer(b.postGuiState, frd, List.of());
-            b.postGuiBoundFrd = frd;
-        }
-        RenderSystem.backupProjectionMatrix();
-        b.inPostGuiFlush = true;
-        b.emittingShowItem = true;
+        int prevDepth = screenExtractDepth;
+        int prevMouseX = activeMouseX;
+        int prevMouseY = activeMouseY;
+        SlotScope prevSlot = activeSlot;
+        inPostGuiFlush = true;
+        emittingShowItem = true;
+        screenExtractDepth = prevDepth + 1;
+        activeMouseX = req.x();
+        activeMouseY = req.y();
+        activeSlot = null;
+        pendingSession = null;
         try {
-            b.postGuiState.reset();
-            GuiGraphicsExtractor gge = new GuiGraphicsExtractor(mc, b.postGuiState, req.x(), req.y());
-            gge.setTooltipForNextFrame(mc.font, stack, req.x(), req.y());
-            gge.extractDeferredElements();
-            b.postGuiRenderer.render();
-            b.postGuiRenderer.endFrame();
-        } catch (RuntimeException ex) {
-            if (b.postGuiState != null) {
-                b.postGuiState.reset();
-            }
+            emitter.emit(stack, req.x(), req.y());
+            return true;
         } finally {
-            b.emittingShowItem = false;
-            b.inPostGuiFlush = false;
-            b.pendingSession = null;
-            RenderSystem.restoreProjectionMatrix();
+            screenExtractDepth = prevDepth;
+            activeMouseX = prevMouseX;
+            activeMouseY = prevMouseY;
+            activeSlot = prevSlot;
+            emittingShowItem = false;
+            inPostGuiFlush = false;
+            pendingSession = null;
+            if (prevDepth == 0) {
+                zeroTrackers.clear();
+            }
         }
     }
 
@@ -827,7 +932,7 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         if (resetPending) {
             reset();
         }
-        int metaId = adapter.internItemStackMeta(stack);
+        int metaId = metaInterner.applyAsInt(stack);
         int mods = modifierFlags(mc);
         NameKey key = new NameKey(itemHash, metaId, mods);
         Component cached = nameCache.get(key);
@@ -1106,7 +1211,10 @@ public final class Mc264TooltipBridge implements HostQueryCodec.Handler, Mc264It
         int count = le32(in, 12);
         int x = le32(in, 16);
         int y = le32(in, 20);
-        if (itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID || count <= 0) {
+        // Reject re-entrant requests while emitting a show_item tooltip so a HOOK_ITEM_TOOLTIP
+        // handler calling Ui.tooltip_show_item cannot loop within or across frames.
+        if (itemHash == 0L || metaId == ComponentInternBridge.META_ID_INVALID || count <= 0
+            || emittingShowItem || inPostGuiFlush) {
             out[0] = 0;
             return 1L;
         }
