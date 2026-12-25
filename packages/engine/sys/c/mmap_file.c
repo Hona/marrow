@@ -381,6 +381,29 @@ int64_t msys_mmap_copy(uint32_t slot, uint64_t gen, uint64_t offset, uint8_t *ds
     return (int64_t)dst_len;
 }
 
+/* Generation-checked raw-destination copy from a mapped slot under one shared
+ * read lock. Returns bytes copied (>= 0), or -1 (bad args), -2 (closed or stale
+ * gen), -3 (offset/length out of bounds). dst_addr may be 0 only when dst_len == 0. */
+int64_t msys_mmap_copy_to(uint32_t slot, uint64_t gen, uint64_t offset, uint64_t dst_addr, uint64_t dst_len) {
+    if (slot >= MSYS_MMAP_MAX_SLOTS || gen == 0u || dst_len > MSYS_MMAP_MAX_BYTES) return -1;
+    if (dst_len > 0u && (dst_addr == 0u || (uint64_t)(uintptr_t)dst_addr != dst_addr)) return -1;
+    msys_mmap_rdlock();
+    const MsysMmapSlot *m = &g_maps[slot];
+    if (!m->addr || m->gen != gen) {
+        msys_mmap_rdunlock();
+        return -2;
+    }
+    if (offset > m->len || dst_len > m->len - offset) {
+        msys_mmap_rdunlock();
+        return -3;
+    }
+    if (dst_len > 0u) {
+        memmove((void *)(uintptr_t)dst_addr, (const uint8_t *)m->addr + (size_t)offset, (size_t)dst_len);
+    }
+    msys_mmap_rdunlock();
+    return (int64_t)dst_len;
+}
+
 /* Raw copy helper for separately owned memory. When src_addr falls inside an
  * active mapped slot, holds the shared table lock across the copy. Concurrent
  * callers reading mapped files should use msys_mmap_copy with (slot, gen) so

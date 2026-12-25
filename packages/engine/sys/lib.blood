@@ -153,6 +153,12 @@ pub shareable extern service SysC {
     /// length out of bounds).
     fn msys_mmap_copy(slot: u32, gen: u64, offset: u64, mut dst: [u8]) -> i64 = "msys_mmap_copy"
 
+    /// Generation-checked raw-destination copy of `dst_len` bytes starting at
+    /// `offset` from `slot` under one shared read lock. Returns `dst_len`, or
+    /// `< 0` on error (`-1` bad args, `-2` closed/stale, `-3` out of bounds).
+    /// `dst_addr` may be `0` only when `dst_len == 0`.
+    fn msys_mmap_copy_to(slot: u32, gen: u64, offset: u64, dst_addr: u64, dst_len: u64) -> i64 = "msys_mmap_copy_to"
+
     /// Unmaps and closes `slot` (no-op if already closed or out of range).
     fn msys_mmap_close(slot: u32) = "msys_mmap_close"
 

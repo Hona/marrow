@@ -943,6 +943,98 @@ test "svc OP_ASSETS_ASSET_EXISTS checks mmap generation and fails closed on stal
     }
 }
 
+priv fn rt_asset_encoded_req(path_hash: u64, max_u32: u32) -> [u8; 12] {
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, path_hash)
+    wire.put_u32_le(mut req, 8u64, max_u32)
+    req
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_asset_read_budget(bh: u64, path_hash: u64, max_u32: u32, out_addr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    let req: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut req, 0u64, path_hash)
+    wire.put_u32_le(mut req, 8u64, max_u32)
+    svc_dispatch_assets(bh, marrow.OP_ASSETS_READ_ASSET, req, out_addr, out_cap)
+}
+
+test "svc OP_ASSETS_READ_ASSET writes header and payload into mapped output" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = rt_test_temp_dir("asset_read_to")
+        let slot_a: u32 = 16u32
+        let slot_b: u32 = 17u32
+        let path_a: str = path_join(dir, "a.clot")
+        let path_b: str = path_join(dir, "b.clot")
+        let raw_a: Vec<u8> = rt_make_asset_clot("demo:shared.txt", "slot-a", "demo:empty.txt", "")
+        let raw_b: Vec<u8> = rt_make_asset_clot("demo:shared.txt", "slot-b", "", "")
+        std.sys.Fs.write_atomic(path_a, raw_a.view_of())?
+        std.sys.Fs.write_atomic(path_b, raw_b.view_of())?
+        defer {
+            let _ra: bool = try { std.sys.Fs.remove(path_a)?; true } catch { std.sys.IoError { .. } => false }
+            let _rb: bool = try { std.sys.Fs.remove(path_b)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let gen_a: u64 = 0u64
+        let gen_b: u64 = 0u64
+        let sz_a: i64 = sys.SysC.msys_mmap_open_ex(slot_a, path_a, mut gen_a)
+        let sz_b: i64 = sys.SysC.msys_mmap_open_ex(slot_b, path_b, mut gen_b)
+        assert sz_a == raw_a.len().to_i64() && sz_b == raw_b.len().to_i64() && gen_a != 0u64 && gen_b != 0u64
+        defer {
+            sys.SysC.msys_mmap_close(slot_a)
+            sys.SysC.msys_mmap_close(slot_b)
+        }
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        b.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        b.clot_lens[slot_a.to_u64()] = sz_a.to_u64()
+        b.clot_gens[slot_a.to_u64()] = gen_a
+        b.clot_addrs[slot_b.to_u64()] = sys.SysC.msys_mmap_addr(slot_b)
+        b.clot_lens[slot_b.to_u64()] = sz_b.to_u64()
+        b.clot_gens[slot_b.to_u64()] = gen_b
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let out: u64 = RtC.mrt_alloc_zero(24u64)
+        assert out != 0u64
+        defer RtC.mrt_free(out)
+        let shared_h: u64 = std.hash.xxh64("demo:shared.txt", 0u64)
+        let empty_h: u64 = std.hash.xxh64("demo:empty.txt", 0u64)
+        let miss_h: u64 = std.hash.xxh64("demo:missing.txt", 0u64)
+        let hdr: [u8; 12] = [0u8; 12]
+        let payload: [u8; 6] = [0u8; 6]
+
+        // Missing -> (-1, 0); zero probe -> (6, 0); too-small -> 2-byte prefix.
+        let miss_req: [u8; 12] = rt_asset_encoded_req(miss_h, 6u32)
+        assert svc_dispatch_assets(bh, marrow.OP_ASSETS_READ_ASSET, miss_req, out, 18u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == -1i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        assert rt_svc_asset_read_budget(bh, shared_h, 0u32, out, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == 6i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        let small_req: [u8; 12] = rt_asset_encoded_req(shared_h, 2u32)
+        assert svc_dispatch_assets(bh, marrow.OP_ASSETS_READ_ASSET, small_req, out, 14u32) == 14i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        let prefix: [u8; 2] = [0u8; 2]
+        sys.SysC.msys_mem_copy(out + 12u64, mut prefix)
+        assert wire.get_i64_le(hdr, 0u64) == 6i64 && wire.get_u32_le(hdr, 8u64) == 2u32 && std.slice.eq<u8>(prefix, "sl")
+
+        // Exact mapped copy, zero-alloc guard, empty asset, and slot override order.
+        assert rt_svc_asset_read_budget(bh, shared_h, 6u32, out, 18u32) == 18i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        sys.SysC.msys_mem_copy(out + 12u64, mut payload)
+        assert wire.get_i64_le(hdr, 0u64) == 6i64 && wire.get_u32_le(hdr, 8u64) == 6u32 && std.slice.eq<u8>(payload, "slot-a")
+        assert rt_svc_asset_read_budget(bh, empty_h, 0u32, out, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == 0i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        b2.clot_addrs[slot_a.to_u64()] = 0u64
+        b2.clot_lens[slot_a.to_u64()] = 0u64
+        b2.clot_gens[slot_a.to_u64()] = 0u64
+        rt_slot_put<HostBridge>(bh, move b2)
+        assert rt_svc_asset_read_budget(bh, shared_h, 6u32, out, 18u32) == 18i32
+        sys.SysC.msys_mem_copy(out + 12u64, mut payload)
+        assert std.slice.eq<u8>(payload, "slot-b")
+    }
+}
+
 priv fn rt_make_recipe_and_bin_clot(
     elem_count: u32,
     mrcp_count: u32,
