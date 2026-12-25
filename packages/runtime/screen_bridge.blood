@@ -63,6 +63,10 @@ pub const MSN1_VERSION: u16 = 1u16
 pub const MSN1_MENU_BUTTON_CLICK: u16 = 1u16
 /// Fixed byte size of an `MSN1_MENU_BUTTON_CLICK` record.
 pub const MSN1_CLICK_BYTES: u64 = 20u64
+/// `MSN1` record kind: the server opens (flag `1`) or closes (flag `0`) a mod screen in this game.
+pub const MSN1_SERVER_SCREEN: u16 = 2u16
+/// Fixed byte size of an `MSN1_SERVER_SCREEN` record.
+pub const MSN1_SCREEN_BYTES: u64 = 24u64
 
 /// Little-endian `"MUP1"` magic (`0x3150554D`).
 pub const MUP1_MAGIC: u32 = 0x3150_554Du32
@@ -833,10 +837,34 @@ pub fn rt_drain_screen_notifies_if_bound(mut b: HostBridge) -> u32 needs { sys.S
                     action_id: action_id,
                 })
             }
+        } else if got.to_u64() == MSN1_SCREEN_BYTES
+            && wire.get_u32_le(buf, 0u64) == MSN1_MAGIC
+            && wire.get_u16_le(buf, 4u64) == MSN1_VERSION
+            && wire.get_u16_le(buf, 6u64) == MSN1_SERVER_SCREEN
+        {
+            rt_apply_server_screen(
+                mut b,
+                wire.get_u16_le(buf, 8u64) == 1u16,
+                wire.get_u16_le(buf, 10u64),
+                wire.get_i32_le(buf, 12u64),
+                wire.get_u64_le(buf, 16u64),
+            )
         }
         drained += 1u32
     }
     drained
+}
+
+/// Opens or closes a mod screen in this game because the server asked for it. Built-in runtime screens
+/// (`0xFF00+`) are never opened or closed this way.
+priv fn rt_apply_server_screen(mut b: HostBridge, open: bool, screen_id: u16, dim: i32, pos64: u64) needs { sys.SysC } {
+    if open {
+        if !is_reserved_builtin_screen_id(screen_id) {
+            let _shown: bool = rtw_show_screen_here(mut b, marrow.LOCAL_PLAYER_ID, screen_id, dim, pos64)
+        }
+    } else if rt_bridge_has_marrow_screen(b) && b.active_screen_id < BUILTIN_SCREEN_MIN.to_u32() {
+        let _closed: bool = rtw_close_screen(mut b)
+    }
 }
 
 /// Flushes queued `MSA1` records (and cursor changes) into `marrow.screen_action_ring`.

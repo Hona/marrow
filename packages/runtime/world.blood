@@ -3688,15 +3688,14 @@ priv fn rtw_open_screen_for(
         }
         0u64
     }
-    if rt_bridge_has_cmd_ring(b) {
-        let payload: [u8; 16] = [0u8; 16]
-        wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
-        wire.put_u16_le(mut payload, 2u64, screen_id)
-        wire.put_i32_le(mut payload, 4u64, dim)
-        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(x, y, z))
-        if !rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 1u16, payload) {
-            return false
-        }
+    let elsewhere: bool = live && rt_player_is_elsewhere(b, live_eid)
+    let shown: bool = if elsewhere {
+        rt_open_screen_elsewhere(b, live_eid, screen_id, dim, x, y, z)
+    } else {
+        rtw_show_screen_here(mut b, player_id, screen_id, dim, marrow.pack_block_pos(x, y, z))
+    }
+    if !shown {
+        return false
     }
     if live {
         rt_open_menu_record(mut b, mod_slot, live_eid, screen_id, dim, x, y, z)
@@ -3707,10 +3706,6 @@ priv fn rtw_open_screen_for(
         b.sim.gui_screen_open = true
         b.sim.gui_screen_id = screen_id.to_u32()
     }
-    b.active_screen_id = screen_id.to_u32()
-    b.marrow_screen_open = true
-    b.marrow_screen_host_acked = false
-    b.screen_open = true
     // Consume vanilla handling when opening a screen from HOOK_BLOCK_INTERACT (22) or HOOK_ITEM_ACTION (35).
     let hid: u16 = b.current_event.hook_id
     let cancel_bits: u32 = if hid == 22u16 || hid == 35u16 {
@@ -3718,7 +3713,34 @@ priv fn rtw_open_screen_for(
     } else {
         0u32
     }
-    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR | cancel_bits
+    b.out_flags = b.out_flags | cancel_bits
+    true
+}
+
+/// Shows mod screen `screen_id` in the game on this machine and frees the cursor. Returns `false` without
+/// changing anything when the command ring is full.
+pub fn rtw_show_screen_here(
+    mut b: HostBridge,
+    player_id: u32,
+    screen_id: u16,
+    dim: i32,
+    pos64: u64,
+) -> bool needs { sys.SysC } {
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u16_le(mut payload, 0u64, player_id.to_u16())
+        wire.put_u16_le(mut payload, 2u64, screen_id)
+        wire.put_i32_le(mut payload, 4u64, dim)
+        wire.put_u64_le(mut payload, 8u64, pos64)
+        if !rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 1u16, payload) {
+            return false
+        }
+    }
+    b.active_screen_id = screen_id.to_u32()
+    b.marrow_screen_open = true
+    b.marrow_screen_host_acked = false
+    b.screen_open = true
+    b.out_flags = (b.out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
     true
 }
 
@@ -7303,11 +7325,16 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
             }
             ok
         } else {
-            let ok: bool = rtw_push_close_screen_cmd(b_sl75[0u64], player_id, 0u16)
+            let live: bool = rt_bridge_uses_live_world(b_sl75[0u64])
+            let eid: u64 = rt_resolve_player_entity_id(b_sl75[0u64], player_id)
+            let ok: bool = if live && rt_player_is_elsewhere(b_sl75[0u64], eid) {
+                rt_close_screen_elsewhere(b_sl75[0u64], eid)
+            } else {
+                rtw_push_close_screen_cmd(b_sl75[0u64], player_id, 0u16)
+            }
             if ok {
-                if rt_bridge_uses_live_world(b_sl75[0u64]) {
+                if live {
                     if b_sl75[0u64].sim_cmd_mode == SIM_CMD_LIVE {
-                        let eid: u64 = rt_resolve_player_entity_id(b_sl75[0u64], player_id)
                         rt_open_menu_clear_player(mut b_sl75[0u64].open_menus, eid)
                     }
                 } else {

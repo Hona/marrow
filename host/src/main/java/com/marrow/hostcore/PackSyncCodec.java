@@ -46,6 +46,11 @@ public final class PackSyncCodec {
     /** {@code xxh64("marrow:xray", 0)} used to block spoofed mod frames. */
     public static final long CHANNEL_XRAY_HASH = Xxh64.hash(CHANNEL_XRAY);
 
+    /** Reserved host channel carrying {@code MSC1} frames that open and close mod screens in a player's game. */
+    public static final String CHANNEL_SCREEN = "marrow:screen";
+    /** {@code xxh64("marrow:screen", 0)} used to block spoofed mod frames. */
+    public static final long CHANNEL_SCREEN_HASH = Xxh64.hash(CHANNEL_SCREEN);
+
     /** Maximum S2C custom-payload frame length (1 MiB). */
     public static final int MAX_S2C_FRAME_BYTES = 1_048_576;
     /** Maximum C2S custom-payload frame length (32,767 B). */
@@ -233,18 +238,20 @@ public final class PackSyncCodec {
 
     private PackSyncCodec() {}
 
-    /** Returns {@code true} when {@code channel} is one of the three reserved host-only channels. */
+    /** Returns {@code true} when {@code channel} is one of the four reserved host-only channels. */
     public static boolean isReservedChannel(String channel) {
         return CHANNEL_PACK_SYNC.equals(channel)
             || CHANNEL_CFG_SYNC.equals(channel)
-            || CHANNEL_XRAY.equals(channel);
+            || CHANNEL_XRAY.equals(channel)
+            || CHANNEL_SCREEN.equals(channel);
     }
 
-    /** Returns {@code true} when {@code chanHash} matches one of the three reserved host-only channels. */
+    /** Returns {@code true} when {@code chanHash} matches one of the four reserved host-only channels. */
     public static boolean isReservedChannelHash(long chanHash) {
         return chanHash == CHANNEL_PACK_SYNC_HASH
             || chanHash == CHANNEL_CFG_SYNC_HASH
-            || chanHash == CHANNEL_XRAY_HASH;
+            || chanHash == CHANNEL_XRAY_HASH
+            || chanHash == CHANNEL_SCREEN_HASH;
     }
 
     // --- Typed MPS1 records ---

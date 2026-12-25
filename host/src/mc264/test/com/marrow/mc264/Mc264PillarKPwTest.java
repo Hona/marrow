@@ -6,6 +6,7 @@ import com.marrow.hostcore.LodBridgeCodec;
 import com.marrow.hostcore.LodBridgeCodec.CameraMatricesSnapshot;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.PlayerOpsCodec;
+import com.marrow.hostcore.ScreenMetaCodec.ScreenFrame;
 import com.marrow.hostcore.Xxh64;
 import java.nio.charset.StandardCharsets;
 import net.minecraft.ChatFormatting;
@@ -173,6 +174,33 @@ public final class Mc264PillarKPwTest {
         check(ops.encodeTrackedOpenMenu(10, true, 99, 1, out, out.length) == 28, "untracked cid len");
         check(PlayerOpsCodec.le16(out, 0) == 1 && PlayerOpsCodec.le16(out, 2) == 99
             && PlayerOpsCodec.le32(out, 12) == 1, "untracked cid fallback");
+
+        // Closing a mod screen counts on once, and a late answer about an older screen changes nothing.
+        int first = ops.recordScreenOpened(20);
+        int second = ops.recordScreenOpened(20);
+        check(first != 0 && second != 0 && first != second, "screen tokens differ");
+        ops.onScreenClosed(20, first);
+        ops.onScreenClosed(20, 0);
+        ops.onScreenClosed(99, second);
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, out, out.length) == 28, "p20 after stale close len");
+        check(PlayerOpsCodec.le32(out, 8) == 1, "stale screen close ignored");
+        ops.onScreenClosed(20, second);
+        ops.onScreenClosed(20, second);
+        check(ops.encodeTrackedOpenMenu(20, true, 4, 0, out, out.length) == 28, "p20 after close len");
+        check(PlayerOpsCodec.le16(out, 0) == 1 && PlayerOpsCodec.le32(out, 8) == 2, "screen close counts on once and keeps the container");
+
+        ScreenFrame open = new ScreenFrame(true, second, 0xFEFF, -1, 0x1234_5678_9ABCL);
+        check(open.equals(ScreenFrame.decode(open.encode())), "MSC1 open round-trips");
+        ScreenFrame closed = new ScreenFrame(false, second, 0, 0, 0L);
+        check(closed.equals(ScreenFrame.decode(closed.encode())), "MSC1 close round-trips");
+        check(ScreenFrame.decode(null) == null && ScreenFrame.decode(new byte[28]) == null, "MSC1 needs its magic");
+        check(ScreenFrame.decode(java.util.Arrays.copyOf(open.encode(), 27)) == null, "MSC1 short frame rejected");
+        check(ScreenFrame.decode(new ScreenFrame(true, 0, 5, 0, 0L).encode()) == null, "MSC1 open needs a token");
+        for (int at : new int[] {4, 6, 14}) {
+            byte[] bad = open.encode();
+            bad[at] = 2;
+            check(ScreenFrame.decode(bad) == null, "MSC1 bad byte " + at + " rejected");
+        }
 
         // onWorldLoad clears all tracked entries; handleSyncCall rejects null server.
         ops.onWorldLoad();

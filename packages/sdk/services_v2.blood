@@ -4498,7 +4498,10 @@ pub shareable service WorldWrite {
     ) -> TransferResult
     /// Marks chunk section `(sx, sy, sz)` in `dim` dirty for mesh rebuild.
     fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32)
-    /// Opens a cursor-ungrabbed Marrow UI screen `(screen_id, dim, x, y, z)` for `player_id`.
+    /// Opens a cursor-ungrabbed Marrow UI screen `(screen_id, dim, x, y, z)` for `player_id`. Server code
+    /// opens it in that player's own game, also on a dedicated server and for LAN guests, after any
+    /// `Net` messages sent before it. Returns `false` when the player is gone, plays without Marrow, or
+    /// is somebody else and the call comes from client code.
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool
     /// Registers or updates a `PortBus` endpoint at `(dim, x, y, z, face, domain)` with `access`
     /// (`PORT_ACCESS_*`) and `capacity` (`>= 0`). Registering a port the mod already has empties it.
@@ -4588,10 +4591,11 @@ pub shareable service WorldWrite {
         meta_id: u32,
         amount: i64,
     ) -> bool
-    /// Closes the active Marrow UI screen for the local client, clearing screen state,
-    /// re-grabbing the cursor, and emitting `wire.CMD_OPEN_SCREEN` with `flags = 0`. A vanilla screen
-    /// stays open; `Ui.close_local_screen` closes the local player's container screen.
-    /// Returns `true` when accepted or `false` when the command ring rejected the command.
+    /// Closes the active Marrow UI screen of `player_id`, in that player's own game like `open_screen`.
+    /// For the player on this machine it clears screen state, re-grabs the cursor, and emits
+    /// `wire.CMD_OPEN_SCREEN` with `flags = 0`. A vanilla screen stays open; `Ui.close_local_screen`
+    /// closes the local player's container screen. Returns `true` when accepted or `false` when the
+    /// command ring rejected the command or another player's screen cannot be reached.
     fn close_screen(player_id: u32) -> bool
     /// Sets the outgoing damage override amount for the active `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`ENTITY_EVENT_HURT`) event (`HF_COMBAT_LOOT_OUT_AMT`).
     /// Negative or non-finite values are clamped to `0.0`.

@@ -15,6 +15,15 @@ pub const SYNC_OP_PLAYER_OPEN_MENU: u32 = 31u32
 pub const RT_OPEN_MENU_VANILLA_GEN_BIT: u32 = 0x8000_0000u32
 /// Hard cap on tracked per-player Marrow open-menu entries on `HostBridge`.
 pub const RT_OPEN_MENU_MAX_ENTRIES: u64 = 4096u64
+/// Bit the host adds to the `SYNC_OP_PLAYER_OPEN_MENU` flags when the player's game can show Marrow
+/// screens (`PlayerOpsCodec.PLAYER_OPEN_MENU_FLAG_SCREENS`).
+pub const RT_OPEN_MENU_FLAG_SCREENS: u16 = 4u16
+/// `CMD_PLAYER_OP` sub-op that opens (flag `1`) or closes (flag `0`) a Marrow screen in the game of a
+/// player who is not on this machine (`PlayerOpsCodec.SUB_SCREEN`).
+pub const RT_PLAYER_OP_SCREEN: u16 = 30u16
+/// Byte size of one `RT_PLAYER_OP_SCREEN` record: header, `screen_id: u16`, 2 zero bytes, `dim: i32`,
+/// packed block position `u64`.
+pub const RT_PLAYER_OP_SCREEN_BYTES: u64 = 24u64
 
 priv const RT_OPEN_MENU_GEN_MAX: u32 = 0x7FFF_FFFFu32
 
@@ -62,6 +71,7 @@ pub fn RtOpenMenuTable.new() -> RtOpenMenuTable {
 @derive(Copy, Eq)
 priv struct RtHostOpenMenu {
     priv online: bool
+    priv shows_screens: bool
     priv vanilla_open: bool
     priv has_pos: bool
     priv container_id: u16
@@ -158,6 +168,7 @@ priv fn rt_open_menu_query_host(b: HostBridge, mc_id: u32) -> Option<RtHostOpenM
     if rc == 0i32 {
         return .Some(RtHostOpenMenu {
             online: false,
+            shows_screens: false,
             vanilla_open: false,
             has_pos: false,
             container_id: 0u16,
@@ -173,7 +184,7 @@ priv fn rt_open_menu_query_host(b: HostBridge, mc_id: u32) -> Option<RtHostOpenM
         return .None
     }
     let flags: u16 = wire.get_u16_le(resp, 0u64)
-    let mask: u16 = marrow.PLAYER_OPEN_MENU_FLAG_MASK.to_u16()
+    let mask: u16 = marrow.PLAYER_OPEN_MENU_FLAG_MASK.to_u16() | RT_OPEN_MENU_FLAG_SCREENS
     if (flags & (~mask)) != 0u16 {
         return .None
     }
@@ -181,6 +192,7 @@ priv fn rt_open_menu_query_host(b: HostBridge, mc_id: u32) -> Option<RtHostOpenM
     let has_pos: bool = vanilla_open && (flags & marrow.PLAYER_OPEN_MENU_FLAG_HAS_POS.to_u16()) != 0u16
     .Some(RtHostOpenMenu {
         online: true,
+        shows_screens: (flags & RT_OPEN_MENU_FLAG_SCREENS) != 0u16,
         vanilla_open,
         has_pos,
         container_id: wire.get_u16_le(resp, 2u64),
@@ -191,6 +203,62 @@ priv fn rt_open_menu_query_host(b: HostBridge, mc_id: u32) -> Option<RtHostOpenM
         y: wire.get_i32_le(resp, 20u64),
         z: wire.get_i32_le(resp, 24u64),
     })
+}
+
+/// Whether `player_eid` plays on another machine, so a screen for them has to cross the network.
+@budget(max_heap_allocs: 0)
+pub fn rt_player_is_elsewhere(b: HostBridge, player_eid: u64) -> bool needs { sys.SysC } {
+    if (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return true
+    }
+    let me: u32 = rt_net_local_sender_id(b)
+    me != 0u32 && me != (player_eid & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn rt_push_player_screen(
+    b: HostBridge,
+    player_eid: u64,
+    open: bool,
+    screen_id: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { sys.SysC } {
+    let buf: [u8; 24] = [0u8; 24]
+    rtp_put_hdr(mut buf, RT_PLAYER_OP_SCREEN, if open { 1u16 } else { 0u16 }, (player_eid & 0xFFFF_FFFFu64).to_u32())
+    wire.put_u16_le(mut buf, 8u64, screen_id)
+    wire.put_i32_le(mut buf, 12u64, dim)
+    wire.put_u64_le(mut buf, 16u64, marrow.pack_block_pos(x, y, z))
+    rtp_push_player_op(b, buf)
+}
+
+/// Asks the host to open Marrow screen `screen_id` in the game of `player_eid`. Returns `false` outside
+/// server hooks, when the player is gone or plays without Marrow, or when the command ring is full.
+pub fn rt_open_screen_elsewhere(
+    b: HostBridge,
+    player_eid: u64,
+    screen_id: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { sys.SysC } {
+    if !b.is_server_hook {
+        return false
+    }
+    let .Some(hm) = rt_open_menu_query_host(b, (player_eid & 0xFFFF_FFFFu64).to_u32()) else {
+        return false
+    }
+    hm.online && hm.shows_screens && rt_push_player_screen(b, player_eid, true, screen_id, dim, x, y, z)
+}
+
+/// Asks the host to close the Marrow screen in the game of `player_eid`. Returns `false` outside server
+/// hooks, when the player is gone, or when the command ring is full.
+pub fn rt_close_screen_elsewhere(b: HostBridge, player_eid: u64) -> bool needs { sys.SysC } {
+    b.is_server_hook
+        && world_mirror.player_exists(b.world_mirror.players, player_eid)
+        && rt_push_player_screen(b, player_eid, false, 0u16, 0i32, 0i32, 0i32, 0i32)
 }
 
 /// Records a Marrow mod screen opened for `player_eid` by `mod_slot` in live mode.

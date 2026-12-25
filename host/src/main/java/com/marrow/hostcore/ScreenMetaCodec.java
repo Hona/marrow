@@ -12,8 +12,9 @@ import java.util.Locale;
 /**
  * Pure-Java binary codecs and strict validators for PR 2 screen-lifecycle and mod-update bridges:
  * {@code MSL1} (64-byte {@code HOOK_SCREEN_LIFECYCLE} mailbox), {@code MSA1} (native-to-JVM screen
- * actions), {@code MSN1} (JVM-to-native menu-button click notifications), and {@code MUP1}
- * (host-mediated cached mod update index).
+ * actions), {@code MSN1} (JVM-to-native menu-button click and server screen notifications),
+ * {@code MSC1} (server screens on the network), and {@code MUP1} (host-mediated cached mod update
+ * index).
  */
 public final class ScreenMetaCodec {
     public static final int MSL1_MAGIC = 0x314C_534D; // "MSL1"
@@ -104,6 +105,12 @@ public final class ScreenMetaCodec {
     public static final int MSN1_VERSION = 1;
     public static final int MSN1_MENU_BUTTON_CLICK = 1;
     public static final int MSN1_CLICK_BYTES = 20;
+    public static final int MSN1_SERVER_SCREEN = 2;
+    public static final int MSN1_SCREEN_BYTES = 24;
+
+    public static final int MSC1_MAGIC = 0x3143_534D; // "MSC1"
+    public static final int MSC1_VERSION = 1;
+    public static final int MSC1_FRAME_BYTES = 28;
 
     public static final int MUP1_MAGIC = 0x3150_554D; // "MUP1"
     public static final int MUP1_VERSION = 1;
@@ -212,6 +219,61 @@ public final class ScreenMetaCodec {
         bb.putShort(16, (short) (openScreenId & 0xFFFF));
         bb.putShort(18, (short) (flags & 0xFFFF));
         return out;
+    }
+
+    /** Encodes a 24-byte {@code MSN1_SERVER_SCREEN} record. */
+    public static byte[] encodeServerScreen(ScreenFrame f) {
+        byte[] out = new byte[MSN1_SCREEN_BYTES];
+        ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(MSN1_MAGIC)
+            .putShort((short) MSN1_VERSION)
+            .putShort((short) MSN1_SERVER_SCREEN)
+            .putShort((short) (f.open() ? 1 : 0))
+            .putShort((short) f.screenId())
+            .putInt(f.dim())
+            .putLong(f.pos64());
+        return out;
+    }
+
+    /**
+     * One {@code MSC1} frame on {@link PackSyncCodec#CHANNEL_SCREEN}. The server sends it to open or close
+     * a mod screen. The client sends it back with {@code open = false} once the player has closed the
+     * screen that came with {@code token}, and with token {@code 0} after joining to say that it can show
+     * mod screens.
+     */
+    public record ScreenFrame(boolean open, int token, int screenId, int dim, long pos64) {
+        /** Encodes this frame into its fixed 28 bytes. */
+        public byte[] encode() {
+            byte[] out = new byte[MSC1_FRAME_BYTES];
+            ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(MSC1_MAGIC)
+                .putShort((short) MSC1_VERSION)
+                .putShort((short) (open ? 1 : 0))
+                .putInt(token)
+                .putShort((short) screenId)
+                .putShort((short) 0)
+                .putInt(dim)
+                .putLong(pos64);
+            return out;
+        }
+
+        /** Strictly decodes one frame, returning {@code null} on any malformed input. */
+        public static ScreenFrame decode(byte[] buf) {
+            if (buf == null || buf.length != MSC1_FRAME_BYTES) {
+                return null;
+            }
+            ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+            if (bb.getInt() != MSC1_MAGIC || (bb.getShort() & 0xFFFF) != MSC1_VERSION) {
+                return null;
+            }
+            int flags = bb.getShort() & 0xFFFF;
+            int token = bb.getInt();
+            int screenId = bb.getShort() & 0xFFFF;
+            if (bb.getShort() != 0 || flags > 1 || (flags == 1 && token == 0)) {
+                return null;
+            }
+            return new ScreenFrame(flags == 1, token, screenId, bb.getInt(), bb.getLong());
+        }
     }
 
     /** Strictly decodes one {@code MSA1} record, returning {@code null} on any malformed input. */
