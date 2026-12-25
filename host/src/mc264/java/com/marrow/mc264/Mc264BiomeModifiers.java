@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -49,10 +50,23 @@ import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.resources.IoSupplier;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.random.Weighted;
+import net.minecraft.util.random.WeightedList;
+import net.minecraft.util.valueproviders.ConstantInt;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.UniformInt;
+import net.minecraft.world.attribute.EnvironmentAttributeMap;
+import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.attribute.modifier.AttributeModifier;
+import net.minecraft.world.attribute.modifier.MobSpawnSettingsModifier;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.MobCategory;
 import net.minecraft.world.level.LevelReader;
 import net.minecraft.world.level.ServerLevelAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
@@ -68,14 +82,18 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureProc
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
 
 /**
- * Composable, config-gated biome feature modifiers, {@link Aquifer.Config} exclusions,
+ * Composable, config-gated biome feature and mob-spawn modifiers, {@link Aquifer.Config} exclusions,
  * {@code marrow:biome_block_swap} structure repalettes, and config-gated {@code SERVER_DATA}
  * overlays under {@code data/<ns>/marrow_worldgen/}.
  *
  * <ul>
- *   <li>{@code biome_modifiers.json}: {@code add_features}, {@code replace_features}, and
+ *   <li>{@code biome_modifiers.json}: {@code add_features}, {@code replace_features},
+ *       {@code add_spawns} (merges additive {@link MobSpawnSettings.SpawnerData} entries onto each
+ *       matching biome's {@link EnvironmentAttributes#NATURAL_MOB_SPAWNS} {@code overlay} or
+ *       {@code override} attribute entry without mutating the registry or its lifecycle), and
  *       {@code aquifer_exclusions} (wraps {@link Aquifer.Config#exclusion()} with
- *       {@link DensityFunctions#max}).</li>
+ *       {@link DensityFunctions#max}). Read across layer 0 and stacked
+ *       {@code marrow_layers/<k>/data/<ns>/} in ascending layer order.</li>
  *   <li>{@code structure_repalettes.json}: attaches {@link StructureProcessorList}s or inline
  *       {@link BiomeBlockSwapProcessor}s to {@code TemplateStructurePiece} placements (such as
  *       shipwrecks and woodland mansions) matching exact template IDs or prefixes.</li>
@@ -97,17 +115,40 @@ public final class Mc264BiomeModifiers {
     public static final String OVERLAYS_DIR_PREFIX = "marrow_worldgen/overlays/";
     /** Registry ID for {@code marrow:biome_block_swap} in {@link BuiltInRegistries#STRUCTURE_PROCESSOR}. */
     public static final Identifier BIOME_BLOCK_SWAP_ID = Identifier.fromNamespaceAndPath("marrow", "biome_block_swap");
+    /** Optional canonical modifier {@code type} accepted on entries inside {@code add_spawns}. */
+    public static final String ADD_SPAWNS_TYPE = "marrow:add_spawns";
     /** Maximum entries per array inside one modifier file. */
     public static final int MAX_ENTRIES_PER_FILE = 4096;
+    /** Maximum byte length of a single modifier JSON file (4 MiB). */
+    public static final int MAX_MODIFIER_FILE_BYTES = 4 * 1024 * 1024;
+    /** Maximum spawner objects inside one {@code add_spawns} entry. */
+    public static final int MAX_SPAWNERS_PER_ENTRY = 256;
+    /** Maximum total {@code add_spawns} operations accepted across all layers and namespaces. */
+    public static final int MAX_SPAWN_OPS_TOTAL = 4096;
+    /** Maximum total spawner entries allowed in one {@code (biome, category)} list after injection. */
+    public static final int MAX_SPAWNERS_PER_BIOME_CATEGORY = 512;
+    /** Maximum weight of a single injected {@code add_spawns} spawner entry. */
+    public static final int MAX_SPAWN_WEIGHT = 1_000_000;
+    /** Maximum {@code min_count} and {@code max_count} group size for an injected spawner entry. */
+    public static final int MAX_SPAWN_GROUP_COUNT = 64;
 
     private static final int MAX_JSON_DEPTH = 48;
     private static final int STEP_COUNT = GenerationStep.Decoration.values().length;
+    private static final MobCategory[] MOB_CATEGORIES = MobCategory.values();
+    private static final Set<String> ADD_SPAWNS_KEYS = Set.of(
+        "type", "biomes", "exclude_biomes", "category", "spawners",
+        "priority", "config_key", "config_default", "invert", "optional"
+    );
+    private static final Set<String> SPAWNER_KEYS = Set.of(
+        "type", "weight", "min_count", "max_count"
+    );
 
-    /** Summary of biome modifiers, aquifer exclusions, and structure repalettes applied. */
+    /** Summary of biome modifiers, spawn additions, aquifer exclusions, and structure repalettes applied. */
     public record ApplyResult(
         int biomesModified,
         int featuresAdded,
         int featuresReplaced,
+        int spawnsAdded,
         int aquiferExclusions,
         int structureRepalettes,
         int disabled,
@@ -278,6 +319,7 @@ public final class Mc264BiomeModifiers {
     private record FeatureOp(
         boolean isReplace,
         int priority,
+        int layer,
         String namespace,
         int entryIndex,
         Set<Biome> biomes, // null = wildcard
@@ -285,6 +327,30 @@ public final class Mc264BiomeModifiers {
         Holder<PlacedFeature> from,
         List<Holder<PlacedFeature>> to
     ) {}
+
+    private record SpawnOp(
+        int priority,
+        int layer,
+        String namespace,
+        int entryIndex,
+        Set<Biome> biomes, // null = wildcard
+        Set<Biome> excludeBiomes,
+        MobCategory category,
+        List<Weighted<MobSpawnSettings.SpawnerData>> spawners
+    ) {
+        boolean matches(Biome biome) {
+            if (biomes != null && !biomes.contains(biome)) {
+                return false;
+            }
+            return !excludeBiomes.contains(biome);
+        }
+    }
+
+    private record BiomeSelection(boolean valid, boolean wildcard, Set<Biome> biomes) {
+        static final BiomeSelection INVALID = new BiomeSelection(false, false, Set.of());
+        static final BiomeSelection EMPTY = new BiomeSelection(true, false, Set.of());
+        static final BiomeSelection WILDCARD = new BiomeSelection(true, true, Set.of());
+    }
 
     private record RepaletteRule(
         int priority,
@@ -308,11 +374,12 @@ public final class Mc264BiomeModifiers {
     private record Snapshot(
         IdentityHashMap<BiomeGenerationSettings, List<HolderSet<PlacedFeature>>> features,
         IdentityHashMap<BiomeGenerationSettings, Set<PlacedFeature>> featureSets,
+        IdentityHashMap<Biome, EnvironmentAttributeMap> biomeAttributes,
         IdentityHashMap<NoiseGeneratorSettings, Optional<Aquifer.Config>> aquifers,
         RepaletteRule[] repalettes
     ) {
         boolean isEmpty() {
-            return features.isEmpty() && aquifers.isEmpty() && repalettes.length == 0;
+            return features.isEmpty() && biomeAttributes.isEmpty() && aquifers.isEmpty() && repalettes.length == 0;
         }
     }
 
@@ -341,50 +408,75 @@ public final class Mc264BiomeModifiers {
     ) {
         MarrowCellularDensityFunction.setActiveWorldSeed(worldSeed);
         if (registries == null || vpack == null) {
-            return new ApplyResult(0, 0, 0, 0, 0, 0, 0);
+            return new ApplyResult(0, 0, 0, 0, 0, 0, 0, 0);
         }
         if (lastAppliedAccess.get() == registries) {
-            return new ApplyResult(0, 0, 0, 0, 0, 0, 0);
+            return new ApplyResult(0, 0, 0, 0, 0, 0, 0, 0);
         }
         activeSnapshot = null;
         Mc264WorldgenConfig cfg = config != null ? config : Mc264WorldgenConfig.EMPTY;
 
-        Set<String> nsSet = vpack.getNamespaces(true);
-        if (nsSet.isEmpty()) {
+        Set<String> baseNsSet = vpack.getNamespaces(true);
+        int extraLayers = vpack.extraDataLayerCount();
+        if (baseNsSet.isEmpty() && extraLayers <= 0) {
             lastAppliedAccess = new WeakReference<>(registries);
-            return new ApplyResult(0, 0, 0, 0, 0, 0, 0);
+            return new ApplyResult(0, 0, 0, 0, 0, 0, 0, 0);
         }
-        String[] namespaces = nsSet.toArray(new String[0]);
-        Arrays.sort(namespaces);
 
         Registry<Biome> biomeReg = registries.lookup(Registries.BIOME).orElse(null);
         Registry<PlacedFeature> pfReg = registries.lookup(Registries.PLACED_FEATURE).orElse(null);
+        Registry<EntityType<?>> entityReg = registries.lookup(Registries.ENTITY_TYPE).orElse(BuiltInRegistries.ENTITY_TYPE);
         Registry<NoiseGeneratorSettings> noiseReg = registries.lookup(Registries.NOISE_SETTINGS).orElse(null);
         Registry<StructureProcessorList> procReg = registries.lookup(Registries.PROCESSOR_LIST).orElse(null);
 
         ArrayList<FeatureOp> ops = new ArrayList<>();
+        ArrayList<SpawnOp> spawnOps = new ArrayList<>();
         IdentityHashMap<NoiseGeneratorSettings, List<DensityFunction>> aquiferMasks = new IdentityHashMap<>();
         ArrayList<RepaletteRule> repalettes = new ArrayList<>();
-        int[] counts = new int[5]; // [0]=added, [1]=replaced, [2]=aquifer, [3]=disabled, [4]=skipped
+        int[] counts = new int[6]; // [0]=added, [1]=replaced, [2]=aquifer, [3]=disabled, [4]=skipped, [5]=spawnsAdded
         DynamicOps<JsonElement> regOps = null;
 
-        for (String ns : namespaces) {
-            byte[] bmBytes = vpack.getResource(true, ns, BIOME_MODIFIERS_PATH);
-            if (bmBytes != null) {
-                if (regOps == null) regOps = RegistryOps.create(JsonOps.INSTANCE, registries);
-                parseBiomeModifiersFile(ns, bmBytes, worldSeed, biomeReg, pfReg, noiseReg, regOps, cfg, ops, aquiferMasks, counts, diag);
+        for (int layer = 0; layer <= extraLayers; layer++) {
+            Set<String> nsSet = layer == 0 ? baseNsSet : vpack.getExtraDataLayerNamespaces(layer);
+            if (nsSet.isEmpty()) {
+                continue;
             }
-            byte[] srBytes = vpack.getResource(true, ns, STRUCTURE_REPALETTES_PATH);
-            if (srBytes != null) {
-                parseRepalettesFile(ns, srBytes, procReg, cfg, repalettes, counts, diag);
+            String[] namespaces = nsSet.toArray(new String[0]);
+            Arrays.sort(namespaces);
+            for (String ns : namespaces) {
+                byte[] bmBytes = layer == 0
+                    ? vpack.getResource(true, ns, BIOME_MODIFIERS_PATH)
+                    : vpack.getExtraDataLayerResource(layer, ns, BIOME_MODIFIERS_PATH);
+                if (bmBytes != null) {
+                    String src = layer == 0
+                        ? "data/" + ns + "/" + BIOME_MODIFIERS_PATH
+                        : "marrow_layers/" + layer + "/data/" + ns + "/" + BIOME_MODIFIERS_PATH;
+                    if (VirtualPackV2.isLoaderNamespace(ns)) {
+                        warn(diag, "WG_BMOD_INVALID", src + ": loader-only namespace '" + ns + "' is not allowed");
+                        counts[4]++;
+                    } else {
+                        if (regOps == null) regOps = RegistryOps.create(JsonOps.INSTANCE, registries);
+                        parseBiomeModifiersFile(
+                            ns, layer, src, bmBytes, worldSeed, biomeReg, pfReg, entityReg, noiseReg,
+                            regOps, cfg, ops, spawnOps, aquiferMasks, counts, diag);
+                    }
+                }
+                if (layer == 0) {
+                    byte[] srBytes = vpack.getResource(true, ns, STRUCTURE_REPALETTES_PATH);
+                    if (srBytes != null) {
+                        parseRepalettesFile(ns, srBytes, procReg, cfg, repalettes, counts, diag);
+                    }
+                }
             }
         }
 
+        Set<Biome> modifiedBiomes = Collections.newSetFromMap(new IdentityHashMap<>());
         IdentityHashMap<BiomeGenerationSettings, List<HolderSet<PlacedFeature>>> featMap = new IdentityHashMap<>();
         IdentityHashMap<BiomeGenerationSettings, Set<PlacedFeature>> featSetMap = new IdentityHashMap<>();
         if (!ops.isEmpty() && biomeReg != null) {
             ops.sort(Comparator
                 .comparingInt(FeatureOp::priority)
+                .thenComparingInt(FeatureOp::layer)
                 .thenComparing(FeatureOp::namespace)
                 .thenComparingInt(FeatureOp::entryIndex));
             for (Biome biome : biomeReg) {
@@ -447,9 +539,13 @@ public final class Mc264BiomeModifiers {
                     }
                     featMap.put(bgs, Collections.unmodifiableList(outSteps));
                     featSetMap.put(bgs, Collections.unmodifiableSet(flat));
+                    modifiedBiomes.add(biome);
                 }
             }
         }
+
+        IdentityHashMap<Biome, EnvironmentAttributeMap> attrMap =
+            buildMergedBiomeAttributes(spawnOps, biomeReg, entityReg, modifiedBiomes, counts, diag);
 
         IdentityHashMap<NoiseGeneratorSettings, Optional<Aquifer.Config>> aqMap = new IdentityHashMap<>();
         for (Map.Entry<NoiseGeneratorSettings, List<DensityFunction>> e : aquiferMasks.entrySet()) {
@@ -476,7 +572,7 @@ public final class Mc264BiomeModifiers {
             .comparingInt(RepaletteRule::priority)
             .thenComparing(RepaletteRule::namespace)
             .thenComparingInt(RepaletteRule::entryIndex));
-        Snapshot snap = new Snapshot(featMap, featSetMap, aqMap, repalettes.toArray(new RepaletteRule[0]));
+        Snapshot snap = new Snapshot(featMap, featSetMap, attrMap, aqMap, repalettes.toArray(new RepaletteRule[0]));
         activeSnapshot = snap.isEmpty() ? null : snap;
         lastAppliedAccess = new WeakReference<>(registries);
         if (!featMap.isEmpty()) {
@@ -484,18 +580,36 @@ public final class Mc264BiomeModifiers {
         }
 
         ApplyResult res = new ApplyResult(
-            featMap.size(), counts[0], counts[1], counts[2], repalettes.size(), counts[3], counts[4]);
+            modifiedBiomes.size(), counts[0], counts[1], counts[5], counts[2], repalettes.size(), counts[3], counts[4]);
         if (diag != null && !snap.isEmpty()) {
             diag.info("WG_BIOME_MODIFIERS_APPLIED",
                 "Applied biome_modifiers: biomes=" + res.biomesModified()
                     + " added=" + res.featuresAdded()
                     + " replaced=" + res.featuresReplaced()
+                    + " spawns_added=" + res.spawnsAdded()
                     + " aquifer_exclusions=" + res.aquiferExclusions()
                     + " repalettes=" + res.structureRepalettes()
                     + " disabled=" + res.disabled()
                     + " skipped=" + res.skipped());
         }
         return res;
+    }
+
+    /**
+     * {@code TAIL_FILTER_RETURN} hook for {@link Biome#getAttributes()}, returning the pre-merged
+     * {@link EnvironmentAttributeMap} with additive {@code add_spawns} entries applied to
+     * {@link EnvironmentAttributes#NATURAL_MOB_SPAWNS}. Zero allocation on the hot path.
+     */
+    public static EnvironmentAttributeMap filterBiomeAttributes(
+        EnvironmentAttributeMap original,
+        Biome self
+    ) {
+        Snapshot snap = activeSnapshot;
+        if (snap == null || self == null || snap.biomeAttributes.isEmpty()) {
+            return original;
+        }
+        EnvironmentAttributeMap ov = snap.biomeAttributes.get(self);
+        return ov != null ? ov : original;
     }
 
     /** {@code TAIL_FILTER_RETURN} hook for {@link BiomeGenerationSettings#features()}. */
@@ -750,19 +864,22 @@ public final class Mc264BiomeModifiers {
 
     private static void parseBiomeModifiersFile(
         String ns,
+        int layer,
+        String src,
         byte[] bytes,
         long worldSeed,
         Registry<Biome> biomeReg,
         Registry<PlacedFeature> pfReg,
+        Registry<EntityType<?>> entityReg,
         Registry<NoiseGeneratorSettings> noiseReg,
         DynamicOps<JsonElement> regOps,
         Mc264WorldgenConfig cfg,
         List<FeatureOp> ops,
+        List<SpawnOp> spawnOps,
         IdentityHashMap<NoiseGeneratorSettings, List<DensityFunction>> aquiferMasks,
         int[] counts,
         HostDiagRing diag
     ) {
-        String src = "data/" + ns + "/" + BIOME_MODIFIERS_PATH;
         JsonObject root = parseRootObject(src, bytes, diag);
         if (root == null) {
             counts[4]++;
@@ -788,7 +905,7 @@ public final class Mc264BiomeModifiers {
                 if (biomes != null && biomes.isEmpty()) { counts[4]++; continue; }
                 List<Holder<PlacedFeature>> feats = resolvePlacedFeatures(obj.get("features"), pfReg, src, "add_features[" + i + "]", optional, diag);
                 if (feats.isEmpty()) { counts[4]++; continue; }
-                ops.add(new FeatureOp(false, optInt(obj, "priority", 100), ns, seq++, biomes, step, null, feats));
+                ops.add(new FeatureOp(false, optInt(obj, "priority", 100), layer, ns, seq++, biomes, step, null, feats));
             }
         }
         JsonElement repEl = root.get("replace_features");
@@ -823,8 +940,12 @@ public final class Mc264BiomeModifiers {
                     counts[4]++;
                     continue;
                 }
-                ops.add(new FeatureOp(true, optInt(obj, "priority", 100), ns, seq++, biomes, step, from, to));
+                ops.add(new FeatureOp(true, optInt(obj, "priority", 100), layer, ns, seq++, biomes, step, from, to));
             }
+        }
+        JsonElement spawnEl = root.get("add_spawns");
+        if (spawnEl != null) {
+            parseAddSpawns(ns, layer, src, root, spawnEl, biomeReg, entityReg, cfg, spawnOps, counts, diag);
         }
         JsonElement aqEl = root.get("aquifer_exclusions");
         if (aqEl != null && aqEl.isJsonArray()) {
@@ -850,6 +971,604 @@ public final class Mc264BiomeModifiers {
                 aquiferMasks.computeIfAbsent(ngsOpt.get().value(), _ -> new ArrayList<>()).add(mask);
                 counts[2]++;
             }
+        }
+    }
+
+    private static void parseAddSpawns(
+        String ns,
+        int layer,
+        String src,
+        JsonObject root,
+        JsonElement spawnEl,
+        Registry<Biome> biomeReg,
+        Registry<EntityType<?>> entityReg,
+        Mc264WorldgenConfig cfg,
+        List<SpawnOp> spawnOps,
+        int[] counts,
+        HostDiagRing diag
+    ) {
+        for (String rootKey : root.keySet()) {
+            if (VirtualPackV2.isLoaderNamespaced(rootKey)) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + ": root contains loader-namespaced key '" + rootKey + "'; skipping add_spawns");
+                counts[4]++;
+                return;
+            }
+        }
+        if (!spawnEl.isJsonArray()) {
+            warn(diag, "WG_BMOD_INVALID", src + ": 'add_spawns' must be a JSON array");
+            counts[4]++;
+            return;
+        }
+        JsonArray arr = spawnEl.getAsJsonArray();
+        int limit = Math.min(arr.size(), MAX_ENTRIES_PER_FILE);
+        if (arr.size() > MAX_ENTRIES_PER_FILE) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + ": 'add_spawns' exceeds max entries (" + MAX_ENTRIES_PER_FILE + "); skipping excess");
+            counts[4] += arr.size() - MAX_ENTRIES_PER_FILE;
+        }
+        int seq = 0;
+        for (int i = 0; i < limit; i++) {
+            String label = "add_spawns[" + i + "]";
+            JsonElement item = arr.get(i);
+            if (!item.isJsonObject()) {
+                warn(diag, "WG_BMOD_INVALID", src + " " + label + ": expected JSON object");
+                counts[4]++;
+                continue;
+            }
+            JsonObject obj = item.getAsJsonObject();
+            if (hasDisallowedKey(obj, ADD_SPAWNS_KEYS, src, label, diag)) {
+                counts[4]++;
+                continue;
+            }
+            if (obj.has("type")) {
+                String modType = strictString(obj.get("type"));
+                if (!ADD_SPAWNS_TYPE.equals(modType)) {
+                    warn(diag, "WG_BMOD_INVALID",
+                        src + " " + label + ": unsupported 'type' (expected '" + ADD_SPAWNS_TYPE + "')");
+                    counts[4]++;
+                    continue;
+                }
+            }
+            if (!validateOptionalString(obj, "config_key", src, label, diag)
+                || !validateOptionalBoolean(obj, "config_default", src, label, diag)
+                || !validateOptionalBoolean(obj, "invert", src, label, diag)
+                || !validateOptionalBoolean(obj, "optional", src, label, diag)) {
+                counts[4]++;
+                continue;
+            }
+            int priority = 100;
+            if (obj.has("priority")) {
+                Integer parsedPrio = parseStrictInt(obj.get("priority"));
+                if (parsedPrio == null) {
+                    warn(diag, "WG_BMOD_INVALID", src + " " + label + ": 'priority' must be a 32-bit integer");
+                    counts[4]++;
+                    continue;
+                }
+                priority = parsedPrio.intValue();
+            }
+            if (!cfg.isEnabled(obj, ns)) {
+                counts[3]++;
+                continue;
+            }
+            if (spawnOps.size() >= MAX_SPAWN_OPS_TOTAL) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": exceeded total add_spawns limit (" + MAX_SPAWN_OPS_TOTAL + ")");
+                counts[4]++;
+                continue;
+            }
+            if (biomeReg == null || entityReg == null) {
+                warn(diag, "WG_BMOD_INVALID", src + " " + label + ": biome or entity_type registry unavailable");
+                counts[4]++;
+                continue;
+            }
+            boolean optional = obj.has("optional") && obj.get("optional").getAsBoolean();
+            String catRaw = strictString(obj.get("category"));
+            MobCategory category = parseSpawnCategory(catRaw);
+            if (category == null) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": missing or invalid 'category' '" + catRaw + "'");
+                counts[4]++;
+                continue;
+            }
+            BiomeSelection inc = resolveSpawnBiomes(
+                obj.get("biomes"), biomeReg, src, label, "biomes", false, true, optional, false, diag);
+            if (!inc.valid()) {
+                counts[4]++;
+                continue;
+            }
+            BiomeSelection exc = BiomeSelection.EMPTY;
+            if (obj.has("exclude_biomes")) {
+                exc = resolveSpawnBiomes(
+                    obj.get("exclude_biomes"), biomeReg, src, label, "exclude_biomes", true, false, optional, true, diag);
+                if (!exc.valid()) {
+                    counts[4]++;
+                    continue;
+                }
+            }
+            Set<Biome> included = inc.wildcard() ? null : inc.biomes();
+            Set<Biome> excluded = exc.biomes();
+            if (included != null) {
+                if (!excluded.isEmpty()) {
+                    included.removeAll(excluded);
+                }
+                if (included.isEmpty()) {
+                    counts[4]++;
+                    continue;
+                }
+            }
+            JsonElement spawnersEl = obj.get("spawners");
+            if (spawnersEl == null || !spawnersEl.isJsonArray()) {
+                warn(diag, "WG_BMOD_INVALID", src + " " + label + ": 'spawners' must be a non-empty JSON array");
+                counts[4]++;
+                continue;
+            }
+            JsonArray spawnersArr = spawnersEl.getAsJsonArray();
+            if (spawnersArr.isEmpty() || spawnersArr.size() > MAX_SPAWNERS_PER_ENTRY) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": 'spawners' length must be in 1.." + MAX_SPAWNERS_PER_ENTRY);
+                counts[4]++;
+                continue;
+            }
+            ArrayList<Weighted<MobSpawnSettings.SpawnerData>> resolved = new ArrayList<>(spawnersArr.size());
+            for (int j = 0; j < spawnersArr.size(); j++) {
+                Weighted<MobSpawnSettings.SpawnerData> w = parseSpawnerEntry(
+                    spawnersArr.get(j), entityReg, src, label + ".spawners[" + j + "]", optional, diag);
+                if (w == null) {
+                    counts[4]++;
+                } else {
+                    resolved.add(w);
+                }
+            }
+            if (!resolved.isEmpty()) {
+                spawnOps.add(new SpawnOp(priority, layer, ns, seq++, included, excluded, category, List.copyOf(resolved)));
+            }
+        }
+    }
+
+    private static Weighted<MobSpawnSettings.SpawnerData> parseSpawnerEntry(
+        JsonElement el,
+        Registry<EntityType<?>> entityReg,
+        String src,
+        String label,
+        boolean optional,
+        HostDiagRing diag
+    ) {
+        if (el == null || !el.isJsonObject()) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": expected JSON object");
+            return null;
+        }
+        JsonObject sp = el.getAsJsonObject();
+        if (hasDisallowedKey(sp, SPAWNER_KEYS, src, label, diag)) {
+            return null;
+        }
+        String typeRaw = strictString(sp.get("type"));
+        Identifier id = parseStrictNonLoaderId(typeRaw, src, label, "type", typeRaw, diag);
+        if (id == null) {
+            return null;
+        }
+        Integer weight = parseStrictInt(sp.get("weight"));
+        if (weight == null || weight.intValue() < 1 || weight.intValue() > MAX_SPAWN_WEIGHT) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": 'weight' must be an integer in 1.." + MAX_SPAWN_WEIGHT);
+            return null;
+        }
+        Integer minCount = parseStrictInt(sp.get("min_count"));
+        if (minCount == null || minCount.intValue() < 1 || minCount.intValue() > MAX_SPAWN_GROUP_COUNT) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": 'min_count' must be an integer in 1.." + MAX_SPAWN_GROUP_COUNT);
+            return null;
+        }
+        Integer maxCount = parseStrictInt(sp.get("max_count"));
+        if (maxCount == null || maxCount.intValue() < minCount.intValue() || maxCount.intValue() > MAX_SPAWN_GROUP_COUNT) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": 'max_count' must be an integer in "
+                    + minCount.intValue() + ".." + MAX_SPAWN_GROUP_COUNT);
+            return null;
+        }
+        if (!entityReg.containsKey(id)) {
+            if (!optional) {
+                warn(diag, "WG_BMOD_MISSING", src + " " + label + ": unknown entity_type '" + id + "'");
+            }
+            return null;
+        }
+        Optional<Holder.Reference<EntityType<?>>> ref =
+            entityReg.get(ResourceKey.create(Registries.ENTITY_TYPE, id));
+        if (ref.isEmpty() || !ref.get().isBound()) {
+            if (!optional) {
+                warn(diag, "WG_BMOD_MISSING", src + " " + label + ": unbound entity_type '" + id + "'");
+            }
+            return null;
+        }
+        EntityType<?> entityType = ref.get().value();
+        if (!isAllowedNaturalSpawnEntity(entityType)) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": entity_type '" + id + "' is not a summonable non-MISC mob");
+            return null;
+        }
+        int min = minCount.intValue();
+        int max = maxCount.intValue();
+        IntProvider count = min == max ? ConstantInt.of(min) : UniformInt.of(min, max);
+        return new Weighted<>(new MobSpawnSettings.SpawnerData(entityType, count), weight.intValue());
+    }
+
+    /**
+     * Rejects players, operator/spawner minecarts, non-summonable entity types, and {@link MobCategory#MISC}
+     * (whose {@link MobSpawnSettings.SpawnerData} constructor would otherwise silently coerce to {@code pig}).
+     */
+    static boolean isAllowedNaturalSpawnEntity(EntityType<?> type) {
+        if (type == null || !type.canSummon()) {
+            return false;
+        }
+        if (type == EntityTypes.PLAYER
+            || type == EntityTypes.COMMAND_BLOCK_MINECART
+            || type == EntityTypes.SPAWNER_MINECART) {
+            return false;
+        }
+        MobCategory cat = type.getCategory();
+        return cat != null && cat != MobCategory.MISC;
+    }
+
+    private static MobCategory parseSpawnCategory(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        String lc = raw.toLowerCase(Locale.ROOT);
+        for (MobCategory cat : MOB_CATEGORIES) {
+            if (cat == MobCategory.MISC) {
+                continue;
+            }
+            if (cat.getSerializedName().equals(lc) || cat.name().toLowerCase(Locale.ROOT).equals(lc)) {
+                return cat;
+            }
+        }
+        return null;
+    }
+
+    private static BiomeSelection resolveSpawnBiomes(
+        JsonElement el,
+        Registry<Biome> biomeReg,
+        String src,
+        String label,
+        String field,
+        boolean allowEmpty,
+        boolean allowWildcard,
+        boolean optional,
+        boolean failClosedOnMissing,
+        HostDiagRing diag
+    ) {
+        if (el == null || el.isJsonNull()) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": missing or null '" + field + "'");
+            return BiomeSelection.INVALID;
+        }
+        List<String> specs;
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+            specs = List.of(el.getAsString());
+        } else if (el.isJsonArray()) {
+            JsonArray arr = el.getAsJsonArray();
+            if (arr.size() > MAX_ENTRIES_PER_FILE) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": '" + field + "' exceeds max entries (" + MAX_ENTRIES_PER_FILE + ")");
+                return BiomeSelection.INVALID;
+            }
+            ArrayList<String> list = new ArrayList<>(arr.size());
+            for (int k = 0; k < arr.size(); k++) {
+                String s = strictString(arr.get(k));
+                if (s == null) {
+                    warn(diag, "WG_BMOD_INVALID",
+                        src + " " + label + ": '" + field + "[" + k + "]' must be a string");
+                    return BiomeSelection.INVALID;
+                }
+                list.add(s);
+            }
+            specs = list;
+        } else {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": '" + field + "' must be a string or array of strings");
+            return BiomeSelection.INVALID;
+        }
+        if (specs.isEmpty()) {
+            if (allowEmpty) {
+                return BiomeSelection.EMPTY;
+            }
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": '" + field + "' must not be empty");
+            return BiomeSelection.INVALID;
+        }
+        boolean wildcard = false;
+        Set<Biome> out = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (String s : specs) {
+            if (s.isEmpty()) {
+                warn(diag, "WG_BMOD_INVALID", src + " " + label + ": empty selector in '" + field + "'");
+                return BiomeSelection.INVALID;
+            }
+            if ("*".equals(s)) {
+                if (!allowWildcard) {
+                    warn(diag, "WG_BMOD_INVALID",
+                        src + " " + label + ": wildcard '*' is not allowed in '" + field + "'");
+                    return BiomeSelection.INVALID;
+                }
+                wildcard = true;
+                continue;
+            }
+            boolean isTag = s.charAt(0) == '#';
+            String rawId = isTag ? s.substring(1) : s;
+            Identifier id = parseStrictNonLoaderId(rawId, src, label, field, s, diag);
+            if (id == null) {
+                return BiomeSelection.INVALID;
+            }
+            if (isTag) {
+                Optional<HolderSet.Named<Biome>> tag = biomeReg.get(TagKey.create(Registries.BIOME, id));
+                if (tag.isEmpty()) {
+                    if (!optional) {
+                        warn(diag, "WG_BMOD_MISSING",
+                            src + " " + label + ": unknown biome tag '" + s + "' in '" + field + "'");
+                    }
+                    if (failClosedOnMissing || !optional) {
+                        return BiomeSelection.INVALID;
+                    }
+                    continue;
+                }
+                for (Holder<Biome> h : tag.get()) {
+                    if (h.isBound()) {
+                        out.add(h.value());
+                    }
+                }
+            } else {
+                Optional<Holder.Reference<Biome>> ref = biomeReg.get(ResourceKey.create(Registries.BIOME, id));
+                if (ref.isEmpty() || !ref.get().isBound()) {
+                    if (!optional) {
+                        warn(diag, "WG_BMOD_MISSING",
+                            src + " " + label + ": unknown biome '" + s + "' in '" + field + "'");
+                    }
+                    if (failClosedOnMissing || !optional) {
+                        return BiomeSelection.INVALID;
+                    }
+                    continue;
+                }
+                out.add(ref.get().value());
+            }
+        }
+        return wildcard ? BiomeSelection.WILDCARD : new BiomeSelection(true, false, out);
+    }
+
+    private static IdentityHashMap<Biome, EnvironmentAttributeMap> buildMergedBiomeAttributes(
+        List<SpawnOp> spawnOps,
+        Registry<Biome> biomeReg,
+        Registry<EntityType<?>> entityReg,
+        Set<Biome> modifiedBiomes,
+        int[] counts,
+        HostDiagRing diag
+    ) {
+        IdentityHashMap<Biome, EnvironmentAttributeMap> attrMap = new IdentityHashMap<>();
+        if (spawnOps.isEmpty() || biomeReg == null || entityReg == null) {
+            return attrMap;
+        }
+        spawnOps.sort(Comparator
+            .comparingInt(SpawnOp::priority)
+            .thenComparingInt(SpawnOp::layer)
+            .thenComparing(SpawnOp::namespace)
+            .thenComparingInt(SpawnOp::entryIndex));
+        AttributeModifier<MobSpawnSettings, MobSpawnSettings> overlayMod = MobSpawnSettingsModifier.overlay();
+        AttributeModifier<MobSpawnSettings, MobSpawnSettings> overrideMod = AttributeModifier.override();
+        for (Biome biome : biomeReg) {
+            EnvironmentAttributeMap baseAttrs = biome.getAttributes();
+            if (baseAttrs == null) {
+                baseAttrs = EnvironmentAttributeMap.EMPTY;
+            }
+            EnumMap<MobCategory, List<Weighted<MobSpawnSettings.SpawnerData>>> mergedByCat = null;
+            long[] catWeights = null;
+            MobSpawnSettings baseSpawns = null;
+            AttributeModifier<MobSpawnSettings, MobSpawnSettings> modifier = null;
+            boolean changed = false;
+            for (SpawnOp op : spawnOps) {
+                if (!op.matches(biome)) {
+                    continue;
+                }
+                if (mergedByCat == null) {
+                    EnvironmentAttributeMap.Entry<MobSpawnSettings, ?> existing =
+                        baseAttrs.get(EnvironmentAttributes.NATURAL_MOB_SPAWNS);
+                    if (existing == null) {
+                        baseSpawns = MobSpawnSettings.EMPTY;
+                        modifier = overlayMod;
+                    } else if (existing.argument() instanceof MobSpawnSettings mss
+                        && existing.modifier() == overlayMod) {
+                        baseSpawns = mss;
+                        modifier = overlayMod;
+                    } else if (existing.argument() instanceof MobSpawnSettings mss
+                        && existing.modifier() == overrideMod) {
+                        baseSpawns = mss;
+                        modifier = overrideMod;
+                    } else {
+                        warn(diag, "WG_BMOD_INVALID",
+                            "biome '" + biomeReg.getKey(biome)
+                                + "' has unsupported natural_mob_spawns modifier; skipping add_spawns");
+                        counts[4]++;
+                        break;
+                    }
+                    mergedByCat = new EnumMap<>(MobCategory.class);
+                    catWeights = new long[MOB_CATEGORIES.length];
+                }
+                MobCategory cat = op.category;
+                List<Weighted<MobSpawnSettings.SpawnerData>> list = mergedByCat.get(cat);
+                if (list == null) {
+                    WeightedList<MobSpawnSettings.SpawnerData> orig = baseSpawns.getMobsInCategory(cat);
+                    if (orig != null) {
+                        List<Weighted<MobSpawnSettings.SpawnerData>> unwrapped = orig.unwrap();
+                        list = new ArrayList<>(unwrapped.size() + op.spawners.size());
+                        long sum = 0L;
+                        for (Weighted<MobSpawnSettings.SpawnerData> w : unwrapped) {
+                            list.add(w);
+                            sum += w.weight();
+                        }
+                        catWeights[cat.ordinal()] = sum;
+                    } else {
+                        list = new ArrayList<>(op.spawners.size());
+                    }
+                    mergedByCat.put(cat, list);
+                }
+                for (Weighted<MobSpawnSettings.SpawnerData> add : op.spawners) {
+                    if (list.contains(add)) {
+                        continue;
+                    }
+                    if (list.size() >= MAX_SPAWNERS_PER_BIOME_CATEGORY) {
+                        warn(diag, "WG_BMOD_INVALID",
+                            "biome '" + biomeReg.getKey(biome) + "' category '" + cat.getSerializedName()
+                                + "' reached max spawners (" + MAX_SPAWNERS_PER_BIOME_CATEGORY + "); skipping '"
+                                + entityReg.getKey(add.value().type()) + "'");
+                        counts[4]++;
+                        continue;
+                    }
+                    long nextWeight = catWeights[cat.ordinal()] + add.weight();
+                    if (nextWeight > Integer.MAX_VALUE) {
+                        warn(diag, "WG_BMOD_INVALID",
+                            "biome '" + biomeReg.getKey(biome) + "' category '" + cat.getSerializedName()
+                                + "' total spawn weight exceeds " + Integer.MAX_VALUE + "; skipping '"
+                                + entityReg.getKey(add.value().type()) + "'");
+                        counts[4]++;
+                        continue;
+                    }
+                    list.add(add);
+                    catWeights[cat.ordinal()] = nextWeight;
+                    changed = true;
+                    counts[5]++;
+                }
+            }
+            if (changed && mergedByCat != null && baseSpawns != null && modifier != null) {
+                MobSpawnSettings.Builder sb = new MobSpawnSettings.Builder();
+                for (MobCategory cat : MOB_CATEGORIES) {
+                    WeightedList<MobSpawnSettings.SpawnerData> orig = baseSpawns.getMobsInCategory(cat);
+                    List<Weighted<MobSpawnSettings.SpawnerData>> merged = mergedByCat.get(cat);
+                    if (merged != null) {
+                        if (orig != null || !merged.isEmpty()) {
+                            sb.addAllSpawns(cat, WeightedList.of(merged));
+                        }
+                    } else if (orig != null) {
+                        sb.addAllSpawns(cat, orig);
+                    }
+                }
+                sb.addAllCosts(baseSpawns.allSpawnCosts());
+                EnvironmentAttributeMap updated = EnvironmentAttributeMap.builder()
+                    .putAll(baseAttrs)
+                    .modify(EnvironmentAttributes.NATURAL_MOB_SPAWNS, modifier, sb.build())
+                    .build();
+                attrMap.put(biome, updated);
+                modifiedBiomes.add(biome);
+            }
+        }
+        return attrMap;
+    }
+
+    private static boolean hasDisallowedKey(
+        JsonObject obj,
+        Set<String> allowed,
+        String src,
+        String label,
+        HostDiagRing diag
+    ) {
+        for (String key : obj.keySet()) {
+            if (VirtualPackV2.isLoaderNamespaced(key)) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": loader-namespaced key '" + key + "' is not allowed");
+                return true;
+            }
+            if (!allowed.contains(key)) {
+                warn(diag, "WG_BMOD_INVALID",
+                    src + " " + label + ": unknown field '" + key + "'");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Identifier parseStrictNonLoaderId(
+        String rawId,
+        String src,
+        String label,
+        String field,
+        String display,
+        HostDiagRing diag
+    ) {
+        if (rawId == null || rawId.isEmpty()) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": missing or empty '" + field + "'");
+            return null;
+        }
+        int colon = rawId.indexOf(':');
+        if (colon == 0 || colon == rawId.length() - 1) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": invalid identifier '" + display + "' in '" + field + "'");
+            return null;
+        }
+        Identifier id = Identifier.tryParse(rawId);
+        if (id == null || id.getNamespace().isEmpty() || id.getPath().isEmpty()) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": invalid identifier '" + display + "' in '" + field + "'");
+            return null;
+        }
+        if (VirtualPackV2.isLoaderNamespace(id.getNamespace())) {
+            warn(diag, "WG_BMOD_INVALID",
+                src + " " + label + ": loader-namespaced identifier '" + display + "' is not allowed in '" + field + "'");
+            return null;
+        }
+        return id;
+    }
+
+    private static String strictString(JsonElement el) {
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        return el.getAsString();
+    }
+
+    private static boolean validateOptionalString(
+        JsonObject obj, String key, String src, String label, HostDiagRing diag
+    ) {
+        if (!obj.has(key)) {
+            return true;
+        }
+        if (strictString(obj.get(key)) == null) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": '" + key + "' must be a string");
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean validateOptionalBoolean(
+        JsonObject obj, String key, String src, String label, HostDiagRing diag
+    ) {
+        if (!obj.has(key)) {
+            return true;
+        }
+        JsonElement el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+            warn(diag, "WG_BMOD_INVALID", src + " " + label + ": '" + key + "' must be a boolean");
+            return false;
+        }
+        return true;
+    }
+
+    private static Integer parseStrictInt(JsonElement el) {
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+            return null;
+        }
+        String raw = el.getAsString();
+        if (raw == null || raw.isEmpty() || raw.length() > 11) {
+            return null;
+        }
+        int start = raw.charAt(0) == '-' ? 1 : 0;
+        if (start == raw.length()) {
+            return null;
+        }
+        if (raw.length() > start + 1 && raw.charAt(start) == '0') {
+            return null;
+        }
+        for (int i = start; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        try {
+            return Integer.valueOf(Integer.parseInt(raw));
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 
@@ -1108,6 +1827,10 @@ public final class Mc264BiomeModifiers {
     }
 
     private static JsonObject parseRootObject(String src, byte[] bytes, HostDiagRing diag) {
+        if (bytes.length > MAX_MODIFIER_FILE_BYTES) {
+            warn(diag, "WG_BMOD_JSON", src + ": exceeds max size (" + MAX_MODIFIER_FILE_BYTES + " bytes)");
+            return null;
+        }
         try {
             JsonElement el = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
             if (!el.isJsonObject() || exceedsDepth(el, 0)) {

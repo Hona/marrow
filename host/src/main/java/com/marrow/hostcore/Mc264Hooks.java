@@ -1616,7 +1616,15 @@ public final class Mc264Hooks {
                 "(DD)I",
                 BLOCK_POLISH, "filterGrassColor",
                 "(ILnet/minecraft/world/level/biome/Biome;DD)I",
-                Arg.THIS, Arg.dload(1), Arg.dload(3))
+                Arg.THIS, Arg.dload(1), Arg.dload(3)),
+            Hook.tailFilterReturn(
+                "getAttributes",
+                "()Lnet/minecraft/world/attribute/EnvironmentAttributeMap;",
+                BIOME_MODIFIERS, "filterBiomeAttributes",
+                "(Lnet/minecraft/world/attribute/EnvironmentAttributeMap;"
+                    + "Lnet/minecraft/world/level/biome/Biome;)"
+                    + "Lnet/minecraft/world/attribute/EnvironmentAttributeMap;",
+                Arg.THIS)
         )),
         Map.entry(CLS_ENTITY_TYPE, List.of(
             // Tag MarrowEntity instances created with EntitySpawnReason.LOAD so ENTITY_EVENT_LOADED
