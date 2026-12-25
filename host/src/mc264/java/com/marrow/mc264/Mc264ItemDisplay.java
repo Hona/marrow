@@ -1,8 +1,12 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ClientMediaCodec;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDisplay;
+import com.marrow.hostcore.McntExtDir;
+import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.Xxh64;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -24,6 +28,9 @@ import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.util.StringUtil;
+import net.minecraft.world.inventory.AnvilMenu;
+import net.minecraft.world.item.alchemy.PotionContents;
 import net.minecraft.world.item.component.CustomData;
 
 /**
@@ -32,8 +39,187 @@ import net.minecraft.world.item.component.CustomData;
  */
 public final class Mc264ItemDisplay {
     private static final int MAX_BAR_WIDTH = Item.MAX_BAR_WIDTH;
+    /** Vanilla {@code AnvilMenu.MAX_NAME_LENGTH} ({@code 50}). */
+    public static final int DEFAULT_ANVIL_NAME_LEN = AnvilMenu.MAX_NAME_LENGTH;
+
+    private static final ConcurrentHashMap<Item, Integer> ANVIL_NAME_LEN_BY_ITEM = new ConcurrentHashMap<>();
+    private static volatile boolean hasAnyAnvilNameLen;
+
+    // Per-mod-slot base PotionContents ARGB color overrides (client-only hook, common-safe class).
+    private static final Object POTION_LOCK = new Object();
+    private static final LinkedHashMap<Integer, LinkedHashMap<Long, Integer>> POTION_COLORS_BY_SLOT =
+        new LinkedHashMap<>();
+    private static volatile Map<Long, Integer> effectivePotionColors = Map.of();
+    private static volatile boolean hasAnyPotionColorOverrides;
 
     private Mc264ItemDisplay() {}
+
+    /** Registers a {@code MIT2} {@code max_anvil_name_len} ({@code 50..=200}) for {@code item}. */
+    public static void registerMaxAnvilNameLen(Item item, int maxLen) {
+        if (item == null || maxLen < McntExtDir.MIT2_MIN_ANVIL_NAME_LEN || maxLen > McntExtDir.MIT2_MAX_ANVIL_NAME_LEN) {
+            return;
+        }
+        ANVIL_NAME_LEN_BY_ITEM.put(item, Integer.valueOf(maxLen));
+        hasAnyAnvilNameLen = true;
+    }
+
+    /** Clears registered {@code max_anvil_name_len} entries (for tests). */
+    static void clearMaxAnvilNameLenForTest() {
+        ANVIL_NAME_LEN_BY_ITEM.clear();
+        hasAnyAnvilNameLen = false;
+    }
+
+    /** Returns the effective anvil rename limit for {@code stack} ({@code 50} default, up to {@code 200}). */
+    public static int maxAnvilNameLen(ItemStack stack) {
+        if (!hasAnyAnvilNameLen || stack == null || stack.isEmpty()) {
+            return DEFAULT_ANVIL_NAME_LEN;
+        }
+        Integer v = ANVIL_NAME_LEN_BY_ITEM.get(stack.getItem());
+        return v != null ? v.intValue() : DEFAULT_ANVIL_NAME_LEN;
+    }
+
+    /**
+     * Redirect target replacing {@code AnvilMenu.validateName(String)} inside
+     * {@code AnvilMenu.setItemName(String)}. Applies {@link StringUtil#filterText} and enforces
+     * {@link #maxAnvilNameLen} for input slot {@code 0}.
+     */
+    public static String validateAnvilName(String raw, AnvilMenu menu) {
+        if (raw == null) {
+            return null;
+        }
+        String filtered = StringUtil.filterText(raw);
+        int limit = DEFAULT_ANVIL_NAME_LEN;
+        if (hasAnyAnvilNameLen && menu != null && !menu.slots.isEmpty()) {
+            limit = maxAnvilNameLen(menu.getSlot(0).getItem());
+        }
+        return filtered.length() <= limit ? filtered : null;
+    }
+
+    /** Handles {@link ClientMediaCodec#SYNC_OP_SET_POTION_COLOR_OVERRIDE}. */
+    static int handleSyncSetPotionColorOverride(byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen != ClientMediaCodec.POTION_COLOR_SYNC_REQ_BYTES || out == null || outCap < 1) {
+            return -1;
+        }
+        int modSlot = PlayerOpsCodec.le32(in, 0);
+        int argb = PlayerOpsCodec.le32(in, 4);
+        long potionHash = PlayerOpsCodec.le64(in, 8);
+        if (modSlot < 0 || modSlot >= ClientMediaCodec.MAX_MOD_SLOTS || (potionHash == 0L && argb != 0)) {
+            return -1;
+        }
+        out[0] = setPotionColorOverride(modSlot, potionHash, argb) ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    /**
+     * Sets, clears ({@code argb == 0}), or clears all ({@code potionHash == 0 && argb == 0})
+     * base {@link PotionContents} ARGB color overrides owned by {@code modSlot} (max 64/slot).
+     */
+    static boolean setPotionColorOverride(int modSlot, long potionHash, int argb) {
+        if (modSlot < 0 || modSlot >= ClientMediaCodec.MAX_MOD_SLOTS || (potionHash == 0L && argb != 0)) {
+            return false;
+        }
+        Integer slotKey = Integer.valueOf(modSlot);
+        synchronized (POTION_LOCK) {
+            if (potionHash == 0L) {
+                if (POTION_COLORS_BY_SLOT.remove(slotKey) != null) {
+                    recomputePotionColorsLocked();
+                }
+                return true;
+            }
+            Long pk = Long.valueOf(potionHash);
+            if (argb == 0) {
+                LinkedHashMap<Long, Integer> m = POTION_COLORS_BY_SLOT.get(slotKey);
+                if (m != null && m.remove(pk) != null) {
+                    if (m.isEmpty()) {
+                        POTION_COLORS_BY_SLOT.remove(slotKey);
+                    }
+                    recomputePotionColorsLocked();
+                }
+                return true;
+            }
+            LinkedHashMap<Long, Integer> m = POTION_COLORS_BY_SLOT.get(slotKey);
+            if (m == null) {
+                m = new LinkedHashMap<>();
+                POTION_COLORS_BY_SLOT.put(slotKey, m);
+            } else if (!m.containsKey(pk) && m.size() >= ClientMediaCodec.POTION_COLOR_MAX_PER_SLOT) {
+                return false;
+            } else {
+                POTION_COLORS_BY_SLOT.remove(slotKey);
+                POTION_COLORS_BY_SLOT.put(slotKey, m);
+            }
+            m.put(pk, Integer.valueOf(argb));
+            recomputePotionColorsLocked();
+            return true;
+        }
+    }
+
+    /** Returns the active override ARGB for {@code potionHash}, or {@code 0} when unset. */
+    static int lookupPotionColorOverride(long potionHash) {
+        if (!hasAnyPotionColorOverrides) {
+            return 0;
+        }
+        Integer v = effectivePotionColors.get(Long.valueOf(potionHash));
+        return v != null ? v.intValue() : 0;
+    }
+
+    /** Thread-safely clears all base-potion color overrides owned by {@code modSlot}. */
+    static void clearPotionColorsForSlot(int modSlot) {
+        if (!hasAnyPotionColorOverrides || modSlot < 0 || modSlot >= ClientMediaCodec.MAX_MOD_SLOTS) {
+            return;
+        }
+        synchronized (POTION_LOCK) {
+            if (POTION_COLORS_BY_SLOT.remove(Integer.valueOf(modSlot)) != null) {
+                recomputePotionColorsLocked();
+            }
+        }
+    }
+
+    /** Thread-safely clears all base-potion color overrides across all slots. */
+    static void resetPotionColors() {
+        synchronized (POTION_LOCK) {
+            POTION_COLORS_BY_SLOT.clear();
+            effectivePotionColors = Map.of();
+            hasAnyPotionColorOverrides = false;
+        }
+    }
+
+    private static void recomputePotionColorsLocked() {
+        if (POTION_COLORS_BY_SLOT.isEmpty()) {
+            effectivePotionColors = Map.of();
+            hasAnyPotionColorOverrides = false;
+            return;
+        }
+        HashMap<Long, Integer> flat = new HashMap<>();
+        for (LinkedHashMap<Long, Integer> m : POTION_COLORS_BY_SLOT.values()) {
+            flat.putAll(m);
+        }
+        effectivePotionColors = flat;
+        hasAnyPotionColorOverrides = !flat.isEmpty();
+    }
+
+    /**
+     * Client-only {@code TAIL_FILTER_RETURN} hook on {@code PotionContents.getColorOr(int)}.
+     * Applies a bound override only when {@code customColor} and {@code customEffects} are empty.
+     */
+    public static int filterPotionColor(int orig, PotionContents self) {
+        if (!hasAnyPotionColorOverrides || self == null) {
+            return orig;
+        }
+        if (self.customColor().isPresent() || !self.customEffects().isEmpty()) {
+            return orig;
+        }
+        var holderOpt = self.potion();
+        if (holderOpt.isEmpty()) {
+            return orig;
+        }
+        var keyOpt = holderOpt.get().unwrapKey();
+        if (keyOpt.isEmpty()) {
+            return orig;
+        }
+        Identifier id = keyOpt.get().identifier();
+        Integer ov = effectivePotionColors.get(Long.valueOf(Xxh64.hash(id.toString())));
+        return ov != null ? ov.intValue() : orig;
+    }
 
     /** Resolved creative-tab placement entry keyed by target tab {@link Identifier}. */
     public record PlacedItem(Item item, Identifier afterItem, int flags) {

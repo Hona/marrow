@@ -193,6 +193,30 @@ public final class Mc264ItemProps {
         Item.Properties props,
         HostCoreRuntime runtime
     ) {
+        Item reg = registerResolvedItemInner(it, parsed, paired, props, runtime);
+        if (reg != null) {
+            ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
+            if (ex.hasFlag(ItemExtras.FLAG_LECTERN_BOOK)) {
+                Mc264Lectern.registerLecternBook(reg);
+            }
+            if (runtime != null) {
+                long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
+                com.marrow.hostcore.McntExtDir.ItemExt2Def ext2 = runtime.itemExt2(effHash);
+                if (ext2 != null && ext2.maxAnvilNameLen() > 0) {
+                    Mc264ItemDisplay.registerMaxAnvilNameLen(reg, ext2.maxAnvilNameLen());
+                }
+            }
+        }
+        return reg;
+    }
+
+    private static Item registerResolvedItemInner(
+        ItemDef88 it,
+        Identifier parsed,
+        Block paired,
+        Item.Properties props,
+        HostCoreRuntime runtime
+    ) {
         ItemExtras ex = it.extras != null ? it.extras : ItemExtras.NONE;
         ItemDisplay.BarDef bar = it.display != null ? it.display.bar : null;
         boolean canNest = (it.flags & ItemDef88.ITEM_NO_CONTAINER_NEST) == 0

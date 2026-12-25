@@ -1355,6 +1355,8 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == SYNC_OP_BIOME_CLIMATE_AT
         || op == SYNC_OP_ENTITY_VISUAL_META
         || op == SYNC_OP_ITEM_ATTRIBUTE_MODIFIER
+        // 600..699: ClientMediaCodec (1 read-only)
+        || op == SYNC_OP_LECTERN_GET
 }
 
 /// Returns `true` for every `CFG_HOST_SYNC_CALL` opcode that mutates live JVM state
@@ -1446,7 +1448,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD
         || op == SYNC_OP_SET_WEATHER_LEAN
         || op == SYNC_OP_SET_BLOCK_TINT_BATCH
-        // 600..699: ClientMediaCodec (7 mutating; capture_world_poll consumes completed captures)
+        // 600..699: ClientMediaCodec (11 mutating; capture_world_poll consumes completed captures)
         || op == SYNC_OP_CREATIVE_TAB_SET_STACKS
         || op == SYNC_OP_CLIENT_SOUND_VOICE
         || op == SYNC_OP_LOCAL_PLAYER_SET_VELOCITY
@@ -1454,6 +1456,10 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_CAPTURE_WORLD_REQUEST
         || op == SYNC_OP_CAPTURE_WORLD_POLL
         || op == SYNC_OP_SET_LOOK_SENSITIVITY
+        || op == SYNC_OP_SET_HELD_CANVAS
+        || op == SYNC_OP_SET_ITEM_FRAME_CANVAS
+        || op == SYNC_OP_SET_POTION_COLOR_OVERRIDE
+        || op == SYNC_OP_LECTERN_SET
 }
 
 /// Returns `true` when `b` has a bound sync-call target and is in `SIM_CMD_LIVE`.

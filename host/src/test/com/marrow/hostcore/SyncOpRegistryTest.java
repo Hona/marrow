@@ -293,6 +293,7 @@ public final class SyncOpRegistryTest {
             if (ClientVfxCodec.isCommonSyncOp(op)) hits++;
             if (CombatEntityCodec.isCombatEntitySyncOp(op)) hits++;
             if (ClientMediaCodec.isClientSyncOp(op)) hits++;
+            if (ClientMediaCodec.isCommonSyncOp(op)) hits++;
             check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
         }
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");

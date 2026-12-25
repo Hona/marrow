@@ -7561,14 +7561,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 101, "expected 101 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 183,
-            "expected 183 base client target classes when agent=false, got "
+        check(serverTargets.size() == 103, "expected 103 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 188,
+            "expected 188 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 184,
-            "expected 184 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 189,
+            "expected 189 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 185, "expected 185 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 190, "expected 190 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPLOSION_DAMAGE_CALC, true), "server targets ExplosionDamageCalculator");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_SKULL, true), "server targets WitherSkull");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_BOSS, true), "server targets WitherBoss");
@@ -8521,8 +8521,27 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "createResult", "()V")
                                 .contains(Mc264Hooks.PICKUP_ANVIL + ".onAnvilCreateResult"),
                             "patched 26.4.1 AnvilMenu.createResult calls Mc264PickupAnvil.onAnvilCreateResult");
+                        check(methodInvokes(patched, "setItemName", "(Ljava/lang/String;)Z")
+                                .contains(Mc264Hooks.ITEM_DISPLAY + ".validateAnvilName"),
+                            "patched 26.4.1 AnvilMenu.setItemName calls Mc264ItemDisplay.validateAnvilName");
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "AnvilMenu patch is idempotent");
+                    } else if (Mc264Hooks.CLS_LECTERN_BLOCK_ENTITY.equals(internal)) {
+                        check(methodInvokes(patched, "hasBook", "()Z")
+                                .contains(Mc264Hooks.LECTERN + ".filterHasBook"),
+                            "patched 26.4.1 LecternBlockEntity.hasBook calls Mc264Lectern.filterHasBook");
+                        check(methodInvokes(patched, "getPageCount", "(Lnet/minecraft/world/item/ItemStack;)I")
+                                .contains(Mc264Hooks.LECTERN + ".filterGetPageCount"),
+                            "patched 26.4.1 LecternBlockEntity.getPageCount calls Mc264Lectern.filterGetPageCount");
+                        check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.LECTERN_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 LecternBlockEntity implements LecternAccess");
+                    } else if (Mc264Hooks.CLS_ANVIL_SCREEN.equals(internal)) {
+                        check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.ANVIL_SCREEN_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 AnvilScreen implements AnvilScreenAccess");
+                    } else if (Mc264Hooks.CLS_POTION_CONTENTS.equals(internal)) {
+                        check(methodInvokes(patched, "getColorOr", "(I)I")
+                                .contains(Mc264Hooks.ITEM_DISPLAY + ".filterPotionColor"),
+                            "patched 26.4.1 PotionContents.getColorOr calls Mc264ItemDisplay.filterPotionColor");
                     } else if (Mc264Hooks.CLS_VILLAGE_SIEGE.equals(internal)) {
                         check(methodInvokes(patched, "tryToSetupSiege", "(Lnet/minecraft/server/level/ServerLevel;)Z")
                                 .contains(Mc264Hooks.SPAWN_HOOKS + ".filterVillageSiegePos"),

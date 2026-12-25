@@ -453,6 +453,8 @@ pub const OP_UI_PLAY_CLIENT_SOUND_VOICE: u32 = 0x057Eu32
 pub const OP_UI_BLOCK_SCENE: u32 = 0x057Fu32
 /// Generated SDK vtable opcode for `OP_UI_DRAW_GPU_TEX`.
 pub const OP_UI_DRAW_GPU_TEX: u32 = 0x0580u32
+/// Generated SDK vtable opcode for `OP_UI_SET_POTION_COLOR_OVERRIDE`.
+pub const OP_UI_SET_POTION_COLOR_OVERRIDE: u32 = 0x0581u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -613,6 +615,12 @@ pub const OP_GPU_BLOCK_ENTITY_POSE_OFFSET: u32 = 0x064Eu32
 pub const OP_GPU_SET_WEATHER_LEAN: u32 = 0x064Fu32
 /// Generated SDK vtable opcode for `OP_GPU_SET_BLOCK_TINT_BATCH`.
 pub const OP_GPU_SET_BLOCK_TINT_BATCH: u32 = 0x0650u32
+/// Generated SDK vtable opcode for `OP_GPU_CAPTURE_WORLD_REQUEST_RECT`.
+pub const OP_GPU_CAPTURE_WORLD_REQUEST_RECT: u32 = 0x0651u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_HELD_CANVAS`.
+pub const OP_GPU_SET_HELD_CANVAS: u32 = 0x0652u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_ITEM_FRAME_CANVAS`.
+pub const OP_GPU_SET_ITEM_FRAME_CANVAS: u32 = 0x0653u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -899,6 +907,8 @@ pub const OP_WR_LOCAL_PLAYER_USE_STATE: u32 = 0x078Du32
 pub const OP_WR_POTION_LIST: u32 = 0x078Eu32
 /// Generated SDK vtable opcode for `OP_WR_POTION_ID`.
 pub const OP_WR_POTION_ID: u32 = 0x078Fu32
+/// Generated SDK vtable opcode for `OP_WR_LECTERN_GET`.
+pub const OP_WR_LECTERN_GET: u32 = 0x0790u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1161,6 +1171,8 @@ pub const OP_WW_SET_COLLISION_POLICY: u32 = 0x0881u32
 pub const OP_WW_SET_BLOCK_COLLISION_POLICY: u32 = 0x0882u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK_BLAST_RESISTANCE`.
 pub const OP_WW_SET_BLOCK_BLAST_RESISTANCE: u32 = 0x0883u32
+/// Generated SDK vtable opcode for `OP_WW_LECTERN_SET`.
+pub const OP_WW_LECTERN_SET: u32 = 0x0884u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1275,6 +1287,8 @@ pub const OP_MIC_DEVICE: u32 = 0x0E05u32
 pub const OP_FILES_LIST: u32 = 0x0F01u32
 /// Generated SDK vtable opcode for `OP_FILES_READ`.
 pub const OP_FILES_READ: u32 = 0x0F02u32
+/// Generated SDK vtable opcode for `OP_FILES_WRITE_EXPORT`.
+pub const OP_FILES_WRITE_EXPORT: u32 = 0x0F03u32
 /// Generated SDK vtable opcode for `OP_CACHE_GET`.
 pub const OP_CACHE_GET: u32 = 0x1001u32
 /// Generated SDK vtable opcode for `OP_CACHE_PUT`.
@@ -1299,17 +1313,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 644u32
+pub const SDK_OP_COUNT: u32 = 651u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xA7F67FB6E97AB12Fu64
+pub const SDK_SCHEMA_HASH: u64 = 0x726AA560EC18A9F7u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,80,143,131,5,14,15,9,7,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,129,83,144,132,5,14,15,9,7,5,3,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x726AA560EC18A9F7u64 => true,
         0xA7F67FB6E97AB12Fu64 => true,
         0x03BA03F618F7E186u64 => true,
         0x945960E9E3034B77u64 => true,
@@ -1423,17 +1438,17 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 4u32,
-        5u32 => 128u32,
-        6u32 => 80u32,
-        7u32 => 143u32,
-        8u32 => 131u32,
+        5u32 => 129u32,
+        6u32 => 83u32,
+        7u32 => 144u32,
+        8u32 => 132u32,
         9u32 => 5u32,
         10u32 => 14u32,
         11u32 => 15u32,
         12u32 => 9u32,
         13u32 => 7u32,
         14u32 => 5u32,
-        15u32 => 2u32,
+        15u32 => 3u32,
         16u32 => 8u32,
         _ => 0u32,
     }

@@ -6,11 +6,15 @@ namespace marrow
 
 /// `Gpu.capture_world_request` stage: after `renderLevel`, `world_item_draw`, and `post_pass`; strictly pre-hand and pre-HUD.
 pub const CAPTURE_STAGE_WORLD_POST: u32 = 0u32
+/// `Gpu.capture_world_request` / `capture_world_request_rect` stage: after vanilla GUI, `MarrowScreen` UI, overlays, and deferred tooltips.
+pub const CAPTURE_STAGE_POST_GUI: u32 = 1u32
 
 /// `Gpu.capture_world_request` crop mode: full framebuffer (aspect-preserving downsample to `<= max_w x max_h`).
 pub const CAPTURE_CROP_FULL: u32 = 0u32
 /// `Gpu.capture_world_request` crop mode: centered square of side `min(fb_w, fb_h)`.
 pub const CAPTURE_CROP_CENTER_SQUARE: u32 = 1u32
+/// `Gpu.capture_world_request_rect` crop mode: explicit top-left rectangle `(x, y, w, h)` (`0,0,0,0` = full framebuffer).
+pub const CAPTURE_CROP_RECT: u32 = 2u32
 
 /// `Gpu.capture_world_request` flag: also hide the first-person hand on the capture frame.
 pub const CAPTURE_FLAG_HIDE_HAND: u32 = 1u32 << 0u32
@@ -18,8 +22,10 @@ pub const CAPTURE_FLAG_HIDE_HAND: u32 = 1u32 << 0u32
 pub const CAPTURE_FLAG_HIDE_OUTLINE: u32 = 1u32 << 1u32
 /// `Gpu.capture_world_request` flag: marks a single-frame pose capture (paired with `Gpu.set_detached_camera`).
 pub const CAPTURE_FLAG_SINGLE_FRAME_POSE: u32 = 1u32 << 2u32
-/// Bitmask of all valid `Gpu.capture_world_request` flags.
-pub const CAPTURE_FLAG_MASK: u32 = CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE
+/// `Gpu.capture_world_request_rect` flag: interpret `(x, y, w, h)` in logical GUI pixels instead of framebuffer pixels.
+pub const CAPTURE_FLAG_RECT_GUI_SPACE: u32 = 1u32 << 3u32
+/// Bitmask of all valid `Gpu.capture_world_request` / `capture_world_request_rect` flags.
+pub const CAPTURE_FLAG_MASK: u32 = CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE | CAPTURE_FLAG_RECT_GUI_SPACE
 
 /// Maximum output width or height in pixels (`1024 x 1024 x 4 = 4 MiB` RGBA8).
 pub const CAPTURE_MAX_DIM: u32 = 1024u32
@@ -33,6 +39,10 @@ pub const CAPTURE_MAX_IN_FLIGHT_PER_SLOT: u32 = 2u32
 pub const CAPTURE_MAX_IN_FLIGHT_TOTAL: u32 = 8u32
 /// Fixed wire byte length of an `OP_GPU_CAPTURE_WORLD_REQUEST` request.
 pub const CAPTURE_REQ_WIRE_BYTES: u64 = 20u64
+/// Fixed wire byte length of an `OP_GPU_CAPTURE_WORLD_REQUEST_RECT` request.
+pub const CAPTURE_REQ_RECT_WIRE_BYTES: u64 = 32u64
+/// Maximum crop-rect coordinate or extent accepted by `Gpu.capture_world_request_rect`.
+pub const CAPTURE_MAX_RECT_COORD: u32 = 16_384u32
 /// Fixed wire byte length of an `OP_GPU_CAPTURE_WORLD_POLL` request.
 pub const CAPTURE_POLL_REQ_WIRE_BYTES: u64 = 16u64
 
@@ -60,7 +70,7 @@ pub const LOOK_SENS_MAX: f32 = 4.0f32
 /// Returns `true` when `Gpu.capture_world_request` arguments are valid.
 @budget(max_heap_allocs: 0)
 pub fn capture_world_req_valid(stage: u32, crop_mode: u32, max_w: u32, max_h: u32, flags: u32) -> bool {
-    stage == CAPTURE_STAGE_WORLD_POST
+    (stage == CAPTURE_STAGE_WORLD_POST || stage == CAPTURE_STAGE_POST_GUI)
         && (crop_mode == CAPTURE_CROP_FULL || crop_mode == CAPTURE_CROP_CENTER_SQUARE)
         && max_w >= 1u32 && max_w <= CAPTURE_MAX_DIM
         && max_h >= 1u32 && max_h <= CAPTURE_MAX_DIM
@@ -86,6 +96,65 @@ pub fn encode_capture_world_req(
     wire.put_u32_le(mut out, 12u64, max_h)
     wire.put_u32_le(mut out, 16u64, flags)
     true
+}
+
+/// Returns `true` when `Gpu.capture_world_request_rect` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn capture_world_rect_req_valid(
+    stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32,
+) -> bool {
+    if (stage != CAPTURE_STAGE_WORLD_POST && stage != CAPTURE_STAGE_POST_GUI)
+        || max_w < 1u32 || max_w > CAPTURE_MAX_DIM
+        || max_h < 1u32 || max_h > CAPTURE_MAX_DIM
+        || (flags & (~CAPTURE_FLAG_MASK)) != 0u32
+    {
+        return false
+    }
+    if x == 0u32 && y == 0u32 && w == 0u32 && h == 0u32 {
+        return true
+    }
+    w >= 1u32 && h >= 1u32
+        && x <= CAPTURE_MAX_RECT_COORD && y <= CAPTURE_MAX_RECT_COORD
+        && w <= CAPTURE_MAX_RECT_COORD && h <= CAPTURE_MAX_RECT_COORD
+}
+
+/// Encodes a 32-byte `OP_GPU_CAPTURE_WORLD_REQUEST_RECT` payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_capture_world_rect_req(
+    mut out: [u8], stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32,
+) -> bool {
+    if out.len() < CAPTURE_REQ_RECT_WIRE_BYTES || !capture_world_rect_req_valid(stage, x, y, w, h, max_w, max_h, flags) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, stage)
+    wire.put_u32_le(mut out, 4u64, x)
+    wire.put_u32_le(mut out, 8u64, y)
+    wire.put_u32_le(mut out, 12u64, w)
+    wire.put_u32_le(mut out, 16u64, h)
+    wire.put_u32_le(mut out, 20u64, max_w)
+    wire.put_u32_le(mut out, 24u64, max_h)
+    wire.put_u32_le(mut out, 28u64, flags)
+    true
+}
+
+/// Decodes a 32-byte `OP_GPU_CAPTURE_WORLD_REQUEST_RECT` payload into `(stage, x, y, w, h, max_w, max_h, flags)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_capture_world_rect_req(raw: [u8]) -> Option<(u32, u32, u32, u32, u32, u32, u32, u32)> {
+    if raw.len() != CAPTURE_REQ_RECT_WIRE_BYTES {
+        return .None
+    }
+    let stage: u32 = wire.get_u32_le(raw, 0u64)
+    let x: u32 = wire.get_u32_le(raw, 4u64)
+    let y: u32 = wire.get_u32_le(raw, 8u64)
+    let w: u32 = wire.get_u32_le(raw, 12u64)
+    let h: u32 = wire.get_u32_le(raw, 16u64)
+    let max_w: u32 = wire.get_u32_le(raw, 20u64)
+    let max_h: u32 = wire.get_u32_le(raw, 24u64)
+    let flags: u32 = wire.get_u32_le(raw, 28u64)
+    if !capture_world_rect_req_valid(stage, x, y, w, h, max_w, max_h, flags) {
+        return .None
+    }
+    .Some((stage, x, y, w, h, max_w, max_h, flags))
 }
 
 /// Decodes a 20-byte `OP_GPU_CAPTURE_WORLD_REQUEST` payload.
@@ -362,6 +431,17 @@ pub fn sim_capture_world_request_locked(
         payload: move ready,
     })
     id
+}
+
+/// Applies `Gpu.capture_world_request_rect` into `fc` for `slot`.
+pub fn sim_capture_world_request_rect_locked(
+    mut fc: SimFrameCaptureState, slot: u32,
+    stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32,
+) -> u64 {
+    if !capture_world_rect_req_valid(stage, x, y, w, h, max_w, max_h, flags) {
+        return 0u64
+    }
+    sim_capture_world_request_locked(mut fc, slot, stage, CAPTURE_CROP_FULL, max_w, max_h, flags)
 }
 
 /// Applies `Gpu.capture_world_poll` into `fc` for `slot`.

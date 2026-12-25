@@ -863,7 +863,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             || Mc264TooltipBridge.hasPendingPostGuiShowItem(mc);
         if (pendingUiStreams.isEmpty() && pendingUiOverlayStreams.isEmpty()
             && pendingResources.isEmpty() && pendingScreenshots.isEmpty()
-            && !iconBaker.hasPending() && !hasOverlay) return 0;
+            && !iconBaker.hasPending() && !hasOverlay && !Mc264FrameReadback.hasPendingWork()) return 0;
         GpuDevice device = RenderSystem.tryGetDevice();
         RenderTarget rt = mc.gameRenderer != null ? mc.gameRenderer.mainRenderTarget() : null;
         if (device == null || rt == null || rt.getColorTextureView() == null) {
@@ -898,6 +898,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         if (Mc264TooltipBridge.hasPendingPostGuiShowItem(mc)) {
             Mc264TooltipBridge.flushPostGuiShowItem(mc);
         }
+        Mc264FrameReadback.onPostGui(mc, runtime);
         if (!pendingScreenshots.isEmpty() && runtime != null && runtime.gameDir() != null) {
             serviceScreenshots(device, rt.getColorTextureView().texture(), rt.width, rt.height, runtime);
         }
@@ -2358,6 +2359,32 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             return whiteTexView;
         }
         return v;
+    }
+
+    /**
+     * Resolves a live mod-uploaded {@code MRHI_NS_TEXTURE} ({@code 0x3000_0000 | tex_id}) view on
+     * the render thread, draining pending resource uploads first. Never exposes reserved host
+     * render-target handles.
+     */
+    GpuTextureView resolveModGpuTexView(Minecraft mc, HostCoreRuntime runtime, long mrhiHandle) {
+        if ((mrhiHandle & 0xFFFF_FFFF_F000_0000L) != com.marrow.hostcore.HostQueryCodec.MRHI_NS_TEXTURE
+            || (mrhiHandle & com.marrow.hostcore.HostQueryCodec.GPU_STREAM_MAX_HANDLE) == 0L) {
+            return null;
+        }
+        if (!pendingResources.isEmpty() && mc != null) {
+            flushPendingResources(mc, runtime);
+        }
+        return views.get(mrhiHandle);
+    }
+
+    /** Returns the built-in clamp-to-edge nearest or bilinear {@link GpuSampler} on the render thread. */
+    GpuSampler resolveBuiltinSampler(boolean linear) {
+        GpuDevice device = RenderSystem.tryGetDevice();
+        if (device == null) {
+            return null;
+        }
+        ensureBuiltinSamplers(device);
+        return linear ? linearSampler : nearestSampler;
     }
 
     /**

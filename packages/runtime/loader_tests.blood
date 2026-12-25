@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 644u32
+        assert total_ops == 651u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -847,7 +847,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_PLAY_CLIENT_SOUND_VOICE) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_BLOCK_SCENE) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_DRAW_GPU_TEX) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0581u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_SET_POTION_COLOR_OVERRIDE) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0582u32) == 0u64
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK) == abi_vtable.SVC_BIT_NET
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_PEEK_AT) == abi_vtable.SVC_BIT_NET
         assert required_cap_for_op(abi_vtable.SVC_NET, marrow.OP_NET_RECV_SEQ) == abi_vtable.SVC_BIT_NET
@@ -869,7 +870,10 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_BLOCK_ENTITY_POSE_OFFSET) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_WEATHER_LEAN) == abi_vtable.SVC_BIT_GPU
         assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_BLOCK_TINT_BATCH) == abi_vtable.SVC_BIT_GPU
-        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x0651u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_CAPTURE_WORLD_REQUEST_RECT) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_HELD_CANVAS) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_SET_ITEM_FRAME_CANVAS) == abi_vtable.SVC_BIT_GPU
+        assert required_cap_for_op(abi_vtable.SVC_GPU, 0x0654u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_BLOCK_PLACEMENT_STATE (0x075A) and bounds check at 0x075B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -993,7 +997,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_LOCAL_PLAYER_USE_STATE) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_POTION_LIST) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_POTION_ID) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0790u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_LECTERN_GET) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0791u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -1098,7 +1103,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_COLLISION_POLICY) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_BLOCK_COLLISION_POLICY) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE) == ww_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x0884u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_LECTERN_SET) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x0885u32) == 0u64
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~ww_bit), BMOD_SLOT_FLAG_ACTIVE)
         assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot, marrow.OP_WW_SET_DAMAGE_OUT, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot, ww_bit, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)

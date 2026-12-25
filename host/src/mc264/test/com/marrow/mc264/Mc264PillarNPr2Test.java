@@ -47,15 +47,16 @@ public final class Mc264PillarNPr2Test {
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CAPTURE_WORLD_REQUEST), "604 client sync");
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_CAPTURE_WORLD_POLL), "605 client sync");
         check(ClientMediaCodec.isClientSyncOp(ClientMediaCodec.SYNC_OP_SET_LOOK_SENSITIVITY), "606 client sync");
-        check(!ClientMediaCodec.isClientSyncOp(607), "607 unassigned");
+        check(!ClientMediaCodec.isClientSyncOp(610), "610 unassigned");
 
         check(ClientMediaCodec.isValidCaptureRequest(0, 0, 1, 1, 0), "min capture req");
         check(ClientMediaCodec.isValidCaptureRequest(0, 1, 1024, 1024, ClientMediaCodec.CAPTURE_FLAG_MASK), "max capture req");
-        check(!ClientMediaCodec.isValidCaptureRequest(1, 0, 64, 64, 0), "bad stage rejected");
+        check(ClientMediaCodec.isValidCaptureRequest(1, 0, 64, 64, 0), "POST_GUI stage accepted");
+        check(!ClientMediaCodec.isValidCaptureRequest(2, 0, 64, 64, 0), "bad stage rejected");
         check(!ClientMediaCodec.isValidCaptureRequest(0, 2, 64, 64, 0), "bad crop rejected");
         check(!ClientMediaCodec.isValidCaptureRequest(0, 0, 0, 64, 0), "zero w rejected");
         check(!ClientMediaCodec.isValidCaptureRequest(0, 0, 1025, 64, 0), "oversized w rejected");
-        check(!ClientMediaCodec.isValidCaptureRequest(0, 0, 64, 64, 1 << 3), "unknown flag rejected");
+        check(!ClientMediaCodec.isValidCaptureRequest(0, 0, 64, 64, 1 << 4), "unknown flag rejected");
 
         checkEq(1 << 5, HudPhaseCodec.SUPPRESS_CROSSHAIR, "SUPPRESS_CROSSHAIR bit 5");
         checkEq(1 << 6, HudPhaseCodec.SUPPRESS_HOTBAR, "SUPPRESS_HOTBAR bit 6");

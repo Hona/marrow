@@ -117,6 +117,7 @@ test "SimHost covers mod metadata, screen lifecycle, screen stack, host actions,
         assert Ui.confirm_open_url("https://marrowmc.com")
         assert !Ui.confirm_open_url("file:///tmp/x")
         assert Ui.open_known_folder(KNOWN_FOLDER_MODS)
+        assert Ui.open_known_folder(KNOWN_FOLDER_MOD_EXPORTS)
         assert !Ui.open_known_folder(99u8)
         assert Ui.set_accept_mod_drop(true)
         Ui.request_cursor(CURSOR_POINTING_HAND)

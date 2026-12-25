@@ -138,6 +138,12 @@ pub const KEY_BAR: str = "marrow:bar"
 /// Exact byte length of a `marrow:bar` component payload (`5` bytes).
 pub const BAR_PAYLOAD_BYTES: u64 = 5u64
 
+/// Canonical key for Marrow's custom lectern-book page count (`u16` LE, clamped to `1..=1024`).
+pub const KEY_PAGE_COUNT: str = "marrow:page_count"
+
+/// Exact byte length of a `marrow:page_count` component payload (`2` bytes).
+pub const PAGE_COUNT_PAYLOAD_BYTES: u64 = 2u64
+
 priv const ENCH_KIND_NUMERIC: u8 = 0u8
 priv const ENCH_KIND_NAMED: u8 = 1u8
 priv const ENTRY_FLAG_RESERVED_MASK: u8 = 0xFEu8
@@ -2269,6 +2275,25 @@ pub fn decode_bar_payload(raw: [u8]) -> Option<(u8, u32)> {
         return .None
     }
     .Some((w, wire.get_u32_le(raw, 1u64) & 0x00FF_FFFFu32))
+}
+
+/// Encodes a 2-byte `marrow:page_count` payload (`pages` clamped to `1..=1024`).
+@budget(max_heap_allocs: 0)
+pub fn encode_page_count_payload(pages: u16) -> [u8; 2] {
+    let clamped: u16 = if pages < 1u16 { 1u16 } else if pages > 1024u16 { 1024u16 } else { pages }
+    let out: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut out, 0u64, clamped)
+    out
+}
+
+/// Decodes a 2-byte `marrow:page_count` payload, clamping to `1..=1024`, or `.None` when malformed.
+@budget(max_heap_allocs: 0)
+pub fn decode_page_count_payload(raw: [u8]) -> Option<u16> {
+    if raw.len() != PAGE_COUNT_PAYLOAD_BYTES {
+        return .None
+    }
+    let v: u16 = wire.get_u16_le(raw, 0u64)
+    .Some(if v < 1u16 { 1u16 } else if v > 1024u16 { 1024u16 } else { v })
 }
 
 /// Finds the `(payload_off, payload_len)` byte span of the first present (non-removed) entry

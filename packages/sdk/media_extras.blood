@@ -1,0 +1,788 @@
+namespace marrow
+
+// Pillar N PR 3 SDK constants, zero-alloc wire codecs, and `SimHost` state for:
+//   - `Files.write_export` (`GAP-EXP-04`)
+//   - `Gpu.set_held_canvas` & `Gpu.set_item_frame_canvas` (`GAP-EXP-06`)
+//   - `WorldRead.lectern_get` & `WorldWrite.lectern_set` (`GAP-EXP-07`)
+//   - `Ui.set_potion_color_override` (`GAP-EXP-08`)
+
+// ---- Files.write_export ----
+
+/// Maximum byte length of a single file written via `Files.write_export` (4 MiB).
+pub const FILES_MAX_EXPORT_BYTES: u64 = 4_194_304u64
+/// Maximum cumulative regular-file bytes under `<gameDir>/exports/<mod_id>/` (256 MiB).
+pub const FILES_EXPORT_MAX_TOTAL_BYTES: u64 = 268_435_456u64
+/// Maximum regular files retained under `<gameDir>/exports/<mod_id>/`.
+pub const FILES_EXPORT_MAX_FILES: u32 = 4_096u32
+/// Maximum `Files.write_export` calls per `<mod_id>` in a rolling 1-second window.
+pub const FILES_EXPORT_RATE_LIMIT_PER_SEC: u32 = 16u32
+
+/// `Files.write_export` result: file written atomically.
+pub const FILES_EXPORT_OK: i32 = 0i32
+/// `Files.write_export` error: `game_dir` is unset or missing.
+pub const FILES_EXPORT_ERR_NOT_FOUND: i32 = -1i32
+/// `Files.write_export` error: invalid relative path or invalid mod identifier.
+pub const FILES_EXPORT_ERR_BAD_PATH: i32 = -2i32
+/// `Files.write_export` error: payload exceeds `FILES_MAX_EXPORT_BYTES` (4 MiB).
+pub const FILES_EXPORT_ERR_TOO_LARGE: i32 = -3i32
+/// `Files.write_export` error: symlink, junction, or reparse point encountered.
+pub const FILES_EXPORT_ERR_SYMLINK: i32 = -4i32
+/// `Files.write_export` error: OS I/O error or unavailable host transport.
+pub const FILES_EXPORT_ERR_IO: i32 = -5i32
+/// `Files.write_export` error: an intermediate path component is not a directory.
+pub const FILES_EXPORT_ERR_NOT_DIR: i32 = -6i32
+/// `Files.write_export` error: target leaf exists and is not a regular file.
+pub const FILES_EXPORT_ERR_NOT_FILE: i32 = -7i32
+/// `Files.write_export` error: extension is not in `.png`, `.json`, `.txt`, `.csv`.
+pub const FILES_EXPORT_ERR_BAD_EXT: i32 = -8i32
+/// `Files.write_export` error: `.png` payload lacks the 8-byte PNG signature.
+pub const FILES_EXPORT_ERR_BAD_MAGIC: i32 = -9i32
+/// `Files.write_export` error: per-mod total byte (`256 MiB`) or file-count (`4,096`) quota exceeded.
+pub const FILES_EXPORT_ERR_QUOTA: i32 = -10i32
+/// `Files.write_export` error: per-mod rolling 1-second write rate limit (`16/s`) exceeded.
+pub const FILES_EXPORT_ERR_RATE_LIMIT: i32 = -11i32
+
+@budget(max_heap_allocs: 0)
+priv fn me_ends_with_ascii_ci(raw: [u8], suffix: str) -> bool {
+    let s: [u8] = suffix
+    if raw.len() < s.len() {
+        return false
+    }
+    let off: u64 = raw.len() - s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = raw[off + i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != s[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `bytes` begins with the 8-byte PNG signature (`89 50 4E 47 0D 0A 1A 0A`).
+@budget(max_heap_allocs: 0)
+pub fn files_has_png_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64
+        && bytes[0u64] == 0x89u8
+        && bytes[1u64] == 0x50u8
+        && bytes[2u64] == 0x4Eu8
+        && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8
+        && bytes[5u64] == 0x0Au8
+        && bytes[6u64] == 0x1Au8
+        && bytes[7u64] == 0x0Au8
+}
+
+/// Validates a `Files.write_export` relative path and allowlisted extension (`.png`, `.json`, `.txt`, `.csv`).
+/// Returns `FILES_EXPORT_OK`, `FILES_EXPORT_ERR_BAD_PATH`, or `FILES_EXPORT_ERR_BAD_EXT`.
+@budget(max_heap_allocs: 0)
+pub fn files_validate_export_path(rel_path: str) -> i32 {
+    if !files_is_valid_rel_path(rel_path, false) {
+        return FILES_EXPORT_ERR_BAD_PATH
+    }
+    let raw: [u8] = rel_path
+    let n: u64 = raw.len()
+    let leaf_start: u64 = 0u64
+    let depth: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == ':' || c == '\\' {
+            return FILES_EXPORT_ERR_BAD_PATH
+        }
+        if c == '/' {
+            leaf_start = i + 1u64
+            depth += 1u64
+            if depth > 32u64 {
+                return FILES_EXPORT_ERR_BAD_PATH
+            }
+        }
+        i += 1u64
+    }
+    let leaf: [u8] = raw[leaf_start..n]
+    let ok_ext: bool = (leaf.len() > 4u64 && (me_ends_with_ascii_ci(leaf, ".png") || me_ends_with_ascii_ci(leaf, ".txt") || me_ends_with_ascii_ci(leaf, ".csv")))
+        || (leaf.len() > 5u64 && me_ends_with_ascii_ci(leaf, ".json"))
+    if !ok_ext {
+        return FILES_EXPORT_ERR_BAD_EXT
+    }
+    FILES_EXPORT_OK
+}
+
+/// Validates `Files.write_export` path, size (`<= 4 MiB`), and PNG magic bytes (for `.png`).
+@budget(max_heap_allocs: 0)
+pub fn files_validate_export(rel_path: str, bytes: [u8]) -> i32 {
+    let prc: i32 = files_validate_export_path(rel_path)
+    if prc != FILES_EXPORT_OK {
+        return prc
+    }
+    if bytes.len() > FILES_MAX_EXPORT_BYTES {
+        return FILES_EXPORT_ERR_TOO_LARGE
+    }
+    let raw: [u8] = rel_path
+    if me_ends_with_ascii_ci(raw, ".png") && !files_has_png_magic(bytes) {
+        return FILES_EXPORT_ERR_BAD_MAGIC
+    }
+    FILES_EXPORT_OK
+}
+
+// ---- Gpu.set_held_canvas & Gpu.set_item_frame_canvas ----
+
+/// `Gpu.set_held_canvas` hand: main hand.
+pub const HELD_CANVAS_HAND_MAIN: u8 = 0u8
+/// `Gpu.set_held_canvas` hand: off hand.
+pub const HELD_CANVAS_HAND_OFF: u8 = 1u8
+/// `Gpu.set_held_canvas` mode: clear this mod slot's binding for `hand`.
+pub const HELD_CANVAS_MODE_OFF: u8 = 0u8
+/// `Gpu.set_held_canvas` mode: one-handed vanilla map pose.
+pub const HELD_CANVAS_MODE_ONE_HANDED: u8 = 1u8
+/// `Gpu.set_held_canvas` mode: two-handed vanilla map pose (main hand when offhand is empty; else one-handed).
+pub const HELD_CANVAS_MODE_TWO_HANDED: u8 = 2u8
+/// Minimum accepted `Gpu.set_held_canvas` scale multiplier.
+pub const HELD_CANVAS_SCALE_MIN: f32 = 0.25f32
+/// Maximum accepted `Gpu.set_held_canvas` scale multiplier.
+pub const HELD_CANVAS_SCALE_MAX: f32 = 4.0f32
+/// Maximum `stack_count` (peeking stacked backing cards) for `Gpu.set_held_canvas`.
+pub const HELD_CANVAS_MAX_STACK: u8 = 3u8
+/// Fixed wire byte length of `OP_GPU_SET_HELD_CANVAS`.
+pub const HELD_CANVAS_REQ_WIRE_BYTES: u64 = 16u64
+
+/// Maximum `(item_hash, meta_id)` bindings retained per mod slot by `Gpu.set_item_frame_canvas`.
+pub const ITEM_FRAME_CANVAS_MAX_PER_SLOT: u32 = 64u32
+/// `Gpu.set_item_frame_canvas` flag: draw inset (`10/16`) inside the regular wooden frame instead of full-block map style.
+pub const ITEM_FRAME_CANVAS_FLAG_INSET: u32 = 1u32 << 0u32
+/// `Gpu.set_item_frame_canvas` flag: sample with bilinear filtering instead of nearest-neighbor.
+pub const ITEM_FRAME_CANVAS_FLAG_LINEAR: u32 = 1u32 << 1u32
+/// Bitmask of all valid `Gpu.set_item_frame_canvas` flags.
+pub const ITEM_FRAME_CANVAS_FLAG_MASK: u32 = ITEM_FRAME_CANVAS_FLAG_INSET | ITEM_FRAME_CANVAS_FLAG_LINEAR
+/// Fixed wire byte length of `OP_GPU_SET_ITEM_FRAME_CANVAS`.
+pub const ITEM_FRAME_CANVAS_REQ_WIRE_BYTES: u64 = 24u64
+
+/// Maximum base-potion color overrides retained per mod slot by `Ui.set_potion_color_override`.
+pub const POTION_COLOR_MAX_PER_SLOT: u32 = 64u32
+/// Fixed wire byte length of `OP_UI_SET_POTION_COLOR_OVERRIDE`.
+pub const POTION_COLOR_REQ_WIRE_BYTES: u64 = 12u64
+
+/// Returns `true` when `Gpu.set_held_canvas` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn held_canvas_args_valid(hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8) -> bool {
+    if hand != HELD_CANVAS_HAND_MAIN && hand != HELD_CANVAS_HAND_OFF {
+        return false
+    }
+    if mode == HELD_CANVAS_MODE_OFF {
+        return true
+    }
+    if mode != HELD_CANVAS_MODE_ONE_HANDED && mode != HELD_CANVAS_MODE_TWO_HANDED {
+        return false
+    }
+    tex_id != 0u32 && tex_id <= GPU_STREAM_MAX_HANDLE
+        && frame_tex_id <= GPU_STREAM_MAX_HANDLE
+        && std.f32.is_finite(scale) && scale >= HELD_CANVAS_SCALE_MIN && scale <= HELD_CANVAS_SCALE_MAX
+        && stack_count >= 1u8 && stack_count <= HELD_CANVAS_MAX_STACK
+}
+
+/// Encodes a 16-byte `OP_GPU_SET_HELD_CANVAS` payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_held_canvas_req(
+    mut out: [u8], hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8,
+) -> bool {
+    if out.len() < HELD_CANVAS_REQ_WIRE_BYTES || !held_canvas_args_valid(hand, tex_id, frame_tex_id, mode, scale, stack_count) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, tex_id)
+    wire.put_u32_le(mut out, 4u64, frame_tex_id)
+    wire.put_f32_le(mut out, 8u64, if mode == HELD_CANVAS_MODE_OFF { 1.0f32 } else { scale })
+    out[12u64] = hand
+    out[13u64] = mode
+    out[14u64] = if mode == HELD_CANVAS_MODE_OFF { 0u8 } else { stack_count }
+    out[15u64] = 0u8
+    true
+}
+
+/// Decodes a 16-byte `OP_GPU_SET_HELD_CANVAS` payload into `(hand, tex_id, frame_tex_id, mode, scale, stack_count)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_held_canvas_req(raw: [u8]) -> Option<(u8, u32, u32, u8, f32, u8)> {
+    if raw.len() != HELD_CANVAS_REQ_WIRE_BYTES || raw[15u64] != 0u8 {
+        return .None
+    }
+    let tex_id: u32 = wire.get_u32_le(raw, 0u64)
+    let frame_tex_id: u32 = wire.get_u32_le(raw, 4u64)
+    let scale: f32 = wire.get_f32_le(raw, 8u64)
+    let hand: u8 = raw[12u64]
+    let mode: u8 = raw[13u64]
+    let stack_count: u8 = raw[14u64]
+    if !held_canvas_args_valid(hand, tex_id, frame_tex_id, mode, scale, stack_count) {
+        return .None
+    }
+    .Some((hand, tex_id, frame_tex_id, mode, scale, stack_count))
+}
+
+/// Returns `true` when `Gpu.set_item_frame_canvas` arguments are valid.
+@budget(max_heap_allocs: 0)
+pub fn item_frame_canvas_args_valid(item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32) -> bool {
+    if (flags & (~ITEM_FRAME_CANVAS_FLAG_MASK)) != 0u32 {
+        return false
+    }
+    if tex_id == 0u32 {
+        return frame_tex_id == 0u32
+    }
+    item_hash != 0u64
+        && meta_id != 0xFFFF_FFFFu32
+        && tex_id <= GPU_STREAM_MAX_HANDLE
+        && frame_tex_id <= GPU_STREAM_MAX_HANDLE
+}
+
+/// Encodes a 24-byte `OP_GPU_SET_ITEM_FRAME_CANVAS` payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_frame_canvas_req(
+    mut out: [u8], item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32,
+) -> bool {
+    if out.len() < ITEM_FRAME_CANVAS_REQ_WIRE_BYTES || !item_frame_canvas_args_valid(item_hash, meta_id, tex_id, frame_tex_id, flags) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, meta_id)
+    wire.put_u64_le(mut out, 4u64, item_hash)
+    wire.put_u32_le(mut out, 12u64, tex_id)
+    wire.put_u32_le(mut out, 16u64, frame_tex_id)
+    wire.put_u32_le(mut out, 20u64, flags)
+    true
+}
+
+/// Decodes a 24-byte `OP_GPU_SET_ITEM_FRAME_CANVAS` payload into `(item_hash, meta_id, tex_id, frame_tex_id, flags)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_frame_canvas_req(raw: [u8]) -> Option<(u64, u32, u32, u32, u32)> {
+    if raw.len() != ITEM_FRAME_CANVAS_REQ_WIRE_BYTES {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(raw, 0u64)
+    let item_hash: u64 = wire.get_u64_le(raw, 4u64)
+    let tex_id: u32 = wire.get_u32_le(raw, 12u64)
+    let frame_tex_id: u32 = wire.get_u32_le(raw, 16u64)
+    let flags: u32 = wire.get_u32_le(raw, 20u64)
+    if !item_frame_canvas_args_valid(item_hash, meta_id, tex_id, frame_tex_id, flags) {
+        return .None
+    }
+    .Some((item_hash, meta_id, tex_id, frame_tex_id, flags))
+}
+
+// ---- WorldRead.lectern_get & WorldWrite.lectern_set ----
+
+/// `WorldWrite.lectern_set` op: clamp and set current page (`0..page_count - 1`), pulsing redstone on change.
+pub const LECTERN_OP_SET_PAGE: u8 = 0u8
+/// `WorldWrite.lectern_set` op: remove the book, reset `has_book=false`, and give to `player_id` (or drop if `0`/full).
+pub const LECTERN_OP_TAKE_BOOK: u8 = 1u8
+/// `WorldWrite.lectern_set` op: place a lectern book from `player_id`'s hand (`page`: `0` = main hand, `1` = off hand).
+pub const LECTERN_OP_PLACE_FROM_HAND: u8 = 2u8
+/// `WorldWrite.lectern_set` op: replace the placed book's `MCP1` `meta_id` in place (`page` = new `meta_id`).
+pub const LECTERN_OP_SET_BOOK_META: u8 = 3u8
+/// Minimum clamped `marrow:page_count` value for `MITX_FLAG_LECTERN_BOOK` items.
+pub const LECTERN_PAGE_COUNT_MIN: u32 = 1u32
+/// Maximum clamped `marrow:page_count` value for `MITX_FLAG_LECTERN_BOOK` items.
+pub const LECTERN_PAGE_COUNT_MAX: u32 = 1024u32
+/// Fixed wire byte length of `OP_WR_LECTERN_GET` response (`LecternInfo`).
+pub const LECTERN_INFO_WIRE_BYTES: u64 = 24u64
+/// Fixed wire byte length of `OP_WW_LECTERN_SET` request.
+pub const LECTERN_SET_REQ_WIRE_BYTES: u64 = 28u64
+
+/// Snapshot of a book currently resting on a vanilla `minecraft:lectern`.
+@derive(Copy, Eq)
+pub struct LecternInfo {
+    /// `xxh64("ns:path", 0)` of the placed book item.
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id` of the placed book stack (`0` when unpatched).
+    pub meta_id: u32
+    /// Zero-based current page index.
+    pub page: u32
+    /// Total page count (`1..=1024` for `MITX_FLAG_LECTERN_BOOK` items).
+    pub page_count: u32
+    /// Current comparator redstone output signal (`0..=15`).
+    pub redstone_signal: u32
+}
+
+/// Returns `true` when `op` is a valid `LECTERN_OP_*` value.
+@budget(max_heap_allocs: 0)
+pub fn lectern_op_valid(op: u8) -> bool {
+    op <= LECTERN_OP_SET_BOOK_META
+}
+
+/// Computes the vanilla lectern comparator signal (`0..=15`) for `(page, page_count)`.
+@budget(max_heap_allocs: 0)
+pub fn lectern_redstone_signal(page: u32, page_count: u32) -> u32 {
+    if page_count == 0u32 {
+        return 0u32
+    }
+    if page_count == 1u32 {
+        return 15u32
+    }
+    let p: u32 = if page >= page_count { page_count - 1u32 } else { page }
+    let f: f32 = p.to_f32() / (page_count - 1u32).to_f32()
+    std.f32.floor(f * 14.0f32).to_u32() + 1u32
+}
+
+/// Encodes a 24-byte `LecternInfo` payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_lectern_info(mut out: [u8], info: LecternInfo) -> bool {
+    if out.len() < LECTERN_INFO_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, info.item_hash)
+    wire.put_u32_le(mut out, 8u64, info.meta_id)
+    wire.put_u32_le(mut out, 12u64, info.page)
+    wire.put_u32_le(mut out, 16u64, info.page_count)
+    wire.put_u32_le(mut out, 20u64, info.redstone_signal)
+    true
+}
+
+/// Decodes a 24-byte `LecternInfo` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_lectern_info(raw: [u8]) -> Option<LecternInfo> {
+    if raw.len() != LECTERN_INFO_WIRE_BYTES {
+        return .None
+    }
+    let item_hash: u64 = wire.get_u64_le(raw, 0u64)
+    if item_hash == 0u64 {
+        return .None
+    }
+    .Some(LecternInfo {
+        item_hash,
+        meta_id: wire.get_u32_le(raw, 8u64),
+        page: wire.get_u32_le(raw, 12u64),
+        page_count: wire.get_u32_le(raw, 16u64),
+        redstone_signal: wire.get_u32_le(raw, 20u64),
+    })
+}
+
+/// Encodes a 28-byte `OP_WW_LECTERN_SET` request payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_lectern_set_req(
+    mut out: [u8], dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32,
+) -> bool {
+    if out.len() < LECTERN_SET_REQ_WIRE_BYTES || !lectern_op_valid(op) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    out[16u64] = op
+    out[17u64] = 0u8
+    out[18u64] = 0u8
+    out[19u64] = 0u8
+    wire.put_u32_le(mut out, 20u64, page)
+    wire.put_u32_le(mut out, 24u64, player_id)
+    true
+}
+
+/// Decodes a 28-byte `OP_WW_LECTERN_SET` request into `(dim, x, y, z, op, page, player_id)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_lectern_set_req(raw: [u8]) -> Option<(i32, i32, i32, i32, u8, u32, u32)> {
+    if raw.len() != LECTERN_SET_REQ_WIRE_BYTES
+        || raw[17u64] != 0u8 || raw[18u64] != 0u8 || raw[19u64] != 0u8
+    {
+        return .None
+    }
+    let op: u8 = raw[16u64]
+    if !lectern_op_valid(op) {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(raw, 0u64),
+        wire.get_i32_le(raw, 4u64),
+        wire.get_i32_le(raw, 8u64),
+        wire.get_i32_le(raw, 12u64),
+        op,
+        wire.get_u32_le(raw, 20u64),
+        wire.get_u32_le(raw, 24u64),
+    ))
+}
+
+// ---- SimHost state ----
+
+/// One simulated `Files.write_export` output stored in `SimMediaExtrasState`.
+pub struct SimExportFile {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Relative path under `<gameDir>/exports/<mod_id>/`.
+    pub rel_path: str
+    /// Exported raw bytes.
+    pub bytes: Vec<u8>
+}
+
+/// One simulated `Gpu.set_held_canvas` binding stored in `SimMediaExtrasState`.
+@derive(Copy, Eq)
+pub struct SimHeldCanvas {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// `HELD_CANVAS_HAND_*`.
+    pub hand: u8
+    /// `HELD_CANVAS_MODE_*`.
+    pub mode: u8
+    /// `1..=3` stacked card count.
+    pub stack_count: u8
+    /// Primary `Gpu` texture handle.
+    pub tex_id: u32
+    /// Optional frame/backing `Gpu` texture handle (`0` = none).
+    pub frame_tex_id: u32
+    /// Scale multiplier (`0.25..=4.0`).
+    pub scale: f32
+}
+
+/// One simulated `Gpu.set_item_frame_canvas` binding stored in `SimMediaExtrasState`.
+@derive(Copy, Eq)
+pub struct SimItemFrameCanvas {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// Item ID hash.
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id`.
+    pub meta_id: u32
+    /// Primary `Gpu` texture handle.
+    pub tex_id: u32
+    /// Optional frame `Gpu` texture handle (`0` = none).
+    pub frame_tex_id: u32
+    /// `ITEM_FRAME_CANVAS_FLAG_*` bitmask.
+    pub flags: u32
+}
+
+/// One simulated `Ui.set_potion_color_override` entry stored in `SimMediaExtrasState`.
+@derive(Copy, Eq)
+pub struct SimPotionColorOverride {
+    /// Owning mod slot.
+    pub owner_slot: u32
+    /// `xxh64("ns:path", 0)` of the potion registry ID.
+    pub potion_hash: u64
+    /// `0xAARRGGBB` tint override.
+    pub argb: u32
+}
+
+/// One simulated vanilla lectern entry stored in `SimMediaExtrasState`.
+@derive(Copy, Eq)
+pub struct SimLecternEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Placed book snapshot.
+    pub info: LecternInfo
+}
+
+/// Simulated state for exports, held/item-frame canvases, potion color overrides, and lecterns.
+pub struct SimMediaExtrasState {
+    /// Exported files recorded by `Files.write_export`.
+    pub exports: Vec<SimExportFile>
+    /// Active held-canvas bindings (insertion order; last writer wins per hand).
+    pub held_canvases: Vec<SimHeldCanvas>
+    /// Active item-frame canvas bindings (capped at `64` per slot).
+    pub frame_canvases: Vec<SimItemFrameCanvas>
+    /// Active base-potion color overrides (capped at `64` per slot).
+    pub potion_colors: Vec<SimPotionColorOverride>
+    /// Simulated lecterns holding books.
+    pub lecterns: Vec<SimLecternEntry>
+}
+
+/// Creates an empty `SimMediaExtrasState`.
+pub fn SimMediaExtrasState.new() -> SimMediaExtrasState {
+    SimMediaExtrasState {
+        exports: Vec.new<SimExportFile>(),
+        held_canvases: Vec.new<SimHeldCanvas>(),
+        frame_canvases: Vec.new<SimItemFrameCanvas>(),
+        potion_colors: Vec.new<SimPotionColorOverride>(),
+        lecterns: Vec.new<SimLecternEntry>(),
+    }
+}
+
+/// Applies `Files.write_export` into `me` for `slot` (validates path, ext, 4 MiB, PNG magic, and quotas).
+pub fn sim_files_write_export_locked(mut me: SimMediaExtrasState, slot: u32, rel_path: str, bytes: [u8]) -> i32 {
+    let vrc: i32 = files_validate_export(rel_path, bytes)
+    if vrc != FILES_EXPORT_OK {
+        return vrc
+    }
+    let found: Option<u64> = .None
+    let cur_files: u32 = 0u32
+    let cur_bytes: u64 = 0u64
+    let existing_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < me.exports.len() {
+        if me.exports[i].owner_slot == slot {
+            cur_files += 1u32
+            cur_bytes += me.exports[i].bytes.len()
+            if me.exports[i].rel_path == rel_path {
+                found = .Some(i)
+                existing_bytes = me.exports[i].bytes.len()
+            }
+        }
+        i += 1u64
+    }
+    let new_files: u32 = if found.is_some() { cur_files } else { cur_files + 1u32 }
+    let new_bytes: u64 = (cur_bytes - existing_bytes) + bytes.len()
+    if new_files > FILES_EXPORT_MAX_FILES || new_bytes > FILES_EXPORT_MAX_TOTAL_BYTES {
+        return FILES_EXPORT_ERR_QUOTA
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let bi: u64 = 0u64
+    while bi < bytes.len() {
+        copy.push(bytes[bi])
+        bi += 1u64
+    }
+    if found is .Some(idx) {
+        me.exports[idx].bytes = move copy
+    } else {
+        me.exports.push(SimExportFile { owner_slot: slot, rel_path: rel_path.clone(), bytes: move copy })
+    }
+    FILES_EXPORT_OK
+}
+
+/// Applies `Gpu.set_held_canvas` into `me` for `slot` (caller verifies `sim_gpu_can_bind`).
+pub fn sim_set_held_canvas_locked(
+    mut me: SimMediaExtrasState, slot: u32, hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8,
+) -> bool {
+    if !held_canvas_args_valid(hand, tex_id, frame_tex_id, mode, scale, stack_count) {
+        return false
+    }
+    let next: Vec<SimHeldCanvas> = Vec.with_capacity<SimHeldCanvas>(me.held_canvases.len() + 1u64)
+    let i: u64 = 0u64
+    while i < me.held_canvases.len() {
+        let e: SimHeldCanvas = me.held_canvases[i]
+        if !(e.owner_slot == slot && e.hand == hand) {
+            next.push(e)
+        }
+        i += 1u64
+    }
+    if mode != HELD_CANVAS_MODE_OFF {
+        next.push(SimHeldCanvas { owner_slot: slot, hand, mode, stack_count, tex_id, frame_tex_id, scale })
+    }
+    me.held_canvases = move next
+    true
+}
+
+/// Applies `Gpu.set_item_frame_canvas` into `me` for `slot` (caller verifies `sim_gpu_can_bind`).
+pub fn sim_set_item_frame_canvas_locked(
+    mut me: SimMediaExtrasState, slot: u32, item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32,
+) -> bool {
+    if !item_frame_canvas_args_valid(item_hash, meta_id, tex_id, frame_tex_id, flags) {
+        return false
+    }
+    if item_hash == 0u64 && tex_id == 0u32 {
+        let kept: Vec<SimItemFrameCanvas> = Vec.new<SimItemFrameCanvas>()
+        let i: u64 = 0u64
+        while i < me.frame_canvases.len() {
+            if me.frame_canvases[i].owner_slot != slot {
+                kept.push(me.frame_canvases[i])
+            }
+            i += 1u64
+        }
+        me.frame_canvases = move kept
+        return true
+    }
+    let slot_cnt: u32 = 0u32
+    let had_key: bool = false
+    let i: u64 = 0u64
+    while i < me.frame_canvases.len() {
+        let e: SimItemFrameCanvas = me.frame_canvases[i]
+        if e.owner_slot == slot {
+            slot_cnt += 1u32
+            if e.item_hash == item_hash && e.meta_id == meta_id {
+                had_key = true
+            }
+        }
+        i += 1u64
+    }
+    if tex_id != 0u32 && !had_key && slot_cnt >= ITEM_FRAME_CANVAS_MAX_PER_SLOT {
+        return false
+    }
+    let next: Vec<SimItemFrameCanvas> = Vec.with_capacity<SimItemFrameCanvas>(me.frame_canvases.len() + 1u64)
+    let j: u64 = 0u64
+    while j < me.frame_canvases.len() {
+        let e: SimItemFrameCanvas = me.frame_canvases[j]
+        if !(e.owner_slot == slot && e.item_hash == item_hash && e.meta_id == meta_id) {
+            next.push(e)
+        }
+        j += 1u64
+    }
+    if tex_id != 0u32 {
+        next.push(SimItemFrameCanvas { owner_slot: slot, item_hash, meta_id, tex_id, frame_tex_id, flags })
+    }
+    me.frame_canvases = move next
+    true
+}
+
+/// Applies `Ui.set_potion_color_override` into `me` for `slot`.
+pub fn sim_set_potion_color_override_locked(
+    mut me: SimMediaExtrasState, slot: u32, potion_hash: u64, argb: u32,
+) -> bool {
+    if potion_hash == 0u64 && argb != 0u32 {
+        return false
+    }
+    if potion_hash == 0u64 {
+        let kept: Vec<SimPotionColorOverride> = Vec.new<SimPotionColorOverride>()
+        let i: u64 = 0u64
+        while i < me.potion_colors.len() {
+            if me.potion_colors[i].owner_slot != slot {
+                kept.push(me.potion_colors[i])
+            }
+            i += 1u64
+        }
+        me.potion_colors = move kept
+        return true
+    }
+    let slot_cnt: u32 = 0u32
+    let had_key: bool = false
+    let i: u64 = 0u64
+    while i < me.potion_colors.len() {
+        let e: SimPotionColorOverride = me.potion_colors[i]
+        if e.owner_slot == slot {
+            slot_cnt += 1u32
+            if e.potion_hash == potion_hash {
+                had_key = true
+            }
+        }
+        i += 1u64
+    }
+    if argb != 0u32 && !had_key && slot_cnt >= POTION_COLOR_MAX_PER_SLOT {
+        return false
+    }
+    let next: Vec<SimPotionColorOverride> = Vec.with_capacity<SimPotionColorOverride>(me.potion_colors.len() + 1u64)
+    let j: u64 = 0u64
+    while j < me.potion_colors.len() {
+        let e: SimPotionColorOverride = me.potion_colors[j]
+        if !(e.owner_slot == slot && e.potion_hash == potion_hash) {
+            next.push(e)
+        }
+        j += 1u64
+    }
+    if argb != 0u32 {
+        next.push(SimPotionColorOverride { owner_slot: slot, potion_hash, argb })
+    }
+    me.potion_colors = move next
+    true
+}
+
+/// Clears all per-slot client bindings (held canvases, item-frame canvases, potion colors) owned by `slot`.
+pub fn sim_media_extras_clear_slot_locked(mut me: SimMediaExtrasState, slot: u32) {
+    let hc: Vec<SimHeldCanvas> = Vec.new<SimHeldCanvas>()
+    let i: u64 = 0u64
+    while i < me.held_canvases.len() {
+        if me.held_canvases[i].owner_slot != slot { hc.push(me.held_canvases[i]) }
+        i += 1u64
+    }
+    me.held_canvases = move hc
+    let fc: Vec<SimItemFrameCanvas> = Vec.new<SimItemFrameCanvas>()
+    let j: u64 = 0u64
+    while j < me.frame_canvases.len() {
+        if me.frame_canvases[j].owner_slot != slot { fc.push(me.frame_canvases[j]) }
+        j += 1u64
+    }
+    me.frame_canvases = move fc
+    let pc: Vec<SimPotionColorOverride> = Vec.new<SimPotionColorOverride>()
+    let k: u64 = 0u64
+    while k < me.potion_colors.len() {
+        if me.potion_colors[k].owner_slot != slot { pc.push(me.potion_colors[k]) }
+        k += 1u64
+    }
+    me.potion_colors = move pc
+}
+
+/// Seeds or clears (`item_hash == 0`) a simulated lectern book in `SimHost` (for mod unit tests).
+pub fn sim_set_lectern_book(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32, x: i32, y: i32, z: i32,
+    item_hash: u64, meta_id: u32, page: u32, page_count: u32,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_seed_lectern_locked(mut st.media_extras, dim, x, y, z, item_hash, meta_id, page, page_count)
+    })
+}
+
+/// Seeds or clears (`item_hash == 0`) a simulated lectern book directly on `me`.
+pub fn sim_seed_lectern_locked(
+    mut me: SimMediaExtrasState,
+    dim: i32, x: i32, y: i32, z: i32,
+    item_hash: u64, meta_id: u32, page: u32, page_count: u32,
+) {
+    let next: Vec<SimLecternEntry> = Vec.new<SimLecternEntry>()
+    let i: u64 = 0u64
+    while i < me.lecterns.len() {
+        let e: SimLecternEntry = me.lecterns[i]
+        if !(e.dim == dim && e.x == x && e.y == y && e.z == z) {
+            next.push(e)
+        }
+        i += 1u64
+    }
+    if item_hash != 0u64 {
+        let pc: u32 = if page_count < LECTERN_PAGE_COUNT_MIN {
+            LECTERN_PAGE_COUNT_MIN
+        } else if page_count > LECTERN_PAGE_COUNT_MAX {
+            LECTERN_PAGE_COUNT_MAX
+        } else {
+            page_count
+        }
+        let p: u32 = if page >= pc { pc - 1u32 } else { page }
+        next.push(SimLecternEntry {
+            dim, x, y, z,
+            info: LecternInfo {
+                item_hash, meta_id, page: p, page_count: pc,
+                redstone_signal: lectern_redstone_signal(p, pc),
+            },
+        })
+    }
+    me.lecterns = move next
+}
+
+/// Reads a simulated lectern from `me`.
+@budget(max_heap_allocs: 0)
+pub fn sim_lectern_get_locked(me: SimMediaExtrasState, dim: i32, x: i32, y: i32, z: i32) -> Option<LecternInfo> {
+    let i: u64 = 0u64
+    while i < me.lecterns.len() {
+        let e: SimLecternEntry = me.lecterns[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(e.info)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Applies `WorldWrite.lectern_set` to `me`.
+pub fn sim_lectern_set_locked(
+    mut me: SimMediaExtrasState, dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32,
+) -> bool {
+    if !lectern_op_valid(op) {
+        return false
+    }
+    if op == LECTERN_OP_PLACE_FROM_HAND {
+        // Offline SimHost has no live player-hand inventory; tests seed via sim_set_lectern_book.
+        let _ = player_id
+        return false
+    }
+    let i: u64 = 0u64
+    while i < me.lecterns.len() {
+        let e: SimLecternEntry = me.lecterns[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            if op == LECTERN_OP_SET_PAGE {
+                let pc: u32 = e.info.page_count
+                let p: u32 = if pc == 0u32 { 0u32 } else if page >= pc { pc - 1u32 } else { page }
+                me.lecterns[i].info.page = p
+                me.lecterns[i].info.redstone_signal = lectern_redstone_signal(p, pc)
+                return true
+            }
+            if op == LECTERN_OP_SET_BOOK_META {
+                if page == 0xFFFF_FFFFu32 {
+                    return false
+                }
+                me.lecterns[i].info.meta_id = page
+                return true
+            }
+            if op == LECTERN_OP_TAKE_BOOK {
+                sim_seed_lectern_locked(mut me, dim, x, y, z, 0u64, 0u32, 0u32, 0u32)
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

@@ -6029,6 +6029,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_potion_id(b_sl[0u64], potion_hash)
     }
+    fn lectern_get(dim: i32, x: i32, y: i32, z: i32) -> Option<marrow.LecternInfo> {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_lectern_get(b_sl[0u64], dim, x, y, z)
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
         defer rt_box_put<HostBridge>(h, move b_bx)
@@ -7855,6 +7861,12 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         let slot: u32 = b_sl[0u64].active_mod_slot
         rtw_set_block_blast_resistance(mut b_sl[0u64], slot, dim, x, y, z, resistance, flags)
+    }
+    fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_lectern_set(mut b_sl[0u64], dim, x, y, z, op, page, player_id)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

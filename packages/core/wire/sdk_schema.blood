@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 644 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 651 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(644u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(651u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -157,7 +157,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 128u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 129u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
@@ -286,7 +286,8 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 126u32, name: "OP_UI_PLAY_CLIENT_SOUND_VOICE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 127u32, name: "OP_UI_BLOCK_SCENE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 128u32, name: "OP_UI_DRAW_GPU_TEX", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 80u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 129u32, name: "OP_UI_SET_POTION_COLOR_OVERRIDE", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 83u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 3u32, name: "OP_GPU_BONES_UPLOAD", wire_rev: 1u32 })
@@ -367,7 +368,10 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 78u32, name: "OP_GPU_BLOCK_ENTITY_POSE_OFFSET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 79u32, name: "OP_GPU_SET_WEATHER_LEAN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 80u32, name: "OP_GPU_SET_BLOCK_TINT_BATCH", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 143u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 81u32, name: "OP_GPU_CAPTURE_WORLD_REQUEST_RECT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 82u32, name: "OP_GPU_SET_HELD_CANVAS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 83u32, name: "OP_GPU_SET_ITEM_FRAME_CANVAS", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 7u32, name: "WorldRead", side: .Common, cap_bit: 1u64 << 7u64, op_count: 144u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 1u32, name: "OP_WR_GET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 2u32, name: "OP_WR_IS_LOADED", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 3u32, name: "OP_WR_RAYCAST", wire_rev: 1u32 })
@@ -511,7 +515,8 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 141u32, name: "OP_WR_LOCAL_PLAYER_USE_STATE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 142u32, name: "OP_WR_POTION_LIST", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 143u32, name: "OP_WR_POTION_ID", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 131u32 })
+    ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 144u32, name: "OP_WR_LECTERN_GET", wire_rev: 1u32 })
+    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 132u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY", wire_rev: 1u32 })
@@ -643,6 +648,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 129u32, name: "OP_WW_SET_COLLISION_POLICY", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 130u32, name: "OP_WW_SET_BLOCK_COLLISION_POLICY", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 131u32, name: "OP_WW_SET_BLOCK_BLAST_RESISTANCE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 132u32, name: "OP_WW_LECTERN_SET", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 5u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB", wire_rev: 1u32 })
@@ -704,9 +710,10 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 14u32, local_idx: 3u32, name: "OP_MIC_STATE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 14u32, local_idx: 4u32, name: "OP_MIC_READ", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 14u32, local_idx: 5u32, name: "OP_MIC_DEVICE", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 15u32, name: "Files", side: .Client, cap_bit: 1u64 << 15u64, op_count: 2u32 })
+    svcs.push(SdkServiceSpec { id: 15u32, name: "Files", side: .Client, cap_bit: 1u64 << 15u64, op_count: 3u32 })
     ops.push(SdkOpSpec { svc_id: 15u32, local_idx: 1u32, name: "OP_FILES_LIST", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 15u32, local_idx: 2u32, name: "OP_FILES_READ", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 15u32, local_idx: 3u32, name: "OP_FILES_WRITE_EXPORT", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 16u32, name: "Cache", side: .Common, cap_bit: 1u64 << 16u64, op_count: 8u32 })
     ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 1u32, name: "OP_CACHE_GET", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 16u32, local_idx: 2u32, name: "OP_CACHE_PUT", wire_rev: 1u32 })
@@ -901,6 +908,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 644-opcode ABI v4 snapshot (17 services, #806 block policy / blast resistance / block tints).
+    let p644_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 128u32, 80u32, 143u32, 131u32, 5u32, 14u32, 15u32, 9u32, 7u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p644_counts) is .Some(h644) {
+        if !out.contains(h644) {
+            out.push(h644)
+        }
     }
     // 640-opcode ABI v4 snapshot (17 services, #805 Gpu.set_weather_lean).
     let p640_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 128u32, 79u32, 143u32, 128u32, 5u32, 14u32, 15u32, 9u32, 7u32, 5u32, 2u32, 8u32]
@@ -1637,7 +1651,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(644u32)
+    assert validate_sdk_schema(schema) == .Ok(651u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2040,7 +2054,15 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WW_SET_COLLISION_POLICY: u32 = 0x0881u32")
     assert emitted.contains("pub const OP_WW_SET_BLOCK_COLLISION_POLICY: u32 = 0x0882u32")
     assert emitted.contains("pub const OP_WW_SET_BLOCK_BLAST_RESISTANCE: u32 = 0x0883u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 644u32")
+    assert emitted.contains("pub const OP_UI_SET_POTION_COLOR_OVERRIDE: u32 = 0x0581u32")
+    assert emitted.contains("pub const OP_GPU_CAPTURE_WORLD_REQUEST_RECT: u32 = 0x0651u32")
+    assert emitted.contains("pub const OP_GPU_SET_HELD_CANVAS: u32 = 0x0652u32")
+    assert emitted.contains("pub const OP_GPU_SET_ITEM_FRAME_CANVAS: u32 = 0x0653u32")
+    assert emitted.contains("pub const OP_WR_LECTERN_GET: u32 = 0x0790u32")
+    assert emitted.contains("pub const OP_WW_LECTERN_SET: u32 = 0x0884u32")
+    assert emitted.contains("pub const OP_FILES_WRITE_EXPORT: u32 = 0x0F03u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 651u32")
+    assert emitted.contains("0xA7F67FB6E97AB12Fu64 => true,")
     assert emitted.contains("0x03BA03F618F7E186u64 => true,")
     assert emitted.contains("0x945960E9E3034B77u64 => true,")
     assert emitted.contains("0x8B370C11F1674C4Fu64 => true,")

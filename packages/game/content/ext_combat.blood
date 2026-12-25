@@ -94,6 +94,11 @@ pub struct ProjectileExtraDef {
     pub damage_type_hash: u64
 }
 
+/// Minimum non-zero `MIT2` `max_anvil_name_len` (vanilla `AnvilMenu.MAX_NAME_LENGTH`).
+pub const MIT2_MIN_ANVIL_NAME_LEN: u8 = 50u8
+/// Maximum `MIT2` `max_anvil_name_len`.
+pub const MIT2_MAX_ANVIL_NAME_LEN: u8 = 200u8
+
 /// Declarative item base & combat component extras stored in `MEXT`/`MIT2` v1 (`64` bytes), keyed by `item_hash`.
 @derive(Copy, Eq)
 pub struct ItemExt2Def {
@@ -107,6 +112,8 @@ pub struct ItemExt2Def {
     pub proj_range: u16
     /// Full-draw / charge duration in ticks for `BOW`/`CROSSBOW` (`0` = vanilla `20`/`25`).
     pub draw_ticks: u16
+    /// Optional extended vanilla anvil rename length (`0` = vanilla `50`, or `50..=200`).
+    pub max_anvil_name_len: u8
     /// `Weapon.disableBlockingForSeconds` (`>= 0.0`, `0.0` leaves default).
     pub disable_blocking_secs: f32
     /// `BlocksAttacks.blockDelaySeconds` (`>= 0.0`).
@@ -161,6 +168,8 @@ pub struct ItemExt2Spec {
     pub armor_pierce_pct: f32
     /// Shot velocity multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`).
     pub velocity_mult: f32
+    /// Optional extended vanilla anvil rename length (`0` = vanilla `50`, or `50..=200`).
+    pub max_anvil_name_len: u8
 }
 
 /// Returns a default (no-op) `ItemExt2Spec`.
@@ -179,6 +188,7 @@ pub fn item_ext2_empty() -> ItemExt2Spec {
         extra_enchants: ""
         armor_pierce_pct: 0.0f32
         velocity_mult: 0.0f32
+        max_anvil_name_len: 0u8
     }
 }
 
@@ -338,6 +348,27 @@ pub fn ContentPackBuilder.set_item_ext2(
     add_item_ext2_by_hash(mut b, id_hash(ns, path), spec)
 }
 
+/// Sets an extended vanilla anvil rename length (`0` = vanilla `50`, or `50..=200`) for item `ns:path` in `MEXT`/`MIT2`.
+pub fn ContentPackBuilder.set_item_max_anvil_name_len(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    max_len: u8,
+) {
+    let h: u64 = id_hash(ns, path)
+    let i: u64 = 0u64
+    while i < b.item_ext2.len() {
+        if b.item_ext2[i].def.item_hash == h {
+            b.item_ext2[i].def.max_anvil_name_len = max_len
+            return
+        }
+        i += 1u64
+    }
+    let sp: ItemExt2Spec = item_ext2_empty()
+    sp.max_anvil_name_len = max_len
+    add_item_ext2_by_hash(mut b, h, sp)
+}
+
 /// Appends a declarative `ItemAttributeModifiers` entry (`MEXT`/`MIAM`) for item `ns:path`.
 pub fn ContentPackBuilder.add_item_attribute_modifier(
     mut b: ContentPackBuilder,
@@ -393,6 +424,7 @@ priv fn add_item_ext2_by_hash(mut b: ContentPackBuilder, item_hash: u64, spec: I
             flags: spec.flags
             proj_range: spec.proj_range
             draw_ticks: spec.draw_ticks
+            max_anvil_name_len: spec.max_anvil_name_len
             disable_blocking_secs: spec.disable_blocking_secs
             block_delay_secs: spec.block_delay_secs
             block_damage_factor: spec.block_damage_factor
@@ -449,6 +481,7 @@ priv fn mit2_fields_ok(d: ItemExt2Def) -> bool {
     d.item_hash != 0u64
         && d.item_base <= ITEM_BASE_MAX
         && (d.flags & (~MIT2_FLAGS_MASK)) == 0u8
+        && (d.max_anvil_name_len == 0u8 || (d.max_anvil_name_len >= MIT2_MIN_ANVIL_NAME_LEN && d.max_anvil_name_len <= MIT2_MAX_ANVIL_NAME_LEN))
         && std.f32.is_finite(d.disable_blocking_secs) && d.disable_blocking_secs >= 0.0f32 && d.disable_blocking_secs <= 3600.0f32
         && std.f32.is_finite(d.block_delay_secs) && d.block_delay_secs >= 0.0f32 && d.block_delay_secs <= 60.0f32
         && std.f32.is_finite(d.block_damage_factor) && d.block_damage_factor >= 0.0f32 && d.block_damage_factor <= 1.0f32
@@ -582,7 +615,7 @@ priv fn append_mit2_subtable(
         out.push_byte(d.flags)
         out.push_u16_le(d.proj_range)
         out.push_u16_le(d.draw_ticks)
-        out.push_u16_le(0u16)
+        out.push_u16_le(d.max_anvil_name_len.to_u16())
         out.push_u32_le(d.disable_blocking_secs.to_bits())
         out.push_u32_le(d.block_delay_secs.to_bits())
         out.push_u32_le(d.block_damage_factor.to_bits())
@@ -704,7 +737,7 @@ priv fn validate_mext_combat_body(raw: [u8], po: u64, pl: u64, spans: MextSpans)
         let i: u64 = 0u64
         while i < spans.mit2.count {
             let rec: u64 = spans.mit2.off + i * spans.mit2.stride
-            if wire.get_u16_le(raw, rec + 14u64) != 0u16 { return .Err(.MalformedPacket) }
+            if raw[rec + 15u64] != 0u8 { return .Err(.MalformedPacket) }
             let d: ItemExt2Def = read_mit2_at(raw, rec)
             if i > 0u64 && d.item_hash <= prev_h { return .Err(.TableOutOfBounds) }
             if !mit2_fields_ok(d) || (d.item_base == ITEM_BASE_ARROW && d.ref_len == 0u32) {
@@ -790,6 +823,7 @@ priv fn read_mit2_at(raw: [u8], at: u64) -> ItemExt2Def {
         flags: raw[at + 9u64]
         proj_range: wire.get_u16_le(raw, at + 10u64)
         draw_ticks: wire.get_u16_le(raw, at + 12u64)
+        max_anvil_name_len: raw[at + 14u64]
         disable_blocking_secs: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
         block_delay_secs: f32.from_bits(wire.get_u32_le(raw, at + 20u64))
         block_damage_factor: f32.from_bits(wire.get_u32_le(raw, at + 24u64))
@@ -910,6 +944,7 @@ priv fn merge_mext_combat_tables(raw: [u8], view: ContentPackView, mut b: Conten
                     extra_enchants: es
                     armor_pierce_pct: d.armor_pierce_pct
                     velocity_mult: d.velocity_mult
+                    max_anvil_name_len: d.max_anvil_name_len
                 })
             }
         }

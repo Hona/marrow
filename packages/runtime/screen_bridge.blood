@@ -313,6 +313,19 @@ priv fn rt_msa_encode_u8(kind: u16, owner_slot: u32, val: u8) -> Vec<u8> {
     w.into_vec()
 }
 
+priv fn rt_msa_encode_u8_str(kind: u16, owner_slot: u32, val: u8, s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let w: prim.ByteWriter = rt_msa_header(kind, owner_slot, 8u64 + b.len())
+    w.push_u8(val)
+    w.push_u8(0u8)
+    w.push_u16_le(0u16)
+    w.push_u32_le(b.len().to_u32())
+    if b.len() > 0u64 {
+        w.push_bytes(b)
+    }
+    w.into_vec()
+}
+
 priv fn rt_msa_encode_str(kind: u16, owner_slot: u32, s: str) -> Vec<u8> {
     let b: [u8] = s
     let w: prim.ByteWriter = rt_msa_header(kind, owner_slot, 4u64 + b.len())
@@ -1677,10 +1690,18 @@ priv fn svc_dispatch_ui_screen_meta(
             rt_box_put<HostBridge>(bh, move b_bx)
             return abi_vtable.SVC_ERR_DENIED
         }
-        let ok: bool = kind < marrow.KNOWN_FOLDER_COUNT
-            && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
-            && rt_allow_host_action(mut b_sl[0u64])
-            && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_OPEN_KNOWN_FOLDER, mod_slot, kind))
+        let ok: bool = if kind == marrow.KNOWN_FOLDER_MOD_EXPORTS {
+            let mod_id: str = svc_resolve_files_mod_id(b_sl[0u64], mod_slot)
+            marrow.files_is_valid_mod_id(mod_id)
+                && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+                && rt_allow_host_action(mut b_sl[0u64])
+                && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8_str(MSA1_OPEN_KNOWN_FOLDER, mod_slot, kind, mod_id))
+        } else {
+            kind < marrow.KNOWN_FOLDER_COUNT
+                && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+                && rt_allow_host_action(mut b_sl[0u64])
+                && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_OPEN_KNOWN_FOLDER, mod_slot, kind))
+        }
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
     }

@@ -1993,7 +1993,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 48] = [
+        let read_ops: [u32; 49] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2037,13 +2037,14 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_BIOME_CLIMATE_AT,
             SYNC_OP_ENTITY_VISUAL_META,
             SYNC_OP_ITEM_ATTRIBUTE_MODIFIER,
+            SYNC_OP_LECTERN_GET,
             HC_BLOCK_ENTITY_NBT_GET,
             HC_BLOCK_CAN_SURVIVE,
             HC_BLOCK_STATE_TRANSFORM,
             HC_BLOCK_UPDATE_SHAPE,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 78] = [
+        let mut_ops: [u32; 82] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2122,6 +2123,10 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             SYNC_OP_CAPTURE_WORLD_REQUEST,
             SYNC_OP_CAPTURE_WORLD_POLL,
             SYNC_OP_SET_LOOK_SENSITIVITY,
+            SYNC_OP_SET_HELD_CANVAS,
+            SYNC_OP_SET_ITEM_FRAME_CANVAS,
+            SYNC_OP_SET_POTION_COLOR_OVERRIDE,
+            SYNC_OP_LECTERN_SET,
         ]
 
         // Classification is disjoint and unknown opcodes fail closed.

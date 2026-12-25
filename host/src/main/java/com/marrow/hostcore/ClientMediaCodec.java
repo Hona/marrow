@@ -32,6 +32,19 @@ public final class ClientMediaCodec {
     public static final int SYNC_OP_CAPTURE_WORLD_POLL = 605;
     /** Set or clear one mod slot's look-sensitivity multiplier ({@code [0.01, 4.0]}). */
     public static final int SYNC_OP_SET_LOOK_SENSITIVITY = 606;
+    /** Set or clear one mod slot's first-person map-style held dynamic {@code Gpu} canvas. */
+    public static final int SYNC_OP_SET_HELD_CANVAS = 607;
+    /** Set or clear one mod slot's vanilla {@code ItemFrame} dynamic {@code Gpu} canvas binding. */
+    public static final int SYNC_OP_SET_ITEM_FRAME_CANVAS = 608;
+    /** Set or clear one mod slot's base {@code PotionContents} ARGB color override. */
+    public static final int SYNC_OP_SET_POTION_COLOR_OVERRIDE = 609;
+
+    // ---- Common/server sync ops (650..651; 652..699 reserved) ----
+
+    /** Server: read the book, {@code meta_id}, page, page count, and comparator signal of a vanilla lectern. */
+    public static final int SYNC_OP_LECTERN_GET = 650;
+    /** Server: set page, take book, place book from hand, or update book {@code meta_id} on a vanilla lectern. */
+    public static final int SYNC_OP_LECTERN_SET = 651;
 
     /** Maximum mod slot index (exclusive), matching {@code runtime.MAX_MOD_SLOTS}. */
     public static final int MAX_MOD_SLOTS = 1024;
@@ -96,8 +109,12 @@ public final class ClientMediaCodec {
 
     // ---- Pre-HUD world framebuffer readback (SYNC_OP_CAPTURE_WORLD_REQUEST / POLL) ----
 
-    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_REQUEST}. */
+    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_REQUEST} (full / center-square). */
     public static final int CAPTURE_REQ_SYNC_BYTES = 24;
+    /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_REQUEST} with explicit crop rect ({@code x, y, w, h}). */
+    public static final int CAPTURE_REQ_RECT_SYNC_BYTES = 40;
+    /** Maximum crop-rect coordinate or extent accepted by {@code Gpu.capture_world_request_rect}. */
+    public static final int CAPTURE_MAX_RECT_COORD = 16_384;
     /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_POLL} request. */
     public static final int CAPTURE_POLL_SYNC_REQ_BYTES = 24;
     /** Fixed byte length of {@link #SYNC_OP_CAPTURE_WORLD_POLL} response header ({@code i64 + u32}). */
@@ -110,19 +127,25 @@ public final class ClientMediaCodec {
     public static final int CAPTURE_HDR_BYTES = 8;
     /** Capture stage: after {@code renderLevel}, world items, and {@code post_pass}; strictly pre-hand and pre-HUD. */
     public static final int CAPTURE_STAGE_WORLD_POST = 0;
+    /** Capture stage: after vanilla GUI, {@code MarrowScreen} UI, overlays, and deferred item tooltips. */
+    public static final int CAPTURE_STAGE_POST_GUI = 1;
     /** Crop mode: full framebuffer (aspect-preserving downsample to {@code <= maxW x maxH}). */
     public static final int CAPTURE_CROP_FULL = 0;
     /** Crop mode: centered square of side {@code min(fbW, fbH)}. */
     public static final int CAPTURE_CROP_CENTER_SQUARE = 1;
+    /** Crop mode: explicit top-left rectangle {@code (x, y, w, h)} ({@code 0,0,0,0} = full framebuffer). */
+    public static final int CAPTURE_CROP_RECT = 2;
     /** Capture flag: also hide first-person hand on the capture frame. */
     public static final int CAPTURE_FLAG_HIDE_HAND = 1 << 0;
     /** Capture flag: hide the targeted block outline while the capture is queued. */
     public static final int CAPTURE_FLAG_HIDE_OUTLINE = 1 << 1;
     /** Capture flag: marks a single-frame pose capture (paired with {@code Gpu.set_detached_camera}). */
     public static final int CAPTURE_FLAG_SINGLE_FRAME_POSE = 1 << 2;
-    /** Bitmask of all valid {@code Gpu.capture_world_request} flags. */
+    /** Capture flag: interpret {@code capture_world_request_rect} coordinates in logical GUI pixels instead of framebuffer pixels. */
+    public static final int CAPTURE_FLAG_RECT_GUI_SPACE = 1 << 3;
+    /** Bitmask of all valid {@code Gpu.capture_world_request} / {@code capture_world_request_rect} flags. */
     public static final int CAPTURE_FLAG_MASK =
-        CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE;
+        CAPTURE_FLAG_HIDE_HAND | CAPTURE_FLAG_HIDE_OUTLINE | CAPTURE_FLAG_SINGLE_FRAME_POSE | CAPTURE_FLAG_RECT_GUI_SPACE;
     /** Maximum output width or height in pixels ({@code 1024 x 1024 x 4 = 4 MiB}). */
     public static final int CAPTURE_MAX_DIM = 1024;
     /** Maximum concurrent queued/in-flight/unconsumed captures per mod slot. */
@@ -147,18 +170,147 @@ public final class ClientMediaCodec {
     /** Maximum accepted look-sensitivity multiplier. */
     public static final float LOOK_SENS_MAX = 4.0f;
 
+    // ---- Held canvas & ItemFrame canvas (SYNC_OP_SET_HELD_CANVAS / SET_ITEM_FRAME_CANVAS) ----
+
+    /** Fixed byte length of {@link #SYNC_OP_SET_HELD_CANVAS}. */
+    public static final int HELD_CANVAS_SYNC_REQ_BYTES = 20;
+    /** Held canvas hand: main hand. */
+    public static final int HELD_CANVAS_HAND_MAIN = 0;
+    /** Held canvas hand: off hand. */
+    public static final int HELD_CANVAS_HAND_OFF = 1;
+    /** Held canvas mode: disabled (clears this mod slot's binding for {@code hand}). */
+    public static final int HELD_CANVAS_MODE_OFF = 0;
+    /** Held canvas mode: one-handed vanilla map pose. */
+    public static final int HELD_CANVAS_MODE_ONE_HANDED = 1;
+    /** Held canvas mode: two-handed vanilla map pose (main hand when offhand is empty; else one-handed). */
+    public static final int HELD_CANVAS_MODE_TWO_HANDED = 2;
+    /** Minimum accepted {@code Gpu.set_held_canvas} scale multiplier. */
+    public static final float HELD_CANVAS_SCALE_MIN = 0.25f;
+    /** Maximum accepted {@code Gpu.set_held_canvas} scale multiplier. */
+    public static final float HELD_CANVAS_SCALE_MAX = 4.0f;
+    /** Maximum peeking stacked-card count for {@code Gpu.set_held_canvas}. */
+    public static final int HELD_CANVAS_MAX_STACK = 3;
+
+    /** Fixed byte length of {@link #SYNC_OP_SET_ITEM_FRAME_CANVAS}. */
+    public static final int ITEM_FRAME_CANVAS_SYNC_REQ_BYTES = 28;
+    /** Maximum {@code (item_hash, meta_id)} item-frame bindings retained per mod slot. */
+    public static final int ITEM_FRAME_CANVAS_MAX_PER_SLOT = 64;
+    /** Item-frame canvas flag: render inset ({@code 10/16}) inside the regular wooden frame instead of full-block map style. */
+    public static final int ITEM_FRAME_CANVAS_FLAG_INSET = 1 << 0;
+    /** Item-frame canvas flag: sample with bilinear filtering instead of nearest-neighbor. */
+    public static final int ITEM_FRAME_CANVAS_FLAG_LINEAR = 1 << 1;
+    /** Bitmask of all valid {@code Gpu.set_item_frame_canvas} flags. */
+    public static final int ITEM_FRAME_CANVAS_FLAG_MASK =
+        ITEM_FRAME_CANVAS_FLAG_INSET | ITEM_FRAME_CANVAS_FLAG_LINEAR;
+
+    // ---- Base PotionContents color override (SYNC_OP_SET_POTION_COLOR_OVERRIDE) ----
+
+    /** Fixed byte length of {@link #SYNC_OP_SET_POTION_COLOR_OVERRIDE}. */
+    public static final int POTION_COLOR_SYNC_REQ_BYTES = 16;
+    /** Maximum base-potion color overrides retained per mod slot. */
+    public static final int POTION_COLOR_MAX_PER_SLOT = 64;
+
+    // ---- Vanilla Lectern custom book ops (SYNC_OP_LECTERN_GET / SET) ----
+
+    /** Fixed byte length of {@link #SYNC_OP_LECTERN_GET} request ({@code dim, x, y, z}). */
+    public static final int LECTERN_GET_SYNC_REQ_BYTES = 16;
+    /** Fixed byte length of {@link #SYNC_OP_LECTERN_GET} response ({@code item_hash:u64, meta_id:u32, page:u32, page_count:u32, signal:u32}). */
+    public static final int LECTERN_GET_SYNC_RESP_BYTES = 24;
+    /** Fixed byte length of {@link #SYNC_OP_LECTERN_SET} request. */
+    public static final int LECTERN_SET_SYNC_REQ_BYTES = 28;
+    /** {@code WorldWrite.lectern_set} op: clamp and set current page, pulsing redstone on change. */
+    public static final int LECTERN_OP_SET_PAGE = 0;
+    /** {@code WorldWrite.lectern_set} op: remove the book, reset {@code has_book=false}, and give to {@code player_id} (or drop). */
+    public static final int LECTERN_OP_TAKE_BOOK = 1;
+    /** {@code WorldWrite.lectern_set} op: place a lectern book from {@code player_id}'s hand ({@code page}: 0 = main, 1 = off). */
+    public static final int LECTERN_OP_PLACE_FROM_HAND = 2;
+    /** {@code WorldWrite.lectern_set} op: replace the placed book's {@code MCP1} {@code meta_id} ({@code page} = new {@code meta_id}). */
+    public static final int LECTERN_OP_SET_BOOK_META = 3;
+    /** Minimum clamped {@code marrow:page_count} value. */
+    public static final int LECTERN_PAGE_COUNT_MIN = 1;
+    /** Maximum clamped {@code marrow:page_count} value. */
+    public static final int LECTERN_PAGE_COUNT_MAX = 1024;
+
     /** Returns {@code true} when {@code op} is a client-only {@link ClientMediaCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
-        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_SET_LOOK_SENSITIVITY;
+        return op >= SYNC_OP_CREATIVE_TAB_SET_STACKS && op <= SYNC_OP_SET_POTION_COLOR_OVERRIDE;
+    }
+
+    /** Returns {@code true} when {@code op} is a common/server {@link ClientMediaCodec} sync op. */
+    public static boolean isCommonSyncOp(int op) {
+        return op >= SYNC_OP_LECTERN_GET && op <= SYNC_OP_LECTERN_SET;
+    }
+
+    /** Returns {@code true} when {@code stage} is a known capture stage. */
+    public static boolean isValidCaptureStage(int stage) {
+        return stage == CAPTURE_STAGE_WORLD_POST || stage == CAPTURE_STAGE_POST_GUI;
     }
 
     /** Returns {@code true} when capture request arguments are within bounds. */
     public static boolean isValidCaptureRequest(int stage, int cropMode, int maxW, int maxH, int flags) {
-        return stage == CAPTURE_STAGE_WORLD_POST
+        return isValidCaptureStage(stage)
             && (cropMode == CAPTURE_CROP_FULL || cropMode == CAPTURE_CROP_CENTER_SQUARE)
             && maxW >= 1 && maxW <= CAPTURE_MAX_DIM
             && maxH >= 1 && maxH <= CAPTURE_MAX_DIM
             && (flags & ~CAPTURE_FLAG_MASK) == 0;
+    }
+
+    /** Returns {@code true} when explicit-rect capture request arguments are within bounds. */
+    public static boolean isValidCaptureRectRequest(
+        int stage, int x, int y, int w, int h, int maxW, int maxH, int flags
+    ) {
+        if (!isValidCaptureStage(stage)
+            || maxW < 1 || maxW > CAPTURE_MAX_DIM
+            || maxH < 1 || maxH > CAPTURE_MAX_DIM
+            || (flags & ~CAPTURE_FLAG_MASK) != 0) {
+            return false;
+        }
+        if (x == 0 && y == 0 && w == 0 && h == 0) {
+            return true;
+        }
+        return x >= 0 && y >= 0 && w >= 1 && h >= 1
+            && x <= CAPTURE_MAX_RECT_COORD && y <= CAPTURE_MAX_RECT_COORD
+            && w <= CAPTURE_MAX_RECT_COORD && h <= CAPTURE_MAX_RECT_COORD;
+    }
+
+    /** Returns {@code true} when {@code Gpu.set_held_canvas} arguments are valid. */
+    public static boolean isValidHeldCanvas(
+        int hand, int texId, int frameTexId, int mode, float scale, int stackCount
+    ) {
+        if (hand != HELD_CANVAS_HAND_MAIN && hand != HELD_CANVAS_HAND_OFF) {
+            return false;
+        }
+        if (mode == HELD_CANVAS_MODE_OFF) {
+            return true;
+        }
+        if (mode != HELD_CANVAS_MODE_ONE_HANDED && mode != HELD_CANVAS_MODE_TWO_HANDED) {
+            return false;
+        }
+        return texId > 0 && texId <= HostQueryCodec.GPU_STREAM_MAX_HANDLE
+            && frameTexId >= 0 && frameTexId <= HostQueryCodec.GPU_STREAM_MAX_HANDLE
+            && Float.isFinite(scale) && scale >= HELD_CANVAS_SCALE_MIN && scale <= HELD_CANVAS_SCALE_MAX
+            && stackCount >= 1 && stackCount <= HELD_CANVAS_MAX_STACK;
+    }
+
+    /** Returns {@code true} when {@code Gpu.set_item_frame_canvas} arguments are valid. */
+    public static boolean isValidItemFrameCanvas(
+        long itemHash, int metaId, int texId, int frameTexId, int flags
+    ) {
+        if ((flags & ~ITEM_FRAME_CANVAS_FLAG_MASK) != 0) {
+            return false;
+        }
+        if (texId == 0) {
+            return frameTexId == 0;
+        }
+        return itemHash != 0L
+            && metaId != ComponentInternBridge.META_ID_INVALID
+            && texId > 0 && texId <= HostQueryCodec.GPU_STREAM_MAX_HANDLE
+            && frameTexId >= 0 && frameTexId <= HostQueryCodec.GPU_STREAM_MAX_HANDLE;
+    }
+
+    /** Returns {@code true} when {@code op} is a valid {@code WorldWrite.lectern_set} sub-operation. */
+    public static boolean isValidLecternOp(int op) {
+        return op >= LECTERN_OP_SET_PAGE && op <= LECTERN_OP_SET_BOOK_META;
     }
 
     /** Returns {@code true} when {@code scale} is finite and in {@code [0.01, 4.0]}. */
