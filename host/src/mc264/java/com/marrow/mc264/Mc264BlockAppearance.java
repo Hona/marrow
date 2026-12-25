@@ -260,6 +260,8 @@ public final class Mc264BlockAppearance {
         synchronized (LOCK) {
             capturingBlockAtlas = false;
         }
+        // Invalidate cached client ResourceManager listings/bytes before bumping appearance_epoch.
+        ad.invalidateClientDataResources();
         flushPending(ad, mc, mc.getModelManager(), true);
         Mc264HostAssets.onResourceLoadFinished(ad, mc);
         Mc264Keybinds.markDirty();

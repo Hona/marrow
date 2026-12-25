@@ -29,6 +29,8 @@ pub const CAMERA_FLAG_PANORAMIC: u8 = 1u8 << 3u8
 pub const CAMERA_FLAG_DETACHED: u8 = 1u8 << 4u8
 /// `CameraState.flags` bit 5: a client world and local player are currently active.
 pub const CAMERA_FLAG_IN_WORLD: u8 = 1u8 << 5u8
+/// `CameraState.flags` bit 6: `Minecraft.isPaused()` is true (singleplayer pause, false on multiplayer).
+pub const CAMERA_FLAG_PAUSED: u8 = 1u8 << 6u8
 /// Bitmask of all recognized `CameraState.flags` bits.
 pub const CAMERA_FLAG_VALID_MASK: u8 =
     CAMERA_FLAG_SMOOTH
@@ -37,6 +39,7 @@ pub const CAMERA_FLAG_VALID_MASK: u8 =
     | CAMERA_FLAG_PANORAMIC
     | CAMERA_FLAG_DETACHED
     | CAMERA_FLAG_IN_WORLD
+    | CAMERA_FLAG_PAUSED
 
 /// `Gpu.set_smooth_camera_override` mode: clear the calling mod's override and restore the user's setting.
 pub const SMOOTH_CAMERA_INHERIT: u8 = 0u8

@@ -2161,3 +2161,35 @@ test "tag_malformed_resource_id_rejected_on_replace_preserves_existing" {
     assert !tag_has(mv, .Item, id_hash("demo:metals"), dp_hash_norm_id("minecraft:bad id"))
     assert tag_member_count(mv, .Item, id_hash("demo:metals")) == 5u32
 }
+
+test "marrow:custom_crafting routes as VanillaOk and indexes optional shaped display in MRCP2" {
+    let loaded: [u64; 2] = [id_hash("minecraft"), id_hash("inmis")]
+    let shaped_json: str = "{\"type\":\"marrow:custom_crafting\",\"id\":\"inmis:plated_backpack\",\"category\":\"equipment\",\"pattern\":[\"III\",\"IBI\",\"III\"],\"key\":{\"I\":\"minecraft:iron_ingot\",\"B\":\"inmis:frayed_backpack\"},\"result\":{\"id\":\"inmis:plated_backpack\",\"count\":1}}"
+    let plain_json: str = "{\"type\":\"marrow:custom_crafting\",\"id\":\"inmis:special_bag\"}"
+    assert classify_recipe_route(shaped_json, loaded[0u64..2u64]) == .VanillaOk
+    assert classify_recipe_route(plain_json, loaded[0u64..2u64]) == .VanillaOk
+
+    let empty_mtag: [u8; 0] = []
+    let rw: Vec<str> = Vec.new<str>()
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_26_4_1)
+    assert rc.add_json("inmis:plated_backpack", shaped_json, loaded[0u64..2u64], empty_mtag, mut rw)
+    assert rc.add_json("inmis:special_bag", plain_json, loaded[0u64..2u64], empty_mtag, mut rw)
+    assert rw.len() == 0u64
+    let mrcp: Vec<u8> = rc.finish_with_tags(empty_mtag)
+    let rv: [u8] = mrcp.view_of()
+    assert verify_mrcp2(rv)
+
+    let rec_sh: RecipeRecord = t_find_rec(rv, "inmis:plated_backpack")
+    assert rec_sh.kind == recipe_kind_code(.CraftingShaped)
+    assert rec_sh.type_hash == id_hash("marrow:custom_crafting")
+    assert rec_sh.in_len == 2u8 && rec_sh.out_len == 1u8
+    assert rec_sh.shaped_idx != NO_SHAPED_PATTERN
+    assert (rec_sh.flags & REC_FLAG_HAS_PAYLOAD) != 0u8
+    let .Some(pat) = mrcp2_shaped_at(rv, rec_sh.shaped_idx) else { assert false; return }
+    assert pat.grid_w == 3u8 && pat.grid_h == 3u8
+    assert t_out(rv, rec_sh.out_off).id_hash == id_hash("inmis:plated_backpack")
+
+    let rec_pl: RecipeRecord = t_find_rec(rv, "inmis:special_bag")
+    assert rec_pl.kind == recipe_kind_code(.Custom)
+    assert rec_pl.shaped_idx == NO_SHAPED_PATTERN
+}

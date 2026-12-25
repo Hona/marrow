@@ -377,6 +377,21 @@ priv fn is_legacy_hex_seq(raw: [u8], i: u64) -> bool {
     true
 }
 
+priv fn is_hash_hex_seq(raw: [u8], i: u64) -> bool {
+    let n: u64 = raw.len()
+    if n < 9u64 || i > n - 9u64 {
+        return false
+    }
+    let d: u64 = 0u64
+    while d < 6u64 {
+        if prim.hex_nibble(raw[i + 3u64 + d]).is_none() {
+            return false
+        }
+        d += 1u64
+    }
+    true
+}
+
 priv fn measure_rich_width_styled_ctx(ctx: UiContext, rich: str, scale: f32, base_bold: bool) -> f32 {
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return 0.0f32
@@ -398,6 +413,15 @@ priv fn measure_rich_width_styled_ctx(ctx: UiContext, rich: str, scale: f32, bas
                 if is_legacy_hex_seq(raw, i) {
                     span_bold = false
                     i += 21u64
+                } else {
+                    i += 3u64
+                }
+                continue
+            }
+            if code == '#' {
+                if is_hash_hex_seq(raw, i) {
+                    span_bold = false
+                    i += 9u64
                 } else {
                     i += 3u64
                 }

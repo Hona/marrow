@@ -54,8 +54,23 @@ pub const ITEM_RT_MASK: u8 = 3u8
 pub const ITEM_DEFAULT_MAX_STACK: u8 = 1u8
 /// `WorldWrite.item_set_default_components` mask bit 1: override default `minecraft:food`.
 pub const ITEM_DEFAULT_FOOD: u8 = 2u8
+/// `WorldWrite.item_set_default_components` mask bit 2: remove default `minecraft:equippable` (mutually exclusive with `ITEM_DEFAULT_RESTORE_EQUIPPABLE`).
+pub const ITEM_DEFAULT_CLEAR_EQUIPPABLE: u8 = 4u8
+/// `WorldWrite.item_set_default_components` mask bit 3: restore original default `minecraft:equippable` (mutually exclusive with `ITEM_DEFAULT_CLEAR_EQUIPPABLE`).
+pub const ITEM_DEFAULT_RESTORE_EQUIPPABLE: u8 = 8u8
+/// `WorldWrite.item_set_default_components` mask bit 4: set default `minecraft:damage_resistant` to `#minecraft:is_fire` (mutually exclusive with `ITEM_DEFAULT_CLEAR_FIRE_IMMUNE`).
+pub const ITEM_DEFAULT_FIRE_IMMUNE: u8 = 16u8
+/// `WorldWrite.item_set_default_components` mask bit 5: remove default `minecraft:damage_resistant` (mutually exclusive with `ITEM_DEFAULT_FIRE_IMMUNE`).
+pub const ITEM_DEFAULT_CLEAR_FIRE_IMMUNE: u8 = 32u8
 /// Bitmask of all valid `ITEM_DEFAULT_*` bits (`0` restores the item's original default components).
-pub const ITEM_DEFAULT_MASK: u8 = 3u8
+pub const ITEM_DEFAULT_MASK: u8 = 63u8
+
+/// `WorldWrite.open_vanilla_menu` kind: opens the player's own 9x3 `PlayerEnderChestContainer` (`container.enderchest`).
+pub const VANILLA_MENU_ENDER_CHEST: u8 = 0u8
+/// Maximum slot entries accepted by `WorldWrite.component_set_container` (matches `ItemContainerContents.MAX_SIZE`).
+pub const CONTAINER_SET_MAX_SLOTS: u64 = 256u64
+/// Maximum stack count per slot accepted by `WorldWrite.component_set_container`.
+pub const CONTAINER_SET_MAX_COUNT: u32 = 99u32
 /// Maximum `max_stack_size` accepted by `WorldWrite.item_set_default_components`.
 pub const ITEM_DEFAULT_MAX_STACK_CAP: u8 = 99u8
 /// Maximum `nutrition` accepted by `WorldWrite.item_set_default_components`.
@@ -308,6 +323,14 @@ pub fn item_default_components_args_ok(
     if item_hash == 0u64 || (mask & (~ITEM_DEFAULT_MASK)) != 0u8 {
         return false
     }
+    let eq_both: u8 = ITEM_DEFAULT_CLEAR_EQUIPPABLE | ITEM_DEFAULT_RESTORE_EQUIPPABLE
+    if (mask & eq_both) == eq_both {
+        return false
+    }
+    let fire_both: u8 = ITEM_DEFAULT_FIRE_IMMUNE | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE
+    if (mask & fire_both) == fire_both {
+        return false
+    }
     if (mask & ITEM_DEFAULT_MAX_STACK) != 0u8 {
         if max_stack_size < 1u8 || max_stack_size > ITEM_DEFAULT_MAX_STACK_CAP {
             return false
@@ -320,6 +343,44 @@ pub fn item_default_components_args_ok(
             || saturation > ITEM_DEFAULT_MAX_SATURATION {
             return false
         }
+    }
+    true
+}
+
+/// Returns `true` when `kind` is a supported `WorldWrite.open_vanilla_menu` menu kind.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_menu_kind_valid(kind: u8) -> bool {
+    kind == VANILLA_MENU_ENDER_CHEST
+}
+
+/// Validates arguments for `WorldWrite.component_set_container` with zero heap allocations:
+/// `base_meta_id != META_ID_INVALID`, `slots.len() <= 256`, strictly unique `slot < 256`,
+/// non-zero `item_hash`, `count in 1..=99`, and `meta_id != META_ID_INVALID`.
+@budget(max_heap_allocs: 0)
+pub fn component_set_container_args_ok(base_meta_id: u32, slots: [ContainerSlot]) -> bool {
+    if base_meta_id == META_ID_INVALID || slots.len() > CONTAINER_SET_MAX_SLOTS {
+        return false
+    }
+    let seen: [u64; 4] = [0u64; 4]
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let s: ContainerSlot = slots[i]
+        let idx: u64 = s.slot.to_u64()
+        if idx >= CONTAINER_SET_MAX_SLOTS
+            || s.item_hash == 0u64
+            || s.count == 0u32
+            || s.count > CONTAINER_SET_MAX_COUNT
+            || s.meta_id == META_ID_INVALID
+        {
+            return false
+        }
+        let word: u64 = idx >> 6u64
+        let bit: u64 = 1u64 << (idx & 63u64)
+        if (seen[word] & bit) != 0u64 {
+            return false
+        }
+        seen[word] = seen[word] | bit
+        i += 1u64
     }
     true
 }
@@ -392,6 +453,8 @@ pub struct SimWorldOpsState {
     pub item_defaults: Map<u64, SimItemDefaultComponents>
     /// Per-block runtime `BlockShapeBox` overrides.
     pub block_shapes: Map<u64, Vec<BlockShapeBox>>
+    /// Recorded accepted `(player_id, kind)` calls to `WorldWrite.open_vanilla_menu`.
+    pub opened_vanilla_menus: Vec<(u32, u8)>
 }
 
 /// Constructs an empty `SimWorldOpsState`.
@@ -411,6 +474,7 @@ pub fn SimWorldOpsState.new() -> SimWorldOpsState {
         crafted_meta_id: .None,
         item_defaults: Map.new<u64, SimItemDefaultComponents>(),
         block_shapes: Map.new<u64, Vec<BlockShapeBox>>(),
+        opened_vanilla_menus: Vec.new<(u32, u8)>(),
     }
 }
 
@@ -645,7 +709,18 @@ pub fn sim_item_set_default_components_locked(
     }
     let cur: SimItemDefaultComponents = st.world_ops.item_defaults.lookup(item_hash)
         ?? SimItemDefaultComponents { mask: 0u8, max_stack_size: 1u8, nutrition: 0i32, saturation: 0.0f32, can_always_eat: false }
-    cur.mask = cur.mask | mask
+    let next_mask: u8 = cur.mask
+    if (mask & ITEM_DEFAULT_CLEAR_EQUIPPABLE) != 0u8 {
+        next_mask = (next_mask & (~ITEM_DEFAULT_RESTORE_EQUIPPABLE)) | ITEM_DEFAULT_CLEAR_EQUIPPABLE
+    } else if (mask & ITEM_DEFAULT_RESTORE_EQUIPPABLE) != 0u8 {
+        next_mask = next_mask & (~(ITEM_DEFAULT_CLEAR_EQUIPPABLE | ITEM_DEFAULT_RESTORE_EQUIPPABLE))
+    }
+    if (mask & ITEM_DEFAULT_FIRE_IMMUNE) != 0u8 {
+        next_mask = (next_mask & (~ITEM_DEFAULT_CLEAR_FIRE_IMMUNE)) | ITEM_DEFAULT_FIRE_IMMUNE
+    } else if (mask & ITEM_DEFAULT_CLEAR_FIRE_IMMUNE) != 0u8 {
+        next_mask = (next_mask & (~ITEM_DEFAULT_FIRE_IMMUNE)) | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE
+    }
+    cur.mask = next_mask | (mask & (ITEM_DEFAULT_MAX_STACK | ITEM_DEFAULT_FOOD))
     if (mask & ITEM_DEFAULT_MAX_STACK) != 0u8 {
         cur.max_stack_size = max_stack_size
     }
@@ -682,4 +757,152 @@ pub fn sim_block_set_shape_override_locked(mut st: SimState, block_hash: u64, bo
     }
     st.world_ops.block_shapes.insert(block_hash, move v)
     true
+}
+
+/// Returns a copy of all accepted `(player_id, kind)` `WorldWrite.open_vanilla_menu` calls on `SimHost`.
+pub fn sim_opened_vanilla_menus(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<(u32, u8)> {
+    std.sync.Shared.with_mutex<SimState, Vec<(u32, u8)>>(s, |mut st: SimState| -> Vec<(u32, u8)> {
+        let out: Vec<(u32, u8)> = Vec.with_capacity<(u32, u8)>(st.world_ops.opened_vanilla_menus.len())
+        let i: u64 = 0u64
+        while i < st.world_ops.opened_vanilla_menus.len() {
+            out.push(st.world_ops.opened_vanilla_menus[i])
+            i += 1u64
+        }
+        out
+    })
+}
+
+/// Locked `SimState` implementation of `WorldWrite.open_vanilla_menu`.
+pub fn sim_open_vanilla_menu_locked(mut st: SimState, player_id: u32, kind: u8) -> bool {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 || !vanilla_menu_kind_valid(kind) {
+        return false
+    }
+    if find_player_idx(st, player_id).is_none() {
+        return false
+    }
+    if sim_player_vitals_locked(st, player_id) is .Some(v) {
+        if v.health <= 0.0f32 || (v.flags & PLAYER_FLAG_DEAD) != 0u32 || v.game_mode == GAME_MODE_SPECTATOR {
+            return false
+        }
+    }
+    st.world_ops.opened_vanilla_menus.push((player_id, kind))
+    true
+}
+
+priv fn sim_alloc_world_ops_meta_id(mut st: SimState) -> u32 {
+    let id: u32 = st.world_ops.next_snbt_meta_id
+    while id < 0x7FFF_FFFFu32 {
+        if !st.interned_components.contains(id)
+            && !st.item_comp.containers.contains(id)
+            && !st.world_ops.interned_snbt.contains(id)
+        {
+            st.world_ops.next_snbt_meta_id = id + 1u32
+            return id
+        }
+        id += 1u32
+    }
+    META_ID_INVALID
+}
+
+/// Locked `SimState` implementation of `WorldWrite.component_set_container`.
+/// Preserves sibling `interned_components` / `interned_snbt` entries and updates
+/// `st.item_comp.containers` so `WorldRead.item_container_info` and `item_container_slots`
+/// immediately reflect the written or cleared container.
+pub fn sim_component_set_container_locked(mut st: SimState, base_meta_id: u32, slots: [ContainerSlot]) -> u32 {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+        || !component_set_container_args_ok(base_meta_id, slots)
+    {
+        return META_ID_INVALID
+    }
+    let base_mcp1: Option<Vec<u8>> = if base_meta_id == META_ID_EMPTY {
+        .None
+    } else {
+        match st.interned_components.get_view(base_meta_id) {
+            .Some(b) => .Some(copy_slice_to_vec(b.view_of())),
+            .None => .None,
+        }
+    }
+    let base_snbt: Option<str> = if base_meta_id == META_ID_EMPTY {
+        .None
+    } else {
+        match st.world_ops.interned_snbt.get_view(base_meta_id) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+    }
+    let had_cont: bool = base_meta_id != META_ID_EMPTY && st.item_comp.containers.contains(base_meta_id)
+    if base_meta_id != META_ID_EMPTY && base_mcp1.is_none() && base_snbt.is_none() && !had_cont {
+        return META_ID_INVALID
+    }
+    if slots.is_empty() {
+        let emp: [u8; 12] = empty_mcp1_patch()
+        let has_non_empty_mcp1: bool = if base_meta_id == META_ID_EMPTY {
+            false
+        } else {
+            match st.interned_components.get_view(base_meta_id) {
+                .Some(bv) => !std.bytes.eq(bv.view_of(), emp),
+                .None => false,
+            }
+        }
+        if !has_non_empty_mcp1 && base_snbt.is_none() {
+            return META_ID_EMPTY
+        }
+        if !had_cont {
+            return base_meta_id
+        }
+        let id: u32 = sim_alloc_world_ops_meta_id(mut st)
+        if id == META_ID_INVALID { return META_ID_INVALID }
+        if base_mcp1 is .Some(b) {
+            st.interned_components.insert(id, move b)
+        }
+        if base_snbt is .Some(s) {
+            st.world_ops.interned_snbt.insert(id, move s)
+        }
+        return id
+    }
+    let id: u32 = sim_alloc_world_ops_meta_id(mut st)
+    if id == META_ID_INVALID { return META_ID_INVALID }
+    if base_mcp1 is .Some(b) {
+        st.interned_components.insert(id, move b)
+    } else {
+        let emp: [u8; 12] = empty_mcp1_patch()
+        st.interned_components.insert(id, copy_slice_to_vec(emp))
+    }
+    if base_snbt is .Some(s) {
+        st.world_ops.interned_snbt.insert(id, move s)
+    }
+    let sorted: Vec<ContainerSlot> = Vec.with_capacity<ContainerSlot>(slots.len())
+    let max_slot: u32 = 0u32
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let cs: ContainerSlot = slots[i]
+        cs.pad0 = 0u32
+        if cs.slot.to_u32() > max_slot {
+            max_slot = cs.slot.to_u32()
+        }
+        sorted.push(cs)
+        i += 1u64
+    }
+    // Insertion sort by slot index (n <= 256).
+    let si: u64 = 1u64
+    while si < sorted.len() {
+        let key: ContainerSlot = sorted[si]
+        let j: u64 = si
+        while j > 0u64 && sorted[j - 1u64].slot > key.slot {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+        si += 1u64
+    }
+    let info: ItemContainerInfo = item_container_info_empty()
+    info.flags = CONTAINER_INFO_HAS_CONTAINER
+    info.slot_count = max_slot + 1u32
+    info.non_empty_count = sorted.len().to_u32()
+    st.item_comp.containers.insert(id, SimItemContainer {
+        info: info,
+        slots: move sorted,
+        loot_table: "",
+    })
+    id
 }

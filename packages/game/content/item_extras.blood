@@ -70,8 +70,10 @@ pub const MITX_FLAG_NO_CONTAINER_NEST: u32 = 1u32 << 8u32
 pub const MITX_FLAG_EQUIP_UNSWAPPABLE: u32 = 1u32 << 9u32
 /// `ItemExtras.flags` bit 10: apply `attack_knockback_milli / 1000.0` as an `Attributes.ATTACK_KNOCKBACK` mainhand modifier (for example `-100` for `-0.1`).
 pub const MITX_FLAG_HAS_ATTACK_KNOCKBACK: u32 = 1u32 << 10u32
+/// `ItemExtras.flags` bit 11: suppress the first-person held-item re-equip bob when components update on the same item.
+pub const MITX_FLAG_NO_REEQUIP_ANIM: u32 = 1u32 << 11u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 11u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 12u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8

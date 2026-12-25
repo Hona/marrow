@@ -157,11 +157,28 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
         let req_bad_utf8: [u8; 9] = [7u8, 0u8, 0u8, 0u8, marrow.MSG_KIND_SYSTEM, 0u8, 1u8, 0u8, 0xFFu8]
         sys.SysC.msys_mem_write(in_addr, req_bad_utf8)
         assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_SEND_PLAYER_MESSAGE, in_addr, 9u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // OP_WW_OPEN_VANILLA_MENU & OP_WW_COMPONENT_SET_CONTAINER: cap denial, client-hook denial, and bad-arg.
+        let req_menu: [u8; 8] = [7u8, 0u8, 0u8, 0u8, marrow.VANILLA_MENU_ENDER_CHEST, 0u8, 0u8, 0u8]
+        sys.SysC.msys_mem_write(in_addr, req_menu)
+        assert svc_dispatch_with_handles(ww, 0u64, flags, 0u64, 0u32, marrow.OP_WW_OPEN_VANILLA_MENU, in_addr, 8u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_OPEN_VANILLA_MENU, in_addr, 8u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        let req_menu_pad: [u8; 8] = [7u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+        sys.SysC.msys_mem_write(in_addr, req_menu_pad)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_OPEN_VANILLA_MENU, in_addr, 8u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let req_cont: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_write(in_addr, req_cont)
+        assert svc_dispatch_with_handles(ww, 0u64, flags, 0u64, 0u32, marrow.OP_WW_COMPONENT_SET_CONTAINER, in_addr, 8u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_COMPONENT_SET_CONTAINER, in_addr, 8u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        wire.put_u32_le(mut req_cont, 4u64, 1u32)
+        sys.SysC.msys_mem_write(in_addr, req_cont)
+        assert svc_dispatch_with_handles(ww, abi_vtable.SVC_BIT_WORLD_WRITE, flags, 0u64, 0u32, marrow.OP_WW_COMPONENT_SET_CONTAINER, in_addr, 8u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
     }
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 56] = [
+    let ops: [u32; 58] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -190,6 +207,8 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_ITEM_CRAFTED_SET_META,
         SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS,
         SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE,
+        SYNC_OP_OPEN_VANILLA_MENU,
+        SYNC_OP_COMPONENT_SET_CONTAINER,
         // 50..99: published container slots
         SYNC_OP_CONTAINER_PUBLISH_SLOT,
         SYNC_OP_CONTAINER_UNPUBLISH,

@@ -32,6 +32,8 @@ test "debug_screen_codecs_keys_and_sim_host" {
     assert !debug_entry_flags_valid(0x10u8)
     assert client_option_int_bounds(CLIENT_OPT_RENDER_DISTANCE) == .Some((2i32, 32i32))
     assert client_option_int_bounds(CLIENT_OPT_SIMULATION_DISTANCE) == .Some((5i32, 32i32))
+    assert client_option_int_bounds(CLIENT_OPT_PARTICLES) == .Some((0i32, 2i32))
+    assert client_option_int_bounds(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some((0i32, 7i32))
     assert client_option_int_bounds(99u32) is .None
 
     // Build and decode MDE1.
@@ -129,6 +131,14 @@ test "debug_screen_codecs_keys_and_sim_host" {
         assert Ui.client_option_int_get(CLIENT_OPT_RENDER_DISTANCE) == .Some(32i32)
         assert Ui.client_option_int_set(CLIENT_OPT_SIMULATION_DISTANCE, 1i32)
         assert Ui.client_option_int_get(CLIENT_OPT_SIMULATION_DISTANCE) == .Some(5i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_PARTICLES) == .Some(PARTICLE_STATUS_ALL)
+        assert Ui.client_option_int_set(CLIENT_OPT_PARTICLES, 9i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_PARTICLES) == .Some(PARTICLE_STATUS_MINIMAL)
+        assert Ui.client_option_int_set(CLIENT_OPT_PARTICLES, -3i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_PARTICLES) == .Some(PARTICLE_STATUS_ALL)
+        assert Ui.client_option_int_get(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(2i32)
+        assert Ui.client_option_int_set(CLIENT_OPT_BIOME_BLEND_RADIUS, 12i32)
+        assert Ui.client_option_int_get(CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(7i32)
         assert !Ui.client_option_int_set(99u32, 10i32)
         assert Ui.set_hud_suppress(HUD_SUPPRESS_DEBUG_TEXT)
     }

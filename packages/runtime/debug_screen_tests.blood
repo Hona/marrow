@@ -92,6 +92,11 @@ test "rt_debug_screen_caps_deferred_queue_and_redaction" {
                 assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_RENDER_DISTANCE) == .Some(2i32)
                 assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_SIMULATION_DISTANCE, 99i32)
                 assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_SIMULATION_DISTANCE) == .Some(32i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) == .Some(marrow.PARTICLE_STATUS_ALL)
+                assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_PARTICLES, 5i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) == .Some(marrow.PARTICLE_STATUS_MINIMAL)
+                assert marrow.Ui.client_option_int_set(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS, -1i32)
+                assert marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS) == .Some(0i32)
             }
         }
 

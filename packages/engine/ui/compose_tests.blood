@@ -1424,3 +1424,12 @@ test "exclusions stay order-independent across named mods without self-exclusion
     set_owner_mod(mut ctx, "jei")
     assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
 }
+
+test "measure_rich_text_ctx skips compact §#RRGGBB hex and resets bold" {
+    let ctx: UiContext = UiContext.new()
+    let plain_w: f32 = measure_rich_text_ctx(ctx, "Hello", 1.0f32)
+    let x_w: f32 = measure_rich_text_ctx(ctx, "§l§x§F§F§8§8§0§0Hello", 1.0f32)
+    let h_w: f32 = measure_rich_text_ctx(ctx, "§l§#FF8800Hello", 1.0f32)
+    assert h_w == plain_w
+    assert h_w == x_w
+}

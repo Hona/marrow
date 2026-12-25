@@ -784,7 +784,8 @@ pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
                     if !(vk is .Str) { return .Malformed }
                     let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
                     has_type = true
-                    if !is_vanilla_recipe_type(dp_norm_id(ty)) { mv = true }
+                    let ty_norm_r: str = dp_norm_id(ty)
+                    if !is_vanilla_recipe_type(ty_norm_r) && !std.bytes.eq(ty_norm_r, "marrow:custom_crafting") { mv = true }
                 } else if std.bytes.eq(k, "neoforge:conditions")
                     || std.bytes.eq(k, "forge:conditions")
                     || std.bytes.eq(k, "fabric:load_conditions")
@@ -2190,6 +2191,16 @@ pub fn RecipeCompiler.add_json(
         let has_lvl: bool = (try { root.opt_field("level")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
         if !has_lvl {
             payload_extra.push_str("\"level\":1")
+        }
+    }
+
+    if !handled_rs2 && std.bytes.eq(ty_norm, "marrow:custom_crafting") {
+        let has_pat: bool = (try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        let has_key: bool = (try { root.opt_field("key")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        let has_res: bool = (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        if has_pat && has_key && has_res {
+            rkind = .CraftingShaped
+            need_payload = true
         }
     }
 

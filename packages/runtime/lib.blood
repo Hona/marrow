@@ -6740,6 +6740,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == "ui.mc_font_include_default_json_hex"
         || key == "ui.mc_font_default_json_hex"
         || key == "ui.mc_font_default_json"
+        || key == "ui.mc_jar_path"
         || key == CFG_CLIENT_COMMAND_REGION
         || key == CFG_SCREEN_MOUSE_REGION
         || key == CFG_SERVER_EVENT_REGION

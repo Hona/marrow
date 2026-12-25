@@ -5,7 +5,7 @@ namespace runtime
 //   - `WorldWrite`: `spawn_entity_nbt`, `component_intern_snbt`, `player_set_item_cooldown`,
 //     `item_set_runtime_props`, `item_crafted_set_meta`, `item_set_default_components`,
 //     `block_set_shape_override`
-// Internal `CFG_HOST_SYNC_CALL` IDs 20..27 live in `PlayerOpsCodec`'s reserved 1..49 range.
+// Internal `CFG_HOST_SYNC_CALL` IDs 20..29 live in `PlayerOpsCodec`'s reserved 1..49 range.
 
 /// Synchronous host upcall opcode: read active death-event text (plain, JSON, or `msgId`).
 pub const SYNC_OP_DEATH_EVENT_TEXT: u32 = 20u32
@@ -23,6 +23,10 @@ pub const SYNC_OP_ITEM_CRAFTED_SET_META: u32 = 25u32
 pub const SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS: u32 = 26u32
 /// Synchronous host upcall opcode: set or clear a runtime `VoxelShape` override on a Marrow block.
 pub const SYNC_OP_BLOCK_SET_SHAPE_OVERRIDE: u32 = 27u32
+/// Synchronous host upcall opcode: open an owner-only vanilla server menu (for example Ender Chest).
+pub const SYNC_OP_OPEN_VANILLA_MENU: u32 = 28u32
+/// Synchronous host upcall opcode: write or clear `minecraft:container` preserving sibling `MCP1` entries.
+pub const SYNC_OP_COMPONENT_SET_CONTAINER: u32 = 29u32
 
 /// `CMD_PLAYER_OP` sub-op: spawn an arbitrary summonable `EntityType` with bounded SNBT.
 priv const RT_PLAYER_OP_SPAWN_ENTITY_NBT: u16 = 22u16
@@ -401,7 +405,68 @@ priv fn svc_wr_world_ops(
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }
 
-/// Vtable dispatcher for `OP_WW_SPAWN_ENTITY_NBT..=OP_WW_BLOCK_SET_SHAPE_OVERRIDE`.
+/// Runtime implementation of `WorldWrite.open_vanilla_menu`.
+pub fn rtw_open_vanilla_menu(mut b: HostBridge, player_id: u32, kind: u8) -> bool needs { sys.SysC } {
+    if !marrow.vanilla_menu_kind_valid(kind) {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+            return false
+        }
+        let .Some((_eid, mc_id)) = rtp_resolve_live_player(mut b, player_id) else {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, mc_id)
+        req[4u64] = kind
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_OPEN_VANILLA_MENU, req, mut resp)
+        return rc == 1i32 && resp[0u64] == 1u8
+    }
+    marrow.sim_open_vanilla_menu_locked(mut b.sim, player_id, kind)
+}
+
+/// Runtime implementation of `WorldWrite.component_set_container`.
+pub fn rtw_component_set_container(
+    mut b: HostBridge,
+    base_meta_id: u32,
+    slots: [marrow.ContainerSlot],
+) -> u32 needs { sys.SysC } {
+    if !marrow.component_set_container_args_ok(base_meta_id, slots) {
+        return marrow.META_ID_INVALID
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE {
+            return marrow.META_ID_INVALID
+        }
+        let total: u64 = 8u64 + slots.len() * marrow.CONTAINER_SLOT_WIRE_BYTES
+        let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let bm: [u8] = buf.view_of_mut()
+        wire.put_u32_le(mut bm, 0u64, base_meta_id)
+        wire.put_u32_le(mut bm, 4u64, slots.len().to_u32())
+        let i: u64 = 0u64
+        let tmp: [u8; 32] = [0u8; 32]
+        while i < slots.len() {
+            if !marrow.encode_container_slot(slots[i], mut tmp) {
+                return marrow.META_ID_INVALID
+            }
+            let off: u64 = 8u64 + i * marrow.CONTAINER_SLOT_WIRE_BYTES
+            rtx_copy_bytes(tmp, mut bm, off)
+            i += 1u64
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i32 = sys.SysC.msys_host_sync_call(b.host_sync_call_fn, SYNC_OP_COMPONENT_SET_CONTAINER, buf.view_of(), mut resp)
+        if rc != 4i32 {
+            return marrow.META_ID_INVALID
+        }
+        return wire.get_u32_le(resp, 0u64)
+    }
+    marrow.sim_component_set_container_locked(mut b.sim, base_meta_id, slots)
+}
+
+/// Vtable dispatcher for `OP_WW_SPAWN_ENTITY_NBT..=OP_WW_BLOCK_SET_SHAPE_OVERRIDE`,
+/// `OP_WW_OPEN_VANILLA_MENU`, and `OP_WW_COMPONENT_SET_CONTAINER`.
 priv fn svc_ww_world_ops(
     bh: u64,
     op: u32,
@@ -561,6 +626,55 @@ priv fn svc_ww_world_ops(
         let ok: bool = rtw_block_set_shape_override(mut b_sl[0u64], block_hash, boxes[0u64..cnt])
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_OPEN_VANILLA_MENU {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_bytes[5u64] != 0u8 || in_bytes[6u64] != 0u8 || in_bytes[7u64] != 0u8 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let player_id: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let kind: u8 = in_bytes[4u64]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_open_vanilla_menu(mut b_sl[0u64], player_id, kind)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_COMPONENT_SET_CONTAINER {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let base_meta: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let cnt: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if cnt > marrow.CONTAINER_SET_MAX_SLOTS || 8u64 + cnt * marrow.CONTAINER_SLOT_WIRE_BYTES != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let slots: Vec<marrow.ContainerSlot> = Vec.with_capacity<marrow.ContainerSlot>(cnt)
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 8u64 + i * marrow.CONTAINER_SLOT_WIRE_BYTES
+            if wire.get_u32_le(in_bytes, off + 28u64) != 0u32 {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let .Some(cs) = marrow.decode_container_slot(in_bytes[off..(off + marrow.CONTAINER_SLOT_WIRE_BYTES)]) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            slots.push(cs)
+            i += 1u64
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let mid: u32 = rtw_component_set_container(mut b_sl[0u64], base_meta, slots.view_of())
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let resp: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut resp, 0u64, mid)
+        return svc_reply_bytes(out_ptr, out_cap, resp)
     }
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }

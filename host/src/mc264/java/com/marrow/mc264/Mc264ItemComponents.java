@@ -989,6 +989,85 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         return runtime.componentBridge().internCanonicalTransient(merged);
     }
 
+    /**
+     * Writes {@code contents} as {@code minecraft:container} (or removes {@code minecraft:container}
+     * from the patch when {@code contents == null} or empty) onto {@code baseMetaId}, preserving all
+     * sibling {@code MCP1} entries. Enforces {@link ComponentInternBridge#DELTA_MAX_PAYLOAD_BYTES}
+     * and {@link #checkContainerDepth}, returning a transient {@code meta_id} or
+     * {@link ComponentInternBridge#META_ID_INVALID} on error.
+     */
+    int setContainerAndIntern(int baseMetaId, ItemContainerContents contents) {
+        if (baseMetaId == ComponentInternBridge.META_ID_INVALID) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        byte[] base;
+        if (baseMetaId == ComponentInternBridge.META_ID_EMPTY) {
+            base = ComponentInternBridge.emptyPatchBytes();
+        } else {
+            base = runtime.componentBridge().lookupBytes(baseMetaId);
+            if (base == null) {
+                return ComponentInternBridge.META_ID_INVALID;
+            }
+        }
+        boolean clear = contents == null || contents == ItemContainerContents.EMPTY || contents.size() == 0;
+        byte[] merged;
+        if (clear) {
+            if (baseMetaId == ComponentInternBridge.META_ID_EMPTY) {
+                return ComponentInternBridge.META_ID_EMPTY;
+            }
+            List<ComponentEntry> baseEntries = ComponentInternBridge.decodePatch(base, 0, base.length);
+            if (baseEntries == null) {
+                return ComponentInternBridge.META_ID_INVALID;
+            }
+            ArrayList<ComponentEntry> kept = new ArrayList<>(baseEntries.size());
+            boolean removed = false;
+            for (ComponentEntry e : baseEntries) {
+                if (ComponentInternBridge.KEY_CONTAINER.equals(e.keyId())) {
+                    removed = true;
+                } else {
+                    kept.add(e);
+                }
+            }
+            if (!removed) {
+                return base.length <= ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES
+                    ? baseMetaId
+                    : ComponentInternBridge.META_ID_INVALID;
+            }
+            if (kept.isEmpty()) {
+                return ComponentInternBridge.META_ID_EMPTY;
+            }
+            merged = ComponentInternBridge.encodePatchChecked(kept);
+        } else {
+            DataComponentPatch overlayPatch = DataComponentPatch.builder()
+                .set(DataComponents.CONTAINER, contents)
+                .build();
+            byte[] overlay;
+            try {
+                overlay = serializer.encodePatch(overlayPatch);
+            } catch (RuntimeException e) {
+                return ComponentInternBridge.META_ID_INVALID;
+            }
+            if (overlay == null || overlay.length > ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES) {
+                return ComponentInternBridge.META_ID_INVALID;
+            }
+            merged = mergeCanonicalMcp1(base, overlay);
+        }
+        if (merged == null || merged.length > ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        if (Arrays.equals(merged, ComponentInternBridge.emptyPatchBytes())) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        DataComponentPatch patch = serializer.decodePatch(merged);
+        if (patch == null) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        if (!checkContainerDepth(patch, registries.get(), HostQueryCodec.MAX_CONTAINER_DEPTH, HostQueryCodec.MAX_CONTAINER_TOTAL_ITEMS)) {
+            return ComponentInternBridge.META_ID_INVALID;
+        }
+        return runtime.componentBridge().internCanonicalTransient(merged);
+    }
+
     private long handlePlayerSlotContainerExtract(byte[] in, byte[] out) {
         if (in.length != HostQueryCodec.CONTAINER_EXTRACT_REQ_BYTES || out.length < 8) {
             return HostQueryCodec.ERR_NOT_FOUND;

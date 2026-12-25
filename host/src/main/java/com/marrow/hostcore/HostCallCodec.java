@@ -20,7 +20,7 @@ public final class HostCallCodec {
     // --- Canonical CFG_HOST_SYNC_CALL (marrow.host_sync_call) reserved opcode ranges ---
     // Internal runtime (marrow.dll) <-> host (marrow-agent-core.jar) IDs, NOT mod-facing OP_*.
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
-    //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..27 world/SNBT/item/shape ops)
+    //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..29 world/SNBT/item/shape/menu/container ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops; 114..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)

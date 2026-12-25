@@ -147,5 +147,119 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
         assert WorldWrite.block_set_shape_override(grave_h, boxes)
         let no_boxes: [BlockShapeBox; 0] = []
         assert WorldWrite.block_set_shape_override(grave_h, no_boxes)
+
+        // ITEM_DEFAULT_* equippable and fire-immune additive mask bits.
+        let bag_h: u64 = std.hash.xxh64("inmis:frayed_backpack", 0u64)
+        assert WorldWrite.item_set_default_components(bag_h, ITEM_DEFAULT_CLEAR_EQUIPPABLE | ITEM_DEFAULT_FIRE_IMMUNE, 0u8, 0i32, 0.0f32, false)
+        assert WorldWrite.item_set_default_components(bag_h, ITEM_DEFAULT_RESTORE_EQUIPPABLE | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE, 0u8, 0i32, 0.0f32, false)
+        assert !WorldWrite.item_set_default_components(bag_h, ITEM_DEFAULT_CLEAR_EQUIPPABLE | ITEM_DEFAULT_RESTORE_EQUIPPABLE, 0u8, 0i32, 0.0f32, false)
+        assert !WorldWrite.item_set_default_components(bag_h, ITEM_DEFAULT_FIRE_IMMUNE | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE, 0u8, 0i32, 0.0f32, false)
+        assert !WorldWrite.item_set_default_components(bag_h, 64u8, 0u8, 0i32, 0.0f32, false)
+
+        // open_vanilla_menu: owner-only, rejects unknown kind, missing, dead, and spectator players.
+        assert !WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
+        let _peid: ai.EntityId = sim_add_player(sim, 7u32, 0i32, pos)
+        assert WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
+        assert !WorldWrite.open_vanilla_menu(7u32, 1u8)
+        assert !WorldWrite.open_vanilla_menu(99999u32, VANILLA_MENU_ENDER_CHEST)
+        let dead_v: PlayerVitals = player_vitals_empty()
+        dead_v.health = 0.0f32
+        dead_v.flags = PLAYER_FLAG_DEAD
+        sim_set_player_vitals(sim, 7u32, .Some(dead_v))
+        assert !WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
+        let spec_v: PlayerVitals = player_vitals_empty()
+        spec_v.health = 20.0f32
+        spec_v.game_mode = GAME_MODE_SPECTATOR
+        sim_set_player_vitals(sim, 7u32, .Some(spec_v))
+        assert !WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
+        let opened: Vec<(u32, u8)> = sim_opened_vanilla_menus(sim)
+        assert opened.len() == 1u64 && opened[0u64] == (7u32, VANILLA_MENU_ENDER_CHEST)
+
+        // component_set_container: validation, sorting, sibling preservation, and clear.
+        let dia_h: u64 = std.hash.xxh64("minecraft:diamond", 0u64)
+        let sw_h: u64 = std.hash.xxh64("minecraft:diamond_sword", 0u64)
+        let cs_a: ContainerSlot = container_slot_empty()
+        cs_a.slot = 5u16
+        cs_a.count = 16u32
+        cs_a.item_hash = dia_h
+        let cs_b: ContainerSlot = container_slot_empty()
+        cs_b.slot = 1u16
+        cs_b.count = 1u32
+        cs_b.item_hash = sw_h
+        cs_b.meta_id = mid
+        let cslots: [ContainerSlot; 2] = [cs_a, cs_b]
+        let cmid: u32 = WorldWrite.component_set_container(mid, cslots)
+        assert cmid != META_ID_EMPTY && cmid != META_ID_INVALID && cmid != mid
+        let .Some(cinfo) = WorldRead.item_container_info(cmid) else { assert false; return }
+        assert (cinfo.flags & CONTAINER_INFO_HAS_CONTAINER) != 0u32
+        assert cinfo.slot_count == 6u32 && cinfo.non_empty_count == 2u32
+        let read_back: [ContainerSlot; 4] = [container_slot_empty(); 4]
+        assert WorldRead.item_container_slots(cmid, 0u32, mut read_back) == 2u32
+        assert read_back[0u64].slot == 1u16 && read_back[0u64].meta_id == mid
+        assert read_back[1u64].slot == 5u16 && read_back[1u64].count == 16u32
+
+        // Duplicate slot, slot >= 256, count 0/100, invalid meta_id, unknown base_meta_id rejected.
+        let dup_slots: [ContainerSlot; 2] = [cs_a, cs_a]
+        assert WorldWrite.component_set_container(0u32, dup_slots) == META_ID_INVALID
+        let bad_cs: ContainerSlot = cs_a
+        bad_cs.slot = 256u16
+        assert WorldWrite.component_set_container(0u32, [bad_cs]) == META_ID_INVALID
+        bad_cs.slot = 0u16
+        bad_cs.count = 0u32
+        assert WorldWrite.component_set_container(0u32, [bad_cs]) == META_ID_INVALID
+        bad_cs.count = 100u32
+        assert WorldWrite.component_set_container(0u32, [bad_cs]) == META_ID_INVALID
+        bad_cs.count = 1u32
+        bad_cs.meta_id = META_ID_INVALID
+        assert WorldWrite.component_set_container(0u32, [bad_cs]) == META_ID_INVALID
+        assert WorldWrite.component_set_container(0x1234_5678u32, cslots) == META_ID_INVALID
+        assert WorldWrite.component_set_container(META_ID_INVALID, cslots) == META_ID_INVALID
+
+        // Clearing container preserves sibling SNBT entry; clearing on empty base returns META_ID_EMPTY.
+        let empty_slots: [ContainerSlot; 0] = []
+        let cleared_sib: u32 = WorldWrite.component_set_container(cmid, empty_slots)
+        assert cleared_sib != META_ID_EMPTY && cleared_sib != META_ID_INVALID
+        assert WorldRead.item_container_info(cleared_sib) is .None
+        let only_cont: u32 = WorldWrite.component_set_container(META_ID_EMPTY, [cs_a])
+        assert only_cont != META_ID_EMPTY && only_cont != META_ID_INVALID
+        assert WorldWrite.component_set_container(only_cont, empty_slots) == META_ID_EMPTY
+        assert WorldWrite.component_set_container(META_ID_EMPTY, empty_slots) == META_ID_EMPTY
+
+        // sim_set_paused + sim_set_client_opt_particles.
+        assert (Gpu.camera_state().flags & CAMERA_FLAG_PAUSED) == 0u8
+        sim_set_hud_bars(sim, .Some(hud_bars_info_default()))
+        sim_set_paused(sim, true)
+        assert (Gpu.camera_state().flags & CAMERA_FLAG_PAUSED) != 0u8
+        let .Some(hb_p) = Ui.hud_bars() else { assert false; return }
+        assert (hb_p.flags & HUD_BAR_FLAG_PAUSED) != 0u32
+        sim_set_paused(sim, false)
+        assert (Gpu.camera_state().flags & CAMERA_FLAG_PAUSED) == 0u8
+        let .Some(hb_u) = Ui.hud_bars() else { assert false; return }
+        assert (hb_u.flags & HUD_BAR_FLAG_PAUSED) == 0u32
+        sim_set_client_opt_particles(sim, PARTICLE_STATUS_DECREASED)
+        assert Ui.client_option_int_get(CLIENT_OPT_PARTICLES) == .Some(PARTICLE_STATUS_DECREASED)
+
+        // event_is_plain_item_use masks out all 8 non-plain HOOK_ITEM_ACTION sub-events.
+        let ev: EventContext = EventContext {
+            hook_id: 0u16, face: 255u8, hand: 1u8, flags: 7u32,
+            dim: 0i32, x: 0i32, y: 0i32, z: 0i32, cx: 0i32, cz: 0i32,
+            player_id: 1u32, block_state_id: 0u32, meta_id: 0u32,
+            damage: 0.0f32, block_hash: 0u64, item_hash: bag_h,
+        }
+        assert event_is_plain_item_use(ev)
+        let subs: [u32; 8] = [
+            EV_FLAG_ENTITY_INTERACT,
+            EV_FLAG_ITEM_FINISH_USE,
+            EV_FLAG_ITEM_USE_TICK,
+            EV_FLAG_ITEM_RELEASE_USE,
+            EV_FLAG_USE_FIRST,
+            EV_FLAG_ITEM_STACK_ON_ME,
+            EV_FLAG_ITEM_STACK_ON_OTHER,
+            EV_FLAG_ITEM_CRAFTED,
+        ]
+        for sf in subs {
+            ev.flags = sf
+            assert !event_is_plain_item_use(ev)
+        }
     }
 }

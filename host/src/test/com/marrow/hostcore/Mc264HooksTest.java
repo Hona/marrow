@@ -7186,14 +7186,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 74, "expected 74 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 141,
-            "expected 141 base client target classes when agent=false, got "
+        check(serverTargets.size() == 75, "expected 75 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 143,
+            "expected 143 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 142,
-            "expected 142 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 144,
+            "expected 144 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 143, "expected 143 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 145, "expected 145 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, false, false, false),
             "base client targets ModelBlockRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MODEL_BLOCK_RENDERER, true),
@@ -7315,6 +7315,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_APPLY_BONUS_COUNT,
             Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE,
             Mc264Hooks.CLS_DISPENSER_BLOCK,
+            Mc264Hooks.CLS_SERVER_PLACE_RECIPE,
             Mc264Hooks.CLS_ENTITY_STORAGE,
             Mc264Hooks.CLS_SERVER_ENTITY_CALLBACKS,
             Mc264Hooks.CLS_ORE_FEATURE,
@@ -7339,6 +7340,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE,
             Mc264Hooks.CLS_LIVING_ENTITY_RENDERER,
             Mc264Hooks.CLS_AVATAR_RENDERER,
+            Mc264Hooks.CLS_FIRST_PERSON_HANDS_STATE,
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
@@ -8988,6 +8990,7 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_APPLY_BONUS_COUNT.equals(internal)
                         || Mc264Hooks.CLS_ENCHANTED_COUNT_INCREASE.equals(internal)
                         || Mc264Hooks.CLS_DISPENSER_BLOCK.equals(internal)
+                        || Mc264Hooks.CLS_SERVER_PLACE_RECIPE.equals(internal)
                         || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)
                         || Mc264Hooks.CLS_MAPPED_REGISTRY.equals(internal)
                         || Mc264Hooks.CLS_ID_MAPPER.equals(internal)

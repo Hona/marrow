@@ -113,7 +113,8 @@ public final class HudPhaseCodecTest {
             "bad mainArm rejected");
         check(!HudPhaseCodec.encodeHudBars(buf, 0, 0, 0, 640, 360, 2, 0, 0, 0, 0, 10, -1, 20, 20, 0, 20f, 0, 0, 0, 0, 0, 0, 0, 1f, 1, 3, 0L),
             "bad attackIndicator rejected");
-        int flags = HudPhaseCodec.BAR_FLAG_HEALTH_VISIBLE | HudPhaseCodec.BAR_FLAG_CAMERA_IS_PLAYER | HudPhaseCodec.BAR_FLAG_CHAT_OPEN;
+        int flags = HudPhaseCodec.BAR_FLAG_HEALTH_VISIBLE | HudPhaseCodec.BAR_FLAG_CAMERA_IS_PLAYER
+            | HudPhaseCodec.BAR_FLAG_CHAT_OPEN | HudPhaseCodec.BAR_FLAG_PAUSED;
         check(HudPhaseCodec.encodeHudBars(
             buf, 0, flags, 77, 1147, 480, 3, 482, 458, 482, 441, 10, -1,
             15, 19, 2, 20.0f, 482, 431, 12, 664, 441, 431, 10,

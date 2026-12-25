@@ -407,6 +407,79 @@ public final class Mc264ItemComponentsTest {
                 check(!mergedWand.get(DataComponents.ENCHANTMENTS).isEmpty(), "merge keeps enchantments");
                 checkEq(1, mergedWand.get(DataComponents.LORE).lines().size(), "merge keeps lore");
 
+                // 6b. setContainerAndIntern preserves siblings, clears cleanly, and rejects deep/oversize/unknown.
+                ItemStack bagChild = wand.copy();
+                ItemContainerContents bagContents = ItemContainerContents.fromItems(List.of(ItemStack.EMPTY, new ItemStack(Items.DIAMOND, 12), bagChild));
+                int withCont = ic.setContainerAndIntern(mergedMeta, bagContents);
+                check(withCont != ComponentInternBridge.META_ID_INVALID && withCont != ComponentInternBridge.META_ID_EMPTY, "setContainerAndIntern ok");
+                checkEq(0, rt.componentBridge().refCount(withCont), "setContainerAndIntern is transient");
+                ItemStack decodedBag = ser.decodeStack(Items.DIAMOND_SWORD, 1, withCont, rt.componentBridge().lookupBytes(withCont));
+                checkEq("My Wand", decodedBag.get(DataComponents.CUSTOM_NAME).getString(), "setContainer keeps custom_name");
+                checkEq(42, decodedBag.getDamageValue(), "setContainer keeps damage");
+                check(!decodedBag.get(DataComponents.ENCHANTMENTS).isEmpty(), "setContainer keeps enchantments");
+                NonNullList<ItemStack> bagOut = NonNullList.withSize(3, ItemStack.EMPTY);
+                decodedBag.get(DataComponents.CONTAINER).copyInto(bagOut);
+                check(bagOut.get(0).isEmpty(), "setContainer slot 0 empty");
+                checkEq(12, bagOut.get(1).getCount(), "setContainer slot 1 count 12");
+                checkEq("My Wand", bagOut.get(2).get(DataComponents.CUSTOM_NAME).getString(), "setContainer slot 2 nested meta preserved");
+                int clearedBag = ic.setContainerAndIntern(withCont, null);
+                checkEq(mergedMeta, clearedBag, "setContainer clear restores exact sibling meta_id");
+                int onlyCont = ic.setContainerAndIntern(ComponentInternBridge.META_ID_EMPTY, bagContents);
+                check(onlyCont > 0, "setContainer on empty base ok");
+                checkEq(ComponentInternBridge.META_ID_EMPTY, ic.setContainerAndIntern(onlyCont, null), "setContainer clear to empty");
+                checkEq(ComponentInternBridge.META_ID_INVALID, ic.setContainerAndIntern(0x12345678, bagContents), "setContainer unknown base rejected");
+                ItemStack deepWrap = new ItemStack(Items.STONE);
+                for (int d = 0; d < HostQueryCodec.MAX_CONTAINER_DEPTH + 1; d++) {
+                    ItemStack next = new ItemStack(Items.SHULKER_BOX);
+                    next.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(deepWrap)));
+                    deepWrap = next;
+                }
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    ic.setContainerAndIntern(ComponentInternBridge.META_ID_EMPTY, ItemContainerContents.fromItems(List.of(deepWrap))),
+                    "setContainer rejects excessive nesting depth");
+                ItemStack hugeChild = new ItemStack(Items.STONE);
+                CompoundTag hugeTag = new CompoundTag();
+                hugeTag.putByteArray("blob", new byte[ComponentInternBridge.DELTA_MAX_PAYLOAD_BYTES + 128]);
+                hugeChild.set(DataComponents.CUSTOM_DATA, CustomData.of(hugeTag));
+                checkEq(ComponentInternBridge.META_ID_INVALID,
+                    ic.setContainerAndIntern(ComponentInternBridge.META_ID_EMPTY, ItemContainerContents.fromItems(List.of(hugeChild))),
+                    "setContainer rejects payload > DELTA_MAX_PAYLOAD_BYTES");
+
+                // 6c. MarrowCustomRecipe optional shaped display codec, isSpecial, placementInfo, and display().
+                var jsonOps = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, lookup);
+                var plainJson = com.google.gson.JsonParser.parseString("{\"id\":\"inmis:plain\"}");
+                MarrowCustomRecipe plainRec = MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, plainJson).getOrThrow();
+                check(plainRec.isSpecial() && !plainRec.hasShapedDisplay() && plainRec.display().isEmpty(), "plain custom recipe stays special");
+                var shapedJson = com.google.gson.JsonParser.parseString(
+                    "{\"id\":\"inmis:plated\",\"category\":\"equipment\",\"group\":\"bags\","
+                        + "\"pattern\":[\"II\",\"IS\"],\"key\":{\"I\":\"minecraft:iron_ingot\",\"S\":\"minecraft:stick\"},"
+                        + "\"result\":{\"id\":\"minecraft:chest\",\"count\":1}}");
+                MarrowCustomRecipe shapedRec = MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, shapedJson).getOrThrow();
+                check(!shapedRec.isSpecial() && shapedRec.hasShapedDisplay(), "shaped custom recipe is learnable");
+                checkEq(2, shapedRec.displayWidth(), "shaped width 2");
+                checkEq(2, shapedRec.displayHeight(), "shaped height 2");
+                checkEq("bags", shapedRec.group(), "shaped group");
+                check(shapedRec.category() == net.minecraft.world.item.crafting.CraftingBookCategory.EQUIPMENT, "shaped category");
+                checkEq(1, shapedRec.display().size(), "shaped display count 1");
+                check(shapedRec.display().get(0) instanceof net.minecraft.world.item.crafting.display.ShapedCraftingRecipeDisplay, "ShapedCraftingRecipeDisplay");
+                check(!shapedRec.placementInfo().isImpossibleToPlace(), "shaped placementInfo placeable");
+                var partialJson = com.google.gson.JsonParser.parseString(
+                    "{\"id\":\"inmis:bad\",\"pattern\":[\"I\"],\"key\":{\"I\":\"minecraft:iron_ingot\"}}");
+                check(MarrowCustomRecipe.MAP_CODEC.codec().parse(jsonOps, partialJson).isError(), "partial shaped display rejected");
+
+                // 6d. item_set_default_components EQUIPPABLE clear/restore on vanilla leather chestplate.
+                var origEq = Items.LEATHER_CHESTPLATE.components().get(DataComponents.EQUIPPABLE);
+                check(origEq != null, "leather chestplate starts equippable");
+                check(Mc264WorldOps.applyItemDefaultComponents(
+                    Items.LEATHER_CHESTPLATE, com.marrow.hostcore.PlayerOpsCodec.ITEM_DEFAULT_CLEAR_EQUIPPABLE, 0, 0, 0f, false, lookup),
+                    "clear equippable ok");
+                check(Items.LEATHER_CHESTPLATE.components().get(DataComponents.EQUIPPABLE) == null, "equippable cleared");
+                check(Mc264WorldOps.applyItemDefaultComponents(
+                    Items.LEATHER_CHESTPLATE, com.marrow.hostcore.PlayerOpsCodec.ITEM_DEFAULT_RESTORE_EQUIPPABLE, 0, 0, 0f, false, lookup),
+                    "restore equippable ok");
+                check(origEq.equals(Items.LEATHER_CHESTPLATE.components().get(DataComponents.EQUIPPABLE)), "equippable restored");
+                Mc264WorldOps.resetAll();
+
                 // 7. Atomic container extraction (shulker box + dyed bundle, preserves siblings & refuses loot/count>1).
                 checkEq(15, ic.extractFromContainerStack(box, hashOf(Items.STONE), 0, 15), "extract 15 stone from shulker");
                 checkEq("Builder Box", box.get(DataComponents.CUSTOM_NAME).getString(), "shulker name preserved");

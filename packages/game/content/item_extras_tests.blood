@@ -191,3 +191,29 @@ test "MITX rejects malformed scalars, IDs, and effects" {
     assert b_id.set_item_extras("d", "x", e5)
     assert b_id.finish_checked() is .Err(.MalformedPacket)
 }
+
+test "MITX_FLAG_NO_REEQUIP_ANIM round-trips and rejects bit 12" {
+    assert MITX_FLAG_NO_REEQUIP_ANIM == (1u32 << 11u32)
+    assert (MITX_FLAG_NO_REEQUIP_ANIM & MITX_FLAG_HAS_ATTACK_KNOCKBACK) == 0u32
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item("inmis", "frayed_backpack", mitx_test_item())
+    let ex: ItemExtras = item_extras_empty()
+    ex.flags = MITX_FLAG_NO_REEQUIP_ANIM | MITX_FLAG_NO_CONTAINER_NEST | MITX_FLAG_EQUIP_UNSWAPPABLE
+    assert b.set_item_extras("inmis", "frayed_backpack", ex)
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(raw.view_of()) else { assert false; return }
+    let .Some(idx) = mitx_find_item_idx(vm, raw.view_of(), id_hash("inmis", "frayed_backpack")) else {
+        assert false
+        return
+    }
+    let .Some(se) = vm.item_extras(raw.view_of(), idx) else { assert false; return }
+    let dec: ItemExtras = vm.decode_item_extras(raw.view_of(), se)
+    assert dec.flags == (MITX_FLAG_NO_REEQUIP_ANIM | MITX_FLAG_NO_CONTAINER_NEST | MITX_FLAG_EQUIP_UNSWAPPABLE)
+
+    let bad: ContentPackBuilder = ContentPackBuilder.new()
+    bad.add_item("inmis", "bad_bag", mitx_test_item())
+    let bex: ItemExtras = item_extras_empty()
+    bex.flags = 1u32 << 12u32
+    assert bad.set_item_extras("inmis", "bad_bag", bex)
+    assert bad.finish_checked() is .Err(.MalformedPacket)
+}

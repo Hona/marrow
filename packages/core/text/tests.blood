@@ -173,6 +173,18 @@ test "legacy_palette_and_parser" {
     assert hrt.spans[0u64].style.rgba == 0x12AB34FFu32
     assert hrt.spans[0u64].style.flags == (STYLE_UNDERLINE | STYLE_STRIKETHROUGH | STYLE_OBFUSCATED)
 
+    // Compact 24-bit §#RRGGBB hex (resets prior bold flag) + truncated/invalid §#.
+    let hash_src: str = "${p}l${p}#12aB34${p}oTip${p}#ff00AA!"
+    let hhrt: RichText = parse_legacy(hash_src, COLOR_WHITE)
+    assert hhrt.plain == "Tip!"
+    assert strip_legacy(hash_src) == "Tip!"
+    assert hhrt.spans.len() == 2u64
+    assert hhrt.spans[0u64] == TextSpan { start: 0u32, len: 3u32, style: TextStyle { rgba: 0x12AB34FFu32, flags: STYLE_ITALIC } }
+    assert hhrt.spans[1u64] == TextSpan { start: 3u32, len: 1u32, style: TextStyle { rgba: 0xFF00AAFFu32, flags: 0u8 } }
+    assert strip_legacy("${p}#12345") == "12345"
+    assert strip_legacy("${p}#12345gok") == "12345gok"
+    assert parse_legacy("${p}l${p}#12345", COLOR_WHITE).spans[0u64].style.flags == STYLE_BOLD
+
     // Truncated hex, trailing lone §, unknown code, and coalesced identical styles.
     assert strip_legacy("${p}") == ""
     assert strip_legacy("abc${p}") == "abc"

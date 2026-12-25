@@ -79,6 +79,11 @@ final class Mc264DataResources implements HostQueryCodec.Handler {
         return serverRevision.get();
     }
 
+    /** Returns the current monotonic client resource-cache revision. */
+    long clientRevision() {
+        return clientRevision.get();
+    }
+
     /** Clears cached listings and resource bytes (for example on disconnect or client reload). */
     void invalidateClient() {
         clientRevision.incrementAndGet();
