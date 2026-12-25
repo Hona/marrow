@@ -1599,3 +1599,414 @@ test "workbench_ui_data_only_remote_pack_badge_and_version" {
         assert b_decor_local.label == "data"
     }
 }
+
+test "workbench_ui_clears_stale_queued_footer_and_keeps_errors" {
+    // Pure trailing job ID parser and error-preserving clear helper.
+    assert wb_ui_parse_trailing_job_id("Queued new job #1.") == .Some(1u64)
+    assert wb_ui_parse_trailing_job_id("Queued edit job #42.") == .Some(42u64)
+    assert wb_ui_parse_trailing_job_id("Queued reload #18446744073709551615.") == .Some(std.u64.MAX)
+    assert wb_ui_parse_trailing_job_id("Queued reload #18446744073709551616.") == .None
+    assert wb_ui_parse_trailing_job_id("Queued reload #.") == .None
+    assert wb_ui_parse_trailing_job_id("Queued reload #1") == .None
+    assert wb_ui_parse_trailing_job_id("Queued reload 1.") == .None
+    assert wb_ui_parse_trailing_job_id("#.") == .None
+
+    let st: WorkbenchUiState = WorkbenchUiState.new()
+    st.status_msg = "Click Allow Agent first."
+    st.status_is_err = false
+    wb_ui_clear_queued_status(mut st)
+    assert st.status_msg == "Click Allow Agent first."
+    st.status_msg = "Job #1 cancelled."
+    wb_ui_clear_queued_status(mut st)
+    assert st.status_msg == "Job #1 cancelled."
+    st.status_msg = "Queued error"
+    st.status_is_err = true
+    wb_ui_clear_queued_status(mut st)
+    assert st.status_msg == "Queued error"
+    st.status_msg = "Queued new job #1."
+    st.status_is_err = false
+    wb_ui_clear_queued_status(mut st)
+    assert st.status_msg.is_empty()
+
+    let now_h: u64 = std.hot.box_new<u64>(30_000_000_000u64)
+    provide { sys.SysC, RtC, std.sys.SystemFs, MockVarClock(now_h), std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+        wbt_seed_mods()
+        wbt_open_0xff01(f_addr, cc)
+
+        // Build tab: allow agent and submit job #1.
+        wbt_inject_click("mod:marrow/wb.tab.build")
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_inject_click("mod:marrow/wb.confirm_agent")
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_inject_text("mod:marrow/wb.prompt", "make grapple")
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_q1) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_q1.label.contains("Queued new job #1.")
+
+        // Stays while job #1 is still queued.
+        let _h2b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_q1b) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_q1b.label.contains("Queued new job #1.")
+
+        // Submit job #2 and advance #1 to compiling: #2 is still queued so its notice stays.
+        wbt_inject_text("mod:marrow/wb.prompt", "make lantern")
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "compiling"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h3b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_q2) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_q2.label.contains("Queued new job #2.")
+
+        // Once job #2 starts (scaffolding), queued footer clears.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].phase = "scaffolding"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_started) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_started.label.contains("Queued")
+
+        // Jumping directly from queued to terminal (ready) also clears the footer.
+        wbt_inject_text("mod:marrow/wb.prompt", "make compass")
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[2u64].phase = "ready"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[2u64].mod_id = "grapple"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[2u64].has_rev = true
+            c_sl[0u64].agent.wb_ext[0u64].jobs[2u64].rev = 1u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h6: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_ready) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_ready.label.contains("Queued")
+
+        // Cancel-requested stays while active, clears once terminal.
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            w_sl[0u64].ui.status_msg = "Cancel requested for #1."
+            w_sl[0u64].ui.status_is_err = false
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+        let _hc1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_cr1) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_cr1.label.contains("Cancel requested for #1.")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "cancelled"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hc2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_cr2) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_cr2.label.contains("Cancel requested")
+
+        // Validation errors and error-flagged messages are preserved.
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _he1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _he2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_err) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_err.label.contains("Enter a prompt first.")
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            w_sl[0u64].ui.status_msg = "Queued new job #3."
+            w_sl[0u64].ui.status_is_err = true
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+        let _he3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_err2) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_err2.label.contains("Queued new job #3.")
+
+        // Mods tab: connected reload job clears once started/finished (including via toast sync).
+        wbt_inject_click("mod:marrow/wb.tab.mods")
+        let _hm0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_set_heartbeat(30_000_000_000u64, "local")
+        wbt_inject_click("mod:marrow/wb.reload")
+        let _hm1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_rel_q) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_rel_q.label.contains("Queued reload #4.")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[3u64].phase = "ready"
+            rt_workbench_sync_toast_at(mut c_sl[0u64], 30_000_000_000u64, f_addr)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            assert w_sl[0u64].ui.status_msg.is_empty()
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+
+        // Offline reload clears once pending_reloads drains.
+        lt_set_clock(now_h, 30_000_000_000u64 + agent.WORKBENCH_HEARTBEAT_TTL_NS + 1u64)
+        wbt_inject_click("mod:marrow/wb.reload")
+        let _hm2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _hm2b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_orel) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_orel.label.contains("Queued reload for grapple.")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.pending_reloads.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hm3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_orel_done) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_orel_done.label.contains("Queued reload")
+
+        // Rollback stays while dispatched in pending_pack_loads, clears once completed.
+        wbt_inject_click("mod:marrow/wb.rollback")
+        let _hm4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_claim_q29().is_some()
+        let _hm4b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_rb) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_rb.label.contains("Rolling back to r1...")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].pending_pack_loads.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hm5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_rb_done) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_rb_done.label.contains("Rolling back")
+
+        // Toggle & deferred quarantine restart clear once their backing queues drain.
+        wbt_inject_click("mod:marrow/wb.toggle")
+        let _hm6: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_tog) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_tog.label.contains("Disabling grapple...")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.pending_toggles.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hm7: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_tog_done) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_tog_done.label.contains("Disabling")
+
+        wbt_inject_click("mod:marrow/wb.mods.buggy")
+        let _hm8: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_inject_click("mod:marrow/wb.toggle")
+        let _hm9: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.pending_toggles.clear()
+            c_sl[0u64].agent.pending_reloads.push(agent.PendingReload { slot: 1u32, path: "", client_id: .None })
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hm10: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_rst) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert s_rst.label.contains("Restarting buggy...")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.pending_reloads.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hm11: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(s_rst_done) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert !s_rst_done.label.contains("Restarting")
+    }
+}
+
+test "workbench_ui_badge_uses_per_revision_traps_after_rollback" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            let ch_d: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            if ch_d != 0u64 {
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch_d)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].loader.slots[0u64].active = false
+                c_sl[0u64].loader.slots[0u64].quarantined = false
+                c_sl[0u64].loader.slots[0u64].trap_count = 0u32
+                c_sl[0u64].loader.slots[0u64].version = ""
+                c_sl[0u64].agent.traps.counts[0u64] = 0u32
+                c_sl[0u64].agent.traps.quarantined[0u64] = false
+                rt_box_put<RuntimeCore>(ch_d, move c_bx)
+            }
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mods.clear()
+            b_sl[0u64].mods.push(ModMeta { slot: 0u32, id: "grapple", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK, traps: 2u32, enabled: true, quarantined: false, last_us: 18u32 })
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.mod_enabled[0u64] = true
+            c_sl[0u64].agent.mod_last_us[0u64] = 18u32
+            c_sl[0u64].agent.traps.counts[0u64] = 2u32
+            c_sl[0u64].agent.traps.quarantined[0u64] = false
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].quarantined = false
+            c_sl[0u64].loader.slots[0u64].trap_count = 2u32
+            c_sl[0u64].loader.slots[0u64].version = "0.1.0"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let ph: u64 = ps_ensure_handle()
+            let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+            let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+            p_sl[0u64].rev_rings.clear()
+            p_sl[0u64].rev_rings.push(ModRevRing {
+                mod_id: "grapple",
+                slot: 0u32,
+                clot_slot: 0u32,
+                current_rev: 3u32,
+                loaded: true,
+                entries: [
+                    ModRevEntry { rev: 1u32, path: "r1.clot", rel_path: "revs/grapple/r1.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+                    ModRevEntry { rev: 2u32, path: "r2.clot", rel_path: "revs/grapple/r2.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+                    ModRevEntry { rev: 3u32, path: "r3.clot", rel_path: "revs/grapple/r3.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+                ],
+            })
+            rt_box_put<PackSwapBox>(ph, move p_bx)
+        }
+
+        wbt_open_0xff01(f_addr, cc)
+
+        // 1. Active r3 trapped twice without quarantine -> "trap" badge and "traps=2".
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b1) = wbt_find_node("mod:marrow/wb.mods.grapple.badge") else { assert false; return }
+        let .Some(d1) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert b1.label == "trap"
+        assert d1.label.contains("traps=2") && !d1.label.contains("total")
+
+        // 2. Clean rollback to r1 resets loader trap_count to 0 while cumulative traps stay 2.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].trap_count = 0u32
+            agent.clear_mod_quarantine(mut c_sl[0u64].agent, 0u32)
+            assert c_sl[0u64].agent.traps.counts[0u64] == 2u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let ph: u64 = ps_ensure_handle()
+            let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+            let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+            p_sl[0u64].rev_rings[0u64].current_rev = 1u32
+            rt_box_put<PackSwapBox>(ph, move p_bx)
+        }
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b2) = wbt_find_node("mod:marrow/wb.mods.grapple.badge") else { assert false; return }
+        let .Some(d2) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert b2.label == "on"
+        assert d2.label.contains("r1") && d2.label.contains("Enabled") && d2.label.contains("traps=2 total")
+
+        // 3. A new trap on r1 shows "trap" again and distinguishes current vs cumulative traps.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].trap_count = 1u32
+            c_sl[0u64].agent.traps.counts[0u64] = 3u32
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b3) = wbt_find_node("mod:marrow/wb.mods.grapple.badge") else { assert false; return }
+        let .Some(d3) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert b3.label == "trap"
+        assert d3.label.contains("traps=1 (3 total)")
+
+        // 4. Quarantined slot still shows "quar" and reports cumulative traps when loader count is 0.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].trap_count = 0u32
+            c_sl[0u64].loader.slots[0u64].quarantined = true
+            c_sl[0u64].agent.traps.quarantined[0u64] = true
+            c_sl[0u64].agent.mod_enabled[0u64] = false
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b4) = wbt_find_node("mod:marrow/wb.mods.grapple.badge") else { assert false; return }
+        let .Some(d4) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert b4.label == "quar"
+        assert d4.label.contains("Quarantined") && d4.label.contains("traps=3")
+
+        // 5. Non-.bmod slot reusing a slot with stale cumulative traps stays healthy "on".
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].active = false
+            c_sl[0u64].loader.slots[0u64].quarantined = false
+            c_sl[0u64].loader.slots[0u64].trap_count = 0u32
+            c_sl[0u64].agent.traps.quarantined[0u64] = false
+            c_sl[0u64].agent.mod_enabled[0u64] = true
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b5) = wbt_find_node("mod:marrow/wb.mods.grapple.badge") else { assert false; return }
+        let .Some(d5) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert b5.label == "on"
+        assert d5.label.contains("traps=3 total")
+    }
+}

@@ -1202,6 +1202,7 @@ pub fn rt_timeline_restore_with(
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
         tl_ui_clear_queued_status(mut sl[0u64].ui)
+        tl_ui_clear_sim_tick(mut sl[0u64].ui)
         rt_box_put<TimelineBox>(h, move bx)
     }
     restored_id.to_i32()
@@ -1442,6 +1443,7 @@ pub fn rt_timeline_start_ff(
     let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
     sl[0u64].active_job = .Some(move job)
     tl_ui_clear_queued_status(mut sl[0u64].ui)
+    tl_ui_note_sim_start(mut sl[0u64].ui, start_tick)
     if reason == "catchup" {
         sl[0u64].pending_catchup = .None
     }
@@ -1469,6 +1471,9 @@ pub fn rt_timeline_step_ff_with(
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
         let taken: Option<CatchupJob> = std.mem.replace<Option<CatchupJob>>(mut sl[0u64].active_job, .None)
+        if taken is .Some(tj) {
+            tl_ui_note_sim_step_begin(mut sl[0u64].ui, tj.start_tick, tj.current_tick)
+        }
         rt_box_put<TimelineBox>(h, move bx)
         taken
     }
@@ -1505,9 +1510,12 @@ pub fn rt_timeline_step_ff_with(
     }
     job.elapsed_ns = std.u64.saturating_add(job.elapsed_ns, out.slice_ns)
 
+    let job_start_tick: u64 = job.start_tick
+    let job_end_tick: u64 = job.current_tick
     if out.stop_reason.len() == 0u64 {
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        tl_ui_note_sim_step_pause(mut sl[0u64].ui, job_start_tick, job_end_tick)
         sl[0u64].active_job = .Some(move job)
         rt_box_put<TimelineBox>(h, move bx)
         return 1i32
@@ -1521,8 +1529,8 @@ pub fn rt_timeline_step_ff_with(
         job.ticks_requested,
         job.ticks_run,
         job.exact,
-        job.start_tick,
-        job.current_tick,
+        job_start_tick,
+        job_end_tick,
         job.elapsed_ns,
         out.stop_reason,
         stats,
@@ -1535,6 +1543,7 @@ pub fn rt_timeline_step_ff_with(
     let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
     sl[0u64].last_receipt = .Some(move receipt)
     tl_ui_clear_queued_status(mut sl[0u64].ui)
+    tl_ui_note_sim_end(mut sl[0u64].ui, job_start_tick, job_end_tick)
     rt_box_put<TimelineBox>(h, move bx)
     if is_trap { SIM_ERR_MOD_TRAP } else { CTL_OK }
 }
@@ -1559,6 +1568,8 @@ pub fn rt_timeline_cancel_ff(mut core: RuntimeCore) -> i32 needs { RtC } {
         taken
     }
     if job_opt is .Some(job) {
+        let job_start_tick: u64 = job.start_tick
+        let job_end_tick: u64 = job.current_tick
         let after_bal: TlBalanceSnap = tl_capture_balances_live(core)
         let stats: SimSinkStats = rt_sim_sink_stats()
         let receipt: LastReceipt = tl_build_receipt(
@@ -1566,8 +1577,8 @@ pub fn rt_timeline_cancel_ff(mut core: RuntimeCore) -> i32 needs { RtC } {
             job.ticks_requested,
             job.ticks_run,
             job.exact,
-            job.start_tick,
-            job.current_tick,
+            job_start_tick,
+            job_end_tick,
             job.elapsed_ns,
             "cancelled",
             stats,
@@ -1580,6 +1591,7 @@ pub fn rt_timeline_cancel_ff(mut core: RuntimeCore) -> i32 needs { RtC } {
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
         sl[0u64].last_receipt = .Some(move receipt)
         tl_ui_clear_queued_status(mut sl[0u64].ui)
+        tl_ui_note_sim_end(mut sl[0u64].ui, job_start_tick, job_end_tick)
         rt_box_put<TimelineBox>(h, move bx)
     }
     CTL_OK

@@ -1062,3 +1062,193 @@ test "timeline_ui_readable_delta_labels_clear_footer_and_restore_closes_mod_scre
         }
     }
 }
+
+priv fn tlui_set_server_tick(f_addr: u64, tick: u64) needs { sys.SysC, RtC } {
+    raw_write_u64(f_addr + wire.HF_SERVER_TICK, tick)
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    if c_sl[0u64].frame.bytes.len() >= wire.HF_SERVER_TICK + 8u64 {
+        wire.put_u64_le(mut c_sl[0u64].frame.bytes, wire.HF_SERVER_TICK, tick)
+    }
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+}
+
+test "timeline_ui_header_tick_steady_across_catchup_and_rewind_caveat_fits" {
+    // Rewind caveat copy mentions loaded dropped items and matches its 2-line split.
+    assert TL_REWIND_CAVEAT.contains("loaded dropped items")
+    assert "${TL_REWIND_CAVEAT_LINE1} ${TL_REWIND_CAVEAT_LINE2}" == TL_REWIND_CAVEAT
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+        raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+        assert rt_init(f_addr, 0u64) == 0i32
+        rt_on_resize(f_addr, 1280i32, 720i32)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+
+        tlui_set_server_tick(f_addr, 98u64)
+        tlui_open_0xff02(f_addr, cc)
+
+        // 1. Idle header shows live server tick.
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t0, _, t0_sim, _, t0_val, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t0 == "Tick 98" && !t0_sim && t0_val == 98.0f32
+
+        // 2. Start catch-up at tick 98; before any simulated tick runs it stays "Tick 98".
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":5000,\"max_ms\":5000,\"exact\":true,\"reason\":\"catchup\"}") == CTL_OK
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t1, _, t1_sim, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t1 == "Tick 98" && !t1_sim
+
+        // 3. Mid-run at simulated tick 3219: keeps live tick 98 and clearly labels sim 3219.
+        let th: u64 = tl_ensure_slot()
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            let taken: Option<CatchupJob> = std.mem.replace<Option<CatchupJob>>(mut sl[0u64].active_job, .None)
+            let .Some(j) = taken else {
+                rt_box_put<TimelineBox>(th, move bx)
+                assert false
+                return
+            }
+            j.ticks_run = 3121u64
+            j.current_tick = 3219u64
+            tl_ui_note_sim_step_pause(mut sl[0u64].ui, j.start_tick, j.current_tick)
+            sl[0u64].active_job = .Some(move j)
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+        tlui_set_server_tick(f_addr, 3219u64)
+
+        let scales: [f32; 2] = [2.0f32, 3.0f32]
+        let si: u64 = 0u64
+        while si < 2u64 {
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, scales[si])
+            let _hm: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let .Some((tm, _, tm_sim, _, tm_val, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+            assert tm == "Tick 98 · sim 3219" && tm_sim && tm_val == 98.0f32
+            let .Some(tb) = tlui_node_bounds("mod:marrow/tl.tick") else { assert false; return }
+            let .Some(tab_b) = tlui_node_bounds("mod:marrow/tl.tab.timeline") else { assert false; return }
+            let .Some(cls_b) = tlui_node_bounds("mod:marrow/tl.close") else { assert false; return }
+            assert tb.x >= tab_b.x + tab_b.w && tb.x + tb.w <= cls_b.x
+            si += 1u64
+        }
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+
+        // Narrow header falls back to "Tick 98" when the full "Tick 98 · sim 3219" label cannot fit.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let nctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut nctx, 260i32, 180i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut nctx, "marrow")
+            rt_timeline_ui_draw(mut c_sl[0u64], mut nctx, 260.0f32, 180.0f32)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+            let saw_short: bool = false
+            let ni: u64 = 0u64
+            while ni < nctx.nodes.len() {
+                if nctx.nodes[ni].id == "mod:marrow/tl.tick" && nctx.nodes[ni].label == "Tick 98" {
+                    saw_short = true
+                }
+                ni += 1u64
+            }
+            assert saw_short
+        }
+
+        // Mid-slice (active_job temporarily moved out during step_ff) keeps live tick 98 and sim label.
+        {
+            let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
+            let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+            let saved: Option<CatchupJob> = std.mem.replace<Option<CatchupJob>>(mut sl[0u64].active_job, .None)
+            tl_ui_note_sim_step_begin(mut sl[0u64].ui, 98u64, 3219u64)
+            let (lt_s, st_s) = tl_ui_resolve_header_tick(mut sl[0u64], 3500u64)
+            assert lt_s == 98u64 && st_s == .Some(3500u64) && sl[0u64].ui.sim_tick_held
+            tl_ui_note_sim_step_pause(mut sl[0u64].ui, 98u64, 3219u64)
+            sl[0u64].active_job = move saved
+            rt_box_put<TimelineBox>(th, move bx)
+        }
+
+        // 4. Cancel while HF_SERVER_TICK is still 3219: holds "Tick 98", then advances to "Tick 99".
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.cancel_ff", "") == CTL_OK
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t2, _, t2_sim, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t2 == "Tick 98" && !t2_sim
+
+        tlui_set_server_tick(f_addr, 99u64)
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t3, _, t3_sim, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t3 == "Tick 99" && !t3_sim
+
+        // Once released, genuinely reaching tick 3219 later displays "Tick 3219".
+        tlui_set_server_tick(f_addr, 3219u64)
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t4, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t4 == "Tick 3219"
+
+        // 5. Real start_ff + step_ff completion: holds 98 while HF_SERVER_TICK is 148, then shows 99.
+        tlui_set_server_tick(f_addr, 98u64)
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":50,\"max_ms\":5000,\"exact\":true,\"reason\":\"catchup\"}") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.step_ff", "1000") == CTL_OK
+        assert raw_read_u64(f_addr + wire.HF_SERVER_TICK) == 148u64
+        let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t5, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t5 == "Tick 98"
+        tlui_set_server_tick(f_addr, 99u64)
+        let _h6: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t6, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t6 == "Tick 99"
+
+        // 1-tick fast-forward cannot jump backward on the next live tick, so 100 shows immediately.
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":1,\"max_ms\":5000,\"exact\":true,\"reason\":\"ff\"}") == CTL_OK
+        assert sp_call_c_set_config(0u64, "marrow.ctl.sim.step_ff", "1000") == CTL_OK
+        let _h7: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some((t7, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.tick") else { assert false; return }
+        assert t7 == "Tick 100"
+
+        // 6. Timeline tab caveat renders cleanly without truncation at 640x360 and 426x240.
+        tlui_inject_click("mod:marrow/tl.tab.timeline")
+        let log_ws: [f32; 2] = [640.0f32, 426.0f32]
+        let log_hs: [f32; 2] = [360.0f32, 240.0f32]
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, scales[ci])
+            let _hc: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let .Some((cav_lbl, _, _, _, _, _)) = tlui_find_node("mod:marrow/tl.caveat") else { assert false; return }
+            assert cav_lbl == TL_REWIND_CAVEAT
+            let .Some(pb) = tlui_node_bounds("mod:marrow/tl.panel") else { assert false; return }
+            let .Some(cb) = tlui_node_bounds("mod:marrow/tl.caveat") else { assert false; return }
+            assert pb.x >= 0.0f32 && pb.y >= 0.0f32
+            assert pb.x + pb.w <= log_ws[ci] + 1.0f32 && pb.y + pb.h <= log_hs[ci]
+            assert cb.x >= pb.x && cb.y >= pb.y
+            assert cb.x + cb.w <= pb.x + pb.w && cb.y + cb.h <= pb.y + pb.h
+            let uh: u64 = ui_handle()
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            assert ui.measure_text_ctx(u_sl[0u64], TL_REWIND_CAVEAT_LINE1, 1.0f32) <= cb.w
+            assert ui.measure_text_ctx(u_sl[0u64], TL_REWIND_CAVEAT_LINE2, 1.0f32) <= cb.w
+            assert tl_ui_truncate(u_sl[0u64], TL_REWIND_CAVEAT_LINE1, cb.w) == TL_REWIND_CAVEAT_LINE1
+            assert tl_ui_truncate(u_sl[0u64], TL_REWIND_CAVEAT_LINE2, cb.w) == TL_REWIND_CAVEAT_LINE2
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+            ci += 1u64
+        }
+    }
+}
