@@ -2868,10 +2868,10 @@ public final class HostCoreRuntimeTest {
             1.5, 64.0, -2.5, 180_600, 1, 10, 0, 0, 0, 2, 5
         );
         checkEq(88, plen, "mse1: encoded len");
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1),
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1, 1, 64, -3),
             "mse1: skipped before init");
         check(srv.init(0L), "mse1: dedicated server init");
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1),
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1, 1, 64, -3),
             "mse1: skipped when unsubscribed");
         check(srv.serverEventRegionForTest() == null, "mse1: no mailbox when unsubscribed");
 
@@ -2881,11 +2881,11 @@ public final class HostCoreRuntimeTest {
         be.hooksMask = HostAbi.HOOK_XP_ORB;
         srv.syncHooksMask();
 
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, 0, payload, plen, -1), "mse1: reject kind 0");
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, 1, new byte[241], 241, -1), "mse1: reject >240 B");
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, 0, payload, plen, -1, 1, 64, -3), "mse1: reject kind 0");
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, 1, new byte[241], 241, -1, 1, 64, -3), "mse1: reject >240 B");
         be.rejectConfigKey = HostCoreRuntime.CFG_SERVER_EVENT_REGION;
         be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1),
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1, 1, 64, -3),
             "mse1: rejected cfg fails closed");
         be.rejectConfigKey = null;
 
@@ -2900,11 +2900,11 @@ public final class HostCoreRuntimeTest {
             seen[1] = mb.getInt(4L);
             seen[2] = mb.getInt(8L);
             seen[3] = frame.getInt(HostAbi.HF_DIMENSION_ID);
-            seen[4] = srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 1);
+            seen[4] = srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 1, 1, 64, -3);
             checkEq(ServerEventCodec.MSE1_MAGIC, mb.getInt(0L), "mse1: re-entry preserves outer mailbox");
         };
         be.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
-        int got = srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1);
+        int got = srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, -1, 1, 64, -3);
         checkEq(HostAbi.OUT_CANCEL_EVENT, got, "mse1: returns OUT_CANCEL_EVENT");
         checkEq(ServerEventCodec.MSE1_MAGIC, seen[0], "mse1: magic");
         checkEq(ServerEventCodec.KIND_XP_ORB, seen[1], "mse1: kind");
@@ -2915,10 +2915,40 @@ public final class HostCoreRuntimeTest {
         checkEq(0, srv.serverEventRegionForTest().getInt(0L), "mse1: magic cleared");
         checkEq(0, srv.serverEventRegionForTest().getInt(4L), "mse1: kind cleared");
 
+        // The runtime reads the event position from HF_PLAYER_BLOCK_POS: here the block of the orb, not what was left there.
+        int[] before = {7, 8, 9};
+        for (int k = 0; k < 3; k++) {
+            frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k, before[k]);
+        }
+        final int[] seenPos = new int[3];
+        be.onDispatch = () -> {
+            for (int k = 0; k < 3; k++) {
+                seenPos[k] = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k);
+            }
+        };
+        for (int[] at : new int[][] {{120, 70, -45}, {-30000000, 3000, 29999999}, {5, -3000, 5}, {0, 0, 0}}) {
+            srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 0, at[0], at[1], at[2]);
+            for (int k = 0; k < 3; k++) {
+                checkEq(at[k], seenPos[k], "mse1: event position, axis " + k);
+                checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "mse1: position restored, axis " + k);
+            }
+        }
+        be.dispatchThrow = new IllegalStateException("boom");
+        try {
+            srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 0, 1, 2, 3);
+        } catch (IllegalStateException expected) {
+            // The frame matters here, not who reports the error.
+        } finally {
+            be.dispatchThrow = null;
+        }
+        for (int k = 0; k < 3; k++) {
+            checkEq(before[k], frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L * k), "mse1: position restored after a throw, axis " + k);
+        }
+
         // Negative native rc must never look like OUT_CANCEL_EVENT.
         be.onDispatch = null;
         be.nextDispatchRc = -1;
-        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 0),
+        checkEq(0, srv.dispatchServerEvent(HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, payload, plen, 0, 1, 64, -3),
             "mse1: negative rc clamped to 0");
         srv.shutdown();
         check(srv.serverEventRegionForTest() == null, "mse1: cleared on shutdown");

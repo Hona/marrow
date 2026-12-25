@@ -8,6 +8,7 @@ import com.marrow.hostcore.ServerEventCodec;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
@@ -135,9 +136,11 @@ public final class Mc264XpOrbBridge {
         ExperienceOrb prevB = this.activeOrbB;
         this.activeOrbA = a;
         this.activeOrbB = b;
+        BlockPos pos = BlockPos.containing(x, y, z);
         try {
             int out = runtime.dispatchServerEvent(
-                HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, eventScratch, len, dim
+                HostAbi.HOOK_XP_ORB, ServerEventCodec.KIND_XP_ORB, eventScratch, len, dim,
+                pos.getX(), pos.getY(), pos.getZ()
             );
             if (alwaysDrain || (out & HostAbi.OUT_CANCEL_EVENT) != 0) {
                 runtime.drainServerCommandsForActor(actorId);
