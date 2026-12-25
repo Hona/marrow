@@ -1146,6 +1146,51 @@ priv fn xr_rects_overlap(a: marrow.Rect, b: marrow.Rect) -> bool {
     a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
 }
 
+@budget(max_heap_allocs: 0)
+priv fn xr_rects_overlap_pad(a: marrow.Rect, b: marrow.Rect, pad: f32) -> bool {
+    a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y
+}
+
+/// Places a projected 2D floating label, nudging it upward by `cand.h + 2` up to 3 times
+/// when it overlaps or touches an already-placed floating label. Returns `.None` when the
+/// label falls outside the viewport margin, hits `plate_rect`, or still collides.
+@budget(max_heap_allocs: 0)
+priv fn xr_place_projected_label(
+    cand: marrow.Rect,
+    placed_rects: [marrow.Rect],
+    placed_count: u64,
+    plate_rect: marrow.Rect,
+    log_w: f32,
+    log_h: f32,
+) -> Option<marrow.Rect> {
+    if cand.x < 2.0f32 || cand.x + cand.w > log_w - 2.0f32 {
+        return .None
+    }
+    let step: f32 = cand.h + 2.0f32
+    let cur: marrow.Rect = cand
+    let attempt: u64 = 0u64
+    while attempt <= 3u64 {
+        if cur.y < 2.0f32 || cur.y + cur.h > log_h - 2.0f32 || xr_rects_overlap(cur, plate_rect) {
+            return .None
+        }
+        let hit: bool = false
+        let pi: u64 = 0u64
+        while pi < placed_count && pi < placed_rects.len() {
+            if xr_rects_overlap_pad(cur, placed_rects[pi], 1.0f32) {
+                hit = true
+                break
+            }
+            pi += 1u64
+        }
+        if !hit {
+            return .Some(cur)
+        }
+        cur.y = cur.y - step
+        attempt += 1u64
+    }
+    .None
+}
+
 priv fn xr_collect_mod_rows(core: RuntimeCore, b: HostBridge) -> (Vec<XrayModRow>, u32) {
     let rows: Vec<XrayModRow> = Vec.new<XrayModRow>()
     let q_count: u32 = 0u32
@@ -1311,6 +1356,8 @@ priv fn rt_xray_draw_hud(core: RuntimeCore, mut ctx: ui.UiContext, log_w: f32, l
     // 0. Projected 3D->2D floating labels for top N active/bottlenecked blocks (drawn behind HUD plates).
     let (groups, _idx): (Vec<XrayBlockGroup>, Map<u64, u64>) = xr_group_blocks(ports.view_of(), cam_x, cam_y, cam_z, target)
     let order: Vec<u64> = xr_sort_group_order(groups.view_of())
+    let empty_r: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    let placed_rects: [marrow.Rect; 6] = [empty_r; 6]
     let placed: u64 = 0u64
     let oi: u64 = 0u64
     while oi < order.len() && placed < XRAY_MAX_PROJECTED_LABELS {
@@ -1328,17 +1375,20 @@ priv fn rt_xray_draw_hud(core: RuntimeCore, mut ctx: ui.UiContext, log_w: f32, l
                 let tw: f32 = ui.measure_text_ctx(ctx, lbl, 1.0f32)
                 let lw: f32 = xr_snap(tw + 6.0f32)
                 let lh: f32 = 11.0f32
-                let lr: marrow.Rect = marrow.Rect {
+                let cand: marrow.Rect = marrow.Rect {
                     x: xr_snap(sx - lw * 0.5f32),
                     y: xr_snap(sy - lh),
                     w: lw,
                     h: lh,
                 }
-                if lr.x >= 2.0f32 && lr.y >= 2.0f32 && lr.x + lr.w <= log_w - 2.0f32 && lr.y + lr.h <= log_h - 2.0f32 && !xr_rects_overlap(lr, plate_rect) {
+                if xr_place_projected_label(cand, placed_rects, placed, plate_rect, log_w, log_h) is .Some(lr) {
                     let scol: u32 = xray_state_color(g.state)
                     ui.rect_fill(mut ctx, lr, BUILTIN_COL_BACKDROP, 0u8)
                     ui.rect_border(mut ctx, lr, scol, 0u8, 1u8)
                     ui.draw_text_shadow(mut ctx, lbl, lr.x + 3.0f32, lr.y + 2.0f32, 1.0f32, scol)
+                    if placed < 6u64 {
+                        placed_rects[placed] = lr
+                    }
                     placed += 1u64
                 }
             }

@@ -24,25 +24,34 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.WorldlyContainerHolder;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.PlayerEnderChestContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Server-thread JVM sidecar for Marrow's offline catch-up, fast-forward, forecast, and
@@ -89,6 +98,9 @@ public final class Mc264TimelineSidecar {
 
     /** Maximum total unique {@link ItemStack} slots retained across all CoW container snapshots. */
     public static final int MAX_COW_TOTAL_SLOTS = 65_536;
+
+    /** Maximum loaded dropped {@link ItemEntity}s captured in a single snapshot before fail-closed overflow. */
+    public static final int MAX_SNAPSHOT_ITEM_ENTITIES = 4_096;
 
     /** Maximum {@code marrow.ctl.sim.flush_step} calls executed within a single server tick. */
     public static final int MAX_FLUSH_ITERS_PER_TICK = 64;
@@ -224,6 +236,12 @@ public final class Mc264TimelineSidecar {
 
         /** Clears emitted redstone when a {@code MarrowBlock} is replaced during rewind. */
         void clearEmittedRedstone(int dim, int x, int y, int z);
+
+        /**
+         * Closes any currently open mod {@code MarrowScreen} (ID {@code < 0xFF00}) on the client
+         * thread after a rewind, leaving built-in screens such as {@code 0xFF02} open.
+         */
+        default void closeOpenModScreen() {}
     }
 
     /** Callback receiving each currently loaded server chunk during initial snapshot seeding. */
@@ -257,6 +275,8 @@ public final class Mc264TimelineSidecar {
         BLOCK_DELTA_OVERFLOW,
         /** Rejected (fail-closed) because the vanilla-container CoW budget overflowed. */
         CONTAINER_COW_OVERFLOW,
+        /** Rejected (fail-closed) because loaded dropped item entities exceeded the snapshot cap. */
+        ITEM_ENTITY_OVERFLOW,
         /** Native {@code marrow.ctl.sim.restore} returned an error code. */
         NATIVE_ERROR
     }
@@ -346,19 +366,95 @@ public final class Mc264TimelineSidecar {
         }
     }
 
+    /** Immutable snapshot of one loaded, alive, non-empty dropped {@link ItemEntity}. */
+    static final class ItemEntitySnap {
+        final ResourceKey<Level> dimension;
+        final int dim;
+        final double x;
+        final double y;
+        final double z;
+        final double vx;
+        final double vy;
+        final double vz;
+        final ItemStack item;
+        final int age;
+        final int pickupDelay;
+        final UUID uuid;
+        final CompoundTag nbt;
+
+        ItemEntitySnap(
+            ResourceKey<Level> dimension,
+            int dim,
+            double x,
+            double y,
+            double z,
+            double vx,
+            double vy,
+            double vz,
+            ItemStack item,
+            int age,
+            int pickupDelay,
+            UUID uuid,
+            CompoundTag nbt
+        ) {
+            this.dimension = dimension;
+            this.dim = dim;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.vx = vx;
+            this.vy = vy;
+            this.vz = vz;
+            this.item = item;
+            this.age = age;
+            this.pickupDelay = pickupDelay;
+            this.uuid = uuid;
+            this.nbt = nbt;
+        }
+    }
+
+    /** Result of a bounded {@link ItemEntity} scan across all loaded server levels. */
+    record ItemEntityCapture(List<ItemEntitySnap> items, boolean overflow) {}
+
+    /** Minimal world sink for deterministic {@link ItemEntity} replay and unit tests. */
+    interface ItemEntityWorld {
+        /** Discards all currently alive loaded {@link ItemEntity}s across loaded levels. */
+        void discardAllLoaded();
+
+        /** Returns {@code true} when the chunk containing {@code snap} is currently loaded. */
+        boolean isChunkLoaded(ItemEntitySnap snap);
+
+        /** Spawns a fresh {@link ItemEntity} copy from {@code snap}. */
+        void spawnCopy(ItemEntitySnap snap);
+    }
+
     /** Sidecar entry bound to one native {@code snapshot_id}. */
     static final class SidecarSnapshot {
         final long id;
         final long blockSeq;
         final Map<UUID, PlayerSnapshot> players;
         final Map<PortMirrorContainer.SyncTracker.BlockKey, ContainerSnapshot> containers = new HashMap<>();
+        final List<ItemEntitySnap> itemEntities;
         boolean blockDeltaOverflow;
         boolean containerCowOverflow;
+        boolean itemEntityOverflow;
 
         SidecarSnapshot(long id, long blockSeq, Map<UUID, PlayerSnapshot> players) {
+            this(id, blockSeq, players, List.of(), false);
+        }
+
+        SidecarSnapshot(
+            long id,
+            long blockSeq,
+            Map<UUID, PlayerSnapshot> players,
+            List<ItemEntitySnap> itemEntities,
+            boolean itemEntityOverflow
+        ) {
             this.id = id;
             this.blockSeq = blockSeq;
             this.players = players;
+            this.itemEntities = itemEntities != null ? itemEntities : List.of();
+            this.itemEntityOverflow = itemEntityOverflow;
         }
     }
 
@@ -449,6 +545,12 @@ public final class Mc264TimelineSidecar {
     public boolean isContainerCowOverflow(long snapshotId) {
         SidecarSnapshot s = snapshots.get(Long.valueOf(snapshotId));
         return s != null && s.containerCowOverflow;
+    }
+
+    /** Returns {@code true} if {@code snapshotId} exists and its loaded item-entity cap overflowed. */
+    public boolean isItemEntityOverflow(long snapshotId) {
+        SidecarSnapshot s = snapshots.get(Long.valueOf(snapshotId));
+        return s != null && s.itemEntityOverflow;
     }
 
     /** Returns the configured per-tick slice budget in milliseconds. */
@@ -1076,7 +1178,17 @@ public final class Mc264TimelineSidecar {
                 }
             }
         }
-        registerSidecarSnapshot(snapId, players);
+        ItemEntityCapture itemCap = srv != null
+            ? captureItemEntities(srv)
+            : new ItemEntityCapture(List.of(), false);
+        if (itemCap.overflow()) {
+            ops.warn(
+                "TIMELINE_SNAPSHOT_ITEM_OVERFLOW",
+                "Snapshot #" + snapId + " exceeded " + MAX_SNAPSHOT_ITEM_ENTITIES
+                    + " loaded item entities; rewind to this snapshot will be refused"
+            );
+        }
+        registerSidecarSnapshot(snapId, players, itemCap.items(), itemCap.overflow());
         TimelineStatus st = parseTimelineStatus(ops.queryBytes(HostCoreRuntime.QUERY_TIMELINE_JSON, 0L));
         if (st != null && !st.snapshotIds().isEmpty()) {
             retainOnlySnapshots(st.snapshotIds());
@@ -1089,6 +1201,16 @@ public final class Mc264TimelineSidecar {
 
     /** Inserts a sidecar snapshot entry (package-private for unit tests) and enforces the 32-slot cap. */
     SidecarSnapshot registerSidecarSnapshot(long snapId, Map<UUID, PlayerSnapshot> players) {
+        return registerSidecarSnapshot(snapId, players, List.of(), false);
+    }
+
+    /** Inserts a sidecar snapshot entry including captured dropped {@link ItemEntity}s. */
+    SidecarSnapshot registerSidecarSnapshot(
+        long snapId,
+        Map<UUID, PlayerSnapshot> players,
+        List<ItemEntitySnap> itemEntities,
+        boolean itemEntityOverflow
+    ) {
         SidecarSnapshot existing = snapshots.remove(Long.valueOf(snapId));
         if (existing != null) {
             releaseSnapshotContainers(existing);
@@ -1102,7 +1224,13 @@ public final class Mc264TimelineSidecar {
             it.remove();
             releaseSnapshotContainers(oldest);
         }
-        SidecarSnapshot snap = new SidecarSnapshot(snapId, nextBlockSeq, players != null ? players : Map.of());
+        SidecarSnapshot snap = new SidecarSnapshot(
+            snapId,
+            nextBlockSeq,
+            players != null ? players : Map.of(),
+            itemEntities,
+            itemEntityOverflow
+        );
         if (knownBlocksOverflow) {
             snap.blockDeltaOverflow = true;
         }
@@ -1185,6 +1313,18 @@ public final class Mc264TimelineSidecar {
         long requestedId,
         boolean allowed
     ) {
+        return rewindToSnapshotWith(srv, ops, hooks, requestedId, allowed,
+            srv != null ? serverItemEntityWorld(srv) : null);
+    }
+
+    RewindResult rewindToSnapshotWith(
+        MinecraftServer srv,
+        NativeOps ops,
+        WorldHooks hooks,
+        long requestedId,
+        boolean allowed,
+        ItemEntityWorld itemWorld
+    ) {
         if (!allowed || ops == null) {
             return RewindResult.fail(RewindStatus.DENIED_NOT_SINGLEPLAYER, requestedId, -3);
         }
@@ -1209,6 +1349,14 @@ public final class Mc264TimelineSidecar {
                 "Refusing rewind to snapshot #" + snap.id + ": vanilla container CoW budget exceeded"
             );
             return RewindResult.fail(RewindStatus.CONTAINER_COW_OVERFLOW, snap.id, SIM_ERR_TOO_LARGE);
+        }
+        if (snap.itemEntityOverflow) {
+            ops.warn(
+                "TIMELINE_REWIND_ITEM_OVERFLOW",
+                "Refusing rewind to snapshot #" + snap.id + ": loaded item entities exceeded "
+                    + MAX_SNAPSHOT_ITEM_ENTITIES
+            );
+            return RewindResult.fail(RewindStatus.ITEM_ENTITY_OVERFLOW, snap.id, SIM_ERR_TOO_LARGE);
         }
 
         // 1. Restore native WorldSaveBlobs + world_mirror.ports + clear PortBus + HOOK_WORLD_LOAD.
@@ -1235,6 +1383,9 @@ public final class Mc264TimelineSidecar {
                     playersRestored++;
                 }
             }
+        }
+        if (hooks != null) {
+            hooks.closeOpenModScreen();
         }
 
         // 3. Replay MarrowBlock deltas in reverse (deduplicated to earliest oldState per position).
@@ -1323,6 +1474,10 @@ public final class Mc264TimelineSidecar {
                     hooks.drainDirtyContainerPorts(srv);
                 }
             }
+            // 5. Replace loaded dropped ItemEntities so post-snapshot drops cannot duplicate items.
+            if (itemWorld != null) {
+                replayItemEntities(itemWorld, snap.itemEntities);
+            }
         } finally {
             replaying = false;
             preStateHints.clear();
@@ -1402,6 +1557,9 @@ public final class Mc264TimelineSidecar {
                     + " Marrow block changes occurred since that snapshot.";
             case CONTAINER_COW_OVERFLOW ->
                 "Cannot rewind to #" + res.snapshotId() + ": tracked container snapshot memory limit was exceeded.";
+            case ITEM_ENTITY_OVERFLOW ->
+                "Cannot rewind to #" + res.snapshotId() + ": more than " + MAX_SNAPSHOT_ITEM_ENTITIES
+                    + " dropped item entities were loaded when that snapshot was taken.";
             case NOT_FOUND ->
                 "Cannot rewind to #" + res.snapshotId() + ": snapshot is no longer available.";
             case BUSY ->
@@ -1424,6 +1582,171 @@ public final class Mc264TimelineSidecar {
                 sp.sendSystemMessage(line);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dropped ItemEntity snapshot / restore helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Captures all alive, non-empty loaded {@link ItemEntity}s across {@code srv.getAllLevels()},
+     * stopping early and marking {@code overflow = true} when more than
+     * {@value #MAX_SNAPSHOT_ITEM_ENTITIES} exist.
+     */
+    static ItemEntityCapture captureItemEntities(MinecraftServer srv) {
+        if (srv == null) {
+            return new ItemEntityCapture(List.of(), false);
+        }
+        List<ItemEntitySnap> out = new ArrayList<>();
+        for (ServerLevel level : srv.getAllLevels()) {
+            if (level == null) {
+                continue;
+            }
+            int limit = (MAX_SNAPSHOT_ITEM_ENTITIES - out.size()) + 1;
+            List<ItemEntity> found = new ArrayList<>();
+            level.getEntities(
+                EntityTypes.ITEM,
+                e -> e != null && e.isAlive() && !e.getItem().isEmpty(),
+                found,
+                limit
+            );
+            if (out.size() + found.size() > MAX_SNAPSHOT_ITEM_ENTITIES) {
+                return new ItemEntityCapture(List.of(), true);
+            }
+            for (ItemEntity e : found) {
+                out.add(captureItemEntity(level, e));
+            }
+        }
+        return new ItemEntityCapture(List.copyOf(out), false);
+    }
+
+    /** Bounded collector for pre-built {@link ItemEntitySnap} lists (used by unit tests). */
+    static ItemEntityCapture collectBoundedItemEntities(Iterable<ItemEntitySnap> items) {
+        List<ItemEntitySnap> out = new ArrayList<>();
+        for (ItemEntitySnap snap : items) {
+            if (snap == null) {
+                continue;
+            }
+            if (out.size() >= MAX_SNAPSHOT_ITEM_ENTITIES) {
+                return new ItemEntityCapture(List.of(), true);
+            }
+            out.add(snap);
+        }
+        return new ItemEntityCapture(List.copyOf(out), false);
+    }
+
+    /**
+     * Captures one {@link ItemEntity} with zero reflection, storing a deep {@link ItemStack#copy()}
+     * plus {@link TagValueOutput} NBT so {@code Age}, {@code PickupDelay}, {@code Health},
+     * {@code Owner}, and {@code Thrower} round-trip faithfully.
+     */
+    static ItemEntitySnap captureItemEntity(ServerLevel level, ItemEntity entity) {
+        TagValueOutput tagOut = TagValueOutput.createWithContext(
+            ProblemReporter.DISCARDING, level.registryAccess());
+        entity.saveWithoutId(tagOut);
+        CompoundTag tag = tagOut.buildResult();
+        int pickupDelay = tag.getShortOr("PickupDelay", (short) 0);
+        Vec3 vel = entity.getDeltaMovement();
+        return new ItemEntitySnap(
+            level.dimension(),
+            Mc264WorldIdentity.dimensionId(level),
+            entity.getX(),
+            entity.getY(),
+            entity.getZ(),
+            vel.x,
+            vel.y,
+            vel.z,
+            entity.getItem().copy(),
+            entity.getAge(),
+            pickupDelay,
+            entity.getUUID(),
+            tag
+        );
+    }
+
+    /** Discards all currently alive loaded {@link ItemEntity}s and respawns saved ones in loaded chunks. */
+    static int replayItemEntities(ItemEntityWorld world, List<ItemEntitySnap> saved) {
+        world.discardAllLoaded();
+        if (saved == null || saved.isEmpty()) {
+            return 0;
+        }
+        int spawned = 0;
+        for (ItemEntitySnap snap : saved) {
+            if (snap == null || !world.isChunkLoaded(snap)) {
+                continue;
+            }
+            world.spawnCopy(snap);
+            spawned++;
+        }
+        return spawned;
+    }
+
+    private static ItemEntityWorld serverItemEntityWorld(MinecraftServer srv) {
+        return new ItemEntityWorld() {
+            @Override
+            public void discardAllLoaded() {
+                for (ServerLevel level : srv.getAllLevels()) {
+                    if (level == null) {
+                        continue;
+                    }
+                    List<? extends ItemEntity> live = level.getEntities(
+                        EntityTypes.ITEM,
+                        e -> e != null && e.isAlive()
+                    );
+                    for (ItemEntity e : live) {
+                        e.discard();
+                    }
+                }
+            }
+
+            @Override
+            public boolean isChunkLoaded(ItemEntitySnap snap) {
+                if (snap.dimension == null) {
+                    return false;
+                }
+                ServerLevel level = srv.getLevel(snap.dimension);
+                if (level == null) {
+                    return false;
+                }
+                int cx = (int) Math.floor(snap.x) >> 4;
+                int cz = (int) Math.floor(snap.z) >> 4;
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                return chunk != null && !chunk.isEmpty();
+            }
+
+            @Override
+            public void spawnCopy(ItemEntitySnap snap) {
+                if (snap.dimension == null || snap.item == null || snap.item.isEmpty()) {
+                    return;
+                }
+                ServerLevel level = srv.getLevel(snap.dimension);
+                if (level == null) {
+                    return;
+                }
+                ItemEntity fresh = new ItemEntity(
+                    level, snap.x, snap.y, snap.z, snap.item.copy(), snap.vx, snap.vy, snap.vz);
+                UUID freshUuid = fresh.getUUID();
+                if (snap.nbt != null) {
+                    fresh.load(TagValueInput.create(
+                        ProblemReporter.DISCARDING, level.registryAccess(), snap.nbt.copy()));
+                } else {
+                    fresh.setPickUpDelay(snap.pickupDelay);
+                }
+                if (fresh.isRemoved()) {
+                    fresh = new ItemEntity(
+                        level, snap.x, snap.y, snap.z, snap.item.copy(), snap.vx, snap.vy, snap.vz);
+                    fresh.setPickUpDelay(snap.pickupDelay);
+                } else {
+                    fresh.setItem(snap.item.copy());
+                    fresh.setPos(snap.x, snap.y, snap.z);
+                    fresh.setDeltaMovement(snap.vx, snap.vy, snap.vz);
+                    if (level.getEntityManager().isLoaded(fresh.getUUID())) {
+                        fresh.setUUID(freshUuid);
+                    }
+                }
+                level.addFreshEntity(fresh);
+            }
+        };
     }
 
     // -------------------------------------------------------------------------

@@ -62,12 +62,13 @@ public final class Mc264TimelineSidecarTest {
         testSnapshotRingEvictionAndPackEpochClear(); passed++;
         testBlockDeltaOverflowFailsClosed(); passed++;
         testContainerCowSharingRefcountAndOverflow(); passed++;
+        testItemEntityOverflowAndCloseModScreen(); passed++;
         testOpenToLanClearsSnapshotsKeepsFlushPending(); passed++;
         testCatchupModePropReappliedAfterPackSwap(); passed++;
 
         if (hasBootstrapRuntimeDeps()) {
             BootstrapSuite.run();
-            passed += 5;
+            passed += 6;
             System.out.println("Mc264TimelineSidecarTest: ALL PASSED (" + passed + "/" + passed + ", incl. Bootstrap)");
         } else {
             System.out.println(
@@ -478,6 +479,70 @@ public final class Mc264TimelineSidecarTest {
             "re-applied after packEpoch change");
     }
 
+    private static void testItemEntityOverflowAndCloseModScreen() {
+        check(Mc264TimelineSidecar.MAX_SNAPSHOT_ITEM_ENTITIES == 4_096, "cap is 4096");
+        List<Mc264TimelineSidecar.ItemEntitySnap> exact = new ArrayList<>();
+        for (int i = 0; i < Mc264TimelineSidecar.MAX_SNAPSHOT_ITEM_ENTITIES; i++) {
+            exact.add(new Mc264TimelineSidecar.ItemEntitySnap(
+                null, 0, i, 64.0, 0.0, 0.0, 0.0, 0.0, null, i % 100, 10, null, null));
+        }
+        Mc264TimelineSidecar.ItemEntityCapture capOk = Mc264TimelineSidecar.collectBoundedItemEntities(exact);
+        check(!capOk.overflow() && capOk.items().size() == 4_096, "exact 4096 fits without overflow");
+
+        exact.add(new Mc264TimelineSidecar.ItemEntitySnap(
+            null, 0, 9999.0, 64.0, 0.0, 0.0, 0.0, 0.0, null, 0, 0, null, null));
+        Mc264TimelineSidecar.ItemEntityCapture capOvf = Mc264TimelineSidecar.collectBoundedItemEntities(exact);
+        check(capOvf.overflow() && capOvf.items().isEmpty(), "4097 overflows and drops retained list");
+
+        Mc264TimelineSidecar sc = new Mc264TimelineSidecar();
+        FakeOps ops = new FakeOps();
+        sc.registerSidecarSnapshot(1L, Map.of(), capOvf.items(), capOvf.overflow());
+        sc.registerSidecarSnapshot(2L, Map.of(), List.of(capOk.items().getFirst()), false);
+        check(sc.isItemEntityOverflow(1L), "snap 1 marked itemEntityOverflow");
+        check(!sc.isItemEntityOverflow(2L), "snap 2 not overflowed");
+
+        int[] discards = { 0 };
+        int[] spawns = { 0 };
+        int[] closeCalls = { 0 };
+        boolean[] sawReplaying = { false };
+        Mc264TimelineSidecar.ItemEntityWorld world = new Mc264TimelineSidecar.ItemEntityWorld() {
+            @Override public void discardAllLoaded() {
+                discards[0]++;
+                sawReplaying[0] = sc.isReplaying();
+            }
+            @Override public boolean isChunkLoaded(Mc264TimelineSidecar.ItemEntitySnap snap) { return true; }
+            @Override public void spawnCopy(Mc264TimelineSidecar.ItemEntitySnap snap) { spawns[0]++; }
+        };
+        Mc264TimelineSidecar.WorldHooks hooks = new Mc264TimelineSidecar.WorldHooks() {
+            @Override public net.minecraft.server.level.ServerLevel levelForDim(int dim) { return null; }
+            @Override public void scanLoadedChunks(Mc264TimelineSidecar.ChunkScanner scanner) {}
+            @Override public void capturePublishedAndOpenContainers(net.minecraft.server.MinecraftServer s, long id) {}
+            @Override public void republishPlayerInventory(net.minecraft.server.level.ServerPlayer p) {}
+            @Override public void reconcileContainerPort(int d, net.minecraft.core.BlockPos p, net.minecraft.server.level.ServerLevel l) {}
+            @Override public void drainDirtyContainerPorts(net.minecraft.server.MinecraftServer s) {}
+            @Override public void clearEmittedRedstone(int d, int x, int y, int z) {}
+            @Override public void closeOpenModScreen() { closeCalls[0]++; }
+        };
+
+        // Overflowed snapshot fails closed BEFORE native restore, item discard, or closing mod screen.
+        Mc264TimelineSidecar.RewindResult r1 = sc.rewindToSnapshotWith(null, ops, hooks, 1L, true, world);
+        check(r1.status() == Mc264TimelineSidecar.RewindStatus.ITEM_ENTITY_OVERFLOW, "item overflow status");
+        check(r1.nativeRc() == Mc264TimelineSidecar.SIM_ERR_TOO_LARGE, "item overflow rc=-8");
+        check(ops.controls.stream().noneMatch(s -> s.startsWith("marrow.ctl.sim.restore:")),
+            "must NOT call native restore on item overflow");
+        check(discards[0] == 0 && spawns[0] == 0 && closeCalls[0] == 0,
+            "no side effects on item overflow");
+        String msg = Mc264TimelineSidecar.formatRewindFailure(r1);
+        check(msg.contains("4096") && msg.contains("dropped item entities"), "clear overflow message: " + msg);
+
+        // Valid snapshot closes open mod screen and replays item entities inside replaying=true.
+        Mc264TimelineSidecar.RewindResult r2 = sc.rewindToSnapshotWith(null, ops, hooks, 2L, true, world);
+        check(r2.status() == Mc264TimelineSidecar.RewindStatus.OK, "snap 2 rewind ok");
+        check(discards[0] == 1 && spawns[0] == 1 && sawReplaying[0], "replayed inside replaying=true");
+        check(!sc.isReplaying(), "replaying cleared after rewind");
+        check(closeCalls[0] == 1, "closeOpenModScreen invoked once on rewind");
+    }
+
     /** Isolated nested class so {@link Bootstrap} types are only linked when runtime deps exist. */
     private static final class BootstrapSuite {
         static void run() {
@@ -494,6 +559,7 @@ public final class Mc264TimelineSidecarTest {
             testBranchingContainerCowSameBlockSeq();
             testEagerSnapshotContainerDedupAndNoBackfill();
             testBlockDeltaReverseDedupAndBranching();
+            testItemEntitySnapshotBranchingAndNoDupe();
         }
 
         private static void testItemStackDeepCopyAndComponents() {
@@ -644,6 +710,85 @@ public final class Mc264TimelineSidecarTest {
             LinkedHashMap<PortMirrorContainer.SyncTracker.BlockKey, BlockState> t1Again =
                 sc.collectBlockRewindTargets(s1.blockSeq);
             check(t1Again.get(k1) == air, "s1 still restores air");
+        }
+
+        private static void testItemEntitySnapshotBranchingAndNoDupe() {
+            Mc264TimelineSidecar sc = new Mc264TimelineSidecar();
+            FakeOps ops = new FakeOps();
+            List<Mc264TimelineSidecar.ItemEntitySnap> live = new ArrayList<>();
+
+            // S1: clean floor (0 dropped ItemEntities).
+            sc.registerSidecarSnapshot(1L, Map.of(), List.of(), false);
+
+            // Player drops 64 diamonds + named damaged sword, plus one drop in an unloaded chunk.
+            ItemStack diamonds = new ItemStack(Items.DIAMOND, 64);
+            ItemStack sword = new ItemStack(Items.DIAMOND_SWORD, 1);
+            sword.set(DataComponents.CUSTOM_NAME, Component.literal("Infuser Drop"));
+            sword.set(DataComponents.DAMAGE, 17);
+            net.minecraft.nbt.CompoundTag swordTag = new net.minecraft.nbt.CompoundTag();
+            swordTag.putShort("Age", (short) 120);
+            swordTag.putShort("PickupDelay", (short) 25);
+            java.util.UUID swordUuid = java.util.UUID.fromString("00000000-0000-0000-0000-000000000042");
+
+            Mc264TimelineSidecar.ItemEntitySnap dSnap = new Mc264TimelineSidecar.ItemEntitySnap(
+                net.minecraft.world.level.Level.OVERWORLD, 0, 2.5, 64.25, -3.5, 0.1, 0.2, -0.1,
+                diamonds.copy(), 40, 10, java.util.UUID.randomUUID(), null);
+            Mc264TimelineSidecar.ItemEntitySnap sSnap = new Mc264TimelineSidecar.ItemEntitySnap(
+                net.minecraft.world.level.Level.OVERWORLD, 0, 3.0, 64.0, -3.0, 0.0, 0.0, 0.0,
+                sword.copy(), 120, 25, swordUuid, swordTag.copy());
+            Mc264TimelineSidecar.ItemEntitySnap unloadedSnap = new Mc264TimelineSidecar.ItemEntitySnap(
+                net.minecraft.world.level.Level.OVERWORLD, 0, 10_000.0, 64.0, 0.0, 0.0, 0.0, 0.0,
+                new ItemStack(Items.GOLD_INGOT, 8), 5, 0, java.util.UUID.randomUUID(), null);
+
+            // Mutate source stacks/tag after snapshot S2 to prove independence.
+            sc.registerSidecarSnapshot(2L, Map.of(), List.of(dSnap, sSnap, unloadedSnap), false);
+            diamonds.setCount(1);
+            sword.set(DataComponents.DAMAGE, 999);
+            swordTag.putShort("Age", (short) 999);
+            live.add(dSnap);
+            live.add(sSnap);
+
+            Mc264TimelineSidecar.ItemEntityWorld world = new Mc264TimelineSidecar.ItemEntityWorld() {
+                @Override public void discardAllLoaded() { live.clear(); }
+                @Override public boolean isChunkLoaded(Mc264TimelineSidecar.ItemEntitySnap snap) {
+                    return Math.abs(snap.x) < 1_000.0;
+                }
+                @Override public void spawnCopy(Mc264TimelineSidecar.ItemEntitySnap snap) {
+                    live.add(new Mc264TimelineSidecar.ItemEntitySnap(
+                        snap.dimension, snap.dim, snap.x, snap.y, snap.z, snap.vx, snap.vy, snap.vz,
+                        snap.item.copy(), snap.age, snap.pickupDelay, snap.uuid,
+                        snap.nbt != null ? snap.nbt.copy() : null));
+                }
+            };
+
+            // Rewind S1 -> drops are discarded (no 2x dupe!).
+            check(sc.rewindToSnapshotWith(null, ops, null, 1L, true, world).status()
+                == Mc264TimelineSidecar.RewindStatus.OK, "rewind S1 ok");
+            check(live.isEmpty(), "S1 discards post-snapshot dropped ItemEntities");
+
+            // Branch forward to S2 -> restores both loaded drops, skips unloaded chunk.
+            check(sc.rewindToSnapshotWith(null, ops, null, 2L, true, world).status()
+                == Mc264TimelineSidecar.RewindStatus.OK, "rewind S2 ok");
+            check(live.size() == 2, "S2 restores 2 loaded drops and skips unloaded chunk");
+            check(live.get(0).item.is(Items.DIAMOND) && live.get(0).item.getCount() == 64, "64 diamonds restored");
+            check(live.get(0).x == 2.5 && live.get(0).vy == 0.2 && live.get(0).age == 40, "pos/vel/age preserved");
+            check(live.get(1).item.get(DataComponents.DAMAGE) == 17, "sword damage preserved");
+            check("Infuser Drop".equals(live.get(1).item.get(DataComponents.CUSTOM_NAME).getString()), "sword name preserved");
+            check(live.get(1).pickupDelay == 25 && live.get(1).nbt.getShortOr("Age", (short) 0) == 120,
+                "pickupDelay and NBT Age preserved");
+            check(swordUuid.equals(live.get(1).uuid), "uuid preserved");
+
+            // Mutate spawned copy, then rewind S1 -> S2 again (snapshot remains immutable).
+            live.get(0).item.setCount(3);
+            live.get(1).nbt.putShort("Age", (short) 1);
+            check(sc.rewindToSnapshotWith(null, ops, null, 1L, true, world).status()
+                == Mc264TimelineSidecar.RewindStatus.OK, "rewind S1 again ok");
+            check(live.isEmpty(), "S1 empty again");
+            check(sc.rewindToSnapshotWith(null, ops, null, 2L, true, world).status()
+                == Mc264TimelineSidecar.RewindStatus.OK, "rewind S2 again ok");
+            check(live.size() == 2 && live.get(0).item.getCount() == 64
+                && live.get(1).nbt.getShortOr("Age", (short) 0) == 120,
+                "S2 remains reusable across repeated branching rewinds");
         }
     }
 

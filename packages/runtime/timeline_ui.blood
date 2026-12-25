@@ -122,6 +122,20 @@ pub fn TimelineUiState.reset_world(mut st: TimelineUiState) {
     st.status_is_err = false
 }
 
+/// Clears non-error queued or in-flight status text once the action starts or finishes,
+/// keeping validation errors and inline 2-click rewind confirmation prompts intact.
+priv fn tl_ui_clear_queued_status(mut st: TimelineUiState) {
+    if st.status_is_err || st.status_msg.is_empty() {
+        return
+    }
+    if st.status_msg.starts_with("Queued ")
+        || st.status_msg == "Applying previewed run."
+        || st.status_msg == "Cancelling run.."
+    {
+        st.status_msg = ""
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Pure formatting, duration parsing, and Q28 JSON action encoding
 // -----------------------------------------------------------------------------
@@ -851,7 +865,81 @@ priv struct TlDeltaLine {
     pub color: u32
 }
 
-priv fn tl_ui_collect_delta_lines(r: LastReceipt) -> Vec<TlDeltaLine> {
+priv fn tl_ui_friendly_resource_name(raw: str) -> str {
+    if raw.starts_with("minecraft:") && raw.len() > 10u64 {
+        raw[10u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn tl_ui_domain_resource_kind(domain: u8) -> Option<resource.ResourceKind> {
+    if domain == world_mirror.PORT_KIND_ITEM {
+        .Some(.Item)
+    } else if domain == world_mirror.PORT_KIND_FLUID {
+        .Some(.Fluid)
+    } else if domain == world_mirror.PORT_KIND_CHEMICAL {
+        .Some(.Chemical)
+    } else {
+        .None
+    }
+}
+
+priv fn tl_ui_resolve_delta_name(mut b: HostBridge, d: TimelinePortDelta) -> Option<str> needs { sys.SysC } {
+    let .Some(kind) = tl_ui_domain_resource_kind(d.domain) else {
+        return .None
+    }
+    let key: resource.ResourceKey = resource.ResourceKey { bits: d.resource_hash }
+    if rtw_resolve_storage_id_name(mut b, key, kind, true) is .Some(name) {
+        return .Some(tl_ui_friendly_resource_name(name))
+    }
+    if d.source == TL_SRC_PORT_BUS && resource.key_meta_hash(key) == 0u32 {
+        if resource.key_kind(key) is .Some(kk) {
+            if kk == kind {
+                if rtw_resolve_storage_id_name(mut b, key, kind, false) is .Some(name) {
+                    return .Some(tl_ui_friendly_resource_name(name))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn tl_ui_fmt_delta_left(d: TimelinePortDelta, resolved: Option<str>) -> str {
+    let src: str = if d.source == TL_SRC_PORT_BUS { "bus" } else { "chest" }
+    if d.domain == world_mirror.PORT_KIND_ENERGY {
+        return "Energy (${src})"
+    }
+    let base: str = match resolved {
+        .Some(name) => name.clone(),
+        .None => {
+            let dom: str = tl_ui_domain_name(d.domain)
+            let hx: str = tl_ui_fmt_hex8(d.resource_hash)
+            "${dom} ${hx}"
+        },
+    }
+    if d.meta_id != 0u32 {
+        "${base}#${d.meta_id} (${src})"
+    } else {
+        "${base} (${src})"
+    }
+}
+
+priv fn tl_ui_push_delta_line(mut lines: Vec<TlDeltaLine>, d: TimelinePortDelta, resolved: Option<str>) {
+    let left: str = tl_ui_fmt_delta_left(d, resolved)
+    let unit: str = tl_ui_domain_unit(d.domain)
+    let right: str = tl_ui_fmt_signed(d.delta, unit)
+    let col: u32 = if d.delta > 0i64 {
+        BUILTIN_COL_STATUS_OK
+    } else if d.delta < 0i64 {
+        BUILTIN_COL_STATUS_ERR
+    } else {
+        BUILTIN_COL_INK_MUTED
+    }
+    lines.push(TlDeltaLine { left: move left, right: move right, color: col })
+}
+
+priv fn tl_ui_collect_delta_lines(r: LastReceipt) -> Vec<TlDeltaLine> needs { sys.SysC, RtC } {
     let lines: Vec<TlDeltaLine> = Vec.new<TlDeltaLine>()
     if r.delta_items != 0i64 {
         lines.push(TlDeltaLine {
@@ -888,28 +976,26 @@ priv fn tl_ui_collect_delta_lines(r: LastReceipt) -> Vec<TlDeltaLine> {
             color: BUILTIN_COL_STATUS_WARN,
         })
     }
-    let i: u64 = 0u64
-    while i < r.port_deltas.len() {
-        let d: TimelinePortDelta = r.port_deltas[i]
-        let src: str = if d.source == TL_SRC_PORT_BUS { "bus" } else { "chest" }
-        let dom: str = tl_ui_domain_name(d.domain)
-        let hx: str = tl_ui_fmt_hex8(d.resource_hash)
-        let left: str = if d.meta_id != 0u32 {
-            "${dom} ${hx}#${d.meta_id} (${src})"
+    if r.port_deltas.len() > 0u64 {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            let i: u64 = 0u64
+            while i < r.port_deltas.len() {
+                let d: TimelinePortDelta = r.port_deltas[i]
+                let resolved: Option<str> = tl_ui_resolve_delta_name(mut b_sl[0u64], d)
+                tl_ui_push_delta_line(mut lines, d, resolved)
+                i += 1u64
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
         } else {
-            "${dom} ${hx} (${src})"
+            let i: u64 = 0u64
+            while i < r.port_deltas.len() {
+                tl_ui_push_delta_line(mut lines, r.port_deltas[i], .None)
+                i += 1u64
+            }
         }
-        let unit: str = tl_ui_domain_unit(d.domain)
-        let right: str = tl_ui_fmt_signed(d.delta, unit)
-        let col: u32 = if d.delta > 0i64 {
-            BUILTIN_COL_STATUS_OK
-        } else if d.delta < 0i64 {
-            BUILTIN_COL_STATUS_ERR
-        } else {
-            BUILTIN_COL_INK_MUTED
-        }
-        lines.push(TlDeltaLine { left: move left, right: move right, color: col })
-        i += 1u64
     }
     lines
 }
@@ -999,7 +1085,7 @@ priv fn tl_ui_draw_receipt_well(
     th: kit_studio.StudioTheme,
     r: marrow.Rect,
     mut tl: TimelineBox,
-) {
+) needs { sys.SysC, RtC } {
     let sr: marrow.Rect = marrow.Rect {
         x: tl_ui_floor(r.x),
         y: tl_ui_floor(r.y),
@@ -1115,7 +1201,7 @@ priv fn tl_ui_draw_catchup_tab(
     mut tl: TimelineBox,
     pending_flush: u64,
     can_mutate: bool,
-) -> bool {
+) -> bool needs { sys.SysC, RtC } {
     let bx: f32 = body.x
     let bw: f32 = body.w
     let cy: f32 = body.y
@@ -1628,6 +1714,14 @@ priv fn rt_timeline_ui_draw(
     {
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
+        if sl[0u64].active_job.is_some()
+            && !sl[0u64].ui.status_is_err
+            && (sl[0u64].ui.status_msg == "Queued simulation."
+                || sl[0u64].ui.status_msg == "Queued dry-run preview."
+                || sl[0u64].ui.status_msg == "Applying previewed run.")
+        {
+            sl[0u64].ui.status_msg = ""
+        }
 
         // Header: beveled stone tabs (`Catch-Up` | `Timeline`), title, and `[X]` close button.
         let tab_w: f32 = 72.0f32

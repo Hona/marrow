@@ -8,6 +8,11 @@ import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.Xxh64;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import com.mojang.brigadier.tree.ArgumentCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import java.io.InputStream;
 import java.lang.classfile.ClassElement;
@@ -25,11 +30,28 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Collection;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.SuggestionBox;
+import net.minecraft.commands.arguments.SerializableArgument;
 import net.minecraft.commands.suggestions.SuggestionContext;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.Registry;
+import net.minecraft.network.chat.SignableCommand;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.permissions.PermissionProviderCheck;
+import net.minecraft.server.permissions.PermissionSet;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Unit and bytecode-verification tests for {@link Mc264ClientCommands},
@@ -245,6 +267,24 @@ public final class Mc264CommandsTest {
         }
         check(hookedFromPacket, "SuggestionBox.fromPacket invokes Mc264ClientCommands.onSuggestionBoxDispatcher");
         check(!hookedFromFullTree, "SuggestionBox.fromFullTree stays untouched");
+
+        // 3. Verify Mc264ClientCommands never calls raw Brigadier *ArgumentType factories
+        // (26.4.1 SignableCommand requires SerializableArgument wrappers).
+        byte[] ccBytes = readClassBytes(cl, Mc264Hooks.CLIENT_COMMANDS + ".class");
+        ClassModel ccModel = ClassFile.of().parse(ccBytes);
+        for (ClassElement ce : ccModel) {
+            if (ce instanceof MethodModel mm && mm.code().isPresent()) {
+                for (CodeElement codeEl : mm.code().get()) {
+                    if (codeEl instanceof InvokeInstruction inv) {
+                        String owner = inv.owner().asInternalName();
+                        boolean rawBrigadierArg = owner.startsWith("com/mojang/brigadier/arguments/")
+                            && !"com/mojang/brigadier/arguments/ArgumentType".equals(owner);
+                        check(!rawBrigadierArg,
+                            "Mc264ClientCommands must use SerializableArgument wrappers, not " + owner);
+                    }
+                }
+            }
+        }
     }
 
     private static void testSuggestionBoxRegistration() {
@@ -273,6 +313,51 @@ public final class Mc264CommandsTest {
             check(modRw.getChild(mut) != null, "mutating /mod " + mut + " present in local dev");
         }
         assertAllRestricted(modRw);
+        CommandNode<SuggestionContext> marrowRw = rw.getRoot().getChild("marrow");
+        check(marrowRw != null, "marrow registered (rw)");
+        assertAllRestricted(marrowRw);
+
+        // Every ArgumentCommandNode in both /mod and /marrow must be a 26.4.1 SerializableArgument wrapper.
+        check(assertAllSerializableArgs(modRo) == 0, "ro /mod has no argument nodes");
+        check(assertAllSerializableArgs(marrowRo) >= 10, "ro /marrow argument nodes checked");
+        int rwModArgs = assertAllSerializableArgs(modRw);
+        int rwMarrowArgs = assertAllSerializableArgs(marrowRw);
+        check(rwModArgs >= 10, "rw /mod argument nodes checked: " + rwModArgs);
+        check(rwMarrowArgs >= 10, "rw /marrow argument nodes checked: " + rwMarrowArgs);
+
+        // Parse and run SignableCommand.of on every argument-bearing branch (matches ClientPacketListener.sendCommand).
+        SuggestionContext ctx = new TestSuggestionContext();
+        for (String sample : List.of(
+            "marrow ff 10000",
+            "marrow ff 10000 5000 --exact",
+            "marrow fastforward 600 --exact",
+            "marrow forecast 1200 500 --exact",
+            "marrow catchup 100",
+            "marrow snapshot before break",
+            "marrow snap s1",
+            "marrow rewind latest",
+            "marrow rewind 1",
+            "marrow rewind before break",
+            "marrow xray radius 64",
+            "marrow quarantine grapple",
+            "marrow unquarantine grapple",
+            "mod new make a grapple",
+            "mod edit grapple make it faster",
+            "mod reload grapple",
+            "mod load grapple",
+            "mod disable grapple",
+            "mod enable grapple",
+            "mod rollback grapple 2",
+            "mod unload grapple",
+            "mod cancel 3"
+        )) {
+            ParseResults<SuggestionContext> parsed = rw.parse(sample, ctx);
+            check(parsed.getExceptions().isEmpty() && !parsed.getReader().canRead(),
+                "sample parses cleanly: '" + sample + "' errs=" + parsed.getExceptions()
+                    + " rem='" + parsed.getReader().getRemaining() + "'");
+            SignableCommand<SuggestionContext> signable = SignableCommand.of(parsed);
+            check(!signable.requiresSignature(), "sample does not require chat signature: " + sample);
+        }
     }
 
     private static void assertAllRestricted(CommandNode<SuggestionContext> node) {
@@ -281,6 +366,64 @@ public final class Mc264CommandsTest {
             "node '" + node.getName() + "' must require SuggestionBox.RESTRICTED_COMMAND_CHECK");
         for (CommandNode<SuggestionContext> child : node.getChildren()) {
             assertAllRestricted(child);
+        }
+    }
+
+    private static int assertAllSerializableArgs(CommandNode<SuggestionContext> node) {
+        int count = 0;
+        if (node instanceof ArgumentCommandNode<?, ?> argNode) {
+            check(SerializableArgument.castOrThrow(argNode.getType()) != null,
+                "arg node '" + argNode.getName() + "' passes SerializableArgument.castOrThrow");
+            check(SerializableArgument.unwrapOrThrow(argNode.getType()) != null,
+                "arg node '" + argNode.getName() + "' passes SerializableArgument.unwrapOrThrow");
+            count++;
+        }
+        for (CommandNode<SuggestionContext> child : node.getChildren()) {
+            count += assertAllSerializableArgs(child);
+        }
+        return count;
+    }
+
+    private static final class TestSuggestionContext implements SuggestionContext {
+        @Override public PermissionSet permissions() { return PermissionSet.ALL_PERMISSIONS; }
+        @Override public FeatureFlagSet enabledFeatures() { return FeatureFlagSet.of(); }
+        @Override public Collection<String> onlinePlayerNames() { return List.of(); }
+        @Override public Collection<String> allTeams() { return List.of(); }
+        @Override public Stream<Identifier> availableSounds() { return Stream.empty(); }
+        @Override public Stream<Identifier> availablePostEffects() { return Stream.empty(); }
+        @Override public MinecraftServer server() { return null; }
+        @Override public Level level() { return null; }
+        @Override public Set<ResourceKey<Level>> levels() { return Set.of(); }
+        @Override public Entity entity() { return null; }
+        @Override public Vec3 position() { return Vec3.ZERO; }
+        @Override public HolderLookup.Provider holderLookups() { return null; }
+        @Override public CompletableFuture<Suggestions> suggestObjectiveNames(CommandContext<?> c, SuggestionsBuilder b) {
+            return b.buildFuture();
+        }
+        @Override public CompletableFuture<Suggestions> customSuggestion(CommandContext<?> c) {
+            return Suggestions.empty();
+        }
+        @Override public <E> CompletableFuture<Suggestions> suggestRegistryElements(
+            CommandContext<?> c,
+            ResourceKey<? extends Registry<? extends E>> key,
+            ElementSuggestionType type,
+            SuggestionsBuilder b,
+            Predicate<E> filter
+        ) {
+            return b.buildFuture();
+        }
+        @Override public <E> void suggestRegistryElements(
+            HolderLookup<E> lookup,
+            ElementSuggestionType type,
+            SuggestionsBuilder b,
+            Predicate<E> filter
+        ) {}
+        @Override public <T extends net.minecraft.world.level.storage.loot.Validatable>
+            net.minecraft.commands.arguments.ValidationWrapper<T> getOrCreateValidationWrapper(
+                Holder<T> holder,
+                net.minecraft.util.context.ContextKeySet keys
+            ) {
+            throw new UnsupportedOperationException("unused in test");
         }
     }
 
@@ -388,6 +531,35 @@ public final class Mc264CommandsTest {
         check(calls.contains("ctl:marrow.ctl.sim.skip_catchup=1700000000000"), "skip_catchup ctl");
         check(calls.contains("cfg:marrow.xray.radius=64"), "xray radius cfg");
 
+        // /marrow rewind <id|latest|label>: exact label match, most recent on duplicates, crisp miss.
+        queries.put(HostCoreRuntime.QUERY_TIMELINE_JSON,
+            ("{\"catchup_mode\":\"prompt\",\"snapshots\":["
+                + "{\"id\":7,\"tick\":1200,\"label\":\"before\",\"total_bytes\":512},"
+                + "{\"id\":9,\"tick\":1400,\"label\":\"dup\",\"total_bytes\":512},"
+                + "{\"id\":12,\"tick\":1600,\"label\":\"dup\",\"total_bytes\":512},"
+                + "{\"id\":10,\"tick\":1500,\"label\":\"dup\",\"total_bytes\":512},"
+                + "{\"id\":15,\"tick\":1800,\"label\":\"before break\",\"total_bytes\":512}"
+                + "]}").getBytes(StandardCharsets.UTF_8));
+        calls.clear();
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind before").getFirst().ok(), "rewind by label ok");
+        check(calls.contains("rewind:7"), "rewind by label resolves #7");
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind dup").getFirst().ok(), "rewind dup label ok");
+        check(calls.contains("rewind:12"), "rewind dup label picks most recent #12");
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind before break").getFirst().ok(), "rewind multi-word label ok");
+        check(calls.contains("rewind:15"), "rewind multi-word label resolves #15");
+        Mc264ServerCommands.CommandReply caseMiss = Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind Before").getFirst();
+        check(!caseMiss.ok() && "No snapshot found matching 'Before'.".equals(caseMiss.message()),
+            "rewind label match is exact/case-sensitive: " + caseMiss.message());
+        Mc264ServerCommands.CommandReply miss = Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind nope").getFirst();
+        check(!miss.ok() && "No snapshot found matching 'nope'.".equals(miss.message()),
+            "rewind missing label message: " + miss.message());
+        Mc264ServerCommands.CommandReply zeroMiss = Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind 0").getFirst();
+        check(!zeroMiss.ok() && "No snapshot found matching '0'.".equals(zeroMiss.message()),
+            "rewind 0 does not alias latest: " + zeroMiss.message());
+        Mc264ServerCommands.CommandReply emptyRw = Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind").getFirst();
+        check(!emptyRw.ok() && "Usage: /marrow rewind <id|latest|label>".equals(emptyRw.message()),
+            "rewind empty usage: " + emptyRw.message());
+
         // Pending catchup ticks above MAX_SIM_TICKS are clamped.
         queries.put(HostCoreRuntime.QUERY_TIMELINE_JSON,
             "{\"catchup_mode\":\"prompt\",\"snapshots\":[],\"pending_catchup\":{\"ticks\":99999999}}"
@@ -428,6 +600,12 @@ public final class Mc264CommandsTest {
         Mc264ServerCommands.CommandReply ovfReply = Mc264ServerCommands.formatRewindReply(ovf);
         check(!ovfReply.ok() && ovfReply.message().contains("Marrow block changes"),
             "formatRewindReply explains block delta overflow");
+        var itemOvf = Mc264TimelineSidecar.RewindResult.fail(
+            Mc264TimelineSidecar.RewindStatus.ITEM_ENTITY_OVERFLOW, 6L, -8);
+        check(Mc264ServerCommands.rewindResultToRc(itemOvf) == -8, "rewindResultToRc item overflow");
+        Mc264ServerCommands.CommandReply itemOvfReply = Mc264ServerCommands.formatRewindReply(itemOvf);
+        check(!itemOvfReply.ok() && itemOvfReply.message().contains("dropped item entities"),
+            "formatRewindReply explains item entity overflow");
 
         // End-to-end dispatch -> Mc264TimelineSidecar -> tickWith pumps step_ff and flush_step.
         List<String> nativeCalls = new ArrayList<>();

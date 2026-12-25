@@ -11931,6 +11931,7 @@ priv fn rt_dispatch_world_render_instanced_boxed(
 @derive(Copy)
 priv struct RtHudPhase {
     pub run_dyn: bool
+    pub dispatch_mods: bool
     pub out_flags: u32
     pub fbw: i32
     pub fbh: i32
@@ -12036,6 +12037,7 @@ priv fn rt_dispatch_hud_pre(
         }
         return RtHudPhase {
             run_dyn: false,
+            dispatch_mods: false,
             out_flags: out_flags,
             fbw: fbw,
             fbh: fbh,
@@ -12073,6 +12075,8 @@ priv fn rt_dispatch_hud_pre(
     if hud_hidden || hud_screen_closed {
         ui.clear_exclusions(mut ctx_begin_sl68[0u64])
         ui.reset_double_click(mut ctx_begin_sl68[0u64])
+    } else if builtin_open_before {
+        ui.clear_exclusions(mut ctx_begin_sl68[0u64])
     }
     let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
     ui.set_frame_time_ms(mut ctx_begin_sl68[0u64], wall_time_ns / 1_000_000u64)
@@ -12106,9 +12110,17 @@ priv fn rt_dispatch_hud_pre(
         rt_box_put<HostBridge>(bh, move b_vm_bx69)
     }
     let prev_hud_focus_slot: u32 = core.hud_focus_slot
+    // Keep built-in 0xFF00+ modals isolated so mod HUD overlays (such as JEI)
+    // cannot render over them or intercept clicks while still running hud_post.
+    let dispatch_mods: bool = core.builtin_screen == 0u16
+    if !dispatch_mods {
+        core.hud_popover_slots = [0u64; 16]
+        core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    }
     clear_dynamic_mod_context(hook_bit)
     RtHudPhase {
         run_dyn: true,
+        dispatch_mods: dispatch_mods,
         out_flags: out_flags,
         fbw: fbw,
         fbh: fbh,
@@ -12650,7 +12662,7 @@ priv fn rt_dispatch_boxed(
             rt_dispatch_hud_pre(mut core_sl[0u64], bh, uh, frame_addr)
         }
         let h_flags: u32 = hud_ph.out_flags
-        if hud_ph.run_dyn {
+        if hud_ph.run_dyn && hud_ph.dispatch_mods {
             h_flags = h_flags | rt_dispatch_dyn_boxed(ch, domain, frame_addr, hook_bit, false)
         }
         let core_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
@@ -12926,7 +12938,7 @@ priv fn rt_dispatch_boxed(
             if ((core_sl[0u64].host_flags | live_flags) & wire.HOST_FLAG_SERVER) == 0u32 {
                 let frame_player: u64 = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
                 let ev_ctx: marrow.EventContext = rt_event_from_frame(core_sl[0u64].frame.bytes, hook_bit, frame_player)
-                if has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
+                if core_sl[0u64].builtin_screen == 0u16 && has_subscribed_dyn_mods_with(core_sl[0u64], hook_bit) {
                     let ev: Option<marrow.ScreenMouseEvent> = rt_decode_screen_mouse_event()
                     sync_bridge_from_core(mut core_sl[0u64], false, false, frame_addr)
                     rt_set_bridge_current_event(ev_ctx)

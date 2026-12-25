@@ -293,6 +293,7 @@ priv fn wbt_init_frame(f_addr: u64, ce: u64, cc: u64, sc: u64, dev: bool, auto_c
 priv struct WbtPrivacyState {
     pub input_calls: u32
     pub hud_calls: u32
+    pub tick_calls: u32
     pub saw_bridge_chars: u64
     pub saw_keys_down: u64
     pub saw_keys_tapped: u64
@@ -314,8 +315,12 @@ priv layer WbtPrivacyDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
         let st: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
         if a1 == wire.HOOK_INPUT {
             st.input_calls += 1u32
-        } else if a1 == wire.HOOK_HUD_2D {
-            st.hud_calls += 1u32
+        } else if a1 == wire.HOOK_HUD_2D || a1 == wire.HOOK_CLIENT_TICK {
+            if a1 == wire.HOOK_HUD_2D {
+                st.hud_calls += 1u32
+            } else {
+                st.tick_calls += 1u32
+            }
             let bh: u64 = bridge_handle()
             if bh != 0u64 {
                 let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -330,13 +335,15 @@ priv layer WbtPrivacyDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
                 st.saw_key_mods = st.saw_key_mods | b_sl[0u64].key_mods
                 rt_box_put<HostBridge>(bh, move b_bx)
             }
-            let uh: u64 = ui_handle()
-            if uh != 0u64 {
-                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
-                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
-                st.saw_ctx_chars += u_sl[0u64].char_count
-                st.saw_ctx_keys += u_sl[0u64].key_count
-                rt_box_put<ui.UiContext>(uh, move u_bx)
+            if a1 == wire.HOOK_HUD_2D {
+                let uh: u64 = ui_handle()
+                if uh != 0u64 {
+                    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                    st.saw_ctx_chars += u_sl[0u64].char_count
+                    st.saw_ctx_keys += u_sl[0u64].key_count
+                    rt_box_put<ui.UiContext>(uh, move u_bx)
+                }
             }
         }
         std.hot.box_put<WbtPrivacyState>(sh, move st)
@@ -1079,6 +1086,7 @@ test "workbench_ui_escape_blur_then_close_and_input_privacy" {
         let sh: u64 = std.hot.box_new<WbtPrivacyState>(WbtPrivacyState {
             input_calls: 0u32,
             hud_calls: 0u32,
+            tick_calls: 0u32,
             saw_bridge_chars: 0u64,
             saw_keys_down: 0u64,
             saw_keys_tapped: 0u64,
@@ -1092,8 +1100,8 @@ test "workbench_ui_escape_blur_then_close_and_input_privacy" {
             let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
             c_sl[0u64].loader.slots[0u64].active = true
             c_sl[0u64].loader.slots[0u64].enabled = true
-            c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
-            c_sl[0u64].loader.active_hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
+            c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK
+            c_sl[0u64].loader.active_hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK
             c_sl[0u64].active_dyn_slots_valid = false
             rt_box_put<RuntimeCore>(ch, move c_bx)
         }
@@ -1123,10 +1131,11 @@ test "workbench_ui_escape_blur_then_close_and_input_privacy" {
                 c_sl[0u64].key_mods = marrow.MOD_SHIFT
                 rt_box_put<RuntimeCore>(ch, move c_bx)
             }
-            // Also set a raw host key bitmap bit (key 80 = word 1, bit 16) while held across HOOK_HUD_2D.
+            // Also set a raw host key bitmap bit (key 80 = word 1, bit 16) while held across HOOK_CLIENT_TICK and HOOK_HUD_2D.
             raw_write_u64(f_addr + wire.HF_KEY_BITMAP + 8u64, 1u64 << 16u32)
             sp_push_key(ce, 80u32, 1i32)
             let _in1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let _ct1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
             let h1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
             raw_write_u64(f_addr + wire.HF_KEY_BITMAP + 8u64, 0u64)
             sp_push_key(ce, 80u32, 0i32)
@@ -1143,7 +1152,8 @@ test "workbench_ui_escape_blur_then_close_and_input_privacy" {
 
             let st: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
             assert st.input_calls == 0u32
-            assert st.hud_calls >= 2u32
+            assert st.hud_calls == 0u32
+            assert st.tick_calls >= 2u32
             assert st.saw_bridge_chars == 0u64
             assert st.saw_keys_down == 0u64
             assert st.saw_keys_tapped == 0u64
@@ -1219,6 +1229,7 @@ test "workbench_ui_escape_blur_then_close_and_input_privacy" {
             raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
             let _h_after: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
             let st2: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
+            assert st2.hud_calls == 1u32
             assert st2.saw_bridge_chars == 0u64
             assert st2.saw_ctx_chars == 0u16
             assert st2.saw_ctx_keys == 0u8

@@ -838,7 +838,7 @@ test "spine_builtin_ui_deferred_open_escape_and_input_isolation" {
             // Host echoes RT_MC_SCREEN_MARROW.
             raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
 
-            // HOOK_INPUT is isolated from dynamic mods, and typed_chars are hidden on HOOK_HUD_2D.
+            // HOOK_INPUT and HOOK_HUD_2D are isolated from dynamic mods while a built-in screen is open.
             {
                 let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
                 let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
@@ -863,10 +863,19 @@ test "spine_builtin_ui_deferred_open_escape_and_input_isolation" {
             sp_push_key(ce, 65u32, 0i32)
             let _hud1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
             {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert !c_sl[0u64].world_borrowed_to_bridge
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                let bh_h: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_h)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].is_server_hook
+                rt_box_put<HostBridge>(bh_h, move b_bx)
                 let st: SpineDynState = std.hot.box_take<SpineDynState>(sh)
                 assert st.input_calls == 0u32
-                assert st.hud_calls == 1u32
-                assert st.last_typed_len == 0u64
+                assert st.hud_calls == 0u32
                 std.hot.box_put<SpineDynState>(sh, move st)
             }
 
@@ -926,13 +935,16 @@ test "spine_builtin_ui_deferred_open_escape_and_input_isolation" {
                 rt_box_put<RuntimeCore>(ch, move c_bx)
             }
 
-            // After closing, HOOK_INPUT reaches the dynamic mod again.
+            // After closing, HOOK_INPUT and HOOK_HUD_2D reach the dynamic mod again (no leaked chars).
             raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
             sp_push_key(ce, 66u32, 1i32)
             let _in2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
             sp_push_key(ce, 66u32, 0i32)
+            let _hud2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
             let st_end: SpineDynState = std.hot.box_take<SpineDynState>(sh)
             assert st_end.input_calls == 1u32
+            assert st_end.hud_calls == 1u32
+            assert st_end.last_typed_len == 0u64
             std.hot.box_put<SpineDynState>(sh, move st_end)
         }
 
