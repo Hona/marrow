@@ -89,6 +89,7 @@ public final class VirtualPackV2Test {
             testIssue341DevAssetValidation();
             testMc264WorldgenAndDatapackSupport();
             testMc264ExtraDataLayerWorldgenFiltering();
+            testMc264ExtraDataLayerAdvancementCascades();
             testBuiltinResourcePacks();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
 
@@ -8760,6 +8761,335 @@ public final class VirtualPackV2Test {
             "unloadedServerData records rejected layer 1 advancement");
         check(unloaded.containsKey("marrow_layers/2/data/mekanism/worldgen/placed_feature/only_dangling.json"),
             "unloadedServerData records dangling layer 2 placed_feature");
+    }
+
+    private static void testMc264ExtraDataLayerAdvancementCascades() {
+        String okRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],"
+            + "\"result\":{\"id\":\"minecraft:cobblestone\",\"count\":1}}";
+        String badRecipe = "{\"type\":\"demo:custom_machine\",\"input\":\"minecraft:stone\"}";
+        String tickRoot = "{\"criteria\":{\"c\":{\"trigger\":\"minecraft:tick\"}}}";
+        String badRoot = "{\"criteria\":{\"c\":{\"trigger\":\"demo:custom_trigger\"}}}";
+        String tickChildFmt = "{\"parent\":\"%s\",\"criteria\":{\"c\":{\"trigger\":\"minecraft:tick\"}}}";
+        String recAdvFmt = "{\"parent\":\"%s\",\"criteria\":{\"r\":{\"trigger\":\"minecraft:recipe_unlocked\","
+            + "\"conditions\":{\"recipe\":\"%s\"}}}}";
+        String recArrBad = "{\"parent\":\"minecraft:recipes/root\",\"criteria\":{\"r\":{"
+            + "\"trigger\":\"minecraft:recipe_unlocked\","
+            + "\"conditions\":{\"recipes\":[\"demo:ok_l0_rec\",\"demo:bad_l1_rec\"]}}}}";
+        String l1ChildOfL0 = String.format(tickChildFmt, "demo:bad_l0_root");
+
+        VfsSection vfs = buildVfs(
+            // Recipes across layers 0, 1, and 2.
+            entry("data/demo/recipe/ok_l0_rec.json", okRecipe),
+            entry("data/demo/recipe/bad_l0_rec.json", badRecipe),
+            entry("data/demo/recipe/replaced_rec.json", badRecipe),
+            entry("marrow_layers/1/data/demo/recipe/ok_l0_rec.json", badRecipe),
+            entry("marrow_layers/1/data/demo/recipe/ok_l1_rec.json", okRecipe),
+            entry("marrow_layers/1/data/demo/recipe/bad_l1_rec.json", badRecipe),
+            entry("marrow_layers/1/data/demo/recipe/replaced_rec.json", okRecipe),
+            entry("marrow_layers/2/data/demo/recipe/ok_l2_rec.json", okRecipe),
+
+            // 1. Excluded layer-0 parent -> layer 1 -> layer 2 (cross-namespace).
+            entry("data/demo/advancement/bad_l0_root.json", badRoot),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_l0.json", l1ChildOfL0),
+            entry("marrow_layers/2/data/other/advancement/l2_grandchild_of_l0.json",
+                String.format(tickChildFmt, "demo:l1_child_of_l0")),
+
+            // 2. Excluded layer-1 parent -> layer 1 -> layer 2 -> layer 0 (and layer 3 trimmed).
+            entry("marrow_layers/1/data/demo/advancement/bad_l1_root.json", badRoot),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_l1.json",
+                String.format(tickChildFmt, "demo:bad_l1_root")),
+            entry("marrow_layers/2/data/demo/advancement/l2_grandchild_of_l1.json",
+                String.format(tickChildFmt, "demo:l1_child_of_l1")),
+            entry("data/demo/advancement/l0_child_of_l2.json",
+                String.format(tickChildFmt, "demo:l2_grandchild_of_l1")),
+            entry("data/other_dead/advancement/l0_only_child.json",
+                String.format(tickChildFmt, "demo:bad_l1_root")),
+            entry("marrow_layers/3/data/demo/advancement/l3_only_cascaded.json",
+                String.format(tickChildFmt, "demo:l2_grandchild_of_l1")),
+
+            // 3. Unconditionally excluded loader-namespace parent on layer 1.
+            entry("marrow_layers/1/data/neoforge/advancement/loader_root.json", tickRoot),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_loader.json",
+                String.format(tickChildFmt, "neoforge:loader_root")),
+
+            // 4. Extra-layer recipe_unlocked deferrals and cascades (plus valid references).
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_bad_l0.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:bad_l0_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_bad_l1.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:bad_l1_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_missing.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:no_such_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_arr_bad.json", recArrBad),
+            entry("marrow_layers/2/data/demo/advancement/l2_child_of_bad_rec.json",
+                String.format(tickChildFmt, "demo:l1_rec_bad_l1")),
+            entry("data/demo/advancement/l0_child_of_bad_rec.json",
+                String.format(tickChildFmt, "demo:l1_rec_missing")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_ok_l0.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:ok_l0_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_ok_l1.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:ok_l1_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_ok_l2.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:ok_l2_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_replaced.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:replaced_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_rec_vanilla.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "minecraft:stick")),
+
+            // 5. Rejected layer-1 overrides must not poison valid layer-0 advancements (including
+            // an override failing both recipe_unlocked and parent cascade to guard against double-decrement).
+            entry("data/demo/advancement/keep_rec_root.json", tickRoot),
+            entry("marrow_layers/1/data/demo/advancement/keep_rec_root.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:bad_l1_rec")),
+            entry("data/demo/advancement/l0_child_of_keep_rec.json",
+                String.format(tickChildFmt, "demo:keep_rec_root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_keep_rec.json",
+                String.format(tickChildFmt, "demo:keep_rec_root")),
+
+            entry("data/demo/advancement/keep_parent_root.json", tickRoot),
+            entry("marrow_layers/1/data/demo/advancement/keep_parent_root.json",
+                String.format(tickChildFmt, "demo:bad_l0_root")),
+            entry("data/demo/advancement/l0_child_of_keep_parent.json",
+                String.format(tickChildFmt, "demo:keep_parent_root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_keep_parent.json",
+                String.format(tickChildFmt, "demo:keep_parent_root")),
+
+            entry("data/demo/advancement/keep_both_root.json", tickRoot),
+            entry("marrow_layers/1/data/demo/advancement/keep_both_root.json",
+                String.format(recAdvFmt, "demo:bad_l0_root", "demo:bad_l1_rec")),
+            entry("data/demo/advancement/l0_child_of_keep_both.json",
+                String.format(tickChildFmt, "demo:keep_both_root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_keep_both.json",
+                String.format(tickChildFmt, "demo:keep_both_root")),
+
+            // 6. Valid layer-1 overrides rescue rejected layer-0 entries; all-bad copies still cascade.
+            entry("data/demo/advancement/rescued_root.json", badRoot),
+            entry("marrow_layers/1/data/demo/advancement/rescued_root.json", tickRoot),
+            entry("data/demo/advancement/l0_child_of_rescued.json",
+                String.format(tickChildFmt, "demo:rescued_root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_rescued.json",
+                String.format(tickChildFmt, "demo:rescued_root")),
+
+            entry("data/demo/advancement/rescued_rec_root.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:bad_l0_rec")),
+            entry("marrow_layers/1/data/demo/advancement/rescued_rec_root.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:ok_l1_rec")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_rescued_rec.json",
+                String.format(tickChildFmt, "demo:rescued_rec_root")),
+
+            entry("data/demo/advancement/rescued_parent_root.json",
+                String.format(tickChildFmt, "demo:bad_l0_root")),
+            entry("marrow_layers/1/data/demo/advancement/rescued_parent_root.json",
+                String.format(tickChildFmt, "minecraft:story/root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_rescued_parent.json",
+                String.format(tickChildFmt, "demo:rescued_parent_root")),
+
+            entry("data/demo/advancement/both_bad_root.json",
+                String.format(tickChildFmt, "demo:bad_l0_root")),
+            entry("marrow_layers/1/data/demo/advancement/both_bad_root.json",
+                String.format(tickChildFmt, "demo:bad_l1_root")),
+            entry("marrow_layers/1/data/demo/advancement/l1_child_of_both_bad.json",
+                String.format(tickChildFmt, "demo:both_bad_root")),
+
+            entry("data/demo/advancement/rescued_then_rec_bad.json", badRoot),
+            entry("marrow_layers/1/data/demo/advancement/rescued_then_rec_bad.json",
+                String.format(recAdvFmt, "minecraft:recipes/root", "demo:no_such_rec")),
+            entry("data/demo/advancement/l0_child_of_rescued_then_bad.json",
+                String.format(tickChildFmt, "demo:rescued_then_rec_bad")),
+
+            // 7. Non-deferred external parent and minecraft-namespace advancement stay kept.
+            entry("marrow_layers/1/data/demo/advancement/l1_ext_parent.json",
+                String.format(tickChildFmt, "extmod:unknown_root")),
+            entry("marrow_layers/1/data/minecraft/advancement/mc_child.json",
+                String.format(tickChildFmt, "demo:bad_l0_root"))
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, vfs.vfs, vfs.arena);
+
+        // Trailing layer 3 trimmed; layer 2 keeps only demo:ok_l2_rec and drops empty 'other' namespace.
+        checkEq(2, vp.extraDataLayerCount(), "trailing empty layer 3 trimmed after advancement cascade");
+        check(!vp.getExtraDataLayerNamespaces(2).contains("other"),
+            "layer 2 empty 'other' namespace removed after cascade");
+        check(vp.getExtraDataLayerNamespaces(2).contains("demo"),
+            "layer 2 keeps 'demo' namespace for valid recipe");
+        checkEq(Collections.emptyList(), vp.listExtraDataLayerPaths(2, "demo", "advancement"),
+            "layer 2 cascaded advancements omitted from listing");
+        check(!vp.getNamespaces(true).contains("other_dead"),
+            "layer 0 empty 'other_dead' namespace removed after cross-layer cascade");
+
+        // Parent cascades (upward, same-layer, downward, and loader-namespace).
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_l0.json") == null,
+            "layer 1 child of excluded layer 0 parent excluded");
+        check(vp.getExtraDataLayerResource(2, "other", "advancement/l2_grandchild_of_l0.json") == null,
+            "layer 2 cross-ns grandchild of excluded layer 0 parent excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/bad_l1_root.json") == null,
+            "layer 1 invalid root excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_l1.json") == null,
+            "layer 1 child of excluded layer 1 parent excluded");
+        check(vp.getExtraDataLayerResource(2, "demo", "advancement/l2_grandchild_of_l1.json") == null,
+            "layer 2 grandchild of excluded layer 1 parent excluded");
+        check(vp.getResource(true, "demo", "advancement/l0_child_of_l2.json") == null,
+            "layer 0 child of cascaded layer 2 parent excluded");
+        check(vp.getResource(true, "other_dead", "advancement/l0_only_child.json") == null,
+            "layer 0 child of excluded layer 1 parent excluded");
+        check(vp.getExtraDataLayerResource(3, "demo", "advancement/l3_only_cascaded.json") == null,
+            "layer 3 cascaded advancement blocked");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_loader.json") == null,
+            "layer 1 child of unconditionally excluded loader-ns parent excluded");
+        checkStr(l1ChildOfL0, vp.getRaw("marrow_layers/1/data/demo/advancement/l1_child_of_l0.json"),
+            "getRaw preserves cascade-excluded extra-layer advancement");
+
+        // recipe_unlocked cascades and valid rewrites.
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_rec_bad_l0.json") == null,
+            "layer 1 adv referencing deferred layer 0 recipe excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_rec_bad_l1.json") == null,
+            "layer 1 adv referencing deferred layer 1 recipe excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_rec_missing.json") == null,
+            "layer 1 adv referencing missing mod recipe excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_rec_arr_bad.json") == null,
+            "layer 1 adv referencing recipe array with deferred entry excluded");
+        check(vp.getExtraDataLayerResource(2, "demo", "advancement/l2_child_of_bad_rec.json") == null,
+            "layer 2 child of recipe-deferred layer 1 adv excluded");
+        check(vp.getResource(true, "demo", "advancement/l0_child_of_bad_rec.json") == null,
+            "layer 0 child of recipe-deferred layer 1 adv excluded");
+
+        String[][] expectedKeptRec = new String[][] {
+            { "l1_rec_ok_l0", "demo:ok_l0_rec" },
+            { "l1_rec_ok_l1", "demo:ok_l1_rec" },
+            { "l1_rec_ok_l2", "demo:ok_l2_rec" },
+            { "l1_rec_replaced", "demo:replaced_rec" },
+            { "l1_rec_vanilla", "minecraft:stick" }
+        };
+        for (String[] pair : expectedKeptRec) {
+            byte[] got = vp.getExtraDataLayerResource(1, "demo", "advancement/" + pair[0] + ".json");
+            check(got != null, "layer 1 valid recipe_unlocked adv kept: " + pair[0]);
+            String text = new String(got, StandardCharsets.UTF_8);
+            check(text.contains("\"recipes\":\"" + pair[1] + "\""),
+                "layer 1 recipe_unlocked rewritten for " + pair[0] + ": " + text);
+        }
+
+        // Layer-0 entries not poisoned by rejected layer-1 overrides (including double-decrement case).
+        for (String stem : new String[] { "keep_rec", "keep_parent", "keep_both" }) {
+            check(vp.getExtraDataLayerResource(1, "demo", "advancement/" + stem + "_root.json") == null,
+                "layer 1 invalid override excluded: " + stem);
+            checkStr(tickRoot, vp.getResource(true, "demo", "advancement/" + stem + "_root.json"),
+                "layer 0 valid root preserved: " + stem);
+            check(vp.resourceExists(true, "demo", "advancement/l0_child_of_" + stem + ".json"),
+                "layer 0 child not poisoned: " + stem);
+            check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_" + stem + ".json") != null,
+                "layer 1 child not poisoned: " + stem);
+        }
+
+        // Valid layer-1 overrides rescue rejected layer-0 entries; all-bad copies cascade.
+        check(!vp.resourceExists(true, "demo", "advancement/rescued_root.json"),
+            "layer 0 invalid rescued_root excluded");
+        checkStr(tickRoot, vp.getExtraDataLayerResource(1, "demo", "advancement/rescued_root.json"),
+            "layer 1 valid rescued_root kept");
+        check(vp.resourceExists(true, "demo", "advancement/l0_child_of_rescued.json"),
+            "layer 0 child of rescued_root kept");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_rescued.json") != null,
+            "layer 1 child of rescued_root kept");
+
+        check(!vp.resourceExists(true, "demo", "advancement/rescued_rec_root.json"),
+            "layer 0 recipe-deferred rescued_rec_root excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/rescued_rec_root.json") != null,
+            "layer 1 valid rescued_rec_root kept");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_rescued_rec.json") != null,
+            "layer 1 child of rescued_rec_root kept");
+
+        check(!vp.resourceExists(true, "demo", "advancement/rescued_parent_root.json"),
+            "layer 0 parent-deferred rescued_parent_root excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/rescued_parent_root.json") != null,
+            "layer 1 valid rescued_parent_root kept");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_rescued_parent.json") != null,
+            "layer 1 child of rescued_parent_root kept");
+
+        check(!vp.resourceExists(true, "demo", "advancement/both_bad_root.json"),
+            "layer 0 both_bad_root excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/both_bad_root.json") == null,
+            "layer 1 both_bad_root excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_both_bad.json") == null,
+            "layer 1 child of both_bad_root cascade-excluded once all copies fail");
+
+        check(!vp.resourceExists(true, "demo", "advancement/rescued_then_rec_bad.json"),
+            "layer 0 rescued_then_rec_bad excluded");
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/rescued_then_rec_bad.json") == null,
+            "layer 1 rescued_then_rec_bad excluded for missing recipe");
+        check(!vp.resourceExists(true, "demo", "advancement/l0_child_of_rescued_then_bad.json"),
+            "layer 0 child of rescued_then_rec_bad cascade-excluded");
+
+        // External non-deferred parent and minecraft-namespace advancement stay kept.
+        check(vp.getExtraDataLayerResource(1, "demo", "advancement/l1_ext_parent.json") != null,
+            "layer 1 adv with non-deferred external parent kept");
+        check(vp.getExtraDataLayerResource(1, "minecraft", "advancement/mc_child.json") != null,
+            "layer 1 minecraft-namespace adv never deferred");
+
+        // Exact layer-1 listing and unloadedServerData reasons (no double-counting).
+        checkEq(
+            Arrays.asList(
+                "advancement/l1_child_of_keep_both.json",
+                "advancement/l1_child_of_keep_parent.json",
+                "advancement/l1_child_of_keep_rec.json",
+                "advancement/l1_child_of_rescued.json",
+                "advancement/l1_child_of_rescued_parent.json",
+                "advancement/l1_child_of_rescued_rec.json",
+                "advancement/l1_ext_parent.json",
+                "advancement/l1_rec_ok_l0.json",
+                "advancement/l1_rec_ok_l1.json",
+                "advancement/l1_rec_ok_l2.json",
+                "advancement/l1_rec_replaced.json",
+                "advancement/l1_rec_vanilla.json",
+                "advancement/rescued_parent_root.json",
+                "advancement/rescued_rec_root.json",
+                "advancement/rescued_root.json"
+            ),
+            vp.listExtraDataLayerPaths(1, "demo", "advancement"),
+            "layer 1 lists only surviving demo advancements"
+        );
+        Map<String, String> unloaded = vp.unloadedServerData();
+        checkEq(unloaded.size(), vp.deferredServerDataCount(),
+            "deferredServerDataCount matches unloadedServerData size with no double-counting");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/l1_child_of_l0.json")
+                .contains("parent advancement 'demo:bad_l0_root'"),
+            "unloaded reason records layer 0 parent");
+        check(unloaded.get("marrow_layers/2/data/other/advancement/l2_grandchild_of_l0.json")
+                .contains("parent advancement 'demo:l1_child_of_l0'"),
+            "unloaded reason records layer 1 parent");
+        check(unloaded.get("data/demo/advancement/l0_child_of_l2.json")
+                .contains("parent advancement 'demo:l2_grandchild_of_l1'"),
+            "unloaded reason records layer 2 parent");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/l1_rec_bad_l0.json")
+                .contains("demo:bad_l0_rec"),
+            "unloaded reason records deferred layer 0 recipe");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/l1_rec_bad_l1.json")
+                .contains("demo:bad_l1_rec"),
+            "unloaded reason records deferred layer 1 recipe");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/l1_rec_missing.json")
+                .contains("demo:no_such_rec"),
+            "unloaded reason records missing mod recipe");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/l1_rec_arr_bad.json")
+                .contains("demo:bad_l1_rec"),
+            "unloaded reason records deferred recipe in array");
+        check(unloaded.get("marrow_layers/1/data/demo/advancement/keep_both_root.json")
+                .contains("demo:bad_l1_rec"),
+            "keep_both_root override keeps its recipe deferral reason without overwrite");
+        check(unloaded.get("marrow_layers/2/data/demo/advancement/l2_child_of_bad_rec.json")
+                .contains("parent advancement 'demo:l1_rec_bad_l1'"),
+            "unloaded reason records recipe-deferred parent");
+
+        // Pre-26.4 still runs extra-layer parent cascade while keeping recipe_unlocked untouched.
+        VirtualPackV2 vp261 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp261.mountSlot(0, vfs.vfs, vfs.arena);
+        check(vp261.getExtraDataLayerResource(1, "demo", "advancement/l1_child_of_l0.json") == null,
+            "26.1.2 cascades excluded layer 0 parent onto layer 1");
+        check(vp261.getExtraDataLayerResource(2, "demo", "advancement/l2_grandchild_of_l1.json") == null,
+            "26.1.2 cascades excluded layer 1 parent onto layer 2");
+        check(vp261.getExtraDataLayerResource(1, "demo", "advancement/l1_rec_missing.json") != null,
+            "26.1.2 does not run 26.4+ recipe_unlocked deferral on extra layers");
+        check(vp261.getExtraDataLayerResource(1, "demo", "advancement/keep_both_root.json") == null,
+            "26.1.2 cascades keep_both_root layer 1 override via parent");
+        check(vp261.resourceExists(true, "demo", "advancement/l0_child_of_keep_both.json"),
+            "26.1.2 keeps layer 0 child of keep_both_root");
     }
 
     private static Path locateMc264Jar() {
