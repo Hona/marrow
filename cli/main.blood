@@ -2324,8 +2324,11 @@ test "cli_install_prism_1_7_10_generates_standalone_pack" {
         defer {
             fs_remove_tree_quiet(base)
         }
+        let test_agent: str = pjoin_os(base, "marrow-agent-core.jar")
+        assert fs_write_text(test_agent, "PK-dummy-agent")
         let args: Vec<str> = [
             "install", "--prism", "1.7.10", "--prism-dir", base.clone(), "--name", "Marrow 1.7.10 Test",
+            "--agent-jar", test_agent.clone(),
         ]
         assert cmd_install(args) == 0u8
 
@@ -2385,6 +2388,7 @@ test "cli_install_prism_1_7_10_generates_standalone_pack" {
         // Re-running on an existing instance preserves instance.cfg and keeps mmc-pack.json identical.
         let again: Vec<str> = [
             "install", "--prism", "1.7.10", "--prism-dir", base.clone(), "--name", "Marrow 1.7.10 Test",
+            "--agent-jar", test_agent.clone(),
         ]
         assert cmd_install(again) == 0u8
         let pack_disk2: str = match fs_read_text(pack_path) {
