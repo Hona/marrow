@@ -18,7 +18,11 @@ import net.minecraft.world.item.ShieldItem;
 public final class Mc264EntityTraitsClient {
     private static final int NV_FADE_START_TICKS = 12 * 20;
     private static final int NV_FADE_END_TICKS = 11 * 20;
-    private static final float UPRIGHT_SPEAR_X_ROT = -((float) Math.PI * 0.5f) + 0.8f;
+    // SpearAnimations.thirdPersonHandUse computes -PI/2 + head.xRot + 0.8f.
+    // Substitute head.xRot = -PI/4 so the arm rests near -89.2 deg and ItemInHandLayer's
+    // -90 deg X rotation holds an upright-authored (+Y) item vertically instead of 45 deg forward.
+    static final float UPRIGHT_SPEAR_X_ROT =
+        -((float) Math.PI * 0.5f) - ((float) Math.PI * 0.25f) + 0.8f;
 
     private Mc264EntityTraitsClient() {}
 
@@ -73,9 +77,13 @@ public final class Mc264EntityTraitsClient {
         boolean upright = (stack.getItem() instanceof MarrowItem mi && mi.isUprightSpearHold())
             || (stack.getItem() instanceof MarrowBlockItem mbi && mbi.isUprightSpearHold());
         if (!upright) return false;
-        int dir = side == HumanoidArm.RIGHT ? 1 : -1;
+        applyUprightSpearPose(arm, side == HumanoidArm.RIGHT);
+        return true;
+    }
+
+    static void applyUprightSpearPose(ModelPart arm, boolean rightArm) {
+        int dir = rightArm ? 1 : -1;
         arm.yRot = -0.1f * dir;
         arm.xRot = UPRIGHT_SPEAR_X_ROT;
-        return true;
     }
 }
