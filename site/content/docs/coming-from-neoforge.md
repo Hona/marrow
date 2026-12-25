@@ -16,13 +16,13 @@ Your NeoForge instincts carry straight over to Marrow. You still separate conten
 |---|---|---|
 | neoforge.mods.toml | `marrow.blood` (+ `package.blood`) | Declares `caps` and `hooks` up front, checked at fuse time. |
 | DeferredRegister | `content.ContentPackBuilder` | Packs 16 fixed-stride tables into an `MCNT` blob in `.clot` slot 10. |
-| @SubscribeEvent / IEventBus | `hooks: [...]` + `on_*` functions | Static topological dispatch across 54 typed hooks; zero reflection. |
+| @SubscribeEvent / IEventBus | `hooks: [...]` + `on_*` functions | Static topological dispatch across 55 typed hooks; zero reflection. |
 | RegisterMenuScreensEvent | `kit_vanilla` + `marrow.Ui` | Immediate-mode, pixel-snapped screens; open with `World.open_screen`. |
 | IItemHandler / IEnergyStorage | `resource.Inventory` | One flat SoA container for items, fluids, and energy with `simulate: bool`. |
 | DataComponentType | `StackHandle.aux_val` + `component.ComponentInternTable` | 64-bit inline scalar for hot fields; interned canonical `MCP1` `ComponentPatch` bytes for structured data. |
 | PayloadRegistrar | `net.PacketRouter` + `net.BitWriter` / `BitReader` | Explicit direction masks, per-player rate limits, and `DirtyFields` deltas. |
 | Gradle runClient restart | `marrow dev` (fast native reload) | Rebuilds one shadow-copied mod library on save and restores state. |
-| GameTest / JUnit | `marrow.SimHost` (`marrow test`) | Runs all 17 SDK v3 services (461 opcodes) in memory in under 10 ms with no JVM. |
+| GameTest / JUnit | `marrow.SimHost` (`marrow test`) | Runs all 17 SDK v3 services (466 opcodes) in memory in under 10 ms with no JVM. |
 
 ## 1. Manifest: neoforge.mods.toml to marrow.blood {#manifest}
 

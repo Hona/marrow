@@ -279,6 +279,25 @@ pub const STRIDE_GAME_RULE: u32 = 32u32
 /// Maximum number of custom game rules allowed in one `MGRL` table (`4096`).
 pub const GAME_RULE_MAX_COUNT: u64 = 4096u64
 
+/// Header flag bit indicating an optional trailing `MENB` entity-base table is present.
+///
+/// When set, the reserved `u32` at byte offset `0xEC` (`TBL_BIOME` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MENB` table within `total_bytes`.
+/// When clear, all entities use default `MarrowEntity` and `STRIDE_ENTITY` (`56`) is unchanged.
+pub const CONTENT_FLAG_ENTITY_BASES: u32 = 1u32 << 12u32
+
+/// Little-endian 4-byte magic word (`"MENB"`, `0x424E454D`) starting the optional entity-base table.
+pub const ENTITY_BASE_MAGIC: u32 = 0x424E454Du32
+
+/// Binary format version of the optional trailing `MENB` entity-base table (`1`).
+pub const ENTITY_BASE_VERSION: u16 = 1u16
+
+/// Fixed header size in bytes of the optional trailing `MENB` entity-base table (`16` bytes).
+pub const ENTITY_BASE_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one sparse `MENB` entity-base record (`40` bytes).
+pub const STRIDE_ENTITY_BASE: u16 = 40u16
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

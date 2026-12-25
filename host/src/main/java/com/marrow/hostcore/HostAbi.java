@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0xC71B16CA7CAEF953L;
+    public static final long ABI_SCHEMA_HASH = 0x8D5A2F43AB740E28L;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -714,19 +714,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 54;
+    public static final int HOOK_ACTIVE_COUNT = 55;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x003FFFFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x007FFFFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
     public static final long HOOK_DOMAIN_CLIENT_MASK = 0x0024FF000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
-    public static final long HOOK_DOMAIN_SERVER_MASK = 0x001B00BFF7F03C08L;
+    public static final long HOOK_DOMAIN_SERVER_MASK = 0x005B00BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x003FFFFE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x007FFFFE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -840,6 +840,8 @@ public final class HostAbi {
     public static final long HOOK_ENTITY_INTERACT = 1L << 52;
     /** Client hook fired at KeyboardHandler.handleDebugKeys for F3+<key> combos; set OUT_CANCEL_EVENT to consume and mark usedDebugKeyAsModifier. */
     public static final long HOOK_DEBUG_KEY = 1L << 53;
+    /** Server hook fired before entity spawns (natural, chunk-gen, spawner, utility, reinforcement, trial spawner, EntityType.spawn, phantom, patrol, village siege); set OUT_CANCEL_EVENT (requires WorldWrite) to veto. */
+    public static final long HOOK_ENTITY_SPAWN = 1L << 54;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -1138,6 +1140,7 @@ public final class HostAbi {
             case 51: return CAP_WORLD_READ;
             case 52: return CAP_WORLD_READ;
             case 53: return CAP_INPUT;
+            case 54: return CAP_WORLD_READ;
             default: return CAP_NONE;
         }
     }
@@ -1199,6 +1202,7 @@ public final class HostAbi {
             case 51: return "LivingDeath";
             case 52: return "EntityInteract";
             case 53: return "DebugKey";
+            case 54: return "EntitySpawn";
             default: return "";
         }
     }
@@ -1260,6 +1264,7 @@ public final class HostAbi {
             case 51: return DOMAIN_SERVER;
             case 52: return DOMAIN_SERVER;
             case 53: return DOMAIN_CLIENT;
+            case 54: return DOMAIN_SERVER;
             default: return DOMAIN_SHARED;
         }
     }

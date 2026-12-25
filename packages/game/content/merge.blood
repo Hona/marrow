@@ -169,6 +169,9 @@ priv fn copy_record(
             }
             stage_entity_seats(mut b, seq, seats.view_of(), span.no_sneak_dismount)
         }
+        if view.entity_base(raw, idx) is .Some(eb) {
+            stage_entity_base(mut b, seq, eb)
+        }
     } else if table == TBL_ENCHANTMENT {
         b.add_enchantment(ns, path, decode_enchantment(raw, at))
     } else if table == TBL_EFFECT {

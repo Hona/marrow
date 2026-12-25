@@ -176,7 +176,14 @@ public final class Mc264ItemProps {
             }
             return reg;
         }
-        MarrowItem item = new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar);
+        long effHash = Mc264RegistrySwap.effectiveHash(it.idHash, it.id);
+        boolean isProj = Mc264ThrownItem.isDispenseProjectileItem(effHash);
+        if (isProj && ex.dispenseBehavior.isEmpty()) {
+            props.dispensed(net.minecraft.core.dispenser.DispenseBehaviorIds.DEFAULT_PROJECTILE);
+        }
+        MarrowItem item = isProj
+            ? new MarrowProjectileItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar)
+            : new MarrowItem(it.defId, it.flags, props, runtime, canNest, contTicks, animOverride, it.display.bar);
         return net.minecraft.core.Registry.register(BuiltInRegistries.ITEM, key, item);
     }
 
@@ -324,6 +331,17 @@ public final class Mc264ItemProps {
             }
         } else if (ex.hasFlag(ItemExtras.FLAG_HAS_WEAPON_DAMAGE)) {
             props.component(DataComponents.WEAPON, new Weapon(ex.weaponDamagePerAttack));
+        }
+        if (ex.hasFlag(ItemExtras.FLAG_HAS_ATTACK_KNOCKBACK) && ex.attackKnockbackMilli != 0) {
+            attrs = ensureBuilder(attrs);
+            attrs.add(
+                Attributes.ATTACK_KNOCKBACK,
+                new AttributeModifier(
+                    Identifier.parse("marrow:base_attack_knockback"),
+                    ex.attackKnockbackMilli / 1000.0d,
+                    AttributeModifier.Operation.ADD_VALUE),
+                EquipmentSlotGroup.MAINHAND
+            );
         }
 
         if (attrs != null) {

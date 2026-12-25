@@ -1,0 +1,116 @@
+namespace content
+
+priv fn menb_test_entity() -> EntityDef {
+    EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: 0.25f32, height: 0.25f32, eye_height: 0.125f32,
+        max_hp: 1.0f32, move_speed: 0.0f32, attack_dmg: 0.0f32, armor: 0.0f32,
+        tracking_range: 4u16, update_interval: 10u8, spawn_group: SPAWN_MISC,
+        flags: ENT_SUMMONABLE, model_id: 0u32,
+    }
+}
+
+priv fn menb_find_ent_idx(v: ContentPackView, raw: [u8], h: u64) -> Option<u32> {
+    let base: u64 = v.tab_off[TBL_ENTITY].to_u64()
+    let stride: u64 = v.tab_stride[TBL_ENTITY].to_u64()
+    let cnt: u32 = v.count(TBL_ENTITY)
+    let i: u32 = 0u32
+    while i < cnt {
+        if wire.get_u64_le(raw, base + i.to_u64() * stride) == h {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn menb_probe_zero_alloc(v: ContentPackView, raw: [u8], idx: u32) -> u32 {
+    v.entity_base_count() + (if v.entity_base(raw, idx) is .Some(_) { 1u32 } else { 0u32 })
+}
+
+test "MENB omitted when empty or cleared, round-trips, merges, and rejects malformed records" {
+    assert CONTENT_FLAG_ENTITY_BASES == (1u32 << 12u32)
+    assert MCNT_MENB_DIR_EXT_OFF == 0xECu64
+
+    let b0: ContentPackBuilder = ContentPackBuilder.new()
+    b0.add_entity("fd", "plain", menb_test_entity())
+    let .Ok(raw0) = b0.finish_checked() else { assert false; return }
+    assert (wire.get_u32_le(raw0.view_of(), 8u64) & CONTENT_FLAG_ENTITY_BASES) == 0u32
+    assert wire.get_u32_le(raw0.view_of(), MCNT_MENB_DIR_EXT_OFF) == 0u32
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_entity("fd", "plain", menb_test_entity())
+    assert b1.set_entity_thrown_item("fd", "plain", id_hash("fd", "rotten_tomato"), 0.0f32, 0u64, 12u8, 0.03f32)
+    assert b1.set_entity_base("fd", "plain", entity_base_none())
+    assert !b1.set_entity_base("fd", "missing", entity_base_none())
+    let .Ok(raw1) = b1.finish_checked() else { assert false; return }
+    assert std.bytes.eq(raw0.view_of(), raw1.view_of())
+
+    let ba: ContentPackBuilder = ContentPackBuilder.new()
+    ba.add_entity("fd", "rotten_tomato", menb_test_entity())
+    let item_h: u64 = id_hash("fd", "rotten_tomato")
+    let snd_h: u64 = id_hash("fd", "entity.rotten_tomato.hit")
+    assert ba.set_entity_thrown_item("fd", "rotten_tomato", item_h, 0.0f32, snd_h, 12u8, 0.03f32)
+    let .Ok(ra) = ba.finish_checked() else { assert false; return }
+
+    let bb: ContentPackBuilder = ContentPackBuilder.new()
+    bb.add_entity("fd", "mob", menb_test_entity())
+    bb.add_entity("fd", "orb", menb_test_entity())
+    assert bb.set_entity_base("fd", "orb", EntityBaseDef {
+        kind: ENT_BASE_THROWN_ITEM, break_particle_count: 4u8,
+        flags: ENT_BASE_FLAG_FULL_BRIGHT | ENT_BASE_FLAG_NO_GRAVITY | ENT_BASE_FLAG_NO_DISPENSE,
+        hit_damage: 3.5f32, gravity: 0.0f32, render_scale: 1.5f32,
+        default_item_hash: id_hash("fd", "orb"), hit_sound_hash: 0u64,
+    })
+    let .Ok(rb) = bb.finish_checked() else { assert false; return }
+
+    let .Ok(merged) = merge_content_packs_strict([ra, rb]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.entity_base_count() == 2u32
+    let .Some(ti) = menb_find_ent_idx(vm, merged.view_of(), id_hash("fd", "rotten_tomato")) else { assert false; return }
+    assert menb_probe_zero_alloc(vm, merged.view_of(), ti) == 3u32
+    let .Some(td) = vm.entity_base(merged.view_of(), ti) else { assert false; return }
+    assert td.kind == ENT_BASE_THROWN_ITEM && td.break_particle_count == 12u8
+    assert td.hit_damage == 0.0f32 && td.default_item_hash == item_h && td.hit_sound_hash == snd_h
+    let .Some(mi) = menb_find_ent_idx(vm, merged.view_of(), id_hash("fd", "mob")) else { assert false; return }
+    assert vm.entity_base(merged.view_of(), mi) is .None
+
+    // Reject zero default_item_hash, negative damage, and >64 particles.
+    let bad1: ContentPackBuilder = ContentPackBuilder.new()
+    bad1.add_entity("d", "x", menb_test_entity())
+    assert bad1.set_entity_thrown_item("d", "x", 0u64, 0.0f32, 0u64, 0u8, 0.0f32)
+    assert bad1.finish_checked() is .Err(.MalformedPacket)
+
+    let bad2: ContentPackBuilder = ContentPackBuilder.new()
+    bad2.add_entity("d", "x", menb_test_entity())
+    assert bad2.set_entity_thrown_item("d", "x", 1u64, -1.0f32, 0u64, 0u8, 0.0f32)
+    assert bad2.finish_checked() is .Err(.MalformedPacket)
+
+    let bad3: ContentPackBuilder = ContentPackBuilder.new()
+    bad3.add_entity("d", "x", menb_test_entity())
+    assert bad3.set_entity_thrown_item("d", "x", 1u64, 0.0f32, 0u64, 65u8, 0.0f32)
+    assert bad3.finish_checked() is .Err(.MalformedPacket)
+}
+
+test "MITX_FLAG_HAS_ATTACK_KNOCKBACK round-trips signed i16 milli-units and rejects stray reserved" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item("fd", "iron_knife", mitx_test_item())
+    let ex: ItemExtras = item_extras_empty()
+    ex.flags = MITX_FLAG_HAS_ATTACK_KNOCKBACK
+    ex.attack_knockback_milli = -100i16
+    assert b.set_item_extras("fd", "iron_knife", ex)
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let .Ok(v) = ContentPackView.open(raw.view_of()) else { assert false; return }
+    let .Some(ie) = v.item_extras(raw.view_of(), 0u32) else { assert false; return }
+    assert ie.attack_knockback_milli == -100i16
+    let dec: ItemExtras = v.decode_item_extras(raw.view_of(), ie)
+    assert dec.attack_knockback_milli == -100i16
+
+    // Clearing the flag while leaving bytes 30..32 non-zero must fail closed.
+    let bad: Vec<u8> = raw.clone()
+    let off: u64 = wire.get_u32_le(bad.view_of(), MCNT_MITX_DIR_EXT_OFF).to_u64()
+    wire.put_u32_le(mut bad, off + ITEM_EXTRAS_HEADER_BYTES + 4u64, 0u32)
+    mitd_rehash(mut bad)
+    assert ContentPackView.open(bad.view_of()) is .Err(.MalformedPacket)
+}

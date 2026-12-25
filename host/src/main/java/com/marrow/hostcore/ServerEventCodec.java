@@ -23,6 +23,65 @@ public final class ServerEventCodec {
     public static final int KIND_LIVING_DEATH = 2;
     /** {@code MSE1} payload kind: {@code EntityInteractEvent} ({@code 72 B}). */
     public static final int KIND_ENTITY_INTERACT = 3;
+    /** {@code MSE1} payload kind: {@code EntitySpawnEvent} ({@code 48 B}). */
+    public static final int KIND_ENTITY_SPAWN = 4;
+
+    /** Exact wire size of one {@code EntitySpawnEvent} payload ({@code 48 B}). */
+    public static final int ENTITY_SPAWN_EVENT_BYTES = 48;
+    /** {@code EntitySpawnEvent.kind}: standard spawn check. */
+    public static final int SPAWN_KIND_CHECK = 0;
+    /** {@code EntitySpawnEvent.kind}: insomnia phantom spawn check. */
+    public static final int SPAWN_KIND_PHANTOM = 1;
+    /** {@code EntitySpawnEvent.kind}: pillager patrol member spawn check. */
+    public static final int SPAWN_KIND_PATROL = 2;
+    /** {@code EntitySpawnEvent.kind}: zombie village siege setup check. */
+    public static final int SPAWN_KIND_VILLAGE_SIEGE = 3;
+    public static final int SPAWN_KIND_MAX = 3;
+    public static final int SPAWN_REASON_MAX = 18;
+    public static final int MOB_CAT_MAX = 7;
+
+    public static final int SPAWN_FLAG_PATROL_LEADER = 1 << 0;
+    public static final int SPAWN_FLAG_ALLOWED = 1 << 1;
+    public static final int SPAWN_FLAG_CANCELLED = 1 << 2;
+    public static final int SPAWN_FLAG_FRIENDLY = 1 << 3;
+    public static final int SPAWN_FLAG_PERSISTENT = 1 << 4;
+    public static final int SPAWN_FLAG_CHUNK_GEN = 1 << 5;
+    public static final int SPAWN_FLAGS_MASK = 0x3F;
+
+    /** Encodes a 48-byte {@code EntitySpawnEvent} into {@code dst} at {@code off}. */
+    public static int encodeEntitySpawnEvent(
+        byte[] dst,
+        int off,
+        int kind,
+        int reason,
+        int category,
+        int flags,
+        int dim,
+        int playerId,
+        long entityTypeHash,
+        double x,
+        double y,
+        double z
+    ) {
+        if (dst == null || off < 0 || dst.length - off < ENTITY_SPAWN_EVENT_BYTES
+            || kind < 0 || kind > SPAWN_KIND_MAX
+            || reason < 0 || reason > SPAWN_REASON_MAX
+            || category < 0 || category > MOB_CAT_MAX) {
+            return 0;
+        }
+        dst[off] = (byte) kind;
+        dst[off + 1] = (byte) reason;
+        dst[off + 2] = (byte) category;
+        dst[off + 3] = (byte) (flags & SPAWN_FLAGS_MASK);
+        PlayerOpsCodec.putLe32(dst, off + 4, dim);
+        PlayerOpsCodec.putLe32(dst, off + 8, playerId);
+        PlayerOpsCodec.putLe32(dst, off + 12, 0);
+        PlayerOpsCodec.putLe64(dst, off + 16, entityTypeHash);
+        PlayerOpsCodec.putLe64(dst, off + 24, Double.doubleToRawLongBits(Double.isFinite(x) ? x : 0.0));
+        PlayerOpsCodec.putLe64(dst, off + 32, Double.doubleToRawLongBits(Double.isFinite(y) ? y : 0.0));
+        PlayerOpsCodec.putLe64(dst, off + 40, Double.doubleToRawLongBits(Double.isFinite(z) ? z : 0.0));
+        return ENTITY_SPAWN_EVENT_BYTES;
+    }
 
     /** Exact wire size of one {@code LivingDeathEvent} payload ({@code 88 B}). */
     public static final int LIVING_DEATH_EVENT_BYTES = 88;

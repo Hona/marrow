@@ -5266,6 +5266,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
 
+    fn entity_spawn_event() -> Option<EntitySpawnEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<EntitySpawnEvent>>(s, |mut st: SimState| -> Option<EntitySpawnEvent> { st.spawn.current_event })
+    }
+
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
@@ -7696,6 +7700,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
 
+    fn spawn_projectile(def_id: u32, owner_id: u32, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, speed: f32, inaccuracy: f32) -> bool {
+        let tmp: [u8; 52] = [0u8; 52]
+        if !encode_spawn_projectile_req(mut tmp, def_id, owner_id, dim, pos, yaw, pitch, speed, inaccuracy) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.spawn.projectiles.push(SimProjectileSpawn { def_id: def_id, owner_id: owner_id, dim: dim, pos: pos, yaw: yaw, pitch: pitch, speed: speed, inaccuracy: inaccuracy })
+            true
+        })
+    }
+    fn jigsaw_pool_add(pool_id: str, template_id: str, weight: u16, projection: u8, group_hash: u64, min_per_structure: u8, max_per_structure: u8) -> bool {
+        if !jigsaw_pool_add_args_ok(pool_id, template_id, weight, projection, min_per_structure, max_per_structure) { return false }
+        let p: str = pool_id.clone()
+        let t: str = template_id.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.spawn.jigsaw_additions.push(SimJigsawPoolAddition { pool_id: move p, template_id: move t, weight: weight, projection: projection, group_hash: group_hash, min_per_structure: min_per_structure, max_per_structure: max_per_structure })
+            true
+        })
+    }
+
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {
         let copied: Vec<u8> = copy_slice_to_vec(data)
@@ -7871,6 +7893,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         }
         rc
+    }
+
+    fn entity_type_categories(mut out: [u8]) -> i64 {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
+            if st.spawn.entity_type_categories is .Some(cats) { sim_stage_bytes(cats.view_of(), cap) } else { SimBytesBuf.Missing }
+        })
+        sim_finish_bytes_i64(move staged, mut out)
+    }
+    fn fluid_tint(fluid_hash: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> { sim_fluid_tint_locked(st, fluid_hash) })
     }
 
     // --- 11: InputWrite ---

@@ -730,7 +730,7 @@ public final class HostCoreRuntime {
     public static final long QUERY_ABI_SCHEMA_HASH = 13L;
 
     /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
-    public static final long COMPILED_ABI_SCHEMA_HASH = 0xC71B16CA7CAEF953L;
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0x8D5A2F43AB740E28L;
 
     /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
     public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;

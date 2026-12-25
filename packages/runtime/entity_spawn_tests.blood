@@ -1,0 +1,111 @@
+namespace runtime
+
+test "HOOK_ENTITY_SPAWN MSE1 decode, client denial, cancel WorldWrite gate, and CMD_PLAYER_OP 20/21" {
+    provide { sys.SysC, RtC } {
+        assert rt_is_server_hook(wire.HOOK_ENTITY_SPAWN)
+        assert rt_is_frame_event_hook(wire.HOOK_ENTITY_SPAWN)
+        assert rt_hook_domain(wire.HOOK_ENTITY_SPAWN) == MRT_DOMAIN_SERVER
+
+        let mb_addr: u64 = sys.SysC.msys_mem_alloc_zero(SERVER_EVENT_MAILBOX_BYTES)
+        let out_addr: u64 = sys.SysC.msys_mem_alloc_zero(256u64)
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(4096u64))
+        assert mb_addr != 0u64 && out_addr != 0u64 && sc != 0u64
+        defer {
+            sys.SysC.msys_mem_free(mb_addr)
+            sys.SysC.msys_mem_free(out_addr)
+            RtC.mrt_free(sc)
+        }
+        dual_ring_init(sc, 4096u64)
+
+        let b0: HostBridge = HostBridge.new()
+        b0.is_headless_sim = false
+        b0.is_server_hook = true
+        b0.ring_routes.is_dual = true
+        b0.ring_routes.server_cmd = sc
+        b0.server_event_mailbox_addr = mb_addr
+        b0.server_event_mailbox_len = SERVER_EVENT_MAILBOX_BYTES
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        // Write MSE1 kind=4 EntitySpawnEvent and decode.
+        let ev: marrow.EntitySpawnEvent = marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_PATROL, reason: marrow.SPAWN_REASON_PATROL,
+            category: marrow.MOB_CAT_MONSTER, flags: marrow.SPAWN_FLAG_PATROL_LEADER,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: marrow.channel_hash("minecraft:pillager"),
+            x: 10.5f64, y: 64.0f64, z: -4.5f64,
+        }
+        let mb: [u8; 64] = [0u8; 64]
+        wire.put_u32_le(mut mb, 0u64, MSE1_MAGIC)
+        wire.put_u32_le(mut mb, 4u64, MSE1_KIND_ENTITY_SPAWN)
+        wire.put_u32_le(mut mb, 8u64, 48u32)
+        assert marrow.encode_entity_spawn_event(ev, mut mb[16u64..64u64])
+        sys.SysC.msys_mem_write(mb_addr, mb)
+        let dec: Option<marrow.EntitySpawnEvent> = rt_decode_entity_spawn_event()
+        assert dec == .Some(ev)
+        rt_set_bridge_entity_spawn_event(dec)
+
+        // Read-only mod (Core + WorldRead, NO WorldWrite) CANNOT cancel HOOK_ENTITY_SPAWN.
+        let ro_caps: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE) | abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
+        let rw_caps: u64 = ro_caps | abi_vtable.SVC_BIT_WORLD_WRITE
+        let rc_ro: i32 = svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_CORE, ro_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 0u32,
+            marrow.OP_CORE_CANCEL_EVENT, 0u64, 0u32, 0u64, 0u32, 0u64, bh, 0u64,
+        )
+        assert rc_ro == abi_vtable.SVC_ERR_DENIED
+
+        // Mod holding WorldWrite CAN cancel and sets SPAWN_FLAG_CANCELLED for downstream mods.
+        let rc_rw: i32 = svc_dispatch_with_handles_aux(
+            abi_vtable.SVC_CORE, rw_caps, BMOD_SLOT_FLAG_ACTIVE, 0u64, 1u32,
+            marrow.OP_CORE_CANCEL_EVENT, 0u64, 0u32, 0u64, 0u32, 0u64, bh, 0u64,
+        )
+        assert rc_rw == abi_vtable.SVC_ERR_OK
+        let rc_ev: i32 = svc_wr_entity_spawn(bh, [], out_addr, 64u32)
+        assert rc_ev == 49i32
+        let got_buf: [u8; 49] = [0u8; 49]
+        sys.SysC.msys_mem_copy(out_addr, mut got_buf)
+        assert got_buf[0u64] == 1u8
+        let .Some(got_ev) = marrow.decode_entity_spawn_event(got_buf[1u64..49u64]) else { assert false; return }
+        assert (got_ev.flags & marrow.SPAWN_FLAG_CANCELLED) != 0u8
+
+        // spawn_projectile & jigsaw_pool_add push CMD_PLAYER_OP sub-ops 20 and 21.
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 1.0f64, y: 2.0f64, z: 3.0f64 }
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.spawn_projectile(2u32, 9u32, 0i32, pos, 45.0f32, -5.0f32, 1.5f32, 0.5f32)
+        })
+        assert (provide { RuntimeWorldWrite(bh) } {
+            marrow.WorldWrite.jigsaw_pool_add("minecraft:village/plains/houses", "fw:ws", 3u16, marrow.JIGSAW_PROJ_TERRAIN_MATCHING, 77u64, 1u8, 2u8)
+        })
+        let cbuf: [u8; 128] = [0u8; 128]
+        let .Some((op1, _f1, l1)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_PLAYER_OP && l1 == 60u64
+        assert wire.get_u16_le(cbuf, 0u64) == wire.PLAYER_OP_SPAWN_PROJECTILE
+        assert wire.get_u32_le(cbuf, 8u64) == 2u32 && wire.get_u32_le(cbuf, 12u64) == 9u32
+        let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_PLAYER_OP && l2 == 28u64 + 31u64 + 5u64
+        assert wire.get_u16_le(cbuf, 0u64) == wire.PLAYER_OP_JIGSAW_POOL_ADD
+        assert wire.get_u64_le(cbuf, 8u64) == 77u64 && wire.get_u16_le(cbuf, 16u64) == 3u16
+
+        // Client hook denies OP_WR_ENTITY_SPAWN_EVENT.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        assert svc_wr_entity_spawn(bh, [], out_addr, 64u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Data.fluid_tint returns vanilla water & lava and .None for empty.
+        let wreq: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut wreq, 0u64, marrow.channel_hash("minecraft:water"))
+        assert svc_data_entity_spawn(bh, marrow.OP_DATA_FLUID_TINT, wreq, out_addr, 8u32) == 5i32
+        let wout: [u8; 5] = [0u8; 5]
+        sys.SysC.msys_mem_copy(out_addr, mut wout)
+        assert wout[0u64] == 1u8 && wire.get_u32_le(wout, 1u64) == 0x003F_76E4u32
+    }
+}

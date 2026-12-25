@@ -4574,7 +4574,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953L, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0x8D5A2F43AB740E28L, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -6629,14 +6629,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 52, "expected 52 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 109,
-            "expected 109 base client target classes when agent=false, got "
+        check(serverTargets.size() == 60, "expected 60 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 117,
+            "expected 117 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 110,
-            "expected 110 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 118,
+            "expected 118 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 111, "expected 111 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 119, "expected 119 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, false, false, false),
             "base client targets ItemStack");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM_STACK, true),
@@ -7443,6 +7443,12 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 AnvilMenu.createResult calls Mc264ItemDisplay.shouldVetoAnvil");
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "AnvilMenu patch is idempotent");
+                    } else if (Mc264Hooks.CLS_VILLAGE_SIEGE.equals(internal)) {
+                        check(methodInvokes(patched, "tryToSetupSiege", "(Lnet/minecraft/server/level/ServerLevel;)Z")
+                                .contains(Mc264Hooks.SPAWN_HOOKS + ".filterVillageSiegePos"),
+                            "patched 26.4.1 VillageSiege.tryToSetupSiege calls Mc264SpawnHooks.filterVillageSiegePos");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "VillageSiege patch is idempotent");
                     } else if (Mc264Hooks.CLS_CONNECTION.equals(internal)) {
                         check(methodInvokes(patched, "channelActive", "(Lio/netty/channel/ChannelHandlerContext;)V")
                                 .contains(Mc264Hooks.BULK_NET + ".onChannelActive"),

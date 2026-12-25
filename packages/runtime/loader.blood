@@ -4681,6 +4681,11 @@ priv fn svc_dispatch_core(
         let b_bx26: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl26: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx26)
         b_sl26[0u64].out_flags = b_sl26[0u64].out_flags | wire.OUT_CANCEL_EVENT
+        if b_sl26[0u64].current_entity_spawn_event is .Some(sev) {
+            let upd: marrow.EntitySpawnEvent = sev
+            upd.flags = upd.flags | marrow.SPAWN_FLAG_CANCELLED
+            b_sl26[0u64].current_entity_spawn_event = .Some(upd)
+        }
         if b_sl26[0u64].frame_addr == 0u64 {
             b_sl26[0u64].sim.event_cancelled = true
         }
@@ -7416,6 +7421,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_block_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_LIVING_DEATH_EVENT && op <= marrow.OP_WR_BLOCK_SOUNDS {
         svc_wr_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WR_ENTITY_SPAWN_EVENT {
+        svc_wr_entity_spawn(bh, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WR_PORT_SLOT_COUNT && op <= marrow.OP_WR_PORT_SLOTS_QUERY {
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else {
@@ -8393,6 +8400,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_stack_click(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_SPAWN_PARTICLE && op <= marrow.OP_WW_ENTITY_KNOCKBACK {
         svc_ww_entity_inspect(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_WW_SPAWN_PROJECTILE || op == marrow.OP_WW_JIGSAW_POOL_ADD {
+        svc_ww_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_STORAGE_TRANSFER_EX && op <= marrow.OP_WW_PORT_IO_REPLY {
         svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
@@ -8651,6 +8660,8 @@ priv fn svc_dispatch_data(
         }
     } else if op >= marrow.OP_DATA_TAG_IDS && op <= marrow.OP_DATA_ENTRY_TAGS {
         svc_data_tag_strings(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_DATA_ENTITY_TYPE_CATEGORIES || op == marrow.OP_DATA_FLUID_TINT {
+        svc_data_entity_spawn(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_DATA_REVISION {
         if in_bytes.len() != 0u64 {
             return abi_vtable.SVC_ERR_BAD_ARG
@@ -10691,6 +10702,10 @@ priv fn svc_dispatch_with_handles_aux(
             note_denied_service(bh, mod_slot, svc_id)
         }
         return vrc
+    }
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_CANCEL_EVENT && (granted_caps & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 && rt_bridge_in_entity_spawn(bh) {
+        note_denied_service(bh, mod_slot, abi_vtable.SVC_WORLD_WRITE)
+        return abi_vtable.SVC_ERR_DENIED
     }
     let req_cap: u64 = required_cap_for_op(svc_id, op)
     if req_cap == 0u64 {

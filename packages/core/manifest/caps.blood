@@ -72,9 +72,9 @@ pub const CAP_WORKBENCH_DEFAULT_MASK: u64 = CAP_RENDER
     | CAP_CACHE
 
 /// Number of canonical lifecycle and frame hook bits (`0..53`).
-pub const HOOK_COUNT: u32 = 54u32
+pub const HOOK_COUNT: u32 = 55u32
 /// Bitmask covering all assigned lifecycle and frame hook bits (`0..53`).
-pub const HOOK_VALID_MASK: u64 = 0x003F_FFFF_FFFF_FFFFu64
+pub const HOOK_VALID_MASK: u64 = 0x007F_FFFF_FFFF_FFFFu64
 
 /// Hook bit: one-time mod initialization.
 pub const HOOK_INIT: u64 = 1u64 << 0u32
@@ -185,6 +185,8 @@ pub const HOOK_LIVING_DEATH: u64 = 1u64 << 51u64
 pub const HOOK_ENTITY_INTERACT: u64 = 1u64 << 52u64
 /// Hook bit: client-only callback at `KeyboardHandler.handleDebugKeys` for `F3+<key>` combos.
 pub const HOOK_DEBUG_KEY: u64 = 1u64 << 53u64
+/// Hook bit: server-only cancellable callback before entity spawns (natural, chunk-gen, spawner, phantom, patrol, village siege, and `EntityType.spawn`).
+pub const HOOK_ENTITY_SPAWN: u64 = 1u64 << 54u64
 
 /// Number of assigned extended hooks dispatched through `wire.BMOD_OP_EXT_HOOK` (0 canonical `HOOK_*` bits).
 pub const EXT_HOOK_COUNT: u32 = 5u32
@@ -534,6 +536,8 @@ pub fn hook_from_name(name: str) -> Option<u64> {
         .Some(HOOK_ENTITY_INTERACT)
     } else if bytes_eq(key, "DebugKey") {
         .Some(HOOK_DEBUG_KEY)
+    } else if bytes_eq(key, "EntitySpawn") {
+        .Some(HOOK_ENTITY_SPAWN)
     } else {
         .None
     }
@@ -596,6 +600,7 @@ pub fn hook_name(bit: u32) -> str {
         51u32 => "LivingDeath",
         52u32 => "EntityInteract",
         53u32 => "DebugKey",
+        54u32 => "EntitySpawn",
         _ => "",
     }
 }
@@ -657,6 +662,7 @@ pub fn hook_fn_name(bit: u32) -> str {
         51u32 => "on_living_death",
         52u32 => "on_entity_interact",
         53u32 => "on_debug_key",
+        54u32 => "on_entity_spawn",
         _ => "",
     }
 }
@@ -718,6 +724,7 @@ pub fn hook_const_name(bit: u32) -> str {
         51u32 => "HOOK_LIVING_DEATH",
         52u32 => "HOOK_ENTITY_INTERACT",
         53u32 => "HOOK_DEBUG_KEY",
+        54u32 => "HOOK_ENTITY_SPAWN",
         _ => "",
     }
 }
@@ -793,6 +800,7 @@ priv const UNWIRED_HOOKS_COMMON: u64 = HOOK_CHUNK_GEN
     | HOOK_LIVING_DEATH
     | HOOK_ENTITY_INTERACT
     | HOOK_DEBUG_KEY
+    | HOOK_ENTITY_SPAWN
 
 /// Canonical hook bits (`0..53`) not dispatched by the live `1.21.1` or `26.1.2` hosts.
 ///
@@ -903,6 +911,7 @@ pub fn hook_required_caps(hook_bit: u32) -> u64 {
         51u32 => CAP_WORLD_READ,
         52u32 => CAP_WORLD_READ,
         53u32 => CAP_INPUT,
+        54u32 => CAP_WORLD_READ,
         _ => 0u64,
     }
 }

@@ -45,6 +45,14 @@ public final class PlayerOpsCodec {
     public static final int SUB_ENTITY_SET_FIRE = 18;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.knockback} (36 B). */
     public static final int SUB_ENTITY_KNOCKBACK = 19;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: spawn and shoot an {@code ENT_BASE_THROWN_ITEM} projectile (60 B). */
+    public static final int SUB_SPAWN_PROJECTILE = 20;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: append a runtime single-pool jigsaw entry (28 + pool + tmpl B). */
+    public static final int SUB_JIGSAW_POOL_ADD = 21;
+    /** Exact byte length of {@link #SUB_SPAWN_PROJECTILE} (60 B). */
+    public static final int SPAWN_PROJECTILE_CMD_BYTES = 60;
+    /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */
+    public static final int JIGSAW_POOL_ADD_HDR_BYTES = 28;
 
     /** {@link #SUB_SET_FOOD} flag bit 0: update food level. */
     public static final int FOOD_MASK_FOOD = 1;

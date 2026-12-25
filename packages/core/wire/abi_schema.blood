@@ -1379,6 +1379,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_LIVING_DEATH", HOOK_LIVING_DEATH) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_ENTITY_INTERACT", HOOK_ENTITY_INTERACT) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_DEBUG_KEY", HOOK_DEBUG_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_ENTITY_SPAWN", HOOK_ENTITY_SPAWN) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -2061,6 +2062,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 51u8, "HOOK_LIVING_DEATH", "", "on_living_death", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on LivingEntity totem death-protection check, death, and player respawn; set OUT_CANCEL_EVENT on totem check to save the entity.")
     as_push_h(mut h, 52u8, "HOOK_ENTITY_INTERACT", "", "on_entity_interact", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on Player.interactOn and MarrowItem.interactLivingEntity; set OUT_CANCEL_EVENT to consume.")
     as_push_h(mut h, 53u8, "HOOK_DEBUG_KEY", "", "on_debug_key", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired at KeyboardHandler.handleDebugKeys for F3+<key> combos; set OUT_CANCEL_EVENT to consume and mark usedDebugKeyAsModifier.")
+    as_push_h(mut h, 54u8, "HOOK_ENTITY_SPAWN", "", "on_entity_spawn", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired before entity spawns (natural, chunk-gen, spawner, utility, reinforcement, trial spawner, EntityType.spawn, phantom, patrol, village siege); set OUT_CANCEL_EVENT (requires WorldWrite) to veto.")
     h
 }
 

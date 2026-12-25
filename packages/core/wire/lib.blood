@@ -10,7 +10,7 @@ namespace wire
 // ---------------------------------------------------------------------------
 
 /// Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java `HostAbi.ABI_SCHEMA_HASH`).
-pub const ABI_SCHEMA_HASH: u64 = 0xC71B16CA7CAEF953u64
+pub const ABI_SCHEMA_HASH: u64 = 0x8D5A2F43AB740E28u64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
 pub const MARROW_VERSION: str = "0.3.7"
@@ -501,6 +501,10 @@ pub const PLAYER_OP_ENTITY_HEAL: u16 = 17u16
 pub const PLAYER_OP_ENTITY_SET_FIRE: u16 = 18u16
 /// `CMD_PLAYER_OP` sub-op: apply `LivingEntity.knockback` (`36 B`: header + `entity_id: u64, strength: f32, x: f64, z: f64`).
 pub const PLAYER_OP_ENTITY_KNOCKBACK: u16 = 19u16
+/// `CMD_PLAYER_OP` sub-op: spawn and shoot an `ENT_BASE_THROWN_ITEM` projectile (`60 B`).
+pub const PLAYER_OP_SPAWN_PROJECTILE: u16 = 20u16
+/// `CMD_PLAYER_OP` sub-op: append a runtime single-pool jigsaw entry (`28 + pool_len + tmpl_len B`).
+pub const PLAYER_OP_JIGSAW_POOL_ADD: u16 = 21u16
 /// Exact byte size of one `CMD_DROP_BLOCK_LOOT` (`opcode = 46`) payload: `dim:i32@0, x:i32@4, y:i32@8, z:i32@12, state_id:u32@16, player_id:u32@20, tool_slot:u16@24, reserved:u16@26, subtract_count:u32@28, subtract_item_hash:u64@32, flags:u32@40, reserved2:u32@44`.
 pub const CMD_DROP_BLOCK_LOOT_BYTES: u64 = 48u64
 
@@ -1282,7 +1286,7 @@ pub const OUT_MENU_CONTINUE: u32 = 1u32 << 14u32
 // ---------------------------------------------------------------------------
 
 /// Number of active canonical `HOOK_*` bits (`0..53`: `0..39` core, `40..44` Vessel, `45` client command, `46` screen mouse, `47` HUD phase, `48` XP orb, `49` block attack, `50` item tooltip, `51` living death, `52` entity interact, `53` debug key).
-pub const HOOK_ACTIVE_COUNT: u64 = 54u64
+pub const HOOK_ACTIVE_COUNT: u64 = 55u64
 
 /// Total number of hook dispatch table slots in `.clot` `SECT_HOOK_TABLES` (`0..63`).
 pub const HOOK_SLOT_COUNT: u64 = 64u64
@@ -1447,6 +1451,9 @@ pub const HOOK_ENTITY_INTERACT: u64 = 1u64 << 52u64
 
 /// Client hook fired at `KeyboardHandler.handleDebugKeys` for `F3+<key>` combos (bit `53`); set `OUT_CANCEL_EVENT` to consume and mark `usedDebugKeyAsModifier`.
 pub const HOOK_DEBUG_KEY: u64 = 1u64 << 53u64
+
+/// Server hook fired before entity spawns (natural, chunk-gen, spawner, utility, reinforcement, trial spawner, EntityType.spawn, phantom, patrol, village siege; bit `54`); set `OUT_CANCEL_EVENT` (requires `.WorldWrite`) to veto.
+pub const HOOK_ENTITY_SPAWN: u64 = 1u64 << 54u64
 
 // ---------------------------------------------------------------------------
 // EventRecord.kind discriminants (EventRing, 1..23)
@@ -3253,13 +3260,14 @@ test "checks core ABI constants and HostFrame layout" {
     assert HOOK_BLOCK_ATTACK == (1u64 << 49u64)
     assert HOOK_ITEM_TOOLTIP == (1u64 << 50u64)
     assert HOOK_DEBUG_KEY == (1u64 << 53u64)
-    assert HOOK_ACTIVE_COUNT == 54u64 && HOOK_SLOT_COUNT == 64u64
+    assert HOOK_ENTITY_SPAWN == (1u64 << 54u64)
+    assert HOOK_ACTIVE_COUNT == 55u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
     assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
     assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
-    assert ABI_SCHEMA_HASH == 0xC71B16CA7CAEF953u64
+    assert ABI_SCHEMA_HASH == 0x8D5A2F43AB740E28u64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
     assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
@@ -4287,6 +4295,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     assert HOOK_DEBUG_KEY == (1u64 << 53u64)
     assert (seen_hooks & HOOK_DEBUG_KEY) == 0u64
     seen_hooks = seen_hooks | HOOK_DEBUG_KEY
+    assert HOOK_ENTITY_SPAWN == (1u64 << 54u64)
+    assert (seen_hooks & HOOK_ENTITY_SPAWN) == 0u64
+    seen_hooks = seen_hooks | HOOK_ENTITY_SPAWN
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [

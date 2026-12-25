@@ -3873,7 +3873,7 @@ test "cmd_ring_full_reports_drops" {
 
 test "query_abi_schema_hash_and_content_merge_budget" {
     provide { sys.SysC, RtC } {
-        let expected: u64 = 0xC71B_16CA_7CAE_F953u64
+        let expected: u64 = 0x8D5A_2F43_AB74_0E28u64
         assert wire.compute_abi_schema_hash(wire.canonical_abi_schema()) == expected
         assert rt_query(QUERY_ABI_SCHEMA_HASH, 0u64, 0u64, 0u64) == 8i64
         let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
@@ -7896,7 +7896,7 @@ test "issue 254: decode_mmet_marrow_version and load failure formatting edge cas
 
     let m_dot: str = format_load_failure_msg("swap", "fuse it again.", "")
     assert m_dot == "swap did not start: fuse it again."
-    assert wire.ABI_SCHEMA_HASH == 0xC71B_16CA_7CAE_F953u64
+    assert wire.ABI_SCHEMA_HASH == 0x8D5A_2F43_AB74_0E28u64
 }
 
 test "issue 254: load and reload failures emit MOD_SDK_MISMATCH and MOD_LOAD_FAILED to native diag ring without agent" {
@@ -14210,7 +14210,7 @@ test "issue 354: MOD_LOG per-mod rate limit, suppressed summary, headroom guard,
             assert c_sl2[0u64].diag_ring_addr == 0u64
             assert wire.get_u64_le(c_sl2[0u64].frame.bytes, wire.HF_DIAG_RING_ADDR) == 0u64
             rt_box_put<RuntimeCore>(ch, move c_bx2)
-            assert wire.ABI_SCHEMA_HASH == 0xC71B_16CA_7CAE_F953u64
+            assert wire.ABI_SCHEMA_HASH == 0x8D5A_2F43_AB74_0E28u64
         }
     }
 }
@@ -14395,7 +14395,7 @@ test "issue 354: log.level filters MOD_LOG before rate limit and keeps agent log
             let c_sl2: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx2)
             assert c_sl2[0u64].mod_log_min_level == DIAG_SEV_INFO
             rt_box_put<RuntimeCore>(ch, move c_bx2)
-            assert wire.ABI_SCHEMA_HASH == 0xC71B_16CA_7CAE_F953u64
+            assert wire.ABI_SCHEMA_HASH == 0x8D5A_2F43_AB74_0E28u64
         }
     }
 }

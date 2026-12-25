@@ -731,6 +731,7 @@ test "hook_names_and_empty_profiler_and_control_bytes" {
     assert hook_name(wire.HOOK_LIVING_DEATH) == "LivingDeath"
     assert hook_name(wire.HOOK_ENTITY_INTERACT) == "EntityInteract"
     assert hook_name(wire.HOOK_DEBUG_KEY) == "DebugKey"
+    assert hook_name(wire.HOOK_ENTITY_SPAWN) == "EntitySpawn"
     assert HOOK_CONFIG_RELOAD == (1u64 << 38u64)
     assert HOOK_CONFIG_RELOAD == wire.HOOK_CONFIG_RELOAD
     assert HOOK_CONFIG_RELOAD != wire.HOOK_REGISTER_CONTENT
@@ -1544,7 +1545,7 @@ test "adversarial_crash_report_all_hooks_long_strings_and_control_chars" {
         assert ok
         bit += 1u64
     }
-    assert seen.len() == 54u64
+    assert seen.len() == 55u64
 
     // Reserved bits 54..63, multi-bit masks, and u64.MAX map to "Unknown".
     let rbit: u64 = wire.HOOK_ACTIVE_COUNT

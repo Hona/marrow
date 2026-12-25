@@ -2141,6 +2141,8 @@ pub struct SimState {
     pub containers: SimPublishedContainers
     /// Simulated entity inspection, death/interact events, particles, drops, and item activations.
     pub ei: SimEntityInspectState
+    /// Simulated entity-spawn events, entity-type categories, fluid tints, projectiles, and jigsaw additions.
+    pub spawn: SimSpawnState
 }
 
 /// Simulated UUID, custom name, held, dropped, or worn item state, and attack target for one entity in `SimState`.
@@ -2766,6 +2768,7 @@ pub fn SimState.new() -> SimState {
         xp: SimXpState.new()
         containers: SimPublishedContainers.new()
         ei: SimEntityInspectState.new()
+        spawn: SimSpawnState.new()
     }
 }
 
