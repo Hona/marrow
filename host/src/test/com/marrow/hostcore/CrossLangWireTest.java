@@ -70,7 +70,8 @@ public final class CrossLangWireTest {
         "InvalidDestination",
         "BiomesBufferTooSmall",
         "InvalidRing",
-        "CorruptWrap"
+        "CorruptWrap",
+        "StateIdOverflow"
     };
 
     private static final String[] PACK_DESCS = {
@@ -214,6 +215,10 @@ public final class CrossLangWireTest {
         int[] direct16Expected;
         long[] direct12Longs;
         int[] direct12Expected;
+        int[] indirectU32Expected;
+        int[] direct17Expected;
+        int[] direct18Expected;
+        int[] direct32Expected;
         boolean javaAcceptedDirect12Write;
         String javaDirect12WriteError;
         long javaRingFinalHead;
@@ -311,6 +316,45 @@ public final class CrossLangWireTest {
             "C1 java write rec 6 (UNLOAD_COLUMN)");
         fx.javaRingFinalHead = ChunkIngestBridge.head(ring);
         writeBytes(ioDir.resolve("c1_ring_in.bin"), dumpRegion(ring));
+
+        // Wide u32 ChunkIngestRing (64 KiB) carrying 5 records with state IDs > 65535 (#674).
+        int[] palU32 = new int[] { 0, 65536, 67088, 70000, 131072 };
+        fx.indirectU32Expected = new int[SECTION_VOL];
+        for (int i = 0; i < SECTION_VOL; i++) {
+            int pIdx = indIndices[i];
+            fx.indirectU32Expected[i] = pIdx < palU32.length ? palU32[pIdx] : 0;
+        }
+        fx.direct17Expected = new int[SECTION_VOL];
+        fx.direct18Expected = new int[SECTION_VOL];
+        fx.direct32Expected = new int[SECTION_VOL];
+        for (int i = 0; i < SECTION_VOL; i++) {
+            fx.direct17Expected[i] = (i % 13 == 0) ? 0 : (65536 + ((i * 19) & 0xFFFF));
+            fx.direct18Expected[i] = (i % 11 == 0) ? 0 : (131072 + ((i * 37) & 0x1FFFF));
+            fx.direct32Expected[i] = (i % 29 == 0) ? 0 : (0x0100_0000 + i * 0x10003);
+        }
+        fx.direct17Expected[SECTION_VOL - 1] = 131071;
+        fx.direct18Expected[SECTION_VOL - 1] = 262143;
+        fx.direct32Expected[SECTION_VOL - 1] = 0xFFFF_FFFE;
+        OffHeapRegion u32Ring = ChunkIngestBridge.allocateRing(backend, 65536);
+        check(ChunkIngestBridge.writeUniform(u32Ring, 0, 1, 2, 3, 501, true, 67088, 12, 5, null, null, null),
+            "C1 u32 java write rec 0 (UNIFORM_U32 67088)");
+        check(ChunkIngestBridge.writeSectionU32(u32Ring, ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 4, indFlags,
+            0, -2, 4, 9, 502, palU32, fx.indirectLongs, fx.skyLight, fx.blockLight, fx.biomes),
+            "C1 u32 java write rec 1 (INDIRECT_PALETTED_U32 bpe=4 pal=5)");
+        check(ChunkIngestBridge.writeSection(u32Ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 17,
+            ChunkIngestBridge.packFlags(false, false, false, 7, 1, false),
+            -1, 3, 0, -4, 503, null, packSimpleBitStorage(fx.direct17Expected, 17), null, null, null),
+            "C1 u32 java write rec 2 (DIRECT_GLOBAL bpe=17)");
+        check(ChunkIngestBridge.writeSection(u32Ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 18,
+            ChunkIngestBridge.packFlags(false, false, false, 15, 0, true),
+            1, 0, 6, 0, 504, null, packSimpleBitStorage(fx.direct18Expected, 18), null, null, fx.biomes),
+            "C1 u32 java write rec 3 (DIRECT_GLOBAL bpe=18)");
+        check(ChunkIngestBridge.writeSection(u32Ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 32,
+            ChunkIngestBridge.packFlags(true, true, true, 0, 0, true),
+            0, 7, -1, 8, 505, null, packSimpleBitStorage(fx.direct32Expected, 32),
+            fx.skyLight, fx.blockLight, fx.biomes),
+            "C1 u32 java write rec 4 (DIRECT_GLOBAL bpe=32 20768 B)");
+        writeBytes(ioDir.resolve("c1_u32_ring_in.bin"), dumpRegion(u32Ring));
 
         // 0xFFFFFFFF wrap marker ring (cap = 128 B, total = 320 B) + overflow drop.
         OffHeapRegion wr = ChunkIngestBridge.allocateRing(backend, 128L);
@@ -637,8 +681,8 @@ public final class CrossLangWireTest {
             passed++;
         }
 
-        int[] bloodLongs = new int[17];
-        for (int bpe = 0; bpe <= 16; bpe++) {
+        int[] bloodLongs = new int[33];
+        for (int bpe = 0; bpe <= 32; bpe++) {
             bloodLongs[bpe] = le16u(meta, p);
             p += 2;
         }
@@ -646,8 +690,17 @@ public final class CrossLangWireTest {
         long bloodExpLegMsb = le64(meta, p); p += 8;
         long bloodExpDir12 = le64(meta, p); p += 8;
         long bloodExpDir15 = le64(meta, p); p += 8;
+        int bOpUni32 = meta[p++] & 0xFF;
+        int bOpInd32 = meta[p++] & 0xFF;
+        int bMaxDirBpe = meta[p++] & 0xFF;
+        int bMaxLongs = le16u(meta, p); p += 2;
+        long bMaxRecBytes = le64(meta, p); p += 8;
+        long bExpUni32 = le64(meta, p); p += 8;
+        long bExpInd32 = le64(meta, p); p += 8;
+        long bExpDir17 = le64(meta, p); p += 8;
+        long bExpDir32Max = le64(meta, p); p += 8;
 
-        for (int bpe = 0; bpe <= 16; bpe++) {
+        for (int bpe = 0; bpe <= 32; bpe++) {
             try {
                 int jLongs = ChunkIngestBridge.requiredLongCount(bpe);
                 checkEq(bloodLongs[bpe], jLongs, "C1 requiredLongCount(bpe=" + bpe + ")");
@@ -661,6 +714,15 @@ public final class CrossLangWireTest {
         checkEq(8224L, bloodExpLegMsb, "C1 Blood expected bytes LEGACY with MSB");
         checkEq(6592L, bloodExpDir12, "C1 Blood expected bytes DIRECT bpe=12");
         checkEq(8224L, bloodExpDir15, "C1 Blood expected bytes DIRECT bpe=15");
+        checkEq(bOpUni32, ChunkIngestBridge.OP_UNIFORM_U32, "C1 OP_UNIFORM_U32");
+        checkEq(bOpInd32, ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, "C1 OP_INDIRECT_PALETTED_U32");
+        checkEq(bMaxDirBpe, ChunkIngestBridge.MAX_DIRECT_BPE, "C1 MAX_DIRECT_BPE");
+        checkEq(bMaxLongs, ChunkIngestBridge.MAX_DIRECT_LONG_COUNT, "C1 MAX_DIRECT_LONG_COUNT");
+        checkEq(bMaxRecBytes, ChunkIngestBridge.MAX_RECORD_BYTES, "C1 MAX_RECORD_BYTES");
+        checkEq(bExpUni32, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_UNIFORM_U32, 1, 0, 0), "C1 exp UNIFORM_U32");
+        checkEq(bExpInd32, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 5, 256, 0), "C1 exp INDIRECT_U32 pal=5");
+        checkEq(bExpDir17, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_DIRECT_GLOBAL, 0, 1366, 0), "C1 exp DIRECT bpe=17");
+        checkEq(bExpDir32Max, ChunkIngestBridge.MAX_RECORD_BYTES, "C1 exp DIRECT bpe=32 max");
 
         // Verify the 7 valid records written by Java and decoded by Blood into PaddedSection.
         int[] uniformBeef = new int[SECTION_VOL];
@@ -827,6 +889,94 @@ public final class CrossLangWireTest {
                 + "'; Blood emitted valid " + legBloodRec.length + " B record (Java computeRecordBytes(0,0,flags)="
                 + ChunkIngestBridge.computeRecordBytes(0, 0, legFlags) + ")");
         }
+
+        // Verify wide u32 Java -> Blood (ingest_decode_into_u32 + PaddedSection StateIdOverflow).
+        int[] uni67088 = new int[SECTION_VOL];
+        Arrays.fill(uni67088, 67088);
+        verifyDecodedU32("C1 u32 rec 0 UNIFORM_U32", Files.readAllBytes(ioDir.resolve("c1_u32_dec_0.bin")),
+            ChunkIngestBridge.OP_UNIFORM_U32, 0, 501, uni67088, null, 12, null, 5, sentinelBiomes);
+        verifyDecodedU32("C1 u32 rec 1 INDIRECT_U32", Files.readAllBytes(ioDir.resolve("c1_u32_dec_1.bin")),
+            ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, 4, 502, fx.indirectU32Expected, fx.skyLight, 0, fx.blockLight, 0, fx.biomes);
+        verifyDecodedU32("C1 u32 rec 2 DIRECT bpe=17", Files.readAllBytes(ioDir.resolve("c1_u32_dec_2.bin")),
+            ChunkIngestBridge.OP_DIRECT_GLOBAL, 17, 503, fx.direct17Expected, null, 7, null, 1, sentinelBiomes);
+        verifyDecodedU32("C1 u32 rec 3 DIRECT bpe=18", Files.readAllBytes(ioDir.resolve("c1_u32_dec_3.bin")),
+            ChunkIngestBridge.OP_DIRECT_GLOBAL, 18, 504, fx.direct18Expected, null, 15, null, 0, fx.biomes);
+        verifyDecodedU32("C1 u32 rec 4 DIRECT bpe=32", Files.readAllBytes(ioDir.resolve("c1_u32_dec_4.bin")),
+            ChunkIngestBridge.OP_DIRECT_GLOBAL, 32, 505, fx.direct32Expected, fx.skyLight, 0, fx.blockLight, 0, fx.biomes);
+
+        // Verify wide u32 Blood -> Java (UNIFORM_U32 + INDIRECT_PALETTED_U32).
+        byte[] u32BloodRingBytes = Files.readAllBytes(ioDir.resolve("c1_u32_blood_ring.bin"));
+        OffHeapRegion u32FromBlood = backend.allocAligned(u32BloodRingBytes.length, HostAbi.ALIGNMENT);
+        u32FromBlood.putBytes(0L, u32BloodRingBytes, 0, u32BloodRingBytes.length);
+        int[] jStates = new int[SECTION_VOL];
+        check(ChunkIngestBridge.readSection(u32FromBlood, rec), "C1 Java reads Blood UNIFORM_U32");
+        checkEq(ChunkIngestBridge.OP_UNIFORM_U32, rec.opMode, "C1 Blood UNIFORM_U32 op");
+        checkEq(131072, rec.paletteU32[0], "C1 Blood UNIFORM_U32 state");
+        checkEq(SECTION_VOL, ChunkIngestBridge.unpackStatesU32(rec, jStates), "C1 Blood UNIFORM_U32 nonAir");
+        check(ChunkIngestBridge.readSection(u32FromBlood, rec), "C1 Java reads Blood INDIRECT_PALETTED_U32");
+        checkEq(ChunkIngestBridge.OP_INDIRECT_PALETTED_U32, rec.opMode, "C1 Blood INDIRECT_U32 op");
+        checkEq(2, ChunkIngestBridge.unpackStatesU32(rec, jStates), "C1 Blood INDIRECT_U32 nonAir");
+        checkEq(0, jStates[0], "C1 Blood INDIRECT_U32 v0");
+        checkEq(65536, jStates[1], "C1 Blood INDIRECT_U32 v1");
+        checkEq(70000, jStates[2], "C1 Blood INDIRECT_U32 v2");
+        check(!ChunkIngestBridge.readSection(u32FromBlood, rec), "C1 Blood u32 ring empty after 2 pops");
+    }
+
+    private static void verifyDecodedU32(
+            String label, byte[] raw, int wantOp, int wantBpe, int wantGen,
+            int[] wantStates, byte[] wantSky, int wantSkyFill, byte[] wantBlk, int wantBlkFill,
+            int[] wantBiomes) {
+        int expectedLen = 4 + 32 + SECTION_VOL * 4 + 2048 + 2048 + 64 * 4;
+        if (raw.length != expectedLen) {
+            fail(label + ": unexpected dump size " + raw.length + " (want " + expectedLen + ")");
+            return;
+        }
+        checkEq(0, raw[0] & 0xFF, label + " status");
+        checkEq(0, raw[1] & 0xFF, label + " err");
+        checkEq(14, raw[2] & 0xFF, label + " padded returns StateIdOverflow(14)");
+        checkEq(1, raw[3] & 0xFF, label + " padded left unmutated");
+        checkEq(wantOp, raw[4 + 4] & 0xFF, label + " op_mode");
+        checkEq(wantBpe, raw[4 + 5] & 0xFF, label + " bpe");
+        checkEq(wantGen, le32(raw, 4 + 28), label + " generation");
+        int off = 36;
+        boolean statesOk = true;
+        for (int i = 0; i < SECTION_VOL; i++) {
+            int got = le32(raw, off + i * 4);
+            if (got != wantStates[i]) {
+                fail(label + " state[" + i + "]: got " + Integer.toUnsignedString(got)
+                    + " want " + Integer.toUnsignedString(wantStates[i]));
+                statesOk = false;
+                break;
+            }
+        }
+        if (statesOk) {
+            passed++;
+        }
+        off += SECTION_VOL * 4;
+        byte[] expSky = wantSky != null ? wantSky : filledBytes(2048, (byte) ((wantSkyFill << 4) | wantSkyFill));
+        byte[] expBlk = wantBlk != null ? wantBlk : filledBytes(2048, (byte) ((wantBlkFill << 4) | wantBlkFill));
+        checkBytesEq(label + " sky_light", Arrays.copyOfRange(raw, off, off + 2048), expSky);
+        off += 2048;
+        checkBytesEq(label + " block_light", Arrays.copyOfRange(raw, off, off + 2048), expBlk);
+        off += 2048;
+        boolean bioOk = true;
+        for (int i = 0; i < 64; i++) {
+            int got = le32(raw, off + i * 4);
+            if (got != wantBiomes[i]) {
+                fail(label + " biome[" + i + "]: got " + got + " want " + wantBiomes[i]);
+                bioOk = false;
+                break;
+            }
+        }
+        if (bioOk) {
+            passed++;
+        }
+    }
+
+    private static byte[] filledBytes(int len, byte v) {
+        byte[] b = new byte[len];
+        Arrays.fill(b, v);
+        return b;
     }
 
     private static void reportLegacyProbe(String label, boolean expectReject, boolean written,
@@ -1862,6 +2012,7 @@ public final class CrossLangWireTest {
         s.append("        .BiomesBufferTooSmall => 11u8,\n");
         s.append("        .InvalidRing => 12u8,\n");
         s.append("        .CorruptWrap => 13u8,\n");
+        s.append("        .StateIdOverflow => 14u8,\n");
         s.append("    }\n");
         s.append("}\n\n");
 
@@ -2093,7 +2244,7 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u16_le(mut c1m, chunk.INGEST_FLAG_BLOCK_FILL_SHIFT)\n");
         s.append("    prim.push_u16_le(mut c1m, chunk.INGEST_FLAG_HAS_BIOMES_64)\n");
         s.append("    let bpe: u8 = 0u8\n");
-        s.append("    while bpe <= 16u8 {\n");
+        s.append("    while bpe <= 32u8 {\n");
         s.append("        prim.push_u16_le(mut c1m, chunk.ingest_simple_bit_storage_longs(bpe))\n");
         s.append("        bpe += 1u8\n");
         s.append("    }\n");
@@ -2101,10 +2252,24 @@ public final class CrossLangWireTest {
         s.append("    let e_l1: u64 = match chunk.ingest_expected_bytes(3u8, 0u8, chunk.INGEST_FLAG_LEGACY_HAS_MSB, 0u16, 0u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
         s.append("    let e_d12: u64 = match chunk.ingest_expected_bytes(2u8, 12u8, 0u16, 0u16, 820u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
         s.append("    let e_d15: u64 = match chunk.ingest_expected_bytes(2u8, 15u8, 0u16, 0u16, 1024u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
+        s.append("    let all_ex: u16 = chunk.INGEST_FLAG_HAS_SKY_ARRAY | chunk.INGEST_FLAG_HAS_BLOCK_ARRAY | chunk.INGEST_FLAG_HAS_BIOMES_64\n");
+        s.append("    let e_u32: u64 = match chunk.ingest_expected_bytes(chunk.INGEST_OP_UNIFORM_U32, 0u8, 0u16, 1u16, 0u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
+        s.append("    let e_i32: u64 = match chunk.ingest_expected_bytes(chunk.INGEST_OP_INDIRECT_PALETTED_U32, 4u8, 0u16, 5u16, 256u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
+        s.append("    let e_d17: u64 = match chunk.ingest_expected_bytes(chunk.INGEST_OP_DIRECT_GLOBAL, 17u8, 0u16, 0u16, 1366u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
+        s.append("    let e_d32: u64 = match chunk.ingest_expected_bytes(chunk.INGEST_OP_DIRECT_GLOBAL, 32u8, all_ex, 0u16, 2048u16) { .Ok(v) => v, .Err(_) => 0u64 }\n");
         s.append("    prim.push_u64_le(mut c1m, e_l0)\n");
         s.append("    prim.push_u64_le(mut c1m, e_l1)\n");
         s.append("    prim.push_u64_le(mut c1m, e_d12)\n");
         s.append("    prim.push_u64_le(mut c1m, e_d15)\n");
+        s.append("    c1m.push(chunk.INGEST_OP_UNIFORM_U32)\n");
+        s.append("    c1m.push(chunk.INGEST_OP_INDIRECT_PALETTED_U32)\n");
+        s.append("    c1m.push(chunk.INGEST_MAX_DIRECT_BPE)\n");
+        s.append("    prim.push_u16_le(mut c1m, chunk.INGEST_MAX_LONG_COUNT)\n");
+        s.append("    prim.push_u64_le(mut c1m, chunk.INGEST_MAX_RECORD_BYTES)\n");
+        s.append("    prim.push_u64_le(mut c1m, e_u32)\n");
+        s.append("    prim.push_u64_le(mut c1m, e_i32)\n");
+        s.append("    prim.push_u64_le(mut c1m, e_d17)\n");
+        s.append("    prim.push_u64_le(mut c1m, e_d32)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c1_meta.bin\", c1m.view_of())?\n\n");
 
         // ---- C1 main ring pop x 7 ----
@@ -2279,6 +2444,77 @@ public final class CrossLangWireTest {
         s.append("        pi += 1u64\n");
         s.append("    }\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c1_legacy_probes.bin\", pout.view_of())?\n\n");
+
+        // ---- C1 wide u32 ring (Java -> Blood & Blood -> Java) ----
+        s.append("    let u32r: Vec<u8> = std.sys.Fs.read(\"io/c1_u32_ring_in.bin\")?\n");
+        s.append("    let u32_paths: [str; 5] = [\n");
+        for (int i = 0; i < 5; i++) {
+            s.append("        \"io/c1_u32_dec_").append(i).append(".bin\",\n");
+        }
+        s.append("    ]\n");
+        s.append("    let ui: u64 = 0u64\n");
+        s.append("    while ui < 5u64 {\n");
+        s.append("        let ust: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)\n");
+        s.append("        let usky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)\n");
+        s.append("        let ublk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)\n");
+        s.append("        let ubio: [u32; 64] = [0xCAFE1234u32; 64]\n");
+        s.append("        let uout: Vec<u8> = Vec.with_capacity<u8>(20772u64)\n");
+        s.append("        let st_code: u8 = 1u8\n");
+        s.append("        let ec_code: u8 = 0u8\n");
+        s.append("        let pad_ec: u8 = 0u8\n");
+        s.append("        let pad_ok: u8 = 0u8\n");
+        s.append("        let uhbuf: [u8; 32] = [0u8; 32]\n");
+        s.append("        match chunk.ingest_ring_peek(u32r.view_of()) {\n");
+        s.append("            .Record(sp) => {\n");
+        s.append("                let rsl: [u8] = u32r.view_of()[sp.record_offset .. sp.record_offset + sp.record_len]\n");
+        s.append("                match chunk.ingest_decode_into_u32(rsl, mut ust.view_of_mut(), mut usky.view_of_mut(), mut ublk.view_of_mut(), mut ubio) {\n");
+        s.append("                    .Ok(h) => { st_code = 0u8; let _: bool = chunk.ingest_write_header(h, mut uhbuf, 0u64) },\n");
+        s.append("                    .Err(e) => { st_code = 2u8; ec_code = err_code(e) },\n");
+        s.append("                }\n");
+        s.append("                let upad: chunk.PaddedSection = seed_padded()\n");
+        s.append("                let pbio: [u32; 64] = [0xCAFE1234u32; 64]\n");
+        s.append("                match chunk.ingest_decode_into_padded(rsl, mut upad, mut pbio) {\n");
+        s.append("                    .Ok(_) => { pad_ec = 0u8 },\n");
+        s.append("                    .Err(e) => { pad_ec = err_code(e) },\n");
+        s.append("                }\n");
+        s.append("                if chunk.padded_section_get(upad, 0u32, 0u32, 0u32) == 0x3333u16 && pbio[0u64] == 0xCAFE1234u32 { pad_ok = 1u8 }\n");
+        s.append("                let _: bool = chunk.ingest_ring_commit_tail(mut u32r.view_of_mut(), sp.next_tail)\n");
+        s.append("            },\n");
+        s.append("            .Error(e) => { st_code = 2u8; ec_code = err_code(e) },\n");
+        s.append("            _ => {},\n");
+        s.append("        }\n");
+        s.append("        uout.push(st_code); uout.push(ec_code); uout.push(pad_ec); uout.push(pad_ok)\n");
+        s.append("        let k: u64 = 0u64\n");
+        s.append("        while k < 32u64 { uout.push(uhbuf[k]); k += 1u64 }\n");
+        s.append("        k = 0u64\n");
+        s.append("        while k < 4096u64 { prim.push_u32_le(mut uout, ust[k]); k += 1u64 }\n");
+        s.append("        append_slice(mut uout, usky.view_of())\n");
+        s.append("        append_slice(mut uout, ublk.view_of())\n");
+        s.append("        k = 0u64\n");
+        s.append("        while k < 64u64 { prim.push_u32_le(mut uout, ubio[k]); k += 1u64 }\n");
+        s.append("        std.sys.Fs.write_atomic(u32_paths[ui], uout.view_of())?\n");
+        s.append("        ui += 1u64\n");
+        s.append("    }\n");
+        s.append("    let u32b: Vec<u8> = Vec.filled<u8>(192u64 + 4096u64, 0u8)\n");
+        s.append("    let _: bool = chunk.ingest_ring_init(mut u32b.view_of_mut(), 4096u64)\n");
+        s.append("    let bu_rec: Vec<u8> = Vec.filled<u8>(40u64, 0u8)\n");
+        s.append("    let _: bool = chunk.ingest_write_header(chunk.ChunkIngestRecord {\n");
+        s.append("        total_bytes: 40u32, op_mode: chunk.INGEST_OP_UNIFORM_U32, bpe: 0u8, flags: 0u16,\n");
+        s.append("        dim: 0i32, sx: 1i32, sy: 0i32, sz: 2i32, palette_len: 1u16, long_count: 0u16, generation: 1u32,\n");
+        s.append("    }, mut bu_rec.view_of_mut(), 0u64)\n");
+        s.append("    let _: bool = prim.write_u32_le(mut bu_rec.view_of_mut(), 32u64, 131072u32)\n");
+        s.append("    let _: bool = chunk.ingest_ring_push_raw(mut u32b.view_of_mut(), bu_rec.view_of())\n");
+        s.append("    let bi_rec: Vec<u8> = Vec.filled<u8>(1072u64, 0u8)\n");
+        s.append("    let _: bool = chunk.ingest_write_header(chunk.ChunkIngestRecord {\n");
+        s.append("        total_bytes: 1072u32, op_mode: chunk.INGEST_OP_INDIRECT_PALETTED_U32, bpe: 2u8, flags: 0u16,\n");
+        s.append("        dim: 0i32, sx: 1i32, sy: 1i32, sz: 2i32, palette_len: 3u16, long_count: 128u16, generation: 2u32,\n");
+        s.append("    }, mut bi_rec.view_of_mut(), 0u64)\n");
+        s.append("    let _: bool = prim.write_u32_le(mut bi_rec.view_of_mut(), 32u64, 0u32)\n");
+        s.append("    let _: bool = prim.write_u32_le(mut bi_rec.view_of_mut(), 36u64, 65536u32)\n");
+        s.append("    let _: bool = prim.write_u32_le(mut bi_rec.view_of_mut(), 40u64, 70000u32)\n");
+        s.append("    let _: bool = prim.write_u64_le(mut bi_rec.view_of_mut(), 48u64, (1u64 << 2u64) | (2u64 << 4u64))\n");
+        s.append("    let _: bool = chunk.ingest_ring_push_raw(mut u32b.view_of_mut(), bi_rec.view_of())\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c1_u32_blood_ring.bin\", u32b.view_of())?\n\n");
 
         // ---- C2 PortSlotDesc ----
         s.append("    let c2m: Vec<u8> = Vec.new<u8>()\n");

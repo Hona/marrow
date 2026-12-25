@@ -1759,27 +1759,45 @@ public final class HostCoreLifecycleStressTest {
             check(Arrays.equals(expected, states), "indirect unpack exact bpe=" + bpe);
         }
 
-        // Direct global unpacking across all bpe = 9..16 (including 15 and 16).
+        // Direct global unpacking across all bpe = 9..32 (including 15, 16, 17, 18, 21, 22, and 32).
+        int[] states32 = new int[ChunkIngestBridge.SECTION_VOLUME];
         for (int bpe = ChunkIngestBridge.MIN_DIRECT_BPE; bpe <= ChunkIngestBridge.MAX_DIRECT_BPE; bpe++) {
             int lc = ChunkIngestBridge.requiredLongCount(bpe);
             long[] words = new long[lc];
             int epl = 64 / bpe;
             long mask = (1L << bpe) - 1L;
-            short[] expected = new short[ChunkIngestBridge.SECTION_VOLUME];
+            int[] expected32 = new int[ChunkIngestBridge.SECTION_VOLUME];
+            short[] expected16 = new short[ChunkIngestBridge.SECTION_VOLUME];
             int expNonAir = 0;
             for (int idx = 0; idx < ChunkIngestBridge.SECTION_VOLUME; idx++) {
-                int st = (idx * 257 + bpe * 17) & (int) mask;
-                words[idx / epl] |= ((long) st) << ((idx % epl) * bpe);
-                expected[idx] = (short) st;
-                if (st != 0) {
+                long raw = ((long) idx * 257L + (long) bpe * 17L) & mask;
+                if (bpe > ChunkIngestBridge.DIRECT_BPE_16 && idx == ChunkIngestBridge.SECTION_VOLUME - 1) {
+                    raw = mask;
+                }
+                words[idx / epl] |= raw << ((idx % epl) * bpe);
+                expected32[idx] = (int) raw;
+                expected16[idx] = (short) raw;
+                if (raw != 0L) {
                     expNonAir++;
                 }
             }
             check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, 0,
                 0, 2, bpe, 3, 200 + bpe, null, 0, words, lc, null, null, null), "write direct bpe=" + bpe);
             check(ChunkIngestBridge.readSection(ring, rec), "read direct bpe=" + bpe);
-            checkEq(expNonAir, ChunkIngestBridge.unpackStates(rec, states), "direct nonAir bpe=" + bpe);
-            check(Arrays.equals(expected, states), "direct unpack exact bpe=" + bpe);
+            checkEq(expNonAir, ChunkIngestBridge.unpackStatesU32(rec, states32), "direct u32 nonAir bpe=" + bpe);
+            check(Arrays.equals(expected32, states32), "direct u32 unpack exact bpe=" + bpe);
+            if (bpe <= ChunkIngestBridge.DIRECT_BPE_16) {
+                checkEq(expNonAir, ChunkIngestBridge.unpackStates(rec, states), "direct nonAir bpe=" + bpe);
+                check(Arrays.equals(expected16, states), "direct unpack exact bpe=" + bpe);
+            } else {
+                boolean threwOverflow = false;
+                try {
+                    ChunkIngestBridge.unpackStates(rec, states);
+                } catch (IllegalArgumentException e) {
+                    threwOverflow = true;
+                }
+                check(threwOverflow, "direct u16 unpack rejects overflow bpe=" + bpe);
+            }
         }
 
         // Legacy 1.7.10 unpacking (with and without MSB, plus stale MSB clearing on reuse).
@@ -1815,6 +1833,7 @@ public final class HostCoreLifecycleStressTest {
 
         // Unload clears all retained backing arrays while keeping array references for zero-alloc reuse.
         short[] palRef = rec.palette;
+        int[] pal32Ref = rec.paletteU32;
         long[] lngRef = rec.longs;
         byte[] skyRef = rec.skyLight;
         byte[] blkRef = rec.blockLight;
@@ -1822,9 +1841,10 @@ public final class HostCoreLifecycleStressTest {
         check(ChunkIngestBridge.writeUnloadSection(ring, 0, 0, 0, 0, 302), "write unload section");
         check(ChunkIngestBridge.readSection(ring, rec), "read unload section");
         check(rec.isUnload(), "rec.isUnload true");
-        check(rec.palette == palRef && rec.longs == lngRef && rec.skyLight == skyRef
+        check(rec.palette == palRef && rec.paletteU32 == pal32Ref && rec.longs == lngRef && rec.skyLight == skyRef
             && rec.blockLight == blkRef && rec.biomes == bioRef, "unload keeps preallocated array refs");
         checkEq(0, rec.palette[0], "unload zeroes palette");
+        checkEq(0, rec.paletteU32[0], "unload zeroes paletteU32");
         checkEq(0L, rec.longs[0], "unload zeroes longs");
         checkEq(0, rec.legacyLsb[iEven], "unload zeroes legacyLsb");
         checkEq(0, rec.skyLight[0], "unload zeroes skyLight");

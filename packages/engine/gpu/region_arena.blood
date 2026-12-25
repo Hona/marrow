@@ -1470,6 +1470,8 @@ pub fn TerrainRegionArena.apply_ingest_record(
         true
     } else if hdr.op_mode == chunk.INGEST_OP_UNIFORM {
         std.bytes.load_u16_le(raw, chunk.INGEST_HEADER_BYTES) == 0u16
+    } else if hdr.op_mode == chunk.INGEST_OP_UNIFORM_U32 {
+        std.bytes.load_u32_le(raw, chunk.INGEST_HEADER_BYTES) == 0u32
     } else {
         false
     }
