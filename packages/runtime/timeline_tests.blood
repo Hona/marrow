@@ -2591,6 +2591,193 @@ test "timeline_sim_sink_guards_sync_call_bridges_and_preserves_pending_flushes" 
     }
 }
 
+test "issue_854_flush_bridge_outputs_wearables_side_isolation" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+
+        let spy_mem: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(spy_mem)
+        let saved_spy: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_spy)
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+
+        let saved_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, saved_bh)
+            let _: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let hdr: [u8; 16] = [0u8; 16]
+        let slot67_bit: u64 = 1u64 << 3u64
+        let slot5_bit: u64 = 1u64 << 5u64
+        let slot4_bit: u64 = 1u64 << 4u64
+        let slot2_bit: u64 = 1u64 << 2u64
+        let slot6_bit: u64 = 1u64 << 6u64
+
+        // 1. Integrated singleplayer server hook after slot reset/reload:
+        //    flushes pending_clear_server only, keeps pending_clear_client, resets is_server_hook.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = 0u32
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            b_sl[0u64].wearables.active_server[1u64] = slot67_bit
+            b_sl[0u64].wearables.active_client[1u64] = slot67_bit
+            reset_bridge_slot_in(mut b_sl[0u64], 67u32)
+            assert b_sl[0u64].wearables.pending_clear_server[1u64] == slot67_bit
+            assert b_sl[0u64].wearables.pending_clear_client[1u64] == slot67_bit
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        let _of1: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ATTRS_CLEAR_SLOT)
+        sys.SysC.msys_mem_copy(spy_mem, mut hdr)
+        assert wire.get_u32_le(hdr, 12u64) == 4u32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_server[1u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_client[1u64] == slot67_bit
+            assert !b_sl[0u64].is_server_hook
+            // Stage a new server clear alongside the remaining client clear.
+            b_sl[0u64].wearables.pending_clear_server[0u64] = slot5_bit
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 2. Integrated singleplayer client hook:
+        //    flushes pending_clear_client only, never pending_clear_server.
+        tlt_spy_reset(spy_mem)
+        let _of2: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_WEARABLES_CLEAR_SLOT)
+        sys.SysC.msys_mem_copy(spy_mem, mut hdr)
+        assert wire.get_u32_le(hdr, 12u64) == 4u32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_client[1u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == slot5_bit
+            assert !b_sl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 3. Client hook with only pending_clear_server queued makes zero sync calls.
+        tlt_spy_reset(spy_mem)
+        let _of3: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == slot5_bit
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 4. Server hook during Forecast/Coalesce defers pending_clear_server and still clears is_server_hook.
+        let modes: [u8; 2] = [SIM_CMD_FORECAST, SIM_CMD_COALESCE]
+        for mi in 0u64..2u64 {
+            rt_sim_sink_begin()
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                rt_sim_sink_enter(mut b_sl[0u64], modes[mi])
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            tlt_spy_reset(spy_mem)
+            let _of4: u32 = flush_bridge_outputs(mut core, 0u64)
+            assert tlt_spy_read(spy_mem).0 == 0u64
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].wearables.pending_clear_server[0u64] == slot5_bit
+                assert !b_sl[0u64].is_server_hook
+                rt_sim_sink_leave(mut b_sl[0u64])
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+        }
+
+        // 5. Dedicated server: non-server flush sends nothing; server hook flushes only pending_clear_server.
+        core.host_flags = wire.HOST_FLAG_SERVER
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            b_sl[0u64].wearables.pending_clear_client[0u64] = slot2_bit
+            b_sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        let _of5a: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == slot5_bit
+            assert b_sl[0u64].wearables.pending_clear_client[0u64] == slot2_bit
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        let _of5b: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ATTRS_CLEAR_SLOT)
+        sys.SysC.msys_mem_copy(spy_mem, mut hdr)
+        assert wire.get_u32_le(hdr, 12u64) == 4u32
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_client[0u64] == slot2_bit
+            assert !b_sl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // 6. Integrated singleplayer server hook with client domain in flight (and idle):
+        //    flushes pending_clear_server while leaving client wearables and debug clears queued.
+        core.host_flags = 0u32
+        core.domain_in_flight_mask = 1u8
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = 0u32
+            b_sl[0u64].wearables.pending_clear_server[0u64] = slot4_bit
+            b_sl[0u64].debug_screen.pending_clear_slots[0u64] = slot6_bit
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        let _of6a: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_ATTRS_CLEAR_SLOT)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_server[0u64] == 0u64
+            assert b_sl[0u64].wearables.pending_clear_client[0u64] == slot2_bit
+            assert b_sl[0u64].debug_screen.pending_clear_slots[0u64] == slot6_bit
+            assert !b_sl[0u64].is_server_hook
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        core.domain_in_flight_mask = 0u8
+        tlt_spy_reset(spy_mem)
+        let _of6b: u32 = flush_bridge_outputs(mut core, 0u64)
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].wearables.pending_clear_client[0u64] == slot2_bit
+            assert b_sl[0u64].debug_screen.pending_clear_slots[0u64] == slot6_bit
+            assert !b_sl[0u64].is_server_hook
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn tlt_note_sim_activity_dispatch_zero_alloc(
     slot: u32,
