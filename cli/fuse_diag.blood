@@ -200,6 +200,52 @@ priv fn fuse_tag_has_no_mcnt_table(pack_path: str) -> bool {
     std.bytes.starts_with(tail, "tags/villager_trade/") && tail.len() > 20u64
 }
 
+/// Returns `true` strictly for `assets/<ns>/lang/<locale>.json` (excluding nested paths and
+/// Minecraft's non-locale `assets/<ns>/lang/deprecated.json` metadata file).
+priv fn fuse_is_lang_json_pack_path(pack_path: str) -> bool {
+    if !pack_path.starts_with("assets/") || !pack_path.ends_with(".json") {
+        return false
+    }
+    let n: u64 = pack_path.len()
+    let sep: u64 = 7u64
+    while sep < n && pack_path.byte(sep) != '/' {
+        sep += 1u64
+    }
+    if sep <= 7u64 || sep + 1u64 >= n - 5u64 {
+        return false
+    }
+    let tail: [u8] = pack_path[(sep + 1u64)..(n - 5u64)]
+    if !std.bytes.starts_with(tail, "lang/") || tail.len() <= 5u64 {
+        return false
+    }
+    let locale: [u8] = tail[5u64..tail.len()]
+    let i: u64 = 0u64
+    while i < locale.len() {
+        if locale[i] == '/' {
+            return false
+        }
+        i += 1u64
+    }
+    if locale.len() == 10u64 {
+        let dep: [u8] = "deprecated"
+        let is_dep: bool = true
+        let di: u64 = 0u64
+        while di < 10u64 {
+            let c: u8 = locale[di]
+            let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if lc != dep[di] {
+                is_dep = false
+                break
+            }
+            di += 1u64
+        }
+        if is_dep {
+            return false
+        }
+    }
+    true
+}
+
 priv fn fuse_push_diag(mut out: Vec<FuseDataDiag>, path: str, reason: str, is_error: bool) {
     out.push(FuseDataDiag {
         path: path.clone()

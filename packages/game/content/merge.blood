@@ -72,6 +72,11 @@ priv fn copy_block(
         } else {
             ""
         }
+        let desc_id: str = if ex.desc_key_len > 0u32 {
+            pool_text(view, raw, ex.desc_key_off, ex.desc_key_len)
+        } else {
+            ""
+        }
         stage_block_extras(mut b, seq, BlockExtras {
             flags: ex.flags,
             push_reaction: ex.push_reaction,
@@ -85,6 +90,7 @@ priv fn copy_block(
             bounce_other: ex.bounce_other,
             clone_item_hash: ex.clone_item_hash,
             support_tag: tag_id,
+            desc_key: desc_id,
         })
     }
 }

@@ -375,18 +375,23 @@ public final class ItemExtras {
             return isValidNsId(s.substring(1));
         }
         if (idx == 8) {
-            if (s.isEmpty() || s.getBytes(StandardCharsets.UTF_8).length > 256) {
-                return false;
-            }
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c < 0x20 || c == 0x7F) {
-                    return false;
-                }
-            }
-            return true;
+            return isValidDescKey(s);
         }
         return isValidNsId(s);
+    }
+
+    /** Validates a non-empty {@code desc_key} translation key (at most 256 UTF-8 bytes, no ASCII control chars). */
+    static boolean isValidDescKey(String s) {
+        if (s == null || s.isEmpty() || s.getBytes(StandardCharsets.UTF_8).length > 256) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isValidNsId(String s) {

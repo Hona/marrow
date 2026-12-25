@@ -143,3 +143,172 @@ test "MBLX block extras omit default, round-trip, validate, and survive merge" {
     bad_s2.add_block_with_base("m", "ss", be_plain_block(), BlockBase.standing_sign_colored("m:c", 16u8))
     assert bad_s2.finish_checked() is .Err(.InvalidBlockBase)
 }
+
+test "MBLX v1/v2 desc_key round-trip, legacy compat, validation, and merge" {
+    // 1. Without desc_key, MBLX stays v1 (stride 48) and decodes with empty desc_key.
+    let bv1: ContentPackBuilder = ContentPackBuilder.new()
+    bv1.add_block("moda", "legacy", be_plain_block())
+    let ex_v1: BlockExtras = block_extras_default()
+    ex_v1.flags = MBLX_RANDOM_TICKS
+    assert bv1.set_block_extras("moda", "legacy", ex_v1)
+    let .Ok(raw_v1) = bv1.finish_checked() else { assert false; return }
+    let sl_v1: [u8] = raw_v1.view_of()
+    let off_v1: u64 = wire.get_u32_le(sl_v1, MCNT_MBLX_DIR_EXT_OFF).to_u64()
+    assert wire.get_u32_le(sl_v1, off_v1 + 8u64) == STRIDE_BLOCK_EXTRAS
+    assert wire.get_u32_le(sl_v1, off_v1 + 12u64) == BLOCK_EXTRAS_VERSION
+    let .Ok(vv1) = ContentPackView.open(sl_v1) else { assert false; return }
+    assert vv1.block_extras_count() == 1u32
+    let .Some(gv1) = find_block_extras_by_hash(sl_v1, id_hash("moda", "legacy")) else { assert false; return }
+    assert gv1.flags == MBLX_RANDOM_TICKS
+    assert gv1.desc_key_off == 0u32 && gv1.desc_key_len == 0u32
+
+    // 2. With desc_key (including desc_key-only and 256-byte max), MBLX emits v2 (stride 56).
+    let max_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let mi: u64 = 0u64
+    while mi < 256u64 {
+        max_b.push_byte('k')
+        mi += 1u64
+    }
+    let .Ok(max_key) = try max_b.to_str() else { assert false; return }
+
+    let bv2: ContentPackBuilder = ContentPackBuilder.new()
+    bv2.add_block("enderio", "clear_glass_a", be_plain_block())
+    bv2.add_block("enderio", "tick_only", be_plain_block())
+    bv2.add_block("enderio", "tagged_max", be_plain_block())
+    bv2.add_block("enderio", "plain", be_plain_block())
+
+    let ex_glass: BlockExtras = block_extras_default()
+    ex_glass.desc_key = "block.enderio.clear_glass"
+    assert bv2.set_block_extras("enderio", "clear_glass_a", ex_glass)
+
+    let ex_tick: BlockExtras = block_extras_default()
+    ex_tick.flags = MBLX_IGNITED_BY_LAVA
+    assert bv2.set_block_extras("enderio", "tick_only", ex_tick)
+
+    let ex_max: BlockExtras = block_extras_default()
+    ex_max.support_rule = SUPPORT_TAG_BELOW
+    ex_max.support_tag = "minecraft:dirt"
+    ex_max.desc_key = max_key.clone()
+    assert bv2.set_block_extras("enderio", "tagged_max", ex_max)
+
+    let .Ok(raw_v2) = bv2.finish_checked() else { assert false; return }
+    let sl_v2: [u8] = raw_v2.view_of()
+    let off_v2: u64 = wire.get_u32_le(sl_v2, MCNT_MBLX_DIR_EXT_OFF).to_u64()
+    assert wire.get_u32_le(sl_v2, off_v2 + 8u64) == STRIDE_BLOCK_EXTRAS_V2
+    assert wire.get_u32_le(sl_v2, off_v2 + 12u64) == BLOCK_EXTRAS_VERSION_V2
+    let .Ok(vv2) = ContentPackView.open(sl_v2) else { assert false; return }
+    assert vv2.block_extras_count() == 3u32
+    assert find_block_extras_by_hash(sl_v2, id_hash("enderio", "plain")).is_none()
+
+    let .Some(gg) = find_block_extras_by_hash(sl_v2, id_hash("enderio", "clear_glass_a")) else { assert false; return }
+    assert gg.flags == 0u32 && gg.support_tag_len == 0u32
+    assert std.bytes.eq(vv2.read_str(sl_v2, gg.desc_key_off, gg.desc_key_len), "block.enderio.clear_glass")
+
+    let .Some(gt) = find_block_extras_by_hash(sl_v2, id_hash("enderio", "tick_only")) else { assert false; return }
+    assert gt.flags == MBLX_IGNITED_BY_LAVA
+    assert gt.desc_key_off == 0u32 && gt.desc_key_len == 0u32
+
+    let .Some(gm) = find_block_extras_by_hash(sl_v2, id_hash("enderio", "tagged_max")) else { assert false; return }
+    assert std.bytes.eq(vv2.read_str(sl_v2, gm.support_tag_off, gm.support_tag_len), "minecraft:dirt")
+    assert std.bytes.eq(vv2.read_str(sl_v2, gm.desc_key_off, gm.desc_key_len), max_key)
+
+    // 3. Reject invalid desc_key on encode (control char, DEL, > 256 UTF-8 bytes).
+    let bad_nl: ContentPackBuilder = ContentPackBuilder.new()
+    bad_nl.add_block("m", "a", be_plain_block())
+    let e_nl: BlockExtras = block_extras_default()
+    e_nl.desc_key = "block.m.a\nbad"
+    assert bad_nl.set_block_extras("m", "a", e_nl)
+    assert bad_nl.finish_checked() is .Err(.MalformedPacket)
+
+    let del_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    del_b.push_str("block.m.")
+    del_b.push_byte(0x7Fu8)
+    let .Ok(del_key) = try del_b.to_str() else { assert false; return }
+    let bad_del: ContentPackBuilder = ContentPackBuilder.new()
+    bad_del.add_block("m", "a", be_plain_block())
+    let e_del: BlockExtras = block_extras_default()
+    e_del.desc_key = del_key
+    assert bad_del.set_block_extras("m", "a", e_del)
+    assert bad_del.finish_checked() is .Err(.MalformedPacket)
+
+    let over_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(257u64)
+    over_b.push_str(max_key)
+    over_b.push_byte('x')
+    let .Ok(over_key) = try over_b.to_str() else { assert false; return }
+    let bad_len: ContentPackBuilder = ContentPackBuilder.new()
+    bad_len.add_block("m", "a", be_plain_block())
+    let e_len: BlockExtras = block_extras_default()
+    e_len.desc_key = over_key
+    assert bad_len.set_block_extras("m", "a", e_len)
+    assert bad_len.finish_checked() is .Err(.MalformedPacket)
+
+    // 4. Reject corrupted MBLX headers and v2 desc_key spans on decode.
+    let bad_ver: Vec<u8> = raw_v1.clone()
+    bad_ver[off_v1 + 12u64] = 3u8
+    assert ContentPackView.open_fast(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_s1: Vec<u8> = raw_v1.clone()
+    bad_s1[off_v1 + 8u64] = 56u8
+    assert ContentPackView.open_fast(bad_s1.view_of()) is .Err(.BadStride)
+
+    let bad_s2: Vec<u8> = raw_v2.clone()
+    bad_s2[off_v2 + 8u64] = 48u8
+    assert ContentPackView.open_fast(bad_s2.view_of()) is .Err(.BadStride)
+
+    // Non-zero desc_key_off with desc_key_len == 0 on the tick_only v2 entry.
+    let bad_nz: Vec<u8> = raw_v2.clone()
+    let rec_i: u64 = 0u64
+    let patched: bool = false
+    while rec_i < 3u64 {
+        let rec: u64 = off_v2 + BLOCK_EXTRAS_HEADER_BYTES + rec_i * STRIDE_BLOCK_EXTRAS_V2.to_u64()
+        if wire.get_u32_le(bad_nz.view_of(), rec + 52u64) == 0u32 {
+            bad_nz[rec + 48u64] = 1u8
+            patched = true
+            break
+        }
+        rec_i += 1u64
+    }
+    assert patched
+    assert ContentPackView.open_fast(bad_nz.view_of()) is .Err(.MalformedPacket)
+
+    // Control byte inside a v2 desc_key string pool span.
+    let bad_ctrl: Vec<u8> = raw_v2.clone()
+    let pool_off_v2: u64 = wire.get_u32_le(sl_v2, 24u64).to_u64()
+    bad_ctrl[pool_off_v2 + gg.desc_key_off.to_u64()] = 0x0Au8
+    assert ContentPackView.open_fast(bad_ctrl.view_of()) is .Err(.MalformedPacket)
+
+    // Out-of-bounds desc_key_len on a v2 entry.
+    let bad_oob: Vec<u8> = raw_v2.clone()
+    let rec0: u64 = off_v2 + BLOCK_EXTRAS_HEADER_BYTES
+    bad_oob[rec0 + 52u64] = 0xFFu8
+    bad_oob[rec0 + 53u64] = 0xFFu8
+    bad_oob[rec0 + 54u64] = 0xFFu8
+    bad_oob[rec0 + 55u64] = 0x0Fu8
+    assert ContentPackView.open_fast(bad_oob.view_of()).is_err()
+
+    // 5. Merging v1 + v2 upgrades to v2 and preserves desc_key; merging v1 + v1 stays v1.
+    let mix: [Vec<u8>; 2] = [raw_v1.clone(), raw_v2.clone()]
+    let .Ok(merged12) = merge_content_packs_strict(mix) else { assert false; return }
+    let msl: [u8] = merged12.view_of()
+    let moff: u64 = wire.get_u32_le(msl, MCNT_MBLX_DIR_EXT_OFF).to_u64()
+    assert wire.get_u32_le(msl, moff + 8u64) == STRIDE_BLOCK_EXTRAS_V2
+    assert wire.get_u32_le(msl, moff + 12u64) == BLOCK_EXTRAS_VERSION_V2
+    let .Ok(mv) = ContentPackView.open(msl) else { assert false; return }
+    assert mv.block_extras_count() == 4u32
+    let .Some(ml) = find_block_extras_by_hash(msl, id_hash("moda", "legacy")) else { assert false; return }
+    assert ml.flags == MBLX_RANDOM_TICKS && ml.desc_key_len == 0u32 && ml.desc_key_off == 0u32
+    let .Some(mg) = find_block_extras_by_hash(msl, id_hash("enderio", "clear_glass_a")) else { assert false; return }
+    assert std.bytes.eq(mv.read_str(msl, mg.desc_key_off, mg.desc_key_len), "block.enderio.clear_glass")
+
+    let bv1b: ContentPackBuilder = ContentPackBuilder.new()
+    bv1b.add_block("modb", "legacy_b", be_plain_block())
+    let ex_v1b: BlockExtras = block_extras_default()
+    ex_v1b.push_reaction = PUSH_POPPED
+    assert bv1b.set_block_extras("modb", "legacy_b", ex_v1b)
+    let .Ok(raw_v1b) = bv1b.finish_checked() else { assert false; return }
+    let pair11: [Vec<u8>; 2] = [raw_v1.clone(), raw_v1b.clone()]
+    let .Ok(merged11) = merge_content_packs_strict(pair11) else { assert false; return }
+    let moff11: u64 = wire.get_u32_le(merged11.view_of(), MCNT_MBLX_DIR_EXT_OFF).to_u64()
+    assert wire.get_u32_le(merged11.view_of(), moff11 + 8u64) == STRIDE_BLOCK_EXTRAS
+    assert wire.get_u32_le(merged11.view_of(), moff11 + 12u64) == BLOCK_EXTRAS_VERSION
+}

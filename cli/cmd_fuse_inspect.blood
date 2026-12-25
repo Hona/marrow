@@ -2588,6 +2588,13 @@ priv struct StagedTagVfs {
     pub sources: Vec<Vec<u8>>
 }
 
+/// Buffered sources for one canonical `assets/<ns>/lang/<locale>.json` VFS path,
+/// stored in ingestion order (first-wins on duplicate keys, matching `SECT_LOCALIZATION`).
+priv struct StagedLangVfs {
+    pub path: str
+    pub sources: Vec<Vec<u8>>
+}
+
 priv struct FuseAssetStage {
     /// Total unique asset entries written to `SECT_ASSET_VFS`.
     pub asset_count: u64
@@ -2695,6 +2702,10 @@ priv struct FuseAssetStage {
     pub staged_tag_index: Map<u64, u64>
     /// `(bucket_idx, source_idx)` pairs recording exact ingestion order for `TagCompiler` replay.
     pub staged_tag_order: Vec<(u64, u64)>
+    /// Buffered `assets/<ns>/lang/<locale>.json` entries merged deterministically at finalize time.
+    pub staged_langs: Vec<StagedLangVfs>
+    /// Maps `xxh64(pack_path, 0)` to its bucket index in `staged_langs`.
+    pub staged_lang_index: Map<u64, u64>
     /// `true` once any staged `data/` entry defines `data/c/tags/` or references a `c:*` tag.
     pub saw_c_tag_ref: bool
     /// `true` when built-in conventional `c:*` tags must be seeded into `MTAG` and `SECT_ASSET_VFS`.
@@ -2789,6 +2800,8 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         staged_tags: Vec.new<StagedTagVfs>()
         staged_tag_index: Map.new<u64, u64>()
         staged_tag_order: Vec.new<(u64, u64)>()
+        staged_langs: Vec.new<StagedLangVfs>()
+        staged_lang_index: Map.new<u64, u64>()
         saw_c_tag_ref: false
         emit_c_tags: seed_c_tags
         staged_tag_checks: Vec.new<StagedTagCheck>()
@@ -3342,6 +3355,27 @@ priv fn fuse_stage_buffer_tag(mut st: FuseAssetStage, ns_path: str, data: [u8]) 
     }
 }
 
+priv fn fuse_stage_buffer_lang(mut st: FuseAssetStage, ns_path: str, data: [u8]) -> bool {
+    let h: u64 = std.hash.xxh64(ns_path, 0u64)
+    let copy: Vec<u8> = fuse_clone_slice(data)
+    match st.staged_lang_index.lookup(h) {
+        .Some(idx) => {
+            st.staged_langs[idx].sources.push(move copy)
+            false
+        },
+        .None => {
+            let idx: u64 = st.staged_langs.len()
+            let srcs: Vec<Vec<u8>> = [move copy]
+            st.staged_lang_index.insert(h, idx)
+            st.staged_langs.push(StagedLangVfs {
+                path: ns_path.clone()
+                sources: move srcs
+            })
+            true
+        },
+    }
+}
+
 priv const FUSE_DATA_LAYER_PREFIX: str = "marrow_layers/"
 priv const FUSE_MAX_EXTRA_DATA_LAYERS: u32 = 255u32
 
@@ -3397,6 +3431,9 @@ priv fn fuse_stage_add_vfs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, ns_
     }
     if fuse_is_tag_pack_path(canon) {
         return fuse_stage_buffer_tag(mut st, canon, data)
+    }
+    if fuse_is_lang_json_pack_path(canon) {
+        return fuse_stage_buffer_lang(mut st, canon, data)
     }
     if fuse_stage_emit_vfs_raw(mut st, mut cb, canon, data) {
         return true
@@ -3509,6 +3546,34 @@ priv fn fuse_stage_flush_tags(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, 
                     path: b.path.clone()
                     raw: move merged
                 })
+            }
+        }
+        bi += 1u64
+    }
+}
+
+/// Emits each unique buffered `assets/<ns>/lang/<locale>.json` path once into `SECT_ASSET_VFS`
+/// (byte-identical for single-source files, merged via `importer.merge_lang_json` with first-wins
+/// precedence matching `SECT_LOCALIZATION` when two or more sources collide).
+priv fn fuse_stage_flush_langs(mut st: FuseAssetStage, mut cb: pack.ClotBuilder, mut item_warnings: Vec<str>) {
+    let buckets: Vec<StagedLangVfs> = std.mem.replace(mut st.staged_langs, Vec.new<StagedLangVfs>())
+    st.staged_lang_index.clear()
+
+    let bi: u64 = 0u64
+    while bi < buckets.len() {
+        if buckets.get_view(bi) is .Some(b) {
+            let src_n: u64 = b.sources.len()
+            if src_n == 1u64 {
+                let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, b.sources[0u64].view_of())
+            } else if src_n >= 2u64 {
+                let paths: Vec<str> = Vec.with_capacity<str>(src_n)
+                let si: u64 = 0u64
+                while si < src_n {
+                    paths.push(b.path.clone())
+                    si += 1u64
+                }
+                let merged: Vec<u8> = importer.merge_lang_json(b.sources.view_of(), paths.view_of(), mut item_warnings)
+                let _ = fuse_stage_emit_vfs_raw(mut st, mut cb, b.path, merged.view_of())
             }
         }
         bi += 1u64
@@ -3740,7 +3805,7 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
     }
 
     // Slot 4: SECT_ASSET_VFS (deduplicated by xxh64(path), first-mod precedence).
-    // Every entry still passes through `fuse_stage_add_vfs` so tag merging, `saw_c_tag_ref`,
+    // Every entry still passes through `fuse_stage_add_vfs` so tag/lang merging, `saw_c_tag_ref`,
     // client item tracking, and block PNG atlas tracking stay intact.
     let clot_saw_vanilla_recipe: Map<u64, bool> = Map.new<u64, bool>()
     let clot_saw_marrow_recipe: Map<u64, bool> = Map.new<u64, bool>()
@@ -4437,6 +4502,7 @@ priv fn fuse_stage_finalize_sections(
     let item_warnings: Vec<str> = Vec.new<str>()
     fuse_append_warnings(mut item_warnings, st.atlas_warnings)
     fuse_stage_flush_tags(mut st, mut cb, mut item_warnings)
+    fuse_stage_flush_langs(mut st, mut cb, mut item_warnings)
     match fuse_run_staged_data_checks(st.staged_recipe_checks, st.staged_tag_checks, mc_code, mcnt_bytes.view_of(), mut item_warnings) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
@@ -11962,5 +12028,128 @@ test "fuse emits MCFG v1 only when client_config is declared and merges across c
         assert dec_b.mods.len() == 2u64
         assert dec_b.mods[0u64].mod_id == "arcana"
         assert dec_b.mods[1u64].mod_id == "earshot"
+    }
+}
+
+test "cli_fuse_merges_colliding_lang_json_first_wins" {
+    // Strict path classification for assets/<ns>/lang/<locale>.json.
+    assert fuse_is_lang_json_pack_path("assets/demo/lang/en_us.json")
+    assert fuse_is_lang_json_pack_path("assets/my-mod_1.0/lang/de_de.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/lang/deprecated.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/lang/DEPRECATED.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/lang/sub/en_us.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/lang/.json")
+    assert !fuse_is_lang_json_pack_path("assets//lang/en_us.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/lang/en_us.lang")
+    assert !fuse_is_lang_json_pack_path("assets/demo/sounds.json")
+    assert !fuse_is_lang_json_pack_path("assets/demo/models/block/a.json")
+    assert !fuse_is_lang_json_pack_path("data/demo/lang/en_us.json")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-lang-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let fr_pretty: str = "{\n  \"item.enderio.only_fr\": \"Seul\"\n}\n"
+        let sounds1: str = "{\n  \"s.a\": {\"sounds\": []}\n}"
+        let nested1: str = "{\"n.a\":\"1\"}"
+        let dep1: str = "{\"removed\":[\"old.a\"],\"renamed\":{}}"
+
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb1.add_mod("e1", "0.1.0", 2u8, 0u64, 0u64)
+        cb1.add_asset("assets/enderio/lang/en_us.json", "{\"z.only1\":\"Z1\",\"shared.all\":\"From1\",\"shared.12\":\"From1\"}")
+        cb1.add_asset("assets/enderio/lang/de_de.json", "{\"k.esc\":\"q=\\\" b=\\\\ n=\\n c=\\u0001\",\"k.uni\":\"caf\\u00e9 日本語\"}")
+        cb1.add_asset("assets/enderio/lang/es_es.json", "{}")
+        cb1.add_asset("assets/enderio/lang/it_it.json", "{not json")
+        cb1.add_asset("assets/enderio/sounds.json", sounds1)
+        cb1.add_asset("assets/enderio/lang/sub/en_us.json", nested1)
+        cb1.add_asset("assets/enderio/lang/deprecated.json", dep1)
+
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb2.add_mod("e2", "0.1.0", 2u8, 0u64, 0u64)
+        cb2.add_asset("assets/enderio/lang/en_us.json", "{\"m.only2\":\"M2\",\"shared.all\":\"From2\",\"shared.12\":\"From2\",\"shared.23\":\"From2\"}")
+        cb2.add_asset("assets/enderio/lang/de_de.json", "{\"k.add\":\"Zwei\",\"k.uni\":\"shadowed\"}")
+        cb2.add_asset("assets/enderio/lang/fr_fr.json", fr_pretty)
+        cb2.add_asset("assets/enderio/lang/es_es.json", "{\"k.es\":\"Hola\"}")
+        cb2.add_asset("assets/enderio/lang/it_it.json", "{\"leak\":\"no\",\"num\":5}")
+        cb2.add_asset("assets/enderio/sounds.json", "{\"s.b\":{\"sounds\":[]}}")
+        cb2.add_asset("assets/enderio/lang/sub/en_us.json", "{\"n.b\":\"2\"}")
+        cb2.add_asset("assets/enderio/lang/deprecated.json", "{\"removed\":[\"old.b\"],\"renamed\":{}}")
+
+        let cb3: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = cb3.add_mod("e3", "0.1.0", 2u8, 0u64, 0u64)
+        cb3.add_asset("assets/enderio/lang/en_us.json", "{\"a.only3\":\"A3\",\"shared.all\":\"From3\",\"shared.23\":\"From3\"}")
+        cb3.add_asset("assets/enderio/lang/it_it.json", "{\"ok\":\"yes\"}")
+
+        let p1: str = pjoin(base, "c1.clot")
+        let p2: str = pjoin(base, "c2.clot")
+        let p3: str = pjoin(base, "c3.clot")
+        assert fs_mkdir_all(base)
+        assert fs_write_bytes(p1, pack.ClotBuilder.finish(move cb1).view_of())
+        assert fs_write_bytes(p2, pack.ClotBuilder.finish(move cb2).view_of())
+        assert fs_write_bytes(p3, pack.ClotBuilder.finish(move cb3).view_of())
+
+        let mod_dir: str = pjoin(base, "mod")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"enderio\"\n    name: \"EnderIO\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let extra: FuseExtraOptions = fuse_extra_opts_empty()
+        extra.merge_clots.push(p1)
+        extra.merge_clots.push(p2)
+        extra.merge_clots.push(p3)
+        let run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "26.4.1", false, false, extra)
+        assert run.summary.err.len() == 0u64
+        let raw: [u8] = run.summary.image.view_of()
+
+        // Single-input lang stays byte-identical (no re-encoding).
+        assert pack.lookup_asset(raw, "assets/enderio/lang/fr_fr.json") is .Some(fr)
+            && std.bytes.eq(fr, fr_pretty)
+
+        // 3-input en_us.json merged sorted, first-wins, matching SECT_LOCALIZATION.
+        assert pack.lookup_asset(raw, "assets/enderio/lang/en_us.json") is .Some(en)
+            && std.bytes.eq(
+                en,
+                "{\"a.only3\":\"A3\",\"m.only2\":\"M2\",\"shared.12\":\"From1\",\"shared.23\":\"From2\",\"shared.all\":\"From1\",\"z.only1\":\"Z1\"}",
+            )
+        let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+        assert datapack.verify_mloc2(s13)
+        assert datapack.mloc2_get(s13, "en_us", "shared.all") is .Some(v) && std.bytes.eq(v, "From1")
+        assert datapack.mloc2_get(s13, "en_us", "shared.12") is .Some(v) && std.bytes.eq(v, "From1")
+        assert datapack.mloc2_get(s13, "en_us", "shared.23") is .Some(v) && std.bytes.eq(v, "From2")
+        assert datapack.mloc2_get(s13, "en_us", "a.only3") is .Some(v) && std.bytes.eq(v, "A3")
+
+        // 2-input de_de.json merged with UTF-8 and JSON escapes.
+        assert pack.lookup_asset(raw, "assets/enderio/lang/de_de.json") is .Some(de)
+            && std.bytes.eq(
+                de,
+                "{\"k.add\":\"Zwei\",\"k.esc\":\"q=\\\" b=\\\\ n=\\n c=\\u0001\",\"k.uni\":\"café 日本語\"}",
+            )
+
+        // Empty {} + valid map.
+        assert pack.lookup_asset(raw, "assets/enderio/lang/es_es.json") is .Some(es)
+            && std.bytes.eq(es, "{\"k.es\":\"Hola\"}")
+
+        // Malformed + non-string-valued sources skipped atomically with warnings.
+        assert pack.lookup_asset(raw, "assets/enderio/lang/it_it.json") is .Some(it)
+            && std.bytes.eq(it, "{\"ok\":\"yes\"}")
+        let it_warns: u64 = 0u64
+        let wi: u64 = 0u64
+        while wi < run.warnings.len() {
+            if run.warnings[wi].contains("assets/enderio/lang/it_it.json") {
+                it_warns += 1u64
+            }
+            wi += 1u64
+        }
+        assert it_warns == 2u64
+
+        // Non-lang JSON, nested lang JSON, and deprecated.json stay first-wins.
+        assert pack.lookup_asset(raw, "assets/enderio/sounds.json") is .Some(snd)
+            && std.bytes.eq(snd, sounds1)
+        assert pack.lookup_asset(raw, "assets/enderio/lang/sub/en_us.json") is .Some(nst)
+            && std.bytes.eq(nst, nested1)
+        assert pack.lookup_asset(raw, "assets/enderio/lang/deprecated.json") is .Some(dep)
+            && std.bytes.eq(dep, dep1)
     }
 }

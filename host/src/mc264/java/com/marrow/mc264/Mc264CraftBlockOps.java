@@ -55,6 +55,7 @@ public final class Mc264CraftBlockOps {
     private static final Set<Block> CAMPFIRE_SMOKE_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Set<Block> DISPENSER_TARGET_BLOCKS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ConcurrentHashMap<Block, Long> BLOCK_HASHES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Block, String> BLOCK_DESC_KEYS = new ConcurrentHashMap<>();
 
     private Mc264CraftBlockOps() {}
 
@@ -67,7 +68,7 @@ public final class Mc264CraftBlockOps {
         };
     }
 
-    /** Applies {@code MBLX} properties (push reaction, offset, random ticks, bounce restitution) to {@code props}. */
+    /** Applies {@code MBLX} properties (push reaction, offset, random ticks, bounce restitution, description override) to {@code props}. */
     static void applyBlockExtrasProperties(McntDefs.BlockExtras ex, BlockBehaviour.Properties props) {
         if (ex == null || ex.isNone()) return;
         switch (ex.pushReaction()) {
@@ -95,6 +96,16 @@ public final class Mc264CraftBlockOps {
         if (ex.bounceLiving() > 0.0f) {
             props.bounceRestitution(ex.bounceLiving());
         }
+        if (!ex.descKey().isEmpty()) {
+            props.overrideDescription(ex.descKey());
+        }
+    }
+
+    /** Returns the explicit {@code MBLX} {@code desc_key} registered for {@code blk}, or {@code ""} when unset. */
+    static String blockDescKey(Block blk) {
+        if (blk == null) return "";
+        String key = BLOCK_DESC_KEYS.get(blk);
+        return key != null ? key : "";
     }
 
     /** Registers {@code FireBlock} ignite/burn odds for a block (shared with {@link Mc264Fluids}). */
@@ -125,6 +136,11 @@ public final class Mc264CraftBlockOps {
             CAMPFIRE_SMOKE_BLOCKS.add(blk);
         } else {
             CAMPFIRE_SMOKE_BLOCKS.remove(blk);
+        }
+        if (ex != null && !ex.descKey().isEmpty()) {
+            BLOCK_DESC_KEYS.put(blk, ex.descKey());
+        } else {
+            BLOCK_DESC_KEYS.remove(blk);
         }
     }
 

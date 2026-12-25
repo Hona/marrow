@@ -74,6 +74,7 @@ public final class VirtualPackV2Test {
             testMc26ObjectFormModelTextures();
             testUnloadedServerDataReasonsAndReport();
             testMultiSlotTagMerge();
+            testMultiSlotLangMerge();
             testMc264BlockToolTagSynthesis();
             testMc264AdvancementNormalizationAndDeferral();
             testMc264LootTableNormalization();
@@ -7437,6 +7438,162 @@ public final class VirtualPackV2Test {
         return mcnt;
     }
 
+    private static void testMultiSlotLangMerge() throws IOException {
+        String singlePretty = "{\n  \"item.enderio.only_fr\": \"Seul\"\n}\n";
+        String en0 = "{\"z.only0\":\"Z0\",\"shared.all\":\"From0\",\"shared.01\":\"From0\",\"dup.in0\":\"old\",\"dup.in0\":\"new\"}";
+        String en1 = "{\"m.only1\":\"M1\",\"shared.all\":\"From1\",\"shared.01\":\"From1\",\"shared.12\":\"From1\",\"dup.in0\":\"From1\"}";
+        String en255 = "{\"a.only255\":\"A255\",\"shared.all\":\"From255\",\"shared.12\":\"From255\"}";
+
+        // UTF-8 BOM, escapes, control chars, Unicode, and code-point order (U+E000 < U+1F525).
+        String de0 = "\uFEFF{\"k.esc\":\"q=\\\" b=\\\\ n=\\n r=\\r t=\\t bs=\\b ff=\\f c=\\u0001\\u001f\","
+            + "\"k.uni\":\"caf\\u00e9 \u65e5\u672c\u8a9e \\uD83D\\uDD25\","
+            + "\"\uD83D\uDD25\":\"fire\"}";
+        String de1 = "{\"\uE000\":\"pua\",\"k.uni\":\"shadowed\"}";
+
+        String sounds0 = "{\n  \"s.a\": {\"sounds\": []}\n}";
+        String sounds1 = "{\"s.b\": {\"sounds\": []}}";
+        String nested0 = "{\"n.a\":\"0\"}";
+        String nested1 = "{\"n.b\":\"1\"}";
+        String dep0 = "{\"removed\":[\"old.a\"],\"renamed\":{}}";
+        String dep1 = "{\"removed\":[\"old.b\"],\"renamed\":{}}";
+
+        // 1-slot-mounted fast path: byte-identical, zero cache entries.
+        VirtualPackV2 vpSingle = new VirtualPackV2(HostAbi.MC_26_4_1);
+        VfsSection only = buildVfs(entry("assets/enderio/lang/fr_fr.json", singlePretty));
+        vpSingle.mountSlot(0, only.vfs, only.arena);
+        check(vpSingle.getResource(false, "enderio", "lang/missing.json") == null, "1-slot missing lang is null");
+        checkStr(singlePretty, vpSingle.getResource(false, "enderio", "lang/fr_fr.json"), "1-slot lang byte-identical");
+        checkEq(0, vpSingle.mergedLangCacheSize(), "1-slot lang not cached");
+
+        // Multi-slot setup (slots 0, 1, 255), including legacy colon key in slot 255.
+        VfsSection s0 = buildVfs(
+            entry("assets/enderio/lang/en_us.json", en0),
+            entry("assets/enderio/lang/de_de.json", de0),
+            entry("assets/enderio/lang/es_es.json", " { } "),
+            entry("assets/enderio/lang/it_it.json", "{not-json"),
+            entry("assets/enderio/lang/pt_br.json", "{\"leak\":\"no\",\"num\":42}"),
+            entry("assets/enderio/lang/pl_pl.json", "[\"not-obj\"]"),
+            entry("assets/enderio/lang/nl_nl.json", "{\"leak\":\"no\"} trailing"),
+            entry("assets/enderio/lang/sv_se.json", "{\"leak\":\"no\",\"s\":\"\\uD800\"}"),
+            entryRaw("assets/enderio/lang/ko_kr.json".getBytes(StandardCharsets.UTF_8),
+                new byte[] { '{', '"', 'a', '"', ':', '"', (byte) 0xFF, '"', '}' }),
+            entry("assets/enderio/lang/ru_ru.json", "{bad0"),
+            entry("assets/enderio/sounds.json", sounds0),
+            entry("assets/enderio/lang/sub/en_us.json", nested0),
+            entry("assets/enderio/lang/deprecated.json", dep0)
+        );
+        VfsSection s1 = buildVfs(
+            entry("assets/enderio/lang/en_us.json", en1),
+            entry("assets/enderio/lang/de_de.json", de1),
+            entry("assets/enderio/lang/fr_fr.json", singlePretty),
+            entry("assets/enderio/lang/es_es.json", "{\"k.es\":\"Hola\"}"),
+            entry("assets/enderio/lang/it_it.json", "{\"k.it\":\"Ciao\"}"),
+            entry("assets/enderio/lang/pt_br.json", "{\"k.pt\":\"Ola\"}"),
+            entry("assets/enderio/lang/pl_pl.json", "{\"k.pl\":\"Czesc\"}"),
+            entry("assets/enderio/lang/nl_nl.json", "{\"k.nl\":\"Hoi\"}"),
+            entry("assets/enderio/lang/sv_se.json", "{\"k.sv\":\"Hej\"}"),
+            entry("assets/enderio/lang/ko_kr.json", "{\"k.ko\":\"Annyeong\"}"),
+            entry("assets/enderio/lang/ru_ru.json", "{bad1"),
+            entry("assets/enderio/sounds.json", sounds1),
+            entry("assets/enderio/lang/sub/en_us.json", nested1),
+            entry("assets/enderio/lang/deprecated.json", dep1)
+        );
+        VfsSection s255 = buildVfs(
+            entry("enderio:lang/en_us.json", en255)
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, s0.vfs, s0.arena);
+        vp.mountSlot(1, s1.vfs, s1.arena);
+        vp.mountSlot(255, s255.vfs, s255.arena);
+
+        // 0-slot miss and 1-slot hit when 3 slots are mounted: byte-identical, zero cache entry.
+        check(vp.getResource(false, "enderio", "lang/ja_jp.json") == null, "3-slot missing lang is null");
+        checkStr(singlePretty, vp.getResource(false, "enderio", "lang/fr_fr.json"),
+            "single-source lang among 3 slots stays byte-identical");
+        checkEq(0, vp.mergedLangCacheSize(), "0/1-slot hits do not populate mergedLangCache");
+
+        // 3-slot merge: slot 0 > slot 1 > slot 255 (including legacy colon key), sorted keys.
+        String expectedEn = "{\"a.only255\":\"A255\",\"dup.in0\":\"new\",\"m.only1\":\"M1\","
+            + "\"shared.01\":\"From0\",\"shared.12\":\"From1\",\"shared.all\":\"From0\",\"z.only0\":\"Z0\"}";
+        check(vp.resourceExists(false, "enderio", "lang/en_us.json"), "merged en_us exists");
+        byte[] gotEn = vp.getResource(false, "enderio", "lang/en_us.json");
+        checkStr(expectedEn, gotEn, "3-slot en_us merged with slot-0 precedence");
+        checkEq(1, vp.mergedLangCacheSize(), "merged en_us cached");
+        checkStr(en0, vp.getRaw("assets/enderio/lang/en_us.json"), "getRaw keeps slot 0 raw lang");
+
+        // Mutating returned array must not corrupt the cached merged payload.
+        gotEn[0] = 'X';
+        checkStr(expectedEn, vp.getResource(false, "enderio", "lang/en_us.json"), "cached lang is defensively cloned");
+        try (InputStream in = vp.openResource(false, "enderio", "lang/en_us.json")) {
+            check(in != null, "openResource returns stream for merged lang");
+            checkStr(expectedEn, in.readAllBytes(), "openResource returns merged lang");
+        }
+
+        // 2-slot merge: UTF-8 BOM, escapes, control chars, Unicode, and UTF-8 code-point key ordering.
+        String expectedDe = "{\"k.esc\":\"q=\\\" b=\\\\ n=\\n r=\\r t=\\t bs=\\b ff=\\f c=\\u0001\\u001f\","
+            + "\"k.uni\":\"caf\u00e9 \u65e5\u672c\u8a9e \uD83D\uDD25\","
+            + "\"\uE000\":\"pua\",\"\uD83D\uDD25\":\"fire\"}";
+        checkStr(expectedDe, vp.getResource(false, "enderio", "lang/de_de.json"), "2-slot de_de UTF-8 + escapes + order");
+
+        // Empty {} map + valid map.
+        checkStr("{\"k.es\":\"Hola\"}", vp.getResource(false, "enderio", "lang/es_es.json"), "empty {} merges cleanly");
+
+        // Malformed sources skipped atomically; all-malformed returns slot 0 raw bytes without caching.
+        checkStr("{\"k.it\":\"Ciao\"}", vp.getResource(false, "enderio", "lang/it_it.json"), "syntax error skipped");
+        checkStr("{\"k.pt\":\"Ola\"}", vp.getResource(false, "enderio", "lang/pt_br.json"), "non-string value skipped atomically");
+        checkStr("{\"k.pl\":\"Czesc\"}", vp.getResource(false, "enderio", "lang/pl_pl.json"), "non-object root skipped");
+        checkStr("{\"k.nl\":\"Hoi\"}", vp.getResource(false, "enderio", "lang/nl_nl.json"), "trailing token skipped atomically");
+        checkStr("{\"k.sv\":\"Hej\"}", vp.getResource(false, "enderio", "lang/sv_se.json"), "unpaired surrogate skipped atomically");
+        checkStr("{\"k.ko\":\"Annyeong\"}", vp.getResource(false, "enderio", "lang/ko_kr.json"), "invalid UTF-8 skipped");
+        int cacheBeforeAllBad = vp.mergedLangCacheSize();
+        checkStr("{bad0", vp.getResource(false, "enderio", "lang/ru_ru.json"), "all-malformed returns slot 0 raw");
+        checkEq(cacheBeforeAllBad, vp.mergedLangCacheSize(), "all-malformed not cached");
+
+        // Non-lang JSON, nested lang JSON, and lang/deprecated.json remain strict first-wins.
+        checkStr(sounds0, vp.getResource(false, "enderio", "sounds.json"), "sounds.json stays first-wins");
+        checkStr(nested0, vp.getResource(false, "enderio", "lang/sub/en_us.json"), "nested lang json stays first-wins");
+        checkStr(dep0, vp.getResource(false, "enderio", "lang/deprecated.json"), "deprecated.json stays first-wins");
+
+        // listResources returns the merged lang bytes (and keeps nested/deprecated first-wins).
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(false, "enderio", "lang", (rel, bytes) ->
+            listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(expectedEn, listed.get("lang/en_us.json"), "listResources returns merged en_us");
+        checkEq(expectedDe, listed.get("lang/de_de.json"), "listResources returns merged de_de");
+        checkEq(singlePretty, listed.get("lang/fr_fr.json"), "listResources keeps single-slot fr_fr byte-identical");
+        checkEq(nested0, listed.get("lang/sub/en_us.json"), "listResources keeps nested first-wins");
+        checkEq(dep0, listed.get("lang/deprecated.json"), "listResources keeps deprecated.json first-wins");
+
+        // Cache invalidation: invalidateIndex, unmountSlot, remount/replace, and clear.
+        vp.invalidateIndex();
+        checkEq(0, vp.mergedLangCacheSize(), "invalidateIndex clears mergedLangCache");
+        checkStr(expectedEn, vp.getResource(false, "enderio", "lang/en_us.json"), "re-merged after invalidateIndex");
+
+        vp.unmountSlot(0);
+        checkEq(0, vp.mergedLangCacheSize(), "unmountSlot clears mergedLangCache");
+        String expectedEn12 = "{\"a.only255\":\"A255\",\"dup.in0\":\"From1\",\"m.only1\":\"M1\","
+            + "\"shared.01\":\"From1\",\"shared.12\":\"From1\",\"shared.all\":\"From1\"}";
+        checkStr(expectedEn12, vp.getResource(false, "enderio", "lang/en_us.json"), "unmount slot 0 promotes slot 1");
+
+        // Unmounting slot 255 drops en_us back to 1 slot -> byte-identical raw en1, not cached.
+        vp.unmountSlot(255);
+        checkEq(0, vp.mergedLangCacheSize(), "unmountSlot 255 clears mergedLangCache");
+        checkStr(en1, vp.getResource(false, "enderio", "lang/en_us.json"), "down to 1 slot returns raw en1");
+        checkEq(0, vp.mergedLangCacheSize(), "down to 1 slot stays uncached");
+
+        // Remount slot 0 with a new override.
+        VfsSection s0New = buildVfs(entry("assets/enderio/lang/en_us.json", "{\"shared.all\":\"Remounted\",\"fresh\":\"Yes\"}"));
+        vp.mountSlot(0, s0New.vfs, s0New.arena);
+        String expectedRemount = "{\"dup.in0\":\"From1\",\"fresh\":\"Yes\",\"m.only1\":\"M1\","
+            + "\"shared.01\":\"From1\",\"shared.12\":\"From1\",\"shared.all\":\"Remounted\"}";
+        checkStr(expectedRemount, vp.getResource(false, "enderio", "lang/en_us.json"), "remount slot 0 updates merge");
+        checkEq(1, vp.mergedLangCacheSize(), "remounted merge cached");
+
+        vp.clear();
+        checkEq(0, vp.mergedLangCacheSize(), "clear resets mergedLangCache");
+        check(vp.getResource(false, "enderio", "lang/en_us.json") == null, "clear removes lang");
+    }
     private static void testMultiSlotTagMerge() {
         String singlePretty = "{\n  \"values\": [\n    \"alpha:only\"\n  ]\n}\n";
         String pick0 = "{\"replace\":false,\"values\":[\"alpha:ore\",\"shared:block\","

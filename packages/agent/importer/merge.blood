@@ -702,6 +702,203 @@ priv fn push_unique_tag_entry(
     }
 }
 
+// Rejects unpaired or reversed UTF-16 surrogate escapes on syntax-validated RFC 8259 JSON,
+// where '\' can only appear inside string literals.
+priv fn lang_json_escapes_valid(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            return false
+        }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        if !prim.has_range(n, i + 2u64, 4u64) {
+            return false
+        }
+        let code: u32 = match prim.parse_hex_u32(raw[i + 2u64..i + 6u64]) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        i += 6u64
+        if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+            return false
+        }
+        if code >= 0xD800u32 && code <= 0xDBFFu32 {
+            if n - i < 6u64 || raw[i] != '\\' || raw[i + 1u64] != 'u' {
+                return false
+            }
+            let low: u32 = match prim.parse_hex_u32(raw[i + 2u64..i + 6u64]) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if low < 0xDC00u32 || low > 0xDFFFu32 {
+                return false
+            }
+            i += 6u64
+        }
+    }
+    true
+}
+
+/// Merges one or more Minecraft `assets/<ns>/lang/*.json` flat string-map payloads in first-wins
+/// precedence order (index `0` has highest precedence, matching `SECT_LOCALIZATION`).
+///
+/// Duplicate keys within a single file keep the last occurrence in that file; duplicate keys across
+/// files keep the earliest valid file's value. Emits compact UTF-8 JSON with keys sorted in
+/// lexicographic UTF-8 byte order and RFC-8259 string escaping. Inputs with invalid UTF-8,
+/// malformed JSON, non-object roots, non-string member values, unpaired UTF-16 surrogate escapes,
+/// trailing tokens, or nesting deeper than `64` are skipped atomically with a diagnostic appended
+/// to `warnings`. If every input is malformed, the first (highest-precedence) input's bytes are
+/// returned unchanged (or `{}` when `files` is empty).
+pub fn merge_lang_json(
+    files: [Vec<u8>],
+    paths: [str],
+    mut warnings: Vec<str>,
+) -> Vec<u8> {
+    let keys: Vec<str> = Vec.new<str>()
+    let vals: Vec<str> = Vec.new<str>()
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let parsed_any: bool = false
+    let est_bytes: u64 = 2u64
+
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let src_path: str = if fi < paths.len() { paths[fi] } else { "" }
+        let body: [u8] = strip_utf8_bom(files[fi].view_of())
+        if !std.bytes.is_valid_utf8(body) || !json_within_depth(body, MAX_JSON_MERGE_DEPTH) {
+            warnings.push(concat_two("skipped malformed duplicate lang JSON: ", src_path))
+            fi += 1u64
+            continue
+        }
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        let root_ok: bool = try {
+            root.kind()? is .Object
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !root_ok {
+            warnings.push(concat_two("skipped malformed duplicate lang JSON: ", src_path))
+            fi += 1u64
+            continue
+        }
+
+        let f_keys: Vec<str> = Vec.new<str>()
+        let f_vals: Vec<str> = Vec.new<str>()
+        let f_idx: Map<str, u64> = Map.new<str, u64>()
+        let file_ok: bool = true
+        let it: std.json.Cursor = root
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => {
+                    file_ok = false
+                    .None
+                },
+            }
+            if !file_ok {
+                break
+            }
+            match f_opt {
+                .None => break,
+                .Some(f) => {
+                    let is_str: bool = try {
+                        f.value.kind()? is .Str
+                    } catch {
+                        std.json.Bad { .. } => false,
+                    }
+                    if !is_str {
+                        file_ok = false
+                        break
+                    }
+                    let k_opt: Option<str> = try {
+                        .Some(f.key_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    let v_opt: Option<str> = try {
+                        .Some(f.value.as_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    let .Some(k) = k_opt else {
+                        file_ok = false
+                        break
+                    }
+                    let .Some(v) = v_opt else {
+                        file_ok = false
+                        break
+                    }
+                    match f_idx.lookup(k) {
+                        .Some(pos) => {
+                            f_vals[pos] = move v
+                        },
+                        .None => {
+                            let pos: u64 = f_keys.len()
+                            f_idx.insert(k.clone(), pos)
+                            f_keys.push(move k)
+                            f_vals.push(move v)
+                        },
+                    }
+                },
+            }
+        }
+        if !file_ok
+            || std.json.skip_ws(body, it.offset()) != body.len()
+            || !lang_json_escapes_valid(body)
+        {
+            warnings.push(concat_two("skipped malformed duplicate lang JSON: ", src_path))
+            fi += 1u64
+            continue
+        }
+
+        parsed_any = true
+        let ki: u64 = 0u64
+        while ki < f_keys.len() {
+            let fk: str = f_keys[ki].clone()
+            if !seen.contains(fk) {
+                let fv: str = f_vals[ki].clone()
+                est_bytes += fk.len() + fv.len() + 6u64
+                seen.insert(fk.clone(), true)
+                keys.push(move fk)
+                vals.push(move fv)
+            }
+            ki += 1u64
+        }
+        fi += 1u64
+    }
+
+    if !parsed_any {
+        if files.len() > 0u64 {
+            return clone_bytes_vec(files[0u64].view_of())
+        }
+        return std.bytes.of_str("{}")
+    }
+
+    let order: Vec<u64> = sort_str_indices(keys.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+    out.push_byte('{')
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i]
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_escaped(mut out, keys[idx])
+        out.push_byte(':')
+        push_json_escaped(mut out, vals[idx])
+        i += 1u64
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
 /// Merges one or more Minecraft tag JSON payloads in precedence order (lowest to highest).
 ///
 /// Honors `"replace": true` by clearing earlier entries and keeping `"replace": true` in the

@@ -40,6 +40,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 /**
@@ -2092,6 +2093,9 @@ public final class VirtualPackV2 {
         } else {
             snap = pub.slots;
             mounted = pub.mountedSlots;
+            if (mounted.length >= 2 && isClientLangJsonPath(path)) {
+                return lookupOrMergeClientLang(pub, namespace, path, primaryKey);
+            }
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
@@ -2537,6 +2541,8 @@ public final class VirtualPackV2 {
             } else if (idx.mergedBlocksAtlas != null
                 && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(rel)) {
                 data = idx.mergedBlocksAtlas.clone();
+            } else if (mounted.length >= 2 && isClientLangJsonPath(rel)) {
+                data = lookupOrMergeClientLang(pub, namespace, rel, dirPrefix + rel);
             } else if (legacyTex && isLegacyPluralTextureMcmeta(rel)) {
                 String basePngPath = rel.substring(0, rel.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
@@ -4750,6 +4756,300 @@ public final class VirtualPackV2 {
         if (out != null) {
             out.println("[Marrow] [WARN] VirtualPackV2: skipping malformed tag source for " + tagKey + ": " + reason);
         }
+    }
+
+    private static final int MAX_LANG_JSON_DEPTH = 64;
+    private static final int MAX_MERGED_LANG_SOURCE_BYTES = 16 * 1024 * 1024;
+    private static final long MAX_MERGED_LANG_TOTAL_BYTES = 32L * 1024L * 1024L;
+    private static final int MAX_MERGED_LANG_CACHE_ENTRIES = 256;
+    private static final long MAX_MERGED_LANG_CACHE_BYTES = 32L * 1024L * 1024L;
+
+    /**
+     * Returns {@code true} strictly for {@code lang/<locale>.json} relative to {@code assets/<ns>/},
+     * excluding nested paths and Minecraft's non-locale {@code lang/deprecated.json} metadata file.
+     */
+    private static boolean isClientLangJsonPath(String path) {
+        if (path == null || path.length() <= 10 || !path.startsWith("lang/") || !path.endsWith(SFX_JSON)) {
+            return false;
+        }
+        if (path.indexOf('/', 5) >= 0) {
+            return false;
+        }
+        int end = path.length() - SFX_JSON.length();
+        return !(end - 5 == 10 && path.regionMatches(true, 5, "deprecated", 0, 10));
+    }
+
+    /**
+     * Resolves {@code assets/<namespace>/lang/<locale>.json} across mounted slots with slot-0
+     * (first-wins) precedence. Keeps a zero-parse, zero-cache fast path when 0 or 1 mounted slot
+     * supplies the file; merges and caches the deterministic sorted JSON string map on {@code pub}
+     * when 2 or more mounted slots contain it.
+     */
+    private static byte[] lookupOrMergeClientLang(
+        PublishedSlots pub,
+        String namespace,
+        String path,
+        String primaryKey
+    ) {
+        if (!pub.mergedLangCache.isEmpty()) {
+            if (primaryKey == null) {
+                primaryKey = PFX_ASSETS + namespace + "/" + path;
+            }
+            byte[] cached = pub.mergedLangCache.get(primaryKey);
+            if (cached != null) {
+                return cached.clone();
+            }
+        }
+        Slot[] snap = pub.slots;
+        int[] mounted = pub.mountedSlots;
+        byte[] firstHit = null;
+        List<byte[]> hits = null;
+        boolean sawMultiple = false;
+        long collectedBytes = 0L;
+        KeyScratch scratch = KEY_SCRATCH.get();
+        boolean ownsScratch = !scratch.inUse;
+        if (ownsScratch) {
+            scratch.inUse = true;
+        }
+        try {
+            byte[] primaryBuf;
+            int primaryLen = ownsScratch
+                ? tryEncodeAsciiKey(scratch.primary, PFX_ASSETS, namespace, '/', path)
+                : -1;
+            if (primaryLen >= 0) {
+                primaryBuf = scratch.primary;
+            } else {
+                if (primaryKey == null) {
+                    primaryKey = PFX_ASSETS + namespace + "/" + path;
+                }
+                primaryBuf = utf8(primaryKey);
+                primaryLen = primaryBuf.length;
+            }
+            long primaryHash = Xxh64.hash(primaryBuf, 0, primaryLen, 0L);
+            byte[] colonBuf = null;
+            int colonLen = 0;
+            long colonHash = 0L;
+
+            for (int mi = 0; mi < mounted.length; mi++) {
+                Slot s = snap[mounted[mi]];
+                if (s == null || s.count == 0) {
+                    continue;
+                }
+                byte[] slotHit = s.lookup(primaryBuf, primaryLen, primaryHash);
+                if (slotHit == null && s.mayHaveLegacyColonKeys()) {
+                    if (colonBuf == null) {
+                        int cLen = ownsScratch
+                            ? tryEncodeAsciiKey(scratch.colon, "", namespace, ':', path)
+                            : -1;
+                        if (cLen >= 0) {
+                            colonBuf = scratch.colon;
+                            colonLen = cLen;
+                        } else {
+                            colonBuf = utf8(namespace + ":" + path);
+                            colonLen = colonBuf.length;
+                        }
+                        colonHash = Xxh64.hash(colonBuf, 0, colonLen, 0L);
+                    }
+                    slotHit = s.lookup(colonBuf, colonLen, colonHash);
+                }
+                if (slotHit != null) {
+                    if (firstHit == null) {
+                        firstHit = slotHit;
+                    } else {
+                        if (!sawMultiple) {
+                            sawMultiple = true;
+                            hits = new ArrayList<byte[]>(4);
+                            if (firstHit.length <= MAX_MERGED_LANG_SOURCE_BYTES) {
+                                hits.add(firstHit);
+                                collectedBytes = firstHit.length;
+                            } else {
+                                if (primaryKey == null) {
+                                    primaryKey = PFX_ASSETS + namespace + "/" + path;
+                                }
+                                warnMalformedLangMerge(primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                            }
+                        }
+                        if (slotHit.length > MAX_MERGED_LANG_SOURCE_BYTES) {
+                            if (primaryKey == null) {
+                                primaryKey = PFX_ASSETS + namespace + "/" + path;
+                            }
+                            warnMalformedLangMerge(primaryKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                        } else if (collectedBytes + slotHit.length > MAX_MERGED_LANG_TOTAL_BYTES) {
+                            if (primaryKey == null) {
+                                primaryKey = PFX_ASSETS + namespace + "/" + path;
+                            }
+                            warnMalformedLangMerge(primaryKey, "combined sources exceed " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+                        } else {
+                            hits.add(slotHit);
+                            collectedBytes += slotHit.length;
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (ownsScratch) {
+                scratch.inUse = false;
+            }
+        }
+        if (firstHit == null) {
+            return null;
+        }
+        if (!sawMultiple) {
+            return firstHit;
+        }
+        if (primaryKey == null) {
+            primaryKey = PFX_ASSETS + namespace + "/" + path;
+        }
+        byte[] merged = mergeLangJsonSources(primaryKey, hits);
+        if (merged == null) {
+            return firstHit;
+        }
+        if (merged.length <= MAX_MERGED_LANG_SOURCE_BYTES
+            && pub.mergedLangCache.size() < MAX_MERGED_LANG_CACHE_ENTRIES
+            && pub.mergedLangCacheBytes.get() + merged.length <= MAX_MERGED_LANG_CACHE_BYTES) {
+            byte[] prev = pub.mergedLangCache.putIfAbsent(primaryKey, merged);
+            if (prev == null) {
+                long after = pub.mergedLangCacheBytes.addAndGet(merged.length);
+                if (after > MAX_MERGED_LANG_CACHE_BYTES && pub.mergedLangCache.remove(primaryKey, merged)) {
+                    pub.mergedLangCacheBytes.addAndGet(-merged.length);
+                }
+            } else {
+                merged = prev;
+            }
+        }
+        return merged.clone();
+    }
+
+    /**
+     * Merges {@code assets/<ns>/lang/<locale>.json} flat string-map payloads ordered from highest
+     * to lowest precedence (slot 0 first, matching {@code SECT_LOCALIZATION} and
+     * {@code importer.merge_lang_json}). Duplicate keys within a single file keep the last entry;
+     * duplicate keys across slots keep the earliest valid slot's value. Malformed, non-UTF-8,
+     * oversized, non-object, unpaired-surrogate, or non-string-valued sources are skipped
+     * atomically with a warning. Returns {@code null} when no source is valid.
+     */
+    private static byte[] mergeLangJsonSources(String langKey, List<byte[]> sourcesHighToLow) {
+        TreeMap<String, String> merged = new TreeMap<String, String>(VirtualPackV2::compareUtf8CodePoints);
+        int validSources = 0;
+        long totalBytes = 0L;
+        int estChars = 2;
+        for (int i = 0; i < sourcesHighToLow.size(); i++) {
+            byte[] raw = sourcesHighToLow.get(i);
+            if (raw == null || raw.length > MAX_MERGED_LANG_SOURCE_BYTES) {
+                warnMalformedLangMerge(langKey, "source exceeds " + MAX_MERGED_LANG_SOURCE_BYTES + " bytes");
+                continue;
+            }
+            if (totalBytes + raw.length > MAX_MERGED_LANG_TOTAL_BYTES) {
+                warnMalformedLangMerge(langKey, "combined sources exceed " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+                continue;
+            }
+            String text = decodeStrictUtf8(raw);
+            if (text == null) {
+                warnMalformedLangMerge(langKey, "empty or invalid UTF-8");
+                continue;
+            }
+            StrictJsonParser parser = new StrictJsonParser(text, MAX_LANG_JSON_DEPTH);
+            JsonVal parsed = parser.parse();
+            if (!(parsed instanceof JsonObj)) {
+                warnMalformedLangMerge(langKey, parsed == null ? parser.describeError() : "root is not a JSON object");
+                continue;
+            }
+            JsonObj obj = (JsonObj) parsed;
+            String badReason = null;
+            for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                JsonVal v = e.getValue();
+                if (!(v instanceof JsonStr)) {
+                    badReason = "non-string value for key '" + e.getKey() + "'";
+                    break;
+                }
+                if (hasUnpairedSurrogate(e.getKey()) || hasUnpairedSurrogate(((JsonStr) v).value)) {
+                    badReason = "unpaired UTF-16 surrogate escape";
+                    break;
+                }
+            }
+            if (badReason != null) {
+                warnMalformedLangMerge(langKey, badReason);
+                continue;
+            }
+            totalBytes += raw.length;
+            validSources++;
+            for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+                String k = e.getKey();
+                String v = ((JsonStr) e.getValue()).value;
+                if (merged.putIfAbsent(k, v) == null) {
+                    estChars = (int) Math.min(Integer.MAX_VALUE - 8L, (long) estChars + k.length() + v.length() + 6L);
+                }
+            }
+        }
+        if (validSources == 0) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(Math.min(estChars, MAX_MERGED_LANG_SOURCE_BYTES));
+        sb.append('{');
+        boolean first = true;
+        for (Map.Entry<String, String> e : merged.entrySet()) {
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            sb.append('"');
+            appendJsonEscaped(sb, e.getKey());
+            sb.append("\":\"");
+            appendJsonEscaped(sb, e.getValue());
+            sb.append('"');
+        }
+        sb.append('}');
+        byte[] out = sb.toString().getBytes(StandardCharsets.UTF_8);
+        if (out.length > MAX_MERGED_LANG_TOTAL_BYTES) {
+            warnMalformedLangMerge(langKey, "merged output exceeds " + MAX_MERGED_LANG_TOTAL_BYTES + " bytes");
+            return null;
+        }
+        return out;
+    }
+
+    private static boolean hasUnpairedSurrogate(String s) {
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= n || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return true;
+                }
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Compares two well-formed UTF-16 strings in Unicode code-point (UTF-8 byte) order. */
+    private static int compareUtf8CodePoints(String a, String b) {
+        int na = a.length();
+        int nb = b.length();
+        int ia = 0;
+        int ib = 0;
+        while (ia < na && ib < nb) {
+            int ca = a.codePointAt(ia);
+            int cb = b.codePointAt(ib);
+            if (ca != cb) {
+                return Integer.compare(ca, cb);
+            }
+            ia += Character.charCount(ca);
+            ib += Character.charCount(cb);
+        }
+        return Integer.compare(na - ia, nb - ib);
+    }
+
+    private static void warnMalformedLangMerge(String langKey, String reason) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] VirtualPackV2: skipping malformed lang source for " + langKey + ": " + reason);
+        }
+    }
+
+    int mergedLangCacheSize() {
+        return publishedSlots.mergedLangCache.size();
     }
 
     private static boolean isMcIdentifierChar(char c) {
@@ -9770,6 +10070,8 @@ public final class VirtualPackV2 {
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> blockstateCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
+        final ConcurrentHashMap<String, byte[]> mergedLangCache = new ConcurrentHashMap<String, byte[]>();
+        final AtomicLong mergedLangCacheBytes = new AtomicLong();
         final Object legacySoundsLock = new Object();
         volatile boolean legacySoundsReady;
         volatile boolean legacySoundsTruncated;

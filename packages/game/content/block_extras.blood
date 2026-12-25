@@ -1,9 +1,11 @@
 namespace content
 
-// Optional trailing `MBLX` v1 sparse block-extras table inside `MCNT` v1.
+// Optional trailing `MBLX` v1/v2 sparse block-extras table inside `MCNT` v1.
 // Stored at the 8-byte-aligned offset written to `TBL_DAMAGE_TYPE` directory entry `+12` (`0x0BC`)
 // when `CONTENT_FLAG_BLOCK_EXTRAS` (`1 << 13`) is set. Keeps `STRIDE_BLOCK = 48` unchanged and
-// emits zero bytes when no block declares extras.
+// emits zero bytes when no block declares extras. Emits v1 (`48` bytes/entry) when every entry has
+// an empty `desc_key`, and v2 (`56` bytes/entry, appending `desc_key_off`/`desc_key_len`) when at
+// least one entry sets `desc_key`.
 
 /// Byte offset of the `MBLX` extension offset field inside `MCNT` (`TBL_DAMAGE_TYPE` dir `+12`, `0x0BC`).
 priv const MCNT_MBLX_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_DAMAGE_TYPE * MCNT_DIR_ENTRY_BYTES + 12u64
@@ -130,6 +132,10 @@ pub struct BlockExtras {
     pub clone_item_hash: u64
     /// Block tag ID (`"ns:path"`) required when `support_rule` is `SUPPORT_TAG_BELOW` or `SUPPORT_TAG_ABOVE` (`""` otherwise).
     pub support_tag: str
+    /// Optional `BlockBehaviour.Properties.overrideDescription` translation key, empty when absent.
+    /// A primary paired `BlockItem` also inherits this key unless `ItemExtras.desc_key` or
+    /// `MITX_FLAG_USE_ITEM_DESC_PREFIX` is set.
+    pub desc_key: str
 }
 
 /// Returns a default `BlockExtras` matching standard `MarrowBlock` behaviour (not emitted to `MBLX`).
@@ -147,10 +153,11 @@ pub fn block_extras_default() -> BlockExtras {
         bounce_other: 0.0f32,
         clone_item_hash: 0u64,
         support_tag: "",
+        desc_key: "",
     }
 }
 
-/// Decoded sparse `MBLX` v1 record (`48` bytes) pointing into an `MCNT` UTF-8 string pool.
+/// Decoded sparse `MBLX` v1 (`48` bytes) or v2 (`56` bytes) record pointing into an `MCNT` UTF-8 string pool.
 @derive(Copy, Eq)
 pub struct BlockExtrasEntry {
     /// Bitmask of `MBLX_*` flags.
@@ -179,6 +186,10 @@ pub struct BlockExtrasEntry {
     pub support_tag_off: u32
     /// Byte length of UTF-8 `support_tag` in the `MCNT` string pool (`0` when unused).
     pub support_tag_len: u32
+    /// Byte offset of UTF-8 `desc_key` in the `MCNT` string pool (`0` when absent or `MBLX` v1).
+    pub desc_key_off: u32
+    /// Byte length of UTF-8 `desc_key` in the `MCNT` string pool (`0` when absent or `MBLX` v1).
+    pub desc_key_len: u32
 }
 
 @derive(Copy)
@@ -196,6 +207,7 @@ priv struct BlockExtrasStaged {
     pub bounce_other: f32
     pub clone_item_hash: u64
     pub support_tag_sid: u32
+    pub desc_key_sid: u32
 }
 
 @derive(Copy)
@@ -251,11 +263,17 @@ priv fn mblx_is_default(st: BlockExtrasStaged) -> bool {
         && st.bounce_other.to_bits() == 0.0f32.to_bits()
         && st.clone_item_hash == 0u64
         && st.support_tag_sid == EMPTY_STR_ID
+        && st.desc_key_sid == EMPTY_STR_ID
 }
 
 priv fn stage_block_extras(mut b: ContentPackBuilder, seq: u64, ex: BlockExtras) {
     let tag_sid: u32 = if ex.support_tag.len() > 0u64 {
         intern_string(mut b.pool_strs, mut b.pool_map, ex.support_tag)
+    } else {
+        EMPTY_STR_ID
+    }
+    let desc_sid: u32 = if ex.desc_key.len() > 0u64 {
+        intern_string(mut b.pool_strs, mut b.pool_map, ex.desc_key)
     } else {
         EMPTY_STR_ID
     }
@@ -273,13 +291,14 @@ priv fn stage_block_extras(mut b: ContentPackBuilder, seq: u64, ex: BlockExtras)
         bounce_other: ex.bounce_other,
         clone_item_hash: ex.clone_item_hash,
         support_tag_sid: tag_sid,
+        desc_key_sid: desc_sid,
     })
 }
 
 /// Sets or replaces the optional `MBLX` `BlockExtras` on the most recently added block matching `ns:path`.
 ///
 /// Returns `true` if a matching block was updated, or `false` if no such block exists.
-/// Invalid flags, enums, floats, or `support_tag` IDs fail `finish_checked` with `.MalformedPacket`.
+/// Invalid flags, enums, floats, `support_tag` IDs, or `desc_key` strings fail `finish_checked` with `.MalformedPacket`.
 pub fn ContentPackBuilder.set_block_extras(
     mut b: ContentPackBuilder,
     ns: str,
@@ -314,6 +333,7 @@ priv fn append_mblx_table(
         i += 1u64
     }
     let entries: Vec<MblxBuildEntry> = Vec.new<MblxBuildEntry>()
+    let any_desc_key: bool = false
     let bi: u64 = 0u64
     while bi < blk_len {
         let sq: u64 = b.blocks[bi].seq
@@ -342,6 +362,17 @@ priv fn append_mblx_table(
             } else if st.support_tag_sid != EMPTY_STR_ID {
                 return .Err(.MalformedPacket)
             }
+            let desc_sp: StrSpan = if st.desc_key_sid != EMPTY_STR_ID {
+                let sp: StrSpan = resolve_span(spans, st.desc_key_sid)
+                let ds: [u8] = pool_view[sp.off.to_u64()..sp.off.to_u64() + sp.len.to_u64()]
+                if !mitx_is_valid_desc_key(ds) {
+                    return .Err(.MalformedPacket)
+                }
+                any_desc_key = true
+                sp
+            } else {
+                StrSpan { off: 0u32, len: 0u32 }
+            }
             if !mblx_is_default(st) {
                 entries.push(MblxBuildEntry {
                     block_idx: bi.to_u32(),
@@ -359,6 +390,8 @@ priv fn append_mblx_table(
                         clone_item_hash: st.clone_item_hash,
                         support_tag_off: tag_sp.off,
                         support_tag_len: tag_sp.len,
+                        desc_key_off: desc_sp.off,
+                        desc_key_len: desc_sp.len,
                     },
                 })
             }
@@ -372,11 +405,13 @@ priv fn append_mblx_table(
     if out.len() > MCNT_U32_MAX_U64 {
         return .Err(.TableOutOfBounds)
     }
+    let out_stride: u32 = if any_desc_key { STRIDE_BLOCK_EXTRAS_V2 } else { STRIDE_BLOCK_EXTRAS }
+    let out_ver: u32 = if any_desc_key { BLOCK_EXTRAS_VERSION_V2 } else { BLOCK_EXTRAS_VERSION }
     let off: u32 = out.len().to_u32()
     out.push_u32_le(BLOCK_EXTRAS_MAGIC)
     out.push_u32_le(entries.len().to_u32())
-    out.push_u32_le(STRIDE_BLOCK_EXTRAS)
-    out.push_u32_le(BLOCK_EXTRAS_VERSION)
+    out.push_u32_le(out_stride)
+    out.push_u32_le(out_ver)
     let ei: u64 = 0u64
     while ei < entries.len() {
         let me: MblxBuildEntry = entries[ei]
@@ -396,6 +431,10 @@ priv fn append_mblx_table(
         out.push_u64_le(e.clone_item_hash)
         out.push_u32_le(e.support_tag_off)
         out.push_u32_le(e.support_tag_len)
+        if any_desc_key {
+            out.push_u32_le(e.desc_key_off)
+            out.push_u32_le(e.desc_key_len)
+        }
         ei += 1u64
     }
     .Ok(off)
@@ -416,13 +455,17 @@ priv fn validate_mblx_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, 
     let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
     let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
     let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
-    if stride != STRIDE_BLOCK_EXTRAS {
-        return .Err(.BadStride)
-    }
-    if version != BLOCK_EXTRAS_VERSION {
+    let expected_stride: u32 = if version == BLOCK_EXTRAS_VERSION {
+        STRIDE_BLOCK_EXTRAS
+    } else if version == BLOCK_EXTRAS_VERSION_V2 {
+        STRIDE_BLOCK_EXTRAS_V2
+    } else {
         return .Err(.BadVersion)
     }
-    let s64: u64 = STRIDE_BLOCK_EXTRAS.to_u64()
+    if stride != expected_stride {
+        return .Err(.BadStride)
+    }
+    let s64: u64 = expected_stride.to_u64()
     let rem: u64 = layout.total - ext_off - BLOCK_EXTRAS_HEADER_BYTES
     if entry_count > layout.blk_count || entry_count > rem / s64 {
         return .Err(.TableOutOfBounds)
@@ -471,6 +514,21 @@ priv fn validate_mblx_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Res
         } else if tag_off != 0u64 || tag_len != 0u64 {
             return .Err(.MalformedPacket)
         }
+        if span.stride == STRIDE_BLOCK_EXTRAS_V2.to_u64() {
+            let desc_off: u64 = wire.get_u32_le(raw, rec + 48u64).to_u64()
+            let desc_len: u64 = wire.get_u32_le(raw, rec + 52u64).to_u64()
+            if desc_len > 0u64 {
+                match check_pool_span(raw, po, pl, desc_off, desc_len) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+                if !mitx_is_valid_desc_key(raw[po + desc_off..po + desc_off + desc_len]) {
+                    return .Err(.MalformedPacket)
+                }
+            } else if desc_off != 0u64 {
+                return .Err(.MalformedPacket)
+            }
+        }
         prev_blk = cur_blk
         i += 1u64
     }
@@ -479,6 +537,7 @@ priv fn validate_mblx_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Res
 
 @budget(max_heap_allocs: 0)
 priv fn lookup_mblx_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<BlockExtrasEntry> {
+    let has_v2: bool = span.stride == STRIDE_BLOCK_EXTRAS_V2.to_u64()
     let lo: u64 = 0u64
     let hi: u64 = span.count
     while lo < hi {
@@ -504,6 +563,8 @@ priv fn lookup_mblx_entry(raw: [u8], span: TableSpan, block_idx: u32) -> Option<
                 clone_item_hash: wire.get_u64_le(raw, rec + 32u64),
                 support_tag_off: wire.get_u32_le(raw, rec + 40u64),
                 support_tag_len: wire.get_u32_le(raw, rec + 44u64),
+                desc_key_off: if has_v2 { wire.get_u32_le(raw, rec + 48u64) } else { 0u32 },
+                desc_key_len: if has_v2 { wire.get_u32_le(raw, rec + 52u64) } else { 0u32 },
             })
         }
     }

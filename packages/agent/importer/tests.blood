@@ -2261,6 +2261,95 @@ test "scoped_atlas_gpu_dim_cap_multipage_and_non_collision" {
         && !contains_bytes(bm, "assets/alpha/")
 }
 
+test "merge_lang_json merges first-wins, sorts keys, escapes utf8 and controls, and skips bad json" {
+    // Empty input list and empty JSON objects.
+    let empty_files: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let empty_paths: [str; 0] = []
+    let ew: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(merge_lang_json(empty_files.view_of(), empty_paths, mut ew).view_of(), "{}")
+    assert ew.len() == 0u64
+
+    let e2_files: Vec<Vec<u8>> = [std.bytes.of_str(" { } "), std.bytes.of_str("{}")]
+    let e2_paths: [str; 2] = ["e1.json", "e2.json"]
+    assert std.bytes.eq(merge_lang_json(e2_files.view_of(), e2_paths, mut ew).view_of(), "{}")
+    assert ew.len() == 0u64
+
+    // 3 colliding files: first-wins across files (matching SECT_LOCALIZATION),
+    // last-wins for duplicate keys within the same file, sorted UTF-8 byte order.
+    let f1: Vec<u8> = std.bytes.of_str("{\"z.only1\":\"Z1\",\"shared.all\":\"From1\",\"shared.12\":\"From1\",\"dup.in1\":\"old\",\"dup.in1\":\"new\"}")
+    let f2: Vec<u8> = std.bytes.of_str("{\"m.only2\":\"M2\",\"shared.all\":\"From2\",\"shared.12\":\"From2\",\"shared.23\":\"From2\",\"dup.in1\":\"From2\"}")
+    let f3: Vec<u8> = std.bytes.of_str("{\"a.only3\":\"A3\",\"shared.all\":\"From3\",\"shared.23\":\"From3\"}")
+    let files: Vec<Vec<u8>> = [move f1, move f2, move f3]
+    let paths: [str; 3] = ["c1.json", "c2.json", "c3.json"]
+    let warns: Vec<str> = Vec.new<str>()
+    let merged: Vec<u8> = merge_lang_json(files.view_of(), paths, mut warns)
+    assert warns.len() == 0u64
+    assert std.bytes.eq(
+        merged.view_of(),
+        "{\"a.only3\":\"A3\",\"dup.in1\":\"new\",\"m.only2\":\"M2\",\"shared.12\":\"From1\",\"shared.23\":\"From2\",\"shared.all\":\"From1\",\"z.only1\":\"Z1\"}",
+    )
+
+    // UTF-8 BOM, Unicode (including valid surrogate pair -> UTF-8), quotes, backslashes, and control chars.
+    let bom_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_b.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    bom_b.push_str("{\"k.esc\":\"q=\\\" b=\\\\ n=\\n r=\\r t=\\t bs=\\b ff=\\f c=\\u0001\\u001f\",\"k.uni\":\"caf\\u00e9 日本語 \\uD83D\\uDD25\"}")
+    let u2: Vec<u8> = std.bytes.of_str("{\"k.plain\":\"ok\",\"k.uni\":\"shadowed\"}")
+    let ufiles: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move bom_b), move u2]
+    let upaths: [str; 2] = ["u1.json", "u2.json"]
+    let uwarns: Vec<str> = Vec.new<str>()
+    let umerged: Vec<u8> = merge_lang_json(ufiles.view_of(), upaths, mut uwarns)
+    assert uwarns.len() == 0u64
+    assert std.bytes.eq(
+        umerged.view_of(),
+        "{\"k.esc\":\"q=\\\" b=\\\\ n=\\n r=\\r t=\\t bs=\\b ff=\\f c=\\u0001\\u001f\",\"k.plain\":\"ok\",\"k.uni\":\"café 日本語 🔥\"}",
+    )
+
+    // Malformed, non-object, trailing, non-string-valued, invalid UTF-8, unpaired surrogate, and deep inputs
+    // are skipped atomically (no leaked sibling keys) with one warning each.
+    let bad_utf8: Vec<u8> = ['{', '"', 'a', '"', ':', '"', 0xFFu8, '"', '}']
+    let deep: Vec<u8> = make_nested_tag_json(66u64)
+    let mfiles: Vec<Vec<u8>> = [
+        std.bytes.of_str("{not json"),
+        std.bytes.of_str("[\"arr\"]"),
+        std.bytes.of_str("{\"leak\":\"1\"} trailing"),
+        std.bytes.of_str("{\"leak\":\"2\",\"num\":42}"),
+        std.bytes.of_str("{\"leak\":\"3\",\"bool\":true}"),
+        std.bytes.of_str("{\"leak\":\"4\",\"nil\":null}"),
+        std.bytes.of_str("{\"leak\":\"5\",\"obj\":{\"x\":\"y\"}}"),
+        std.bytes.of_str("{\"leak\":\"6\",\"arr\":[\"x\"]}"),
+        move bad_utf8,
+        std.bytes.of_str("{\"leak\":\"7\",\"s\":\"\\uD800\"}"),
+        std.bytes.of_str("{\"leak\":\"8\",\"s\":\"\\uDC00\"}"),
+        std.bytes.of_str("{\"leak\":\"9\",\"s\":\"\\uDC00\\uD800\"}"),
+        move deep,
+        std.bytes.of_str("{\"good\":\"kept\"}"),
+    ]
+    let mpaths: [str; 14] = [
+        "syn.json", "arr.json", "trail.json", "num.json", "bool.json", "nil.json",
+        "obj.json", "varr.json", "utf8.json", "hi.json", "lo.json", "rev.json",
+        "deep.json", "good.json",
+    ]
+    let mwarns: Vec<str> = Vec.new<str>()
+    let mmerged: Vec<u8> = merge_lang_json(mfiles.view_of(), mpaths, mut mwarns)
+    assert mwarns.len() == 13u64
+    assert mwarns[0u64].contains("syn.json")
+    assert mwarns[3u64].contains("num.json")
+    assert std.bytes.eq(mmerged.view_of(), "{\"good\":\"kept\"}")
+
+    // Empty object is valid and wins over returning malformed bytes.
+    let em_files: Vec<Vec<u8>> = [std.bytes.of_str("{bad"), std.bytes.of_str("{}")]
+    let em_paths: [str; 2] = ["bad.json", "empty.json"]
+    let em_warns: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(merge_lang_json(em_files.view_of(), em_paths, mut em_warns).view_of(), "{}")
+    assert em_warns.len() == 1u64
+
+    // When every input is malformed, return the first (highest-precedence) input unchanged.
+    let all_bad: Vec<Vec<u8>> = [std.bytes.of_str("{bad1"), std.bytes.of_str("{bad2")]
+    let ab_paths: [str; 1] = ["b1.json"]
+    let ab_warns: Vec<str> = Vec.new<str>()
+    assert std.bytes.eq(merge_lang_json(all_bad.view_of(), ab_paths, mut ab_warns).view_of(), "{bad1")
+    assert ab_warns.len() == 2u64
+}
 test "merge_tag_json deduplicates by id, prefers required true, honors replace, and skips bad json" {
     let f1: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[{\"id\":\"demo:opt_then_req\",\"required\":false},\"demo:req_then_opt\",{\"required\":false,\"id\":\"demo:stay_opt\"}]}")
     let f2: Vec<u8> = std.bytes.of_str("{\"replace\":false,\"values\":[\"demo:opt_then_req\",{\"id\":\"demo:req_then_opt\",\"required\":false},{\"id\":\"demo:stay_opt\",\"required\":false},\"demo:tail\"]}")

@@ -307,14 +307,20 @@ pub const CONTENT_FLAG_BLOCK_EXTRAS: u32 = 1u32 << 13u32
 /// Little-endian 4-byte magic word (`"MBLX"`, `0x584C424D`) starting the optional block-extras table.
 pub const BLOCK_EXTRAS_MAGIC: u32 = 0x584C_424Du32
 
-/// Binary format version of the optional trailing `MBLX` block-extras table (`1`).
+/// Binary format version of the optional trailing `MBLX` v1 block-extras table (`1`, without `desc_key`).
 pub const BLOCK_EXTRAS_VERSION: u32 = 1u32
+
+/// Binary format version of the optional trailing `MBLX` v2 block-extras table (`2`, adds `desc_key`).
+pub const BLOCK_EXTRAS_VERSION_V2: u32 = 2u32
 
 /// Fixed header size in bytes of the optional trailing `MBLX` block-extras table (`16` bytes).
 pub const BLOCK_EXTRAS_HEADER_BYTES: u64 = 16u64
 
-/// Fixed byte stride of one `MBLX` block-extras record (`48` bytes).
+/// Fixed byte stride of one `MBLX` v1 block-extras record (`48` bytes).
 pub const STRIDE_BLOCK_EXTRAS: u32 = 48u32
+
+/// Fixed byte stride of one `MBLX` v2 block-extras record (`56` bytes, adds `desc_key_off` and `desc_key_len`).
+pub const STRIDE_BLOCK_EXTRAS_V2: u32 = 56u32
 
 /// Header flag bit indicating an optional trailing `MCRT` custom advancement criterion-trigger table is present.
 ///
