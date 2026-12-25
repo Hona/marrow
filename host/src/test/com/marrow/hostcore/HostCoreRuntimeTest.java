@@ -121,6 +121,7 @@ public final class HostCoreRuntimeTest {
             testIssue903DeferredPostDispatchIterativeAndUnlocked(tmp);
             testIssue944WorldSaveAndServerStopDrainModLogs(tmp);
             testIssue948BlockEventMirrorFlushAndIngestLock(tmp);
+            testIssue960RedstoneMirrorDedupCoalesceAndDefer(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -15957,6 +15958,219 @@ public final class HostCoreRuntimeTest {
                 "i948: ext hook tag never aliases SYNC_WORLD_READ_INGEST_HOOKS");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static void testIssue960RedstoneMirrorDedupCoalesceAndDefer(Path tmp) throws Exception {
+        // 1. Zero-signal bursts (worldgen/foliage/trees), dedup, force-push, full-ring coalescing,
+        //    onServerTick flush, bounded pending cap, and lifecycle resets.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i960-dedup"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i960: init");
+                int framedBytes = DualSpscRing.RECORD_PREFIX_BYTES + HostCoreRuntime.REDSTONE_REC_BYTES;
+                int ringMax = (int) (HostCoreRuntime.REDSTONE_MIRROR_RING_CAPACITY / framedBytes);
+                check(ringMax >= 4096, "i960: ring fits full 4096-entry watched sweep (got " + ringMax + ")");
+
+                // 10,000 unpowered placements/removals/neighbor updates never allocate or push.
+                for (int i = 0; i < 10_000; i++) {
+                    check(rt.publishRedstoneSignalIfChanged(0, i, 64, 0, (i & 1) == 0 ? 0 : -5),
+                        "i960: zero-signal publish returns true");
+                }
+                checkEq(0L, rt.redstoneMirrorRingAddress(), "i960: zero-signal burst leaves ring unallocated");
+                checkEq(0, rt.mirroredRedstoneCountForTest(), "i960: zero-signal burst tracks 0 entries");
+                checkEq(0, rt.pendingRedstoneMirrorCountForTest(), "i960: zero-signal burst queues 0 pending");
+                checkEq(0L, countDiagCode(rt, "REDSTONE_MIRROR_RING_FULL"), "i960: zero-signal burst no warning");
+
+                // 2. Transitions, clamping, dimension scoping, dedup, and force-push.
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 19), "i960: 0 -> 15 (clamped)");
+                OffHeapRegion reg = rt.redstoneMirrorRing();
+                check(reg != null, "i960: ring allocated on first non-zero publish");
+                DualSpscRing view = DualSpscRing.attach(reg);
+                byte[] rec = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop 0 -> 15");
+                checkEq(15, rec[17] & 0xFF, "i960: clamped to 15");
+                checkEq(1, rt.mirroredRedstoneCountForTest(), "i960: 1 tracked entry");
+
+                // Unchanged and unrelated zero signals are skipped while state is non-empty.
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 15), "i960: unchanged 15 ok");
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 22), "i960: unchanged clamped 22 ok");
+                check(rt.publishRedstoneSignalIfChanged(0, 99, 64, 2, 0), "i960: unrelated 0 ok");
+                checkEq(-1, view.tryPop(rec), "i960: unchanged and unrelated 0 push nothing");
+
+                // Dimension-scoped tracking.
+                check(rt.publishRedstoneSignalIfChanged(-1, 1, 64, 2, 15), "i960: nether 0 -> 15");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop nether 15");
+                checkEq(-1, HostCallCodec.getLe32(rec, 0), "i960: nether dim");
+                checkEq(2, rt.mirroredRedstoneCountForTest(), "i960: 2 tracked entries across dims");
+
+                // Force-push resends even when tracked power matches (SET echo / fresh WATCH).
+                check(rt.publishRedstoneSignal(0, 1, 64, 2, 15), "i960: force-push matching 15");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop forced 15");
+                checkEq(15, rec[17] & 0xFF, "i960: forced 15 power");
+
+                // 15 -> 7 -> 0 -> 0 (repeat 0 skipped), then forced 0 pushes.
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 7), "i960: 15 -> 7");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop 7");
+                checkEq(7, rec[17] & 0xFF, "i960: power 7");
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 0), "i960: 7 -> 0");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop 0 clear");
+                checkEq(0, rec[17] & 0xFF, "i960: power 0");
+                checkEq(1, rt.mirroredRedstoneCountForTest(), "i960: cleared entry removed from map");
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 2, 0), "i960: repeat 0 ok");
+                checkEq(-1, view.tryPop(rec), "i960: repeat 0 skipped");
+                check(rt.publishRedstoneSignal(0, 1, 64, 2, 0), "i960: forced 0");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop forced 0");
+                checkEq(0, rec[17] & 0xFF, "i960: forced 0 power");
+
+                // 3. Full-ring burst coalescing, transient cancellation, force bit, and onServerTick flush.
+                rt.clearRedstoneMirror();
+                checkEq(0, rt.mirroredRedstoneCountForTest(), "i960: clearRedstoneMirror resets tracked");
+                for (int i = 0; i < ringMax; i++) {
+                    check(rt.publishRedstoneSignalIfChanged(0, i, 70, 0, 5), "i960: fill ring " + i);
+                }
+                checkEq(0, rt.pendingRedstoneMirrorCountForTest(), "i960: ringMax fits without pending");
+
+                // A: 0 -> 9 -> 12 -> 12 coalesces to 12.
+                check(rt.publishRedstoneSignalIfChanged(0, 100_000, 70, 0, 9), "i960: A=9 pending");
+                check(rt.publishRedstoneSignalIfChanged(0, 100_000, 70, 0, 12), "i960: A=12 coalesced");
+                check(rt.publishRedstoneSignalIfChanged(0, 100_000, 70, 0, 12), "i960: A=12 dup");
+                // B: 0 -> 4 -> 0 cancels out completely.
+                check(rt.publishRedstoneSignalIfChanged(0, 100_001, 70, 0, 4), "i960: B=4 pending");
+                check(rt.publishRedstoneSignalIfChanged(0, 100_001, 70, 0, 0), "i960: B=0 cancels");
+                // C: forced 8 -> IfChanged 0 preserves force bit and still sends 0.
+                check(rt.publishRedstoneSignal(0, 100_002, 70, 0, 8), "i960: C=8 forced pending");
+                check(rt.publishRedstoneSignalIfChanged(0, 100_002, 70, 0, 0), "i960: C=0 stays forced");
+                // D: already mirrored 5 -> 0 -> 5 cancels back to 5.
+                check(rt.publishRedstoneSignalIfChanged(0, 0, 70, 0, 0), "i960: D=0 pending");
+                check(rt.publishRedstoneSignalIfChanged(0, 0, 70, 0, 5), "i960: D=5 cancels");
+                // E: already mirrored 5 -> 0 remains queued.
+                check(rt.publishRedstoneSignalIfChanged(0, 1, 70, 0, 0), "i960: E=0 pending");
+
+                checkEq(3, rt.pendingRedstoneMirrorCountForTest(), "i960: 3 coalesced pending entries");
+                checkEq(0L, countDiagCode(rt, "REDSTONE_MIRROR_RING_FULL"), "i960: burst coalesced without drop");
+
+                AtomicInteger drainedByTick = new AtomicInteger();
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_SERVER_TICK) {
+                        byte[] tmpRec = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+                        while (view.tryPop(tmpRec) == HostCoreRuntime.REDSTONE_REC_BYTES) {
+                            drainedByTick.incrementAndGet();
+                        }
+                    }
+                    return 0;
+                };
+                rt.onServerTick();
+                be.onDispatchHook = null;
+                checkEq(ringMax, drainedByTick.get(), "i960: tick drained full ring");
+                checkEq(0, rt.pendingRedstoneMirrorCountForTest(), "i960: post-tick flush emptied pending");
+
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop flushed A");
+                checkEq(100_000, HostCallCodec.getLe32(rec, 4), "i960: A x");
+                checkEq(12, rec[17] & 0xFF, "i960: A power 12");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop flushed C");
+                checkEq(100_002, HostCallCodec.getLe32(rec, 4), "i960: C x");
+                checkEq(0, rec[17] & 0xFF, "i960: C power 0");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: pop flushed E");
+                checkEq(1, HostCallCodec.getLe32(rec, 4), "i960: E x");
+                checkEq(0, rec[17] & 0xFF, "i960: E power 0");
+                checkEq(-1, view.tryPop(rec), "i960: no extra flushed records");
+                checkEq(ringMax, rt.mirroredRedstoneCountForTest(), "i960: tracked count = ringMax + A - E");
+
+                // 4. Pending cap saturation fails closed and warns once (no log spam).
+                rt.clearRedstoneMirror();
+                for (int i = 0; i < ringMax; i++) {
+                    check(rt.publishRedstoneSignalIfChanged(0, i, 71, 0, 3), "i960: cap fill ring");
+                }
+                for (int i = 0; i < HostCoreRuntime.MAX_MIRRORED_REDSTONE; i++) {
+                    check(rt.publishRedstoneSignalIfChanged(0, ringMax + i, 71, 0, 3), "i960: cap fill pending");
+                }
+                checkEq(0L, countDiagCode(rt, "REDSTONE_MIRROR_RING_FULL"), "i960: no warn at exact cap");
+                check(!rt.publishRedstoneSignalIfChanged(0, 900_001, 71, 0, 3), "i960: drop past pending cap #1");
+                check(!rt.publishRedstoneSignal(0, 900_002, 71, 0, 3), "i960: drop past pending cap #2");
+                checkEq(1L, countDiagCode(rt, "REDSTONE_MIRROR_RING_FULL"), "i960: single REDSTONE_MIRROR_RING_FULL warn");
+
+                // 5. Lifecycle resets clear ring, tracked, and pending state.
+                rt.onBeforeWorldLoad();
+                checkEq(0, rt.mirroredRedstoneCountForTest(), "i960: onBeforeWorldLoad clears tracked");
+                checkEq(0, rt.pendingRedstoneMirrorCountForTest(), "i960: onBeforeWorldLoad clears pending");
+                checkEq(-1, view.tryPop(rec), "i960: onBeforeWorldLoad clears ring");
+                check(rt.publishRedstoneSignalIfChanged(0, 0, 71, 0, 3), "i960: republish after onBeforeWorldLoad");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960: republished record pushed");
+
+                rt.onServerStop();
+                checkEq(0, rt.mirroredRedstoneCountForTest(), "i960: onServerStop clears tracked");
+                checkEq(0, rt.pendingRedstoneMirrorCountForTest(), "i960: onServerStop clears pending");
+            } finally {
+                rt.shutdown();
+            }
+            check(!rt.publishRedstoneSignalIfChanged(0, 1, 64, 1, 0), "i960: IfChanged false after shutdown");
+            check(!rt.publishRedstoneSignal(0, 1, 64, 1, 9), "i960: publish false after shutdown");
+        }
+
+        // 6. #866 deferPostDispatch interaction: lazy redstoneMirror allocation inside
+        //    dispatchCommandExec + nested host_call defers setConfig until after dispatch exits.
+        {
+            Path gd = Files.createDirectories(tmp.resolve("i960-defer"));
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_SERVER_TICK;
+            HostCoreRuntime rt = new HostCoreRuntime(be, gd, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i960/defer: init");
+                AtomicBoolean sawInCall = new AtomicBoolean(false);
+                AtomicInteger reentrantSetConfig = new AtomicInteger();
+                rt.setHostSyncCallHandler((op, in, inLen, out, outCap) -> {
+                    check(rt.isInNativeDispatch() && rt.isInHostCall(), "i960/defer: in dispatch and host call");
+                    sawInCall.set(true);
+                    check(rt.publishRedstoneSignalIfChanged(0, 1, 64, 1, 0), "i960/defer: zero skipped");
+                    checkEq(0L, rt.redstoneMirrorRingAddress(), "i960/defer: zero does not allocate ring");
+                    check(rt.publishRedstoneSignalIfChanged(0, 2, 64, 2, 11), "i960/defer: push 11");
+                    check(rt.publishRedstoneSignal(0, 3, 64, 3, 6), "i960/defer: force push 6");
+                    check(rt.redstoneMirrorRingAddress() != 0L, "i960/defer: ring allocated");
+                    check(!be.configs.containsKey(HostCoreRuntime.CFG_REDSTONE_MIRROR_RING),
+                        "i960/defer: ring not published mid-dispatch");
+                    return 0;
+                });
+                be.onSetConfig = () -> {
+                    if (rt.isInNativeDispatch() || rt.isInHostCall()) {
+                        reentrantSetConfig.incrementAndGet();
+                    }
+                };
+                be.onDispatchHook = (fa, hb) -> {
+                    if (hb == HostAbi.HOOK_COMMAND_EXEC) {
+                        be.rejectConfigKey = HostCoreRuntime.CFG_REDSTONE_MIRROR_RING;
+                        be.rejectConfigRc = -8;
+                        try {
+                            checkEq(0, be.boundSyncHandler.onHostSyncCall(
+                                HostCallCodec.HC_SYNTHETIC_PLAYER_ACT, new byte[0], 0, new byte[32], 32),
+                                "i960/defer: invoke host sync call");
+                        } finally {
+                            be.rejectConfigKey = null;
+                        }
+                    }
+                    return 0;
+                };
+
+                rt.dispatchCommandExec(1L, 4, "probe");
+                check(sawInCall.get(), "i960/defer: sync call ran");
+                checkEq(0, reentrantSetConfig.get(), "i960/defer: zero reentrant setConfig");
+                checkEq(0L, countDiagCode(rt, "REDSTONE_MIRROR_PUBLISH_FAIL"), "i960/defer: zero publish fail");
+                checkEq(1, Collections.frequency(be.configOrder, HostCoreRuntime.CFG_REDSTONE_MIRROR_RING),
+                    "i960/defer: ring setConfig deduplicated to 1");
+
+                DualSpscRing view = DualSpscRing.attach(rt.redstoneMirrorRing());
+                byte[] rec = new byte[HostCoreRuntime.REDSTONE_REC_BYTES];
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960/defer: pop 11");
+                checkEq(11, rec[17] & 0xFF, "i960/defer: power 11");
+                checkEq(HostCoreRuntime.REDSTONE_REC_BYTES, view.tryPop(rec), "i960/defer: pop 6");
+                checkEq(6, rec[17] & 0xFF, "i960/defer: power 6");
+                checkEq(-1, view.tryPop(rec), "i960/defer: ring empty");
+            } finally {
+                rt.shutdown();
+            }
         }
     }
 

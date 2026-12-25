@@ -1021,7 +1021,7 @@ priv fn rtw_raycast(
     rtw_raycast_shapes(b, dim, origin, dir, max_dist, marrow.RAYCAST_COLLISION)
 }
 
-priv const RT_REDSTONE_DRAIN_MAX: u32 = 1024u32
+priv const RT_REDSTONE_DRAIN_MAX: u32 = 8192u32
 
 /// Clears queued `MRS1` redstone actions and watched-position subscriptions on `b`.
 pub fn rt_pending_redstone_clear(mut b: HostBridge) {
@@ -1138,12 +1138,7 @@ pub fn rt_flush_pending_redstone_actions(mut b: HostBridge) -> u64 needs { sys.S
     sent
 }
 
-/// Drains host-published `MRS1` redstone signal updates from `CFG_REDSTONE_MIRROR_RING`
-/// (`"marrow.redstone_mirror_ring"`) into `b.world_mirror.redstone_overrides`.
-pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
-    if !rt_bridge_uses_live_world(b) {
-        return 0u32
-    }
+priv fn rt_refresh_redstone_mirror_ring_cfg(mut b: HostBridge) -> (u64, u64) {
     let cfg_opt: Option<str> = b.config.lookup(CFG_REDSTONE_MIRROR_RING)
     rt_refresh_menu_ring_cfg(
         cfg_opt,
@@ -1151,8 +1146,15 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
         mut b.redstone_mirror_ring_addr,
         mut b.redstone_mirror_ring_len,
     )
-    let ring_addr: u64 = b.redstone_mirror_ring_addr
-    let ring_len: u64 = b.redstone_mirror_ring_len
+    (b.redstone_mirror_ring_addr, b.redstone_mirror_ring_len)
+}
+
+priv fn rt_sync_redstone_mirror_into(
+    mut overrides: world_mirror.RedstoneOverrides,
+    ring_addr: u64,
+    ring_len: u64,
+    diag_ring_addr: u64,
+) -> u32 needs { sys.SysC } {
     if ring_addr == 0u64
         || ring_len < wire.RING_HEADER_BYTES
         || ring_addr > std.u64.MAX - ring_len
@@ -1185,7 +1187,11 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
                     let y: i32 = wire.get_i32_le(rec, 8u64)
                     let z: i32 = wire.get_i32_le(rec, 12u64)
                     let pwr: u8 = if rec[17u64] > 15u8 { 15u8 } else { rec[17u64] }
-                    let _ok: bool = world_mirror.redstone_override_set(mut b.world_mirror.redstone_overrides, dim, x, y, z, pwr)
+                    if pwr == 0u8 {
+                        let _ok: bool = world_mirror.redstone_override_clear(mut overrides, dim, x, y, z)
+                    } else {
+                        let _ok: bool = world_mirror.redstone_override_set(mut overrides, dim, x, y, z, pwr)
+                    }
                     applied += 1u32
                 }
             } else if got == DUAL_RING_CORRUPT {
@@ -1194,9 +1200,9 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
         }
         cur_len = dual_ring_peek_len(ring_addr)
     }
-    if applied == 0u32 && b.diag_ring_addr != 0u64 && cur_len == DUAL_RING_CORRUPT {
+    if applied == 0u32 && diag_ring_addr != 0u64 && cur_len == DUAL_RING_CORRUPT {
         let _d: bool = dual_ring_diag_push(
-            b.diag_ring_addr,
+            diag_ring_addr,
             DIAG_SEV_WARN,
             DIAG_NO_MOD_SLOT,
             "REDSTONE_MIRROR_RING_CORRUPT",
@@ -1204,6 +1210,45 @@ pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys
         )
     }
     applied
+}
+
+/// Drains host-published `MRS1` redstone signal updates from `CFG_REDSTONE_MIRROR_RING`
+/// (`"marrow.redstone_mirror_ring"`) into `b.world_mirror.redstone_overrides`.
+pub fn rt_sync_redstone_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE || !rt_bridge_uses_live_world(b) {
+        return 0u32
+    }
+    let (ring_addr, ring_len): (u64, u64) = rt_refresh_redstone_mirror_ring_cfg(mut b)
+    if ring_addr == 0u64 {
+        return 0u32
+    }
+    let diag_addr: u64 = b.diag_ring_addr
+    rt_sync_redstone_mirror_into(mut b.world_mirror.redstone_overrides, ring_addr, ring_len, diag_addr)
+}
+
+/// Drains pending `CFG_REDSTONE_MIRROR_RING` (`MRS1`) updates into whichever `WorldMirror`
+/// currently owns the live redstone override table (`b.world_mirror.redstone_overrides` when
+/// borrowed, otherwise `core.world_mirror.redstone_overrides`).
+///
+/// Called on `HOOK_SERVER_TICK` while `.WorldRead` or `.WorldWrite` is active so the host
+/// ring stays drained even when no mod subscribes to the tick hook or calls `redstone_get`.
+pub fn rt_sync_redstone_mirror_for_core(mut core: RuntimeCore, mut b: HostBridge) -> u32 needs { sys.SysC } {
+    if b.sim_cmd_mode != SIM_CMD_LIVE {
+        return 0u32
+    }
+    if b.is_headless_sim && !b.world_borrowed && !core.ring_routes.is_dual && core.frame_addr == 0u64 {
+        return 0u32
+    }
+    let (ring_addr, ring_len): (u64, u64) = rt_refresh_redstone_mirror_ring_cfg(mut b)
+    if ring_addr == 0u64 {
+        return 0u32
+    }
+    let diag_addr: u64 = if b.diag_ring_addr != 0u64 { b.diag_ring_addr } else { core.diag_ring_addr }
+    if b.world_borrowed {
+        rt_sync_redstone_mirror_into(mut b.world_mirror.redstone_overrides, ring_addr, ring_len, diag_addr)
+    } else {
+        rt_sync_redstone_mirror_into(mut core.world_mirror.redstone_overrides, ring_addr, ring_len, diag_addr)
+    }
 }
 
 priv fn rtw_redstone_get(mut b: HostBridge, dim: i32, x: i32, y: i32, z: i32) -> u8 needs { sys.SysC } {

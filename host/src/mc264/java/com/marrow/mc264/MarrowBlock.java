@@ -1491,11 +1491,13 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         super.onPlace(state, level, pos, oldState, movedByPiston);
         if (runtime != null && !level.isClientSide()) {
             int dim = Mc264Adapter.dimensionId(level);
-            runtime.publishRedstoneSignal(
-                dim,
-                pos.getX(), pos.getY(), pos.getZ(),
-                level.getBestOwnOrNeighbourSignal(pos)
-            );
+            if (runtime.isWorldReadActive()) {
+                runtime.publishRedstoneSignalIfChanged(
+                    dim,
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    level.getBestOwnOrNeighbourSignal(pos)
+                );
+            }
             // Emit EV_BLOCK_PLACE for non-player placements (/setblock, /fill, /clone, structures,
             // pistons, WorldWrite.set_block); MarrowBlockItem.place fires setPlacedBy with the real placer.
             if ((oldState == null || !oldState.is(this)) && !MarrowBlockItem.isInsideBlockItemPlace()) {
@@ -1715,7 +1717,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         super.affectNeighborsAfterRemoval(state, level, pos, movedByPiston);
         if (runtime != null) {
             int dim = Mc264Adapter.dimensionId(level);
-            if (runtime.setEmittedRedstoneSided(dim, pos.getX(), pos.getY(), pos.getZ(), 0L) != 0L) {
+            boolean hadEmittedRedstone =
+                runtime.setEmittedRedstoneSided(dim, pos.getX(), pos.getY(), pos.getZ(), 0L) != 0L;
+            if (hadEmittedRedstone) {
                 level.updateNeighborsAt(pos, this, null);
                 for (Direction dir : Direction.values()) {
                     BlockPos nb = pos.relative(dir);
@@ -1731,7 +1735,13 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             Mc264BlockExtras.clearImitate(dim, pos);
             Mc264CollisionPolicy.clearPos(level, dim, pos);
             Mc264Adapter.onMarrowBlockRemoved(level, pos);
-            runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
+            if (runtime.isWorldReadActive()) {
+                if (hadEmittedRedstone) {
+                    runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
+                } else {
+                    runtime.publishRedstoneSignalIfChanged(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
+                }
+            }
             // LevelChunk.setBlockState invokes affectNeighborsAfterRemoval before markUnsaved.
             Mc264Adapter.markServerSectionDirty(level, pos);
             runtime.onBlockEvent(
@@ -1763,9 +1773,11 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (runtime != null && !level.isClientSide()) {
             int dim = Mc264Adapter.dimensionId(level);
             int neighborSig = level.getBestNeighborSignal(pos);
-            runtime.publishRedstoneSignal(
-                dim, pos.getX(), pos.getY(), pos.getZ(), level.getBestOwnOrNeighbourSignal(pos)
-            );
+            if (runtime.isWorldReadActive()) {
+                runtime.publishRedstoneSignalIfChanged(
+                    dim, pos.getX(), pos.getY(), pos.getZ(), level.getBestOwnOrNeighbourSignal(pos)
+                );
+            }
             if (this.extras.hasFlag(McntDefs.MBLX_NEIGHBOR_EVENT) && level instanceof ServerLevel && runtime.hasActiveExtHooks()) {
                 runtime.invokeBlockEvent(
                     HostCallCodec.BEV_NEIGHBOR_CHANGED, 255, 0, neighborSig & 0x0F, 0,

@@ -609,8 +609,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
 
         @Override
         public void clearEmittedRedstone(int dim, int x, int y, int z) {
-            runtime.setEmittedRedstone(dim, x, y, z, 0);
-            runtime.publishRedstoneSignal(dim, x, y, z, 0);
+            if (runtime.setEmittedRedstone(dim, x, y, z, 0) != 0) {
+                runtime.publishRedstoneSignal(dim, x, y, z, 0);
+            } else {
+                runtime.publishRedstoneSignalIfChanged(dim, x, y, z, 0);
+            }
         }
 
         @Override
@@ -1390,6 +1393,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             playerTab.clear();
         }
         watchedRedstone.clear();
+        runtime.clearRedstoneMirror();
         runtime.clearEmittedRedstone();
         runtime.clearEmittedComparator();
         publishedContainers.onServerStop();
@@ -11079,6 +11083,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopped = false;
         ad.warnedPortSyncOverflow = false;
         ad.portSync.reset();
+        ad.watchedRedstone.clear();
         ad.releaseAllPortFaceMeta();
         ad.resetServerWorldMetaLocal();
         ad.resetChunkGenState();
@@ -13492,7 +13497,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     }
 
     private void syncWatchedRedstone() {
-        if (watchedRedstone.isEmpty()) {
+        if (watchedRedstone.isEmpty() || !runtime.isWorldReadActive()) {
             return;
         }
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
@@ -13506,9 +13511,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!lvl.hasChunk(rp.x() >> 4, rp.z() >> 4)) {
                 continue;
             }
+            int prev = e.getValue().intValue();
             int sig = lvl.getBestOwnOrNeighbourSignal(cursor);
-            if (sig != e.getValue().intValue() && runtime.publishRedstoneSignal(rp.dim(), rp.x(), rp.y(), rp.z(), sig)) {
-                e.setValue(Integer.valueOf(sig));
+            if (sig != prev) {
+                boolean ok = prev < 0
+                    ? runtime.publishRedstoneSignal(rp.dim(), rp.x(), rp.y(), rp.z(), sig)
+                    : runtime.publishRedstoneSignalIfChanged(rp.dim(), rp.x(), rp.y(), rp.z(), sig);
+                if (ok) {
+                    e.setValue(Integer.valueOf(sig));
+                }
             }
         }
     }
@@ -13600,10 +13611,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             } else if (op == HostCoreRuntime.REDSTONE_OP_WATCH) {
                 HostCoreRuntime.RedstonePos rp = new HostCoreRuntime.RedstonePos(dim, x, y, z);
-                // get() promotes an existing watch to MRU; put() evicts the LRU entry past MAX_WATCHED_REDSTONE.
-                if (watchedRedstone.get(rp) == null) {
-                    watchedRedstone.put(rp, Integer.valueOf(-1));
-                }
+                // Native only emits WATCH when absent from its FIFO watch set (including after
+                // eviction cleared its cached override); reset to -1 so the next sync forces a
+                // live publish. put() promotes to MRU and evicts LRU past MAX_WATCHED_REDSTONE.
+                watchedRedstone.put(rp, Integer.valueOf(-1));
             }
         }
     }

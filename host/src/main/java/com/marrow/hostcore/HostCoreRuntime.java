@@ -210,8 +210,12 @@ public final class HostCoreRuntime {
      */
     public static final String CFG_REDSTONE_MIRROR_RING = "marrow.redstone_mirror_ring";
 
-    /** Circular data byte capacity of the off-heap live redstone mirror ring ({@code 64 KiB}). */
-    public static final long REDSTONE_MIRROR_RING_CAPACITY = 64L * 1024L;
+    /**
+     * Circular data byte capacity of the off-heap live redstone mirror ring ({@code 128 KiB},
+     * holding 5,461 framed 20-byte {@code MRS1} records so a full 4,096-entry watched sweep fits
+     * in one tick).
+     */
+    public static final long REDSTONE_MIRROR_RING_CAPACITY = 128L * 1024L;
 
     /**
      * Native config key publishing the off-heap live redstone action ({@code MRS1})
@@ -1250,8 +1254,19 @@ public final class HostCoreRuntime {
         new SidebandRing(CFG_PLAYER_ITEM_DETAILS_RING, "PLAYER_ITEM_DETAILS", PLAYER_ITEM_DETAILS_RING_CAPACITY);
     private final SidebandRing menuItemDetails =
         new SidebandRing(CFG_MENU_ITEM_DETAILS_RING, "MENU_ITEM_DETAILS", MENU_ITEM_DETAILS_RING_CAPACITY);
+    /** Matches {@code world_mirror.MAX_REDSTONE_OVERRIDES}; bounds tracked non-zero and pending entries. */
+    static final int MAX_MIRRORED_REDSTONE = 65_536;
+    private static final byte REDSTONE_PENDING_FORCE_BIT = 0x10;
     private final SidebandRing redstoneMirror =
         new SidebandRing(CFG_REDSTONE_MIRROR_RING, "REDSTONE_MIRROR", REDSTONE_MIRROR_RING_CAPACITY);
+    private final Object redstoneMirrorStateLock = new Object();
+    private final HashMap<RedstonePos, Byte> mirroredRedstone = new HashMap<>();
+    private final LinkedHashMap<RedstonePos, Byte> pendingRedstoneMirror = new LinkedHashMap<>();
+    private final byte[] redstoneMirrorScratch = new byte[REDSTONE_REC_BYTES];
+    private boolean mirroredRedstoneOverflowed;
+    private boolean redstoneMirrorPendingFullWarned;
+    private volatile boolean hasRedstoneMirrorState;
+    private volatile boolean hasPendingRedstoneMirror;
     private final SidebandRing redstoneAction =
         new SidebandRing(CFG_REDSTONE_ACTION_RING, "REDSTONE_ACTION", REDSTONE_ACTION_RING_CAPACITY);
     private final SidebandRing audioMirror =
@@ -6749,7 +6764,13 @@ public final class HostCoreRuntime {
             hostFrame.storeLongRelease(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         }
         syncS2cReadLimitForServer();
+        if (hasPendingRedstoneMirror) {
+            flushPendingRedstoneMirror();
+        }
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+        if (hasPendingRedstoneMirror) {
+            flushPendingRedstoneMirror();
+        }
         drainServerCommands();
         drainDeferredPostDispatch();
         if ((activeHooksMask & HostAbi.HOOK_ENTITY_TICK) != 0L) {
@@ -7151,6 +7172,7 @@ public final class HostCoreRuntime {
     public void onBeforeWorldLoad() {
         discardPendingChunkIngestRecords(true);
         clearPortMirrorRing();
+        clearRedstoneMirror();
         clearWorldMetaMirror();
         clearAllHandledItemUseOn();
     }
@@ -7544,7 +7566,7 @@ public final class HostCoreRuntime {
         menuAction.clear();
         clearItemDetailsRingAndNotify(playerItemDetails);
         clearItemDetailsRingAndNotify(menuItemDetails);
-        redstoneMirror.clear();
+        clearRedstoneMirror();
         redstoneAction.clear();
         audioMirror.clear();
         audioCmd.clear();
@@ -7656,7 +7678,7 @@ public final class HostCoreRuntime {
         menuAction.clearOnShutdown();
         playerItemDetails.clearOnShutdown();
         menuItemDetails.clearOnShutdown();
-        redstoneMirror.clearOnShutdown();
+        clearRedstoneMirrorOnShutdown();
         redstoneAction.clearOnShutdown();
         audioMirror.clearOnShutdown();
         audioCmd.clearOnShutdown();
@@ -17048,13 +17070,218 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Encodes and pushes one {@code 20 B} {@code MRS1} mirrored redstone signal record
-     * ({@code power} clamped to {@code 0..15}) into {@value #CFG_REDSTONE_MIRROR_RING}.
+     * Encodes and unconditionally pushes one {@code 20 B} {@code MRS1} mirrored redstone signal
+     * record ({@code power} clamped to {@code 0..15}) into {@value #CFG_REDSTONE_MIRROR_RING},
+     * updating the tracked last-published signal. When the ring is temporarily full, the update is
+     * coalesced by position (up to {@link #MAX_MIRRORED_REDSTONE}) and flushed on the next server
+     * tick. Use this when native may hold a divergent value (such as after {@code REDSTONE_OP_SET},
+     * sided redstone writes, or a fresh {@code REDSTONE_OP_WATCH}).
      */
     public boolean publishRedstoneSignal(int dim, int x, int y, int z, int power) {
-        byte[] rec = new byte[REDSTONE_REC_BYTES];
-        encodeRedstoneRecord(rec, 0, dim, x, y, z, REDSTONE_OP_MIRROR, power);
-        return redstoneMirror.push(rec, 0, REDSTONE_REC_BYTES);
+        return publishRedstoneSignalInternal(dim, x, y, z, power, true);
+    }
+
+    /**
+     * Publishes one {@code 20 B} {@code MRS1} mirrored redstone signal record ({@code power}
+     * clamped to {@code 0..15}) only when it differs from the last signal published (or currently
+     * queued) for {@code (dim, x, y, z)}. Positions never mirrored with non-zero power default to
+     * {@code 0}, so unpowered block placements, removals, and neighbor updates return {@code true}
+     * without allocating or writing to {@value #CFG_REDSTONE_MIRROR_RING}.
+     */
+    public boolean publishRedstoneSignalIfChanged(int dim, int x, int y, int z, int power) {
+        return publishRedstoneSignalInternal(dim, x, y, z, power, false);
+    }
+
+    private boolean publishRedstoneSignalInternal(int dim, int x, int y, int z, int power, boolean force) {
+        if (shutdownDone) {
+            return false;
+        }
+        int clamped = power < 0 ? 0 : Math.min(15, power);
+        if (!force && clamped == 0 && !hasRedstoneMirrorState) {
+            return true;
+        }
+        boolean accepted;
+        boolean pushedAny = false;
+        boolean warnFull = false;
+        synchronized (redstoneMirrorStateLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            RedstonePos key = new RedstonePos(dim, x, y, z);
+            Byte pendingVal = pendingRedstoneMirror.isEmpty() ? null : pendingRedstoneMirror.get(key);
+            Byte lastVal = mirroredRedstone.isEmpty() ? null : mirroredRedstone.get(key);
+            boolean lastKnown = lastVal != null || !mirroredRedstoneOverflowed;
+            int last = lastVal != null ? (lastVal.byteValue() & 0x0F) : 0;
+            if (pendingVal != null) {
+                boolean pendingForced = (pendingVal.byteValue() & REDSTONE_PENDING_FORCE_BIT) != 0;
+                int pendingPwr = pendingVal.byteValue() & 0x0F;
+                if (!force && pendingPwr == clamped) {
+                    return true;
+                }
+                if (!force && !pendingForced && lastKnown && last == clamped) {
+                    pendingRedstoneMirror.remove(key);
+                    updateRedstoneMirrorFlagsLocked();
+                    return true;
+                }
+                boolean nextForce = force || pendingForced;
+                pendingRedstoneMirror.put(key, Byte.valueOf((byte) (clamped | (nextForce ? REDSTONE_PENDING_FORCE_BIT : 0))));
+                pushedAny = flushPendingRedstoneMirrorLocked() > 0;
+                accepted = true;
+            } else if (!force && lastKnown && last == clamped) {
+                return true;
+            } else {
+                if (!pendingRedstoneMirror.isEmpty()) {
+                    pushedAny = flushPendingRedstoneMirrorLocked() > 0;
+                }
+                if (pendingRedstoneMirror.isEmpty()) {
+                    encodeRedstoneRecord(redstoneMirrorScratch, 0, dim, x, y, z, REDSTONE_OP_MIRROR, clamped);
+                    if (redstoneMirror.tryPushNoPublish(redstoneMirrorScratch, 0, REDSTONE_REC_BYTES)) {
+                        recordMirroredRedstoneLocked(key, clamped);
+                        redstoneMirrorPendingFullWarned = false;
+                        pushedAny = true;
+                        accepted = true;
+                    } else if (!redstoneMirror.isAllocated()) {
+                        accepted = false;
+                    } else if (enqueuePendingRedstoneMirrorLocked(key, clamped, force)) {
+                        accepted = true;
+                    } else {
+                        warnFull = markRedstoneMirrorPendingFullLocked();
+                        accepted = false;
+                    }
+                } else if (enqueuePendingRedstoneMirrorLocked(key, clamped, force)) {
+                    accepted = true;
+                } else {
+                    warnFull = markRedstoneMirrorPendingFullLocked();
+                    accepted = false;
+                }
+            }
+        }
+        if (warnFull) {
+            diagRing.warn(
+                "REDSTONE_MIRROR_RING_FULL",
+                "Dropped " + CFG_REDSTONE_MIRROR_RING + " record len=" + REDSTONE_REC_BYTES
+                    + " (pending cap=" + MAX_MIRRORED_REDSTONE + ")"
+            );
+        }
+        if (pushedAny && initialized && backend.isBound() && redstoneMirror.isPublishPending()) {
+            redstoneMirror.publishIfNeeded();
+        }
+        return accepted;
+    }
+
+    private boolean enqueuePendingRedstoneMirrorLocked(RedstonePos key, int clamped, boolean force) {
+        if (pendingRedstoneMirror.size() >= MAX_MIRRORED_REDSTONE) {
+            return false;
+        }
+        pendingRedstoneMirror.put(key, Byte.valueOf((byte) (clamped | (force ? REDSTONE_PENDING_FORCE_BIT : 0))));
+        updateRedstoneMirrorFlagsLocked();
+        return true;
+    }
+
+    private boolean markRedstoneMirrorPendingFullLocked() {
+        if (redstoneMirrorPendingFullWarned) {
+            return false;
+        }
+        redstoneMirrorPendingFullWarned = true;
+        return true;
+    }
+
+    private void recordMirroredRedstoneLocked(RedstonePos key, int clamped) {
+        if (clamped == 0) {
+            mirroredRedstone.remove(key);
+        } else if (mirroredRedstone.containsKey(key) || mirroredRedstone.size() < MAX_MIRRORED_REDSTONE) {
+            mirroredRedstone.put(key, Byte.valueOf((byte) clamped));
+        } else {
+            mirroredRedstoneOverflowed = true;
+        }
+        updateRedstoneMirrorFlagsLocked();
+    }
+
+    private void updateRedstoneMirrorFlagsLocked() {
+        boolean pending = !pendingRedstoneMirror.isEmpty();
+        this.hasPendingRedstoneMirror = pending;
+        this.hasRedstoneMirrorState = pending || !mirroredRedstone.isEmpty() || mirroredRedstoneOverflowed;
+    }
+
+    private int flushPendingRedstoneMirrorLocked() {
+        if (shutdownDone || pendingRedstoneMirror.isEmpty()) {
+            return 0;
+        }
+        int pushed = 0;
+        java.util.Iterator<Map.Entry<RedstonePos, Byte>> it = pendingRedstoneMirror.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<RedstonePos, Byte> e = it.next();
+            RedstonePos rp = e.getKey();
+            int clamped = e.getValue().byteValue() & 0x0F;
+            encodeRedstoneRecord(
+                redstoneMirrorScratch, 0, rp.dim(), rp.x(), rp.y(), rp.z(), REDSTONE_OP_MIRROR, clamped
+            );
+            if (!redstoneMirror.tryPushNoPublish(redstoneMirrorScratch, 0, REDSTONE_REC_BYTES)) {
+                break;
+            }
+            it.remove();
+            recordMirroredRedstoneLocked(rp, clamped);
+            pushed++;
+        }
+        if (pushed > 0) {
+            redstoneMirrorPendingFullWarned = false;
+        }
+        updateRedstoneMirrorFlagsLocked();
+        return pushed;
+    }
+
+    /**
+     * Flushes coalesced {@code MRS1} redstone mirror updates queued while
+     * {@value #CFG_REDSTONE_MIRROR_RING} was full, returning the number of records pushed.
+     */
+    public int flushPendingRedstoneMirror() {
+        if (shutdownDone || !hasPendingRedstoneMirror) {
+            return 0;
+        }
+        int pushed;
+        synchronized (redstoneMirrorStateLock) {
+            pushed = flushPendingRedstoneMirrorLocked();
+        }
+        if (pushed > 0 && initialized && backend.isBound() && redstoneMirror.isPublishPending()) {
+            redstoneMirror.publishIfNeeded();
+        }
+        return pushed;
+    }
+
+    /** Drops unread {@code MRS1} mirror records, pending overflow entries, and tracked signal state. */
+    public void clearRedstoneMirror() {
+        synchronized (redstoneMirrorStateLock) {
+            resetRedstoneMirrorStateLocked();
+            redstoneMirror.clear();
+        }
+    }
+
+    private void clearRedstoneMirrorOnShutdown() {
+        synchronized (redstoneMirrorStateLock) {
+            resetRedstoneMirrorStateLocked();
+        }
+        redstoneMirror.clearOnShutdown();
+    }
+
+    private void resetRedstoneMirrorStateLocked() {
+        mirroredRedstone.clear();
+        pendingRedstoneMirror.clear();
+        mirroredRedstoneOverflowed = false;
+        redstoneMirrorPendingFullWarned = false;
+        hasPendingRedstoneMirror = false;
+        hasRedstoneMirrorState = false;
+    }
+
+    int mirroredRedstoneCountForTest() {
+        synchronized (redstoneMirrorStateLock) {
+            return mirroredRedstone.size();
+        }
+    }
+
+    int pendingRedstoneMirrorCountForTest() {
+        synchronized (redstoneMirrorStateLock) {
+            return pendingRedstoneMirror.size();
+        }
     }
 
     /** Encodes one {@code 20 B} little-endian {@code MRS1} record into {@code dst} at {@code off}. */
@@ -18563,14 +18790,24 @@ public final class HostCoreRuntime {
         }
 
         boolean push(byte[] buf, int off, int len) {
-            return pushInternal(buf, off, len, 0L, true);
+            return pushInternal(buf, off, len, 0L, true, true);
         }
 
         boolean tryPush(byte[] buf, int off, int len, long reserveBytes) {
-            return pushInternal(buf, off, len, Math.max(0L, reserveBytes), false);
+            return pushInternal(buf, off, len, Math.max(0L, reserveBytes), false, true);
         }
 
-        private boolean pushInternal(byte[] buf, int off, int len, long reserveBytes, boolean warnOnFull) {
+        /**
+         * Attempts a non-warning push without calling {@link #publishIfNeeded()}, so callers
+         * holding an outer state lock can publish the ring descriptor after releasing their lock.
+         */
+        boolean tryPushNoPublish(byte[] buf, int off, int len) {
+            return pushInternal(buf, off, len, 0L, false, false);
+        }
+
+        private boolean pushInternal(
+            byte[] buf, int off, int len, long reserveBytes, boolean warnOnFull, boolean publish
+        ) {
             if (shutdownDone || buf == null || off < 0 || len <= 0 || off > buf.length - len) {
                 return false;
             }
@@ -18582,7 +18819,7 @@ public final class HostCoreRuntime {
             } else {
                 pushed = pushLocked(buf, off, len, reserveBytes, warnOnFull);
             }
-            if (pushed && initialized && backend.isBound() && publishPending) {
+            if (publish && pushed && initialized && backend.isBound() && publishPending) {
                 publishIfNeeded();
             }
             return pushed;
