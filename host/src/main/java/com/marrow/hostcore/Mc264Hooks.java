@@ -138,6 +138,7 @@ public final class Mc264Hooks {
     public static final String CLS_CAMERA = "net/minecraft/client/Camera";
     public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
     public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
+    public static final String CLS_SHADER_MANAGER = "net/minecraft/client/renderer/ShaderManager";
     public static final String CLS_FIRST_PERSON_HANDS = "net/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer";
     public static final String CLS_FIRST_PERSON_HANDS_STATE = "net/minecraft/client/player/FirstPersonHandsAndItems";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
@@ -4178,6 +4179,7 @@ public final class Mc264Hooks {
         cli.add(CLS_MODEL_BLOCK_RENDERER);
         cli.add(CLS_SECTION_BUFFER_BUILDER);
         cli.add(CLS_EQUIPMENT_LAYER_RENDERER);
+        cli.add(CLS_SHADER_MANAGER);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -4374,6 +4376,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_EQUIPMENT_LAYER_RENDERER.equals(internalName)) {
             return patchEquipmentLayerRenderer(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_SHADER_MANAGER.equals(internalName)) {
+            return patchShaderManager(classBytes, resolver);
         }
         if (CLS_ANVIL_MENU.equals(internalName)) {
             return patchAnvilMenu(classBytes, resolver);
@@ -6348,6 +6353,125 @@ public final class Mc264Hooks {
             throw new IllegalStateException(
                 "Mc264Hooks: unexpected renderLayers anchor counts in " + CLS_EQUIPMENT_LAYER_RENDERER
                     + " matched=" + matched[0] + " hits=" + hits[0] + "/" + hits[1] + "/" + hits[2]);
+        }
+        return out;
+    }
+
+    /**
+     * Guards the missing-post-effect warning in {@code ShaderManager.isPostEffectValid} so an
+     * undefined {@code GameRenderer.END_OF_FRAME_POST_EFFECT} ({@code minecraft:end_of_frame})
+     * returns {@code false} without logging a warning on world join or resource reload (upstream
+     * MC-310992).
+     *
+     * <p>Matches the existing guard in {@code ShaderManager$PostChainCache.loadPostChain}. Other
+     * missing post effects, malformed JSON, and defined {@code minecraft:end_of_frame} chains that
+     * reference inaccessible external targets still log their normal warnings, and valid
+     * resource-pack {@code minecraft:end_of_frame} chains still load and apply.
+     */
+    private static byte[] patchShaderManager(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String validDesc = "(Lnet/minecraft/resources/Identifier;Ljava/util/Set;)Z";
+        String missingMsg = "Requested post effect does not exist: {}";
+        String idInternal = "net/minecraft/resources/Identifier";
+        String idDesc = "Lnet/minecraft/resources/Identifier;";
+        String loggerInternal = "org/slf4j/Logger";
+        String loggerDesc = "Lorg/slf4j/Logger;";
+        String warnDesc = "(Ljava/lang/String;Ljava/lang/Object;)V";
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        var cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        var model = cf.parse(classBytes);
+        java.lang.classfile.MethodModel target = null;
+        for (var mm : model.methods()) {
+            if ("isPostEffectValid".equals(mm.methodName().stringValue())
+                && validDesc.equals(mm.methodType().stringValue())
+                && !mm.flags().has(java.lang.reflect.AccessFlag.STATIC)
+                && mm.code().isPresent()) {
+                target = mm;
+                break;
+            }
+        }
+        if (target == null) {
+            throw new IllegalStateException(
+                "Mc264Hooks: missing isPostEffectValid anchor in " + CLS_SHADER_MANAGER);
+        }
+        java.util.List<java.lang.classfile.Instruction> insns = new java.util.ArrayList<>();
+        for (var el : target.code().orElseThrow()) {
+            if (el instanceof java.lang.classfile.Instruction insn) {
+                if (insn instanceof java.lang.classfile.instruction.FieldInstruction fi
+                    && fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                    && CLS_GAME_RENDERER.equals(fi.owner().asInternalName())
+                    && "END_OF_FRAME_POST_EFFECT".equals(fi.name().stringValue())
+                    && idDesc.equals(fi.type().stringValue())) {
+                    return null;
+                }
+                insns.add(insn);
+            }
+        }
+        int anchorIdx = -1;
+        int matches = 0;
+        for (int i = 0; i + 3 < insns.size(); i++) {
+            if (insns.get(i) instanceof java.lang.classfile.instruction.FieldInstruction fi
+                && fi.opcode() == java.lang.classfile.Opcode.GETSTATIC
+                && CLS_SHADER_MANAGER.equals(fi.owner().asInternalName())
+                && "LOGGER".equals(fi.name().stringValue())
+                && loggerDesc.equals(fi.type().stringValue())
+                && insns.get(i + 1) instanceof java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction ldc
+                && missingMsg.equals(ldc.constantValue())
+                && insns.get(i + 2) instanceof java.lang.classfile.instruction.LoadInstruction ld
+                && ld.typeKind() == java.lang.classfile.TypeKind.REFERENCE
+                && ld.slot() == 1
+                && insns.get(i + 3) instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                && inv.opcode() == java.lang.classfile.Opcode.INVOKEINTERFACE
+                && loggerInternal.equals(inv.owner().asInternalName())
+                && "warn".equals(inv.name().stringValue())
+                && warnDesc.equals(inv.type().stringValue())) {
+                anchorIdx = i;
+                matches++;
+            }
+        }
+        if (matches != 1) {
+            throw new IllegalStateException(
+                "Mc264Hooks: expected 1 missing-post-effect LOGGER.warn anchor in "
+                    + CLS_SHADER_MANAGER + ".isPostEffectValid, found " + matches);
+        }
+        final int targetInsn = anchorIdx;
+        var cdGameRenderer = java.lang.constant.ClassDesc.ofInternalName(CLS_GAME_RENDERER);
+        var cdIdentifier = java.lang.constant.ClassDesc.ofInternalName(idInternal);
+        var mtdEquals = java.lang.constant.MethodTypeDesc.ofDescriptor("(Ljava/lang/Object;)Z");
+        boolean[] inserted = { false };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm
+                && mm.code().isPresent()
+                && !mm.flags().has(java.lang.reflect.AccessFlag.STATIC)
+                && "isPostEffectValid".equals(mm.methodName().stringValue())
+                && validDesc.equals(mm.methodType().stringValue())) {
+                int[] cursor = { 0 };
+                cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode((code, el) -> {
+                    if (el instanceof java.lang.classfile.Instruction) {
+                        int idx = cursor[0]++;
+                        if (idx == targetInsn) {
+                            var warnLabel = code.newLabel();
+                            code.aload(1);
+                            code.ifnull(warnLabel);
+                            code.aload(1);
+                            code.getstatic(cdGameRenderer, "END_OF_FRAME_POST_EFFECT", cdIdentifier);
+                            code.invokevirtual(cdIdentifier, "equals", mtdEquals);
+                            code.ifeq(warnLabel);
+                            code.iconst_0();
+                            code.ireturn();
+                            code.labelBinding(warnLabel);
+                            inserted[0] = true;
+                        }
+                    }
+                    code.with(el);
+                }));
+                return;
+            }
+            cb.with(ce);
+        });
+        if (!inserted[0]) {
+            throw new IllegalStateException(
+                "Mc264Hooks: failed to insert END_OF_FRAME_POST_EFFECT guard in " + CLS_SHADER_MANAGER);
         }
         return out;
     }
