@@ -1036,3 +1036,24 @@ test "a mod release that is yanked or made for another Minecraft is never picked
         assert picked[4u64] == "mod 'late@0.3.0' is made for Minecraft '26.3', not '26.4.1'"
     }
 }
+
+test "a pack release that is yanked or made for another Minecraft is never picked" {
+    let doc: str = "{\"schema\":1,\"id\":\"pk\",\"name\":\"Pk\",\"mc\":\"26.4.1\",\"versions\":[{\"version\":\"1.0.0\",\"yanked\":true,\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"}]},{\"version\":\"1.1.0\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.1.0\"}]},{\"version\":\"2.0.0\",\"mc\":\"27.1\",\"mods\":[{\"id\":\"alpha\",\"version\":\"0.2.0\"}]}]}"
+    match parse_registry_pack_json(doc) {
+        .Ok { value } => {
+            match pick_pack_version(value, "") {
+                .Ok { value: v } => assert v.version == "1.1.0",
+                .Err { .. } => assert false,
+            }
+            match pick_pack_version(value, "2.0.0") {
+                .Ok { value: v } => assert v.mc == "27.1",
+                .Err { .. } => assert false,
+            }
+            match pick_pack_version(value, "1.0.0") {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error == "pack 'pk@1.0.0' is yanked; choose another version",
+            }
+        },
+        .Err { .. } => assert false,
+    }
+}
