@@ -278,6 +278,16 @@ public final class Mc264EntityPose {
             return;
         }
         int base = slot * FLOATS_PER_ENTITY;
+        ModelPart modelRoot = model.root();
+        int rootBit = 1 << LodBridgeCodec.POSE_PART_ROOT;
+        if ((mask & rootBit) != 0) {
+            // Apply directly to Model.root() (included in ModelPart.getAllParts(), so Model.resetPose()
+            // resets it on every EntityModel.setupAnim call with no leak or double-application).
+            applyPart(modelRoot, base + LodBridgeCodec.POSE_PART_ROOT * FLOATS_PER_PART);
+            if (mask == rootBit) {
+                return;
+            }
+        }
         if (model instanceof HumanoidModel<?> hm) {
             // In 26.4.1, hat is a child of head, and PlayerModel sleeves/pants/jacket are children
             // of their matching limbs/body, so offsetting these 6 parts moves outer layers once.
@@ -301,10 +311,10 @@ public final class Mc264EntityPose {
             }
             return;
         }
-        ModelPart root = model.root();
-        if (root == null) {
+        if (modelRoot == null) {
             return;
         }
+        ModelPart root = modelRoot;
         if (!root.hasChild(PartNames.HEAD) && !root.hasChild(PartNames.BODY) && root.hasChild(PartNames.ROOT)) {
             root = root.getChild(PartNames.ROOT);
         }

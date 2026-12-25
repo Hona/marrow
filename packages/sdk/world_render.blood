@@ -69,6 +69,8 @@ pub const WORLD_TEXT_MAX_LEN: u16 = 512u16
 pub const WORLD_TEXT_MAX_POOL_BYTES: u64 = 262_144u64
 /// Exact little-endian wire byte size of one `WorldTextCmd` (`64` bytes).
 pub const WORLD_TEXT_WIRE_BYTES: u64 = 64u64
+/// Exact little-endian wire byte size of one trailing `outline_rgba` entry in `Gpu.world_text_draw_outlined` (`4` bytes).
+pub const WORLD_TEXT_OUTLINE_WIRE_BYTES: u64 = 4u64
 
 /// `WorldTextCmd.flags` bits `0..1` mask selecting horizontal alignment.
 pub const WORLD_TEXT_ALIGN_MASK: u16 = 3u16
@@ -174,12 +176,24 @@ pub struct WorldTextCmd {
     pub pad: u16
 }
 
-/// Recorded `Gpu.world_text_draw` entry stored in `SimState.world_text_draws`.
+/// Recorded `Gpu.world_text_draw` or `Gpu.world_text_draw_outlined` entry stored in `SimState.world_text_draws`.
 pub struct SimWorldTextDraw {
     /// Copy of the submitted `WorldTextCmd` (with `text_off` normalized to `0`).
     pub cmd: WorldTextCmd
     /// Decoded UTF-8 text content.
     pub text: str
+    /// Optional 8-way outline color in canonical `0xRRGGBBAA` order (`0` for none; alpha `0` is normalized to `0`).
+    pub outline_rgba: u32 = 0u32
+}
+
+/// Normalizes an optional `0xRRGGBBAA` 8-way text outline color so alpha `0` becomes `0` (no outline).
+///
+/// Minecraft `26.4.1`'s `TextFeatureRenderer` treats any non-zero `outlineColor` as outlined, even
+/// when its alpha byte is `0`, which would suppress drop shadows and background plates for an
+/// invisible outline.
+@budget(max_heap_allocs: 0)
+pub fn world_text_normalize_outline(outline_rgba: u32) -> u32 {
+    if (outline_rgba & 0xFFu32) == 0u32 { 0u32 } else { outline_rgba }
 }
 
 /// Recorded `Ui.entity` call stored in `SimState.ui_entity_draws`.
@@ -238,12 +252,14 @@ pub fn WorldItemInstance.at(item_hash: u64, x: f64, y: f64, z: f64) -> WorldItem
     }
 }
 
-/// Reusable batch builder for `Gpu.world_text_draw`.
+/// Reusable batch builder for `Gpu.world_text_draw` and `Gpu.world_text_draw_outlined`.
 pub struct WorldTextBuilder {
     /// Queued `WorldTextCmd` records.
     pub cmds: Vec<WorldTextCmd>
     /// Packed UTF-8 byte pool referenced by `cmds`.
     pub pool: Vec<u8>
+    /// Per-command 8-way outline colors (`0xRRGGBBAA`, `0` for none) aligned with `cmds`.
+    pub outlines: Vec<u32>
 }
 
 /// Creates an empty `WorldTextBuilder`.
@@ -251,18 +267,20 @@ pub fn WorldTextBuilder.new() -> WorldTextBuilder {
     WorldTextBuilder {
         cmds: Vec.new<WorldTextCmd>(),
         pool: Vec.new<u8>(),
+        outlines: Vec.new<u32>(),
     }
 }
 
-/// Clears queued commands and UTF-8 bytes while keeping allocated capacity.
+/// Clears queued commands, UTF-8 bytes, and outline colors while keeping allocated capacity.
 @budget(max_heap_allocs: 0)
 pub fn WorldTextBuilder.clear(mut b: WorldTextBuilder) {
     b.cmds.clear()
     b.pool.clear()
+    b.outlines.clear()
 }
 
-/// Appends one text command to `b`. Returns `false` if `text` is empty, exceeds `WORLD_TEXT_MAX_LEN`,
-/// or would exceed `WORLD_TEXT_MAX_PER_FRAME` / `WORLD_TEXT_MAX_POOL_BYTES`.
+/// Appends one unoutlined text command to `b`. Returns `false` if `text` is empty, exceeds
+/// `WORLD_TEXT_MAX_LEN`, or would exceed `WORLD_TEXT_MAX_PER_FRAME` / `WORLD_TEXT_MAX_POOL_BYTES`.
 pub fn WorldTextBuilder.push(
     mut b: WorldTextBuilder,
     text: str,
@@ -270,6 +288,24 @@ pub fn WorldTextBuilder.push(
     quat: [f32; 4],
     scale: f32,
     rgba: u32,
+    flags: u16,
+    block_light: u8,
+    sky_light: u8,
+) -> bool {
+    WorldTextBuilder.push_outlined(mut b, text, pos, quat, scale, rgba, 0u32, flags, block_light, sky_light)
+}
+
+/// Appends one text command with an optional 8-way `outline_rgba` (`0xRRGGBBAA`, `0` or alpha `0` for
+/// none) to `b` for submission via `Gpu.world_text_draw_outlined`. Returns `false` if `text` is empty,
+/// exceeds `WORLD_TEXT_MAX_LEN`, or would exceed `WORLD_TEXT_MAX_PER_FRAME` / `WORLD_TEXT_MAX_POOL_BYTES`.
+pub fn WorldTextBuilder.push_outlined(
+    mut b: WorldTextBuilder,
+    text: str,
+    pos: [f64; 3],
+    quat: [f32; 4],
+    scale: f32,
+    rgba: u32,
+    outline_rgba: u32,
     flags: u16,
     block_light: u8,
     sky_light: u8,
@@ -300,6 +336,7 @@ pub fn WorldTextBuilder.push(
         flags: flags,
         pad: 0u16,
     })
+    b.outlines.push(world_text_normalize_outline(outline_rgba))
     true
 }
 

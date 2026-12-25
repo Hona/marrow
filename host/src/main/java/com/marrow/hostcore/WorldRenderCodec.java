@@ -16,7 +16,7 @@ import java.util.List;
 public final class WorldRenderCodec {
     /** {@code CMD_MRHI_RESOURCE} sub-op: batch of {@code WorldItemInstance} records ({@code 16 + n * 72} B). */
     public static final int MRHI_RES_WORLD_ITEMS = 26;
-    /** {@code CMD_MRHI_RESOURCE} sub-op: batch of {@code WorldTextCmd} records + UTF-8 pool ({@code 16 + n * 64 + pool} B). */
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batch of {@code WorldTextCmd} records + UTF-8 pool ({@code 16 + n * 64 + pool [+ n * 4]} B). */
     public static final int MRHI_RES_WORLD_TEXT = 27;
     /** {@code CMD_MRHI_RESOURCE} sub-op: single {@code Ui.entity} 3D preview ({@code 72} B). */
     public static final int MRHI_RES_UI_ENTITY = 28;
@@ -24,7 +24,12 @@ public final class WorldRenderCodec {
     public static final int HEADER_BYTES = 16;
     public static final int WORLD_ITEM_BYTES = 72;
     public static final int WORLD_TEXT_BYTES = 64;
+    public static final int WORLD_TEXT_OUTLINE_BYTES = 4;
     public static final int UI_ENTITY_BYTES = 72;
+
+    /** {@link #MRHI_RES_WORLD_TEXT} header flag ({@code hdr[12..16]} bit 0): trailing {@code count * 4} B of {@code 0xRRGGBBAA} outline colors. */
+    public static final int TEXT_HDR_FLAG_OUTLINES = 1;
+    public static final int TEXT_HDR_FLAG_VALID_MASK = TEXT_HDR_FLAG_OUTLINES;
 
     public static final int MAX_WORLD_ITEMS_PER_FRAME = 4096;
     public static final int MAX_HAND_ITEMS_PER_FRAME = 64;
@@ -77,11 +82,11 @@ public final class WorldRenderCodec {
         int flags
     ) {}
 
-    /** Decoded {@code WorldTextCmd} with materialized UTF-8 string. */
+    /** Decoded {@code WorldTextCmd} with materialized UTF-8 string and optional 8-way outline ARGB ({@code 0} = none). */
     public record WorldText(
         double x, double y, double z,
         float qx, float qy, float qz, float qw,
-        float scale, int argb, int bgArgb,
+        float scale, int argb, int bgArgb, int outlineArgb,
         int blockLight, int skyLight, int flags,
         String text
     ) {}
@@ -187,15 +192,20 @@ public final class WorldRenderCodec {
         if (rem < HEADER_BYTES || bb.getInt(base) != MRHI_RES_WORLD_TEXT) return -1;
         int count = bb.getInt(base + 4);
         int poolLen = bb.getInt(base + 8);
+        int hdrFlags = bb.getInt(base + 12);
         if (count < 0 || count > MAX_WORLD_TEXTS_PER_FRAME
-            || poolLen < 0 || poolLen > MAX_WORLD_TEXT_POOL_BYTES) {
+            || poolLen < 0 || poolLen > MAX_WORLD_TEXT_POOL_BYTES
+            || (hdrFlags & ~TEXT_HDR_FLAG_VALID_MASK) != 0) {
             return -1;
         }
-        long expected = (long) HEADER_BYTES + (long) count * WORLD_TEXT_BYTES + poolLen;
+        boolean hasOutlines = (hdrFlags & TEXT_HDR_FLAG_OUTLINES) != 0;
+        long expected = (long) HEADER_BYTES + (long) count * WORLD_TEXT_BYTES + poolLen
+            + (hasOutlines ? (long) count * WORLD_TEXT_OUTLINE_BYTES : 0L);
         if (rem != expected) return -1;
         if (count == 0 || out.size() >= MAX_WORLD_TEXTS_PER_FRAME) return 0;
 
         int poolBase = base + HEADER_BYTES + count * WORLD_TEXT_BYTES;
+        int outlinesBase = poolBase + poolLen;
         byte[] pool = new byte[poolLen];
         bb.position(poolBase);
         bb.get(pool, 0, poolLen);
@@ -225,8 +235,15 @@ public final class WorldRenderCodec {
             if (textLen <= 0 || textLen > MAX_WORLD_TEXT_LEN || textOff < 0 || textOff > poolLen - textLen) continue;
             int argb = rgbaToArgb(rgba);
             if ((argb >>> 24) == 0) continue;
+            int outlineArgb = 0;
+            if (hasOutlines) {
+                int rawOutlineArgb = rgbaToArgb(bb.getInt(outlinesBase + i * WORLD_TEXT_OUTLINE_BYTES));
+                if ((rawOutlineArgb >>> 24) != 0) {
+                    outlineArgb = rawOutlineArgb;
+                }
+            }
             String text = new String(pool, textOff, textLen, StandardCharsets.UTF_8);
-            out.add(new WorldText(x, y, z, qx, qy, qz, qw, scale, argb, rgbaToArgb(bgRgba), bl, sl, flags, text));
+            out.add(new WorldText(x, y, z, qx, qy, qz, qw, scale, argb, rgbaToArgb(bgRgba), outlineArgb, bl, sl, flags, text));
             added++;
         }
         return added;

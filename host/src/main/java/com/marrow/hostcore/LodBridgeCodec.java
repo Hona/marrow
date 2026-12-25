@@ -96,7 +96,8 @@ public final class LodBridgeCodec {
     public static final int POSE_PART_LEFT_ARM = 3;
     public static final int POSE_PART_RIGHT_LEG = 4;
     public static final int POSE_PART_LEFT_LEG = 5;
-    public static final int POSE_PART_COUNT = 6;
+    public static final int POSE_PART_ROOT = 6;
+    public static final int POSE_PART_COUNT = 7;
     /** Maximum distinct entities tracked in the per-frame additive pose table. */
     public static final int POSE_MAX_ENTITIES = 256;
     /** Maximum absolute additive rotation per axis in radians ({@code 2 * pi}). */

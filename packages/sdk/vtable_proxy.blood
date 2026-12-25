@@ -4187,33 +4187,8 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32 {
-        if cmds.is_empty() || utf8_pool.is_empty() || utf8_pool.len() > WORLD_TEXT_MAX_POOL_BYTES { return 0u32 }
-        let valid: Vec<SimWorldTextDraw> = Vec.new<SimWorldTextDraw>()
-        let i: u64 = 0u64
-        while i < cmds.len() && valid.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
-            let c: WorldTextCmd = cmds[i]
-            i += 1u64
-            if !world_text_valid(c, utf8_pool) { continue }
-            let o: u64 = c.text_off.to_u64()
-            let l: u64 = c.text_len.to_u64()
-            let txt: Option<str> = try { .Some(std.text.from_utf8_slice(utf8_pool[o..(o + l)])?) } catch { std.Malformed { .. } => .None }
-            if txt is .Some(t) {
-                let nc: WorldTextCmd = c
-                nc.text_off = 0u32
-                valid.push(SimWorldTextDraw { cmd: nc, text: move t })
-            }
-        }
-        if valid.is_empty() { return 0u32 }
-        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
-            let added: u32 = 0u32
-            let k: u64 = 0u64
-            while k < valid.len() && st.world_text_draws.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
-                st.world_text_draws.push(SimWorldTextDraw { cmd: valid[k].cmd, text: valid[k].text.clone() })
-                added += 1u32
-                k += 1u64
-            }
-            added
-        })
+        let empty: [u32; 0] = []
+        sim_record_world_text(s, cmds, utf8_pool, empty, false)
     }
     fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool {
         if !entity_pose_args_valid(entity, part, rot_rad, pos_off) {
@@ -4291,6 +4266,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             for k in rm_s { let _ = st.block_materials.remove(k) }
             true
         })
+    }
+    fn world_text_draw_outlined(cmds: [WorldTextCmd], utf8_pool: [u8], outlines_rgba: [u32]) -> u32 {
+        sim_record_world_text(s, cmds, utf8_pool, outlines_rgba, true)
     }
 
     // --- 7: WorldRead ---
@@ -9066,6 +9044,49 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_cache_flush_locked(mut st.cache, owner, wid)
         })
     }
+}
+
+priv fn sim_record_world_text(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    cmds: [WorldTextCmd],
+    utf8_pool: [u8],
+    outlines_rgba: [u32],
+    has_outlines: bool,
+) -> u32 {
+    if cmds.is_empty() || utf8_pool.is_empty() || utf8_pool.len() > WORLD_TEXT_MAX_POOL_BYTES { return 0u32 }
+    if has_outlines && outlines_rgba.len() != cmds.len() { return 0u32 }
+    let valid: Vec<SimWorldTextDraw> = Vec.new<SimWorldTextDraw>()
+    let i: u64 = 0u64
+    while i < cmds.len() && valid.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
+        let idx: u64 = i
+        let c: WorldTextCmd = cmds[idx]
+        i += 1u64
+        if !world_text_valid(c, utf8_pool) { continue }
+        let o: u64 = c.text_off.to_u64()
+        let l: u64 = c.text_len.to_u64()
+        let txt: Option<str> = try { .Some(std.text.from_utf8_slice(utf8_pool[o..(o + l)])?) } catch { std.Malformed { .. } => .None }
+        if txt is .Some(t) {
+            let nc: WorldTextCmd = c
+            nc.text_off = 0u32
+            let outline: u32 = if has_outlines { world_text_normalize_outline(outlines_rgba[idx]) } else { 0u32 }
+            valid.push(SimWorldTextDraw { cmd: nc, text: move t, outline_rgba: outline })
+        }
+    }
+    if valid.is_empty() { return 0u32 }
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let added: u32 = 0u32
+        let k: u64 = 0u64
+        while k < valid.len() && st.world_text_draws.len() < WORLD_TEXT_MAX_PER_FRAME.to_u64() {
+            st.world_text_draws.push(SimWorldTextDraw {
+                cmd: valid[k].cmd,
+                text: valid[k].text.clone(),
+                outline_rgba: valid[k].outline_rgba,
+            })
+            added += 1u32
+            k += 1u64
+        }
+        added
+    })
 }
 
 priv fn sim_files_find(fs: SimFilesState, owner: u32, path: str) -> Option<u64> {

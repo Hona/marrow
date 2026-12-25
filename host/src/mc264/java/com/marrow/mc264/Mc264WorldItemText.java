@@ -159,6 +159,11 @@ public final class Mc264WorldItemText implements AutoCloseable {
         return worldTexts.size();
     }
 
+    /** Returns the queued world-space text command at {@code index} (for tests). */
+    WorldText pendingWorldText(int index) {
+        return worldTexts.get(index);
+    }
+
     /** Returns the queued {@code Ui.entity} count (for tests). */
     public int pendingUiEntityCount() {
         return uiEntities.size();
@@ -455,7 +460,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
                         // Minecraft Font draws with +Y down; flip Y so identity quat faces +Z with +Y up.
                         poseStack.scale(wt.scale(), -wt.scale(), wt.scale());
                         levelNodes.order(1).submitText(
-                            poseStack, tx, ty, seq, shadow, mode, light, wt.argb(), wt.bgArgb(), 0);
+                            poseStack, tx, ty, seq, shadow, mode, light, wt.argb(), wt.bgArgb(), wt.outlineArgb());
                         levelCount++;
                     } finally {
                         poseStack.popPose();

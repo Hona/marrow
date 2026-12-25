@@ -48,14 +48,15 @@ test "entity_pose_bridge batches additive offsets, caps at 256, and clears on sl
         assert rt_pose_add(mut b, 1u32, e7, marrow.POSE_PART_HEAD, [0.25f32, 5.0f32, 0.0f32], [0.0f32, 1.25f32, 0.0f32])
         assert rt_pose_add(mut b, 2u32, e7, marrow.POSE_PART_HEAD, [0.5f32, 5.0f32, -0.25f32], [0.0f32, 1.25f32, -0.5f32])
         assert rt_pose_add(mut b, 1u32, e7, marrow.POSE_PART_RIGHT_ARM, [-1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert rt_pose_add(mut b, 1u32, e7, marrow.POSE_PART_ROOT, [0.0f32, 9.0f32, 0.0f32], [0.0f32, -0.25f32, 0.0f32])
         assert rt_flush_pending_lod(mut b) == 1u64
 
         let out: [u8; 2064] = [0u8; 2064]
         let .Some((op1, _, l1)) = dual_ring_cmd_pop(cc, mut out) else { assert false; return }
-        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 80u32 // 16 + 2 * 32
+        assert op1 == wire.CMD_MRHI_RESOURCE && l1 == 112u32 // 16 + 3 * 32
         assert wire.get_u32_le(out, 0u64) == MRHI_RES_ENTITY_POSE
         assert wire.get_u32_le(out, 4u64) == 0u32
-        assert wire.get_u32_le(out, 8u64) == 2u32
+        assert wire.get_u32_le(out, 8u64) == 3u32
         assert wire.get_u32_le(out, 12u64) == 0u32
         assert wire.get_u32_le(out, 16u64) == 7u32
         assert wire.get_u32_le(out, 20u64) == marrow.POSE_PART_HEAD
@@ -67,6 +68,10 @@ test "entity_pose_bridge batches additive offsets, caps at 256, and clears on sl
         assert wire.get_u32_le(out, 48u64) == 7u32
         assert wire.get_u32_le(out, 52u64) == marrow.POSE_PART_RIGHT_ARM
         assert wire.get_f32_le(out, 56u64) == -1.0f32
+        assert wire.get_u32_le(out, 80u64) == 7u32
+        assert wire.get_u32_le(out, 84u64) == marrow.POSE_PART_ROOT
+        assert wire.get_f32_le(out, 92u64) == marrow.POSE_ROT_MAX_RAD
+        assert wire.get_f32_le(out, 104u64) == -0.25f32
 
         // Second flush is empty (no double-send).
         assert rt_flush_pending_lod(mut b) == 0u64
@@ -197,12 +202,20 @@ test "entity_pose_bridge vtable dispatch enforces CAP_RENDER, client side, and a
         ) == abi_vtable.SVC_ERR_BAD_ARG
 
         bad = req
-        wire.put_u32_le(mut bad, 8u64, 6u32)
+        wire.put_u32_le(mut bad, 8u64, 7u32)
         sys.SysC.msys_mem_write(p_in, bad)
         assert svc_dispatch_with_handles(
             abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
             2u32, marrow.OP_GPU_ENTITY_POSE_OFFSET, p_in, 36u32, p_out, 1u32, 0u64, bh
         ) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let root_req: [u8; 36] = req
+        wire.put_u32_le(mut root_req, 8u64, marrow.POSE_PART_ROOT)
+        sys.SysC.msys_mem_write(p_in, root_req)
+        assert svc_dispatch_with_handles(
+            abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, 0u64,
+            2u32, marrow.OP_GPU_ENTITY_POSE_OFFSET, p_in, 36u32, p_out, 1u32, 0u64, bh
+        ) == 1i32
 
         sys.SysC.msys_mem_write(p_in, req)
         assert svc_dispatch_with_handles(

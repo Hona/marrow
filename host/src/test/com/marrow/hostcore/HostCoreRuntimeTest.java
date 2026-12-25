@@ -9259,7 +9259,14 @@ public final class HostCoreRuntimeTest {
         LodBridgeCodec.EntityPoseEntry ep = LodBridgeCodec.decodeEntityPoseEntry(epBuf, 16);
         check(ep != null && ep.entityId() == 42 && ep.part() == 0 && ep.rotY() == LodBridgeCodec.POSE_ROT_MAX_RAD && ep.posY() == -LodBridgeCodec.POSE_POS_MAX_BLOCKS, "i456: decode clamped");
         checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject id 0");
-        checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, 6, 0f, 0f, 0f, 0f, 0f, 0f), "i456: reject part 6");
+        checkEq(6, LodBridgeCodec.POSE_PART_ROOT, "i592: POSE_PART_ROOT == 6");
+        checkEq(7, LodBridgeCodec.POSE_PART_COUNT, "i592: POSE_PART_COUNT == 7");
+        checkEq(32, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, LodBridgeCodec.POSE_PART_ROOT, 0f, -99f, 0.25f, 0f, 9f, -0.5f), "i592: encode root entry");
+        LodBridgeCodec.EntityPoseEntry epRoot = LodBridgeCodec.decodeEntityPoseEntry(epBuf, 16);
+        check(epRoot != null && epRoot.part() == LodBridgeCodec.POSE_PART_ROOT
+            && epRoot.rotY() == -LodBridgeCodec.POSE_ROT_MAX_RAD
+            && epRoot.posY() == LodBridgeCodec.POSE_POS_MAX_BLOCKS, "i592: decode root clamped");
+        checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, 7, 0f, 0f, 0f, 0f, 0f, 0f), "i592: reject part 7");
         checkEq(-1, LodBridgeCodec.encodeEntityPoseEntry(epBuf, 16, 42, 0, Float.NaN, 0f, 0f, 0f, 0f, 0f), "i456: reject NaN");
 
         // 1. Validation & clamping.
