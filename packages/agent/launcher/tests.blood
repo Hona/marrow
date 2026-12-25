@@ -1878,3 +1878,157 @@ test "build_java_argv rejects prism_root containing target OS classpath separato
         plan, .Linux, "/opt/games:archive/prism", "/gd", "", "", "", "", true, 854u32, 480u32, .None,
     ).len() == 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn t_jdk_8394484_no_alloc(rel: str, ver: str) -> bool {
+    jdk_has_8394484_fix(rel, ver)
+}
+
+test "jdk_8394484 vendor and version detection fails closed and gates AlwaysPreTouchStacks" {
+    // 1. Standalone `release` files (LF, CRLF, UTF-8 BOM, missing/unknown/contradictory).
+    let ms_2501_rel: str = "IMPLEMENTOR=\"Microsoft\"\r\nIMPLEMENTOR_VERSION=\"Microsoft-12574223\"\r\nJAVA_RUNTIME_VERSION=\"25.0.1+8-LTS\"\r\nJAVA_VERSION=\"25.0.1\"\r\n"
+    let ms_2505_rel: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5\"\n"
+    let ms_250502_rel: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.0.2\"\n"
+    let ms_25051_rel: str = "IMPLEMENTOR=\"Microsoft\"\r\nIMPLEMENTOR_VERSION=\"Microsoft-13000000\"\r\nJAVA_RUNTIME_VERSION=\"25.0.5.1+2-LTS\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n"
+    let ms_25051_min: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1\"\n"
+    let ms_25051_bom: str = "\u{FEFF}IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1\"\n"
+    let ms_2506_rel: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.6\"\n"
+    let ms_2510_rel: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.1.0\"\n"
+    let ms_25051_ea: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1-ea\"\n"
+    let ms_2506_rt_ea: str = "IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.6\"\nJAVA_RUNTIME_VERSION=\"25.0.6-ea+1\"\n"
+    let temurin_25051_rel: str = "IMPLEMENTOR=\"Eclipse Adoptium\"\r\nIMPLEMENTOR_VERSION=\"Temurin-25.0.5.1+2\"\r\nJAVA_RUNTIME_VERSION=\"25.0.5.1+2-LTS\"\r\nJAVA_VERSION=\"25.0.5.1\"\r\n"
+    let zulu_25051_rel: str = "IMPLEMENTOR=\"Azul Systems, Inc.\"\nJAVA_VERSION=\"25.0.5.1\"\n"
+    let liberica_25051_rel: str = "IMPLEMENTOR=\"BellSoft\"\nJAVA_VERSION=\"25.0.5.1\"\n"
+    let corretto_25051_rel: str = "IMPLEMENTOR=\"Amazon.com Inc.\"\nJAVA_VERSION=\"25.0.5.1\"\n"
+    let jlink_2501_rel: str = "JAVA_VERSION=\"25.0.1\"\nMODULES=\"java.base\"\n"
+    let jlink_25051_rel: str = "JAVA_VERSION=\"25.0.5.1\"\nMODULES=\"java.base\"\n"
+
+    assert jdk_8394484_status_from_release(ms_2501_rel) == .Affected
+    assert jdk_8394484_status_from_release(ms_2505_rel) == .Affected
+    assert jdk_8394484_status_from_release(ms_250502_rel) == .Affected
+    assert jdk_8394484_status_from_release(ms_25051_rel) == .Fixed
+    assert jdk_8394484_status_from_release(ms_25051_min) == .Fixed
+    assert jdk_8394484_status_from_release(ms_25051_bom) == .Fixed
+    assert jdk_8394484_status_from_release(ms_2506_rel) == .Fixed
+    assert jdk_8394484_status_from_release(ms_2510_rel) == .Fixed
+    assert jdk_8394484_status_from_release(ms_25051_ea) == .Affected
+    assert jdk_8394484_status_from_release(ms_2506_rt_ea) == .Affected
+    assert jdk_8394484_status_from_release(temurin_25051_rel) == .Affected
+    assert jdk_8394484_status_from_release(zulu_25051_rel) == .Affected
+    assert jdk_8394484_status_from_release(liberica_25051_rel) == .Affected
+    assert jdk_8394484_status_from_release(corretto_25051_rel) == .Affected
+    assert jdk_8394484_status_from_release(jlink_2501_rel) == .Affected
+    assert jdk_8394484_status_from_release(jlink_25051_rel) == .Unknown
+    assert jdk_8394484_status_from_release("") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"\"\nJAVA_VERSION=\"25.0.5.1\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25..5.1\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1abc\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.99999999999999\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1\"\nJAVA_VERSION=\"25.0.1\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"25.0.5.1\"\n") == .Affected
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nIMPLEMENTOR_VERSION=\"Temurin-25.0.5.1+2\"\nJAVA_VERSION=\"25.0.5.1\"\n") == .Affected
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\nJAVA_VERSION=\"25.0.5.1\"\n") == .Affected
+    assert jdk_8394484_status_from_release("IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"27.0.1\"\n") == .Unknown
+    assert jdk_8394484_status_from_release("# IMPLEMENTOR=\"Microsoft\"\nJAVA_VERSION=\"25.0.5.1\"\n") == .Unknown
+
+    // 2. `java --version` and `java -version` output (including Mojang jlink java-runtime-epsilon).
+    let ms_2501_ver: str = "openjdk 25.0.1 2025-10-21 LTS\r\nOpenJDK Runtime Environment Microsoft-12574223 (build 25.0.1+8-LTS)\r\nOpenJDK 64-Bit Server VM Microsoft-12574223 (build 25.0.1+8-LTS, mixed mode)\r\n"
+    let ms_2505_ver: str = "openjdk 25.0.5 2026-10-20 LTS\nOpenJDK Runtime Environment Microsoft-12900000 (build 25.0.5+8-LTS)\nOpenJDK 64-Bit Server VM Microsoft-12900000 (build 25.0.5+8-LTS, mixed mode)\n"
+    let ms_25051_ver: str = "openjdk 25.0.5.1 2026-11-17 LTS\r\nOpenJDK Runtime Environment Microsoft-13000000 (build 25.0.5.1+2-LTS)\r\nOpenJDK 64-Bit Server VM Microsoft-13000000 (build 25.0.5.1+2-LTS, mixed mode)\r\n"
+    let ms_25051_dash_v: str = "Picked up _JAVA_OPTIONS: -Xmx2G\nopenjdk version \"25.0.5.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Microsoft-13000000 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Microsoft-13000000 (build 25.0.5.1+2-LTS, mixed mode, sharing)\n"
+    let ms_2506_ver: str = "openjdk 25.0.6 2027-01-19 LTS\nOpenJDK Runtime Environment Microsoft-13100000 (build 25.0.6+7-LTS)\nOpenJDK 64-Bit Server VM Microsoft-13100000 (build 25.0.6+7-LTS, mixed mode)\n"
+    let ms_25051_ea_ver: str = "openjdk 25.0.5.1-ea 2026-11-01\nOpenJDK Runtime Environment Microsoft-12999999 (build 25.0.5.1-ea+1)\n"
+    let ms_25051_build_ea: str = "openjdk 25.0.5.1 2026-11-17\nOpenJDK Runtime Environment Microsoft-12999999 (build 25.0.5.1-ea+1)\n"
+    let temurin_25051_ver: str = "openjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)\n"
+    let spoof_banner_ver: str = "Picked up JAVA_TOOL_OPTIONS: -Dvendor=Microsoft-999999\nopenjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)\n"
+    let liberica_25051_ver: str = "openjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment (build 25.0.5.1+5-LTS)\nOpenJDK 64-Bit Server VM (build 25.0.5.1+5-LTS, mixed mode, sharing)\n"
+    let oracle_25051_ver: str = "java 25.0.5.1 2026-11-17 LTS\nJava(TM) SE Runtime Environment (build 25.0.5.1+2-LTS)\nJava HotSpot(TM) 64-Bit Server VM (build 25.0.5.1+2-LTS, mixed mode)\n"
+    let mixed_ver: str = "openjdk 25.0.5.1 2026-11-17 LTS\nOpenJDK Runtime Environment Microsoft-13000000 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode)\n"
+    let trunc_ver: str = "openjdk 25.0.5.1 2026-11-17 LTS\n"
+
+    assert jdk_8394484_status_from_version_output(ms_2501_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(ms_2505_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(ms_25051_ver) == .Fixed
+    assert jdk_8394484_status_from_version_output(ms_25051_dash_v) == .Fixed
+    assert jdk_8394484_status_from_version_output(ms_2506_ver) == .Fixed
+    assert jdk_8394484_status_from_version_output(ms_25051_ea_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(ms_25051_build_ea) == .Affected
+    assert jdk_8394484_status_from_version_output(temurin_25051_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(spoof_banner_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(liberica_25051_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(oracle_25051_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(mixed_ver) == .Affected
+    assert jdk_8394484_status_from_version_output(trunc_ver) == .Unknown
+    assert jdk_8394484_status_from_version_output("") == .Unknown
+    assert jdk_8394484_status_from_version_output("not java output") == .Unknown
+
+    // 3. Combined fail-closed check (zero heap allocations).
+    assert t_jdk_8394484_no_alloc(ms_25051_rel, "")
+    assert t_jdk_8394484_no_alloc(jlink_25051_rel, ms_25051_ver)
+    assert t_jdk_8394484_no_alloc("", ms_25051_dash_v)
+    assert t_jdk_8394484_no_alloc(ms_25051_rel, trunc_ver)
+    assert !t_jdk_8394484_no_alloc(jlink_25051_rel, "")
+    assert !t_jdk_8394484_no_alloc(jlink_2501_rel, ms_2501_ver)
+    assert !t_jdk_8394484_no_alloc(temurin_25051_rel, "")
+    assert !t_jdk_8394484_no_alloc(temurin_25051_rel, ms_25051_ver)
+    assert !t_jdk_8394484_no_alloc(ms_25051_rel, temurin_25051_ver)
+    assert !t_jdk_8394484_no_alloc(ms_25051_rel, ms_2501_ver)
+    assert !t_jdk_8394484_no_alloc("", "")
+
+    // 4. needs_win_pretouch_stacks and build_java_argv_for_os_with_jdk_checked.
+    assert needs_win_pretouch_stacks(.Windows, "26.4.1", false)
+    assert !needs_win_pretouch_stacks(.Windows, "26.4.1", true)
+    assert !needs_win_pretouch_stacks(.Windows, "1.7.10", false)
+    assert !needs_win_pretouch_stacks(.Windows, "1.7.10", true)
+    assert !needs_win_pretouch_stacks(.Linux, "26.4.1", false)
+    assert !needs_win_pretouch_stacks(.Macos, "26.4.1", false)
+
+    let p26: LaunchPlan = LaunchPlan {
+        mc_version: "26.4.1",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "36",
+        lwjgl_version: "3.4.3-mojang",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "com/mojang/minecraft/26.4.1/minecraft-26.4.1-client.jar",
+    }
+    let win_fixed: Vec<str> = build_java_argv_for_os_with_jdk_checked(
+        p26, .Windows, "C:\\Prism", "C:\\gd", "C:\\marrow-agent-core.jar", "", "", "", true, 1280u32, 720u32, .None, true,
+    )?
+    assert t_argv_has(win_fixed.view_of(), "-Xss8m")
+    assert !t_argv_has(win_fixed.view_of(), "-XX:+AlwaysPreTouchStacks")
+    assert !t_argv_has(win_fixed.view_of(), "-XX:+UnlockDiagnosticVMOptions")
+
+    let win_affected: Vec<str> = build_java_argv_for_os_with_jdk_checked(
+        p26, .Windows, "C:\\Prism", "C:\\gd", "C:\\marrow-agent-core.jar", "", "", "", true, 1280u32, 720u32, .None, false,
+    )?
+    assert t_argv_has_pair(win_affected.view_of(), "-XX:+UnlockDiagnosticVMOptions", "-XX:+AlwaysPreTouchStacks")
+
+    // Default wrapper without JDK metadata still fails closed on Windows.
+    let win_default: Vec<str> = build_java_argv_for_os_checked(
+        p26, .Windows, "C:\\Prism", "C:\\gd", "C:\\marrow-agent-core.jar", "", "", "", true, 1280u32, 720u32, .None,
+    )?
+    assert t_argv_has_pair(win_default.view_of(), "-XX:+UnlockDiagnosticVMOptions", "-XX:+AlwaysPreTouchStacks")
+
+    // 1.7.10 and non-Windows never emit AlwaysPreTouchStacks even when jdk_fixed is false.
+    let p17: LaunchPlan = LaunchPlan {
+        mc_version: "1.7.10",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "1.7.10",
+        lwjgl_version: "2.9.4",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "com/mojang/minecraft/1.7.10/minecraft-1.7.10.jar",
+    }
+    let win_17: Vec<str> = build_java_argv_for_os_with_jdk_checked(
+        p17, .Windows, "C:\\Prism", "C:\\gd", "", "", "", "", true, 854u32, 480u32, .None, false,
+    )?
+    assert !t_argv_has(win_17.view_of(), "-XX:+AlwaysPreTouchStacks")
+    assert !t_argv_has(win_17.view_of(), "-XX:+UnlockDiagnosticVMOptions")
+    let lin_26: Vec<str> = build_java_argv_for_os_with_jdk_checked(
+        p26, .Linux, "/prism", "/gd", "", "", "", "", true, 1280u32, 720u32, .None, false,
+    )?
+    assert !t_argv_has(lin_26.view_of(), "-XX:+AlwaysPreTouchStacks")
+}

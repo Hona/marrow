@@ -3459,8 +3459,9 @@ priv fn cs_spawn_and_run_session(
 
     let abs_agent: str = resolve_abs_path(agent_jar)
     let abs_bridge: str = resolve_abs_path(bridge_jar)
+    let jdk_fixed: bool = probe_java_has_8394484_fix(java_exe, os)
     let base_argv: Vec<str> = try {
-        launcher.build_java_argv_for_os_checked(
+        launcher.build_java_argv_for_os_with_jdk_checked(
             lplan,
             os,
             lp_rep.prism_root,
@@ -3473,6 +3474,7 @@ priv fn cs_spawn_and_run_session(
             plan.width,
             plan.height,
             .Some(DEFAULT_ARENA_WORLD_NAME),
+            jdk_fixed,
         )?
     } catch {
         e => return .Err("[${sess_name}] invalid launch argv: ${format_launcher_err(e)}"),

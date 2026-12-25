@@ -861,6 +861,433 @@ pub fn is_valid_classpath_root(prism_root: str, os: OsKind) -> bool {
     !has_byte(prism_root, cp_sep)
 }
 
+/// Result of checking a JDK build for the `JDK-8394484` Windows `TEB.StackLimit` fix.
+///
+/// Only Microsoft Build of OpenJDK `25.0.5.1` and newer `25.x` GA releases (including
+/// updated Mojang `java-runtime-epsilon` `25.0.5.1+` builds) are verified to carry
+/// `grow_windows_stack_to` (`microsoft/openjdk-jdk25u` `release/jdk-25.0.5.1_2`, commit
+/// `a262bbcf94`). Upstream `openjdk/jdk25u` (and Temurin, Zulu, Liberica, and Corretto
+/// `25.0.5.1`) still call `os::commit_memory` without updating `TEB.StackLimit`.
+@derive(Copy, Eq)
+pub enum JdkStackGuardStatus {
+    /// Both vendor (Microsoft) and version (`25.x >= 25.0.5.1`, non-prerelease) are proven fixed.
+    Fixed,
+    /// Proven affected (for example `25.x < 25.0.5.1`, a pre-release `25.x`, or a non-Microsoft JDK 25).
+    Affected,
+    /// Vendor or version could not be proven (for example a `jlink` `release` file without `IMPLEMENTOR`).
+    /// Callers must fail closed unless another source proves `Fixed`.
+    Unknown,
+}
+
+@derive(Copy, Eq)
+priv struct JdkVnum {
+    pub parts: [u32; 4],
+    pub has_pre: bool,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_trim_bounds(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && jdk_is_hspace(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && jdk_is_hspace(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_starts_with(raw: [u8], prefix: [u8]) -> bool {
+    if raw.len() < prefix.len() {
+        return false
+    }
+    bytes_eq(raw[0u64..prefix.len()], prefix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_is_ms_vendor_token(tok: [u8]) -> bool {
+    let pfx: [u8] = "Microsoft-"
+    tok.len() > pfx.len() && jdk_starts_with(tok, pfx) && jdk_is_digit(tok[pfx.len()])
+}
+
+// Parses a JEP 322 version string `$VNUM(-$PRE)?(+$BUILD)?(-$OPT)?`.
+// Rejects empty, malformed, trailing-dot, non-numeric, or overflowing `$VNUM` components.
+@budget(max_heap_allocs: 0)
+priv fn parse_jdk_vnum(raw: [u8]) -> Option<JdkVnum> {
+    let n: u64 = raw.len()
+    if n == 0u64 || !jdk_is_digit(raw[0u64]) {
+        return .None
+    }
+    let parts: [u32; 4] = [0u32; 4]
+    let i: u64 = 0u64
+    let pi: u64 = 0u64
+    while i < n {
+        if !jdk_is_digit(raw[i]) {
+            return .None
+        }
+        let acc: u64 = 0u64
+        while i < n && jdk_is_digit(raw[i]) {
+            acc = acc * 10u64 + (raw[i] - '0').to_u64()
+            if acc > 0xFFFF_FFFFu64 {
+                return .None
+            }
+            i += 1u64
+        }
+        if pi < 4u64 {
+            parts[pi] = acc.to_u32()
+        }
+        pi += 1u64
+        if i < n && raw[i] == '.' {
+            i += 1u64
+            if i >= n || !jdk_is_digit(raw[i]) {
+                return .None
+            }
+        } else {
+            break
+        }
+    }
+    if i == n {
+        return .Some(JdkVnum { parts: parts, has_pre: false })
+    }
+    let sep: u8 = raw[i]
+    if sep == '+' {
+        // `$BUILD` (and optional `-$OPT` such as `-LTS`) follows `+`; not a pre-release.
+        if i + 1u64 >= n {
+            return .None
+        }
+        return .Some(JdkVnum { parts: parts, has_pre: false })
+    }
+    if sep == '-' {
+        // A `-` immediately after `$VNUM` (before `+`) is a JEP 322 `$PRE` tag (e.g. `-ea`, `-internal`).
+        if i + 1u64 >= n {
+            return .None
+        }
+        return .Some(JdkVnum { parts: parts, has_pre: true })
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_vnum_is_ms_fixed_25(v: JdkVnum) -> bool {
+    if v.has_pre || v.parts[0u64] != 25u32 {
+        return false
+    }
+    if v.parts[1u64] > 0u32 {
+        return true
+    }
+    v.parts[2u64] > 5u32 || (v.parts[2u64] == 5u32 && v.parts[3u64] >= 1u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_unquote_bounds(raw: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if hi >= lo + 2u64 && raw[lo] == '"' && raw[hi - 1u64] == '"' {
+        (lo + 1u64, hi - 1u64)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Classifies a JDK `<java_home>/release` file for the `JDK-8394484` Windows fix.
+///
+/// Handles LF and CRLF line endings and an optional UTF-8 BOM. Returns `Fixed` only when
+/// `IMPLEMENTOR="Microsoft"` (with no conflicting `IMPLEMENTOR` or non-`Microsoft-`
+/// `IMPLEMENTOR_VERSION`) and `JAVA_VERSION` (plus `JAVA_RUNTIME_VERSION` when present)
+/// parses as a non-prerelease `25.x >= 25.0.5.1`. Returns `Unknown` for `jlink` `release`
+/// files that omit `IMPLEMENTOR` when `JAVA_VERSION >= 25.0.5.1` so callers can inspect
+/// `java --version` output. Allocates zero heap memory.
+@budget(max_heap_allocs: 0)
+pub fn jdk_8394484_status_from_release(release_text: str) -> JdkStackGuardStatus {
+    let raw: [u8] = release_text
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    let saw_impl: bool = false
+    let impl_is_ms: bool = false
+    let impl_is_other: bool = false
+    let impl_ver_bad: bool = false
+    let saw_ver: bool = false
+    let ver_bad: bool = false
+    let ver_val: JdkVnum = JdkVnum { parts: [0u32; 4], has_pre: false }
+    let saw_rt_ver: bool = false
+    let rt_ver_bad: bool = false
+    let rt_ver_val: JdkVnum = JdkVnum { parts: [0u32; 4], has_pre: false }
+
+    while pos < n {
+        let nl: u64 = pos
+        while nl < n && raw[nl] != '\n' {
+            nl += 1u64
+        }
+        let tb: (u64, u64) = jdk_trim_bounds(raw, pos, nl)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if tb.0 >= tb.1 || raw[tb.0] == '#' {
+            continue
+        }
+        let eq: u64 = tb.0
+        while eq < tb.1 && raw[eq] != '=' {
+            eq += 1u64
+        }
+        if eq >= tb.1 {
+            continue
+        }
+        let kb: (u64, u64) = jdk_trim_bounds(raw, tb.0, eq)
+        let vb0: (u64, u64) = jdk_trim_bounds(raw, eq + 1u64, tb.1)
+        let vb: (u64, u64) = jdk_unquote_bounds(raw, vb0.0, vb0.1)
+        let key: [u8] = raw[kb.0..kb.1]
+        let val: [u8] = raw[vb.0..vb.1]
+        if bytes_eq(key, "IMPLEMENTOR") {
+            if val.len() > 0u64 {
+                saw_impl = true
+                if bytes_eq(val, "Microsoft") {
+                    impl_is_ms = true
+                } else {
+                    impl_is_other = true
+                }
+            }
+        } else if bytes_eq(key, "IMPLEMENTOR_VERSION") {
+            if val.len() > 0u64 && !jdk_is_ms_vendor_token(val) {
+                impl_ver_bad = true
+            }
+        } else if bytes_eq(key, "JAVA_VERSION") {
+            if saw_ver {
+                ver_bad = true
+            } else {
+                saw_ver = true
+                match parse_jdk_vnum(val) {
+                    .Some(v) => { ver_val = v },
+                    .None => { ver_bad = true },
+                }
+            }
+        } else if bytes_eq(key, "JAVA_RUNTIME_VERSION") {
+            if saw_rt_ver {
+                rt_ver_bad = true
+            } else {
+                saw_rt_ver = true
+                match parse_jdk_vnum(val) {
+                    .Some(v) => { rt_ver_val = v },
+                    .None => { rt_ver_bad = true },
+                }
+            }
+        }
+    }
+
+    if !saw_ver || ver_bad || rt_ver_bad {
+        return .Unknown
+    }
+    if ver_val.parts[0u64] != 25u32 {
+        return .Unknown
+    }
+    if !jdk_vnum_is_ms_fixed_25(ver_val) {
+        return .Affected
+    }
+    if saw_rt_ver && !jdk_vnum_is_ms_fixed_25(rt_ver_val) {
+        return .Affected
+    }
+    if impl_is_other || impl_ver_bad {
+        return .Affected
+    }
+    if saw_impl && impl_is_ms {
+        return .Fixed
+    }
+    .Unknown
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_parse_build_paren_vnum(line: [u8]) -> Option<JdkVnum> {
+    let needle: [u8] = "(build "
+    if line.len() <= needle.len() {
+        return .None
+    }
+    let limit: u64 = line.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if bytes_eq(line[i..(i + needle.len())], needle) {
+            let s: u64 = i + needle.len()
+            let e: u64 = s
+            while e < line.len() && line[e] != ')' && line[e] != ',' && line[e] != ' ' && line[e] != '\t' {
+                e += 1u64
+            }
+            return parse_jdk_vnum(line[s..e])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_has_build_paren(line: [u8]) -> bool {
+    let needle: [u8] = "(build "
+    if line.len() < needle.len() {
+        return false
+    }
+    let limit: u64 = line.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if bytes_eq(line[i..(i + needle.len())], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jdk_runtime_vendor_prefix_len(line: [u8]) -> u64 {
+    let p1: [u8] = "OpenJDK Runtime Environment "
+    if jdk_starts_with(line, p1) { return p1.len() }
+    let p2: [u8] = "OpenJDK 64-Bit Server VM "
+    if jdk_starts_with(line, p2) { return p2.len() }
+    let p3: [u8] = "OpenJDK Server VM "
+    if jdk_starts_with(line, p3) { return p3.len() }
+    let p4: [u8] = "OpenJDK Client VM "
+    if jdk_starts_with(line, p4) { return p4.len() }
+    0u64
+}
+
+/// Classifies `java --version` or `java -version` output for the `JDK-8394484` Windows fix.
+///
+/// Ignores `Picked up ...` JVM-option banner lines and checks only `OpenJDK Runtime Environment`
+/// and `OpenJDK ... VM` lines for a `Microsoft-<digits>` vendor-version token, so unrelated
+/// substrings in environment banners cannot spoof the vendor. Returns `Fixed` only when the
+/// version line (and any `(build ...)` token on the runtime/VM lines) is a non-prerelease
+/// `25.x >= 25.0.5.1` and every runtime/VM line identifies Microsoft. Allocates zero heap memory.
+@budget(max_heap_allocs: 0)
+pub fn jdk_8394484_status_from_version_output(output: str) -> JdkStackGuardStatus {
+    let raw: [u8] = output
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let saw_ver: bool = false
+    let ver_bad: bool = false
+    let ver_val: JdkVnum = JdkVnum { parts: [0u32; 4], has_pre: false }
+    let saw_ms_vendor: bool = false
+    let saw_non_ms_vendor: bool = false
+    let build_ver_affected: bool = false
+    let build_ver_bad: bool = false
+
+    while pos < n {
+        let nl: u64 = pos
+        while nl < n && raw[nl] != '\n' {
+            nl += 1u64
+        }
+        let tb: (u64, u64) = jdk_trim_bounds(raw, pos, nl)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if tb.0 >= tb.1 {
+            continue
+        }
+        let line: [u8] = raw[tb.0..tb.1]
+        if jdk_starts_with(line, "Picked up ") {
+            continue
+        }
+        let vpfx: u64 = if jdk_starts_with(line, "openjdk version ") {
+            16u64
+        } else if jdk_starts_with(line, "java version ") {
+            13u64
+        } else if jdk_starts_with(line, "openjdk ") {
+            8u64
+        } else if jdk_starts_with(line, "java ") {
+            5u64
+        } else {
+            0u64
+        }
+        if vpfx > 0u64 && !saw_ver {
+            let s: u64 = vpfx
+            while s < line.len() && jdk_is_hspace(line[s]) {
+                s += 1u64
+            }
+            let e: u64 = s
+            while e < line.len() && !jdk_is_hspace(line[e]) {
+                e += 1u64
+            }
+            let ub: (u64, u64) = jdk_unquote_bounds(line, s, e)
+            saw_ver = true
+            match parse_jdk_vnum(line[ub.0..ub.1]) {
+                .Some(v) => { ver_val = v },
+                .None => { ver_bad = true },
+            }
+            continue
+        }
+        let rpfx: u64 = jdk_runtime_vendor_prefix_len(line)
+        if rpfx > 0u64 {
+            let s: u64 = rpfx
+            let e: u64 = s
+            while e < line.len() && !jdk_is_hspace(line[e]) {
+                e += 1u64
+            }
+            let tok: [u8] = line[s..e]
+            if jdk_is_ms_vendor_token(tok) {
+                saw_ms_vendor = true
+            } else {
+                saw_non_ms_vendor = true
+            }
+            if jdk_has_build_paren(line) {
+                match jdk_parse_build_paren_vnum(line) {
+                    .Some(bv) => {
+                        if !jdk_vnum_is_ms_fixed_25(bv) {
+                            build_ver_affected = true
+                        }
+                    },
+                    .None => { build_ver_bad = true },
+                }
+            }
+            continue
+        }
+        if jdk_starts_with(line, "Java(TM) ") || jdk_starts_with(line, "Java HotSpot(TM) ") {
+            saw_non_ms_vendor = true
+        }
+    }
+
+    if !saw_ver || ver_bad || build_ver_bad {
+        return .Unknown
+    }
+    if ver_val.parts[0u64] != 25u32 {
+        return .Unknown
+    }
+    if !jdk_vnum_is_ms_fixed_25(ver_val) || build_ver_affected || saw_non_ms_vendor {
+        return .Affected
+    }
+    if saw_ms_vendor {
+        return .Fixed
+    }
+    .Unknown
+}
+
+/// Returns `true` only when `release_text` and/or `version_output` prove the JDK includes
+/// the `JDK-8394484` Windows fix and neither source reports `Affected`.
+///
+/// Fails closed (`false`) on missing, unknown, unparseable, or contradictory metadata.
+/// Allocates zero heap memory.
+@budget(max_heap_allocs: 0)
+pub fn jdk_has_8394484_fix(release_text: str, version_output: str) -> bool {
+    let rel: JdkStackGuardStatus = jdk_8394484_status_from_release(release_text)
+    let ver: JdkStackGuardStatus = jdk_8394484_status_from_version_output(version_output)
+    if (rel is .Affected) || (ver is .Affected) {
+        return false
+    }
+    (rel is .Fixed) || (ver is .Fixed)
+}
+
+/// Returns `true` when `-XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks` should be
+/// passed for `(os, mc_version, jdk_fixed)` as defense-in-depth for `JDK-8394484`.
+///
+/// Returns `false` on non-Windows, on Minecraft `1.7.10` (Java 8), or when `jdk_fixed` is
+/// `true` (proven via `jdk_has_8394484_fix`). Allocates zero heap memory.
+@budget(max_heap_allocs: 0)
+pub fn needs_win_pretouch_stacks(os: OsKind, mc_version: str, jdk_fixed: bool) -> bool {
+    (os is .Windows) && !is_mc_1_7_10(mc_version) && !jdk_fixed
+}
 priv fn build_java_argv_for_os_inner(
     plan: LaunchPlan,
     os: OsKind,
@@ -874,6 +1301,7 @@ priv fn build_java_argv_for_os_inner(
     width: u32,
     height: u32,
     quick_play_singleplayer: Option<str>,
+    jdk_fixed: bool,
 ) -> Vec<str> {
     let path_sep: u8 = if os is .Windows { '\\' } else { '/' }
     let cp_sep: u8 = if os is .Windows { ';' } else { ':' }
@@ -889,8 +1317,9 @@ priv fn build_java_argv_for_os_inner(
         argv.push("-XstartOnFirstThread")
     }
     argv.push("-Xss8m")
-    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD).
-    if (os is .Windows) && !is_1710 {
+    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD);
+    // omitted only when the target JDK is proven fixed (Microsoft OpenJDK 25.0.5.1+).
+    if needs_win_pretouch_stacks(os, plan.mc_version, jdk_fixed) {
         argv.push("-XX:+UnlockDiagnosticVMOptions")
         argv.push("-XX:+AlwaysPreTouchStacks")
     }
@@ -978,18 +1407,16 @@ priv fn build_java_argv_for_os_inner(
     argv
 }
 
-/// Builds the standalone vanilla JVM argument vector for a specific target `os` and
-/// optional `--quickPlaySingleplayer` world name, failing with `LauncherError.InvalidPath`
-/// if `prism_root` contains the target OS classpath separator (`';'` on Windows, `':'` on POSIX).
+/// Builds the standalone vanilla JVM argument vector for a specific target `os`,
+/// optional `--quickPlaySingleplayer` world name, and verified `JDK-8394484` status,
+/// failing with `LauncherError.InvalidPath` if `prism_root` contains the target OS
+/// classpath separator (`';'` on Windows, `':'` on POSIX).
 ///
-/// The returned vector begins with JVM flags (starting with
-/// `--enable-native-access=ALL-UNNAMED` on modern Java versions, and always
-/// including `-Xss8m` and at most one `-javaagent:`), followed by
-/// `-cp <classpath>`, `plan.main_class`, and vanilla Minecraft client arguments.
-/// For Minecraft `1.7.10` (Java 8 and LWJGL 2), omits `--enable-native-access=ALL-UNNAMED`
-/// and macOS `-XstartOnFirstThread`, and appends `--userProperties {}`. The `java`
-/// executable path itself is omitted so callers pass it directly as the spawn binary.
-pub fn build_java_argv_for_os_checked(
+/// Pass `jdk_fixed = true` only when `jdk_has_8394484_fix` has proven the target
+/// Windows JDK carries the `JDK-8394484` fix; otherwise pass `false` so Windows
+/// launches (excluding `1.7.10`) fail closed with `-XX:+UnlockDiagnosticVMOptions`
+/// and `-XX:+AlwaysPreTouchStacks`.
+pub fn build_java_argv_for_os_with_jdk_checked(
     plan: LaunchPlan,
     os: OsKind,
     prism_root: str,
@@ -1002,6 +1429,7 @@ pub fn build_java_argv_for_os_checked(
     width: u32,
     height: u32,
     quick_play_singleplayer: Option<str>,
+    jdk_fixed: bool,
 ) -> Vec<str> fails { LauncherError } {
     if !is_valid_classpath_root(prism_root, os) {
         fail .InvalidPath
@@ -1019,7 +1447,53 @@ pub fn build_java_argv_for_os_checked(
         width,
         height,
         quick_play_singleplayer,
+        jdk_fixed,
     )
+}
+
+/// Builds the standalone vanilla JVM argument vector for a specific target `os` and
+/// optional `--quickPlaySingleplayer` world name, failing with `LauncherError.InvalidPath`
+/// if `prism_root` contains the target OS classpath separator (`';'` on Windows, `':'` on POSIX).
+///
+/// The returned vector begins with JVM flags (starting with
+/// `--enable-native-access=ALL-UNNAMED` on modern Java versions, and always
+/// including `-Xss8m` and at most one `-javaagent:`), followed by
+/// `-cp <classpath>`, `plan.main_class`, and vanilla Minecraft client arguments.
+/// For Minecraft `1.7.10` (Java 8 and LWJGL 2), omits `--enable-native-access=ALL-UNNAMED`
+/// and macOS `-XstartOnFirstThread`, and appends `--userProperties {}`. Fails closed on
+/// Windows by emitting `-XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks` because
+/// no JDK metadata is provided; use `build_java_argv_for_os_with_jdk_checked` when the
+/// target JDK has been checked with `jdk_has_8394484_fix`. The `java` executable path
+/// itself is omitted so callers pass it directly as the spawn binary.
+pub fn build_java_argv_for_os_checked(
+    plan: LaunchPlan,
+    os: OsKind,
+    prism_root: str,
+    game_dir: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    natives_dir: str,
+    headless: bool,
+    width: u32,
+    height: u32,
+    quick_play_singleplayer: Option<str>,
+) -> Vec<str> fails { LauncherError } {
+    build_java_argv_for_os_with_jdk_checked(
+        plan,
+        os,
+        prism_root,
+        game_dir,
+        agent_jar,
+        dll_path,
+        clot_path,
+        natives_dir,
+        headless,
+        width,
+        height,
+        quick_play_singleplayer,
+        false,
+    )?
 }
 
 /// Builds the standalone vanilla JVM argument vector, inferring Windows vs POSIX path
@@ -1090,6 +1564,7 @@ pub fn build_java_argv_for_os(
         width,
         height,
         quick_play_singleplayer,
+        false,
     )
 }
 

@@ -1046,15 +1046,26 @@ pub struct McDriverLaunchTarget {
 }
 
 /// Builds the ordered JVM argument vector preceding `-cp` for a standalone Marrow launch.
-/// Always emits `-Xss8m` and `-javaagent:<agent_jar>` and avoids retired legacy agent JARs.
+/// Always emits `-Xss8m` and `-javaagent:<agent_jar>`, avoids retired legacy agent JARs,
+/// and fails closed on Windows by including `-XX:+UnlockDiagnosticVMOptions` and
+/// `-XX:+AlwaysPreTouchStacks` (use `mc_driver_build_jvm_args_for_jdk` once the target JDK
+/// has been checked with `launcher.jdk_has_8394484_fix`).
 pub fn mc_driver_build_jvm_args(spec: McDriverJvmSpec) -> Vec<str> {
+    mc_driver_build_jvm_args_for_jdk(spec, false)
+}
+
+/// Builds the ordered JVM argument vector preceding `-cp` for a standalone Marrow launch,
+/// omitting `-XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks` on Windows only when
+/// `jdk_fixed` is `true` (proven via `launcher.jdk_has_8394484_fix`).
+pub fn mc_driver_build_jvm_args_for_jdk(spec: McDriverJvmSpec, jdk_fixed: bool) -> Vec<str> {
     let is_1710: bool = launcher.is_mc_1_7_10(spec.version)
     let jvm: Vec<str> = Vec.with_capacity<str>(16u64)
     jvm.push("-Xms1G")
     jvm.push("-Xmx4G")
     jvm.push(MC_DRIVER_DEFAULT_STACK_ARG.clone())
-    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD).
-    if (spec.os is .Windows) && !is_1710 {
+    // Defense-in-depth for upstream JDK-8394484 (Windows C2 stack bang skipping PAGE_GUARD);
+    // omitted only when the target JDK is proven fixed (Microsoft OpenJDK 25.0.5.1+).
+    if launcher.needs_win_pretouch_stacks(spec.os, spec.version, jdk_fixed) {
         jvm.push("-XX:+UnlockDiagnosticVMOptions")
         jvm.push("-XX:+AlwaysPreTouchStacks")
     }
@@ -2142,7 +2153,10 @@ pub fn mc_driver_resolve_launch_plan(
     let audio_mode: str = launcher.alsoft_driver_name(capture_audio)
     let options_txt: str = mc_driver_render_options_txt(version, capture_audio, opts.width, opts.height)
 
-    let jvm_args: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+    let jdk_fixed_fs: bool = (os is .Windows)
+        && java_found
+        && (java_8394484_status_from_fs(java_exe) is .Fixed)
+    let jvm_args: Vec<str> = mc_driver_build_jvm_args_for_jdk(McDriverJvmSpec {
         version: version.clone()
         os: os
         game_dir: game_dir.clone()
@@ -2155,7 +2169,7 @@ pub fn mc_driver_resolve_launch_plan(
         mcpt_path: mcpt_path.clone()
         agent_port: opts.agent_port
         headless: opts.headless
-    })
+    }, jdk_fixed_fs)
 
     let game_args: Vec<str> = Vec.with_capacity<str>(26u64)
     game_args.push("--username")
@@ -4776,6 +4790,28 @@ priv fn md_run_single_version(
         game_dir: game_dir.clone()
         world_name: world_name.clone()
     })?
+    // Mojang's jlink java-runtime-epsilon omits IMPLEMENTOR from its release file, so
+    // fall back to probing --version/-version when release alone was inconclusive.
+    if is_win()
+        && plan.java_found
+        && str_vec_contains(plan.jvm_args, "-XX:+AlwaysPreTouchStacks")
+        && probe_java_has_8394484_fix(plan.java_exe, .Windows)
+    {
+        plan.jvm_args = mc_driver_build_jvm_args_for_jdk(McDriverJvmSpec {
+            version: plan.version.clone()
+            os: .Windows
+            game_dir: plan.game_dir.clone()
+            natives_dir: plan.natives_dir.clone()
+            agent_jar: plan.agent_jar.clone()
+            bridge_jar: plan.bridge_jar.clone()
+            dll_path: plan.dll_path.clone()
+            clot_path: plan.clot_path.clone()
+            mvmap_path: plan.mvmap_path.clone()
+            mcpt_path: plan.mcpt_path.clone()
+            agent_port: opts.agent_port
+            headless: opts.headless
+        }, true)
+    }
     if merged_env.len() > 0u64 {
         md_check_scenario_env(merged_env.view_of(), plan.audio_env.view_of(), mut scenario_warnings)
         plan.scenario_env = move merged_env
