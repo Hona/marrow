@@ -229,6 +229,22 @@ pub fn ChannelRouter.plan_routes(
     let ch_lo: u64 = if raw_lo > ch_hi { ch_hi } else { raw_lo }
     let cap: u64 = out_insert_indices.len()
     let written: u64 = 0u64
+
+    // The list is already in priority order, so stop as soon as the output is full.
+    if !ext.round_robin {
+        let i: u64 = ch_lo
+        while i < ch_hi && written < cap {
+            let ins_idx: u32 = r.sorted_inserts[i]
+            let iu: u64 = ins_idx.to_u64()
+            if iu < ep_len && is_eligible_target(ext, r.endpoints[iu]) {
+                out_insert_indices[written] = ins_idx
+                written += 1u64
+            }
+            i += 1u64
+        }
+        return written.to_u32()
+    }
+
     let cursor: u32 = r.rr_cursor[eu]
     let total_eligible: u32 = 0u32
     let rr_cycle: u32 = 1u32
@@ -250,66 +266,53 @@ pub fn ChannelRouter.plan_routes(
             tier_hi += 1u64
         }
 
-        if !ext.round_robin {
-            let j: u64 = tier_lo
-            while j < tier_hi && written < cap {
-                let ins_idx: u32 = r.sorted_inserts[j]
+        // Count eligible entries in this equal-priority tier for exact fairness.
+        let elig: u32 = 0u32
+        let j: u64 = tier_lo
+        while j < tier_hi {
+            let ins_idx: u32 = r.sorted_inserts[j]
+            if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                elig += 1u32
+            }
+            j += 1u64
+        }
+        if elig > 0u32 {
+            let start_rank: u32 = cursor % elig
+            // Pass 1: emit eligible entries with rank >= start_rank.
+            let rank: u32 = 0u32
+            let p1: u64 = tier_lo
+            while p1 < tier_hi && written < cap {
+                let ins_idx: u32 = r.sorted_inserts[p1]
+                if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                    if rank >= start_rank {
+                        out_insert_indices[written] = ins_idx
+                        written += 1u64
+                    }
+                    rank += 1u32
+                }
+                p1 += 1u64
+            }
+            // Pass 2: emit eligible entries with rank < start_rank.
+            let rank2: u32 = 0u32
+            let p2: u64 = tier_lo
+            while p2 < tier_hi && written < cap && rank2 < start_rank {
+                let ins_idx: u32 = r.sorted_inserts[p2]
                 if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
                     out_insert_indices[written] = ins_idx
                     written += 1u64
-                    total_eligible += 1u32
+                    rank2 += 1u32
                 }
-                j += 1u64
+                p2 += 1u64
             }
-        } else {
-            // Count eligible entries in this equal-priority tier for exact fairness.
-            let elig: u32 = 0u32
-            let j: u64 = tier_lo
-            while j < tier_hi {
-                let ins_idx: u32 = r.sorted_inserts[j]
-                if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
-                    elig += 1u32
-                }
-                j += 1u64
+            if rr_cycle > 0u32 && elig > 1u32 {
+                rr_cycle = lcm_u32_checked(rr_cycle, elig)
             }
-            if elig > 0u32 {
-                let start_rank: u32 = cursor % elig
-                // Pass 1: emit eligible entries with rank >= start_rank.
-                let rank: u32 = 0u32
-                let p1: u64 = tier_lo
-                while p1 < tier_hi && written < cap {
-                    let ins_idx: u32 = r.sorted_inserts[p1]
-                    if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
-                        if rank >= start_rank {
-                            out_insert_indices[written] = ins_idx
-                            written += 1u64
-                        }
-                        rank += 1u32
-                    }
-                    p1 += 1u64
-                }
-                // Pass 2: emit eligible entries with rank < start_rank.
-                let rank2: u32 = 0u32
-                let p2: u64 = tier_lo
-                while p2 < tier_hi && written < cap && rank2 < start_rank {
-                    let ins_idx: u32 = r.sorted_inserts[p2]
-                    if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
-                        out_insert_indices[written] = ins_idx
-                        written += 1u64
-                        rank2 += 1u32
-                    }
-                    p2 += 1u64
-                }
-                if rr_cycle > 0u32 && elig > 1u32 {
-                    rr_cycle = lcm_u32_checked(rr_cycle, elig)
-                }
-                total_eligible += elig
-            }
+            total_eligible += elig
         }
         tier_lo = tier_hi
     }
 
-    if ext.round_robin && total_eligible > 0u32 && written > 0u64 {
+    if total_eligible > 0u32 && written > 0u64 {
         if rr_cycle > 0u32 {
             let pos_in_cycle: u32 = cursor % rr_cycle
             r.rr_cursor[eu] = if pos_in_cycle + 1u32 >= rr_cycle { 0u32 } else { pos_in_cycle + 1u32 }
