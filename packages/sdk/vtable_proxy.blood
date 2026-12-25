@@ -2651,6 +2651,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_job_stats_in(st.jobs)
         })
     }
+    fn terrain_preview_config(flags: u32, replace_dims: [i32], cfg: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return false
+            }
+            sim_terrain_preview_config_in(mut st.terrain_preview, flags, replace_dims, cfg)
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -4712,6 +4720,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return 0u64
             }
             sim_wq_terrain_sample_in(mut st.world_queries, req)
+        })
+    }
+    fn terrain_preview_info(dim: i32) -> TerrainPreviewInfo {
+        std.sync.Shared.with_mutex<SimState, TerrainPreviewInfo>(s, |mut st: SimState| -> TerrainPreviewInfo {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return terrain_preview_info_empty()
+            }
+            sim_terrain_preview_info_in(st.terrain_preview, dim)
         })
     }
 

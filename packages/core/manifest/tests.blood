@@ -2362,6 +2362,60 @@ test "has_jobs parses, round-trips, rejects bad values, and wires BMOD_OP_JOB" {
     assert tramp.contains("uint64_t mbmod_job_alloc_out(uint64_t alloc_fn, uint64_t len)")
 }
 
+test "terrain_preview parses, requires CAP_GEN, round-trips, and wires BMOD_OP_TERRAIN_PREVIEW" {
+    let gen: ModManifest = parse_manifest(
+        "Mod { id: \"peaks\", version: \"1.2.0\", caps: [.Gen], hooks: [.ChunkGen], terrain_preview: true }",
+    )?
+    let both: ModManifest = parse_manifest(
+        "Mod { id: \"atlas\", version: \"0.4.0\", caps: [.Gen, .WorldRead], has_jobs: true, terrain_preview: true }",
+    )?
+    let plain: ModManifest = parse_manifest(
+        "Mod { id: \"quiet\", version: \"1.0.0\", caps: [], hooks: [.ServerTick] }",
+    )?
+    assert gen.terrain_preview && clone_manifest(gen).terrain_preview
+    assert both.has_jobs && both.terrain_preview
+    assert !plain.terrain_preview && !clone_manifest(plain).terrain_preview
+    assert parse_manifest(format_manifest(gen))?.terrain_preview
+    assert !format_manifest(plain).contains("terrain_preview")
+    assert check_hook_caps(gen) is .Ok
+    assert check_hook_caps(both) is .Ok
+
+    // Reject missing .Gen, bad values, and duplicates.
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", terrain_preview: true }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", caps: [.WorldRead], terrain_preview: true }").contains("requires .Gen")
+    assert parse_manifest("Mod { id: \"x\", version: \"1.0.0\", terrain_preview: false }")?.terrain_preview == false
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", caps: [.Gen], terrain_preview: yes }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", caps: [.Gen], terrain_preview: yes }").contains("invalid terrain_preview value at line 1")
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", caps: [.Gen], terrain_preview: true, terrain_preview: false }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert explain_of("Mod { id: \"x\", version: \"1.0.0\", bogus: 1 }").contains("terrain_preview")
+
+    // Direct struct construction without .Gen is also rejected by check_hook_caps and codegen.
+    let bad: ModManifest = clone_manifest(plain)
+    bad.terrain_preview = true
+    assert check_hook_caps(bad) is .Err
+    assert emit_fused_bmod_shim_checked("fused_pack", "fused_pack", [bad], [0u32], ["quiet"]) is .Err
+
+    // Codegen for preview-only + plain.
+    let fused: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [clone_manifest(plain), clone_manifest(gen)], [0u32, 1u32], ["quiet", "peaks"])
+    assert fused.contains("pub const BMOD_OP_TERRAIN_PREVIEW: u64 = 9u64")
+    assert fused.contains("pub const BMOD_SLOT_FEAT_GEN_PREVIEW: u64 = 8u64")
+    assert fused.contains("9u64 => provide { BmodC } { bmod_run_terrain_preview(a0, a1) },")
+    assert !fused.contains("8u64 => provide { BmodC } { bmod_run_job(a0, a1) },")
+    assert fused.contains("else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() }")
+    assert fused.contains("1u64 => BMOD_SLOT_FEAT_GEN_PREVIEW,")
+    assert !fused.contains("0u64 => BMOD_SLOT_FEAT_GEN_PREVIEW,")
+    assert fused.contains("peaks.on_terrain_preview(req, cfg_vec.view_of(), base_vec.view_of())")
+    assert !fused.contains("quiet.on_terrain_preview(")
+
+    // Codegen when a single mod declares both has_jobs and terrain_preview (and zero hooks).
+    let fused_both: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [both], [0u32], ["atlas"])
+    assert fused_both.contains("0u64 => BMOD_SLOT_FEAT_HAS_JOBS | BMOD_SLOT_FEAT_GEN_PREVIEW,")
+    assert fused_both.contains("8u64 => provide { BmodC } { bmod_run_job(a0, a1) },")
+    assert fused_both.contains("9u64 => provide { BmodC } { bmod_run_terrain_preview(a0, a1) },")
+    assert fused_both.contains("atlas.on_terrain_preview(req, cfg_vec.view_of(), base_vec.view_of())")
+    assert fused_both.contains("atlas.on_job(kind, in_vec.view_of())")
+}
+
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_allowlist_probe(code_ok: [u8], code_bad: [u8], asset_ok: [u8], asset_bad: [u8]) -> u64 {
     let acc: u64 = 0u64

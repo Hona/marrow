@@ -6735,6 +6735,8 @@ priv fn compile_mods_to_bmod_with_opts(
             stage_mod_orig_idx.push(orig_idx)
         } else if mods[orig_idx].hooks_mask != 0u64 {
             return .Err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
+        } else if mods[orig_idx].has_jobs || mods[orig_idx].terrain_preview {
+            return .Err("mod '${mods[orig_idx].id}' declares worker entrypoints but is missing package.blood in '${mdir}'")
         }
         oi += 1u64
     }

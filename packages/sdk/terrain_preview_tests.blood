@@ -1,0 +1,194 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn tp_zero_alloc_codecs_probe(mts_ok: [u8], mcs_ok: [u8]) -> bool {
+    let req: TerrainPreviewReq = TerrainPreviewReq {
+        seed: 0xDEAD_BEEF_CAFE_BABEu64
+        dim_key_hash: 0x0123_4567_89AB_CDEFu64
+        dim: -1i32
+        origin_x: -64i32
+        origin_z: 128i32
+        detail: TERRAIN_DETAIL_FAST_GRID
+        step: 4u8
+        count_x: 2u8
+        count_z: 1u8
+        sea_level: 32i16
+        min_y: -64i16
+    }
+    let rb: [u8; 36] = [0u8; 36]
+    if !encode_terrain_preview_req(mut rb, req) { return false }
+    if decode_terrain_preview_req(rb) != .Some(req) { return false }
+    if decode_terrain_preview_req(rb[0u64..35u64]) is .Some { return false }
+
+    let jb: [u8; 44] = [0u8; 44]
+    if !encode_terrain_preview_job_hdr(mut jb, req, 12u32, 64u32) { return false }
+    if encode_terrain_preview_job_hdr(mut jb, req, 16385u32, 0u32) { return false }
+    let .Some((dr, cl, bl)) = decode_terrain_preview_job_hdr(jb) else { return false }
+    if dr != req || cl != 12u32 || bl != 64u32 { return false }
+
+    let info: TerrainPreviewInfo = TerrainPreviewInfo {
+        config_hash: 0x1122_3344_5566_7788u64
+        provider_count: 2u32
+        unpreviewed_gen_count: 1u32
+        flags: PREVIEW_INFO_FLAG_REPLACES_DIM
+        reserved: 0u32
+    }
+    let ib: [u8; 24] = [0u8; 24]
+    if !encode_terrain_preview_info(mut ib, info) { return false }
+    if decode_terrain_preview_info(ib) != .Some(info) { return false }
+    ib[20u64] = 1u8
+    if decode_terrain_preview_info(ib) is .Some { return false }
+    ib[20u64] = 0u8
+    ib[16u64] = 2u8
+    if decode_terrain_preview_info(ib) is .Some { return false }
+
+    let dims: [i32; 2] = [-1i32, 7i32]
+    let cb: [u8; 32] = [0u8; 32]
+    let n: u64 = encode_terrain_preview_cfg_into(mut cb, PREVIEW_CFG_FLAG_REPLACE_DIM, dims, "abc")
+    if n != 23u64 { return false }
+    let .Some((cf, dc, cbl)) = decode_terrain_preview_cfg_hdr(cb[0u64..n]) else { return false }
+    if cf != PREVIEW_CFG_FLAG_REPLACE_DIM || dc != 2u32 || cbl != 3u32 { return false }
+
+    let h0: u64 = terrain_preview_hash_init()
+    let h1: u64 = terrain_preview_hash_provider(h0, "peaks", "1.0.0", 1u32, dims, "abc")
+    let h2: u64 = terrain_preview_hash_provider(h0, "peaks", "1.0.1", 1u32, dims, "abc")
+    if terrain_preview_hash_finish(h0, 0u32) != 0u64 { return false }
+    if terrain_preview_hash_finish(h1, 1u32) == 0u64 { return false }
+    if terrain_preview_hash_finish(h1, 1u32) == terrain_preview_hash_finish(h2, 1u32) { return false }
+
+    if !terrain_preview_validate_output(req, mts_ok) { return false }
+    let req_bad_dim: TerrainPreviewReq = req
+    req_bad_dim.dim = 0i32
+    if terrain_preview_validate_output(req_bad_dim, mts_ok) { return false }
+    let req_mcs: TerrainPreviewReq = TerrainPreviewReq {
+        seed: 9u64
+        dim_key_hash: 0u64
+        dim: 0i32
+        origin_x: 3i32
+        origin_z: -4i32
+        detail: TERRAIN_DETAIL_TERRAIN
+        step: 1u8
+        count_x: 16u8
+        count_z: 16u8
+        sea_level: 63i16
+        min_y: -64i16
+    }
+    if !terrain_preview_validate_output(req_mcs, mcs_ok) { return false }
+    if terrain_preview_validate_output(req_mcs, mts_ok) { return false }
+    true
+}
+
+test "issue_365_terrain_preview_codecs_validation_and_zero_alloc" {
+    let mts: [u8; 64] = [0u8; 64]
+    assert wire.mts1_write_header(
+        mut mts,
+        MTS1_FLAG_PREVIEW_ONLY,
+        -1i32,
+        -64i32,
+        128i32,
+        4u16,
+        2u16,
+        1u16,
+        MTS1_ACCURACY_BASE_NOISE,
+        32i16,
+        -64i16,
+    )
+    assert wire.mts1_write_record(mut mts, 32u64, 70i16, 68i16, 1u32, 0u32, 2u32)
+    assert wire.mts1_write_record(mut mts, 48u64, 72i16, 72i16, 1u32, 0u32, 2u32)
+
+    let mcs: [u8; 32] = [0u8; 32]
+    assert wire.mcs1_write_header(
+        mut mcs,
+        MCS1_FLAG_PREVIEW_ONLY,
+        0i32,
+        3i32,
+        -4i32,
+        -4i16,
+        0u16,
+        4u8,
+        MCS1_ACCURACY_TERRAIN_NO_FEATURES,
+        0u32,
+    )
+    assert tp_zero_alloc_codecs_probe(mts, mcs)
+
+    // Reject MCS1 attempting to spoof FROM_LOADED / UNLOADING / UPGRADED_DFU.
+    let req_mcs: TerrainPreviewReq = TerrainPreviewReq {
+        seed: 1u64, dim_key_hash: 0u64, dim: 0i32, origin_x: 3i32, origin_z: -4i32,
+        detail: TERRAIN_DETAIL_TERRAIN, step: 1u8, count_x: 16u8, count_z: 16u8,
+        sea_level: 63i16, min_y: -64i16,
+    }
+    wire.put_u16_le(mut mcs, 6u64, MCS1_FLAG_PREVIEW_ONLY | MCS1_FLAG_FROM_LOADED)
+    assert !terrain_preview_validate_output(req_mcs, mcs)
+    wire.put_u16_le(mut mcs, 6u64, MCS1_FLAG_PREVIEW_ONLY | MCS1_FLAG_UNLOADING)
+    assert !terrain_preview_validate_output(req_mcs, mcs)
+    wire.put_u16_le(mut mcs, 6u64, MCS1_FLAG_PREVIEW_ONLY | MCS1_FLAG_UPGRADED_DFU)
+    assert !terrain_preview_validate_output(req_mcs, mcs)
+    wire.put_u16_le(mut mcs, 6u64, MCS1_FLAG_PREVIEW_ONLY)
+    assert terrain_preview_validate_output(req_mcs, mcs)
+
+    // Config limit checks.
+    assert terrain_preview_cfg_is_valid(0u32, 0u64, 0u64)
+    assert terrain_preview_cfg_is_valid(PREVIEW_CFG_FLAG_REPLACE_DIM, 64u64, 16384u64)
+    assert !terrain_preview_cfg_is_valid(2u32, 0u64, 0u64)
+    assert !terrain_preview_cfg_is_valid(0u32, 65u64, 0u64)
+    assert !terrain_preview_cfg_is_valid(0u32, 0u64, 16385u64)
+
+    // Canonical dims sorts and deduplicates.
+    let cd: Vec<i32> = terrain_preview_canonical_dims([1i32, -1i32, 0i32, -1i32, 1i32])
+    assert cd.len() == 3u64 && cd[0u64] == -1i32 && cd[1u64] == 0i32 && cd[2u64] == 1i32
+}
+
+test "issue_365_sim_host_terrain_preview_config_and_info" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    provide { SimHost(s) } {
+        let i0: TerrainPreviewInfo = WorldRead.terrain_preview_info(0i32)
+        assert i0 == terrain_preview_info_empty()
+
+        sim_set_terrain_preview_identity(s, "peaks", "1.0.0")
+        assert Core.terrain_preview_config(PREVIEW_CFG_FLAG_REPLACE_DIM, [1i32, -1i32, 1i32], "v1")
+        let i_ow: TerrainPreviewInfo = WorldRead.terrain_preview_info(0i32)
+        let i_ne: TerrainPreviewInfo = WorldRead.terrain_preview_info(-1i32)
+        assert i_ow.provider_count == 1u32 && i_ow.config_hash != 0u64 && i_ow.flags == 0u32
+        assert i_ne.provider_count == 1u32 && i_ne.config_hash == i_ow.config_hash
+        assert i_ne.flags == PREVIEW_INFO_FLAG_REPLACES_DIM
+
+        let .Some((rf, rd, rc)) = sim_terrain_preview_cfg(s) else {
+            assert false
+            return
+        }
+        assert rf == PREVIEW_CFG_FLAG_REPLACE_DIM
+        assert rd.len() == 2u64 && rd[0u64] == -1i32 && rd[1u64] == 1i32
+        assert rc.len() == 2u64 && rc[0u64] == 'v' && rc[1u64] == '1'
+
+        // Updating cfg changes config_hash deterministically; invalid flags rejected.
+        assert !Core.terrain_preview_config(4u32, [], "bad")
+        assert WorldRead.terrain_preview_info(0i32).config_hash == i_ow.config_hash
+        assert Core.terrain_preview_config(PREVIEW_CFG_FLAG_REPLACE_DIM, [-1i32, 1i32], "v2")
+        let i_v2: TerrainPreviewInfo = WorldRead.terrain_preview_info(0i32)
+        assert i_v2.config_hash != i_ow.config_hash
+
+        // Additional provider and unpreviewed gen count.
+        assert sim_add_terrain_preview_provider(s, "canyons", "2.0.0", 0u32, [], "deep")
+        sim_set_terrain_preview_unpreviewed_count(s, 3u32)
+        let i_two: TerrainPreviewInfo = WorldRead.terrain_preview_info(-1i32)
+        assert i_two.provider_count == 2u32 && i_two.unpreviewed_gen_count == 3u32
+        assert i_two.config_hash != i_v2.config_hash
+        assert i_two.flags == PREVIEW_INFO_FLAG_REPLACES_DIM
+
+        // Disabled opt-in rejects config and excludes self.
+        sim_set_terrain_preview_enabled(s, false)
+        assert !Core.terrain_preview_config(0u32, [], "no")
+        let i_dis: TerrainPreviewInfo = WorldRead.terrain_preview_info(-1i32)
+        assert i_dis.provider_count == 1u32 && i_dis.flags == 0u32
+
+        // Remote client (no SVC_BIT_WORLD_WRITE) returns false / empty.
+        sim_set_terrain_preview_enabled(s, true)
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+        })
+        assert !Core.terrain_preview_config(0u32, [], "cli")
+        assert WorldRead.terrain_preview_info(0i32) == terrain_preview_info_empty()
+    }
+}

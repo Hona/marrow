@@ -509,6 +509,13 @@ pub shareable service Core {
     fn job_take(id: u64, mut out: [u8]) -> i64
     /// Returns a snapshot of background job pool worker count and this mod's queue/byte usage.
     fn job_stats() -> JobStats
+    /// Registers or replaces this `.Gen` mod's server-side terrain-preview configuration
+    /// (requires `terrain_preview: true`). `flags` accepts `PREVIEW_CFG_FLAG_REPLACE_DIM` (`1`),
+    /// `replace_dims` holds up to `64` dimension IDs, and `cfg` holds up to `16 KiB` of opaque
+    /// bytes passed to `on_terrain_preview`. Updates `TerrainPreviewInfo.config_hash`
+    /// deterministically. Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and
+    /// remote clients, and on mods without `terrain_preview: true`.
+    fn terrain_preview_config(flags: u32, replace_dims: [i32], cfg: [u8]) -> bool
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).
@@ -1904,6 +1911,10 @@ pub shareable service WorldRead {
     /// `detail > 1` and invalid parameters return `0` (`DETAIL_FEATURES` is deferred).
     /// Server-only (`SVC_ERR_DENIED` on `.Client` hooks and remote clients).
     fn terrain_sample_req(req: TerrainSampleReq) -> u64
+    /// Returns the deterministic `config_hash`, active `terrain_preview: true` provider count,
+    /// unpreviewed `.Gen` (`HOOK_CHUNK_GEN`) mod count, and `PREVIEW_INFO_FLAG_*` bits for `dim`.
+    /// Server-only: denied with `SVC_ERR_DENIED` on `.Client` hooks and remote clients.
+    fn terrain_preview_info(dim: i32) -> TerrainPreviewInfo
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).

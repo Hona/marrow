@@ -1699,6 +1699,28 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         }
         decode_job_stats(out[0u64..n]) ?? job_stats_empty()
     }
+    fn terrain_preview_config(flags: u32, replace_dims: [i32], cfg: [u8]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE)
+            || !terrain_preview_cfg_is_valid(flags, replace_dims.len(), cfg.len())
+        {
+            return false
+        }
+        let total: u64 = PREVIEW_CFG_HDR_WIRE_BYTES + replace_dims.len() * 4u64 + cfg.len()
+        if total <= 256u64 {
+            let req: [u8; 256] = [0u8; 256]
+            let n: u64 = encode_terrain_preview_cfg_into(mut req, flags, replace_dims, cfg)
+            if n != total {
+                return false
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_TERRAIN_PREVIEW_CONFIG, req[0u64..total])
+        }
+        let req_v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let n: u64 = encode_terrain_preview_cfg_into(mut req_v.view_of_mut(), flags, replace_dims, cfg)
+        if n != total {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_TERRAIN_PREVIEW_CONFIG, req_v.view_of())
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -4502,6 +4524,18 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
             return 0u64
         }
         bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_TERRAIN_SAMPLE_REQ, buf)
+    }
+    fn terrain_preview_info(dim: i32) -> TerrainPreviewInfo {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return terrain_preview_info_empty()
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_i32_le(mut req, 0u64, dim)
+        let out: [u8; 24] = [0u8; 24]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_TERRAIN_PREVIEW_INFO, req, mut out) else {
+            return terrain_preview_info_empty()
+        }
+        decode_terrain_preview_info(out[0u64..n]) ?? terrain_preview_info_empty()
     }
 }
 

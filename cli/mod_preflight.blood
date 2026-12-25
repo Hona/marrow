@@ -489,7 +489,7 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
         },
     }
-    if (m.hooks_mask == 0u64 && !m.has_jobs) || !fs_exists(pjoin(mod_dir, "package.blood")) {
+    if (m.hooks_mask == 0u64 && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
@@ -550,6 +550,28 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
                     let svc: str = sigs[sidx].needs_svcs[ni]
                     if svc != "marrow.JobCtx" {
                         return .Err("${file_ref}:${line}: 'on_job' needs '${svc}', which is not available on background job worker threads (only 'marrow.JobCtx' is provided)")
+                    }
+                    ni += 1u64
+                }
+            },
+        }
+    }
+    if m.terrain_preview {
+        match mpf_find_hook_sig(sigs, "on_terrain_preview") {
+            .None => {
+                return .Err("${manifest_path}: mod '${m.id}' sets 'terrain_preview: true' but defines no 'pub fn on_terrain_preview(req: marrow.TerrainPreviewReq, cfg: [u8], base: [u8]) -> Vec<u8>' in ${mod_dir}")
+            },
+            .Some(sidx) => {
+                let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                let line: u64 = sigs[sidx].line
+                if sigs[sidx].param_count != 3u32 {
+                    return .Err("${file_ref}:${line}: 'on_terrain_preview' must take 3 arguments: (req: marrow.TerrainPreviewReq, cfg: [u8], base: [u8]) -> Vec<u8>")
+                }
+                let ni: u64 = 0u64
+                while ni < sigs[sidx].needs_svcs.len() {
+                    let svc: str = sigs[sidx].needs_svcs[ni]
+                    if svc != "marrow.JobCtx" {
+                        return .Err("${file_ref}:${line}: 'on_terrain_preview' needs '${svc}', which is not available on terrain-preview worker threads (only 'marrow.JobCtx' is provided)")
                     }
                     ni += 1u64
                 }
@@ -803,6 +825,44 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_j_pure, "", "", "namespace demo\npub fn on_job(_k: u32, _in: [u8]) -> Vec<u8> { [] }\n")
         assert fs_write_text(pjoin(d_j_pure, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    has_jobs: true\n}\n")
         assert check_mod_dir_manifest_hooks(d_j_pure) is .Ok
+
+        // 9d. terrain_preview: true requires .Gen and validates on_terrain_preview presence, 3-arg arity, and JobCtx-only needs.
+        let d_tp_nocap: str = pjoin(base, "tp-nocap")
+        mpf_write_case(d_tp_nocap, "", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _c: [u8], _b: [u8]) -> Vec<u8> { [] }\n")
+        assert fs_write_text(pjoin(d_tp_nocap, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    terrain_preview: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_tp_nocap) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains(".Gen"),
+        }
+        let d_tp_miss: str = pjoin(base, "tp-missing")
+        mpf_write_case(d_tp_miss, ".Gen", "", "namespace demo\npub fn helper() {}\n")
+        assert fs_write_text(pjoin(d_tp_miss, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_tp_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("on_terrain_preview") && error.contains("terrain_preview: true"),
+        }
+        let d_tp_arity: str = pjoin(base, "tp-arity")
+        mpf_write_case(d_tp_arity, ".Gen", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _b: [u8]) -> Vec<u8> { [] }\n")
+        assert fs_write_text(pjoin(d_tp_arity, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_tp_arity) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("must take 3 arguments"),
+        }
+        let d_tp_svc: str = pjoin(base, "tp-bad-svc")
+        mpf_write_case(d_tp_svc, ".Gen", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _c: [u8], _b: [u8]) -> Vec<u8> needs { marrow.Core, marrow.JobCtx } { [] }\n")
+        assert fs_write_text(pjoin(d_tp_svc, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
+        match check_mod_dir_manifest_hooks(d_tp_svc) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("marrow.Core") && error.contains("marrow.JobCtx"),
+        }
+        let d_tp_ok: str = pjoin(base, "tp-ok")
+        mpf_write_case(d_tp_ok, ".Gen", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _c: [u8], _b: [u8]) -> Vec<u8> needs { marrow.JobCtx } { [] }\n")
+        assert fs_write_text(pjoin(d_tp_ok, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
+        assert check_mod_dir_manifest_hooks(d_tp_ok) is .Ok
+        let d_tp_pure: str = pjoin(base, "tp-pure")
+        mpf_write_case(d_tp_pure, ".Gen", "", "namespace demo\npub fn on_terrain_preview(_r: marrow.TerrainPreviewReq, _c: [u8], _b: [u8]) -> Vec<u8> { [] }\n")
+        assert fs_write_text(pjoin(d_tp_pure, "marrow.blood"), "Mod {\n    id: \"demo\"\n    version: \"0.1.0\"\n    caps: [.Gen]\n    terrain_preview: true\n}\n")
+        assert check_mod_dir_manifest_hooks(d_tp_pure) is .Ok
 
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")

@@ -4874,6 +4874,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_wq_terrain_sample_req(mut b_sl[0u64], req)
     }
+    fn terrain_preview_info(dim: i32) -> marrow.TerrainPreviewInfo {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_wq_terrain_preview_info(mut b_sl[0u64], dim)
+    }
 }
 
 priv fn rtw_block_acks(mut b: HostBridge) -> (u32, u32) needs { sys.SysC } {

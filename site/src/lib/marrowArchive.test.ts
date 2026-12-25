@@ -360,6 +360,11 @@ describe("parseMarrowManifest", () => {
     ]);
     expect(res.manifest.keepsState).toBe(true);
 
+    const tpOk = parseMarrowManifest('Mod { id: "peaks" version: "0.1.0" caps: [.Gen] terrain_preview: true }');
+    expect(tpOk.ok).toBe(true);
+    const tpFalse = parseMarrowManifest('Mod { id: "plain" version: "0.1.0" terrain_preview: false }');
+    expect(tpFalse.ok).toBe(true);
+
     const srv = parseMarrowManifest('Mod { id: "guard" version: "0.2.0" side: .Server }');
     expect(srv.ok && srv.manifest.side).toBe("server");
     expect(srv.ok && srv.manifest.name).toBe("guard");
@@ -396,6 +401,10 @@ describe("parseMarrowManifest", () => {
       'Mod { id: "ok" version: "0.1.0" keeps_state: yes }',
       'Mod { id: "ok" version: "0.1.0" has_jobs: yes }',
       'Mod { id: "ok" version: "0.1.0" has_jobs: true has_jobs: true }',
+      'Mod { id: "ok" version: "0.1.0" caps: [.Gen] terrain_preview: yes }',
+      'Mod { id: "ok" version: "0.1.0" caps: [.Gen] terrain_preview: true terrain_preview: false }',
+      'Mod { id: "ok" version: "0.1.0" terrain_preview: true }',
+      'Mod { id: "ok" version: "0.1.0" caps: [.WorldRead] terrain_preview: true }',
       'Mod { id: "ok" version: "0.1.0"',
     ];
     for (const src of badCases) {

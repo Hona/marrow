@@ -872,6 +872,12 @@ pub fn check_hook_caps(m: ModManifest) -> Result<(), SolveError> {
         }
         bit += 1u32
     }
+    if m.terrain_preview && (m.caps_mask & CAP_GEN) == 0u64 {
+        return .Err(SolveError.InvalidManifest {
+            mod_idx: 0u32
+            detail: "mod '${m.id}' sets terrain_preview: true, which requires .Gen in caps"
+        })
+    }
     .Ok(())
 }
 

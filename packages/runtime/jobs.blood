@@ -286,9 +286,47 @@ priv fn rt_jobs_is_core_job_op(op: u32) -> bool {
     op >= marrow.OP_CORE_JOB_SUBMIT && op <= marrow.OP_CORE_JOB_STATS
 }
 
+/// Rejects a staged `.bmod` when any slot advertises `BMOD_SLOT_FEAT_GEN_PREVIEW` (`BMF1` bit `8`)
+/// without declaring `manifest.CAP_GEN` (`.Gen`) in its `.clot` `SECT_MOD_TABLE` entry.
+priv fn validate_slot_run_preview_caps(
+    dyn_slot: u32,
+    run_len: u32,
+    mods: [FusedSiblingEntry],
+) -> Result<(), BmodLoadError> needs { LoaderDyn } {
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let k: u32 = 0u32
+    while k < run_len {
+        trap_buf[0u64] = 0u8
+        let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 4u64, k.to_u64(), mut trap_buf)
+        if trap_buf[0u64] == 0u8 && rc > 0i64 {
+            let u: u64 = rc.to_u64()
+            if (u & 0xFFFF_FFFF_0000_0000u64) == wire.BMOD_SLOT_FEAT_TAG
+                && (u & wire.BMOD_SLOT_FEAT_GEN_PREVIEW) != 0u64
+            {
+                let has_gen: bool = k.to_u64() < mods.len()
+                    && (mods[k.to_u64()].caps_mask & manifest.CAP_GEN) != 0u64
+                if !has_gen {
+                    let label: str = if k.to_u64() < mods.len() && mods[k.to_u64()].id.len() > 0u64 {
+                        mods[k.to_u64()].id.clone()
+                    } else {
+                        "slot_off ${k}"
+                    }
+                    return .Err(BmodLoadError {
+                        code: LOADER_ERR_HEADER
+                        msg: "bmod rejected: '${label}' advertises terrain_preview without .Gen capability"
+                    })
+                }
+            }
+        }
+        k += 1u32
+    }
+    .Ok(())
+}
+
 /// Queries `BMOD_OP_ABI_VER(4, slot_off)` for each slot in a newly bound run, sets
-/// `BMOD_SLOT_FLAG_HAS_JOBS` on opted-in slots, binds them in the job pool, and applies
-/// any configured `jobs.mod.<id>.max_threads` limit.
+/// `BMOD_SLOT_FLAG_HAS_JOBS` and `BMOD_SLOT_FLAG_GEN_PREVIEW` (requiring `CAP_GEN`) on
+/// opted-in slots, binds them in the job pool, and applies any configured
+/// `jobs.mod.<id>.max_threads` limit.
 priv fn apply_slot_run_job_features(
     mut ldr: BmodLoader,
     base_slot: u32,
@@ -298,34 +336,53 @@ priv fn apply_slot_run_job_features(
 ) needs { sys.SysC, RtC, LoaderDyn } {
     let dyn_gen: u32 = sys.SysC.msys_dyn_gen(dyn_slot)
     let trap_buf: [u8; 256] = [0u8; 256]
+    let feat_mask: u32 = BMOD_SLOT_FLAG_HAS_JOBS | BMOD_SLOT_FLAG_GEN_PREVIEW
     let k: u32 = 0u32
     while k < run_len && base_slot + k < MAX_MOD_SLOTS {
         let s: u32 = base_slot + k
         let su: u64 = s.to_u64()
+        let has_gen: bool = k.to_u64() < mods.len()
+            && (mods[k.to_u64()].caps_mask & manifest.CAP_GEN) != 0u64
+        let mid: str = if k.to_u64() < mods.len() { mods[k.to_u64()].id } else { "" }
+        let mver: str = if k.to_u64() < mods.len() { mods[k.to_u64()].version } else { "" }
         trap_buf[0u64] = 0u8
         let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 4u64, k.to_u64(), mut trap_buf)
-        let has_jobs: bool = if trap_buf[0u64] == 0u8 && rc > 0i64 {
+        let bits: u64 = if trap_buf[0u64] == 0u8 && rc > 0i64 {
             let u: u64 = rc.to_u64()
-            (u & 0xFFFF_FFFF_0000_0000u64) == wire.BMOD_SLOT_FEAT_TAG
-                && (u & wire.BMOD_SLOT_FEAT_HAS_JOBS) != 0u64
+            if (u & 0xFFFF_FFFF_0000_0000u64) == wire.BMOD_SLOT_FEAT_TAG { u } else { 0u64 }
         } else {
-            false
+            0u64
         }
+        let has_jobs: bool = (bits & wire.BMOD_SLOT_FEAT_HAS_JOBS) != 0u64
+        let gen_preview: bool = (bits & wire.BMOD_SLOT_FEAT_GEN_PREVIEW) != 0u64 && has_gen
+        let topo_rank: u32 = if su < ldr.slots.len() { ldr.slots[su].topo_rank } else { TP_TOPO_RANK_DEFAULT }
         if su < ldr.slots.len() {
             ldr.slots[su].has_jobs = has_jobs
+            ldr.slots[su].gen_preview = gen_preview
+            ldr.slots[su].has_cap_gen = has_gen
+            ldr.slots[su].version = mver.clone()
         }
         let cur_caps: u64 = RtC.mrt_slot_caps_get(s)
         let cur_flags: u32 = RtC.mrt_slot_flags_get(s)
-        if has_jobs && (cur_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
-            RtC.mrt_slot_caps_set(s, cur_caps, cur_flags | BMOD_SLOT_FLAG_HAS_JOBS)
+        let is_live: bool = (cur_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32
+        let want_bits: u32 = if is_live {
+            (if has_jobs { BMOD_SLOT_FLAG_HAS_JOBS } else { 0u32 })
+                | (if gen_preview { BMOD_SLOT_FLAG_GEN_PREVIEW } else { 0u32 })
+        } else {
+            0u32
+        }
+        let next_flags: u32 = (cur_flags & (~feat_mask)) | want_bits
+        if next_flags != cur_flags {
+            RtC.mrt_slot_caps_set(s, cur_caps, next_flags)
+        }
+        if want_bits != 0u32 {
             job_pool_bind_slot(s, dyn_slot, dyn_gen, k)
-            let mid: str = if k.to_u64() < mods.len() { mods[k.to_u64()].id } else { "" }
             job_pool_sync_slot_limit_from_bridge(s, mid)
         } else {
-            if (cur_flags & BMOD_SLOT_FLAG_HAS_JOBS) != 0u32 {
-                RtC.mrt_slot_caps_set(s, cur_caps, cur_flags & (~BMOD_SLOT_FLAG_HAS_JOBS))
-            }
             job_pool_unbind_slot(s)
+        }
+        if gen_preview && is_live {
+            rt_tp_register_slot_in_bridge(s, mid, mver, topo_rank, true)
         }
         k += 1u32
     }
@@ -554,6 +611,13 @@ pub fn rt_jobs_drain_traps(
         recorded += 1u32
     }
     if core.loader.quarantined_count != q_before {
+        let qbh: u64 = bridge_handle()
+        if qbh != 0u64 {
+            let qb_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(qbh)
+            let qb_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut qb_bx)
+            rt_tp_sync_from_loader(core.loader, mut qb_sl[0u64])
+            rt_box_put<HostBridge>(qbh, move qb_bx)
+        }
         rt_rebuild_active_dyn_slots(mut core)
         rt_refresh_active_hooks_mask(mut core, frame_addr)
     }

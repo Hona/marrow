@@ -7982,6 +7982,32 @@ public final class HostCoreRuntimeTest {
         check(WorldQueryCodec.isValidTerrainSampleReq(-5, 7, 1, 1, 16, 16, 0), "i364: detail=1 16x16 valid");
         check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 1, 2, 16, 16, 0), "i364: detail=1 step 2 rejected");
         check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 2, 1, 16, 16, 0), "i364: detail=2 rejected");
+        check(WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 4, 8, 8, WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA),
+            "i365: SKIP_VANILLA flag accepted for detail=0");
+        check(WorldQueryCodec.isValidTerrainSampleReq(-5, 7, 1, 1, 16, 16, WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA),
+            "i365: SKIP_VANILLA flag accepted for detail=1");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 4, 8, 8, 1),
+            "i365: unknown terrain flag bit 1 rejected");
+        check(!WorldQueryCodec.isValidTerrainSampleReq(0, 0, 0, 4, 8, 8, WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA | 2),
+            "i365: SKIP_VANILLA + unknown flag rejected");
+        byte[] skipReq = WorldQueryCodec.encodeReqTerrainSample(
+            99L, 3, -1, -16, 32, WorldQueryCodec.DETAIL_FAST_GRID, 4, 2, 2,
+            WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA, 7
+        );
+        WorldQueryCodec.Request decSkip = WorldQueryCodec.decodeRequest(skipReq);
+        check(decSkip != null && decSkip.flags() == WorldQueryCodec.TERRAIN_FLAG_SKIP_VANILLA
+            && decSkip.dim() == -1 && decSkip.x() == -16 && decSkip.z() == 32,
+            "i365: SKIP_VANILLA MWQ1_REQ_TERRAIN_SAMPLE round-trips");
+        byte[] skipDone = WorldQueryCodec.encodeRespDone(
+            99L, WorldQueryCodec.KIND_TERRAIN_SAMPLE, WorldQueryCodec.STATUS_OK,
+            0, WorldQueryCodec.MTS1_ACCURACY_BASE_NOISE, 0, WorldQueryCodec.MTS1_FLAG_PREVIEW_ONLY,
+            -1, (short) 32, (short) 0, 0x0102_0304_0506_0708L, null
+        );
+        WorldQueryCodec.ResponseHeader skipHdr = WorldQueryCodec.decodeResponseHeader(skipDone);
+        check(skipHdr != null && skipHdr.status() == WorldQueryCodec.STATUS_OK && skipHdr.payloadLen() == 0
+            && skipHdr.dim() == -1 && skipHdr.seaLevel() == 32 && skipHdr.minY() == 0
+            && skipHdr.seed() == 0x0102_0304_0506_0708L,
+            "i365: empty-base SKIP_VANILLA RESP_DONE preserves metadata and seed");
 
         byte[] mts = new byte[WorldQueryCodec.MTS1_HEADER_BYTES + 2 * WorldQueryCodec.MTS1_RECORD_BYTES];
         WorldQueryCodec.writeMts1Header(

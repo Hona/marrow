@@ -31,6 +31,9 @@ pub const BMOD_SLOT_FLAG_QUARANTINED: u32 = 1u32 << 1u32
 /// Runtime C-table flag bit marking a `.bmod` slot that opted into `has_jobs: true`.
 pub const BMOD_SLOT_FLAG_HAS_JOBS: u32 = 1u32 << 2u32
 
+/// Runtime C-table flag bit marking a `.bmod` slot that opted into `terrain_preview: true` (requires `.Gen`).
+pub const BMOD_SLOT_FLAG_GEN_PREVIEW: u32 = 1u32 << 3u32
+
 /// Loader return code: invalid argument, empty/unsafe path, or no free slot.
 pub const LOADER_ERR_INVALID: i32 = -1i32
 
@@ -87,6 +90,14 @@ pub struct BmodSlot {
     pub enabled: bool
     /// `true` when this slot's manifest declared `has_jobs: true` (exports `BMOD_OP_JOB`).
     pub has_jobs: bool
+    /// `true` when this slot's manifest declared `terrain_preview: true` with `.Gen` (exports `BMOD_OP_TERRAIN_PREVIEW`).
+    pub gen_preview: bool
+    /// `true` when this slot's manifest declared `manifest.CAP_GEN` (`.Gen`).
+    pub has_cap_gen: bool
+    /// Canonical `SECT_TOPO_ORDER` sort key (`TP_TOPO_RANK_DEFAULT` uses `slot * 256`).
+    pub topo_rank: u32
+    /// Canonical mod version string from `.clot` `SECT_MOD_TABLE` (empty if unknown).
+    pub version: str
     /// Cumulative count of trapped calls recorded for this slot.
     pub trap_count: u32
     /// Validated `wire.HOOK_*` subscription bitmask reported by `BmodHeader.hooks_mask`.
@@ -125,6 +136,8 @@ pub struct FusedSiblingEntry {
     pub caps_mask: u64
     /// Declared `wire.HOOK_*` subscription bitmask for this child mod.
     pub hooks_mask: u64
+    /// Canonical UTF-8 version string from `SECT_MOD_TABLE` (empty when omitted).
+    pub version: str = ""
 }
 
 /// 256-slot generic dynamic `.bmod` loader state.
@@ -160,6 +173,10 @@ pub fn bmod_slot_empty() -> BmodSlot {
         quarantined: false,
         enabled: false,
         has_jobs: false,
+        gen_preview: false,
+        has_cap_gen: false,
+        topo_rank: TP_TOPO_RANK_DEFAULT,
+        version: "",
         trap_count: 0u32,
         hooks_mask: 0u64,
         granted_caps: 0u64,
@@ -650,12 +667,15 @@ pub fn build_slot_vtable(
     .Some((move vt, encoded))
 }
 
-priv fn sync_slot_c_state_ex(slot: u32, active: bool, quarantined: bool, has_jobs: bool, granted_caps: u64) needs { RtC } {
+priv fn sync_slot_c_state_ex(slot: u32, active: bool, quarantined: bool, has_jobs: bool, gen_preview: bool, granted_caps: u64) needs { RtC } {
     let flags: u32 = 0u32
     if active && !quarantined {
         flags = flags | BMOD_SLOT_FLAG_ACTIVE
         if has_jobs {
             flags = flags | BMOD_SLOT_FLAG_HAS_JOBS
+        }
+        if gen_preview {
+            flags = flags | BMOD_SLOT_FLAG_GEN_PREVIEW
         }
     }
     if quarantined {
@@ -666,7 +686,7 @@ priv fn sync_slot_c_state_ex(slot: u32, active: bool, quarantined: bool, has_job
 }
 
 priv fn sync_slot_c_state(slot: u32, active: bool, quarantined: bool, granted_caps: u64) needs { RtC } {
-    sync_slot_c_state_ex(slot, active, quarantined, false, granted_caps)
+    sync_slot_c_state_ex(slot, active, quarantined, false, false, granted_caps)
 }
 
 priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
@@ -684,6 +704,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_acts_cancel_slot(mut b, slot)
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
+    rt_tp_clear_provider_cfg(mut b, slot)
     rt_slot_mod_id_clear(mut b, slot)
 }
 
@@ -741,6 +762,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_acts_cancel_slot(mut b_sl5[0u64], slot)
     rt_bulk_net_close_slot(mut b_sl5[0u64], slot)
     rt_world_query_close_slot(mut b_sl5[0u64], slot)
+    rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
     rt_cache_drop_slot(slot)
 }
 
@@ -767,6 +789,7 @@ priv fn clear_bridge_input_write_range(base_slot: u32, count: u32) needs { RtC }
         rt_acts_cancel_slot(mut b_sl6[0u64], base_slot + i)
         rt_bulk_net_close_slot(mut b_sl6[0u64], base_slot + i)
         rt_world_query_close_slot(mut b_sl6[0u64], base_slot + i)
+        rt_tp_clear_provider_cfg(mut b_sl6[0u64], base_slot + i)
         i += 1u32
     }
     rt_cache_drop_slot_range(base_slot, lim)
@@ -800,6 +823,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_acts_cancel_all(mut b_sl7[0u64], true)
     rt_bulk_net_close_all(mut b_sl7[0u64], true)
     rt_world_query_close_all(mut b_sl7[0u64], true)
+    rt_tp_clear_all_providers(mut b_sl7[0u64])
     rt_pending_component_interns_clear(mut b_sl7[0u64])
     rt_clear_bridge_terrain_state(mut b_sl7[0u64])
     b_sl7[0u64].sim.interned_components.clear()
@@ -1125,7 +1149,7 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
         ldr.slots[in_idx].trap_window_ns = [0u64; 3]
         ldr.slots[in_idx].trap_window_len = 0u32
         if ldr.slots[in_idx].active {
-            sync_slot_c_state_ex(slot, true, false, ldr.slots[in_idx].has_jobs, ldr.slots[in_idx].granted_caps)
+            sync_slot_c_state_ex(slot, true, false, ldr.slots[in_idx].has_jobs, ldr.slots[in_idx].gen_preview, ldr.slots[in_idx].granted_caps)
         } else {
             reset_bridge_slot_state(slot)
             sync_slot_c_state(slot, false, false, 0u64)
@@ -1156,7 +1180,7 @@ pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
             reset_bridge_slot_range(root, cnt)
         }
     } else {
-        sync_slot_c_state_ex(root, true, false, ldr.slots[idx].has_jobs, ldr.slots[idx].granted_caps)
+        sync_slot_c_state_ex(root, true, false, ldr.slots[idx].has_jobs, ldr.slots[idx].gen_preview, ldr.slots[idx].granted_caps)
     }
     ldr.quarantined_count = loader_recompute_quarantined_count(ldr)
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
@@ -1265,6 +1289,7 @@ priv fn clone_fused_entries(src: [FusedSiblingEntry]) -> Vec<FusedSiblingEntry> 
             id: src[i].id.clone(),
             caps_mask: src[i].caps_mask,
             hooks_mask: src[i].hooks_mask,
+            version: src[i].version.clone(),
         })
         i += 1u64
     }
@@ -1818,9 +1843,16 @@ priv fn rehearse_module(
     let snap_hooks: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
     let snap_caps: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
     let snap_jobs: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let snap_prev: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let snap_gen: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let snap_ver: Vec<str> = Vec.with_capacity<str>(run_len.to_u64())
     let jk: u32 = 0u32
     while jk < run_len && slot + jk < MAX_MOD_SLOTS && (slot + jk).to_u64() < ldr.slots.len() {
-        snap_jobs.push(ldr.slots[(slot + jk).to_u64()].has_jobs)
+        let jsu: u64 = (slot + jk).to_u64()
+        snap_jobs.push(ldr.slots[jsu].has_jobs)
+        snap_prev.push(ldr.slots[jsu].gen_preview)
+        snap_gen.push(ldr.slots[jsu].has_cap_gen)
+        snap_ver.push(ldr.slots[jsu].version.clone())
         jk += 1u32
     }
     if was_per_slot {
@@ -1838,7 +1870,10 @@ priv fn rehearse_module(
     let saved_jp: u64 = RtC.mrt_slot_get(SLOT_JOB_POOL)
     RtC.mrt_slot_set(SLOT_JOB_POOL, 0u64)
     let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
-        .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
+        .Ok { .. } => {
+            apply_slot_run_job_features(mut ldr, slot, run_len, next.dyn_slot, mods)
+            start_module(slot, run_len, next.dyn_slot, frame_addr, state)
+        },
         .Err { error } => .Err(move error),
     }
     RtC.mrt_slot_set(SLOT_JOB_POOL, saved_jp)
@@ -1856,8 +1891,12 @@ priv fn rehearse_module(
             ldr.slots[su].hooks_mask = snap_hooks[ki]
             ldr.slots[su].granted_caps = snap_caps[ki]
             let hj: bool = ki < snap_jobs.len() && snap_jobs[ki]
+            let gp: bool = ki < snap_prev.len() && snap_prev[ki]
             ldr.slots[su].has_jobs = hj
-            sync_slot_c_state_ex(s, snap_active[ki], snap_quarantined[ki], hj, snap_caps[ki])
+            ldr.slots[su].gen_preview = gp
+            if ki < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ki] }
+            if ki < snap_ver.len() { ldr.slots[su].version = snap_ver[ki].clone() }
+            sync_slot_c_state_ex(s, snap_active[ki], snap_quarantined[ki], hj, gp, snap_caps[ki])
             rk += 1u32
         }
         ldr.per_slot_dispatch[slot.to_u64()] = true
@@ -1867,10 +1906,22 @@ priv fn rehearse_module(
         let rj: u32 = 0u32
         while rj.to_u64() < snap_jobs.len() {
             let s: u32 = slot + rj
-            if snap_jobs[rj.to_u64()] {
+            let ri: u64 = rj.to_u64()
+            let su: u64 = s.to_u64()
+            let hj: bool = snap_jobs[ri]
+            let gp: bool = ri < snap_prev.len() && snap_prev[ri]
+            if su < ldr.slots.len() {
+                ldr.slots[su].has_jobs = hj
+                ldr.slots[su].gen_preview = gp
+                if ri < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ri] }
+                if ri < snap_ver.len() { ldr.slots[su].version = snap_ver[ri].clone() }
+            }
+            if hj || gp {
                 let cf: u32 = RtC.mrt_slot_flags_get(s)
                 if (cf & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cf & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
-                    RtC.mrt_slot_caps_set(s, RtC.mrt_slot_caps_get(s), cf | BMOD_SLOT_FLAG_HAS_JOBS)
+                    let add: u32 = (if hj { BMOD_SLOT_FLAG_HAS_JOBS } else { 0u32 })
+                        | (if gp { BMOD_SLOT_FLAG_GEN_PREVIEW } else { 0u32 })
+                    RtC.mrt_slot_caps_set(s, RtC.mrt_slot_caps_get(s), cf | add)
                 }
             }
             rj += 1u32
@@ -1996,7 +2047,16 @@ priv fn install_module(
     }
 
     let checked: Result<StagedModule, BmodLoadError> =
-        stage_module(ldr, slot, path, allowed_caps, host_caps_mask, mc_code)
+        match stage_module(ldr, slot, path, allowed_caps, host_caps_mask, mc_code) {
+            .Ok { value } => match validate_slot_run_preview_caps(value.dyn_slot, run_len, mods) {
+                .Ok { .. } => .Ok(move value),
+                .Err { error } => {
+                    let _trap: str = LoaderDyn.retire_slot(value.dyn_slot)
+                    .Err(move error)
+                },
+            },
+            .Err { error } => .Err(move error),
+        }
     if checked is .Err(e) && (running || e.code == LOADER_ERR_DLOPEN) {
         return .Err(BmodLoadError { code: e.code, msg: e.msg.clone() })
     }
@@ -2817,10 +2877,17 @@ pub fn read_fused_siblings_from_clot_bytes(clot_bytes: [u8]) -> Vec<FusedSibling
         } else {
             ""
         }
+        let ver_raw: [u8] = pack.mod_ver_slice(clot_bytes, i)
+        let ver_str: str = if ver_raw.len() > 0u64 && ver_raw.len() <= 128u64 {
+            bytes_to_str(ver_raw)
+        } else {
+            ""
+        }
         out.push(FusedSiblingEntry {
             id: move id_str,
             caps_mask: ev.caps_mask,
             hooks_mask: ev.hooks_mask,
+            version: move ver_str,
         })
         i += 1u32
     }
@@ -2874,6 +2941,7 @@ pub fn read_fused_siblings_from_clot_slot(
             id: raw[i].id.clone(),
             caps_mask: raw[i].caps_mask,
             hooks_mask: raw[i].hooks_mask,
+            version: raw[i].version.clone(),
         })
         i += 1u64
     }
@@ -5806,6 +5874,7 @@ priv fn svc_wr_player_selected_slot(b: HostBridge, player_id: u64) -> u32 {
 
 priv fn svc_dispatch_world_read(
     bh: u64,
+    jh: u64,
     mod_slot: u32,
     op: u32,
     in_bytes: [u8],
@@ -6330,8 +6399,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_chunk_events(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_LOADED_CHUNKS {
         svc_wr_loaded_chunks(bh, in_bytes, out_ptr, out_cap)
-    } else if op >= marrow.OP_WR_SAVED_REGIONS_REQ && op <= marrow.OP_WR_TERRAIN_SAMPLE_REQ {
-        svc_wr_world_query(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WR_SAVED_REGIONS_REQ && op <= marrow.OP_WR_TERRAIN_PREVIEW_INFO {
+        svc_wr_world_query(bh, jh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7841,7 +7910,7 @@ priv fn svc_dispatch_decoded(
     } else if svc_id == abi_vtable.SVC_GPU {
         svc_dispatch_gpu(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
-        svc_dispatch_world_read(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_world_read(bh, ah, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
         svc_dispatch_world_write(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_SAVE {
@@ -9360,6 +9429,9 @@ priv fn svc_dispatch_with_handles_aux(
     if svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op) {
         return rt_jobs_dispatch_svc(ah, bh, slot_flags, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG {
+        return rt_tp_dispatch_core_cfg(bh, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    }
     let has_saved_mod: bool = false
     let prev_mod_slot: u32 = NO_ACTIVE_MOD_SLOT
     let prev_mod_id: Option<str> = .None
@@ -9606,7 +9678,10 @@ pub fn mrt_svc_dispatch(
         let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
         let ah: u64 = if svc_id == abi_vtable.SVC_UI && op == marrow.OP_UI_SPRITE {
             rt_gl_aux_ensure_slot()
-        } else if svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op) {
+        } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))
+            || (svc_id == abi_vtable.SVC_WORLD_READ
+                && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
+        {
             job_pool_handle()
         } else if svc_id == abi_vtable.SVC_CACHE
             && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
