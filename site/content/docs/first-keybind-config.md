@@ -182,7 +182,7 @@ test "keybind conflict check, config round-trip, and server-only sync" {
 
 ## 2b. Keep player settings across remote servers {#client-config}
 
-While a player is connected to a remote server, `marrow.Save.cfg_get` and `marrow.Save.cfg_set` isolate each mod in the server pack inside `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg`. This keeps server rules and server-pushed mods away from local files.
+While a player is connected to a remote server, `marrow.Save.cfg_get` and `marrow.Save.cfg_set` isolate each mod in the server pack inside `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg`. This keeps server rules and server-pushed mods away from local files. Call `marrow.Save.cfg_flush()` after writing a setting that must survive an immediate crash (such as a photosensitivity toggle) instead of waiting for the 2-second autosave; it writes only the calling mod's dirty config using the same isolation rules, is capped at one disk attempt per second per mod, and returns `false` if the write fails, is rate-limited, or runs outside live play.
 
 For a `side: .Both` mod, list player-owned unprefixed `.bcfg` keys (such as volume, mute, keybinds, or photosensitivity options) in `marrow.blood` under `client_config`:
 

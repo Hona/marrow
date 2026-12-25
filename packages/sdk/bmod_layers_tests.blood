@@ -595,6 +595,7 @@ priv fn mock_dispatch(
             mock_write_vec(lm, enc.view_of(), mut out)
         },
         0x0905u32 => abi_vtable.SVC_ERR_OK,
+        0x0906u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
         // 10: Data
         0x0A01u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -1016,7 +1017,7 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert WorldWrite.act(7u32, Act.bolt([std.f64.NAN, 64.0, 2.0])) == .Invalid
             assert std.sync.Shared.with_mutex<MockInvokerState, u64>(s, |mut st: MockInvokerState| -> u64 { st.calls.len() }) == sent
 
-            // 9: Save (5)
+            // 9: Save (6)
             assert Save.save_blob(0xAAu64, "data")
             let sbuf: [u8; 8] = [0u8; 8]
             assert Save.load_blob(0xAAu64, mut sbuf) == 5i64 && sbuf[4u64] == '!'
@@ -1024,6 +1025,8 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert Save.cfg_get("k", "fb") == "configured"
             Save.cfg_set("k", "v")
             assert decode_str_pair_req(mock_last_req(s).view_of()) == .Some(("k", "v"))
+            assert Save.cfg_flush()
+            assert mock_last_req(s).len() == 0u64
 
             // 10: Data (5)
             assert Data.tag_has(0x10u64, sh.key)
@@ -1036,9 +1039,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 139 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 140 distinct opcodes ran and that every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 139u64 {
+        if st.calls.len() != 140u64 {
             return false
         }
         let i: u64 = 0u64
@@ -1260,6 +1263,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert !Save.save_blob(1u64, "x")
                         assert Save.load_blob(1u64, mut b) == -2i64
                         assert Save.cfg_get("k", "fallback") == "fallback"
+                        assert !Save.cfg_flush()
                     },
                     10u32 => {
                         let b: [u8; 8] = [0u8; 8]
@@ -1347,6 +1351,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
             assert Core.tick() == 0u64
             assert Save.load_blob(1u64, mut ub) == -2i64
             assert Save.cfg_get("k", "fb") == "fb"
+            assert !Save.cfg_flush()
         }
     }
     assert mock_call_count(s) == 0u64
@@ -1389,9 +1394,10 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
                 assert Ui.tokens() == theme.vanilla_light()
                 assert Ui.text_edit("e", "v", "", 4u32, r0, 0u8).value == "v"
                 assert Save.cfg_get("k", "d") == "d"
+                assert !Save.cfg_flush()
             }
         }
-        assert mock_call_count(s) == 6u64
+        assert mock_call_count(s) == 7u64
         ei += 1u64
     }
 

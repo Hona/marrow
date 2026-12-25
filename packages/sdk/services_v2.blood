@@ -5668,8 +5668,8 @@ pub shareable service Save {
     /// reserved device names), dirty entries are written atomically to
     /// `<game_dir>/config/<mod_id>.bcfg` in singleplayer and for retained local
     /// `side: .Client` mods (debounced by about 2 seconds on ticks and frame end, and
-    /// flushed immediately on `HOOK_WORLD_SAVE`, before hot reload, on remote-scope
-    /// switch or disconnect, and on clean shutdown).
+    /// flushed immediately by `Save.cfg_flush`, on `HOOK_WORLD_SAVE`, before hot reload,
+    /// on remote-scope switch or disconnect, and on clean shutdown).
     ///
     /// While connected to a remote server, writes for mods in the server pack are
     /// redirected to `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg`, and keys
@@ -5687,6 +5687,29 @@ pub shareable service Save {
     /// identifier key up to 1024 bytes, UTF-8 value up to 64 KiB without NUL or
     /// control bytes other than `\t`, `\n`, and `\r`, and up to 1024 entries per mod).
     fn cfg_set(key: str, val: str)
+    /// Immediately writes the calling mod's unsaved `cfg_set` entries to its effective `.bcfg` file.
+    ///
+    /// Available on both client and server hooks (requires `.Save` or `.WorldWrite`). Writes only
+    /// the calling mod's own dirty config atomically, using the exact same path and isolation rules
+    /// as `cfg_set`: `<game_dir>/config/<mod_id>.bcfg` in singleplayer, on dedicated servers, and
+    /// for retained local `side: .Client` mods; `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg`
+    /// for remote server-pack mods (including server-pushed or hash-mismatched mods, which never
+    /// write local `config/`); and split across both files for locally installed remote mods that
+    /// declare `client_config` keys (server-side hooks during a remote session never flush the
+    /// local `client_config` half).
+    ///
+    /// Returns `true` right away without touching disk or consuming the rate limit when the calling
+    /// mod has no unsaved changes in its allowed scope, and returns `true` once all dirty entries
+    /// in scope are written. Explicit disk flush attempts are rate-limited to at most once per
+    /// second per mod (including failed I/O attempts). Returns `false` when the write fails or
+    /// exceeds the 1 MiB `.bcfg` limit, while rate-limited, when no target directory is configured,
+    /// for unscoped or invalid mod IDs, when `.Save` is denied, or outside live execution (such as
+    /// timeline dry-run forecast or fast-forward coalescing). On rate limit, non-live mode, missing
+    /// target directory, or transient I/O error, unsaved entries stay dirty for the normal 2-second
+    /// autosave, `HOOK_WORLD_SAVE`, reload, disconnect, shutdown, or a later `cfg_flush` call.
+    /// In `SimHost`, flushes in memory without a wall-clock cooldown; set
+    /// `SimState.config_flush_fail` to simulate a failed write.
+    fn cfg_flush() -> bool
 }
 
 /// Byte length of the `OP_DATA_REGISTRY_IDS` vtable response header (`i64` + `u64` + `u32`).

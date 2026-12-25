@@ -11521,6 +11521,12 @@ pub layer BmodSaveLayer(ctx: VtableCallCtx): Save needs { VtableInvoker } {
     fn cfg_set(key: str, val: str) {
         bmod_call_void_str_pair(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_SET, key, val)
     }
+    fn cfg_flush() -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_SAVE) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_FLUSH, "")
+    }
 }
 
 // ---------------------------------------------------------------------------

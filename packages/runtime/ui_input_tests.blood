@@ -951,7 +951,7 @@ test "ui_input_hook_input_popover_and_focus_dispatch_order" {
 }
 
 test "ui_input_shared_ephemeral_jei_cfg_keys_and_isolation" {
-    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
         let dir: str = test_temp_subdir("rt-jei-intent")
         lt_rm_tree_quiet(dir)
         defer lt_rm_tree_quiet(dir)

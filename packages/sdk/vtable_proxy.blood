@@ -10636,7 +10636,27 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn cfg_set(key: str, val: str) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let changed: bool = match st.config.get_view(key) {
+                .Some(cur) => cur != val,
+                .None => true,
+            }
             st.config.insert(key.clone(), val.clone())
+            if changed && !key.starts_with("__") {
+                st.config_dirty = true
+            }
+        })
+    }
+    fn cfg_flush() -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if !st.config_dirty {
+                return true
+            }
+            if st.config_flush_fail {
+                return false
+            }
+            st.config_dirty = false
+            st.config_flush_count = std.u32.saturating_add(st.config_flush_count, 1u32)
+            true
         })
     }
 

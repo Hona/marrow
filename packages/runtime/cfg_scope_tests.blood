@@ -59,7 +59,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     }
 
     // Default unscoped HostBridge ("runtime", NO_ACTIVE_MOD_SLOT) keeps raw keys.
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("hud.hidden", "fb") == "0"
         marrow.Save.cfg_set("host.flag", "on")
         assert marrow.Save.cfg_get("host.flag", "fb") == "on"
@@ -69,7 +69,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     let be: HostBridge = rt_slot_take<HostBridge>(bh)
     be.active_mod_id = ""
     rt_slot_put<HostBridge>(bh, move be)
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("host.flag", "fb") == "on"
         marrow.Save.cfg_set("host.flag2", "ok")
     }
@@ -78,7 +78,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     let ba: HostBridge = rt_slot_take<HostBridge>(bh)
     ba.active_mod_id = "alpha"
     rt_slot_put<HostBridge>(bh, move ba)
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         marrow.Save.cfg_set("theme", "red")
         assert marrow.Save.cfg_get("theme", "fb") == "red"
         assert marrow.Save.cfg_get("alpha.theme", "fb") == "red"
@@ -91,7 +91,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     let bb: HostBridge = rt_slot_take<HostBridge>(bh)
     bb.active_mod_id = "beta"
     rt_slot_put<HostBridge>(bh, move bb)
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("theme", "fb") == "fb"
         marrow.Save.cfg_set("theme", "blue")
         assert marrow.Save.cfg_get("theme", "fb") == "blue"
@@ -103,7 +103,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     let ba2: HostBridge = rt_slot_take<HostBridge>(bh)
     ba2.active_mod_id = "alpha"
     rt_slot_put<HostBridge>(bh, move ba2)
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         assert marrow.Save.cfg_get("beta.theme", "fb") == "fb"
         marrow.Save.cfg_set("beta.theme", "x")
         assert marrow.Save.cfg_get("beta.theme", "fb") == "x"
@@ -116,7 +116,7 @@ test "rtw_scoped_cfg_key_and_runtime_save_isolation" {
     br.active_mod_id = "runtime"
     br.active_mod_slot = 4u32
     rt_slot_put<HostBridge>(bh, move br)
-    provide { RuntimeSave(bh) } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, RuntimeSave(bh) } {
         marrow.Save.cfg_set("hud.hidden", "spoof")
         assert marrow.Save.cfg_get("hud.hidden", "fb") == "spoof"
     }

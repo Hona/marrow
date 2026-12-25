@@ -4161,6 +4161,65 @@ priv fn svc_dispatch_save_cfg_set(bh: u64, mod_slot: u32, key: str, val: str) {
     rtw_save_cfg_set(mut b_sl17[0u64], owner_id, key, val)
 }
 
+// Dispatches `OP_SAVE_CFG_FLUSH` scoped to `mod_slot`'s mod ID under caller-held `g_mrt_lock`.
+priv fn svc_dispatch_save_cfg_flush_checked(
+    bh: u64,
+    granted_caps: u64,
+    slot_flags: u32,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, std.sys.Fs, std.sys.Clock } {
+    let vrc: i32 = svc_validate_call(
+        abi_vtable.SVC_SAVE,
+        marrow.OP_SAVE_CFG_FLUSH,
+        granted_caps,
+        slot_flags,
+        mod_slot,
+        in_ptr,
+        in_len,
+        out_ptr,
+        out_cap,
+    )
+    if vrc != abi_vtable.SVC_ERR_OK {
+        if vrc == abi_vtable.SVC_ERR_DENIED
+            && (slot_flags & (BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)) == BMOD_SLOT_FLAG_ACTIVE
+            && bh != 0u64
+        {
+            note_denied_service(bh, mod_slot, abi_vtable.SVC_SAVE)
+        }
+        return vrc
+    }
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if in_len != 0u32 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let ok: bool = {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        defer rt_box_put<HostBridge>(bh, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let (owner_kind, owner_idx): (u8, u64) = svc_resolve_cfg_owner(b_sl[0u64], mod_slot)
+        let owner_id: str = if owner_kind == SVC_CFG_OWNER_SLOT_ID {
+            b_sl[0u64].mod_ids[owner_idx].clone()
+        } else if owner_kind == SVC_CFG_OWNER_META_ID {
+            b_sl[0u64].mods[owner_idx].id.clone()
+        } else if owner_kind == SVC_CFG_OWNER_ACTIVE_ID {
+            b_sl[0u64].active_mod_id.clone()
+        } else {
+            ""
+        }
+        rtw_save_cfg_flush(mut b_sl[0u64], owner_id, std.sys.Clock.now())
+    }
+    svc_reply_bool(out_ptr, out_cap, ok)
+}
+
 priv fn svc_take_str(mut r: prim.ByteReader) -> Option<str> {
     let .Some(n_u32) = r.read_u32_le() else { return .None }
     let .Some(raw) = r.take(n_u32.to_u64()) else { return .None }
@@ -8961,11 +9020,9 @@ priv fn svc_dispatch_save(
         svc_reply_bytes(out_ptr, out_cap, resp.view_of())
     } else if op == marrow.OP_SAVE_MARK_DIRTY {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
-        provide { RuntimeSave(bh) } {
-            marrow.Save.mark_dirty()
-        }
         let b_bx74: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl74: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx74)
+        rtw_save_mark_dirty(mut b_sl74[0u64])
         if !rt_bridge_uses_live_world(b_sl74[0u64]) {
             b_sl74[0u64].sim.save_dirty = true
         }
@@ -8979,6 +9036,9 @@ priv fn svc_dispatch_save(
         }
         svc_dispatch_save_cfg_set(bh, mod_slot, key, val)
         abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_SAVE_CFG_FLUSH {
+        // Handled in `mrt_svc_dispatch_save_cfg_flush` where `std.sys.Fs` and `std.sys.Clock` are provided.
+        abi_vtable.SVC_ERR_UNSUPPORTED
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -12192,9 +12252,72 @@ pub fn mrt_svc_dispatch(
     out_ptr: u64,
     out_cap: u32,
 ) -> i32 {
+    if svc_id == abi_vtable.SVC_SAVE && op == marrow.OP_SAVE_CFG_FLUSH {
+        return provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live } {
+            mrt_svc_dispatch_save_cfg_flush(mod_slot, in_ptr, in_len, out_ptr, out_cap)
+        }
+    }
     provide { sys.SysC, RtC } {
         mrt_svc_dispatch_inner(svc_id, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+}
+
+// Dedicated `OP_SAVE_CFG_FLUSH` entry so `mrt_svc_dispatch_inner` keeps `needs { sys.SysC, RtC }`
+// and the hot dispatch path for all other opcodes never mounts `SystemFs` or `Clock.Live`.
+priv fn mrt_svc_dispatch_save_cfg_flush(
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock } {
+    let svc_id: u32 = abi_vtable.SVC_SAVE
+    let op: u32 = marrow.OP_SAVE_CFG_FLUSH
+    if RtC.mrt_is_in_job_worker() != 0i32 {
+        return rt_jobs_dispatch_worker_svc(svc_id, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    let dom: u32 = RtC.mrt_active_domain()
+    if dom == MRT_DOMAIN_AUDIO && !rt_audio_tick_svc_op_allowed(svc_id, op) {
+        if mod_slot < MAX_MOD_SLOTS {
+            let alocked: bool = RtC.mrt_state_lock_if_needed() != 0i32
+            note_svc_error_explicit(
+                bridge_handle(),
+                mod_slot,
+                svc_id,
+                op,
+                abi_vtable.SVC_ERR_DENIED,
+                wire.AUDIO_TICK_EVENT_ID,
+                MRT_DOMAIN_AUDIO.to_u8(),
+                false,
+            )
+            if alocked {
+                RtC.mrt_state_unlock()
+            }
+        }
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    let locked_here: bool = RtC.mrt_state_lock_if_needed() != 0i32
+    defer {
+        if locked_here {
+            RtC.mrt_state_unlock()
+        }
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 && dom < 3u32 && RtC.mrt_mounted_domain_get() != dom {
+        rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+    }
+    let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+    let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+    let rc: i32 = svc_dispatch_save_cfg_flush_checked(bh, granted, flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    if rc < 0i32 && rc != abi_vtable.SVC_ERR_TOO_SMALL && bh != 0u64 && mod_slot < MAX_MOD_SLOTS {
+        let is_excl_err: bool = dom >= 3u32
+            || RtC.mrt_is_entered() != 0i32
+            || (RtC.mrt_domain_is_entered(MRT_DOMAIN_CLIENT) != 0i32
+                && RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) != 0i32)
+        let eff_dom: u8 = if is_excl_err { MRT_DOMAIN_EXCLUSIVE.to_u8() } else { dom.to_u8() }
+        note_svc_error(bh, mod_slot, svc_id, op, rc, eff_dom)
+    }
+    rc
 }
 
 priv fn mrt_svc_dispatch_inner(

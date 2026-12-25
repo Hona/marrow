@@ -196,6 +196,7 @@ test "sdk_v2_core_input_assets_net_admin_save_data" {
         assert Save.cfg_get("ui.scale", "2") == "2"
         Save.cfg_set("ui.scale", "3")
         assert Save.cfg_get("ui.scale", "2") == "3"
+        assert Save.cfg_flush()
         let bbuf: [u8; 4] = [0u8; 4]
         assert Save.load_blob(55u64, mut bbuf) == -1i64
         assert Save.save_blob(55u64, "DATA")
@@ -4513,7 +4514,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 723u32
+    assert SDK_OP_COUNT == 724u32
+    assert is_compatible_sdk_schema_hash(0x618CBFCAB7FF5013u64)
     assert is_compatible_sdk_schema_hash(0xAB1CF759741AB108u64)
     assert is_compatible_sdk_schema_hash(0x1E714BF64720FB9Eu64)
     assert is_compatible_sdk_schema_hash(0xACCAB7379BCAAB85u64)
@@ -4843,4 +4845,50 @@ test "issue_911_event_context_meta_flags_and_helpers" {
     // Schema hashes stay unchanged.
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert wire.ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+}
+
+test "issue_963_sim_host_save_cfg_flush_parity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+
+    provide { SimHost(s) } {
+        // Clean flush is a no-op returning true without bumping config_flush_count.
+        assert Save.cfg_flush()
+        // Ephemeral "__*" key does not mark config dirty.
+        Save.cfg_set("__live_handle", "99")
+        assert Save.cfg_flush()
+        // Real change marks dirty and flushes once; same-value write stays clean.
+        Save.cfg_set("fewer_flashes", "true")
+        assert Save.cfg_flush()
+        assert Save.cfg_flush()
+        Save.cfg_set("fewer_flashes", "true")
+        assert Save.cfg_flush()
+    }
+    let (d1, c1): (bool, u32) = std.sync.Shared.with_mutex<SimState, (bool, u32)>(s, |mut st: SimState| -> (bool, u32) {
+        st.config_flush_fail = true
+        (st.config_dirty, st.config_flush_count)
+    })
+    assert !d1 && c1 == 1u32
+
+    provide { SimHost(s) } {
+        // Clean flush still returns true while config_flush_fail is armed.
+        assert Save.cfg_flush()
+        // Dirty flush returns false and keeps config_dirty set.
+        Save.cfg_set("fewer_flashes", "false")
+        assert !Save.cfg_flush()
+    }
+    let (d2, c2): (bool, u32) = std.sync.Shared.with_mutex<SimState, (bool, u32)>(s, |mut st: SimState| -> (bool, u32) {
+        st.config_flush_fail = false
+        (st.config_dirty, st.config_flush_count)
+    })
+    assert d2 && c2 == 1u32
+
+    provide { SimHost(s) } {
+        assert Save.cfg_flush()
+    }
+    let (d3, c3): (bool, u32) = std.sync.Shared.with_mutex<SimState, (bool, u32)>(s, |mut st: SimState| -> (bool, u32) {
+        (st.config_dirty, st.config_flush_count)
+    })
+    assert !d3 && c3 == 2u32
+    assert OP_SAVE_CFG_FLUSH == 0x0906u32
 }

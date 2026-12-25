@@ -1789,6 +1789,12 @@ pub struct SimState {
     pub loopback: bool
     /// Simulated key-value string configuration store.
     pub config: Map<str, str>
+    /// `true` when `Save.cfg_set` changed a non-`__`-prefixed entry in `config` since the last `Save.cfg_flush`.
+    pub config_dirty: bool
+    /// Number of `Save.cfg_flush` calls that flushed dirty entries in `config`.
+    pub config_flush_count: u32
+    /// When `true`, `Save.cfg_flush` returns `false` on dirty `config` and keeps `config_dirty` set.
+    pub config_flush_fail: bool
     /// Simulated read-only pack asset store keyed by `xxh64` path hash.
     pub assets: Map<u64, Vec<u8>>
     /// Simulated loaded mod slot metadata entries.
@@ -2717,6 +2723,9 @@ pub fn SimState.new() -> SimState {
         next_open_menu_gen: 1u32
         loopback: false
         config: Map.new<str, str>()
+        config_dirty: false
+        config_flush_count: 0u32
+        config_flush_fail: false
         assets: Map.new<u64, Vec<u8>>()
         mods: Vec.new<ModInfo>()
         mod_ids: Vec.new<str>()
