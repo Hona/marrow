@@ -235,6 +235,13 @@ public final class BloodstreamZipUniforms {
     private static final int U_FOG_COLOR_ALPHA = 140;
     private static final int U_LIGHTNING_BOLT_POS = 141;
     private static final int U_CURRENT_PLAYER_HEALTH = 142;
+    private static final int U_CURRENT_PLAYER_HUNGER = 143;
+    private static final int U_CURRENT_PLAYER_AIR = 144;
+    private static final int U_CURRENT_PLAYER_ARMOR = 145;
+    private static final int U_MAX_PLAYER_HUNGER = 146;
+    private static final int U_MAX_PLAYER_ARMOR = 147;
+    private static final float MAX_PLAYER_HUNGER = 20.0f;
+    private static final float MAX_PLAYER_ARMOR = 50.0f;
 
     // Matrix IDs for expression `mat.col.row` access.
     private static final int M_GBUF_PROJ = 0;
@@ -486,6 +493,9 @@ public final class BloodstreamZipUniforms {
     private float health = 20.0f;
     private float maxHealth = 20.0f;
     private float currentPlayerHealth = 1.0f;
+    private float currentPlayerHunger = 1.0f;
+    private float currentPlayerAir = 1.0f;
+    private float currentPlayerArmor;
     private float hunger = 20.0f;
     private float air = 300.0f;
     private float maxAir = 300.0f;
@@ -880,12 +890,15 @@ public final class BloodstreamZipUniforms {
             this.isGlowing = false;
             this.health = player.getHealth();
             this.maxHealth = Math.max(1.0f, player.getMaxHealth());
-            this.currentPlayerHealth = (mc.gameMode != null && mc.gameMode.canHurtPlayer())
-                ? clamp01(this.health / this.maxHealth) : -1.0f;
+            boolean canBeHurt = mc.gameMode != null && mc.gameMode.canHurtPlayer();
+            this.currentPlayerHealth = canBeHurt ? clamp01(this.health / this.maxHealth) : -1.0f;
             this.hunger = player.getFoodData() != null ? player.getFoodData().getFoodLevel() : 20.0f;
             this.air = player.getAirSupply();
             this.maxAir = Math.max(1, player.getMaxAirSupply());
             this.armor = player.getArmorValue();
+            this.currentPlayerHunger = canBeHurt ? clamp01(this.hunger / MAX_PLAYER_HUNGER) : -1.0f;
+            this.currentPlayerAir = canBeHurt ? clamp01(this.air / this.maxAir) : -1.0f;
+            this.currentPlayerArmor = canBeHurt ? clamp01(this.armor / MAX_PLAYER_ARMOR) : -1.0f;
             this.absorption = player.getAbsorptionAmount();
         } else {
             this.eyePosX = (float) camX;
@@ -896,6 +909,9 @@ public final class BloodstreamZipUniforms {
             this.heldBlockLightValue = 0;
             this.heldBlockLightValue2 = 0;
             this.currentPlayerHealth = -1.0f;
+            this.currentPlayerHunger = -1.0f;
+            this.currentPlayerAir = -1.0f;
+            this.currentPlayerArmor = -1.0f;
         }
 
         // Biome IDs matching packages/core/glsl/expr.blood.
@@ -1325,6 +1341,11 @@ public final class BloodstreamZipUniforms {
                 case U_HEALTH -> putScalar(dst, off, tag, health);
                 case U_MAX_HEALTH -> putScalar(dst, off, tag, maxHealth);
                 case U_CURRENT_PLAYER_HEALTH -> putScalar(dst, off, tag, currentPlayerHealth);
+                case U_CURRENT_PLAYER_HUNGER -> putScalar(dst, off, tag, currentPlayerHunger);
+                case U_CURRENT_PLAYER_AIR -> putScalar(dst, off, tag, currentPlayerAir);
+                case U_CURRENT_PLAYER_ARMOR -> putScalar(dst, off, tag, currentPlayerArmor);
+                case U_MAX_PLAYER_HUNGER -> putScalar(dst, off, tag, MAX_PLAYER_HUNGER);
+                case U_MAX_PLAYER_ARMOR -> putScalar(dst, off, tag, MAX_PLAYER_ARMOR);
                 case U_LIGHTNING_BOLT_POS -> {
                     if (tag == BszpBundle.TYPE_VEC4) putVec4(dst, off, 0.0f, 0.0f, 0.0f, 0.0f);
                     else putVec3(dst, off, 0.0f, 0.0f, 0.0f);
@@ -2079,6 +2100,11 @@ public final class BloodstreamZipUniforms {
                     case U_HEALTH -> health;
                     case U_MAX_HEALTH -> maxHealth;
                     case U_CURRENT_PLAYER_HEALTH -> currentPlayerHealth;
+                    case U_CURRENT_PLAYER_HUNGER -> currentPlayerHunger;
+                    case U_CURRENT_PLAYER_AIR -> currentPlayerAir;
+                    case U_CURRENT_PLAYER_ARMOR -> currentPlayerArmor;
+                    case U_MAX_PLAYER_HUNGER -> MAX_PLAYER_HUNGER;
+                    case U_MAX_PLAYER_ARMOR -> MAX_PLAYER_ARMOR;
                     case U_HUNGER -> hunger;
                     case U_AIR -> air;
                     case U_MAX_AIR -> maxAir;
@@ -2862,6 +2888,14 @@ public final class BloodstreamZipUniforms {
         m.put("max_health", U_MAX_HEALTH);
         m.put("currentPlayerHealth", U_CURRENT_PLAYER_HEALTH);
         m.put("maxPlayerHealth", U_MAX_HEALTH);
+        m.put("currentPlayerHunger", U_CURRENT_PLAYER_HUNGER);
+        m.put("maxPlayerHunger", U_MAX_PLAYER_HUNGER);
+        m.put("currentPlayerAir", U_CURRENT_PLAYER_AIR);
+        m.put("maxPlayerAir", U_MAX_AIR);
+        m.put("currentPlayerArmor", U_CURRENT_PLAYER_ARMOR);
+        m.put("maxPlayerArmor", U_MAX_PLAYER_ARMOR);
+        m.put("firstPersonCamera", U_IS_FIRST_PERSON);
+        m.put("isSpectator", U_IS_SPECTATOR);
         m.put("lightningBoltPosition", U_LIGHTNING_BOLT_POS);
         m.put("hunger", U_HUNGER);
         m.put("air", U_AIR);
