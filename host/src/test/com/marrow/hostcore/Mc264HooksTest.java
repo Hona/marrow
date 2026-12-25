@@ -3261,6 +3261,29 @@ public final class Mc264HooksTest {
         }
     }
 
+    private static void putSynchedDataStubs(Map<String, byte[]> map) {
+        String pkg = "net/minecraft/network/syncher/";
+        ClassDesc cdData = ClassDesc.ofInternalName(pkg + "SynchedEntityData");
+        ClassDesc cdSerializers = ClassDesc.ofInternalName(pkg + "EntityDataSerializers");
+        ClassDesc cdSerializer = ClassDesc.ofInternalName(pkg + "EntityDataSerializer");
+        ClassDesc cdAccessor = ClassDesc.ofInternalName(pkg + "EntityDataAccessor");
+        ClassFile cf = ClassFile.of();
+        for (String name : List.of("SynchedEntityData$Builder", "EntityDataAccessor", "EntityDataSerializer")) {
+            map.put((pkg + name).replace('/', '.'), cf.build(ClassDesc.ofInternalName(pkg + name), cb -> cb.withFlags(ClassFile.ACC_PUBLIC)));
+        }
+        map.put((pkg + "EntityDataSerializers").replace('/', '.'), cf.build(cdSerializers, cb ->
+            cb.withField("LONG", cdSerializer, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC)));
+        map.put((pkg + "SynchedEntityData").replace('/', '.'), cf.build(cdData, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("defineId", MethodTypeDesc.of(cdAccessor, ConstantDescs.CD_Class, cdSerializer),
+                ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, c -> c.aconst_null().areturn());
+            cb.withMethodBody("get", MethodTypeDesc.of(ConstantDescs.CD_Object, cdAccessor),
+                ClassFile.ACC_PUBLIC, c -> c.aconst_null().areturn());
+            cb.withMethodBody("set", MethodTypeDesc.of(ConstantDescs.CD_void, cdAccessor, ConstantDescs.CD_Object),
+                ClassFile.ACC_PUBLIC, c -> c.return_());
+        }));
+    }
+
     private static Map<String, byte[]> buildNonSaveableMountStubs() {
         int pub = ClassFile.ACC_PUBLIC;
         int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
@@ -3291,6 +3314,7 @@ public final class Mc264HooksTest {
 
         ClassFile cf = ClassFile.of();
         Map<String, byte[]> map = new HashMap<>();
+        putSynchedDataStubs(map);
 
         map.put("net.minecraft.world.level.Level", cf.build(cdLevel, cb -> {
             cb.withFlags(pub);
@@ -3403,6 +3427,7 @@ public final class Mc264HooksTest {
         }));
 
         // Synthetic Entity matching the 26.4.1 startRiding / save / shouldBeSaved / passenger contract.
+        ClassDesc cdSynchedData = ClassDesc.ofInternalName("net/minecraft/network/syncher/SynchedEntityData");
         map.put("net.minecraft.world.entity.Entity", cf.build(cdEntity, cb -> {
             cb.withFlags(pub);
             cb.withField("nextId", ConstantDescs.CD_int, pubStatic);
@@ -3412,6 +3437,8 @@ public final class Mc264HooksTest {
             cb.withField("level", cdLevel, pub);
             cb.withField("vehicle", cdEntity, pub);
             cb.withField("passengers", cdArrayList, pub);
+            cb.withField("entityData", cdSynchedData, ClassFile.ACC_PROTECTED);
+            cb.withField("needsSync", ConstantDescs.CD_boolean, pub);
             cb.withField("removed", ConstantDescs.CD_boolean, pub);
             cb.withField("sneaking", ConstantDescs.CD_boolean, pub);
             cb.withField("saveCalls", ConstantDescs.CD_int, pub);
