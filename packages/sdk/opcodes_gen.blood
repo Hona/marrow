@@ -455,6 +455,12 @@ pub const OP_UI_BLOCK_SCENE: u32 = 0x057Fu32
 pub const OP_UI_DRAW_GPU_TEX: u32 = 0x0580u32
 /// Generated SDK vtable opcode for `OP_UI_SET_POTION_COLOR_OVERRIDE`.
 pub const OP_UI_SET_POTION_COLOR_OVERRIDE: u32 = 0x0581u32
+/// Generated SDK vtable opcode for `OP_UI_CREATIVE_TAB_STACKS`.
+pub const OP_UI_CREATIVE_TAB_STACKS: u32 = 0x0582u32
+/// Generated SDK vtable opcode for `OP_UI_COMPONENT_INTERN_SNBT_CLIENT`.
+pub const OP_UI_COMPONENT_INTERN_SNBT_CLIENT: u32 = 0x0583u32
+/// Generated SDK vtable opcode for `OP_UI_MENU_SELECTABLE_RECIPES`.
+pub const OP_UI_MENU_SELECTABLE_RECIPES: u32 = 0x0584u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_REGISTER`.
 pub const OP_GPU_MESH_REGISTER: u32 = 0x0601u32
 /// Generated SDK vtable opcode for `OP_GPU_MESH_DRAW_INSTANCED`.
@@ -1333,17 +1339,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 661u32
+pub const SDK_OP_COUNT: u32 = 664u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x4300B5E946B6B30Fu64
+pub const SDK_SCHEMA_HASH: u64 = 0xCCBA28E86B3B65B3u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,129,83,146,139,5,15,15,9,7,5,3,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,132,83,146,139,5,15,15,9,7,5,3,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xCCBA28E86B3B65B3u64 => true,
         0x4300B5E946B6B30Fu64 => true,
         0x8C08984EE81225F9u64 => true,
         0x726AA560EC18A9F7u64 => true,
@@ -1460,7 +1467,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 4u32,
-        5u32 => 129u32,
+        5u32 => 132u32,
         6u32 => 83u32,
         7u32 => 146u32,
         8u32 => 139u32,

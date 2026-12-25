@@ -344,6 +344,13 @@ public final class Mc264HudPhases {
         return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_ALL_VANILLA) != 0;
     }
 
+    /** {@code HEAD_VETO} on {@code EffectsInInventory.extractRenderState(GuiGraphicsExtractor)}. */
+    public static boolean shouldSuppressInventoryEffects() {
+        Mc264Adapter ad = Mc264Adapter.activeAdapter();
+        HostCoreRuntime rt = ad != null ? ad.hostRuntime() : null;
+        return rt != null && (rt.hudSuppressMask() & HudPhaseCodec.SUPPRESS_INVENTORY_EFFECTS) != 0;
+    }
+
     /** {@code HEAD_VETO} on {@code BossHealthOverlay.extractRenderState(GuiGraphicsExtractor)}. */
     public static boolean shouldSuppressBossbar() {
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
@@ -1674,6 +1681,7 @@ public final class Mc264HudPhases {
         indexResourceMap(map, rm.listResources("textures/gui/sprites", id -> id.getPath().endsWith(".png")));
         indexResourceMap(map, rm.listResources("textures/block", id -> HostAssetsCodec.isAnimatedFluidPath(id.getPath())));
         indexResourceMap(map, rm.listResources("textures/fluid", id -> id.getPath().endsWith(".png")));
+        indexResourceMap(map, rm.listResources("textures/mob_effect", id -> id.getPath().endsWith(".png")));
         indexResourceMap(map, rm.listResources("textures/gui", id ->
             id.getPath().endsWith(".png")
                 && !id.getPath().startsWith("textures/gui/sprites/")

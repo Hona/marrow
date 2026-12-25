@@ -119,10 +119,15 @@ public final class Mc264ContainerScreen {
     private static long eqEpoch;
 
     private static final byte[] META_BUF = new byte[MenuScreenCodec.MMS1_MAX_RECORD_BYTES];
+    private static final byte[] EXCL_BUF = new byte[MenuScreenCodec.MMX1_MAX_RECORD_BYTES];
+    private static final float[] EXCL_RECTS = new float[MenuScreenCodec.MMX1_MAX_RECTS * 4];
+    private static final int[] EXCL_COUNT = new int[1];
     private static final SlotWidget[] WIDGETS_BY_INDEX = new SlotWidget[MenuScreenCodec.MENU_MAX_SLOTS];
     private static boolean lastMetaOpen;
     private static int lastMetaLen;
     private static long lastMetaHash;
+    private static int lastExclLen;
+    private static long lastExclHash;
     private static WeakReference<ComponentInternBridge> ownedMetaBridgeRef = new WeakReference<>(null);
     private static int ownedHoveredMeta = ComponentInternBridge.META_ID_EMPTY;
     private static long ownedHoveredEpoch;
@@ -154,6 +159,8 @@ public final class Mc264ContainerScreen {
         lastMetaOpen = false;
         lastMetaLen = 0;
         lastMetaHash = 0L;
+        lastExclLen = 0;
+        lastExclHash = 0L;
         releaseOwnedMeta();
         Arrays.fill(WIDGETS_BY_INDEX, null);
         resetMarrowScreenDrag();
@@ -188,6 +195,8 @@ public final class Mc264ContainerScreen {
             lastMetaOpen = false;
             lastMetaLen = 0;
             lastMetaHash = 0L;
+            lastExclLen = 0;
+            lastExclHash = 0L;
         }
         releaseOwnedMeta();
     }
@@ -227,6 +236,8 @@ public final class Mc264ContainerScreen {
             lastMetaOpen = false;
             lastMetaLen = 0;
             lastMetaHash = 0L;
+            lastExclLen = 0;
+            lastExclHash = 0L;
             if (prev != null && runtime != null) {
                 // Covers closing and reopening InventoryScreen within one tick (same containerId == 0).
                 runtime.clearMenuActionRing();
@@ -448,6 +459,10 @@ public final class Mc264ContainerScreen {
         if (screen instanceof net.minecraft.client.gui.screens.inventory.AbstractMountInventoryScreen<?>) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_MOUNT;
         }
+        EXCL_COUNT[0] = 0;
+        screenFlags |= Mc264EmiMenu.computeScreenFlagsAndExclusions(
+            mc, runtime, screen, leftPos, topPos, imageWidth, EXCL_RECTS, EXCL_COUNT
+        );
         if (access.marrow$isQuickCrafting()) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_QUICK_CRAFTING;
             int qcb = access.marrow$quickCraftingButton();
@@ -606,6 +621,16 @@ public final class Mc264ContainerScreen {
                     lastMetaHash = hash;
                 }
             }
+            int exclLen = MenuScreenCodec.encodeExclusions(EXCL_BUF, menu.containerId, EXCL_RECTS, EXCL_COUNT[0]);
+            if (exclLen > 0) {
+                long exclHash = Xxh64.hash(EXCL_BUF, 0, exclLen, 0L);
+                if (exclLen != lastExclLen || exclHash != lastExclHash) {
+                    if (runtime.publishMenuMirrorSnapshot(EXCL_BUF, 0, exclLen)) {
+                        lastExclLen = exclLen;
+                        lastExclHash = exclHash;
+                    }
+                }
+            }
         } finally {
             Arrays.fill(WIDGETS_BY_INDEX, 0, sc, null);
         }
@@ -744,6 +769,10 @@ public final class Mc264ContainerScreen {
                     screenFlags |= MenuScreenCodec.SCREEN_FLAG_HOVER_DESTROY_ITEM;
                 }
             }
+            Mc264Adapter adDbg = Mc264Adapter.activeAdapter();
+            screenFlags |= Mc264EmiMenu.computeScreenFlagsAndExclusions(
+                mc, adDbg != null ? adDbg.hostRuntime() : null, screen, leftPos, topPos, imageWidth, null, null
+            );
             int hoveredIdx = resolveSlotIndex(menu, sc, hoveredWidget);
             int focusedIdx = resolveSlotIndex(menu, sc, focusedWidget);
             ItemStack carried = menu.getCarried() != null ? menu.getCarried() : ItemStack.EMPTY;

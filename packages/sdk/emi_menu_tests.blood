@@ -1,0 +1,89 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn emi_menu_codecs_zero_alloc() -> bool {
+    let ebuf: [u8; 20] = [0u8; 20]
+    let e: CreativeTabEntry = CreativeTabEntry {
+        item_hash: 0x1122_3344_5566_7788u64,
+        meta_id: 42u32,
+        tab_hash: 0xAABB_CCDD_EEFF_0011u64,
+    }
+    if !encode_creative_tab_entry(e, mut ebuf) { return false }
+    let .Some(ed) = decode_creative_tab_entry(ebuf) else { return false }
+    if ed != e { return false }
+
+    let sbuf: [u8; 16] = [0u8; 16]
+    let sr: SelectableRecipeEntry = SelectableRecipeEntry {
+        result_hash: 0xDEAD_BEEF_0102_0304u64,
+        result_count: 2u32,
+        flags: SELECTABLE_RECIPE_FLAG_SELECTED,
+    }
+    if !encode_selectable_recipe(sr, mut sbuf) { return false }
+    let .Some(srd) = decode_selectable_recipe(sbuf) else { return false }
+    if srd != sr { return false }
+
+    let evbuf: [u8; 40] = [0u8; 40]
+    let ev: ScreenLifecycleEvent = ScreenLifecycleEvent {
+        kind: SCREEN_EVENT_RECIPE_BOOK_TOGGLE,
+        screen_kind: SCREEN_KIND_OTHER,
+        flags: SCREEN_EV_IN_WORLD | SCREEN_EV_RECIPE_BOOK_OPEN,
+        width: 640u16,
+        height: 360u16,
+        class_hash: 99u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: 0u64,
+    }
+    if !encode_screen_event(mut evbuf, ev) { return false }
+    let .Some(evd) = decode_screen_event(evbuf) else { return false }
+    evd == ev
+}
+
+test "pillar_p_pr1_emi_menu_codecs_and_simhost" {
+    assert emi_menu_codecs_zero_alloc()
+    assert HUD_SUPPRESS_INVENTORY_EFFECTS == (1u32 << 8u32)
+    assert (HUD_SUPPRESS_VALID_MASK & HUD_SUPPRESS_INVENTORY_EFFECTS) == HUD_SUPPRESS_INVENTORY_EFFECTS
+    assert MENU_SCREEN_FLAG_RECIPE_BOOK_OPEN == (1u32 << 12u32)
+    assert MENU_SCREEN_FLAG_EFFECTS_VISIBLE == (1u32 << 13u32)
+    assert SCREEN_EVENT_RECIPE_BOOK_TOGGLE == 5u32
+    assert SCREEN_EV_RECIPE_BOOK_OPEN == (1u32 << 4u32)
+    assert MAX_CREATIVE_TAB_STACKS == 2048u32
+
+    let s = sim_new()
+    defer sim_close(move s)
+    let tab_a: u64 = 0xAAAu64
+    let tab_b: u64 = 0xBBBu64
+    let entries: [CreativeTabEntry; 3] = [
+        CreativeTabEntry { item_hash: 1u64, meta_id: 0u32, tab_hash: tab_a },
+        CreativeTabEntry { item_hash: 2u64, meta_id: 7u32, tab_hash: tab_b },
+        CreativeTabEntry { item_hash: 3u64, meta_id: 9u32, tab_hash: tab_a },
+    ]
+    let recipes: [SelectableRecipeEntry; 2] = [
+        SelectableRecipeEntry { result_hash: 101u64, result_count: 1u32, flags: 0u32 },
+        SelectableRecipeEntry { result_hash: 202u64, result_count: 2u32, flags: SELECTABLE_RECIPE_FLAG_SELECTED },
+    ]
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_set_creative_tab_stacks(mut st, entries)
+        sim_set_menu_selectable_recipes(mut st, recipes)
+    })
+
+    provide { SimHost(s) } {
+        let empty: [u8; 0] = []
+        assert Ui.creative_tab_stacks(0u64, 0u32, mut empty) == 3i64
+        let page: [u8; 20] = [0u8; 20]
+        assert Ui.creative_tab_stacks(0u64, 1u32, mut page) == 3i64
+        assert decode_creative_tab_entry(page) == .Some(entries[1u64])
+        assert Ui.creative_tab_stacks(tab_a, 1u32, mut page) == 2i64
+        assert decode_creative_tab_entry(page) == .Some(entries[2u64])
+        assert Ui.creative_tab_stacks(0xDEADu64, 0u32, mut page) == -1i64
+
+        assert Ui.component_intern_snbt_client(0u32, SNBT_ITEM_COMPONENTS, "{}") == 0u32
+        let mid: u32 = Ui.component_intern_snbt_client(0u32, SNBT_ITEM_COMPONENTS, "{\"minecraft:dyed_color\":16711680}")
+        assert mid != META_ID_EMPTY && mid != META_ID_INVALID
+        assert Ui.component_intern_snbt_client(0u32, SNBT_ITEM_CUSTOM_DATA, "{\"marrow:mcp1\":1}") == META_ID_INVALID
+
+        let rbuf: [u8; 32] = [0u8; 32]
+        assert Ui.menu_selectable_recipes(mut rbuf) == 2i64
+        assert decode_selectable_recipe(rbuf[0u64..16u64]) == .Some(recipes[0u64])
+        assert decode_selectable_recipe(rbuf[16u64..32u64]) == .Some(recipes[1u64])
+    }
+}

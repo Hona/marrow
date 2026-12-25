@@ -56,7 +56,7 @@ public final class ClientMediaCodec {
     /** Byte stride of one {@code (item_hash:u64, meta_id:u32, flags:u32)} entry. */
     public static final int CREATIVE_TAB_STACK_BYTES = 16;
     /** Maximum variant stacks accepted per {@link #SYNC_OP_CREATIVE_TAB_SET_STACKS} call. */
-    public static final int MAX_CREATIVE_TAB_STACKS = 1024;
+    public static final int MAX_CREATIVE_TAB_STACKS = 2048;
     /** Maximum NUL-separated UTF-8 allowed-namespace bytes in {@link #SYNC_OP_CREATIVE_TAB_SET_STACKS}. */
     public static final int MAX_CREATIVE_TAB_NS_BYTES = 1024;
 

@@ -121,6 +121,23 @@ public final class HostQueryCodec {
     public static final int OP_COMPONENT_INTERN_BLOOD = 38;
     /** Client: atomically write a sandboxed export file under {@code <gameDir>/exports/<mod_id>/} (4-byte i32 result). */
     public static final int OP_FILES_WRITE_EXPORT = 39;
+    /** Client: read ordered 20-byte {@code CreativeTabEntry} records for a tab ({@code 0} = search tab; 4-byte i32 total header). */
+    public static final int OP_CREATIVE_TAB_STACKS = 40;
+    /** Client: parse, validate, and intern an SNBT {@code custom_data} or {@code DataComponentPatch} (4-byte meta_id result). */
+    public static final int OP_COMPONENT_INTERN_SNBT_CLIENT = 41;
+    /** Client: read ordered 16-byte {@code SelectableRecipeEntry} records for an open {@code StonecutterMenu} (4-byte u32 total header). */
+    public static final int OP_MENU_SELECTABLE_RECIPES = 42;
+
+    /** Byte stride of one {@code (item_hash: u64, meta_id: u32, tab_hash: u64)} record in {@link #OP_CREATIVE_TAB_STACKS}. */
+    public static final int CREATIVE_TAB_ENTRY_BYTES = 20;
+    /** Maximum {@code CreativeTabEntry} records returned in a single {@link #OP_CREATIVE_TAB_STACKS} page. */
+    public static final int CREATIVE_TAB_STACKS_MAX_PAGE = 4096;
+    /** Byte stride of one {@code (result_hash: u64, result_count: u32, flags: u32)} record in {@link #OP_MENU_SELECTABLE_RECIPES}. */
+    public static final int SELECTABLE_RECIPE_BYTES = 16;
+    /** Maximum {@code SelectableRecipeEntry} records returned by {@link #OP_MENU_SELECTABLE_RECIPES}. */
+    public static final int SELECTABLE_RECIPES_MAX = 4096;
+    /** {@link #OP_MENU_SELECTABLE_RECIPES} flag bit 0: entry matches {@code StonecutterMenu.getSelectedRecipeIndex()}. */
+    public static final int SELECTABLE_RECIPE_FLAG_SELECTED = 1 << 0;
 
     /** Extended menu and server-menu wire sizes, flags, and error codes matching {@code packages/sdk/menu_ex.blood}. */
     public static final int MENU_SLOT_META_EX_BYTES = 16;

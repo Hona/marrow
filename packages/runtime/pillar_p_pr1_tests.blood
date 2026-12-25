@@ -1,0 +1,121 @@
+namespace runtime
+
+test "pillar_p_pr1_emi_dispatch_mmx1_and_denials" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        let entries: [marrow.CreativeTabEntry; 2] = [
+            marrow.CreativeTabEntry { item_hash: 11u64, meta_id: 0u32, tab_hash: 100u64 },
+            marrow.CreativeTabEntry { item_hash: 22u64, meta_id: 5u32, tab_hash: 200u64 },
+        ]
+        let recipes: [marrow.SelectableRecipeEntry; 1] = [
+            marrow.SelectableRecipeEntry { result_hash: 33u64, result_count: 2u32, flags: marrow.SELECTABLE_RECIPE_FLAG_SELECTED },
+        ]
+        marrow.sim_set_creative_tab_stacks(mut b.sim, entries)
+        marrow.sim_set_menu_selectable_recipes(mut b.sim, recipes)
+
+        // MMX1 apply + mismatch reject + clear on rt_menu_close_local.
+        let mi: marrow.MenuInfo = marrow.menu_info_empty()
+        mi.container_id = 7i32
+        b.menu.info = .Some(mi)
+        let mmx: [u8; 32] = [0u8; 32]
+        wire.put_u32_le(mut mmx, 0u64, MMX1_MAGIC)
+        wire.put_u32_le(mut mmx, 4u64, 1u32)
+        wire.put_i32_le(mut mmx, 8u64, 7i32)
+        wire.put_u32_le(mut mmx, 12u64, 0u32)
+        wire.put_f32_le(mut mmx, 16u64, 10.0f32)
+        wire.put_f32_le(mut mmx, 20u64, 20.0f32)
+        wire.put_f32_le(mut mmx, 24u64, 147.0f32)
+        wire.put_f32_le(mut mmx, 28u64, 166.0f32)
+        assert rt_menu_apply_exclusions(mut b.menu, mmx)
+        assert b.menu.host_exclusion_count == 1u32
+        assert b.menu.host_exclusions[0u64].w == 147.0f32
+        wire.put_i32_le(mut mmx, 8u64, 99i32)
+        assert !rt_menu_apply_exclusions(mut b.menu, mmx)
+        assert b.menu.host_exclusion_count == 1u32
+        wire.put_i32_le(mut mmx, 8u64, 7i32)
+        wire.put_u32_le(mut mmx, 12u64, 1u32)
+        assert !rt_menu_apply_exclusions(mut b.menu, mmx)
+
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // OP_UI_EXCLUSIONS appends MMX1 host exclusion rect after UiContext exclusions.
+        let uctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut uctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.register_exclusion(mut uctx, marrow.rect(400.0f32, 10.0f32, 50.0f32, 60.0f32))
+        let uh: u64 = std.hot.box_new<std.Box<ui.UiContext>>(std.Box.new<ui.UiContext>(move uctx))
+        defer {
+            let _udrop: std.Box<ui.UiContext> = std.hot.box_take<std.Box<ui.UiContext>>(uh)
+        }
+        let max4: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut max4, 0u64, 8u32)
+        sys.SysC.msys_mem_write(in_addr, max4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_EXCLUSIONS, in_addr, 4u32, out_addr, 128u32, uh, bh) == 36i32
+        let ex_out: [u8; 36] = [0u8; 36]
+        sys.SysC.msys_mem_copy(out_addr, mut ex_out)
+        assert wire.get_u32_le(ex_out, 0u64) == 2u32
+        assert wire.get_f32_le(ex_out, 4u64) == 400.0f32
+        assert wire.get_f32_le(ex_out, 20u64) == 10.0f32
+        assert wire.get_f32_le(ex_out, 28u64) == 147.0f32
+
+        // Capability denial for all 3 new Ui opcodes.
+        let treq: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut treq, 12u64, 4u32)
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 1u32, marrow.OP_UI_CREATIVE_TAB_STACKS, in_addr, 16u32, out_addr, 128u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        let sreq: [u8; 14] = [0u8; 14]
+        sreq[4u64] = marrow.SNBT_ITEM_COMPONENTS
+        wire.put_u32_le(mut sreq, 8u64, 2u32)
+        sreq[12u64] = '{'
+        sreq[13u64] = '}'
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 1u32, marrow.OP_UI_COMPONENT_INTERN_SNBT_CLIENT, in_addr, 14u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, max4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 1u32, marrow.OP_UI_MENU_SELECTABLE_RECIPES, in_addr, 4u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // Offline happy paths.
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_CREATIVE_TAB_STACKS, in_addr, 16u32, out_addr, 128u32, 0u64, bh) == 44i32
+        let tout: [u8; 44] = [0u8; 44]
+        sys.SysC.msys_mem_copy(out_addr, mut tout)
+        assert wire.get_i32_le(tout, 0u64) == 2i32
+        assert marrow.decode_creative_tab_entry(tout[24u64..44u64]) == .Some(entries[1u64])
+
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_COMPONENT_INTERN_SNBT_CLIENT, in_addr, 14u32, out_addr, 4u32, 0u64, bh) == 4i32
+        let r4: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(out_addr, mut r4)
+        assert wire.get_u32_le(r4, 0u64) == 0u32
+
+        sys.SysC.msys_mem_write(in_addr, max4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_MENU_SELECTABLE_RECIPES, in_addr, 4u32, out_addr, 64u32, 0u64, bh) == 20i32
+        let rout: [u8; 20] = [0u8; 20]
+        sys.SysC.msys_mem_copy(out_addr, mut rout)
+        assert wire.get_u32_le(rout, 0u64) == 1u32
+        assert marrow.decode_selectable_recipe(rout[4u64..20u64]) == .Some(recipes[0u64])
+
+        // Close clears MMX1; server hook denies all 3 new Ui opcodes.
+        let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+        rt_menu_close_local(mut sl[0u64])
+        assert sl[0u64].menu.host_exclusion_count == 0u32
+        sl[0u64].is_server_hook = true
+        sl[0u64].frame_addr = 0x1000u64
+        rt_box_put<HostBridge>(bh, move bx)
+
+        sys.SysC.msys_mem_write(in_addr, treq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_CREATIVE_TAB_STACKS, in_addr, 16u32, out_addr, 128u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, sreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_COMPONENT_INTERN_SNBT_CLIENT, in_addr, 14u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, max4)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 1u32, marrow.OP_UI_MENU_SELECTABLE_RECIPES, in_addr, 4u32, out_addr, 64u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+    }
+}

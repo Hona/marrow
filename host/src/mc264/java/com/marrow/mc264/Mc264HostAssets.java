@@ -200,6 +200,9 @@ final class Mc264HostAssets {
         // Priority 3: dedicated fluid textures across all namespaces.
         appendResources(rt, builder, skippedOversize,
             rm.listResources("textures/fluid", id -> id.getPath().endsWith(".png")));
+        // Priority 3b: mob effect icons across all namespaces (aliased as <ns>:mob_effect/<name>).
+        appendResources(rt, builder, skippedOversize,
+            rm.listResources("textures/mob_effect", id -> id.getPath().endsWith(".png")));
         // Priority 4: remaining vanilla GUI sheets (excluding large title panorama backdrops).
         appendResources(rt, builder, skippedOversize,
             rm.listResources("textures/gui", id ->

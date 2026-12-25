@@ -4386,6 +4386,112 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         wire.put_u64_le(mut req, 4u64, potion_id_hash)
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_POTION_COLOR_OVERRIDE, req)
     }
+    fn creative_tab_stacks(tab_hash: u64, offset: u32, mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return -1i64
+        }
+        let fit0: u64 = out.len() / CREATIVE_TAB_ENTRY_WIRE_BYTES
+        let cap: u64 = if fit0 < CREATIVE_TAB_STACKS_MAX_PAGE { fit0 } else { CREATIVE_TAB_STACKS_MAX_PAGE }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, tab_hash)
+        wire.put_u32_le(mut req, 8u64, offset)
+        wire.put_u32_le(mut req, 12u64, cap.to_u32())
+        if cap == 0u64 {
+            let hdr: [u8; 4] = [0u8; 4]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_CREATIVE_TAB_STACKS, req, mut hdr) else {
+                return -1i64
+            }
+            if n < 4u64 { return -1i64 }
+            return wire.get_i32_le(hdr, 0u64).to_i64()
+        }
+        let need: u64 = 4u64 + cap * CREATIVE_TAB_ENTRY_WIRE_BYTES
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_CREATIVE_TAB_STACKS, req, mut resp.view_of_mut()) else {
+            return -1i64
+        }
+        if n < 4u64 { return -1i64 }
+        let rv: [u8] = resp.view_of()
+        let total: i32 = wire.get_i32_le(rv, 0u64)
+        if total <= 0i32 {
+            return total.to_i64()
+        }
+        let avail: u64 = n - 4u64
+        let copy_n: u64 = if avail < out.len() { avail } else { out.len() }
+        let i: u64 = 0u64
+        while i < copy_n {
+            out[i] = rv[4u64 + i]
+            i += 1u64
+        }
+        total.to_i64()
+    }
+    fn component_intern_snbt_client(base_meta_id: u32, kind: u8, snbt: str) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI)
+            || base_meta_id == META_ID_INVALID
+            || (kind != SNBT_ITEM_CUSTOM_DATA && kind != SNBT_ITEM_COMPONENTS)
+            || !snbt_lexical_bounds_ok(snbt)
+        {
+            return META_ID_INVALID
+        }
+        let sb: [u8] = snbt
+        let total: u64 = 12u64 + sb.len()
+        let req: Vec<u8> = Vec.filled<u8>(total, 0u8)
+        let rm: [u8] = req.view_of_mut()
+        wire.put_u32_le(mut rm, 0u64, base_meta_id)
+        rm[4u64] = kind
+        wire.put_u32_le(mut rm, 8u64, sb.len().to_u32())
+        let i: u64 = 0u64
+        while i < sb.len() {
+            rm[12u64 + i] = sb[i]
+            i += 1u64
+        }
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_COMPONENT_INTERN_SNBT_CLIENT, req.view_of(), mut resp) else {
+            return META_ID_INVALID
+        }
+        if n < 4u64 { return META_ID_INVALID }
+        wire.get_u32_le(resp, 0u64)
+    }
+    fn menu_selectable_recipes(mut out: [u8]) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return -1i64
+        }
+        let fit0: u64 = out.len() / SELECTABLE_RECIPE_WIRE_BYTES
+        let cap: u64 = if fit0 < SELECTABLE_RECIPES_MAX { fit0 } else { SELECTABLE_RECIPES_MAX }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, cap.to_u32())
+        let need: u64 = 4u64 + cap * SELECTABLE_RECIPE_WIRE_BYTES
+        if need <= 1028u64 {
+            let resp: [u8; 1028] = [0u8; 1028]
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_MENU_SELECTABLE_RECIPES, req, mut resp[0u64..need]) else {
+                return -1i64
+            }
+            if n < 4u64 { return -1i64 }
+            let total: u32 = wire.get_u32_le(resp, 0u64)
+            let avail: u64 = n - 4u64
+            let copy_n: u64 = if avail < out.len() { avail } else { out.len() }
+            let i: u64 = 0u64
+            while i < copy_n {
+                out[i] = resp[4u64 + i]
+                i += 1u64
+            }
+            return total.to_i64()
+        }
+        let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_MENU_SELECTABLE_RECIPES, req, mut resp.view_of_mut()) else {
+            return -1i64
+        }
+        if n < 4u64 { return -1i64 }
+        let rv: [u8] = resp.view_of()
+        let total: u32 = wire.get_u32_le(rv, 0u64)
+        let avail: u64 = n - 4u64
+        let copy_n: u64 = if avail < out.len() { avail } else { out.len() }
+        let i: u64 = 0u64
+        while i < copy_n {
+            out[i] = rv[4u64 + i]
+            i += 1u64
+        }
+        total.to_i64()
+    }
 }
 
 priv fn bmod_call_debug_blob(

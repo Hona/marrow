@@ -20,6 +20,16 @@ pub const MENU_TEXT_MAX_BYTES: u64 = 2048u64
 pub const CREATIVE_ORDER_ABSENT: u32 = 0x7FFF_FFFFu32
 /// Sentinel stored in `target_menu_index` or `container_slot` when a slot is absent or negative.
 pub const MENU_SLOT_INDEX_NONE: u16 = 0xFFFFu16
+/// Fixed little-endian wire byte size of one `CreativeTabEntry` record (`20` bytes).
+pub const CREATIVE_TAB_ENTRY_WIRE_BYTES: u64 = 20u64
+/// Maximum `CreativeTabEntry` records copied by one `Ui.creative_tab_stacks` call (`4096`).
+pub const CREATIVE_TAB_STACKS_MAX_PAGE: u64 = 4096u64
+/// Fixed little-endian wire byte size of one `SelectableRecipeEntry` record (`16` bytes).
+pub const SELECTABLE_RECIPE_WIRE_BYTES: u64 = 16u64
+/// Maximum `SelectableRecipeEntry` records copied by one `Ui.menu_selectable_recipes` call (`4096`).
+pub const SELECTABLE_RECIPES_MAX: u64 = 4096u64
+/// `SelectableRecipeEntry.flags` bit 0: entry matches `StonecutterMenu.getSelectedRecipeIndex()`.
+pub const SELECTABLE_RECIPE_FLAG_SELECTED: u32 = 1u32 << 0u32
 
 /// `MenuSlotMetaEx.flags_ex` / `ServerMenuSlot.flags_ex` bit 0: `slot.container instanceof ContainerSingleItem`.
 pub const MENU_SLOT_EX_SINGLE_ITEM: u16 = 1u16 << 0u16
@@ -329,6 +339,78 @@ pub fn decode_creative_slot_op(src: [u8]) -> Option<CreativeSlotOp> {
     })
 }
 
+/// One ordered creative-tab stack record returned by `Ui.creative_tab_stacks` (`20` bytes LE).
+@derive(Copy, Eq)
+pub struct CreativeTabEntry {
+    /// Canonical `xxh64` item registry ID hash.
+    pub item_hash: u64
+    /// Client-interned `meta_id` for non-empty `DataComponentPatch` stacks, or `META_ID_EMPTY` (`0`).
+    pub meta_id: u32
+    /// Canonical `xxh64` ID hash of the owning `CreativeModeTab`.
+    pub tab_hash: u64
+}
+
+/// Encodes one `CreativeTabEntry` into `out[0..20]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_creative_tab_entry(v: CreativeTabEntry, mut out: [u8]) -> bool {
+    if out.len() < CREATIVE_TAB_ENTRY_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, v.item_hash)
+    wire.put_u32_le(mut out, 8u64, v.meta_id)
+    wire.put_u64_le(mut out, 12u64, v.tab_hash)
+    true
+}
+
+/// Decodes one `CreativeTabEntry` from `src[0..20]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_creative_tab_entry(src: [u8]) -> Option<CreativeTabEntry> {
+    if src.len() < CREATIVE_TAB_ENTRY_WIRE_BYTES {
+        return .None
+    }
+    .Some(CreativeTabEntry {
+        item_hash: wire.get_u64_le(src, 0u64)
+        meta_id: wire.get_u32_le(src, 8u64)
+        tab_hash: wire.get_u64_le(src, 12u64)
+    })
+}
+
+/// One ordered `StonecutterMenu.getVisibleRecipes()` output record (`16` bytes LE).
+@derive(Copy, Eq)
+pub struct SelectableRecipeEntry {
+    /// Canonical `xxh64` output item registry ID hash (`0` if unresolved).
+    pub result_hash: u64
+    /// Output stack count.
+    pub result_count: u32
+    /// Bitmask of `SELECTABLE_RECIPE_FLAG_*` bits.
+    pub flags: u32
+}
+
+/// Encodes one `SelectableRecipeEntry` into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_selectable_recipe(v: SelectableRecipeEntry, mut out: [u8]) -> bool {
+    if out.len() < SELECTABLE_RECIPE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, v.result_hash)
+    wire.put_u32_le(mut out, 8u64, v.result_count)
+    wire.put_u32_le(mut out, 12u64, v.flags)
+    true
+}
+
+/// Decodes one `SelectableRecipeEntry` from `src[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn decode_selectable_recipe(src: [u8]) -> Option<SelectableRecipeEntry> {
+    if src.len() < SELECTABLE_RECIPE_WIRE_BYTES {
+        return .None
+    }
+    .Some(SelectableRecipeEntry {
+        result_hash: wire.get_u64_le(src, 0u64)
+        result_count: wire.get_u32_le(src, 8u64)
+        flags: wire.get_u32_le(src, 12u64)
+    })
+}
+
 /// Simulated server-side `AbstractContainerMenu` stored in `SimMenuExState.server_menus`.
 pub struct SimServerMenu {
     /// Owning player ID.
@@ -361,6 +443,10 @@ pub struct SimMenuExState {
     pub creative_applied: Vec<CreativeSlotOp>
     /// Simulated server-side menus keyed by `(player_id, info.container_id)`.
     pub server_menus: Vec<SimServerMenu>
+    /// Simulated ordered `Ui.creative_tab_stacks` snapshot.
+    pub creative_tab_stacks: Vec<CreativeTabEntry>
+    /// Simulated ordered `Ui.menu_selectable_recipes` snapshot.
+    pub selectable_recipes: Vec<SelectableRecipeEntry>
 }
 
 /// Creates an empty `SimMenuExState`.
@@ -373,7 +459,74 @@ pub fn SimMenuExState.new() -> SimMenuExState {
         creative_open: false
         creative_applied: Vec.new<CreativeSlotOp>()
         server_menus: Vec.new<SimServerMenu>()
+        creative_tab_stacks: Vec.new<CreativeTabEntry>()
+        selectable_recipes: Vec.new<SelectableRecipeEntry>()
     }
+}
+
+/// Sets the simulated ordered `Ui.creative_tab_stacks` snapshot on `st`.
+pub fn sim_set_creative_tab_stacks(mut st: SimState, entries: [CreativeTabEntry]) {
+    let v: Vec<CreativeTabEntry> = Vec.with_capacity<CreativeTabEntry>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        v.push(entries[i])
+        i += 1u64
+    }
+    st.menu_ex.creative_tab_stacks = move v
+}
+
+/// Sets the simulated ordered `Ui.menu_selectable_recipes` snapshot on `st`.
+pub fn sim_set_menu_selectable_recipes(mut st: SimState, entries: [SelectableRecipeEntry]) {
+    let n: u64 = if entries.len() < SELECTABLE_RECIPES_MAX { entries.len() } else { SELECTABLE_RECIPES_MAX }
+    let v: Vec<SelectableRecipeEntry> = Vec.with_capacity<SelectableRecipeEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(entries[i])
+        i += 1u64
+    }
+    st.menu_ex.selectable_recipes = move v
+}
+
+/// Reads a page of simulated `CreativeTabEntry` records into `out`, returning total matching count
+/// (or `-1` when `tab_hash != 0` has no matching entries).
+pub fn sim_creative_tab_stacks_read(mx: SimMenuExState, tab_hash: u64, offset: u32, mut out: [u8]) -> i64 {
+    let fit0: u64 = out.len() / CREATIVE_TAB_ENTRY_WIRE_BYTES
+    let cap: u64 = if fit0 < CREATIVE_TAB_STACKS_MAX_PAGE { fit0 } else { CREATIVE_TAB_STACKS_MAX_PAGE }
+    let off_u: u64 = offset.to_u64()
+    let total: u64 = 0u64
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < mx.creative_tab_stacks.len() {
+        let e: CreativeTabEntry = mx.creative_tab_stacks[i]
+        if tab_hash == 0u64 || e.tab_hash == tab_hash {
+            if total >= off_u && written < cap {
+                let base: u64 = written * CREATIVE_TAB_ENTRY_WIRE_BYTES
+                let _ok: bool = encode_creative_tab_entry(e, mut out[base..(base + CREATIVE_TAB_ENTRY_WIRE_BYTES)])
+                written += 1u64
+            }
+            total += 1u64
+        }
+        i += 1u64
+    }
+    if tab_hash != 0u64 && total == 0u64 {
+        return -1i64
+    }
+    total.to_i64()
+}
+
+/// Reads simulated `SelectableRecipeEntry` records into `out`, returning total count.
+pub fn sim_menu_selectable_recipes_read(mx: SimMenuExState, mut out: [u8]) -> i64 {
+    let total0: u64 = mx.selectable_recipes.len()
+    let total: u64 = if total0 < SELECTABLE_RECIPES_MAX { total0 } else { SELECTABLE_RECIPES_MAX }
+    let fit: u64 = out.len() / SELECTABLE_RECIPE_WIRE_BYTES
+    let n: u64 = if total < fit { total } else { fit }
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * SELECTABLE_RECIPE_WIRE_BYTES
+        let _ok: bool = encode_selectable_recipe(mx.selectable_recipes[i], mut out[base..(base + SELECTABLE_RECIPE_WIRE_BYTES)])
+        i += 1u64
+    }
+    total.to_i64()
 }
 
 /// Sets the simulated `Ui.menu_slot_meta_ex` entries on `st`.

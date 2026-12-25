@@ -63,6 +63,7 @@ public final class DedicatedServerTest {
         "Mc264BlockTintsClient",
         "Mc264ClientCommands",
         "Mc264ClientMenuEx",
+        "Mc264EmiMenu",
         "Mc264ClientRecipes",
         "Mc264ClientRegistrySwap",
         "Mc264Keybinds",

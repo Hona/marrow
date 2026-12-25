@@ -585,8 +585,10 @@ pub const HUD_SUPPRESS_CROSSHAIR: u32 = 1u32 << 5u32
 pub const HUD_SUPPRESS_HOTBAR: u32 = 1u32 << 6u32
 /// `Ui.set_hud_suppress` bit: suppress all vanilla HUD rendering (`Hud.extractRenderState`) while keeping Marrow `HOOK_HUD_2D` and `MarrowScreen` active.
 pub const HUD_SUPPRESS_ALL_VANILLA: u32 = 1u32 << 7u32
+/// `Ui.set_hud_suppress` bit: suppress vanilla inventory status-effect cards (`EffectsInInventory.extractRenderState`).
+pub const HUD_SUPPRESS_INVENTORY_EFFECTS: u32 = 1u32 << 8u32
 /// Bitmask of all supported `Ui.set_hud_suppress` bits.
-pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_TEXT | HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_TEXTURE_OVERLAY | HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA | HUD_SUPPRESS_INVENTORY_EFFECTS
 
 /// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
 pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8

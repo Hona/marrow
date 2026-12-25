@@ -1606,7 +1606,7 @@ pub shareable service Ui {
     /// a declared `MCAT` namespace; never `minecraft` or `marrow`). Preserves exact caller order,
     /// snapshots `MCP1` data against later LRU eviction, deduplicates via `ItemStackLinkedSet`, and
     /// resets the creative-tab cache so open and future screens rebuild. `icon_item_hash == 0` keeps
-    /// the static `MCNT` icon. Capped at `MAX_CREATIVE_TAB_STACKS` (`1024`). Auto-cleared on disable,
+    /// the static `MCNT` icon. Capped at `MAX_CREATIVE_TAB_STACKS` (`2048`). Auto-cleared on disable,
     /// quarantine, reload, unload, disconnect, and shutdown. Client-only; denied on `.Server` hooks.
     fn creative_tab_set_stacks(tab_hash: u64, icon_item_hash: u64, icon_meta_id: u32, flags: u32, stacks: [CreativeTabStack]) -> bool
     /// Starts, modulates, or stops a per-mod-slot client-side `SoundEvent` voice handle without
@@ -1631,6 +1631,27 @@ pub shareable service Ui {
     /// mod slot and auto-cleared on disable, quarantine, unload, world swap, disconnect, and shutdown.
     /// Client-only; denied on `.Server` hooks.
     fn set_potion_color_override(potion_id_hash: u64, argb: u32) -> bool
+    /// Reads an ordered snapshot of a client `CreativeModeTab`'s display stacks (`tab_hash == 0`
+    /// selects `CreativeModeTabs.searchTab()`, including modded `Ui.creative_tab_set_stacks`
+    /// variants). Writes up to `min(out.len() / 20, CREATIVE_TAB_STACKS_MAX_PAGE)` packed 20-byte
+    /// LE `CreativeTabEntry` records (`item_hash: u64, meta_id: u32, tab_hash: u64`) starting at
+    /// `offset`, lazily interning non-empty `DataComponentPatch`es on the client. Returns the
+    /// total entry count (`>= 0`; pass empty `out` to probe), or `-1` when no client level is
+    /// loaded or `tab_hash` is unknown. Client-only; denied on `.Server` hooks.
+    fn creative_tab_stacks(tab_hash: u64, offset: u32, mut out: [u8]) -> i64
+    /// Parses, validates, and client-interns a bounded SNBT compound (`<= SNBT_MAX_BYTES`, depth
+    /// `<= SNBT_MAX_DEPTH`) as `SNBT_ITEM_CUSTOM_DATA` or `SNBT_ITEM_COMPONENTS`
+    /// (`DataComponentPatch`, resolved against the client level's registry access) merged onto
+    /// `base_meta_id`. Enforces `CLIENT_COMPONENT_INTERN_MAX_BYTES` (`256 KiB`), container depth,
+    /// and loot-seed redaction; rejects `marrow:*` wrapper keys and forbidden entity/BE IDs.
+    /// Returns the interned `meta_id` or `META_ID_INVALID`. Client-only; denied on `.Server` hooks.
+    fn component_intern_snbt_client(base_meta_id: u32, kind: u8, snbt: str) -> u32
+    /// Reads the open `StonecutterMenu.getVisibleRecipes()` outputs in exact server-synced button
+    /// index order for `MenuWrite.menu_button`. Writes up to `min(out.len() / 16, SELECTABLE_RECIPES_MAX)`
+    /// packed 16-byte LE `SelectableRecipeEntry` records (`result_hash: u64, result_count: u32, flags: u32`,
+    /// where bit 0 is `SELECTABLE_RECIPE_FLAG_SELECTED`). Returns total visible recipe count (`0`
+    /// when no stonecutter menu is open), or `-1` when denied. Client-only; denied on `.Server` hooks.
+    fn menu_selectable_recipes(mut out: [u8]) -> i64
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).

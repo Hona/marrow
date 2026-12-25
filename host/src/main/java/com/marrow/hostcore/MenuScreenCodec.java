@@ -56,6 +56,15 @@ public final class MenuScreenCodec {
     public static final int SCREEN_FLAG_QUICK_CRAFT_MMB = 1 << 9;
     public static final int SCREEN_FLAG_INVENTORY_SCREEN = 1 << 10;
     public static final int SCREEN_FLAG_MOUNT = 1 << 11;
+    public static final int SCREEN_FLAG_RECIPE_BOOK_OPEN = 1 << 12;
+    public static final int SCREEN_FLAG_EFFECTS_VISIBLE = 1 << 13;
+
+    // --- MMX1 companion vanilla container-screen exclusion rects (on CFG_MENU_MIRROR_RING) ---
+    public static final int MMX1_MAGIC = 0x3158_4D4D; // "MMX1"
+    public static final int MMX1_HEADER_BYTES = 16;
+    public static final int MMX1_RECT_BYTES = 16;
+    public static final int MMX1_MAX_RECTS = 8;
+    public static final int MMX1_MAX_RECORD_BYTES = MMX1_HEADER_BYTES + MMX1_MAX_RECTS * MMX1_RECT_BYTES;
 
     // --- MenuScreenInfo.carried_flags ---
     public static final int STACK_FLAG_BUNDLE = 1 << 0;
@@ -130,6 +139,42 @@ public final class MenuScreenCodec {
         Arrays.fill(dst, 0, MMS1_HEADER_BYTES, (byte) 0);
         Xxh64.putLe32(dst, 0, MMS1_MAGIC);
         return MMS1_HEADER_BYTES;
+    }
+
+    /**
+     * Encodes an {@code MMX1} companion exclusion-rect record ({@code 16 + count * 16} bytes) into
+     * {@code dst}. {@code rects} stores {@code (x, y, w, h)} float quads in logical GUI pixels.
+     * Returns the encoded byte length, or {@code 0} when arguments are invalid.
+     */
+    public static int encodeExclusions(byte[] dst, int containerId, float[] rects, int count) {
+        if (dst == null || count < 0 || count > MMX1_MAX_RECTS) {
+            return 0;
+        }
+        int total = MMX1_HEADER_BYTES + count * MMX1_RECT_BYTES;
+        if (dst.length < total || (count > 0 && (rects == null || rects.length < count * 4))) {
+            return 0;
+        }
+        Xxh64.putLe32(dst, 0, MMX1_MAGIC);
+        Xxh64.putLe32(dst, 4, count);
+        Xxh64.putLe32(dst, 8, containerId);
+        Xxh64.putLe32(dst, 12, 0);
+        for (int i = 0; i < count; i++) {
+            int r = i * 4;
+            float x = rects[r];
+            float y = rects[r + 1];
+            float w = rects[r + 2];
+            float h = rects[r + 3];
+            if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(w) || !Float.isFinite(h)
+                || w <= 0.0f || h <= 0.0f) {
+                return 0;
+            }
+            int off = MMX1_HEADER_BYTES + i * MMX1_RECT_BYTES;
+            Xxh64.putLe32(dst, off, Float.floatToRawIntBits(x));
+            Xxh64.putLe32(dst, off + 4, Float.floatToRawIntBits(y));
+            Xxh64.putLe32(dst, off + 8, Float.floatToRawIntBits(w));
+            Xxh64.putLe32(dst, off + 12, Float.floatToRawIntBits(h));
+        }
+        return total;
     }
 
     /** Writes the 16-byte {@code MMS1} open header into {@code dst[0..16)}. */

@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 661 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 664 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(661u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(664u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -157,7 +157,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 2u32, name: "OP_ADMIN_SET_WEATHER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 3u32, name: "OP_ADMIN_SET_TIME", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 4u32, local_idx: 4u32, name: "OP_ADMIN_BROADCAST", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 129u32 })
+    svcs.push(SdkServiceSpec { id: 5u32, name: "Ui", side: .Client, cap_bit: 1u64 << 5u64, op_count: 132u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 1u32, name: "OP_UI_VIEWPORT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 2u32, name: "OP_UI_TOKENS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 3u32, name: "OP_UI_MEASURE_TEXT", wire_rev: 1u32 })
@@ -287,6 +287,9 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 127u32, name: "OP_UI_BLOCK_SCENE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 128u32, name: "OP_UI_DRAW_GPU_TEX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 129u32, name: "OP_UI_SET_POTION_COLOR_OVERRIDE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 130u32, name: "OP_UI_CREATIVE_TAB_STACKS", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 131u32, name: "OP_UI_COMPONENT_INTERN_SNBT_CLIENT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 5u32, local_idx: 132u32, name: "OP_UI_MENU_SELECTABLE_RECIPES", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 6u32, name: "Gpu", side: .Client, cap_bit: 1u64 << 6u64, op_count: 83u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 1u32, name: "OP_GPU_MESH_REGISTER", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 6u32, local_idx: 2u32, name: "OP_GPU_MESH_DRAW_INSTANCED", wire_rev: 1u32 })
@@ -918,6 +921,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 661-opcode ABI v4 snapshot (17 services, #822 synthetic player, damage_ex, ender chest, tool check, teleport, fluid ops).
+    let p661_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 129u32, 83u32, 146u32, 139u32, 5u32, 15u32, 15u32, 9u32, 7u32, 5u32, 3u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p661_counts) is .Some(h661) {
+        if !out.contains(h661) {
+            out.push(h661)
+        }
     }
     // 652-opcode ABI v4 snapshot (17 services, #812 Data.tag_entries).
     let p652_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 129u32, 83u32, 144u32, 132u32, 5u32, 15u32, 15u32, 9u32, 7u32, 5u32, 3u32, 8u32]
@@ -1675,7 +1685,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(661u32)
+    assert validate_sdk_schema(schema) == .Ok(664u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2095,7 +2105,11 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WW_ENTITY_TELEPORT: u32 = 0x0889u32")
     assert emitted.contains("pub const OP_WW_FLUID_PICKUP_BLOCK: u32 = 0x088Au32")
     assert emitted.contains("pub const OP_WW_FLUID_PLACE_BLOCK: u32 = 0x088Bu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 661u32")
+    assert emitted.contains("pub const OP_UI_CREATIVE_TAB_STACKS: u32 = 0x0582u32")
+    assert emitted.contains("pub const OP_UI_COMPONENT_INTERN_SNBT_CLIENT: u32 = 0x0583u32")
+    assert emitted.contains("pub const OP_UI_MENU_SELECTABLE_RECIPES: u32 = 0x0584u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 664u32")
+    assert emitted.contains("0x4300B5E946B6B30Fu64 => true,")
     assert emitted.contains("0x8C08984EE81225F9u64 => true,")
     assert emitted.contains("0x726AA560EC18A9F7u64 => true,")
     assert emitted.contains("0xA7F67FB6E97AB12Fu64 => true,")

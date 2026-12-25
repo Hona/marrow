@@ -48,6 +48,7 @@ public final class Mc264Hooks {
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
     public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
     public static final String SCREEN_HOOKS = "com/marrow/mc264/Mc264ScreenHooks";
+    public static final String EMI_MENU = "com/marrow/mc264/Mc264EmiMenu";
     public static final String SCREEN_ACCESS = "com/marrow/hostcore/ScreenAccess";
     public static final String OPTIONS_SUB_SCREEN_ACCESS = "com/marrow/hostcore/OptionsSubScreenAccess";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
@@ -155,6 +156,10 @@ public final class Mc264Hooks {
     public static final String CLS_BOSS_HEALTH_OVERLAY = "net/minecraft/client/gui/components/BossHealthOverlay";
     public static final String CLS_PLAYER_TAB_OVERLAY = "net/minecraft/client/gui/components/PlayerTabOverlay";
     public static final String CLS_SUBTITLE_OVERLAY = "net/minecraft/client/gui/components/SubtitleOverlay";
+    public static final String CLS_EFFECTS_IN_INVENTORY =
+        "net/minecraft/client/gui/screens/inventory/EffectsInInventory";
+    public static final String CLS_RECIPE_BOOK_COMPONENT =
+        "net/minecraft/client/gui/screens/recipebook/RecipeBookComponent";
     public static final String CLS_DEBUG_SCREEN_ENTRY_LIST =
         "net/minecraft/client/gui/components/debug/DebugScreenEntryList";
     public static final String CLS_DEBUG_SCREEN_OVERLAY =
@@ -2735,6 +2740,16 @@ public final class Mc264Hooks {
             Hook.exit("extractRenderState", DESC_TOAST_EXTRACT,
                 HUD_PHASES, "onSubtitlesExtractExit", DESC_TOAST_EXTRACT,
                 Arg.aload(1))
+        )),
+        Map.entry(CLS_EFFECTS_IN_INVENTORY, List.of(
+            Hook.headVeto("extractRenderState", DESC_TOAST_EXTRACT,
+                HUD_PHASES, "shouldSuppressInventoryEffects", "()Z")
+        )),
+        Map.entry(CLS_RECIPE_BOOK_COMPONENT, List.of(
+            Hook.headVeto("toggleVisibility", "()V",
+                EMI_MENU, "onRecipeBookToggle",
+                "(Lnet/minecraft/client/gui/screens/recipebook/RecipeBookComponent;)Z",
+                Arg.THIS)
         )),
         Map.entry(CLS_DEBUG_SCREEN_ENTRY_LIST, List.of(
             Hook.headVeto("isCurrentlyEnabled", "(Lnet/minecraft/resources/ResourceKey;)Z",
