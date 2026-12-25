@@ -6779,6 +6779,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
                     raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, 0u32)
                 }
             }
+            let _lf: u64 = rt_flush_pending_lod(mut b_sl45[0u64])
             core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl45[0u64])
             core.active_caps_mask = compute_active_caps(core, b_sl45[0u64].mods)
             if frame_addr != 0u64 {

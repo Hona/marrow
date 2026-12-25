@@ -41,6 +41,17 @@ test "pillar_k_fc_codecs_and_validation" {
     bad.flags = CAM_DETACH_ACTIVE
     bad.yaw = nanf
     assert !detached_camera_spec_valid(bad)
+    // Coordinates past the world border rejected, because the game hangs on them.
+    let far: DetachedCameraSpec = detached_camera_spec_from_pose(true, CAMERA_COORD_MAX, -CAMERA_COORD_MAX, 0.0f64, 0.0f32, 0.0f32)
+    assert detached_camera_spec_valid(far)
+    far.z = 1.0e20f64
+    assert !detached_camera_spec_valid(far)
+    far.z = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    assert !detached_camera_spec_valid(far)
+    // The short form hides what belongs to the first person.
+    assert (far.flags & CAM_DETACH_LOCK_FIRST_PERSON) != 0u32
+        && (far.flags & CAM_DETACH_DISABLE_SMART_CULL) != 0u32
+        && (far.flags & CAM_DETACH_HIDE_IN_BLOCK_OVERLAY) != 0u32
     // Inactive zero spec valid.
     assert detached_camera_spec_valid(detached_camera_spec_empty())
 

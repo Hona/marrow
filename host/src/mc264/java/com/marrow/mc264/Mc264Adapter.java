@@ -10096,7 +10096,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static boolean shouldHideFirstPersonHand() {
         Mc264Adapter ad = active;
         Mc264CameraOps co = ad != null ? ad.cameraOps : null;
-        return co != null && co.isHandHidden();
+        return co != null && co.isHandHidden() || Mc264DetachedCamera.shouldHideHand();
     }
 
     private Mc264WorldItemText ensureWorldItemText() {

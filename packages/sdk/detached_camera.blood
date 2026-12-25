@@ -27,6 +27,9 @@ pub const CAM_DETACH_SNAP_ROTATION: u32 = 1u32 << 9u32
 /// Bitmask of all valid `DetachedCameraSpec.flags` bits.
 pub const CAM_DETACH_FLAG_MASK: u32 = (1u32 << 10u32) - 1u32
 
+/// Largest absolute camera coordinate in blocks (`30,000,000`, the world border).
+pub const CAMERA_COORD_MAX: f64 = 30_000_000.0f64
+
 /// Exact little-endian wire byte size of `DetachedCameraSpec` (`76` bytes).
 pub const DETACHED_CAMERA_SPEC_WIRE_BYTES: u64 = 76u64
 
@@ -39,13 +42,13 @@ pub const LIGHTMAP_BRIGHTNESS_MAX: f32 = 16.0f32
 pub const INPUT_CAP_MOVEMENT: u32 = 1u32 << 0u32
 /// `InputWrite.set_player_input_capture` bit 1: snapshot `keyPresses.shift()` into the neutral `ClientInput` when movement capture starts.
 pub const INPUT_CAP_KEEP_SNEAK: u32 = 1u32 << 1u32
-/// `InputWrite.set_player_input_capture` bit 2: veto `KeyMapping`/`ToggleKeyMapping.setDown` on `mc.options.keyShift`.
+/// `InputWrite.set_player_input_capture` bit 2: veto `KeyMapping`/`ToggleKeyMapping.setDown` on `mc.options.keyShift` while the sneak setting is "Toggle".
 pub const INPUT_CAP_FREEZE_SNEAK_TOGGLE: u32 = 1u32 << 2u32
 /// `InputWrite.set_player_input_capture` bit 3: intercept `LocalPlayer.turn` inside `MouseHandler.turnPlayer` and feed `Input.take_captured_look`.
 pub const INPUT_CAP_LOOK: u32 = 1u32 << 3u32
-/// `InputWrite.set_player_input_capture` bit 4: freeze client-side `LocalPlayer.move` motion (never blocks server `handleMovePlayer` teleports).
+/// `InputWrite.set_player_input_capture` bit 4: freeze client-side `LocalPlayer.move` motion (never blocks server `handleMovePlayer` teleports). A player frozen in the air is kicked after about 4 seconds by a server without `allow-flight`.
 pub const INPUT_CAP_FREEZE_LOCAL_PLAYER: u32 = 1u32 << 4u32
-/// `InputWrite.set_player_input_capture` bit 5: suppress client attack, continue-attack, pick-block, `useItemOn`, and entity `interact`.
+/// `InputWrite.set_player_input_capture` bit 5: suppress client attack, continue-attack, pick-block, `useItem`, `useItemOn`, and entity `interact`.
 pub const INPUT_CAP_BLOCK_INTERACT: u32 = 1u32 << 5u32
 /// `InputWrite.set_player_input_capture` bit 6: block client `interact` and `attack` when the target is the local player.
 pub const INPUT_CAP_BLOCK_SELF_TARGET: u32 = 1u32 << 6u32
@@ -106,7 +109,8 @@ pub fn detached_camera_spec_from_pose(active: bool, x: f64, y: f64, z: f64, yaw:
         return detached_camera_spec_empty()
     }
     DetachedCameraSpec {
-        flags: CAM_DETACH_ACTIVE | CAM_DETACH_SHOW_LOCAL_PLAYER | CAM_DETACH_SNAP_ROTATION,
+        flags: CAM_DETACH_ACTIVE | CAM_DETACH_LOCK_FIRST_PERSON | CAM_DETACH_DISABLE_SMART_CULL
+            | CAM_DETACH_SHOW_LOCAL_PLAYER | CAM_DETACH_HIDE_IN_BLOCK_OVERLAY | CAM_DETACH_SNAP_ROTATION,
         prev_x: x, prev_y: y, prev_z: z,
         x, y, z,
         yaw, pitch: clamp_camera_pitch(pitch),
@@ -120,7 +124,8 @@ pub fn clamp_camera_pitch(pitch: f32) -> f32 {
     if pitch < -90.0f32 { -90.0f32 } else if pitch > 90.0f32 { 90.0f32 } else { pitch }
 }
 
-/// Returns `true` when `spec` has no unknown flag bits and all floats are finite.
+/// Returns `true` when `spec` has no unknown flag bits, all floats are finite, and every coordinate lies
+/// within `CAMERA_COORD_MAX`. The game hangs on coordinates far outside.
 @budget(max_heap_allocs: 0)
 pub fn detached_camera_spec_valid(spec: DetachedCameraSpec) -> bool {
     if (spec.flags & (~CAM_DETACH_FLAG_MASK)) != 0u32 {
@@ -129,8 +134,9 @@ pub fn detached_camera_spec_valid(spec: DetachedCameraSpec) -> bool {
     if (spec.flags & CAM_DETACH_ACTIVE) == 0u32 {
         return spec.flags == 0u32
     }
-    std.f64.is_finite(spec.prev_x) && std.f64.is_finite(spec.prev_y) && std.f64.is_finite(spec.prev_z)
-        && std.f64.is_finite(spec.x) && std.f64.is_finite(spec.y) && std.f64.is_finite(spec.z)
+    std.f64.abs(spec.prev_x) <= CAMERA_COORD_MAX && std.f64.abs(spec.prev_y) <= CAMERA_COORD_MAX
+        && std.f64.abs(spec.prev_z) <= CAMERA_COORD_MAX && std.f64.abs(spec.x) <= CAMERA_COORD_MAX
+        && std.f64.abs(spec.y) <= CAMERA_COORD_MAX && std.f64.abs(spec.z) <= CAMERA_COORD_MAX
         && std.f32.is_finite(spec.yaw) && std.f32.is_finite(spec.pitch)
         && std.f32.is_finite(spec.x_bob_o) && std.f32.is_finite(spec.y_bob_o)
         && std.f32.is_finite(spec.x_bob) && std.f32.is_finite(spec.y_bob)

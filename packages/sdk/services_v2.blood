@@ -2292,7 +2292,9 @@ pub shareable service Gpu {
     fn bones_upload(first_bone: u16, mats_3x4: [f32]) -> bool
     /// Queues packed 32-byte particle instance records with blend mode `blend`; returns `true` if accepted.
     fn particles_draw(blend: u8, instances_32b: [u8]) -> bool
-    /// Enables or disables a detached camera override at world pose `(x, y, z, yaw, pitch)`.
+    /// Enables or disables a detached camera override at world pose `(x, y, z, yaw, pitch)`. Shows the local
+    /// player unless the camera is inside them, and hides hand and in-block overlay. Ignores non-finite values
+    /// and coordinates past `CAMERA_COORD_MAX`.
     fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32)
     /// Sets the calling mod's multiplicative linear-degree world FOV scale (`1.0` clears; clamped to
     /// `FOV_SCALE_MIN..=FOV_SCALE_MAX`, effective FOV `clamp(base_fov * scale, 1.0, 179.0)`).

@@ -7543,6 +7543,9 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LOOT_TABLE, false), "client targets LootTable");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE, false), "client targets MultiPlayerGameMode");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE, true), "dedicated server skips MultiPlayerGameMode");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_MULTI_PLAYER_GAME_MODE, false).stream()
+                .anyMatch(h -> h.methodName().equals("useItem") && h.targetName().equals("overrideUseItemOn")),
+            "blocked interaction also covers items used in the air");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),

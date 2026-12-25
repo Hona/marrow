@@ -222,6 +222,10 @@ priv fn cam_recompute_detached_and_ext(mut cam: CameraBridgeState, force_detache
         cam.active_lightmap = nl
         cam.active_input_cap = ni
         cam.pending_ext = true
+        if (ni & marrow.INPUT_CAP_LOOK) == 0u32 {
+            cam.captured_dyaw = 0.0f32
+            cam.captured_dpitch = 0.0f32
+        }
     }
 }
 
@@ -248,6 +252,9 @@ pub fn rt_cam_apply_mgm1_captured_look(mut cam: CameraBridgeState, src: [u8]) ->
     let dp: f32 = wire.get_f32_le(src, 12u64)
     if !std.f32.is_finite(dy) || !std.f32.is_finite(dp) {
         return false
+    }
+    if (cam.active_input_cap & marrow.INPUT_CAP_LOOK) == 0u32 {
+        return true
     }
     let ny: f32 = cam.captured_dyaw + dy
     let np: f32 = cam.captured_dpitch + dp
@@ -602,7 +609,7 @@ pub fn rt_svc_dispatch_gpu_cam(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let spec: marrow.DetachedCameraSpec = marrow.detached_camera_spec_from_pose(active, pos.x, pos.y, pos.z, yaw, pitch)
-        if !rt_cam_set_detached(mut b_sl[0u64], mod_slot, spec) {
+        if marrow.detached_camera_spec_valid(spec) && !rt_cam_set_detached(mut b_sl[0u64], mod_slot, spec) {
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         abi_vtable.SVC_ERR_OK

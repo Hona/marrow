@@ -13,6 +13,7 @@ import net.minecraft.client.CameraType;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
@@ -416,7 +417,9 @@ public final class Mc264DetachedCamera {
             }
             return false;
         }
-        if (cam == null || MH_CAM_SET_POS == null || MH_CAM_SET_ROT == null || VH_CAM_DETACHED == null) {
+        Minecraft mc = Minecraft.getInstance();
+        if (cam == null || MH_CAM_SET_POS == null || MH_CAM_SET_ROT == null || VH_CAM_DETACHED == null
+            || mc != null && mc.gui != null && mc.gui.screen() instanceof LevelLoadingScreen) {
             return false;
         }
         if (snapEyeHeightPending) {
@@ -430,7 +433,7 @@ public final class Mc264DetachedCamera {
         lastInterpX = ix;
         lastInterpY = iy;
         lastInterpZ = iz;
-        boolean showPlayer = (fl & LodBridgeCodec.CAM_DETACH_SHOW_LOCAL_PLAYER) != 0;
+        boolean showPlayer = (fl & LodBridgeCodec.CAM_DETACH_SHOW_LOCAL_PLAYER) != 0 && !insidePlayer();
         try {
             VH_CAM_DETACHED.set(cam, showPlayer);
             MH_CAM_SET_ROT.invokeExact(cam, liveYaw, livePitch);
@@ -439,6 +442,18 @@ public final class Mc264DetachedCamera {
         } catch (Throwable ex) {
             return false;
         }
+    }
+
+    /** Returns {@code true} while the camera is detached and the hand does not follow it. */
+    public static boolean shouldHideHand() {
+        return (detachFlags & LodBridgeCodec.CAM_DETACH_ACTIVE) != 0
+            && (detachFlags & LodBridgeCodec.CAM_DETACH_HAND_FOLLOW_CAMERA) == 0;
+    }
+
+    private static boolean insidePlayer() {
+        Minecraft mc = Minecraft.getInstance();
+        LocalPlayer me = mc != null ? mc.player : null;
+        return me != null && me.getBoundingBox().inflate(0.4 * me.getScale()).contains(lastInterpX, lastInterpY, lastInterpZ);
     }
 
     /** {@code HEAD_OVERRIDE_REF} on {@code Camera.calculateFogType()} and {@code Camera.getFogType()}. */
@@ -487,7 +502,7 @@ public final class Mc264DetachedCamera {
         int fl = detachFlags;
         if ((fl & LodBridgeCodec.CAM_DETACH_ACTIVE) == 0
             || (fl & LodBridgeCodec.CAM_DETACH_OUTLINE_LOCAL_PLAYER) == 0
-            || lrs == null) {
+            || lrs == null || insidePlayer()) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -625,7 +640,7 @@ public final class Mc264DetachedCamera {
             return false;
         }
         Minecraft mc = Minecraft.getInstance();
-        return mc != null && mc.options != null && mapping == mc.options.keyShift;
+        return mc != null && mc.options != null && mapping == mc.options.keyShift && mc.options.toggleCrouch().get();
     }
 
     /** {@code HEAD} on {@code ClientPacketListener.handleMovePlayer}. */
