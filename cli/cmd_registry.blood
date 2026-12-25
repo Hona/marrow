@@ -1252,14 +1252,18 @@ priv fn pick_pack_version(p: RegPack, wanted: str) -> Result<RegPackVersion, str
         let idx: u64 = p.versions.len()
         while idx > 0u64 {
             idx -= 1u64
-            if !p.versions[idx].yanked {
+            let fits: bool = p.versions[idx].mc == PLAY_SUPPORTED_MC
+            if !p.versions[idx].yanked && (fits || found is .None) {
                 found = .Some(idx)
-                break
+                if fits { break }
             }
         }
     }
     let .Some(fi) = found else {
         return .Err(if wanted.len() > 0u64 { "pack '${p.id}' has no version '${wanted}'" } else { "all versions of pack '${p.id}' are yanked" })
+    }
+    if p.versions[fi].yanked {
+        return .Err("pack '${p.id}@${p.versions[fi].version}' is yanked; choose another version")
     }
     let refs: Vec<RegPackModRef> = Vec.with_capacity<RegPackModRef>(p.versions[fi].mods.len())
     let j: u64 = 0u64
