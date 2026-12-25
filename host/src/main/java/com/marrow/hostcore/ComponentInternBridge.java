@@ -525,6 +525,7 @@ public final class ComponentInternBridge {
     private int nextJvmId = JVM_META_ID_MIN;
     private boolean jvmIdsExhausted;
     private long evictedCount;
+    private long emittedDeltaBytes;
     private volatile long clearEpoch;
 
     /** Creates a bridge with default limits ({@code 65,536} entries, {@code 16 MiB}) and no delta sink. */
@@ -681,6 +682,17 @@ public final class ComponentInternBridge {
     public long evictedCount() {
         synchronized (lock) {
             return evictedCount;
+        }
+    }
+
+    /**
+     * Returns the monotonic count of {@code "MCD1"} delta bytes accepted by the installed
+     * {@link DeltaSink} (both definition and eviction frames). Never decreases on eviction or
+     * {@link #clear()}.
+     */
+    public long emittedDeltaBytes() {
+        synchronized (lock) {
+            return emittedDeltaBytes;
         }
     }
 
@@ -1002,6 +1014,7 @@ public final class ComponentInternBridge {
                     jvmIdsExhausted = savedExhausted;
                     return META_ID_INVALID;
                 }
+                emittedDeltaBytes += frame.length;
             }
             byte[] copy = Arrays.copyOfRange(canonical, off, off + len);
             Entry added = new Entry(assigned, copy, hash, retain ? 1 : 0);
@@ -1469,6 +1482,7 @@ public final class ComponentInternBridge {
             if (!deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, e.metaId, frame, 0, DELTA_HEADER_BYTES)) {
                 return false;
             }
+            emittedDeltaBytes += DELTA_HEADER_BYTES;
         }
         removeEntryLocked(e, true);
         return true;

@@ -6,8 +6,8 @@ package com.marrow.hostcore;
  * {@code world_mirror} ({@code WorldRead.entity_uuid}, {@code entity_custom_name},
  * {@code entity_item}, {@code entity_item_details}, and server-only {@code entity_target}).
  *
- * <p>Unnamed, empty-handed entities encode in 28 bytes (12-byte record header plus 16-byte
- * UUID). Held or dropped item stacks and custom names are omitted when absent.
+ * <p>Unnamed, empty-handed, unarmored entities encode in 28 bytes (12-byte record header plus
+ * 16-byte UUID). Held, dropped, or worn item stacks and custom names are omitted when absent.
  */
 public final class EntityExtrasCodec {
     /** Four-byte little-endian magic {@code "EEX1"} ({@code 0x31584545}). */
@@ -20,15 +20,19 @@ public final class EntityExtrasCodec {
     public static final int RECORD_HEADER_BYTES = 12;
     /** Byte length of an encoded {@code (uuid_hi, uuid_lo)} pair ({@code 16}). */
     public static final int UUID_BYTES = 16;
-    /** Byte length of one encoded hand entry ({@code 24} B stack + {@code 36} B summary = {@code 60}). */
+    /** Byte length of one encoded item entry ({@code 24} B stack + {@code 36} B summary = {@code 60}). */
     public static final int ITEM_BYTES = PlayerInvSync.PLAYER_SLOT_BYTES + ItemDetailsCodec.SUMMARY_BYTES;
     /** Maximum retained plain UTF-8 bytes for one entity custom name ({@code 512}). */
     public static final int MAX_CUSTOM_NAME_BYTES = 512;
     /** Byte length of an encoded server-side attack target entity ID ({@code 8}). */
     public static final int TARGET_BYTES = 8;
-    /** Hard upper bound on one {@code EEX1} record ({@code 668} bytes). */
+    /** Number of hand item slots ({@code 0} = main hand or dropped item, {@code 1} = off hand). */
+    public static final int HAND_SLOTS = 2;
+    /** Total item slots ({@code 0..1} hands, {@code 2..7} feet/legs/chest/head/body/saddle). */
+    public static final int ITEM_SLOTS = 8;
+    /** Hard upper bound on one {@code EEX1} record ({@code 1029} bytes). */
     public static final int MAX_RECORD_BYTES =
-        RECORD_HEADER_BYTES + UUID_BYTES + ITEM_BYTES * 2 + MAX_CUSTOM_NAME_BYTES + TARGET_BYTES;
+        RECORD_HEADER_BYTES + UUID_BYTES + ITEM_BYTES * ITEM_SLOTS + MAX_CUSTOM_NAME_BYTES + TARGET_BYTES + 1;
     /** Maximum records allowed in a single {@code EEX1} batch ({@code 4096}). */
     public static final int MAX_RECORDS_PER_BATCH = 4096;
     /** Target maximum byte size of one {@code EEX1} batch frame ({@code 61,440} bytes, matching {@code MEM1}). */
@@ -54,6 +58,12 @@ public final class EntityExtrasCodec {
     public static final int HAS_OFF_ITEM = 8;
     /** {@link #OP_SET} mask bit 4: trailing non-zero 8-byte server-side attack target entity ID present. */
     public static final int HAS_TARGET = 16;
+    /**
+     * {@link #OP_SET} mask bit 5: trailing worn items present, encoded as a non-zero 1-byte slot
+     * bitmap (bits {@code 2..7}, bits {@code 0..1} zero) followed by one 60-byte stack and summary
+     * per set bit in ascending slot order.
+     */
+    public static final int HAS_WORN_ITEMS = 32;
 
     private EntityExtrasCodec() {}
 
@@ -100,6 +110,33 @@ public final class EntityExtrasCodec {
             n += TARGET_BYTES;
         }
         return n;
+    }
+
+    /**
+     * Returns the exact encoded byte length of an {@link #OP_SET} record carrying up to
+     * {@link #ITEM_SLOTS} encoded 24-byte stacks, or {@code 0} when {@code stacks24} is
+     * {@code null} or does not have length {@link #ITEM_SLOTS}. {@code nameLen < 0} means no
+     * custom name is present.
+     */
+    public static int setRecordSize(boolean hasUuid, int nameLen, byte[][] stacks24, boolean hasTarget) {
+        if (stacks24 == null || stacks24.length != ITEM_SLOTS) {
+            return 0;
+        }
+        int n = setRecordSize(
+            hasUuid, nameLen, isEncodedStackNonEmpty(stacks24[0]), isEncodedStackNonEmpty(stacks24[1]), hasTarget
+        );
+        int worn = Integer.bitCount(wornSlots(stacks24));
+        return worn == 0 ? n : n + 1 + worn * ITEM_BYTES;
+    }
+
+    private static int wornSlots(byte[][] stacks24) {
+        int slots = 0;
+        for (int slot = HAND_SLOTS; slot < ITEM_SLOTS; slot++) {
+            if (isEncodedStackNonEmpty(stacks24[slot])) {
+                slots |= 1 << slot;
+            }
+        }
+        return slots;
     }
 
     /**
@@ -200,16 +237,51 @@ public final class EntityExtrasCodec {
         byte[] offSummary36,
         long targetEntityId
     ) {
-        if (dst == null || entityId == 0L || off < 0 || off > dst.length) {
+        byte[][] stacks24 = new byte[ITEM_SLOTS][];
+        byte[][] summaries36 = new byte[ITEM_SLOTS][];
+        stacks24[0] = mainStack24;
+        summaries36[0] = mainSummary36;
+        stacks24[1] = offStack24;
+        summaries36[1] = offSummary36;
+        return encodeSet(
+            dst, off, entityId, hasUuid, uuidHi, uuidLo, customNameUtf8, stacks24, summaries36, targetEntityId
+        );
+    }
+
+    /**
+     * Encodes one {@link #OP_SET} record at {@code dst[off..]} carrying held, dropped, and worn
+     * item slots ({@code stacks24} and {@code summaries36} of length {@link #ITEM_SLOTS}) plus an
+     * optional server-side attack target entity ID ({@code 0L} omits {@link #HAS_TARGET}).
+     *
+     * <p>Worn slots ({@code 2..7}) are written after the optional target entity ID as a 1-byte
+     * slot bitmap followed by one 60-byte entry per set bit in ascending order, and omitted when
+     * every worn slot is empty.
+     *
+     * @return exact number of bytes written, or {@code 0} when arguments are invalid or {@code dst}
+     *     is too small
+     */
+    public static int encodeSet(
+        byte[] dst,
+        int off,
+        long entityId,
+        boolean hasUuid,
+        long uuidHi,
+        long uuidLo,
+        byte[] customNameUtf8,
+        byte[][] stacks24,
+        byte[][] summaries36,
+        long targetEntityId
+    ) {
+        if (dst == null || entityId == 0L || off < 0 || off > dst.length
+            || stacks24 == null || summaries36 == null
+            || stacks24.length != ITEM_SLOTS || summaries36.length != ITEM_SLOTS) {
             return 0;
         }
-        boolean hasMain = isEncodedStackNonEmpty(mainStack24);
-        if (hasMain && (mainSummary36 == null || mainSummary36.length < ItemDetailsCodec.SUMMARY_BYTES)) {
-            return 0;
-        }
-        boolean hasOff = isEncodedStackNonEmpty(offStack24);
-        if (hasOff && (offSummary36 == null || offSummary36.length < ItemDetailsCodec.SUMMARY_BYTES)) {
-            return 0;
+        for (int slot = 0; slot < ITEM_SLOTS; slot++) {
+            if (isEncodedStackNonEmpty(stacks24[slot])
+                && (summaries36[slot] == null || summaries36[slot].length < ItemDetailsCodec.SUMMARY_BYTES)) {
+                return 0;
+            }
         }
         boolean hasName = customNameUtf8 != null;
         int nameLen = 0;
@@ -219,15 +291,17 @@ public final class EntityExtrasCodec {
             );
         }
         boolean hasTarget = targetEntityId != 0L;
-        int need = setRecordSize(hasUuid, hasName ? nameLen : -1, hasMain, hasOff, hasTarget);
-        if (dst.length - off < need) {
+        int need = setRecordSize(hasUuid, hasName ? nameLen : -1, stacks24, hasTarget);
+        if (need == 0 || dst.length - off < need) {
             return 0;
         }
+        int worn = wornSlots(stacks24);
         int mask = (hasUuid ? HAS_UUID : 0)
             | (hasName ? HAS_CUSTOM_NAME : 0)
-            | (hasMain ? HAS_MAIN_ITEM : 0)
-            | (hasOff ? HAS_OFF_ITEM : 0)
-            | (hasTarget ? HAS_TARGET : 0);
+            | (isEncodedStackNonEmpty(stacks24[0]) ? HAS_MAIN_ITEM : 0)
+            | (isEncodedStackNonEmpty(stacks24[1]) ? HAS_OFF_ITEM : 0)
+            | (hasTarget ? HAS_TARGET : 0)
+            | (worn != 0 ? HAS_WORN_ITEMS : 0);
         ComponentInternBridge.putI64Le(dst, off, entityId);
         dst[off + 8] = OP_SET;
         dst[off + 9] = (byte) mask;
@@ -238,20 +312,7 @@ public final class EntityExtrasCodec {
             ComponentInternBridge.putI64Le(dst, cur + 8, uuidLo);
             cur += UUID_BYTES;
         }
-        if (hasMain) {
-            System.arraycopy(mainStack24, 0, dst, cur, PlayerInvSync.PLAYER_SLOT_BYTES);
-            System.arraycopy(
-                mainSummary36, 0, dst, cur + PlayerInvSync.PLAYER_SLOT_BYTES, ItemDetailsCodec.SUMMARY_BYTES
-            );
-            cur += ITEM_BYTES;
-        }
-        if (hasOff) {
-            System.arraycopy(offStack24, 0, dst, cur, PlayerInvSync.PLAYER_SLOT_BYTES);
-            System.arraycopy(
-                offSummary36, 0, dst, cur + PlayerInvSync.PLAYER_SLOT_BYTES, ItemDetailsCodec.SUMMARY_BYTES
-            );
-            cur += ITEM_BYTES;
-        }
+        cur = putItems(dst, cur, 0, HAND_SLOTS, stacks24, summaries36);
         if (nameLen > 0) {
             System.arraycopy(customNameUtf8, 0, dst, cur, nameLen);
             cur += nameLen;
@@ -260,6 +321,23 @@ public final class EntityExtrasCodec {
             ComponentInternBridge.putI64Le(dst, cur, targetEntityId);
             cur += TARGET_BYTES;
         }
+        if (worn != 0) {
+            dst[cur] = (byte) worn;
+            cur = putItems(dst, cur + 1, HAND_SLOTS, ITEM_SLOTS, stacks24, summaries36);
+        }
         return cur - off;
+    }
+
+    private static int putItems(byte[] dst, int cur, int from, int to, byte[][] stacks24, byte[][] summaries36) {
+        for (int slot = from; slot < to; slot++) {
+            if (isEncodedStackNonEmpty(stacks24[slot])) {
+                System.arraycopy(stacks24[slot], 0, dst, cur, PlayerInvSync.PLAYER_SLOT_BYTES);
+                System.arraycopy(
+                    summaries36[slot], 0, dst, cur + PlayerInvSync.PLAYER_SLOT_BYTES, ItemDetailsCodec.SUMMARY_BYTES
+                );
+                cur += ITEM_BYTES;
+            }
+        }
+        return cur;
     }
 }

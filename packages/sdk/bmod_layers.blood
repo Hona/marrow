@@ -4582,7 +4582,7 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, 0u64)
     }
     fn entity_item(entity: ai.EntityId, hand: u8) -> StackHandle {
-        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
             return stack_handle_empty()
         }
         let req: [u8; 12] = [0u8; 12]
@@ -4591,7 +4591,7 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         bmod_call_stack_handle(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_ITEM, req)
     }
     fn entity_item_details(entity: ai.EntityId, hand: u8) -> Option<ItemDetails> {
-        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_HAND_COUNT {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || hand >= ENTITY_ITEM_SLOT_COUNT {
             return .None
         }
         let req: [u8; 12] = [0u8; 12]

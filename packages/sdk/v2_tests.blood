@@ -3849,7 +3849,10 @@ test "issue_329_sim_host_entity_extras_and_compat_hash" {
     sim_set_entity_item(s, mob, ENTITY_HAND_MAIN, st)
     sim_set_entity_item_details(s, mob, ENTITY_HAND_MAIN, .Some(det))
     sim_set_entity_item(s, mob, ENTITY_HAND_OFF, off_st)
-    sim_set_entity_item(s, mob, 2u8, st) // ignored
+    sim_set_entity_item(s, mob, ENTITY_ARMOR_HEAD, st)
+    sim_set_entity_item_details(s, mob, ENTITY_ARMOR_HEAD, .Some(det))
+    sim_set_entity_item(s, mob, ENTITY_ITEM_SLOT_COUNT, st) // ignored
+    sim_set_entity_item_details(s, mob, ENTITY_ITEM_SLOT_COUNT, .Some(det)) // ignored
     sim_set_entity_uuid(s, unknown, .Some((1u64, 2u64))) // not alive -> ignored on read
 
     let buf: [u8; 600] = [0u8; 600]
@@ -3864,8 +3867,12 @@ test "issue_329_sim_host_entity_extras_and_compat_hash" {
         assert short[0u64] == 'M' && short[1u64] == 'o'
         assert WorldRead.entity_item(mob, ENTITY_HAND_OFF) == off_st
         assert WorldRead.entity_item_details(mob, ENTITY_HAND_OFF) is .None
-        assert stack_handle_is_empty(WorldRead.entity_item(mob, 2u8))
-        assert WorldRead.entity_item_details(mob, 2u8) is .None
+        assert WorldRead.entity_item(mob, ENTITY_ARMOR_HEAD) == st
+        assert WorldRead.entity_item_details(mob, ENTITY_ARMOR_HEAD) == .Some(det)
+        assert stack_handle_is_empty(WorldRead.entity_item(mob, ENTITY_ARMOR_FEET))
+        assert WorldRead.entity_item_details(mob, ENTITY_ARMOR_FEET) is .None
+        assert stack_handle_is_empty(WorldRead.entity_item(mob, ENTITY_ITEM_SLOT_COUNT))
+        assert WorldRead.entity_item_details(mob, ENTITY_ITEM_SLOT_COUNT) is .None
         assert WorldRead.entity_uuid(unknown) is .None
         assert WorldRead.entity_uuid(ai.ENTITY_NULL) is .None
         assert WorldRead.entity_custom_name(unknown, mut probe) == -1i64

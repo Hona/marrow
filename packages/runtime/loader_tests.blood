@@ -15626,7 +15626,13 @@ test "issue_329_entity_extras_ring_and_vtable" {
         let eex: [u8; 512] = [0u8; 512]
         let ep: u64 = world_mirror.EEX1_HEADER_BYTES
         ep += world_mirror.encode_eex1_set(mut eex, ep, p_id, .Some((0x1001u64, 0x2002u64)), false, empty_b, .Some((axe, axe_d)), .None)
-        ep += world_mirror.encode_eex1_set(mut eex, ep, m_id, .Some((0x3003u64, 0x4004u64)), true, "Captain", .None, .Some((axe, axe_d)))
+        let m_items: [world_mirror.EntityExtrasItem; 4] = [
+            world_mirror.EntityExtrasItem { slot: marrow.ENTITY_HAND_OFF, stack: axe, details: axe_d },
+            world_mirror.EntityExtrasItem { slot: marrow.ENTITY_ARMOR_FEET, stack: gem, details: gem_d },
+            world_mirror.EntityExtrasItem { slot: marrow.ENTITY_ARMOR_HEAD, stack: axe, details: axe_d },
+            world_mirror.EntityExtrasItem { slot: marrow.ENTITY_SADDLE, stack: axe, details: axe_d },
+        ]
+        ep += world_mirror.encode_eex1_set_items(mut eex, ep, m_id, .Some((0x3003u64, 0x4004u64)), true, "Captain", m_items, 0u64)
         ep += world_mirror.encode_eex1_set(mut eex, ep, d_id, .Some((0x5005u64, 0x6006u64)), false, empty_b, .Some((gem, gem_d)), .None)
         assert world_mirror.encode_eex1_header(mut eex, 0u64, 0u8, 3u32, 1u32)
         assert dual_ring_push(em_addr, eex[0u64..ep])
@@ -15667,13 +15673,20 @@ test "issue_329_entity_extras_ring_and_vtable" {
                 assert d_main.key.bits == 0xD1A0u64 && d_main.amount == 12i64 && d_main.aux_val == 0u64
                 assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(de, marrow.ENTITY_HAND_OFF))
                 assert marrow.WorldRead.entity_item_details(de, marrow.ENTITY_HAND_OFF) is .None
-                assert marrow.WorldRead.entity_item_details(de, 2u8) is .None
+                assert marrow.WorldRead.entity_item(me, marrow.ENTITY_ARMOR_HEAD) == p_main
+                assert marrow.WorldRead.entity_item_details(me, marrow.ENTITY_ARMOR_HEAD) == .Some(m_det)
+                assert marrow.WorldRead.entity_item(me, marrow.ENTITY_ARMOR_FEET) == d_main
+                assert marrow.WorldRead.entity_item(me, marrow.ENTITY_SADDLE) == p_main
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(me, marrow.ENTITY_ARMOR_LEGS))
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(me, marrow.ENTITY_ARMOR_CHEST))
+                assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(de, marrow.ENTITY_ARMOR_HEAD))
+                assert marrow.WorldRead.entity_item_details(de, marrow.ENTITY_ITEM_SLOT_COUNT) is .None
             }
         }
 
-        // Raw vtable call with hand >= 2 returns empty StackHandle / absent ItemDetails.
-        wire.put_u64_le(mut req12, 0u64, p_id)
-        req12[8u64] = 2u8
+        // Raw vtable call with a slot past the last one returns empty StackHandle / absent ItemDetails.
+        wire.put_u64_le(mut req12, 0u64, m_id)
+        req12[8u64] = marrow.ENTITY_ITEM_SLOT_COUNT
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM, req12, mut out64) == 24i32
         assert wire.get_u64_le(out64, 0u64) == 0u64 && wire.get_i64_le(out64, 8u64) == 0i64
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_ok, marrow.OP_WR_ENTITY_ITEM_DETAILS, req12, mut out64) == 37i32

@@ -101,6 +101,8 @@ test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
     sim_set_entity_custom_name(s, p1_back, .Some("Alex"))
     sim_set_entity_item(s, player_entity(1u32), ENTITY_HAND_MAIN, horn)
     sim_set_entity_item_details(s, p1_back, ENTITY_HAND_MAIN, .Some(det))
+    sim_set_entity_item(s, player_entity(1u32), ENTITY_ARMOR_HEAD, horn)
+    sim_set_entity_item_details(s, p1_back, ENTITY_ARMOR_HEAD, .Some(det))
     sim_set_player_selected_slot(s, player_entity(1u32).bits, 3u32)
 
     let name_buf: [u8; 16] = [0u8; 16]
@@ -122,6 +124,8 @@ test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
         assert WorldRead.entity_uuid(p1_back) == .Some((0xAAu64, 0xBBu64))
         assert WorldRead.entity_uuid(player_entity(2u32)) is .None
         assert WorldRead.entity_item(p1_back, ENTITY_HAND_MAIN) == horn
+        assert WorldRead.entity_item(p1_back, ENTITY_ARMOR_HEAD) == horn
+        assert WorldRead.entity_item_details(player_entity(1u32), ENTITY_ARMOR_HEAD) == .Some(det)
         assert WorldRead.player_selected_slot(1u64) == 3u32
         assert WorldRead.player_selected_slot(p1_back.bits) == 3u32
 

@@ -141,3 +141,28 @@ test "finds hostile zombie in SimHost" {
 ```
 
 Player sleeping state is tracked separately on `PlayerVitals.flags` (`PLAYER_FLAG_SLEEPING`) via `marrow.sim_set_player_vitals`.
+
+## 5. Read what an entity holds and wears {#worn}
+
+`WorldRead.entity_item(entity, slot)` returns one item of a mob, player, or armor stand. `WorldRead.entity_item_details(entity, slot)` returns its damage, enchantment count, and flags. Both work in client and server hooks.
+
+| Slot | What it reads |
+| --- | --- |
+| `ENTITY_HAND_MAIN`, `ENTITY_HAND_OFF` | Held items. The main hand slot is also the stack of a dropped item. |
+| `ENTITY_ARMOR_FEET`, `ENTITY_ARMOR_LEGS`, `ENTITY_ARMOR_CHEST`, `ENTITY_ARMOR_HEAD` | Worn armor. The head slot also holds blocks and player heads. |
+| `ENTITY_ARMOR_BODY` | Horse armor, wolf armor, a llama carpet, or a happy ghast harness. |
+| `ENTITY_SADDLE` | A saddle. |
+
+```blood title=worn.blood
+namespace my_mod
+
+/// Returns `true` when the helmet of `entity` has less than a tenth of its durability left.
+pub fn helmet_almost_broken(entity: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let .Some(d) = marrow.WorldRead.entity_item_details(entity, marrow.ENTITY_ARMOR_HEAD) else { return false }
+    if d.max_damage == 0u32 { return false }
+    let left: u64 = if d.damage >= d.max_damage { 0u64 } else { (d.max_damage - d.damage).to_u64() }
+    left * 10u64 < d.max_damage.to_u64()
+}
+```
+
+An empty slot returns `marrow.stack_handle_empty()` and `.None`. In SimHost tests, fill a slot with `marrow.sim_set_entity_item` and `marrow.sim_set_entity_item_details`.
