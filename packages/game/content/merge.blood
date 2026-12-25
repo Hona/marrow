@@ -46,6 +46,7 @@ priv fn copy_block(
 ) {
     let seq: u64 = b.blocks.len()
     b.add_block_with_shape(ns, path, def, view.block_shape(raw, block_idx))
+    stage_block_sound(mut b, seq, view.block_sound(raw, block_idx))
     if view.block_state_props(raw, block_idx) is .Some(span) {
         let prop_hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
         let i: u8 = 0u8

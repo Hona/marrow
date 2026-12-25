@@ -1,0 +1,589 @@
+namespace content
+
+// Vanilla Minecraft 26.4.1 `BlockSoundSets` presets stored in the previously reserved
+// padding byte at offset 27 of each 48-byte `MCNT` v1 `TBL_BLOCK` record.
+// `0` is `BlockSound.Stone`, so existing blocks and older `.clot` packs stay unchanged.
+
+/// Byte offset of the `BlockSound` preset ID inside a 48-byte `MCNT` `TBL_BLOCK` record.
+pub const BLOCK_SOUND_OFFSET: u64 = 27u64
+
+/// Default `BlockSound` wire ID (`BlockSound.Stone`, matching `BlockSoundSets.STONE`).
+pub const BLOCK_SOUND_STONE: u8 = 0u8
+
+/// Highest valid `BlockSound` wire ID (`137`, matching `BlockSoundSets.CHISELED_SOULSHALE`).
+pub const BLOCK_SOUND_MAX: u8 = 137u8
+
+/// Vanilla Minecraft `26.4.1` block sound set (`net.minecraft.world.level.block.sounds.BlockSoundSets`).
+///
+/// Encoded as a single byte at `TBL_BLOCK` offset `27` (`BLOCK_SOUND_OFFSET`), leaving
+/// `STRIDE_BLOCK` (`48`) and existing `BlockDef` struct literals unchanged. Defaults to `.Stone` (`0`).
+/// Attach with `BlockDef.sound` + `ContentPackBuilder.add_block_spec`,
+/// `ContentPackBuilder.add_block_with_sound`, or `ContentPackBuilder.set_block_sound`.
+@derive(Copy, Eq)
+pub enum BlockSound {
+    /// Vanilla `BlockSoundSets.STONE` (default, wire ID `0`).
+    Stone
+    /// Vanilla `BlockSoundSets.WOOD` (wire ID `1`).
+    Wood
+    /// Vanilla `BlockSoundSets.GRAVEL` (wire ID `2`).
+    Gravel
+    /// Vanilla `BlockSoundSets.GRASS` (wire ID `3`).
+    Grass
+    /// Vanilla `BlockSoundSets.LILY_PAD` (wire ID `4`).
+    LilyPad
+    /// Vanilla `BlockSoundSets.METAL` (wire ID `5`).
+    Metal
+    /// Vanilla `BlockSoundSets.GLASS` (wire ID `6`).
+    Glass
+    /// Vanilla `BlockSoundSets.WOOL` (wire ID `7`).
+    Wool
+    /// Vanilla `BlockSoundSets.FIRE` (wire ID `8`).
+    Fire
+    /// Vanilla `BlockSoundSets.SAND` (wire ID `9`).
+    Sand
+    /// Vanilla `BlockSoundSets.SNOW` (wire ID `10`).
+    Snow
+    /// Vanilla `BlockSoundSets.POWDER_SNOW` (wire ID `11`).
+    PowderSnow
+    /// Vanilla `BlockSoundSets.LADDER` (wire ID `12`).
+    Ladder
+    /// Vanilla `BlockSoundSets.ANVIL` (wire ID `13`).
+    Anvil
+    /// Vanilla `BlockSoundSets.SLIME_BLOCK` (wire ID `14`).
+    SlimeBlock
+    /// Vanilla `BlockSoundSets.HONEY_BLOCK` (wire ID `15`).
+    HoneyBlock
+    /// Vanilla `BlockSoundSets.WET_GRASS` (wire ID `16`).
+    WetGrass
+    /// Vanilla `BlockSoundSets.CORAL_BLOCK` (wire ID `17`).
+    CoralBlock
+    /// Vanilla `BlockSoundSets.BAMBOO` (wire ID `18`).
+    Bamboo
+    /// Vanilla `BlockSoundSets.BAMBOO_SAPLING` (wire ID `19`).
+    BambooSapling
+    /// Vanilla `BlockSoundSets.SCAFFOLDING` (wire ID `20`).
+    Scaffolding
+    /// Vanilla `BlockSoundSets.SWEET_BERRY_BUSH` (wire ID `21`).
+    SweetBerryBush
+    /// Vanilla `BlockSoundSets.CROP` (wire ID `22`).
+    Crop
+    /// Vanilla `BlockSoundSets.HARD_CROP` (wire ID `23`).
+    HardCrop
+    /// Vanilla `BlockSoundSets.VINE` (wire ID `24`).
+    Vine
+    /// Vanilla `BlockSoundSets.NETHER_WART` (wire ID `25`).
+    NetherWart
+    /// Vanilla `BlockSoundSets.LANTERN` (wire ID `26`).
+    Lantern
+    /// Vanilla `BlockSoundSets.STEM` (wire ID `27`).
+    Stem
+    /// Vanilla `BlockSoundSets.NYLIUM` (wire ID `28`).
+    Nylium
+    /// Vanilla `BlockSoundSets.FUNGUS` (wire ID `29`).
+    Fungus
+    /// Vanilla `BlockSoundSets.ROOTS` (wire ID `30`).
+    Roots
+    /// Vanilla `BlockSoundSets.SHROOMLIGHT` (wire ID `31`).
+    Shroomlight
+    /// Vanilla `BlockSoundSets.WEEPING_VINES` (wire ID `32`).
+    WeepingVines
+    /// Vanilla `BlockSoundSets.SOUL_SAND` (wire ID `33`).
+    SoulSand
+    /// Vanilla `BlockSoundSets.SOUL_SOIL` (wire ID `34`).
+    SoulSoil
+    /// Vanilla `BlockSoundSets.BASALT` (wire ID `35`).
+    Basalt
+    /// Vanilla `BlockSoundSets.WART_BLOCK` (wire ID `36`).
+    WartBlock
+    /// Vanilla `BlockSoundSets.NETHERRACK` (wire ID `37`).
+    Netherrack
+    /// Vanilla `BlockSoundSets.NETHER_BRICKS` (wire ID `38`).
+    NetherBricks
+    /// Vanilla `BlockSoundSets.NETHER_SPROUTS` (wire ID `39`).
+    NetherSprouts
+    /// Vanilla `BlockSoundSets.NETHER_ORE` (wire ID `40`).
+    NetherOre
+    /// Vanilla `BlockSoundSets.BONE_BLOCK` (wire ID `41`).
+    BoneBlock
+    /// Vanilla `BlockSoundSets.NETHERITE_BLOCK` (wire ID `42`).
+    NetheriteBlock
+    /// Vanilla `BlockSoundSets.ANCIENT_DEBRIS` (wire ID `43`).
+    AncientDebris
+    /// Vanilla `BlockSoundSets.LODESTONE` (wire ID `44`).
+    Lodestone
+    /// Vanilla `BlockSoundSets.CHAIN` (wire ID `45`).
+    Chain
+    /// Vanilla `BlockSoundSets.NETHER_GOLD_ORE` (wire ID `46`).
+    NetherGoldOre
+    /// Vanilla `BlockSoundSets.GILDED_BLACKSTONE` (wire ID `47`).
+    GildedBlackstone
+    /// Vanilla `BlockSoundSets.CANDLE` (wire ID `48`).
+    Candle
+    /// Vanilla `BlockSoundSets.AMETHYST_BLOCK` (wire ID `49`).
+    AmethystBlock
+    /// Vanilla `BlockSoundSets.AMETHYST_CLUSTER` (wire ID `50`).
+    AmethystCluster
+    /// Vanilla `BlockSoundSets.SMALL_AMETHYST_BUD` (wire ID `51`).
+    SmallAmethystBud
+    /// Vanilla `BlockSoundSets.MEDIUM_AMETHYST_BUD` (wire ID `52`).
+    MediumAmethystBud
+    /// Vanilla `BlockSoundSets.LARGE_AMETHYST_BUD` (wire ID `53`).
+    LargeAmethystBud
+    /// Vanilla `BlockSoundSets.TUFF` (wire ID `54`).
+    Tuff
+    /// Vanilla `BlockSoundSets.TUFF_BRICKS` (wire ID `55`).
+    TuffBricks
+    /// Vanilla `BlockSoundSets.POLISHED_TUFF` (wire ID `56`).
+    PolishedTuff
+    /// Vanilla `BlockSoundSets.CALCITE` (wire ID `57`).
+    Calcite
+    /// Vanilla `BlockSoundSets.DRIPSTONE_BLOCK` (wire ID `58`).
+    DripstoneBlock
+    /// Vanilla `BlockSoundSets.POINTED_DRIPSTONE` (wire ID `59`).
+    PointedDripstone
+    /// Vanilla `BlockSoundSets.COPPER` (wire ID `60`).
+    Copper
+    /// Vanilla `BlockSoundSets.COPPER_BULB` (wire ID `61`).
+    CopperBulb
+    /// Vanilla `BlockSoundSets.COPPER_GRATE` (wire ID `62`).
+    CopperGrate
+    /// Vanilla `BlockSoundSets.COPPER_GOLEM_STATUE` (wire ID `63`).
+    CopperGolemStatue
+    /// Vanilla `BlockSoundSets.CAVE_VINES` (wire ID `64`).
+    CaveVines
+    /// Vanilla `BlockSoundSets.SPORE_BLOSSOM` (wire ID `65`).
+    SporeBlossom
+    /// Vanilla `BlockSoundSets.CACTUS_FLOWER` (wire ID `66`).
+    CactusFlower
+    /// Vanilla `BlockSoundSets.AZALEA` (wire ID `67`).
+    Azalea
+    /// Vanilla `BlockSoundSets.FLOWERING_AZALEA` (wire ID `68`).
+    FloweringAzalea
+    /// Vanilla `BlockSoundSets.MOSS_CARPET` (wire ID `69`).
+    MossCarpet
+    /// Vanilla `BlockSoundSets.PINK_PETALS` (wire ID `70`).
+    PinkPetals
+    /// Vanilla `BlockSoundSets.LEAF_LITTER` (wire ID `71`).
+    LeafLitter
+    /// Vanilla `BlockSoundSets.MOSS` (wire ID `72`).
+    Moss
+    /// Vanilla `BlockSoundSets.BIG_DRIPLEAF` (wire ID `73`).
+    BigDripleaf
+    /// Vanilla `BlockSoundSets.SMALL_DRIPLEAF` (wire ID `74`).
+    SmallDripleaf
+    /// Vanilla `BlockSoundSets.ROOTED_DIRT` (wire ID `75`).
+    RootedDirt
+    /// Vanilla `BlockSoundSets.HANGING_ROOTS` (wire ID `76`).
+    HangingRoots
+    /// Vanilla `BlockSoundSets.AZALEA_LEAVES` (wire ID `77`).
+    AzaleaLeaves
+    /// Vanilla `BlockSoundSets.SCULK_SENSOR` (wire ID `78`).
+    SculkSensor
+    /// Vanilla `BlockSoundSets.SCULK_CATALYST` (wire ID `79`).
+    SculkCatalyst
+    /// Vanilla `BlockSoundSets.SCULK` (wire ID `80`).
+    Sculk
+    /// Vanilla `BlockSoundSets.SCULK_VEIN` (wire ID `81`).
+    SculkVein
+    /// Vanilla `BlockSoundSets.SCULK_SHRIEKER` (wire ID `82`).
+    SculkShrieker
+    /// Vanilla `BlockSoundSets.GLOW_LICHEN` (wire ID `83`).
+    GlowLichen
+    /// Vanilla `BlockSoundSets.DEEPSLATE` (wire ID `84`).
+    Deepslate
+    /// Vanilla `BlockSoundSets.DEEPSLATE_BRICKS` (wire ID `85`).
+    DeepslateBricks
+    /// Vanilla `BlockSoundSets.DEEPSLATE_TILES` (wire ID `86`).
+    DeepslateTiles
+    /// Vanilla `BlockSoundSets.POLISHED_DEEPSLATE` (wire ID `87`).
+    PolishedDeepslate
+    /// Vanilla `BlockSoundSets.FROGLIGHT` (wire ID `88`).
+    Froglight
+    /// Vanilla `BlockSoundSets.FROGSPAWN` (wire ID `89`).
+    Frogspawn
+    /// Vanilla `BlockSoundSets.MANGROVE_ROOTS` (wire ID `90`).
+    MangroveRoots
+    /// Vanilla `BlockSoundSets.MUDDY_MANGROVE_ROOTS` (wire ID `91`).
+    MuddyMangroveRoots
+    /// Vanilla `BlockSoundSets.MUD` (wire ID `92`).
+    Mud
+    /// Vanilla `BlockSoundSets.MUD_BRICKS` (wire ID `93`).
+    MudBricks
+    /// Vanilla `BlockSoundSets.PACKED_MUD` (wire ID `94`).
+    PackedMud
+    /// Vanilla `BlockSoundSets.HANGING_SIGN` (wire ID `95`).
+    HangingSign
+    /// Vanilla `BlockSoundSets.NETHER_WOOD_HANGING_SIGN` (wire ID `96`).
+    NetherWoodHangingSign
+    /// Vanilla `BlockSoundSets.BAMBOO_WOOD_HANGING_SIGN` (wire ID `97`).
+    BambooWoodHangingSign
+    /// Vanilla `BlockSoundSets.BAMBOO_WOOD` (wire ID `98`).
+    BambooWood
+    /// Vanilla `BlockSoundSets.NETHER_WOOD` (wire ID `99`).
+    NetherWood
+    /// Vanilla `BlockSoundSets.CHERRY_WOOD` (wire ID `100`).
+    CherryWood
+    /// Vanilla `BlockSoundSets.CHERRY_SAPLING` (wire ID `101`).
+    CherrySapling
+    /// Vanilla `BlockSoundSets.CHERRY_LEAVES` (wire ID `102`).
+    CherryLeaves
+    /// Vanilla `BlockSoundSets.CHERRY_WOOD_HANGING_SIGN` (wire ID `103`).
+    CherryWoodHangingSign
+    /// Vanilla `BlockSoundSets.CHISELED_BOOKSHELF` (wire ID `104`).
+    ChiseledBookshelf
+    /// Vanilla `BlockSoundSets.SHELF` (wire ID `105`).
+    Shelf
+    /// Vanilla `BlockSoundSets.SUSPICIOUS_SAND` (wire ID `106`).
+    SuspiciousSand
+    /// Vanilla `BlockSoundSets.SUSPICIOUS_GRAVEL` (wire ID `107`).
+    SuspiciousGravel
+    /// Vanilla `BlockSoundSets.DECORATED_POT` (wire ID `108`).
+    DecoratedPot
+    /// Vanilla `BlockSoundSets.DECORATED_POT_CRACKED` (wire ID `109`).
+    DecoratedPotCracked
+    /// Vanilla `BlockSoundSets.TRIAL_SPAWNER` (wire ID `110`).
+    TrialSpawner
+    /// Vanilla `BlockSoundSets.SPONGE` (wire ID `111`).
+    Sponge
+    /// Vanilla `BlockSoundSets.WET_SPONGE` (wire ID `112`).
+    WetSponge
+    /// Vanilla `BlockSoundSets.VAULT` (wire ID `113`).
+    Vault
+    /// Vanilla `BlockSoundSets.CREAKING_HEART` (wire ID `114`).
+    CreakingHeart
+    /// Vanilla `BlockSoundSets.HEAVY_CORE` (wire ID `115`).
+    HeavyCore
+    /// Vanilla `BlockSoundSets.COBWEB` (wire ID `116`).
+    Cobweb
+    /// Vanilla `BlockSoundSets.SPAWNER` (wire ID `117`).
+    Spawner
+    /// Vanilla `BlockSoundSets.RESIN` (wire ID `118`).
+    Resin
+    /// Vanilla `BlockSoundSets.RESIN_BRICKS` (wire ID `119`).
+    ResinBricks
+    /// Vanilla `BlockSoundSets.IRON` (wire ID `120`).
+    Iron
+    /// Vanilla `BlockSoundSets.DRIED_GHAST` (wire ID `121`).
+    DriedGhast
+    /// Vanilla `BlockSoundSets.SULFUR` (wire ID `122`).
+    Sulfur
+    /// Vanilla `BlockSoundSets.POTENT_SULFUR` (wire ID `123`).
+    PotentSulfur
+    /// Vanilla `BlockSoundSets.SULFUR_SPIKE` (wire ID `124`).
+    SulfurSpike
+    /// Vanilla `BlockSoundSets.CINNABAR` (wire ID `125`).
+    Cinnabar
+    /// Vanilla `BlockSoundSets.SHELF_MUSHROOM` (wire ID `126`).
+    ShelfMushroom
+    /// Vanilla `BlockSoundSets.POPLAR_LEAVES` (wire ID `127`).
+    PoplarLeaves
+    /// Vanilla `BlockSoundSets.STRAW_BED` (wire ID `128`).
+    StrawBed
+    /// Vanilla `BlockSoundSets.RED_SHRUB` (wire ID `129`).
+    RedShrub
+    /// Vanilla `BlockSoundSets.ICE` (wire ID `130`).
+    Ice
+    /// Vanilla `BlockSoundSets.BLUE_ICE` (wire ID `131`).
+    BlueIce
+    /// Vanilla `BlockSoundSets.BRITTLE_ICE` (wire ID `132`).
+    BrittleIce
+    /// Vanilla `BlockSoundSets.FROSTED_ICE` (wire ID `133`).
+    FrostedIce
+    /// Vanilla `BlockSoundSets.PACKED_ICE` (wire ID `134`).
+    PackedIce
+    /// Vanilla `BlockSoundSets.ICE_CRYSTAL` (wire ID `135`).
+    IceCrystal
+    /// Vanilla `BlockSoundSets.ICICLE` (wire ID `136`).
+    Icicle
+    /// Vanilla `BlockSoundSets.CHISELED_SOULSHALE` (wire ID `137`).
+    ChiseledSoulshale
+}
+
+/// Returns the canonical `MCNT` `TBL_BLOCK` wire byte (`0..=BLOCK_SOUND_MAX`) for `sound`.
+pub fn BlockSound.id(sound: BlockSound) -> u8 {
+    match sound {
+        .Stone => 0u8,
+        .Wood => 1u8,
+        .Gravel => 2u8,
+        .Grass => 3u8,
+        .LilyPad => 4u8,
+        .Metal => 5u8,
+        .Glass => 6u8,
+        .Wool => 7u8,
+        .Fire => 8u8,
+        .Sand => 9u8,
+        .Snow => 10u8,
+        .PowderSnow => 11u8,
+        .Ladder => 12u8,
+        .Anvil => 13u8,
+        .SlimeBlock => 14u8,
+        .HoneyBlock => 15u8,
+        .WetGrass => 16u8,
+        .CoralBlock => 17u8,
+        .Bamboo => 18u8,
+        .BambooSapling => 19u8,
+        .Scaffolding => 20u8,
+        .SweetBerryBush => 21u8,
+        .Crop => 22u8,
+        .HardCrop => 23u8,
+        .Vine => 24u8,
+        .NetherWart => 25u8,
+        .Lantern => 26u8,
+        .Stem => 27u8,
+        .Nylium => 28u8,
+        .Fungus => 29u8,
+        .Roots => 30u8,
+        .Shroomlight => 31u8,
+        .WeepingVines => 32u8,
+        .SoulSand => 33u8,
+        .SoulSoil => 34u8,
+        .Basalt => 35u8,
+        .WartBlock => 36u8,
+        .Netherrack => 37u8,
+        .NetherBricks => 38u8,
+        .NetherSprouts => 39u8,
+        .NetherOre => 40u8,
+        .BoneBlock => 41u8,
+        .NetheriteBlock => 42u8,
+        .AncientDebris => 43u8,
+        .Lodestone => 44u8,
+        .Chain => 45u8,
+        .NetherGoldOre => 46u8,
+        .GildedBlackstone => 47u8,
+        .Candle => 48u8,
+        .AmethystBlock => 49u8,
+        .AmethystCluster => 50u8,
+        .SmallAmethystBud => 51u8,
+        .MediumAmethystBud => 52u8,
+        .LargeAmethystBud => 53u8,
+        .Tuff => 54u8,
+        .TuffBricks => 55u8,
+        .PolishedTuff => 56u8,
+        .Calcite => 57u8,
+        .DripstoneBlock => 58u8,
+        .PointedDripstone => 59u8,
+        .Copper => 60u8,
+        .CopperBulb => 61u8,
+        .CopperGrate => 62u8,
+        .CopperGolemStatue => 63u8,
+        .CaveVines => 64u8,
+        .SporeBlossom => 65u8,
+        .CactusFlower => 66u8,
+        .Azalea => 67u8,
+        .FloweringAzalea => 68u8,
+        .MossCarpet => 69u8,
+        .PinkPetals => 70u8,
+        .LeafLitter => 71u8,
+        .Moss => 72u8,
+        .BigDripleaf => 73u8,
+        .SmallDripleaf => 74u8,
+        .RootedDirt => 75u8,
+        .HangingRoots => 76u8,
+        .AzaleaLeaves => 77u8,
+        .SculkSensor => 78u8,
+        .SculkCatalyst => 79u8,
+        .Sculk => 80u8,
+        .SculkVein => 81u8,
+        .SculkShrieker => 82u8,
+        .GlowLichen => 83u8,
+        .Deepslate => 84u8,
+        .DeepslateBricks => 85u8,
+        .DeepslateTiles => 86u8,
+        .PolishedDeepslate => 87u8,
+        .Froglight => 88u8,
+        .Frogspawn => 89u8,
+        .MangroveRoots => 90u8,
+        .MuddyMangroveRoots => 91u8,
+        .Mud => 92u8,
+        .MudBricks => 93u8,
+        .PackedMud => 94u8,
+        .HangingSign => 95u8,
+        .NetherWoodHangingSign => 96u8,
+        .BambooWoodHangingSign => 97u8,
+        .BambooWood => 98u8,
+        .NetherWood => 99u8,
+        .CherryWood => 100u8,
+        .CherrySapling => 101u8,
+        .CherryLeaves => 102u8,
+        .CherryWoodHangingSign => 103u8,
+        .ChiseledBookshelf => 104u8,
+        .Shelf => 105u8,
+        .SuspiciousSand => 106u8,
+        .SuspiciousGravel => 107u8,
+        .DecoratedPot => 108u8,
+        .DecoratedPotCracked => 109u8,
+        .TrialSpawner => 110u8,
+        .Sponge => 111u8,
+        .WetSponge => 112u8,
+        .Vault => 113u8,
+        .CreakingHeart => 114u8,
+        .HeavyCore => 115u8,
+        .Cobweb => 116u8,
+        .Spawner => 117u8,
+        .Resin => 118u8,
+        .ResinBricks => 119u8,
+        .Iron => 120u8,
+        .DriedGhast => 121u8,
+        .Sulfur => 122u8,
+        .PotentSulfur => 123u8,
+        .SulfurSpike => 124u8,
+        .Cinnabar => 125u8,
+        .ShelfMushroom => 126u8,
+        .PoplarLeaves => 127u8,
+        .StrawBed => 128u8,
+        .RedShrub => 129u8,
+        .Ice => 130u8,
+        .BlueIce => 131u8,
+        .BrittleIce => 132u8,
+        .FrostedIce => 133u8,
+        .PackedIce => 134u8,
+        .IceCrystal => 135u8,
+        .Icicle => 136u8,
+        .ChiseledSoulshale => 137u8,
+    }
+}
+
+/// Decodes a `BlockSound` from its `MCNT` `TBL_BLOCK` wire byte, or returns `.None` for unknown IDs.
+pub fn BlockSound.from_id(id: u8) -> Option<BlockSound> {
+    match id {
+        0u8 => .Some(.Stone),
+        1u8 => .Some(.Wood),
+        2u8 => .Some(.Gravel),
+        3u8 => .Some(.Grass),
+        4u8 => .Some(.LilyPad),
+        5u8 => .Some(.Metal),
+        6u8 => .Some(.Glass),
+        7u8 => .Some(.Wool),
+        8u8 => .Some(.Fire),
+        9u8 => .Some(.Sand),
+        10u8 => .Some(.Snow),
+        11u8 => .Some(.PowderSnow),
+        12u8 => .Some(.Ladder),
+        13u8 => .Some(.Anvil),
+        14u8 => .Some(.SlimeBlock),
+        15u8 => .Some(.HoneyBlock),
+        16u8 => .Some(.WetGrass),
+        17u8 => .Some(.CoralBlock),
+        18u8 => .Some(.Bamboo),
+        19u8 => .Some(.BambooSapling),
+        20u8 => .Some(.Scaffolding),
+        21u8 => .Some(.SweetBerryBush),
+        22u8 => .Some(.Crop),
+        23u8 => .Some(.HardCrop),
+        24u8 => .Some(.Vine),
+        25u8 => .Some(.NetherWart),
+        26u8 => .Some(.Lantern),
+        27u8 => .Some(.Stem),
+        28u8 => .Some(.Nylium),
+        29u8 => .Some(.Fungus),
+        30u8 => .Some(.Roots),
+        31u8 => .Some(.Shroomlight),
+        32u8 => .Some(.WeepingVines),
+        33u8 => .Some(.SoulSand),
+        34u8 => .Some(.SoulSoil),
+        35u8 => .Some(.Basalt),
+        36u8 => .Some(.WartBlock),
+        37u8 => .Some(.Netherrack),
+        38u8 => .Some(.NetherBricks),
+        39u8 => .Some(.NetherSprouts),
+        40u8 => .Some(.NetherOre),
+        41u8 => .Some(.BoneBlock),
+        42u8 => .Some(.NetheriteBlock),
+        43u8 => .Some(.AncientDebris),
+        44u8 => .Some(.Lodestone),
+        45u8 => .Some(.Chain),
+        46u8 => .Some(.NetherGoldOre),
+        47u8 => .Some(.GildedBlackstone),
+        48u8 => .Some(.Candle),
+        49u8 => .Some(.AmethystBlock),
+        50u8 => .Some(.AmethystCluster),
+        51u8 => .Some(.SmallAmethystBud),
+        52u8 => .Some(.MediumAmethystBud),
+        53u8 => .Some(.LargeAmethystBud),
+        54u8 => .Some(.Tuff),
+        55u8 => .Some(.TuffBricks),
+        56u8 => .Some(.PolishedTuff),
+        57u8 => .Some(.Calcite),
+        58u8 => .Some(.DripstoneBlock),
+        59u8 => .Some(.PointedDripstone),
+        60u8 => .Some(.Copper),
+        61u8 => .Some(.CopperBulb),
+        62u8 => .Some(.CopperGrate),
+        63u8 => .Some(.CopperGolemStatue),
+        64u8 => .Some(.CaveVines),
+        65u8 => .Some(.SporeBlossom),
+        66u8 => .Some(.CactusFlower),
+        67u8 => .Some(.Azalea),
+        68u8 => .Some(.FloweringAzalea),
+        69u8 => .Some(.MossCarpet),
+        70u8 => .Some(.PinkPetals),
+        71u8 => .Some(.LeafLitter),
+        72u8 => .Some(.Moss),
+        73u8 => .Some(.BigDripleaf),
+        74u8 => .Some(.SmallDripleaf),
+        75u8 => .Some(.RootedDirt),
+        76u8 => .Some(.HangingRoots),
+        77u8 => .Some(.AzaleaLeaves),
+        78u8 => .Some(.SculkSensor),
+        79u8 => .Some(.SculkCatalyst),
+        80u8 => .Some(.Sculk),
+        81u8 => .Some(.SculkVein),
+        82u8 => .Some(.SculkShrieker),
+        83u8 => .Some(.GlowLichen),
+        84u8 => .Some(.Deepslate),
+        85u8 => .Some(.DeepslateBricks),
+        86u8 => .Some(.DeepslateTiles),
+        87u8 => .Some(.PolishedDeepslate),
+        88u8 => .Some(.Froglight),
+        89u8 => .Some(.Frogspawn),
+        90u8 => .Some(.MangroveRoots),
+        91u8 => .Some(.MuddyMangroveRoots),
+        92u8 => .Some(.Mud),
+        93u8 => .Some(.MudBricks),
+        94u8 => .Some(.PackedMud),
+        95u8 => .Some(.HangingSign),
+        96u8 => .Some(.NetherWoodHangingSign),
+        97u8 => .Some(.BambooWoodHangingSign),
+        98u8 => .Some(.BambooWood),
+        99u8 => .Some(.NetherWood),
+        100u8 => .Some(.CherryWood),
+        101u8 => .Some(.CherrySapling),
+        102u8 => .Some(.CherryLeaves),
+        103u8 => .Some(.CherryWoodHangingSign),
+        104u8 => .Some(.ChiseledBookshelf),
+        105u8 => .Some(.Shelf),
+        106u8 => .Some(.SuspiciousSand),
+        107u8 => .Some(.SuspiciousGravel),
+        108u8 => .Some(.DecoratedPot),
+        109u8 => .Some(.DecoratedPotCracked),
+        110u8 => .Some(.TrialSpawner),
+        111u8 => .Some(.Sponge),
+        112u8 => .Some(.WetSponge),
+        113u8 => .Some(.Vault),
+        114u8 => .Some(.CreakingHeart),
+        115u8 => .Some(.HeavyCore),
+        116u8 => .Some(.Cobweb),
+        117u8 => .Some(.Spawner),
+        118u8 => .Some(.Resin),
+        119u8 => .Some(.ResinBricks),
+        120u8 => .Some(.Iron),
+        121u8 => .Some(.DriedGhast),
+        122u8 => .Some(.Sulfur),
+        123u8 => .Some(.PotentSulfur),
+        124u8 => .Some(.SulfurSpike),
+        125u8 => .Some(.Cinnabar),
+        126u8 => .Some(.ShelfMushroom),
+        127u8 => .Some(.PoplarLeaves),
+        128u8 => .Some(.StrawBed),
+        129u8 => .Some(.RedShrub),
+        130u8 => .Some(.Ice),
+        131u8 => .Some(.BlueIce),
+        132u8 => .Some(.BrittleIce),
+        133u8 => .Some(.FrostedIce),
+        134u8 => .Some(.PackedIce),
+        135u8 => .Some(.IceCrystal),
+        136u8 => .Some(.Icicle),
+        137u8 => .Some(.ChiseledSoulshale),
+        _ => .None,
+    }
+}

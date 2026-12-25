@@ -152,6 +152,7 @@ public final class McntExtensionsTest {
         bb.putInt(blkOff + 12, sBlk[1]);
         bb.putFloat(blkOff + 16, 4.0f);
         bb.putFloat(blkOff + 20, 6.0f);
+        raw[blkOff + McntDefs.BLOCK_SOUND_OFFSET] = (byte) McntDefs.BLOCK_SOUND_DEEPSLATE;
         bb.putShort(blkOff + 30, (short) (McntDefs.STATE_FACING | McntDefs.STATE_WATERLOGGED));
         bb.putInt(blkOff + 44, 0x707070FF);
 
@@ -212,6 +213,7 @@ public final class McntExtensionsTest {
 
         McntDefs.BlockDef[] blocks = McntDefs.decodeBlocksFromMcnt(raw, 0);
         check(blocks.length == 1, "1 block decoded");
+        check(blocks[0].sound() == McntDefs.BLOCK_SOUND_DEEPSLATE, "MBSP preserves BlockDef sound");
         List<McntDefs.StatePropDef> linked = blocks[0].stateProps();
         check(linked.size() == 2, "2 linked MBSP props");
         check("half".equals(linked.get(0).propName()) && linked.get(0).isDoubleBlockHalf(), "first is half (DoubleBlockHalf)");

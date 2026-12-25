@@ -4,7 +4,9 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.WorldEventGate;
+import java.util.Optional;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.stats.Stats;
@@ -27,6 +29,7 @@ import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.sounds.BlockSoundSet;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockSetType;
@@ -92,6 +95,12 @@ public final class MarrowBlockBases {
     ) {
         int defId = bd.defId();
         int kind = bd.base().kind();
+        // Door, trapdoor, button, pressure plate, and fence gate constructors overwrite props.sound(...)
+        // with their BlockSetType/WoodType sound set. Keep an explicit non-default BlockSound instead,
+        // while leaving default (STONE = 0) blocks on their existing BlockSetType/WoodType sound.
+        Optional<ResourceKey<BlockSoundSet>> soundOverride = bd.sound() != McntDefs.BLOCK_SOUND_STONE
+            ? Optional.of(Mc264Adapter.resolveBlockSound(bd.sound()))
+            : null;
         return switch (kind) {
             case McntDefs.BLOCK_BASE_STAIRS -> {
                 if (stairBaseState == null) {
@@ -102,17 +111,20 @@ public final class MarrowBlockBases {
             case McntDefs.BLOCK_BASE_SLAB -> new MarrowSlabBlock(defId, props, runtime);
             case McntDefs.BLOCK_BASE_WALL -> new MarrowWallBlock(defId, props, runtime);
             case McntDefs.BLOCK_BASE_FENCE -> new MarrowFenceBlock(defId, props, runtime);
-            case McntDefs.BLOCK_BASE_FENCE_GATE -> new MarrowFenceGateBlock(defId, woodTypeFor(bd), props, runtime);
+            case McntDefs.BLOCK_BASE_FENCE_GATE ->
+                new MarrowFenceGateBlock(defId, woodTypeFor(bd), props, runtime, soundOverride);
             case McntDefs.BLOCK_BASE_PANE -> new MarrowPaneBlock(defId, props, runtime);
-            case McntDefs.BLOCK_BASE_DOOR -> new MarrowDoorBlock(defId, blockSetTypeFor(bd), props, runtime);
-            case McntDefs.BLOCK_BASE_TRAPDOOR -> new MarrowTrapDoorBlock(defId, blockSetTypeFor(bd), props, runtime);
+            case McntDefs.BLOCK_BASE_DOOR ->
+                new MarrowDoorBlock(defId, blockSetTypeFor(bd), props, runtime, soundOverride);
+            case McntDefs.BLOCK_BASE_TRAPDOOR ->
+                new MarrowTrapDoorBlock(defId, blockSetTypeFor(bd), props, runtime, soundOverride);
             case McntDefs.BLOCK_BASE_BUTTON -> {
                 BlockSetType setType = blockSetTypeFor(bd);
                 int ticks = setType == BlockSetType.DEFAULT_WOOD ? 30 : 20;
-                yield new MarrowButtonBlock(defId, setType, ticks, props, runtime);
+                yield new MarrowButtonBlock(defId, setType, ticks, props, runtime, soundOverride);
             }
             case McntDefs.BLOCK_BASE_PRESSURE_PLATE ->
-                new MarrowPressurePlateBlock(defId, blockSetTypeFor(bd), props, runtime);
+                new MarrowPressurePlateBlock(defId, blockSetTypeFor(bd), props, runtime, soundOverride);
             case McntDefs.BLOCK_BASE_PILLAR -> new MarrowPillarBlock(defId, props, runtime);
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
         };
@@ -403,8 +415,13 @@ public final class MarrowBlockBases {
     static final class MarrowFenceGateBlock extends FenceGateBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
-        MarrowFenceGateBlock(int defId, WoodType woodType, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
-            super(woodType, props); this.defId = defId; this.runtime = runtime;
+        private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
+        MarrowFenceGateBlock(int defId, WoodType woodType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
+                Optional<ResourceKey<BlockSoundSet>> soundOverride) {
+            super(woodType, props); this.defId = defId; this.runtime = runtime; this.soundOverride = soundOverride;
+        }
+        @Override protected Optional<ResourceKey<BlockSoundSet>> getSounds(BlockState s) {
+            return soundOverride != null ? soundOverride : super.getSounds(s);
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
@@ -471,8 +488,13 @@ public final class MarrowBlockBases {
     static final class MarrowDoorBlock extends DoorBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
-        MarrowDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
-            super(setType, props); this.defId = defId; this.runtime = runtime;
+        private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
+        MarrowDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
+                Optional<ResourceKey<BlockSoundSet>> soundOverride) {
+            super(setType, props); this.defId = defId; this.runtime = runtime; this.soundOverride = soundOverride;
+        }
+        @Override protected Optional<ResourceKey<BlockSoundSet>> getSounds(BlockState s) {
+            return soundOverride != null ? soundOverride : super.getSounds(s);
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
@@ -505,8 +527,13 @@ public final class MarrowBlockBases {
     static final class MarrowTrapDoorBlock extends TrapDoorBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
-        MarrowTrapDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
-            super(setType, props); this.defId = defId; this.runtime = runtime;
+        private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
+        MarrowTrapDoorBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
+                Optional<ResourceKey<BlockSoundSet>> soundOverride) {
+            super(setType, props); this.defId = defId; this.runtime = runtime; this.soundOverride = soundOverride;
+        }
+        @Override protected Optional<ResourceKey<BlockSoundSet>> getSounds(BlockState s) {
+            return soundOverride != null ? soundOverride : super.getSounds(s);
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
@@ -539,8 +566,13 @@ public final class MarrowBlockBases {
     static final class MarrowButtonBlock extends ButtonBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
-        MarrowButtonBlock(int defId, BlockSetType setType, int ticks, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
-            super(setType, ticks, props); this.defId = defId; this.runtime = runtime;
+        private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
+        MarrowButtonBlock(int defId, BlockSetType setType, int ticks, BlockBehaviour.Properties props, HostCoreRuntime runtime,
+                Optional<ResourceKey<BlockSoundSet>> soundOverride) {
+            super(setType, ticks, props); this.defId = defId; this.runtime = runtime; this.soundOverride = soundOverride;
+        }
+        @Override protected Optional<ResourceKey<BlockSoundSet>> getSounds(BlockState s) {
+            return soundOverride != null ? soundOverride : super.getSounds(s);
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }
@@ -573,8 +605,13 @@ public final class MarrowBlockBases {
     static final class MarrowPressurePlateBlock extends PressurePlateBlock implements MarrowBlockRef {
         private final int defId;
         private final HostCoreRuntime runtime;
-        MarrowPressurePlateBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
-            super(setType, props); this.defId = defId; this.runtime = runtime;
+        private final Optional<ResourceKey<BlockSoundSet>> soundOverride;
+        MarrowPressurePlateBlock(int defId, BlockSetType setType, BlockBehaviour.Properties props, HostCoreRuntime runtime,
+                Optional<ResourceKey<BlockSoundSet>> soundOverride) {
+            super(setType, props); this.defId = defId; this.runtime = runtime; this.soundOverride = soundOverride;
+        }
+        @Override protected Optional<ResourceKey<BlockSoundSet>> getSounds(BlockState s) {
+            return soundOverride != null ? soundOverride : super.getSounds(s);
         }
         @Override public int defId() { return defId; }
         @Override public int wireDefId() { return defId + 1; }

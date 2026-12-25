@@ -30,7 +30,7 @@ priv struct StrSpan {
     pub len: u32
 }
 
-@derive(Copy) priv struct BlockEntry { pub seq: u64, pub def: BlockDef }
+@derive(Copy) priv struct BlockEntry { pub seq: u64, pub def: BlockDef, pub sound: BlockSound }
 @derive(Copy) priv struct ItemEntry { pub seq: u64, pub def: ItemDef, pub tab_hash: Option<u64> }
 @derive(Copy, Eq) priv struct FluidEntry { pub seq: u64, pub def: FluidDef }
 @derive(Copy) priv struct ChemicalEntry { pub seq: u64, pub def: ChemicalDef }
@@ -436,7 +436,7 @@ pub fn ContentPackBuilder.add_block(mut b: ContentPackBuilder, ns: str, path: st
     d.id_hash = id_hash(ns, path)
     d.name_off = sid
     d.name_len = 0u32
-    b.blocks.push(BlockEntry { seq: b.blocks.len(), def: d })
+    b.blocks.push(BlockEntry { seq: b.blocks.len(), def: d, sound: .Stone })
 }
 
 /// Adds a `BlockDef` keyed by `id_hash(ns, path)` with an optional `BlockShapeBox`.
@@ -457,7 +457,7 @@ pub fn ContentPackBuilder.add_block_with_shape(
     d.id_hash = id_hash(ns, path)
     d.name_off = sid
     d.name_len = 0u32
-    b.blocks.push(BlockEntry { seq: seq, def: d })
+    b.blocks.push(BlockEntry { seq: seq, def: d, sound: .Stone })
     store_block_shape(mut b.block_shapes, seq, BlockShapeBox.pack_u48(shape))
 }
 
@@ -651,14 +651,53 @@ pub fn ContentPackBuilder.add_block_with_base_flags(
     }
 }
 
-/// Adds a `BlockWithBase` produced by `BlockDef.with_base` (and optional `.without_default_tags()`).
+priv fn stage_block_sound(mut b: ContentPackBuilder, seq: u64, sound: BlockSound) {
+    if seq < b.blocks.len() {
+        b.blocks[seq].sound = sound
+    }
+}
+
+/// Adds a `BlockDef` paired with a vanilla `BlockSound` preset (stored at `TBL_BLOCK` offset `27`).
+pub fn ContentPackBuilder.add_block_with_sound(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    def: BlockDef,
+    sound: BlockSound
+) {
+    let seq: u64 = b.blocks.len()
+    ContentPackBuilder.add_block(mut b, ns, path, def)
+    stage_block_sound(mut b, seq, sound)
+}
+
+/// Sets or resets the vanilla `BlockSound` preset on the most recently added block matching `ns:path`.
+///
+/// Passing `.Stone` resets the block to the default stone sound set (`0`).
+/// Returns `true` if a matching block was updated, or `false` if no such block exists.
+pub fn ContentPackBuilder.set_block_sound(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    sound: BlockSound
+) -> bool {
+    if find_latest_block_seq(b, ns, path) is .Some(seq) {
+        stage_block_sound(mut b, seq, sound)
+        return true
+    }
+    false
+}
+
+/// Adds a `BlockWithBase` produced by `BlockDef.with_base` or `BlockDef.sound`
+/// (and optional `.sound(...)`, `.with_base(...)`, or `.without_default_tags()`).
 pub fn ContentPackBuilder.add_block_spec(
     mut b: ContentPackBuilder,
     ns: str,
     path: str,
     spec: BlockWithBase
 ) {
+    let seq: u64 = b.blocks.len()
     ContentPackBuilder.add_block_with_base_flags(mut b, ns, path, spec.def, spec.base, spec.base_flags)
+    stage_block_sound(mut b, seq, spec.sound_set)
 }
 
 /// Sets or clears the vanilla `BlockBase` on the most recently added block matching `ns:path`.
@@ -1362,7 +1401,7 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         out.push_byte(d.light_level)
         out.push_byte(d.min_tool_tier)
         out.push_byte(d.render_layer)
-        out.push_byte(0u8)
+        out.push_byte(BlockSound.id(b.blocks[i].sound))
         out.push_u16_le(d.tool_kind_mask)
         out.push_u16_le(d.state_bits)
         out.push_u32_le(d.flags)
@@ -3603,7 +3642,11 @@ priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), Con
                 .Err { error } => return .Err(error),
                 .Ok { value } => { let _ = value },
             }
-            if t == TBL_SOUND || t == TBL_CREATIVE_TAB || t == TBL_KEYBIND || t == TBL_STATE_PROP {
+            if t == TBL_BLOCK {
+                if raw[at + BLOCK_SOUND_OFFSET] > BLOCK_SOUND_MAX {
+                    return .Err(.MalformedPacket)
+                }
+            } else if t == TBL_SOUND || t == TBL_CREATIVE_TAB || t == TBL_KEYBIND || t == TBL_STATE_PROP {
                 match check_rec_span(raw, po, pl, at + 16u64) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { let _ = value },
@@ -3778,6 +3821,21 @@ pub fn ContentPackView.block_state_props(v: ContentPackView, raw: [u8], block_id
         return .None
     }
     lookup_mbsp_entry(raw, v.prop_links, block_idx)
+}
+
+/// Returns the vanilla `BlockSound` preset of sorted block index `block_idx` in `O(1)`,
+/// or `.Stone` when `block_idx` is out of bounds or `raw` is shorter than `v.total_bytes`.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.block_sound(v: ContentPackView, raw: [u8], block_idx: u32) -> BlockSound {
+    if raw.len() < v.total_bytes || block_idx >= v.tab_count[TBL_BLOCK] {
+        return .Stone
+    }
+    let at: u64 = v.tab_off[TBL_BLOCK].to_u64() + block_idx.to_u64() * v.tab_stride[TBL_BLOCK].to_u64()
+    match BlockSound.from_id(raw[at + BLOCK_SOUND_OFFSET]) {
+        .Some(s) => s,
+        .None => .Stone,
+    }
 }
 
 /// Returns the optional vanilla `BlockBaseEntry` of sorted block index `block_idx` in `O(log N)`,
@@ -4240,6 +4298,24 @@ pub fn find_block(raw: [u8], hash: u64) -> Option<BlockDef> {
     if sp.count == 0u64 { return .None }
     if lower_bound_hash(raw, sp, hash) is .Some(i) {
         return .Some(decode_block(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `BlockSound` preset at sorted `TBL_BLOCK` index `idx`, or `.None` if out of bounds or corrupt.
+pub fn block_sound_at(raw: [u8], idx: u32) -> Option<BlockSound> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    BlockSound.from_id(raw[sp.off + i * sp.stride + BLOCK_SOUND_OFFSET])
+}
+
+/// Looks up a block's `BlockSound` preset by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_block_sound(raw: [u8], hash: u64) -> Option<BlockSound> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return BlockSound.from_id(raw[sp.off + i.to_u64() * sp.stride + BLOCK_SOUND_OFFSET])
     }
     .None
 }
