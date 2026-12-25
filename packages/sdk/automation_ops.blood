@@ -57,8 +57,12 @@ pub const SYNTH_ACT_RESP_MAX_BYTES: u64 = 668u64
 /// `WorldWrite.apply_damage_ex` flag bit 0: attribute damage to a cached offline synthetic `ServerPlayer`
 /// when `attacker` is `ai.ENTITY_NULL` so `LAST_DAMAGE_PLAYER`, player-only loot, and XP orbs trigger.
 pub const DMG_EX_AS_PLAYER: u32 = 1u32 << 0u32
+/// `WorldWrite.apply_damage_ex` flag bit 1: suppress vanilla death item drops and XP orbs
+/// (`LivingEntity.dropAllDeathLoot`) if this synchronous hit kills a non-player `LivingEntity`,
+/// while still running normal death handling, sound, animation, and other mods' death hooks.
+pub const DMG_EX_SUPPRESS_DROPS: u32 = 1u32 << 1u32
 /// Bitmask of all valid `DMG_EX_*` flags.
-pub const DMG_EX_FLAGS_MASK: u32 = DMG_EX_AS_PLAYER
+pub const DMG_EX_FLAGS_MASK: u32 = DMG_EX_AS_PLAYER | DMG_EX_SUPPRESS_DROPS
 /// Maximum synthetic `minecraft:looting` level applied by `WorldWrite.apply_damage_ex` (`10`).
 pub const DMG_EX_MAX_LOOTING: u8 = 10u8
 

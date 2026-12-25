@@ -11,6 +11,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -102,6 +103,7 @@ public final class Mc264FakePlayer {
     }
 
     private static final ThreadLocal<Boolean> IN_SYNTH = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<ArrayDeque<LivingEntity>> SUPPRESSED_DMG_EX_DROPS = new ThreadLocal<>();
     private static final IdentityHashMap<ServerLevel, ServerPlayer> BY_LEVEL = new IdentityHashMap<>();
     private static final ItemStack[] LOOTING_SWORDS = new ItemStack[HostCallCodec.DMG_EX_MAX_LOOTING + 1];
     private static volatile MinecraftServer cachedSwordServer;
@@ -125,6 +127,7 @@ public final class Mc264FakePlayer {
     /** Clears cached synthetic players and looting swords on server stop or adapter detach. */
     public static void reset() {
         IN_SYNTH.remove();
+        SUPPRESSED_DMG_EX_DROPS.remove();
         synchronized (BY_LEVEL) {
             BY_LEVEL.clear();
         }
@@ -746,6 +749,75 @@ public final class Mc264FakePlayer {
         return null;
     }
 
+    static boolean isValidDamageExArgs(long targetBits, float amount, int flags) {
+        return targetBits != 0L && Float.isFinite(amount) && amount >= 0.0f
+            && (flags & ~HostCallCodec.DMG_EX_FLAGS_MASK) == 0;
+    }
+
+    /**
+     * Scopes vanilla death-loot suppression ({@link HostCallCodec#DMG_EX_SUPPRESS_DROPS}) to a
+     * non-player {@code target} for the duration of one synchronous {@code hurtServer} call on this
+     * thread. Uses identity comparison and stack discipline so nested calls for the same entity stay
+     * suppressed until the outermost call exits, and unrelated entities are unaffected.
+     */
+    static boolean pushSuppressDeathLoot(LivingEntity target) {
+        if (target == null || target instanceof Player) {
+            return false;
+        }
+        ArrayDeque<LivingEntity> q = SUPPRESSED_DMG_EX_DROPS.get();
+        if (q == null) {
+            q = new ArrayDeque<>(2);
+            SUPPRESSED_DMG_EX_DROPS.set(q);
+        }
+        q.addLast(target);
+        return true;
+    }
+
+    /** Pops one matching {@link #pushSuppressDeathLoot(LivingEntity)} entry by object identity. */
+    static void popSuppressDeathLoot(LivingEntity target) {
+        if (target == null) {
+            return;
+        }
+        ArrayDeque<LivingEntity> q = SUPPRESSED_DMG_EX_DROPS.get();
+        if (q == null || q.isEmpty()) {
+            return;
+        }
+        if (q.peekLast() == target) {
+            q.removeLast();
+        } else {
+            var it = q.descendingIterator();
+            while (it.hasNext()) {
+                if (it.next() == target) {
+                    it.remove();
+                    break;
+                }
+            }
+        }
+        if (q.isEmpty()) {
+            SUPPRESSED_DMG_EX_DROPS.remove();
+        }
+    }
+
+    /**
+     * Returns {@code true} when {@code entity} is a non-player {@link LivingEntity} currently inside
+     * a synchronous {@code HC_APPLY_DAMAGE_EX} hit with {@link HostCallCodec#DMG_EX_SUPPRESS_DROPS}.
+     */
+    static boolean isDeathLootSuppressed(LivingEntity entity) {
+        if (entity == null || entity instanceof Player) {
+            return false;
+        }
+        ArrayDeque<LivingEntity> q = SUPPRESSED_DMG_EX_DROPS.get();
+        if (q == null || q.isEmpty()) {
+            return false;
+        }
+        for (LivingEntity e : q) {
+            if (e == entity) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static int hcApplyDamageEx(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
         if (in == null || inLen != 36) return HostCallCodec.HC_ERR_BAD_ARG;
         MinecraftServer srv = ad != null ? ad.server() : null;
@@ -756,8 +828,7 @@ public final class Mc264FakePlayer {
         float amount = Float.intBitsToFloat(HostCallCodec.getLe32(in, 24));
         int flags = HostCallCodec.getLe32(in, 28);
         int looting = Math.min(in[32] & 0xFF, HostCallCodec.DMG_EX_MAX_LOOTING);
-        if (targetBits == 0L || !Float.isFinite(amount) || amount < 0.0f
-            || (flags & ~HostCallCodec.DMG_EX_FLAGS_MASK) != 0) {
+        if (!isValidDamageExArgs(targetBits, amount, flags)) {
             return replyBool(out, outCap, false);
         }
         Entity target = ad.resolveTargetEntity(srv, targetBits, (int) targetBits);
@@ -766,6 +837,7 @@ public final class Mc264FakePlayer {
         }
         Entity attacker = attackerBits != 0L ? ad.resolveTargetEntity(srv, attackerBits, (int) attackerBits) : null;
         boolean asPlayer = (flags & HostCallCodec.DMG_EX_AS_PLAYER) != 0;
+        boolean suppressDrops = (flags & HostCallCodec.DMG_EX_SUPPRESS_DROPS) != 0;
         ServerPlayer synth = null;
         if (attacker == null && asPlayer) {
             synth = getOrCreate(srv, sl);
@@ -790,6 +862,7 @@ public final class Mc264FakePlayer {
 
         int prevTempLoot = 0;
         boolean setTempLoot = false;
+        LivingEntity suppressedTarget = null;
         try {
             if (synth != null && looting > 0) {
                 synth.getInventory().setSelectedSlot(0);
@@ -801,9 +874,15 @@ public final class Mc264FakePlayer {
             if (asPlayer && target instanceof LivingEntity le && attacker instanceof Player p) {
                 le.setLastHurtByPlayer(p, 100);
             }
+            if (suppressDrops && target instanceof LivingEntity le && pushSuppressDeathLoot(le)) {
+                suppressedTarget = le;
+            }
             boolean hurt = target.hurtServer(sl, src, amount);
             return replyBool(out, outCap, hurt);
         } finally {
+            if (suppressedTarget != null) {
+                popSuppressDeathLoot(suppressedTarget);
+            }
             if (synth != null) {
                 clearSynthInventory(synth);
             }
