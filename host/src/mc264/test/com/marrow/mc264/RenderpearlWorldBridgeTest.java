@@ -1737,7 +1737,8 @@ public final class RenderpearlWorldBridgeTest {
     private static void testTerrainShaderHooksCompositionAndCompile() throws Exception {
         // 1. Bundled Bloodstream v2 GLSL sources exist in marrow-agent-core.jar.
         java.util.Map<String, String> bsSrc = TerrainShaderHooks.loadBundledBloodstreamSources();
-        check(bsSrc.size() == 7, "all 7 bundled Bloodstream terrain shaders loaded");
+        check(bsSrc.size() == 8 && bsSrc.containsKey("shadow_cutout.frag"),
+            "all 8 bundled Bloodstream terrain shaders loaded (including shadow_cutout.frag)");
 
         // 2. Zero-mod fast path is byte-identical (same reference).
         String sampleVsh = "void main() {\n    VertexData vertexData = decodeVertex(TerrainVertexBuffer, BufferStartOffsets, gl_VertexIndex);\n}\n";
@@ -1859,6 +1860,7 @@ public final class RenderpearlWorldBridgeTest {
             "void main() {}\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
             "void helper() {}",
             "void marrow_terrain_fragment(inout MarrowTerrainFrag f) {}",
+            "void marrow_terrain_uv(inout MarrowTerrainUv u) {}",
             "// @marrow bind 4 ubo\nlayout(std140) uniform P { vec4 a; } p;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
             "// @marrow bind 0 sampler3D\nuniform sampler2D s;\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
             "// @marrow bind 0 ubo\nlayout(std140) uniform P { vec4 a; };\nvoid marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
@@ -2080,8 +2082,8 @@ public final class RenderpearlWorldBridgeTest {
                 check(natBc.hasOverrides() && natBc.diagnostics().isEmpty()
                     && natBc.gbufVertSpv() != null && natBc.gbufSolidFragSpv() != null
                     && natBc.gbufCutoutFragSpv() != null && natBc.shadowSolidVertSpv() != null
-                    && natBc.shadowCutoutVertSpv() != null,
-                    "lwjgl-shaderc BloodstreamShaderc compiles + SPV-validates all 5 hooked BS shaders: " + natBc.diagnostics());
+                    && natBc.shadowCutoutVertSpv() != null && natBc.shadowCutoutFragSpv() == null,
+                    "lwjgl-shaderc BloodstreamShaderc compiles + SPV-validates all 5 hooked BS shaders (no UV -> no shadow frag): " + natBc.diagnostics());
                 checkSpirvHeader(natBc.gbufVertSpv(), "natBc.gbufVertSpv");
                 checkSpirvHeader(natBc.gbufSolidFragSpv(), "natBc.gbufSolidFragSpv");
                 checkSpirvHeader(natBc.gbufCutoutFragSpv(), "natBc.gbufCutoutFragSpv");
@@ -3099,6 +3101,578 @@ public final class RenderpearlWorldBridgeTest {
             "onSkippedPipeline notified for 0, closed, and missing handles with 0 copies: " + skipped);
     }
 
+    private static void testTerrainUvHookCompositionAndCompile() throws Exception {
+        java.util.Map<String, String> bsSrc = TerrainShaderHooks.loadBundledBloodstreamSources();
+        String rawVsh = readClasspathUtf8("/assets/minecraft/shaders/core/terrain.vsh");
+        String rawFsh = readClasspathUtf8("/assets/minecraft/shaders/core/terrain.fsh");
+        String rawSamp = readClasspathUtf8("/assets/minecraft/shaders/include/texture_sampling.glsl");
+        String sampleVsh = "void main() {\n    VertexData vertexData = decodeVertex(TerrainVertexBuffer, BufferStartOffsets, gl_VertexIndex);\n}\n";
+        String sampleFshNoSample = "void main() {\n    vec4 color = vec4(1.0);\n    #ifdef ALPHA_CUTOUT\n    if (color.a < 0.5) discard;\n    #endif\n}\n";
+        String sampleFshNoCutout = "void main() {\n    " + TerrainShaderAccel.VANILLA_FSH_SAMPLE + "\n}\n";
+
+        // 1. Zero UV hooks -> byte-identical fast path (empty plan and post-sample fragment-only plan).
+        TerrainShaderHooks.Plan empty = TerrainShaderHooks.buildPlan(List.of(), List.of(), 8, null, null);
+        check(!empty.hasUvHooks() && !empty.hasPostFragmentHooks() && empty.uvHooks().isEmpty(), "empty plan has no UV hooks");
+        check(TerrainShaderHooks.composeBloodstreamShadowCutoutFragment(bsSrc, empty).equals(bsSrc.get("shadow_cutout.frag")),
+            "0 hooks leaves shadow_cutout.frag byte-identical");
+        if (rawVsh != null && rawFsh != null) {
+            check(TerrainShaderHooks.composeVanillaVertex(rawVsh, empty) == rawVsh, "0 hooks raw terrain.vsh same ref");
+            check(TerrainShaderHooks.composeVanillaFragment(rawFsh, empty) == rawFsh, "0 hooks raw terrain.fsh same ref");
+        }
+
+        String tintOnlyFsh = """
+            // @marrow bind 0 ubo
+            layout(std140) uniform TintParams { vec4 tint; } tp;
+            void marrow_terrain_fragment(inout MarrowTerrainFrag f) {
+                f.color.rgb *= mix(vec3(1.0), tp.tint.rgb, 0.25);
+            }
+            """;
+        TerrainShaderHooks.Plan fragOnly = TerrainShaderHooks.buildPlan(
+            List.of(new TerrainShaderHooks.RawHook("tint", null, tintOnlyFsh)), List.of("tint"), 8, null, null);
+        check(fragOnly.hasFragmentHooks() && fragOnly.hasPostFragmentHooks() && !fragOnly.hasUvHooks()
+            && fragOnly.uvHooks().isEmpty(), "post-fragment-only plan metadata");
+        String foV = TerrainShaderHooks.composeVanillaVertex(sampleVsh, fragOnly);
+        String foF = TerrainShaderHooks.composeVanillaFragment(sampleFshNoSample, fragOnly);
+        check(!foV.contains("marrowThUvBounds") && !foV.contains("marrowThComputeUvBounds") && !foV.contains("location = 11"),
+            "0 UV hooks omits location 11 and UV bounds helper from vanilla vsh");
+        check(!foF.contains("MarrowTerrainUv") && !foF.contains("marrowThClampUv") && !foF.contains("marrow_run_terrain_uv")
+            && foF.contains("color, texCoord0, marrowThUv2"),
+            "0 UV hooks omits UV struct/helpers and keeps texCoord0 in vanilla fsh");
+        check(TerrainShaderHooks.composeBloodstreamShadowCutoutFragment(bsSrc, fragOnly).equals(bsSrc.get("shadow_cutout.frag")),
+            "post-fragment-only leaves shadow_cutout.frag byte-identical");
+        check(TerrainShaderHooks.composeBloodstreamShadowCutoutVertex(bsSrc, fragOnly)
+            .equals(TerrainShaderHooks.inlineBloodstreamIncludes(bsSrc.get("shadow_terrain.vert"), bsSrc)),
+            "post-fragment-only leaves shadow_terrain.vert byte-identical");
+        String foBsGs = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, fragOnly, false);
+        check(!foBsGs.contains("MarrowTerrainUv") && !foBsGs.contains("marrowThSampleAtlasCrisp")
+            && foBsGs.contains("bsSampleAtlasCrisp(u3, vUv, px)"),
+            "0 UV hooks leaves BS G-buffer sampling untouched");
+        byte[] dummySpv = new byte[20];
+        var foBc = TerrainShaderHooks.compileBloodstreamShaders(fragOnly, bsSrc, (l, s, g) -> dummySpv);
+        check(foBc.hasOverrides() && foBc.shadowSolidVertSpv() == null
+            && foBc.shadowCutoutVertSpv() == null && foBc.shadowCutoutFragSpv() == null,
+            "post-fragment-only keeps all precompiled BS shadow shaders");
+
+        // 2. Parser fail-closed rejections for terrain_hook.fsh (TERRAIN_HOOK_REJECTED).
+        String[] badFsh = {
+            "void helper() {}",
+            "void marrow_terrain_uv(inout MarrowTerrainUv u);",
+            "void marrow_terrain_vertex(inout MarrowTerrainVertex v) {}",
+            "struct MarrowTerrainUv { vec2 x; };\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) {}",
+            "#version 450\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) {}",
+            "uniform sampler2D Sampler0;\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) {}",
+            "void marrow_terrain_uv(inout MarrowTerrainUv u) { gl_FragDepth = 0.0; }",
+            "#define MARROW_CUSTOM 1\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) {}",
+            "#undef ALPHA_CUTOUT\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) {}",
+        };
+        for (int i = 0; i < badFsh.length; i++) {
+            List<TerrainShaderHooks.Diagnostic> ds = new ArrayList<>();
+            TerrainShaderHooks.Plan bp = TerrainShaderHooks.buildPlan(
+                List.of(new TerrainShaderHooks.RawHook("baduv" + i, null, badFsh[i])),
+                List.of(), 8, null, ds::add);
+            check(bp.isEmpty() && ds.size() == 1
+                && "TERRAIN_HOOK_REJECTED".equals(ds.get(0).code())
+                && ds.get(0).path().contains("terrain_hook.fsh"),
+                "rejected bad UV fsh #" + i + " with TERRAIN_HOOK_REJECTED");
+        }
+
+        // 3. Anchor probing for UV-only, frag-only, and combined UV+frag plans.
+        check(TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoSample, false, true)
+            && !TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoSample, true, false)
+            && !TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoSample, true, true),
+            "anchor probe rejects custom fsh without sample line for UV hooks");
+        check(TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoCutout, true, false)
+            && !TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoCutout, true, true)
+            && !TerrainShaderHooks.hasVanillaFragmentAnchors(sampleFshNoCutout, false, true),
+            "anchor probe accepts sample-only fsh for UV-only and rejects for post-fragment");
+
+        // 4. Snippets: UV-only (ripple, touching all 10 MarrowTerrainUv fields + colliding symbols/macros),
+        //    combined UV+fragment (shimmer, colliding symbols/macros + discardFrag), and shared-slot ripple.vsh.
+        String rippleVsh = """
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params { vec4 wind; } params;
+            void marrow_terrain_vertex(inout MarrowTerrainVertex v) {
+                if ((v.matBits & 0x80000000u) != 0u) {
+                    v.localPos.x += params.wind.x * 0.01 * sin(v.gameTime);
+                }
+            }
+            """;
+        String rippleUvOnlyFsh = """
+            #define STEP_PX 1.0
+            const uint MAT_LEAVES = 7u;
+            struct Sample { float phase; };
+            // @marrow bind 0 ubo
+            layout(std140) uniform Params { vec4 wind; } params;
+            float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+            #define SHIFT_FN(p) hash(p)
+            void marrow_terrain_uv(inout MarrowTerrainUv u) {
+                if (!u.isCutout || (u.matBits & 0x80000000u) == 0u) return;
+                uint cls = u.matBits & 0x1Fu;
+                vec2 px = 1.0 / u.atlasSize;
+                float row = floor((u.uv0.y - u.uvBounds.y) * u.atlasSize.y);
+                vec3 baked = u.localPos - u.blockOffsetPos;
+                float seed = SHIFT_FN(vec2(float(u.chunkPos.x + u.chunkPos.z), row + float(u.auxBits & 0xFFu)));
+                Sample s = Sample(u.gameTime * 3.0 + seed * 6.2831 + baked.y);
+                float dir = (cls == MAT_LEAVES ? 0.5 : 1.0) * floor(sin(s.phase) * 1.5 + 0.5);
+                u.uv0.x += dir * STEP_PX * px.x * params.wind.w;
+                // Attempt to mutate read-only fields; host must restore them before the next mod and ignore them on clamp.
+                u.uvBounds = vec4(-10.0, -10.0, 10.0, 10.0);
+                u.atlasSize = vec2(99999.0);
+            }
+            """;
+        String shimmerBothFsh = """
+            #define STEP_PX 2.0
+            const uint MAT_LEAVES = 7u;
+            struct Sample { float amp; };
+            // @marrow bind 0 sampler2D
+            uniform sampler2D uNoise;
+            float hash(vec2 p) { return fract(p.x * 0.37 + p.y * 0.73); }
+            void marrow_terrain_uv(inout MarrowTerrainUv u) {
+                vec2 px = 1.0 / u.atlasSize;
+                float n = textureLod(uNoise, u.localPos.xz * 0.0625, 0.0).r - 0.5;
+                Sample s = Sample(STEP_PX * 0.5);
+                if ((u.matBits & 0x1Fu) == MAT_LEAVES && (u.uvBounds.z > u.uvBounds.x)) {
+                    u.uv0.y += floor(n * 2.0) * s.amp * px.y;
+                }
+            }
+            void marrow_terrain_fragment(inout MarrowTerrainFrag f) {
+                float h = hash(f.uv0 * 16.0);
+                f.color.rgb *= 0.95 + 0.05 * h;
+                if (f.isCutout && f.auxBits == 0xFFFFu && h > 0.999) {
+                    f.discardFrag = true;
+                }
+            }
+            """;
+
+        // 4a. UV-only plan invariants (no post-fragment, no normal helper, early-Z preserved, solid shadow untouched).
+        TerrainShaderHooks.Plan uvOnly = TerrainShaderHooks.buildPlan(
+            List.of(new TerrainShaderHooks.RawHook("ripple", null, rippleUvOnlyFsh)),
+            List.of("ripple"), 8, null, null);
+        check(!uvOnly.hasVertexHooks() && uvOnly.hasFragmentHooks() && uvOnly.hasUvHooks()
+            && !uvOnly.hasPostFragmentHooks() && !uvOnly.needsNormal() && !uvOnly.fragMayDiscard(),
+            "UV-only plan metadata");
+        check(uvOnly.uvHooks().size() == 1 && uvOnly.uvHooks().get(0).entryFn() == null
+            && uvOnly.uvHooks().get(0).uvEntryFn() != null
+            && !uvOnly.uvHooks().get(0).hasPrimaryEntry() && uvOnly.uvHooks().get(0).hasUvEntry(),
+            "UV-only ResolvedSnippet has uvEntryFn only");
+        check(TerrainShaderHooks.composeVanillaFragment(sampleFshNoSample, uvOnly) == sampleFshNoSample,
+            "UV-only composeVanillaFragment leaves custom fsh without sample anchor untouched");
+        String uvOnlyV = TerrainShaderHooks.composeVanillaVertex(sampleVsh, uvOnly);
+        check(uvOnlyV.contains("layout(location = 11) flat out vec4 marrowThUvBounds;")
+            && uvOnlyV.contains("marrowThComputeUvBounds(")
+            && !uvOnlyV.contains("marrowThComputeNormal"),
+            "UV-only vanilla vsh emits location 11 UV bounds and skips normal helper");
+        String uvOnlyBsGs = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, uvOnly, false);
+        String uvOnlyBsGc = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, uvOnly, true);
+        check(uvOnlyBsGs.contains("layout(early_fragment_tests) in;")
+            && !uvOnlyBsGs.contains("marrow_run_terrain_fragment")
+            && uvOnlyBsGs.contains("u3, tex, marrowThUv, px, vTintAo, vLight, vWorldRel,")
+            && uvOnlyBsGs.contains("marrowThSampleAtlasCrisp(u3, marrowThUv, px, marrowThDu, marrowThDv)"),
+            "UV-only BS solid keeps early-Z, untinted tex/vTintAo, and passes marrowThUv + untouched grads");
+        check(uvOnlyBsGc.contains("if (tex.a < 0.5)") && !uvOnlyBsGc.contains("marrow_run_terrain_fragment"),
+            "UV-only BS cutout preserves alpha test without MarrowTerrainFrag wrapper");
+        String uvOnlyBsScf = TerrainShaderHooks.composeBloodstreamShadowCutoutFragment(bsSrc, uvOnly);
+        int scDu = uvOnlyBsScf.indexOf("vec2 marrowThDu = dFdx(vUv);");
+        int scRun = uvOnlyBsScf.indexOf("marrow_run_terrain_uv(marrowThU);");
+        check(scDu >= 0 && scRun > scDu
+            && uvOnlyBsScf.contains("textureSize(u3, 0)")
+            && uvOnlyBsScf.contains("marrowThClampUv(marrowThU.uv0, vUv, marrowThUvBounds, marrowThAtlasSize)")
+            && uvOnlyBsScf.contains("textureGrad(u3, marrowThUv, marrowThDu, marrowThDv).a < 0.5")
+            && !uvOnlyBsScf.contains("dFdx(marrowThUv)"),
+            "BS shadow_cutout.frag computes dFdx/dFdy from untouched vUv, clamps, and samples via textureGrad");
+        var uvOnlyBc = TerrainShaderHooks.compileBloodstreamShaders(uvOnly, bsSrc, (l, s, g) -> dummySpv);
+        check(uvOnlyBc.hasOverrides() && uvOnlyBc.gbufVertSpv() != null
+            && uvOnlyBc.gbufSolidFragSpv() != null && uvOnlyBc.gbufCutoutFragSpv() != null
+            && uvOnlyBc.shadowSolidVertSpv() == null
+            && uvOnlyBc.shadowCutoutVertSpv() != null && uvOnlyBc.shadowCutoutFragSpv() != null,
+            "UV-only BS compile overrides gbuf + shadow_terrain_cutout (vert+frag) and keeps precompiled shadow_solid");
+
+        // 4b. Bloodstream per-snippet fallback when the sole UV snippet fails in a UV + frag-only plan.
+        TerrainShaderHooks.Plan uvPlusTint = TerrainShaderHooks.buildPlan(
+            List.of(
+                new TerrainShaderHooks.RawHook("ripple", null, rippleUvOnlyFsh),
+                new TerrainShaderHooks.RawHook("tint", null, tintOnlyFsh)
+            ),
+            List.of("ripple", "tint"), 8, null, null);
+        String rippleUvFn = uvPlusTint.uvHooks().get(0).uvEntryFn();
+        var fbBc = TerrainShaderHooks.compileBloodstreamShaders(uvPlusTint, bsSrc, (l, s, g) -> {
+            if (g.contains(rippleUvFn)) {
+                throw new com.mojang.renderpearl.util.ShaderCompileException("simulated ripple UV failure");
+            }
+            return dummySpv;
+        });
+        check(fbBc.hasOverrides() && !fbBc.effectivePlan().hasUvHooks()
+            && fbBc.effectivePlan().hasPostFragmentHooks()
+            && fbBc.effectivePlan().fragmentHooks().size() == 1
+            && "tint".equals(fbBc.effectivePlan().fragmentHooks().get(0).modId())
+            && fbBc.shadowCutoutVertSpv() == null && fbBc.shadowCutoutFragSpv() == null
+            && fbBc.diagnostics().size() == 1
+            && "BS_TERRAIN_HOOK_REJECTED".equals(fbBc.diagnostics().get(0).code()),
+            "BS fallback drops failing UV snippet and reverts shadow_terrain_cutout to precompiled");
+
+        // 5. 2-mod UV composition + combined UV+frag + frag-only 3rd mod + failing UV snippets (with validator).
+        Path glslc = findShaderTool("glslc");
+        Path spirvVal = findShaderTool("spirv-val");
+        Path spirvCross = findShaderTool("spirv-cross");
+        Path tmp = Files.createTempDirectory("marrow-th-uv-test-");
+        try {
+            TerrainShaderHooks.SnippetValidator validator = null;
+            if (glslc != null && spirvVal != null) {
+                int[] seq = {0};
+                validator = (label, stage, glsl, is450) -> {
+                    int id = seq[0]++;
+                    String ext = stage == com.mojang.renderpearl.api.pipeline.ShaderType.VERTEX ? ".vert" : ".frag";
+                    Path sf = tmp.resolve("uvval_" + id + ext);
+                    Path spv = tmp.resolve("uvval_" + id + ".spv");
+                    try {
+                        Files.writeString(sf, glsl, StandardCharsets.UTF_8);
+                        List<String> cmd = new ArrayList<>();
+                        cmd.add(glslc.toString());
+                        cmd.add(is450 ? "--target-env=vulkan1.0" : "--target-env=vulkan1.2");
+                        if (!is450) cmd.add("-fauto-bind-uniforms");
+                        cmd.add(is450 ? "-O" : "-O0");
+                        cmd.add(sf.toString());
+                        cmd.add("-o");
+                        cmd.add(spv.toString());
+                        Process pr = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+                        String out = new String(pr.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (pr.waitFor() != 0) {
+                            throw new com.mojang.renderpearl.util.ShaderCompileException(out.trim());
+                        }
+                        Process vp = new ProcessBuilder(spirvVal.toString(), "--target-env",
+                            is450 ? "vulkan1.0" : "vulkan1.2", spv.toString()).redirectErrorStream(true).start();
+                        String vout = new String(vp.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        if (vp.waitFor() != 0) {
+                            throw new com.mojang.renderpearl.util.ShaderCompileException(vout.trim());
+                        }
+                    } catch (IOException | InterruptedException ex) {
+                        throw new com.mojang.renderpearl.util.ShaderCompileException(ex.getMessage());
+                    }
+                };
+            }
+
+            List<TerrainShaderHooks.RawHook> raw = new ArrayList<>(List.of(
+                new TerrainShaderHooks.RawHook("tint", null, tintOnlyFsh),
+                new TerrainShaderHooks.RawHook("shimmer", null, shimmerBothFsh),
+                new TerrainShaderHooks.RawHook("ripple", rippleVsh, rippleUvOnlyFsh)
+            ));
+            List<TerrainShaderHooks.RawHook> badCompile = List.of(
+                new TerrainShaderHooks.RawHook("bad_uv_syntax", null,
+                    "// @marrow bind 0 ubo\nlayout(std140) uniform B { vec4 x; } b;\nvoid marrow_terrain_uv(inout MarrowTerrainUv u) { u.uv0 += nope; }"),
+                new TerrainShaderHooks.RawHook("bad_uv_sampler0", null,
+                    "void marrow_terrain_uv(inout MarrowTerrainUv u) { u.uv0 += texture(Sampler0, u.uv0).xy; }"),
+                new TerrainShaderHooks.RawHook("bad_uv_sig", null,
+                    "void marrow_terrain_uv(int x) {}")
+            );
+            if (validator != null) {
+                raw.addAll(badCompile);
+            }
+            List<String> order = List.of("ripple", "bad_uv_syntax", "shimmer", "bad_uv_sampler0", "bad_uv_sig", "tint");
+            List<TerrainShaderHooks.Diagnostic> diags = new ArrayList<>();
+            TerrainShaderHooks.Plan combo = TerrainShaderHooks.buildPlan(
+                raw, order, TerrainShaderHooks.MAX_GLOBAL_BINDINGS, validator, diags::add);
+            check(combo.hasVertexHooks() && combo.hasUvHooks() && combo.hasPostFragmentHooks() && combo.fragMayDiscard(),
+                "combined plan metadata");
+            check(combo.uvHooks().size() == 2
+                && "ripple".equals(combo.uvHooks().get(0).modId())
+                && "shimmer".equals(combo.uvHooks().get(1).modId()),
+                "UV hooks ordered topologically ripple -> shimmer");
+            check(combo.fragmentHooks().size() == 3
+                && "ripple".equals(combo.fragmentHooks().get(0).modId())
+                && "shimmer".equals(combo.fragmentHooks().get(1).modId())
+                && "tint".equals(combo.fragmentHooks().get(2).modId()),
+                "fragment snippets ordered ripple -> shimmer -> tint");
+            check(combo.bindings().size() == 3
+                && "ripple".equals(combo.bindings().get(0).modId())
+                && "shimmer".equals(combo.bindings().get(1).modId())
+                && "tint".equals(combo.bindings().get(2).modId()),
+                "3 global bindings (ripple shared VS/FS=0, shimmer=1, tint=2; bad_uv_syntax slot not leaked)");
+            if (validator != null) {
+                check(diags.size() == 3
+                    && diags.stream().allMatch(d -> "TERRAIN_HOOK_REJECTED".equals(d.code()))
+                    && diags.stream().anyMatch(d -> "bad_uv_syntax".equals(d.modId()))
+                    && diags.stream().anyMatch(d -> "bad_uv_sampler0".equals(d.modId()))
+                    && diags.stream().anyMatch(d -> "bad_uv_sig".equals(d.modId())),
+                    "all 3 failing UV snippets dropped with TERRAIN_HOOK_REJECTED: " + diags);
+            }
+
+            // Verify 2-mod UV call order, read-only field restoration, macro #undef, and shadow_cutout filtering.
+            String rFn = combo.uvHooks().get(0).uvEntryFn();
+            String sFn = combo.uvHooks().get(1).uvEntryFn();
+            String comboScf = TerrainShaderHooks.composeBloodstreamShadowCutoutFragment(bsSrc, combo);
+            int runDef = comboScf.indexOf("void marrow_run_terrain_uv(");
+            int rCall = comboScf.indexOf(rFn + "(u);", runDef);
+            int restoreIdx = comboScf.indexOf("u = marrowThBase;", runDef);
+            int sCall = comboScf.indexOf(sFn + "(u);", runDef);
+            check(runDef >= 0 && rCall > runDef && restoreIdx > rCall && sCall > restoreIdx,
+                "marrow_run_terrain_uv calls ripple, restores read-only fields, then calls shimmer");
+            check(comboScf.contains("#undef STEP_PX") && comboScf.contains("#undef SHIFT_FN"),
+                "UV snippet local macros are #undef'd");
+            check(!comboScf.contains("marrow terrain hook: tint") && !comboScf.contains("marrow_run_terrain_fragment"),
+                "shadow_cutout.frag omits fragment-only tint snippet and marrow_run_terrain_fragment");
+            String comboBsGs = TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, combo, false);
+            check(!comboBsGs.contains("layout(early_fragment_tests) in;")
+                && comboBsGs.contains("vec4(tex.rgb * vTintAo.rgb, tex.a), marrowThUv,")
+                && comboBsGs.contains("u3, marrowThF.color, marrowThUv, px,"),
+                "combined BS G-buffer passes clamped marrowThUv to MarrowTerrainFrag and bsEncodeTerrainGbuf");
+
+            // 5b. Native lwjgl-shaderc defaultValidator() + BloodstreamShaderc (all 6 BS shaders + UV-only 5).
+            if ("1".equals(System.getenv("MARROW_TEST_SHADERC_NATIVE"))) {
+                List<TerrainShaderHooks.RawHook> natRaw = new ArrayList<>(List.of(
+                    new TerrainShaderHooks.RawHook("tint", null, tintOnlyFsh),
+                    new TerrainShaderHooks.RawHook("shimmer", null, shimmerBothFsh),
+                    new TerrainShaderHooks.RawHook("ripple", rippleVsh, rippleUvOnlyFsh)
+                ));
+                natRaw.addAll(badCompile);
+                List<TerrainShaderHooks.Diagnostic> natDiags = new ArrayList<>();
+                TerrainShaderHooks.Plan natCombo = TerrainShaderHooks.buildPlan(
+                    natRaw, order, TerrainShaderHooks.MAX_GLOBAL_BINDINGS,
+                    TerrainShaderHooks.defaultValidator(), natDiags::add);
+                check(natCombo.uvHooks().size() == 2 && natCombo.fragmentHooks().size() == 3
+                    && natCombo.bindings().size() == 3 && natDiags.size() == 3
+                    && natDiags.stream().allMatch(d -> "TERRAIN_HOOK_REJECTED".equals(d.code())),
+                    "lwjgl-shaderc defaultValidator accepts valid UV hooks and rejects 3 bad UV hooks: " + natDiags);
+                Path spvCache = tmp.resolve("bs-uv-cache");
+                var natBc = TerrainShaderHooks.compileBloodstreamShaders(natCombo, spvCache);
+                check(natBc.hasOverrides() && natBc.diagnostics().isEmpty()
+                    && natBc.gbufVertSpv() != null && natBc.gbufSolidFragSpv() != null
+                    && natBc.gbufCutoutFragSpv() != null && natBc.shadowSolidVertSpv() != null
+                    && natBc.shadowCutoutVertSpv() != null && natBc.shadowCutoutFragSpv() != null,
+                    "lwjgl-shaderc BloodstreamShaderc compiles + SPV-validates all 6 UV-hooked BS shaders: " + natBc.diagnostics());
+                checkSpirvHeader(natBc.gbufVertSpv(), "natUv.gbufVertSpv");
+                checkSpirvHeader(natBc.gbufSolidFragSpv(), "natUv.gbufSolidFragSpv");
+                checkSpirvHeader(natBc.gbufCutoutFragSpv(), "natUv.gbufCutoutFragSpv");
+                checkSpirvHeader(natBc.shadowSolidVertSpv(), "natUv.shadowSolidVertSpv");
+                checkSpirvHeader(natBc.shadowCutoutVertSpv(), "natUv.shadowCutoutVertSpv");
+                checkSpirvHeader(natBc.shadowCutoutFragSpv(), "natUv.shadowCutoutFragSpv");
+                var natBc2 = TerrainShaderHooks.compileBloodstreamShaders(natCombo, spvCache);
+                check(natBc2.shadowCutoutFragSpv() != null
+                    && natBc2.shadowCutoutFragSpv().length == natBc.shadowCutoutFragSpv().length,
+                    "BloodstreamShaderc disk cache hit returns matching shadow_cutout.frag SPIR-V");
+
+                TerrainShaderHooks.Plan natUvOnly = TerrainShaderHooks.buildPlan(
+                    List.of(new TerrainShaderHooks.RawHook("ripple", null, rippleUvOnlyFsh)),
+                    List.of("ripple"), 8, TerrainShaderHooks.defaultValidator(), null);
+                var natUvBc = TerrainShaderHooks.compileBloodstreamShaders(natUvOnly, spvCache);
+                check(natUvBc.hasOverrides() && natUvBc.diagnostics().isEmpty()
+                    && natUvBc.shadowSolidVertSpv() == null
+                    && natUvBc.shadowCutoutVertSpv() != null && natUvBc.shadowCutoutFragSpv() != null,
+                    "lwjgl-shaderc compiles UV-only BS plan (5 shaders, shadow_solid kept precompiled): " + natUvBc.diagnostics());
+                System.out.println("[RenderpearlWorldBridgeTest] lwjgl-shaderc native UV hook + 6 BS shaders OK");
+            }
+
+            // 6. Real vanilla 26.4.1 + TerrainShaderAccel text invariants (run even without glslc).
+            String accelVsh = null;
+            String accelFsh = null;
+            String accelSamp = null;
+            if (rawVsh != null && rawFsh != null && rawSamp != null) {
+                accelVsh = TerrainShaderAccel.rewriteTerrainVertex(rawVsh, true, true);
+                accelFsh = TerrainShaderAccel.rewriteTerrainFragment(rawFsh);
+                accelSamp = TerrainShaderAccel.rewriteTextureSampling(rawSamp);
+                check(TerrainShaderHooks.hasVanillaFragmentAnchors(rawFsh, true, true)
+                    && TerrainShaderHooks.hasVanillaFragmentAnchors(accelFsh, true, true),
+                    "real 26.4.1 raw and accel core/terrain.fsh match UV+frag anchors");
+
+                // 0 UV hooks preserves raw and accel sample expressions verbatim.
+                check(TerrainShaderHooks.composeVanillaFragment(rawFsh, fragOnly).contains(TerrainShaderAccel.VANILLA_FSH_SAMPLE)
+                    && TerrainShaderHooks.composeVanillaFragment(accelFsh, fragOnly).contains(TerrainShaderAccel.FAST_FSH_SAMPLE),
+                    "0 UV hooks leaves raw and accel core/terrain.fsh sampling untouched");
+
+                String uvOnlyAccV = TerrainShaderHooks.composeVanillaVertex(accelVsh, uvOnly);
+                String uvOnlyAccF = TerrainShaderHooks.composeVanillaFragment(accelFsh, uvOnly);
+                String uvOnlyRawF = TerrainShaderHooks.composeVanillaFragment(rawFsh, uvOnly);
+                check(uvOnlyAccV.contains(TerrainShaderAccel.COMPACT_QUAD_MARKER)
+                    && uvOnlyAccV.contains(TerrainShaderAccel.TERRAIN_MVP_MARKER)
+                    && uvOnlyAccV.contains("texelFetch(vb, bBase + 3).zw")
+                    && uvOnlyAccV.contains("shortIdx != 0xFFFFu"),
+                    "UV-hooked accel vsh keeps compact 64 B quads + MVP + compact UV bounds helper");
+                int duPos = uvOnlyAccF.indexOf("vec2 marrowThDu = dFdx(texCoord0);");
+                int runPos = uvOnlyAccF.indexOf("marrow_run_terrain_uv(marrowThU);");
+                int sampPos = uvOnlyAccF.indexOf("marrowThSampleRGSSFast(Sampler0, marrowThUv,");
+                check(duPos >= 0 && runPos > duPos && sampPos > runPos
+                    && uvOnlyAccF.contains("marrowThSampleNearestFast(Sampler0, marrowThUv,")
+                    && uvOnlyAccF.contains("marrowSampleNearestInv(")
+                    && uvOnlyAccF.contains("textureSize(Sampler0, 0)")
+                    && uvOnlyAccF.contains("marrowThClampUv(marrowThU.uv0, texCoord0, marrowThUvBounds, marrowThAtlasSize)")
+                    && !uvOnlyAccF.contains("dFdx(marrowThUv)")
+                    && !uvOnlyAccF.contains("marrow_run_terrain_fragment"),
+                    "UV-only accel fsh keeps fast sampling, untouched texCoord0 grads, and host clamp");
+                check(uvOnlyRawF.contains("marrowThSampleRGSSStd(Sampler0, marrowThUv,")
+                    && uvOnlyRawF.contains("marrowThSampleNearestStd(Sampler0, marrowThUv,")
+                    && !uvOnlyRawF.contains("marrowThSampleRGSSFast"),
+                    "UV-only raw fsh uses std derivative-preserving sampleNearest/RGSS helpers");
+
+                String comboRawF = TerrainShaderHooks.composeVanillaFragment(rawFsh, combo);
+                check(comboRawF.contains("color, marrowThUv, marrowThUv2,")
+                    && comboRawF.indexOf("bool marrowThIsCutout = true;")
+                        == comboRawF.lastIndexOf("bool marrowThIsCutout = true;"),
+                    "combined vanilla fsh passes clamped marrowThUv to MarrowTerrainFrag without redeclaring marrowThIsCutout");
+
+                var vkInfo = new com.mojang.renderpearl.api.device.DeviceInfo(
+                    "test", "test", "test", true, "Vulkan", 1f, null, null, java.util.Set.of(), null, null);
+                String uvOnlyEz = TerrainShaderAccel.transformBeforeCompile(
+                    uvOnlyAccF, com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT,
+                    net.minecraft.client.renderer.ShaderDefines.EMPTY, vkInfo);
+                check(uvOnlyEz.contains("early_fragment_tests"), "non-discarding UV-only fsh keeps early_fragment_tests");
+                String comboAccF = TerrainShaderHooks.composeVanillaFragment(accelFsh, combo);
+                String comboEz = TerrainShaderAccel.transformBeforeCompile(
+                    comboAccF, com.mojang.renderpearl.api.pipeline.ShaderType.FRAGMENT,
+                    net.minecraft.client.renderer.ShaderDefines.EMPTY, vkInfo);
+                check(!comboEz.contains("early_fragment_tests"), "discarding combined UV+frag fsh suppresses early_fragment_tests");
+            }
+
+            if (glslc == null || spirvVal == null || spirvCross == null) {
+                if ("1".equals(System.getenv("MARROW_REQUIRE_GLSLC"))) {
+                    throw new AssertionError("FAIL: MARROW_REQUIRE_GLSLC=1 but glslc/spirv-val/spirv-cross missing");
+                }
+                return;
+            }
+
+            // 7a. Compile + spirv-val + MSL 3.0 + reflect all Bloodstream v2 shaders for UV-only and combined plans.
+            String[][] bsCases = {
+                {"uvo_gbuf_v", ".vert", TerrainShaderHooks.composeBloodstreamGbufVertex(bsSrc, uvOnly)},
+                {"uvo_gbuf_s", ".frag", uvOnlyBsGs},
+                {"uvo_gbuf_c", ".frag", uvOnlyBsGc},
+                {"uvo_sh_c_v", ".vert", TerrainShaderHooks.composeBloodstreamShadowCutoutVertex(bsSrc, uvOnly)},
+                {"uvo_sh_c_f", ".frag", uvOnlyBsScf},
+                {"cmb_gbuf_v", ".vert", TerrainShaderHooks.composeBloodstreamGbufVertex(bsSrc, combo)},
+                {"cmb_gbuf_s", ".frag", comboBsGs},
+                {"cmb_gbuf_c", ".frag", TerrainShaderHooks.composeBloodstreamGbufFragment(bsSrc, combo, true)},
+                {"cmb_sh_s_v", ".vert", TerrainShaderHooks.composeBloodstreamShadowSolidVertex(bsSrc, combo)},
+                {"cmb_sh_c_v", ".vert", TerrainShaderHooks.composeBloodstreamShadowCutoutVertex(bsSrc, combo)},
+                {"cmb_sh_c_f", ".frag", comboScf},
+            };
+            java.util.Map<String, com.google.gson.JsonObject> bsRefl = new java.util.HashMap<>();
+            for (String[] c : bsCases) {
+                Path sf = tmp.resolve(c[0] + c[1]);
+                Path spv = tmp.resolve(c[0] + ".spv");
+                Path msl = tmp.resolve(c[0] + ".metal");
+                Path json = tmp.resolve(c[0] + ".json");
+                Files.writeString(sf, c[2], StandardCharsets.UTF_8);
+                runTool(List.of(glslc.toString(), "--target-env=vulkan1.0", "-O", "-Werror", sf.toString(), "-o", spv.toString()),
+                    "glslc " + c[0]);
+                runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.0", spv.toString()),
+                    "spirv-val " + c[0]);
+                List<String> mslCmd = new ArrayList<>(List.of(
+                    spirvCross.toString(), spv.toString(), "--msl", "--msl-version", "30000",
+                    "--msl-decoration-binding", "--msl-texture-buffer-native"));
+                if (".vert".equals(c[1])) mslCmd.add("--flip-vert-y");
+                mslCmd.add("--output");
+                mslCmd.add(msl.toString());
+                runTool(mslCmd, "spirv-cross MSL 3.0 " + c[0]);
+                runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", json.toString()),
+                    "spirv-cross reflect " + c[0]);
+                var root = com.google.gson.JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                bsRefl.put(c[0], root);
+                for (String cat : new String[] {"ubos", "textures"}) {
+                    if (!root.has(cat)) continue;
+                    for (var el : root.getAsJsonArray(cat)) {
+                        var obj = el.getAsJsonObject();
+                        int set = obj.get("set").getAsInt();
+                        int b = obj.get("binding").getAsInt();
+                        check(set == 0 && b >= 0 && b <= 15, c[0] + " descriptor set=" + set + " binding=" + b + " in 0..15");
+                        if ("cmb_sh_c_f".equals(c[0])) {
+                            check(b != 6, "shadow_cutout.frag does not reflect fragment-only tint binding (6)");
+                        }
+                    }
+                }
+            }
+            // Verify VS->FS varying interface matching for UV-hooked BS shadow_terrain_cutout and G-buffer.
+            checkVaryingsCovered(bsRefl.get("uvo_sh_c_v"), bsRefl.get("uvo_sh_c_f"), "uvo_shadow_cutout");
+            checkVaryingsCovered(bsRefl.get("cmb_sh_c_v"), bsRefl.get("cmb_sh_c_f"), "cmb_shadow_cutout");
+            checkVaryingsCovered(bsRefl.get("uvo_gbuf_v"), bsRefl.get("uvo_gbuf_c"), "uvo_gbuf_cutout");
+            checkVaryingsCovered(bsRefl.get("cmb_gbuf_v"), bsRefl.get("cmb_gbuf_s"), "cmb_gbuf_solid");
+
+            // 7b. Compile + spirv-val + MSL 3.0 + reflect real 26.4.1 vanilla and TerrainShaderAccel variants.
+            if (rawVsh != null && rawFsh != null && rawSamp != null) {
+                String[][] variants = {
+                    {"uvo_raw_solid", "uvo", "raw", "-DMULTIDRAW_TERRAIN"},
+                    {"uvo_raw_cutout", "uvo", "raw", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG", "-DCLOUDS_IN_FOG", "-DCHECK_WATER_MASK"},
+                    {"uvo_acc_solid", "uvo", "acc", "-DMULTIDRAW_TERRAIN"},
+                    {"uvo_acc_cutout", "uvo", "acc", "-DMULTIDRAW_TERRAIN", "-DALPHA_CUTOUT=0.5"},
+                    {"uvo_acc_stdsamp", "uvo", "acc_std", "-DMULTIDRAW_TERRAIN", "-DALPHA_CUTOUT=0.5"},
+                    {"uvo_acc_oit", "uvo", "acc", "-DMULTIDRAW_TERRAIN", "-DOIT_ALPHA_ONLY"},
+                    {"cmb_raw_cutout", "cmb", "raw", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG"},
+                    {"cmb_acc_solid", "cmb", "acc", "-DMULTIDRAW_TERRAIN"},
+                    {"cmb_acc_cutout", "cmb", "acc", "-DMULTIDRAW_TERRAIN", "-DALPHA_CUTOUT=0.5", "-DIMPROVED_FOG"},
+                    {"cmb_acc_stdsamp", "cmb", "acc_std", "-DMULTIDRAW_TERRAIN"},
+                    {"cmb_acc_oit", "cmb", "acc", "-DMULTIDRAW_TERRAIN", "-DOIT_ALPHA_ONLY"},
+                };
+                for (String[] vr : variants) {
+                    String tag = vr[0];
+                    TerrainShaderHooks.Plan p = "uvo".equals(vr[1]) ? uvOnly : combo;
+                    String mode = vr[2];
+                    boolean useAcc = !"raw".equals(mode);
+                    java.util.Map<String, String> incOv = "acc".equals(mode)
+                        ? java.util.Map.of("texture_sampling.glsl", accelSamp) : java.util.Map.of();
+                    String vsText = inlineMinecraftIncludes(
+                        TerrainShaderHooks.composeVanillaVertex(useAcc ? accelVsh : rawVsh, p), incOv);
+                    String fsText = inlineMinecraftIncludes(
+                        TerrainShaderHooks.composeVanillaFragment(useAcc ? accelFsh : rawFsh, p), incOv);
+                    com.google.gson.JsonObject[] refl = new com.google.gson.JsonObject[2];
+                    for (int st = 0; st < 2; st++) {
+                        String ext = st == 0 ? ".vert" : ".frag";
+                        Path sf = tmp.resolve(tag + ext);
+                        Path spv = tmp.resolve(tag + ext + ".spv");
+                        Path msl = tmp.resolve(tag + ext + ".metal");
+                        Path json = tmp.resolve(tag + ext + ".json");
+                        Files.writeString(sf, st == 0 ? vsText : fsText, StandardCharsets.UTF_8);
+                        List<String> cmd = new ArrayList<>(List.of(
+                            glslc.toString(), "--target-env=vulkan1.2", "-fauto-bind-uniforms", "-g", "-O0",
+                            "-DPER_FACE_INCREMENT=2", "-DPER_BAKED_FACE_INCREMENT=8", "-DPER_BAKED_FACE_VERTEX_INCREMENT=2"));
+                        for (int di = 3; di < vr.length; di++) cmd.add(vr[di]);
+                        cmd.add(sf.toString());
+                        cmd.add("-o");
+                        cmd.add(spv.toString());
+                        runTool(cmd, "glslc " + tag + ext);
+                        runTool(List.of(spirvVal.toString(), "--target-env", "vulkan1.2", spv.toString()),
+                            "spirv-val " + tag + ext);
+                        List<String> mslCmd = new ArrayList<>(List.of(
+                            spirvCross.toString(), spv.toString(), "--msl", "--msl-version", "30000",
+                            "--msl-decoration-binding", "--msl-texture-buffer-native"));
+                        if (st == 0) mslCmd.add("--flip-vert-y");
+                        mslCmd.add("--output");
+                        mslCmd.add(msl.toString());
+                        runTool(mslCmd, "spirv-cross MSL 3.0 " + tag + ext);
+                        runTool(List.of(spirvCross.toString(), spv.toString(), "--reflect", "--output", json.toString()),
+                            "spirv-cross reflect " + tag + ext);
+                        refl[st] = com.google.gson.JsonParser.parseString(Files.readString(json, StandardCharsets.UTF_8)).getAsJsonObject();
+                    }
+                    checkVaryingsCovered(refl[0], refl[1], tag);
+                }
+            }
+        } finally {
+            try (var walk = Files.walk(tmp)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(f -> {
+                    try { Files.deleteIfExists(f); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    private static void checkVaryingsCovered(
+        com.google.gson.JsonObject vsRefl,
+        com.google.gson.JsonObject fsRefl,
+        String label
+    ) {
+        java.util.Set<Integer> vsOut = new java.util.HashSet<>();
+        if (vsRefl != null && vsRefl.has("outputs")) {
+            for (var el : vsRefl.getAsJsonArray("outputs")) {
+                var obj = el.getAsJsonObject();
+                if (obj.has("location")) vsOut.add(obj.get("location").getAsInt());
+            }
+        }
+        if (fsRefl != null && fsRefl.has("inputs")) {
+            for (var el : fsRefl.getAsJsonArray("inputs")) {
+                var obj = el.getAsJsonObject();
+                if (obj.has("location")) {
+                    int loc = obj.get("location").getAsInt();
+                    check(vsOut.contains(loc), label + " FS input location " + loc + " provided by VS outputs " + vsOut);
+                }
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testBufferWritesStayInsideTheBuffer();
         testRingedUboLifecycleAndPreRenderDrain();
@@ -3115,6 +3689,7 @@ public final class RenderpearlWorldBridgeTest {
         testBloodstreamWaterAndGlassClassificationAndSpirv();
         testTerrainBindingsBridgeAndDummies();
         testTerrainShaderHooksCompositionAndCompile();
+        testTerrainUvHookCompositionAndCompile();
         System.out.println("[RenderpearlWorldBridgeTest] PASS (" + checks + " checks)");
     }
 }

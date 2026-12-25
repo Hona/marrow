@@ -979,9 +979,11 @@ final class BloodstreamPipelines implements AutoCloseable {
                     PrimitiveTopology.QUADS, targets.shadowSubpass);
             }
             if (bc.shadowCutoutVertSpv() != null) {
+                byte[] shadowCutoutFrag = bc.shadowCutoutFragSpv() != null
+                    ? bc.shadowCutoutFragSpv() : BloodstreamSpirv.shadowCutoutFrag();
                 newShadowCutout = compile(
                     device, "bs:shadow_terrain_cutout",
-                    bc.shadowCutoutVertSpv(), BloodstreamSpirv.shadowCutoutFrag(),
+                    bc.shadowCutoutVertSpv(), shadowCutoutFrag,
                     CHUNK_VBS, CHUNK_ATTRIBS, gbufUnis,
                     SHADOW_PC_BYTES, DS_SHADOW, true, CT_EMPTY,
                     PrimitiveTopology.QUADS, targets.shadowSubpass);
