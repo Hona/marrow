@@ -750,9 +750,13 @@ priv fn rtw_component_merge(bh: u64, base_meta_id: u32, overlay: [u8]) -> u32 ne
         .None
     }
     let out_id: u32 = match merged_opt {
-        .Some(merged) => match component.ComponentInternTable.intern_canonical(mut sl[0u64].table, merged.view_of()) {
-            .Some(id) => id,
-            .None => marrow.META_ID_INVALID,
+        .Some(merged) => if marrow.sim_mcp1_payloads_valid(merged.view_of()) {
+            match component.ComponentInternTable.intern_canonical(mut sl[0u64].table, merged.view_of()) {
+                .Some(id) => id,
+                .None => marrow.META_ID_INVALID,
+            }
+        } else {
+            marrow.META_ID_INVALID
         },
         .None => marrow.META_ID_INVALID,
     }
@@ -1040,7 +1044,7 @@ priv fn svc_ui_item_comp(
             let id: u32 = if rc == 4i64 { wire.get_u32_le(resp, 0u64) } else { marrow.META_ID_INVALID }
             return svc_reply_u32(out_ptr, out_cap, id)
         }
-        if !is_offline {
+        if !is_offline || !marrow.sim_mcp1_payloads_valid(in_bytes) {
             return svc_reply_u32(out_ptr, out_cap, marrow.META_ID_INVALID)
         }
         let b_bx1: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

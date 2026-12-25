@@ -56,6 +56,24 @@ pub fn make_blade_patch() -> component.ComponentPatch {
 }
 ```
 
+### Payload encoding for `minecraft:` keys {#comp-payload-formats}
+
+`WorldWrite.component_merge`, `Ui.component_intern_client`, and `WorldWrite.component_intern_snbt` (including `SimHost` and offline runtime mode) decode every present `minecraft:*` entry in the merged patch and reject the whole patch with `META_ID_INVALID` if any entry is malformed, truncated, has trailing bytes, or exceeds NBT nesting depth `64`. A generic `TAG_Compound` requires a **named** root header (`[0x0A, name_len_be_u16, name..., ..., 0x00]`, such as `[0x0A, 0x00, 0x00, 0x00]` from `nbt.encode_nbt`), not a rootless `[0x0A, 0x00]`.
+
+| Key | Accepted payload form |
+|---|---|
+| `minecraft:damage`, `minecraft:max_damage`, `minecraft:dyed_color` | Exact 4-byte little-endian `i32` (`component.encode_i32_payload`) |
+| `minecraft:unbreakable` | Empty `[]`, 1 non-zero byte (`[0x01]`; `[0x00]` is rejected), or an empty named-root `TAG_Compound` |
+| `minecraft:custom_name`, `minecraft:item_name` | Plain UTF-8 text (not starting with `0x00`), or `0x00` followed by an **unnamed** NBT tag (`NbtIo.readAnyTag`, tag `1..=12`) |
+| `minecraft:lore` | `component.encode_lore_payload` (`count: u32` LE `<= 1024`, then `(len: u32 LE, utf8)` lines), or `[0xFF, 0xFF, 0xFF, 0xFF]` followed by an **unnamed** `TAG_List` (`0x09`) |
+| `minecraft:enchantments`, `minecraft:stored_enchantments` | `component.encode_enchantments_payload` with named IDs only (`kind = 1`, `count <= 256`; legacy numeric `kind = 0` is rejected), or `[0xFF, 0xFF, 0xFF, 0xFF]` followed by a **named-root** `TAG_Compound` |
+| `minecraft:custom_data` | **Named-root** `TAG_Compound`; top-level key `marrow:mcp1` is reserved and rejected |
+| `minecraft:block_entity_data` | **Named-root** `TAG_Compound` (depth `> 64` is rejected); non-NBT bytes are wrapped as an unwrapped mod entry |
+| Any other `minecraft:*` (for example `minecraft:tool`) | If byte 0 is `0x0A`: **named-root** `TAG_Compound` (`NbtIo.read`). Otherwise: **unnamed** NBT tag (`NbtIo.readAnyTag`, tag `1..=12`; empty and `TAG_End` are rejected) |
+| Any non-`minecraft:*` key (for example `marrow:*`, `mymod:*`) | Arbitrary bytes, stored as an unwrapped mod entry; cannot be combined with a `!minecraft:custom_data` removal tombstone |
+
+Removal tombstones (`ENTRY_FLAG_REMOVED = 1`) must always have an empty payload. `SimHost` validates these wire formats and depth `<= 64` without allocating; registry-backed `DataComponentPatch.CODEC` schemas and JVM `NbtAccounter` heap-byte quotas run on the live host.
+
 ## 3. Reference-counted interning and MCD1 network deltas {#comp-intern-mcd1}
 
 `component.ComponentInternTable` (`packages/game/component/intern.blood`) maps validated canonical `MCP1` bytes to `meta_id: u32` inside a bounded arena with OOM DoS guards: `DEFAULT_MAX_ENTRIES` (`65,536`) and `DEFAULT_MAX_BYTES` (`16,777,216` B, `16 MiB`), customizable via `ComponentInternTable.with_limits`. Call `intern_patch` or `intern_canonical` to deduplicate and increment refcounts, `retain` and `release` as stacks are copied or destroyed, `compact` to reclaim dead arena bytes, and `can_stack` / `can_stack_items` for `O(1)` equality checks.

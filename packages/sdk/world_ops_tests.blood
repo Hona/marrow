@@ -309,7 +309,7 @@ test "component_intern_snbt preserves base MCP1 entries and matches live parity"
     let p_name_old: Vec<u8> = wo_make_single_mcp1("minecraft:custom_name", "Old")
     let p_name_v3: Vec<u8> = wo_make_single_mcp1("minecraft:custom_name", "V3")
     let p_cd_old: Vec<u8> = wo_make_single_mcp1("minecraft:custom_data", [0x0Au8, 0u8, 0u8, 0u8])
-    let p_lore: Vec<u8> = wo_make_single_mcp1("minecraft:lore", [0u8])
+    let p_lore: Vec<u8> = wo_make_single_mcp1("minecraft:lore", [0u8, 0u8, 0u8, 0u8])
 
     // Seed 0x7000_0001 directly to verify synthetic SNBT ID allocation skips occupied IDs.
     sim_set_component_bytes(sim, 0x7000_0001u32, 0u64, p_tag.view_of())

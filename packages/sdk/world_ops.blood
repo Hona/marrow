@@ -1485,6 +1485,9 @@ priv fn sim_component_intern_snbt_bounded_locked(
     let .Some(merged_mcp1) = wo_apply_snbt_to_mcp1(base_mcp1.view_of(), overlay.view_of(), max_bytes) else {
         return META_ID_INVALID
     }
+    if !sim_mcp1_payloads_valid(merged_mcp1.view_of()) {
+        return META_ID_INVALID
+    }
     let snbt_entries: Vec<SimSnbtEntry> = match base_snbt_opt {
         .Some(bs) => {
             let .Some(parsed) = wo_parse_stored_snbt(bs) else {
