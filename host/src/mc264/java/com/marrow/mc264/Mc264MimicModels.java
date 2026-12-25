@@ -244,6 +244,7 @@ public final class Mc264MimicModels {
 
     /** Thread-safely clears all per-position block tints owned by {@code slot}. */
     public static int clearTintsBySlot(int slot) {
+        if (!hasAnyTints) return 0;
         Mc264Adapter ad = Mc264Adapter.activeAdapter();
         Minecraft mc = (ad != null && ad.runtime() != null && !ad.runtime().isDedicatedServer()) ? ad.clientInstance() : null;
         return clearTintsBySlot(mc, slot);
@@ -301,10 +302,15 @@ public final class Mc264MimicModels {
         }
     }
 
+    /** Returns the active per-position tint entry at {@code (dim, x, y, z)}, or {@code null}. */
+    static TintEntry tintAt(int dim, int x, int y, int z) {
+        if (!hasAnyTints) return null;
+        ConcurrentHashMap<Long, TintEntry> map = TINT_BY_DIM.get(dim);
+        return map != null ? map.get(packPos(x, y, z)) : null;
+    }
+
     private static TintEntry lookupActiveTint(BlockPos pos) {
-        if (!hasAnyTints || pos == null) return null;
-        ConcurrentHashMap<Long, TintEntry> map = TINT_BY_DIM.get(activeDim);
-        return map != null ? map.get(packPos(pos.getX(), pos.getY(), pos.getZ())) : null;
+        return pos != null ? tintAt(activeDim, pos.getX(), pos.getY(), pos.getZ()) : null;
     }
 
     /** Packs {@code (x, y, z)} using Minecraft's {@code BlockPos.asLong} layout (without triggering MC {@code <clinit>}). */
@@ -432,7 +438,8 @@ public final class Mc264MimicModels {
     }
 
     private static void clearBySlot(Minecraft mc, int slot) {
-        clearTintsBySlot(mc, slot);
+        // Per-position block tints have their own lifecycle (set_block_tint_batch, clearTintsBySlot, reset)
+        // and must not be wiped when an async MRHI_RES_BLOCK_MIMIC_CLEAR packet drains (#839).
         if (!hasAnyOverrides) return;
         for (Map.Entry<Integer, ConcurrentHashMap<Long, OverrideEntry>> de : BY_DIM.entrySet()) {
             int dim = de.getKey();

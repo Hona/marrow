@@ -9,6 +9,7 @@ import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.McntExtDir;
+import com.marrow.hostcore.MimicCodec;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.Xxh64;
@@ -280,10 +281,31 @@ public final class Mc264PillarOPr1Test {
             checkEq(4, Mc264MimicModels.syncSetBlockTintBatch(null, clr, clr.length, out, out.length), "other slot clear rc");
             checkEq(0, HostCallCodec.getLe32(out, 0), "other slot clear 0");
 
+            // #839: MRHI_RES_BLOCK_MIMIC_CLEAR must not wipe synchronous block tints.
+            ByteBuffer mimicClr = ByteBuffer.allocate(MimicCodec.BLOCK_MIMIC_CLEAR_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            mimicClr.putInt(0, MimicCodec.MRHI_RES_BLOCK_MIMIC_CLEAR);
+            mimicClr.putInt(4, 5);
+            check(Mc264MimicModels.applyResourcePacket(mimicClr, null, null), "mimic clear slot 5 ok");
+            checkEq(2, Mc264MimicModels.totalTintCount(), "mimic clear slot 5 keeps tints");
+            mimicClr.putInt(4, MimicCodec.ALL_SLOTS);
+            check(Mc264MimicModels.applyResourcePacket(mimicClr, null, null), "mimic clear ALL_SLOTS ok");
+            checkEq(2, Mc264MimicModels.totalTintCount(), "mimic clear ALL_SLOTS keeps tints");
+
             // clearTintsBySlot(5) removes both.
             checkEq(2, Mc264MimicModels.clearTintsBySlot(5), "clearTintsBySlot(5)");
             checkEq(0, Mc264MimicModels.totalTintCount(), "totalTintCount=0");
             check(!Mc264MimicModels.hasAnyTints(), "!hasAnyTints");
+
+            // SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT still clears slot 5 tints on disable/quarantine/unload.
+            checkEq(4, Mc264MimicModels.syncSetBlockTintBatch(null, req, req.length, out, out.length), "tint batch re-add rc");
+            byte[] slotReq = new byte[4];
+            HostCallCodec.putLe32(slotReq, 0, 5);
+            byte[] slotOut = new byte[1];
+            checkEq(1, Mc264ClientParticles.handleSyncCall(
+                null, ClientVfxCodec.SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT, slotReq, slotReq.length, slotOut, slotOut.length),
+                "SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT rc");
+            checkEq(0, Mc264MimicModels.totalTintCount(), "totalTintCount=0 after client VFX clear");
+            check(!Mc264MimicModels.hasAnyTints(), "!hasAnyTints after client VFX clear");
         } finally {
             Mc264MimicModels.reset();
         }

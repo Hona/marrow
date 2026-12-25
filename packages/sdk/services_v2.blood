@@ -2547,7 +2547,7 @@ pub shareable service Gpu {
     /// `BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT` in `flags` to keep translucent material layers.
     fn set_block_materials(dim: i32, x: i32, y: i32, z: i32, slots: [BlockMaterialSlot], flags: u32) -> bool
     /// Clears all `set_block_mimic` and `set_block_materials` overrides owned by the calling mod
-    /// and marks their affected chunk sections dirty.
+    /// and marks their affected chunk sections dirty. Does not clear `set_block_tint_batch` tints.
     fn clear_block_mimics() -> bool
     /// Queues in-world 3D Minecraft-font text commands with an explicit per-command 8-way outline
     /// color (`outlines_rgba`, canonical `0xRRGGBBAA` order, parallel to `cmds`).
@@ -2827,8 +2827,9 @@ pub shareable service Gpu {
     /// Sets or clears a batched client-side per-position `0xRRGGBBAA` tint override on Marrow blocks
     /// at `coords` (packed `(x, y, z)` triples, up to `BLOCK_TINT_BATCH_MAX = 4096` per call).
     /// `tint_rgba == 0` clears matching entries owned by the calling mod slot (or all tints owned by
-    /// this slot when `coords` is empty). Auto-cleared on disable, quarantine, unload, disconnect, and
-    /// `clear_block_mimics`. Returns the number of positions updated or cleared. Client-only.
+    /// this slot when `coords` is empty). Auto-cleared on disable, reload, quarantine, unload, pack
+    /// swap, world change, disconnect, and shutdown; unaffected by `clear_block_mimics`. Returns the
+    /// number of positions updated or cleared. Client-only.
     fn set_block_tint_batch(dim: i32, tint_rgba: u32, coords: [i32]) -> u32
     /// Enqueues an async, fence-polled `Renderpearl` `RGBA8_UNORM` framebuffer readback at `stage`
     /// (`CAPTURE_STAGE_WORLD_POST` or `CAPTURE_STAGE_POST_GUI`) cropped to top-left `(x, y, w, h)`
