@@ -5122,6 +5122,10 @@ pub shareable service WorldWrite {
     /// Synchronously places `state_id` at `(dim, x, y, z)` as `player_id` (`0` = none) after
     /// checking world bounds, world border, `ServerPlayer.mayInteract`, and `canSurvive`, then
     /// invokes `Block.setPlacedBy` (and awards `Stats.ITEM_USED` when `item_hash != 0`).
+    ///
+    /// Returns `false` for Spectator players, and for Adventure players unless they hold `item_hash` with a
+    /// `minecraft:can_place_on` component that matches a block next to `(x, y, z)`. Pass `player_id = 0` to
+    /// place without a player's permissions. `SimHost` does not model `can_place_on`.
     fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool
     /// Returns the active `HOOK_LOOT_MODIFY` context snapshot, or `.None` outside that hook.
     fn loot_info() -> Option<LootContextInfo>

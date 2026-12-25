@@ -77,6 +77,7 @@ import net.minecraft.world.level.block.SugarCaneBlock;
 import net.minecraft.world.level.block.SweetBerryBushBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.pattern.BlockInWorld;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.border.WorldBorder;
@@ -1399,6 +1400,28 @@ public final class Mc264BlockOps {
         return bi.getBlock().getStateForPlacement(updated);
     }
 
+    /**
+     * Vanilla's Adventure mode rule from {@code ItemStack.useOn}: a player who may not build can still place an item whose
+     * {@code minecraft:can_place_on} matches the block it goes against. The caller does not say which block that was, so any
+     * of the six neighbors of {@code pos} counts.
+     */
+    static boolean mayPlaceInAdventure(LevelReader level, BlockPos pos, Item item, ItemStack... hands) {
+        if (item == null || item == Items.AIR) {
+            return false;
+        }
+        for (ItemStack held : hands) {
+            if (!held.is(item)) {
+                continue;
+            }
+            for (Direction dir : Direction.values()) {
+                if (held.canPlaceOnBlockInAdventureMode(new BlockInWorld(level, pos.relative(dir), false))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static int hcPlaceBlockAs(Mc264Adapter ad, byte[] in, int inLen, byte[] out, int outCap) {
         if (inLen != 32) return HostCallCodec.HC_ERR_BAD_ARG;
         if (outCap < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
@@ -1429,6 +1452,11 @@ public final class Mc264BlockOps {
                 return 1;
             }
         }
+        Item item = itemHash != 0L ? ad.resolveItemByHash(itemHash) : null;
+        if (sp != null && !sp.mayBuild()
+            && (sp.isSpectator() || !mayPlaceInAdventure(sl, pos, item, sp.getMainHandItem(), sp.getOffhandItem()))) {
+            return 1;
+        }
         BlockState state = ad.resolveBlockState(stateId, "place_block_as");
         if (state == null || state.isAir() || !state.canSurvive(sl, pos)) {
             return 1;
@@ -1436,7 +1464,6 @@ public final class Mc264BlockOps {
         if (!sl.setBlock(pos, state, Block.UPDATE_ALL)) {
             return 1;
         }
-        Item item = itemHash != 0L ? ad.resolveItemByHash(itemHash) : null;
         ItemStack stack = (item != null && item != Items.AIR) ? new ItemStack(item) : ItemStack.EMPTY;
         state.getBlock().setPlacedBy(sl, pos, state, sp, stack);
         if (sp != null && item != null && item != Items.AIR) {

@@ -9731,7 +9731,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn place_block_as(player_id: u32, dim: i32, x: i32, y: i32, z: i32, state_id: u32, item_hash: u64) -> bool {
         if state_id == 0u32 { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            if player_id != 0u32 && !sim_may_interact_locked(st, player_id, dim, x, y, z) {
+            if player_id != 0u32 && (!sim_may_interact_locked(st, player_id, dim, x, y, z) || !sim_may_build_locked(st, player_id)) {
                 return false
             }
             set_block_locked(mut st, dim, x, y, z, state_id)
