@@ -849,23 +849,49 @@ pub fn player_entity(player_id: u32) -> ai.EntityId {
     ai.EntityId.from_parts(player_id, LIVE_ENTITY_GEN)
 }
 
-/// Extracts the non-zero 32-bit player network ID from a live `ai.EntityId` produced by
-/// `player_entity` or the live host (generation `1`, non-zero low 32 bits).
+/// Extracts the non-zero 32-bit Minecraft network entity ID from a live `ai.EntityId` produced by
+/// `player_entity`, `spawn_event_entity_id`, or the live host (generation `1`, non-zero low 32
+/// bits).
 ///
 /// Returns `.None` for `ai.ENTITY_NULL`, any handle whose generation is not `1` (such as transient
 /// `WorldWrite.spawn_entity` handles or `SimHost` backing slot handles), and any handle whose low
 /// 32 bits are `0` (`LOCAL_PLAYER_ID`). This only unpacks the ID layout; it does not check whether
-/// the entity is currently an online player rather than a mob or item.
+/// the entity exists or is a player. Use `entity_player_id` (or `ENTITY_FLAG_PLAYER` on
+/// `EntityInfo.flags`) to check for a real player.
 @budget(max_heap_allocs: 0)
-pub fn entity_player_id(id: ai.EntityId) -> Option<u32> {
+pub fn entity_network_id(id: ai.EntityId) -> Option<u32> {
     if ai.EntityId.gen(id) != LIVE_ENTITY_GEN {
         return .None
     }
-    let pid: u32 = ai.EntityId.index(id)
-    if pid == LOCAL_PLAYER_ID {
+    let raw: u32 = ai.EntityId.index(id)
+    if raw == LOCAL_PLAYER_ID {
         return .None
     }
-    .Some(pid)
+    .Some(raw)
+}
+
+/// Returns the non-zero 32-bit player network ID when `id` is a live handle for a currently
+/// mirrored, real (non-synthetic) player, or `.None` otherwise.
+///
+/// Returns `.None` for mobs and other non-player entities (even though the live host packs every
+/// entity with generation `1`), synthetic players, unknown or disconnected IDs, `ai.ENTITY_NULL`,
+/// `LOCAL_PLAYER_ID` (`0`), transient `WorldWrite.spawn_entity` handles, and `SimHost` backing
+/// slot handles. Checks `ENTITY_FLAG_PLAYER` via `WorldRead.entity_get` first, and falls back to
+/// `WorldRead.player_pose` when the entity is not yet in the entity mirror (for example during
+/// `on_player_join`). If you already hold an `EntityInfo`, test
+/// `(info.flags & ENTITY_FLAG_PLAYER) != 0u32` directly. To unpack a raw generation-`1` handle
+/// without `WorldRead`, use `entity_network_id`.
+pub fn entity_player_id(id: ai.EntityId) -> Option<u32> needs { WorldRead } {
+    let .Some(pid) = entity_network_id(id) else {
+        return .None
+    }
+    if WorldRead.entity_get(id) is .Some(info) {
+        return if (info.flags & ENTITY_FLAG_PLAYER) != 0u32 { .Some(pid) } else { .None }
+    }
+    if WorldRead.player_pose(pid).is_some() {
+        return .Some(pid)
+    }
+    .None
 }
 
 /// Returns the feet-center position of `entity`, or `.None` when `WorldRead.entity_get` has no such entity.

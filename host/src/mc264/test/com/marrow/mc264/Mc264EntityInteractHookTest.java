@@ -34,6 +34,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityEquipment;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Inventory;
@@ -312,6 +315,61 @@ public final class Mc264EntityInteractHookTest {
                 checkEq(null, Mc264EntityInspect.onPlayerInteractOn(
                     player, serverMob, InteractionHand.MAIN_HAND, Vec3.ZERO),
                     "main-hand passes through when HOOK_ENTITY_INTERACT is inactive");
+
+                // #847: ENTITY_FLAG_PLAYER is set only for real (non-synthetic) players.
+                Field fh = Entity.class.getDeclaredField("fluidInteraction");
+                fh.setAccessible(true);
+                Object emptyFluids = fh.get(serverMob);
+                setField(player, Entity.class, "fluidInteraction", emptyFluids);
+                check(Mc264EntityInspect.isRealPlayer(player), "ServerPlayer is a real player");
+                int pFlags = Mc264EntityInspect.extraEntityFlags(player);
+                check((pFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) != 0, "ServerPlayer sets ENTITY_FLAG_PLAYER");
+                check((pFlags & Mc264EntityInspect.ENTITY_FLAG_LIVING) != 0, "ServerPlayer sets ENTITY_FLAG_LIVING");
+                check((pFlags & Mc264EntityInspect.ENTITY_FLAG_MOB) == 0, "ServerPlayer clears ENTITY_FLAG_MOB");
+
+                RemotePlayer remotePlayer = alloc(RemotePlayer.class);
+                check(Mc264EntityInspect.isRealPlayer(remotePlayer), "client RemotePlayer is a real player");
+
+                check(!Mc264EntityInspect.isRealPlayer(serverMob), "Zombie is not a real player");
+                int zFlags = Mc264EntityInspect.extraEntityFlags(serverMob);
+                check((zFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0, "Zombie clears ENTITY_FLAG_PLAYER");
+                check((zFlags & Mc264EntityInspect.ENTITY_FLAG_LIVING) != 0, "Zombie sets ENTITY_FLAG_LIVING");
+                check((zFlags & Mc264EntityInspect.ENTITY_FLAG_MOB) != 0, "Zombie sets ENTITY_FLAG_MOB");
+
+                ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, serverMob.level());
+                stand.setId(43);
+                check(!Mc264EntityInspect.isRealPlayer(stand), "ArmorStand is not a real player");
+                int sFlags = Mc264EntityInspect.extraEntityFlags(stand);
+                check((sFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0, "ArmorStand clears ENTITY_FLAG_PLAYER");
+                check((sFlags & Mc264EntityInspect.ENTITY_FLAG_LIVING) != 0, "ArmorStand sets ENTITY_FLAG_LIVING");
+                check((sFlags & Mc264EntityInspect.ENTITY_FLAG_MOB) == 0, "ArmorStand clears ENTITY_FLAG_MOB");
+
+                ItemEntity itemEnt = new ItemEntity(serverMob.level(), 0.0, 64.0, 0.0, new ItemStack(Items.BREAD));
+                itemEnt.setId(44);
+                check(!Mc264EntityInspect.isRealPlayer(itemEnt), "ItemEntity is not a real player");
+                int iFlags = Mc264EntityInspect.extraEntityFlags(itemEnt);
+                check((iFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0, "ItemEntity clears ENTITY_FLAG_PLAYER");
+                check((iFlags & Mc264EntityInspect.ENTITY_FLAG_LIVING) == 0, "ItemEntity clears ENTITY_FLAG_LIVING");
+
+                Class<?> synthCls;
+                try {
+                    synthCls = Class.forName("com.marrow.mc264.MarrowSyntheticPlayer", false,
+                        Mc264FakePlayer.class.getClassLoader());
+                } catch (ClassNotFoundException e) {
+                    synthCls = java.lang.invoke.MethodHandles.lookup()
+                        .defineClass(Mc264FakePlayer.buildSyntheticPlayerClassBytes());
+                }
+                ServerPlayer synth = (ServerPlayer) alloc(synthCls);
+                setField(synth, Entity.class, "id", 45);
+                setField(synth, Entity.class, "level", serverLevel);
+                setField(synth, Entity.class, "entityData", serverMob.getEntityData());
+                setField(synth, Entity.class, "fluidInteraction", emptyFluids);
+                check(Mc264FakePlayer.isSyntheticPlayer(synth), "MarrowSyntheticPlayer flagged synthetic");
+                check(!Mc264EntityInspect.isRealPlayer(synth), "MarrowSyntheticPlayer is not a real player");
+                int syFlags = Mc264EntityInspect.extraEntityFlags(synth);
+                check((syFlags & Mc264EntityInspect.ENTITY_FLAG_PLAYER) == 0,
+                    "MarrowSyntheticPlayer clears ENTITY_FLAG_PLAYER");
+                check(!Mc264EntityInspect.isRealPlayer(null), "null is not a real player");
             } finally {
                 rt.shutdown();
             }

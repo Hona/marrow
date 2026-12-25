@@ -98,7 +98,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead } {
 }
 ```
 
-To read a player's bounding box, held item, or UUID from a `player_list` entry, convert the `u32` ID with `marrow.player_entity(ids[i])` and pass the `ai.EntityId` to `WorldRead.entity_get`, `entity_item`, or `entity_uuid` (use `marrow.entity_player_id(id)` to convert a live `ai.EntityId` back to `Option<u32>`; `LOCAL_PLAYER_ID` (`0`) maps to `ai.ENTITY_NULL`).
+To read a player's bounding box, held item, or UUID from a `player_list` entry, convert the `u32` ID with `marrow.player_entity(ids[i])` and pass the `ai.EntityId` to `WorldRead.entity_get`, `entity_item`, or `entity_uuid` (`LOCAL_PLAYER_ID` (`0`) maps to `ai.ENTITY_NULL`). Use `marrow.entity_player_id(id)` (`needs { WorldRead }`) to convert a live `ai.EntityId` back to `Option<u32>`; it returns `.Some(player_id)` only for a mirrored real player and `.None` for mobs, items, synthetic players, and unknown IDs. If you already hold an `EntityInfo`, check `(info.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32`; to unpack a raw generation-1 network ID without `WorldRead`, use `marrow.entity_network_id(id)`.
 
 An act that the host does not do gives news of the kind `.Refused` with the reason in `refusal`: `.Dead`, `.TooFar`, `.Protected`, `.Busy`, `.NotAlone`, `.Missing`, `.NoRoom` or `.UnknownTag`. An act without an `id` has no news, so its refusal goes to the log as `ACT_REFUSED`.
 

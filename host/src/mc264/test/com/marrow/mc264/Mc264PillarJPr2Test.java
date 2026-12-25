@@ -9,6 +9,14 @@ import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.RegistryIdsCodec;
 import com.marrow.hostcore.WearablesCodec;
 import com.marrow.hostcore.Xxh64;
+import java.io.InputStream;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.CodeElement;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -50,6 +58,10 @@ public final class Mc264PillarJPr2Test {
         checkEq(1 << 18, Mc264EntityInspect.ENTITY_FLAG_IN_WATER, "ENTITY_FLAG_IN_WATER bit 18");
         checkEq(1 << 19, Mc264EntityInspect.ENTITY_FLAG_IN_LAVA, "ENTITY_FLAG_IN_LAVA bit 19");
         checkEq(1 << 20, Mc264EntityInspect.ENTITY_FLAG_UNDER_WATER, "ENTITY_FLAG_UNDER_WATER bit 20");
+        checkEq(1 << 21, Mc264EntityInspect.ENTITY_FLAG_PLAYER, "ENTITY_FLAG_PLAYER bit 21");
+        check((Mc264EntityInspect.ENTITY_FLAG_PLAYER & ((1 << 21) - 1)) == 0, "ENTITY_FLAG_PLAYER disjoint from bits 0..20");
+        check(!Mc264EntityInspect.isRealPlayer(null), "isRealPlayer(null) is false");
+        checkPlayerFlagBytecodeContract();
         checkEq(1 << 3, McntDefs.PART_FLAG_FLAT_HORIZONTAL, "PART_FLAG_FLAT_HORIZONTAL");
         checkEq(1 << 4, McntDefs.PART_FLAG_RANDOM_SPRITE, "PART_FLAG_RANDOM_SPRITE");
         checkEq(1 << 5, McntDefs.PART_FLAG_FADE_HALF, "PART_FLAG_FADE_HALF");
@@ -198,6 +210,68 @@ public final class Mc264PillarJPr2Test {
         }
         System.out.println("[Mc264PillarJPr2Test] PASS (" + checks + " checks"
             + (booted ? ", incl. bootstrap" : ", bootstrap skipped") + ")");
+    }
+
+    private static ClassModel readClassModel(String resource) {
+        try (InputStream in = Mc264PillarJPr2Test.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                throw new AssertionError("[Mc264PillarJPr2Test] missing class resource " + resource);
+            }
+            return ClassFile.of().parse(in.readAllBytes());
+        } catch (java.io.IOException e) {
+            throw new AssertionError("[Mc264PillarJPr2Test] failed reading " + resource, e);
+        }
+    }
+
+    private static void checkPlayerFlagBytecodeContract() {
+        ClassModel ei = readClassModel("com/marrow/mc264/Mc264EntityInspect.class");
+        boolean isRealChecksPlayer = false;
+        boolean isRealChecksSynth = false;
+        boolean extraCallsIsReal = false;
+        for (MethodModel mm : ei.methods()) {
+            String name = mm.methodName().stringValue();
+            if ("isRealPlayer".equals(name) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof TypeCheckInstruction tc
+                        && tc.opcode() == Opcode.INSTANCEOF
+                        && "net/minecraft/world/entity/player/Player".equals(tc.type().asInternalName())) {
+                        isRealChecksPlayer = true;
+                    } else if (ce instanceof InvokeInstruction inv
+                        && "com/marrow/mc264/Mc264FakePlayer".equals(inv.owner().asInternalName())
+                        && "isSyntheticPlayer".equals(inv.name().stringValue())) {
+                        isRealChecksSynth = true;
+                    }
+                }
+            } else if ("extraEntityFlags".equals(name) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                        && "com/marrow/mc264/Mc264EntityInspect".equals(inv.owner().asInternalName())
+                        && "isRealPlayer".equals(inv.name().stringValue())) {
+                        extraCallsIsReal = true;
+                    }
+                }
+            }
+        }
+        check(isRealChecksPlayer, "Mc264EntityInspect.isRealPlayer checks instanceof Player");
+        check(isRealChecksSynth, "Mc264EntityInspect.isRealPlayer excludes Mc264FakePlayer.isSyntheticPlayer");
+        check(extraCallsIsReal, "Mc264EntityInspect.extraEntityFlags delegates to isRealPlayer");
+
+        ClassModel ad = readClassModel("com/marrow/mc264/Mc264Adapter.class");
+        boolean streamJoinedSkipsSynth = false;
+        for (MethodModel mm : ad.methods()) {
+            if ("streamJoinedPlayer".equals(mm.methodName().stringValue()) && mm.code().isPresent()) {
+                for (CodeElement ce : mm.code().get()) {
+                    if (ce instanceof InvokeInstruction inv
+                        && (("com/marrow/mc264/Mc264FakePlayer".equals(inv.owner().asInternalName())
+                                && "isSyntheticPlayer".equals(inv.name().stringValue()))
+                            || ("com/marrow/mc264/Mc264EntityInspect".equals(inv.owner().asInternalName())
+                                && "isRealPlayer".equals(inv.name().stringValue())))) {
+                        streamJoinedSkipsSynth = true;
+                    }
+                }
+            }
+        }
+        check(streamJoinedSkipsSynth, "Mc264Adapter.streamJoinedPlayer skips synthetic players");
     }
 
     private static boolean hasBootstrapDeps() {
