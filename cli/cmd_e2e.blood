@@ -2794,6 +2794,10 @@ priv fn e2e_parse_meta_id_preserved(obj: std.json.Cursor, is_assertion: bool, ct
         .Ok(v) => v,
         .Err(msg) => return .Err(msg.clone()),
     }
+    let name_opt: Option<str> = match e2e_opt_str_field(obj, "custom_name", ctx) {
+        .Ok(v) => move v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
     let has_enchants: bool = false
     let eo: Option<std.json.Cursor> = try {
         obj.opt_field("enchantments")?
@@ -2838,8 +2842,8 @@ priv fn e2e_parse_meta_id_preserved(obj: std.json.Cursor, is_assertion: bool, ct
             }
         }
     }
-    if mid_opt is .None && dmg_opt is .None && !has_enchants && !req_nonzero {
-        return .Err("${ctx}: meta_id_preserved requires 'meta_id', 'damage', non-empty 'enchantments', or 'require_nonzero_meta': true")
+    if mid_opt is .None && dmg_opt is .None && !has_enchants && name_opt is .None && !req_nonzero {
+        return .Err("${ctx}: meta_id_preserved requires 'meta_id', 'damage', non-empty 'enchantments', 'custom_name', or 'require_nonzero_meta': true")
     }
     let raw: str = match e2e_raw_cursor_str(obj, ctx) {
         .Ok(s) => move s,
@@ -3674,7 +3678,7 @@ priv fn e2e_try_parse_assertion_kind(
     } else if kind_str == "inventory_check" {
         e2e_check_typed_keys(obj, ["pos", "target", "contains", "excludes", "empty"], disc_key, kind_str, ctx)
     } else if kind_str == "meta_id_preserved" {
-        e2e_check_typed_keys(obj, ["item", "id", "meta_id", "require_nonzero_meta", "damage", "enchantments"], disc_key, kind_str, ctx)
+        e2e_check_typed_keys(obj, ["item", "id", "meta_id", "require_nonzero_meta", "damage", "enchantments", "custom_name"], disc_key, kind_str, ctx)
     } else if kind_str == "process_exit" {
         e2e_check_typed_keys(obj, ["code", "expected", "exit_code", "max_ms", "max_exit_ms"], disc_key, kind_str, ctx)
     } else if kind_str == "capbank_cluster" {
@@ -6372,6 +6376,7 @@ priv struct E2eMetaSpec {
     priv require_nonzero_meta: bool
     priv want_damage: Option<u64>
     priv want_ench_raw: Option<str>
+    priv want_custom_name: Option<str>
 }
 
 priv fn e2e_json_object_nonempty(raw: str) -> bool {
@@ -6481,6 +6486,24 @@ priv fn e2e_meta_match_entry(
             },
         }
     }
+    if spec.want_custom_name is .Some(wname) {
+        match e2e_opt_str_field(ec, "custom_name", "meta") {
+            .Ok(.Some(aname)) => {
+                if aname != wname {
+                    last_err = "meta_id_preserved: ${tag} expected custom_name='${wname}', got '${aname}'"
+                    return .None
+                }
+            },
+            .Ok(.None) => {
+                last_err = "meta_id_preserved: ${tag} missing 'custom_name' field (expected '${wname}')"
+                return .None
+            },
+            .Err(msg) => {
+                last_err = "meta_id_preserved: ${msg}"
+                return .None
+            },
+        }
+    }
     .Some(act_meta ?? 0u64)
 }
 
@@ -6505,7 +6528,7 @@ priv fn e2e_scan_items_for_meta_spec(items_raw: str, spec: E2eMetaSpec, mut last
 
 /// Evaluates a `meta_id_preserved` assertion against `/state` (`.meta_items`, `.items`,
 /// `.inventories`, and `server.player.inventory`/`carried`/`server.dropped_items`).
-/// `meta_id` is optional when `damage`, non-empty `enchantments`, or `require_nonzero_meta: true` is set.
+/// `meta_id` is optional when `damage`, non-empty `enchantments`, `custom_name`, or `require_nonzero_meta: true` is set.
 pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str, str> {
     if !e2e_is_valid_json_object(spec_json) {
         return .Err("meta_id_preserved: invalid assertion spec")
@@ -6528,6 +6551,7 @@ pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str
         }
     }
     let want_damage: Option<u64> = e2e_opt_u64_field(sc, "damage", "meta_id_preserved")?
+    let want_custom_name: Option<str> = e2e_opt_str_field(sc, "custom_name", "meta_id_preserved")?
     let want_ench_raw: Option<str> = match e2e_extract_object_field_raw(spec_json, "enchantments") {
         .Ok(.Some(we_raw)) => if e2e_is_valid_json_object(we_raw) { .Some(move we_raw) } else { .None },
         _ => .None,
@@ -6536,8 +6560,8 @@ pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str
         .Some(ref_raw) => e2e_json_object_nonempty(ref_raw),
         .None => false,
     }
-    if want_meta is .None && want_damage is .None && !has_enchants && !req_nonzero {
-        return .Err("meta_id_preserved: missing 'meta_id' (or 'damage', non-empty 'enchantments', or 'require_nonzero_meta': true)")
+    if want_meta is .None && want_damage is .None && !has_enchants && want_custom_name is .None && !req_nonzero {
+        return .Err("meta_id_preserved: missing 'meta_id' (or 'damage', non-empty 'enchantments', 'custom_name', or 'require_nonzero_meta': true)")
     }
     let spec: E2eMetaSpec = E2eMetaSpec {
         want_item: want_item.clone(),
@@ -6545,6 +6569,7 @@ pub fn eval_e2e_meta_id_preserved(state_json: str, spec_json: str) -> Result<str
         require_nonzero_meta: req_nonzero,
         want_damage: want_damage,
         want_ench_raw: move want_ench_raw,
+        want_custom_name: move want_custom_name,
     }
     let matched_meta: Option<u64> = .None
     let last_err: str = ""
@@ -12862,7 +12887,7 @@ test "cli_e2e_rejects_unknown_step_and_assertion_keys" {
         ("region_pixel_delta", "\"type\":\"region_pixel_delta\",\"a\":\"a.png\",\"b\":\"b.png\",\"region\":[0,0,4,4],\"crop\":[0,0,4,4],\"metric\":\"d80\",\"min_mae\":0.0,\"max_mae\":1.0,\"min_mae_pct\":0.0,\"max_mae_pct\":100.0,\"min_pixels\":0,\"max_pixels\":10"),
         ("block_state", "\"type\":\"block_state\",\"pos\":[0,64,0],\"dim\":0,\"block\":\"minecraft:stone\",\"props\":{\"facing\":\"north\"}"),
         ("inventory_check", "\"type\":\"inventory_check\",\"pos\":[0,64,0],\"target\":\"player\",\"contains\":[{\"id\":\"minecraft:stone\",\"count\":1,\"min_count\":1,\"meta_id\":0}],\"excludes\":[\"minecraft:dirt\"],\"empty\":false"),
-        ("meta_id_preserved", "\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"id\":\"minecraft:diamond_pickaxe\",\"meta_id\":1,\"require_nonzero_meta\":true,\"damage\":2,\"enchantments\":{\"minecraft:unbreaking\":3}"),
+        ("meta_id_preserved", "\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"id\":\"minecraft:diamond_pickaxe\",\"meta_id\":1,\"require_nonzero_meta\":true,\"damage\":2,\"enchantments\":{\"minecraft:unbreaking\":3},\"custom_name\":\"Canary Pick\""),
         ("process_exit", "\"type\":\"process_exit\",\"code\":0,\"expected\":0,\"exit_code\":0,\"max_ms\":5000,\"max_exit_ms\":5000"),
         ("capbank_cluster", "\"type\":\"capbank_cluster\",\"surviving_pos\":[0,64,0],\"before_break_size\":2,\"after_break_size\":1"),
         ("entity_roundtrip", "\"type\":\"entity_roundtrip\",\"entity\":\"minecraft:cow\",\"near_pos\":[0,64,0],\"radius\":4.0"),
@@ -13270,4 +13295,17 @@ test "cli_e2e_meta_id_preserved_optional_and_item_total_meta_filter" {
     assert eval_e2e_item_total_eq(bad_stack_meta, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":0}") is .Err
     let bad_carried_meta: str = "{\"server\":{\"player\":{\"carried\":{\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":-1},\"inventory\":[]}}}"
     assert eval_e2e_item_total_eq(bad_carried_meta, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":42,\"expected\":0}") is .Err
+
+    // custom_name parsing and evaluation (standalone, combined, escaped, empty, mismatch, missing, non-string).
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":\"Canary Pick\"}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":\"\"}")) is .Ok
+    assert parse_e2e_scenario_json(e2e_test_wrap_assertion("{\"type\":\"meta_id_preserved\",\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":123}")) is .Err
+    let named_state: str = "{\"server\":{\"player\":{\"carried\":{\"id\":\"minecraft:air\",\"count\":0},\"inventory\":[{\"slot\":0,\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":0,\"damage\":0},{\"slot\":1,\"id\":\"minecraft:diamond_pickaxe\",\"count\":1,\"meta_id\":2147483653,\"damage\":120,\"enchantments\":{\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3},\"custom_name\":\"Canary \\\"Pick\\\"\\\\1\\n\"},{\"slot\":2,\"id\":\"minecraft:diamond_hoe\",\"count\":1,\"meta_id\":7,\"damage\":40,\"custom_name\":99}]}}}"
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"require_nonzero_meta\":true,\"damage\":120,\"enchantments\":{\"minecraft:efficiency\":5,\"minecraft:unbreaking\":3},\"custom_name\":\"Canary \\\"Pick\\\"\\\\1\\n\"}") is .Ok
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":\"Canary \\\"Pick\\\"\\\\1\\n\"}") is .Ok
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":2147483653,\"custom_name\":\"Wrong\"}") is .Err
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":0,\"custom_name\":\"Canary Pick\"}") is .Err
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_hoe\",\"custom_name\":\"99\"}") is .Err
+    assert eval_e2e_meta_id_preserved(named_state, "{\"item\":\"minecraft:diamond_pickaxe\",\"custom_name\":42}") is .Err
+    assert eval_e2e_item_total_eq(named_state, "", "{\"item\":\"minecraft:diamond_pickaxe\",\"meta_id\":2147483653,\"expected\":1}") is .Ok
 }

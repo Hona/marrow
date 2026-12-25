@@ -2,7 +2,7 @@
   "version": 1,
   "id": "06_conservation_and_components",
   "title": "Survival Item Conservation, Stack Caps, Components, and Relaunch",
-  "description": "Exercises Survival-mode item conservation and MCP1 component preservation with real GUI-space slot-transfer clicks across enderio:alloy_smelter (eio.alloy.slot_33/34/1), mekanism:metallurgic_infuser (mgs.inv.28 -> mgs.mach.power sem.power slot, then break), enderio:farming_station (eio.farm.inv_41 -> eio.farm.tool_0, then break), refinedstorage:disk_drive (inv_27 -> drive_disk_0, persisted across second-JVM relaunch and recovered on break) and refinedstorage:crafting_grid (inv_27 8 iron_ingot -> craft_in_0 leaves 7 in player inventory/carried and stores 1 in the connected RS2 1k_storage_disk, 7 + 1 = 8 conserved, then break), and laserio:card_holder (shift-click inv_28 and click inv_29 -> laserio.holder.slot_1, close, reopen, and shift-click slot_0/slot_1 back out; card_item max stack is 1). Also covers 2x unstackable diamond_pickaxe, 2x10 ender_pearl (max stack 16), a damaged/enchanted/named diamond_pickaxe with rapid (< 250 ms) double-click, 36/36 full-inventory Escape refund overflow into dropped_items, and break-while-open refund. Honest host gap: Mc264ServerState.appendStack currently emits only id and count (and publishWorldProbe emits only blocks), so the meta_id_preserved steps (and any item_total_eq meta_id filter) intentionally fail closed on a live JVM until /state publishes meta_id, damage, and enchantments; custom_name is likewise not yet checked by meta_id_preserved.",
+  "description": "Exercises Survival-mode item conservation and MCP1 component preservation with real GUI-space slot-transfer clicks across enderio:alloy_smelter (eio.alloy.slot_33/34/1), mekanism:metallurgic_infuser (mgs.inv.28 -> mgs.mach.power sem.power slot, then break), enderio:farming_station (eio.farm.inv_41 -> eio.farm.tool_0, then break), refinedstorage:disk_drive (inv_27 -> drive_disk_0, persisted across second-JVM relaunch and recovered on break) and refinedstorage:crafting_grid (inv_27 8 iron_ingot -> craft_in_0 leaves 7 in player inventory/carried and stores 1 in the connected RS2 1k_storage_disk, 7 + 1 = 8 conserved, then break), and laserio:card_holder (shift-click inv_28 and click inv_29 -> laserio.holder.slot_1, close, reopen, and shift-click slot_0/slot_1 back out; card_item max stack is 1). Also covers 2x unstackable diamond_pickaxe, 2x10 ender_pearl (max stack 16), a damaged/enchanted/named diamond_pickaxe with rapid (< 250 ms) double-click, 36/36 full-inventory Escape refund overflow into dropped_items, and break-while-open refund. Mc264ServerState emits additive meta_id (read-only lookup, 0 for empty patches, omitted when a valid patch is not yet interned, 4294967295 when invalid/uninternable), damage, enchantments, and custom_name on non-empty item stacks, and meta_id_preserved checks custom_name on the named diamond_pickaxe. Note: publishWorldProbe still emits only blocks, and the full 6-mod live JVM run of this scenario remains pending re-verification.",
   "mods": [
     "bloodstream",
     "enderio",
@@ -1787,7 +1787,8 @@
       "enchantments": {
         "minecraft:efficiency": 5,
         "minecraft:unbreaking": 3
-      }
+      },
+      "custom_name": "Canary Pick"
     },
     {
       "method": "POST",
@@ -4060,7 +4061,8 @@
       "enchantments": {
         "minecraft:efficiency": 5,
         "minecraft:unbreaking": 3
-      }
+      },
+      "custom_name": "Canary Pick"
     },
     {
       "method": "GET",

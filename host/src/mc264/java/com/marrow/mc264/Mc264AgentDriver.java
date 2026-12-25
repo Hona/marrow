@@ -10,6 +10,7 @@ import com.mojang.blaze3d.platform.Window;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.ToLongFunction;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
@@ -599,7 +600,12 @@ final class Mc264AgentDriver {
         return mh.getScaledYPos(win) * (double) screenH / (double) guiH;
     }
 
-    static void publishClientState(Minecraft mc, HostCoreRuntime runtime, boolean marrowScreenOpen) {
+    static void publishClientState(
+        Minecraft mc,
+        HostCoreRuntime runtime,
+        boolean marrowScreenOpen,
+        ToLongFunction<ItemStack> metaLookup
+    ) {
         if (mc == null || runtime == null || !runtime.isAgentEnabled() || !runtime.isInitialized()) {
             return;
         }
@@ -725,7 +731,7 @@ final class Mc264AgentDriver {
             Mc264ServerState.appendFinite(sb, p.getXRot());
             sb.append(",\"selected_slot\":").append(p.getInventory() != null ? p.getInventory().getSelectedSlot() : 0);
             sb.append(",\"carried\":");
-            Mc264ServerState.appendStack(sb, carried);
+            Mc264ServerState.appendStack(sb, carried, metaLookup);
             sb.append('}');
         }
         sb.append('}');
