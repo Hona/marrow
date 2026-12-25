@@ -166,7 +166,7 @@ priv fn rt_sync_port_io_targets(core: RuntimeCore, mut b: HostBridge) {
             && (core.loader.slots[i].ext_hooks_mask & wire.EXT_HOOK_PORT_IO) != 0u64
         {
             let (dslot, a1): (u32, u64) = loader_ext_dispatch_target(core.loader, i.to_u32(), wire.EXT_HOOK_ID_PORT_IO)
-            let dual: bool = (core.loader.slots[i].hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64
+            let dual: bool = rt_slot_needs_hook_lock(core.loader.slots[i])
             b.port_io.targets[i] = PortIoTarget { dyn_slot: dslot, ext_a1: a1, enabled: dslot != NO_DYN_SLOT, dual_domain: dual }
         } else {
             b.port_io.targets[i] = port_io_target_empty()

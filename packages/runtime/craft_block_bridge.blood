@@ -168,7 +168,7 @@ priv fn rt_sync_craft_eval_targets(core: RuntimeCore, mut b: HostBridge) {
                     mod_slot: i.to_u32(),
                     dyn_slot: dslot,
                     ext_a1: a1,
-                    dual_domain: (core.loader.slots[i].hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64,
+                    dual_domain: rt_slot_needs_hook_lock(core.loader.slots[i]),
                 })
             }
         }

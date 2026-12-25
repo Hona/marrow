@@ -1,0 +1,469 @@
+namespace runtime
+
+// One mod slot must never run on two threads at once. Each case parks one thread inside the
+// mod through a path that takes `g_mrt_slot_locks[slot]`, then enters the same mod from a
+// second thread through another path and checks that the two calls do not overlap.
+
+priv const SL_OFF_HOLD_IN: u64 = 0u64
+priv const SL_OFF_ENTERED: u64 = 8u64
+priv const SL_OFF_RELEASE: u64 = 16u64
+priv const SL_OFF_OVERLAP: u64 = 24u64
+priv const SL_OFF_PATH_CALLS: u64 = 32u64
+priv const SL_OFF_SRV_IN: u64 = 40u64
+priv const SL_OFF_CLI_IN: u64 = 48u64
+priv const SL_OFF_NESTED_NS: u64 = 72u64
+priv const SL_CTL_BYTES: u64 = 128u64
+
+priv const SL_OTHER: u32 = 1u32
+priv const SL_MOD: u32 = 5u32
+priv const SL_PEER: u32 = 6u32
+
+priv const SL_HOLD_AUDIO: u32 = 0u32
+priv const SL_HOLD_SERVICE_FROM_CLIENT: u32 = 1u32
+priv const SL_HOLD_SERVICE_FROM_SERVER: u32 = 2u32
+priv const SL_HOLD_HUD: u32 = 3u32
+
+priv const SL_PATH_PORT: u32 = 0u32
+priv const SL_PATH_CONFIG: u32 = 1u32
+
+// Stands in for the mod in slot SL_MOD. The holder waits at most 300 ms, so a second path
+// that waits for the slot lock without a time limit still gets its turn.
+priv layer SlotLockDyn(ctl: u64): LoaderDyn needs { sys.SysC, std.sys.Clock } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if slot != SL_MOD {
+            return 0i64
+        }
+        let holds: bool = op == wire.BMOD_OP_AUDIO_TICK
+            || op == wire.BMOD_OP_SERVICE_CALL
+            || (op == wire.BMOD_OP_DISPATCH && a1 == wire.HOOK_HUD_2D)
+        if holds {
+            dl_store(ctl, SL_OFF_HOLD_IN, 1u64)
+            dl_store(ctl, SL_OFF_ENTERED, 1u64)
+            let _released: bool = dl_wait_eq(ctl, SL_OFF_RELEASE, 1u64, 300_000_000u64)
+            dl_store(ctl, SL_OFF_HOLD_IN, 0u64)
+        } else if op == wire.BMOD_OP_EXT_HOOK || op == wire.BMOD_OP_DISPATCH {
+            if dl_load(ctl, SL_OFF_HOLD_IN) != 0u64 {
+                dl_store(ctl, SL_OFF_OVERLAP, 1u64)
+            }
+            dl_store(ctl, SL_OFF_PATH_CALLS, dl_load(ctl, SL_OFF_PATH_CALLS) + 1u64)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv fn sl_hold(kind: u32, frame: u64) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if kind == SL_HOLD_AUDIO {
+        let _a: i32 = rt_audio_tick_step_with(20u32)
+        return
+    }
+    if kind == SL_HOLD_HUD {
+        let _h: u32 = rt_dispatch_inner(frame, wire.HOOK_HUD_2D)
+        return
+    }
+    let dom: u32 = if kind == SL_HOLD_SERVICE_FROM_CLIENT { MRT_DOMAIN_CLIENT } else { MRT_DOMAIN_SERVER }
+    if RtC.mrt_domain_try_enter(dom) == 0i32 {
+        return
+    }
+    RtC.mrt_state_lock()
+    rt_bridge_begin_domain_boxed(dom)
+    let target: ServiceSlotEntry = ServiceSlotEntry {
+        mod_slot: SL_MOD, dyn_slot: SL_MOD, slot_off: 0u32, topo_rank: 0u32, active: true,
+    }
+    let _s: (i64, u32) = sb_invoke_one(
+        bridge_handle(), dom, true, SL_OTHER, 0u64, target, 1u64, 1u16, false, 0u64, 0u32, 0u64, 0u32,
+    )
+    rt_bridge_end_domain_boxed(dom)
+    RtC.mrt_state_unlock()
+    RtC.mrt_domain_leave(dom)
+}
+
+priv fn sl_path(kind: u32, frame: u64) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, LoaderDyn } {
+    if kind == SL_PATH_CONFIG {
+        // Any client hook drains the pending `open_mod_config` request at its end.
+        let _c: u32 = rt_dispatch_inner(frame, wire.HOOK_CLIENT_TICK)
+        return
+    }
+    if RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 0i32 {
+        return
+    }
+    RtC.mrt_state_lock()
+    rt_bridge_begin_domain_boxed(MRT_DOMAIN_SERVER)
+    let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+    req.op = marrow.PORT_IO_OP_QUERY
+    req.amount = 1i64
+    let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+    let _p: (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bridge_handle(), SL_OTHER, SL_MOD, req, true, mut out)
+    rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
+    RtC.mrt_state_unlock()
+    RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+}
+
+priv struct SlMod {
+    pub slot: u32
+    pub hooks: u64
+    pub ext_hooks: u64
+    pub audio_tick: bool
+    pub has_services: bool
+}
+
+// Starts a runtime with `mods` mounted and returns `(frame, control_block)`.
+priv fn sl_open(mods: [SlMod]) -> (u64, u64) needs {
+    sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let f: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+    let c: u64 = RtC.mrt_alloc_zero(SL_CTL_BYTES)
+    assert f != 0u64 && c != 0u64
+    test_init_offheap_frame(f, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+    rt_shutdown()
+    assert test_set_cfg(0u64, "game_dir", "") == 0i32
+    assert rt_init(f, 0u64) == 0i32
+
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let m: SlMod = mods[i]
+        c_sl[0u64].loader.slots[m.slot.to_u64()].ext_hooks_mask = m.ext_hooks
+        c_sl[0u64].loader.slots[m.slot.to_u64()].audio_tick = m.audio_tick
+        c_sl[0u64].loader.slots[m.slot.to_u64()].has_services = m.has_services
+        test_mount_module(mut c_sl[0u64], m.slot, m.hooks)
+        rt_slot_mod_id_set(mut b_sl[0u64], m.slot, "sl_mod_${m.slot}")
+        RtC.mrt_slot_caps_set(m.slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        i += 1u64
+    }
+    rt_rebuild_active_dyn_slots(mut c_sl[0u64])
+    rt_sync_port_io_targets(c_sl[0u64], mut b_sl[0u64])
+    rt_box_put<HostBridge>(bh, move b_bx)
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+    (f, c)
+}
+
+priv fn sl_close(frame: u64, ctl: u64) needs { sys.SysC, RtC, std.sys.Fs } {
+    rt_shutdown()
+    RtC.mrt_free(ctl)
+    RtC.mrt_free(frame)
+}
+
+// Returns `(holder_entered, calls_overlapped, second_path_calls)`.
+priv fn sl_run(
+    hooks: u64,
+    ext_hooks: u64,
+    audio_tick: bool,
+    has_services: bool,
+    hold: u32,
+    path: u32,
+) -> (bool, bool, u64) needs {
+    sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} {
+    let (frame, ctl): (u64, u64) = sl_open([
+        SlMod { slot: SL_OTHER, hooks: wire.HOOK_CLIENT_TICK, ext_hooks: 0u64, audio_tick: false, has_services: false },
+        SlMod { slot: SL_MOD, hooks: hooks, ext_hooks: ext_hooks, audio_tick: audio_tick, has_services: has_services },
+    ])
+    if path == SL_PATH_CONFIG {
+        let bh: u64 = bridge_handle()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].screen_meta.pending_open_config = .Some(PendingOpenConfig {
+            caller_slot: SL_OTHER, provider_slot: SL_MOD, target_mod_id: "sl_mod",
+        })
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    let entered: bool = scope {
+        let holder = fork {
+            provide { SlotLockDyn(ctl) } {
+                sl_hold(hold, frame)
+            }
+            true
+        }
+        let second = fork {
+            let ok: bool = dl_wait_eq(ctl, SL_OFF_ENTERED, 1u64, 5_000_000_000u64)
+            if ok {
+                provide { SlotLockDyn(ctl) } {
+                    sl_path(path, frame)
+                }
+            }
+            dl_store(ctl, SL_OFF_RELEASE, 1u64)
+            ok
+        }
+        let _h: bool = std.tasks.Task.join_ok(move holder)
+        std.tasks.Task.join_ok(move second)
+    }
+
+    let overlap: bool = dl_load(ctl, SL_OFF_OVERLAP) != 0u64
+    let calls: u64 = dl_load(ctl, SL_OFF_PATH_CALLS)
+    sl_close(frame, ctl)
+    (entered, overlap, calls)
+}
+
+test "slot lock: .PortIo on the server thread stays out of a mod that is inside .AudioTick" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (entered, overlap, _n): (bool, bool, u64) = sl_run(
+            wire.HOOK_SERVER_TICK, wire.EXT_HOOK_PORT_IO, true, false, SL_HOLD_AUDIO, SL_PATH_PORT,
+        )
+        assert entered
+        assert !overlap
+    }
+}
+
+test "slot lock: .PortIo on the server thread stays out of a mod that answers a client service call" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (entered, overlap, _n): (bool, bool, u64) = sl_run(
+            wire.HOOK_SERVER_TICK, wire.EXT_HOOK_PORT_IO, false, true, SL_HOLD_SERVICE_FROM_CLIENT, SL_PATH_PORT,
+        )
+        assert entered
+        assert !overlap
+    }
+}
+
+test "slot lock: .PortIo on the server thread stays out of a client-hook mod that is drawing its HUD" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (entered, overlap, _n): (bool, bool, u64) = sl_run(
+            wire.HOOK_HUD_2D, wire.EXT_HOOK_PORT_IO, false, false, SL_HOLD_HUD, SL_PATH_PORT,
+        )
+        assert entered
+        assert !overlap
+    }
+}
+
+test "slot lock: opening a config screen waits for a mod that answers a server service call" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (entered, overlap, calls): (bool, bool, u64) = sl_run(
+            wire.HOOK_SCREEN_LIFECYCLE, 0u64, false, true, SL_HOLD_SERVICE_FROM_SERVER, SL_PATH_CONFIG,
+        )
+        assert entered
+        assert !overlap
+        assert calls == 1u64
+    }
+}
+
+test "slot lock: control, a .Both mod with .PortIo is already kept apart" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (entered, overlap, _n): (bool, bool, u64) = sl_run(
+            wire.HOOK_SERVER_TICK | wire.HOOK_HUD_2D, wire.EXT_HOOK_PORT_IO, false, false, SL_HOLD_HUD, SL_PATH_PORT,
+        )
+        assert entered
+        assert !overlap
+    }
+}
+
+test "slot lock: port and crafting targets of a server mod with .AudioTick or services ask for the lock" {
+    provide { sys.SysC, RtC } {
+        let kind: u32 = 0u32
+        while kind < 3u32 {
+            let core: RuntimeCore = RuntimeCore.new()
+            let b: HostBridge = HostBridge.new()
+            let i: u64 = SL_MOD.to_u64()
+            core.loader.slots[i].ext_hooks_mask = wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL
+            core.loader.slots[i].audio_tick = kind == 1u32
+            core.loader.slots[i].has_services = kind == 2u32
+            test_mount_module(mut core, SL_MOD, wire.HOOK_SERVER_TICK)
+            rt_sync_port_io_targets(core, mut b)
+            rt_sync_craft_eval_targets(core, mut b)
+            assert b.craft_block.craft_targets.len() == 1u64
+            // A mod that only the server thread can enter stays free of the lock.
+            assert b.craft_block.craft_targets[0u64].dual_domain == (kind != 0u32)
+            assert b.port_io.targets[i].dual_domain == (kind != 0u32)
+            kind += 1u32
+        }
+    }
+}
+
+// Calls `target`'s service from inside a hook of `caller` on `dom`, the way
+// `mrt_svc_dispatch_inner` does it. Returns the service status.
+priv fn sl_service(dom: u32, caller: u32, target: u32) -> i64 needs { sys.SysC, RtC, LoaderDyn } {
+    RtC.mrt_state_lock()
+    let entry: ServiceSlotEntry = ServiceSlotEntry {
+        mod_slot: target, dyn_slot: target, slot_off: 0u32, topo_rank: 0u32, active: true,
+    }
+    let (st, _n): (i64, u32) = sb_invoke_one(
+        bridge_handle(), dom, true, caller, 0u64, entry, 1u64, 1u16, false, 0u64, 0u32, 0u64, 0u32,
+    )
+    RtC.mrt_state_unlock()
+    st
+}
+
+priv fn sl_port(caller: u32, target: u32) needs { sys.SysC, RtC, LoaderDyn } {
+    RtC.mrt_state_lock()
+    let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+    req.op = marrow.PORT_IO_OP_QUERY
+    req.amount = 1i64
+    let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+    let _p: (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bridge_handle(), caller, target, req, true, mut out)
+    RtC.mrt_state_unlock()
+}
+
+// The innermost mod call: only counts that it was reached.
+priv layer SlLeafDyn(ctl: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, _op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        dl_store(ctl, SL_OFF_PATH_CALLS, dl_load(ctl, SL_OFF_PATH_CALLS) + 1u64)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+// Both hooks wait until the other thread is inside its own mod, then call across.
+priv layer SlCrossDyn(ctl: u64, by_port: bool): LoaderDyn needs { sys.SysC, RtC, std.sys.Clock } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op != wire.BMOD_OP_DISPATCH { return 0i64 }
+        let srv: bool = slot == SL_MOD
+        dl_store(ctl, if srv { SL_OFF_SRV_IN } else { SL_OFF_CLI_IN }, 1u64)
+        let _met: bool = dl_wait_eq(ctl, if srv { SL_OFF_CLI_IN } else { SL_OFF_SRV_IN }, 1u64, 2_000_000_000u64)
+        provide { SlLeafDyn(ctl) } {
+            if srv && by_port {
+                sl_port(SL_MOD, SL_PEER)
+            } else if srv {
+                let _s: i64 = sl_service(MRT_DOMAIN_SERVER, SL_MOD, SL_PEER)
+            } else {
+                let _c: i64 = sl_service(MRT_DOMAIN_CLIENT, SL_PEER, SL_MOD)
+            }
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+// Returns `(both_threads_met, longest_round_ns)` over `rounds` crossed calls.
+priv fn sl_cross(by_port: bool, rounds: u32) -> (bool, u64) needs {
+    sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} {
+    let (frame, ctl): (u64, u64) = sl_open([
+        SlMod { slot: SL_MOD, hooks: wire.HOOK_SERVER_TICK, ext_hooks: 0u64, audio_tick: false, has_services: true },
+        SlMod { slot: SL_PEER, hooks: wire.HOOK_HUD_2D, ext_hooks: wire.EXT_HOOK_PORT_IO, audio_tick: false, has_services: true },
+    ])
+    let met: bool = true
+    let longest: u64 = 0u64
+    let i: u32 = 0u32
+    while i < rounds {
+        dl_store(ctl, SL_OFF_SRV_IN, 0u64)
+        dl_store(ctl, SL_OFF_CLI_IN, 0u64)
+        let t0: u64 = std.sys.Clock.now()
+        scope {
+            let srv = fork {
+                provide { SlCrossDyn(ctl, by_port) } { rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK) }
+            }
+            let cli = fork {
+                provide { SlCrossDyn(ctl, by_port) } { rt_dispatch_inner(frame, wire.HOOK_HUD_2D) }
+            }
+            let _s: u32 = std.tasks.Task.join_ok(move srv)
+            let _c: u32 = std.tasks.Task.join_ok(move cli)
+        }
+        let took: u64 = std.sys.Clock.now() - t0
+        if took > longest { longest = took }
+        if dl_load(ctl, SL_OFF_SRV_IN) == 0u64 || dl_load(ctl, SL_OFF_CLI_IN) == 0u64 { met = false }
+        i += 1u32
+    }
+    // Every lock is free again.
+    assert RtC.mrt_domain_try_enter(MRT_DOMAIN_CLIENT) == 1i32
+    assert RtC.mrt_slot_lock_ipc(SL_MOD) == 1i32
+    assert RtC.mrt_slot_lock_ipc(SL_PEER) == 1i32
+    RtC.mrt_slot_unlock_ipc(SL_PEER)
+    RtC.mrt_slot_unlock_ipc(SL_MOD)
+    RtC.mrt_domain_leave(MRT_DOMAIN_CLIENT)
+    sl_close(frame, ctl)
+    (met, longest)
+}
+
+test "slot lock: two mods that call each other's service from two threads do not hang" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (met, longest): (bool, u64) = sl_cross(false, 50u32)
+        assert met
+        assert longest < 2_000_000_000u64
+    }
+}
+
+test "slot lock: a port call and a service call that cross on two threads do not hang" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (met, longest): (bool, u64) = sl_cross(true, 50u32)
+        assert met
+        assert longest < 2_000_000_000u64
+    }
+}
+
+// The peer's service handler calls back into the mod whose hook is still running.
+priv layer SlBackDyn(ctl: u64, by_port: bool): LoaderDyn needs { sys.SysC, RtC, std.sys.Clock } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, _op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if slot != SL_PEER { return 0i64 }
+        dl_store(ctl, SL_OFF_ENTERED, 1u64)
+        let t0: u64 = std.sys.Clock.now()
+        provide { SlLeafDyn(ctl) } {
+            if by_port {
+                sl_port(SL_PEER, SL_MOD)
+            } else {
+                let _s: i64 = sl_service(MRT_DOMAIN_SERVER, SL_PEER, SL_MOD)
+            }
+        }
+        dl_store(ctl, SL_OFF_NESTED_NS, std.sys.Clock.now() - t0)
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+priv layer SlHookDyn(ctl: u64, by_port: bool): LoaderDyn needs { sys.SysC, RtC, std.sys.Clock } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if op == wire.BMOD_OP_DISPATCH {
+            provide { SlBackDyn(ctl, by_port) } {
+                let _s: i64 = sl_service(MRT_DOMAIN_SERVER, SL_MOD, SL_PEER)
+            }
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "slot lock: a mod reached again on its own thread is refused, not waited for" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let round: u32 = 0u32
+        while round < 2u32 {
+            let by_port: bool = round == 1u32
+            let (frame, ctl): (u64, u64) = sl_open([
+                SlMod { slot: SL_MOD, hooks: wire.HOOK_SERVER_TICK, ext_hooks: wire.EXT_HOOK_PORT_IO, audio_tick: false, has_services: true },
+                SlMod { slot: SL_PEER, hooks: 0u64, ext_hooks: 0u64, audio_tick: false, has_services: true },
+            ])
+            provide { SlHookDyn(ctl, by_port) } {
+                let _d: u32 = rt_dispatch_inner(frame, wire.HOOK_SERVER_TICK)
+            }
+            assert dl_load(ctl, SL_OFF_ENTERED) == 1u64
+            assert dl_load(ctl, SL_OFF_PATH_CALLS) == 0u64
+            // Refused at once, well inside the 80 tries of a busy lock.
+            assert dl_load(ctl, SL_OFF_NESTED_NS) < 20_000_000u64
+            sl_close(frame, ctl)
+            round += 1u32
+        }
+    }
+}

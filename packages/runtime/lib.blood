@@ -2285,6 +2285,16 @@ priv fn rt_slot_is_multi_domain(hooks_mask: u64, audio_tick: bool) -> bool {
     (has_cli && has_srv) || (audio_tick && (has_cli || has_srv))
 }
 
+/// Extended hooks that a server hook of another mod can reach without the exclusive lock.
+priv const RT_EXT_HOOKS_FROM_SERVER_HOOK: u64 = wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL
+
+/// Returns `true` when two threads could be inside this mod at once, so every call into it has to
+/// hold `g_mrt_slot_locks[slot]`. All paths into a mod must decide through this one function.
+priv fn rt_slot_needs_hook_lock(s: BmodSlot) -> bool {
+    let srv_ext: u64 = if (s.ext_hooks_mask & RT_EXT_HOOKS_FROM_SERVER_HOOK) != 0u64 { wire.HOOK_SERVER_TICK } else { 0u64 }
+    s.has_services || rt_slot_is_multi_domain(s.hooks_mask | srv_ext, s.audio_tick)
+}
+
 @inline
 priv fn rt_is_server_domain_hook(hook_bit: u64) -> bool {
     if wire.is_ext_hook_dispatch(hook_bit) {
@@ -7501,7 +7511,7 @@ priv fn rt_dyn_pick_next_boxed(
             && !core_sl[0u64].loader.slots[li].quarantined
             && (core_sl[0u64].loader.slots[li].hooks_mask & hook_bit) != 0u64
         {
-            if rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick) || core_sl[0u64].loader.slots[li].has_services {
+            if rt_slot_needs_hook_lock(core_sl[0u64].loader.slots[li]) {
                 let p: RtDynPrep = rt_dyn_prep_empty()
                 p.found = true
                 p.need_slot_lock = true
@@ -13302,7 +13312,7 @@ priv fn rt_drain_pending_open_config_boxed(
             let (ds, a1): (u32, u64) = loader_dispatch_target(core_sl[0u64].loader, slot_u, wire.HOOK_SCREEN_LIFECYCLE)
             let nl: bool = domain < MRT_DOMAIN_EXCLUSIVE
                 && RtC.mrt_is_entered() == 0i32
-                && rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick)
+                && rt_slot_needs_hook_lock(core_sl[0u64].loader.slots[li])
             let iw: bool = wire.get_u64_le(core_sl[0u64].frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY) != 0u64
             (true, ds, a1, nl, iw)
         }
