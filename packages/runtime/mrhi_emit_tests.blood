@@ -4021,3 +4021,41 @@ test "mrhi particles_draw blend modes match PARTICLE_BLEND_* and reject out-of-r
     assert queued_particle_count(core) == 3u32
     assert (core.active_hooks_mask & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
 }
+
+// Gives the x-ray overlay all it is granted beside `meshes` draws of `each` instances. Returns the quads per pass and what was dropped.
+priv fn mrhi_t_xray_beside_meshes(meshes: u64, each: u64) -> (u64, u64) {
+    let b: HostBridge = HostBridge.new()
+    b.mrhi_arena_addr = 64u64 // Only selects the 1 MiB stream here.
+    let i: u64 = 0u64
+    while i < meshes {
+        let mid: u32 = i.to_u32() + 1u32
+        let _ = b.mrhi_mesh_indices.insert(mid, 6u32)
+        b.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: mid, instances: Vec.filled<marrow.MeshInstance>(each, mrhi_test_unit_instance()) })
+        i += 1u64
+    }
+    let q: u64 = mrhi_xray_prepare_and_budget(mut b, 720i32)
+    b.mrhi_arena_addr = 0u64
+    if q == 0u64 { return (0u64, 0u64) }
+    assert mrhi_append_xray_draws(mut b.sim.vfx, Vec.filled<u8>(q * 96u64, 0u8), Vec.filled<u8>(q * 96u64, 0u8), Vec.filled<u32>(q * 6u64, 0u32))
+    let out: Vec<u8> = Vec.filled<u8>(MRHI_ARENA_EMIT_BUF_BYTES, 0u8)
+    let scratch: MrhiWorldScratch = MrhiWorldScratch.new()
+    let res: MrhiWorldStreamResult = build_mrhi_world_stream_ex(
+        b.sim.vfx, b.sim.bone_uploads.view_of(), b.sim.mesh_draws.view_of(), b.mrhi_mesh_indices, b.mrhi_mesh_flags,
+        b.sim.mesh_textures.view_of(), b.mrhi_tex_flags, b.mrhi_ready_textures, 1280u32, 720u32, 0.0f32, 0.0f32,
+        rhi.MRHI_DYN_INST_VBO_BYTES, mut scratch, mut out,
+    )
+    assert res.byte_len > 0u64
+    (q, res.total_dropped())
+}
+
+test "xray overlay budget leaves room beside 5,000 instances of one mesh" {
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_meshes(1u64, 5000u64)
+    assert dropped == 0u64
+    assert quads > 1800u64
+}
+
+test "xray overlay budget grants no more than fits beside 3,000 different meshes" {
+    let (quads, dropped): (u64, u64) = mrhi_t_xray_beside_meshes(3000u64, 1u64)
+    assert dropped == 0u64
+    assert quads > 500u64
+}

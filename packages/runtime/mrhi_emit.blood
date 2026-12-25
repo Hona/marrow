@@ -2282,12 +2282,8 @@ priv fn mrhi_xray_prepare_and_budget(mut b: HostBridge, fbh: i32) -> u64 {
     }
     let dyn_vbo_cap: u64 = 1_048_576u64
     let dyn_ibo_cap: u64 = 262_144u64
-    let mesh_insts: u64 = 0u64
-    let mi: u64 = 0u64
-    while mi < b.sim.mesh_draws.len() {
-        mesh_insts = std.u64.saturating_add(mesh_insts, b.sim.mesh_draws[mi].instances.len())
-        mi += 1u64
-    }
+    let mesh_bytes: u64 = 0u64
+    for d in b.sim.mesh_draws { mesh_bytes += d.instances.len() * rhi.MRHI_V32_INSTANCE_BYTES + MRHI_V32_BATCH_CMD_BYTES }
     let bone_bytes: u64 = 0u64
     let bi: u64 = 0u64
     while bi < b.sim.bone_uploads.len() {
@@ -2304,7 +2300,7 @@ priv fn mrhi_xray_prepare_and_budget(mut b: HostBridge, fbh: i32) -> u64 {
     let hdr_used: u64 = std.u64.saturating_add(
         std.u64.saturating_add(base_reserve + 1_024u64, std.u64.saturating_add(bone_bytes, light_bytes)),
         std.u64.saturating_add(
-            std.u64.saturating_mul(mesh_insts, 256u64),
+            mesh_bytes,
             std.u64.saturating_mul(b.sim.vfx.vfx_draws.len(), 256u64),
         ),
     )
