@@ -1021,7 +1021,12 @@ priv fn dev_collect_trap_logs(
     mut next_seq: u64,
 ) -> Vec<DevTrapLog> {
     let out: Vec<DevTrapLog> = Vec.new<DevTrapLog>()
-    if eb_json_field_u64(logs_json, "next_seq") is .Some(ns) && ns > next_seq {
+    if eb_json_field_u64(logs_json, "next_seq") is .Some(ns) {
+        if ns < next_seq {
+            // The game restarted and counts from 1 again. Read its log from the start on the next poll.
+            next_seq = 0u64
+            return out
+        }
         next_seq = ns
     }
     for entry in eb_json_field_arr_elems(logs_json, "entries") {
@@ -6322,6 +6327,17 @@ test "cli_dev_collect_trap_logs_uses_structured_fields_only" {
     assert j0.contains("\"event\":\"trap\"") && j0.contains("\"trap_msg\":\"index out of bounds\"") && j0.contains("\"quarantined\":false")
     assert j1.contains("\"event\":\"trap\"") && j1.contains("\"trap_msg\":\"boom #3\"") && j1.contains("\"quarantined\":true")
     assert j2.contains("\"event\":\"trap\"") && j2.contains("\"trap_msg\":\"\"") && j2.contains("\"quarantined\":true")
+}
+
+test "marrow dev reports a trap after the game restarted and its log counts from 1 again" {
+    let next_seq: u64 = 101u64
+    assert dev_collect_trap_logs("{\"next_seq\":7,\"entries\":[]}", ["alpha"], mut next_seq).is_empty()
+    assert next_seq == 0u64
+
+    let log: str = "{\"next_seq\":7,\"entries\":[{\"seq\":6,\"level\":2,\"mod_id\":\"alpha\",\"msg\":\"mod trapped\",\"trap_msg\":\"div0\",\"quarantined\":false}]}"
+    let traps: Vec<DevTrapLog> = dev_collect_trap_logs(log, ["alpha"], mut next_seq)
+    assert traps.len() == 1u64 && traps[0u64].trap_msg == "div0"
+    assert next_seq == 7u64
 }
 
 test "cli_install_prism_26_4_1_mmc_pack_cfg_defaults_and_flatworld" {
