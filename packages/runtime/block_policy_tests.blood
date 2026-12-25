@@ -4,6 +4,9 @@ test "block_policy_and_tint_predicates_and_slot_clear" {
     assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_COLLISION_POLICY)
     assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_COLLISION_POLICY)
     assert rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE)
+    assert rt_is_ww_block_policy_op(marrow.OP_WW_ENTITY_SET_CARRIER)
+    assert rt_host_sync_op_is_mutating(HC_ENTITY_SET_CARRIER)
+    assert !rt_host_sync_op_is_read_only(HC_ENTITY_SET_CARRIER)
     assert !rt_is_ww_block_policy_op(marrow.OP_WW_SET_BLOCK_IMITATE)
     assert rt_is_gpu_block_tint_op(marrow.OP_GPU_SET_BLOCK_TINT_BATCH)
     assert !rt_is_gpu_block_tint_op(marrow.OP_GPU_BLOCK_SCENE_FREE)
@@ -17,6 +20,15 @@ test "block_policy_and_tint_predicates_and_slot_clear" {
     assert marrow.sim_set_block_collision_policy_locked(mut b.sim.block_policy, 67u32, 0i32, 1u32, coords) == 1u32
     assert marrow.sim_set_block_blast_resistance_locked(mut b.sim.block_policy, 67u32, 0i32, 1i32, 64i32, 2i32, 20000.0f32, 1u32)
     assert marrow.sim_set_block_tint_batch_locked(mut b.sim.block_policy, 67u32, 0i32, 0x96FFC8FFu32, coords) == 1u32
+    let cz: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    b.sim.automation.carriers.push(marrow.SimEntityCarrier {
+        owner_slot: 67u32, entity: ai.EntityId { bits: 11u64 }, dim: 0i32, flags: 0u32,
+        start: cz, end: cz, start_tick: 10u64, duration_ticks: 20u32, applied_t: 0.0f64,
+    })
+    b.sim.automation.carriers.push(marrow.SimEntityCarrier {
+        owner_slot: 68u32, entity: ai.EntityId { bits: 12u64 }, dim: 0i32, flags: 0u32,
+        start: cz, end: cz, start_tick: 10u64, duration_ticks: 20u32, applied_t: 0.0f64,
+    })
 
     let _ = rt_lod_clear_slot(mut b, 67u32)
     assert (b.block_policy.active_slots[1u64] & (1u64 << 3u64)) == 0u64
@@ -27,6 +39,8 @@ test "block_policy_and_tint_predicates_and_slot_clear" {
     assert b.sim.block_policy.bindings.len() == 0u64
     assert b.sim.block_policy.blast_overrides.len() == 0u64
     assert b.sim.block_policy.tints.len() == 0u64
+    assert b.sim.automation.carriers.len() == 1u64
+    assert b.sim.automation.carriers[0u64].owner_slot == 68u32
 
     // Out-of-range slot is a safe no-op.
     rt_block_policy_clear_slot(mut b, 9999u32)

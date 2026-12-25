@@ -67,6 +67,28 @@ pub const ENTITY_TP_KEEP_VELOCITY: u32 = 1u32 << 0u32
 /// Bitmask of all valid `ENTITY_TP_*` flags.
 pub const ENTITY_TP_FLAGS_MASK: u32 = ENTITY_TP_KEEP_VELOCITY
 
+/// `WorldWrite.entity_set_carrier` flag bit 0: add per-tick platform displacement instead of locking
+/// the rider's exact position, letting riders walk freely horizontally on the moving platform.
+pub const CARRIER_FLAG_RELATIVE: u32 = 1u32 << 0u32
+/// Bitmask of all valid `CARRIER_FLAG_*` bits.
+pub const CARRIER_FLAGS_MASK: u32 = CARRIER_FLAG_RELATIVE
+/// Maximum `duration_ticks` accepted by `WorldWrite.entity_set_carrier` (`72_000`, 1 hour at 20 TPS).
+pub const CARRIER_MAX_DURATION_TICKS: u32 = 72_000u32
+/// Maximum ticks in the future that `start_tick` may be scheduled ahead of `Level.getGameTime()` (`1_200`, 60 s).
+pub const CARRIER_MAX_START_DELAY_TICKS: u64 = 1_200u64
+/// Maximum per-axis platform speed in blocks per tick accepted by `WorldWrite.entity_set_carrier` (`16.0`).
+pub const CARRIER_MAX_STEP_PER_TICK: f64 = 16.0f64
+/// Maximum absolute X/Z coordinate accepted by `WorldWrite.entity_set_carrier` (`30_000_000.0`).
+pub const CARRIER_MAX_XZ: f64 = 30_000_000.0f64
+/// Maximum absolute Y coordinate accepted by `WorldWrite.entity_set_carrier` (`20_000_000.0`).
+pub const CARRIER_MAX_Y: f64 = 20_000_000.0f64
+/// Maximum concurrent active entity carriers tracked by the host or `SimHost` (`4096`).
+pub const CARRIER_MAX_ACTIVE: u64 = 4096u64
+/// Fixed little-endian wire size of an `OP_WW_ENTITY_SET_CARRIER` request (`76` bytes).
+pub const CARRIER_REQ_BYTES: u64 = 76u64
+/// Maximum `start_tick` / `end_tick` value fitting in a signed non-negative `Level.getGameTime()` (`i64.MAX`).
+pub const CARRIER_MAX_TICK: u64 = 9_223_372_036_854_775_807u64
+
 /// `WorldWrite.fluid_place_block` flag bit 0: allow replacing breakable non-operator blocks even when `!canBeReplaced(fluid)`.
 pub const FLUID_PLACE_FORCE_REPLACE: u32 = 1u32 << 0u32
 /// `WorldWrite.fluid_place_block` flag bit 1: dry-run without mutating the world.
@@ -384,6 +406,48 @@ pub struct SimSpawnAfterBreakCall {
     pub drop_xp: bool
 }
 
+/// Decoded `WorldWrite.entity_set_carrier` wire request (`76` bytes).
+@derive(Copy)
+pub struct EntityCarrierReq {
+    /// Target entity identifier (non-null).
+    pub entity: ai.EntityId
+    /// Dimension identifier matching the entity's current level.
+    pub dim: i32
+    /// `CARRIER_FLAG_*` bitmask.
+    pub flags: u32
+    /// Linear trajectory start position (world coordinates).
+    pub start: Vec3d
+    /// Linear trajectory end position (world coordinates).
+    pub end: Vec3d
+    /// Start tick in `Level.getGameTime()`, or `0` to start immediately at the current tick.
+    pub start_tick: u64
+    /// Duration in server ticks (`0` clears any active carrier on `entity`).
+    pub duration_ticks: u32
+}
+
+/// Active moving-platform carrier entry tracked in `SimHost`.
+@derive(Copy)
+pub struct SimEntityCarrier {
+    /// Owning mod slot (used for automatic cleanup on disable, reload, unload, or quarantine).
+    pub owner_slot: u32
+    /// Carried entity identifier.
+    pub entity: ai.EntityId
+    /// Dimension identifier where the carrier is active.
+    pub dim: i32
+    /// `CARRIER_FLAG_*` bitmask.
+    pub flags: u32
+    /// Effective linear trajectory start position.
+    pub start: Vec3d
+    /// Linear trajectory end position.
+    pub end: Vec3d
+    /// Effective start tick in `Level.getGameTime()`.
+    pub start_tick: u64
+    /// Effective duration in server ticks (`1..=CARRIER_MAX_DURATION_TICKS`).
+    pub duration_ticks: u32
+    /// Last applied normalized progress in `[0.0, 1.0]`.
+    pub applied_t: f64
+}
+
 /// Deterministic `SimHost` state for PR 2 server automation opcodes.
 pub struct SimAutomationState {
     /// Recorded `synthetic_player_act` requests.
@@ -404,6 +468,8 @@ pub struct SimAutomationState {
     pub fluid_buckets: Vec<(u64, u64)>
     /// Programmed `(item_hash, state_id) -> TOOL_CHECK_*` overrides for `WorldRead.block_tool_check_for`.
     pub tool_checks: Vec<(u64, u32, u32)>
+    /// Active moving-platform entity carriers registered via `WorldWrite.entity_set_carrier`.
+    pub carriers: Vec<SimEntityCarrier>
 }
 
 /// Returns an empty `SimAutomationState`.
@@ -418,6 +484,7 @@ pub fn sim_automation_state_new() -> SimAutomationState {
         fluid_blocks: Vec.new<(u64, u32)>(),
         fluid_buckets: Vec.new<(u64, u64)>(),
         tool_checks: Vec.new<(u64, u32, u32)>(),
+        carriers: Vec.new<SimEntityCarrier>(),
     }
 }
 
@@ -616,4 +683,388 @@ pub fn sim_synthetic_player_act_locked(
         return SyntheticActResult { status: rep.status, main_hand: rep.main_hand, overflow_count: n.to_u32(), placed_state_id: rep.placed_state_id }
     }
     SyntheticActResult { status: SYNTH_STATUS_PASS, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn carrier_abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn carrier_coord_valid(p: Vec3d) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+        && carrier_abs_f64(p.x) <= CARRIER_MAX_XZ
+        && carrier_abs_f64(p.z) <= CARRIER_MAX_XZ
+        && carrier_abs_f64(p.y) <= CARRIER_MAX_Y
+}
+
+@budget(max_heap_allocs: 0)
+priv fn carrier_empty() -> SimEntityCarrier {
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    SimEntityCarrier {
+        owner_slot: 0u32,
+        entity: ai.ENTITY_NULL,
+        dim: 0i32,
+        flags: 0u32,
+        start: z,
+        end: z,
+        start_tick: 0u64,
+        duration_ticks: 0u32,
+        applied_t: 0.0f64,
+    }
+}
+
+/// Validates `WorldWrite.entity_set_carrier` arguments against null, finite, world-bound, flag,
+/// TTL, tick-overflow, and per-tick step limits.
+@budget(max_heap_allocs: 0)
+pub fn carrier_args_valid(
+    entity: ai.EntityId,
+    start: Vec3d,
+    end: Vec3d,
+    start_tick: u64,
+    duration_ticks: u32,
+    flags: u32,
+) -> bool {
+    if entity.bits == 0u64 { return false }
+    if (flags & (~CARRIER_FLAGS_MASK)) != 0u32 { return false }
+    if !carrier_coord_valid(start) || !carrier_coord_valid(end) { return false }
+    if start_tick > CARRIER_MAX_TICK { return false }
+    if duration_ticks == 0u32 { return true }
+    if duration_ticks > CARRIER_MAX_DURATION_TICKS { return false }
+    if start_tick > CARRIER_MAX_TICK - duration_ticks.to_u64() { return false }
+    let max_span: f64 = CARRIER_MAX_STEP_PER_TICK * duration_ticks.to_f64()
+    carrier_abs_f64(end.x - start.x) <= max_span
+        && carrier_abs_f64(end.y - start.y) <= max_span
+        && carrier_abs_f64(end.z - start.z) <= max_span
+}
+
+/// Computes clamped linear carrier progress in `[0.0, 1.0]` at `game_time + partial_tick`.
+@budget(max_heap_allocs: 0)
+pub fn carrier_progress(start_tick: u64, duration_ticks: u32, game_time: u64, partial_tick: f64) -> f64 {
+    if duration_ticks == 0u32 { return 1.0f64 }
+    if game_time < start_tick { return 0.0f64 }
+    let elapsed: u64 = game_time - start_tick
+    if elapsed >= duration_ticks.to_u64() { return 1.0f64 }
+    let pt: f64 = if !partial_tick.is_finite() || partial_tick < 0.0f64 {
+        0.0f64
+    } else if partial_tick > 1.0f64 {
+        1.0f64
+    } else {
+        partial_tick
+    }
+    let t: f64 = (elapsed.to_f64() + pt) / duration_ticks.to_f64()
+    if t < 0.0f64 { 0.0f64 } else if t > 1.0f64 { 1.0f64 } else { t }
+}
+
+/// Linearly interpolates between `start` and `end`, returning exact endpoints at `0.0` and `1.0`.
+@budget(max_heap_allocs: 0)
+pub fn carrier_lerp(start: Vec3d, end: Vec3d, t: f64) -> Vec3d {
+    if t <= 0.0f64 { return start }
+    if t >= 1.0f64 { return end }
+    Vec3d {
+        x: start.x + (end.x - start.x) * t,
+        y: start.y + (end.y - start.y) * t,
+        z: start.z + (end.z - start.z) * t,
+    }
+}
+
+/// Encodes a validated `76`-byte little-endian `OP_WW_ENTITY_SET_CARRIER` request into `out`.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_carrier_req(
+    mut out: [u8],
+    entity: ai.EntityId,
+    dim: i32,
+    start: Vec3d,
+    end: Vec3d,
+    start_tick: u64,
+    duration_ticks: u32,
+    flags: u32,
+) -> bool {
+    if out.len() < CARRIER_REQ_BYTES { return false }
+    if !carrier_args_valid(entity, start, end, start_tick, duration_ticks, flags) { return false }
+    wire.put_u64_le(mut out, 0u64, entity.bits)
+    wire.put_i32_le(mut out, 8u64, dim)
+    wire.put_u32_le(mut out, 12u64, flags)
+    wire.put_f64_le(mut out, 16u64, start.x)
+    wire.put_f64_le(mut out, 24u64, start.y)
+    wire.put_f64_le(mut out, 32u64, start.z)
+    wire.put_f64_le(mut out, 40u64, end.x)
+    wire.put_f64_le(mut out, 48u64, end.y)
+    wire.put_f64_le(mut out, 56u64, end.z)
+    wire.put_u64_le(mut out, 64u64, start_tick)
+    wire.put_u32_le(mut out, 72u64, duration_ticks)
+    true
+}
+
+/// Decodes and validates a `76`-byte little-endian `OP_WW_ENTITY_SET_CARRIER` request from `src`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_carrier_req(src: [u8]) -> Option<EntityCarrierReq> {
+    if src.len() != CARRIER_REQ_BYTES { return .None }
+    let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(src, 0u64) }
+    let dim: i32 = wire.get_i32_le(src, 8u64)
+    let flags: u32 = wire.get_u32_le(src, 12u64)
+    let start: Vec3d = Vec3d {
+        x: wire.get_f64_le(src, 16u64),
+        y: wire.get_f64_le(src, 24u64),
+        z: wire.get_f64_le(src, 32u64),
+    }
+    let end: Vec3d = Vec3d {
+        x: wire.get_f64_le(src, 40u64),
+        y: wire.get_f64_le(src, 48u64),
+        z: wire.get_f64_le(src, 56u64),
+    }
+    let start_tick: u64 = wire.get_u64_le(src, 64u64)
+    let duration_ticks: u32 = wire.get_u32_le(src, 72u64)
+    if !carrier_args_valid(entity, start, end, start_tick, duration_ticks, flags) {
+        return .None
+    }
+    .Some(EntityCarrierReq { entity, dim, flags, start, end, start_tick, duration_ticks })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_carrier_in_border(st: SimState, dim: i32, x: f64, z: f64) -> bool {
+    let .Some(wb) = sim_world_border_locked(st, dim) else { return true }
+    x >= wb.min_x && x <= wb.max_x && z >= wb.min_z && z <= wb.max_z
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_carrier_entity_pos(st: SimState, entity: ai.EntityId, dim: i32) -> Option<Vec3d> {
+    if ai.EntityWorld.index_of(st.entities, entity) is .Some(idx) {
+        let i: u64 = idx.to_u64()
+        if st.entities.alive[i] == 0u8 || st.entities.dim[i] != dim { return .None }
+        if st.entities.max_hp[i] > 0.0f32 && st.entities.hp[i] <= 0.0f32 { return .None }
+        return .Some(Vec3d { x: st.entities.px[i], y: st.entities.py[i], z: st.entities.pz[i] })
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == entity.bits {
+            if st.players[pi].dim != dim || st.players[pi].hp <= 0.0f32 { return .None }
+            return .Some(st.players[pi].pos)
+        }
+        pi += 1u64
+    }
+    .None
+}
+
+priv fn sim_carrier_write_pos(mut st: SimState, entity: ai.EntityId, pos: Vec3d, relative: bool) {
+    if ai.EntityWorld.index_of(st.entities, entity) is .Some(idx) {
+        let i: u64 = idx.to_u64()
+        let _ok: bool = ai.EntityWorld.set_pos(mut st.entities, entity, pos.x, pos.y, pos.z)
+        if relative {
+            let vx: f32 = st.entities.vx[i]
+            let vz: f32 = st.entities.vz[i]
+            let _vok: bool = ai.EntityWorld.set_vel(mut st.entities, entity, vx, 0.0f32, vz)
+        } else {
+            let _vok: bool = ai.EntityWorld.set_vel(mut st.entities, entity, 0.0f32, 0.0f32, 0.0f32)
+        }
+        let k: u64 = 0u64
+        while k < st.entity_poses.len() {
+            if st.entity_poses[k].entity.bits == entity.bits {
+                st.entity_poses[k].x = pos.x
+                st.entity_poses[k].y = pos.y
+                st.entity_poses[k].z = pos.z
+                break
+            }
+            k += 1u64
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < st.players.len() {
+        if st.players[pi].entity_id.bits == entity.bits {
+            st.players[pi].pos = pos
+            break
+        }
+        pi += 1u64
+    }
+}
+
+/// Evaluates `WorldWrite.entity_set_carrier` against a locked `SimState`.
+pub fn sim_entity_set_carrier_locked(
+    mut st: SimState,
+    slot: u32,
+    entity: ai.EntityId,
+    dim: i32,
+    start: Vec3d,
+    end: Vec3d,
+    start_tick: u64,
+    duration_ticks: u32,
+    flags: u32,
+) -> bool {
+    if !carrier_args_valid(entity, start, end, start_tick, duration_ticks, flags) {
+        return false
+    }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if duration_ticks == 0u32 {
+        let i: u64 = 0u64
+        while i < st.automation.carriers.len() {
+            let eb: u64 = st.automation.carriers[i].entity.bits
+            if eb == resolved.bits || eb == entity.bits {
+                let _rm = st.automation.carriers.swap_remove(i) ?? carrier_empty()
+            } else {
+                i += 1u64
+            }
+        }
+        return true
+    }
+    let .Some(cur_pos) = sim_carrier_entity_pos(st, resolved, dim) else {
+        return false
+    }
+    if !sim_carrier_in_border(st, dim, start.x, start.z) || !sim_carrier_in_border(st, dim, end.x, end.z) {
+        return false
+    }
+    let relative: bool = (flags & CARRIER_FLAG_RELATIVE) != 0u32
+    if relative && !sim_carrier_in_border(st, dim, cur_pos.x, cur_pos.z) {
+        return false
+    }
+    let eff_start: u64 = start_tick
+    let eff_dur: u32 = duration_ticks
+    let eff_from: Vec3d = start
+    if sim_world_info_locked(st, dim) is .Some(wi) {
+        let now: u64 = if wi.game_time > 0i64 { wi.game_time.to_u64() } else { 0u64 }
+        if eff_start == 0u64 {
+            eff_start = now
+        }
+        if eff_start > now && eff_start - now > CARRIER_MAX_START_DELAY_TICKS {
+            return false
+        }
+        if eff_start > CARRIER_MAX_TICK - eff_dur.to_u64() {
+            return false
+        }
+        let end_tick: u64 = eff_start + eff_dur.to_u64()
+        if now >= end_tick {
+            return false
+        }
+        if relative && now > eff_start {
+            let t0: f64 = carrier_progress(eff_start, eff_dur, now, 0.0f64)
+            eff_from = carrier_lerp(start, end, t0)
+            eff_dur = (end_tick - now).to_u32()
+            eff_start = now
+            if eff_dur == 0u32 || !carrier_coord_valid(eff_from) {
+                return false
+            }
+            let max_rem: f64 = CARRIER_MAX_STEP_PER_TICK * eff_dur.to_f64()
+            if carrier_abs_f64(end.x - eff_from.x) > max_rem {
+                eff_from.x = if end.x >= eff_from.x { end.x - max_rem } else { end.x + max_rem }
+            }
+            if carrier_abs_f64(end.y - eff_from.y) > max_rem {
+                eff_from.y = if end.y >= eff_from.y { end.y - max_rem } else { end.y + max_rem }
+            }
+            if carrier_abs_f64(end.z - eff_from.z) > max_rem {
+                eff_from.z = if end.z >= eff_from.z { end.z - max_rem } else { end.z + max_rem }
+            }
+        }
+    }
+    let rec: SimEntityCarrier = SimEntityCarrier {
+        owner_slot: slot,
+        entity: resolved,
+        dim,
+        flags,
+        start: eff_from,
+        end,
+        start_tick: eff_start,
+        duration_ticks: eff_dur,
+        applied_t: 0.0f64,
+    }
+    let i: u64 = 0u64
+    while i < st.automation.carriers.len() {
+        if st.automation.carriers[i].entity.bits == resolved.bits {
+            st.automation.carriers[i] = rec
+            return true
+        }
+        i += 1u64
+    }
+    if st.automation.carriers.len() >= CARRIER_MAX_ACTIVE {
+        return false
+    }
+    st.automation.carriers.push(rec)
+    true
+}
+
+/// Clears all simulated entity carriers owned by `slot`, returning the count removed.
+pub fn sim_carrier_clear_slot_locked(mut st: SimAutomationState, slot: u32) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.carriers.len() {
+        if st.carriers[i].owner_slot == slot {
+            let _rm = st.carriers.swap_remove(i) ?? carrier_empty()
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Returns the active simulated carrier for `entity`, or `.None`.
+pub fn sim_entity_carrier(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) -> Option<SimEntityCarrier> {
+    std.sync.Shared.with_mutex<SimState, Option<SimEntityCarrier>>(s, |mut st: SimState| -> Option<SimEntityCarrier> {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        let i: u64 = 0u64
+        while i < st.automation.carriers.len() {
+            let c: SimEntityCarrier = st.automation.carriers[i]
+            if c.entity.bits == resolved.bits {
+                return .Some(c)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Advances all active simulated entity carriers in `st` to `game_time`, removing finished,
+/// dead, despawned, dimension-changed, or out-of-border entries. Returns the count updated.
+pub fn sim_step_carriers_locked(mut st: SimState, game_time: u64) -> u32 {
+    let moved: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.automation.carriers.len() {
+        let c: SimEntityCarrier = st.automation.carriers[i]
+        let .Some(cur_pos) = sim_carrier_entity_pos(st, c.entity, c.dim) else {
+            let _rm = st.automation.carriers.swap_remove(i) ?? carrier_empty()
+            continue
+        }
+        if game_time < c.start_tick {
+            i += 1u64
+            continue
+        }
+        let t: f64 = carrier_progress(c.start_tick, c.duration_ticks, game_time, 0.0f64)
+        let finished: bool = game_time >= c.start_tick + c.duration_ticks.to_u64()
+        let relative: bool = (c.flags & CARRIER_FLAG_RELATIVE) != 0u32
+        let next_pos: Vec3d = if relative {
+            let dt: f64 = t - c.applied_t
+            if dt > 0.0f64 {
+                Vec3d {
+                    x: cur_pos.x + (c.end.x - c.start.x) * dt,
+                    y: cur_pos.y + (c.end.y - c.start.y) * dt,
+                    z: cur_pos.z + (c.end.z - c.start.z) * dt,
+                }
+            } else {
+                cur_pos
+            }
+        } else {
+            carrier_lerp(c.start, c.end, t)
+        }
+        if !carrier_coord_valid(next_pos) || !sim_carrier_in_border(st, c.dim, next_pos.x, next_pos.z) {
+            let _rm = st.automation.carriers.swap_remove(i) ?? carrier_empty()
+            continue
+        }
+        sim_carrier_write_pos(mut st, c.entity, next_pos, relative)
+        moved += 1u32
+        if finished {
+            let _rm = st.automation.carriers.swap_remove(i) ?? carrier_empty()
+        } else {
+            st.automation.carriers[i].applied_t = t
+            i += 1u64
+        }
+    }
+    moved
+}
+
+/// Advances all active simulated entity carriers in `s` to `game_time`.
+pub fn sim_step_carriers(s: std.sync.Shared<std.sync.Mutex<SimState>>, game_time: u64) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        sim_step_carriers_locked(mut st, game_time)
+    })
 }

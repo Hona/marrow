@@ -3564,6 +3564,8 @@ public final class Mc264HooksTest {
             cb.withMethodBody("isShiftKeyDown", MethodTypeDesc.ofDescriptor("()Z"), pub, c ->
                 c.aload(0).getfield(cdEntity, "sneaking", ConstantDescs.CD_boolean).ireturn());
             cb.withMethodBody("isInRain", MethodTypeDesc.ofDescriptor("()Z"), pub, c -> c.iconst_0().ireturn());
+            cb.withMethodBody("getGravity", MethodTypeDesc.ofDescriptor("()D"), pub | ClassFile.ACC_FINAL,
+                c -> c.dconst_0().dreturn());
             cb.withMethodBody("resetFallDistance", MethodTypeDesc.ofDescriptor("()V"), pub, c -> c.return_());
             cb.withMethodBody("checkFallDamage",
                 MethodTypeDesc.ofDescriptor("(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;)V"),
@@ -8457,6 +8459,23 @@ public final class Mc264HooksTest {
                             "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V");
                         check(handInv.contains(Mc264Hooks.ADAPTER + ".shouldHideFirstPersonHand"),
                             "patched 26.4.1 GameRenderer.renderItemInHand vetoes via shouldHideFirstPersonHand: " + handInv);
+                        Set<String> extInv = methodInvokes(patched, "extract",
+                            "(Lnet/minecraft/client/DeltaTracker;Z)V");
+                        check(extInv.contains(Mc264Hooks.ENTITY_CARRIER_CLIENT + ".onBeforeExtract"),
+                            "patched 26.4.1 GameRenderer.extract invokes onBeforeExtract: " + extInv);
+                    }
+                    if (Mc264Hooks.CLS_LOCAL_PLAYER.equals(internal)) {
+                        Set<String> scInv = methodInvokes(patched, "sendChanges", "()V");
+                        check(scInv.contains(Mc264Hooks.ENTITY_CARRIER_CLIENT + ".onBeforeSendChanges"),
+                            "patched 26.4.1 LocalPlayer.sendChanges invokes onBeforeSendChanges: " + scInv);
+                    }
+                    if (Mc264Hooks.CLS_SERVER_GAME_NET.equals(internal)) {
+                        Set<String> posInv = methodInvokes(patched, "handlePlayerPositionChange", "(DDDFFZZ)V");
+                        check(posInv.contains(Mc264Hooks.ENTITY_CARRIER + ".onPlayerPositionChange"),
+                            "patched 26.4.1 SGPLI.handlePlayerPositionChange invokes onPlayerPositionChange: " + posInv);
+                        Set<String> nbInv = methodInvokes(patched, "noBlocksAround", "(Lnet/minecraft/world/entity/Entity;)Z");
+                        check(nbInv.contains(Mc264Hooks.ENTITY_CARRIER + ".isCarriedServer"),
+                            "patched 26.4.1 SGPLI.noBlocksAround invokes isCarriedServer: " + nbInv);
                     }
                     if (Mc264Hooks.CLS_LEVEL_RENDERER.equals(internal)) {
                         Set<String> outInv = methodInvokes(patched, "submitBlockOutline",
@@ -8484,6 +8503,9 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;")
                                 .contains(Mc264Hooks.ENTITY_MOVES + ".collide"),
                             "patched 26.4.1 Entity.collide asks EntityMoves first");
+                        check(methodInvokes(patched, "getGravity", "()D")
+                                .contains(Mc264Hooks.ENTITY_CARRIER + ".isCarried"),
+                            "patched 26.4.1 Entity.getGravity vetoes via Mc264EntityCarrier.isCarried");
                     } else if (Mc264Hooks.CLS_ENTITY_TYPE.equals(internal)) {
                         String etCreateDesc = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnRequest;)Lnet/minecraft/world/entity/Entity;";
                         int hookCalls = 0;

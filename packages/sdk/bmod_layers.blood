@@ -10962,6 +10962,14 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u64_le(mut req, 16u64, feature_hash)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLACE_FEATURE, req)
     }
+    fn entity_set_carrier(entity: ai.EntityId, dim: i32, start: Vec3d, end: Vec3d, start_tick: u64, duration_ticks: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 76] = [0u8; 76]
+        if !encode_entity_carrier_req(mut req, entity, dim, start, end, start_tick, duration_ticks, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_CARRIER, req)
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {

@@ -19,6 +19,8 @@ pub const HC_BLOCK_POLICY_CLEAR_SLOT: u32 = 133u32
 pub const HC_SET_BLOCK_FLAG_OVERRIDE: u32 = 144u32
 /// Host sync opcode: set or clear a per-position dynamic multi-AABB block shape and optional pick-item hash.
 pub const HC_SET_BLOCK_SHAPE: u32 = 151u32
+/// Host sync opcode: attach, replace, or clear a server-authoritative linear moving-platform entity carrier.
+pub const HC_ENTITY_SET_CARRIER: u32 = 164u32
 /// Host sync opcode: set or clear batched client-side per-position `0xRRGGBBAA` block tints.
 pub const SYNC_OP_SET_BLOCK_TINT_BATCH: u32 = 421u32
 
@@ -67,6 +69,7 @@ pub fn rt_block_policy_clear_slot(mut b: HostBridge, slot: u32) {
         b.block_policy.pending_clear[w] = b.block_policy.pending_clear[w] | bit
     }
     let _removed: u32 = marrow.sim_block_policy_clear_slot_locked(mut b.sim.block_policy, slot)
+    let _car_removed: u32 = marrow.sim_carrier_clear_slot_locked(mut b.sim.automation, slot)
 }
 
 /// Flushes pending `HC_BLOCK_POLICY_CLEAR_SLOT` notifications (the host handler is thread-safe and
@@ -102,6 +105,7 @@ pub fn rt_is_ww_block_policy_op(op: u32) -> bool {
     (op >= marrow.OP_WW_SET_COLLISION_POLICY && op <= marrow.OP_WW_SET_BLOCK_BLAST_RESISTANCE)
         || op == marrow.OP_WW_SET_BLOCK_FLAG_OVERRIDE
         || op == marrow.OP_WW_SET_BLOCK_SHAPE
+        || op == marrow.OP_WW_ENTITY_SET_CARRIER
 }
 
 /// Returns `true` when `op` is `OP_GPU_SET_BLOCK_TINT_BATCH`.
@@ -291,8 +295,47 @@ pub fn rtw_set_block_shape(
     ok
 }
 
+priv fn rtw_entity_set_carrier(
+    mut b: HostBridge,
+    slot: u32,
+    entity: ai.EntityId,
+    dim: i32,
+    start: marrow.Vec3d,
+    end: marrow.Vec3d,
+    start_tick: u64,
+    duration_ticks: u32,
+    flags: u32,
+) -> bool needs { sys.SysC } {
+    if !marrow.carrier_args_valid(entity, start, end, start_tick, duration_ticks, flags) {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) && !b.is_server_hook {
+        return false
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        let ok: bool = marrow.sim_entity_set_carrier_locked(
+            mut b.sim, slot, entity, dim, start, end, start_tick, duration_ticks, flags)
+        if ok && duration_ticks > 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+        return ok
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 80] = [0u8; 80]
+    wire.put_u32_le(mut req, 0u64, slot)
+    if !marrow.encode_entity_carrier_req(
+        mut req[4u64..80u64], entity, dim, start, end, start_tick, duration_ticks, flags)
+    {
+        return false
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut(b, HC_ENTITY_SET_CARRIER, req, mut out)
+    let ok: bool = rc == 1i32 && out[0u64] == 1u8
+    if ok && duration_ticks > 0u32 { rt_block_policy_mark_slot(mut b, slot) }
+    ok
+}
+
 /// Raw-pointer dispatcher for `OP_WW_SET_COLLISION_POLICY`, `OP_WW_SET_BLOCK_COLLISION_POLICY`,
-/// `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, and `OP_WW_SET_BLOCK_FLAG_OVERRIDE`.
+/// `OP_WW_SET_BLOCK_BLAST_RESISTANCE`, `OP_WW_SET_BLOCK_FLAG_OVERRIDE`, `OP_WW_SET_BLOCK_SHAPE`, and `OP_WW_ENTITY_SET_CARRIER`.
 pub fn rt_dispatch_ww_block_policy_raw(
     bh: u64,
     mod_slot: u32,
@@ -455,6 +498,19 @@ pub fn rt_dispatch_ww_block_policy_raw(
         let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], HC_SET_BLOCK_SHAPE, raw[0u64..(4u64 + il)], mut out)
         let ok: bool = rc == 1i32 && out[0u64] == 1u8
         if ok && has_data { rt_block_policy_mark_slot(mut b_sl[0u64], mod_slot) }
+        return bp_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_SET_CARRIER {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if il != marrow.CARRIER_REQ_BYTES || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 76] = [0u8; 76]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let .Some(dec) = marrow.decode_entity_carrier_req(req) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = rtw_entity_set_carrier(
+            mut b_sl[0u64], mod_slot, dec.entity, dec.dim, dec.start, dec.end,
+            dec.start_tick, dec.duration_ticks, dec.flags)
         return bp_reply_bool(out_ptr, out_cap, ok)
     }
     // OP_WW_SET_BLOCK_BLAST_RESISTANCE

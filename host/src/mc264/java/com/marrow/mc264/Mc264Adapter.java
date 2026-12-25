@@ -9862,6 +9862,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.stopActiveSoundVoices();
         Mc264MimicModels.reset();
         Mc264CollisionPolicy.resetRemoteClient();
+        Mc264EntityCarrierClient.reset();
         Mc264LodRenderer lod = ad.lodRenderer;
         if (lod != null) {
             lod.onWorldChanged(ad.runtime);
@@ -12146,11 +12147,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             Mc264Wearables.reset();
             Mc264ClientVoices.reset();
+            Mc264EntityCarrierClient.reset();
             if (newLevel == null) {
                 Mc264ClientParticles.reset();
                 Mc264CollisionPolicy.resetRemoteClient();
             } else {
                 Mc264ClientParticles.onWorldSwap();
+                Mc264EntityCarrier.clearRemoteExceptDim(dimensionId(asLevel(newLevel)));
             }
             Mc264BlockAppearance.onClientLevelChanged(ad, newLevel);
         }
@@ -13515,6 +13518,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.redstoneActionRingAddress() != 0L) {
                 ad.drainRedstoneActions();
             }
+            Mc264EntityCarrier.onServerTick(ad, srv);
             ad.publishedContainers.onServerTickAfter();
             ad.bulkNet.onServerTickAfter(srv);
             ad.lossyNet.onServerTickAfter(srv);
@@ -13574,6 +13578,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.drainDeferredChunkGenWrites(false);
             }
         }
+        Mc264EntityCarrier.reset();
         ad.acts.stop(srv);
         ad.worldQuery.onServerStop();
     }
@@ -15480,6 +15485,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (oldEid != newEid) {
             ad.runtime.playerInvSync().registerPlayer(newEid);
         }
+        Mc264EntityCarrier.onPlayerRespawn(ad, newPlayer, oldPlayer);
         ad.playerOps.onPlayerRespawn(newPlayer, oldPlayer);
         Mc264EntityInspect.onPlayerRespawn(ad, newPlayer, oldPlayer, keepEverything);
         if (!ad.runtime.hasActiveExtHooks()) {
@@ -15563,6 +15569,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.bulkNet.onPlayerLeave(player);
             ad.xraySync.onPlayerLeave(player.getUUID(), ad.runtime);
             ad.packSync.onPlayerLeave(player);
+            Mc264EntityCarrier.onPlayerLeave(player);
             ad.playerOps.onPlayerLeave(player);
             if (ad.runtime.isAgentEnabled()) {
                 Mc264ServerState.onPlayerLeaving(

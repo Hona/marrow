@@ -5309,6 +5309,18 @@ pub shareable service WorldWrite {
     /// `marrow:block_sync`, and auto-cleared on block removal, disable, quarantine, trap, unload,
     /// disconnect, and shutdown. Server-only.
     fn set_block_shape(dim: i32, x: i32, y: i32, z: i32, channel_mask: u8, boxes: [content.QuarterBox], pick_item_hash: u64) -> bool
+    /// Attaches, replaces, or clears (`duration_ticks == 0`) a server-authoritative linear
+    /// moving-platform carrier on `entity` in `dim` from `start` to `end` over `duration_ticks`
+    /// (`1..=CARRIER_MAX_DURATION_TICKS`, bounded by `CARRIER_MAX_STEP_PER_TICK` blocks/tick per axis).
+    /// `start_tick` is `Level.getGameTime()` (`WorldRead.world_info(dim).game_time`), or `0` to start
+    /// immediately. While active, the server moves `entity` along `lerp(start, end, t)` (or adds the
+    /// per-tick platform delta when `CARRIER_FLAG_RELATIVE` is set) with zeroed gravity and reset fall
+    /// distance, validating world border and finite coordinates; remote `LocalPlayer` riders receive
+    /// the trajectory over `marrow:block_sync` for smooth `partial_tick` interpolation without
+    /// `InputWrite`. Auto-cleared on expiry, death, dimension change, mounting, disconnect, server
+    /// stop, or mod slot disable, reload, unload, or quarantine. Rejects `ai.ENTITY_NULL`, non-finite
+    /// or out-of-bounds coordinates, and unknown `flags` with `false`. Server-only.
+    fn entity_set_carrier(entity: ai.EntityId, dim: i32, start: Vec3d, end: Vec3d, start_tick: u64, duration_ticks: u32, flags: u32) -> bool
     /// Triggers `BlockStateBase.randomTick` on a loaded, randomly ticking block (bounded per tick).
     /// `MarrowBlock` targets are queued to drain right after the current server tick outside native
     /// dispatch to avoid re-entry. Server-only.

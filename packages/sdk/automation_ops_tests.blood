@@ -79,3 +79,126 @@ test "automation_ops_codecs_and_simhost" {
     }
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn carrier_codec_zero_alloc() -> bool {
+    let eid: ai.EntityId = ai.EntityId { bits: 0x1_0000_002Au64 }
+    let a: Vec3d = Vec3d { x: 1.5f64, y: 64.0f64, z: -2.5f64 }
+    let b: Vec3d = Vec3d { x: 11.5f64, y: 84.0f64, z: 7.5f64 }
+    let buf: [u8; 76] = [0u8; 76]
+    if !encode_entity_carrier_req(mut buf, eid, -1i32, a, b, 500u64, 40u32, CARRIER_FLAG_RELATIVE) {
+        return false
+    }
+    let .Some(dec) = decode_entity_carrier_req(buf) else { return false }
+    let t: f64 = carrier_progress(500u64, 40u32, 520u64, 0.5f64)
+    let p: Vec3d = carrier_lerp(a, b, 0.25f64)
+    dec.entity.bits == eid.bits && dec.dim == -1i32 && dec.flags == CARRIER_FLAG_RELATIVE
+        && dec.start.x == 1.5f64 && dec.end.y == 84.0f64
+        && dec.start_tick == 500u64 && dec.duration_ticks == 40u32
+        && t > 0.512f64 && t < 0.513f64
+        && p.x == 4.0f64 && p.y == 69.0f64 && p.z == 0.0f64
+}
+
+test "issue_833_entity_set_carrier_codec_bounds_and_simhost" {
+    assert carrier_codec_zero_alloc()
+
+    let eid: ai.EntityId = ai.EntityId { bits: 1u64 }
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let nan_v: f64 = f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let inf_v: f64 = f64.from_bits(0x7FF0_0000_0000_0000u64)
+    assert !carrier_args_valid(ai.ENTITY_NULL, z, z, 0u64, 10u32, 0u32)
+    assert !carrier_args_valid(ai.ENTITY_NULL, z, z, 0u64, 0u32, 0u32)
+    assert !carrier_args_valid(eid, Vec3d { x: nan_v, y: 0.0f64, z: 0.0f64 }, z, 0u64, 0u32, 0u32)
+    assert !carrier_args_valid(eid, z, Vec3d { x: 0.0f64, y: inf_v, z: 0.0f64 }, 0u64, 10u32, 0u32)
+    assert !carrier_args_valid(eid, Vec3d { x: 30_000_001.0f64, y: 0.0f64, z: 0.0f64 }, z, 0u64, 0u32, 0u32)
+    assert !carrier_args_valid(eid, z, Vec3d { x: 0.0f64, y: -20_000_001.0f64, z: 0.0f64 }, 0u64, 0u32, 0u32)
+    assert !carrier_args_valid(eid, z, z, 0u64, 10u32, 2u32)
+    assert !carrier_args_valid(eid, z, z, 0u64, 0u32, 2u32)
+    assert !carrier_args_valid(eid, z, z, 0u64, CARRIER_MAX_DURATION_TICKS + 1u32, 0u32)
+    assert !carrier_args_valid(eid, z, Vec3d { x: 16.01f64, y: 64.0f64, z: 0.0f64 }, 0u64, 1u32, 0u32)
+    assert carrier_args_valid(eid, z, Vec3d { x: 16.0f64, y: 64.0f64, z: 0.0f64 }, 0u64, 1u32, 0u32)
+    assert !carrier_args_valid(eid, z, z, CARRIER_MAX_TICK + 1u64, 0u32, 0u32)
+    assert !carrier_args_valid(eid, z, z, CARRIER_MAX_TICK - 5u64, 10u32, 0u32)
+    assert carrier_args_valid(eid, z, Vec3d { x: 500.0f64, y: 64.0f64, z: 0.0f64 }, 0u64, 0u32, 0u32)
+    let short: [u8; 75] = [0u8; 75]
+    assert !encode_entity_carrier_req(mut short, eid, 0i32, z, z, 0u64, 10u32, 0u32)
+    assert decode_entity_carrier_req(short) is .None
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let wi: WorldInfo = world_info_empty()
+    wi.game_time = 100i64
+    sim_set_world_info(s, 0i32, wi)
+    let wb: WorldBorderInfo = world_border_default()
+    wb.min_x = -50.0f64
+    wb.max_x = 50.0f64
+    wb.min_z = -50.0f64
+    wb.max_z = 50.0f64
+    sim_set_world_border(s, 0i32, wb)
+
+    let rider: ai.EntityId = sim_add_entity(s, "minecraft:zombie", 0i32, z, 0.3f32, 1.95f32, 20.0f32)
+    let walker: ai.EntityId = sim_add_entity(s, "minecraft:villager", 0i32, Vec3d { x: 2.0f64, y: 65.0f64, z: 1.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    let dst: Vec3d = Vec3d { x: 20.0f64, y: 84.0f64, z: -10.0f64 }
+
+    provide { SimHost(s) } {
+        // Reject unknown entity, wrong dim, out-of-border, too-far-future, and already-expired.
+        assert !WorldWrite.entity_set_carrier(ai.EntityId { bits: 9999u64 }, 0i32, z, dst, 0u64, 20u32, 0u32)
+        assert !WorldWrite.entity_set_carrier(rider, -1i32, z, dst, 0u64, 20u32, 0u32)
+        assert !WorldWrite.entity_set_carrier(rider, 0i32, z, Vec3d { x: 60.0f64, y: 64.0f64, z: 0.0f64 }, 0u64, 20u32, 0u32)
+        assert !WorldWrite.entity_set_carrier(rider, 0i32, z, dst, 100u64 + CARRIER_MAX_START_DELAY_TICKS + 1u64, 20u32, 0u32)
+        assert !WorldWrite.entity_set_carrier(rider, 0i32, z, dst, 80u64, 20u32, 0u32)
+
+        // Locked carrier with start_tick == 0 starts at current game_time (100).
+        assert WorldWrite.entity_set_carrier(rider, 0i32, z, dst, 0u64, 20u32, 0u32)
+        // Relative carrier installed mid-flight (start=90, dur=20, now=100 -> remaining 10 ticks, half span = +5 X).
+        assert WorldWrite.entity_set_carrier(
+            walker, 0i32, z, Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 }, 90u64, 20u32, CARRIER_FLAG_RELATIVE)
+    }
+    let .Some(rc) = sim_entity_carrier(s, rider) else { assert false; return }
+    assert rc.start_tick == 100u64 && rc.duration_ticks == 20u32
+    let .Some(wc) = sim_entity_carrier(s, walker) else { assert false; return }
+    assert wc.start_tick == 100u64 && wc.duration_ticks == 10u32 && wc.start.x == 5.0f64
+
+    // Step to tick 105: rider at t=0.25, walker shifted by +2.5 X (from 2.0 to 4.5).
+    assert sim_step_carriers(s, 105u64) == 2u32
+    provide { SimHost(s) } {
+        let .Some(ri) = WorldRead.entity_get(rider) else { assert false; return }
+        assert ri.pos.x == 5.0f64 && ri.pos.y == 69.0f64 && ri.pos.z == -2.5f64
+        let .Some(wi2) = WorldRead.entity_get(walker) else { assert false; return }
+        assert wi2.pos.x == 4.5f64 && wi2.pos.y == 65.0f64 && wi2.pos.z == 1.0f64
+        // Simulate walker stepping +1.0 Z on its own before next tick.
+        assert WorldWrite.entity_set_pose(walker, 4.5f64, 65.0f64, 2.0f64, 0.0f32, 0.0f32)
+    }
+    // Step to tick 110: walker finishes at (7.0, 65.0, 2.0) and auto-clears; rider at midpoint.
+    assert sim_step_carriers(s, 110u64) == 2u32
+    assert sim_entity_carrier(s, walker) is .None
+    assert sim_entity_carrier(s, rider) is .Some(_)
+    provide { SimHost(s) } {
+        let .Some(wi3) = WorldRead.entity_get(walker) else { assert false; return }
+        assert wi3.pos.x == 7.0f64 && wi3.pos.y == 65.0f64 && wi3.pos.z == 2.0f64
+        // Explicit clear via duration_ticks == 0 (idempotent).
+        assert WorldWrite.entity_set_carrier(rider, 0i32, z, z, 0u64, 0u32, 0u32)
+        assert WorldWrite.entity_set_carrier(rider, 0i32, z, z, 0u64, 0u32, 0u32)
+    }
+    assert sim_entity_carrier(s, rider) is .None
+
+    // Auto-clear on death and dimension change, and deny when WorldWrite cap is absent.
+    provide { SimHost(s) } {
+        assert WorldWrite.entity_set_carrier(rider, 0i32, z, dst, 100u64, 20u32, 0u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if ai.EntityWorld.index_of(st.entities, rider) is .Some(idx) {
+            st.entities.hp[idx.to_u64()] = 0.0f32
+        }
+    })
+    assert sim_step_carriers(s, 112u64) == 0u32
+    assert sim_entity_carrier(s, rider) is .None
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.entity_set_carrier(walker, 0i32, z, dst, 100u64, 20u32, 0u32)
+    }
+}
