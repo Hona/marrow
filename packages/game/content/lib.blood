@@ -435,10 +435,14 @@ pub const PROJ_EXTRA_MAX_COUNT: u64 = 4096u64
 
 /// Little-endian 4-byte magic word (`"MIT2"`, `0x3254494D`) for the `MEXT` item-base & combat-extras sub-table.
 pub const ITEM_EXT2_MAGIC: u32 = 0x3254_494Du32
-/// Binary format version of the `MIT2` sub-table (`1`).
+/// Binary format version of the `MIT2` v1 sub-table (`1`).
 pub const ITEM_EXT2_VERSION: u32 = 1u32
-/// Fixed byte stride of one `MIT2` record (`64` bytes).
+/// Binary format version of the `MIT2` v2 sub-table (`2`, adds `draw_speed_mult` and `bonus_damage`).
+pub const ITEM_EXT2_VERSION_V2: u32 = 2u32
+/// Fixed byte stride of one `MIT2` v1 record (`64` bytes).
 pub const STRIDE_ITEM_EXT2: u32 = 64u32
+/// Fixed byte stride of one `MIT2` v2 record (`72` bytes).
+pub const STRIDE_ITEM_EXT2_V2: u32 = 72u32
 /// Maximum `MIT2` records in one sub-table (`8192`).
 pub const ITEM_EXT2_MAX_COUNT: u64 = 8192u64
 

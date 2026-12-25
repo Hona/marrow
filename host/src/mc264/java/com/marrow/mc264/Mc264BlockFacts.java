@@ -318,7 +318,7 @@ final class Mc264BlockFacts {
             if (block instanceof InfestedBlock) {
                 flags |= BlockFactsCodec.BLOCK_INFESTED;
             }
-            if (block instanceof CropBlock) {
+            if (block instanceof CropBlock || Mc264CraftBlockOps.isMarrowCrop(block)) {
                 flags |= BlockFactsCodec.BLOCK_CROP;
             }
             if (block instanceof BonemealableBlock) {

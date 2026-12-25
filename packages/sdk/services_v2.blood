@@ -330,8 +330,11 @@ pub const EV_FLAG_ITEM_STACK_ON_OTHER: u32 = 1u32 << 12u32
 /// `EventContext.flags` bit 13: `HOOK_ITEM_ACTION` fired from `Item.onCraftedBy` on a Marrow item (server-only).
 /// Call `WorldWrite.item_crafted_set_meta` during this callback to apply an interned component patch in place.
 pub const EV_FLAG_ITEM_CRAFTED: u32 = 1u32 << 13u32
+/// `EventContext.flags` bit 14: `HOOK_ITEM_ACTION` fired from `ItemStack.applyDamage` when a Marrow item
+/// breaks from durability loss (server-only; carries the pre-shrink copy's `meta_id`).
+pub const EV_FLAG_ITEM_BROKEN: u32 = 1u32 << 14u32
 /// Bitmask of all non-plain `HOOK_ITEM_ACTION` sub-event flags (entity interact, use lifecycle,
-/// `EV_FLAG_USE_FIRST`, container stack-click, and crafted).
+/// `EV_FLAG_USE_FIRST`, container stack-click, crafted, and broken).
 pub const EV_FLAG_ITEM_SUBEVENT_MASK: u32 =
     EV_FLAG_ENTITY_INTERACT
     | EV_FLAG_ITEM_FINISH_USE
@@ -341,6 +344,7 @@ pub const EV_FLAG_ITEM_SUBEVENT_MASK: u32 =
     | EV_FLAG_ITEM_STACK_ON_ME
     | EV_FLAG_ITEM_STACK_ON_OTHER
     | EV_FLAG_ITEM_CRAFTED
+    | EV_FLAG_ITEM_BROKEN
 
 /// Returns `true` when a `HOOK_ITEM_ACTION` `EventContext` is a plain item `use` or `useOn`
 /// (none of the `EV_FLAG_ITEM_SUBEVENT_MASK` sub-event bits are set; sneaking, offhand, and
@@ -2850,6 +2854,10 @@ pub shareable service Gpu {
     /// slot; auto-cleared on disable, quarantine, unload, world swap, disconnect, and shutdown.
     /// Client-only.
     fn set_item_frame_canvas(item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32) -> bool
+    /// Queues up to `WORLD_ENTITY_MAX_PER_FRAME` (`256`) in-world 3D miniature entity renders for the
+    /// current frame using cached preview entities cleared on level change or disconnect. Returns the
+    /// number of accepted instances. Client-only.
+    fn world_entity_draw(instances: [WorldEntityInstance]) -> u32
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -3522,6 +3530,18 @@ pub shareable service WorldRead {
     /// Resolves a `BuiltInRegistries.FLUID` entry (`xxh64("ns:path", 0)`) to its source
     /// `Block.getId(createLegacyBlock())`, or `.None` for empty/unknown/air fluids. Common.
     fn fluid_to_block(fluid_hash: u64) -> Option<u32>
+    /// Resolves `DataComponents.COOKING_FUEL` burn ticks, speed multiplier, and crafting remainder
+    /// against a standard furnace `LootContext` in `dim`. Returns `.None` when not a fuel. Server-only.
+    fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<FuelInfo>
+    /// Evaluates `Enchantment.canEnchant`, `areCompatible` (against all other enchantments on the stack),
+    /// `getMaxLevel`, and current level against live `Registries.ENCHANTMENT`. Common.
+    fn enchantment_check(item_hash: u64, meta_id: u32, ench_hash: u64) -> Option<EnchantCheck>
+    /// Reads live `COOKING_FUEL`, `COMPOSTABLE` (steady-state bps), `REPAIRABLE` (writing up to
+    /// `min(repair_out.len(), 256)` item hashes), and `Item.getCraftingRemainder()`. Common.
+    fn item_craft_props(item_hash: u64, meta_id: u32, mut repair_out: [u64]) -> Option<ItemCraftProps>
+    /// Queries all matching `RecipeType.STONECUTTING` recipes for `(item_hash, meta_id)` sorted by
+    /// recipe ID, writing up to `min(out.len(), 128)` outputs starting at `start`. Returns total matches. Server-only.
+    fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -5232,6 +5252,13 @@ pub shareable service WorldWrite {
     /// Scoped per mod slot, synced to remote clients over `marrow:block_sync`, and automatically
     /// cleared on mod disable, quarantine, trap, unload, disconnect, or server stop. Server-only.
     fn set_block_flag_override(block_hash: u64, flag_mask: u32, enabled: bool) -> bool
+    /// Triggers `BlockStateBase.randomTick` on a loaded, randomly ticking block (bounded per tick).
+    /// `MarrowBlock` targets are queued to drain right after the current server tick outside native
+    /// dispatch to avoid re-entry. Server-only.
+    fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Extended bonemeal supporting `BONEMEAL_FORCE_SUCCESS`, `BONEMEAL_GROW_TREE` (instant `SaplingBlock`
+    /// growth), and `BONEMEAL_ALLOW_MARROW` (queued outside native dispatch). Server-only.
+    fn apply_bonemeal_ex(dim: i32, x: i32, y: i32, z: i32, flags: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

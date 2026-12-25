@@ -711,7 +711,7 @@ priv fn rt_try_svc_match_crafting(
     if w == 0u8 || h == 0u8 || w > marrow.CRAFT_GRID_MAX_DIM || h > marrow.CRAFT_GRID_MAX_DIM {
         return .Some(abi_vtable.SVC_ERR_BAD_ARG)
     }
-    let resp: [u8; 264] = [0u8; 264]
+    let resp: [u8; 2048] = [0u8; 2048]
     let rc: i32 = rt_host_sync_call_read_ctx(hc_ctx, HC_MATCH_CRAFTING, req, mut resp)
     let out: [u8; 168] = [0u8; 168]
     if rc >= 168i32 && resp[0u64] == 1u8 {
@@ -722,7 +722,7 @@ priv fn rt_try_svc_match_crafting(
     if rc < 8i32 || resp[1u64] == 0u8 {
         return .Some(svc_reply_bytes(out_ptr, out_cap, out))
     }
-    let ccnt: u64 = if resp[1u64] > 32u8 { 32u64 } else { resp[1u64].to_u64() }
+    let ccnt: u64 = resp[1u64].to_u64()
     if rc.to_u64() < 8u64 + ccnt * 8u64 {
         return .Some(svc_reply_bytes(out_ptr, out_cap, out))
     }

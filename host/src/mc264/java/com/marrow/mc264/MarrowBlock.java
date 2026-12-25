@@ -100,6 +100,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private volatile boolean unbreakableWhenActive;
     private volatile boolean bypassSpawnProtection;
     private volatile boolean protectFromEndPlatform;
+    private volatile boolean cropFlag;
+    private volatile boolean explosionImmune;
     /** Optional runtime shape override indexed by {@code Direction.get2DDataValue()} (0=S, 1=W, 2=N, 3=E). */
     private volatile VoxelShape[] shapeOverride;
     private final VoxelShape outlineShape;
@@ -1151,6 +1153,18 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         this.unbreakableWhenActive = (flags & McntDefs.BLK_UNBREAKABLE_WHEN_ACTIVE) != 0;
         this.bypassSpawnProtection = (flags & McntDefs.BLK_BYPASS_SPAWN_PROTECTION) != 0;
         this.protectFromEndPlatform = (flags & McntDefs.BLK_PROTECT_FROM_END_PLATFORM) != 0;
+        this.cropFlag = (flags & McntDefs.BLK_CROP) != 0;
+        this.explosionImmune = (flags & McntDefs.BLK_EXPLOSION_IMMUNE) != 0;
+    }
+
+    /** Returns {@code true} when declared with {@link McntDefs#BLK_CROP}. */
+    boolean isCropFlag() {
+        return cropFlag;
+    }
+
+    /** Returns {@code true} when declared with {@link McntDefs#BLK_EXPLOSION_IMMUNE}. */
+    boolean isExplosionImmuneFlag() {
+        return explosionImmune;
     }
 
     /** Returns {@code true} when declared with {@link McntDefs#BLK_BYPASS_SPAWN_PROTECTION}. */
@@ -1291,6 +1305,14 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             return false;
         }
         return super.isPathfindable(state, type);
+    }
+
+    @Override
+    public boolean dropFromExplosion(net.minecraft.world.level.Explosion explosion) {
+        if (this.explosionImmune) {
+            return false;
+        }
+        return super.dropFromExplosion(explosion);
     }
 
     @Override

@@ -1339,6 +1339,10 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_BLOCK_UPDATE_SHAPE
         || op == HC_BLOCK_TOOL_CHECK_FOR
         || op == HC_FLUID_TO_BLOCK
+        || op == HC_ITEM_FUEL_INFO
+        || op == HC_ENCHANTMENT_CHECK
+        || op == HC_ITEM_CRAFT_PROPS
+        || op == HC_MATCH_STONECUTTING
         // 200..299: DebugScreenCodec (5 read-only)
         || op == SYNC_OP_DEBUG_OVERLAY_STATE
         || op == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT
@@ -1416,6 +1420,8 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_FLUID_PICKUP_BLOCK
         || op == HC_FLUID_PLACE_BLOCK
         || op == HC_SET_BLOCK_FLAG_OVERRIDE
+        || op == HC_RANDOM_TICK_BLOCK
+        || op == HC_APPLY_BONEMEAL_EX
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY
@@ -1459,6 +1465,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD
         || op == SYNC_OP_SET_WEATHER_LEAN
         || op == SYNC_OP_SET_BLOCK_TINT_BATCH
+        || op == SYNC_OP_WORLD_ENTITY_DRAW
         // 600..699: ClientMediaCodec (11 mutating; capture_world_poll consumes completed captures)
         || op == SYNC_OP_CREATIVE_TAB_SET_STACKS
         || op == SYNC_OP_CLIENT_SOUND_VOICE

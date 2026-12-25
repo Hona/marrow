@@ -66,7 +66,9 @@ public final class McntExtDir {
     /** Little-endian {@code "MIT2"} magic word ({@code 0x3254494D}). */
     public static final int MIT2_MAGIC = 0x3254_494D;
     public static final int MIT2_VERSION = 1;
+    public static final int MIT2_VERSION_V2 = 2;
     public static final int STRIDE_ITEM_EXT2 = 64;
+    public static final int STRIDE_ITEM_EXT2_V2 = 72;
     public static final int ITEM_EXT2_MAX_COUNT = 8192;
     /** Minimum non-zero {@code MIT2} {@code max_anvil_name_len} (vanilla {@code AnvilMenu.MAX_NAME_LENGTH}). */
     public static final int MIT2_MIN_ANVIL_NAME_LEN = 50;
@@ -77,7 +79,9 @@ public final class McntExtDir {
     public static final int ITEM_BASE_BOW = 2;
     public static final int ITEM_BASE_CROSSBOW = 3;
     public static final int ITEM_BASE_SMITHING_TEMPLATE = 4;
-    public static final int ITEM_BASE_MAX = 4;
+    public static final int ITEM_BASE_FISHING_ROD = 5;
+    public static final int ITEM_BASE_SHEARS = 6;
+    public static final int ITEM_BASE_MAX = 6;
     public static final int MIT2_FLAG_BLOCKS_ATTACKS = 1 << 0;
     public static final int MIT2_FLAG_ALLOW_FIREWORKS = 1 << 1;
     public static final int MIT2_FLAG_EXTRA_ENCHANTS_PRIMARY = 1 << 2;
@@ -175,7 +179,7 @@ public final class McntExtDir {
             new ProjectileExtraDef(0L, "", PROJ_RENDER_ORIENTED, 0, 0.0f, 0.0f, 0.0f, 0L);
     }
 
-    /** Decoded 64-byte {@code MIT2} item base and combat component extras keyed by {@code itemHash}. */
+    /** Decoded 64-byte (v1) or 72-byte (v2) {@code MIT2} item base and combat component extras keyed by {@code itemHash}. */
     public record ItemExt2Def(
         long itemHash,
         int itemBase,
@@ -191,7 +195,9 @@ public final class McntExtDir {
         String extraEnchants,
         float armorPiercePct,
         float velocityMult,
-        int maxAnvilNameLen
+        int maxAnvilNameLen,
+        float drawSpeedMult,
+        float bonusDamage
     ) {
         public boolean blocksAttacks() { return (flags & MIT2_FLAG_BLOCKS_ATTACKS) != 0; }
         public boolean allowFireworks() { return (flags & MIT2_FLAG_ALLOW_FIREWORKS) != 0; }
@@ -645,15 +651,17 @@ public final class McntExtDir {
     }
 
     private static ItemExt2Def[] parseItemExt2(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
-        if (e.version() != MIT2_VERSION) {
-            throw new IllegalArgumentException("unsupported MIT2 version: " + e.version());
+        int ver = e.version();
+        if (ver != MIT2_VERSION && ver != MIT2_VERSION_V2) {
+            throw new IllegalArgumentException("unsupported MIT2 version: " + ver);
         }
-        int cnt = validateFixedHeader(mcnt, e, MIT2_MAGIC, STRIDE_ITEM_EXT2, MIT2_VERSION, ITEM_EXT2_MAX_COUNT, "MIT2");
+        int stride = ver == MIT2_VERSION_V2 ? STRIDE_ITEM_EXT2_V2 : STRIDE_ITEM_EXT2;
+        int cnt = validateFixedHeader(mcnt, e, MIT2_MAGIC, stride, ver, ITEM_EXT2_MAX_COUNT, "MIT2");
         ItemExt2Def[] out = new ItemExt2Def[cnt];
         long prev = 0L;
         int base = e.offset() + 16;
         for (int i = 0; i < cnt; i++) {
-            int at = base + i * STRIDE_ITEM_EXT2;
+            int at = base + i * stride;
             long ih = le64(mcnt, at);
             if (ih == 0L || (i > 0 && Long.compareUnsigned(ih, prev) <= 0)) {
                 throw new IllegalArgumentException("MIT2 item_hash invalid or unsorted at " + i);
@@ -676,6 +684,8 @@ public final class McntExtDir {
             int eLen = Xxh64.le32(mcnt, at + 52);
             float ap = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 56));
             float vm = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 60));
+            float dsm = ver == MIT2_VERSION_V2 ? Float.intBitsToFloat(Xxh64.le32(mcnt, at + 64)) : 0.0f;
+            float bdmg = ver == MIT2_VERSION_V2 ? Float.intBitsToFloat(Xxh64.le32(mcnt, at + 68)) : 0.0f;
             if (rsv != 0
                 || (maxAnvilLen != 0 && (maxAnvilLen < MIT2_MIN_ANVIL_NAME_LEN || maxAnvilLen > MIT2_MAX_ANVIL_NAME_LEN))
                 || ib > ITEM_BASE_MAX || (flags & ~MIT2_FLAGS_MASK) != 0
@@ -685,13 +695,15 @@ public final class McntExtDir {
                 || !Float.isFinite(bfac) || bfac < 0.0f || bfac > 1.0f
                 || !Float.isFinite(bang) || bang < 0.0f || bang > 360.0f
                 || !Float.isFinite(ap) || ap < 0.0f || ap > 1.0f
-                || !Float.isFinite(vm) || vm < 0.0f || vm > 16.0f) {
+                || !Float.isFinite(vm) || vm < 0.0f || vm > 16.0f
+                || !Float.isFinite(dsm) || dsm < 0.0f || dsm > 16.0f
+                || !Float.isFinite(bdmg) || bdmg < 0.0f || bdmg > 1024.0f) {
                 throw new IllegalArgumentException("MIT2 invalid record at " + i);
             }
             String ref = rLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, rOff, rLen);
             String tr = tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen);
             String en = eLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, eOff, eLen);
-            out[i] = new ItemExt2Def(ih, ib, flags, range, draw, dis, bdel, bfac, bang, ref, tr, en, ap, vm, maxAnvilLen);
+            out[i] = new ItemExt2Def(ih, ib, flags, range, draw, dis, bdel, bfac, bang, ref, tr, en, ap, vm, maxAnvilLen, dsm, bdmg);
             prev = ih;
         }
         return out;

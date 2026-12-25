@@ -7568,17 +7568,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 113, "expected 113 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 124, "expected 124 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 201,
-            "expected 201 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 212,
+            "expected 212 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 202,
-            "expected 202 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 213,
+            "expected 213 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 203, "expected 203 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 214, "expected 214 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, true), "server targets BlockCollisions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, false, false, false),
             "base client targets BlockCollisions");
@@ -7591,6 +7591,11 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ITEM, true), "server targets Item");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CROSSBOW_ITEM, true), "server targets CrossbowItem");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FISHING_HOOK, true), "server targets FishingHook");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SHEEP, true), "server targets Sheep");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_MATCH_TOOL, true), "server targets MatchTool");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EXPLOSION_DAMAGE_CALC, true), "server targets ExplosionDamageCalculator");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_SKULL, true), "server targets WitherSkull");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WITHER_BOSS, true), "server targets WitherBoss");

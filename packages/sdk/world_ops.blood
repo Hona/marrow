@@ -670,6 +670,19 @@ pub fn sim_component_intern_snbt_locked(mut st: SimState, base_meta_id: u32, kin
         return META_ID_INVALID
     }
     st.world_ops.next_snbt_meta_id = id + 1u32
+    let base_copy: Vec<u8> = if base_meta_id != META_ID_EMPTY {
+        match st.interned_components.get_view(base_meta_id) {
+            .Some(b) => copy_slice_to_vec(b.view_of()),
+            .None => {
+                let emp: [u8; 12] = empty_mcp1_patch()
+                copy_slice_to_vec(emp)
+            },
+        }
+    } else {
+        let emp: [u8; 12] = empty_mcp1_patch()
+        copy_slice_to_vec(emp)
+    }
+    st.interned_components.insert(id, move base_copy)
     st.world_ops.interned_snbt.insert(id, move trimmed)
     id
 }

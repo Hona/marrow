@@ -23,8 +23,12 @@ pub const ITEM_BASE_BOW: u8 = 2u8
 pub const ITEM_BASE_CROSSBOW: u8 = 3u8
 /// `ItemExt2Def.item_base`: vanilla `SmithingTemplateItem` (configured via `set_item_smithing_template` / `MSMT`).
 pub const ITEM_BASE_SMITHING_TEMPLATE: u8 = 4u8
-/// Highest valid `ITEM_BASE_*` kind in `MIT2` v1.
-pub const ITEM_BASE_MAX: u8 = 4u8
+/// `ItemExt2Def.item_base`: `MarrowFishingRodItem extends FishingRodItem`.
+pub const ITEM_BASE_FISHING_ROD: u8 = 5u8
+/// `ItemExt2Def.item_base`: `MarrowShearsItem extends ShearsItem`.
+pub const ITEM_BASE_SHEARS: u8 = 6u8
+/// Highest valid `ITEM_BASE_*` kind in `MIT2`.
+pub const ITEM_BASE_MAX: u8 = 6u8
 
 /// `ItemExt2Def.flags` bit 0: attach `DataComponents.BLOCKS_ATTACKS` using `block_delay_secs`, `block_damage_factor`, `block_angle_deg`.
 pub const MIT2_FLAG_BLOCKS_ATTACKS: u8 = 1u8 << 0u8
@@ -138,6 +142,10 @@ pub struct ItemExt2Def {
     pub armor_pierce_pct: f32
     /// Shot velocity multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`).
     pub velocity_mult: f32
+    /// Draw/charge speed multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`, `MIT2` v2).
+    pub draw_speed_mult: f32
+    /// Additive arrow base damage for `BOW`/`CROSSBOW` (`0.0` = none, `MIT2` v2).
+    pub bonus_damage: f32
 }
 
 /// High-level input struct for `ContentPackBuilder.set_item_ext2`.
@@ -170,6 +178,10 @@ pub struct ItemExt2Spec {
     pub velocity_mult: f32
     /// Optional extended vanilla anvil rename length (`0` = vanilla `50`, or `50..=200`).
     pub max_anvil_name_len: u8
+    /// Draw/charge speed multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`, max `16.0`).
+    pub draw_speed_mult: f32
+    /// Additive arrow base damage for `BOW`/`CROSSBOW` (`0.0` = none, max `1024.0`).
+    pub bonus_damage: f32
 }
 
 /// Returns a default (no-op) `ItemExt2Spec`.
@@ -189,6 +201,8 @@ pub fn item_ext2_empty() -> ItemExt2Spec {
         armor_pierce_pct: 0.0f32
         velocity_mult: 0.0f32
         max_anvil_name_len: 0u8
+        draw_speed_mult: 0.0f32
+        bonus_damage: 0.0f32
     }
 }
 
@@ -369,6 +383,30 @@ pub fn ContentPackBuilder.set_item_max_anvil_name_len(
     add_item_ext2_by_hash(mut b, h, sp)
 }
 
+/// Sets `MIT2` v2 bow/crossbow `draw_speed_mult` (`0.0` = `1.0`, max `16.0`) and `bonus_damage` (max `1024.0`) for item `ns:path`.
+pub fn ContentPackBuilder.set_item_ranged_scaling(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    draw_speed_mult: f32,
+    bonus_damage: f32,
+) {
+    let h: u64 = id_hash(ns, path)
+    let i: u64 = 0u64
+    while i < b.item_ext2.len() {
+        if b.item_ext2[i].def.item_hash == h {
+            b.item_ext2[i].def.draw_speed_mult = draw_speed_mult
+            b.item_ext2[i].def.bonus_damage = bonus_damage
+            return
+        }
+        i += 1u64
+    }
+    let sp: ItemExt2Spec = item_ext2_empty()
+    sp.draw_speed_mult = draw_speed_mult
+    sp.bonus_damage = bonus_damage
+    add_item_ext2_by_hash(mut b, h, sp)
+}
+
 /// Appends a declarative `ItemAttributeModifiers` entry (`MEXT`/`MIAM`) for item `ns:path`.
 pub fn ContentPackBuilder.add_item_attribute_modifier(
     mut b: ContentPackBuilder,
@@ -437,6 +475,8 @@ priv fn add_item_ext2_by_hash(mut b: ContentPackBuilder, item_hash: u64, spec: I
             enchants_len: 0u32
             armor_pierce_pct: spec.armor_pierce_pct
             velocity_mult: spec.velocity_mult
+            draw_speed_mult: spec.draw_speed_mult
+            bonus_damage: spec.bonus_damage
         }
     })
 }
@@ -488,6 +528,8 @@ priv fn mit2_fields_ok(d: ItemExt2Def) -> bool {
         && std.f32.is_finite(d.block_angle_deg) && d.block_angle_deg >= 0.0f32 && d.block_angle_deg <= 360.0f32
         && std.f32.is_finite(d.armor_pierce_pct) && d.armor_pierce_pct >= 0.0f32 && d.armor_pierce_pct <= 1.0f32
         && std.f32.is_finite(d.velocity_mult) && d.velocity_mult >= 0.0f32 && d.velocity_mult <= 16.0f32
+        && std.f32.is_finite(d.draw_speed_mult) && d.draw_speed_mult >= 0.0f32 && d.draw_speed_mult <= 16.0f32
+        && std.f32.is_finite(d.bonus_damage) && d.bonus_damage >= 0.0f32 && d.bonus_damage <= 1024.0f32
 }
 
 priv fn append_mprj_subtable(
@@ -603,10 +645,21 @@ priv fn append_mit2_subtable(
     pad_8(mut out)
     let start: u64 = out.len()
     if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    let need_v2: bool = false
+    i = 0u64
+    while i < uniq.len() {
+        if uniq[i].draw_speed_mult != 0.0f32 || uniq[i].bonus_damage != 0.0f32 {
+            need_v2 = true
+            break
+        }
+        i += 1u64
+    }
+    let ver: u32 = if need_v2 { ITEM_EXT2_VERSION_V2 } else { ITEM_EXT2_VERSION }
+    let stride: u32 = if need_v2 { STRIDE_ITEM_EXT2_V2 } else { STRIDE_ITEM_EXT2 }
     out.push_u32_le(ITEM_EXT2_MAGIC)
     out.push_u32_le(uniq.len().to_u32())
-    out.push_u32_le(STRIDE_ITEM_EXT2)
-    out.push_u32_le(ITEM_EXT2_VERSION)
+    out.push_u32_le(stride)
+    out.push_u32_le(ver)
     i = 0u64
     while i < uniq.len() {
         let d: ItemExt2Def = uniq[i]
@@ -628,11 +681,15 @@ priv fn append_mit2_subtable(
         out.push_u32_le(d.enchants_len)
         out.push_u32_le(d.armor_pierce_pct.to_bits())
         out.push_u32_le(d.velocity_mult.to_bits())
+        if need_v2 {
+            out.push_u32_le(d.draw_speed_mult.to_bits())
+            out.push_u32_le(d.bonus_damage.to_bits())
+        }
         i += 1u64
     }
     let len: u64 = out.len() - start
     if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
-    .Ok(.Some(MextDirRec { tag_magic: ITEM_EXT2_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ITEM_EXT2_VERSION.to_u16(), flags: 0u16 }))
+    .Ok(.Some(MextDirRec { tag_magic: ITEM_EXT2_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ver.to_u16(), flags: 0u16 }))
 }
 
 priv fn append_miam_subtable(
@@ -738,7 +795,7 @@ priv fn validate_mext_combat_body(raw: [u8], po: u64, pl: u64, spans: MextSpans)
         while i < spans.mit2.count {
             let rec: u64 = spans.mit2.off + i * spans.mit2.stride
             if raw[rec + 15u64] != 0u8 { return .Err(.MalformedPacket) }
-            let d: ItemExt2Def = read_mit2_at(raw, rec)
+            let d: ItemExt2Def = read_mit2_at(raw, rec, spans.mit2.stride)
             if i > 0u64 && d.item_hash <= prev_h { return .Err(.TableOutOfBounds) }
             if !mit2_fields_ok(d) || (d.item_base == ITEM_BASE_ARROW && d.ref_len == 0u32) {
                 return .Err(.MalformedPacket)
@@ -816,7 +873,7 @@ priv fn read_mprj_at(raw: [u8], at: u64) -> ProjectileExtraDef {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn read_mit2_at(raw: [u8], at: u64) -> ItemExt2Def {
+priv fn read_mit2_at(raw: [u8], at: u64, stride: u64) -> ItemExt2Def {
     ItemExt2Def {
         item_hash: wire.get_u64_le(raw, at)
         item_base: raw[at + 8u64]
@@ -836,6 +893,8 @@ priv fn read_mit2_at(raw: [u8], at: u64) -> ItemExt2Def {
         enchants_len: wire.get_u32_le(raw, at + 52u64)
         armor_pierce_pct: f32.from_bits(wire.get_u32_le(raw, at + 56u64))
         velocity_mult: f32.from_bits(wire.get_u32_le(raw, at + 60u64))
+        draw_speed_mult: if stride >= STRIDE_ITEM_EXT2_V2.to_u64() { f32.from_bits(wire.get_u32_le(raw, at + 64u64)) } else { 0.0f32 }
+        bonus_damage: if stride >= STRIDE_ITEM_EXT2_V2.to_u64() { f32.from_bits(wire.get_u32_le(raw, at + 68u64)) } else { 0.0f32 }
     }
 }
 
@@ -875,7 +934,7 @@ pub fn ContentPackView.item_ext2_count(v: ContentPackView) -> u32 { v.item_ext2.
 pub fn ContentPackView.item_ext2_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<ItemExt2Def> {
     let i: u64 = idx.to_u64()
     if i >= v.item_ext2.count || raw.len() < v.total_bytes { return .None }
-    .Some(read_mit2_at(raw, v.item_ext2.off + i * v.item_ext2.stride))
+    .Some(read_mit2_at(raw, v.item_ext2.off + i * v.item_ext2.stride, v.item_ext2.stride))
 }
 
 /// Returns the number of `MEXT`/`MIAM` item attribute-modifier records in this view.
@@ -945,6 +1004,8 @@ priv fn merge_mext_combat_tables(raw: [u8], view: ContentPackView, mut b: Conten
                     armor_pierce_pct: d.armor_pierce_pct
                     velocity_mult: d.velocity_mult
                     max_anvil_name_len: d.max_anvil_name_len
+                    draw_speed_mult: d.draw_speed_mult
+                    bonus_damage: d.bonus_damage
                 })
             }
         }

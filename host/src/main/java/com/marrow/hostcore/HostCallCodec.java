@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override; 145..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops; 151..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -75,6 +75,25 @@ public final class HostCallCodec {
     public static final int HC_FLUID_PLACE_BLOCK = 142;
     public static final int HC_COMPARATOR_SIGNAL = 143;
     public static final int HC_SET_BLOCK_FLAG_OVERRIDE = 144;
+    public static final int HC_ITEM_FUEL_INFO = 145;
+    public static final int HC_ENCHANTMENT_CHECK = 146;
+    public static final int HC_ITEM_CRAFT_PROPS = 147;
+    public static final int HC_MATCH_STONECUTTING = 148;
+    public static final int HC_RANDOM_TICK_BLOCK = 149;
+    public static final int HC_APPLY_BONEMEAL_EX = 150;
+
+    // --- Crop growth, item craft-property, enchantment, and stonecutting constants ---
+    public static final int BONEMEAL_FORCE_SUCCESS = 1 << 0;
+    public static final int BONEMEAL_GROW_TREE = 1 << 1;
+    public static final int BONEMEAL_ALLOW_MARROW = 1 << 2;
+    public static final int BONEMEAL_FLAGS_MASK =
+        BONEMEAL_FORCE_SUCCESS | BONEMEAL_GROW_TREE | BONEMEAL_ALLOW_MARROW;
+    public static final int ITEM_CRAFT_PROPS_HDR_BYTES = 48;
+    public static final int ITEM_CRAFT_PROPS_MAX_REPAIR = 256;
+    public static final int MATCH_STONECUTTING_MAX_OUT = 128;
+    public static final int RANDOM_TICK_MAX_PER_SLOT = 512;
+    public static final int RANDOM_TICK_MAX_PER_TICK = 2048;
+    public static final int DEFERRED_CROP_OP_MAX = 1024;
 
     // --- Server automation & fluid world-op constants ---
     public static final int SYNTH_ACT_USE_ON_BLOCK = 1;

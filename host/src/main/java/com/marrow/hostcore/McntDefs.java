@@ -56,6 +56,10 @@ public final class McntDefs {
     public static final int BLK_BYPASS_SPAWN_PROTECTION = 1 << 19;
     /** {@code BlockDef.flags} bit 20: prevents {@code EndPlatformFeature.createEndPlatform} from overwriting this block. */
     public static final int BLK_PROTECT_FROM_END_PLATFORM = 1 << 20;
+    /** Classify this block as a crop ({@code PLANT_CROP} / {@code BLOCK_CROP} / {@code MAT_CROP}, reading {@code "age"}). */
+    public static final int BLK_CROP = 1 << 21;
+    /** Block cannot be destroyed or dropped by explosions ({@code shouldBlockExplode -> false}, {@code dropFromExplosion -> false}). */
+    public static final int BLK_EXPLOSION_IMMUNE = 1 << 22;
     /** {@code BlockDef.stateBits} flags matching {@code packages/game/content/defs.blood}. */
     public static final int STATE_FACING = 1 << 0;
     public static final int STATE_LIT = 1 << 1;

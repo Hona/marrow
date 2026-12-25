@@ -68,16 +68,32 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_SET_WEATHER_LEAN = 420;
     /** Set or clear batched client-side per-position {@code 0xRRGGBBAA} block-tint overrides. */
     public static final int SYNC_OP_SET_BLOCK_TINT_BATCH = 421;
+    /** Queue batched in-world 3D miniature entity renders for the current frame ({@code Gpu.world_entity_draw}). */
+    public static final int SYNC_OP_WORLD_ENTITY_DRAW = 422;
 
     /** Maximum {@code (x, y, z)} triples per {@link #SYNC_OP_SET_BLOCK_TINT_BATCH} call. */
     public static final int BLOCK_TINT_BATCH_MAX = 4096;
     /** Maximum active client-side per-position block-tint overrides across all slots. */
     public static final int BLOCK_TINT_MAX_ENTRIES = 65_536;
 
+    /** Fixed wire byte size of one {@code WorldEntityInstance} record. */
+    public static final int WORLD_ENTITY_INSTANCE_BYTES = 48;
+    /** Maximum queued {@code Gpu.world_entity_draw} instances per rendered frame across all slots. */
+    public static final int WORLD_ENTITY_MAX_PER_FRAME = 256;
+    /** {@code WorldEntityInstance.flags} bit 0: normalize to a spawner cage via {@code SpawnerRenderer.submitEntityInSpawner}. */
+    public static final int WORLD_ENTITY_FLAG_SPAWNER_FIT = 1 << 0;
+    /** {@code WorldEntityInstance.flags} bit 1: render with full-bright packed light instead of world light. */
+    public static final int WORLD_ENTITY_FLAG_FULLBRIGHT = 1 << 1;
+    /** Bitmask of all valid {@code WorldEntityInstance.flags} bits. */
+    public static final int WORLD_ENTITY_FLAGS_MASK =
+        WORLD_ENTITY_FLAG_SPAWNER_FIT | WORLD_ENTITY_FLAG_FULLBRIGHT;
+    /** Maximum finite {@code WorldEntityInstance.scale}. */
+    public static final float WORLD_ENTITY_MAX_SCALE = 64.0f;
+
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_BLOCK_TINT_BATCH);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_WORLD_ENTITY_DRAW);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */

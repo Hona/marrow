@@ -103,6 +103,79 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private final ArrayList<WorldText> worldTexts = new ArrayList<>();
     private final ArrayList<UiEntity> uiEntities = new ArrayList<>();
 
+    private record WorldEntityCmd(
+        int slot, long typeHash, double x, double y, double z,
+        float yawDeg, float pitchDeg, float scale, int flags
+    ) {}
+    private static final float SPAWNER_BASE_SCALE = 0.53125f;
+    private static final ArrayList<WorldEntityCmd> PENDING_WORLD_ENTITIES = new ArrayList<>();
+
+    /** Handles {@link com.marrow.hostcore.ClientVfxCodec#SYNC_OP_WORLD_ENTITY_DRAW}. */
+    static int syncWorldEntityDraw(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
+        if (out == null || outCap < 4) return -1;
+        if (mc == null || !mc.isSameThread() || mc.level == null) {
+            com.marrow.hostcore.HostCallCodec.putLe32(out, 0, 0);
+            return 4;
+        }
+        return syncWorldEntityDrawUncheckedThread(in, inLen, out, outCap);
+    }
+
+    /** Thread-check-free {@code SYNC_OP_WORLD_ENTITY_DRAW} handler shared with unit tests. */
+    static int syncWorldEntityDrawUncheckedThread(byte[] in, int inLen, byte[] out, int outCap) {
+        if (in == null || inLen < 8 || out == null || outCap < 4) return -1;
+        int slot = com.marrow.hostcore.HostCallCodec.getLe32(in, 0);
+        int count = com.marrow.hostcore.HostCallCodec.getLe32(in, 4);
+        int stride = com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_INSTANCE_BYTES;
+        int maxPerFrame = com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_MAX_PER_FRAME;
+        if (count < 0 || count > maxPerFrame || inLen != 8 + count * stride) return -1;
+        int accepted = 0;
+        synchronized (PENDING_WORLD_ENTITIES) {
+            for (int i = 0; i < count && PENDING_WORLD_ENTITIES.size() < maxPerFrame; i++) {
+                int at = 8 + i * stride;
+                long typeHash = com.marrow.hostcore.HostCallCodec.getLe64(in, at);
+                double x = Double.longBitsToDouble(com.marrow.hostcore.HostCallCodec.getLe64(in, at + 8));
+                double y = Double.longBitsToDouble(com.marrow.hostcore.HostCallCodec.getLe64(in, at + 16));
+                double z = Double.longBitsToDouble(com.marrow.hostcore.HostCallCodec.getLe64(in, at + 24));
+                float yaw = Float.intBitsToFloat(com.marrow.hostcore.HostCallCodec.getLe32(in, at + 32));
+                float pitch = Float.intBitsToFloat(com.marrow.hostcore.HostCallCodec.getLe32(in, at + 36));
+                float scale = Float.intBitsToFloat(com.marrow.hostcore.HostCallCodec.getLe32(in, at + 40));
+                int flags = com.marrow.hostcore.HostCallCodec.getLe32(in, at + 44);
+                if (typeHash == 0L
+                    || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                    || !Float.isFinite(yaw) || !Float.isFinite(pitch)
+                    || !Float.isFinite(scale) || scale <= 0.0f
+                    || scale > com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_MAX_SCALE
+                    || (flags & ~com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_FLAGS_MASK) != 0) {
+                    continue;
+                }
+                PENDING_WORLD_ENTITIES.add(new WorldEntityCmd(slot, typeHash, x, y, z, yaw, pitch, scale, flags));
+                accepted++;
+            }
+        }
+        com.marrow.hostcore.HostCallCodec.putLe32(out, 0, accepted);
+        return 4;
+    }
+
+    /** Removes queued in-world entity draws submitted by {@code slot}. */
+    static void clearWorldEntitiesBySlot(int slot) {
+        synchronized (PENDING_WORLD_ENTITIES) {
+            PENDING_WORLD_ENTITIES.removeIf(c -> c.slot() == slot);
+        }
+    }
+
+    /** Clears all queued in-world entity draws (used by frame end, reset, and unit tests). */
+    static void clearPendingWorldEntities() {
+        synchronized (PENDING_WORLD_ENTITIES) {
+            PENDING_WORLD_ENTITIES.clear();
+        }
+    }
+
+    static int pendingWorldEntityCount() {
+        synchronized (PENDING_WORLD_ENTITIES) {
+            return PENDING_WORLD_ENTITIES.size();
+        }
+    }
+
     // Reusable render-thread buffers (no per-frame SubmitNodeStorage/PoseStack churn).
     private SubmitNodeStorage levelNodes;
     private SubmitNodeStorage flatNodes;
@@ -388,7 +461,11 @@ public final class Mc264WorldItemText implements AutoCloseable {
     ) {
         Mc264BlockScene.drainPendingClose();
         boolean hasBlockScenes = Mc264BlockScene.hasPendingWorldDraws();
-        if (worldItems.isEmpty() && worldTexts.isEmpty() && !hasBlockScenes) {
+        boolean hasWorldEntities;
+        synchronized (PENDING_WORLD_ENTITIES) {
+            hasWorldEntities = !PENDING_WORLD_ENTITIES.isEmpty();
+        }
+        if (worldItems.isEmpty() && worldTexts.isEmpty() && !hasBlockScenes && !hasWorldEntities) {
             return;
         }
         try {
@@ -548,6 +625,70 @@ public final class Mc264WorldItemText implements AutoCloseable {
                 }
             }
 
+            if (hasWorldEntities) {
+                EntityRenderDispatcher erd = mc.getEntityRenderDispatcher();
+                WorldEntityCmd[] batch;
+                synchronized (PENDING_WORLD_ENTITIES) {
+                    batch = PENDING_WORLD_ENTITIES.toArray(new WorldEntityCmd[0]);
+                    PENDING_WORLD_ENTITIES.clear();
+                }
+                if (erd != null) {
+                    for (WorldEntityCmd cmd : batch) {
+                        try {
+                            Entity ent = resolvePreviewEntity(level, 0L, cmd.typeHash());
+                            if (ent == null) continue;
+                            boolean spawnerFit = (cmd.flags() & com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_FLAG_SPAWNER_FIT) != 0;
+                            boolean fullbright = (cmd.flags() & com.marrow.hostcore.ClientVfxCodec.WORLD_ENTITY_FLAG_FULLBRIGHT) != 0;
+                            double lx = spawnerFit ? cmd.x() + 0.5d : cmd.x();
+                            double ly = spawnerFit ? cmd.y() + 0.5d : cmd.y();
+                            double lz = spawnerFit ? cmd.z() + 0.5d : cmd.z();
+                            ent.setPosRaw(lx, ly, lz);
+                            ent.setYRot(0.0f);
+                            ent.setXRot(0.0f);
+                            EntityRenderState rs = erd.extractEntity(ent, 0.0f);
+                            if (rs == null) continue;
+                            rs.lightCoords = resolvePackedLight(level, posScratch, lx, ly, lz, 0, 0, fullbright, true, false);
+                            rs.shadowRadius = 0.0f;
+                            rs.shadowPieces.clear();
+                            if (rs instanceof LivingEntityRenderState lrs) {
+                                lrs.bodyRot = 0.0f;
+                                lrs.yRot = 0.0f;
+                                lrs.xRot = 0.0f;
+                            }
+                            poseStack.pushPose();
+                            try {
+                                poseStack.translate(cmd.x() - camPos.x, cmd.y() - camPos.y, cmd.z() - camPos.z);
+                                if (spawnerFit) {
+                                    float maxDim = Math.max(ent.getBbWidth(), ent.getBbHeight());
+                                    float fit = (maxDim > 1.0f ? SPAWNER_BASE_SCALE / maxDim : SPAWNER_BASE_SCALE) * cmd.scale();
+                                    net.minecraft.client.renderer.blockentity.SpawnerRenderer.submitEntityInSpawner(
+                                        poseStack, levelNodes, rs, erd, cmd.yawDeg(), fit, camera);
+                                } else {
+                                    if (cmd.yawDeg() != 0.0f) {
+                                        poseStack.rotateDegrees(com.mojang.math.Axis.YP, cmd.yawDeg());
+                                    }
+                                    if (cmd.pitchDeg() != 0.0f) {
+                                        poseStack.rotateDegrees(com.mojang.math.Axis.XP, cmd.pitchDeg());
+                                    }
+                                    poseStack.scale(cmd.scale(), cmd.scale(), cmd.scale());
+                                    erd.submit(rs, camera, 0.0d, 0.0d, 0.0d, poseStack, levelNodes);
+                                }
+                                levelCount++;
+                            } finally {
+                                poseStack.popPose();
+                            }
+                        } catch (RuntimeException ex) {
+                            if (!warnedEntityFail && runtime != null) {
+                                warnedEntityFail = true;
+                                runtime.diagnostics().warn(
+                                    "WORLD_ENTITY_DRAW_FAIL",
+                                    "Failed rendering world entity: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                            }
+                        }
+                    }
+                }
+            }
+
             if (levelCount == 0 && flatCount == 0 && gui3dCount == 0 && !hasBlockScenes) {
                 return;
             }
@@ -597,6 +738,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         } finally {
             worldItems.clear();
             worldTexts.clear();
+            clearPendingWorldEntities();
             itemStateCursor = 0;
             blockStateCursor = 0;
         }
@@ -841,6 +983,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         offHandItems.clear();
         worldTexts.clear();
         uiEntities.clear();
+        clearPendingWorldEntities();
         itemStateCursor = 0;
         blockStateCursor = 0;
         Mc264BlockScene.endFrame();

@@ -2743,6 +2743,8 @@ priv fn rt_event_from_frame(
             | marrow.EV_FLAG_ITEM_RELEASE_USE
             | marrow.EV_FLAG_ITEM_STACK_ON_ME
             | marrow.EV_FLAG_ITEM_STACK_ON_OTHER
+            | marrow.EV_FLAG_ITEM_CRAFTED
+            | marrow.EV_FLAG_ITEM_BROKEN
         let is_block_item_action: bool = hook_bit == wire.HOOK_ITEM_ACTION
             && (ctx.flags & item_use_sub) == 0u32
             && ctx.face != 255u8

@@ -314,7 +314,7 @@ public class MarrowItem extends Item {
             // swinging prematurely, calling useItem(MAIN_HAND), or falling through to OFF_HAND.
             return (itemFlags & ItemDef88.ITEM_CONSUME_USE_ON_CLIENT) != 0
                 ? InteractionResult.CONSUME
-                : InteractionResult.PASS;
+                : super.useOn(ctx);
         }
         Player player = ctx.getPlayer();
         BlockPos pos = ctx.getClickedPos();

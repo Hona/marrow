@@ -54,7 +54,7 @@ public final class Mc264FluidWorldOps {
             case HostCallCodec.HC_FLUID_TO_BLOCK -> hcFluidToBlock(in, inLen, out, outCap);
             case HostCallCodec.HC_FLUID_PICKUP_BLOCK -> hcFluidPickupBlock(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_FLUID_PLACE_BLOCK -> hcFluidPlaceBlock(ad, in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264CropQueryOps.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

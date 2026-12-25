@@ -231,6 +231,8 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     assert MBLX_SUSTAIN_PLANT_WHEN_FULL == (1u32 << 29u32)
     assert MBLX_CLIMBABLE_PLAYER_DRY == (1u32 << 30u32)
     assert MBLX_FLAGS_MASK == ((1u32 << 31u32) - 1u32)
+    assert BLK_CROP == (1u32 << 21u32)
+    assert BLK_EXPLOSION_IMMUNE == (1u32 << 22u32)
 
     let b1: ContentPackBuilder = ContentPackBuilder.new()
     b1.set_block_tint("ma", "inferium_farmland", BLOCK_TINT_CONSTANT, 0xFF111111u32)
@@ -420,4 +422,42 @@ test "MIT2 max_anvil_name_len and MITX_FLAG_LECTERN_BOOK round-trip and bounds" 
     let bad_hi: ContentPackBuilder = ContentPackBuilder.new()
     bad_hi.set_item_max_anvil_name_len("exposure", "x", 201u8)
     assert bad_hi.finish_checked() is .Err { .. }
+}
+
+test "mit2_v2_ranged_scaling_and_rod_shears_bases_round_trip" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let bow: ItemExt2Spec = item_ext2_empty()
+    bow.item_base = ITEM_BASE_BOW
+    bow.draw_speed_mult = 2.1f32
+    bow.bonus_damage = 4.0f32
+    b.set_item_ext2("ma", "supremium_bow", bow)
+    let rod: ItemExt2Spec = item_ext2_empty()
+    rod.item_base = ITEM_BASE_FISHING_ROD
+    b.set_item_ext2("ma", "inferium_fishing_rod", rod)
+    let sh: ItemExt2Spec = item_ext2_empty()
+    sh.item_base = ITEM_BASE_SHEARS
+    b.set_item_ext2("ma", "inferium_shears", sh)
+    let .Ok(bytes) = b.finish_checked() else { assert false; return }
+    let raw: [u8] = bytes.view_of()
+    let .Ok(view) = ContentPackView.open(raw) else { assert false; return }
+    assert view.item_ext2_count() == 3u32
+    let found_bow: bool = false
+    let found_rod: bool = false
+    let found_sh: bool = false
+    let i: u32 = 0u32
+    while i < 3u32 {
+        if view.item_ext2_at(raw, i) is .Some(d) {
+            if d.item_base == ITEM_BASE_BOW {
+                assert d.draw_speed_mult == 2.1f32
+                assert d.bonus_damage == 4.0f32
+                found_bow = true
+            } else if d.item_base == ITEM_BASE_FISHING_ROD {
+                found_rod = true
+            } else if d.item_base == ITEM_BASE_SHEARS {
+                found_sh = true
+            }
+        }
+        i += 1u32
+    }
+    assert found_bow && found_rod && found_sh
 }

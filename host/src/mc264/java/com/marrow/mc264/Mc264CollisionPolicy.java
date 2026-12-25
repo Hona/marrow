@@ -530,6 +530,12 @@ public final class Mc264CollisionPolicy {
         return Optional.of(Float.valueOf(Math.max(override, fluidRes)));
     }
 
+    /** {@code tailFilterReturn} on {@code ExplosionDamageCalculator.shouldBlockExplode} for {@code BLK_EXPLOSION_IMMUNE}. */
+    public static boolean filterShouldBlockExplode(boolean orig, BlockState state) {
+        if (!orig || state == null) return orig;
+        return !Mc264CraftBlockOps.isExplosionImmune(state.getBlock());
+    }
+
     /** {@code tailFilterReturn} on {@code WitherSkull.getBlockExplosionResistance}. */
     public static float filterWitherSkullResistance(float orig, BlockGetter getter, BlockPos pos, float preClamp) {
         if (noEntityDestroyCount == 0 || pos == null) return orig;

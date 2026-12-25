@@ -1,0 +1,117 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn cq_codecs_zero_alloc() -> bool {
+    let inst: WorldEntityInstance = WorldEntityInstance {
+        type_hash: 0x1234_5678_9ABC_DEF0u64,
+        pos: [1.5f64, 64.0f64, -3.25f64],
+        yaw_deg: 45.0f32,
+        pitch_deg: -15.0f32,
+        scale: 0.75f32,
+        flags: WORLD_ENTITY_FLAG_SPAWNER_FIT | WORLD_ENTITY_FLAG_FULLBRIGHT,
+    }
+    let wb: [u8; 48] = [0u8; 48]
+    if !encode_world_entity_instance(mut wb, 0u64, inst) { return false }
+    if decode_world_entity_instance(wb, 0u64) != .Some(inst) { return false }
+    let bad: WorldEntityInstance = inst
+    bad.flags = 1u32 << 5u32
+    if world_entity_instance_valid(bad) { return false }
+
+    let fi: FuelInfo = FuelInfo {
+        burn_ticks: 20000i32,
+        speed_mult: 1.0f32,
+        remainder_hash: 0xBEEFu64,
+        remainder_meta_id: 0u32,
+    }
+    let fb: [u8; 24] = [0u8; 24]
+    if !encode_fuel_info_resp(mut fb, .Some(fi)) { return false }
+    if decode_fuel_info_resp(fb) != .Some(fi) { return false }
+
+    let ec: EnchantCheck = EnchantCheck { can_enchant: true, compatible: false, max_level: 5u8, current_level: 2u8 }
+    let eb: [u8; 4] = [0u8; 4]
+    if !encode_enchant_check_resp(mut eb, .Some(ec)) { return false }
+    if decode_enchant_check_resp(eb) != .Some(ec) { return false }
+
+    let cp: ItemCraftProps = ItemCraftProps {
+        fuel_burn_ticks: 1600u32,
+        fuel_speed_x1000: 1000u32,
+        compost_chance_bps: 6500u16,
+        craft_remainder_count: 1u16,
+        craft_remainder_meta_id: 3u32,
+        craft_remainder_hash: 0xCAFEu64,
+        repair_tag_hash: 0x1111u64,
+        repair_count: 2u32,
+    }
+    let reps: [u64; 2] = [0xAAu64, 0xBBu64]
+    let pb: [u8; 64] = [0u8; 64]
+    let wn: u64 = encode_item_craft_props_resp(mut pb, .Some(cp), reps)
+    if wn != 64u64 { return false }
+    let rout: [u64; 2] = [0u64; 2]
+    if decode_item_craft_props_resp(pb[0u64..wn], mut rout) != .Some(cp) { return false }
+    rout[0u64] == 0xAAu64 && rout[1u64] == 0xBBu64
+}
+
+test "crop_query_codecs_zero_alloc" {
+    assert cq_codecs_zero_alloc()
+}
+
+test "crop_query_sim_host_and_snbt_mcp1_merge" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let coal: u64 = std.hash.xxh64("minecraft:coal", 0u64)
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+    let stone: u64 = std.hash.xxh64("minecraft:stone", 0u64)
+    let sword: u64 = std.hash.xxh64("minecraft:iron_sword", 0u64)
+    let sharp: u64 = std.hash.xxh64("minecraft:sharpness", 0u64)
+    let ingot: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let zombie: u64 = std.hash.xxh64("minecraft:zombie", 0u64)
+
+    sim_set_item_fuel(sim, coal, FuelInfo { burn_ticks: 1600i32, speed_mult: 1.0f32, remainder_hash: 0u64, remainder_meta_id: 0u32 })
+    sim_set_enchantment_check(sim, sword, 0u32, sharp, EnchantCheck { can_enchant: true, compatible: true, max_level: 5u8, current_level: 0u8 })
+    sim_set_item_craft_props(sim, wheat, 0u32, ItemCraftProps {
+        fuel_burn_ticks: 0u32, fuel_speed_x1000: 0u32, compost_chance_bps: 6500u16,
+        craft_remainder_count: 0u16, craft_remainder_meta_id: 0u32, craft_remainder_hash: 0u64,
+        repair_tag_hash: 0u64, repair_count: 0u32,
+    }, [ingot])
+    let s1: StackHandle = stack_handle_empty()
+    s1.key.bits = 101u64; s1.amount = 2i64
+    let s2: StackHandle = stack_handle_empty()
+    s2.key.bits = 102u64; s2.amount = 1i64
+    sim_set_stonecutting(sim, stone, [s1, s2])
+
+    provide { SimHost(sim) } {
+        assert WorldRead.item_fuel_info(0i32, coal, 0u32) is .Some(fi) && fi.burn_ticks == 1600i32
+        assert WorldRead.item_fuel_info(0i32, wheat, 0u32) is .None
+        assert WorldRead.enchantment_check(sword, 0u32, sharp) is .Some(ec) && ec.can_enchant && ec.max_level == 5u8
+        assert item_compost_chance_bps(wheat, 0u32) == 6500u16
+        let rout: [u64; 4] = [0u64; 4]
+        assert WorldRead.item_craft_props(wheat, 0u32, mut rout) is .Some(cp) && cp.repair_count == 1u32
+        assert rout[0u64] == ingot
+
+        let sout: [StackHandle; 1] = [stack_handle_empty(); 1]
+        assert WorldRead.match_stonecutting(0i32, stone, 0u32, 1u32, mut sout) == 2u32
+        assert sout[0u64].key.bits == 102u64
+
+        assert !WorldWrite.random_tick_block(0i32, 1i32, 64i32, 1i32)
+        WorldWrite.set_block(0i32, 1i32, 64i32, 1i32, 55u32)
+        assert WorldWrite.random_tick_block(0i32, 1i32, 64i32, 1i32)
+        assert WorldWrite.apply_bonemeal_ex(0i32, 1i32, 64i32, 1i32, BONEMEAL_FORCE_SUCCESS | BONEMEAL_GROW_TREE)
+        assert !WorldWrite.apply_bonemeal_ex(0i32, 1i32, 64i32, 1i32, 1u32 << 4u32)
+
+        let wi: WorldEntityInstance = WorldEntityInstance {
+            type_hash: zombie, pos: [0.0f64, 64.0f64, 0.0f64],
+            yaw_deg: 30.0f32, pitch_deg: 0.0f32, scale: 1.0f32, flags: WORLD_ENTITY_FLAG_SPAWNER_FIT,
+        }
+        assert Gpu.world_entity_draw([wi]) == 1u32
+
+        // GAP-MA-07 #5: component_intern_snbt preserves base MCP1 and stays mergeable with component_merge.
+        let emp: [u8; 12] = empty_mcp1_patch()
+        let snbt_id: u32 = WorldWrite.component_intern_snbt(0u32, SNBT_ITEM_CUSTOM_DATA, "{tier:5}")
+        assert snbt_id != 0u32 && snbt_id != META_ID_INVALID
+        let merged_empty: u32 = WorldWrite.component_merge(snbt_id, emp)
+        assert merged_empty != META_ID_INVALID && merged_empty != 0u32
+        let rbuf: [u8; 32] = [0u8; 32]
+        assert WorldRead.component_read(snbt_id, 0u64, mut rbuf) == 12i64
+    }
+}
