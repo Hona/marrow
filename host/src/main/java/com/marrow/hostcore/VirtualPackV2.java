@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -78,6 +79,173 @@ public final class VirtualPackV2 {
 
     /** Canonical root path for Minecraft pack metadata. */
     public static final String PACK_MCMETA_PATH = "pack.mcmeta";
+
+    /** Canonical root path for an optional Minecraft pack icon. */
+    public static final String PACK_PNG_PATH = "pack.png";
+
+    /** Maximum character length of a built-in resource pack ID, owning mod ID, or namespace. */
+    public static final int MAX_BUILTIN_PACK_ID_LEN = 128;
+
+    /** Maximum character length of a built-in resource pack {@code marrow.title}. */
+    public static final int MAX_BUILTIN_PACK_TITLE_LEN = 256;
+
+    /** Maximum byte size of a built-in resource pack {@code pack.mcmeta}. */
+    public static final int MAX_BUILTIN_PACK_MCMETA_BYTES = 262_144;
+
+    /** Activation mode for a built-in mod resource pack declared in {@code pack.mcmeta}'s {@code marrow} section. */
+    public enum BuiltinPackActivation {
+        OPTIONAL("optional"),
+        DEFAULT_ENABLED("default_enabled"),
+        ALWAYS_ENABLED("always_enabled");
+
+        private final String wireName;
+
+        BuiltinPackActivation(String wireName) {
+            this.wireName = wireName;
+        }
+
+        /** Returns the canonical JSON string for this activation mode. */
+        public String wireName() {
+            return wireName;
+        }
+
+        /** Parses a canonical JSON activation string, or returns {@code null} when invalid. */
+        public static BuiltinPackActivation fromWireName(String raw) {
+            if ("optional".equals(raw)) {
+                return OPTIONAL;
+            }
+            if ("default_enabled".equals(raw)) {
+                return DEFAULT_ENABLED;
+            }
+            if ("always_enabled".equals(raw)) {
+                return ALWAYS_ENABLED;
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Immutable descriptor for one built-in client resource pack indexed from
+     * {@code marrow_packs/<mod_id>/<pack_id>/...} in {@code SECT_ASSET_VFS}.
+     */
+    public static final class BuiltinPack {
+        private final String id;
+        private final String modId;
+        private final String packId;
+        private final String title;
+        private final BuiltinPackActivation activation;
+        private final boolean onlyLoadedNamespaces;
+        private final boolean hasIcon;
+        private final String vfsPrefix;
+        private final Set<String> rawNamespaces;
+        private final Map<String, String[]> pathsByNamespace;
+
+        BuiltinPack(
+            String modId,
+            String packId,
+            String title,
+            BuiltinPackActivation activation,
+            boolean onlyLoadedNamespaces,
+            boolean hasIcon,
+            Set<String> rawNamespaces,
+            Map<String, String[]> pathsByNamespace
+        ) {
+            this.id = modId + ":" + packId;
+            this.modId = modId;
+            this.packId = packId;
+            this.title = title;
+            this.activation = activation;
+            this.onlyLoadedNamespaces = onlyLoadedNamespaces;
+            this.hasIcon = hasIcon;
+            this.vfsPrefix = PFX_BUILTIN_PACKS + modId + "/" + packId + "/";
+            this.rawNamespaces = rawNamespaces;
+            this.pathsByNamespace = pathsByNamespace;
+        }
+
+        /** Returns the deterministic {@code PackRepository} ID ({@code "<mod_id>:<pack_id>"}). */
+        public String id() { return id; }
+
+        /** Returns the owning mod ID. */
+        public String modId() { return modId; }
+
+        /** Returns the mod-local pack directory ID. */
+        public String packId() { return packId; }
+
+        /** Returns the display title (from {@code marrow.title}, defaulting to {@code packId}). */
+        public String title() { return title; }
+
+        /** Returns the pack activation mode (defaults to {@link BuiltinPackActivation#OPTIONAL}). */
+        public BuiltinPackActivation activation() { return activation; }
+
+        /** Returns {@code true} when this pack hides namespaces that are not currently loaded. */
+        public boolean onlyLoadedNamespaces() { return onlyLoadedNamespaces; }
+
+        /** Returns {@code true} when this pack includes a root {@code pack.png}. */
+        public boolean hasIcon() { return hasIcon; }
+
+        /** Returns all client asset namespaces contained in this pack (unfiltered, sorted). */
+        public Set<String> rawNamespaces() { return rawNamespaces; }
+
+        /**
+         * Returns {@code true} when {@code namespace} exists in this pack and passes
+         * {@link #onlyLoadedNamespaces()} against {@code baseLoaded} and {@code extraLoaded}.
+         */
+        public boolean isNamespaceVisible(String namespace, Set<String> baseLoaded, Set<String> extraLoaded) {
+            if (namespace == null || !pathsByNamespace.containsKey(namespace)) {
+                return false;
+            }
+            if (!onlyLoadedNamespaces) {
+                return true;
+            }
+            if (NS_MINECRAFT.equals(namespace) || modId.equals(namespace)) {
+                return true;
+            }
+            if (baseLoaded != null && baseLoaded.contains(namespace)) {
+                return true;
+            }
+            return extraLoaded != null && extraLoaded.contains(namespace);
+        }
+
+        /** Returns the sorted, unmodifiable set of namespaces visible for the given loaded sets. */
+        public Set<String> visibleNamespaces(Set<String> baseLoaded, Set<String> extraLoaded) {
+            if (!onlyLoadedNamespaces || rawNamespaces.isEmpty()) {
+                return rawNamespaces;
+            }
+            LinkedHashSet<String> out = new LinkedHashSet<String>();
+            for (String ns : rawNamespaces) {
+                if (isNamespaceVisible(ns, baseLoaded, extraLoaded)) {
+                    out.add(ns);
+                }
+            }
+            return out.isEmpty() ? Collections.<String>emptySet() : Collections.unmodifiableSet(out);
+        }
+
+        boolean hasPath(String namespace, String path) {
+            String[] paths = pathsByNamespace.get(namespace);
+            return paths != null && Arrays.binarySearch(paths, path) >= 0;
+        }
+
+        List<String> matchPaths(String namespace, String prefix) {
+            return matchSortedPaths(pathsByNamespace.get(namespace), prefix);
+        }
+
+        String vfsPrefix() {
+            return vfsPrefix;
+        }
+    }
+
+    private static final class BuiltinPackBuilder {
+        final String modId;
+        final String packId;
+        boolean hasMcmeta;
+        boolean hasIcon;
+        final Map<String, TreeSet<String>> paths = new HashMap<String, TreeSet<String>>();
+
+        BuiltinPackBuilder(String modId, String packId) {
+            this.modId = modId;
+            this.packId = packId;
+        }
+    }
 
     /** Default pack description used when synthesizing {@code pack.mcmeta}. */
     public static final String DEFAULT_DESCRIPTION = "Marrow";
@@ -134,6 +302,7 @@ public final class VirtualPackV2 {
     private static final String PFX_ASSETS = "assets/";
     private static final String PFX_DATA = "data/";
     private static final String PFX_DATA_LAYERS = "marrow_layers/";
+    private static final String PFX_BUILTIN_PACKS = "marrow_packs/";
     private static final int MAX_EXTRA_DATA_LAYERS = 255;
     private static final String PFX_TEX_ITEMS = "textures/items/";
     private static final String PFX_TEX_BLOCKS = "textures/blocks/";
@@ -918,6 +1087,33 @@ public final class VirtualPackV2 {
     /** Validates a Minecraft resource namespace segment (must also exclude {@code ':'}). */
     public static boolean isSafeNamespace(String namespace) {
         return isSafeSegment(namespace) && namespace.indexOf(':') < 0;
+    }
+
+    /**
+     * Validates a built-in resource pack ID, owning mod ID, or namespace segment:
+     * {@code [a-z0-9_.-]+}, length {@code 1..=128}, no leading/trailing {@code '.'}, and no {@code ".."}.
+     */
+    public static boolean isSafeBuiltinPackId(String id) {
+        if (id == null) {
+            return false;
+        }
+        int len = id.length();
+        if (len == 0 || len > MAX_BUILTIN_PACK_ID_LEN) {
+            return false;
+        }
+        if (id.charAt(0) == '.' || id.charAt(len - 1) == '.') {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = id.charAt(i);
+            if (!isMcIdentifierChar(c)) {
+                return false;
+            }
+            if (i > 0 && c == '.' && id.charAt(i - 1) == '.') {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -2450,6 +2646,9 @@ public final class VirtualPackV2 {
                 return null;
             }
         }
+        if ("marrow_packs".equals(names[0])) {
+            return null;
+        }
         String joined = names.length == 1 ? names[0] : String.join("/", names);
         boolean isMcmeta = PACK_MCMETA_PATH.equals(joined);
         PublishedSlots pub = publishedSlots;
@@ -2708,6 +2907,250 @@ public final class VirtualPackV2 {
         return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, fullKey);
     }
 
+    /**
+     * Returns an unmodifiable list of valid built-in client resource packs indexed from
+     * {@code marrow_packs/<mod_id>/<pack_id>/...}, sorted deterministically by {@code (modId, packId)}.
+     */
+    public List<BuiltinPack> getBuiltinPacks() {
+        return ensureIndex().builtinPacks;
+    }
+
+    /** Returns the indexed built-in pack with ID {@code "<mod_id>:<pack_id>"}, or {@code null}. */
+    public BuiltinPack getBuiltinPack(String id) {
+        if (id == null || id.isEmpty()) {
+            return null;
+        }
+        return ensureIndex().builtinPacksById.get(id);
+    }
+
+    /**
+     * Returns the base loaded namespace set for {@code only_loaded_namespaces} filtering:
+     * {@code marrow:virtual}'s base client asset namespaces plus mounted {@code MCNT} item namespaces.
+     */
+    public Set<String> getBuiltinPackLoadedNamespaces() {
+        return ensureIndex().builtinLoadedNamespaces;
+    }
+
+    /** Returns visible client namespaces for built-in pack {@code id} using base loaded namespaces only. */
+    public Set<String> getBuiltinPackNamespaces(String id) {
+        return getBuiltinPackNamespaces(id, null);
+    }
+
+    /**
+     * Returns visible client namespaces for built-in pack {@code id}, additionally treating
+     * {@code extraLoadedNamespaces} (for example {@code BuiltInRegistries.ITEM} namespaces) as loaded.
+     */
+    public Set<String> getBuiltinPackNamespaces(String id, Set<String> extraLoadedNamespaces) {
+        if (id == null || id.isEmpty()) {
+            return Collections.emptySet();
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinPack bp = idx.builtinPacksById.get(id);
+        if (bp == null) {
+            return Collections.emptySet();
+        }
+        return bp.visibleNamespaces(idx.builtinLoadedNamespaces, extraLoadedNamespaces);
+    }
+
+    /** Lists sorted relative client paths for built-in pack {@code id} using base loaded namespaces only. */
+    public List<String> listBuiltinPackPaths(String id, String namespace, String prefix) {
+        return listBuiltinPackPaths(id, namespace, prefix, null);
+    }
+
+    /** Lists sorted relative client paths for built-in pack {@code id} matching {@code prefix}. */
+    public List<String> listBuiltinPackPaths(
+        String id,
+        String namespace,
+        String prefix,
+        Set<String> extraLoadedNamespaces
+    ) {
+        if (id == null || !isSafeNamespace(namespace)) {
+            return Collections.emptyList();
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinPack bp = idx.builtinPacksById.get(id);
+        if (bp == null || !bp.isNamespaceVisible(namespace, idx.builtinLoadedNamespaces, extraLoadedNamespaces)) {
+            return Collections.emptyList();
+        }
+        return bp.matchPaths(namespace, prefix);
+    }
+
+    /**
+     * Reads a root resource ({@code pack.mcmeta} or {@code pack.png} only) from built-in pack
+     * {@code id}, or returns {@code null} when absent or disallowed.
+     */
+    public byte[] getBuiltinPackRootResource(String id, String... names) {
+        if (id == null || names == null || names.length != 1) {
+            return null;
+        }
+        String name = names[0];
+        boolean isMeta = PACK_MCMETA_PATH.equals(name);
+        boolean isIcon = PACK_PNG_PATH.equals(name);
+        if (!isMeta && !isIcon) {
+            return null;
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinPack bp = idx.builtinPacksById.get(id);
+        if (bp == null || (isIcon && !bp.hasIcon())) {
+            return null;
+        }
+        return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, bp.vfsPrefix() + name);
+    }
+
+    /** Reads a client asset from built-in pack {@code id} using base loaded namespaces only. */
+    public byte[] getBuiltinPackResource(String id, String namespace, String path) {
+        return getBuiltinPackResource(id, namespace, path, null);
+    }
+
+    /** Reads a client asset from built-in pack {@code id}, honoring {@code only_loaded_namespaces}. */
+    public byte[] getBuiltinPackResource(
+        String id,
+        String namespace,
+        String path,
+        Set<String> extraLoadedNamespaces
+    ) {
+        if (id == null || !isSafeNamespace(namespace) || !isSafePath(path)) {
+            return null;
+        }
+        IndexSnapshot idx = ensureIndex();
+        BuiltinPack bp = idx.builtinPacksById.get(id);
+        if (bp == null
+            || !bp.isNamespaceVisible(namespace, idx.builtinLoadedNamespaces, extraLoadedNamespaces)
+            || !bp.hasPath(namespace, path)) {
+            return null;
+        }
+        return lookupExactAcrossSlots(idx.slots, idx.mountedSlots, bp.vfsPrefix() + PFX_ASSETS + namespace + "/" + path);
+    }
+
+    private static List<BuiltinPack> freezeBuiltinPacks(
+        Map<String, BuiltinPackBuilder> builders,
+        Slot[] snap,
+        int[] mounted,
+        CharsetDecoder decoder
+    ) {
+        if (builders == null || builders.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<BuiltinPackBuilder> sorted = new ArrayList<BuiltinPackBuilder>(builders.values());
+        sorted.sort(Comparator.comparing((BuiltinPackBuilder b) -> b.modId).thenComparing(b -> b.packId));
+        List<BuiltinPack> out = new ArrayList<BuiltinPack>(sorted.size());
+        for (BuiltinPackBuilder b : sorted) {
+            String fullId = b.modId + ":" + b.packId;
+            if (!b.hasMcmeta) {
+                warnBuiltinPack(fullId, "missing pack.mcmeta");
+                continue;
+            }
+            String metaKey = PFX_BUILTIN_PACKS + b.modId + "/" + b.packId + "/" + PACK_MCMETA_PATH;
+            byte[] metaRaw = lookupExactAcrossSlots(snap, mounted, metaKey);
+            if (metaRaw == null || metaRaw.length == 0) {
+                warnBuiltinPack(fullId, "empty or unreadable pack.mcmeta");
+                continue;
+            }
+            if (metaRaw.length > MAX_BUILTIN_PACK_MCMETA_BYTES) {
+                warnBuiltinPack(fullId, "pack.mcmeta exceeds " + MAX_BUILTIN_PACK_MCMETA_BYTES + " bytes");
+                continue;
+            }
+            String metaText;
+            try {
+                metaText = decoder.reset().decode(ByteBuffer.wrap(metaRaw)).toString();
+            } catch (CharacterCodingException e) {
+                warnBuiltinPack(fullId, "pack.mcmeta is not valid UTF-8");
+                continue;
+            }
+            StrictJsonParser parser = new StrictJsonParser(metaText, MAX_DEV_ASSET_JSON_DEPTH);
+            JsonVal parsed = parser.parse();
+            if (!(parsed instanceof JsonObj root)) {
+                warnBuiltinPack(fullId, "invalid pack.mcmeta JSON ("
+                    + (parsed == null ? parser.describeError() : "root must be a JSON object") + ")");
+                continue;
+            }
+            String title = b.packId;
+            BuiltinPackActivation activation = BuiltinPackActivation.OPTIONAL;
+            boolean onlyLoaded = false;
+            JsonVal marrowVal = root.get("marrow");
+            if (marrowVal != null) {
+                if (!(marrowVal instanceof JsonObj marrowObj)) {
+                    warnBuiltinPack(fullId, "pack.mcmeta 'marrow' must be a JSON object");
+                    continue;
+                }
+                String err = null;
+                for (Map.Entry<String, JsonVal> fe : marrowObj.fields.entrySet()) {
+                    String fk = fe.getKey();
+                    JsonVal fv = fe.getValue();
+                    if ("title".equals(fk)) {
+                        if (!(fv instanceof JsonStr js)) {
+                            err = "marrow.title must be a string";
+                            break;
+                        }
+                        String tv = js.value;
+                        if (tv.trim().isEmpty() || tv.length() > MAX_BUILTIN_PACK_TITLE_LEN || hasControlChar(tv)) {
+                            err = "marrow.title must be non-empty, at most " + MAX_BUILTIN_PACK_TITLE_LEN
+                                + " chars, and free of control characters";
+                            break;
+                        }
+                        title = tv;
+                    } else if ("activation".equals(fk)) {
+                        if (!(fv instanceof JsonStr js)) {
+                            err = "marrow.activation must be a string";
+                            break;
+                        }
+                        BuiltinPackActivation parsedAct = BuiltinPackActivation.fromWireName(js.value);
+                        if (parsedAct == null) {
+                            err = "marrow.activation must be 'optional', 'default_enabled', or 'always_enabled'";
+                            break;
+                        }
+                        activation = parsedAct;
+                    } else if ("only_loaded_namespaces".equals(fk)) {
+                        if (!(fv instanceof JsonBool jb)) {
+                            err = "marrow.only_loaded_namespaces must be a boolean";
+                            break;
+                        }
+                        onlyLoaded = jb.value;
+                    } else {
+                        err = "unknown field 'marrow." + fk + "'";
+                        break;
+                    }
+                }
+                if (err != null) {
+                    warnBuiltinPack(fullId, err);
+                    continue;
+                }
+            }
+            TreeSet<String> nsSorted = new TreeSet<String>(b.paths.keySet());
+            Set<String> frozenNs = nsSorted.isEmpty()
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new LinkedHashSet<String>(nsSorted));
+            out.add(new BuiltinPack(
+                b.modId,
+                b.packId,
+                title,
+                activation,
+                onlyLoaded,
+                b.hasIcon,
+                frozenNs,
+                freezePathMap(b.paths)
+            ));
+        }
+        return out.isEmpty() ? Collections.<BuiltinPack>emptyList() : Collections.unmodifiableList(out);
+    }
+
+    private static boolean hasControlChar(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void warnBuiltinPack(String packId, String reason) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] VirtualPackV2: skipping built-in resource pack '" + packId + "': " + reason);
+        }
+    }
+
     /** Returns the number of malformed/unsafe VFS path entries skipped while building the index. */
     public int skippedInvalidEntryCount() {
         return ensureIndex().skippedInvalidEntries;
@@ -2904,6 +3347,7 @@ public final class VirtualPackV2 {
             boolean allowCustomEnchantments = isModernMcVersion(mcVersion);
             Map<Integer, Map<String, TreeSet<String>>> extraDataLayerMaps = null;
             int maxExtraDataLayer = 0;
+            Map<String, BuiltinPackBuilder> builtinPackBuilders = null;
             Set<String> knownItemIds = null;
             Set<String> knownItemNamespaces = null;
             Set<String> knownBlockIds = null;
@@ -2989,6 +3433,64 @@ public final class VirtualPackV2 {
                         addPath(clientMap, ns, rel);
                         if (!hasModelFallbacks && rel.startsWith(PFX_MODELS_FALLBACK)) {
                             hasModelFallbacks = true;
+                        }
+                    } else if (key.startsWith(PFX_BUILTIN_PACKS)) {
+                        int modStart = PFX_BUILTIN_PACKS.length();
+                        int modSep = key.indexOf('/', modStart);
+                        if (modSep <= modStart || modSep + 1 >= key.length()) {
+                            skipped++;
+                            continue;
+                        }
+                        int packStart = modSep + 1;
+                        int packSep = key.indexOf('/', packStart);
+                        if (packSep <= packStart || packSep + 1 >= key.length()) {
+                            skipped++;
+                            continue;
+                        }
+                        String bpModId = key.substring(modStart, modSep);
+                        String bpPackId = key.substring(packStart, packSep);
+                        if (!isSafeBuiltinPackId(bpModId) || !isSafeBuiltinPackId(bpPackId)
+                            || (NS_MARROW.equals(bpModId) && "virtual".equals(bpPackId))) {
+                            skipped++;
+                            continue;
+                        }
+                        String inner = key.substring(packSep + 1);
+                        if (PACK_MCMETA_PATH.equals(inner)) {
+                            if (builtinPackBuilders == null) {
+                                builtinPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            builtinPackBuilders.computeIfAbsent(
+                                bpModId + ":" + bpPackId, k -> new BuiltinPackBuilder(bpModId, bpPackId)
+                            ).hasMcmeta = true;
+                        } else if (PACK_PNG_PATH.equals(inner)) {
+                            if (builtinPackBuilders == null) {
+                                builtinPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            builtinPackBuilders.computeIfAbsent(
+                                bpModId + ":" + bpPackId, k -> new BuiltinPackBuilder(bpModId, bpPackId)
+                            ).hasIcon = true;
+                        } else if (inner.startsWith(PFX_ASSETS)) {
+                            int nsSep = inner.indexOf('/', PFX_ASSETS.length());
+                            if (nsSep <= PFX_ASSETS.length() || nsSep + 1 >= inner.length()) {
+                                skipped++;
+                                continue;
+                            }
+                            String ns = inner.substring(PFX_ASSETS.length(), nsSep);
+                            String rel = inner.substring(nsSep + 1);
+                            if (!isSafeBuiltinPackId(ns) || !isSafePath(rel)) {
+                                skipped++;
+                                continue;
+                            }
+                            if (builtinPackBuilders == null) {
+                                builtinPackBuilders = new HashMap<String, BuiltinPackBuilder>();
+                            }
+                            BuiltinPackBuilder bpb = builtinPackBuilders.computeIfAbsent(
+                                bpModId + ":" + bpPackId, k -> new BuiltinPackBuilder(bpModId, bpPackId)
+                            );
+                            addPath(bpb.paths, ns, rel);
+                        } else {
+                            skipped++;
+                            continue;
                         }
                     } else if (key.startsWith(PFX_DATA_LAYERS)) {
                         int slash = key.indexOf('/', PFX_DATA_LAYERS.length());
@@ -3856,9 +4358,29 @@ public final class VirtualPackV2 {
                 }
             }
 
+            Set<String> frozenClientNs = Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs));
+            List<BuiltinPack> frozenBuiltinPacks = freezeBuiltinPacks(builtinPackBuilders, snap, mounted, decoder);
+            Map<String, BuiltinPack> frozenBuiltinById;
+            if (frozenBuiltinPacks.isEmpty()) {
+                frozenBuiltinById = Collections.emptyMap();
+            } else {
+                Map<String, BuiltinPack> byId = new HashMap<String, BuiltinPack>(frozenBuiltinPacks.size() * 2);
+                for (BuiltinPack bp : frozenBuiltinPacks) {
+                    byId.put(bp.id(), bp);
+                }
+                frozenBuiltinById = Collections.unmodifiableMap(byId);
+            }
+            Set<String> frozenBuiltinLoadedNs;
+            if (knownItemNamespaces == null || knownItemNamespaces.isEmpty()) {
+                frozenBuiltinLoadedNs = frozenClientNs;
+            } else {
+                TreeSet<String> loaded = new TreeSet<String>(clientNs);
+                loaded.addAll(knownItemNamespaces);
+                frozenBuiltinLoadedNs = Collections.unmodifiableSet(new LinkedHashSet<String>(loaded));
+            }
             built = new IndexSnapshot(
                 pub,
-                Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs)),
+                frozenClientNs,
                 Collections.unmodifiableSet(new LinkedHashSet<String>(serverNs)),
                 freezePathMap(clientMap),
                 freezePathMap(serverMap),
@@ -3875,7 +4397,10 @@ public final class VirtualPackV2 {
                 skipped,
                 deferredTotal,
                 mergedBlocksAtlas,
-                freezeExtraDataLayers(extraDataLayerMaps, maxExtraDataLayer)
+                freezeExtraDataLayers(extraDataLayerMaps, maxExtraDataLayer),
+                frozenBuiltinPacks,
+                frozenBuiltinById,
+                frozenBuiltinLoadedNs
             );
             indexSnapshot = built;
         }
@@ -4125,6 +4650,10 @@ public final class VirtualPackV2 {
             return Collections.emptyList();
         }
         String[] paths = (isServerData ? idx.serverPaths : idx.clientPaths).get(namespace);
+        return matchSortedPaths(paths, prefix);
+    }
+
+    private static List<String> matchSortedPaths(String[] paths, String prefix) {
         if (paths == null || paths.length == 0) {
             return Collections.emptyList();
         }
@@ -15387,6 +15916,9 @@ public final class VirtualPackV2 {
         final int deferredServerDataEntries;
         final byte[] mergedBlocksAtlas;
         final List<Map<String, String[]>> extraDataLayers;
+        final List<BuiltinPack> builtinPacks;
+        final Map<String, BuiltinPack> builtinPacksById;
+        final Set<String> builtinLoadedNamespaces;
 
         IndexSnapshot(
             PublishedSlots published,
@@ -15401,7 +15933,10 @@ public final class VirtualPackV2 {
             int skippedInvalidEntries,
             int deferredServerDataEntries,
             byte[] mergedBlocksAtlas,
-            List<Map<String, String[]>> extraDataLayers
+            List<Map<String, String[]>> extraDataLayers,
+            List<BuiltinPack> builtinPacks,
+            Map<String, BuiltinPack> builtinPacksById,
+            Set<String> builtinLoadedNamespaces
         ) {
             this.published = published;
             this.slots = published.slots;
@@ -15418,6 +15953,9 @@ public final class VirtualPackV2 {
             this.deferredServerDataEntries = deferredServerDataEntries;
             this.mergedBlocksAtlas = mergedBlocksAtlas;
             this.extraDataLayers = extraDataLayers;
+            this.builtinPacks = builtinPacks;
+            this.builtinPacksById = builtinPacksById;
+            this.builtinLoadedNamespaces = builtinLoadedNamespaces;
         }
     }
 

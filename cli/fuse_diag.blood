@@ -772,9 +772,9 @@ priv fn fuse_preflight_target_recipes(mods_dir: str, mc_code: u32) -> Result<(),
 // Largest-input tracking & timing formatting (#165)
 // ---------------------------------------------------------------------------
 
-/// Buckets a VFS path into a concise folder label (`assets/<ns>/<cat>` or `data/<ns>/<cat>`).
+/// Buckets a VFS path into a concise folder label (`assets/<ns>/<cat>`, `data/<ns>/<cat>`, or `marrow_packs/<mod>/<pack>`).
 priv fn fuse_vfs_folder_bucket(ns_path: str) -> Option<str> {
-    let norm: str = if ns_path.starts_with("assets/") || ns_path.starts_with("data/") {
+    let norm: str = if ns_path.starts_with("assets/") || ns_path.starts_with("data/") || ns_path.starts_with("marrow_packs/") {
         ns_path.clone()
     } else {
         let colon: u64 = try { ns_path.find(":")? } catch { NotFound { .. } => return .None }
@@ -1178,6 +1178,9 @@ test "cli_fuse_content_hash_cache_keys_artifacts_and_lru" {
         assert fs_write_text(pjoin(stage, "marrow_content_exporter/content_exporter.blood"), "namespace marrow_content_exporter\n")
         assert fuse_stage_skip_mod_rel("assets/demo/a.json")
         assert fuse_stage_skip_mod_rel("data/demo/r.json")
+        assert fuse_stage_skip_mod_rel("resourcepacks/compat/pack.mcmeta")
+        assert fuse_stage_skip_mod_rel("resourcepacks/compat/assets/fd/items/x.json")
+        assert !fuse_stage_skip_mod_rel("resourcepacks/compat/script.blood")
         assert !fuse_stage_skip_mod_rel("data/tables.blood")
         assert !fuse_stage_skip_mod_rel("assets/demo/script.blood")
         assert !fuse_stage_skip_mod_rel("tables/data/rows.blood")

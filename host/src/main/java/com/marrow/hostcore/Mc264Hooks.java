@@ -1273,7 +1273,14 @@ public final class Mc264Hooks {
                 Arg.THIS),
             Hook.tail("load", "()V",
                 KEYBINDS, "onOptionsLoadTail", "(Lnet/minecraft/client/Options;)V",
-                Arg.THIS)
+                Arg.THIS),
+            // Seed newly seen default_enabled and missing always_enabled built-in mod resource packs
+            // above marrow:virtual (and below user packs) before Options.loadSelectedResourcePacks runs.
+            Hook.head("loadSelectedResourcePacks",
+                "(Lnet/minecraft/server/packs/repository/PackRepository;)V",
+                ADAPTER, "onBeforeLoadSelectedResourcePacks",
+                "(Lnet/minecraft/client/Options;Lnet/minecraft/server/packs/repository/PackRepository;)V",
+                Arg.THIS, Arg.aload(1))
         )),
         Map.entry(CLS_MULTI_PLAYER_GAME_MODE, List.of(
             // Defer local Creative instant-break prediction for HOOK_BLOCK_ATTACK targets while still

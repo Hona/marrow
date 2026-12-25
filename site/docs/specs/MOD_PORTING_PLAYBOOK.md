@@ -68,6 +68,7 @@ File the gap (in `site/docs/ledgers/BLOCKERS.md` or a `MarrowMC/marrow` issue us
   - `marrow.blood` (declarative `Mod { ... }`, minimal `caps`, exact `hooks`, `mc: ["26.4.1"]`, `sdk: "^0.3.x"`)
   - `package.blood` (`caps: []`, zero `ffi:`, `marrow.blood` listed in `unloaded`, minimal SDK/kit deps)
   - `assets/` and `data/` (verified permissive static resources, migrated to `26.4.1` layout)
+  - Optional `resourcepacks/<pack_id>/` built-in client resource packs (`pack.mcmeta`, optional `pack.png`, and `assets/<ns>/...`; `<pack_id>` and `<ns>` must match `[a-z0-9_.-]+`, no `data/`). `marrow pack` includes them in `<id>-assets-<blake3>.zip`, `marrow fuse` stores them under `marrow_packs/<mod_id>/<pack_id>/` without copying them into Blood compile staging, synthesizing `items/*.json`, or claiming `MCAT` namespaces, and `MarrowPackResources` registers each pack as `<mod_id>:<pack_id>` in Options -> Resource Packs. Add an optional `"marrow"` object to `pack.mcmeta` with `"title"` (non-empty string, defaults to `<pack_id>`), `"activation"` (`"optional"` default, `"default_enabled"`, or `"always_enabled"`), and `"only_loaded_namespaces"` (boolean, default `false`; when `true`, exposes only `minecraft`, the owning `mod_id`, and namespaces present in `marrow:virtual` or `BuiltInRegistries.ITEM`). Newly seen `default_enabled` packs are placed above `marrow:virtual` (and below user packs) and recorded in `<gameDir>/.marrow/seen-resourcepacks.txt` so player opt-outs persist across restarts.
   - `tests/e2e/` (deterministic live scenarios, parity cases, golden PNG snapshots)
   - `docs/cover.webp` (real standalone `26.4.1` screenshot, WebP `q=86-90`, effort 6)
 
@@ -148,7 +149,7 @@ A port is **not done** until it passes against the real compiled `marrow.dll`/`.
 
 ## Phase 7: Packaging, Release, and Registry
 
-1. **Pack:** Run `marrow pack . -o <out-dir> --json` to produce `<id>-<ver>.marrow` and (when `assets/` or `data/` exist) `<id>-assets-<blake3>.zip`.
+1. **Pack:** Run `marrow pack . -o <out-dir> --json` to produce `<id>-<ver>.marrow` and (when `assets/`, `data/`, or `resourcepacks/` exist) `<id>-assets-<blake3>.zip`.
 2. **Pre-push hygiene scan:** Confirm zero em dashes (`U+2014`), zero hardcoded local user paths, zero tokens/secrets, zero AI model IDs or codenames, zero `TODO`/`TBD` stubs, and zero committed `.clot`/`.bmod`/`.blood/`/`.toolchain/` binaries.
 3. **Repository protection:** Configure squash-only merges, `delete_branch_on_merge`, `protect-main`, and `protect-all-tags` rulesets.
 4. **Release (only after 100% pass):** Write the curated `## YYYY-MM-DD v0.0.1` entry in `CHANGELOG.md` (following `site/docs/specs/VERSIONING.md` Section 9.1), tag `v0.0.1`, and publish a GitHub pre-release with `--notes-file`, attaching the `.marrow`, optional `assets-*.zip`, and demo `.webm`.

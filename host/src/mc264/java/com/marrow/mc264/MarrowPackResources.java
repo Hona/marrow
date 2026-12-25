@@ -4,13 +4,25 @@ import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.VirtualPackV2;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -36,6 +48,14 @@ import net.minecraft.server.packs.resources.IoSupplier;
  */
 public final class MarrowPackResources extends AbstractPackMetadataResources implements PackResources {
     public static final String PACK_ID = "marrow:virtual";
+    /** Filename under {@code <gameDir>/.marrow/} tracking already-seen {@code default_enabled} built-in packs. */
+    public static final String SEEN_RESOURCE_PACKS_FILE = "seen-resourcepacks.txt";
+    private static final long MAX_SEEN_FILE_BYTES = 1_048_576L;
+    private static final String VANILLA_PACK_ID = "vanilla";
+    private static final class BuiltinSources {
+        static final PackSource OPTIONAL = PackSource.create(PackSource.BUILT_IN::decorate, false);
+        static final PackSource AUTO = PackSource.create(PackSource.BUILT_IN::decorate, true);
+    }
     private static final String WG_FEATURE_DIR = "worldgen/feature";
     private static final String WG_FEATURE_PFX = "worldgen/feature/";
     private static final String WG_CONFIGURED_DIR = "worldgen/configured_feature";
@@ -271,7 +291,291 @@ public final class MarrowPackResources extends AbstractPackMetadataResources imp
             if (pack != null) {
                 consumer.accept(pack);
             }
+            if (type == PackType.CLIENT_RESOURCES) {
+                for (VirtualPackV2.BuiltinPack bp : vpack.getBuiltinPacks()) {
+                    boolean autoAdd = bp.activation() != VirtualPackV2.BuiltinPackActivation.OPTIONAL;
+                    boolean required = bp.activation() == VirtualPackV2.BuiltinPackActivation.ALWAYS_ENABLED;
+                    PackSource source = autoAdd ? BuiltinSources.AUTO : BuiltinSources.OPTIONAL;
+                    PackLocationInfo bpLoc = new PackLocationInfo(
+                        bp.id(),
+                        Component.literal(bp.title()),
+                        source,
+                        Optional.empty()
+                    );
+                    final String bpId = bp.id();
+                    Pack.ResourcesSupplier bpSupplier = new Pack.ResourcesSupplier() {
+                        @Override
+                        public PackMetadataResources openMetadata(PackLocationInfo info) {
+                            return new BuiltinPackResources(info, vpack, bpId);
+                        }
+
+                        @Override
+                        public Stream<PackResources> openResources(PackLocationInfo info, Pack.Metadata meta) {
+                            return Stream.of(new BuiltinPackResources(info, vpack, bpId));
+                        }
+                    };
+                    PackSelectionConfig bpCfg = new PackSelectionConfig(required, Pack.Position.TOP, false);
+                    Pack bpPack = Pack.readMetaAndCreate(bpLoc, bpSupplier, type, bpCfg);
+                    if (bpPack != null) {
+                        consumer.accept(bpPack);
+                    }
+                }
+            }
         };
+    }
+
+    /**
+     * Dedicated {@link PackResources} implementation for a single built-in mod resource pack
+     * ({@code marrow_packs/<mod_id>/<pack_id>/...}). Kept distinct from {@link MarrowPackResources}
+     * so {@code Mc264HostAssets} marks its GUI sprite overrides with {@code MSPR_FLAG_PACK_OVERRIDE}.
+     */
+    static final class BuiltinPackResources extends AbstractPackMetadataResources implements PackResources {
+        private final VirtualPackV2 vpack;
+        private final String builtinPackId;
+        private volatile Set<String> cachedItemNamespaces;
+
+        BuiltinPackResources(PackLocationInfo location, VirtualPackV2 vpack, String builtinPackId) {
+            super(Objects.requireNonNull(location, "location"));
+            this.vpack = Objects.requireNonNull(vpack, "vpack");
+            this.builtinPackId = Objects.requireNonNull(builtinPackId, "builtinPackId");
+        }
+
+        private Set<String> extraLoadedNamespaces() {
+            VirtualPackV2.BuiltinPack bp = vpack.getBuiltinPack(builtinPackId);
+            if (bp == null || !bp.onlyLoadedNamespaces()) {
+                return null;
+            }
+            Set<String> cached = cachedItemNamespaces;
+            if (cached != null) {
+                return cached;
+            }
+            HashSet<String> ns = new HashSet<>();
+            for (Identifier id : BuiltInRegistries.ITEM.keySet()) {
+                ns.add(id.getNamespace());
+            }
+            Set<String> frozen = Set.copyOf(ns);
+            cachedItemNamespaces = frozen;
+            return frozen;
+        }
+
+        @Override
+        public IoSupplier<InputStream> getRootResource(String... names) {
+            byte[] data = vpack.getBuiltinPackRootResource(builtinPackId, names);
+            if (data == null) {
+                return null;
+            }
+            return () -> new ByteArrayInputStream(data);
+        }
+
+        @Override
+        public IoSupplier<InputStream> getResource(PackType type, Identifier id) {
+            if (type != PackType.CLIENT_RESOURCES || id == null) {
+                return null;
+            }
+            byte[] data = vpack.getBuiltinPackResource(
+                builtinPackId, id.getNamespace(), id.getPath(), extraLoadedNamespaces()
+            );
+            if (data == null) {
+                return null;
+            }
+            return () -> new ByteArrayInputStream(data);
+        }
+
+        @Override
+        public void listResources(PackType type, String namespace, String prefix, ResourceOutput out) {
+            if (type != PackType.CLIENT_RESOURCES || namespace == null || prefix == null || out == null) {
+                return;
+            }
+            Set<String> extra = extraLoadedNamespaces();
+            for (String path : vpack.listBuiltinPackPaths(builtinPackId, namespace, prefix, extra)) {
+                Identifier id = Identifier.tryBuild(namespace, path);
+                if (id == null) {
+                    continue;
+                }
+                byte[] data = vpack.getBuiltinPackResource(builtinPackId, namespace, path, extra);
+                if (data != null) {
+                    out.accept(id, () -> new ByteArrayInputStream(data));
+                }
+            }
+        }
+
+        @Override
+        public Set<String> getNamespaces(PackType type) {
+            if (type != PackType.CLIENT_RESOURCES) {
+                return Set.of();
+            }
+            return vpack.getBuiltinPackNamespaces(builtinPackId, extraLoadedNamespaces());
+        }
+
+        @Override
+        public void close() {
+            // Backed by HostCoreRuntime's retained VirtualPackV2.
+        }
+    }
+
+    /**
+     * Applies first-launch {@code default_enabled} and missing {@code always_enabled} built-in pack
+     * selections to {@code selectedIds} (typically {@code Options.resourcePacks}) before
+     * {@code Options.loadSelectedResourcePacks} calls {@code PackRepository.setSelected}.
+     *
+     * <p>When any built-in pack is selected or newly added and {@code marrow:virtual} is absent
+     * from {@code selectedIds}, inserts {@code marrow:virtual} before it (right after
+     * {@code vanilla} when present) so {@code PackRepository.rebuildSelected} never appends
+     * {@code marrow:virtual} at {@code TOP} above a built-in pack. Newly inserted built-in packs
+     * are placed immediately after {@code marrow:virtual} (and any contiguous built-in packs after
+     * it), keeping user resource packs above them.
+     *
+     * @return {@code true} if {@code selectedIds} was modified
+     */
+    public static boolean applyBuiltinPackDefaults(
+        List<String> selectedIds,
+        List<VirtualPackV2.BuiltinPack> builtinPacks,
+        Predicate<String> isAvailableAndCompatible,
+        Path seenFile
+    ) {
+        if (selectedIds == null || builtinPacks == null || builtinPacks.isEmpty()) {
+            return false;
+        }
+        Predicate<String> available = isAvailableAndCompatible != null ? isAvailableAndCompatible : id -> true;
+        TreeSet<String> seen = readSeenResourcePacks(seenFile);
+        HashSet<String> allBuiltinIds = new HashSet<>(builtinPacks.size() * 2);
+        ArrayList<String> toInsert = new ArrayList<>();
+        boolean seenChanged = false;
+        for (VirtualPackV2.BuiltinPack bp : builtinPacks) {
+            if (bp == null) {
+                continue;
+            }
+            String id = bp.id();
+            allBuiltinIds.add(id);
+            VirtualPackV2.BuiltinPackActivation act = bp.activation();
+            if (act == VirtualPackV2.BuiltinPackActivation.ALWAYS_ENABLED) {
+                if (!selectedIds.contains(id) && available.test(id)) {
+                    toInsert.add(id);
+                }
+            } else if (act == VirtualPackV2.BuiltinPackActivation.DEFAULT_ENABLED) {
+                if (!seen.contains(id)) {
+                    if (selectedIds.contains(id)) {
+                        seen.add(id);
+                        seenChanged = true;
+                    } else if (available.test(id)) {
+                        toInsert.add(id);
+                        seen.add(id);
+                        seenChanged = true;
+                    }
+                }
+            }
+        }
+        boolean hasAnyBuiltin = !toInsert.isEmpty();
+        if (!hasAnyBuiltin) {
+            for (String id : selectedIds) {
+                if (allBuiltinIds.contains(id)) {
+                    hasAnyBuiltin = true;
+                    break;
+                }
+            }
+        }
+        boolean listChanged = false;
+        if (hasAnyBuiltin) {
+            int virtualIdx = selectedIds.indexOf(PACK_ID);
+            if (virtualIdx < 0 && available.test(PACK_ID)) {
+                int firstBuiltin = -1;
+                for (int i = 0; i < selectedIds.size(); i++) {
+                    if (allBuiltinIds.contains(selectedIds.get(i))) {
+                        firstBuiltin = i;
+                        break;
+                    }
+                }
+                int vanillaIdx = selectedIds.indexOf(VANILLA_PACK_ID);
+                int insertVirtual = vanillaIdx >= 0 ? vanillaIdx + 1 : 0;
+                if (firstBuiltin >= 0 && firstBuiltin < insertVirtual) {
+                    insertVirtual = firstBuiltin;
+                }
+                selectedIds.add(insertVirtual, PACK_ID);
+                virtualIdx = insertVirtual;
+                listChanged = true;
+            }
+            if (!toInsert.isEmpty()) {
+                int insertAt;
+                if (virtualIdx >= 0) {
+                    insertAt = virtualIdx + 1;
+                } else {
+                    int vanillaIdx = selectedIds.indexOf(VANILLA_PACK_ID);
+                    insertAt = vanillaIdx >= 0 ? vanillaIdx + 1 : 0;
+                }
+                while (insertAt < selectedIds.size() && allBuiltinIds.contains(selectedIds.get(insertAt))) {
+                    insertAt++;
+                }
+                for (String id : toInsert) {
+                    selectedIds.add(insertAt++, id);
+                    listChanged = true;
+                }
+            }
+        }
+        if (seenChanged && seenFile != null) {
+            writeSeenResourcePacks(seenFile, seen);
+        }
+        return listChanged;
+    }
+
+    private static TreeSet<String> readSeenResourcePacks(Path seenFile) {
+        TreeSet<String> out = new TreeSet<>();
+        if (seenFile == null || !Files.isRegularFile(seenFile, LinkOption.NOFOLLOW_LINKS)) {
+            return out;
+        }
+        try {
+            long size = Files.size(seenFile);
+            if (size <= 0L || size > MAX_SEEN_FILE_BYTES) {
+                return out;
+            }
+            for (String raw : Files.readAllLines(seenFile, StandardCharsets.UTF_8)) {
+                String line = raw.trim();
+                if (!line.isEmpty() && !line.startsWith("#")) {
+                    out.add(line);
+                }
+            }
+        } catch (IOException ex) {
+            warnSeenFile("reading", seenFile, ex);
+        }
+        return out;
+    }
+
+    private static void writeSeenResourcePacks(Path seenFile, Set<String> seen) {
+        if (Files.isSymbolicLink(seenFile)) {
+            return;
+        }
+        try {
+            Path parent = seenFile.toAbsolutePath().getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            StringBuilder sb = new StringBuilder(64 + seen.size() * 32);
+            sb.append("# Marrow seen default_enabled built-in resource packs\n");
+            for (String id : seen) {
+                sb.append(id).append('\n');
+            }
+            Path tmp = parent != null
+                ? Files.createTempFile(parent, "seen-resourcepacks-", ".tmp")
+                : seenFile.resolveSibling(seenFile.getFileName() + ".tmp");
+            try {
+                Files.writeString(tmp, sb.toString(), StandardCharsets.UTF_8);
+                try {
+                    Files.move(tmp, seenFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException ignored) {
+                    Files.move(tmp, seenFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (IOException ex) {
+            warnSeenFile("writing", seenFile, ex);
+        }
+    }
+
+    private static void warnSeenFile(String op, Path path, IOException ex) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] MarrowPackResources: failed " + op + " " + path + ": " + ex.getMessage());
+        }
     }
 
     /** Appends Marrow's {@link RepositorySource} to a {@code PackRepository} constructor array. */

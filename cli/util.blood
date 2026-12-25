@@ -566,10 +566,10 @@ pub fn sdk_stage_rel_dirs() -> Vec<str> {
     ]
 }
 
-/// Returns `true` when fuse staging omits `rel` from a mod's root `assets/` or `data/` trees.
+/// Returns `true` when fuse staging omits `rel` from a mod's root `assets/`, `data/`, or `resourcepacks/` trees.
 /// Blood sources under those folders are always kept because `package.blood` may list them.
 pub fn fuse_stage_skip_mod_rel(rel: str) -> bool {
-    if !(rel.starts_with("assets/") || rel.starts_with("data/")) {
+    if !(rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")) {
         return false
     }
     let raw: [u8] = rel
