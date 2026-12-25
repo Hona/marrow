@@ -1610,6 +1610,23 @@ test "cli_mc_driver_scenario_world_parse_and_commands" {
                     .None => assert false,
                 }
                 assert fs_exists(pjoin(pjoin(pjoin(gd, "saves"), "w1"), "level.dat"))
+                // Normal preset with explicit seed stages a distinct world_gen_settings.dat.
+                let gd_norm: str = pjoin(tmp, "staged_norm")
+                let norm_plan: McDriverLaunchSpec = stage_plan
+                norm_plan.game_dir = gd_norm.clone()
+                norm_plan.natives_dir = pjoin(gd_norm, "natives")
+                let st_nw: Vec<str> = Vec.new<str>()
+                assert md_stage_gamedir_with_seed(norm_plan, o, "wn", "normal", .Some(123456i64), "creative", .Some(true), mut st_nw) is .Ok(_)
+                let wgs_flat: Vec<u8> = fs_read_bytes(pjoin(pjoin(pjoin(pjoin(pjoin(gd, "saves"), "w1"), "data"), "minecraft"), "world_gen_settings.dat")) ?? Vec.new<u8>()
+                let wgs_norm: Vec<u8> = fs_read_bytes(pjoin(pjoin(pjoin(pjoin(pjoin(gd_norm, "saves"), "wn"), "data"), "minecraft"), "world_gen_settings.dat")) ?? Vec.new<u8>()
+                assert wgs_flat.len() > 0u64 && wgs_norm.len() > 0u64
+                assert !std.bytes.eq(wgs_flat.view_of(), wgs_norm.view_of())
+                // Parse world.preset = "normal" with numeric and string 64-bit seeds.
+                let .Ok(ex_num) = mc_driver_parse_scenario_lifecycle("{\"world\":{\"name\":\"wn\",\"preset\":\"normal\",\"seed\":-42}}", "", 0.015f64, 0.015f64) else { assert false; return }
+                assert ex_num.world_preset == "normal" && ex_num.world_seed == .Some(-42i64) && ex_num.warnings.len() == 0u64
+                let .Ok(ex_str) = mc_driver_parse_scenario_lifecycle("{\"world\":{\"name\":\"wn\",\"preset\":\"normal\",\"seed\":\"9007199254740993\"}}", "", 0.015f64, 0.015f64) else { assert false; return }
+                assert ex_str.world_seed == .Some(9007199254740993i64)
+                assert mc_driver_parse_scenario_lifecycle("{\"world\":{\"name\":\"wn\",\"seed\":\"abc\"}}", "", 0.015f64, 0.015f64) is .Err(_)
             },
             .Err(_) => assert false,
         }

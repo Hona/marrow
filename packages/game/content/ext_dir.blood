@@ -108,6 +108,8 @@ priv struct MextSpans {
     pub mbtn: TableSpan
     pub has_mbap: bool
     pub mbap: TableSpan
+    pub has_mbtp: bool
+    pub mbtp: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -133,6 +135,8 @@ priv fn empty_mext_spans() -> MextSpans {
         mbtn: empty_span()
         has_mbap: false
         mbap: empty_span()
+        has_mbtp: false
+        mbtp: empty_span()
     }
 }
 
@@ -384,6 +388,10 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
+    match append_mbtp_subtable(mut b, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -607,6 +615,12 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                 match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_ANIM_PARTICLE_MAGIC, STRIDE_BLOCK_ANIM_PARTICLE, BLOCK_ANIM_PARTICLE_VERSION, BLOCK_ANIM_PARTICLE_MAX_COUNT) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mbap = true; spans.mbap = value },
+                }
+            } else if tag == BLOCK_TINT_PROC_MAGIC {
+                if e_ver.to_u32() != BLOCK_TINT_PROC_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, BLOCK_TINT_PROC_MAGIC, STRIDE_BLOCK_TINT_PROC, BLOCK_TINT_PROC_VERSION, BLOCK_TINT_PROC_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mbtp = true; spans.mbtp = value },
                 }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)

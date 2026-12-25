@@ -7568,17 +7568,17 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 106, "expected 106 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 112, "expected 112 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 194,
-            "expected 194 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 200,
+            "expected 200 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 195,
-            "expected 195 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 201,
+            "expected 201 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 196, "expected 196 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 202, "expected 202 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, false), "client targets EffectsInInventory");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_EFFECTS_IN_INVENTORY, true), "server skips EffectsInInventory");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_RECIPE_BOOK_COMPONENT, false), "client targets RecipeBookComponent");
@@ -7748,7 +7748,13 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_ORE_FEATURE,
             Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL,
             Mc264Hooks.CLS_STRUCTURE_PROCESSOR_LIST,
-            Mc264Hooks.CLS_JIGSAW_PLACER
+            Mc264Hooks.CLS_JIGSAW_PLACER,
+            Mc264Hooks.CLS_MULTI_NOISE_BIOME_SOURCE,
+            Mc264Hooks.CLS_BIOME_SOURCE,
+            Mc264Hooks.CLS_CHUNK_GENERATOR,
+            Mc264Hooks.CLS_SEQUENCE_RULE,
+            Mc264Hooks.CLS_MATERIAL_RULE_HOLDER,
+            Mc264Hooks.CLS_NOISE_GENERATOR_SETTINGS
         )) {
             check(Mc264Hooks.isTargetClass(cls, true), "server targets " + cls);
             check(Mc264Hooks.isTargetClass(cls, false), "client targets " + cls);
@@ -8641,6 +8647,47 @@ public final class Mc264HooksTest {
                         check(inv.contains(Mc264Hooks.WORLDGEN_ADDITIONS + ".getShuffledTemplates")
                                 && !inv.contains(Mc264Hooks.CLS_STRUCTURE_TEMPLATE_POOL + ".getShuffledTemplates"),
                             "patched 26.4.1 JigsawPlacement$Placer.tryPlacingChildren redirects getShuffledTemplates");
+                    } else if (Mc264Hooks.CLS_MULTI_NOISE_BIOME_SOURCE.equals(internal)) {
+                        check(methodInvokes(patched, "parameters", "()Lnet/minecraft/world/level/biome/Climate$ParameterList;")
+                                .contains(Mc264Hooks.BIOME_REGIONS + ".filterParameters"),
+                            "patched 26.4.1 MultiNoiseBiomeSource.parameters calls filterParameters");
+                        check(methodInvokes(patched, "createResolver",
+                                "(Lnet/minecraft/world/level/biome/Climate$Sampler;)Lnet/minecraft/world/level/biome/NoiseBiomeResolver;")
+                                .contains(Mc264Hooks.BIOME_REGIONS + ".wrapResolver"),
+                            "patched 26.4.1 MultiNoiseBiomeSource.createResolver calls wrapResolver");
+                        check(methodInvokes(patched, "createResolverForChunk",
+                                "(Lnet/minecraft/world/level/biome/Climate$Sampler;IIIIII)Lnet/minecraft/world/level/biome/NoiseBiomeResolver;")
+                                .contains(Mc264Hooks.BIOME_REGIONS + ".overrideResolverForChunk"),
+                            "patched 26.4.1 MultiNoiseBiomeSource.createResolverForChunk calls overrideResolverForChunk");
+                    } else if (Mc264Hooks.CLS_BIOME_SOURCE.equals(internal)) {
+                        check(methodInvokes(patched, "possibleBiomes", "()Ljava/util/Set;")
+                                .contains(Mc264Hooks.BIOME_REGIONS + ".filterPossibleBiomes"),
+                            "patched 26.4.1 BiomeSource.possibleBiomes calls filterPossibleBiomes");
+                    } else if (Mc264Hooks.CLS_CHUNK_GENERATOR.equals(internal)) {
+                        Set<String> inv = methodInvokes(patched, "<init>",
+                            "(Lnet/minecraft/world/level/biome/BiomeSource;Ljava/util/function/Function;)V");
+                        check(inv.contains(Mc264Hooks.BIOME_REGIONS + ".wrapFeaturesPerStep")
+                                && !inv.contains("com/google/common/base/Suppliers.memoize"),
+                            "patched 26.4.1 ChunkGenerator.<init> redirects Suppliers.memoize to wrapFeaturesPerStep");
+                    } else if (Mc264Hooks.CLS_SEQUENCE_RULE.equals(internal)) {
+                        check(methodInvokes(patched, "compile",
+                                "(Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;")
+                                .contains(Mc264Hooks.MATERIAL_RULES + ".overrideSequenceCompile"),
+                            "patched 26.4.1 SequenceRule.compile calls overrideSequenceCompile");
+                        check(methodInvokes(patched, "sequence", "()Ljava/util/List;")
+                                .contains(Mc264Hooks.MATERIAL_RULES + ".filterSequence"),
+                            "patched 26.4.1 SequenceRule.sequence calls filterSequence");
+                    } else if (Mc264Hooks.CLS_MATERIAL_RULE_HOLDER.equals(internal)) {
+                        check(methodInvokes(patched, "compile",
+                                "(Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;")
+                                .contains(Mc264Hooks.MATERIAL_RULES + ".overrideHolderCompile"),
+                            "patched 26.4.1 MaterialRule$HolderHolder.compile calls overrideHolderCompile");
+                    } else if (Mc264Hooks.CLS_NOISE_GENERATOR_SETTINGS.equals(internal)) {
+                        check(methodInvokes(patched, "materialRule", "()Lnet/minecraft/core/Holder;")
+                                .contains(Mc264Hooks.MATERIAL_RULES + ".filterSettingsRule"),
+                            "patched 26.4.1 NoiseGeneratorSettings.materialRule calls filterSettingsRule");
                     } else if (Mc264Hooks.CLS_PARTICLE_RESOURCES.equals(internal)) {
                         Set<String> prInv = methodInvokes(patched, "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V");
                         check(prInv.contains(Mc264Hooks.CLIENT_REGISTRY_SWAP + ".captureVanillaParticleProvidersOnce")

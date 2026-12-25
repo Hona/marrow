@@ -297,6 +297,113 @@ test "mext_mbap_block_anim_particle_roundtrip_merge_and_validation" {
     assert bad_fl.finish_checked() is .Err(.MalformedPacket)
 }
 
+test "mext_mbtp_procedural_hsb_tint_roundtrip_merge_and_validation" {
+    assert BLOCK_TINT_PROC_MAGIC == 0x5054_424Du32
+    assert STRIDE_BLOCK_TINT_PROC == 48u32
+    assert BLOCK_TINT_STATIC_MAX == 5u8
+    assert BLOCK_TINT_HSB_LINEAR == 6u8
+    assert BLOCK_TINT_HSB_SINE == 7u8
+    assert BLOCK_TINT_MAX == 7u8
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.set_block_tint("ru", "prismarite_cluster", BLOCK_TINT_CONSTANT, 0xFFFFFFFFu32)
+    b1.set_block_tint_hsb_linear("ru", "prismarite_cluster", HsbLinearTint {
+        default_argb: 0xFF000000u32
+        wx: 1.0f32
+        wy: 0.0f32
+        wz: 1.0f32
+        period: 10.0f32
+        hue_offset: 0.0f32
+        saturation: 0.5f32
+        brightness: 0.5f32
+    })
+    // Duplicate (block_hash, tint_index) keeps the last write.
+    b1.set_block_tint_hsb_linear("ru", "prismarite_cluster", HsbLinearTint {
+        default_argb: 0xFFFF88CCu32
+        wx: 1.0f32
+        wy: 0.0f32
+        wz: 1.0f32
+        period: 50.0f32
+        hue_offset: 0.25f32
+        saturation: 0.9f32
+        brightness: 1.0f32
+    })
+    b1.set_block_tint_hsb_sine_layer("ru", "prismarite_cluster", 1u8, HsbSineTint {
+        default_argb: 0xFFDDAA33u32
+        sx: 12.0f32
+        sz: 24.0f32
+        amp_in: 1.5f32
+        amp_out: 0.08f32
+        hue_offset: 0.12f32
+        saturation: 0.85f32
+        brightness: 0.95f32
+    })
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let .Ok(v1) = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.block_tint_count() == 1u32
+    assert v1.block_tint_proc_count() == 2u32
+    let .Some(p0) = v1.block_tint_proc_at(r1.view_of(), 0u32) else { assert false; return }
+    let .Some(p1) = v1.block_tint_proc_at(r1.view_of(), 1u32) else { assert false; return }
+    assert p0.block_hash == id_hash("ru", "prismarite_cluster") && p0.tint_index == 0u8
+    assert p0.tint_kind == BLOCK_TINT_HSB_LINEAR && p0.default_argb == 0xFFFF88CCu32
+    assert p0.p0.to_bits() == 1.0f32.to_bits() && p0.p1.to_bits() == 0.0f32.to_bits()
+    assert p0.p2.to_bits() == 1.0f32.to_bits() && p0.p3.to_bits() == 50.0f32.to_bits()
+    assert p0.hue_offset.to_bits() == 0.25f32.to_bits()
+    assert p0.saturation.to_bits() == 0.9f32.to_bits() && p0.brightness.to_bits() == 1.0f32.to_bits()
+    assert p1.tint_index == 1u8 && p1.tint_kind == BLOCK_TINT_HSB_SINE
+    assert p1.p0.to_bits() == 12.0f32.to_bits() && p1.p1.to_bits() == 24.0f32.to_bits()
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_block_tint_hsb_linear("ru", "eucalyptus_log", HsbLinearTint {
+        default_argb: 0xFFCC9999u32
+        wx: 1.0f32
+        wy: 1.0f32
+        wz: 1.0f32
+        period: 25.0f32
+        hue_offset: 0.0f32
+        saturation: 0.5f32
+        brightness: 0.8f32
+    })
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.block_tint_count() == 1u32
+    assert vm.block_tint_proc_count() == 3u32
+
+    // Static MBTN rejects procedural kinds; MBTP rejects zero divisors, NaN, and out-of-range sat/bri.
+    let bad_static: ContentPackBuilder = ContentPackBuilder.new()
+    bad_static.set_block_tint("ru", "bad", BLOCK_TINT_HSB_LINEAR, 0u32)
+    assert bad_static.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_period: ContentPackBuilder = ContentPackBuilder.new()
+    bad_period.set_block_tint_hsb_linear("ru", "bad", HsbLinearTint {
+        default_argb: 0xFFFFFFFFu32, wx: 1.0f32, wy: 0.0f32, wz: 0.0f32,
+        period: 0.0f32, hue_offset: 0.0f32, saturation: 1.0f32, brightness: 1.0f32,
+    })
+    assert bad_period.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_sx: ContentPackBuilder = ContentPackBuilder.new()
+    bad_sx.set_block_tint_hsb_sine("ru", "bad", HsbSineTint {
+        default_argb: 0xFFFFFFFFu32, sx: 0.0f32, sz: 10.0f32, amp_in: 1.0f32,
+        amp_out: 0.1f32, hue_offset: 0.0f32, saturation: 1.0f32, brightness: 1.0f32,
+    })
+    assert bad_sx.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_sat: ContentPackBuilder = ContentPackBuilder.new()
+    bad_sat.set_block_tint_hsb_linear("ru", "bad", HsbLinearTint {
+        default_argb: 0xFFFFFFFFu32, wx: 1.0f32, wy: 0.0f32, wz: 0.0f32,
+        period: 25.0f32, hue_offset: 0.0f32, saturation: 1.5f32, brightness: 1.0f32,
+    })
+    assert bad_sat.finish_checked() is .Err(.MalformedPacket)
+
+    let bad_nan: ContentPackBuilder = ContentPackBuilder.new()
+    bad_nan.set_block_tint_hsb_linear("ru", "bad", HsbLinearTint {
+        default_argb: 0xFFFFFFFFu32, wx: std.f32.from_bits(0x7FC0_0000u32), wy: 0.0f32, wz: 0.0f32,
+        period: 25.0f32, hue_offset: 0.0f32, saturation: 0.5f32, brightness: 0.5f32,
+    })
+    assert bad_nan.finish_checked() is .Err(.MalformedPacket)
+}
+
 test "MIT2 max_anvil_name_len and MITX_FLAG_LECTERN_BOOK round-trip and bounds" {
     assert MITX_FLAG_LECTERN_BOOK == (1u32 << 17u32)
     assert (MITX_FLAGS_MASK & MITX_FLAG_LECTERN_BOOK) == MITX_FLAG_LECTERN_BOOK

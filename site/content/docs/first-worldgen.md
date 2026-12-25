@@ -153,3 +153,61 @@ For a hand-made world with fixed heights or biomes, use the data-only `marrow:gr
 - **Fail-closed loading:** A missing file or a file whose raw (or inflated) byte length does not equal `width * height * bytes_per_cell` fails decoding with an error naming the file, resolved VFS path, expected byte count, and actual byte count or reason. For `"deflate"`, Marrow allocates only the bounded `expected` buffer, rejects truncated streams, streams with even 1 extra inflated byte, trailing bytes after stream end, and bad Adler-32 checksums.
 - **Server-only and restart-only:** `DENSITY_FUNCTION_TYPE` is not synced to clients and registers with a stable lifecycle (no extra experimental warning, no new capability, and no ABI/SDK schema change). Like other `data/<ns>/marrow_worldgen/` files, `.bin` grids are restart-only in `marrow dev`.
 - **Why raw cells instead of PNG:** Raw `u8` and `i16_le` buffers avoid gamma, color-space, and bit-depth conversion surprises, store signed heights directly (such as `y = -64`), and let Marrow check exact byte size before reading.
+
+## Composable biome regions and surface rules {#biome-regions}
+
+Multiple biome mods can inject Overworld, cave, Nether, or custom-dimension biomes and surface rules without overwriting `data/minecraft/dimension/*.json` or `data/minecraft/worldgen/material_rule/*.json`. Both files are zero-ABI, restart-only, and run on both integrated and dedicated servers before `MinecraftServer.createLevels()`.
+
+### `data/<ns>/marrow_worldgen/biome_regions.json`
+
+- **`add_parameters`:** Appends 6D `Climate.ParameterPoint` entries (`temperature`, `humidity`, `continentalness`, `erosion`, `depth`, `weirdness`, optional `offset` defaulting to `0.0`) to the target dimension's `MultiNoiseBiomeSource`.
+- **`regions` and `replacements`:** Composes weighted biome replacements across all loaded mods into a shared per-target-biome pool (alongside `vanilla_weight`, default `100`). A deterministic, world-seed-salted, domain-warped 2D/3D jittered Voronoi cell hash picks vanilla or a winning region (default `cell_size: 512`, `jitter: 0.75`, `warp: 0.35`, optional `cell_height` for 3D cells and `salt`). Targets accept biome IDs, `#ns:tag` biome tags, or `"*"`. Replacements support optional 6D `climate` ranges, `depth`, `y_range`, and `cell_range` (`[min, max]` in `0..1`).
+- **Standalone `cell_range` overlays:** A replacement with `cell_range` and no `region` acts as a deterministic cellular mask (for example rare deep-cave biomes at `cell_range: [0.9, 1.0]` and `y_range: [-64, -1]`).
+- **Config gating:** Optional `config_key` (`"<mod_id>.<subkey>"`, read from `<gameDir>/config/<mod_id>.bcfg`), `config_default` (default `true`), `invert` (default `false`), `config_weight_key`, `weight_multiplier`, `config_multiplier_key`, `config_multiplier_scale`, and `config_vanilla_weight_key`. Setting an effective weight to `0` disables the entry and omits it from `BiomeSource.possibleBiomes()`.
+
+```json title="data/mymod/marrow_worldgen/biome_regions.json"
+{
+  "regions": [
+    {
+      "id": "mymod:forests",
+      "dimension": "minecraft:overworld",
+      "weight": 100,
+      "targets": ["minecraft:forest"],
+      "config_weight_key": "mymod.forests_weight"
+    }
+  ],
+  "replacements": [
+    {
+      "biome": "mymod:amber_forest",
+      "region": "mymod:forests",
+      "weight": 10,
+      "climate": { "temperature": [-0.45, 0.25] },
+      "config_key": "mymod.enable_amber_forest"
+    }
+  ]
+}
+```
+
+### `data/<ns>/marrow_worldgen/material_rule_additions.json`
+
+Injects `MaterialRule` entries (either a `worldgen/material_rule` registry ID string or an inline rule JSON object) into any `minecraft:worldgen/material_rule` target, including `SequenceRule` targets (`minecraft:overworld/surface`, `minecraft:nether`) and single-rule targets (`minecraft:end`). Entries are sorted deterministically by `(priority ASC, namespace ASC, entry_index ASC)` (default `priority: 100`) and support `position` values `"prepend"` (default), `"after_bedrock"` (after leading `minecraft:bedrock_floor` / `minecraft:bedrock_roof` rules), and `"append"`, plus optional `config_key`, `config_default`, `invert`, and `optional`.
+
+```json title="data/mymod/marrow_worldgen/material_rule_additions.json"
+{
+  "additions": [
+    {
+      "target": "minecraft:overworld/surface",
+      "position": "prepend",
+      "priority": 100,
+      "config_key": "mymod.custom_dirts",
+      "rule": "mymod:overworld/amber_soil"
+    }
+  ]
+}
+```
+
+For headless E2E verification of natural biome and surface-rule generation, set `"world": { "name": "wg", "preset": "normal", "seed": 12345 }` in a `marrow mc-driver` scenario and query `/locate biome`.
+
+## Procedural HSB block tints {#hsb-block-tints}
+
+For worldgen blocks whose color shifts smoothly by block position (such as rainbow crystals, bark, or waving autumn leaves), register zero-upcall, chunk-worker-safe procedural tints in `MEXT`/`MBTP` v1 via `ContentPackBuilder.set_block_tint_hsb_linear` (`BLOCK_TINT_HSB_LINEAR = 6`) or `set_block_tint_hsb_sine` (`BLOCK_TINT_HSB_SINE = 7`), or their `*_layer` variants for `tintindex` `0..=7`. Static biome and constant tints remain in `MEXT`/`MBTN` v1 (`1..=5`), and both tables compose per layer on the same block.

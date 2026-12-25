@@ -1914,6 +1914,7 @@ public final class HostCoreRuntime {
     private volatile Map<Long, McntExtDir.SmithingTemplateDef> smithingTemplatesByItemHash = Collections.emptyMap();
     private volatile McntExtDir.BlockTintDef[] blockTintDefs = new McntExtDir.BlockTintDef[0];
     private volatile Map<Long, McntExtDir.BlockAnimParticleDef> blockAnimParticlesByHash = Collections.emptyMap();
+    private volatile McntExtDir.BlockTintProcDef[] blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -5922,6 +5923,7 @@ public final class HostCoreRuntime {
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.blockAnimParticlesByHash = Collections.emptyMap();
+        this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6213,6 +6215,7 @@ public final class HostCoreRuntime {
         this.smithingTemplatesByItemHash = Collections.emptyMap();
         this.blockTintDefs = new McntExtDir.BlockTintDef[0];
         this.blockAnimParticlesByHash = Collections.emptyMap();
+        this.blockTintProcDefs = new McntExtDir.BlockTintProcDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -15052,15 +15055,17 @@ public final class HostCoreRuntime {
     public McntExtDir.SmithingTemplateDef smithingTemplate(long itemHash) { return smithingTemplatesByItemHash.get(Long.valueOf(itemHash)); }
     /** Returns a defensive copy of loaded {@code MEXT}/{@code MBTN} static block-tint definitions. */
     public McntExtDir.BlockTintDef[] blockTintDefs() { return blockTintDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MBTP} procedural HSB block-tint definitions. */
+    public McntExtDir.BlockTintProcDef[] blockTintProcDefs() { return blockTintProcDefs.clone(); }
     /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
     public McntExtDir.BlockAnimParticleDef blockAnimParticle(long blockHash) { return blockAnimParticlesByHash.get(Long.valueOf(blockHash)); }
-    /** Merges {@code MBTN} and {@code MBAP} block definitions from a parsed {@code MEXT} bundle. */
+    /** Merges {@code MBTN}, {@code MBAP}, and {@code MBTP} block definitions from a parsed {@code MEXT} bundle. */
     public void mergeExtBlockDefs(McntExtDir.Parsed ext) {
         if (ext == null) return;
-        if (ext.blockTints().length > 0) {
-            McntExtDir.BlockTintDef[] add = ext.blockTints();
+        McntExtDir.BlockTintDef[] add = ext.blockTints();
+        if (add.length > 0) {
             McntExtDir.BlockTintDef[] prev = this.blockTintDefs;
             if (prev.length == 0) {
                 this.blockTintDefs = add.clone();
@@ -15076,6 +15081,17 @@ public final class HostCoreRuntime {
                 if (p != null && p.blockHash() != 0L) m.put(Long.valueOf(p.blockHash()), p);
             }
             this.blockAnimParticlesByHash = Collections.unmodifiableMap(m);
+        }
+        McntExtDir.BlockTintProcDef[] addProc = ext.blockTintProcs();
+        if (addProc.length > 0) {
+            McntExtDir.BlockTintProcDef[] prevProc = this.blockTintProcDefs;
+            if (prevProc.length == 0) {
+                this.blockTintProcDefs = addProc.clone();
+            } else {
+                McntExtDir.BlockTintProcDef[] mergedProc = java.util.Arrays.copyOf(prevProc, prevProc.length + addProc.length);
+                System.arraycopy(addProc, 0, mergedProc, prevProc.length, addProc.length);
+                this.blockTintProcDefs = mergedProc;
+            }
         }
     }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */

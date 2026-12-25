@@ -65,6 +65,8 @@ public final class Mc264Hooks {
     public static final String BULK_NET = "com/marrow/mc264/Mc264BulkNet";
     public static final String WORLD_QUERY = "com/marrow/mc264/Mc264WorldQuery";
     public static final String WORLDGEN_ADDITIONS = "com/marrow/mc264/Mc264WorldgenAdditions";
+    public static final String BIOME_REGIONS = "com/marrow/mc264/Mc264BiomeRegions";
+    public static final String MATERIAL_RULES = "com/marrow/mc264/Mc264MaterialRules";
     public static final String PARTICLES = "com/marrow/mc264/Mc264Particles";
     public static final String REGISTRY_SWAP = "com/marrow/mc264/Mc264RegistrySwap";
     public static final String CLIENT_REGISTRY_SWAP = "com/marrow/mc264/Mc264ClientRegistrySwap";
@@ -241,6 +243,18 @@ public final class Mc264Hooks {
         "net/minecraft/world/level/levelgen/structure/templatesystem/StructureProcessorList";
     public static final String CLS_JIGSAW_PLACER =
         "net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer";
+    public static final String CLS_MULTI_NOISE_BIOME_SOURCE =
+        "net/minecraft/world/level/biome/MultiNoiseBiomeSource";
+    public static final String CLS_BIOME_SOURCE =
+        "net/minecraft/world/level/biome/BiomeSource";
+    public static final String CLS_CHUNK_GENERATOR =
+        "net/minecraft/world/level/chunk/ChunkGenerator";
+    public static final String CLS_SEQUENCE_RULE =
+        "net/minecraft/world/level/levelgen/material/rule/SequenceRule";
+    public static final String CLS_MATERIAL_RULE_HOLDER =
+        "net/minecraft/world/level/levelgen/material/rule/MaterialRule$HolderHolder";
+    public static final String CLS_NOISE_GENERATOR_SETTINGS =
+        "net/minecraft/world/level/levelgen/NoiseGeneratorSettings";
     public static final String DESC_JIGSAW_TRY_PLACING =
         "(Lnet/minecraft/world/level/levelgen/structure/PoolElementStructurePiece;"
             + "Lorg/apache/commons/lang3/mutable/MutableObject;IZ"
@@ -1191,6 +1205,89 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool;"
                     + "Lnet/minecraft/util/RandomSource;Ljava/util/List;)Ljava/util/List;",
                 Arg.field(CLS_JIGSAW_PLACER, "pieces", "Ljava/util/List;"))
+        )),
+        // Composable marrow_worldgen biome regions (MultiNoiseBiomeSource) and MaterialRule additions.
+        Map.entry(CLS_MULTI_NOISE_BIOME_SOURCE, List.of(
+            Hook.tailFilterReturn(
+                "parameters",
+                "()Lnet/minecraft/world/level/biome/Climate$ParameterList;",
+                BIOME_REGIONS, "filterParameters",
+                "(Lnet/minecraft/world/level/biome/Climate$ParameterList;"
+                    + "Lnet/minecraft/world/level/biome/MultiNoiseBiomeSource;)"
+                    + "Lnet/minecraft/world/level/biome/Climate$ParameterList;",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "createResolver",
+                "(Lnet/minecraft/world/level/biome/Climate$Sampler;)Lnet/minecraft/world/level/biome/NoiseBiomeResolver;",
+                BIOME_REGIONS, "wrapResolver",
+                "(Lnet/minecraft/world/level/biome/NoiseBiomeResolver;"
+                    + "Lnet/minecraft/world/level/biome/MultiNoiseBiomeSource;"
+                    + "Lnet/minecraft/world/level/biome/Climate$Sampler;)"
+                    + "Lnet/minecraft/world/level/biome/NoiseBiomeResolver;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.headOverrideRef(
+                "createResolverForChunk",
+                "(Lnet/minecraft/world/level/biome/Climate$Sampler;IIIIII)Lnet/minecraft/world/level/biome/NoiseBiomeResolver;",
+                BIOME_REGIONS, "overrideResolverForChunk",
+                "(Lnet/minecraft/world/level/biome/MultiNoiseBiomeSource;"
+                    + "Lnet/minecraft/world/level/biome/Climate$Sampler;IIIIII)"
+                    + "Lnet/minecraft/world/level/biome/NoiseBiomeResolver;",
+                Arg.THIS, Arg.aload(1),
+                Arg.iload(2), Arg.iload(3), Arg.iload(4), Arg.iload(5), Arg.iload(6), Arg.iload(7))
+        )),
+        Map.entry(CLS_BIOME_SOURCE, List.of(
+            Hook.tailFilterReturn(
+                "possibleBiomes",
+                "()Ljava/util/Set;",
+                BIOME_REGIONS, "filterPossibleBiomes",
+                "(Ljava/util/Set;Lnet/minecraft/world/level/biome/BiomeSource;)Ljava/util/Set;",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_CHUNK_GENERATOR, List.of(
+            Hook.redirectInvoke(
+                "<init>",
+                "(Lnet/minecraft/world/level/biome/BiomeSource;Ljava/util/function/Function;)V",
+                InvokeMatch.first(
+                    "com/google/common/base/Suppliers",
+                    "memoize",
+                    "(Lcom/google/common/base/Supplier;)Lcom/google/common/base/Supplier;"),
+                BIOME_REGIONS, "wrapFeaturesPerStep",
+                "(Lcom/google/common/base/Supplier;)Lcom/google/common/base/Supplier;")
+        )),
+        Map.entry(CLS_SEQUENCE_RULE, List.of(
+            Hook.headOverrideRef(
+                "compile",
+                "(Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;",
+                MATERIAL_RULES, "overrideSequenceCompile",
+                "(Lnet/minecraft/world/level/levelgen/material/rule/SequenceRule;"
+                    + "Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "sequence",
+                "()Ljava/util/List;",
+                MATERIAL_RULES, "filterSequence",
+                "(Ljava/util/List;Lnet/minecraft/world/level/levelgen/material/rule/SequenceRule;)Ljava/util/List;",
+                Arg.THIS)
+        )),
+        Map.entry(CLS_MATERIAL_RULE_HOLDER, List.of(
+            Hook.headOverrideRef(
+                "compile",
+                "(Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;",
+                MATERIAL_RULES, "overrideHolderCompile",
+                "(Lnet/minecraft/world/level/levelgen/material/rule/MaterialRule$HolderHolder;"
+                    + "Lnet/minecraft/world/level/levelgen/material/MaterialRuleContext;)"
+                    + "Lnet/minecraft/world/level/levelgen/material/rule/RuleEvaluator;",
+                Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_NOISE_GENERATOR_SETTINGS, List.of(
+            Hook.tailFilterReturn(
+                "materialRule",
+                "()Lnet/minecraft/core/Holder;",
+                MATERIAL_RULES, "filterSettingsRule",
+                "(Lnet/minecraft/core/Holder;)Lnet/minecraft/core/Holder;")
         )),
         Map.entry(CLS_ENTITY_TYPE, List.of(
             // Tag MarrowEntity instances created with EntitySpawnReason.LOAD so ENTITY_EVENT_LOADED

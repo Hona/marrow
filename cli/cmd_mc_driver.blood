@@ -159,8 +159,10 @@ pub struct McDriverScenarioExtra {
     pub reload_steps: Vec<E2eStep>
     /// Optional world folder name declared under `world.name`.
     pub world_name: str
-    /// Optional world preset declared under `world.preset` (for example `superflat`).
+    /// Optional world preset declared under `world.preset` (`superflat` or `normal`).
     pub world_preset: str
+    /// Optional deterministic 64-bit seed declared under `world.seed` for staged worlds.
+    pub world_seed: Option<i64>
     /// Optional validated `/time set` argument from `world.time` (empty when omitted).
     pub world_time: str
     /// Optional validated `/weather` argument from `world.weather` (empty when omitted).
@@ -1498,6 +1500,7 @@ pub fn mc_driver_parse_scenario_lifecycle(
 
     let world_name: str = ""
     let world_preset: str = ""
+    let world_seed: Option<i64> = .None
     let world_time: str = ""
     let world_weather: str = ""
     let world_difficulty: str = ""
@@ -1604,6 +1607,17 @@ pub fn mc_driver_parse_scenario_lifecycle(
                     } else if fvk != .Null {
                         return .Err("world.cheats: expected boolean")
                     }
+                } else if fk == "seed" {
+                    if fvk == .Number {
+                        let sv: i64 = try { f.value.as_i64()? } catch { std.json.Bad { .. } => return .Err("world.seed: expected signed 64-bit integer") }
+                        world_seed = .Some(sv)
+                    } else if fvk == .Str {
+                        let ss: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("world.seed: malformed string") }
+                        let sv: i64 = try { std.num.parse_i64(ss)? } catch { std.Malformed { .. } => return .Err("world.seed: expected signed 64-bit integer string"), std.Overflow { .. } => return .Err("world.seed: integer out of i64 range") }
+                        world_seed = .Some(sv)
+                    } else if fvk != .Null {
+                        return .Err("world.seed: expected signed 64-bit integer or string")
+                    }
                 } else {
                     warnings.push("unrecognized scenario field 'world.${fk}' ignored")
                 }
@@ -1619,6 +1633,7 @@ pub fn mc_driver_parse_scenario_lifecycle(
         reload_steps: move reload_steps
         world_name: move world_name
         world_preset: move world_preset
+        world_seed: world_seed
         world_time: move world_time
         world_weather: move world_weather
         world_difficulty: move world_difficulty
@@ -2599,10 +2614,12 @@ priv fn md_apply_world_setup(
     }
 }
 
-priv fn md_stage_superflat_world(
+priv fn md_stage_preset_world(
     game_dir: str,
     version: str,
     world_name: str,
+    normal_overworld: bool,
+    world_seed: Option<i64>,
     world_mode: str,
     world_cheats: Option<bool>,
 ) -> Result<(), str> needs { std.sys.Fs } {
@@ -2612,6 +2629,12 @@ priv fn md_stage_superflat_world(
     }
     let cfg: launcher.ArenaConfig = md_arena_config_for_version(version)?
     cfg.name = world_name.clone()
+    if normal_overworld {
+        cfg.spawn_y = 64i32
+    }
+    if world_seed is .Some(sd) {
+        cfg.seed = sd
+    }
     if world_mode.len() > 0u64 {
         if md_world_mode_to_game_type(world_mode) is .Some(gt) {
             cfg.game_type = gt
@@ -2620,13 +2643,17 @@ priv fn md_stage_superflat_world(
     if world_cheats is .Some(allow) {
         cfg.allow_commands = allow
     }
-    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_arena_world_files(cfg)
+    let files: Vec<launcher.ArenaFile> = if normal_overworld {
+        launcher.build_quiet_normal_world_files(cfg)
+    } else {
+        launcher.build_quiet_arena_world_files(cfg)
+    }
     let i: u64 = 0u64
     while i < files.len() {
         let dst: str = pjoin(wdir, files[i].rel_path)
         let _mk: bool = fs_mkdir_all(pparent(dst))
         if !fs_write_bytes(dst, files[i].bytes.view_of()) {
-            return .Err("failed to write superflat world file: ${dst}")
+            return .Err("failed to write staged world file: ${dst}")
         }
         i += 1u64
     }
@@ -2638,6 +2665,19 @@ priv fn md_stage_gamedir(
     opts: McDriverOptions,
     world_name: str,
     world_preset: str,
+    world_mode: str,
+    world_cheats: Option<bool>,
+    mut warnings: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    md_stage_gamedir_with_seed(plan, opts, world_name, world_preset, .None, world_mode, world_cheats, mut warnings)
+}
+
+priv fn md_stage_gamedir_with_seed(
+    plan: McDriverLaunchSpec,
+    opts: McDriverOptions,
+    world_name: str,
+    world_preset: str,
+    world_seed: Option<i64>,
     world_mode: str,
     world_cheats: Option<bool>,
     mut warnings: Vec<str>,
@@ -2661,8 +2701,13 @@ priv fn md_stage_gamedir(
         }
         let target_name: str = if world_name.len() > 0u64 { world_name.clone() } else { pbase(opts.world_dir) }
         bab_copy_world_read_only(opts.world_dir, pjoin(pjoin(plan.game_dir, "saves"), target_name))?
-    } else if world_name.len() > 0u64 && (world_preset.len() == 0u64 || ascii_lower_str(world_preset) == "superflat") {
-        md_stage_superflat_world(plan.game_dir, plan.version, world_name, world_mode, world_cheats)?
+    } else if world_name.len() > 0u64 {
+        let preset_lc: str = ascii_lower_str(world_preset)
+        if preset_lc.len() == 0u64 || preset_lc == "superflat" {
+            md_stage_preset_world(plan.game_dir, plan.version, world_name, false, world_seed, world_mode, world_cheats)?
+        } else if preset_lc == "normal" {
+            md_stage_preset_world(plan.game_dir, plan.version, world_name, true, world_seed, world_mode, world_cheats)?
+        }
     }
     if opts.shaderpacks_dir.len() > 0u64 {
         if !fs_is_dir(opts.shaderpacks_dir) {
@@ -4036,6 +4081,7 @@ priv fn md_run_single_version(
 
     let world_name: str = ""
     let world_preset: str = ""
+    let world_seed: Option<i64> = .None
     let world_mode: str = ""
     let world_cheats: Option<bool> = .None
     let merged_options: Vec<McDriverOptionEntry> = Vec.new<McDriverOptionEntry>()
@@ -4048,6 +4094,11 @@ priv fn md_run_single_version(
         }
         if world_preset.len() == 0u64 && items[wi].extra.world_preset.len() > 0u64 {
             world_preset = items[wi].extra.world_preset.clone()
+        }
+        if world_seed is .None {
+            if items[wi].extra.world_seed is .Some(sd) {
+                world_seed = .Some(sd)
+            }
         }
         if world_mode.len() == 0u64 && items[wi].extra.world_mode.len() > 0u64 {
             world_mode = items[wi].extra.world_mode.clone()
@@ -4102,8 +4153,14 @@ priv fn md_run_single_version(
         if world_cheats is .Some(_) {
             scenario_warnings.push("ignoring scenario field 'world.cheats' because --world supplies an existing save")
         }
-    } else if world_name.len() > 0u64 && world_preset.len() > 0u64 && ascii_lower_str(world_preset) != "superflat" {
-        scenario_warnings.push("unsupported scenario field 'world.preset=${world_preset}' (only 'superflat' is auto-staged; pass --world for custom saves)")
+        if world_seed is .Some(_) {
+            scenario_warnings.push("ignoring scenario field 'world.seed' because --world supplies an existing save")
+        }
+    } else if world_name.len() > 0u64 && world_preset.len() > 0u64 {
+        let plc: str = ascii_lower_str(world_preset)
+        if plc != "superflat" && plc != "normal" {
+            scenario_warnings.push("unsupported scenario field 'world.preset=${world_preset}' (only 'superflat' and 'normal' are auto-staged; pass --world for custom saves)")
+        }
     }
     if world_name.len() == 0u64 {
         let nwi: u64 = 0u64
@@ -4204,7 +4261,7 @@ priv fn md_run_single_version(
     }
 
     let stage_warnings: Vec<str> = Vec.new<str>()
-    match md_stage_gamedir(plan, opts, world_name, world_preset, world_mode, world_cheats, mut stage_warnings) {
+    match md_stage_gamedir_with_seed(plan, opts, world_name, world_preset, world_seed, world_mode, world_cheats, mut stage_warnings) {
         .Ok(()) => (),
         .Err(msg) => return .Ok([md_row(version, "live_e2e", "fail", 0u64, msg)]),
     }
