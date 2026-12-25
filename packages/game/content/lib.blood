@@ -316,6 +316,27 @@ pub const BLOCK_EXTRAS_HEADER_BYTES: u64 = 16u64
 /// Fixed byte stride of one `MBLX` block-extras record (`48` bytes).
 pub const STRIDE_BLOCK_EXTRAS: u32 = 48u32
 
+/// Header flag bit indicating an optional trailing `MCRT` custom advancement criterion-trigger table is present.
+///
+/// When set, the reserved `u32` at byte offset `0x0DC` (`TBL_PARTICLE` directory entry `+12`)
+/// holds the 8-byte-aligned byte offset of the `MCRT` table within `total_bytes`.
+pub const CONTENT_FLAG_CRITERION_TRIGGERS: u32 = 1u32 << 14u32
+
+/// Little-endian 4-byte magic word (`"MCRT"`, `0x5452434D`) starting the optional criterion-trigger table.
+pub const CRITERION_TRIGGER_MAGIC: u32 = 0x5452_434Du32
+
+/// Binary format version of the optional trailing `MCRT` table (`1`).
+pub const CRITERION_TRIGGER_VERSION: u32 = 1u32
+
+/// Fixed header size in bytes of the optional trailing `MCRT` table (`16` bytes).
+pub const CRITERION_TRIGGER_HEADER_BYTES: u64 = 16u64
+
+/// Fixed byte stride of one `MCRT` criterion-trigger record (`24` bytes).
+pub const STRIDE_CRITERION_TRIGGER: u32 = 24u32
+
+/// Maximum number of custom criterion triggers allowed in one `MCRT` table (`4096`).
+pub const CRITERION_TRIGGER_MAX_COUNT: u64 = 4096u64
+
 /// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
 pub const TABLE_COUNT: u64 = 16u64
 

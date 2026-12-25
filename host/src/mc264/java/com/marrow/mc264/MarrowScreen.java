@@ -43,6 +43,7 @@ final class MarrowScreen extends Screen {
     }
 
     static void open(Minecraft mc, Mc264Adapter adapter, Screen parent, boolean pausesGame, boolean menuBackground) {
+        Mc264Wearables.captureParentScreen(parent != null ? parent : mc.gui.screen());
         mc.gui.setScreen(new MarrowScreen(adapter, parent, pausesGame, menuBackground));
     }
 

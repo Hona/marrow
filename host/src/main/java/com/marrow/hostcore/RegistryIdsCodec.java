@@ -59,6 +59,8 @@ public final class RegistryIdsCodec {
     public static final String REG_MOB_EFFECT = "minecraft:mob_effect";
     /** Canonical identifier for the built-in potion registry. */
     public static final String REG_POTION = "minecraft:potion";
+    /** Canonical registry ID for {@code BuiltInRegistries.ATTRIBUTE}. */
+    public static final String REG_ATTRIBUTE = "minecraft:attribute";
     /** Canonical identifier for the dynamic world enchantment registry. */
     public static final String REG_ENCHANTMENT = "minecraft:enchantment";
     /** Canonical identifier for the dynamic world biome registry. */

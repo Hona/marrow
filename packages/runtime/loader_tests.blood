@@ -684,7 +684,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 520u32
+        assert total_ops == 532u32
 
         // Contiguous Core opcodes through OP_CORE_DEV_EMIT (0x0028) and bounds check at 0x0029.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -825,7 +825,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_REQUEST_CURSOR) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_SLOT_META_EX) == ui_bit
         assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_ITEM_CREATIVE_ORDER) == ui_bit
-        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0576u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_UI, marrow.OP_UI_MENU_MOUNT_ENTITY) == ui_bit
+        assert required_cap_for_op(abi_vtable.SVC_UI, 0x0577u32) == 0u64
 
         // Contiguous WorldRead opcodes through OP_WR_BLOCK_PLACEMENT_STATE (0x075A) and bounds check at 0x075B.
         let wr_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_READ)
@@ -928,7 +929,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_MENU_INFO) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_MENU_SLOTS) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_MATCH_CRAFTING) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0775u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_ENTITY_EQUIP_MASK) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x0777u32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -997,7 +999,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_BLOCK_EVENT_REPLY) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_APPLY_BONEMEAL) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_BLOCK_MINING) == ww_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x0859u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_DISPENSE_SET_RESULT) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x085Fu32) == 0u64
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~ww_bit), BMOD_SLOT_FLAG_ACTIVE)
         assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot, marrow.OP_WW_SET_DAMAGE_OUT, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot, ww_bit, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)

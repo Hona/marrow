@@ -1649,8 +1649,11 @@ priv fn svc_dispatch_ui_screen_meta(
             rt_box_put<HostBridge>(bh, move b_bx)
             return abi_vtable.SVC_ERR_DENIED
         }
+        let is_inv: bool = kind == marrow.VANILLA_SCREEN_INVENTORY || kind == marrow.VANILLA_SCREEN_CREATIVE_OR_INVENTORY
+        let screen_ok: bool = rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+            || (is_inv && !b_sl[0u64].marrow_screen_open)
         let ok: bool = kind < marrow.VANILLA_SCREEN_COUNT
-            && rt_caller_owns_active_screen(b_sl[0u64], mod_slot)
+            && screen_ok
             && rt_allow_host_action(mut b_sl[0u64])
             && rt_msa_enqueue(mut b_sl[0u64].screen_meta, rt_msa_encode_u8(MSA1_OPEN_VANILLA_SCREEN, mod_slot, kind))
         rt_box_put<HostBridge>(bh, move b_bx)

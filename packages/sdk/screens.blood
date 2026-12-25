@@ -135,8 +135,16 @@ pub const VANILLA_SCREEN_OPTIONS: u8 = 0u8
 pub const VANILLA_SCREEN_CREDITS: u8 = 1u8
 /// `Ui.open_vanilla_screen`: vanilla `KeyBindsScreen`.
 pub const VANILLA_SCREEN_KEY_BINDS: u8 = 2u8
+/// `Ui.open_vanilla_screen`: vanilla `InventoryScreen` (replaces active `MarrowScreen` or opens when none is open).
+pub const VANILLA_SCREEN_INVENTORY: u8 = 3u8
+/// `Ui.open_vanilla_screen`: `CreativeModeInventoryScreen` in Creative, else `InventoryScreen` (replaces active `MarrowScreen` or opens when none is open).
+pub const VANILLA_SCREEN_CREATIVE_OR_INVENTORY: u8 = 4u8
+/// `Ui.open_vanilla_screen`: close active `MarrowScreen` and return to the vanilla screen open before it.
+pub const VANILLA_SCREEN_RETURN_PARENT: u8 = 5u8
+/// `Ui.open_vanilla_screen`: vanilla `ControlsScreen` (suspends active `MarrowScreen` as parent).
+pub const VANILLA_SCREEN_CONTROLS: u8 = 6u8
 /// Number of `VANILLA_SCREEN_*` variants.
-pub const VANILLA_SCREEN_COUNT: u8 = 3u8
+pub const VANILLA_SCREEN_COUNT: u8 = 7u8
 
 /// `Ui.request_cursor`: default arrow cursor.
 pub const CURSOR_DEFAULT: u8 = 0u8

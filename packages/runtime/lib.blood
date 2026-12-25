@@ -6156,6 +6156,7 @@ priv fn flush_bridge_outputs(
         core.world_borrow_mask = core.world_borrow_mask & (~(1u8 << flush_dom.to_u8()))
     }
     rt_commit_live_world_to_core(mut core, mut b_sl37[0u64])
+    rt_wearables_flush_pending(mut b_sl37[0u64])
     let sb_traps: Vec<ServicePendingTrap> = rt_sb_take_pending_traps(mut b_sl37[0u64])
     let sb_now_ns: u64 = b_sl37[0u64].time_ns
     let bridge_dirty_saves: bool = b_sl37[0u64].world_borrowed
@@ -7945,6 +7946,11 @@ priv fn rt_dispatch_ext_hook_with_core(
     } else if ext_id == wire.EXT_HOOK_ID_ENTITY_TRACK {
         match marrow.decode_entity_track_event(mbox) {
             .Some(ev) => .Some(marrow.entity_track_event_context(ev)),
+            .None => .None,
+        }
+    } else if ext_id == wire.EXT_HOOK_ID_DISPENSE {
+        match marrow.decode_dispense_event(mbox) {
+            .Some(ev) => .Some(marrow.dispense_event_context(ev)),
             .None => .None,
         }
     } else {

@@ -227,7 +227,20 @@ public final class Mc264CraftBlockOps {
                 }
             }
         }
-        return DispenseBehavior.dispense(behaviors, source, stack);
+        int dispSlot = 0;
+        if (source != null && stack != null) {
+            DispenserBlockEntity be = source.blockEntity();
+            if (be != null) {
+                int sz = be.getContainerSize();
+                for (int i = 0; i < sz; i++) {
+                    if (be.getItem(i) == stack) {
+                        dispSlot = i;
+                        break;
+                    }
+                }
+            }
+        }
+        return Mc264Attributes.onDispense(behaviors, source, stack, dispSlot);
     }
 
     /** Packs {@code BEV_FLAG_*} bits for an {@link Entity}. */

@@ -618,6 +618,16 @@ public final class HostCoreRuntime {
     /** 1-based extended hook ID for server-side {@code .BlockEvent} ({@code on_block_event}) and host {@code BEV1} bridge. */
     public static final int EXT_HOOK_ID_BLOCK_EVENT = 7;
 
+    /** 1-based extended hook ID for server-side {@code .Dispense} ({@code on_dispense}). */
+    public static final int EXT_HOOK_ID_DISPENSE = 8;
+    /** Little-endian FourCC magic ({@code "MDS1"}) for dispenser mailbox records. */
+    public static final int DISPENSE_MAGIC = 0x3153444D;
+    /** Wire format version for {@code MDS1} dispenser mailbox records. */
+    public static final int DISPENSE_VERSION = 1;
+    /** {@code MDS1} flag bit 0: fired from a {@code DropperBlock} rather than a {@code DispenserBlock}. */
+    public static final int DISPENSE_FLAG_DROPPER = 1 << 0;
+    private static final int DISPENSE_FLAG_MASK = DISPENSE_FLAG_DROPPER;
+
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
 
@@ -1751,6 +1761,7 @@ public final class HostCoreRuntime {
     private volatile McntDefs.ParticleDef[] particleDefs = new McntDefs.ParticleDef[0];
     private volatile McntDefs.CustomStatDef[] customStatDefs = new McntDefs.CustomStatDef[0];
     private volatile McntDefs.GameRuleDef[] gameRuleDefs = new McntDefs.GameRuleDef[0];
+    private volatile McntDefs.CriterionTriggerDef[] criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
     private volatile McntDefs.KeybindDef[] keybindDefs = new McntDefs.KeybindDef[0];
@@ -5416,6 +5427,7 @@ public final class HostCoreRuntime {
             this.particleDefs = new McntDefs.ParticleDef[0];
             this.customStatDefs = new McntDefs.CustomStatDef[0];
             this.gameRuleDefs = new McntDefs.GameRuleDef[0];
+        this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
             this.itemMetaByDefId = Collections.emptyMap();
@@ -5554,6 +5566,19 @@ public final class HostCoreRuntime {
             diagRing.warn("MCNT_STAT_PARSE_FAIL", "Failed parsing MCNT custom stat table: " + e.getMessage());
         }
         try {
+            McntDefs.CriterionTriggerDef[] prevTrig = this.criterionTriggerDefs;
+            McntDefs.CriterionTriggerDef[] decodedTrig = McntDefs.parseCriterionTriggers(mcntRaw);
+            if (prevTrig.length == 0) {
+                this.criterionTriggerDefs = decodedTrig;
+            } else if (decodedTrig.length > 0) {
+                McntDefs.CriterionTriggerDef[] merged = java.util.Arrays.copyOf(prevTrig, prevTrig.length + decodedTrig.length);
+                System.arraycopy(decodedTrig, 0, merged, prevTrig.length, decodedTrig.length);
+                this.criterionTriggerDefs = merged;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_MCRT_INVALID", "Ignoring malformed MCRT table: " + e.getMessage());
+        }
+        try {
             McntDefs.GameRuleDef[] prevRules = this.gameRuleDefs;
             McntDefs.GameRuleDef[] decodedRules = McntDefs.parseGameRules(mcntRaw);
             if (prevRules.length == 0) {
@@ -5644,6 +5669,7 @@ public final class HostCoreRuntime {
         this.particleDefs = new McntDefs.ParticleDef[0];
         this.customStatDefs = new McntDefs.CustomStatDef[0];
         this.gameRuleDefs = new McntDefs.GameRuleDef[0];
+        this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
         this.itemMetaByDefId = Collections.emptyMap();
@@ -7036,7 +7062,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_ENTITY_TRACK
             || id == EXT_HOOK_ID_PORT_IO
             || id == EXT_HOOK_ID_CRAFT_EVAL
-            || id == EXT_HOOK_ID_BLOCK_EVENT;
+            || id == EXT_HOOK_ID_BLOCK_EVENT
+            || id == EXT_HOOK_ID_DISPENSE;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -8545,6 +8572,76 @@ public final class HostCoreRuntime {
             drainDeathCommandsForActor(playerEntityId, preHead);
         } else {
             drainServerCommandsForActor(playerEntityId);
+        }
+        return out;
+    }
+
+    /**
+     * Dispatches the server-side {@code .Dispense} extended hook ({@link #EXT_HOOK_ID_DISPENSE})
+     * right before {@code DispenserBlock.dispenseFrom} invokes {@code DispenseBehavior.dispense}.
+     */
+    public int dispatchDispense(
+        int dim,
+        int x,
+        int y,
+        int z,
+        int facing,
+        int slot,
+        long itemHash,
+        int metaId,
+        int count,
+        int flags
+    ) {
+        if (shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return 0;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_DISPENSE", EXT_HOOK_ACTIVE_BIT)) {
+            return 0;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return 0;
+            }
+            long s0 = frame.getLong(base);
+            long s1 = frame.getLong(base + 8L);
+            long s2 = frame.getLong(base + 16L);
+            long s3 = frame.getLong(base + 24L);
+            long s4 = frame.getLong(base + 32L);
+            long s5 = frame.getLong(base + 40L);
+            long s6 = frame.getLong(base + 48L);
+            long s7 = frame.getLong(base + 56L);
+            long s8 = frame.getLong(base + 64L);
+            try {
+                frame.putInt(base, DISPENSE_MAGIC);
+                frame.putShort(base + 4L, (short) DISPENSE_VERSION);
+                frame.putShort(base + 6L, (short) ((facing & 0xFF) | ((slot & 0xFF) << 8)));
+                frame.putInt(base + 8L, flags & DISPENSE_FLAG_MASK);
+                frame.putInt(base + 12L, dim);
+                frame.putInt(base + 16L, x);
+                frame.putInt(base + 20L, y);
+                frame.putInt(base + 24L, z);
+                frame.putInt(base + 28L, count);
+                frame.putLong(base + 32L, itemHash);
+                frame.putInt(base + 40L, metaId);
+                frame.putInt(base + 44L, 0);
+                frame.putLong(base + 48L, 0L);
+                frame.putLong(base + 56L, 0L);
+                frame.putLong(base + 64L, 0L);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_DISPENSE));
+            } finally {
+                frame.putLong(base, s0);
+                frame.putLong(base + 8L, s1);
+                frame.putLong(base + 16L, s2);
+                frame.putLong(base + 24L, s3);
+                frame.putLong(base + 32L, s4);
+                frame.putLong(base + 40L, s5);
+                frame.putLong(base + 48L, s6);
+                frame.putLong(base + 56L, s7);
+                frame.putLong(base + 64L, s8);
+            }
         }
         return out;
     }
@@ -13030,6 +13127,8 @@ public final class HostCoreRuntime {
     public McntDefs.CustomStatDef[] customStatDefs() { return customStatDefs.clone(); }
     /** Returns a defensive copy of loaded {@code MGRL} custom game-rule definitions. */
     public McntDefs.GameRuleDef[] gameRuleDefs() { return gameRuleDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MCRT} custom criterion-trigger definitions. */
+    public McntDefs.CriterionTriggerDef[] criterionTriggerDefs() { return criterionTriggerDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
     /** Returns a copy of decoded {@code MCNT} {@code TBL_KEYBIND} definitions. */
     public McntDefs.KeybindDef[] keybindDefs() { return keybindDefs.clone(); }

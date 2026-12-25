@@ -24,7 +24,8 @@ public final class HostCallCodec {
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
     //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops; 114..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options; 211..299 reserved)
-    //   300+     Unassigned (allocate a new 100-wide block here before adding constants)
+    //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..313 attrs/traits/equip/trigger/dispense; 314..399 reserved)
+    //   400+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
     public static final int HC_BLOCK_PLACEMENT_STATE = 101;

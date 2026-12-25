@@ -244,6 +244,7 @@ priv fn merge_blob(
     mut seen: Vec<Set<u64>>,
     mut seen_stats: Set<u64>,
     mut seen_rules: Set<u64>,
+    mut seen_triggers: Set<u64>,
     mut b: ContentPackBuilder,
 ) -> Result<(), ContentMergeError> {
     // Source block index to builder position, for the blocks this blob won.
@@ -337,6 +338,31 @@ priv fn merge_blob(
         }
         gri += 1u32
     }
+    let ct_count: u32 = view.criterion_trigger_count()
+    let cti: u32 = 0u32
+    while cti < ct_count {
+        if view.criterion_trigger_at(raw, cti) is .Some(ct) {
+            let full_id: [u8] = view.read_str(raw, ct.name_off, ct.name_len)
+            if split_content_id(full_id) is .Some((ns, path)) {
+                let key: u64 = id_hash(ns, path)
+                if seen_triggers.insert(key) {
+                    b.add_criterion_trigger(ns, path)
+                    while counted_texts < b.pool_strs.len() {
+                        text_bytes += b.pool_strs[counted_texts].len()
+                        counted_texts += 1u64
+                    }
+                    if text_bytes > view.str_pool_len.to_u64() {
+                        return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
+                    }
+                } else if strict {
+                    return .Err(.DuplicateId { slot_idx: slot_idx, table_idx: TABLE_COUNT.to_u32() + 2u32, id_hash: key })
+                }
+            } else if strict {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket })
+            }
+        }
+        cti += 1u32
+    }
     copy_multi_box_shapes(raw, kept_blocks, mut b)
     .Ok(())
 }
@@ -371,6 +397,7 @@ pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMe
     let seen: Vec<Set<u64>> = new_seen_tables()
     let seen_stats: Set<u64> = Set.new<u64>()
     let seen_rules: Set<u64> = Set.new<u64>()
+    let seen_triggers: Set<u64> = Set.new<u64>()
     let si: u64 = 0u64
     while si < blobs.len() {
         let raw: [u8] = blobs[si].view_of()
@@ -378,7 +405,7 @@ pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMe
             .Ok { value } => value,
             .Err { error } => return .Err(.InvalidInput { slot_idx: si.to_u32(), error: error }),
         }
-        match merge_blob(si.to_u32(), raw, view, true, mut seen, mut seen_stats, mut seen_rules, mut b) {
+        match merge_blob(si.to_u32(), raw, view, true, mut seen, mut seen_stats, mut seen_rules, mut seen_triggers, mut b) {
             .Ok { .. } => (),
             .Err { error } => return .Err(error),
         }
@@ -415,9 +442,10 @@ pub fn merge_content_packs_keep_first(blobs: [Vec<u8>]) -> Result<Vec<u8>, Conte
     let seen: Vec<Set<u64>> = new_seen_tables()
     let seen_stats: Set<u64> = Set.new<u64>()
     let seen_rules: Set<u64> = Set.new<u64>()
+    let seen_triggers: Set<u64> = Set.new<u64>()
     let vi: u64 = 0u64
     while vi < slots.len() {
-        match merge_blob(slots[vi].to_u32(), blobs[slots[vi]].view_of(), views[vi], false, mut seen, mut seen_stats, mut seen_rules, mut b) {
+        match merge_blob(slots[vi].to_u32(), blobs[slots[vi]].view_of(), views[vi], false, mut seen, mut seen_stats, mut seen_rules, mut seen_triggers, mut b) {
             .Ok { .. } => (),
             .Err { error } => return .Err(error),
         }

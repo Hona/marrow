@@ -33,6 +33,9 @@ public final class Mc264Hooks {
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
     public static final String ENTITY_RENDER_STATE_ACCESS = "com/marrow/hostcore/EntityRenderStateAccess";
     public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
+    public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
+    public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
+    public static final String MOUNT_SCREEN_ACCESS = "com/marrow/hostcore/MountScreenAccess";
     public static final String KEYBINDS = "com/marrow/mc264/Mc264Keybinds";
     public static final String OPTIONS_ACCESS = "com/marrow/hostcore/OptionsAccess";
     public static final String SCREEN_HOOKS = "com/marrow/mc264/Mc264ScreenHooks";
@@ -94,6 +97,10 @@ public final class Mc264Hooks {
         "net/minecraft/client/renderer/entity/state/LivingEntityRenderState";
     public static final String CLS_LIVING_ENTITY_RENDERER =
         "net/minecraft/client/renderer/entity/LivingEntityRenderer";
+    public static final String CLS_AVATAR_RENDERER =
+        "net/minecraft/client/renderer/entity/player/AvatarRenderer";
+    public static final String CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/AbstractMountInventoryScreen";
     public static final String CLS_MODEL_FEATURE_RENDERER =
         "net/minecraft/client/renderer/feature/ModelFeatureRenderer";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
@@ -174,6 +181,12 @@ public final class Mc264Hooks {
     public static final String CLS_ENTITY_TYPE = "net/minecraft/world/entity/EntityType";
     public static final String CLS_ENTITY_STORAGE = "net/minecraft/world/level/chunk/storage/EntityStorage";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String CLS_PIGLIN_AI = "net/minecraft/world/entity/monster/piglin/PiglinAi";
+    public static final String CLS_POWDER_SNOW_BLOCK = "net/minecraft/world/level/block/PowderSnowBlock";
+    public static final String CLS_APPLY_BONUS_COUNT =
+        "net/minecraft/world/level/storage/loot/functions/ApplyBonusCount";
+    public static final String CLS_ENCHANTED_COUNT_INCREASE =
+        "net/minecraft/world/level/storage/loot/functions/EnchantedCountIncreaseFunction";
     public static final String CLS_PLAYER = "net/minecraft/world/entity/player/Player";
     public static final String CLS_FOOD_DATA = "net/minecraft/world/food/FoodData";
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
@@ -545,7 +558,64 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;)V",
                 ADAPTER, "shouldSuppressDeathLoot",
                 "(Lnet/minecraft/world/entity/LivingEntity;)Z",
-                Arg.THIS)
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "canFreeze",
+                "()Z",
+                ATTRIBUTES, "filterCanFreeze",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "canGlide",
+                "()Z",
+                ATTRIBUTES, "filterCanGlide",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "isLookingAtMe",
+                "(Lnet/minecraft/world/entity/LivingEntity;DZZ[D)Z",
+                ATTRIBUTES, "filterIsLookingAtMe",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_PIGLIN_AI, List.of(
+            Hook.tailFilterReturn(
+                "isWearingSafeArmor",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
+                ATTRIBUTES, "filterPiglinSafe",
+                "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_POWDER_SNOW_BLOCK, List.of(
+            Hook.tailFilterReturn(
+                "canEntityWalkOnPowderSnow",
+                "(Lnet/minecraft/world/entity/Entity;)Z",
+                ATTRIBUTES, "filterWalkOnPowderSnow",
+                "(ZLnet/minecraft/world/entity/Entity;)Z",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_APPLY_BONUS_COUNT, List.of(
+            Hook.redirectInvoke(
+                "run",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/storage/loot/LootContext;)Lnet/minecraft/world/item/ItemStack;",
+                InvokeMatch.first(
+                    "net/minecraft/world/item/enchantment/EnchantmentHelper",
+                    "getItemEnchantmentLevel",
+                    "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/ItemInstance;)I"),
+                ATTRIBUTES, "getBonusEnchantmentLevel",
+                "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/ItemInstance;Lnet/minecraft/world/level/storage/loot/LootContext;)I",
+                Arg.aload(2))
+        )),
+        Map.entry(CLS_ENCHANTED_COUNT_INCREASE, List.of(
+            Hook.redirectInvoke(
+                "run",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/storage/loot/LootContext;)Lnet/minecraft/world/item/ItemStack;",
+                InvokeMatch.first(
+                    "net/minecraft/world/item/enchantment/EnchantmentHelper",
+                    "getEnchantmentLevel",
+                    "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I"),
+                ATTRIBUTES, "getLootingEnchantmentLevel",
+                "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/entity/LivingEntity;)I")
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
@@ -718,7 +788,9 @@ public final class Mc264Hooks {
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
                 ENTITY_MOVES, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
-                XP_ORB_BRIDGE, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
+                XP_ORB_BRIDGE, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
+            Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
+                ATTRIBUTES, "onServerEntityTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
         )),
         Map.entry(CLS_EXPERIENCE_ORB, List.of(
             Hook.headVeto(
@@ -1339,7 +1411,38 @@ public final class Mc264Hooks {
                 ENTITY_POSE, "onAfterSetupAnim",
                 "(Lnet/minecraft/client/model/Model;Ljava/lang/Object;)V",
                 Arg.field(CLS_LIVING_ENTITY_RENDERER, "model", "Lnet/minecraft/client/model/EntityModel;"),
-                Arg.aload(1))
+                Arg.aload(1)),
+            Hook.tail(
+                "<init>",
+                "(Lnet/minecraft/client/renderer/entity/EntityRendererProvider$Context;Lnet/minecraft/client/model/EntityModel;F)V",
+                WEARABLES, "onLivingRendererInit",
+                "(Lnet/minecraft/client/renderer/entity/EntityRendererProvider$Context;)V",
+                Arg.aload(1)),
+            Hook.head(
+                "submit",
+                "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                WEARABLES, "onBeforeLivingSubmit",
+                "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;)V",
+                Arg.aload(1)),
+            Hook.beforeInvoke(
+                "submit",
+                "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                InvokeMatch.first("com/mojang/blaze3d/vertex/PoseStack", "popPose", "()V"),
+                WEARABLES, "onSubmitLivingAttachments",
+                "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/model/EntityModel;Ljava/util/List;)V",
+                Arg.aload(1),
+                Arg.aload(2),
+                Arg.aload(3),
+                Arg.field(CLS_LIVING_ENTITY_RENDERER, "model", "Lnet/minecraft/client/model/EntityModel;"),
+                Arg.field(CLS_LIVING_ENTITY_RENDERER, "layers", "Ljava/util/List;"))
+        )),
+        Map.entry(CLS_AVATAR_RENDERER, List.of(
+            Hook.tail(
+                "submitHand",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/resources/Identifier;Lnet/minecraft/client/model/geom/ModelPart;Z)V",
+                WEARABLES, "onSubmitFirstPersonHand",
+                "(Lnet/minecraft/client/renderer/entity/player/AvatarRenderer;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/client/model/geom/ModelPart;)V",
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.aload(5))
         )),
         Map.entry(CLS_MODEL_FEATURE_RENDERER, List.of(
             Hook.afterInvoke(
@@ -2057,6 +2160,7 @@ public final class Mc264Hooks {
         cli.add(CLS_PLAYER_TAB_OVERLAY);
         cli.add(CLS_LIVING_ENTITY_RENDER_STATE);
         cli.add(CLS_OPTIONS_SUB_SCREEN);
+        cli.add(CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -2238,6 +2342,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_OPTIONS_SUB_SCREEN.equals(internalName)) {
             return patchOptionsSubScreenAccess(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN.equals(internalName)) {
+            return patchMountScreenAccess(classBytes, resolver);
         }
         if (CLS_ANVIL_MENU.equals(internalName)) {
             return patchAnvilMenu(classBytes, resolver);
@@ -2918,6 +3025,46 @@ public final class Mc264Hooks {
                 cb.withInterfaceSymbols(ifaces);
                 cb.withMethodBody("marrow$playerInfos", mtdList, pubSynth,
                     c -> c.aload(0).invokevirtual(cdSelf, "getPlayerInfos", mtdList).areturn());
+            }
+        });
+    }
+
+    /** Implements {@link MountScreenAccess} returning {@code AbstractMountInventoryScreen.mount}. */
+    static byte[] patchMountScreenAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, MOUNT_SCREEN_ACCESS)) {
+            return null;
+        }
+        if (!hasField(model, "mount", "Lnet/minecraft/world/entity/LivingEntity;")) {
+            throw new IllegalArgumentException(
+                "Required AbstractMountInventoryScreen.mount field missing for MountScreenAccess");
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(MOUNT_SCREEN_ACCESS);
+        java.lang.constant.ClassDesc cdLiving = java.lang.constant.ClassDesc.ofInternalName(CLS_LIVING_ENTITY);
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                cb.withMethodBody("marrow$mount", java.lang.constant.MethodTypeDesc.ofDescriptor("()Ljava/lang/Object;"), pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "mount", cdLiving).areturn());
             }
         });
     }

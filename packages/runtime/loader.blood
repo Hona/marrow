@@ -961,6 +961,7 @@ priv fn reset_bridge_slot_in(mut b: HostBridge, slot: u32) {
     rt_bulk_net_close_slot(mut b, slot)
     rt_world_query_close_slot(mut b, slot)
     rt_sb_close_slot(mut b, slot)
+    rt_wearables_clear_slot(mut b, slot)
     rt_tp_clear_provider_cfg(mut b, slot)
     rt_hud_phase_clear_slot(mut b, slot)
     rt_screen_meta_clear_slot(mut b, slot)
@@ -6879,6 +6880,8 @@ priv fn svc_dispatch_gpu(
         || op == marrow.OP_GPU_CLEAR_BLOCK_MIMICS
     {
         rt_svc_dispatch_gpu_mimic(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_gpu_wearables_op(op) {
+        rt_dispatch_gpu_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7625,6 +7628,8 @@ priv fn svc_dispatch_world_read(
         svc_wr_port_be_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WR_MATCH_CRAFTING {
         svc_wr_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_wr_wearables_op(op) {
+        rt_dispatch_wr_wearables(bh, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8610,6 +8615,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_port_be_ops(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op >= marrow.OP_WW_CRAFT_INPUT && op <= marrow.OP_WW_SET_BLOCK_MINING {
         svc_ww_craft_block_ops(bh, op, in_bytes, out_ptr, out_cap)
+    } else if rt_is_ww_wearables_op(op) {
+        rt_dispatch_ww_wearables(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -11025,6 +11032,9 @@ priv fn svc_dispatch_with_handles_aux(
     }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_UI && rt_is_ui_wearables_op(op) {
+        return rt_dispatch_ui_wearables(bh, op, in_ptr, in_len, out_ptr, out_cap)
     }
     if svc_id == abi_vtable.SVC_CORE && rt_sb_is_core_service_op(op) {
         return abi_vtable.SVC_ERR_UNSUPPORTED

@@ -445,6 +445,9 @@ public final class Mc264ContainerScreen {
                 destroySlot = ds;
             }
         }
+        if (screen instanceof net.minecraft.client.gui.screens.inventory.AbstractMountInventoryScreen<?>) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_MOUNT;
+        }
         if (access.marrow$isQuickCrafting()) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_QUICK_CRAFTING;
             int qcb = access.marrow$quickCraftingButton();
@@ -713,6 +716,9 @@ public final class Mc264ContainerScreen {
             if (cs instanceof CreativeScreenAccess csa && csa.marrow$destroyItemSlot() instanceof Slot ds) {
                 destroySlot = ds;
             }
+        }
+        if (screen instanceof net.minecraft.client.gui.screens.inventory.AbstractMountInventoryScreen<?>) {
+            screenFlags |= MenuScreenCodec.SCREEN_FLAG_MOUNT;
         }
         if (access.marrow$isQuickCrafting()) {
             screenFlags |= MenuScreenCodec.SCREEN_FLAG_QUICK_CRAFTING;

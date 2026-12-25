@@ -439,7 +439,7 @@ priv fn fuse_mcnt_total_records(raw: [u8]) -> u64 {
                 total += value.count(t).to_u64()
                 t += 1u64
             }
-            total + value.custom_stat_count().to_u64()
+            total + value.custom_stat_count().to_u64() + value.game_rule_count().to_u64() + value.criterion_trigger_count().to_u64()
         },
         .Err { .. } => 0u64,
     }

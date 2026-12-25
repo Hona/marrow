@@ -86,6 +86,10 @@ public final class ScreenMetaCodec {
     public static final int VANILLA_OPTIONS = 0;
     public static final int VANILLA_CREDITS = 1;
     public static final int VANILLA_KEY_BINDS = 2;
+    public static final int VANILLA_INVENTORY = 3;
+    public static final int VANILLA_CREATIVE_OR_INVENTORY = 4;
+    public static final int VANILLA_RETURN_PARENT = 5;
+    public static final int VANILLA_CONTROLS = 6;
 
     public static final int CURSOR_DEFAULT = 0;
     public static final int CURSOR_POINTING_HAND = 1;

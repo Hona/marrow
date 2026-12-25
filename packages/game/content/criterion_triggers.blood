@@ -1,0 +1,219 @@
+namespace content
+
+// Optional trailing `MCRT` v1 custom advancement `CriterionTrigger` table inside `MCNT` v1.
+// Stored at the 8-byte-aligned offset written to `TBL_PARTICLE` directory entry `+12` (`0x0DC`)
+// when `CONTENT_FLAG_CRITERION_TRIGGERS` (`1 << 14`) is set.
+
+/// Byte offset of the `MCRT` extension offset field inside `MCNT` (`TBL_PARTICLE` dir `+12`, `0x0DC`).
+priv const MCNT_MCRT_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_PARTICLE * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// Declarative definition for a custom `BuiltInRegistries.TRIGGER_TYPES` entry stored in `MCRT` v1 (`24` bytes).
+@derive(Copy, Eq)
+pub struct CriterionTriggerDef {
+    /// `xxh64("ns:path", 0)` lookup key.
+    pub id_hash: u64
+    /// Byte offset of UTF-8 `"ns:path"` inside the string pool.
+    pub name_off: u32
+    /// Byte length of UTF-8 `"ns:path"` inside the string pool.
+    pub name_len: u32
+    /// Reserved flags (must be `0`).
+    pub flags: u32
+}
+
+@derive(Copy)
+priv struct CriterionTriggerEntry {
+    pub seq: u64
+    pub def: CriterionTriggerDef
+}
+
+/// Adds a custom advancement `CriterionTrigger` (`BuiltInRegistries.TRIGGER_TYPES`) keyed by
+/// `id_hash(ns, path)`, fired at runtime via `WorldWrite.trigger_criterion`.
+///
+/// Advancement JSON instances accept optional `player` (`LootItemCondition`), `item`
+/// (`ItemPredicate`), and `slot` / `tag` (string) condition fields.
+pub fn ContentPackBuilder.add_criterion_trigger(mut b: ContentPackBuilder, ns: str, path: str) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: CriterionTriggerDef = CriterionTriggerDef {
+        id_hash: id_hash(ns, path),
+        name_off: sid,
+        name_len: 0u32,
+        flags: 0u32,
+    }
+    b.criterion_triggers.push(CriterionTriggerEntry { seq: b.criterion_triggers.len(), def: d })
+}
+
+priv fn append_mcrt_table(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let n: u64 = b.criterion_triggers.len()
+    if n == 0u64 {
+        return .Ok(0u32)
+    }
+    if n > CRITERION_TRIGGER_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b.criterion_triggers[i].def.flags != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        let sp: StrSpan = resolve_span(spans, b.criterion_triggers[i].def.name_off)
+        if sp.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        b.criterion_triggers[i].def.name_off = sp.off
+        b.criterion_triggers[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.criterion_triggers.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: CriterionTriggerEntry, c: CriterionTriggerEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    let uniq: Vec<CriterionTriggerDef> = Vec.with_capacity<CriterionTriggerDef>(n)
+    i = 0u64
+    while i < n {
+        let d: CriterionTriggerDef = b.criterion_triggers[i].def
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].id_hash != d.id_hash {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let off: u32 = out.len().to_u32()
+    out.push_u32_le(CRITERION_TRIGGER_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_CRITERION_TRIGGER)
+    out.push_u32_le(CRITERION_TRIGGER_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: CriterionTriggerDef = uniq[i]
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    .Ok(off)
+}
+
+priv fn validate_mcrt_header(raw: [u8], layout: DirLayout) -> Result<(u64, u64, TableSpan), ContentError> {
+    let ext_off: u64 = wire.get_u32_le(raw, MCNT_MCRT_DIR_EXT_OFF).to_u64()
+    if ext_off < layout.max_end
+        || (ext_off & MCNT_ALIGN_MASK) != 0u64
+        || ext_off > layout.total
+        || CRITERION_TRIGGER_HEADER_BYTES > layout.total - ext_off
+    {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, ext_off) != CRITERION_TRIGGER_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let entry_count: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    let version: u32 = wire.get_u32_le(raw, ext_off + 12u64)
+    if stride != STRIDE_CRITERION_TRIGGER {
+        return .Err(.BadStride)
+    }
+    if version != CRITERION_TRIGGER_VERSION {
+        return .Err(.BadVersion)
+    }
+    let s64: u64 = STRIDE_CRITERION_TRIGGER.to_u64()
+    let rem: u64 = layout.total - ext_off - CRITERION_TRIGGER_HEADER_BYTES
+    if entry_count > CRITERION_TRIGGER_MAX_COUNT || entry_count > rem / s64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let entries_off: u64 = ext_off + CRITERION_TRIGGER_HEADER_BYTES
+    let end_off: u64 = entries_off + entry_count * s64
+    .Ok((ext_off, end_off, TableSpan { off: entries_off, count: entry_count, stride: s64 }))
+}
+
+priv fn validate_mcrt_body(raw: [u8], layout: DirLayout, span: TableSpan) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    let prev_hash: u64 = 0u64
+    let i: u64 = 0u64
+    while i < span.count {
+        let rec: u64 = span.off + i * span.stride
+        let h: u64 = wire.get_u64_le(raw, rec)
+        if i > 0u64 && h <= prev_hash {
+            return .Err(.TableOutOfBounds)
+        }
+        let noff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+        let nlen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+        if nlen == 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        match check_pool_span(raw, po, pl, noff, nlen) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+        if wire.get_u32_le(raw, rec + 16u64) != 0u32 || wire.get_u32_le(raw, rec + 20u64) != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        prev_hash = h
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Returns the number of custom criterion triggers stored in this view's optional trailing `MCRT` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.criterion_trigger_count(v: ContentPackView) -> u32 {
+    v.criterion_triggers.count.to_u32()
+}
+
+/// Returns the `CriterionTriggerDef` at sorted index `idx` from this view's optional trailing `MCRT` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.criterion_trigger_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<CriterionTriggerDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.criterion_triggers.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.criterion_triggers.off + i * v.criterion_triggers.stride
+    .Some(CriterionTriggerDef {
+        id_hash: wire.get_u64_le(raw, at),
+        name_off: wire.get_u32_le(raw, at + 8u64),
+        name_len: wire.get_u32_le(raw, at + 12u64),
+        flags: wire.get_u32_le(raw, at + 16u64),
+    })
+}
+
+test "mcrt_criterion_triggers_roundtrip_and_merge" {
+    assert MCNT_MCRT_DIR_EXT_OFF == 0x0DCu64
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_criterion_trigger("accessories", "equip_accessory")
+    b1.add_criterion_trigger("accessories", "unequip_accessory")
+    b1.add_criterion_trigger("accessories", "equip_accessory")
+    let .Ok(raw1) = ContentPackBuilder.finish_checked(move b1) else { assert false; return }
+    assert (wire.get_u32_le(raw1.view_of(), 8u64) & CONTENT_FLAG_CRITERION_TRIGGERS) != 0u32
+    let .Ok(v1) = ContentPackView.open(raw1.view_of()) else { assert false; return }
+    assert v1.criterion_trigger_count() == 2u32
+    let t0 = v1.criterion_trigger_at(raw1.view_of(), 0u32)
+    let t1 = v1.criterion_trigger_at(raw1.view_of(), 1u32)
+    assert t0 is .Some(_) && t1 is .Some(_)
+    if t0 is .Some(a) && t1 is .Some(c) {
+        assert a.id_hash < c.id_hash
+        assert a.flags == 0u32 && c.flags == 0u32
+    }
+
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_criterion_trigger("demo", "custom_ping")
+    let .Ok(raw2) = ContentPackBuilder.finish_checked(move b2) else { assert false; return }
+    let b3: ContentPackBuilder = ContentPackBuilder.new()
+    b3.add_criterion_trigger("accessories", "equip_accessory")
+    let .Ok(raw3) = ContentPackBuilder.finish_checked(move b3) else { assert false; return }
+    let b4: ContentPackBuilder = ContentPackBuilder.new()
+    b4.add_criterion_trigger("accessories", "equip_accessory")
+    let .Ok(raw4) = ContentPackBuilder.finish_checked(move b4) else { assert false; return }
+    let .Ok(merged) = merge_content_packs_strict([move raw1, move raw2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.criterion_trigger_count() == 3u32
+    assert merge_content_packs_strict([move raw3, move raw4]) is .Err(_)
+}

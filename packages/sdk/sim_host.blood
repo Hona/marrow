@@ -1666,6 +1666,8 @@ pub struct SimState {
     pub tooltip: SimTooltipState
     /// Deterministic in-memory cross-mod service/IPC bus and stacked data-resource state.
     pub service_bus: SimServiceBusState
+    /// Deterministic in-memory wearables, attributes, traits, vanilla screen, and dispense state.
+    pub wearables: SimWearablesState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2558,6 +2560,7 @@ pub fn SimState.new() -> SimState {
         item_comp: sim_item_comp_state_new()
         tooltip: sim_tooltip_state_new()
         service_bus: sim_service_bus_state_new()
+        wearables: sim_wearables_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

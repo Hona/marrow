@@ -1194,6 +1194,7 @@ public final class VirtualPackV2 {
         Set<String> contentItems = extractContentItemIds(mcnt);
         Set<String> contentBlocks = extractContentBlockIds(mcnt);
         Set<String> contentEntities = extractContentEntityIds(mcnt);
+        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -1205,7 +1206,7 @@ public final class VirtualPackV2 {
                 EMPTY_BYTES, EMPTY_BYTES, 0,
                 contentItems, contentBlocks, contentEntities,
                 contentEnchantments, contentBlockBases, contentBlockDefs
-            ));
+            ).withTriggers(contentTriggers));
             if (onClose != null) {
                 onClose.run();
             }
@@ -1235,6 +1236,7 @@ public final class VirtualPackV2 {
             contentEnchantments, contentBlockBases, contentBlockDefs,
             onClose
         );
+        mounted.withTriggers(contentTriggers);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -1262,6 +1264,7 @@ public final class VirtualPackV2 {
         Set<String> contentItems = extractContentItemIds(mcnt);
         Set<String> contentBlocks = extractContentBlockIds(mcnt);
         Set<String> contentEntities = extractContentEntityIds(mcnt);
+        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -1269,13 +1272,14 @@ public final class VirtualPackV2 {
         McntDefs.BlockDef[] contentBlockBases =
             isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
         Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs);
+        mounted.withTriggers(contentTriggers);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -1321,6 +1325,7 @@ public final class VirtualPackV2 {
             Set<String> contentItems = extractContentItemIds(mcnt);
             Set<String> contentBlocks = extractContentBlockIds(mcnt);
             Set<String> contentEntities = extractContentEntityIds(mcnt);
+        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
             McntDefs.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
             Map<String, McntDefs.BlockDef> contentBlockDefs =
@@ -1328,13 +1333,14 @@ public final class VirtualPackV2 {
             McntDefs.BlockDef[] contentBlockBases =
                 isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs).withTriggers(contentTriggers));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
             Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEntities, contentEnchantments, contentBlockBases, contentBlockDefs);
+            mounted.withTriggers(contentTriggers);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
         }
@@ -5034,6 +5040,45 @@ public final class VirtualPackV2 {
         return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
     }
 
+    private static Set<String> extractContentTriggerIds(byte[] mcnt) {
+        if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        if ((Xxh64.le32(mcnt, 8) & McntDefs.MCNT_FLAG_CRITERION_TRIGGERS) == 0) {
+            return null;
+        }
+        McntDefs.CriterionTriggerDef[] defs;
+        try {
+            defs = McntDefs.parseCriterionTriggers(mcnt);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (defs.length == 0) {
+            return null;
+        }
+        HashSet<String> ids = new HashSet<String>(defs.length * 2);
+        for (int i = 0; i < defs.length; i++) {
+            String id = defs[i].id();
+            if (id != null && !id.isEmpty() && id.indexOf(':') > 0) {
+                ids.add(id);
+            }
+        }
+        return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
+    }
+
+    private static boolean hasKnownTrigger(Slot[] slots, String trigger) {
+        if (slots == null || trigger == null) {
+            return false;
+        }
+        for (int i = 0; i < slots.length; i++) {
+            Slot s = slots[i];
+            if (s != null && s.contentTriggerIds != null && s.contentTriggerIds.contains(trigger)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static Set<String> extractContentEntityIds(byte[] mcnt) {
         if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
@@ -5398,7 +5443,7 @@ public final class VirtualPackV2 {
         }
         if (kind == SD_KIND_ADVANCEMENT) {
             String reason = advancementSkipReason(
-                root, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, vfsItemTags
+                root, mcVersion, knownItemIds, knownItemNamespaces, knownEntityIds, vfsItemTags, blockDefSlots
             );
             if (reason != null) {
                 return reason;
@@ -5737,7 +5782,8 @@ public final class VirtualPackV2 {
         Set<String> knownItemIds,
         Set<String> knownItemNamespaces,
         Set<String> knownEntityIds,
-        Set<String> vfsItemTags
+        Set<String> vfsItemTags,
+        Slot[] triggerSlots
     ) {
         JsonObj display = root.getObject("display");
         if (display != null) {
@@ -5765,7 +5811,7 @@ public final class VirtualPackV2 {
                 }
                 JsonObj crit = (JsonObj) critVal;
                 String trigger = crit.getString("trigger");
-                if (isNonMinecraftNamespaced(trigger)) {
+                if (isNonMinecraftNamespaced(trigger) && !hasKnownTrigger(triggerSlots, trigger)) {
                     return "criteria." + e.getKey() + ": unsupported trigger '" + trigger + "'";
                 }
                 JsonObj conditions = crit.getObject("conditions");
@@ -14962,6 +15008,7 @@ public final class VirtualPackV2 {
         final Set<String> contentItemIds;
         final Set<String> contentBlockIds;
         final Set<String> contentEntityIds;
+        Set<String> contentTriggerIds;
         final McntDefs.EnchantmentDef[] contentEnchantments;
         final McntDefs.BlockDef[] contentBlockBases;
         final Map<String, McntDefs.BlockDef> contentBlockDefs;
@@ -14989,6 +15036,11 @@ public final class VirtualPackV2 {
             this.contentEnchantments = contentEnchantments;
             this.contentBlockBases = contentBlockBases;
             this.contentBlockDefs = contentBlockDefs;
+        }
+
+        Slot withTriggers(Set<String> triggers) {
+            this.contentTriggerIds = triggers;
+            return this;
         }
 
         abstract long hashAt(int idx);

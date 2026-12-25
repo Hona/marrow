@@ -610,13 +610,24 @@ public final class Mc264ScreenHooks {
     }
 
     private static void handleOpenVanillaScreen(Minecraft mc, Mc264Adapter ad, int kind) {
-        if (mc == null || mc.gui == null || !(mc.gui.screen() instanceof MarrowScreen ms)) {
+        if (mc == null || mc.gui == null) {
+            return;
+        }
+        if (kind == ScreenMetaCodec.VANILLA_INVENTORY
+            || kind == ScreenMetaCodec.VANILLA_CREATIVE_OR_INVENTORY
+            || kind == ScreenMetaCodec.VANILLA_RETURN_PARENT) {
+            Mc264Wearables.openReplacingVanillaScreen(mc, ad, kind);
+            return;
+        }
+        if (!(mc.gui.screen() instanceof MarrowScreen ms)) {
             return;
         }
         Screen child = switch (kind) {
             case ScreenMetaCodec.VANILLA_OPTIONS -> new OptionsScreen(ms, mc.options);
             case ScreenMetaCodec.VANILLA_CREDITS -> new CreditsAndAttributionScreen(ms);
             case ScreenMetaCodec.VANILLA_KEY_BINDS -> new KeyBindsScreen(ms, mc.options);
+            case ScreenMetaCodec.VANILLA_CONTROLS ->
+                new net.minecraft.client.gui.screens.options.controls.ControlsScreen(ms, mc.options);
             default -> null;
         };
         if (child != null) {

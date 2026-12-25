@@ -1,0 +1,341 @@
+namespace runtime
+
+// Runtime bridge for Pillar H PR 2 (`WearablesCodec` sync ops `300..314`):
+//   - Client: `Gpu.entity_attachments_{set,clear}`, `Gpu.entity_equip_override`,
+//     `Ui.open_vanilla_screen`, `Ui.menu_mount_entity`.
+//   - Server/common: `WorldRead.entity_attr_value`, `WorldRead.entity_equip_mask`,
+//     `WorldWrite.entity_attr_modifier_{set,remove}`, `WorldWrite.entity_set_traits`,
+//     `WorldWrite.entity_equip_set`, `WorldWrite.trigger_criterion`,
+//     `WorldWrite.dispense_set_result`.
+//   - Automatic per-slot cleanup on quarantine/disable/unload via 256-bit masks.
+
+/// Host sync opcode: replace a mod slot's retained 3D entity attachments.
+pub const SYNC_OP_ATTACHMENTS_SET: u32 = 300u32
+/// Host sync opcode: set or clear a cosmetic equipment override on an entity.
+pub const SYNC_OP_EQUIP_OVERRIDE: u32 = 301u32
+/// Host sync opcode: clear a mod slot's attachments and overrides for one or all entities.
+pub const SYNC_OP_ATTACHMENTS_CLEAR: u32 = 302u32
+/// Host sync opcode: clear all client-side wearable state owned by one mod slot.
+pub const SYNC_OP_WEARABLES_CLEAR_SLOT: u32 = 303u32
+/// Host sync opcode: query the active `AbstractMountInventoryScreen.mount` entity ID.
+pub const SYNC_OP_MENU_MOUNT_ENTITY: u32 = 304u32
+/// Host sync opcode: add or update a live `AttributeModifier`.
+pub const SYNC_OP_ATTR_MOD_SET: u32 = 305u32
+/// Host sync opcode: remove a live `AttributeModifier`.
+pub const SYNC_OP_ATTR_MOD_REMOVE: u32 = 306u32
+/// Host sync opcode: read a live `AttributeInstance.getValue()`.
+pub const SYNC_OP_ATTR_VALUE: u32 = 307u32
+/// Host sync opcode: update a mod slot's retained wearable entity traits and loot bonuses.
+pub const SYNC_OP_ENTITY_TRAITS_SET: u32 = 308u32
+/// Host sync opcode: set or clear a `LivingEntity` equipment slot (`0..=7`).
+pub const SYNC_OP_ENTITY_EQUIP_SET: u32 = 309u32
+/// Host sync opcode: read a `LivingEntity`'s 8-bit `canUseSlot` mask.
+pub const SYNC_OP_ENTITY_EQUIP_MASK: u32 = 310u32
+/// Host sync opcode: fire a custom `MCRT` advancement `CriterionTrigger`.
+pub const SYNC_OP_TRIGGER_CRITERION: u32 = 311u32
+/// Host sync opcode: clear all server-side transient modifiers and traits owned by one mod slot.
+pub const SYNC_OP_ATTRS_CLEAR_SLOT: u32 = 312u32
+/// Host sync opcode: stage the replacement stack for the active `.Dispense` hook.
+pub const SYNC_OP_DISPENSE_SET_RESULT: u32 = 313u32
+
+priv const WEARABLES_SLOT_WORDS: u64 = 16u64
+priv const WEARABLES_MAX_TRACKED_SLOTS: u32 = 1024u32
+
+/// Compact 1024-bit slot-ownership tracking for automatic quarantine/unload cleanup.
+@derive(Copy, Eq)
+pub struct WearablesBridgeState {
+    /// 1024-bit mask of mod slots that registered client-side 3D attachments or equip overrides.
+    pub active_client: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_WEARABLES_CLEAR_SLOT` on the client thread.
+    pub pending_clear_client: [u64; 16]
+    /// 1024-bit mask of mod slots that registered server-side transient modifiers or traits.
+    pub active_server: [u64; 16]
+    /// 1024-bit mask of mod slots awaiting `SYNC_OP_ATTRS_CLEAR_SLOT` on the server thread.
+    pub pending_clear_server: [u64; 16]
+}
+
+/// Returns an empty `WearablesBridgeState`.
+@budget(max_heap_allocs: 0)
+pub fn wearables_bridge_state_new() -> WearablesBridgeState {
+    WearablesBridgeState {
+        active_client: [0u64; 16]
+        pending_clear_client: [0u64; 16]
+        active_server: [0u64; 16]
+        pending_clear_server: [0u64; 16]
+    }
+}
+
+/// Schedules host-side cleanup of `slot`'s 3D attachments, cosmetic overrides, transient
+/// attribute modifiers, and wearable traits when `slot` is reset, disabled, or quarantined.
+@budget(max_heap_allocs: 0)
+pub fn rt_wearables_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS || slot >= WEARABLES_MAX_TRACKED_SLOTS {
+        return
+    }
+    let w: u64 = (slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (slot % 64u32).to_u64()
+    if (b.wearables.active_client[w] & bit) != 0u64 {
+        b.wearables.active_client[w] = b.wearables.active_client[w] & (~bit)
+        b.wearables.pending_clear_client[w] = b.wearables.pending_clear_client[w] | bit
+    }
+    if (b.wearables.active_server[w] & bit) != 0u64 {
+        b.wearables.active_server[w] = b.wearables.active_server[w] & (~bit)
+        b.wearables.pending_clear_server[w] = b.wearables.pending_clear_server[w] | bit
+    }
+}
+
+/// Flushes pending quarantined/unloaded slot clears on the matching client or server thread.
+/// Strictly zero-cost when no bit is pending.
+@budget(max_heap_allocs: 0)
+pub fn rt_wearables_flush_pending(mut b: HostBridge) needs { sys.SysC } {
+    let fn_addr: u64 = b.host_sync_call_fn
+    if fn_addr == 0u64 {
+        return
+    }
+    let req: [u8; 4] = [0u8; 4]
+    let out: [u8; 1] = [0u8; 1]
+    if b.is_server_hook {
+        let w: u64 = 0u64
+        while w < WEARABLES_SLOT_WORDS {
+            let mask: u64 = b.wearables.pending_clear_server[w]
+            if mask != 0u64 {
+                let k: u64 = 0u64
+                while k < 64u64 {
+                    if (mask & (1u64 << k)) != 0u64 {
+                        wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
+                        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ATTRS_CLEAR_SLOT, req, mut out)
+                    }
+                    k += 1u64
+                }
+                b.wearables.pending_clear_server[w] = 0u64
+            }
+            w += 1u64
+        }
+    } else if (b.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+        let w: u64 = 0u64
+        while w < WEARABLES_SLOT_WORDS {
+            let mask: u64 = b.wearables.pending_clear_client[w]
+            if mask != 0u64 {
+                let k: u64 = 0u64
+                while k < 64u64 {
+                    if (mask & (1u64 << k)) != 0u64 {
+                        wire.put_u32_le(mut req, 0u64, (w * 64u64 + k).to_u32())
+                        let _rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_WEARABLES_CLEAR_SLOT, req, mut out)
+                    }
+                    k += 1u64
+                }
+                b.wearables.pending_clear_client[w] = 0u64
+            }
+            w += 1u64
+        }
+    }
+}
+
+/// Returns `true` when `op` is one of the PR 2 `Ui` opcodes (`open_vanilla_screen`, `menu_mount_entity`).
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ui_wearables_op(op: u32) -> bool {
+    op == marrow.OP_UI_MENU_MOUNT_ENTITY
+}
+
+/// Returns `true` when `op` is one of the PR 2 `Gpu` wearable opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_gpu_wearables_op(op: u32) -> bool {
+    op == marrow.OP_GPU_ENTITY_ATTACHMENTS_SET
+        || op == marrow.OP_GPU_ENTITY_EQUIP_OVERRIDE
+        || op == marrow.OP_GPU_ENTITY_ATTACHMENTS_CLEAR
+}
+
+/// Returns `true` when `op` is one of the PR 2 `WorldRead` attribute/equipment opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_wr_wearables_op(op: u32) -> bool {
+    op == marrow.OP_WR_ENTITY_ATTR_VALUE || op == marrow.OP_WR_ENTITY_EQUIP_MASK
+}
+
+/// Returns `true` when `op` is one of the PR 2 `WorldWrite` attribute/trait/equip/trigger/dispense opcodes.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ww_wearables_op(op: u32) -> bool {
+    op >= marrow.OP_WW_ENTITY_ATTR_MOD_SET && op <= marrow.OP_WW_DISPENSE_SET_RESULT
+}
+
+priv fn wb_call_bool_prefixed(fn_addr: u64, sync_op: u32, mod_slot: u32, in_bytes: [u8]) -> bool needs { sys.SysC } {
+    if fn_addr == 0u64 {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(4u64 + in_bytes.len(), 0u8)
+    let bv: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut bv, 0u64, mod_slot)
+    let i: u64 = 0u64
+    while i < in_bytes.len() {
+        bv[4u64 + i] = in_bytes[i]
+        i += 1u64
+    }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, sync_op, buf.view_of(), mut out)
+    rc == 1i32 && out[0u64] == 1u8
+}
+
+priv fn wb_mark_slot(bh: u64, mod_slot: u32, is_server: bool) {
+    if bh == 0u64 || mod_slot >= MAX_MOD_SLOTS || mod_slot >= WEARABLES_MAX_TRACKED_SLOTS {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let w: u64 = (mod_slot / 64u32).to_u64()
+    let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+    if is_server {
+        b_sl[0u64].wearables.active_server[w] = b_sl[0u64].wearables.active_server[w] | bit
+    } else {
+        b_sl[0u64].wearables.active_client[w] = b_sl[0u64].wearables.active_client[w] | bit
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
+priv fn wb_sync_fn(bh: u64) -> u64 {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let fn_addr: u64 = b_sl[0u64].host_sync_call_fn
+    rt_box_put<HostBridge>(bh, move b_bx)
+    fn_addr
+}
+
+/// Dispatches PR 2 `Ui` opcodes (`OP_UI_OPEN_VANILLA_SCREEN`, `OP_UI_MENU_MOUNT_ENTITY`).
+priv fn rt_dispatch_ui_wearables(bh: u64, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let fn_addr: u64 = wb_sync_fn(bh)
+    let _op: u32 = op
+    let _ip: u64 = in_ptr
+    if in_len != 0u32 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let resp: [u8; 9] = [0u8; 9]
+    if fn_addr != 0u64 {
+        let empty: [u8; 0] = []
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_MENU_MOUNT_ENTITY, empty, mut resp)
+        if rc != 9i32 { resp[0u64] = 0u8 }
+    }
+    svc_reply_bytes(out_ptr, out_cap, resp)
+}
+
+/// Dispatches PR 2 `Gpu` opcodes (`entity_attachments_set`, `entity_equip_override`, `entity_attachments_clear`).
+priv fn rt_dispatch_gpu_wearables(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let fn_addr: u64 = wb_sync_fn(bh)
+    if op == marrow.OP_GPU_ENTITY_ATTACHMENTS_SET {
+        if in_bytes.len() < 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cnt: u64 = wire.get_u32_le(in_bytes, 8u64).to_u64()
+        if cnt > marrow.MAX_ENTITY_ATTACHMENTS || in_bytes.len() != 12u64 + cnt * marrow.ENTITY_ATTACHMENT_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTACHMENTS_SET, mod_slot, in_bytes)
+        if ok && cnt > 0u64 { wb_mark_slot(bh, mod_slot, false) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_GPU_ENTITY_EQUIP_OVERRIDE {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_EQUIP_OVERRIDE, mod_slot, in_bytes)
+        if ok && in_bytes[9u64] != marrow.EQUIP_OVERRIDE_CLEAR { wb_mark_slot(bh, mod_slot, false) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTACHMENTS_CLEAR, mod_slot, in_bytes)
+    svc_reply_bool(out_ptr, out_cap, ok)
+}
+
+/// Dispatches PR 2 `WorldRead` opcodes (`entity_attr_value`, `entity_equip_mask`).
+priv fn rt_dispatch_wr_wearables(bh: u64, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let fn_addr: u64 = wb_sync_fn(bh)
+    if op == marrow.OP_WR_ENTITY_ATTR_VALUE {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let resp: [u8; 9] = [0u8; 9]
+        if fn_addr != 0u64 {
+            let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ATTR_VALUE, in_bytes, mut resp)
+            if rc != 9i32 { resp[0u64] = 0u8 }
+        }
+        return svc_reply_bytes(out_ptr, out_cap, resp)
+    }
+    if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let resp: [u8; 2] = [0u8; 2]
+    if fn_addr != 0u64 {
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ENTITY_EQUIP_MASK, in_bytes, mut resp)
+        if rc != 2i32 { resp[0u64] = 0u8 }
+    }
+    svc_reply_bytes(out_ptr, out_cap, resp)
+}
+
+/// Dispatches PR 2 `WorldWrite` opcodes (`entity_attr_modifier_*`, `entity_set_traits`, `entity_equip_set`,
+/// `trigger_criterion`, `dispense_set_result`).
+priv fn rt_dispatch_ww_wearables(bh: u64, mod_slot: u32, op: u32, in_bytes: [u8], out_ptr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let fn_addr: u64 = wb_sync_fn(bh)
+    if op == marrow.OP_WW_ENTITY_ATTR_MOD_SET {
+        if in_bytes.len() < 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let id_len: u64 = wire.get_u16_le(in_bytes, 26u64).to_u64()
+        if id_len == 0u64 || id_len > marrow.WEARABLE_MAX_STR_BYTES || in_bytes.len() != 28u64 + id_len {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTR_MOD_SET, mod_slot, in_bytes)
+        if ok && in_bytes[25u64] == 0u8 { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_ATTR_MOD_REMOVE {
+        if in_bytes.len() < 18u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let id_len: u64 = wire.get_u16_le(in_bytes, 16u64).to_u64()
+        if id_len == 0u64 || id_len > marrow.WEARABLE_MAX_STR_BYTES || in_bytes.len() != 18u64 + id_len {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ATTR_MOD_REMOVE, mod_slot, in_bytes)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_SET_TRAITS {
+        if in_bytes.len() != 20u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let ok: bool = wb_call_bool_prefixed(fn_addr, SYNC_OP_ENTITY_TRAITS_SET, mod_slot, in_bytes)
+        if ok { wb_mark_slot(bh, mod_slot, true) }
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    }
+    if op == marrow.OP_WW_ENTITY_EQUIP_SET {
+        if in_bytes.len() != 28u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_ENTITY_EQUIP_SET, in_bytes, mut out)
+        return svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out[0u64] == 1u8)
+    }
+    if op == marrow.OP_WW_TRIGGER_CRITERION {
+        if in_bytes.len() < 26u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let tlen: u64 = wire.get_u16_le(in_bytes, 24u64).to_u64()
+        if tlen > marrow.WEARABLE_MAX_STR_BYTES || in_bytes.len() != 26u64 + tlen {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+        let out: [u8; 1] = [0u8; 1]
+        let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_TRIGGER_CRITERION, in_bytes, mut out)
+        return svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out[0u64] == 1u8)
+    }
+    // OP_WW_DISPENSE_SET_RESULT
+    if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if fn_addr == 0u64 { return svc_reply_bool(out_ptr, out_cap, false) }
+    let out: [u8; 1] = [0u8; 1]
+    let rc: i32 = sys.SysC.msys_host_sync_call(fn_addr, SYNC_OP_DISPENSE_SET_RESULT, in_bytes, mut out)
+    svc_reply_bool(out_ptr, out_cap, rc == 1i32 && out[0u64] == 1u8)
+}
+
+test "wearables_bridge_slot_clear_and_sync_ops" {
+    assert SYNC_OP_CONTAINER_PUBLISH_SLOT == 50u32
+    assert SYNC_OP_CONTAINER_UNLOAD_ALL == 54u32
+    assert SYNC_OP_ATTACHMENTS_SET == 300u32 && SYNC_OP_DISPENSE_SET_RESULT == 313u32
+    let b: HostBridge = HostBridge.new()
+    b.wearables.active_client[1u64] = 1u64 << 3u64
+    b.wearables.active_server[1u64] = 1u64 << 3u64
+    rt_wearables_clear_slot(mut b, 67u32)
+    assert b.wearables.active_client[1u64] == 0u64
+    assert b.wearables.pending_clear_client[1u64] == (1u64 << 3u64)
+    assert b.wearables.active_server[1u64] == 0u64
+    assert b.wearables.pending_clear_server[1u64] == (1u64 << 3u64)
+    rt_wearables_clear_slot(mut b, 9999u32)
+}

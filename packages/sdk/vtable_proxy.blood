@@ -4403,6 +4403,70 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn entity_attachments_set(entity: ai.EntityId, attachments: [EntityAttachment]) -> bool {
+        if ai.EntityId.is_null(entity) || attachments.len() > MAX_ENTITY_ATTACHMENTS { return false }
+        let probe: [u8; 56] = [0u8; 56]
+        let i: u64 = 0u64
+        while i < attachments.len() {
+            if !encode_entity_attachment(mut probe, attachments[i]) { return false }
+            i += 1u64
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if attachments.len() == 0u64 {
+                let _ = st.wearables.attachments.remove(entity.bits)
+            } else {
+                let v: Vec<EntityAttachment> = Vec.with_capacity<EntityAttachment>(attachments.len())
+                let k: u64 = 0u64
+                while k < attachments.len() { v.push(attachments[k]); k += 1u64 }
+                st.wearables.attachments.insert(entity.bits, move v)
+            }
+            true
+        })
+    }
+    fn entity_equip_override(entity: ai.EntityId, equip_slot: u8, mode: u8, item_hash: u64, meta_id: u32) -> bool {
+        if ai.EntityId.is_null(entity) || equip_slot < 2u8 || equip_slot >= 8u8 || mode > EQUIP_OVERRIDE_REPLACE { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let i: u64 = 0u64
+            while i < st.wearables.equip_overrides.len() {
+                if st.wearables.equip_overrides[i].entity_bits == entity.bits && st.wearables.equip_overrides[i].equip_slot == equip_slot {
+                    if mode == EQUIP_OVERRIDE_CLEAR {
+                        let last: u64 = st.wearables.equip_overrides.len() - 1u64
+                        let popped: Option<SimEquipOverride> = try { .Some(st.wearables.equip_overrides.pop()?) } catch { std.NotFound { .. } => .None }
+                        if popped is .Some(tail) && i < last { st.wearables.equip_overrides[i] = tail }
+                    } else {
+                        st.wearables.equip_overrides[i] = SimEquipOverride { entity_bits: entity.bits, equip_slot, mode, item_hash, meta_id }
+                    }
+                    return true
+                }
+                i += 1u64
+            }
+            if mode != EQUIP_OVERRIDE_CLEAR {
+                st.wearables.equip_overrides.push(SimEquipOverride { entity_bits: entity.bits, equip_slot, mode, item_hash, meta_id })
+            }
+            true
+        })
+    }
+    fn entity_attachments_clear(entity: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if ai.EntityId.is_null(entity) {
+                st.wearables.attachments.clear()
+                st.wearables.equip_overrides.clear()
+            } else {
+                let _ = st.wearables.attachments.remove(entity.bits)
+                let i: u64 = 0u64
+                while i < st.wearables.equip_overrides.len() {
+                    if st.wearables.equip_overrides[i].entity_bits == entity.bits {
+                        let last: u64 = st.wearables.equip_overrides.len() - 1u64
+                        let popped: Option<SimEquipOverride> = try { .Some(st.wearables.equip_overrides.pop()?) } catch { std.NotFound { .. } => .None }
+                        if popped is .Some(tail) && i < last { st.wearables.equip_overrides[i] = tail }
+                    } else {
+                        i += 1u64
+                    }
+                }
+            }
+            true
+        })
+    }
     fn clear_block_mimics() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             let owner: u32 = st.active_mod_slot.to_u32()
@@ -5985,6 +6049,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn redstone_signal(dim: i32, x: i32, y: i32, z: i32, face: u8) -> (u8, u8) {
         std.sync.Shared.with_mutex<SimState, (u8, u8)>(s, |mut st: SimState| -> (u8, u8) {
             sim_redstone_signal_locked(st, dim, x, y, z, face)
+        })
+    }
+    fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64> {
+        std.sync.Shared.with_mutex<SimState, Option<f64>>(s, |mut st: SimState| -> Option<f64> {
+            sim_entity_attr_value_locked(st, entity, attr_hash)
+        })
+    }
+    fn entity_equip_mask(entity: ai.EntityId) -> Option<u8> {
+        std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
+            st.wearables.equip_masks.lookup(entity.bits)
         })
     }
     fn port_slots_query(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u64, start: u32, mut out: [PortSlotView]) -> u32 {
@@ -7654,6 +7728,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn menu_mount_entity() -> Option<ai.EntityId> {
+        std.sync.Shared.with_mutex<SimState, Option<ai.EntityId>>(s, |mut st: SimState| -> Option<ai.EntityId> {
+            st.wearables.mount_entity
+        })
+    }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
         let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
         let clamped: i32 = if val < lo { lo } else if val > hi { hi } else { val }
@@ -7858,9 +7937,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
-            if !st.gui_screen_open || st.gui_screen_id == 0u32 { return false }
+            let is_inv: bool = kind == VANILLA_SCREEN_INVENTORY || kind == VANILLA_SCREEN_CREATIVE_OR_INVENTORY
+            let is_replace: bool = is_inv || kind == VANILLA_SCREEN_RETURN_PARENT
+            if !is_inv && (!st.gui_screen_open || st.gui_screen_id == 0u32) { return false }
             st.screen_meta.opened_vanilla_screens.push(kind)
-            st.screen_meta.suspended_for_vanilla_child = true
+            st.wearables.last_vanilla_screen = .Some(kind)
+            if is_replace {
+                st.gui_screen_open = false
+                st.gui_screen_id = 0u32
+            } else {
+                st.screen_meta.suspended_for_vanilla_child = true
+            }
             true
         })
     }
@@ -8335,6 +8422,82 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn port_io_request() -> Option<PortIoRequest> {
         std.sync.Shared.with_mutex<SimState, Option<PortIoRequest>>(s, |mut st: SimState| -> Option<PortIoRequest> {
             st.port_be.port_io_req
+        })
+    }
+    fn entity_attr_modifier_set(entity: ai.EntityId, attr_hash: u64, mod_id: str, amount: f64, op: u8, permanent: bool) -> bool {
+        if ai.EntityId.is_null(entity) || attr_hash == 0u64 || !amount.is_finite() || op > ATTR_OP_MAX || mod_id.len() == 0u64 || mod_id.len() > WEARABLE_MAX_STR_BYTES {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let i: u64 = 0u64
+            while i < st.wearables.attr_mods.len() {
+                if st.wearables.attr_mods[i].entity_bits == entity.bits && st.wearables.attr_mods[i].attr_hash == attr_hash && st.wearables.attr_mods[i].mod_id == mod_id {
+                    st.wearables.attr_mods[i].amount = amount
+                    st.wearables.attr_mods[i].op = op
+                    st.wearables.attr_mods[i].permanent = permanent
+                    return true
+                }
+                i += 1u64
+            }
+            st.wearables.attr_mods.push(SimAttrModifier { entity_bits: entity.bits, attr_hash, mod_id: mod_id.clone(), amount, op, permanent })
+            true
+        })
+    }
+    fn entity_attr_modifier_remove(entity: ai.EntityId, attr_hash: u64, mod_id: str) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let i: u64 = 0u64
+            while i < st.wearables.attr_mods.len() {
+                if st.wearables.attr_mods[i].entity_bits == entity.bits && st.wearables.attr_mods[i].attr_hash == attr_hash && st.wearables.attr_mods[i].mod_id == mod_id {
+                    let last: u64 = st.wearables.attr_mods.len() - 1u64
+                    let popped: Option<SimAttrModifier> = try { .Some(st.wearables.attr_mods.pop()?) } catch { std.NotFound { .. } => .None }
+                    if popped is .Some(tail) && i < last { st.wearables.attr_mods[i] = move tail }
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+    }
+    fn entity_set_traits(entity: ai.EntityId, set_mask: u32, clear_mask: u32, fortune_bonus: i16, looting_bonus: i16) -> bool {
+        if ai.EntityId.is_null(entity) || (set_mask & (~TRAIT_MASK)) != 0u32 || (clear_mask & (~TRAIT_MASK)) != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let i: u64 = 0u64
+            while i < st.wearables.traits.len() {
+                if st.wearables.traits[i].entity_bits == entity.bits {
+                    let nm: u32 = (st.wearables.traits[i].mask & (~clear_mask)) | set_mask
+                    st.wearables.traits[i] = SimEntityTraits { entity_bits: entity.bits, mask: nm, fortune_bonus, looting_bonus }
+                    return true
+                }
+                i += 1u64
+            }
+            st.wearables.traits.push(SimEntityTraits { entity_bits: entity.bits, mask: set_mask, fortune_bonus, looting_bonus })
+            true
+        })
+    }
+    fn entity_equip_set(entity: ai.EntityId, equip_slot: u8, item_hash: u64, meta_id: u32, count: u32) -> bool {
+        if ai.EntityId.is_null(entity) || equip_slot >= 8u8 || count > 99u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if count > 0u32 && item_hash != 0u64 {
+                if st.wearables.equip_masks.lookup(entity.bits) is .Some(m) {
+                    if (m & (1u8 << equip_slot)) == 0u8 { return false }
+                }
+            }
+            st.wearables.equip_writes.push(SimEntityEquipWrite { entity_bits: entity.bits, equip_slot, item_hash, meta_id, count })
+            true
+        })
+    }
+    fn trigger_criterion(player_id: u32, trigger_hash: u64, item_hash: u64, meta_id: u32, tag: str) -> bool {
+        if trigger_hash == 0u64 || tag.len() > WEARABLE_MAX_STR_BYTES { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.wearables.triggered_criteria.push(SimCriterionFire { player_id, trigger_hash, item_hash, meta_id, tag: tag.clone() })
+            true
+        })
+    }
+    fn dispense_set_result(item_hash: u64, meta_id: u32, count: u32) -> bool {
+        if count > 99u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.wearables.dispense_result = .Some((item_hash, meta_id, count))
+            true
         })
     }
     fn port_io_reply(amount_or_total: i64, slots: [PortSlotView]) -> bool {
