@@ -108,16 +108,35 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Prediction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.RandomizableContainer;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.WorldlyContainerHolder;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.ComposterBlock;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BrewingStandBlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity;
+import net.minecraft.world.level.block.entity.CrafterBlockEntity;
+import net.minecraft.world.level.block.entity.DecoratedPotBlockEntity;
+import net.minecraft.world.level.block.entity.DispenserBlockEntity;
+import net.minecraft.world.level.block.entity.DropperBlockEntity;
+import net.minecraft.world.level.block.entity.FurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
+import net.minecraft.world.level.block.entity.LecternBlockEntity;
+import net.minecraft.world.level.block.entity.ShelfBlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
+import net.minecraft.world.level.block.entity.SmokerBlockEntity;
+import net.minecraft.world.level.block.entity.TrappedChestBlockEntity;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -495,7 +514,21 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final HashMap<Long, SoundInstance> activeSoundVoices = new HashMap<>();
     private static final int MAX_PORT_REMOVALS_PER_DRAIN = 1024;
     private static final int MAX_PORT_SYNCS_PER_DRAIN = 512;
+    static final int FILTER_KEY_FURNACE = 1;
+    static final int FILTER_KEY_BLAST_FURNACE = 2;
+    static final int FILTER_KEY_SMOKER = 3;
+    static final int FILTER_KEY_BREWING_STAND = 4;
+    static final int FILTER_KEY_SHULKER_BOX = 5;
+    static final int FILTER_KEY_CHISELED_BOOKSHELF = 6;
+    static final int FILTER_KEY_JUKEBOX = 7;
+    static final int FILTER_KEY_COMPOSTER_INPUT = 8;
+    private static final int FIRST_UNKNOWN_FILTER_KEY = 0x0100;
+    private static final int MAX_UNKNOWN_FILTER_KEY = 0xFFFE;
+    static final int MAX_PORT_FILTER_REPLIES_PER_PROBE = 64;
     private long portMirrorGen;
+    private boolean portFilterClearPending;
+    private int nextUnknownFilterKey = FIRST_UNKNOWN_FILTER_KEY;
+    private final HashMap<Class<?>, Integer> unknownFilterKeys = new HashMap<>();
     private final PortMirrorContainer.SyncTracker portSync = new PortMirrorContainer.SyncTracker();
     private final HashMap<PortFaceKey, OwnedMetaArray> portFaceMeta = new HashMap<>();
     private static final int MAX_SIGN_CHUNK_CLEARS_PER_DRAIN = 1024;
@@ -4030,6 +4063,320 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return container;
     }
 
+    private static long packSlotPolicy(int emptyAccess, int slotFlags) {
+        return (emptyAccess & 0xFFL) | (((long) slotFlags) << 32);
+    }
+
+    private int unknownFilterKey(Class<?> cls) {
+        Integer existing = unknownFilterKeys.get(cls);
+        if (existing != null) {
+            return existing.intValue();
+        }
+        if (nextUnknownFilterKey > MAX_UNKNOWN_FILTER_KEY) {
+            return PortMirrorContainer.PORT_FILTER_KEY_UNCACHEABLE;
+        }
+        int assigned = nextUnknownFilterKey++;
+        unknownFilterKeys.put(cls, Integer.valueOf(assigned));
+        return assigned;
+    }
+
+    /**
+     * Classifies one vanilla (or unknown) container slot for port mirroring using exact 26.4.1
+     * {@code canPlaceItem} / {@code canPlaceItemThroughFace} / {@code canTakeItemThroughFace} rules.
+     *
+     * <p>Returns {@code (emptyAccess & 0xFF) | ((long) slotFlags << 32)} with zero allocation.
+     * Unfiltered containers stay {@link PortMirrorContainer#PORT_DIR_BOTH} with zero probe delay;
+     * unconditionally closed slots drop {@link PortMirrorContainer#PORT_DIR_INSERT} immediately;
+     * item-filtered and unknown containers carry {@link PortMirrorContainer#PORT_SLOT_HOST_FILTERED}
+     * with a 16-bit filter-class key (fail closed).
+     */
+    long classifyPortSlot(Container container, int slotIdx, Direction dir) {
+        Class<?> cls = container.getClass();
+        if (cls == ChestBlockEntity.class
+            || cls == TrappedChestBlockEntity.class
+            || cls == CompoundContainer.class
+            || cls == BarrelBlockEntity.class
+            || cls == DispenserBlockEntity.class
+            || cls == DropperBlockEntity.class
+            || cls == HopperBlockEntity.class
+            || cls == DecoratedPotBlockEntity.class
+            || cls == ShelfBlockEntity.class
+            || cls == SimpleContainer.class) {
+            return packSlotPolicy(PortMirrorContainer.PORT_DIR_BOTH, 0);
+        }
+        if (cls == FurnaceBlockEntity.class
+            || cls == BlastFurnaceBlockEntity.class
+            || cls == SmokerBlockEntity.class) {
+            if (slotIdx == 2) {
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_EXTRACT, 0);
+            }
+            if (slotIdx == 0) {
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_BOTH, 0);
+            }
+            if (slotIdx == 1) {
+                int fkey = cls == FurnaceBlockEntity.class
+                    ? FILTER_KEY_FURNACE
+                    : (cls == BlastFurnaceBlockEntity.class ? FILTER_KEY_BLAST_FURNACE : FILTER_KEY_SMOKER);
+                // On DOWN, canTakeItemThroughFace restricts slot 1 to FURNACE_FUEL_BOTTOM_TAKEABLE.
+                int emptyAccess = dir == Direction.DOWN
+                    ? PortMirrorContainer.PORT_DIR_INSERT
+                    : PortMirrorContainer.PORT_DIR_BOTH;
+                return packSlotPolicy(emptyAccess, PortMirrorContainer.withHostFilter(0, fkey));
+            }
+            return packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+        }
+        if (cls == BrewingStandBlockEntity.class) {
+            int flags = PortMirrorContainer.withHostFilter(0, FILTER_KEY_BREWING_STAND);
+            if (slotIdx == 3) {
+                // canTakeItemThroughFace restricts reagent slot 3 to Items.GLASS_BOTTLE.
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_INSERT, flags);
+            }
+            if (slotIdx == 4 || (slotIdx >= 0 && slotIdx <= 2)) {
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_BOTH, flags);
+            }
+            return packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+        }
+        if (cls == ShulkerBoxBlockEntity.class) {
+            return packSlotPolicy(
+                PortMirrorContainer.PORT_DIR_BOTH,
+                PortMirrorContainer.withHostFilter(0, FILTER_KEY_SHULKER_BOX)
+            );
+        }
+        if (cls == ChiseledBookShelfBlockEntity.class) {
+            return packSlotPolicy(
+                PortMirrorContainer.PORT_DIR_BOTH,
+                PortMirrorContainer.withHostFilter(0, FILTER_KEY_CHISELED_BOOKSHELF)
+            );
+        }
+        if (cls == JukeboxBlockEntity.class) {
+            return packSlotPolicy(
+                PortMirrorContainer.PORT_DIR_BOTH,
+                PortMirrorContainer.withHostFilter(0, FILTER_KEY_JUKEBOX)
+            );
+        }
+        if (cls == CrafterBlockEntity.class) {
+            if (((CrafterBlockEntity) container).isSlotDisabled(slotIdx)) {
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+            }
+            return packSlotPolicy(
+                PortMirrorContainer.PORT_DIR_BOTH,
+                PortMirrorContainer.PORT_SLOT_RECHECK_INSERT
+            );
+        }
+        Class<?> enclosing = cls.getEnclosingClass();
+        if (enclosing == ComposterBlock.class) {
+            String simple = cls.getSimpleName();
+            if ("InputContainer".equals(simple)) {
+                return dir == Direction.UP
+                    ? packSlotPolicy(
+                        PortMirrorContainer.PORT_DIR_INSERT,
+                        PortMirrorContainer.withHostFilter(0, FILTER_KEY_COMPOSTER_INPUT))
+                    : packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+            }
+            if ("OutputContainer".equals(simple)) {
+                return dir == Direction.DOWN
+                    ? packSlotPolicy(PortMirrorContainer.PORT_DIR_EXTRACT, 0)
+                    : packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+            }
+            if ("EmptyContainer".equals(simple)) {
+                return packSlotPolicy(PortMirrorContainer.PORT_DIR_NONE, 0);
+            }
+        }
+        if (enclosing == LecternBlockEntity.class) {
+            return packSlotPolicy(PortMirrorContainer.PORT_DIR_EXTRACT, 0);
+        }
+        int fkey = unknownFilterKey(cls);
+        int emptyAccess = container instanceof WorldlyContainer
+            ? PortMirrorContainer.PORT_DIR_INSERT
+            : PortMirrorContainer.PORT_DIR_BOTH;
+        return packSlotPolicy(emptyAccess, PortMirrorContainer.withHostFilter(0, fkey));
+    }
+
+    private static int emptySlotCapacity(Container container, int slotIdx, int defaultEmptyCap) {
+        if (container instanceof BrewingStandBlockEntity && slotIdx >= 0 && slotIdx <= 2) {
+            return Math.min(defaultEmptyCap, 1);
+        }
+        return defaultEmptyCap;
+    }
+
+    static int effectiveSlotMaxStack(Container container, int slotIdx, ItemStack stack) {
+        int base = Math.min(container.getMaxStackSize(stack), stack.getMaxStackSize());
+        if (container instanceof AbstractFurnaceBlockEntity
+            && slotIdx == 1
+            && stack.is(Items.BUCKET)
+            && !stack.has(DataComponents.COOKING_FUEL)) {
+            return Math.min(base, 1);
+        }
+        if (container instanceof BrewingStandBlockEntity && slotIdx >= 0 && slotIdx <= 2) {
+            return Math.min(base, 1);
+        }
+        return base;
+    }
+
+    private static boolean canMergeAfterEmptyFill(Container container, int slotIdx, ItemStack stack) {
+        Class<?> cls = container.getClass();
+        if (cls == FurnaceBlockEntity.class
+            || cls == BlastFurnaceBlockEntity.class
+            || cls == SmokerBlockEntity.class) {
+            return slotIdx == 0 || (slotIdx == 1 && stack.has(DataComponents.COOKING_FUEL));
+        }
+        if (cls == BrewingStandBlockEntity.class) {
+            return slotIdx == 3 || slotIdx == 4;
+        }
+        return cls == ShulkerBoxBlockEntity.class;
+    }
+
+    private boolean flushPendingPortFilterClear() {
+        if (!portFilterClearPending) {
+            return true;
+        }
+        if (runtime.publishPortFilterClear()) {
+            portFilterClearPending = false;
+            return true;
+        }
+        return false;
+    }
+
+    private boolean publishSinglePortFilterVerdict(
+        Container container, int slotIdx, int localSlot, int face, Direction dir,
+        int filterKey, long itemHash, int metaId, ItemStack template
+    ) {
+        boolean canIn = container.canPlaceItem(slotIdx, template)
+            && (!(container instanceof WorldlyContainer wc)
+                || dir == null
+                || wc.canPlaceItemThroughFace(slotIdx, template, dir));
+        int verdictFlags = 0;
+        int maxStack = 0;
+        if (canIn) {
+            maxStack = effectiveSlotMaxStack(container, slotIdx, template);
+            if (maxStack > 0) {
+                verdictFlags |= PortMirrorContainer.PORT_FILTER_ALLOW_INSERT;
+                if (canMergeAfterEmptyFill(container, slotIdx, template)) {
+                    verdictFlags |= PortMirrorContainer.PORT_FILTER_ALLOW_MERGE;
+                }
+                boolean canOut = !(container instanceof WorldlyContainer wc)
+                    || dir == null
+                    || wc.canTakeItemThroughFace(slotIdx, template, dir);
+                if (canOut) {
+                    verdictFlags |= PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT;
+                }
+            } else {
+                maxStack = 0;
+            }
+        }
+        return runtime.publishPortFilterVerdict(
+            filterKey, face, localSlot, itemHash, metaId, verdictFlags, maxStack
+        );
+    }
+
+    /**
+     * Probes currently-empty host-filtered slots of {@code container} on {@code face} for
+     * {@code template} and publishes up to {@link #MAX_PORT_FILTER_REPLIES_PER_PROBE} {@code MPF1}
+     * verdict records. Non-empty slots are skipped so occupancy-dependent checks (such as furnace
+     * buckets, brewing stand potion slots, and jukeboxes) never poison the empty-slot cache.
+     */
+    int probeAndPublishPortFilter(
+        Container container, int face, Direction dir, int startSlot,
+        long itemHash, int metaId, ItemStack template
+    ) {
+        if (container == null || template == null || template.isEmpty() || itemHash == 0L
+            || !PortMirrorContainer.isValidSide(face)) {
+            return 0;
+        }
+        if (container instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+            return 0;
+        }
+        if (!flushPendingPortFilterClear()) {
+            return 0;
+        }
+        int[] slots = accessibleSlots(container, dir);
+        int count = Math.min(slots.length, PortMirrorContainer.MAX_SLOTS_PER_PORT);
+        if (count <= 0) {
+            return 0;
+        }
+        int start = (startSlot >= 0 && startSlot < count) ? startSlot : 0;
+        int sent = 0;
+        for (int off = 0; off < count && sent < MAX_PORT_FILTER_REPLIES_PER_PROBE; off++) {
+            int localIdx = (start + off) % count;
+            int slotIdx = slots[localIdx];
+            int slotFlags = (int) (classifyPortSlot(container, slotIdx, dir) >>> 32);
+            if ((slotFlags & PortMirrorContainer.PORT_SLOT_HOST_FILTERED) == 0) {
+                continue;
+            }
+            int filterKey = PortMirrorContainer.slotFilterKey(slotFlags);
+            if (!PortMirrorContainer.isCacheableFilterKey(filterKey)) {
+                continue;
+            }
+            if (!container.getItem(slotIdx).isEmpty()) {
+                continue;
+            }
+            if (!publishSinglePortFilterVerdict(
+                container, slotIdx, localIdx, face, dir, filterKey, itemHash, metaId, template
+            )) {
+                break;
+            }
+            sent++;
+        }
+        return sent;
+    }
+
+    /**
+     * Refreshes or invalidates cached empty-slot filter verdicts after an insert
+     * {@code CMD_STORAGE_TRANSFER_MISMATCH}. Empty slots receive a fresh {@code SET} verdict;
+     * non-empty slots are invalidated without caching an occupancy-dependent refusal.
+     */
+    void reconcilePortFilterOnMismatch(
+        Container container, int face, Direction dir, long itemHash, int metaId, ItemStack template
+    ) {
+        if (container == null || template == null || template.isEmpty() || itemHash == 0L
+            || !PortMirrorContainer.isValidSide(face)) {
+            return;
+        }
+        if (container instanceof RandomizableContainer rc && rc.getLootTable() != null) {
+            return;
+        }
+        if (!flushPendingPortFilterClear()) {
+            return;
+        }
+        int[] slots = accessibleSlots(container, dir);
+        int count = Math.min(slots.length, PortMirrorContainer.MAX_SLOTS_PER_PORT);
+        if (count > MAX_PORT_FILTER_REPLIES_PER_PROBE) {
+            int lastKey = PortMirrorContainer.PORT_FILTER_KEY_NONE;
+            for (int i = 0; i < count; i++) {
+                int slotFlags = (int) (classifyPortSlot(container, slots[i], dir) >>> 32);
+                if ((slotFlags & PortMirrorContainer.PORT_SLOT_HOST_FILTERED) == 0) {
+                    continue;
+                }
+                int filterKey = PortMirrorContainer.slotFilterKey(slotFlags);
+                if (filterKey != lastKey && PortMirrorContainer.isCacheableFilterKey(filterKey)) {
+                    runtime.publishPortFilterInvalidate(
+                        filterKey, face, PortMirrorContainer.PORT_FILTER_SLOT_ALL, itemHash, metaId
+                    );
+                    lastKey = filterKey;
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            int slotIdx = slots[i];
+            int slotFlags = (int) (classifyPortSlot(container, slotIdx, dir) >>> 32);
+            if ((slotFlags & PortMirrorContainer.PORT_SLOT_HOST_FILTERED) == 0) {
+                continue;
+            }
+            int filterKey = PortMirrorContainer.slotFilterKey(slotFlags);
+            if (!PortMirrorContainer.isCacheableFilterKey(filterKey)) {
+                continue;
+            }
+            if (container.getItem(slotIdx).isEmpty()) {
+                publishSinglePortFilterVerdict(
+                    container, slotIdx, i, face, dir, filterKey, itemHash, metaId, template
+                );
+            } else {
+                runtime.publishPortFilterInvalidate(filterKey, face, i, itemHash, metaId);
+            }
+        }
+    }
+
     boolean publishPortFace(
         int dim, long pos64, int face, Direction dir, Container container, int[] indices, boolean warnOnFull
     ) {
@@ -4058,15 +4405,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         try {
             for (int i = 0; i < count; i++) {
                 int slotIdx = indices != null ? indices[i] : i;
+                long policy = classifyPortSlot(container, slotIdx, dir);
+                int emptyAccess = (int) (policy & 0xFFL);
+                int slotFlags = (int) (policy >>> 32);
                 ItemStack cur = container.getItem(slotIdx);
                 if (cur.isEmpty()) {
-                    snap[i] = PortMirrorContainer.Slot.item(
-                        i, PortMirrorContainer.PORT_DIR_BOTH, 0L, 0L, emptyCap, 0
+                    int slotEmptyCap = emptySlotCapacity(container, slotIdx, emptyCap);
+                    snap[i] = PortMirrorContainer.Slot.itemWithFlags(
+                        i, emptyAccess, slotFlags, 0L, 0L, slotEmptyCap, 0
                     );
                     continue;
                 }
                 long hash = itemHash(cur.getItem());
-                int cap = Math.min(container.getMaxStackSize(cur), cur.getMaxStackSize());
+                int cap = Math.max(cur.getCount(), effectiveSlotMaxStack(container, slotIdx, cur));
                 int metaId = cur.getComponentsPatch().isEmpty()
                     ? ComponentInternBridge.META_ID_EMPTY
                     : acquireItemStackMeta(cur, serverMetaEpochScratch);
@@ -4088,7 +4439,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     if (canIn) access |= PortMirrorContainer.PORT_DIR_INSERT;
                     if (canOut) access |= PortMirrorContainer.PORT_DIR_EXTRACT;
                 }
-                snap[i] = PortMirrorContainer.Slot.item(i, access, hash, cur.getCount(), cap, metaId);
+                // Preserve slotFlags on non-empty slots so emptying a slot in the same tick keeps its filter guard.
+                snap[i] = PortMirrorContainer.Slot.itemWithFlags(i, access, slotFlags, hash, cur.getCount(), cap, metaId);
             }
             long gen = ++portMirrorGen;
             boolean ok = warnOnFull
@@ -4824,6 +5176,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 }
             }
         } finally {
+            portFilterClearPending = false;
+            unknownFilterKeys.clear();
+            nextUnknownFilterKey = FIRST_UNKNOWN_FILTER_KEY;
             releaseAllPortFaceMeta();
         }
     }
@@ -5048,26 +5403,31 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             );
             return;
         }
-        if (delta == 0L) {
+        boolean probe = ((modeFlags | flags) & HostCoreRuntime.STORAGE_FLAG_PROBE) != 0;
+        if (delta == 0L && !probe) {
             return;
         }
         if (!PortMirrorContainer.isValidSide(face)) {
             runtime.diagnostics().error("CMD_STORAGE_TRANSFER_BAD_FACE", "CMD_STORAGE_TRANSFER invalid face=" + face);
             return;
         }
-        boolean simulate = ((modeFlags | flags) & HostCoreRuntime.STORAGE_FLAG_SIMULATE) != 0;
+        boolean simulate = probe || ((modeFlags | flags) & HostCoreRuntime.STORAGE_FLAG_SIMULATE) != 0;
         Direction dir = face == PortMirrorContainer.FACE_NONE ? null : Direction.from3DDataValue(face);
         ServerLevel lvl = levelForDim(dim);
         if (lvl == null) {
-            runtime.diagnostics().error("CMD_STORAGE_TRANSFER_NO_DIM", "CMD_STORAGE_TRANSFER unknown dim=" + dim);
+            if (!probe) {
+                runtime.diagnostics().error("CMD_STORAGE_TRANSFER_NO_DIM", "CMD_STORAGE_TRANSFER unknown dim=" + dim);
+            }
             return;
         }
         BlockPos pos = new BlockPos(x, y, z);
         if (!lvl.isLoaded(pos)) {
-            runtime.diagnostics().error(
-                "CMD_STORAGE_TRANSFER_UNLOADED",
-                "CMD_STORAGE_TRANSFER target chunk unloaded at (" + dim + "," + x + "," + y + "," + z + ")"
-            );
+            if (!probe) {
+                runtime.diagnostics().error(
+                    "CMD_STORAGE_TRANSFER_UNLOADED",
+                    "CMD_STORAGE_TRANSFER target chunk unloaded at (" + dim + "," + x + "," + y + "," + z + ")"
+                );
+            }
             return;
         }
         Container container = HopperBlockEntity.getContainerAt(lvl, pos);
@@ -5075,14 +5435,19 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             container = beContainer;
         }
         if (container == null) {
-            runtime.diagnostics().error(
-                "CMD_STORAGE_TRANSFER_NO_CONTAINER",
-                "CMD_STORAGE_TRANSFER no container at (" + dim + "," + x + "," + y + "," + z
-                    + ") face=" + face + " delta=" + delta
-            );
-            if (!simulate) {
-                reconcilePortMirror(dim, x, y, z, face, dir, null);
+            if (!probe) {
+                runtime.diagnostics().error(
+                    "CMD_STORAGE_TRANSFER_NO_CONTAINER",
+                    "CMD_STORAGE_TRANSFER no container at (" + dim + "," + x + "," + y + "," + z
+                        + ") face=" + face + " delta=" + delta
+                );
+                if (!simulate) {
+                    reconcilePortMirror(dim, x, y, z, face, dir, null);
+                }
             }
+            return;
+        }
+        if (probe && container instanceof RandomizableContainer rc && rc.getLootTable() != null) {
             return;
         }
         String itemId = idLen > 0
@@ -5093,20 +5458,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ? BuiltInRegistries.ITEM.getValue(ident)
             : null;
         if (item == null || item == Items.AIR) {
-            runtime.diagnostics().error(
-                "CMD_STORAGE_TRANSFER_UNKNOWN_ITEM",
-                "CMD_STORAGE_TRANSFER unresolved item='" + itemId + "' at (" + dim + "," + x + "," + y + "," + z + ")"
-            );
-            if (!simulate) {
-                reconcilePortMirror(dim, x, y, z, face, dir, container);
+            if (!probe) {
+                runtime.diagnostics().error(
+                    "CMD_STORAGE_TRANSFER_UNKNOWN_ITEM",
+                    "CMD_STORAGE_TRANSFER unresolved item='" + itemId + "' at (" + dim + "," + x + "," + y + "," + z + ")"
+                );
+                if (!simulate) {
+                    reconcilePortMirror(dim, x, y, z, face, dir, container);
+                }
             }
             return;
         }
+        long canonicalHash = itemHash(item);
         ItemStack template = buildItemStack(item, Xxh64.hash(itemId), 1, metaId, "CMD_STORAGE_TRANSFER_META");
         if (template == null || template.isEmpty()) {
             if (!simulate) {
                 reconcilePortMirror(dim, x, y, z, face, dir, container);
             }
+            return;
+        }
+        if (probe) {
+            long probeArg = le64(payload, offset + 32);
+            int startSlot = (int) ((probeArg >>> 16) & 0xFFFFL);
+            probeAndPublishPortFilter(container, face, dir, startSlot, canonicalHash, metaId, template);
             return;
         }
         final Container target = container;
@@ -5131,7 +5505,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             public int maxStack(int slot) {
                 ItemStack cur = target.getItem(slot);
                 ItemStack ref = cur.isEmpty() ? template : cur;
-                return Math.min(target.getMaxStackSize(ref), ref.getMaxStackSize());
+                return effectiveSlotMaxStack(target, slot, ref);
             }
 
             @Override
@@ -5190,6 +5564,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         + ") face=" + face + " item=" + itemId + " requested=" + delta + " moved=" + moved
                         + "; reconciling port mirror"
                 );
+                if (delta > 0L) {
+                    reconcilePortFilterOnMismatch(target, face, dir, canonicalHash, metaId, template);
+                }
                 reconcilePortMirror(dim, x, y, z, face, dir, target);
             }
         }
@@ -6212,6 +6589,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             publishedBlockFactsEpoch = -1L;
         }
         resetRegistryIdsLocal();
+        portFilterClearPending = !runtime.invalidatePortFilterCache();
     }
 
     /** Clears all registered-content maps and adapter caches ahead of a {@code FULL_REBUILD} swap. */
@@ -11925,6 +12303,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         ad.lastTagsServer = null;
                         ad.lastToolsServer = null;
                         ad.lastRecipesManager = null;
+                        ad.portFilterClearPending = !ad.runtime.invalidatePortFilterCache();
                     }
                     ad.lastDynamicRecipesManager = rm;
                     ad.lastServerResourceManager = resMgr;
@@ -11938,6 +12317,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.serverWorldLoaded = true;
             }
             ad.publishVanillaCatalogAndRecipesIfNeeded(srv);
+            if (ad.portFilterClearPending) {
+                ad.flushPendingPortFilterClear();
+            }
             ad.drainDirtyContainerPorts(srv);
             ad.syncServerWorldMeta(srv);
             ad.worldIdentity.flushIfDirty(ad.runtime);

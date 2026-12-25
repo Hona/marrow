@@ -686,6 +686,33 @@ public final class ProxyHelpersTest {
         port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1, new Slot[] { locksVariant });
         check(!port.canPlaceItemThroughFace(0, 0xAL, 8, PortMirrorContainer.FACE_UP), "filter compares the metaId");
         check(port.canPlaceItemThroughFace(0, 0xAL, 7, PortMirrorContainer.FACE_UP), "filter accepts its own item");
+
+        // #549: PORT_SLOT_HOST_FILTERED fails closed when empty and packs the 16-bit filter key.
+        int hfFlags = PortMirrorContainer.withHostFilter(PortMirrorContainer.PORT_SLOT_RECHECK_INSERT, 0x0123);
+        Slot hfEmpty = Slot.itemWithFlags(0, PortMirrorContainer.PORT_DIR_BOTH, hfFlags, 0L, 0L, 64L, 0);
+        Slot hfFilled = Slot.itemWithFlags(1, PortMirrorContainer.PORT_DIR_BOTH, hfFlags, 0xC0A1L, 4L, 64L, 0);
+        check(hfEmpty.isHostFiltered() && hfEmpty.filterKey() == 0x0123, "host-filtered slot preserves key");
+        check(!PortMirrorContainer.isCacheableFilterKey(PortMirrorContainer.PORT_FILTER_KEY_NONE), "key 0 uncacheable");
+        check(!PortMirrorContainer.isCacheableFilterKey(PortMirrorContainer.PORT_FILTER_KEY_UNCACHEABLE), "key 0xFFFF uncacheable");
+        check(PortMirrorContainer.isCacheableFilterKey(1), "key 1 cacheable");
+        port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_NORTH, 1, new Slot[] { hfEmpty, hfFilled });
+        check(!port.canPlaceItemThroughFace(0, 0xC0A1L, 0, PortMirrorContainer.FACE_NORTH),
+                "empty host-filtered slot fails closed without cache");
+        check(port.canPlaceItemThroughFace(1, 0xC0A1L, 0, PortMirrorContainer.FACE_NORTH),
+                "non-empty host-filtered slot allows matching merge");
+
+        // MPF1 FilterRecord encode/decode round-trip and malformed rejection.
+        PortMirrorContainer.FilterRecord setRec = new PortMirrorContainer.FilterRecord(
+                PortMirrorContainer.PORT_FILTER_OP_SET, PortMirrorContainer.FACE_NORTH, 4, 3,
+                PortMirrorContainer.PORT_FILTER_ALLOW_INSERT | PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT,
+                1, 0x0123_4567_89AB_CDEFL, 0x8000_0042, 7);
+        byte[] enc = setRec.encodeLe();
+        check(enc != null && enc.length == PortMirrorContainer.PORT_FILTER_RECORD_BYTES, "MPF1 len 32");
+        check(setRec.equals(PortMirrorContainer.decodeFilterRecord(enc, 0, enc.length)), "MPF1 SET round-trip");
+        check(PortMirrorContainer.decodeFilterRecord(enc, 0, 31) == null, "MPF1 rejects short");
+        byte[] bad = enc.clone();
+        bad[11] = 1;
+        check(PortMirrorContainer.decodeFilterRecord(bad, 0, bad.length) == null, "MPF1 rejects reserved byte");
     }
 
 

@@ -142,6 +142,7 @@ priv fn ctl_handle_component_reset(payload: [u8]) -> i32 needs { RtC } {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rt_item_comp_reset_world(mut b_sl[0u64])
+        rt_port_filter_reset_world(mut b_sl[0u64])
         if payload.len() == 8u64 {
             let ep: u64 = wire.get_u64_le(payload, 0u64)
             if std.mem.take<Option<std.Box<ItemCompBridgeState>>>(mut b_sl[0u64].item_comp) is .Some(bx) {

@@ -43,6 +43,56 @@ pub const PORT_SLOT_FILTERED: u32 = 1u32 << 0u32
 /// `PortSlotDesc.flags`: slot is locked against external modification.
 pub const PORT_SLOT_LOCKED: u32 = 1u32 << 1u32
 
+/// `PortSlotDesc.flags`: when empty, insertion is gated by a host-side item or component filter.
+/// Callers must consult the runtime host-filter cache (and probe the host on miss) before inserting.
+pub const PORT_SLOT_HOST_FILTERED: u32 = 1u32 << 2u32
+
+/// `PortSlotDesc.flags`: after an optimistic insert into this slot, clear `PORT_DIR_INSERT` on the
+/// mirrored copy until the host republishes it (for example, `CrafterBlockEntity` fill-order rules).
+pub const PORT_SLOT_RECHECK_INSERT: u32 = 1u32 << 3u32
+
+/// Bit shift of the 16-bit host filter-class key packed in the upper half of `PortSlotDesc.flags`.
+pub const PORT_SLOT_FILTER_KEY_SHIFT: u32 = 16u32
+
+/// Bitmask covering the 16-bit host filter-class key in `PortSlotDesc.flags`.
+pub const PORT_SLOT_FILTER_KEY_MASK: u32 = 0xFFFF_0000u32
+
+/// Sentinel host filter-class key meaning no filter class is assigned.
+pub const PORT_FILTER_KEY_NONE: u16 = 0u16
+
+/// Sentinel host filter-class key for containers that must fail closed without sharing cache entries.
+pub const PORT_FILTER_KEY_UNCACHEABLE: u16 = 0xFFFFu16
+
+/// Wildcard slot index in `PORT_FILTER_OP_INVALIDATE` matching every slot on a face.
+pub const PORT_FILTER_SLOT_ALL: u16 = 0xFFFFu16
+
+/// Little-endian magic tag (`"MPF1"`) for 32-byte host port-filter records on `marrow.port_mirror_ring`.
+pub const PORT_FILTER_RECORD_MAGIC: u32 = 0x3146_504Du32
+
+/// Fixed byte length of one `MPF1` host port-filter record (`32` bytes; disjoint from `24 + 40 * k`).
+pub const PORT_FILTER_RECORD_BYTES: u64 = 32u64
+
+/// `MPF1` operation storing a probed empty-slot verdict for `(filter_key, face, slot, item_hash, meta_id)`.
+pub const PORT_FILTER_OP_SET: u8 = 1u8
+
+/// `MPF1` operation clearing the entire runtime port-filter cache and advancing its minimum epoch.
+pub const PORT_FILTER_OP_CLEAR_ALL: u8 = 2u8
+
+/// `MPF1` operation removing one cached entry (or all slots on a face when `slot == PORT_FILTER_SLOT_ALL`).
+pub const PORT_FILTER_OP_INVALIDATE: u8 = 3u8
+
+/// `MPF1` verdict flag: the host allows inserting this item into the empty slot.
+pub const PORT_FILTER_ALLOW_INSERT: u8 = 1u8 << 0u8
+
+/// `MPF1` verdict flag: subsequent same-tick inserts may merge into the newly filled slot.
+pub const PORT_FILTER_ALLOW_MERGE: u8 = 1u8 << 1u8
+
+/// `MPF1` verdict flag: the host allows extracting this item through the same face once inserted.
+pub const PORT_FILTER_ALLOW_EXTRACT: u8 = 1u8 << 2u8
+
+/// Mask of all defined `MPF1` verdict flag bits.
+pub const PORT_FILTER_VERDICT_MASK: u8 = PORT_FILTER_ALLOW_INSERT | PORT_FILTER_ALLOW_MERGE | PORT_FILTER_ALLOW_EXTRACT
+
 /// `PortDesc.flags`: port changed since the host last synchronized comparator/container state.
 pub const PORT_FLAG_DIRTY: u8 = 1u8 << 0u8
 
@@ -283,6 +333,187 @@ pub fn decode_port_mirror_sync(raw: [u8], mut out_slots: [PortSlotDesc]) -> Opti
         pos64: pos64,
         generation: generation,
     })
+}
+
+/// Returns `true` when `flags` carries `PORT_SLOT_HOST_FILTERED`.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_is_host_filtered(flags: u32) -> bool {
+    (flags & PORT_SLOT_HOST_FILTERED) != 0u32
+}
+
+/// Extracts the 16-bit host filter-class key packed in the upper half of `PortSlotDesc.flags`.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_filter_key(flags: u32) -> u16 {
+    ((flags & PORT_SLOT_FILTER_KEY_MASK) >> PORT_SLOT_FILTER_KEY_SHIFT).to_u16()
+}
+
+/// Returns `flags` with `PORT_SLOT_HOST_FILTERED` set and `filter_key` packed in bits `16..32`.
+@budget(max_heap_allocs: 0)
+pub fn port_slot_with_host_filter(flags: u32, filter_key: u16) -> u32 {
+    (flags & (~PORT_SLOT_FILTER_KEY_MASK))
+        | PORT_SLOT_HOST_FILTERED
+        | (filter_key.to_u32() << PORT_SLOT_FILTER_KEY_SHIFT)
+}
+
+/// Returns `true` when `filter_key` identifies a cacheable host container filter class.
+@budget(max_heap_allocs: 0)
+pub fn port_filter_key_is_cacheable(filter_key: u16) -> bool {
+    filter_key != PORT_FILTER_KEY_NONE && filter_key != PORT_FILTER_KEY_UNCACHEABLE
+}
+
+/// Decoded 32-byte `MPF1` host port-filter sideband record carried on `marrow.port_mirror_ring`.
+///
+/// Layout (LE): `magic: u32 @ 0`, `op: u8 @ 4`, `face: u8 @ 5`, `filter_key: u16 @ 6`,
+/// `slot: u16 @ 8`, `verdict_flags: u8 @ 10`, `reserved: u8 @ 11`, `max_stack: u16 @ 12`,
+/// `reserved2: u16 @ 14`, `item_hash: u64 @ 16`, `meta_id: u32 @ 24`, `epoch: u32 @ 28`.
+@derive(Copy, Eq)
+pub struct PortFilterRecord {
+    /// Operation (`PORT_FILTER_OP_SET`, `PORT_FILTER_OP_CLEAR_ALL`, or `PORT_FILTER_OP_INVALIDATE`).
+    pub op: u8
+    /// Exposed port face (`FACE_DOWN..FACE_EAST`, or `FACE_NONE`).
+    pub face: u8
+    /// Host container filter-class key (`PORT_FILTER_KEY_NONE` for `CLEAR_ALL`).
+    pub filter_key: u16
+    /// Mirrored local slot index (`0..=1023`), or `PORT_FILTER_SLOT_ALL` for wildcard invalidate.
+    pub slot: u16
+    /// Bitmask of `PORT_FILTER_ALLOW_*` flags (`0` when refused or not a `SET` record).
+    pub verdict_flags: u8
+    /// Effective per-slot max stack size for this item (`0` when refused).
+    pub max_stack: u16
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Interned item component metadata ID (`0` when plain).
+    pub meta_id: u32
+    /// Monotonic host reload/reset epoch.
+    pub epoch: u32
+}
+
+/// Encodes one 32-byte little-endian `MPF1` `PortFilterRecord` into `dst[0..32]`.
+/// Returns `false` without writing when `dst` is shorter than `PORT_FILTER_RECORD_BYTES` or `rec` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_port_filter_record(rec: PortFilterRecord, mut dst: [u8]) -> bool {
+    if dst.len() < PORT_FILTER_RECORD_BYTES {
+        return false
+    }
+    if rec.op == PORT_FILTER_OP_SET {
+        if !port_valid_side(rec.face)
+            || !port_filter_key_is_cacheable(rec.filter_key)
+            || rec.slot.to_u64() >= MAX_SLOTS_PER_PORT
+            || rec.item_hash == 0u64
+        {
+            return false
+        }
+    } else if rec.op == PORT_FILTER_OP_INVALIDATE {
+        if !port_valid_side(rec.face)
+            || !port_filter_key_is_cacheable(rec.filter_key)
+            || (rec.slot != PORT_FILTER_SLOT_ALL && rec.slot.to_u64() >= MAX_SLOTS_PER_PORT)
+            || rec.item_hash == 0u64
+        {
+            return false
+        }
+    } else if rec.op != PORT_FILTER_OP_CLEAR_ALL {
+        return false
+    }
+    let clean_flags: u8 = if rec.op == PORT_FILTER_OP_SET {
+        rec.verdict_flags & PORT_FILTER_VERDICT_MASK
+    } else {
+        0u8
+    }
+    let clean_max: u16 = if (clean_flags & PORT_FILTER_ALLOW_INSERT) != 0u8 {
+        rec.max_stack
+    } else {
+        0u16
+    }
+    let final_flags: u8 = if clean_max == 0u16 { 0u8 } else { clean_flags }
+    wire.put_u32_le(mut dst, 0u64, PORT_FILTER_RECORD_MAGIC)
+    dst[4u64] = rec.op
+    dst[5u64] = if rec.op == PORT_FILTER_OP_CLEAR_ALL { FACE_NONE } else { rec.face }
+    wire.put_u16_le(mut dst, 6u64, if rec.op == PORT_FILTER_OP_CLEAR_ALL { 0u16 } else { rec.filter_key })
+    wire.put_u16_le(mut dst, 8u64, if rec.op == PORT_FILTER_OP_CLEAR_ALL { PORT_FILTER_SLOT_ALL } else { rec.slot })
+    dst[10u64] = final_flags
+    dst[11u64] = 0u8
+    wire.put_u16_le(mut dst, 12u64, clean_max)
+    wire.put_u16_le(mut dst, 14u64, 0u16)
+    wire.put_u64_le(mut dst, 16u64, if rec.op == PORT_FILTER_OP_CLEAR_ALL { 0u64 } else { rec.item_hash })
+    wire.put_u32_le(mut dst, 24u64, if rec.op == PORT_FILTER_OP_CLEAR_ALL { 0u32 } else { rec.meta_id })
+    wire.put_u32_le(mut dst, 28u64, rec.epoch)
+    true
+}
+
+/// Decodes one exact 32-byte little-endian `MPF1` `PortFilterRecord` from `raw`.
+/// Returns `.None` when length, magic, opcode, reserved bytes, or key fields are invalid.
+@budget(max_heap_allocs: 0)
+pub fn decode_port_filter_record(raw: [u8]) -> Option<PortFilterRecord> {
+    if raw.len() != PORT_FILTER_RECORD_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != PORT_FILTER_RECORD_MAGIC {
+        return .None
+    }
+    if raw[11u64] != 0u8 || wire.get_u16_le(raw, 14u64) != 0u16 {
+        return .None
+    }
+    let op: u8 = raw[4u64]
+    let face: u8 = raw[5u64]
+    let filter_key: u16 = wire.get_u16_le(raw, 6u64)
+    let slot: u16 = wire.get_u16_le(raw, 8u64)
+    let raw_flags: u8 = raw[10u64]
+    let raw_max: u16 = wire.get_u16_le(raw, 12u64)
+    let item_hash: u64 = wire.get_u64_le(raw, 16u64)
+    let meta_id: u32 = wire.get_u32_le(raw, 24u64)
+    let epoch: u32 = wire.get_u32_le(raw, 28u64)
+    if op == PORT_FILTER_OP_CLEAR_ALL {
+        return .Some(PortFilterRecord {
+            op: op,
+            face: FACE_NONE,
+            filter_key: 0u16,
+            slot: PORT_FILTER_SLOT_ALL,
+            verdict_flags: 0u8,
+            max_stack: 0u16,
+            item_hash: 0u64,
+            meta_id: 0u32,
+            epoch: epoch,
+        })
+    }
+    if !port_valid_side(face) || !port_filter_key_is_cacheable(filter_key) || item_hash == 0u64 {
+        return .None
+    }
+    if op == PORT_FILTER_OP_SET {
+        if slot.to_u64() >= MAX_SLOTS_PER_PORT {
+            return .None
+        }
+        let clean_flags: u8 = raw_flags & PORT_FILTER_VERDICT_MASK
+        let clean_max: u16 = if (clean_flags & PORT_FILTER_ALLOW_INSERT) != 0u8 { raw_max } else { 0u16 }
+        let final_flags: u8 = if clean_max == 0u16 { 0u8 } else { clean_flags }
+        return .Some(PortFilterRecord {
+            op: op,
+            face: face,
+            filter_key: filter_key,
+            slot: slot,
+            verdict_flags: final_flags,
+            max_stack: clean_max,
+            item_hash: item_hash,
+            meta_id: meta_id,
+            epoch: epoch,
+        })
+    }
+    if op == PORT_FILTER_OP_INVALIDATE {
+        if slot != PORT_FILTER_SLOT_ALL && slot.to_u64() >= MAX_SLOTS_PER_PORT {
+            return .None
+        }
+        return .Some(PortFilterRecord {
+            op: op,
+            face: face,
+            filter_key: filter_key,
+            slot: slot,
+            verdict_flags: 0u8,
+            max_stack: 0u16,
+            item_hash: item_hash,
+            meta_id: meta_id,
+            epoch: epoch,
+        })
+    }
+    .None
 }
 
 /// Compact header descriptor for one exposed `(dim, x, y, z, side)` block-entity port.
@@ -1095,25 +1326,19 @@ pub fn copy_port_slots(
     take.to_u32()
 }
 
-/// Returns `true` when an external hopper or pipe may insert `(kind, resource_hash, meta_id)`
-/// into slot `local_idx` of `(dim, x, y, z, side)`.
+/// Checks structural insertion eligibility of `s` for `(kind, resource_hash, meta_id)` without
+/// consulting the runtime host-filter cache for `PORT_SLOT_HOST_FILTERED` empty slots.
+///
+/// Callers that do not own a host-filter cache must use `port_can_insert`, which fails closed on
+/// empty `PORT_SLOT_HOST_FILTERED` slots.
 @budget(max_heap_allocs: 0)
-pub fn port_can_insert(
-    arena: PortMirrorArena,
-    dim: i32,
-    x: i32,
-    y: i32,
-    z: i32,
-    side: u8,
-    local_idx: u16,
+pub fn port_slot_can_insert_base(
+    s: PortSlotDesc,
     kind: u8,
     resource_hash: u64,
     meta_id: u32,
 ) -> bool {
     if resource_hash == 0u64 {
-        return false
-    }
-    let .Some(s) = get_port_slot(arena, dim, x, y, z, side, local_idx) else {
         return false
     }
     if s.kind != kind || (s.access & PORT_DIR_INSERT) == 0u8 || (s.flags & PORT_SLOT_LOCKED) != 0u32 {
@@ -1129,6 +1354,36 @@ pub fn port_can_insert(
         return true
     }
     s.resource_hash == resource_hash && s.meta_id == meta_id
+}
+
+/// Returns `true` when an external hopper or pipe may insert `(kind, resource_hash, meta_id)`
+/// into slot `local_idx` of `(dim, x, y, z, side)`.
+///
+/// Fails closed (`false`) on empty slots marked `PORT_SLOT_HOST_FILTERED` because acceptance
+/// depends on a host-side item/component check.
+@budget(max_heap_allocs: 0)
+pub fn port_can_insert(
+    arena: PortMirrorArena,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    side: u8,
+    local_idx: u16,
+    kind: u8,
+    resource_hash: u64,
+    meta_id: u32,
+) -> bool {
+    let .Some(s) = get_port_slot(arena, dim, x, y, z, side, local_idx) else {
+        return false
+    }
+    if !port_slot_can_insert_base(s, kind, resource_hash, meta_id) {
+        return false
+    }
+    if s.amount == 0i64 && port_slot_is_host_filtered(s.flags) {
+        return false
+    }
+    true
 }
 
 /// Returns `true` when an external hopper or pipe may extract from slot `local_idx`

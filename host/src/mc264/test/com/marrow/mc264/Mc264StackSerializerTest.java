@@ -186,6 +186,7 @@ public final class Mc264StackSerializerTest {
             testIssue489PlayerSlotChurnAndMirrorOwnership();
             testItemTooltipsStaticAndDynamic();
             testEntityArmorTrackingAndOwnership();
+            testIssue549FilteredPortSlots();
             return checks;
         }
 
@@ -1974,6 +1975,462 @@ public final class Mc264StackSerializerTest {
             } finally {
                 Mc264ItemTooltips.reset();
                 Mc264ItemTooltips.clearStaticTooltips();
+            }
+        }
+
+        private static com.marrow.hostcore.PortMirrorContainer.Slot[] popPortSnapshot(DualSpscRing ring, String label) {
+            byte[] raw = ring.tryPop();
+            check(raw != null && raw.length >= HostCoreRuntime.CMD_PORT_MIRROR_HEADER_BYTES, label + ": snapshot present");
+            int count = (raw[6] & 0xFF) | ((raw[7] & 0xFF) << 8);
+            checkEq(HostCoreRuntime.CMD_PORT_MIRROR_HEADER_BYTES + count * com.marrow.hostcore.PortMirrorContainer.PORT_SLOT_LE_BYTES,
+                raw.length, label + ": snapshot length");
+            com.marrow.hostcore.PortMirrorContainer.Slot[] out = new com.marrow.hostcore.PortMirrorContainer.Slot[count];
+            for (int i = 0; i < count; i++) {
+                out[i] = com.marrow.hostcore.PortMirrorContainer.Slot.decodeLe(
+                    raw, HostCoreRuntime.CMD_PORT_MIRROR_HEADER_BYTES + i * com.marrow.hostcore.PortMirrorContainer.PORT_SLOT_LE_BYTES);
+            }
+            return out;
+        }
+
+        private static Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> popFilterVerdicts(
+            DualSpscRing ring, int expectedCount, String label
+        ) {
+            Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> bySlot = new HashMap<>();
+            for (int i = 0; i < expectedCount; i++) {
+                byte[] raw = ring.tryPop();
+                check(raw != null, label + ": MPF1 record " + i + " present");
+                com.marrow.hostcore.PortMirrorContainer.FilterRecord rec =
+                    com.marrow.hostcore.PortMirrorContainer.decodeFilterRecord(raw, 0, raw.length);
+                check(rec != null, label + ": MPF1 record " + i + " valid");
+                bySlot.put(rec.slot(), rec);
+            }
+            check(ring.tryPop() == null, label + ": no trailing ring records");
+            return bySlot;
+        }
+
+        private static Level bareLevelWithBrewingRecipes() throws Exception {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            java.lang.reflect.Field unsafeField = unsafeCls.getDeclaredField("theUnsafe");
+            unsafeField.setAccessible(true);
+            Object unsafe = unsafeField.get(null);
+            java.lang.reflect.Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+
+            Level level = bareLevel();
+            Class<?> cplCls = Class.forName("net.minecraft.client.multiplayer.ClientPacketListener");
+            Object cpl = alloc.invoke(unsafe, cplCls);
+
+            net.minecraft.world.item.crafting.RecipePropertySet inputs =
+                net.minecraft.world.item.crafting.RecipePropertySet.create(List.of(
+                    net.minecraft.world.item.crafting.Ingredient.of(
+                        Items.POTION, Items.SPLASH_POTION, Items.LINGERING_POTION, Items.GLASS_BOTTLE)
+                ));
+            net.minecraft.world.item.crafting.RecipePropertySet reagents =
+                net.minecraft.world.item.crafting.RecipePropertySet.create(List.of(
+                    net.minecraft.world.item.crafting.Ingredient.of(Items.NETHER_WART, Items.REDSTONE)
+                ));
+            Map<net.minecraft.resources.ResourceKey<net.minecraft.world.item.crafting.RecipePropertySet>,
+                net.minecraft.world.item.crafting.RecipePropertySet> sets = Map.of(
+                    net.minecraft.world.item.crafting.RecipePropertySet.BREWING_INPUTS, inputs,
+                    net.minecraft.world.item.crafting.RecipePropertySet.BREWING_REAGENTS, reagents
+                );
+            net.minecraft.client.multiplayer.ClientRecipeContainer container =
+                new net.minecraft.client.multiplayer.ClientRecipeContainer(
+                    sets, net.minecraft.world.item.crafting.SelectableRecipe.SingleInputSet.empty());
+
+            java.lang.reflect.Field recipesField = cplCls.getDeclaredField("recipes");
+            recipesField.setAccessible(true);
+            recipesField.set(cpl, container);
+
+            java.lang.reflect.Field connField = level.getClass().getDeclaredField("connection");
+            connField.setAccessible(true);
+            connField.set(level, cpl);
+            return level;
+        }
+
+        private static boolean effectiveMarrowInsert(
+            com.marrow.hostcore.PortMirrorContainer.Slot snapSlot,
+            Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> verdicts
+        ) {
+            if ((snapSlot.access & com.marrow.hostcore.PortMirrorContainer.PORT_DIR_INSERT) == 0) {
+                return false;
+            }
+            if (!snapSlot.isHostFiltered()) {
+                return true;
+            }
+            com.marrow.hostcore.PortMirrorContainer.FilterRecord rec = verdicts.get(snapSlot.slotIndex);
+            return rec != null
+                && rec.op() == com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_OP_SET
+                && (rec.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_INSERT) != 0
+                && rec.maxStack() > 0;
+        }
+
+        private static void testIssue549FilteredPortSlots() throws Exception {
+            Path tmp = Files.createTempDirectory("marrow-mc264-i549-test-");
+            HostCoreRuntime rt = new HostCoreRuntime(boundBackend(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                check(rt.init(0L), "i549: runtime initialized");
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                adapter.install();
+                DualSpscRing ring = DualSpscRing.attach(rt.portMirrorRing());
+                net.minecraft.core.BlockPos pos = net.minecraft.core.BlockPos.ZERO;
+                final int both = com.marrow.hostcore.PortMirrorContainer.PORT_DIR_BOTH;
+                final int ins = com.marrow.hostcore.PortMirrorContainer.PORT_DIR_INSERT;
+                final int ext = com.marrow.hostcore.PortMirrorContainer.PORT_DIR_EXTRACT;
+                final int none = com.marrow.hostcore.PortMirrorContainer.PORT_DIR_NONE;
+                final int faceNone = com.marrow.hostcore.PortMirrorContainer.FACE_NONE;
+
+                // 1. Unfiltered vanilla containers stay immediate PORT_DIR_BOTH with flags == 0 (no probe wait).
+                net.minecraft.world.level.block.entity.ChestBlockEntity chestA =
+                    new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState());
+                net.minecraft.world.level.block.entity.ChestBlockEntity chestB =
+                    new net.minecraft.world.level.block.entity.ChestBlockEntity(pos, net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState());
+                net.minecraft.world.Container[] unfiltered = {
+                    chestA,
+                    new net.minecraft.world.level.block.entity.TrappedChestBlockEntity(pos, net.minecraft.world.level.block.Blocks.TRAPPED_CHEST.defaultBlockState()),
+                    new net.minecraft.world.CompoundContainer(chestA, chestB),
+                    new net.minecraft.world.level.block.entity.BarrelBlockEntity(pos, net.minecraft.world.level.block.Blocks.BARREL.defaultBlockState()),
+                    new net.minecraft.world.level.block.entity.DispenserBlockEntity(pos, net.minecraft.world.level.block.Blocks.DISPENSER.defaultBlockState()),
+                    new net.minecraft.world.level.block.entity.DropperBlockEntity(pos, net.minecraft.world.level.block.Blocks.DROPPER.defaultBlockState()),
+                    new net.minecraft.world.level.block.entity.HopperBlockEntity(pos, net.minecraft.world.level.block.Blocks.HOPPER.defaultBlockState()),
+                    new net.minecraft.world.level.block.entity.DecoratedPotBlockEntity(pos, net.minecraft.world.level.block.Blocks.DECORATED_POT.defaultBlockState()),
+                    new net.minecraft.world.level.block.entity.ShelfBlockEntity(pos, net.minecraft.world.level.block.Blocks.OAK_SHELF.defaultBlockState()),
+                };
+                for (net.minecraft.world.Container c : unfiltered) {
+                    String name = c.getClass().getSimpleName();
+                    check(adapter.publishPortFace(0, 100L, faceNone, null, c, null, false), "i549: publish " + name);
+                    com.marrow.hostcore.PortMirrorContainer.Slot[] snap = popPortSnapshot(ring, "i549 " + name);
+                    check(snap.length == c.getContainerSize(), "i549: " + name + " slot count");
+                    for (com.marrow.hostcore.PortMirrorContainer.Slot s : snap) {
+                        checkEq(both, s.access, "i549: " + name + " immediate PORT_DIR_BOTH");
+                        checkEq(0, s.flags, "i549: " + name + " zero flags");
+                    }
+                    checkEq(0, adapter.probeAndPublishPortFilter(c, faceNone, null, 0, hashOf(Items.COBBLESTONE), 0, new ItemStack(Items.COBBLESTONE)),
+                        "i549: " + name + " needs no probe");
+                }
+
+                // 2. FurnaceBlockEntity: every face and slot matches vanilla canPlaceItem && canPlaceItemThroughFace.
+                net.minecraft.world.level.block.entity.FurnaceBlockEntity furnace =
+                    new net.minecraft.world.level.block.entity.FurnaceBlockEntity(pos, net.minecraft.world.level.block.Blocks.FURNACE.defaultBlockState());
+                Item[] furnaceItems = { Items.RAW_IRON, Items.COBBLESTONE, Items.DIAMOND_PICKAXE, Items.COAL, Items.BUCKET };
+                boolean sawFurnaceSideCoal = false;
+                boolean sawFurnaceTopRawIron = false;
+                for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.values()) {
+                    int face = dir.get3DDataValue();
+                    int[] indices = furnace.getSlotsForFace(dir);
+                    check(adapter.publishPortFace(0, 200L, face, dir, furnace, indices, false), "i549: publish furnace " + dir);
+                    com.marrow.hostcore.PortMirrorContainer.Slot[] snap = popPortSnapshot(ring, "i549 furnace " + dir);
+                    checkEq(indices.length, snap.length, "i549: furnace " + dir + " len");
+                    int expectedFiltered = 0;
+                    for (int i = 0; i < indices.length; i++) {
+                        int vSlot = indices[i];
+                        if (vSlot == 0) {
+                            checkEq(both, snap[i].access, "i549: furnace UP input PORT_DIR_BOTH");
+                            check(!snap[i].isHostFiltered(), "i549: furnace UP input unfiltered");
+                        } else if (vSlot == 2) {
+                            checkEq(ext, snap[i].access, "i549: furnace result slot PORT_DIR_EXTRACT");
+                            check(!snap[i].isHostFiltered(), "i549: furnace result slot not filtered");
+                        } else if (vSlot == 1) {
+                            checkEq(dir == net.minecraft.core.Direction.DOWN ? ins : both, snap[i].access,
+                                "i549: furnace fuel slot access " + dir);
+                            check(snap[i].isHostFiltered(), "i549: furnace fuel slot host-filtered " + dir);
+                            checkEq(Mc264Adapter.FILTER_KEY_FURNACE, snap[i].filterKey(), "i549: furnace filterKey");
+                            expectedFiltered++;
+                        }
+                    }
+                    for (Item item : furnaceItems) {
+                        ItemStack stack = new ItemStack(item);
+                        int sent = adapter.probeAndPublishPortFilter(furnace, face, dir, 0, hashOf(item), 0, stack);
+                        checkEq(expectedFiltered, sent, "i549: furnace probe count " + dir + " " + item);
+                        Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> verdicts =
+                            popFilterVerdicts(ring, sent, "i549 furnace " + dir + " " + item);
+                        for (int i = 0; i < indices.length; i++) {
+                            int vSlot = indices[i];
+                            boolean vanilla = furnace.canPlaceItem(vSlot, stack) && furnace.canPlaceItemThroughFace(vSlot, stack, dir);
+                            boolean marrow = effectiveMarrowInsert(snap[i], verdicts);
+                            checkEq(vanilla, marrow, "i549: furnace " + dir + " slot " + vSlot + " " + item);
+                            if (dir == net.minecraft.core.Direction.NORTH && vSlot == 1 && item == Items.COAL) {
+                                check(marrow, "i549: must-succeed furnace side slot 1 coal");
+                                com.marrow.hostcore.PortMirrorContainer.FilterRecord r = verdicts.get(i);
+                                checkEq(64, r.maxStack(), "i549: furnace coal maxStack 64");
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_MERGE) != 0,
+                                    "i549: furnace coal allows merge");
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT) != 0,
+                                    "i549: furnace side coal allows extract");
+                                sawFurnaceSideCoal = true;
+                            }
+                            if (dir == net.minecraft.core.Direction.UP && vSlot == 0 && item == Items.RAW_IRON) {
+                                check(marrow, "i549: must-succeed furnace top slot 0 raw_iron");
+                                sawFurnaceTopRawIron = true;
+                            }
+                            if (dir != net.minecraft.core.Direction.UP
+                                && (item == Items.RAW_IRON || item == Items.COBBLESTONE || item == Items.DIAMOND_PICKAXE)) {
+                                check(!marrow, "i549: furnace refuses " + item + " on " + dir + " slot " + vSlot);
+                            }
+                            if (dir == net.minecraft.core.Direction.DOWN && vSlot == 1 && item == Items.COAL) {
+                                com.marrow.hostcore.PortMirrorContainer.FilterRecord r = verdicts.get(i);
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT) == 0,
+                                    "i549: furnace bottom coal blocks extract");
+                            }
+                            if (vSlot == 1 && item == Items.BUCKET) {
+                                check(marrow, "i549: empty furnace fuel slot accepts 1 bucket on " + dir);
+                                com.marrow.hostcore.PortMirrorContainer.FilterRecord r = verdicts.get(i);
+                                checkEq(1, r.maxStack(), "i549: furnace bucket maxStack 1");
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_MERGE) == 0,
+                                    "i549: furnace bucket forbids merge");
+                            }
+                        }
+                    }
+                }
+                check(sawFurnaceSideCoal && sawFurnaceTopRawIron, "i549: furnace must-succeed cases visited");
+
+                // Non-empty furnace fuel slot holding 1 BUCKET refuses a second bucket and is skipped by probe.
+                furnace.setItem(1, new ItemStack(Items.BUCKET));
+                int[] northSlots = furnace.getSlotsForFace(net.minecraft.core.Direction.NORTH);
+                check(adapter.publishPortFace(0, 200L, net.minecraft.core.Direction.NORTH.get3DDataValue(),
+                    net.minecraft.core.Direction.NORTH, furnace, northSlots, false), "i549: publish furnace with bucket");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] bucketSnap = popPortSnapshot(ring, "i549 furnace bucket");
+                checkEq(ext, bucketSnap[0].access, "i549: furnace fuel slot holding bucket closes insert");
+                check(bucketSnap[0].isHostFiltered(), "i549: non-empty furnace fuel slot keeps host-filtered flag");
+                checkEq(1L, bucketSnap[0].capacity, "i549: furnace bucket slot capacity 1");
+                checkEq(0, adapter.probeAndPublishPortFilter(furnace, net.minecraft.core.Direction.NORTH.get3DDataValue(),
+                    net.minecraft.core.Direction.NORTH, 0, hashOf(Items.BUCKET), 0, new ItemStack(Items.BUCKET)),
+                    "i549: probe skips non-empty furnace fuel slot");
+
+                // Mismatch reconciliation: non-empty slot -> INVALIDATE; empty slot -> fresh SET.
+                adapter.reconcilePortFilterOnMismatch(furnace, net.minecraft.core.Direction.NORTH.get3DDataValue(),
+                    net.minecraft.core.Direction.NORTH, hashOf(Items.BUCKET), 0, new ItemStack(Items.BUCKET));
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> misFull =
+                    popFilterVerdicts(ring, 1, "i549 mismatch non-empty");
+                checkEq(com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_OP_INVALIDATE, misFull.get(0).op(),
+                    "i549: mismatch on non-empty slot invalidates");
+                furnace.setItem(1, ItemStack.EMPTY);
+                adapter.reconcilePortFilterOnMismatch(furnace, net.minecraft.core.Direction.NORTH.get3DDataValue(),
+                    net.minecraft.core.Direction.NORTH, hashOf(Items.RAW_IRON), 0, new ItemStack(Items.RAW_IRON));
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> misEmpty =
+                    popFilterVerdicts(ring, 1, "i549 mismatch empty");
+                checkEq(com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_OP_SET, misEmpty.get(0).op(),
+                    "i549: mismatch on empty slot refreshes SET");
+                checkEq(0, misEmpty.get(0).verdictFlags(), "i549: mismatch empty raw_iron SET denied");
+
+                // BlastFurnace and Smoker carry distinct filter keys and close result slot 2.
+                net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity blast =
+                    new net.minecraft.world.level.block.entity.BlastFurnaceBlockEntity(pos, net.minecraft.world.level.block.Blocks.BLAST_FURNACE.defaultBlockState());
+                net.minecraft.world.level.block.entity.SmokerBlockEntity smoker =
+                    new net.minecraft.world.level.block.entity.SmokerBlockEntity(pos, net.minecraft.world.level.block.Blocks.SMOKER.defaultBlockState());
+                check(adapter.publishPortFace(0, 201L, 0, net.minecraft.core.Direction.DOWN, blast, blast.getSlotsForFace(net.minecraft.core.Direction.DOWN), false), "i549: blast");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] blastDown = popPortSnapshot(ring, "i549 blast");
+                checkEq(ext, blastDown[0].access, "i549: blast result EXTRACT");
+                checkEq(Mc264Adapter.FILTER_KEY_BLAST_FURNACE, blastDown[1].filterKey(), "i549: blast key");
+                check(adapter.publishPortFace(0, 202L, 0, net.minecraft.core.Direction.DOWN, smoker, smoker.getSlotsForFace(net.minecraft.core.Direction.DOWN), false), "i549: smoker");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] smokerDown = popPortSnapshot(ring, "i549 smoker");
+                checkEq(ext, smokerDown[0].access, "i549: smoker result EXTRACT");
+                checkEq(Mc264Adapter.FILTER_KEY_SMOKER, smokerDown[1].filterKey(), "i549: smoker key");
+
+                // 3. BrewingStandBlockEntity: every face and slot matches vanilla canPlaceItem && canPlaceItemThroughFace.
+                Level brewLevel = bareLevelWithBrewingRecipes();
+                net.minecraft.world.level.block.entity.BrewingStandBlockEntity stand =
+                    new net.minecraft.world.level.block.entity.BrewingStandBlockEntity(pos, net.minecraft.world.level.block.Blocks.BREWING_STAND.defaultBlockState());
+                stand.setLevel(brewLevel);
+                ItemStack waterBottle = PotionContents.createItemStack(Items.POTION, Potions.WATER);
+                ItemStack awkwardPotion = PotionContents.createItemStack(Items.POTION, Potions.AWKWARD);
+                int waterMeta = adapter.internItemStackMeta(waterBottle);
+                int awkwardMeta = adapter.internItemStackMeta(awkwardPotion);
+                check(waterMeta != awkwardMeta && waterMeta != 0 && awkwardMeta != 0, "i549: distinct potion metaIds");
+                ItemStack[] brewStacks = {
+                    new ItemStack(Items.BLAZE_POWDER),
+                    new ItemStack(Items.POTION),
+                    waterBottle,
+                    awkwardPotion,
+                    new ItemStack(Items.GLASS_BOTTLE),
+                    new ItemStack(Items.NETHER_WART),
+                    new ItemStack(Items.COBBLESTONE),
+                };
+                int[] brewMetas = { 0, 0, waterMeta, awkwardMeta, 0, 0, 0 };
+                boolean sawBrewSideBlaze = false;
+                int brewSidePotionHits = 0;
+                int brewDownPotionHits = 0;
+                for (net.minecraft.core.Direction dir : net.minecraft.core.Direction.values()) {
+                    int face = dir.get3DDataValue();
+                    int[] indices = stand.getSlotsForFace(dir);
+                    check(adapter.publishPortFace(0, 300L, face, dir, stand, indices, false), "i549: publish stand " + dir);
+                    com.marrow.hostcore.PortMirrorContainer.Slot[] snap = popPortSnapshot(ring, "i549 stand " + dir);
+                    for (int i = 0; i < indices.length; i++) {
+                        int vSlot = indices[i];
+                        check(snap[i].isHostFiltered(), "i549: stand slot filtered " + dir + " " + vSlot);
+                        checkEq(Mc264Adapter.FILTER_KEY_BREWING_STAND, snap[i].filterKey(), "i549: stand filterKey");
+                        if (vSlot <= 2) {
+                            checkEq(1L, snap[i].capacity, "i549: stand potion slot emptyCap 1");
+                        } else if (vSlot == 3) {
+                            checkEq(ins, snap[i].access, "i549: stand reagent slot empty PORT_DIR_INSERT");
+                        }
+                    }
+                    for (int k = 0; k < brewStacks.length; k++) {
+                        ItemStack stack = brewStacks[k];
+                        int meta = brewMetas[k];
+                        int sent = adapter.probeAndPublishPortFilter(stand, face, dir, 0, hashOf(stack.getItem()), meta, stack);
+                        checkEq(indices.length, sent, "i549: stand probe count " + dir + " " + stack.getItem());
+                        Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> verdicts =
+                            popFilterVerdicts(ring, sent, "i549 stand " + dir + " " + stack.getItem());
+                        for (int i = 0; i < indices.length; i++) {
+                            int vSlot = indices[i];
+                            boolean vanilla = stand.canPlaceItem(vSlot, stack) && stand.canPlaceItemThroughFace(vSlot, stack, dir);
+                            boolean marrow = effectiveMarrowInsert(snap[i], verdicts);
+                            checkEq(vanilla, marrow, "i549: stand " + dir + " slot " + vSlot + " " + stack.getItem() + " meta=" + meta);
+                            com.marrow.hostcore.PortMirrorContainer.FilterRecord r = verdicts.get(i);
+                            checkEq(meta, r.metaId(), "i549: stand verdict preserves metaId");
+                            if (dir == net.minecraft.core.Direction.NORTH && vSlot == 4 && stack.is(Items.BLAZE_POWDER)) {
+                                check(marrow, "i549: must-succeed brewing stand side slot 4 blaze_powder");
+                                sawBrewSideBlaze = true;
+                            }
+                            if (vSlot <= 2 && k == 1) {
+                                if (dir == net.minecraft.core.Direction.NORTH) {
+                                    check(marrow, "i549: must-succeed brewing stand side slot " + vSlot + " potion");
+                                    brewSidePotionHits++;
+                                } else if (dir == net.minecraft.core.Direction.DOWN) {
+                                    check(marrow, "i549: must-succeed brewing stand bottom slot " + vSlot + " potion");
+                                    brewDownPotionHits++;
+                                }
+                            }
+                            if (vSlot <= 2 && marrow) {
+                                checkEq(1, r.maxStack(), "i549: stand potion slot maxStack 1 (even for glass bottle)");
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_MERGE) == 0,
+                                    "i549: stand potion slot forbids merge");
+                            }
+                            if (vSlot == 3 && stack.is(Items.NETHER_WART)) {
+                                check(marrow, "i549: stand reagent accepts nether_wart");
+                                check((r.verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT) == 0,
+                                    "i549: stand reagent blocks nether_wart extract");
+                            }
+                        }
+                    }
+                }
+                check(sawBrewSideBlaze && brewSidePotionHits == 3 && brewDownPotionHits == 3,
+                    "i549: brewing stand must-succeed cases visited");
+
+                // 4. ShulkerBoxBlockEntity: refuses shulker box, allows cobblestone (64), pickaxe (1), ender pearl (16).
+                net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity shulker =
+                    new net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity(pos, net.minecraft.world.level.block.Blocks.SHULKER_BOX.defaultBlockState());
+                int upFace = net.minecraft.core.Direction.UP.get3DDataValue();
+                check(adapter.publishPortFace(0, 400L, upFace, net.minecraft.core.Direction.UP, shulker,
+                    shulker.getSlotsForFace(net.minecraft.core.Direction.UP), false), "i549: publish shulker");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] shSnap = popPortSnapshot(ring, "i549 shulker");
+                checkEq(27, shSnap.length, "i549: shulker 27 slots");
+                check(shSnap[0].isHostFiltered() && shSnap[0].filterKey() == Mc264Adapter.FILTER_KEY_SHULKER_BOX, "i549: shulker filtered");
+                checkEq(27, adapter.probeAndPublishPortFilter(shulker, upFace, net.minecraft.core.Direction.UP, 0,
+                    hashOf(Items.SHULKER_BOX), 0, new ItemStack(Items.SHULKER_BOX)), "i549: shulker probe box");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> shBox = popFilterVerdicts(ring, 27, "i549 shulker box");
+                check(!effectiveMarrowInsert(shSnap[0], shBox), "i549: shulker refuses shulker box");
+                checkEq(27, adapter.probeAndPublishPortFilter(shulker, upFace, net.minecraft.core.Direction.UP, 0,
+                    hashOf(Items.DIAMOND_PICKAXE), 0, new ItemStack(Items.DIAMOND_PICKAXE)), "i549: shulker probe pick");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> shPick = popFilterVerdicts(ring, 27, "i549 shulker pick");
+                check(effectiveMarrowInsert(shSnap[0], shPick) && shPick.get(0).maxStack() == 1, "i549: shulker pick maxStack 1");
+                checkEq(27, adapter.probeAndPublishPortFilter(shulker, upFace, net.minecraft.core.Direction.UP, 0,
+                    hashOf(Items.ENDER_PEARL), 0, new ItemStack(Items.ENDER_PEARL)), "i549: shulker probe pearl");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> shPearl = popFilterVerdicts(ring, 27, "i549 shulker pearl");
+                check(effectiveMarrowInsert(shSnap[0], shPearl) && shPearl.get(0).maxStack() == 16, "i549: shulker pearl maxStack 16");
+
+                // 5. CrafterBlockEntity: disabled slot is PORT_DIR_NONE; enabled slot is PORT_DIR_BOTH + RECHECK_INSERT.
+                net.minecraft.world.level.block.entity.CrafterBlockEntity crafter =
+                    new net.minecraft.world.level.block.entity.CrafterBlockEntity(pos, net.minecraft.world.level.block.Blocks.CRAFTER.defaultBlockState());
+                crafter.setSlotState(4, false);
+                check(crafter.isSlotDisabled(4), "i549: crafter slot 4 disabled");
+                check(adapter.publishPortFace(0, 500L, faceNone, null, crafter, null, false), "i549: publish crafter");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] crSnap = popPortSnapshot(ring, "i549 crafter");
+                checkEq(none, crSnap[4].access, "i549: crafter disabled slot PORT_DIR_NONE");
+                check(!crSnap[4].isHostFiltered(), "i549: crafter disabled slot not filtered");
+                checkEq(both, crSnap[0].access, "i549: crafter enabled slot PORT_DIR_BOTH");
+                check(!crSnap[0].isHostFiltered(), "i549: crafter enabled slot not host-filtered");
+                check((crSnap[0].flags & com.marrow.hostcore.PortMirrorContainer.PORT_SLOT_RECHECK_INSERT) != 0,
+                    "i549: crafter enabled slot sets RECHECK_INSERT");
+
+                // 6. ChiseledBookShelfBlockEntity and JukeboxBlockEntity: cap 1, host-filtered.
+                net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity bookshelf =
+                    new net.minecraft.world.level.block.entity.ChiseledBookShelfBlockEntity(pos, net.minecraft.world.level.block.Blocks.CHISELED_BOOKSHELF.defaultBlockState());
+                check(adapter.publishPortFace(0, 600L, faceNone, null, bookshelf, null, false), "i549: publish bookshelf");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] bsSnap = popPortSnapshot(ring, "i549 bookshelf");
+                check(bsSnap[0].isHostFiltered() && bsSnap[0].capacity == 1L, "i549: bookshelf filtered cap 1");
+                for (Item item : new Item[] { Items.BOOK, Items.COBBLESTONE }) {
+                    ItemStack st = new ItemStack(item);
+                    int sent = adapter.probeAndPublishPortFilter(bookshelf, faceNone, null, 0, hashOf(item), 0, st);
+                    Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> v = popFilterVerdicts(ring, sent, "i549 bookshelf " + item);
+                    checkEq(bookshelf.canPlaceItem(0, st), effectiveMarrowInsert(bsSnap[0], v), "i549: bookshelf " + item);
+                }
+
+                net.minecraft.world.level.block.entity.JukeboxBlockEntity jukebox =
+                    new net.minecraft.world.level.block.entity.JukeboxBlockEntity(pos, net.minecraft.world.level.block.Blocks.JUKEBOX.defaultBlockState());
+                check(adapter.publishPortFace(0, 601L, faceNone, null, jukebox, null, false), "i549: publish jukebox");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] jbSnap = popPortSnapshot(ring, "i549 jukebox");
+                check(jbSnap[0].isHostFiltered() && jbSnap[0].capacity == 1L, "i549: jukebox filtered cap 1");
+                checkEq(1, adapter.probeAndPublishPortFilter(jukebox, faceNone, null, 0, hashOf(Items.MUSIC_DISC_13), 0, new ItemStack(Items.MUSIC_DISC_13)), "i549: jukebox disc");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> jbDisc = popFilterVerdicts(ring, 1, "i549 jukebox disc");
+                check(effectiveMarrowInsert(jbSnap[0], jbDisc) && jbDisc.get(0).maxStack() == 1, "i549: jukebox accepts disc max 1");
+                checkEq(1, adapter.probeAndPublishPortFilter(jukebox, faceNone, null, 0, hashOf(Items.COBBLESTONE), 0, new ItemStack(Items.COBBLESTONE)), "i549: jukebox cobble");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> jbCob = popFilterVerdicts(ring, 1, "i549 jukebox cobble");
+                check(!effectiveMarrowInsert(jbSnap[0], jbCob), "i549: jukebox refuses cobble");
+
+                // 7. ComposterBlock: InputContainer (level 0), EmptyContainer (level 7), OutputContainer (level 8).
+                net.minecraft.world.level.block.ComposterBlock composter =
+                    (net.minecraft.world.level.block.ComposterBlock) net.minecraft.world.level.block.Blocks.COMPOSTER;
+                net.minecraft.world.WorldlyContainer compIn = composter.getContainer(
+                    composter.defaultBlockState().setValue(net.minecraft.world.level.block.ComposterBlock.LEVEL, 0), brewLevel, pos);
+                check(adapter.publishPortFace(0, 700L, upFace, net.minecraft.core.Direction.UP, compIn,
+                    compIn.getSlotsForFace(net.minecraft.core.Direction.UP), false), "i549: publish composter in");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] ciSnap = popPortSnapshot(ring, "i549 composter in");
+                checkEq(ins, ciSnap[0].access, "i549: composter input PORT_DIR_INSERT");
+                check(ciSnap[0].isHostFiltered() && ciSnap[0].capacity == 1L, "i549: composter input filtered cap 1");
+                checkEq(1, adapter.probeAndPublishPortFilter(compIn, upFace, net.minecraft.core.Direction.UP, 0,
+                    hashOf(Items.WHEAT_SEEDS), 0, new ItemStack(Items.WHEAT_SEEDS)), "i549: composter seeds");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> ciSeeds = popFilterVerdicts(ring, 1, "i549 composter seeds");
+                check(effectiveMarrowInsert(ciSnap[0], ciSeeds)
+                    && (ciSeeds.get(0).verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_EXTRACT) == 0,
+                    "i549: composter accepts seeds without extract");
+                checkEq(1, adapter.probeAndPublishPortFilter(compIn, upFace, net.minecraft.core.Direction.UP, 0,
+                    hashOf(Items.COBBLESTONE), 0, new ItemStack(Items.COBBLESTONE)), "i549: composter cobble");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> ciCob = popFilterVerdicts(ring, 1, "i549 composter cobble");
+                check(!effectiveMarrowInsert(ciSnap[0], ciCob), "i549: composter refuses cobble");
+
+                net.minecraft.world.WorldlyContainer compEmpty = composter.getContainer(
+                    composter.defaultBlockState().setValue(net.minecraft.world.level.block.ComposterBlock.LEVEL, 7), brewLevel, pos);
+                checkEq(none, (int) (adapter.classifyPortSlot(compEmpty, 0, net.minecraft.core.Direction.UP) & 0xFFL),
+                    "i549: composter empty container PORT_DIR_NONE");
+
+                net.minecraft.world.WorldlyContainer compOut = composter.getContainer(
+                    composter.defaultBlockState().setValue(net.minecraft.world.level.block.ComposterBlock.LEVEL, 8), brewLevel, pos);
+                int downFace = net.minecraft.core.Direction.DOWN.get3DDataValue();
+                check(adapter.publishPortFace(0, 701L, downFace, net.minecraft.core.Direction.DOWN, compOut,
+                    compOut.getSlotsForFace(net.minecraft.core.Direction.DOWN), false), "i549: publish composter out full");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] coFull = popPortSnapshot(ring, "i549 composter out full");
+                checkEq(ext, coFull[0].access, "i549: composter output full PORT_DIR_EXTRACT");
+                compOut.removeItemNoUpdate(0);
+                check(adapter.publishPortFace(0, 701L, downFace, net.minecraft.core.Direction.DOWN, compOut,
+                    compOut.getSlotsForFace(net.minecraft.core.Direction.DOWN), false), "i549: publish composter out");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] coSnap = popPortSnapshot(ring, "i549 composter out");
+                checkEq(ext, coSnap[0].access, "i549: composter output PORT_DIR_EXTRACT");
+                check(!coSnap[0].isHostFiltered(), "i549: composter output not filtered");
+
+                // 8. Unknown Container subclass fails closed with PORT_SLOT_HOST_FILTERED and no same-tick merge.
+                net.minecraft.world.SimpleContainer custom = new net.minecraft.world.SimpleContainer(1) {
+                    @Override
+                    public boolean canPlaceItem(int slot, ItemStack stack) {
+                        return stack.is(Items.COAL);
+                    }
+                };
+                check(adapter.publishPortFace(0, 800L, faceNone, null, custom, null, false), "i549: publish custom");
+                com.marrow.hostcore.PortMirrorContainer.Slot[] cuSnap = popPortSnapshot(ring, "i549 custom");
+                check(cuSnap[0].isHostFiltered() && cuSnap[0].filterKey() >= 0x0100, "i549: custom fails closed");
+                checkEq(1, adapter.probeAndPublishPortFilter(custom, faceNone, null, 0, hashOf(Items.COAL), 0, new ItemStack(Items.COAL)), "i549: custom coal");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> cuCoal = popFilterVerdicts(ring, 1, "i549 custom coal");
+                check(effectiveMarrowInsert(cuSnap[0], cuCoal)
+                    && (cuCoal.get(0).verdictFlags() & com.marrow.hostcore.PortMirrorContainer.PORT_FILTER_ALLOW_MERGE) == 0,
+                    "i549: custom allows coal without merge");
+                checkEq(1, adapter.probeAndPublishPortFilter(custom, faceNone, null, 0, hashOf(Items.COBBLESTONE), 0, new ItemStack(Items.COBBLESTONE)), "i549: custom cobble");
+                Map<Integer, com.marrow.hostcore.PortMirrorContainer.FilterRecord> cuCob = popFilterVerdicts(ring, 1, "i549 custom cobble");
+                check(!effectiveMarrowInsert(cuSnap[0], cuCob), "i549: custom refuses cobble");
+
+                adapter.uninstall();
+            } finally {
+                rt.shutdown();
+                deleteRecursive(tmp);
             }
         }
 

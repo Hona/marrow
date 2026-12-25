@@ -4944,3 +4944,134 @@ test "set_player_slot drops stale MID1 item details on clear or identity change"
     assert get_player_item_details(wm.players, 42u64, 41u16) is .None
     assert get_player_item_details(wm.players, 99u64, 1u16).is_some()
 }
+
+test "issue_549_host_filtered_slot_flags_and_mpf1_codec" {
+    assert PORT_SLOT_HOST_FILTERED == 4u32
+    assert PORT_SLOT_RECHECK_INSERT == 8u32
+    assert PORT_SLOT_FILTER_KEY_SHIFT == 16u32
+    assert PORT_SLOT_FILTER_KEY_MASK == 0xFFFF_0000u32
+    assert PORT_FILTER_RECORD_BYTES == 32u64
+    assert (PORT_FILTER_RECORD_BYTES - PORT_MIRROR_SYNC_HEADER_BYTES) % PORT_SLOT_LE_BYTES != 0u64
+
+    let f: u32 = port_slot_with_host_filter(PORT_SLOT_RECHECK_INSERT, 0x0123u16)
+    assert port_slot_is_host_filtered(f)
+    assert (f & PORT_SLOT_RECHECK_INSERT) != 0u32
+    assert port_slot_filter_key(f) == 0x0123u16
+    assert !port_filter_key_is_cacheable(PORT_FILTER_KEY_NONE)
+    assert !port_filter_key_is_cacheable(PORT_FILTER_KEY_UNCACHEABLE)
+    assert port_filter_key_is_cacheable(1u16)
+    assert port_filter_key_is_cacheable(0xFFFEu16)
+
+    // port_can_insert fails closed on empty PORT_SLOT_HOST_FILTERED slots, while allowing
+    // matching merges on non-empty slots whose access was already checked by the host.
+    let arena: PortMirrorArena = PortMirrorArena.new()
+    let empty_hf: PortSlotDesc = PortSlotDesc {
+        slot_index: 0u16,
+        kind: PORT_KIND_ITEM,
+        access: PORT_DIR_BOTH,
+        flags: port_slot_with_host_filter(0u32, 1u16),
+        resource_hash: 0u64,
+        amount: 0i64,
+        capacity: 64i64,
+        meta_id: 0u32,
+        generation: 0u32,
+    }
+    let filled_hf: PortSlotDesc = PortSlotDesc {
+        slot_index: 1u16,
+        kind: PORT_KIND_ITEM,
+        access: PORT_DIR_BOTH,
+        flags: port_slot_with_host_filter(0u32, 1u16),
+        resource_hash: 0xC0A1u64,
+        amount: 4i64,
+        capacity: 64i64,
+        meta_id: 0u32,
+        generation: 0u32,
+    }
+    assert set_port(mut arena, DIM_OVERWORLD, 1i32, 64i32, 2i32, FACE_NORTH, 0u32, [empty_hf, filled_hf])
+    assert port_slot_can_insert_base(empty_hf, PORT_KIND_ITEM, 0xC0A1u64, 0u32)
+    assert !port_can_insert(arena, DIM_OVERWORLD, 1i32, 64i32, 2i32, FACE_NORTH, 0u16, PORT_KIND_ITEM, 0xC0A1u64, 0u32)
+    assert port_can_insert(arena, DIM_OVERWORLD, 1i32, 64i32, 2i32, FACE_NORTH, 1u16, PORT_KIND_ITEM, 0xC0A1u64, 0u32)
+    assert !port_can_insert(arena, DIM_OVERWORLD, 1i32, 64i32, 2i32, FACE_NORTH, 1u16, PORT_KIND_ITEM, 0xBEEFu64, 0u32)
+
+    // MPF1 SET, INVALIDATE (exact & wildcard), and CLEAR_ALL round-trip cleanly.
+    let buf: [u8; 32] = [0u8; 32]
+    let set_rec: PortFilterRecord = PortFilterRecord {
+        op: PORT_FILTER_OP_SET,
+        face: FACE_NORTH,
+        filter_key: 4u16,
+        slot: 3u16,
+        verdict_flags: PORT_FILTER_ALLOW_INSERT | PORT_FILTER_ALLOW_MERGE | PORT_FILTER_ALLOW_EXTRACT,
+        max_stack: 64u16,
+        item_hash: 0x0123_4567_89AB_CDEFu64,
+        meta_id: 0x8000_0042u32,
+        epoch: 7u32,
+    }
+    assert encode_port_filter_record(set_rec, mut buf)
+    assert decode_port_filter_record(buf) == .Some(set_rec)
+
+    // Refused SET normalizes max_stack and non-insert flags to 0.
+    let deny_in: PortFilterRecord = PortFilterRecord {
+        op: PORT_FILTER_OP_SET,
+        face: FACE_DOWN,
+        filter_key: 1u16,
+        slot: 1u16,
+        verdict_flags: PORT_FILTER_ALLOW_EXTRACT,
+        max_stack: 16u16,
+        item_hash: 0x99u64,
+        meta_id: 0u32,
+        epoch: 2u32,
+    }
+    assert encode_port_filter_record(deny_in, mut buf)
+    let .Some(deny_out) = decode_port_filter_record(buf) else { assert false; return }
+    assert deny_out.verdict_flags == 0u8 && deny_out.max_stack == 0u16
+
+    let inv_rec: PortFilterRecord = PortFilterRecord {
+        op: PORT_FILTER_OP_INVALIDATE,
+        face: FACE_NONE,
+        filter_key: 6u16,
+        slot: PORT_FILTER_SLOT_ALL,
+        verdict_flags: 0u8,
+        max_stack: 0u16,
+        item_hash: 0x1234u64,
+        meta_id: 5u32,
+        epoch: 9u32,
+    }
+    assert encode_port_filter_record(inv_rec, mut buf)
+    assert decode_port_filter_record(buf) == .Some(inv_rec)
+
+    let clr_rec: PortFilterRecord = PortFilterRecord {
+        op: PORT_FILTER_OP_CLEAR_ALL,
+        face: FACE_NONE,
+        filter_key: 0u16,
+        slot: PORT_FILTER_SLOT_ALL,
+        verdict_flags: 0u8,
+        max_stack: 0u16,
+        item_hash: 0u64,
+        meta_id: 0u32,
+        epoch: 11u32,
+    }
+    assert encode_port_filter_record(clr_rec, mut buf)
+    assert decode_port_filter_record(buf) == .Some(clr_rec)
+
+    // Malformed records are rejected.
+    let short: [u8; 31] = [0u8; 31]
+    assert !encode_port_filter_record(set_rec, mut short)
+    assert decode_port_filter_record(short) is .None
+    assert encode_port_filter_record(set_rec, mut buf)
+    let bad_magic: [u8; 32] = buf
+    bad_magic[0u64] = 0u8
+    assert decode_port_filter_record(bad_magic) is .None
+    let bad_rsv: [u8; 32] = buf
+    bad_rsv[11u64] = 1u8
+    assert decode_port_filter_record(bad_rsv) is .None
+    let bad_face: [u8; 32] = buf
+    bad_face[5u64] = 6u8
+    assert decode_port_filter_record(bad_face) is .None
+    let bad_op: [u8; 32] = buf
+    bad_op[4u64] = 99u8
+    assert decode_port_filter_record(bad_op) is .None
+    let bad_key: [u8; 32] = buf
+    bad_key[6u64] = 0xFFu8
+    bad_key[7u64] = 0xFFu8
+    assert decode_port_filter_record(bad_key) is .None
+}

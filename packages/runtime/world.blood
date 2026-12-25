@@ -1325,6 +1325,18 @@ pub fn rt_drain_port_mirror_ring(
     ring_len: u64,
     max_records: u32,
 ) -> u32 needs { sys.SysC } {
+    let unused_filter: Option<std.Box<PortFilterCache>> = .None
+    rt_drain_port_mirror_ring_inner(mut ports, mut unused_filter, false, ring_addr, ring_len, max_records)
+}
+
+priv fn rt_drain_port_mirror_ring_inner(
+    mut ports: world_mirror.PortMirrorArena,
+    mut filter_opt: Option<std.Box<PortFilterCache>>,
+    apply_filter: bool,
+    ring_addr: u64,
+    ring_len: u64,
+    max_records: u32,
+) -> u32 needs { sys.SysC } {
     if ring_addr == 0u64
         || ring_len < wire.RING_HEADER_BYTES
         || ring_addr > std.u64.MAX - ring_len
@@ -1351,10 +1363,25 @@ pub fn rt_drain_port_mirror_ring(
     while seen < max_records && cur_len >= 0i64 {
         seen += 1u32
         let rec_len: u64 = cur_len.to_u64()
-        let framed_ok: bool = rec_len >= world_mirror.PORT_MIRROR_SYNC_HEADER_BYTES
+        let is_filter_rec: bool = rec_len == world_mirror.PORT_FILTER_RECORD_BYTES
+        let is_sync_rec: bool = rec_len >= world_mirror.PORT_MIRROR_SYNC_HEADER_BYTES
             && rec_len <= max_rec
             && ((rec_len - world_mirror.PORT_MIRROR_SYNC_HEADER_BYTES) % world_mirror.PORT_SLOT_LE_BYTES) == 0u64
-        if !framed_ok {
+        if is_filter_rec {
+            let fbuf: [u8; 32] = [0u8; 32]
+            let got: i64 = dual_ring_pop(ring_addr, mut fbuf)
+            if got == cur_len {
+                if apply_filter {
+                    if world_mirror.decode_port_filter_record(fbuf) is .Some(frec) {
+                        if rt_port_filter_apply_record(mut filter_opt, frec) {
+                            applied += 1u32
+                        }
+                    }
+                }
+            } else if got == DUAL_RING_CORRUPT {
+                break
+            }
+        } else if !is_sync_rec {
             let drop_buf: [u8; 0] = []
             let _d: i64 = dual_ring_pop(ring_addr, mut drop_buf)
         } else {
@@ -1376,12 +1403,12 @@ pub fn rt_drain_port_mirror_ring(
     applied
 }
 
-/// Synchronizes `b.world_mirror.ports` from the host-published `CFG_PORT_MIRROR_RING`
-/// (`"marrow.port_mirror_ring"`) `DualSpscRing` when running in live mode.
+/// Synchronizes `b.world_mirror.ports` and `b.port_filter` from the host-published
+/// `CFG_PORT_MIRROR_RING` (`"marrow.port_mirror_ring"`) `DualSpscRing` when running in live mode.
 ///
-/// Caches the parsed `(addr, len)` descriptor on `HostBridge` and clears it automatically when
-/// `CFG_PORT_MIRROR_RING` is removed or set to an empty string. Returns the number of port
-/// snapshots applied in this call.
+/// Caches the parsed `(addr, len)` descriptor on `HostBridge` and clears it (along with cached
+/// port-filter verdicts) automatically when `CFG_PORT_MIRROR_RING` is removed or rebound. Returns
+/// the number of port snapshots and `MPF1` filter records applied in this call.
 pub fn rt_sync_port_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.SysC } {
     if b.sim_cmd_mode != SIM_CMD_LIVE || !rt_bridge_uses_live_world(b) {
         return 0u32
@@ -1390,11 +1417,13 @@ pub fn rt_sync_port_mirror_from_bridge(mut b: HostBridge) -> u32 needs { sys.Sys
     if addr == 0u64 {
         return 0u32
     }
-    rt_sync_port_mirror_into(mut b.world_mirror.ports, addr, len, b.diag_ring_addr)
+    let diag_addr: u64 = b.diag_ring_addr
+    rt_sync_port_mirror_into(mut b.world_mirror.ports, mut b.port_filter, addr, len, diag_addr)
 }
 
-/// Drains pending `CFG_PORT_MIRROR_RING` snapshots into whichever `WorldMirror` currently owns the
-/// live port arena (`b.world_mirror.ports` when borrowed, otherwise `core.world_mirror.ports`).
+/// Drains pending `CFG_PORT_MIRROR_RING` snapshots and `MPF1` filter records into whichever
+/// `WorldMirror` currently owns the live port arena (`b.world_mirror.ports` when borrowed,
+/// otherwise `core.world_mirror.ports`) and `b.port_filter`.
 ///
 /// Called on server and client ticks while `.WorldRead` or `.WorldWrite` is active so the host
 /// ring stays drained even when no mod subscribes to the tick hook or calls `port_slot_get`.
@@ -1408,13 +1437,15 @@ pub fn rt_sync_port_mirror_for_core(mut core: RuntimeCore, mut b: HostBridge) ->
     }
     let diag_addr: u64 = if b.diag_ring_addr != 0u64 { b.diag_ring_addr } else { core.diag_ring_addr }
     if b.world_borrowed {
-        rt_sync_port_mirror_into(mut b.world_mirror.ports, addr, len, diag_addr)
+        rt_sync_port_mirror_into(mut b.world_mirror.ports, mut b.port_filter, addr, len, diag_addr)
     } else {
-        rt_sync_port_mirror_into(mut core.world_mirror.ports, addr, len, diag_addr)
+        rt_sync_port_mirror_into(mut core.world_mirror.ports, mut b.port_filter, addr, len, diag_addr)
     }
 }
 
 priv fn rt_refresh_port_mirror_ring_cfg(mut b: HostBridge) -> (u64, u64) {
+    let prev_addr: u64 = b.port_mirror_ring_addr
+    let prev_len: u64 = b.port_mirror_ring_len
     let cfg_opt: Option<str> = b.config.lookup(CFG_PORT_MIRROR_RING)
     match cfg_opt {
         .None => {
@@ -1446,17 +1477,23 @@ priv fn rt_refresh_port_mirror_ring_cfg(mut b: HostBridge) -> (u64, u64) {
             }
         },
     }
+    if b.port_mirror_ring_addr != prev_addr || b.port_mirror_ring_len != prev_len {
+        rt_port_filter_reset_ring(mut b)
+    }
     (b.port_mirror_ring_addr, b.port_mirror_ring_len)
 }
 
 priv fn rt_sync_port_mirror_into(
     mut ports: world_mirror.PortMirrorArena,
+    mut filter_opt: Option<std.Box<PortFilterCache>>,
     ring_addr: u64,
     ring_len: u64,
     diag_ring_addr: u64,
 ) -> u32 needs { sys.SysC } {
-    let applied: u32 = rt_drain_port_mirror_ring(
+    let applied: u32 = rt_drain_port_mirror_ring_inner(
         mut ports,
+        mut filter_opt,
+        true,
         ring_addr,
         ring_len,
         RT_PORT_MIRROR_DRAIN_MAX,
@@ -2400,9 +2437,99 @@ priv fn rtw_write_storage_transfer_hdr(
     wire.put_u64_le(mut out, 32u64, player_entity_id)
 }
 
+priv fn rtw_push_storage_transfer_cmd(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    mode_flags: u8,
+    meta_id: u32,
+    signed_moved: i64,
+    player_entity_id: u64,
+    id_raw: [u8],
+    id_len: u64,
+) -> bool needs { sys.SysC } {
+    if id_len <= 216u64 {
+        let payload: [u8; 256] = [0u8; 256]
+        rtw_write_storage_transfer_hdr(mut payload, dim, x, y, z, face, id_len.to_u16(), meta_id, signed_moved, player_entity_id)
+        payload[17u64] = mode_flags
+        if id_len > 0u64 {
+            let _: u64 = rt_copy_bytes_into(id_raw[0u64..id_len], mut payload[40u64..40u64 + id_len])
+        }
+        rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload[0u64..40u64 + id_len])
+    } else {
+        let hdr: [u8; 40] = [0u8; 40]
+        rtw_write_storage_transfer_hdr(mut hdr, dim, x, y, z, face, id_len.to_u16(), meta_id, signed_moved, player_entity_id)
+        hdr[17u64] = mode_flags
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64 + id_len)
+        w.push_bytes(hdr)
+        w.push_bytes(id_raw[0u64..id_len])
+        let payload: Vec<u8> = w.into_vec()
+        rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
+    }
+}
+
+priv fn rtw_enqueue_port_filter_probe(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    eff_face: u8,
+    sc: u32,
+    start_slot: u16,
+    start_filter_key: u16,
+    filter_item_hash: u64,
+    meta_id: u32,
+    id_raw: [u8],
+    id_len: u64,
+) needs { sys.SysC } {
+    if id_len == 0u64 || sc == 0u32 || !world_mirror.port_filter_key_is_cacheable(start_filter_key) {
+        return
+    }
+    let now_tick: u64 = b.server_tick
+    if !rt_port_filter_has_probe_budget(mut b, now_tick) {
+        return
+    }
+    let probe_arg: u64 = start_filter_key.to_u64() | (start_slot.to_u64() << 16u64)
+    let pushed: bool = rtw_push_storage_transfer_cmd(
+        b, dim, x, y, z, eff_face,
+        STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE,
+        meta_id, 0i64, probe_arg, id_raw, id_len,
+    )
+    if !pushed {
+        return
+    }
+    rt_port_filter_note_probe_sent(mut b, now_tick)
+    let start: u32 = if start_slot.to_u32() < sc { start_slot.to_u32() } else { 0u32 }
+    let off: u32 = 0u32
+    let marked: u32 = 0u32
+    while off < sc && marked < PORT_FILTER_MAX_REPLIES_PER_PROBE {
+        let idx: u32 = (start + off) % sc
+        let su16: u16 = idx.to_u16()
+        if world_mirror.get_port_slot(b.world_mirror.ports, dim, x, y, z, eff_face, su16) is .Some(desc) {
+            if desc.amount == 0i64
+                && (desc.access & world_mirror.PORT_DIR_INSERT) != 0u8
+                && world_mirror.port_slot_is_host_filtered(desc.flags)
+            {
+                let fkey: u16 = world_mirror.port_slot_filter_key(desc.flags)
+                if world_mirror.port_filter_key_is_cacheable(fkey) {
+                    rt_port_filter_mark_pending(mut b, fkey, eff_face, su16, filter_item_hash, meta_id, now_tick)
+                    marked += 1u32
+                }
+            }
+        }
+        off += 1u32
+    }
+}
+
 // Plans (`commit = false`) or applies (`commit = true`) a mirrored vanilla port transfer.
 // Two-pass insert visits non-empty slots (pass 0) then empty slots (pass 1), matching
 // `ContainerTransfer.applyDelta`, so no slot is visited twice and planning matches commit.
+// Empty `PORT_SLOT_HOST_FILTERED` slots fail closed on cache miss/pending/denied and record the
+// first missed `(slot, filter_key)` so the caller can enqueue a single deduplicated host probe.
 priv fn rtw_step_storage_transfer_slots(
     mut b: HostBridge,
     dim: i32,
@@ -2413,13 +2540,17 @@ priv fn rtw_step_storage_transfer_slots(
     sc: u32,
     pkind: u8,
     slot_hash: u64,
+    filter_item_hash: u64,
     meta_id: u32,
     is_insert: bool,
     want_abs: i64,
     item_max_opt: Option<i32>,
     commit: bool,
+    mut first_miss_slot: u16,
+    mut first_miss_key: u16,
 ) -> i64 {
     let moved_abs: i64 = 0i64
+    let now_tick: u64 = b.server_tick
     if is_insert {
         let pass: u32 = 0u32
         while pass < 2u32 && moved_abs < want_abs {
@@ -2432,10 +2563,43 @@ priv fn rtw_step_storage_transfer_slots(
                         .Some(ms) => if ms.to_i64() < desc.capacity { ms.to_i64() } else { desc.capacity },
                         .None => desc.capacity,
                     }
-                    if pass_ok
-                        && world_mirror.port_can_insert(b.world_mirror.ports, dim, x, y, z, eff_face, su16, pkind, slot_hash, meta_id)
+                    let allowed: bool = pass_ok
+                        && world_mirror.port_slot_can_insert_base(desc, pkind, slot_hash, meta_id)
                         && eff_cap > desc.amount
-                    {
+                    let used_probe: bool = false
+                    let probe_flags: u8 = 0u8
+                    if allowed && desc.amount == 0i64 && world_mirror.port_slot_is_host_filtered(desc.flags) {
+                        allowed = false
+                        let fkey: u16 = world_mirror.port_slot_filter_key(desc.flags)
+                        if pkind == world_mirror.PORT_KIND_ITEM
+                            && world_mirror.port_filter_key_is_cacheable(fkey)
+                            && filter_item_hash != 0u64
+                        {
+                            match rt_port_filter_lookup(mut b, fkey, eff_face, su16, filter_item_hash, meta_id, now_tick) {
+                                .Miss => {
+                                    if !commit && first_miss_slot == world_mirror.PORT_FILTER_SLOT_ALL {
+                                        first_miss_slot = su16
+                                        first_miss_key = fkey
+                                    }
+                                },
+                                .Pending => {},
+                                .Resolved { verdict_flags, max_stack } => {
+                                    if (verdict_flags & world_mirror.PORT_FILTER_ALLOW_INSERT) != 0u8 && max_stack > 0u16 {
+                                        let pmax: i64 = max_stack.to_i64()
+                                        if pmax < eff_cap {
+                                            eff_cap = pmax
+                                        }
+                                        if eff_cap > 0i64 {
+                                            allowed = true
+                                            used_probe = true
+                                            probe_flags = verdict_flags
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    if allowed {
                         let left: i64 = want_abs - moved_abs
                         let room: i64 = eff_cap - desc.amount
                         let take: i64 = if left < room { left } else { room }
@@ -2448,6 +2612,21 @@ priv fn rtw_step_storage_transfer_slots(
                             next_d.resource_hash = slot_hash
                             next_d.meta_id = meta_id
                             next_d.amount = desc.amount + take
+                            if used_probe {
+                                next_d.capacity = eff_cap
+                                let next_access: u8 = world_mirror.PORT_DIR_NONE
+                                if (probe_flags & world_mirror.PORT_FILTER_ALLOW_MERGE) != 0u8
+                                    && (desc.flags & world_mirror.PORT_SLOT_RECHECK_INSERT) == 0u32
+                                {
+                                    next_access = next_access | world_mirror.PORT_DIR_INSERT
+                                }
+                                if (probe_flags & world_mirror.PORT_FILTER_ALLOW_EXTRACT) != 0u8 {
+                                    next_access = next_access | world_mirror.PORT_DIR_EXTRACT
+                                }
+                                next_d.access = next_access
+                            } else if (desc.flags & world_mirror.PORT_SLOT_RECHECK_INSERT) != 0u32 {
+                                next_d.access = desc.access & (~world_mirror.PORT_DIR_INSERT)
+                            }
                             let _ok: bool = world_mirror.set_port_slot(mut b.world_mirror.ports, dim, x, y, z, eff_face, su16, next_d)
                         }
                         moved_abs += take
@@ -2600,21 +2779,29 @@ priv fn rtw_storage_transfer(
         }
         let is_insert: bool = signed_delta > 0i64
         let want_abs: i64 = rt_clamp_i64_abs_pos(signed_delta)
+        let filter_item_hash: u64 = if canon_hash != 0u64 { canon_hash } else { slot_hash }
         let item_max_opt: Option<i32> = if is_insert && pkind == world_mirror.PORT_KIND_ITEM {
-            let mh: u64 = if canon_hash != 0u64 { canon_hash } else { slot_hash }
-            rtw_resolve_storage_item_max_stack(mut b, mh, meta_id)
+            rtw_resolve_storage_item_max_stack(mut b, filter_item_hash, meta_id)
         } else {
             .None
         }
         let needs_cmd: bool = b.sim_cmd_mode != SIM_CMD_FORECAST && rt_bridge_has_cmd_ring(b)
+        let first_miss_slot: u16 = world_mirror.PORT_FILTER_SLOT_ALL
+        let first_miss_key: u16 = world_mirror.PORT_FILTER_KEY_NONE
         // When a command ring is attached, plan first and only mutate `world_mirror.ports`
         // after the resource ID resolves and `CMD_STORAGE_TRANSFER` is accepted by the ring/sink.
         let moved_abs: i64 = rtw_step_storage_transfer_slots(
-            mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, meta_id,
+            mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, filter_item_hash, meta_id,
             is_insert, want_abs, item_max_opt, !simulate && !needs_cmd,
+            mut first_miss_slot, mut first_miss_key,
         )
         let signed_moved: i64 = if is_insert { moved_abs } else { -moved_abs }
-        if signed_moved != 0i64 && needs_cmd {
+        let want_probe: bool = is_insert
+            && pkind == world_mirror.PORT_KIND_ITEM
+            && first_miss_slot != world_mirror.PORT_FILTER_SLOT_ALL
+            && b.sim_cmd_mode == SIM_CMD_LIVE
+            && needs_cmd
+        if (signed_moved != 0i64 || want_probe) && needs_cmd {
             let resolved_name: str = rtw_resolve_storage_id_name(mut b, key, kind, is_raw_hash) ?? ""
             let id_raw: [u8] = resolved_name
             let max_id_len: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 40u64
@@ -2624,7 +2811,7 @@ priv fn rtw_storage_transfer(
                 0u64
             }
             if id_len == 0u64 && rtw_kind_needs_storage_id(kind) {
-                if !simulate {
+                if !simulate && signed_moved != 0i64 {
                     let msg: str = "CMD_STORAGE_TRANSFER unresolved resource id for key=${key.bits} at (${dim},${x},${y},${z}) face=${eff_face} delta=${signed_moved}"
                     let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
                         b.active_mod_slot.to_i32().to_i16()
@@ -2647,29 +2834,27 @@ priv fn rtw_storage_transfer(
                 }
                 return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
             }
-            if !simulate {
-                let pushed: bool = if id_len <= 216u64 {
-                    let payload: [u8; 256] = [0u8; 256]
-                    rtw_write_storage_transfer_hdr(mut payload, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
-                    if id_len > 0u64 {
-                        let _: u64 = rt_copy_bytes_into(id_raw[0u64..id_len], mut payload[40u64..40u64 + id_len])
-                    }
-                    rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload[0u64..40u64 + id_len])
-                } else {
-                    let hdr: [u8; 40] = [0u8; 40]
-                    rtw_write_storage_transfer_hdr(mut hdr, dim, x, y, z, eff_face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
-                    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64 + id_len)
-                    w.push_bytes(hdr)
-                    w.push_bytes(id_raw[0u64..id_len])
-                    let payload: Vec<u8> = w.into_vec()
-                    rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
-                }
+            if signed_moved != 0i64 && !simulate {
+                let player_eid: u64 = b.local_player_entity_id
+                let pushed: bool = rtw_push_storage_transfer_cmd(
+                    b, dim, x, y, z, eff_face, 0u8, meta_id, signed_moved, player_eid, id_raw, id_len,
+                )
                 if !pushed {
                     return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
                 }
+                let ign_slot: u16 = world_mirror.PORT_FILTER_SLOT_ALL
+                let ign_key: u16 = world_mirror.PORT_FILTER_KEY_NONE
                 let _applied: i64 = rtw_step_storage_transfer_slots(
-                    mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, meta_id,
+                    mut b, dim, x, y, z, eff_face, sc, pkind, slot_hash, filter_item_hash, meta_id,
                     is_insert, want_abs, item_max_opt, true,
+                    mut ign_slot, mut ign_key,
+                )
+            }
+            if want_probe && id_len > 0u64 {
+                rtw_enqueue_port_filter_probe(
+                    mut b, dim, x, y, z, eff_face, sc,
+                    first_miss_slot, first_miss_key, filter_item_hash, meta_id,
+                    id_raw, id_len,
                 )
             }
         } else if !simulate && signed_moved != 0i64 && b.sim_cmd_mode != SIM_CMD_LIVE {

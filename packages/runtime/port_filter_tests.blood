@@ -1,0 +1,556 @@
+namespace runtime
+
+// Regression tests for #549: ask-first bounded cache for empty host-filtered vanilla container
+// slots, zero-loss refused transfers, simulate warming, meta_id separation, stack/merge limits,
+// invalidation on reload/mismatch/world-reset/shutdown, and bounded zero-alloc-on-hit lookups.
+
+priv fn pft_build_vcat(entries: [(u8, u8, u64, str)]) -> str {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (kind, max_stack, h, id): (u8, u8, u64, str) = entries[i]
+        let idb: [u8] = id
+        body.push_byte(kind)
+        body.push_byte(max_stack)
+        body.push_u16_le(idb.len().to_u16())
+        body.push_u16_le(0u16)
+        body.push_u16_le(0u16)
+        body.push_u32_le(0u32)
+        body.push_u64_le(h)
+        body.push_bytes(idb)
+        i += 1u64
+    }
+    let total: u64 = RT_VCAT_HEADER_BYTES + body.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(RT_VCAT_MAGIC)
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(body.view_of())
+    lt_f1_hex_encode(out.view_of())
+}
+
+priv fn pft_push_mpf1(pm_addr: u64, rec: world_mirror.PortFilterRecord) -> bool needs { sys.SysC } {
+    let buf: [u8; 32] = [0u8; 32]
+    if !world_mirror.encode_port_filter_record(rec, mut buf) {
+        return false
+    }
+    dual_ring_push(pm_addr, buf)
+}
+
+priv fn pft_hf_slot(idx: u16, access: u8, fkey: u16, cap: i64) -> world_mirror.PortSlotDesc {
+    world_mirror.PortSlotDesc {
+        slot_index: idx,
+        kind: world_mirror.PORT_KIND_ITEM,
+        access: access,
+        flags: world_mirror.port_slot_with_host_filter(0u32, fkey),
+        resource_hash: 0u64,
+        amount: 0i64,
+        capacity: cap,
+        meta_id: 0u32,
+        generation: 0u32,
+    }
+}
+
+priv fn pft_new_bridge(pm_addr: u64, pm_len: u64, sc: u64, dg: u64, vcat_hex: str) -> HostBridge {
+    let b: HostBridge = HostBridge.new()
+    b.world_borrowed = true
+    b.is_headless_sim = false
+    b.is_server_hook = true
+    b.server_tick = 10u64
+    b.active_mod_id = "laserio"
+    b.active_mod_slot = 0u32
+    b.ring_routes.is_dual = true
+    b.ring_routes.server_cmd = sc
+    b.diag_ring_addr = dg
+    b.config.insert(CFG_PORT_MIRROR_RING.clone(), "${pm_addr}:${pm_len}")
+    b.config.insert(RT_VCAT_CFG_KEY.clone(), vcat_hex.clone())
+    b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pft_lookup_zero_alloc(
+    mut b: HostBridge,
+    fkey: u16,
+    face: u8,
+    slot: u16,
+    item_hash: u64,
+    meta_id: u32,
+    now_tick: u64,
+) -> PortFilterLookup {
+    rt_port_filter_lookup(mut b, fkey, face, slot, item_hash, meta_id, now_tick)
+}
+
+test "issue_549: miss returns 0 and probes, reply allows coal and refuses raw iron without losing source items" {
+    provide { sys.SysC, RtC } {
+        let pm_len: u64 = dual_ring_total_bytes(4096u64)
+        let pm_addr: u64 = RtC.mrt_alloc_zero(pm_len)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(pm_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(pm_addr, 4096u64)
+
+        let h_raw_iron: u64 = std.hash.xxh64("minecraft:raw_iron", 0u64)
+        let h_coal: u64 = std.hash.xxh64("minecraft:coal", 0u64)
+        let vcat: str = pft_build_vcat([
+            (0u8, 64u8, h_raw_iron, "minecraft:raw_iron"),
+            (0u8, 64u8, h_coal, "minecraft:coal"),
+        ])
+        let b: HostBridge = pft_new_bridge(pm_addr, pm_len, sc, dg, vcat)
+
+        let fkey_furnace: u16 = 1u16
+        // Source chest at (0, 64, 0) holding 8 raw iron and 8 coal.
+        let src_slots: [world_mirror.PortSlotDesc; 2] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, h_raw_iron, 8i64, 64i64, 0u32),
+            world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, h_coal, 8i64, 64i64, 0u32),
+        ]
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 0i32, 64i32, 0i32, world_mirror.FACE_NONE, 0u32, src_slots)
+        // Empty furnace at (1, 64, 0): UP = unfiltered input, NORTH = filtered fuel, DOWN = [result(EXTRACT), fuel(INSERT|HF)].
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_UP, 0u32, [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ])
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u32, [
+            pft_hf_slot(0u16, world_mirror.PORT_DIR_BOTH, fkey_furnace, 64i64),
+        ])
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_DOWN, 0u32, [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_EXTRACT, 0u64, 0i64, 64i64, 0u32),
+            pft_hf_slot(1u16, world_mirror.PORT_DIR_INSERT, fkey_furnace, 64i64),
+        ])
+
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        let cmd_buf: [u8; 256] = [0u8; 256]
+        let mod_raw_iron: i64 = 8i64
+        let mod_coal: i64 = 8i64
+
+        // Tick 10: mod tries to push 8 raw iron into furnace NORTH (fuel slot) via WorldWrite.
+        // Cache miss -> moved = 0, source chest and mod-owned buffer keep all 8 items, 1 probe sent.
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let k_iron: resource.ResourceKey = resource.key_from_bits(h_raw_iron)
+            let ins1: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_iron, 8i64, false,
+            )
+            assert ins1.moved == 0i64 && ins1.remaining == 8i64
+            // Pipe-style deduction (only deduct what destination actually moved).
+            mod_raw_iron -= ins1.moved
+            if ins1.moved > 0i64 {
+                let _ex: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                    0i32, 0i32, 64i32, 0i32, world_mirror.FACE_EAST, k_iron, -ins1.moved, false,
+                )
+            }
+            assert mod_raw_iron == 8i64
+            assert marrow.WorldRead.port_slot_get(0i32, 0i32, 64i32, 0i32, world_mirror.FACE_EAST, 0u16).amount == 8i64
+            assert marrow.WorldRead.port_slot_get(0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u16).amount == 0i64
+
+            // Repeated call in the same tick is deduplicated (no second probe).
+            let ins_dup: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_iron, 8i64, false,
+            )
+            assert ins_dup.moved == 0i64
+
+            // simulate = true warms the cache for coal without moving items.
+            let k_coal: resource.ResourceKey = resource.key_from_bits(h_coal)
+            let sim_coal: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_coal, 8i64, true,
+            )
+            assert sim_coal.moved == 0i64 && sim_coal.remaining == 8i64 && sim_coal.simulated
+            assert mod_coal == 8i64
+
+            // Raw iron on furnace UP (unfiltered input slot 0) succeeds immediately with zero probe wait.
+            let up_sim: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_UP, k_iron, 8i64, true,
+            )
+            assert up_sim.moved == 8i64 && up_sim.remaining == 0i64
+        }
+
+        // Verify exactly 2 probe commands (raw_iron and coal), zero mutating transfers.
+        let .Some((op1, _f1, n1)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op1 == wire.CMD_STORAGE_TRANSFER
+        assert cmd_buf[16u64] == world_mirror.FACE_NORTH
+        assert cmd_buf[17u64] == (STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE)
+        assert wire.get_i64_le(cmd_buf, 24u64) == 0i64
+        assert (wire.get_u64_le(cmd_buf, 32u64) & 0xFFFFu64) == fkey_furnace.to_u64()
+        assert bytes_to_str(cmd_buf[40u64..n1.to_u64()]) == "minecraft:raw_iron"
+
+        let .Some((op2, _f2, n2)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert op2 == wire.CMD_STORAGE_TRANSFER
+        assert cmd_buf[17u64] == (STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE)
+        assert wire.get_i64_le(cmd_buf, 24u64) == 0i64
+        assert bytes_to_str(cmd_buf[40u64..n2.to_u64()]) == "minecraft:coal"
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+        // Host replies on port_mirror_ring: raw_iron refused, coal allowed (64, merge + extract).
+        // Also push a bogus 32-byte record without MPF1 magic to verify it is discarded cleanly.
+        let junk32: [u8; 32] = [0x55u8; 32]
+        assert dual_ring_push(pm_addr, junk32)
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET,
+            face: world_mirror.FACE_NORTH,
+            filter_key: fkey_furnace,
+            slot: 0u16,
+            verdict_flags: 0u8,
+            max_stack: 0u16,
+            item_hash: h_raw_iron,
+            meta_id: 0u32,
+            epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET,
+            face: world_mirror.FACE_NORTH,
+            filter_key: fkey_furnace,
+            slot: 0u16,
+            verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT
+                | world_mirror.PORT_FILTER_ALLOW_MERGE
+                | world_mirror.PORT_FILTER_ALLOW_EXTRACT,
+            max_stack: 64u16,
+            item_hash: h_coal,
+            meta_id: 0u32,
+            epoch: 1u32,
+        })
+
+        // Advance to tick 11.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].server_tick = 11u64
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        provide { RuntimeWorldRead(bh), RuntimeWorldWrite(bh) } {
+            let k_iron: resource.ResourceKey = resource.key_from_bits(h_raw_iron)
+            let k_coal: resource.ResourceKey = resource.key_from_bits(h_coal)
+
+            // Cached refusal: moved = 0, source keeps all 8 raw iron, NO command sent at all.
+            // Also verify extract-then-refund pattern (like LaserIO) refunds all 8 back to source.
+            let ins_iron: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_iron, 8i64, false,
+            )
+            assert ins_iron.moved == 0i64 && ins_iron.remaining == 8i64
+            let pulled: i64 = 8i64
+            mod_raw_iron -= pulled
+            let refund: i64 = pulled - ins_iron.moved
+            mod_raw_iron += refund
+            assert mod_raw_iron == 8i64
+            assert marrow.WorldRead.port_slot_get(0i32, 0i32, 64i32, 0i32, world_mirror.FACE_EAST, 0u16).amount == 8i64
+            assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+            // LaserIO simulate-then-execute for coal now succeeds on tick 11!
+            let sim2: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_coal, 8i64, true,
+            )
+            assert sim2.moved == 8i64 && sim2.remaining == 0i64 && sim2.simulated
+            assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+            let ins_coal: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_coal, 8i64, false,
+            )
+            assert ins_coal.moved == 8i64 && ins_coal.remaining == 0i64 && !ins_coal.simulated
+            let ex_coal: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 0i32, 64i32, 0i32, world_mirror.FACE_EAST, k_coal, -ins_coal.moved, false,
+            )
+            assert ex_coal.moved == -8i64
+            mod_coal -= ins_coal.moved
+            assert mod_coal == 0i64
+            assert marrow.WorldRead.port_slot_get(0i32, 0i32, 64i32, 0i32, world_mirror.FACE_EAST, 1u16).amount == 0i64
+            assert marrow.WorldRead.port_slot_get(0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u16).amount == 8i64
+
+            // Same-tick extract of all 8 coal back to empty MUST keep PORT_SLOT_HOST_FILTERED
+            // so a subsequent same-tick insert of raw iron still returns moved = 0.
+            let take_back: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_coal, -8i64, false,
+            )
+            assert take_back.moved == -8i64
+            let sneak_iron: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_iron, 8i64, false,
+            )
+            assert sneak_iron.moved == 0i64
+            assert marrow.WorldRead.port_slot_get(0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u16).amount == 0i64
+
+            // Furnace DOWN: result slot 0 is PORT_DIR_EXTRACT (never probed), fuel slot 1 probes at start_slot = 1.
+            let down_iron: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                0i32, 1i32, 64i32, 0i32, world_mirror.FACE_DOWN, k_iron, 8i64, false,
+            )
+            assert down_iron.moved == 0i64
+        }
+
+        // Verify the 3 coal commands (+8 furnace, -8 chest, -8 furnace) + 1 DOWN probe starting at slot 1.
+        let .Some((c1, _, _)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert c1 == wire.CMD_STORAGE_TRANSFER && cmd_buf[17u64] == 0u8 && wire.get_i64_le(cmd_buf, 24u64) == 8i64
+        let .Some((c2, _, _)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert c2 == wire.CMD_STORAGE_TRANSFER && cmd_buf[17u64] == 0u8 && wire.get_i64_le(cmd_buf, 24u64) == -8i64
+        let .Some((c3, _, _)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert c3 == wire.CMD_STORAGE_TRANSFER && cmd_buf[17u64] == 0u8 && wire.get_i64_le(cmd_buf, 24u64) == -8i64
+        let .Some((c4, _, _)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert c4 == wire.CMD_STORAGE_TRANSFER && cmd_buf[17u64] == (STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE)
+        assert ((wire.get_u64_le(cmd_buf, 32u64) >> 16u64) & 0xFFFFu64) == 1u64
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+        let _b_done: HostBridge = rt_slot_take<HostBridge>(bh)
+    }
+}
+
+test "issue_549: meta_id separation, bucket no-merge, bottom no-extract, max_stack, and crafter recheck" {
+    provide { sys.SysC, RtC } {
+        let pm_len: u64 = dual_ring_total_bytes(4096u64)
+        let pm_addr: u64 = RtC.mrt_alloc_zero(pm_len)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(pm_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(pm_addr, 4096u64)
+
+        let h_bucket: u64 = std.hash.xxh64("minecraft:bucket", 0u64)
+        let h_coal: u64 = std.hash.xxh64("minecraft:coal", 0u64)
+        let h_potion: u64 = std.hash.xxh64("minecraft:potion", 0u64)
+        let h_pick: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+        let h_pearl: u64 = std.hash.xxh64("minecraft:ender_pearl", 0u64)
+        let vcat: str = pft_build_vcat([
+            (0u8, 16u8, h_bucket, "minecraft:bucket"),
+            (0u8, 64u8, h_coal, "minecraft:coal"),
+            (0u8, 1u8, h_potion, "minecraft:potion"),
+            (0u8, 1u8, h_pick, "minecraft:diamond_pickaxe"),
+            (0u8, 16u8, h_pearl, "minecraft:ender_pearl"),
+        ])
+        let b: HostBridge = pft_new_bridge(pm_addr, pm_len, sc, dg, vcat)
+
+        // Furnace 1 (NORTH): empty fuel slot for BUCKET (max_stack = 1, no merge).
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u32, [
+            pft_hf_slot(0u16, world_mirror.PORT_DIR_BOTH, 1u16, 64i64),
+        ])
+        // Furnace 2 (DOWN): [result(EXTRACT), fuel(INSERT|HF)] for coal (ALLOW_EXTRACT = 0).
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 2i32, 64i32, 0i32, world_mirror.FACE_DOWN, 0u32, [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_EXTRACT, 0u64, 0i64, 64i64, 0u32),
+            pft_hf_slot(1u16, world_mirror.PORT_DIR_INSERT, 1u16, 64i64),
+        ])
+        // Brewing stand (NORTH): 1 potion slot (cap 1) to check meta_id=10 (allowed) vs meta_id=20 (refused).
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 3i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u32, [
+            pft_hf_slot(0u16, world_mirror.PORT_DIR_BOTH, 4u16, 1i64),
+        ])
+        // Shulker box (UP): 27 empty filtered slots -> single probe on miss.
+        let shulker: Vec<world_mirror.PortSlotDesc> = Vec.new<world_mirror.PortSlotDesc>()
+        let si: u16 = 0u16
+        while si < 27u16 {
+            shulker.push(pft_hf_slot(si, world_mirror.PORT_DIR_BOTH, 5u16, 64i64))
+            si += 1u16
+        }
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 4i32, 64i32, 0i32, world_mirror.FACE_UP, 0u32, shulker.view_of())
+        // Crafter (FACE_NONE): slot 0 enabled (RECHECK_INSERT), slot 1 enabled (RECHECK_INSERT), slot 2 disabled (NONE).
+        let cr0: world_mirror.PortSlotDesc = world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32)
+        cr0.flags = world_mirror.PORT_SLOT_RECHECK_INSERT
+        let cr1: world_mirror.PortSlotDesc = world_mirror.port_slot_item(1u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32)
+        cr1.flags = world_mirror.PORT_SLOT_RECHECK_INSERT
+        let cr2: world_mirror.PortSlotDesc = world_mirror.port_slot_item(2u16, world_mirror.PORT_DIR_NONE, 0u64, 0i64, 64i64, 0u32)
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 5i32, 64i32, 0i32, world_mirror.FACE_NONE, 0u32, [cr0, cr1, cr2])
+        // Chest (FACE_NONE): 1 slot to confirm pickaxe=1 and ender_pearl=16 stack limits.
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 6i32, 64i32, 0i32, world_mirror.FACE_NONE, 0u32, [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0u64, 0i64, 64i64, 0u32),
+        ])
+
+        // Seed verdicts via MPF1.
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT | world_mirror.PORT_FILTER_ALLOW_EXTRACT,
+            max_stack: 1u16, item_hash: h_bucket, meta_id: 0u32, epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_DOWN, filter_key: 1u16, slot: 1u16,
+            verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT | world_mirror.PORT_FILTER_ALLOW_MERGE,
+            max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 4u16, slot: 0u16,
+            verdict_flags: world_mirror.PORT_FILTER_ALLOW_INSERT | world_mirror.PORT_FILTER_ALLOW_EXTRACT,
+            max_stack: 1u16, item_hash: h_potion, meta_id: 10u32, epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 4u16, slot: 0u16,
+            verdict_flags: 0u8, max_stack: 0u16, item_hash: h_potion, meta_id: 20u32, epoch: 1u32,
+        })
+
+        // 1. Bucket into empty furnace fuel slot: capped at 1, second same-tick bucket refused (0).
+        let rb1: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, resource.key_from_bits(h_bucket), 8i64, false)
+        assert rb1.moved == 1i64 && rb1.remaining == 7i64
+        let rb2: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, resource.key_from_bits(h_bucket), 1i64, false)
+        assert rb2.moved == 0i64
+
+        // 2. Coal into furnace DOWN fuel slot: allowed, but same-tick extract from DOWN is blocked (ALLOW_EXTRACT = 0).
+        let rc_in: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 0i32, world_mirror.FACE_DOWN, resource.key_from_bits(h_coal), 4i64, false)
+        assert rc_in.moved == 4i64
+        let rc_out: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 2i32, 64i32, 0i32, world_mirror.FACE_DOWN, resource.key_from_bits(h_coal), -4i64, false)
+        assert rc_out.moved == 0i64
+
+        // 3. Potion meta_id=10 vs meta_id=20 do not collide (packed ResourceKey via folded id28).
+        let pot_id28: u32 = rtw_fold_resource_id28(h_potion)
+        let k_pot_20: resource.ResourceKey = resource.key_new(.Item, pot_id28, 20u32)
+        let k_pot_10: resource.ResourceKey = resource.key_new(.Item, pot_id28, 10u32)
+        let rp20: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 3i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_pot_20, 1i64, false)
+        assert rp20.moved == 0i64
+        let rp10: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 3i32, 64i32, 0i32, world_mirror.FACE_NORTH, k_pot_10, 4i64, false)
+        assert rp10.moved == 1i64 && rp10.remaining == 3i64
+
+        // Drain the 3 real commands so far.
+        let cmd_buf: [u8; 256] = [0u8; 256]
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_some()
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_some()
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_some()
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+        // 4. 27-slot empty shulker box emits only ONE probe command on miss, not 27.
+        let rsh: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 4i32, 64i32, 0i32, world_mirror.FACE_UP, resource.key_from_bits(h_pearl), 16i64, false)
+        assert rsh.moved == 0i64
+        let .Some((sop, _, _)) = dual_ring_cmd_pop(sc, mut cmd_buf) else { assert false; return }
+        assert sop == wire.CMD_STORAGE_TRANSFER && cmd_buf[17u64] == (STORAGE_FLAG_SIMULATE | STORAGE_FLAG_PROBE)
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+
+        // 5. Crafter: call 1 inserts 1 into slot 0 (strips PORT_DIR_INSERT until sync);
+        //    call 2 requesting 100 inserts only 64 into slot 1 (slot 2 is disabled).
+        let rcr1: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 5i32, 64i32, 0i32, world_mirror.FACE_UP, resource.key_from_bits(h_coal), 1i64, false)
+        assert rcr1.moved == 1i64
+        let rcr2: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 5i32, 64i32, 0i32, world_mirror.FACE_UP, resource.key_from_bits(h_coal), 100i64, false)
+        assert rcr2.moved == 64i64 && rcr2.remaining == 36i64
+
+        // 6. Unfiltered chest respects VCAT max_stack (pickaxe = 1, ender pearl = 16).
+        let rpk: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 6i32, 64i32, 0i32, world_mirror.FACE_UP, resource.key_from_bits(h_pick), 8i64, true)
+        assert rpk.moved == 1i64
+        let rpl: marrow.TransferResult = rtw_storage_transfer(mut b, 0i32, 6i32, 64i32, 0i32, world_mirror.FACE_UP, resource.key_from_bits(h_pearl), 32i64, true)
+        assert rpl.moved == 16i64
+    }
+}
+
+test "issue_549: invalidation on reload, mismatch, world reset, ring rebind, shutdown, retry, and bounded 4096 cap" {
+    provide { sys.SysC, RtC } {
+        let pm_len: u64 = dual_ring_total_bytes(4096u64)
+        let pm_addr: u64 = RtC.mrt_alloc_zero(pm_len)
+        let sc: u64 = lt_alloc_ring(32768u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(pm_addr)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        assert dual_ring_init(pm_addr, 4096u64)
+
+        let h_coal: u64 = std.hash.xxh64("minecraft:coal", 0u64)
+        let vcat: str = pft_build_vcat([(0u8, 64u8, h_coal, "minecraft:coal")])
+        let b: HostBridge = pft_new_bridge(pm_addr, pm_len, sc, dg, vcat)
+        assert world_mirror.set_port(mut b.world_mirror.ports, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, 0u32, [
+            pft_hf_slot(0u16, world_mirror.PORT_DIR_BOTH, 1u16, 64i64),
+        ])
+        assert rt_sync_port_mirror_from_bridge(mut b) == 0u32
+
+        // Pending probe retries only after PORT_FILTER_PROBE_RETRY_TICKS when unanswered.
+        let cmd_buf: [u8; 256] = [0u8; 256]
+        assert rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, resource.key_from_bits(h_coal), 4i64, true).moved == 0i64
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_some()
+        b.server_tick = 10u64 + PORT_FILTER_PROBE_RETRY_TICKS - 1u64
+        assert rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, resource.key_from_bits(h_coal), 4i64, true).moved == 0i64
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_none()
+        b.server_tick = 10u64 + PORT_FILTER_PROBE_RETRY_TICKS
+        assert rtw_storage_transfer(mut b, 0i32, 1i32, 64i32, 0i32, world_mirror.FACE_NORTH, resource.key_from_bits(h_coal), 4i64, true).moved == 0i64
+        assert dual_ring_cmd_pop(sc, mut cmd_buf).is_some()
+
+        // Seed slot 0 and slot 1 at epoch 1.
+        let allow_all: u8 = world_mirror.PORT_FILTER_ALLOW_INSERT | world_mirror.PORT_FILTER_ALLOW_MERGE | world_mirror.PORT_FILTER_ALLOW_EXTRACT
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 1u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert rt_sync_port_mirror_from_bridge(mut b) == 2u32
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 0u16, h_coal, 0u32, 20u64)
+            == .Resolved { verdict_flags: allow_all, max_stack: 64u16 }
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 9u16, h_coal, 0u32, 20u64) == .Miss
+
+        // Mismatch: exact INVALIDATE removes slot 0 only; wildcard removes slot 1; SET overwrites to denied.
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_INVALIDATE, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: 0u8, max_stack: 0u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert rt_sync_port_mirror_from_bridge(mut b) == 1u32
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 0u16, h_coal, 0u32, 20u64) == .Miss
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 1u16, h_coal, 0u32, 20u64)
+            == .Resolved { verdict_flags: allow_all, max_stack: 64u16 }
+
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_INVALIDATE, face: world_mirror.FACE_NORTH, filter_key: 1u16,
+            slot: world_mirror.PORT_FILTER_SLOT_ALL,
+            verdict_flags: 0u8, max_stack: 0u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert rt_sync_port_mirror_from_bridge(mut b) == 1u32
+        assert rt_port_filter_count(mut b) == 0u64
+
+        // Datapack reload CLEAR_ALL(epoch=5) wipes cache and rejects stale SET(epoch=4).
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_CLEAR_ALL, face: world_mirror.FACE_NONE, filter_key: 0u16,
+            slot: world_mirror.PORT_FILTER_SLOT_ALL, verdict_flags: 0u8, max_stack: 0u16, item_hash: 0u64, meta_id: 0u32, epoch: 5u32,
+        })
+        assert pft_push_mpf1(pm_addr, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 4u32,
+        })
+        assert rt_sync_port_mirror_from_bridge(mut b) == 3u32
+        assert rt_port_filter_count(mut b) == 0u64
+
+        // Epoch 5 SET is accepted, then overwritten to denied, then cleared out of band by CFG_PORT_FILTER_EPOCH=6.
+        assert rt_port_filter_apply_record(mut b.port_filter, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 5u32,
+        })
+        assert rt_port_filter_apply_record(mut b.port_filter, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: 0u8, max_stack: 0u16, item_hash: h_coal, meta_id: 0u32, epoch: 5u32,
+        })
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 0u16, h_coal, 0u32, 20u64)
+            == .Resolved { verdict_flags: 0u8, max_stack: 0u16 }
+        rt_port_filter_refresh_cfg_key(mut b, CFG_PORT_FILTER_EPOCH, "6")
+        assert rt_port_filter_count(mut b) == 0u64
+
+        // Bounded capacity: insert 6,000 distinct keys, verify count <= 4,096 and evictions > 0.
+        let i: u64 = 1u64
+        while i <= 6000u64 {
+            assert rt_port_filter_apply_record(mut b.port_filter, world_mirror.PortFilterRecord {
+                op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+                verdict_flags: allow_all, max_stack: 64u16, item_hash: i, meta_id: 0u32, epoch: 6u32,
+            })
+            i += 1u64
+        }
+        assert rt_port_filter_count(mut b) <= PORT_FILTER_CACHE_CAP
+        assert rt_port_filter_count(mut b) > 3000u64
+        assert rt_port_filter_evictions(mut b) >= 6000u64 - PORT_FILTER_CACHE_CAP
+        assert pft_lookup_zero_alloc(mut b, 1u16, world_mirror.FACE_NORTH, 0u16, 6000u64, 0u32, 20u64)
+            == .Resolved { verdict_flags: allow_all, max_stack: 64u16 }
+
+        // Per-tick probe budget caps probes at PORT_FILTER_MAX_PROBES_PER_TICK.
+        b.server_tick = 100u64
+        let p: u32 = 0u32
+        while p < PORT_FILTER_MAX_PROBES_PER_TICK {
+            assert rt_port_filter_has_probe_budget(mut b, 100u64)
+            rt_port_filter_note_probe_sent(mut b, 100u64)
+            p += 1u32
+        }
+        assert !rt_port_filter_has_probe_budget(mut b, 100u64)
+        assert rt_port_filter_has_probe_budget(mut b, 101u64)
+
+        // World reset clears entries; ring clear resets min_epoch; shutdown drops the box.
+        rt_port_filter_reset_world(mut b)
+        assert rt_port_filter_count(mut b) == 0u64
+        b.config.insert(CFG_PORT_MIRROR_RING.clone(), "")
+        assert rt_sync_port_mirror_from_bridge(mut b) == 0u32
+        assert rt_port_filter_apply_record(mut b.port_filter, world_mirror.PortFilterRecord {
+            op: world_mirror.PORT_FILTER_OP_SET, face: world_mirror.FACE_NORTH, filter_key: 1u16, slot: 0u16,
+            verdict_flags: allow_all, max_stack: 64u16, item_hash: h_coal, meta_id: 0u32, epoch: 1u32,
+        })
+        assert rt_port_filter_count(mut b) == 1u64
+        rt_port_filter_reset_shutdown(mut b)
+        assert b.port_filter is .None
+        assert rt_port_filter_count(mut b) == 0u64
+    }
+}

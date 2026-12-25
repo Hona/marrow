@@ -1982,6 +1982,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].sim.hud_insets = [0i32; 3]
         b_sl[0u64].sim.hud_phase_ctx = .None
         rt_item_comp_reset_world(mut b_sl[0u64])
+        rt_port_filter_reset_world(mut b_sl[0u64])
         rt_recipes_clear_local(mut b_sl[0u64])
         rt_registry_ids_reset_shutdown(mut b_sl[0u64])
         rt_host_assets_reset_shutdown(mut b_sl[0u64])
