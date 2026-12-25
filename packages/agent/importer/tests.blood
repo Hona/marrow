@@ -2328,3 +2328,30 @@ test "merge_tag_json deduplicates by id, prefers required true, honors replace, 
     assert vwarns[1u64].contains("obj_rep.json")
     assert std.bytes.eq(vmerged.view_of(), "{\"values\":[\"a:x\"]}")
 }
+
+test "import and atlas keep a png with stray bytes after IEND" {
+    let clean: Vec<u8> = make_solid_png(16u32, 16u32, 10u8, 20u8, 30u8, 255u8)
+    let padded: std.bytes.Bytes = std.bytes.Bytes.new()
+    padded.push_bytes(clean.view_of())
+    padded.push_bytes([0u8, 0u8])
+    let tex: Vec<u8> = padded.into_vec()
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("assets/refinedstorage/textures/block/cable.png", tex.view_of(), false)?
+    let archive: Vec<u8> = w.finish()
+    let out: ImportOutput = compile_archive_to_clot(.RefinedStorage, archive.view_of(), 16u32, 32u32, 1_048_576u64)?
+    assert out.report.failed_pngs == 0u32
+    assert out.report.included_textures == 1u32
+    let stored: Option<[u8]> = pack.lookup_asset(out.clot_bytes.view_of(), "assets/refinedstorage/textures/block/cable.png")
+    match stored {
+        .Some(b) => assert image.decode_png_reason(b) == "ok",
+        .None => assert false,
+    }
+
+    let atlas_in: Vec<AtlasPngInput> = [
+        AtlasPngInput.new("assets/demo/textures/block/a.png", clone_bytes_vec(tex.view_of())),
+    ]
+    let atlas: ScopedAtlasOutput = pack_namespace_block_atlas("demo", atlas_in.view_of(), ATLAS_GPU_MAX_DIM)
+    assert atlas.failed_pngs == 0u32
+    assert atlas.sprite_count == 1u32
+}
