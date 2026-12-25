@@ -795,6 +795,20 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_sm_ok, ".Input", ".ScreenMouse", "namespace demo\npub fn on_screen_mouse() needs { marrow.Core, marrow.Input } {}\n")
         assert check_mod_dir_manifest_hooks(d_sm_ok) is .Ok
 
+        // 9d. .HudPhase requires .Hud and rejects missing gate; passes with .Hud and on_hud_phase().
+        let d_hp_miss: str = pjoin(base, "missing-hud-phase-gate")
+        mpf_write_case(d_hp_miss, "", ".HudPhase", "namespace demo\npub fn on_hud_phase() needs { marrow.Core } {}\n")
+        match check_mod_dir_manifest_hooks(d_hp_miss) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains(".HudPhase")
+                assert error.contains(".Hud")
+            },
+        }
+        let d_hp_ok: str = pjoin(base, "hud-phase-ok")
+        mpf_write_case(d_hp_ok, ".Hud", ".HudPhase", "namespace demo\npub fn on_hud_phase() needs { marrow.Core, marrow.Ui } {}\n")
+        assert check_mod_dir_manifest_hooks(d_hp_ok) is .Ok
+
         // 9c. has_jobs: true validates on_job presence, 2-arg arity, and JobCtx-only needs.
         let d_j_miss: str = pjoin(base, "jobs-missing")
         mpf_write_case(d_j_miss, "", "", "namespace demo\npub fn helper() {}\n")

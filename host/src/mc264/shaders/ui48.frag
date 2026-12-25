@@ -129,9 +129,27 @@ void main() {
         return;
     }
 
-    // FLAG_ITEM_TEX (8): item/block icon with optional enchantment glint (vColor1).
+    // FLAG_ITEM_TEX (8): item/block icon or sprite with optional quarter-turn/flip transform and glint (vColor1).
     if ((flags & 8) != 0) {
-        vec4 texel = sampleItemOrSprite(vUv);
+        int aux1 = int(vAux.y + 0.5);
+        int xform = (aux1 >> 1) & 15;
+        vec2 sampleUv = vUv;
+        if (xform != 0) {
+            vec2 st = clamp(vLocal / max(vSize, vec2(1.0e-5)), vec2(0.0), vec2(1.0));
+            int rot = xform & 3;
+            vec2 uv01 = st;
+            if (rot == 1) {
+                uv01 = vec2(st.y, 1.0 - st.x);
+            } else if (rot == 2) {
+                uv01 = vec2(1.0 - st.x, 1.0 - st.y);
+            } else if (rot == 3) {
+                uv01 = vec2(1.0 - st.y, st.x);
+            }
+            if ((xform & 4) != 0) uv01.x = 1.0 - uv01.x;
+            if ((xform & 8) != 0) uv01.y = 1.0 - uv01.y;
+            sampleUv = mix(vUvRect.xy, vUvRect.zw, uv01);
+        }
+        vec4 texel = sampleItemOrSprite(sampleUv);
         vec4 c = texel * vColor;
         if (vColor1.a > 0.001 && texel.a > 0.001) {
             vec2 guv = vLocal / max(vSize, vec2(1.0));

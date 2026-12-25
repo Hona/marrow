@@ -215,6 +215,7 @@ final class Mc264HostAssets {
                 "Skipped " + totalSkipped + " oversized host sprite PNG(s) while building MSPR epoch=" + epoch
             );
         }
+        Mc264HudPhases.markSpriteIndexDirty();
         return rt.publishHostSpritesRegion(builder.build());
     }
 

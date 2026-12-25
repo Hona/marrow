@@ -1,0 +1,703 @@
+namespace marrow
+
+// HUD extraction phase contexts, vanilla HUD bar state, per-mod HUD suppression
+// and vertical inset offsets, quarter-turn sprite transforms, client-side
+// SoundEvent playback, and local-only client messages.
+
+// ---------------------------------------------------------------------------
+// Sprite transform flags (`Ui.sprite_ex`)
+// ---------------------------------------------------------------------------
+
+/// No rotation (0 degrees).
+pub const SPRITE_ROT_0: u8 = 0u8
+/// Rotate 90 degrees clockwise in Y-down screen coordinates (applied after flips).
+pub const SPRITE_ROT_90_CW: u8 = 1u8
+/// Rotate 180 degrees in Y-down screen coordinates (applied after flips).
+pub const SPRITE_ROT_180: u8 = 2u8
+/// Rotate 270 degrees clockwise in Y-down screen coordinates (applied after flips).
+pub const SPRITE_ROT_270_CW: u8 = 3u8
+/// Bitmask selecting the 2-bit quarter-turn clockwise rotation in `Ui.sprite_ex`.
+pub const SPRITE_ROT_MASK: u8 = 0x03u8
+/// Flip horizontally in source UV space before applying `SPRITE_ROT_*`.
+pub const SPRITE_FLIP_X: u8 = 1u8 << 2u8
+/// Flip vertically in source UV space before applying `SPRITE_ROT_*`.
+pub const SPRITE_FLIP_Y: u8 = 1u8 << 3u8
+/// Bitmask of all valid `Ui.sprite_ex` transform bits (`0..=3`).
+pub const SPRITE_TRANSFORM_MASK: u8 = 0x0Fu8
+/// Fixed wire byte length of an `OP_UI_SPRITE_EX` request (`44 B` sprite req + `transform: u8` + `3 B` pad).
+pub const UI_SPRITE_EX_REQ_WIRE_BYTES: u64 = 48u64
+
+// ---------------------------------------------------------------------------
+// HUD extraction phases (`HOOK_HUD_PHASE` / `Ui.hud_phase_context`)
+// ---------------------------------------------------------------------------
+
+/// Start of `Hud.extractRenderState`, before vanilla camera overlays, crosshair, and hotbar.
+pub const HUD_PHASE_PRE_HUD: u8 = 0u8
+/// Immediately before `Hud.extractItemHotbar` draws the vanilla hotbar.
+pub const HUD_PHASE_PRE_HOTBAR: u8 = 1u8
+/// Immediately after `Hud.extractItemHotbar` finishes drawing the vanilla hotbar and slots.
+pub const HUD_PHASE_POST_HOTBAR: u8 = 2u8
+/// Immediately before `Hud.extractArmor` draws the vanilla armor bar.
+pub const HUD_PHASE_PRE_ARMOR: u8 = 3u8
+/// Immediately after `Hud.extractArmor` finishes drawing the vanilla armor bar.
+pub const HUD_PHASE_POST_ARMOR: u8 = 4u8
+/// Immediately before `Hud.extractHearts` draws the vanilla health bar.
+pub const HUD_PHASE_PRE_HEALTH: u8 = 5u8
+/// Immediately after `Hud.extractHearts` finishes drawing the vanilla health bar.
+pub const HUD_PHASE_POST_HEALTH: u8 = 6u8
+/// Immediately before `Hud.extractFood` draws the vanilla hunger shanks (underlay stratum).
+pub const HUD_PHASE_PRE_FOOD: u8 = 7u8
+/// Immediately after `Hud.extractFood` finishes drawing the vanilla hunger shanks (overlay stratum).
+pub const HUD_PHASE_POST_FOOD: u8 = 8u8
+/// Immediately before `Hud.extractAirBubbles` draws the vanilla air bubble bar.
+pub const HUD_PHASE_PRE_AIR: u8 = 9u8
+/// Immediately after `Hud.extractAirBubbles` finishes drawing the vanilla air bubble bar.
+pub const HUD_PHASE_POST_AIR: u8 = 10u8
+/// Immediately after `Hud.extractHotbarAndDecorations` (hotbar, bars, and selected item name), before effects, bossbars, chat, and screens.
+pub const HUD_PHASE_POST_HOTBAR_DECORATIONS: u8 = 11u8
+/// End of `Hud.extractRenderState`, strictly before `Overlay`, `Screen` (including `PauseScreen` blur and `ChatScreen`), `ToastManager`, and `DebugScreenOverlay`.
+pub const HUD_PHASE_POST_HUD: u8 = 12u8
+/// Start of `Hud.extractDebugOverlay`, inside the `26.4.1` debug stratum and strictly behind vanilla debug columns and `F3+1/2/3/4` charts.
+pub const HUD_PHASE_PRE_DEBUG: u8 = 13u8
+/// End of `Hud.extractDebugOverlay`, after vanilla debug columns and `F3+1/2/3/4` charts.
+pub const HUD_PHASE_POST_DEBUG: u8 = 14u8
+/// Total number of defined `HUD_PHASE_*` discriminants (`0..14`).
+pub const HUD_PHASE_COUNT: u8 = 15u8
+
+/// `HudPhaseContext.flags` bit: vanilla health bar is in its damage/heal blink state.
+pub const HUD_PHASE_FLAG_BLINKING: u8 = 1u8 << 0u8
+/// `HudPhaseContext.flags` bit: current client level is hardcore.
+pub const HUD_PHASE_FLAG_HARDCORE: u8 = 1u8 << 1u8
+/// Bitmask of all defined `HudPhaseContext.flags` bits.
+pub const HUD_PHASE_FLAG_MASK: u8 = HUD_PHASE_FLAG_BLINKING | HUD_PHASE_FLAG_HARDCORE
+
+/// Fixed little-endian wire byte length of `HudPhaseContext`.
+pub const HUD_PHASE_CONTEXT_WIRE_BYTES: u64 = 56u64
+
+/// Active `HOOK_HUD_PHASE` metadata returned by `Ui.hud_phase_context`.
+///
+/// While `HOOK_HUD_PHASE` runs, `Ui.surface`, `Ui.sprite`, `Ui.sprite_ex`,
+/// `Ui.glyph_run`, `Ui.item`, `Ui.push_clip`, and `Ui.pop_clip` replay directly
+/// onto Minecraft's `GuiGraphicsExtractor` at the active phase stratum.
+@derive(Copy, Eq)
+pub struct HudPhaseContext {
+    /// Active `HUD_PHASE_*` discriminant (`0..14`).
+    pub phase: u8
+    /// Bitmask of `HUD_PHASE_FLAG_*` bits.
+    pub flags: u8
+    /// Logical GUI width in pixels (`GuiGraphicsExtractor.guiWidth()`).
+    pub gui_width: i32
+    /// Logical GUI height in pixels (`GuiGraphicsExtractor.guiHeight()`).
+    pub gui_height: i32
+    /// Unpaused vanilla `Hud.getGuiTicks()` counter.
+    pub gui_ticks: i32
+    /// Phase anchor X (left for hotbar/health/armor, right for food/air, `0` for HUD/debug).
+    pub x: i32
+    /// Phase anchor Y (top of the active bar, `0` for HUD/debug).
+    pub y: i32
+    /// Vanilla health-bar row height in logical pixels (populated on health/armor phases, else `0`).
+    pub row_height: i32
+    /// Index of the bouncing regeneration heart (`-1` when none).
+    pub regen_heart_index: i32
+    /// Rounded-up current player health (`Mth.ceil(getHealth())`).
+    pub health: i32
+    /// Vanilla trailing `Hud.displayHealth` value.
+    pub display_health: i32
+    /// Rounded-up absorption amount in half-hearts.
+    pub absorption: i32
+    /// Vanilla `Hud.getVehicleMaxHearts` count (`0` when not riding a living mount showing health).
+    pub vehicle_max_hearts: i32
+    /// Effective max health passed to `Hud.extractHearts` (`max(MAX_HEALTH, displayHealth, health)`).
+    pub max_health: f32
+    /// Current frame partial tick (`0.0..=1.0`).
+    pub partial_tick: f32
+}
+
+/// Returns a zeroed `HudPhaseContext` for `phase` with `regen_heart_index = -1`.
+pub fn hud_phase_context_empty(phase: u8) -> HudPhaseContext {
+    HudPhaseContext {
+        phase
+        flags: 0u8
+        gui_width: 0i32
+        gui_height: 0i32
+        gui_ticks: 0i32
+        x: 0i32
+        y: 0i32
+        row_height: 0i32
+        regen_heart_index: -1i32
+        health: 0i32
+        display_health: 0i32
+        absorption: 0i32
+        vehicle_max_hearts: 0i32
+        max_health: 0.0f32
+        partial_tick: 0.0f32
+    }
+}
+
+/// Encodes `ctx` into `out[0..56]` in canonical little-endian wire layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_hud_phase_context(mut out: [u8], ctx: HudPhaseContext) -> bool {
+    if out.len() < HUD_PHASE_CONTEXT_WIRE_BYTES || ctx.phase >= HUD_PHASE_COUNT {
+        return false
+    }
+    if (ctx.flags & (~HUD_PHASE_FLAG_MASK)) != 0u8 {
+        return false
+    }
+    let mh: f32 = if std.f32.is_finite(ctx.max_health) { ctx.max_health } else { 0.0f32 }
+    let pt: f32 = if std.f32.is_finite(ctx.partial_tick) { ctx.partial_tick } else { 0.0f32 }
+    out[0u64] = ctx.phase
+    out[1u64] = ctx.flags
+    wire.put_u16_le(mut out, 2u64, 0u16)
+    wire.put_i32_le(mut out, 4u64, ctx.gui_width)
+    wire.put_i32_le(mut out, 8u64, ctx.gui_height)
+    wire.put_i32_le(mut out, 12u64, ctx.gui_ticks)
+    wire.put_i32_le(mut out, 16u64, ctx.x)
+    wire.put_i32_le(mut out, 20u64, ctx.y)
+    wire.put_i32_le(mut out, 24u64, ctx.row_height)
+    wire.put_i32_le(mut out, 28u64, ctx.regen_heart_index)
+    wire.put_i32_le(mut out, 32u64, ctx.health)
+    wire.put_i32_le(mut out, 36u64, ctx.display_health)
+    wire.put_i32_le(mut out, 40u64, ctx.absorption)
+    wire.put_i32_le(mut out, 44u64, ctx.vehicle_max_hearts)
+    wire.put_u32_le(mut out, 48u64, mh.to_bits())
+    wire.put_u32_le(mut out, 52u64, pt.to_bits())
+    true
+}
+
+/// Decodes a 56-byte little-endian `HudPhaseContext`, returning `.None` on invalid bounds or fields.
+@budget(max_heap_allocs: 0)
+pub fn decode_hud_phase_context(src: [u8]) -> Option<HudPhaseContext> {
+    if src.len() < HUD_PHASE_CONTEXT_WIRE_BYTES {
+        return .None
+    }
+    let phase: u8 = src[0u64]
+    let flags: u8 = src[1u64]
+    let reserved: u16 = wire.get_u16_le(src, 2u64)
+    if phase >= HUD_PHASE_COUNT || (flags & (~HUD_PHASE_FLAG_MASK)) != 0u8 || reserved != 0u16 {
+        return .None
+    }
+    let mh: f32 = wire.get_f32_le(src, 48u64)
+    let pt: f32 = wire.get_f32_le(src, 52u64)
+    if !std.f32.is_finite(mh) || !std.f32.is_finite(pt) {
+        return .None
+    }
+    .Some(HudPhaseContext {
+        phase
+        flags
+        gui_width: wire.get_i32_le(src, 4u64)
+        gui_height: wire.get_i32_le(src, 8u64)
+        gui_ticks: wire.get_i32_le(src, 12u64)
+        x: wire.get_i32_le(src, 16u64)
+        y: wire.get_i32_le(src, 20u64)
+        row_height: wire.get_i32_le(src, 24u64)
+        regen_heart_index: wire.get_i32_le(src, 28u64)
+        health: wire.get_i32_le(src, 32u64)
+        display_health: wire.get_i32_le(src, 36u64)
+        absorption: wire.get_i32_le(src, 40u64)
+        vehicle_max_hearts: wire.get_i32_le(src, 44u64)
+        max_health: mh
+        partial_tick: pt
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla HUD bar state (`Ui.hud_bars`)
+// ---------------------------------------------------------------------------
+
+/// `HudBarsInfo.flags` bit: vanilla health bar is visible (`canHurtPlayer` and camera is a player).
+pub const HUD_BAR_FLAG_HEALTH_VISIBLE: u32 = 1u32 << 0u32
+/// `HudBarsInfo.flags` bit: vanilla hunger bar is visible (`HEALTH_VISIBLE` and `vehicle_max_hearts == 0`).
+pub const HUD_BAR_FLAG_FOOD_VISIBLE: u32 = 1u32 << 1u32
+/// `HudBarsInfo.flags` bit: vanilla health bar is blinking after a health change.
+pub const HUD_BAR_FLAG_HEALTH_BLINKING: u32 = 1u32 << 2u32
+/// `HudBarsInfo.flags` bit: F1 HUD hiding is enabled (`Hud.isHidden()`).
+pub const HUD_BAR_FLAG_HUD_HIDDEN: u32 = 1u32 << 3u32
+/// `HudBarsInfo.flags` bit: F3 debug overlay is visible (`DebugScreenOverlay.showDebugScreen()`).
+pub const HUD_BAR_FLAG_DEBUG_OPEN: u32 = 1u32 << 4u32
+/// `HudBarsInfo.flags` bit: a full-screen `Gui.overlay()` (such as resource reload) is active.
+pub const HUD_BAR_FLAG_OVERLAY_OPEN: u32 = 1u32 << 5u32
+/// `HudBarsInfo.flags` bit: `Gui.screen()` is a `ChatScreen`.
+pub const HUD_BAR_FLAG_CHAT_OPEN: u32 = 1u32 << 6u32
+/// `HudBarsInfo.flags` bit: current client level is hardcore.
+pub const HUD_BAR_FLAG_HARDCORE: u32 = 1u32 << 7u32
+/// `HudBarsInfo.flags` bit: `Minecraft.getCameraEntity()` is a `Player`.
+pub const HUD_BAR_FLAG_CAMERA_IS_PLAYER: u32 = 1u32 << 8u32
+/// `HudBarsInfo.flags` bit: vanilla armor bar is visible (`HEALTH_VISIBLE` and `armor_value > 0`).
+pub const HUD_BAR_FLAG_ARMOR_VISIBLE: u32 = 1u32 << 9u32
+/// `HudBarsInfo.flags` bit: any `Gui.screen()` is currently open.
+pub const HUD_BAR_FLAG_SCREEN_OPEN: u32 = 1u32 << 10u32
+/// `HudBarsInfo.flags` bit: local player is in spectator mode.
+pub const HUD_BAR_FLAG_SPECTATOR: u32 = 1u32 << 11u32
+/// `HudBarsInfo.flags` bit: `Minecraft.showOnlyReducedInfo()` is active.
+pub const HUD_BAR_FLAG_REDUCED_DEBUG: u32 = 1u32 << 12u32
+/// Bitmask of all defined `HudBarsInfo.flags` bits.
+pub const HUD_BAR_FLAG_MASK: u32 = (1u32 << 13u32) - 1u32
+
+/// `HudBarsInfo.main_arm` value matching `HumanoidArm.LEFT`.
+pub const MAIN_ARM_LEFT: u8 = 0u8
+/// `HudBarsInfo.main_arm` value matching `HumanoidArm.RIGHT`.
+pub const MAIN_ARM_RIGHT: u8 = 1u8
+
+/// `HudBarsInfo.attack_indicator` value matching `AttackIndicatorStatus.OFF`.
+pub const ATTACK_INDICATOR_OFF: u8 = 0u8
+/// `HudBarsInfo.attack_indicator` value matching `AttackIndicatorStatus.CROSSHAIR`.
+pub const ATTACK_INDICATOR_CROSSHAIR: u8 = 1u8
+/// `HudBarsInfo.attack_indicator` value matching `AttackIndicatorStatus.HOTBAR`.
+pub const ATTACK_INDICATOR_HOTBAR: u8 = 2u8
+
+/// Fixed little-endian wire byte length of `HudBarsInfo`.
+pub const HUD_BARS_INFO_WIRE_BYTES: u64 = 104u64
+
+/// Snapshot of vanilla `Hud` anchors, tick counter, arm/attack-indicator state,
+/// mount health count, and visibility flags returned by `Ui.hud_bars`.
+@derive(Copy, Eq)
+pub struct HudBarsInfo {
+    /// Bitmask of `HUD_BAR_FLAG_*` visibility and state bits.
+    pub flags: u32
+    /// Unpaused vanilla `Hud.getGuiTicks()` counter (seeds `healthExtractionRandom`).
+    pub gui_ticks: i32
+    /// Logical GUI width in pixels.
+    pub gui_width: i32
+    /// Logical GUI height in pixels.
+    pub gui_height: i32
+    /// Active integer GUI scale factor.
+    pub gui_scale: u32
+    /// Left X of the 182 px vanilla hotbar (`gui_width / 2 - 91`).
+    pub hotbar_left: i32
+    /// Top Y of the 22 px vanilla hotbar (`gui_height - 22`).
+    pub hotbar_top: i32
+    /// Left X of the vanilla health bar.
+    pub health_left: i32
+    /// Top Y of the bottom vanilla health-bar row.
+    pub health_top: i32
+    /// Vertical spacing between stacked vanilla health-bar rows in logical pixels.
+    pub health_row_height: i32
+    /// Index of the bouncing regeneration heart (`-1` when none).
+    pub regen_heart_index: i32
+    /// Rounded-up current camera-player health.
+    pub health: i32
+    /// Vanilla trailing `Hud.displayHealth` value.
+    pub display_health: i32
+    /// Rounded-up absorption amount in half-hearts.
+    pub absorption: i32
+    /// Effective max health (`max(MAX_HEALTH, displayHealth, health)`).
+    pub health_max: f32
+    /// Left X of the vanilla armor bar.
+    pub armor_left: i32
+    /// Top Y of the vanilla armor bar.
+    pub armor_top: i32
+    /// Camera player's `getArmorValue()`.
+    pub armor_value: i32
+    /// Right X of the vanilla hunger bar (`gui_width / 2 + 91`).
+    pub food_right: i32
+    /// Top Y of the vanilla hunger bar.
+    pub food_top: i32
+    /// Top Y of the vanilla air-bubble bar.
+    pub air_top: i32
+    /// Vanilla `Hud.getVehicleMaxHearts` (`0..=30`, `0` when no living mount has `showVehicleHealth()`).
+    pub vehicle_max_hearts: i32
+    /// `Player.getAttackStrengthScale(0.0f)`, clamped to finite `0.0..=1.0`.
+    pub attack_strength_scale: f32
+    /// Camera player's main arm (`MAIN_ARM_LEFT` or `MAIN_ARM_RIGHT`).
+    pub main_arm: u8
+    /// `Options.attackIndicator()` (`ATTACK_INDICATOR_*`).
+    pub attack_indicator: u8
+    /// Numeric entity ID of `Minecraft.getCameraEntity()` (`0` when absent).
+    pub camera_entity_id: u64
+}
+
+/// Returns a sensible default `HudBarsInfo` (right-handed, crosshair indicator, full attack strength, camera is player).
+pub fn hud_bars_info_default() -> HudBarsInfo {
+    HudBarsInfo {
+        flags: HUD_BAR_FLAG_CAMERA_IS_PLAYER | HUD_BAR_FLAG_HEALTH_VISIBLE | HUD_BAR_FLAG_FOOD_VISIBLE
+        gui_ticks: 0i32
+        gui_width: 640i32
+        gui_height: 360i32
+        gui_scale: 2u32
+        hotbar_left: 229i32
+        hotbar_top: 338i32
+        health_left: 229i32
+        health_top: 321i32
+        health_row_height: 10i32
+        regen_heart_index: -1i32
+        health: 20i32
+        display_health: 20i32
+        absorption: 0i32
+        health_max: 20.0f32
+        armor_left: 229i32
+        armor_top: 311i32
+        armor_value: 0i32
+        food_right: 411i32
+        food_top: 321i32
+        air_top: 311i32
+        vehicle_max_hearts: 0i32
+        attack_strength_scale: 1.0f32
+        main_arm: MAIN_ARM_RIGHT
+        attack_indicator: ATTACK_INDICATOR_CROSSHAIR
+        camera_entity_id: 0u64
+    }
+}
+
+/// Encodes `info` into `out[0..104]` in canonical little-endian wire layout.
+@budget(max_heap_allocs: 0)
+pub fn encode_hud_bars_info(mut out: [u8], info: HudBarsInfo) -> bool {
+    if out.len() < HUD_BARS_INFO_WIRE_BYTES {
+        return false
+    }
+    if (info.flags & (~HUD_BAR_FLAG_MASK)) != 0u32
+        || info.main_arm > MAIN_ARM_RIGHT
+        || info.attack_indicator > ATTACK_INDICATOR_HOTBAR
+    {
+        return false
+    }
+    let hm: f32 = if std.f32.is_finite(info.health_max) && info.health_max >= 0.0f32 { info.health_max } else { 0.0f32 }
+    let atk_raw: f32 = if std.f32.is_finite(info.attack_strength_scale) { info.attack_strength_scale } else { 1.0f32 }
+    let atk: f32 = if atk_raw < 0.0f32 { 0.0f32 } else if atk_raw > 1.0f32 { 1.0f32 } else { atk_raw }
+    wire.put_u32_le(mut out, 0u64, info.flags)
+    wire.put_i32_le(mut out, 4u64, info.gui_ticks)
+    wire.put_i32_le(mut out, 8u64, info.gui_width)
+    wire.put_i32_le(mut out, 12u64, info.gui_height)
+    wire.put_u32_le(mut out, 16u64, info.gui_scale)
+    wire.put_i32_le(mut out, 20u64, info.hotbar_left)
+    wire.put_i32_le(mut out, 24u64, info.hotbar_top)
+    wire.put_i32_le(mut out, 28u64, info.health_left)
+    wire.put_i32_le(mut out, 32u64, info.health_top)
+    wire.put_i32_le(mut out, 36u64, info.health_row_height)
+    wire.put_i32_le(mut out, 40u64, info.regen_heart_index)
+    wire.put_i32_le(mut out, 44u64, info.health)
+    wire.put_i32_le(mut out, 48u64, info.display_health)
+    wire.put_i32_le(mut out, 52u64, info.absorption)
+    wire.put_u32_le(mut out, 56u64, hm.to_bits())
+    wire.put_i32_le(mut out, 60u64, info.armor_left)
+    wire.put_i32_le(mut out, 64u64, info.armor_top)
+    wire.put_i32_le(mut out, 68u64, info.armor_value)
+    wire.put_i32_le(mut out, 72u64, info.food_right)
+    wire.put_i32_le(mut out, 76u64, info.food_top)
+    wire.put_i32_le(mut out, 80u64, info.air_top)
+    wire.put_i32_le(mut out, 84u64, info.vehicle_max_hearts)
+    wire.put_u32_le(mut out, 88u64, atk.to_bits())
+    out[92u64] = info.main_arm
+    out[93u64] = info.attack_indicator
+    wire.put_u16_le(mut out, 94u64, 0u16)
+    wire.put_u64_le(mut out, 96u64, info.camera_entity_id)
+    true
+}
+
+/// Decodes a 104-byte little-endian `HudBarsInfo`, returning `.None` on invalid bounds or fields.
+@budget(max_heap_allocs: 0)
+pub fn decode_hud_bars_info(src: [u8]) -> Option<HudBarsInfo> {
+    if src.len() < HUD_BARS_INFO_WIRE_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 0u64)
+    let main_arm: u8 = src[92u64]
+    let attack_indicator: u8 = src[93u64]
+    let reserved: u16 = wire.get_u16_le(src, 94u64)
+    if (flags & (~HUD_BAR_FLAG_MASK)) != 0u32
+        || main_arm > MAIN_ARM_RIGHT
+        || attack_indicator > ATTACK_INDICATOR_HOTBAR
+        || reserved != 0u16
+    {
+        return .None
+    }
+    let hm: f32 = wire.get_f32_le(src, 56u64)
+    let atk: f32 = wire.get_f32_le(src, 88u64)
+    if !std.f32.is_finite(hm) || !std.f32.is_finite(atk) {
+        return .None
+    }
+    let atk_clamped: f32 = if atk < 0.0f32 { 0.0f32 } else if atk > 1.0f32 { 1.0f32 } else { atk }
+    .Some(HudBarsInfo {
+        flags
+        gui_ticks: wire.get_i32_le(src, 4u64)
+        gui_width: wire.get_i32_le(src, 8u64)
+        gui_height: wire.get_i32_le(src, 12u64)
+        gui_scale: wire.get_u32_le(src, 16u64)
+        hotbar_left: wire.get_i32_le(src, 20u64)
+        hotbar_top: wire.get_i32_le(src, 24u64)
+        health_left: wire.get_i32_le(src, 28u64)
+        health_top: wire.get_i32_le(src, 32u64)
+        health_row_height: wire.get_i32_le(src, 36u64)
+        regen_heart_index: wire.get_i32_le(src, 40u64)
+        health: wire.get_i32_le(src, 44u64)
+        display_health: wire.get_i32_le(src, 48u64)
+        absorption: wire.get_i32_le(src, 52u64)
+        health_max: if hm < 0.0f32 { 0.0f32 } else { hm }
+        armor_left: wire.get_i32_le(src, 60u64)
+        armor_top: wire.get_i32_le(src, 64u64)
+        armor_value: wire.get_i32_le(src, 68u64)
+        food_right: wire.get_i32_le(src, 72u64)
+        food_top: wire.get_i32_le(src, 76u64)
+        air_top: wire.get_i32_le(src, 80u64)
+        vehicle_max_hearts: wire.get_i32_le(src, 84u64)
+        attack_strength_scale: atk_clamped
+        main_arm
+        attack_indicator
+        camera_entity_id: wire.get_u64_le(src, 96u64)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-mod vanilla HUD suppression (`Ui.set_hud_suppress`) and insets (`Ui.set_hud_inset`)
+// ---------------------------------------------------------------------------
+
+/// `Ui.set_hud_suppress` bit: suppress `THREE_DIMENSIONAL_CROSSHAIR` non-destructively (restores the 2D crosshair without editing the saved debug profile).
+pub const HUD_SUPPRESS_DEBUG_CROSSHAIR: u32 = 1u32 << 1u32
+/// `Ui.set_hud_suppress` bit: suppress `BossHealthOverlay.extractRenderState`.
+pub const HUD_SUPPRESS_BOSSBAR: u32 = 1u32 << 2u32
+/// `Ui.set_hud_suppress` bit: suppress `Hud.displayScoreboardSidebar`.
+pub const HUD_SUPPRESS_SIDEBAR: u32 = 1u32 << 3u32
+/// Bitmask of all currently supported `Ui.set_hud_suppress` bits (bit `0` is reserved for `HUD_SUPPRESS_DEBUG_TEXT`).
+pub const HUD_SUPPRESS_VALID_MASK: u32 = HUD_SUPPRESS_DEBUG_CROSSHAIR | HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR
+
+/// `Ui.set_hud_inset` target: shift vanilla `BossHealthOverlay` downward by `+offset_px`.
+pub const HUD_INSET_BOSSBAR_TOP: u8 = 0u8
+/// `Ui.set_hud_inset` target: shift vanilla top-right `Hud.extractEffects` icons downward by `+offset_px`.
+pub const HUD_INSET_EFFECTS_TOP: u8 = 1u8
+/// `Ui.set_hud_inset` target: shift vanilla bottom-right `SubtitleOverlay` upward by `-offset_px`.
+pub const HUD_INSET_SUBTITLES_BOTTOM: u8 = 2u8
+/// Total number of `HUD_INSET_*` targets.
+pub const HUD_INSET_COUNT: u8 = 3u8
+/// Maximum clamped vertical inset offset in logical GUI pixels.
+pub const HUD_INSET_MAX_PX: i32 = 2048i32
+/// Fixed wire byte length of an `OP_UI_SET_HUD_INSET` request (`target: u8`, `pad: [u8; 3]`, `offset_px: i32`).
+pub const UI_HUD_INSET_REQ_WIRE_BYTES: u64 = 8u64
+
+/// Clamps a requested HUD inset offset into `0..=HUD_INSET_MAX_PX`.
+pub fn clamp_hud_inset_px(offset_px: i32) -> i32 {
+    if offset_px <= 0i32 {
+        0i32
+    } else if offset_px >= HUD_INSET_MAX_PX {
+        HUD_INSET_MAX_PX
+    } else {
+        offset_px
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client-side SoundEvent playback (`Ui.play_client_sound`)
+// ---------------------------------------------------------------------------
+
+/// `SoundSource.MASTER` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_MASTER: u8 = 0u8
+/// `SoundSource.MUSIC` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_MUSIC: u8 = 1u8
+/// `SoundSource.RECORDS` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_RECORDS: u8 = 2u8
+/// `SoundSource.WEATHER` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_WEATHER: u8 = 3u8
+/// `SoundSource.BLOCKS` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_BLOCKS: u8 = 4u8
+/// `SoundSource.HOSTILE` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_HOSTILE: u8 = 5u8
+/// `SoundSource.NEUTRAL` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_NEUTRAL: u8 = 6u8
+/// `SoundSource.PLAYERS` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_PLAYERS: u8 = 7u8
+/// `SoundSource.AMBIENT` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_AMBIENT: u8 = 8u8
+/// `SoundSource.VOICE` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_VOICE: u8 = 9u8
+/// `SoundSource.UI` category ordinal for `Ui.play_client_sound`.
+pub const SOUND_SOURCE_UI: u8 = 10u8
+/// Total number of `SOUND_SOURCE_*` ordinals (`0..=10`).
+pub const SOUND_SOURCE_COUNT: u8 = 11u8
+/// Fixed wire byte length of an `OP_UI_PLAY_CLIENT_SOUND` request (`sound_hash: u64`, `pos: Vec3d`, `volume: f32`, `pitch: f32`, `source: u8`, `relative: u8`, `pad: u16`).
+pub const UI_PLAY_CLIENT_SOUND_REQ_WIRE_BYTES: u64 = 44u64
+
+/// Packs `source` (`SOUND_SOURCE_*`) and `relative` into `wire.CMD_SOUND` flags.
+/// Returns `.None` when `source >= SOUND_SOURCE_COUNT`.
+pub fn encode_client_sound_flags(source: u8, relative: bool) -> Option<u16> {
+    if source >= SOUND_SOURCE_COUNT {
+        return .None
+    }
+    let f: u16 = wire.SOUND_HAS_SOURCE | (source.to_u16() << wire.SOUND_SOURCE_SHIFT)
+    if relative {
+        f = f | wire.SOUND_UI_2D
+    }
+    if source == SOUND_SOURCE_PLAYERS {
+        f = f | wire.SOUND_SRC_PLAYERS
+    }
+    .Some(f)
+}
+
+/// Extracts the `SOUND_SOURCE_*` ordinal encoded in `wire.CMD_SOUND` `flags`
+/// (matching host decoding for both `SOUND_HAS_SOURCE` and legacy flags).
+pub fn sound_flags_source(flags: u16) -> u8 {
+    if (flags & wire.SOUND_HAS_SOURCE) != 0u16 {
+        let raw: u16 = (flags & wire.SOUND_SOURCE_MASK) >> wire.SOUND_SOURCE_SHIFT
+        if raw < SOUND_SOURCE_COUNT.to_u16() {
+            return raw.to_u8()
+        }
+        return SOUND_SOURCE_BLOCKS
+    }
+    if (flags & wire.SOUND_UI_2D) != 0u16 {
+        SOUND_SOURCE_UI
+    } else if (flags & wire.SOUND_SRC_PLAYERS) != 0u16 {
+        SOUND_SOURCE_PLAYERS
+    } else {
+        SOUND_SOURCE_BLOCKS
+    }
+}
+
+/// Encodes an `OP_UI_SPRITE_EX` request into `out[0..48]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_sprite_ex_req(
+    mut out: [u8],
+    sprite_key: u64,
+    src: Rect,
+    dst: Rect,
+    tint: u32,
+    transform: u8,
+) -> bool {
+    if out.len() < UI_SPRITE_EX_REQ_WIRE_BYTES || (transform & (~SPRITE_TRANSFORM_MASK)) != 0u8 {
+        return false
+    }
+    if !encode_ui_sprite_req(mut out[0u64..UI_SPRITE_REQ_WIRE_BYTES], sprite_key, src, dst, tint) {
+        return false
+    }
+    out[44u64] = transform
+    out[45u64] = 0u8
+    out[46u64] = 0u8
+    out[47u64] = 0u8
+    true
+}
+
+/// Decodes a 48-byte `OP_UI_SPRITE_EX` request, rejecting reserved transform or padding bits.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_sprite_ex_req(src: [u8]) -> Option<(u64, Rect, Rect, u32, u8)> {
+    if src.len() != UI_SPRITE_EX_REQ_WIRE_BYTES {
+        return .None
+    }
+    let transform: u8 = src[44u64]
+    if (transform & (~SPRITE_TRANSFORM_MASK)) != 0u8
+        || src[45u64] != 0u8
+        || src[46u64] != 0u8
+        || src[47u64] != 0u8
+    {
+        return .None
+    }
+    let .Some((sprite_key, srect, drect, tint)) = decode_ui_sprite_req(src[0u64..UI_SPRITE_REQ_WIRE_BYTES]) else {
+        return .None
+    }
+    .Some((sprite_key, srect, drect, tint, transform))
+}
+
+/// Encodes an `OP_UI_PLAY_CLIENT_SOUND` request into `out[0..44]`.
+@budget(max_heap_allocs: 0)
+pub fn encode_ui_play_client_sound_req(
+    mut out: [u8],
+    sound_hash: u64,
+    source: u8,
+    volume: f32,
+    pitch: f32,
+    relative: bool,
+    pos: Vec3d,
+) -> bool {
+    if out.len() < UI_PLAY_CLIENT_SOUND_REQ_WIRE_BYTES
+        || source >= SOUND_SOURCE_COUNT
+        || !std.f32.is_finite(volume)
+        || !std.f32.is_finite(pitch)
+        || volume < 0.0f32
+        || pitch < 0.0f32
+        || !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || !std.f64.is_finite(pos.z)
+    {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, sound_hash)
+    wire.put_u64_le(mut out, 8u64, pos.x.to_bits())
+    wire.put_u64_le(mut out, 16u64, pos.y.to_bits())
+    wire.put_u64_le(mut out, 24u64, pos.z.to_bits())
+    wire.put_u32_le(mut out, 32u64, volume.to_bits())
+    wire.put_u32_le(mut out, 36u64, pitch.to_bits())
+    out[40u64] = source
+    out[41u64] = if relative { 1u8 } else { 0u8 }
+    wire.put_u16_le(mut out, 42u64, 0u16)
+    true
+}
+
+/// Decodes a 44-byte `OP_UI_PLAY_CLIENT_SOUND` request, rejecting non-finite numbers, negative gain/pitch, or unknown `source`.
+@budget(max_heap_allocs: 0)
+pub fn decode_ui_play_client_sound_req(src: [u8]) -> Option<(u64, u8, f32, f32, bool, Vec3d)> {
+    if src.len() != UI_PLAY_CLIENT_SOUND_REQ_WIRE_BYTES {
+        return .None
+    }
+    let source: u8 = src[40u64]
+    let rel_b: u8 = src[41u64]
+    let pad: u16 = wire.get_u16_le(src, 42u64)
+    if source >= SOUND_SOURCE_COUNT || rel_b > 1u8 || pad != 0u16 {
+        return .None
+    }
+    let px: f64 = std.f64.from_bits(wire.get_u64_le(src, 8u64))
+    let py: f64 = std.f64.from_bits(wire.get_u64_le(src, 16u64))
+    let pz: f64 = std.f64.from_bits(wire.get_u64_le(src, 24u64))
+    let volume: f32 = wire.get_f32_le(src, 32u64)
+    let pitch: f32 = wire.get_f32_le(src, 36u64)
+    if !std.f32.is_finite(volume)
+        || !std.f32.is_finite(pitch)
+        || volume < 0.0f32
+        || pitch < 0.0f32
+        || !std.f64.is_finite(px)
+        || !std.f64.is_finite(py)
+        || !std.f64.is_finite(pz)
+    {
+        return .None
+    }
+    .Some((wire.get_u64_le(src, 0u64), source, volume, pitch, rel_b == 1u8, Vec3d { x: px, y: py, z: pz }))
+}
+
+// ---------------------------------------------------------------------------
+// Local-only client messages (`Ui.add_client_message`)
+// ---------------------------------------------------------------------------
+
+/// `Ui.add_client_message` kind: append to local chat via `ChatComponent.addClientSystemMessage`.
+pub const CLIENT_MSG_SYSTEM: u8 = 0u8
+/// `Ui.add_client_message` kind: print with vanilla's yellow-bold `[Debug]: ` prefix via `Minecraft.showDebugChat`.
+pub const CLIENT_MSG_DEBUG: u8 = 1u8
+/// `Ui.add_client_message` kind: display on the actionbar above the hotbar via `Hud.setOverlayMessage`.
+pub const CLIENT_MSG_ACTIONBAR: u8 = 2u8
+/// Total number of `CLIENT_MSG_*` kinds (`0..=2`).
+pub const CLIENT_MSG_KIND_COUNT: u8 = 3u8
+/// Maximum UTF-8 byte length accepted by `Ui.add_client_message`.
+pub const CLIENT_MSG_MAX_BYTES: u64 = 1024u64
+/// Maximum number of queued local client messages awaiting client command-ring flush.
+pub const CLIENT_MSG_MAX_PENDING: u64 = 64u64
+
+/// Recorded local-only client message emitted via `Ui.add_client_message` on `SimHost`.
+pub struct LocalClientMessage {
+    /// UTF-8 message text (may contain legacy `§` formatting codes).
+    pub text: str
+    /// `CLIENT_MSG_*` destination kind.
+    pub kind: u8
+}
+
+/// Draw-command kind recorded in `SimState.hud_phase_draws` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_SURFACE: u8 = 0u8
+/// Draw-command kind recorded for `Ui.sprite` and `Ui.sprite_ex` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_SPRITE: u8 = 1u8
+/// Draw-command kind recorded for `Ui.glyph_run` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_TEXT: u8 = 2u8
+/// Draw-command kind recorded for `Ui.item` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_ITEM: u8 = 3u8
+/// Draw-command kind recorded for `Ui.push_clip` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_PUSH_CLIP: u8 = 4u8
+/// Draw-command kind recorded for `Ui.pop_clip` during `HOOK_HUD_PHASE`.
+pub const HUD_PHASE_DRAW_POP_CLIP: u8 = 5u8
+
+/// Recorded phase-tagged draw emitted while `SimState.hud_phase_ctx` is `.Some(...)`.
+@derive(Copy)
+pub struct HudPhaseDraw {
+    /// Active `HUD_PHASE_*` when the draw was emitted.
+    pub phase: u8
+    /// `HUD_PHASE_DRAW_*` discriminant.
+    pub kind: u8
+    /// `SPRITE_*` transform for sprites, `GLYPH_FLAG_*` for text, or `0` otherwise.
+    pub flags: u8
+    /// Sprite key or item key (`0` for surface/text/clip).
+    pub key: u64
+    /// Destination rectangle (or `(x, y, scale, 0)` for text; zeroed for `pop_clip`).
+    pub rect: Rect
+    /// Primary `0xRRGGBBAA` color or tint (`0` for item/clip).
+    pub rgba: u32
+}

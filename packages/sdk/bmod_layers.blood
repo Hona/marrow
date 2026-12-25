@@ -2984,6 +2984,109 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         let total: u64 = UI_ENTITY_REQ_FIXED_BYTES + id_b.len()
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ENTITY, buf[0u64..total])
     }
+    fn sprite_ex(sprite_key: u64, src: Rect, dst: Rect, tint: u32, transform: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        if (transform & (~SPRITE_TRANSFORM_MASK)) != 0u8 {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_SPRITE_EX, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        if sprite_key == 0u64 || !rect_is_finite(src) || !rect_is_finite(dst) {
+            return false
+        }
+        let req: [u8; 48] = [0u8; 48]
+        if !encode_ui_sprite_ex_req(mut req, sprite_key, src, dst, tint, transform) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SPRITE_EX, req)
+    }
+    fn hud_phase_context() -> Option<HudPhaseContext> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let out: [u8; 57] = [0u8; 57]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_HUD_PHASE_CONTEXT, "", mut out) else {
+            return .None
+        }
+        if n < 57u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_hud_phase_context(out[1u64..57u64])
+    }
+    fn hud_bars() -> Option<HudBarsInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return .None
+        }
+        let out: [u8; 105] = [0u8; 105]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_UI, OP_UI_HUD_BARS, "", mut out) else {
+            return .None
+        }
+        if n < 105u64 || out[0u64] != 1u8 {
+            return .None
+        }
+        decode_hud_bars_info(out[1u64..105u64])
+    }
+    fn set_hud_suppress(mask: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        if (mask & (~HUD_SUPPRESS_VALID_MASK)) != 0u32 {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_SET_HUD_SUPPRESS, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, mask)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_HUD_SUPPRESS, req)
+    }
+    fn set_hud_inset(target: u8, offset_px: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        if target >= HUD_INSET_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_SET_HUD_INSET, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        req[0u64] = target
+        wire.put_i32_le(mut req, 4u64, clamp_hud_inset_px(offset_px))
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_HUD_INSET, req)
+    }
+    fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: Vec3d) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        let req: [u8; 44] = [0u8; 44]
+        if !encode_ui_play_client_sound_req(mut req, sound_hash, source, volume, pitch, relative, pos) {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_PLAY_CLIENT_SOUND, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        if sound_hash == 0u64 {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_PLAY_CLIENT_SOUND, req)
+    }
+    fn add_client_message(text: str, kind: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return false
+        }
+        if kind >= CLIENT_MSG_KIND_COUNT {
+            VtableInvoker.on_error(ctx, abi_vtable.SVC_UI, OP_UI_ADD_CLIENT_MESSAGE, abi_vtable.SVC_ERR_BAD_ARG)
+            return false
+        }
+        let raw: [u8] = text
+        if raw.len() == 0u64 || raw.len() > CLIENT_MSG_MAX_BYTES {
+            return false
+        }
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + raw.len())
+        w.push_u8(kind)
+        w.push_u8(0u8)
+        w.push_u16_le(0u16)
+        w.push_u32_le(raw.len().to_u32())
+        w.push_bytes(raw)
+        let req: Vec<u8> = w.into_vec()
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_ADD_CLIENT_MESSAGE, req.view_of())
+    }
 }
 
 priv fn bmod_decode_player_tab_text(resp: [u8], mut text: [u8]) -> u32 {

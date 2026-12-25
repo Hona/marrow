@@ -913,6 +913,13 @@ priv layer VtestFracUi(
     fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
     fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
     fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: marrow.Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.entity(id, entity, type_hash, r, scale, yaw_deg, pitch_deg) } }
+    fn sprite_ex(sprite_key: u64, src: marrow.Rect, dst: marrow.Rect, tint: u32, transform: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.sprite_ex(sprite_key, src, dst, tint, transform) } }
+    fn hud_phase_context() -> Option<marrow.HudPhaseContext> { provide { marrow.SimHost(s) } { marrow.Ui.hud_phase_context() } }
+    fn hud_bars() -> Option<marrow.HudBarsInfo> { provide { marrow.SimHost(s) } { marrow.Ui.hud_bars() } }
+    fn set_hud_suppress(mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_suppress(mask) } }
+    fn set_hud_inset(target: u8, offset_px: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_inset(target, offset_px) } }
+    fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: marrow.Vec3d) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.play_client_sound(sound_hash, source, volume, pitch, relative, pos) } }
+    fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
 }
 
 priv fn vtest_assert_sharp_nine_slices(st: marrow.SimState, max_x: f32, max_y: f32) {
@@ -1240,6 +1247,13 @@ priv layer VtestClipUi(
     fn menu_item_meta(slot: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.menu_item_meta(slot) } }
     fn component_intern_client(mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.Ui.component_intern_client(mcp1) } }
     fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: marrow.Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.entity(id, entity, type_hash, r, scale, yaw_deg, pitch_deg) } }
+    fn sprite_ex(sprite_key: u64, src: marrow.Rect, dst: marrow.Rect, tint: u32, transform: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.sprite_ex(sprite_key, src, dst, tint, transform) } }
+    fn hud_phase_context() -> Option<marrow.HudPhaseContext> { provide { marrow.SimHost(s) } { marrow.Ui.hud_phase_context() } }
+    fn hud_bars() -> Option<marrow.HudBarsInfo> { provide { marrow.SimHost(s) } { marrow.Ui.hud_bars() } }
+    fn set_hud_suppress(mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_suppress(mask) } }
+    fn set_hud_inset(target: u8, offset_px: i32) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.set_hud_inset(target, offset_px) } }
+    fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: marrow.Vec3d) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.play_client_sound(sound_hash, source, volume, pitch, relative, pos) } }
+    fn add_client_message(text: str, kind: u8) -> bool { provide { marrow.SimHost(s) } { marrow.Ui.add_client_message(text, kind) } }
 }
 
 priv fn vtest_assert_tooltip_clipped_before_pop(tr: std.sync.Shared<std.sync.Mutex<VtestClipTrace>>, expected: marrow.Rect) {

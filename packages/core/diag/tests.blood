@@ -724,6 +724,7 @@ test "hook_names_and_empty_profiler_and_control_bytes" {
     assert hook_name(wire.HOOK_VESSEL_STATE_DEDUP) == "VesselStateDedup"
     assert hook_name(wire.HOOK_CLIENT_COMMAND) == "ClientCommand"
     assert hook_name(wire.HOOK_SCREEN_MOUSE) == "ScreenMouse"
+    assert hook_name(wire.HOOK_HUD_PHASE) == "HudPhase"
     assert HOOK_CONFIG_RELOAD == (1u64 << 38u64)
     assert HOOK_CONFIG_RELOAD == wire.HOOK_CONFIG_RELOAD
     assert HOOK_CONFIG_RELOAD != wire.HOOK_REGISTER_CONTENT
@@ -1507,7 +1508,7 @@ test "adversarial_profiler_and_top_slots_fuzz" {
 }
 
 test "adversarial_crash_report_all_hooks_long_strings_and_control_chars" {
-    // All 47 hooks 0..46: pairwise distinct, valid JSON, zero raw controls, zero em dashes.
+    // All 48 hooks 0..47: pairwise distinct, valid JSON, zero raw controls, zero em dashes.
     let seen: Vec<str> = []
     let bit: u64 = 0u64
     while bit < wire.HOOK_ACTIVE_COUNT {
@@ -1537,9 +1538,9 @@ test "adversarial_crash_report_all_hooks_long_strings_and_control_chars" {
         assert ok
         bit += 1u64
     }
-    assert seen.len() == 47u64
+    assert seen.len() == 48u64
 
-    // Reserved bits 47..63, multi-bit masks, and u64.MAX map to "Unknown".
+    // Reserved bits 48..63, multi-bit masks, and u64.MAX map to "Unknown".
     let rbit: u64 = wire.HOOK_ACTIVE_COUNT
     while rbit < wire.HOOK_SLOT_COUNT {
         let rep_r: CrashReport = CrashReport.new()

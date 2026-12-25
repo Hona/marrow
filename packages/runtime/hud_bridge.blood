@@ -194,6 +194,8 @@ pub struct HudMirrorState {
     pub pending_text_bytes: Vec<u8>
     /// Sum of `text_len` across live `pending_text` entries (capped at `marrow.SCREEN_TEXT_MAX_PENDING_BYTES`).
     pub pending_text_live_bytes: u64
+    /// Set when `MHD1_OP_CLEAR` is applied so `rt_drain_hud_mirror_if_bound` resets per-slot HUD controls.
+    pub saw_clear: bool
 }
 
 /// Bounded circular ring of mirrored `marrow.BlockChange` records (capped at `marrow.BLOCK_CHANGE_RING_CAP`).
@@ -223,6 +225,7 @@ pub fn rt_hud_state_new() -> HudMirrorState {
         pending_text: Vec.new<PendingScreenText>(),
         pending_text_bytes: Vec.new<u8>(),
         pending_text_live_bytes: 0u64,
+        saw_clear: false,
     }
 }
 
@@ -759,6 +762,7 @@ pub fn rt_hud_apply_record(mut st: HudMirrorState, src: [u8]) -> bool {
         st.server_address.clear()
         st.editor = rt_screen_editor_none()
         rt_hud_clear_pending_text(mut st)
+        st.saw_clear = true
         return true
     }
     if op == MHD1_OP_MESSAGE {
@@ -1294,6 +1298,11 @@ pub fn rt_drain_hud_mirror_if_bound(mut b: HostBridge) -> u32 needs { sys.SysC }
         b.hud_mirror_ring_len,
         RT_HUD_MIRROR_DRAIN_MAX,
     )
+    if b.hud.saw_clear {
+        b.hud.saw_clear = false
+        rt_hud_phase_clear_all_controls(mut b)
+        rt_hud_ctrl_flush(mut b)
+    }
     if applied == 0u32
         && b.diag_ring_addr != 0u64
         && dual_ring_peek_len(b.hud_mirror_ring_addr) == DUAL_RING_CORRUPT

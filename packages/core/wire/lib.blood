@@ -10,7 +10,7 @@ namespace wire
 // ---------------------------------------------------------------------------
 
 /// Deterministic XXH64 fingerprint of the Marrow ABI layout (must match Java `HostAbi.ABI_SCHEMA_HASH`).
-pub const ABI_SCHEMA_HASH: u64 = 0x5127BA9F851A3F1Eu64
+pub const ABI_SCHEMA_HASH: u64 = 0x91BB175C2DA2780Du64
 
 /// Canonical Marrow Core/SDK/CLI SemVer string (single source of truth; see `site/docs/specs/VERSIONING.md`).
 pub const MARROW_VERSION: str = "0.3.6"
@@ -320,6 +320,16 @@ pub const SOUND_UI_2D: u16 = 1u16 << 3u16
 
 /// `CmdHeader.flags` bit for `CMD_SOUND` / `CMD_SERVER_SOUND`: route through `SoundSource.PLAYERS` instead of `BLOCKS`.
 pub const SOUND_SRC_PLAYERS: u16 = 1u16 << 4u16
+/// Sound flag: select an explicit `SoundSource` ordinal (`0..=10`) from `SOUND_SOURCE_MASK`.
+pub const SOUND_HAS_SOURCE: u16 = 1u16 << 5u16
+/// Bit shift of the 4-bit `SoundSource` ordinal in `CMD_SOUND` flags when `SOUND_HAS_SOURCE` is set.
+pub const SOUND_SOURCE_SHIFT: u16 = 8u16
+/// Bitmask of the 4-bit `SoundSource` ordinal in `CMD_SOUND` flags when `SOUND_HAS_SOURCE` is set.
+pub const SOUND_SOURCE_MASK: u16 = 0x0F00u16
+/// `CMD_CHAT` client-ring flag bit marking a strictly local client-only message (never sent to the server); low 4 bits hold `CLIENT_MSG_*` kind.
+pub const CHAT_FLAG_LOCAL: u16 = 1u16 << 4u16
+/// Bitmask of the local client message kind in `CMD_CHAT` flags when `CHAT_FLAG_LOCAL` is set.
+pub const CHAT_LOCAL_KIND_MASK: u16 = 0x000Fu16
 
 /// Exact byte size of one `CMD_SYNTH_MOUSE` (`opcode = 36`) payload.
 pub const CMD_SYNTH_MOUSE_BYTES: u64 = 16u64
@@ -1244,11 +1254,11 @@ pub const OUT_TEXT_INPUT: u32 = 1u32 << 13u32
 pub const OUT_MENU_CONTINUE: u32 = 1u32 << 14u32
 
 // ---------------------------------------------------------------------------
-// Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45 client command; 46 screen mouse; 47..63 reserved)
+// Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45 client command; 46 screen mouse; 47 HUD phase; 48..63 reserved)
 // ---------------------------------------------------------------------------
 
-/// Number of active canonical `HOOK_*` bits (`0..46`: `0..39` core, `40..44` Vessel, `45` client command, `46` screen mouse).
-pub const HOOK_ACTIVE_COUNT: u64 = 47u64
+/// Number of active canonical `HOOK_*` bits (`0..47`: `0..39` core, `40..44` Vessel, `45` client command, `46` screen mouse, `47` HUD phase).
+pub const HOOK_ACTIVE_COUNT: u64 = 48u64
 
 /// Total number of hook dispatch table slots in `.clot` `SECT_HOOK_TABLES` (`0..63`).
 pub const HOOK_SLOT_COUNT: u64 = 64u64
@@ -1393,6 +1403,9 @@ pub const HOOK_CLIENT_COMMAND: u64 = 1u64 << 45u64
 
 /// Client hook fired around open-screen mouse press, release, drag, scroll, and menu continuation; set `OUT_CANCEL_EVENT` to veto.
 pub const HOOK_SCREEN_MOUSE: u64 = 1u64 << 46u64
+
+/// Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside `GuiGraphicsExtractor` strata.
+pub const HOOK_HUD_PHASE: u64 = 1u64 << 47u64
 
 // ---------------------------------------------------------------------------
 // EventRecord.kind discriminants (EventRing, 1..23)
@@ -2993,13 +3006,14 @@ test "checks core ABI constants and HostFrame layout" {
     assert HOOK_VESSEL_STATE_DEDUP == (1u64 << 44u64)
     assert HOOK_CLIENT_COMMAND == (1u64 << 45u64)
     assert HOOK_SCREEN_MOUSE == (1u64 << 46u64)
-    assert HOOK_ACTIVE_COUNT == 47u64 && HOOK_SLOT_COUNT == 64u64
+    assert HOOK_HUD_PHASE == (1u64 << 47u64)
+    assert HOOK_ACTIVE_COUNT == 48u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
     assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
     assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
-    assert ABI_SCHEMA_HASH == 0x5127BA9F851A3F1Eu64
+    assert ABI_SCHEMA_HASH == 0x91BB175C2DA2780Du64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
     assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
@@ -4012,6 +4026,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     assert HOOK_SCREEN_MOUSE == (1u64 << 46u64)
     assert (seen_hooks & HOOK_SCREEN_MOUSE) == 0u64
     seen_hooks = seen_hooks | HOOK_SCREEN_MOUSE
+    assert HOOK_HUD_PHASE == (1u64 << 47u64)
+    assert (seen_hooks & HOOK_HUD_PHASE) == 0u64
+    seen_hooks = seen_hooks | HOOK_HUD_PHASE
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
     let outs: [u32; 13] = [

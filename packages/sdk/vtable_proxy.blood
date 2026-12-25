@@ -2951,6 +2951,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             st.surfaces.push((st.current_layer, r, style))
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_SURFACE, flags: style.flags,
+                    key: 0u64, rect: r, rgba: style.rgba0,
+                })
+            }
         })
     }
     fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
@@ -2966,6 +2972,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 flags
                 layer: st.current_layer
             })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_TEXT, flags,
+                    key: 0u64, rect: Rect { x, y, w: scale, h: 0.0f32 }, rgba,
+                })
+            }
             if (flags & GLYPH_FLAG_NO_NODE) == 0u8 && !id.is_empty() {
                 let raw: [u8] = content
                 let w: f32 = sim_measure_line_px(raw, 0u64, raw.len(), scale, flags)
@@ -2992,6 +3004,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 bounds: r
                 layer: st.current_layer
             })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_ITEM, flags: if stack.glint { 1u8 } else { 0u8 },
+                    key: stack.key, rect: r, rgba: 0u32,
+                })
+            }
         })
     }
     fn r#region(id: str, r: Rect, exclude_hud: bool) {
@@ -3020,7 +3038,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return true
         }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            st.sprite_draws.push(SpriteDraw { sprite_key, src, dst, tint, layer: st.current_layer })
+            st.sprite_draws.push(SpriteDraw { sprite_key, src, dst, tint, layer: st.current_layer, transform: 0u8 })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_SPRITE, flags: 0u8,
+                    key: sprite_key, rect: dst, rgba: tint,
+                })
+            }
             true
         })
     }
@@ -3187,6 +3211,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             st.clip_stack.push(st.current_clip)
             st.current_clip = intersect_rect(st.current_clip, r)
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_PUSH_CLIP, flags: 0u8,
+                    key: 0u64, rect: r, rgba: 0u32,
+                })
+            }
         })
     }
     fn pop_clip() {
@@ -3201,6 +3231,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 if prev is .Some(c) {
                     st.current_clip = c
                 }
+            }
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_POP_CLIP, flags: 0u8,
+                    key: 0u64, rect: Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }, rgba: 0u32,
+                })
             }
         })
     }
@@ -3946,10 +3982,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         })
     }
     fn player_selected_slot(player_id: u64) -> u32 {
-        if player_id == 0u64 {
-            return 0u32
-        }
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if player_id == 0u64 {
+                if st.local_player_selected_slot != 0u32 {
+                    return clamp_hotbar_slot(st.local_player_selected_slot)
+                }
+                if find_player_idx(st, LOCAL_PLAYER_ID) is .Some(li) {
+                    return clamp_hotbar_slot(st.players[li].selected_slot)
+                }
+                return 0u32
+            }
             let .Some(idx) = find_player_idx_u64(st, player_id) else {
                 return 0u32
             }
@@ -6176,6 +6218,110 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 yaw_deg: yaw_deg,
                 pitch_deg: pitch_deg,
             })
+            true
+        })
+    }
+    fn sprite_ex(sprite_key: u64, src: Rect, dst: Rect, tint: u32, transform: u8) -> bool {
+        if (transform & (~SPRITE_TRANSFORM_MASK)) != 0u8 {
+            return false
+        }
+        if sprite_key == 0u64 || !rect_is_finite(src) || !rect_is_finite(dst) {
+            return false
+        }
+        if (tint & 0xFFu32) == 0u32 {
+            return true
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            st.sprite_draws.push(SpriteDraw { sprite_key, src, dst, tint, layer: st.current_layer, transform })
+            if st.hud_phase_ctx is .Some(pc) {
+                st.hud_phase_draws.push(HudPhaseDraw {
+                    phase: pc.phase, kind: HUD_PHASE_DRAW_SPRITE, flags: transform,
+                    key: sprite_key, rect: dst, rgba: tint,
+                })
+            }
+            true
+        })
+    }
+    fn hud_phase_context() -> Option<HudPhaseContext> {
+        std.sync.Shared.with_mutex<SimState, Option<HudPhaseContext>>(s, |mut st: SimState| -> Option<HudPhaseContext> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return .None
+            }
+            st.hud_phase_ctx
+        })
+    }
+    fn hud_bars() -> Option<HudBarsInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<HudBarsInfo>>(s, |mut st: SimState| -> Option<HudBarsInfo> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return .None
+            }
+            st.hud_bars
+        })
+    }
+    fn set_hud_suppress(mask: u32) -> bool {
+        if (mask & (~HUD_SUPPRESS_VALID_MASK)) != 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            st.hud_suppress_mask = mask
+            true
+        })
+    }
+    fn set_hud_inset(target: u8, offset_px: i32) -> bool {
+        if target >= HUD_INSET_COUNT {
+            return false
+        }
+        let clamped: i32 = clamp_hud_inset_px(offset_px)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            st.hud_insets[target.to_u64()] = clamped
+            true
+        })
+    }
+    fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: Vec3d) -> bool {
+        if sound_hash == 0u64
+            || !std.f32.is_finite(volume)
+            || !std.f32.is_finite(pitch)
+            || volume < 0.0f32
+            || pitch < 0.0f32
+            || !std.f64.is_finite(pos.x)
+            || !std.f64.is_finite(pos.y)
+            || !std.f64.is_finite(pos.z)
+        {
+            return false
+        }
+        let .Some(flags) = encode_client_sound_flags(source, relative) else {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            st.sounds.push(SoundEvent { sound_hash, voice_id: 0u64, dim: 0i32, pos, volume, pitch, flags })
+            true
+        })
+    }
+    fn add_client_message(text: str, kind: u8) -> bool {
+        if kind >= CLIENT_MSG_KIND_COUNT || text.len() == 0u64 || text.len() > CLIENT_MSG_MAX_BYTES {
+            return false
+        }
+        let owned: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+                return false
+            }
+            if st.local_messages.len() >= CLIENT_MSG_MAX_PENDING {
+                return false
+            }
+            st.local_messages.push(LocalClientMessage { text: move owned, kind })
             true
         })
     }
@@ -8859,21 +9005,62 @@ pub fn sim_clear_interned_components(s: std.sync.Shared<std.sync.Mutex<SimState>
 }
 
 /// Sets the selected hotbar slot (`0..=8`, clamped to `PLAYER_MAX_HOTBAR_SLOT`) for the simulated
-/// player matching `player_id` (by `entity_id.bits` or 32-bit `SimPlayer.id`) on `SimHost`.
-/// Ignored when `player_id` is `0` or no matching player exists.
+/// player matching `player_id` (by `entity_id.bits`, 32-bit `SimPlayer.id`, or `LOCAL_PLAYER_ID = 0`)
+/// on `SimHost`. Ignored when `player_id != 0` and no matching player exists.
 pub fn sim_set_player_selected_slot(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     player_id: u64,
     slot: u32,
 ) {
-    if player_id == 0u64 {
-        return
-    }
     let clamped: u32 = clamp_hotbar_slot(slot)
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if player_id == 0u64 {
+            st.local_player_selected_slot = clamped
+            if find_player_idx(st, LOCAL_PLAYER_ID) is .Some(li) {
+                st.players[li].selected_slot = clamped
+            }
+            return
+        }
         if find_player_idx_u64(st, player_id) is .Some(idx) {
             st.players[idx].selected_slot = clamped
         }
+    })
+}
+
+/// Sets or clears the active simulated `HudPhaseContext` returned by `Ui.hud_phase_context()` on `SimHost`.
+pub fn sim_set_hud_phase_context(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ctx: Option<HudPhaseContext>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud_phase_ctx = ctx
+    })
+}
+
+/// Sets or clears the simulated vanilla `HudBarsInfo` returned by `Ui.hud_bars()` on `SimHost`.
+pub fn sim_set_hud_bars(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    bars: Option<HudBarsInfo>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud_bars = bars
+    })
+}
+
+/// Returns the current simulated `HUD_SUPPRESS_*` bitmask set via `Ui.set_hud_suppress`.
+pub fn sim_hud_suppress_mask(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.hud_suppress_mask
+    })
+}
+
+/// Returns the current simulated vertical HUD inset offset for `target` (`0` when out of range).
+pub fn sim_hud_inset(s: std.sync.Shared<std.sync.Mutex<SimState>>, target: u8) -> i32 {
+    if target >= HUD_INSET_COUNT {
+        return 0i32
+    }
+    std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+        st.hud_insets[target.to_u64()]
     })
 }
 

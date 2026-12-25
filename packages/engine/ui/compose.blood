@@ -609,6 +609,11 @@ pub fn reset_sprites(mut ctx: UiContext) {
     reset_sprite_atlas(mut ctx)
 }
 
+/// Returns `true` when `sprite_key` is already packed in the UI sprite atlas.
+pub fn sprite_is_loaded(ctx: UiContext, sprite_key: u64) -> bool {
+    sprite_key != 0u64 && ctx.sprite_map.lookup(sprite_key).is_some()
+}
+
 /// Returns `true` when `sprite_key` is recorded in `ctx`'s negative lookup cache.
 pub fn sprite_is_missing(ctx: UiContext, sprite_key: u64) -> bool {
     sprite_key != 0u64 && ctx.sprite_miss_set.contains(sprite_key)
@@ -1017,7 +1022,24 @@ pub fn draw_sprite_subrect(
     dst: marrow.Rect,
     tint: u32,
 ) -> bool {
-    if sprite_key == 0u64 {
+    draw_sprite_subrect_ex(mut ctx, sprite_key, src_x, src_y, src_w, src_h, dst, tint, 0u8)
+}
+
+/// Variant of `draw_sprite_subrect` applying a `marrow.SPRITE_*` quarter-turn clockwise
+/// rotation and/or flip bitmask (`transform & marrow.SPRITE_TRANSFORM_MASK`) in `aux1`
+/// bits `1..=4`. Returns `false` when `sprite_key` is `0`/unloaded or `transform` has reserved bits.
+pub fn draw_sprite_subrect_ex(
+    mut ctx: UiContext,
+    sprite_key: u64,
+    src_x: f32,
+    src_y: f32,
+    src_w: f32,
+    src_h: f32,
+    dst: marrow.Rect,
+    tint: u32,
+    transform: u8,
+) -> bool {
+    if sprite_key == 0u64 || (transform & (~marrow.SPRITE_TRANSFORM_MASK)) != 0u8 {
         return false
     }
     let idx: u32 = match ctx.sprite_map.lookup(sprite_key) {
@@ -1071,7 +1093,7 @@ pub fn draw_sprite_subrect(
             flags: FLAG_ITEM_TEX
             rgba1: 0u32
             aux0: entry.layer
-            aux1: ITEM_AUX1_SPRITE_ARRAY
+            aux1: ITEM_AUX1_SPRITE_ARRAY | ((transform & marrow.SPRITE_TRANSFORM_MASK) << ITEM_AUX1_TRANSFORM_SHIFT)
             aux2: 0u8
             aux3: 0u8
         },
@@ -1550,12 +1572,13 @@ priv fn emit_glyph_styled(
     v1: u16,
     packed_rgba: u32,
     italic_shear_px: u8,
+    scale: f32,
 ) {
     emit_inst(
         mut ctx,
         UiInstance {
-            x: snap_px(x)
-            y: snap_px(y)
+            x: snap_text_px(ctx, x, scale)
+            y: snap_text_px(ctx, y, scale)
             w
             h
             u0
@@ -1601,9 +1624,10 @@ priv fn draw_text_plain_styled(
     let line_h: f32 = FONT_LINE_H * scale
     let cell_w: f32 = FONT_CELL_W.to_f32() * scale
     let cell_h: f32 = FONT_CELL_H.to_f32() * scale
-    let start_x: f32 = snap_px(x)
+    let start_x: f32 = snap_text_px(ctx, x, scale)
     let pen_x: f32 = start_x
-    let pen_y: f32 = snap_px(y)
+    let pen_y: f32 = snap_text_px(ctx, y, scale)
+    let sh_off: f32 = text_shadow_offset(ctx, scale)
     let raw: [u8] = content
     let i: u64 = 0u64
     while i < raw.len() {
@@ -1620,14 +1644,14 @@ priv fn draw_text_plain_styled(
             if slot != 0u32 {
                 let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
                 if drop_shadow {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
                     if bold {
-                        emit_glyph_styled(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
                     }
                 }
-                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
                 if bold {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
                 }
                 pen_x += adv + (if bold { scale } else { 0.0f32 })
             } else {
@@ -1839,6 +1863,7 @@ priv fn draw_rich_text_span_slice(
     let underline: bool = (span.style.flags & text.STYLE_UNDERLINE) != 0u8
     let strike: bool = (span.style.flags & text.STYLE_STRIKETHROUGH) != 0u8
     let obf: bool = (span.style.flags & text.STYLE_OBFUSCATED) != 0u8
+    let sh_off: f32 = text_shadow_offset(ctx, scale)
     let pen_x: f32 = start_x
     let i: u64 = seg_lo
     while i < seg_hi {
@@ -1860,14 +1885,14 @@ priv fn draw_rich_text_span_slice(
             if visible_alpha {
                 let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
                 if drop_shadow {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                    emit_glyph_styled(mut ctx, pen_x + sh_off, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
                     if bold {
-                        emit_glyph_styled(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                        emit_glyph_styled(mut ctx, pen_x + sh_off + scale, pen_y + sh_off, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear, scale)
                     }
                 }
-                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
                 if bold {
-                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear, scale)
                 }
             }
             pen_x += adv + (if bold { scale } else { 0.0f32 })
@@ -1911,8 +1936,8 @@ priv fn draw_rich_text_wrapped(
     let line_h: f32 = FONT_LINE_H * scale
     let cell_w: f32 = FONT_CELL_W.to_f32() * scale
     let cell_h: f32 = FONT_CELL_H.to_f32() * scale
-    let start_x: f32 = snap_px(x)
-    let start_y: f32 = snap_px(y)
+    let start_x: f32 = snap_text_px(ctx, x, scale)
+    let start_y: f32 = snap_text_px(ctx, y, scale)
     let ri: u64 = 0u64
     while ri < rows.len() {
         let row: RichWrapRow = rows[ri]
@@ -1973,13 +1998,26 @@ priv fn draw_item_contents(
     r: marrow.Rect,
     inner: marrow.Rect,
 ) {
+    draw_item_contents_ex(mut ctx, item_key, amount, durability01, cooldown01, r, inner, false)
+}
+
+priv fn draw_item_contents_ex(
+    mut ctx: UiContext,
+    item_key: u64,
+    amount: i64,
+    durability01: f32,
+    cooldown01: f32,
+    r: marrow.Rect,
+    inner: marrow.Rect,
+    glint: bool,
+) {
     if !is_valid_rect(r) {
         return
     }
     let inner_ok: bool = is_valid_rect(inner)
     if item_key != 0u64 {
         if inner_ok {
-            let _: bool = draw_item_icon_uv_layer(mut ctx, item_key, COLOR_WHITE, inner)
+            let _: bool = draw_item_icon_uv_layer_ex(mut ctx, item_key, COLOR_WHITE, inner, glint)
         } else if lookup_item_icon_uv_layer(ctx, item_key) is .None && ctx.icon_slots.lookup(item_key) is .None {
             if ctx.missing_icon_set.insert(item_key) {
                 ctx.missing_icons.push(item_key)

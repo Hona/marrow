@@ -1,0 +1,977 @@
+namespace runtime
+
+// Off-heap HUD state (`MHB1` bars + `MHC1` combined suppress/insets) and
+// `HOOK_HUD_PHASE` (`MHP1`) zero-allocation draw-command stream bridge, plus
+// per-mod-slot local client message queueing and client-side `SoundEvent`
+// dispatch.
+
+/// Config key carrying the host-published 256-byte `MHB1`/`MHC1` off-heap HUD state region (`"<addr>:<len>"`).
+pub const CFG_HUD_STATE_REGION: str = "marrow.hud_state_region"
+/// Exact byte size of `CFG_HUD_STATE_REGION`.
+pub const HUD_STATE_REGION_BYTES: u64 = 256u64
+/// Little-endian magic `"MHB1"` (`0x3142484D`) for host-to-native `HudBarsInfo` snapshots.
+pub const MHB1_MAGIC: u32 = 0x3142_484Du32
+/// Byte offset of `MHB1` inside `CFG_HUD_STATE_REGION`.
+pub const MHB1_OFF: u64 = 0u64
+/// Byte offset of the 104-byte `HudBarsInfo` payload inside `CFG_HUD_STATE_REGION`.
+pub const MHB1_PAYLOAD_OFF: u64 = 8u64
+/// Byte offset of the host-incremented disconnect/reset sequence counter inside `CFG_HUD_STATE_REGION`.
+pub const MHB1_RESET_SEQ_OFF: u64 = 112u64
+/// Little-endian magic `"MHC1"` (`0x3143484D`) for native-to-host combined HUD suppress/inset state.
+pub const MHC1_MAGIC: u32 = 0x3143_484Du32
+/// Byte offset of `MHC1` inside `CFG_HUD_STATE_REGION`.
+pub const MHC1_OFF: u64 = 128u64
+/// Byte size of the active `MHC1` block (`magic, seq, suppress_mask, inset[0..3]`).
+pub const MHC1_BYTES: u64 = 24u64
+
+/// Config key carrying the host-published 128 KiB `MHP1` off-heap `HOOK_HUD_PHASE` region (`"<addr>:<len>"`).
+pub const CFG_HUD_PHASE_REGION: str = "marrow.hud_phase_region"
+/// Exact byte size of `CFG_HUD_PHASE_REGION` (`128 KiB`).
+pub const HUD_PHASE_REGION_BYTES: u64 = 131072u64
+/// Little-endian magic `"MHP1"` (`0x3150484D`) for active `HOOK_HUD_PHASE` dispatches.
+pub const MHP1_MAGIC: u32 = 0x3150_484Du32
+/// `MHP1` format version.
+pub const MHP1_VERSION: u32 = 1u32
+/// Byte offset of the 56-byte `HudPhaseContext` inside `CFG_HUD_PHASE_REGION`.
+pub const MHP1_CTX_OFF: u64 = 8u64
+/// Byte offset of the 16-byte native-to-host draw stream header inside `CFG_HUD_PHASE_REGION`.
+pub const MHP1_STREAM_HDR_OFF: u64 = 64u64
+/// Byte offset where packed `MHP_CMD_*` records begin inside `CFG_HUD_PHASE_REGION`.
+pub const MHP1_STREAM_DATA_OFF: u64 = 80u64
+/// Maximum byte capacity of packed `MHP_CMD_*` records per `HOOK_HUD_PHASE` dispatch.
+pub const MHP1_STREAM_CAP: u64 = HUD_PHASE_REGION_BYTES - MHP1_STREAM_DATA_OFF
+/// Common header byte size of every `MHP_CMD_*` record (`kind: u8, flags: u8, pad: u16, rec_len: u32`).
+pub const MHP_CMD_HDR_BYTES: u64 = 8u64
+/// Maximum nested scissor depth per mod slot inside a single `HOOK_HUD_PHASE` dispatch.
+pub const MHP_MAX_CLIP_DEPTH: u32 = 32u32
+/// Maximum UTF-8 byte length of a single `MHP_CMD_TEXT` payload.
+pub const MHP_MAX_TEXT_BYTES: u64 = 4096u64
+/// Maximum UTF-8 byte length of a single `MHP_CMD_ITEM` fallback registry ID.
+pub const MHP_MAX_ITEM_ID_BYTES: u64 = 256u64
+
+/// `MHP1` draw command: solid/gradient/bordered rectangle (`36 B`).
+pub const MHP_CMD_FILL: u8 = 1u8
+/// `MHP1` draw command: sprite sub-rectangle with quarter-turn/flip transform (`52 B`).
+pub const MHP_CMD_SPRITE: u8 = 2u8
+/// `MHP1` draw command: styled UTF-8 text run (`28 + text_len B`).
+pub const MHP_CMD_TEXT: u8 = 3u8
+/// `MHP1` draw command: item stack with decorations (`56 + id_len B`).
+pub const MHP_CMD_ITEM: u8 = 4u8
+/// `MHP1` draw command: push scissor rectangle (`24 B`).
+pub const MHP_CMD_PUSH_CLIP: u8 = 5u8
+/// `MHP1` draw command: pop scissor rectangle (`8 B`).
+pub const MHP_CMD_POP_CLIP: u8 = 6u8
+
+/// `MHP_CMD_ITEM` flag bit 0: force enchantment glint overlay.
+pub const MHP_ITEM_FLAG_GLINT: u8 = 1u8 << 0u8
+/// `MHP_CMD_ITEM` flag bit 1: stack represents a fluid rather than an item.
+pub const MHP_ITEM_FLAG_FLUID: u8 = 1u8 << 1u8
+
+/// One queued local-only client message staged by `Ui.add_client_message`.
+pub struct PendingLocalClientMsg {
+    /// Owning mod slot (used to drop queued messages on quarantine/disable/unload).
+    pub slot: u32
+    /// `marrow.CLIENT_MSG_*` destination kind (`0..=2`).
+    pub kind: u8
+    /// Validated UTF-8 message text (`1..=marrow.CLIENT_MSG_MAX_BYTES`).
+    pub text: str
+}
+
+/// Per-runtime state for `MHB1`/`MHC1` HUD controls, `MHP1` phase drawing, and local client messages.
+pub struct HudPhaseState {
+    /// Cached off-heap address of `CFG_HUD_STATE_REGION` (`0` when unbound).
+    pub state_addr: u64
+    /// Cached byte length of `CFG_HUD_STATE_REGION` (`0` when unbound).
+    pub state_len: u64
+    /// Cached off-heap address of `CFG_HUD_PHASE_REGION` (`0` when unbound).
+    pub phase_addr: u64
+    /// Cached byte length of `CFG_HUD_PHASE_REGION` (`0` when unbound).
+    pub phase_len: u64
+    /// Active `HudPhaseContext` strictly while dispatching `HOOK_HUD_PHASE`.
+    pub current_ctx: Option<marrow.HudPhaseContext>
+    /// Bytes appended into `MHP1` stream data during the active `HOOK_HUD_PHASE`.
+    pub stream_bytes: u64
+    /// Number of `MHP_CMD_*` records appended during the active `HOOK_HUD_PHASE`.
+    pub stream_count: u32
+    /// Number of `MHP_CMD_*` records dropped due to stream capacity during the active `HOOK_HUD_PHASE`.
+    pub stream_dropped: u32
+    /// Open `MHP_CMD_PUSH_CLIP` depth for the currently executing mod slot.
+    pub slot_clip_depth: u32
+    /// Saved `stream_bytes` before the currently executing mod slot (for trap rollback).
+    pub slot_saved_bytes: u64
+    /// Saved `stream_count` before the currently executing mod slot (for trap rollback).
+    pub slot_saved_count: u32
+    /// Saved `stream_dropped` before the currently executing mod slot (for trap rollback).
+    pub slot_saved_dropped: u32
+    /// Per-mod-slot `HUD_SUPPRESS_*` bitmasks (indexed by `mod_slot` in `0..256`).
+    pub slot_suppress: [u32; 256]
+    /// Per-mod-slot `HUD_INSET_BOSSBAR_TOP` offsets (`0..=2048`).
+    pub slot_inset_bossbar: [i32; 256]
+    /// Per-mod-slot `HUD_INSET_EFFECTS_TOP` offsets (`0..=2048`).
+    pub slot_inset_effects: [i32; 256]
+    /// Per-mod-slot `HUD_INSET_SUBTITLES_BOTTOM` offsets (`0..=2048`).
+    pub slot_inset_subtitles: [i32; 256]
+    /// Combined OR of `slot_suppress` across all 256 slots.
+    pub eff_suppress: u32
+    /// Combined max of `slot_inset_*` across all 256 slots.
+    pub eff_insets: [i32; 3]
+    /// Monotonic `MHC1` sequence counter published to the host.
+    pub ctrl_seq: u32
+    /// `true` when `eff_suppress` or `eff_insets` needs to be written to `CFG_HUD_STATE_REGION`.
+    pub ctrl_dirty: bool
+    /// Last observed host disconnect/reset sequence counter at `MHB1_RESET_SEQ_OFF`.
+    pub last_reset_seq: u32
+    /// Queued local-only client messages awaiting `wire.CMD_CHAT` (`CHAT_FLAG_LOCAL`) flush.
+    pub pending_local_msgs: Vec<PendingLocalClientMsg>
+}
+
+/// Constructs an empty `HudPhaseState`.
+pub fn hud_phase_state_new() -> HudPhaseState {
+    HudPhaseState {
+        state_addr: 0u64,
+        state_len: 0u64,
+        phase_addr: 0u64,
+        phase_len: 0u64,
+        current_ctx: .None,
+        stream_bytes: 0u64,
+        stream_count: 0u32,
+        stream_dropped: 0u32,
+        slot_clip_depth: 0u32,
+        slot_saved_bytes: 0u64,
+        slot_saved_count: 0u32,
+        slot_saved_dropped: 0u32,
+        slot_suppress: [0u32; 256],
+        slot_inset_bossbar: [0i32; 256],
+        slot_inset_effects: [0i32; 256],
+        slot_inset_subtitles: [0i32; 256],
+        eff_suppress: 0u32,
+        eff_insets: [0i32; 3],
+        ctrl_seq: 0u32,
+        ctrl_dirty: false,
+        last_reset_seq: 0u32,
+        pending_local_msgs: Vec.new<PendingLocalClientMsg>(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_recompute_controls(mut st: HudPhaseState) {
+    let sup: u32 = 0u32
+    let m0: i32 = 0i32
+    let m1: i32 = 0i32
+    let m2: i32 = 0i32
+    let i: u64 = 0u64
+    while i < 256u64 {
+        sup = sup | st.slot_suppress[i]
+        let v0: i32 = st.slot_inset_bossbar[i]
+        if v0 > m0 { m0 = v0 }
+        let v1: i32 = st.slot_inset_effects[i]
+        if v1 > m1 { m1 = v1 }
+        let v2: i32 = st.slot_inset_subtitles[i]
+        if v2 > m2 { m2 = v2 }
+        i += 1u64
+    }
+    if sup != st.eff_suppress
+        || m0 != st.eff_insets[0u64]
+        || m1 != st.eff_insets[1u64]
+        || m2 != st.eff_insets[2u64]
+    {
+        st.eff_suppress = sup
+        st.eff_insets[0u64] = m0
+        st.eff_insets[1u64] = m1
+        st.eff_insets[2u64] = m2
+        st.ctrl_dirty = true
+    }
+}
+
+/// Clears all per-slot HUD controls when the host bumped `MHB1_RESET_SEQ_OFF` (e.g. on disconnect).
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_check_host_reset(mut b: HostBridge) needs { sys.SysC } {
+    let addr: u64 = b.hud_phase.state_addr
+    if addr == 0u64 || b.hud_phase.state_len < HUD_STATE_REGION_BYTES {
+        return
+    }
+    let rseq: u32 = raw_read_u32(addr + MHB1_RESET_SEQ_OFF)
+    if rseq != b.hud_phase.last_reset_seq {
+        b.hud_phase.last_reset_seq = rseq
+        rt_hud_phase_clear_all_controls(mut b)
+    }
+}
+
+/// Writes the combined `MHC1` suppress/inset block into `CFG_HUD_STATE_REGION` when dirty.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_ctrl_flush(mut b: HostBridge) needs { sys.SysC } {
+    rt_hud_check_host_reset(mut b)
+    if !b.hud_phase.ctrl_dirty {
+        return
+    }
+    let addr: u64 = b.hud_phase.state_addr
+    if addr == 0u64 || b.hud_phase.state_len < HUD_STATE_REGION_BYTES {
+        return
+    }
+    let next_seq: u32 = if b.hud_phase.ctrl_seq == 0xFFFF_FFFFu32 { 1u32 } else { b.hud_phase.ctrl_seq + 1u32 }
+    b.hud_phase.ctrl_seq = next_seq
+    let buf: [u8; 24] = [0u8; 24]
+    wire.put_u32_le(mut buf, 0u64, MHC1_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, next_seq)
+    wire.put_u32_le(mut buf, 8u64, b.hud_phase.eff_suppress)
+    wire.put_i32_le(mut buf, 12u64, b.hud_phase.eff_insets[0u64])
+    wire.put_i32_le(mut buf, 16u64, b.hud_phase.eff_insets[1u64])
+    wire.put_i32_le(mut buf, 20u64, b.hud_phase.eff_insets[2u64])
+    // Write payload fields before publishing the magic/seq words.
+    sys.SysC.msys_mem_write(addr + MHC1_OFF + 8u64, buf[8u64..24u64])
+    raw_write_u32(addr + MHC1_OFF + 4u64, next_seq)
+    raw_write_u32(addr + MHC1_OFF, MHC1_MAGIC)
+    b.hud_phase.ctrl_dirty = false
+}
+
+/// Clears one mod slot's HUD suppression mask, vertical insets, and queued local client messages.
+/// Marks `ctrl_dirty` so the next `rt_hud_ctrl_flush` publishes the recomputed `MHC1` block.
+pub fn rt_hud_phase_clear_slot(mut b: HostBridge, slot: u32) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    let had: bool = b.hud_phase.slot_suppress[idx] != 0u32
+        || b.hud_phase.slot_inset_bossbar[idx] != 0i32
+        || b.hud_phase.slot_inset_effects[idx] != 0i32
+        || b.hud_phase.slot_inset_subtitles[idx] != 0i32
+    if had {
+        b.hud_phase.slot_suppress[idx] = 0u32
+        b.hud_phase.slot_inset_bossbar[idx] = 0i32
+        b.hud_phase.slot_inset_effects[idx] = 0i32
+        b.hud_phase.slot_inset_subtitles[idx] = 0i32
+        hp_recompute_controls(mut b.hud_phase)
+    }
+    if b.hud_phase.pending_local_msgs.len() > 0u64 {
+        let old: Vec<PendingLocalClientMsg> = std.mem.replace<Vec<PendingLocalClientMsg>>(
+            mut b.hud_phase.pending_local_msgs,
+            Vec.new<PendingLocalClientMsg>(),
+        )
+        let keep: Vec<PendingLocalClientMsg> = Vec.with_capacity<PendingLocalClientMsg>(old.len())
+        let i: u64 = 0u64
+        while i < old.len() {
+            if old[i].slot != slot {
+                let txt: str = std.mem.replace<str>(mut old[i].text, "")
+                keep.push(PendingLocalClientMsg { slot: old[i].slot, kind: old[i].kind, text: move txt })
+            }
+            i += 1u64
+        }
+        b.hud_phase.pending_local_msgs = move keep
+    }
+}
+
+/// Clears all 256 mod slots' HUD suppress masks, vertical insets, and queued local messages
+/// (called on disconnect `MHD1_OP_CLEAR`, full reload, and shutdown).
+pub fn rt_hud_phase_clear_all_controls(mut b: HostBridge) {
+    let had: bool = b.hud_phase.eff_suppress != 0u32
+        || b.hud_phase.eff_insets[0u64] != 0i32
+        || b.hud_phase.eff_insets[1u64] != 0i32
+        || b.hud_phase.eff_insets[2u64] != 0i32
+    b.hud_phase.slot_suppress = [0u32; 256]
+    b.hud_phase.slot_inset_bossbar = [0i32; 256]
+    b.hud_phase.slot_inset_effects = [0i32; 256]
+    b.hud_phase.slot_inset_subtitles = [0i32; 256]
+    b.hud_phase.eff_suppress = 0u32
+    b.hud_phase.eff_insets = [0i32; 3]
+    if had {
+        b.hud_phase.ctrl_dirty = true
+    }
+    b.hud_phase.pending_local_msgs.clear()
+}
+
+/// Resets HUD phase and control state and unbinds both off-heap regions on runtime shutdown.
+pub fn rt_hud_phase_reset_shutdown(mut b: HostBridge) needs { sys.SysC } {
+    rt_hud_phase_clear_all_controls(mut b)
+    if b.hud_phase.state_addr != 0u64 && b.hud_phase.state_len >= HUD_STATE_REGION_BYTES {
+        b.hud_phase.ctrl_dirty = true
+        rt_hud_ctrl_flush(mut b)
+    }
+    b.hud_phase.current_ctx = .None
+    b.hud_phase.stream_bytes = 0u64
+    b.hud_phase.stream_count = 0u32
+    b.hud_phase.stream_dropped = 0u32
+    b.hud_phase.slot_clip_depth = 0u32
+    b.hud_phase.slot_saved_bytes = 0u64
+    b.hud_phase.slot_saved_count = 0u32
+    b.hud_phase.slot_saved_dropped = 0u32
+    b.hud_phase.state_addr = 0u64
+    b.hud_phase.state_len = 0u64
+    b.hud_phase.phase_addr = 0u64
+    b.hud_phase.phase_len = 0u64
+    b.hud_phase.ctrl_dirty = false
+    b.hud_phase.last_reset_seq = 0u32
+}
+
+/// Sets `mod_slot`'s `HUD_SUPPRESS_*` mask and immediately flushes `MHC1` if bound.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_set_suppress(mut b: HostBridge, mod_slot: u32, mask: u32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || (mask & (~marrow.HUD_SUPPRESS_VALID_MASK)) != 0u32 {
+        return false
+    }
+    let idx: u64 = mod_slot.to_u64()
+    if b.hud_phase.slot_suppress[idx] != mask {
+        b.hud_phase.slot_suppress[idx] = mask
+        hp_recompute_controls(mut b.hud_phase)
+        rt_hud_ctrl_flush(mut b)
+    }
+    if b.frame_addr == 0u64 {
+        b.sim.hud_suppress_mask = b.hud_phase.eff_suppress
+    }
+    true
+}
+
+/// Sets `mod_slot`'s clamped vertical HUD inset for `target` and immediately flushes `MHC1` if bound.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_set_inset(mut b: HostBridge, mod_slot: u32, target: u8, offset_px: i32) -> bool needs { sys.SysC } {
+    if mod_slot >= MAX_MOD_SLOTS || target >= marrow.HUD_INSET_COUNT {
+        return false
+    }
+    let clamped: i32 = marrow.clamp_hud_inset_px(offset_px)
+    let idx: u64 = mod_slot.to_u64()
+    let changed: bool = if target == marrow.HUD_INSET_BOSSBAR_TOP {
+        if b.hud_phase.slot_inset_bossbar[idx] != clamped {
+            b.hud_phase.slot_inset_bossbar[idx] = clamped
+            true
+        } else { false }
+    } else if target == marrow.HUD_INSET_EFFECTS_TOP {
+        if b.hud_phase.slot_inset_effects[idx] != clamped {
+            b.hud_phase.slot_inset_effects[idx] = clamped
+            true
+        } else { false }
+    } else {
+        if b.hud_phase.slot_inset_subtitles[idx] != clamped {
+            b.hud_phase.slot_inset_subtitles[idx] = clamped
+            true
+        } else { false }
+    }
+    if changed {
+        hp_recompute_controls(mut b.hud_phase)
+        rt_hud_ctrl_flush(mut b)
+    }
+    if b.frame_addr == 0u64 {
+        b.sim.hud_insets = b.hud_phase.eff_insets
+    }
+    true
+}
+
+/// Reads the latest `HudBarsInfo` snapshot from `CFG_HUD_STATE_REGION` (or `b.sim.hud_bars` offline).
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_read_bars(b: HostBridge) -> Option<marrow.HudBarsInfo> needs { sys.SysC } {
+    let addr: u64 = b.hud_phase.state_addr
+    if addr == 0u64 || b.hud_phase.state_len < HUD_STATE_REGION_BYTES {
+        return if b.frame_addr == 0u64 { b.sim.hud_bars } else { .None }
+    }
+    let magic: u32 = raw_read_u32(addr + MHB1_OFF)
+    if magic != MHB1_MAGIC {
+        return .None
+    }
+    let seq0: u32 = raw_read_u32(addr + MHB1_OFF + 4u64)
+    if seq0 == 0u32 || (seq0 & 1u32) != 0u32 {
+        return .None
+    }
+    let buf: [u8; 104] = [0u8; 104]
+    sys.SysC.msys_mem_copy(addr + MHB1_PAYLOAD_OFF, mut buf)
+    let seq1: u32 = raw_read_u32(addr + MHB1_OFF + 4u64)
+    if seq0 != seq1 || raw_read_u32(addr + MHB1_OFF) != MHB1_MAGIC {
+        return .None
+    }
+    marrow.decode_hud_bars_info(buf)
+}
+
+/// Begins a `HOOK_HUD_PHASE` dispatch by decoding the `MHP1` context mailbox and resetting the draw cursor.
+pub fn rt_begin_hud_phase() -> Option<marrow.HudPhaseContext> needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return .None
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    // Drain any pending MHD1_OP_CLEAR before dispatching HUD phase mods.
+    let _hd: u32 = rt_sync_hud_mirror_from_bridge(mut b_sl[0u64])
+    b_sl[0u64].hud_phase.stream_bytes = 0u64
+    b_sl[0u64].hud_phase.stream_count = 0u32
+    b_sl[0u64].hud_phase.stream_dropped = 0u32
+    b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+    b_sl[0u64].hud_phase.slot_saved_bytes = 0u64
+    b_sl[0u64].hud_phase.slot_saved_count = 0u32
+    b_sl[0u64].hud_phase.slot_saved_dropped = 0u32
+    let addr: u64 = b_sl[0u64].hud_phase.phase_addr
+    let cap: u64 = b_sl[0u64].hud_phase.phase_len
+    if addr == 0u64 || cap < HUD_PHASE_REGION_BYTES {
+        b_sl[0u64].hud_phase.current_ctx = .None
+        return .None
+    }
+    let hdr: [u8; 64] = [0u8; 64]
+    sys.SysC.msys_mem_copy(addr, mut hdr)
+    if wire.get_u32_le(hdr, 0u64) != MHP1_MAGIC || wire.get_u32_le(hdr, 4u64) != MHP1_VERSION {
+        b_sl[0u64].hud_phase.current_ctx = .None
+        return .None
+    }
+    let ctx_opt: Option<marrow.HudPhaseContext> = marrow.decode_hud_phase_context(hdr[MHP1_CTX_OFF..64u64])
+    b_sl[0u64].hud_phase.current_ctx = ctx_opt
+    let zero_hdr: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_write(addr + MHP1_STREAM_HDR_OFF, zero_hdr)
+    ctx_opt
+}
+
+/// Finishes a `HOOK_HUD_PHASE` dispatch by publishing the `MHP1` draw-stream header and clearing `current_ctx`.
+pub fn rt_end_hud_phase() needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let addr: u64 = b_sl[0u64].hud_phase.phase_addr
+    let cap: u64 = b_sl[0u64].hud_phase.phase_len
+    if addr != 0u64 && cap >= HUD_PHASE_REGION_BYTES {
+        let shdr: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut shdr, 0u64, b_sl[0u64].hud_phase.stream_count)
+        wire.put_u32_le(mut shdr, 4u64, b_sl[0u64].hud_phase.stream_bytes.to_u32())
+        wire.put_u32_le(mut shdr, 8u64, b_sl[0u64].hud_phase.stream_dropped)
+        wire.put_u32_le(mut shdr, 12u64, 0u32)
+        sys.SysC.msys_mem_write(addr + MHP1_STREAM_HDR_OFF, shdr)
+        raw_write_u32(addr, 0u32)
+    }
+    b_sl[0u64].hud_phase.current_ctx = .None
+    b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+    rt_hud_ctrl_flush(mut b_sl[0u64])
+}
+
+/// Snapshots the `MHP1` stream cursor before running one mod slot in `HOOK_HUD_PHASE`.
+pub fn rt_hud_phase_enter_slot() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].hud_phase.slot_saved_bytes = b_sl[0u64].hud_phase.stream_bytes
+    b_sl[0u64].hud_phase.slot_saved_count = b_sl[0u64].hud_phase.stream_count
+    b_sl[0u64].hud_phase.slot_saved_dropped = b_sl[0u64].hud_phase.stream_dropped
+    b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+}
+
+/// Rolls back partial `MHP1` draws on trap, or auto-balances unclosed `push_clip` calls on normal return.
+pub fn rt_hud_phase_leave_slot(trapped: bool) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if trapped {
+        b_sl[0u64].hud_phase.stream_bytes = b_sl[0u64].hud_phase.slot_saved_bytes
+        b_sl[0u64].hud_phase.stream_count = b_sl[0u64].hud_phase.slot_saved_count
+        b_sl[0u64].hud_phase.stream_dropped = b_sl[0u64].hud_phase.slot_saved_dropped
+        b_sl[0u64].hud_phase.slot_clip_depth = 0u32
+        return
+    }
+    while b_sl[0u64].hud_phase.slot_clip_depth > 0u32 {
+        hp_emit_pop_clip_in(mut b_sl[0u64].hud_phase)
+    }
+}
+
+/// Returns `true` when `bh` is currently executing inside an active `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_is_active(bh: u64) -> bool {
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let active: bool = b_sl[0u64].hud_phase.current_ctx.is_some()
+    rt_box_put<HostBridge>(bh, move b_bx)
+    active
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_rect_finite(r: marrow.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_reserve(mut st: HudPhaseState, rec_len: u64, extra_clip_reserve: u64) -> Option<u64> {
+    if st.current_ctx.is_none() || st.phase_addr == 0u64 || st.phase_len < HUD_PHASE_REGION_BYTES {
+        return .None
+    }
+    let clip_reserve: u64 = st.slot_clip_depth.to_u64() * MHP_CMD_HDR_BYTES + extra_clip_reserve
+    if rec_len > MHP1_STREAM_CAP || st.stream_bytes > MHP1_STREAM_CAP - rec_len {
+        st.stream_dropped = std.u32.saturating_add(st.stream_dropped, 1u32)
+        return .None
+    }
+    if MHP1_STREAM_CAP - (st.stream_bytes + rec_len) < clip_reserve {
+        st.stream_dropped = std.u32.saturating_add(st.stream_dropped, 1u32)
+        return .None
+    }
+    let dst: u64 = st.phase_addr + MHP1_STREAM_DATA_OFF + st.stream_bytes
+    st.stream_bytes += rec_len
+    st.stream_count = std.u32.saturating_add(st.stream_count, 1u32)
+    .Some(dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_write_hdr(mut buf: [u8], kind: u8, flags: u8, rec_len: u32) {
+    buf[0u64] = kind
+    buf[1u64] = flags
+    wire.put_u16_le(mut buf, 2u64, 0u16)
+    wire.put_u32_le(mut buf, 4u64, rec_len)
+}
+
+/// Appends an `MHP_CMD_FILL` record for `Ui.surface` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_surface(bh: u64, r: marrow.Rect, style: marrow.SurfaceStyle) needs { sys.SysC } {
+    if bh == 0u64 || !hp_rect_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    if style.mode != marrow.SURF_SOLID_RECT && style.mode != marrow.SURF_SHADOW {
+        return
+    }
+    if (style.rgba0 & 0xFFu32) == 0u32 && (style.rgba1 & 0xFFu32) == 0u32 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, 36u64, 0u64) else { return }
+    let buf: [u8; 36] = [0u8; 36]
+    hp_write_hdr(mut buf, MHP_CMD_FILL, style.flags, 36u32)
+    wire.put_u32_le(mut buf, 8u64, r.x.to_bits())
+    wire.put_u32_le(mut buf, 12u64, r.y.to_bits())
+    wire.put_u32_le(mut buf, 16u64, r.w.to_bits())
+    wire.put_u32_le(mut buf, 20u64, r.h.to_bits())
+    wire.put_u32_le(mut buf, 24u64, style.rgba0)
+    wire.put_u32_le(mut buf, 28u64, style.rgba1)
+    buf[32u64] = style.mode
+    buf[33u64] = style.border_half_px
+    wire.put_u16_le(mut buf, 34u64, 0u16)
+    sys.SysC.msys_mem_write(dst, buf)
+}
+
+/// Appends an `MHP_CMD_SPRITE` record for `Ui.sprite` / `Ui.sprite_ex` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_sprite(
+    bh: u64,
+    sprite_key: u64,
+    src: marrow.Rect,
+    dst_r: marrow.Rect,
+    tint: u32,
+    transform: u8,
+) needs { sys.SysC } {
+    if bh == 0u64
+        || sprite_key == 0u64
+        || !hp_rect_finite(src)
+        || !hp_rect_finite(dst_r)
+        || !(src.w > 0.0f32)
+        || !(src.h > 0.0f32)
+        || !(dst_r.w > 0.0f32)
+        || !(dst_r.h > 0.0f32)
+        || (tint & 0xFFu32) == 0u32
+    {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, 52u64, 0u64) else { return }
+    let buf: [u8; 52] = [0u8; 52]
+    hp_write_hdr(mut buf, MHP_CMD_SPRITE, transform & marrow.SPRITE_TRANSFORM_MASK, 52u32)
+    wire.put_u64_le(mut buf, 8u64, sprite_key)
+    wire.put_u32_le(mut buf, 16u64, src.x.to_bits())
+    wire.put_u32_le(mut buf, 20u64, src.y.to_bits())
+    wire.put_u32_le(mut buf, 24u64, src.w.to_bits())
+    wire.put_u32_le(mut buf, 28u64, src.h.to_bits())
+    wire.put_u32_le(mut buf, 32u64, dst_r.x.to_bits())
+    wire.put_u32_le(mut buf, 36u64, dst_r.y.to_bits())
+    wire.put_u32_le(mut buf, 40u64, dst_r.w.to_bits())
+    wire.put_u32_le(mut buf, 44u64, dst_r.h.to_bits())
+    wire.put_u32_le(mut buf, 48u64, tint)
+    sys.SysC.msys_mem_write(dst, buf)
+}
+
+/// Appends an `MHP_CMD_TEXT` record for `Ui.glyph_run` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_text(
+    bh: u64,
+    content: str,
+    x: f32,
+    y: f32,
+    scale: f32,
+    rgba: u32,
+    flags: u8,
+) needs { sys.SysC } {
+    if bh == 0u64 || !std.f32.is_finite(x) || !std.f32.is_finite(y) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let raw: [u8] = content
+    if raw.len() == 0u64 {
+        return
+    }
+    let sc: f32 = if scale > 0.0f32 && std.f32.is_finite(scale) { scale } else { 1.0f32 }
+    let tlen: u64 = if raw.len() > MHP_MAX_TEXT_BYTES {
+        svc_utf8_clamped_len(raw[0u64..MHP_MAX_TEXT_BYTES], true)
+    } else {
+        raw.len()
+    }
+    if tlen == 0u64 {
+        return
+    }
+    let rec_len: u64 = 28u64 + tlen
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, rec_len, 0u64) else { return }
+    let hdr: [u8; 28] = [0u8; 28]
+    hp_write_hdr(mut hdr, MHP_CMD_TEXT, flags, rec_len.to_u32())
+    wire.put_u32_le(mut hdr, 8u64, x.to_bits())
+    wire.put_u32_le(mut hdr, 12u64, y.to_bits())
+    wire.put_u32_le(mut hdr, 16u64, sc.to_bits())
+    wire.put_u32_le(mut hdr, 20u64, rgba)
+    wire.put_u32_le(mut hdr, 24u64, tlen.to_u32())
+    sys.SysC.msys_mem_write(dst, hdr)
+    sys.SysC.msys_mem_write(dst + 28u64, raw[0u64..tlen])
+}
+
+/// Appends an `MHP_CMD_ITEM` record for `Ui.item` during `HOOK_HUD_PHASE`.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_item(bh: u64, stack: marrow.ItemView, r: marrow.Rect) needs { sys.SysC } {
+    if bh == 0u64 || !hp_rect_finite(r) || !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+        return
+    }
+    let id_raw: [u8] = stack.id
+    if stack.key == 0u64 && id_raw.len() == 0u64 {
+        return
+    }
+    let id_len: u64 = if id_raw.len() > MHP_MAX_ITEM_ID_BYTES { 0u64 } else { id_raw.len() }
+    if stack.key == 0u64 && id_len == 0u64 {
+        return
+    }
+    let amt: i64 = if stack.count_i64 != 0i64 { stack.count_i64 } else { stack.count.to_i64() }
+    let cd: f32 = if std.f32.is_finite(stack.cooldown01) && stack.cooldown01 > 0.0f32 {
+        if stack.cooldown01 > 1.0f32 { 1.0f32 } else { stack.cooldown01 }
+    } else {
+        0.0f32
+    }
+    let fl: u8 = (if stack.glint { MHP_ITEM_FLAG_GLINT } else { 0u8 })
+        | (if stack.is_fluid { MHP_ITEM_FLAG_FLUID } else { 0u8 })
+    let rec_len: u64 = 56u64 + id_len
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, rec_len, 0u64) else { return }
+    let hdr: [u8; 56] = [0u8; 56]
+    hp_write_hdr(mut hdr, MHP_CMD_ITEM, fl, rec_len.to_u32())
+    wire.put_u64_le(mut hdr, 8u64, stack.key)
+    wire.put_i64_le(mut hdr, 16u64, amt)
+    wire.put_u32_le(mut hdr, 24u64, r.x.to_bits())
+    wire.put_u32_le(mut hdr, 28u64, r.y.to_bits())
+    wire.put_u32_le(mut hdr, 32u64, r.w.to_bits())
+    wire.put_u32_le(mut hdr, 36u64, r.h.to_bits())
+    wire.put_u32_le(mut hdr, 40u64, stack.damage)
+    wire.put_u32_le(mut hdr, 44u64, stack.max_damage)
+    wire.put_u32_le(mut hdr, 48u64, cd.to_bits())
+    wire.put_u32_le(mut hdr, 52u64, id_len.to_u32())
+    sys.SysC.msys_mem_write(dst, hdr)
+    if id_len > 0u64 {
+        sys.SysC.msys_mem_write(dst + 56u64, id_raw[0u64..id_len])
+    }
+}
+
+/// Appends an `MHP_CMD_PUSH_CLIP` record (reserving space for its matching `POP_CLIP`).
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_push_clip(bh: u64, r: marrow.Rect) needs { sys.SysC } {
+    if bh == 0u64 || !hp_rect_finite(r) {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].hud_phase.slot_clip_depth >= MHP_MAX_CLIP_DEPTH {
+        b_sl[0u64].hud_phase.stream_dropped = std.u32.saturating_add(b_sl[0u64].hud_phase.stream_dropped, 1u32)
+        return
+    }
+    let .Some(dst) = hp_reserve(mut b_sl[0u64].hud_phase, 24u64, MHP_CMD_HDR_BYTES) else { return }
+    let buf: [u8; 24] = [0u8; 24]
+    hp_write_hdr(mut buf, MHP_CMD_PUSH_CLIP, 0u8, 24u32)
+    wire.put_u32_le(mut buf, 8u64, r.x.to_bits())
+    wire.put_u32_le(mut buf, 12u64, r.y.to_bits())
+    wire.put_u32_le(mut buf, 16u64, r.w.to_bits())
+    wire.put_u32_le(mut buf, 20u64, r.h.to_bits())
+    sys.SysC.msys_mem_write(dst, buf)
+    b_sl[0u64].hud_phase.slot_clip_depth += 1u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hp_emit_pop_clip_in(mut st: HudPhaseState) needs { sys.SysC } {
+    if st.slot_clip_depth == 0u32 {
+        return
+    }
+    st.slot_clip_depth -= 1u32
+    let .Some(dst) = hp_reserve(mut st, MHP_CMD_HDR_BYTES, 0u64) else { return }
+    let buf: [u8; 8] = [0u8; 8]
+    hp_write_hdr(mut buf, MHP_CMD_POP_CLIP, 0u8, MHP_CMD_HDR_BYTES.to_u32())
+    sys.SysC.msys_mem_write(dst, buf)
+}
+
+/// Appends an `MHP_CMD_POP_CLIP` record when the current mod slot has an open clip.
+@budget(max_heap_allocs: 0)
+pub fn rt_hud_phase_emit_pop_clip(bh: u64) needs { sys.SysC } {
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    hp_emit_pop_clip_in(mut b_sl[0u64].hud_phase)
+}
+
+/// Queues a client-side `SoundEvent` (`wire.CMD_SOUND`) from a `.Client` hook without `CAP_WORLD_WRITE`.
+pub fn rt_ui_play_client_sound(
+    mut b: HostBridge,
+    sound_hash: u64,
+    source: u8,
+    volume: f32,
+    pitch: f32,
+    relative: bool,
+    pos: marrow.Vec3d,
+) -> bool needs { sys.SysC } {
+    if sound_hash == 0u64 {
+        return false
+    }
+    let .Some(flags) = marrow.encode_client_sound_flags(source, relative) else {
+        return false
+    }
+    let px: f32 = if relative { 0.0f32 } else { pos.x.to_f32() }
+    let py: f32 = if relative { 0.0f32 } else { pos.y.to_f32() }
+    let pz: f32 = if relative { 0.0f32 } else { pos.z.to_f32() }
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz) {
+        return false
+    }
+    if !rt_bridge_uses_live_world(b) {
+        b.sim.sounds.push(marrow.SoundEvent { sound_hash, voice_id: 0u64, dim: 0i32, pos, volume, pitch, flags })
+    }
+    if !rt_bridge_has_cmd_ring(b) {
+        return b.frame_addr == 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+        return false
+    }
+    let payload: [u8; 32] = [0u8; 32]
+    wire.put_u64_le(mut payload, 0u64, sound_hash)
+    wire.put_u64_le(mut payload, 8u64, 0u64)
+    wire.put_u32_le(mut payload, 16u64, px.to_bits())
+    wire.put_u32_le(mut payload, 20u64, py.to_bits())
+    wire.put_u32_le(mut payload, 24u64, pz.to_bits())
+    wire.put_u16_le(mut payload, 28u64, rt_q8_u16(volume))
+    wire.put_u16_le(mut payload, 30u64, rt_q8_u16(pitch))
+    rt_bridge_cmd_push_domain(b, CMD_DOMAIN_CLIENT, wire.CMD_SOUND, flags, payload)
+}
+
+/// Drains queued local-only client messages into the client `CMD_CHAT` ring with `wire.CHAT_FLAG_LOCAL | kind`.
+pub fn rt_flush_pending_local_msgs(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.hud_phase.pending_local_msgs.len() == 0u64 {
+        return 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+        return 0u64
+    }
+    let msgs: Vec<PendingLocalClientMsg> = std.mem.replace<Vec<PendingLocalClientMsg>>(
+        mut b.hud_phase.pending_local_msgs,
+        Vec.new<PendingLocalClientMsg>(),
+    )
+    if !rt_bridge_has_cmd_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        let raw: [u8] = msgs[i].text
+        let fl: u16 = wire.CHAT_FLAG_LOCAL | (msgs[i].kind.to_u16() & wire.CHAT_LOCAL_KIND_MASK)
+        if !rt_bridge_cmd_push_domain(b, CMD_DOMAIN_CLIENT, wire.CMD_CHAT, fl, raw) {
+            break
+        }
+        pushed += 1u64
+        i += 1u64
+    }
+    if pushed < msgs.len() {
+        let rest: Vec<PendingLocalClientMsg> = Vec.with_capacity<PendingLocalClientMsg>(msgs.len() - pushed)
+        let ri: u64 = pushed
+        while ri < msgs.len() {
+            let txt: str = std.mem.replace<str>(mut msgs[ri].text, "")
+            rest.push(PendingLocalClientMsg { slot: msgs[ri].slot, kind: msgs[ri].kind, text: move txt })
+            ri += 1u64
+        }
+        b.hud_phase.pending_local_msgs = move rest
+    }
+    pushed
+}
+
+/// Dispatches the non-`UiContext` HUD-phase, HUD-bar, suppress, inset, client-sound, and local-message `SVC_UI` opcodes.
+pub fn svc_dispatch_ui_hud_phase(
+    bh: u64,
+    mod_slot: u32,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    rt_hud_check_host_reset(mut b_sl[0u64])
+    if op == marrow.OP_UI_HUD_PHASE_CONTEXT {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 57u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out_buf: [u8; 57] = [0u8; 57]
+        let ctx_opt: Option<marrow.HudPhaseContext> = if b_sl[0u64].hud_phase.current_ctx.is_some() {
+            b_sl[0u64].hud_phase.current_ctx
+        } else if b_sl[0u64].frame_addr == 0u64 {
+            b_sl[0u64].sim.hud_phase_ctx
+        } else {
+            .None
+        }
+        if ctx_opt is .Some(pc) {
+            if marrow.encode_hud_phase_context(mut out_buf[1u64..57u64], pc) {
+                out_buf[0u64] = 1u8
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_HUD_BARS {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 105u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let out_buf: [u8; 105] = [0u8; 105]
+        if rt_hud_read_bars(b_sl[0u64]) is .Some(info) {
+            if marrow.encode_hud_bars_info(mut out_buf[1u64..105u64], info) {
+                out_buf[0u64] = 1u8
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, out_buf)
+    } else if op == marrow.OP_UI_SET_HUD_SUPPRESS {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let mask: u32 = wire.get_u32_le(in_bytes, 0u64)
+        if (mask & (~marrow.HUD_SUPPRESS_VALID_MASK)) != 0u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_hud_set_suppress(mut b_sl[0u64], mod_slot, mask)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_SET_HUD_INSET {
+        if in_bytes.len() != marrow.UI_HUD_INSET_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let target: u8 = in_bytes[0u64]
+        if target >= marrow.HUD_INSET_COUNT
+            || in_bytes[1u64] != 0u8
+            || in_bytes[2u64] != 0u8
+            || in_bytes[3u64] != 0u8
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let offset_px: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let ok: bool = rt_hud_set_inset(mut b_sl[0u64], mod_slot, target, offset_px)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_PLAY_CLIENT_SOUND {
+        let .Some((sound_hash, source, volume, pitch, relative, pos)) = marrow.decode_ui_play_client_sound_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ok: bool = rt_ui_play_client_sound(mut b_sl[0u64], sound_hash, source, volume, pitch, relative, pos)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_UI_ADD_CLIENT_MESSAGE {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let kind: u8 = in_bytes[0u64]
+        if kind >= marrow.CLIENT_MSG_KIND_COUNT
+            || in_bytes[1u64] != 0u8
+            || in_bytes[2u64] != 0u8
+            || in_bytes[3u64] != 0u8
+        {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let decl: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if decl > in_bytes.len() - 8u64 || 8u64 + decl != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if decl == 0u64 || decl > marrow.CLIENT_MSG_MAX_BYTES {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let raw: [u8] = in_bytes[8u64..in_bytes.len()]
+        if svc_utf8_clamped_len(raw, false) != decl {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        if b_sl[0u64].hud_phase.pending_local_msgs.len() >= marrow.CLIENT_MSG_MAX_PENDING {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let text: str = bytes_to_str(raw)
+        if b_sl[0u64].frame_addr == 0u64 {
+            b_sl[0u64].sim.local_messages.push(marrow.LocalClientMessage { text: text.clone(), kind })
+        }
+        b_sl[0u64].hud_phase.pending_local_msgs.push(PendingLocalClientMsg { slot: mod_slot, kind, text: move text })
+        svc_reply_bool(out_ptr, out_cap, true)
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+/// Binds or clears `CFG_HUD_STATE_REGION` (256 B) or `CFG_HUD_PHASE_REGION` (128 KiB).
+pub fn rt_apply_hud_region(core: RuntimeCore, val: str, is_phase: bool) -> bool needs { sys.SysC, RtC } {
+    let want_len: u64 = if is_phase { HUD_PHASE_REGION_BYTES } else { HUD_STATE_REGION_BYTES }
+    if val.len() == 0u64 || val == "0" {
+        let bh: u64 = bridge_handle()
+        if bh != 0u64 {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if is_phase {
+                b_sl[0u64].hud_phase.phase_addr = 0u64
+                b_sl[0u64].hud_phase.phase_len = 0u64
+                b_sl[0u64].hud_phase.current_ctx = .None
+            } else {
+                b_sl[0u64].hud_phase.state_addr = 0u64
+                b_sl[0u64].hud_phase.state_len = 0u64
+            }
+        }
+        return true
+    }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if addr == 0u64 || (addr & 3u64) != 0u64 || len != want_len {
+        return false
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return false
+    }
+    if b_sl[0u64].frame_addr != 0u64
+        && (raw_read_u32(b_sl[0u64].frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+    {
+        return false
+    }
+    if is_phase {
+        b_sl[0u64].hud_phase.phase_addr = addr
+        b_sl[0u64].hud_phase.phase_len = len
+    } else {
+        b_sl[0u64].hud_phase.state_addr = addr
+        b_sl[0u64].hud_phase.state_len = len
+        b_sl[0u64].hud_phase.last_reset_seq = raw_read_u32(addr + MHB1_RESET_SEQ_OFF)
+        b_sl[0u64].hud_phase.ctrl_dirty = true
+        rt_hud_ctrl_flush(mut b_sl[0u64])
+    }
+    true
+}

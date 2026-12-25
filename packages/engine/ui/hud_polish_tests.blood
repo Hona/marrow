@@ -1,0 +1,120 @@
+namespace ui
+
+test "fractional_font_scale_snaps_to_physical_px_and_keeps_shadow" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = false
+    // gui_scale = 2.0, scale = 0.25 (< 0.5): shadow must NOT collapse to (0, 0);
+    // it must offset by 1 physical px (0.5 logical px).
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_text_shadow(mut ctx, "A", 10.0f32, 20.0f32, 0.25f32, 0xFFFF_FFFFu32)
+    assemble_layers(mut ctx)
+    assert ctx.inst_count == 2u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let sh_x: f32 = wire.get_f32_le(raw, 0u64)
+    let sh_y: f32 = wire.get_f32_le(raw, 4u64)
+    let fg_x: f32 = wire.get_f32_le(raw, UI_INSTANCE_BYTES)
+    let fg_y: f32 = wire.get_f32_le(raw, UI_INSTANCE_BYTES + 4u64)
+    assert fg_x == 10.0f32 && fg_y == 20.0f32
+    assert sh_x == 10.5f32 && sh_y == 20.5f32
+
+    // gui_scale = 2.0, scale = 0.5: shadow offset stays 0.5 (not doubled to 1.0).
+    begin_frame(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_text_shadow(mut ctx, "A", 10.0f32, 20.0f32, 0.5f32, 0xFFFF_FFFFu32)
+    assemble_layers(mut ctx)
+    let raw2: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(raw2, 0u64) == 10.5f32
+    assert wire.get_f32_le(raw2, UI_INSTANCE_BYTES) == 10.0f32
+
+    // gui_scale = 1.0, scale = 0.25: shadow still offsets by 1 physical px (1.0).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_text_shadow(mut ctx, "A", 10.0f32, 20.0f32, 0.25f32, 0xFFFF_FFFFu32)
+    assemble_layers(mut ctx)
+    let raw3: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(raw3, 0u64) == 11.0f32
+
+    // Multi-span fractional glyph_run at gui_scale = 4.0, scale = 0.75 preserves 0.25-px alignment.
+    begin_frame(mut ctx, 640i32, 360i32, 4.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx, "s1", "A", 10.0f32, 20.0f32, 0u8, 0.75f32, 0xFF00_00FFu32, marrow.GLYPH_FLAG_NO_NODE)
+    glyph_run(mut ctx, "s2", "B", 14.5f32, 20.25f32, 0u8, 0.75f32, 0x00FF_00FFu32, marrow.GLYPH_FLAG_NO_NODE)
+    assemble_layers(mut ctx)
+    let raw4: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(raw4, UI_INSTANCE_BYTES) == 14.5f32
+    assert wire.get_f32_le(raw4, UI_INSTANCE_BYTES + 4u64) == 20.25f32
+
+    // Integer scale = 1.0 still snaps to integer logical pixels.
+    begin_frame(mut ctx, 640i32, 360i32, 4.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    glyph_run(mut ctx, "s3", "A", 10.4f32, 20.6f32, 0u8, 1.0f32, 0xFFFF_FFFFu32, marrow.GLYPH_FLAG_NO_NODE)
+    assemble_layers(mut ctx)
+    let raw5: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(raw5, 0u64) == 10.0f32
+    assert wire.get_f32_le(raw5, 4u64) == 21.0f32
+}
+
+test "draw_sprite_subrect_ex_encodes_transform_and_item_glint_animates" {
+    let ctx: UiContext = UiContext.new()
+    let px: [u8; 16] = [255u8; 16]
+    assert !sprite_is_loaded(ctx, 77u64)
+    assert queue_sprite_rgba8(mut ctx, 77u64, px, 2u32, 2u32)
+    assert sprite_is_loaded(ctx, 77u64)
+
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let dst: marrow.Rect = marrow.rect(10.0f32, 12.0f32, 22.0f32, 82.0f32)
+    let xf: u8 = marrow.SPRITE_ROT_90_CW | marrow.SPRITE_FLIP_Y
+    assert draw_sprite_subrect_ex(mut ctx, 77u64, 0.0f32, 0.0f32, 2.0f32, 2.0f32, dst, 0xFFFF_FFFFu32, xf)
+    assert !draw_sprite_subrect_ex(mut ctx, 77u64, 0.0f32, 0.0f32, 2.0f32, 2.0f32, dst, 0xFFFF_FFFFu32, 0x10u8)
+    assert !draw_sprite_subrect_ex(mut ctx, 999u64, 0.0f32, 0.0f32, 2.0f32, 2.0f32, dst, 0xFFFF_FFFFu32, 0u8)
+    assemble_layers(mut ctx)
+    assert ctx.inst_count == 1u32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw[31u64] == FLAG_ITEM_TEX
+    assert raw[37u64] == (ITEM_AUX1_SPRITE_ARRAY | (xf << ITEM_AUX1_TRANSFORM_SHIFT))
+
+    // ItemView.glint writes COLOR_ITEM_GLINT into rgba1 and advances aux0 with frame_time_ms.
+    ctx.icon_slots.insert(0xCAFEu64, 0u16)
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.key = 0xCAFEu64
+    iv.count = 1u32
+    iv.glint = true
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 120u64)
+    item(mut ctx, "g1", iv, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assemble_layers(mut ctx)
+    let rg1: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_u32_le(rg1, 32u64) == pack_rgba_le(COLOR_ITEM_GLINT)
+    let ph1: u8 = rg1[36u64]
+    assert ph1 == 10u8
+
+    begin_frame(mut ctx, 320i32, 200i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 600u64)
+    item(mut ctx, "g1", iv, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assemble_layers(mut ctx)
+    let rg2: [u8] = ctx.inst_bytes.view_of()
+    assert rg2[36u64] == 50u8 && rg2[36u64] != ph1
+}
+
+test "text_field_select_all_on_focus_replaces_existing_value" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 80.0f32, 16.0f32)
+    text_field_set_text(mut ctx, "xoff", "0")
+
+    // Frame 1: click inside unfocused field with select_all_on_focus = true.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 16.0f32, true, true, 0.0f32)
+    let ev1: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
+    assert ev1.focused
+    assert text_field_selection(ctx, "xoff") == (0u64, 1u64)
+
+    // Frame 2: type "12" -> replaces "0" with "12" (NOT "012").
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 16.0f32, false, false, 0.0f32)
+    ctx.char_queue[0u64] = 49u32 // '1'
+    ctx.char_queue[1u64] = 50u32 // '2'
+    ctx.char_count = 2u8
+    let ev2: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
+    assert ev2.changed && ev2.text == "12"
+
+    // Frame 3: already focused, typing "3" appends -> "123".
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 16.0f32, false, false, 0.0f32)
+    ctx.char_queue[0u64] = 51u32 // '3'
+    ctx.char_count = 1u8
+    let ev3: TextFieldEvent = draw_text_field_opts(mut ctx, "xoff", r, "", 16u32, false, false, true)
+    assert ev3.changed && ev3.text == "123"
+}

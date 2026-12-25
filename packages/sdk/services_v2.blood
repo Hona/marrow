@@ -999,6 +999,42 @@ pub shareable service Ui {
     /// GUI-pixels-per-block scale (up to `UI_ENTITY_MAX_SCALE`). Positive `pitch_deg` looks slightly
     /// down from above. Returns `false` on invalid arguments, exhausted per-frame cap, or denial.
     fn entity(id: str, entity: ai.EntityId, type_hash: u64, r: Rect, scale: f32, yaw_deg: f32, pitch_deg: f32) -> bool
+    /// Blits sub-rectangle `src` (in sprite texels) of `sprite_key` into `dst` tinted by
+    /// `0xRRGGBBAA` `tint` with optional quarter-turn clockwise rotation and flip bits
+    /// (`SPRITE_ROT_*`, `SPRITE_FLIP_X`, `SPRITE_FLIP_Y`; flips apply before rotation).
+    /// Returns `false` when `sprite_key` is `0`, unknown, or either rect is non-finite.
+    /// Fails with `SVC_ERR_BAD_ARG` when `transform` sets bits outside `SPRITE_TRANSFORM_MASK`.
+    /// Works in both `HOOK_HUD_2D` (`ui48`) and `HOOK_HUD_PHASE` (`GuiGraphicsExtractor`).
+    fn sprite_ex(sprite_key: u64, src: Rect, dst: Rect, tint: u32, transform: u8) -> bool
+    /// Returns the active `HudPhaseContext` while executing inside `HOOK_HUD_PHASE`, or `.None`
+    /// outside it. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn hud_phase_context() -> Option<HudPhaseContext>
+    /// Returns the latest vanilla `Hud` bar anchors, `Hud.getGuiTicks()`, `displayHealth`,
+    /// `vehicle_max_hearts`, main arm, attack indicator, and visibility flags, or `.None`
+    /// before a client HUD frame is published or after disconnect. Denied on `.Server` hooks.
+    fn hud_bars() -> Option<HudBarsInfo>
+    /// Sets this mod slot's vanilla HUD suppression bitmask (`HUD_SUPPRESS_*`), OR-combined
+    /// across all active non-quarantined mods and cleared automatically on quarantine, disable,
+    /// unload, shutdown, or disconnect. Fails with `SVC_ERR_BAD_ARG` on unknown bits.
+    fn set_hud_suppress(mask: u32) -> bool
+    /// Sets this mod slot's vertical HUD inset offset in logical GUI pixels (clamped to
+    /// `0..=HUD_INSET_MAX_PX`) for `target` (`HUD_INSET_*`). Combined across active
+    /// non-quarantined mods via `max` per target and cleared automatically on quarantine,
+    /// disable, unload, shutdown, or disconnect. Fails with `SVC_ERR_BAD_ARG` when `target >= HUD_INSET_COUNT`.
+    fn set_hud_inset(target: u8, offset_px: i32) -> bool
+    /// Plays a registered vanilla or mod (`TBL_SOUND`) `SoundEvent` locally on the client
+    /// under `source` (`SOUND_SOURCE_*`, `0..=10`) without requiring `CAP_WORLD_WRITE`.
+    /// When `relative` is `true`, plays non-attenuated at the listener; otherwise plays at
+    /// world-space `pos` with linear attenuation. Rejects non-finite values, negative
+    /// `volume`/`pitch`, or unknown `source` with `SVC_ERR_BAD_ARG`. Returns `false` when
+    /// `sound_hash == 0` or the client command ring is full.
+    fn play_client_sound(sound_hash: u64, source: u8, volume: f32, pitch: f32, relative: bool, pos: Vec3d) -> bool
+    /// Displays a strictly local client-only message (never sent to the server, even when
+    /// starting with `/`) using `kind` (`CLIENT_MSG_SYSTEM`, `CLIENT_MSG_DEBUG`, or
+    /// `CLIENT_MSG_ACTIONBAR`). Supports legacy `§` and `§x§R§R§G§G§B§B` / `§#RRGGBB` formatting.
+    /// Returns `false` when `text` is empty, exceeds `CLIENT_MSG_MAX_BYTES` (`1024`), or the
+    /// pending queue is full. Fails with `SVC_ERR_BAD_ARG` when `kind >= CLIENT_MSG_KIND_COUNT`.
+    fn add_client_message(text: str, kind: u8) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).

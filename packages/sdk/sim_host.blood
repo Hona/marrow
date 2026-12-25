@@ -707,6 +707,8 @@ pub struct SpriteDraw {
     pub tint: u32
     /// Z-layer active when the sprite was recorded.
     pub layer: UiLayer
+    /// Quarter-turn rotation and flip bitmask (`SPRITE_TRANSFORM_MASK`; `0` for `Ui.sprite`).
+    pub transform: u8
 }
 
 /// Recorded 9-slice draw emitted via `Ui.nine_slice`.
@@ -1620,6 +1622,8 @@ pub struct SimState {
     pub local_player_vitals: Option<PlayerVitals>
     /// Simulated local player active effects returned for `WorldRead.player_effects(LOCAL_PLAYER_ID, ..)`.
     pub local_player_effects: Vec<ActiveEffect>
+    /// Selected hotbar slot (`0..=8`) stored for `LOCAL_PLAYER_ID` (`0`) via `sim_set_player_selected_slot`.
+    pub local_player_selected_slot: u32
     /// 512-bit bitmap of currently held GLFW-compatible keys.
     pub keys_down: [u64; 8]
     /// 512-bit bitmap of keys tapped on the current frame (cleared by `sim_advance_frame`).
@@ -1967,6 +1971,18 @@ pub struct SimState {
     pub menu_continue_requested: bool
     /// Active simulated `ScreenMouseEvent` returned by `Input.screen_mouse_event()`.
     pub current_screen_mouse_event: Option<ScreenMouseEvent>
+    /// Active simulated `HudPhaseContext` returned by `Ui.hud_phase_context()`.
+    pub hud_phase_ctx: Option<HudPhaseContext>
+    /// Simulated vanilla HUD bar snapshot returned by `Ui.hud_bars()`.
+    pub hud_bars: Option<HudBarsInfo>
+    /// Last `HUD_SUPPRESS_*` bitmask set via `Ui.set_hud_suppress`.
+    pub hud_suppress_mask: u32
+    /// Last clamped vertical HUD inset offsets (`HUD_INSET_*`) set via `Ui.set_hud_inset`.
+    pub hud_insets: [i32; 3]
+    /// Phase-tagged UI draws recorded while `hud_phase_ctx` is `.Some(...)`.
+    pub hud_phase_draws: Vec<HudPhaseDraw>
+    /// Local-only client messages recorded via `Ui.add_client_message`.
+    pub local_messages: Vec<LocalClientMessage>
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2396,6 +2412,7 @@ pub fn SimState.new() -> SimState {
         local_player_name: ""
         local_player_vitals: .None
         local_player_effects: []
+        local_player_selected_slot: 0u32
         keys_down: [0u64; 8]
         keys_tapped: [0u64; 8]
         prev_keys_down: [0u64; 8]
@@ -2569,6 +2586,12 @@ pub fn SimState.new() -> SimState {
         menu_bundle_sizes: Map.new<u32, u32>()
         menu_continue_requested: false
         current_screen_mouse_event: .None
+        hud_phase_ctx: .None
+        hud_bars: .None
+        hud_suppress_mask: 0u32
+        hud_insets: [0i32; 3]
+        hud_phase_draws: Vec.new<HudPhaseDraw>()
+        local_messages: Vec.new<LocalClientMessage>()
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()
@@ -5011,6 +5034,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.ui_entity_draws.clear()
         st.dirty_chunks.clear()
         st.sprite_draws.clear()
+        st.hud_phase_draws.clear()
         st.nine_slice_draws.clear()
         st.tiled_draws.clear()
         st.submitted_inputs = Set.new<str>()

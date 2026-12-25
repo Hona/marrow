@@ -84,6 +84,7 @@ public final class HostCoreRuntimeTest {
             testIssue363And364WorldQueryCodecMcaAndQueue(tmp);
             testIssue336ClientCommandHookAndIsolation(tmp);
             testScreenMouseHookAndMenuScreenCodec(tmp);
+            testHudPhaseAndStateRegions(tmp);
             testIssue195ImmediateC2sDrain(tmp);
             testIssue254LoadFailureDiagnosticsAndNotices(tmp);
             testIssue342ShaderZipErrorDiagnostics(tmp);
@@ -1896,7 +1897,7 @@ public final class HostCoreRuntimeTest {
     private static void testIssue199PlayerInvWritesAndForceRepublish(Path tmp) throws Exception {
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_PLAYER_SLOT), "i199: CMD_SET_PLAYER_SLOT marked Wired");
         check(HostAbi.isCmdWired(HostAbi.CMD_SET_CARRIED), "i199: CMD_SET_CARRIED marked Wired");
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i199: ABI_SCHEMA_HASH preserved");
 
         Path gameDir = tmp.resolve("i199-game").toAbsolutePath().normalize();
         MockBackend b = new MockBackend();
@@ -2211,7 +2212,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_MENU_ITEM_DETAILS_RING), "i255: menu ring cleared on shutdown");
             check(rt.playerItemDetailsRingForTest() == null && rt.menuItemDetailsRingForTest() == null, "i255: rings released");
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i255: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue329EntityExtrasCodecAndSummary(Path tmp) throws Exception {
@@ -2319,7 +2320,7 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i329: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue306RegistryIdsCodecAndRegions(Path tmp) throws Exception {
         checkEq("marrow.registry_ids_static_region", HostCoreRuntime.CFG_REGISTRY_IDS_STATIC_REGION,
@@ -2473,7 +2474,7 @@ public final class HostCoreRuntimeTest {
             check(!rt.publishRegistryIdsStaticRegion(staticMrg1), "i306: static rejected after shutdown");
             check(!rt.publishRegistryIdsDynamicRegion(dynMrg1), "i306: dynamic rejected after shutdown");
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i306: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testScreenMouseHookAndMenuScreenCodec(Path tmp) throws Exception {
@@ -2601,11 +2602,108 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    private static void testHudPhaseAndStateRegions(Path tmp) throws Exception {
+        checkEq(1L << 47, HostAbi.HOOK_HUD_PHASE, "hp: hook bit 47");
+        check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_HUD_PHASE) != 0L, "hp: client domain");
+        check((HostAbi.HOOK_DOMAIN_SERVER_MASK & HostAbi.HOOK_HUD_PHASE) == 0L, "hp: not server domain");
+        check(HostAbi.isHookWired(47), "hp: wired on 26.4.1");
+        checkEq(HostAbi.CAP_HUD, HostAbi.hookRequiredCaps(47), "hp: requires CAP_HUD");
+        checkEq("HudPhase", HostAbi.hookName(47), "hp: hookName(47)");
+
+        byte[] ctx = new byte[HudPhaseCodec.HUD_PHASE_CONTEXT_BYTES];
+        check(HudPhaseCodec.encodePhaseContext(ctx, 0, HudPhaseCodec.PHASE_PRE_FOOD, 0,
+            640, 360, 12, 411, 321, 10, -1, 20, 20, 0, 0, 20.0f, 0.25f), "hp: encode ctx");
+        byte[] bars = new byte[HudPhaseCodec.HUD_BARS_INFO_BYTES];
+        check(HudPhaseCodec.encodeHudBars(bars, 0, HudPhaseCodec.BAR_FLAG_CAMERA_IS_PLAYER,
+            12, 640, 360, 2, 229, 338, 229, 321, 10, -1, 20, 20, 0, 20.0f,
+            229, 311, 0, 411, 321, 311, 0, 1.0f,
+            HudPhaseCodec.MAIN_ARM_RIGHT, HudPhaseCodec.ATTACK_INDICATOR_CROSSHAIR, 7L), "hp: encode bars");
+
+        // Dedicated server never allocates or dispatches.
+        {
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_HUD_PHASE;
+            HostCoreRuntime srv = new HostCoreRuntime(be, tmp.resolve("hp-srv"), HostAbi.MC_26_4_1, true, false, true);
+            check(srv.init(0L), "hp: srv init");
+            srv.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_HUD);
+            srv.syncHooksMask();
+            check(!srv.publishHudBars(bars), "hp: srv rejects publishHudBars");
+            checkEq(0, srv.dispatchHudPhase(ctx, (b, n, c, d) -> { throw new AssertionError("srv callback"); }), "hp: srv skips");
+            check(srv.hudStateRegionForTest() == null && srv.hudPhaseRegionForTest() == null, "hp: srv no regions");
+            checkEq(0, srv.hudSuppressMask(), "hp: srv suppress 0");
+            srv.shutdown();
+        }
+
+        // Client: MHB1 seqlock, MHC1 suppress/inset + clearHudMirror reset, MHP1 stream + re-entrancy.
+        {
+            MockBackend be = new MockBackend();
+            be.hooksMask = HostAbi.HOOK_HUD_PHASE;
+            HostCoreRuntime rt = new HostCoreRuntime(be, tmp.resolve("hp-cli"), HostAbi.MC_26_4_1, true, false, false);
+            check(rt.init(0L), "hp: cli init");
+            rt.hostFrame().putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_HUD);
+            rt.syncHooksMask();
+            check(rt.publishHudBars(bars), "hp: publish bars");
+            OffHeapRegion st = rt.hudStateRegionForTest();
+            check(st != null, "hp: state region allocated");
+            checkEq(HudPhaseCodec.MHB1_MAGIC, st.getInt(HudPhaseCodec.MHB1_OFF), "hp: MHB1 magic");
+            checkEq(2, st.getInt(HudPhaseCodec.MHB1_SEQ_OFF), "hp: MHB1 even seq");
+
+            // Simulate native writing MHC1 (including an unknown bit and oversized inset).
+            st.putInt(HudPhaseCodec.MHC1_SUPPRESS_OFF, HudPhaseCodec.SUPPRESS_BOSSBAR | (1 << 20));
+            st.putInt(HudPhaseCodec.MHC1_INSET_BOSSBAR_OFF, 36);
+            st.putInt(HudPhaseCodec.MHC1_INSET_EFFECTS_OFF, 9999);
+            st.putInt(HudPhaseCodec.MHC1_INSET_SUBTITLES_OFF, -5);
+            st.putInt(HudPhaseCodec.MHC1_OFF, HudPhaseCodec.MHC1_MAGIC);
+            checkEq(HudPhaseCodec.SUPPRESS_BOSSBAR, rt.hudSuppressMask(), "hp: suppress masked");
+            checkEq(36, rt.hudInsetPx(HudPhaseCodec.INSET_BOSSBAR_TOP), "hp: inset bossbar");
+            checkEq(2048, rt.hudInsetPx(HudPhaseCodec.INSET_EFFECTS_TOP), "hp: inset clamped");
+            checkEq(0, rt.hudInsetPx(HudPhaseCodec.INSET_SUBTITLES_BOTTOM), "hp: inset neg clamped");
+
+            // Disconnect clears MHB1/MHC1 and bumps reset_seq even when hudMirror ring is unallocated.
+            rt.clearHudMirror();
+            checkEq(0, st.getInt(HudPhaseCodec.MHB1_OFF), "hp: MHB1 cleared");
+            checkEq(0, rt.hudSuppressMask(), "hp: suppress cleared on disconnect");
+            checkEq(0, rt.hudInsetPx(HudPhaseCodec.INSET_BOSSBAR_TOP), "hp: inset cleared on disconnect");
+            checkEq(1, st.getInt(HudPhaseCodec.MHB1_RESET_SEQ_OFF), "hp: reset seq bumped");
+
+            final int[] nested = new int[1];
+            final int[] gotCount = new int[1];
+            final int[] gotBytes = new int[1];
+            be.onDispatch = () -> {
+                long last = be.dispatchedHooks.get(be.dispatchedHooks.size() - 1);
+                if (last != HostAbi.HOOK_HUD_PHASE) return;
+                OffHeapRegion ph = rt.hudPhaseRegionForTest();
+                checkEq(HudPhaseCodec.MHP1_MAGIC, ph.getInt(0L), "hp: MHP1 magic");
+                checkEq(HudPhaseCodec.PHASE_PRE_FOOD, ph.getByte(HudPhaseCodec.MHP1_CTX_OFF) & 0xFF, "hp: phase");
+                nested[0] = rt.dispatchHudPhase(ctx, null);
+                // Emit one 8-byte POP_CLIP record.
+                ph.putByte(HudPhaseCodec.MHP1_STREAM_DATA_OFF, (byte) HudPhaseCodec.CMD_POP_CLIP);
+                ph.putByte(HudPhaseCodec.MHP1_STREAM_DATA_OFF + 1L, (byte) 0);
+                ph.putShort(HudPhaseCodec.MHP1_STREAM_DATA_OFF + 2L, (short) 0);
+                ph.putInt(HudPhaseCodec.MHP1_STREAM_DATA_OFF + 4L, 8);
+                ph.putInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF, 1);
+                ph.putInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF + 4L, 8);
+                ph.putInt(HudPhaseCodec.MHP1_STREAM_HDR_OFF + 8L, 0);
+            };
+            rt.dispatchHudPhase(ctx, (buf, n, c, d) -> {
+                gotBytes[0] = n;
+                gotCount[0] = c;
+                checkEq(1, HudPhaseCodec.validateStream(buf, n, c), "hp: stream valid");
+            });
+            checkEq(0, nested[0], "hp: re-entry suppressed");
+            checkEq(1, gotCount[0], "hp: consumer count");
+            checkEq(8, gotBytes[0], "hp: consumer bytes");
+            checkEq(0, rt.hudPhaseRegionForTest().getInt(0L), "hp: MHP1 magic cleared");
+            rt.shutdown();
+            check(rt.hudStateRegionForTest() == null && rt.hudPhaseRegionForTest() == null, "hp: cleared on shutdown");
+        }
+    }
+
     private static void testIssue336ClientCommandHookAndIsolation(Path tmp) throws Exception {
         checkEq("marrow.client_command_region", HostCoreRuntime.CFG_CLIENT_COMMAND_REGION, "i336: cfg key");
         checkEq(768, HostCoreRuntime.CLIENT_COMMAND_MAILBOX_BYTES, "i336: mailbox size 4 + 764");
         checkEq(1L << 45, HostAbi.HOOK_CLIENT_COMMAND, "i336: hook bit 45");
-        checkEq(47, HostAbi.HOOK_ACTIVE_COUNT, "i336: HOOK_ACTIVE_COUNT");
+        checkEq(48, HostAbi.HOOK_ACTIVE_COUNT, "i336: HOOK_ACTIVE_COUNT");
         check((HostAbi.HOOK_DOMAIN_CLIENT_MASK & HostAbi.HOOK_CLIENT_COMMAND) != 0L, "i336: client domain");
         check((HostAbi.HOOK_DOMAIN_SERVER_MASK & HostAbi.HOOK_CLIENT_COMMAND) == 0L, "i336: not server domain");
         check(HostAbi.isHookWired(45), "i336: wired on 26.4.1");
@@ -2976,7 +3074,7 @@ public final class HostCoreRuntimeTest {
                 checkEq("", be.configs.get(HostCoreRuntime.CFG_CLIENT_RECIPES_REGION), "i286: empty cfg on shutdown");
             }
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i286: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue338BlockFactsOutlineShapes() {
@@ -3180,7 +3278,7 @@ public final class HostCoreRuntimeTest {
             checkEq("", be.configs.get(HostCoreRuntime.CFG_TOOL_TABLE_REGION), "i228: MTL1 cleared on shutdown");
             check(rt.blockFactsRegionForTest() == null && rt.toolTableRegionForTest() == null, "i228: regions released");
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i228: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue200Mem1PlayerVitalsAndEffectsEncoding() {
@@ -4766,7 +4864,7 @@ public final class HostCoreRuntimeTest {
             rtSrv.shutdown();
         }
 
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i342: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue354ModLogsAndHostWarnOutput(Path tmp) throws Exception {
@@ -5344,7 +5442,7 @@ public final class HostCoreRuntimeTest {
                 }
             }
 
-            checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
+            checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i354: ABI_SCHEMA_HASH preserved");
         } finally {
             System.setOut(prevOut);
             System.setErr(prevErr);
@@ -6459,7 +6557,7 @@ public final class HostCoreRuntimeTest {
         } finally {
             cliRt.shutdown();
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i341: ABI_SCHEMA_HASH preserved");
     }
 
     private static void testIssue314WorldMetaAndServerAddress(Path tmp) throws Exception {
@@ -6670,7 +6768,7 @@ public final class HostCoreRuntimeTest {
 
     private static void testIssue351BlockAcksCodecTrackerAndGating(Path tmp) throws Exception {
         // 1. WorldMetaCodec OP_BLOCK_ACKS_SET (16 B) encoding and bounds.
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i351: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i351: ABI_SCHEMA_HASH preserved");
         checkEq(7, WorldMetaCodec.OP_BLOCK_ACKS_SET, "i351: OP_BLOCK_ACKS_SET == 7");
         checkEq(16, WorldMetaCodec.BLOCK_ACKS_SET_BYTES, "i351: BLOCK_ACKS_SET_BYTES == 16");
         checkEq(4136, WorldMetaCodec.MAX_RECORD_BYTES, "i351: MAX_RECORD_BYTES unchanged");
@@ -6999,11 +7097,11 @@ public final class HostCoreRuntimeTest {
                 check(!rt.hasBlockAppearanceRegion() && !rt.hasBiomeTintsRegion(), "i362: released on shutdown");
             }
         }
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i362: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i362: ABI_SCHEMA_HASH preserved");
     }
     private static void testIssue368WorldIdentityCodecPersistenceAndSpoofBlock(Path tmp) throws Exception {
         // 1. ABI invariant, MWM1 ops 8..10, and dimensionId collision guard.
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i368: ABI_SCHEMA_HASH preserved");
         checkEq(8, WorldMetaCodec.OP_WORLD_IDENTITY_SET, "i368: OP_WORLD_IDENTITY_SET == 8");
         checkEq(9, WorldMetaCodec.OP_DIM_NAME_SET, "i368: OP_DIM_NAME_SET == 9");
         checkEq(10, WorldMetaCodec.OP_DIM_NAME_CLEAR, "i368: OP_DIM_NAME_CLEAR == 10");
@@ -7338,7 +7436,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue360AtmosphereMrs2AndSeamMask(Path tmp) throws Exception {
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i360: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i360: ABI_SCHEMA_HASH preserved");
         checkEq(0x3253_524D, LodBridgeCodec.MRS2_MAGIC, "i360: MRS2 magic");
         check(LodBridgeCodec.MRS2_MAGIC != 0x3153_524D, "i360: MRS2 != MRS1 redstone");
         checkEq(64, LodBridgeCodec.MRS2_HEADER_BYTES, "i360: MRS2 hdr 64 B");
@@ -7487,7 +7585,7 @@ public final class HostCoreRuntimeTest {
         }
     }
     private static void testIssue359LodBridgeCodecRingsAndProps(Path tmp) throws Exception {
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i359: ABI_SCHEMA_HASH preserved");
         checkEq(0x3144_4C4D, LodBridgeCodec.MLD1_MAGIC, "i359: MLD1 magic");
         checkEq(0x314D_474D, LodBridgeCodec.MGM1_MAGIC, "i359: MGM1 magic");
         checkEq(80, LodBridgeCodec.DESC_BYTES, "i359: desc 80 B");
@@ -7637,7 +7735,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue369BulkNetSchedulerAndPolicy(Path tmp) throws Exception {
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i369: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i369: ABI_SCHEMA_HASH preserved");
         checkEq(0x314C_424D, BulkNetScheduler.MBL1_MAGIC, "i369: MBL1 magic");
         checkEq(0x314E_424D, BulkNetScheduler.MBN1_MAGIC, "i369: MBN1 magic");
         checkEq("marrow:bulk", BulkNetScheduler.CHANNEL, "i369: channel name");
@@ -7979,7 +8077,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue363And364WorldQueryCodecMcaAndQueue(Path tmp) throws Exception {
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i363: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i363: ABI_SCHEMA_HASH preserved");
         checkEq(0x3151_574D, WorldQueryCodec.MWQ1_MAGIC, "i363: MWQ1 magic");
         checkEq(0x3153_544D, WorldQueryCodec.MTS1_MAGIC, "i364: MTS1 magic");
         checkEq(32, WorldQueryCodec.MTS1_HEADER_BYTES, "i364: MTS1 header bytes");
@@ -8259,7 +8357,7 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void testIssue361ChunkSnapshotCodecAndIngestFlags() {
-        checkEq(0x5127BA9F851A3F1EL, HostAbi.ABI_SCHEMA_HASH, "i361: ABI_SCHEMA_HASH preserved");
+        checkEq(0x91BB175C2DA2780DL, HostAbi.ABI_SCHEMA_HASH, "i361: ABI_SCHEMA_HASH preserved");
         checkEq(0x3153_434D, ChunkSnapshotCodec.MAGIC, "i361: MCS1 magic");
         checkEq(32, ChunkSnapshotCodec.HEADER_BYTES, "i361: MCS1 header bytes");
         checkEq(8, ChunkSnapshotCodec.SECTION_HEADER_BYTES, "i361: MCS1 section header bytes");

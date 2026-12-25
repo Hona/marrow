@@ -7,7 +7,7 @@ public final class HostAbi {
     private HostAbi() {}
 
     /** Deterministic XXH64 fingerprint matching Blood wire.ABI_SCHEMA_HASH. */
-    public static final long ABI_SCHEMA_HASH = 0x5127BA9F851A3F1EL;
+    public static final long ABI_SCHEMA_HASH = 0x91BB175C2DA2780DL;
     /** Declarative ABI schema version. */
     public static final int ABI_SCHEMA_VERSION = 2;
     /** Wire ABI version returned by marrow_abi_version. */
@@ -118,6 +118,16 @@ public final class HostAbi {
     public static final int SOUND_UI_2D = 8;
     /** Sound flag: route through SoundSource.PLAYERS instead of BLOCKS. */
     public static final int SOUND_SRC_PLAYERS = 16;
+    /** Sound flag: select an explicit SoundSource ordinal (0..=10) from SOUND_SOURCE_MASK. */
+    public static final int SOUND_HAS_SOURCE = 32;
+    /** Bit shift of the 4-bit SoundSource ordinal in CMD_SOUND flags when SOUND_HAS_SOURCE is set. */
+    public static final int SOUND_SOURCE_SHIFT = 8;
+    /** Bitmask of the 4-bit SoundSource ordinal in CMD_SOUND flags when SOUND_HAS_SOURCE is set. */
+    public static final int SOUND_SOURCE_MASK = 3840;
+    /** CMD_CHAT client-ring flag bit marking a strictly local client-only message (never sent to the server). */
+    public static final int CHAT_FLAG_LOCAL = 16;
+    /** Bitmask of the local client message kind in CMD_CHAT flags when CHAT_FLAG_LOCAL is set. */
+    public static final int CHAT_LOCAL_KIND_MASK = 15;
     // Additive wire codec constants (excluded from ABI_SCHEMA_HASH)
     /** Exact byte size of one CMD_SYNTH_MOUSE (opcode 36) payload. */
     public static final int CMD_SYNTH_MOUSE_BYTES = 16;
@@ -702,19 +712,19 @@ public final class HostAbi {
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
-    public static final int HOOK_ACTIVE_COUNT = 47;
+    public static final int HOOK_ACTIVE_COUNT = 48;
     /** Total number of hook dispatch slots. */
     public static final int HOOK_SLOT_COUNT = 64;
     /** Bitmask covering all assigned hook bits. */
-    public static final long HOOK_VALID_MASK = 0x00007FFFFFFFFFFFL;
+    public static final long HOOK_VALID_MASK = 0x0000FFFFFFFFFFFFL;
     /** Bitmask of hooks dispatched on the Shared domain. */
     public static final long HOOK_DOMAIN_SHARED_MASK = 0x0000004000080003L;
     /** Bitmask of hooks dispatched on the Client domain. */
-    public static final long HOOK_DOMAIN_CLIENT_MASK = 0x00007F000807C3F4L;
+    public static final long HOOK_DOMAIN_CLIENT_MASK = 0x0000FF000807C3F4L;
     /** Bitmask of hooks dispatched on the Server domain. */
     public static final long HOOK_DOMAIN_SERVER_MASK = 0x000000BFF7F03C08L;
     /** Bitmask of hooks marked HostStatus.Wired on HOST_STATUS_MC_VERSION (excluded from ABI_SCHEMA_HASH). */
-    public static final long HOOK_WIRED_MASK = 0x00007FDE0FF07FFFL;
+    public static final long HOOK_WIRED_MASK = 0x0000FFDE0FF07FFFL;
     /** Lifecycle hook fired once after runtime initialization. */
     public static final long HOOK_INIT = 1L << 0;
     /** Lifecycle hook fired once before runtime shutdown. */
@@ -814,6 +824,8 @@ public final class HostAbi {
     public static final long HOOK_CLIENT_COMMAND = 1L << 45;
     /** Client hook fired around open-screen mouse press, release, drag, scroll, and menu continuation; set OUT_CANCEL_EVENT to veto. */
     public static final long HOOK_SCREEN_MOUSE = 1L << 46;
+    /** Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside GuiGraphicsExtractor strata. */
+    public static final long HOOK_HUD_PHASE = 1L << 47;
 
     // EventRecord.kind discriminants
     /** a = key_code:i32, b = action:i32 (0 up, 1 down, 2 repeat), c = scancode:u32, mods = key_mods_mask. */
@@ -1101,6 +1113,7 @@ public final class HostAbi {
             case 44: return CAP_RENDER;
             case 45: return CAP_INPUT;
             case 46: return CAP_INPUT;
+            case 47: return CAP_HUD;
             default: return CAP_NONE;
         }
     }
@@ -1155,6 +1168,7 @@ public final class HostAbi {
             case 44: return "StateDedup";
             case 45: return "ClientCommand";
             case 46: return "ScreenMouse";
+            case 47: return "HudPhase";
             default: return "";
         }
     }
@@ -1209,6 +1223,7 @@ public final class HostAbi {
             case 44: return DOMAIN_CLIENT;
             case 45: return DOMAIN_CLIENT;
             case 46: return DOMAIN_CLIENT;
+            case 47: return DOMAIN_CLIENT;
             default: return DOMAIN_SHARED;
         }
     }

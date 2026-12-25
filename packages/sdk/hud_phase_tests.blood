@@ -1,0 +1,191 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn hp_t_zero_alloc_codecs() -> bool {
+    let ctx: HudPhaseContext = HudPhaseContext {
+        phase: HUD_PHASE_PRE_FOOD
+        flags: HUD_PHASE_FLAG_BLINKING | HUD_PHASE_FLAG_HARDCORE
+        gui_width: 640i32
+        gui_height: 360i32
+        gui_ticks: 420i32
+        x: 411i32
+        y: 321i32
+        row_height: 10i32
+        regen_heart_index: 2i32
+        health: 16i32
+        display_health: 20i32
+        absorption: 4i32
+        vehicle_max_hearts: 0i32
+        max_health: 24.0f32
+        partial_tick: 0.25f32
+    }
+    let cbuf: [u8; 56] = [0u8; 56]
+    if !encode_hud_phase_context(mut cbuf, ctx) { return false }
+    if decode_hud_phase_context(cbuf) != .Some(ctx) { return false }
+
+    let bars: HudBarsInfo = hud_bars_info_default()
+    bars.main_arm = MAIN_ARM_LEFT
+    bars.attack_indicator = ATTACK_INDICATOR_HOTBAR
+    bars.attack_strength_scale = 0.5f32
+    bars.vehicle_max_hearts = 12i32
+    bars.camera_entity_id = 99u64
+    let bbuf: [u8; 104] = [0u8; 104]
+    if !encode_hud_bars_info(mut bbuf, bars) { return false }
+    if decode_hud_bars_info(bbuf) != .Some(bars) { return false }
+
+    let sbuf: [u8; 48] = [0u8; 48]
+    let sr: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 182.0f32, h: 22.0f32 }
+    let dr: Rect = Rect { x: 10.0f32, y: 20.0f32, w: 22.0f32, h: 182.0f32 }
+    if !encode_ui_sprite_ex_req(mut sbuf, 0x1234u64, sr, dr, 0xFFFF_FFFFu32, SPRITE_ROT_90_CW | SPRITE_FLIP_X) {
+        return false
+    }
+    let .Some((sk, _, _, ti, xf)) = decode_ui_sprite_ex_req(sbuf) else { return false }
+    if sk != 0x1234u64 || ti != 0xFFFF_FFFFu32 || xf != (SPRITE_ROT_90_CW | SPRITE_FLIP_X) {
+        return false
+    }
+
+    let pbuf: [u8; 44] = [0u8; 44]
+    let pos: Vec3d = Vec3d { x: 1.5f64, y: 64.0f64, z: -2.5f64 }
+    if !encode_ui_play_client_sound_req(mut pbuf, 0xABCDu64, SOUND_SOURCE_PLAYERS, 0.75f32, 1.25f32, true, pos) {
+        return false
+    }
+    let .Some((sh, src, vol, pit, rel, dp)) = decode_ui_play_client_sound_req(pbuf) else { return false }
+    sh == 0xABCDu64 && src == SOUND_SOURCE_PLAYERS && vol == 0.75f32 && pit == 1.25f32 && rel && dp.y == 64.0f64
+}
+
+test "hud_phase_codecs_roundtrip_validation_and_zero_alloc" {
+    assert hp_t_zero_alloc_codecs()
+
+    // Invalid phase / flags / reserved / NaN rejected.
+    let cbuf: [u8; 56] = [0u8; 56]
+    assert !encode_hud_phase_context(mut cbuf, hud_phase_context_empty(HUD_PHASE_COUNT))
+    let bad_c: HudPhaseContext = hud_phase_context_empty(HUD_PHASE_POST_FOOD)
+    bad_c.flags = 0x80u8
+    assert !encode_hud_phase_context(mut cbuf, bad_c)
+    assert encode_hud_phase_context(mut cbuf, hud_phase_context_empty(HUD_PHASE_POST_FOOD))
+    cbuf[2u64] = 1u8
+    assert decode_hud_phase_context(cbuf) is .None
+    cbuf[2u64] = 0u8
+    wire.put_u32_le(mut cbuf, 48u64, std.f32.NAN.to_bits())
+    assert decode_hud_phase_context(cbuf) is .None
+    assert decode_hud_phase_context(cbuf[0u64..55u64]) is .None
+
+    // HudBarsInfo validation & clamping.
+    let bbuf: [u8; 104] = [0u8; 104]
+    let bars: HudBarsInfo = hud_bars_info_default()
+    bars.attack_strength_scale = 3.0f32
+    assert encode_hud_bars_info(mut bbuf, bars)
+    let .Some(dec_b) = decode_hud_bars_info(bbuf) else { assert false; return }
+    assert dec_b.attack_strength_scale == 1.0f32
+    bbuf[92u64] = 2u8
+    assert decode_hud_bars_info(bbuf) is .None
+    bbuf[92u64] = 1u8
+    bbuf[93u64] = 3u8
+    assert decode_hud_bars_info(bbuf) is .None
+    bbuf[93u64] = 1u8
+    bbuf[94u64] = 1u8
+    assert decode_hud_bars_info(bbuf) is .None
+
+    // Sprite transform reserved bits rejected.
+    let sbuf: [u8; 48] = [0u8; 48]
+    let r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 16.0f32, h: 16.0f32 }
+    assert !encode_ui_sprite_ex_req(mut sbuf, 1u64, r, r, 0xFFFF_FFFFu32, 0x10u8)
+    assert encode_ui_sprite_ex_req(mut sbuf, 1u64, r, r, 0xFFFF_FFFFu32, SPRITE_ROT_270_CW)
+    sbuf[45u64] = 1u8
+    assert decode_ui_sprite_ex_req(sbuf) is .None
+
+    // Sound flags & request validation.
+    let ord: u8 = 0u8
+    while ord < SOUND_SOURCE_COUNT {
+        let .Some(fl) = encode_client_sound_flags(ord, true) else { assert false; return }
+        assert sound_flags_source(fl) == ord
+        assert (fl & wire.SOUND_UI_2D) != 0u16
+        ord += 1u8
+    }
+    assert encode_client_sound_flags(SOUND_SOURCE_COUNT, false) is .None
+    assert sound_flags_source(0u16) == SOUND_SOURCE_BLOCKS
+    assert sound_flags_source(wire.SOUND_UI_2D) == SOUND_SOURCE_UI
+    assert sound_flags_source(wire.SOUND_SRC_PLAYERS) == SOUND_SOURCE_PLAYERS
+
+    let pbuf: [u8; 44] = [0u8; 44]
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    assert !encode_ui_play_client_sound_req(mut pbuf, 1u64, SOUND_SOURCE_COUNT, 1.0f32, 1.0f32, true, z)
+    assert !encode_ui_play_client_sound_req(mut pbuf, 1u64, SOUND_SOURCE_UI, -0.1f32, 1.0f32, true, z)
+    assert !encode_ui_play_client_sound_req(mut pbuf, 1u64, SOUND_SOURCE_UI, 1.0f32, std.f32.NAN, true, z)
+    assert !encode_ui_play_client_sound_req(mut pbuf, 1u64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, false, Vec3d { x: std.f64.INFINITY, y: 0.0f64, z: 0.0f64 })
+
+    // stack_handle_icon_key packs item_hash + aux_val meta_id.
+    assert stack_handle_icon_key(stack_handle_empty()) == 0u64
+    let ih: u64 = std.hash.xxh64("minecraft:leather_chestplate", 0u64)
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(ih), amount: 1i64, aux_val: 0x0000_0000_0000_0042u64 }
+    let ik: u64 = stack_handle_icon_key(sh)
+    assert ik == resource.key_new(resource.ResourceKind.Item, content.canonical_fold_id28(ih), 0x42u32).bits
+}
+
+test "hud_phase_sim_host_and_cap_denial" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    let r: Rect = Rect { x: 4.0f32, y: 8.0f32, w: 16.0f32, h: 16.0f32 }
+    let z: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    provide { SimHost(s) } {
+        assert Ui.hud_phase_context() is .None
+        assert Ui.hud_bars() is .None
+    }
+
+    let bars: HudBarsInfo = hud_bars_info_default()
+    bars.gui_ticks = 55i32
+    sim_set_hud_bars(s, .Some(bars))
+    sim_set_hud_phase_context(s, .Some(hud_phase_context_empty(HUD_PHASE_PRE_FOOD)))
+
+    provide { SimHost(s) } {
+        assert Ui.hud_bars() == .Some(bars)
+        assert Ui.hud_phase_context() is .Some(pc) && pc.phase == HUD_PHASE_PRE_FOOD
+        assert Ui.sprite_ex(0x99u64, r, r, 0xFFFF_FFFFu32, SPRITE_ROT_90_CW)
+        assert !Ui.sprite_ex(0x99u64, r, r, 0xFFFF_FFFFu32, 0x20u8)
+        assert !Ui.sprite_ex(0u64, r, r, 0xFFFF_FFFFu32, 0u8)
+        assert !Ui.sprite_ex(0x99u64, Rect { x: std.f32.NAN, y: 0.0f32, w: 1.0f32, h: 1.0f32 }, r, 0xFFFF_FFFFu32, 0u8)
+        Ui.glyph_run("t", "hi", 1.0f32, 2.0f32, 0u8, 0.75f32, 0xFFFF_FFFFu32, GLYPH_FLAG_SHADOW)
+        Ui.push_clip(r)
+        Ui.pop_clip()
+        assert Ui.set_hud_suppress(HUD_SUPPRESS_BOSSBAR | HUD_SUPPRESS_SIDEBAR | HUD_SUPPRESS_DEBUG_CROSSHAIR)
+        assert !Ui.set_hud_suppress(1u32 << 0u32)
+        assert Ui.set_hud_inset(HUD_INSET_BOSSBAR_TOP, 30i32)
+        assert Ui.set_hud_inset(HUD_INSET_EFFECTS_TOP, 5000i32)
+        assert Ui.set_hud_inset(HUD_INSET_SUBTITLES_BOTTOM, -10i32)
+        assert !Ui.set_hud_inset(HUD_INSET_COUNT, 10i32)
+        assert Ui.play_client_sound(0xBEEFu64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, true, z)
+        assert !Ui.play_client_sound(0u64, SOUND_SOURCE_PLAYERS, 1.0f32, 1.0f32, true, z)
+        assert Ui.add_client_message("Armor Hud toggled ON", CLIENT_MSG_ACTIONBAR)
+        assert Ui.add_client_message("/not-sent-to-server", CLIENT_MSG_SYSTEM)
+        assert !Ui.add_client_message("", CLIENT_MSG_SYSTEM)
+        assert !Ui.add_client_message("bad", CLIENT_MSG_KIND_COUNT)
+    }
+
+    assert sim_hud_suppress_mask(s) == HUD_SUPPRESS_VALID_MASK
+    assert sim_hud_inset(s, HUD_INSET_BOSSBAR_TOP) == 30i32
+    assert sim_hud_inset(s, HUD_INSET_EFFECTS_TOP) == HUD_INSET_MAX_PX
+    assert sim_hud_inset(s, HUD_INSET_SUBTITLES_BOTTOM) == 0i32
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.sprite_draws.len() == 1u64 && st.sprite_draws[0u64].transform == SPRITE_ROT_90_CW
+        assert st.hud_phase_draws.len() == 4u64
+        assert st.hud_phase_draws[0u64].phase == HUD_PHASE_PRE_FOOD
+        assert st.hud_phase_draws[0u64].kind == HUD_PHASE_DRAW_SPRITE
+        assert st.hud_phase_draws[0u64].flags == SPRITE_ROT_90_CW
+        assert st.sounds.len() == 1u64 && sound_flags_source(st.sounds[0u64].flags) == SOUND_SOURCE_PLAYERS
+        assert st.local_messages.len() == 2u64
+        assert st.local_messages[0u64].kind == CLIENT_MSG_ACTIONBAR
+        assert st.local_messages[1u64].text == "/not-sent-to-server"
+        // Revoke SVC_BIT_UI and verify denial.
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_UI)
+    })
+    provide { SimHost(s) } {
+        assert Ui.hud_phase_context() is .None
+        assert Ui.hud_bars() is .None
+        assert !Ui.sprite_ex(0x99u64, r, r, 0xFFFF_FFFFu32, 0u8)
+        assert !Ui.set_hud_suppress(HUD_SUPPRESS_BOSSBAR)
+        assert !Ui.set_hud_inset(HUD_INSET_BOSSBAR_TOP, 5i32)
+        assert !Ui.play_client_sound(0xBEEFu64, SOUND_SOURCE_UI, 1.0f32, 1.0f32, true, z)
+        assert !Ui.add_client_message("nope", CLIENT_MSG_SYSTEM)
+    }
+}

@@ -912,6 +912,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 if (ClientText.deliver(opcode, flags, payload, offset, length, clientText, runtime.diagnostics())) {
                     return true;
                 }
+                if (opcode == HostAbi.CMD_CHAT && !runtime.isDedicatedServer()
+                    && Mc264HudPhases.handleLocalClientMessage(client, flags, payload, offset, length, runtime.diagnostics())) {
+                    return true;
+                }
                 if (opcode == HostAbi.CMD_CLIPBOARD) {
                     handleClipboardTypeTextCommand(payload, offset, length);
                     return true;
@@ -1042,6 +1046,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         lastServerLocaleLanguage = null;
         if (!runtime.isDedicatedServer()) {
             Mc264HostAssets.reset();
+            Mc264HudPhases.resetAll();
         }
         stopActiveSoundVoices();
         damageTypeByHash = null;
@@ -1238,7 +1243,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void syncScreenOpenFlag(Minecraft mc) {
+    void syncScreenOpenFlag(Minecraft mc) {
         Screen screen = mc != null && mc.gui != null ? mc.gui.screen() : null;
         boolean vanillaOpen = screen != null && !MarrowScreen.isInstance(screen);
         boolean onClientThread = mc == null || mc.getRunningThread() == null
@@ -4786,9 +4791,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         boolean ui2d = (flags & HostAbi.SOUND_UI_2D) != 0;
-        SoundSource source = ui2d
-            ? SoundSource.UI
-            : ((flags & HostAbi.SOUND_SRC_PLAYERS) != 0 ? SoundSource.PLAYERS : SoundSource.BLOCKS);
+        int srcOrd = com.marrow.hostcore.HudPhaseCodec.decodeSoundSourceOrdinal(flags);
+        SoundSource[] allSources = SoundSource.values();
+        if (srcOrd < 0 || srcOrd >= allSources.length) {
+            runtime.diagnostics().warn("CMD_SOUND_BAD", "Dropped CMD_SOUND with invalid SoundSource flags=" + flags);
+            return;
+        }
+        SoundSource source = allSources[srcOrd];
         SoundInstance.Attenuation atten = ui2d ? SoundInstance.Attenuation.NONE : SoundInstance.Attenuation.LINEAR;
         // Held as Object so that verifying this method on a dedicated server does not load SoundInstance.
         Object voice;
@@ -6342,7 +6351,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void syncViewport(Minecraft mc) {
+    void syncViewport(Minecraft mc) {
         if (mc == null) return;
         Window win = mc.getWindow();
         if (win == null) return;
@@ -6537,6 +6546,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         Mc264BlockAppearance.onClientTick(ad, mc);
         Mc264HostAssets.onClientTick(ad, mc);
+        Mc264HudPhases.onClientTick(ad, mc);
         ad.audio.syncBeforeHooks(mc);
         ad.syncLodBeforeHooks();
         ad.syncLocalPlayerId(mc);
@@ -7153,6 +7163,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
+        Mc264HudPhases.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -7690,6 +7701,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.resetHudMirrorLocal();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
+        Mc264HudPhases.reset();
         ad.runtime.clearHudMirror();
         ad.runtime.clearMenuActionRing();
         ad.lastMenuInstance = null;
@@ -7796,6 +7808,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.resetRegistryIdsLocal();
         Mc264HostAssets.reset();
+        Mc264HudPhases.resetAll();
         CreativeTabPages.reset();
         Mc264ScreenText.reset();
         Mc264ContainerScreen.reset();
@@ -8405,6 +8418,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (wantHud && ((renderLevel && !hudHidden) || (renderGui && ad.marrowScreenOpen))) {
             ad.syncViewport(mc);
             ad.syncScreenOpenFlag(mc);
+            Mc264HudPhases.onBeforeHud2d(ad, mc, gui);
             if (ad.bossBarsDirty) {
                 ad.syncBossBarsMirror();
             }

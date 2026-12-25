@@ -4215,7 +4215,7 @@ public final class Mc264HooksTest {
      * compiled {@code Mc264Adapter.onServerCommand} switch bytecode when present.
      */
     private static void testHostWiringMatchesSchema(Path adapterClass) throws Exception {
-        check(HostAbi.ABI_SCHEMA_HASH == 0x5127BA9F851A3F1EL, "ABI_SCHEMA_HASH preserved");
+        check(HostAbi.ABI_SCHEMA_HASH == 0x91BB175C2DA2780DL, "ABI_SCHEMA_HASH preserved");
         check(HostAbi.MC_LATEST == HostAbi.MC_26_4_1, "MC_LATEST is MC_26_4_1");
         check(HostAbi.HOST_STATUS_MC_VERSION == HostAbi.MC_LATEST,
             "HOST_STATUS_MC_VERSION matches MC_LATEST (" + HostAbi.MC_LATEST + ")");
@@ -6128,17 +6128,25 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 43, "expected 43 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 80,
-            "expected 80 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 82,
+            "expected 82 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 81,
-            "expected 81 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 83,
+            "expected 83 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 82, "expected 82 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 84, "expected 84 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
             "dedicated server skips ParticleResources");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SUBTITLE_OVERLAY, false),
+            "client targets SubtitleOverlay");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SUBTITLE_OVERLAY, true),
+            "dedicated server skips SubtitleOverlay");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_ENTRY_LIST, false),
+            "client targets DebugScreenEntryList");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_DEBUG_SCREEN_ENTRY_LIST, true),
+            "dedicated server skips DebugScreenEntryList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, false),
             "client targets AbstractContainerScreen");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_CONTAINER_SCREEN, true),
@@ -6320,6 +6328,8 @@ public final class Mc264HooksTest {
                     "dedicated server hook must not target Mc264ScreenText: " + internal + "." + h.methodName());
                 check(!Mc264Hooks.CONTAINER_SCREEN.equals(h.targetOwner()),
                     "dedicated server hook must not target Mc264ContainerScreen: " + internal + "." + h.methodName());
+                check(!Mc264Hooks.HUD_PHASES.equals(h.targetOwner()),
+                    "dedicated server hook must not target Mc264HudPhases: " + internal + "." + h.methodName());
                 check(!"clampTooltipScreenWidth".equals(h.targetName()),
                     "dedicated server hook must not target clampTooltipScreenWidth: " + internal + "." + h.methodName());
                 check(!"clampToastRightX".equals(h.targetName()),

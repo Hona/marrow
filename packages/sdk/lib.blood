@@ -405,7 +405,7 @@ pub struct StackHandle {
     /// `rt_port_slot_to_handle`, and menu snapshots) store the full 64-bit
     /// `prim.id_hash_full("namespace:path")` (`xxh64` with seed `0`) in `key.bits`, wrapped with
     /// `resource.key_from_bits`. Do not call `resource.key_kind`, `resource.key_id`, or
-    /// `resource.key_meta_hash` on live stacks; call `stack_is` or `stack_has_tag` instead.
+    /// `resource.key_meta_hash` on live stacks; call `stack_is` or `stack_has_tag` instead, or `stack_handle_icon_key` when building `ItemView.key`.
     /// Offline callers building keys with `resource.key_new` use the packed
     /// `kind:4 | id:28 | meta_hash:32` layout.
     pub key: resource.ResourceKey
@@ -468,6 +468,19 @@ pub fn stack_has_tag(s: StackHandle, tag: str) -> bool needs { Data } {
         return false
     }
     Data.tag_has(h, s.key)
+}
+
+/// Packs a mirrored inventory `StackHandle` (full 64-bit `item_hash` in `key.bits` and
+/// interned `MCP1` `meta_id` in the low 32 bits of `aux_val`) into the canonical
+/// `ItemView.key` layout (`kind = .Item | id28 | meta_id:32`) expected by `Ui.item` and
+/// `Ui.slot`. Returns `0` when `s` is empty.
+pub fn stack_handle_icon_key(s: StackHandle) -> u64 {
+    if stack_handle_is_empty(s) {
+        return 0u64
+    }
+    let id28: u32 = content.canonical_fold_id28(s.key.bits)
+    let meta_id: u32 = (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+    resource.key_new(resource.ResourceKind.Item, id28, meta_id).bits
 }
 
 /// Signed outcome of a `World.storage_transfer` or `World.player_inv_transfer` call.

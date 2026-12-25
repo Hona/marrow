@@ -890,6 +890,8 @@ pub struct HostBridge {
     pub menu_continue_requested: bool
     /// 256-bit mask of mod slots that called `MenuWrite.menu_request_continue()` during the active `HOOK_SCREEN_MOUSE`.
     pub menu_continue_slots: [u64; 4]
+    /// Off-heap `MHB1`/`MHC1` HUD bars & per-slot suppress/inset controls, `MHP1` phase draw stream, and queued local client messages.
+    pub hud_phase: HudPhaseState
     /// `true` strictly while dispatching a `HOOK_COMBAT_DAMAGE` hook.
     pub in_combat_damage: bool
     /// Active `HOOK_COMBAT_DAMAGE` mailbox snapshot (zeroed outside combat damage dispatch).
@@ -1603,6 +1605,7 @@ pub fn HostBridge.new() -> HostBridge {
         screen_mouse_mailbox_len: 0u64,
         menu_continue_requested: false,
         menu_continue_slots: [0u64; 4],
+        hud_phase: hud_phase_state_new(),
         in_combat_damage: false,
         current_combat_info: marrow.combat_event_info_empty(),
         screen_open: false,
@@ -9486,7 +9489,7 @@ pub fn compute_active_hooks(
     let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | mod_hooks
     let is_client: bool = (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
     if !is_client {
-        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE))
+        mask = mask & (~(wire.HOOK_CLIENT_COMMAND | wire.HOOK_SCREEN_MOUSE | wire.HOOK_HUD_PHASE))
     }
     if (compute_active_caps(core, mods_meta) & (wire.ABI_CAP_WORLD_READ | wire.ABI_CAP_WORLD_WRITE)) != 0u64 {
         mask = mask | wire.HOOK_SERVER_TICK
