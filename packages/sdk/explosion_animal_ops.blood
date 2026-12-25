@@ -1,0 +1,368 @@
+namespace marrow
+
+// SDK types, zero-allocation codecs, and SimHost state for:
+//   - `.ExplosionDetonate` (`EXT_HOOK_ID_EXPLOSION_DETONATE = 16`, `MEX1`, 56 B)
+//   - `Gpu.set_entity_glow_overrides` (`OP_GPU_SET_ENTITY_GLOW_OVERRIDES = 0x0655`)
+//   - `WorldRead.animal_can_breed_with` (`OP_WR_ANIMAL_CAN_BREED_WITH = 0x07A0`)
+//   - `WorldWrite.animal_set_in_love` (`OP_WW_ANIMAL_SET_IN_LOVE = 0x0892`)
+//   - `WorldWrite.explosion_targets` (`OP_WW_EXPLOSION_TARGETS = 0x0893`)
+//   - `WorldWrite.explosion_remove` (`OP_WW_EXPLOSION_REMOVE = 0x0894`)
+
+/// `WorldWrite.explosion_targets` / `explosion_remove` kind: affected `BlockPos` (`i32[3]`, `12` B each).
+pub const EXPLOSION_TARGET_BLOCKS: u8 = 0u8
+/// `WorldWrite.explosion_targets` / `explosion_remove` kind: candidate `ai.EntityId` (`u64`, `8` B each).
+pub const EXPLOSION_TARGET_ENTITIES: u8 = 1u8
+/// Maximum affected blocks snapshotted per `.ExplosionDetonate` dispatch.
+pub const EXPLOSION_MAX_BLOCKS: u64 = 4096u64
+/// Maximum candidate entities snapshotted per `.ExplosionDetonate` dispatch.
+pub const EXPLOSION_MAX_ENTITIES: u64 = 512u64
+/// Maximum entries returned in one `WorldWrite.explosion_targets` call.
+pub const EXPLOSION_TARGETS_PAGE_MAX: u64 = 256u64
+/// Maximum indices sent in one `HC_EXPLOSION_REMOVE` wire batch (`explosion_remove` chunks larger slices).
+pub const EXPLOSION_REMOVE_BATCH_MAX: u64 = 512u64
+/// Maximum `ticks` accepted by `WorldWrite.animal_set_in_love` (`0` keeps vanilla's default `600`).
+pub const ANIMAL_LOVE_MAX_TICKS: i32 = 72000i32
+/// Maximum entity IDs per mod slot in `Gpu.set_entity_glow_overrides`.
+pub const ENTITY_GLOW_MAX_PER_SLOT: u64 = 256u64
+
+/// Typed server-side event passed to `pub fn on_explosion_detonate(ev: marrow.ExplosionDetonateEvent)`.
+@derive(Copy)
+pub struct ExplosionDetonateEvent {
+    /// Dimension ID (`0` = overworld).
+    pub dim: i32
+    /// Explosion center in world coordinates.
+    pub center: Vec3d
+    /// Explosion radius (`>= 0.0`).
+    pub radius: f32
+    /// Direct source entity (for example primed TNT or creeper), or `ai.ENTITY_NULL`.
+    pub source_entity: ai.EntityId
+    /// Number of snapshotted affected blocks (`0..=4096`).
+    pub block_count: u32
+    /// Number of snapshotted candidate entities (`0..=512`).
+    pub entity_count: u32
+}
+
+/// Encodes an `ExplosionDetonateEvent` into a 56-byte little-endian `MEX1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_explosion_detonate_event(mut dst: [u8], ev: ExplosionDetonateEvent) -> bool {
+    if dst.len() < wire.EXPLOSION_DETONATE_BYTES
+        || !std.f32.is_finite(ev.radius) || ev.radius < 0.0f32
+        || !std.f64.is_finite(ev.center.x) || !std.f64.is_finite(ev.center.y) || !std.f64.is_finite(ev.center.z)
+        || ev.block_count.to_u64() > EXPLOSION_MAX_BLOCKS
+        || ev.entity_count.to_u64() > EXPLOSION_MAX_ENTITIES
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, wire.EXPLOSION_DETONATE_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.EXPLOSION_DETONATE_VERSION)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_i32_le(mut dst, 8u64, ev.dim)
+    wire.put_u32_le(mut dst, 12u64, ev.radius.to_bits())
+    wire.put_u64_le(mut dst, 16u64, ev.center.x.to_bits())
+    wire.put_u64_le(mut dst, 24u64, ev.center.y.to_bits())
+    wire.put_u64_le(mut dst, 32u64, ev.center.z.to_bits())
+    wire.put_u64_le(mut dst, 40u64, ev.source_entity.bits)
+    wire.put_u32_le(mut dst, 48u64, ev.block_count)
+    wire.put_u32_le(mut dst, 52u64, ev.entity_count)
+    true
+}
+
+/// Decodes and validates a 56-byte little-endian `MEX1` v1 `ExplosionDetonateEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_explosion_detonate_event(src: [u8]) -> Option<ExplosionDetonateEvent> {
+    if src.len() < wire.EXPLOSION_DETONATE_BYTES { return .None }
+    if wire.get_u32_le(src, 0u64) != wire.EXPLOSION_DETONATE_MAGIC { return .None }
+    if wire.get_u16_le(src, 4u64) != wire.EXPLOSION_DETONATE_VERSION { return .None }
+    if wire.get_u16_le(src, 6u64) != 0u16 { return .None }
+    let radius: f32 = f32.from_bits(wire.get_u32_le(src, 12u64))
+    let cx: f64 = f64.from_bits(wire.get_u64_le(src, 16u64))
+    let cy: f64 = f64.from_bits(wire.get_u64_le(src, 24u64))
+    let cz: f64 = f64.from_bits(wire.get_u64_le(src, 32u64))
+    let bc: u32 = wire.get_u32_le(src, 48u64)
+    let ec: u32 = wire.get_u32_le(src, 52u64)
+    if !std.f32.is_finite(radius) || radius < 0.0f32
+        || !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz)
+        || bc.to_u64() > EXPLOSION_MAX_BLOCKS || ec.to_u64() > EXPLOSION_MAX_ENTITIES
+    {
+        return .None
+    }
+    let se: ai.EntityId = ai.ENTITY_NULL
+    se.bits = wire.get_u64_le(src, 40u64)
+    .Some(ExplosionDetonateEvent {
+        dim: wire.get_i32_le(src, 8u64),
+        center: Vec3d { x: cx, y: cy, z: cz },
+        radius: radius,
+        source_entity: se,
+        block_count: bc,
+        entity_count: ec,
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_explosion_detonate` runs.
+@budget(max_heap_allocs: 0)
+pub fn explosion_detonate_event_context(ev: ExplosionDetonateEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_EXPLOSION_DETONATE.to_u16()
+    ctx.dim = ev.dim
+    ctx.x = std.f64.floor(ev.center.x).to_i32()
+    ctx.y = std.f64.floor(ev.center.y).to_i32()
+    ctx.z = std.f64.floor(ev.center.z).to_i32()
+    ctx.damage = ev.radius
+    ctx.block_hash = ev.source_entity.bits
+    ctx
+}
+
+/// Simulated breedable animal entry in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimAnimalBreedEntry {
+    /// Entity ID bits.
+    pub entity_bits: u64
+    /// Accepted breeding food `xxh64` (`0` = none).
+    pub food_hash: u64
+    /// Whether the animal is currently ready (adult, not on cooldown, not in love).
+    pub ready: bool
+    /// Remaining love ticks recorded by `animal_set_in_love`.
+    pub love_ticks: i32
+}
+
+/// Per-slot simulated client entity glow override list.
+pub struct SimGlowSlot {
+    /// Owning mod slot.
+    pub slot: u32
+    /// Active glowing entity IDs.
+    pub entities: Vec<ai.EntityId>
+}
+
+/// Deterministic in-memory `SimHost` state for `.ExplosionDetonate`, animal breeding, and entity glow.
+pub struct SimExplosionAnimalState {
+    /// Whether a simulated `.ExplosionDetonate` callback is active.
+    pub expl_active: bool
+    /// Snapshotted explosion block coordinates `(x, y, z)`.
+    pub expl_blocks: Vec<(i32, i32, i32)>
+    /// Per-block removal flags parallel to `expl_blocks`.
+    pub expl_blocks_removed: Vec<bool>
+    /// Snapshotted explosion candidate entities.
+    pub expl_entities: Vec<ai.EntityId>
+    /// Per-entity removal flags parallel to `expl_entities`.
+    pub expl_entities_removed: Vec<bool>
+    /// Simulated breedable animals.
+    pub animals: Vec<SimAnimalBreedEntry>
+    /// Per-slot client glowing entity overrides.
+    pub glow_slots: Vec<SimGlowSlot>
+}
+
+/// Returns an empty `SimExplosionAnimalState`.
+pub fn sim_explosion_animal_state_new() -> SimExplosionAnimalState {
+    SimExplosionAnimalState {
+        expl_active: false,
+        expl_blocks: Vec.new<(i32, i32, i32)>(),
+        expl_blocks_removed: Vec.new<bool>(),
+        expl_entities: Vec.new<ai.EntityId>(),
+        expl_entities_removed: Vec.new<bool>(),
+        animals: Vec.new<SimAnimalBreedEntry>(),
+        glow_slots: Vec.new<SimGlowSlot>(),
+    }
+}
+
+/// Stages an active simulated `.ExplosionDetonate` target snapshot on `s` (call `sim_end_explosion` after).
+pub fn sim_begin_explosion(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    blocks: [(i32, i32, i32)],
+    entities: [ai.EntityId],
+) {
+    let bv: Vec<(i32, i32, i32)> = Vec.with_capacity<(i32, i32, i32)>(blocks.len())
+    let br: Vec<bool> = Vec.filled<bool>(blocks.len(), false)
+    let i: u64 = 0u64
+    while i < blocks.len() && i < EXPLOSION_MAX_BLOCKS { bv.push(blocks[i]); i += 1u64 }
+    let ev: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(entities.len())
+    let er: Vec<bool> = Vec.filled<bool>(entities.len(), false)
+    i = 0u64
+    while i < entities.len() && i < EXPLOSION_MAX_ENTITIES { ev.push(entities[i]); i += 1u64 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.expl_animal.expl_active = true
+        st.expl_animal.expl_blocks = move bv
+        st.expl_animal.expl_blocks_removed = move br
+        st.expl_animal.expl_entities = move ev
+        st.expl_animal.expl_entities_removed = move er
+    })
+}
+
+/// Ends the active simulated `.ExplosionDetonate` snapshot and returns surviving `(blocks, entities)`.
+pub fn sim_end_explosion(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+) -> (Vec<(i32, i32, i32)>, Vec<ai.EntityId>) {
+    std.sync.Shared.with_mutex<SimState, (Vec<(i32, i32, i32)>, Vec<ai.EntityId>)>(
+        s, |mut st: SimState| -> (Vec<(i32, i32, i32)>, Vec<ai.EntityId>) {
+            let kb: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+            let i: u64 = 0u64
+            while i < st.expl_animal.expl_blocks.len() {
+                if i >= st.expl_animal.expl_blocks_removed.len() || !st.expl_animal.expl_blocks_removed[i] {
+                    kb.push(st.expl_animal.expl_blocks[i])
+                }
+                i += 1u64
+            }
+            let ke: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+            i = 0u64
+            while i < st.expl_animal.expl_entities.len() {
+                if i >= st.expl_animal.expl_entities_removed.len() || !st.expl_animal.expl_entities_removed[i] {
+                    ke.push(st.expl_animal.expl_entities[i])
+                }
+                i += 1u64
+            }
+            st.expl_animal.expl_active = false
+            st.expl_animal.expl_blocks.clear()
+            st.expl_animal.expl_blocks_removed.clear()
+            st.expl_animal.expl_entities.clear()
+            st.expl_animal.expl_entities_removed.clear()
+            (move kb, move ke)
+        })
+}
+
+/// Registers a simulated breedable animal on `s`.
+pub fn sim_set_animal_breedable(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    food_hash: u64,
+    ready: bool,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let i: u64 = 0u64
+        while i < st.expl_animal.animals.len() {
+            if st.expl_animal.animals[i].entity_bits == entity.bits {
+                st.expl_animal.animals[i].food_hash = food_hash
+                st.expl_animal.animals[i].ready = ready
+                st.expl_animal.animals[i].love_ticks = 0i32
+                return
+            }
+            i += 1u64
+        }
+        st.expl_animal.animals.push(SimAnimalBreedEntry {
+            entity_bits: entity.bits, food_hash: food_hash, ready: ready, love_ticks: 0i32,
+        })
+    })
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `WorldRead.animal_can_breed_with`.
+pub fn sim_animal_can_breed_with_locked(ea: SimExplosionAnimalState, entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool {
+    if entity.bits == 0u64 || meta_id == META_ID_INVALID { return false }
+    let i: u64 = 0u64
+    while i < ea.animals.len() {
+        let a: SimAnimalBreedEntry = ea.animals[i]
+        if a.entity_bits == entity.bits {
+            if !a.ready || a.love_ticks > 0i32 { return false }
+            return item_hash == 0u64 || a.food_hash == item_hash
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `WorldWrite.animal_set_in_love`.
+pub fn sim_animal_set_in_love_locked(mut ea: SimExplosionAnimalState, entity: ai.EntityId, ticks: i32) -> bool {
+    if entity.bits == 0u64 || ticks < 0i32 || ticks > ANIMAL_LOVE_MAX_TICKS { return false }
+    let i: u64 = 0u64
+    while i < ea.animals.len() {
+        if ea.animals[i].entity_bits == entity.bits {
+            if !ea.animals[i].ready { return false }
+            ea.animals[i].love_ticks = if ticks > 0i32 { ticks } else { 600i32 }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `WorldWrite.explosion_targets`.
+pub fn sim_explosion_targets_locked(ea: SimExplosionAnimalState, kind: u8, start: u32, mut out: [u8]) -> u32 {
+    if !ea.expl_active { return 0u32 }
+    let s: u64 = start.to_u64()
+    if kind == EXPLOSION_TARGET_BLOCKS {
+        let total: u64 = ea.expl_blocks.len()
+        let fit0: u64 = out.len() / 12u64
+        let fit: u64 = if fit0 < EXPLOSION_TARGETS_PAGE_MAX { fit0 } else { EXPLOSION_TARGETS_PAGE_MAX }
+        let w: u64 = 0u64
+        while s + w < total && w < fit {
+            let p: (i32, i32, i32) = ea.expl_blocks[s + w]
+            let off: u64 = w * 12u64
+            wire.put_i32_le(mut out, off, p.0)
+            wire.put_i32_le(mut out, off + 4u64, p.1)
+            wire.put_i32_le(mut out, off + 8u64, p.2)
+            w += 1u64
+        }
+        return total.to_u32()
+    }
+    if kind == EXPLOSION_TARGET_ENTITIES {
+        let total: u64 = ea.expl_entities.len()
+        let fit0: u64 = out.len() / 8u64
+        let fit: u64 = if fit0 < EXPLOSION_TARGETS_PAGE_MAX { fit0 } else { EXPLOSION_TARGETS_PAGE_MAX }
+        let w: u64 = 0u64
+        while s + w < total && w < fit {
+            wire.put_u64_le(mut out, w * 8u64, ea.expl_entities[s + w].bits)
+            w += 1u64
+        }
+        return total.to_u32()
+    }
+    0u32
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `WorldWrite.explosion_remove`.
+pub fn sim_explosion_remove_locked(mut ea: SimExplosionAnimalState, kind: u8, indices: [u32]) -> bool {
+    if !ea.expl_active || indices.len() > EXPLOSION_MAX_BLOCKS { return false }
+    if kind == EXPLOSION_TARGET_BLOCKS {
+        let i: u64 = 0u64
+        while i < indices.len() {
+            let idx: u64 = indices[i].to_u64()
+            if idx < ea.expl_blocks_removed.len() { ea.expl_blocks_removed[idx] = true }
+            i += 1u64
+        }
+        return true
+    }
+    if kind == EXPLOSION_TARGET_ENTITIES {
+        let i: u64 = 0u64
+        while i < indices.len() {
+            let idx: u64 = indices[i].to_u64()
+            if idx < ea.expl_entities_removed.len() { ea.expl_entities_removed[idx] = true }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Locked `SimExplosionAnimalState` implementation of `Gpu.set_entity_glow_overrides`.
+pub fn sim_set_entity_glow_locked(mut ea: SimExplosionAnimalState, slot: u32, entities: [ai.EntityId]) -> bool {
+    if entities.len() > ENTITY_GLOW_MAX_PER_SLOT { return false }
+    if entities.len() == 0u64 {
+        sim_clear_entity_glow_slot_locked(mut ea, slot)
+        return true
+    }
+    let v: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(entities.len())
+    let i: u64 = 0u64
+    while i < entities.len() {
+        if entities[i].bits != 0u64 { v.push(entities[i]) }
+        i += 1u64
+    }
+    i = 0u64
+    while i < ea.glow_slots.len() {
+        if ea.glow_slots[i].slot == slot {
+            ea.glow_slots[i].entities = move v
+            return true
+        }
+        i += 1u64
+    }
+    ea.glow_slots.push(SimGlowSlot { slot: slot, entities: move v })
+    true
+}
+
+/// Zero-allocation slot clear for simulated client entity glow overrides.
+@budget(max_heap_allocs: 0)
+pub fn sim_clear_entity_glow_slot_locked(mut ea: SimExplosionAnimalState, slot: u32) {
+    let i: u64 = 0u64
+    while i < ea.glow_slots.len() {
+        if ea.glow_slots[i].slot == slot {
+            ea.glow_slots[i].entities.clear()
+            return
+        }
+        i += 1u64
+    }
+}

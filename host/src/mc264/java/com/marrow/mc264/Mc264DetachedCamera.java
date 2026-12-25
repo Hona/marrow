@@ -489,6 +489,9 @@ public final class Mc264DetachedCamera {
 
     /** {@code HEAD_VETO} (return {@code true}) on {@code Minecraft.shouldEntityAppearGlowing(Entity)}. */
     public static boolean shouldForceEntityGlowing(Minecraft mc, Entity entity) {
+        if (Mc264EntityGlow.shouldGlow(entity)) {
+            return true;
+        }
         int fl = detachFlags;
         if ((fl & LodBridgeCodec.CAM_DETACH_ACTIVE) == 0
             || (fl & LodBridgeCodec.CAM_DETACH_OUTLINE_LOCAL_PLAYER) == 0

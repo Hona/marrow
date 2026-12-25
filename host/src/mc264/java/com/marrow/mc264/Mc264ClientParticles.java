@@ -185,6 +185,7 @@ public final class Mc264ClientParticles {
         }
         Mc264BiomeClimate.clearRings();
         Mc264WeatherControl.onWorldSwap();
+        Mc264EntityGlow.reset();
     }
 
     /** Clears all per-mod particle filters, queued intercepts, and client event rings (disconnect/shutdown). */
@@ -201,6 +202,7 @@ public final class Mc264ClientParticles {
         tickingDepth = 0;
         spawnedThisTick = 0;
         HASH_BY_TYPE.clear();
+        Mc264EntityGlow.reset();
         typeByHash = null;
         cachedRegistrySize = -1;
         cachedPackEpoch = -1L;
@@ -223,6 +225,7 @@ public final class Mc264ClientParticles {
         Mc264BlockScene.clearSlot(slot);
         Mc264MimicModels.clearTintsBySlot(slot);
         Mc264WorldItemText.clearWorldEntitiesBySlot(slot);
+        Mc264EntityGlow.clearSlot(slot);
     }
 
     static boolean hasAnyFilter() {
@@ -518,6 +521,7 @@ public final class Mc264ClientParticles {
             case ClientVfxCodec.SYNC_OP_SET_WEATHER_LEAN -> Mc264WeatherControl.syncSetWeatherLean(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_SET_BLOCK_TINT_BATCH -> Mc264MimicModels.syncSetBlockTintBatch(mc, in, inLen, out, outCap);
             case ClientVfxCodec.SYNC_OP_WORLD_ENTITY_DRAW -> Mc264WorldItemText.syncWorldEntityDraw(mc, in, inLen, out, outCap);
+            case ClientVfxCodec.SYNC_OP_SET_ENTITY_GLOW_OVERRIDES -> Mc264EntityGlow.syncSetEntityGlowOverrides(ad, mc, in, inLen, out, outCap);
             default -> -1;
         };
     }

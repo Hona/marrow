@@ -762,6 +762,22 @@ priv fn fuse_collect_mcnt_ids(mcnt_bytes: [u8]) -> Map<str, bool> {
         }
         i += 1u32
     }
+    i = 0u32
+    let n_poi: u32 = content.ContentPackView.poi_type_count(view)
+    while i < n_poi {
+        if content.ContentPackView.poi_type_at(view, mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut out)
+        }
+        i += 1u32
+    }
+    i = 0u32
+    let n_vpr: u32 = content.ContentPackView.villager_prof_count(view)
+    while i < n_vpr {
+        if content.ContentPackView.villager_prof_at(view, mcnt_bytes, i) is .Some(d) {
+            fuse_insert_mcnt_name(view, mcnt_bytes, d.name_off, d.name_len, mut out)
+        }
+        i += 1u32
+    }
     out
 }
 

@@ -70,6 +70,10 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_SET_BLOCK_TINT_BATCH = 421;
     /** Queue batched in-world 3D miniature entity renders for the current frame ({@code Gpu.world_entity_draw}). */
     public static final int SYNC_OP_WORLD_ENTITY_DRAW = 422;
+    /** Replace or clear one mod slot's client-side glowing entity override set ({@code Gpu.set_entity_glow_overrides}). */
+    public static final int SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423;
+    /** Maximum entity IDs per mod slot in {@link #SYNC_OP_SET_ENTITY_GLOW_OVERRIDES}. */
+    public static final int ENTITY_GLOW_MAX_PER_SLOT = 256;
 
     /** Maximum {@code (x, y, z)} triples per {@link #SYNC_OP_SET_BLOCK_TINT_BATCH} call. */
     public static final int BLOCK_TINT_BATCH_MAX = 4096;
@@ -93,7 +97,7 @@ public final class ClientVfxCodec {
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_WORLD_ENTITY_DRAW);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_ENTITY_GLOW_OVERRIDES);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */

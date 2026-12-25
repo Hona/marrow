@@ -79,6 +79,8 @@ pub const ITEM_DEFAULT_MASK: u8 = 63u8
 
 /// `WorldWrite.open_vanilla_menu` kind: opens the player's own 9x3 `PlayerEnderChestContainer` (`container.enderchest`).
 pub const VANILLA_MENU_ENDER_CHEST: u8 = 0u8
+/// `WorldWrite.open_vanilla_menu` kind: opens a portable 3x3 `CraftingMenu` (`container.crafting`).
+pub const VANILLA_MENU_CRAFTING: u8 = 1u8
 /// Maximum slot entries accepted by `WorldWrite.component_set_container` (matches `ItemContainerContents.MAX_SIZE`).
 pub const CONTAINER_SET_MAX_SLOTS: u64 = 256u64
 /// Maximum stack count per slot accepted by `WorldWrite.component_set_container`.
@@ -368,7 +370,7 @@ pub fn item_default_components_args_ok(
 /// Returns `true` when `kind` is a supported `WorldWrite.open_vanilla_menu` menu kind.
 @budget(max_heap_allocs: 0)
 pub fn vanilla_menu_kind_valid(kind: u8) -> bool {
-    kind == VANILLA_MENU_ENDER_CHEST
+    kind == VANILLA_MENU_ENDER_CHEST || kind == VANILLA_MENU_CRAFTING
 }
 
 /// Validates arguments for `WorldWrite.component_set_container` with zero heap allocations:

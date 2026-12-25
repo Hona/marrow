@@ -205,6 +205,20 @@ public final class McntExtDir {
     public static final int MBX2_BEACON_BEAM_COLOR = 1 << 1;
     public static final int MBX2_FLAGS_MASK = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR;
 
+    /** Little-endian {@code "MPOI"} magic word ({@code 0x494F504D}) for declarative {@code PoiType} registration. */
+    public static final int MPOI_MAGIC = 0x494F_504D;
+    public static final int MPOI_VERSION = 1;
+    public static final int STRIDE_POI_TYPE = 32;
+    public static final int POI_TYPE_MAX_COUNT = 2048;
+    public static final int POI_MAX_TICKETS = 1024;
+    public static final int POI_MAX_RANGE = 128;
+
+    /** Little-endian {@code "MVPR"} magic word ({@code 0x5250564D}) for declarative {@code VillagerProfession} registration. */
+    public static final int MVPR_MAGIC = 0x5250_564D;
+    public static final int MVPR_VERSION = 1;
+    public static final int STRIDE_VILLAGER_PROF = 48;
+    public static final int VILLAGER_PROF_MAX_COUNT = 2048;
+
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
 
@@ -341,6 +355,14 @@ public final class McntExtDir {
         public boolean isBeaconBeam() { return (flags & (MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR)) != 0; }
     }
 
+    /** Decoded 32-byte {@code MPOI} declarative {@code PoiType} record. */
+    public record PoiTypeDef(long idHash, String id, String blocksCsv, int maxTickets, int validRange) {}
+
+    /** Decoded 48-byte {@code MVPR} declarative {@code VillagerProfession} record. */
+    public record VillagerProfDef(
+        long idHash, String id, String poiId, String workSoundId, String nameKey, String tradeSetsCsv
+    ) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
@@ -356,14 +378,17 @@ public final class McntExtDir {
         BlockTintProcDef[] blockTintProcs,
         SpawnPlacementDef[] spawnPlacements,
         ZombieDef[] zombies,
-        BlockExt2Def[] blockExt2
+        BlockExt2Def[] blockExt2,
+        PoiTypeDef[] poiTypes,
+        VillagerProfDef[] villagerProfs
     ) {
         public static final Parsed EMPTY = new Parsed(
             Map.of(), new GameEventDef[0], new SpawnEggDef[0],
             new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0],
             new SkullDef[0], new SmithingTemplateDef[0], new BlockTintDef[0],
             new BlockAnimParticleDef[0], new BlockTintProcDef[0],
-            new SpawnPlacementDef[0], new ZombieDef[0], new BlockExt2Def[0]);
+            new SpawnPlacementDef[0], new ZombieDef[0], new BlockExt2Def[0],
+            new PoiTypeDef[0], new VillagerProfDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -519,16 +544,21 @@ public final class McntExtDir {
         ZombieDef[] zombies = mzmb != null ? parseZombies(mcnt, mzmb, (int) poolOff, (int) poolLen) : new ZombieDef[0];
         DirEntry mbx2 = entries.get(Integer.valueOf(MBX2_MAGIC));
         BlockExt2Def[] blockExt2 = mbx2 != null ? parseBlockExt2(mcnt, mbx2, (int) poolOff, (int) poolLen) : new BlockExt2Def[0];
+        DirEntry mpoi = entries.get(Integer.valueOf(MPOI_MAGIC));
+        PoiTypeDef[] poiTypes = mpoi != null ? parsePoiTypes(mcnt, mpoi, (int) poolOff, (int) poolLen) : new PoiTypeDef[0];
+        DirEntry mvpr = entries.get(Integer.valueOf(MVPR_MAGIC));
+        VillagerProfDef[] villagerProfs = mvpr != null ? parseVillagerProfs(mcnt, mvpr, (int) poolOff, (int) poolLen) : new VillagerProfDef[0];
         return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs,
             projExtras, itemExt2, itemAttrMods, skulls, smithingTemplates, blockTints, blockAnimParticles, blockTintProcs,
-            spawnPlacements, zombies, blockExt2);
+            spawnPlacements, zombies, blockExt2, poiTypes, villagerProfs);
     }
 
     private static boolean isKnownTag(int tag) {
         return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC
             || tag == MIT2_MAGIC || tag == MIAM_MAGIC || tag == MSKL_MAGIC || tag == MSMT_MAGIC
             || tag == MBTN_MAGIC || tag == MBAP_MAGIC || tag == MBTP_MAGIC
-            || tag == MSPN_MAGIC || tag == MZMB_MAGIC || tag == MBX2_MAGIC;
+            || tag == MSPN_MAGIC || tag == MZMB_MAGIC || tag == MBX2_MAGIC
+            || tag == MPOI_MAGIC || tag == MVPR_MAGIC;
     }
 
     private static SpawnPlacementDef[] parseSpawnPlacements(byte[] mcnt, DirEntry e) {
@@ -555,6 +585,36 @@ public final class McntExtDir {
             }
             out[i] = new SpawnPlacementDef(eh, pt, hm, pred);
             prev = eh;
+        }
+        return out;
+    }
+
+    private static PoiTypeDef[] parsePoiTypes(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MPOI_VERSION) throw new IllegalArgumentException("unsupported MPOI version: " + e.version());
+        int cnt = validateFixedHeader(mcnt, e, MPOI_MAGIC, STRIDE_POI_TYPE, MPOI_VERSION, POI_TYPE_MAX_COUNT, "MPOI");
+        PoiTypeDef[] out = new PoiTypeDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_POI_TYPE;
+            long h = le64(mcnt, at);
+            if (h == 0L || (i > 0 && Long.compareUnsigned(h, prev) <= 0)) {
+                throw new IllegalArgumentException("MPOI id_hash invalid or unsorted at " + i);
+            }
+            int nOff = Xxh64.le32(mcnt, at + 8);
+            int nLen = Xxh64.le32(mcnt, at + 12);
+            int bOff = Xxh64.le32(mcnt, at + 16);
+            int bLen = Xxh64.le32(mcnt, at + 20);
+            int tickets = le16u(mcnt, at + 24);
+            int range = le16u(mcnt, at + 26);
+            int rsv = Xxh64.le32(mcnt, at + 28);
+            if (nLen <= 0 || bLen <= 0 || tickets < 1 || tickets > POI_MAX_TICKETS
+                || range < 1 || range > POI_MAX_RANGE || rsv != 0) {
+                throw new IllegalArgumentException("MPOI invalid record at " + i);
+            }
+            out[i] = new PoiTypeDef(h, readUtf8(mcnt, poolOff, poolLen, nOff, nLen),
+                readUtf8(mcnt, poolOff, poolLen, bOff, bLen), tickets, range);
+            prev = h;
         }
         return out;
     }
@@ -624,6 +684,43 @@ public final class McntExtDir {
             String soundSet = sLen > 0 ? readUtf8(mcnt, poolOff, poolLen, sOff, sLen) : "";
             out[i] = new BlockExt2Def(bh, flags, beamArgb, speed, stuckXz, stuckY, soundSet, grazeHash);
             prev = bh;
+        }
+        return out;
+    }
+
+    private static VillagerProfDef[] parseVillagerProfs(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MVPR_VERSION) throw new IllegalArgumentException("unsupported MVPR version: " + e.version());
+        int cnt = validateFixedHeader(mcnt, e, MVPR_MAGIC, STRIDE_VILLAGER_PROF, MVPR_VERSION, VILLAGER_PROF_MAX_COUNT, "MVPR");
+        VillagerProfDef[] out = new VillagerProfDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_VILLAGER_PROF;
+            long h = le64(mcnt, at);
+            if (h == 0L || (i > 0 && Long.compareUnsigned(h, prev) <= 0)) {
+                throw new IllegalArgumentException("MVPR id_hash invalid or unsorted at " + i);
+            }
+            int nOff = Xxh64.le32(mcnt, at + 8);
+            int nLen = Xxh64.le32(mcnt, at + 12);
+            int pOff = Xxh64.le32(mcnt, at + 16);
+            int pLen = Xxh64.le32(mcnt, at + 20);
+            int sOff = Xxh64.le32(mcnt, at + 24);
+            int sLen = Xxh64.le32(mcnt, at + 28);
+            int kOff = Xxh64.le32(mcnt, at + 32);
+            int kLen = Xxh64.le32(mcnt, at + 36);
+            int tOff = Xxh64.le32(mcnt, at + 40);
+            int tLen = Xxh64.le32(mcnt, at + 44);
+            if (nLen <= 0 || pLen <= 0 || sLen < 0 || kLen < 0 || tLen < 0) {
+                throw new IllegalArgumentException("MVPR invalid record at " + i);
+            }
+            out[i] = new VillagerProfDef(
+                h,
+                readUtf8(mcnt, poolOff, poolLen, nOff, nLen),
+                readUtf8(mcnt, poolOff, poolLen, pOff, pLen),
+                sLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, sOff, sLen),
+                kLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, kOff, kLen),
+                tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen));
+            prev = h;
         }
         return out;
     }

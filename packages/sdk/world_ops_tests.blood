@@ -161,7 +161,8 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
         assert !WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
         let _peid: ai.EntityId = sim_add_player(sim, 7u32, 0i32, pos)
         assert WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
-        assert !WorldWrite.open_vanilla_menu(7u32, 1u8)
+        assert WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_CRAFTING)
+        assert !WorldWrite.open_vanilla_menu(7u32, 2u8)
         assert !WorldWrite.open_vanilla_menu(99999u32, VANILLA_MENU_ENDER_CHEST)
         let dead_v: PlayerVitals = player_vitals_empty()
         dead_v.health = 0.0f32
@@ -174,7 +175,7 @@ test "world_ops zero-alloc codecs, SNBT depth bounds, and SimHost round-trips" {
         sim_set_player_vitals(sim, 7u32, .Some(spec_v))
         assert !WorldWrite.open_vanilla_menu(7u32, VANILLA_MENU_ENDER_CHEST)
         let opened: Vec<(u32, u8)> = sim_opened_vanilla_menus(sim)
-        assert opened.len() == 1u64 && opened[0u64] == (7u32, VANILLA_MENU_ENDER_CHEST)
+        assert opened.len() == 2u64 && opened[0u64] == (7u32, VANILLA_MENU_ENDER_CHEST) && opened[1u64] == (7u32, VANILLA_MENU_CRAFTING)
 
         // component_set_container: validation, sorting, sibling preservation, and clear.
         let dia_h: u64 = std.hash.xxh64("minecraft:diamond", 0u64)

@@ -8180,6 +8180,11 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.feature_place_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_EXPLOSION_DETONATE {
+        match marrow.decode_explosion_detonate_event(mbox) {
+            .Some(ev) => .Some(marrow.explosion_detonate_event_context(ev)),
+            .None => .None,
+        }
     } else {
         .None
     }

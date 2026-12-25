@@ -1,0 +1,70 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn mex1_codec_zero_alloc() -> bool {
+    let src: ai.EntityId = ai.ENTITY_NULL
+    src.bits = (1u64 << 32u64) | 77u64
+    let ev: ExplosionDetonateEvent = ExplosionDetonateEvent {
+        dim: 0i32,
+        center: Vec3d { x: 10.5f64, y: 64.25f64, z: -4.75f64 },
+        radius: 4.0f32,
+        source_entity: src,
+        block_count: 120u32,
+        entity_count: 3u32,
+    }
+    let buf: [u8; 56] = [0u8; 56]
+    if !encode_explosion_detonate_event(mut buf, ev) { return false }
+    let .Some(dec) = decode_explosion_detonate_event(buf) else { return false }
+    if dec.dim != ev.dim || dec.center.x != ev.center.x || dec.center.y != ev.center.y || dec.center.z != ev.center.z
+        || dec.radius != ev.radius || dec.source_entity.bits != ev.source_entity.bits
+        || dec.block_count != ev.block_count || dec.entity_count != ev.entity_count { return false }
+    let ctx: EventContext = explosion_detonate_event_context(ev)
+    ctx.x == 10i32 && ctx.y == 64i32 && ctx.z == -5i32 && ctx.damage == 4.0f32
+}
+
+test "explosion_detonate_mex1_codec_zero_alloc" {
+    assert mex1_codec_zero_alloc()
+}
+
+test "explosion_animal_glow_and_crafting_menu_sim_host" {
+    let sim = sim_new()
+    defer sim_close(move sim)
+
+    let cow: ai.EntityId = ai.ENTITY_NULL; cow.bits = (1u64 << 32u64) | 10u64
+    let pig: ai.EntityId = ai.ENTITY_NULL; pig.bits = (1u64 << 32u64) | 11u64
+    let wheat: u64 = std.hash.xxh64("minecraft:wheat", 0u64)
+    let carrot: u64 = std.hash.xxh64("minecraft:carrot", 0u64)
+    sim_set_animal_breedable(sim, cow, wheat, true)
+
+    provide { SimHost(sim) } {
+        assert WorldRead.animal_can_breed_with(cow, 0u64, 0u32)
+        assert WorldRead.animal_can_breed_with(cow, wheat, 0u32)
+        assert !WorldRead.animal_can_breed_with(cow, carrot, 0u32)
+        assert !WorldWrite.animal_set_in_love(cow, 0u32, -1i32)
+        assert WorldWrite.animal_set_in_love(cow, 0u32, 600i32)
+        assert !WorldRead.animal_can_breed_with(cow, wheat, 0u32)
+
+        // Explosion outside hook fails closed.
+        let bbuf: [u8; 48] = [0u8; 48]
+        assert WorldWrite.explosion_targets(EXPLOSION_TARGET_BLOCKS, 0u32, mut bbuf) == 0u32
+        assert !WorldWrite.explosion_remove(EXPLOSION_TARGET_BLOCKS, [0u32])
+
+        sim_begin_explosion(sim, [(1i32, 64i32, 1i32), (2i32, 64i32, 2i32), (3i32, 64i32, 3i32)], [cow, pig])
+        assert WorldWrite.explosion_targets(EXPLOSION_TARGET_BLOCKS, 1u32, mut bbuf) == 3u32
+        assert wire.get_i32_le(bbuf, 0u64) == 2i32
+        assert WorldWrite.explosion_remove(EXPLOSION_TARGET_BLOCKS, [0u32, 2u32])
+        assert WorldWrite.explosion_remove(EXPLOSION_TARGET_ENTITIES, [0u32])
+        let surv = sim_end_explosion(sim)
+        assert surv.0.len() == 1u64 && surv.0[0u64] == (2i32, 64i32, 2i32)
+        assert surv.1.len() == 1u64 && surv.1[0u64] == pig
+
+        // Entity glow override.
+        assert Gpu.set_entity_glow_overrides([cow, pig])
+        let empty: [ai.EntityId; 0] = []
+        assert Gpu.set_entity_glow_overrides(empty)
+
+        // Portable crafting menu.
+        assert VANILLA_MENU_CRAFTING == 1u8 && vanilla_menu_kind_valid(VANILLA_MENU_CRAFTING)
+        assert !vanilla_menu_kind_valid(2u8)
+    }
+}

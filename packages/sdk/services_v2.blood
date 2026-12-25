@@ -2871,6 +2871,10 @@ pub shareable service Gpu {
     /// current frame using cached preview entities cleared on level change or disconnect. Returns the
     /// number of accepted instances. Client-only.
     fn world_entity_draw(instances: [WorldEntityInstance]) -> u32
+    /// Replaces the calling mod slot's client-side glowing entity override set (max `256` IDs; empty
+    /// slice clears). Auto-cleared on disable, quarantine, trap, unload, world swap, disconnect, and
+    /// shutdown. Client-only.
+    fn set_entity_glow_overrides(entities: [ai.EntityId]) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -3555,6 +3559,10 @@ pub shareable service WorldRead {
     /// Queries all matching `RecipeType.STONECUTTING` recipes for `(item_hash, meta_id)` sorted by
     /// recipe ID, writing up to `min(out.len(), 128)` outputs starting at `start`. Returns total matches. Server-only.
     fn match_stonecutting(dim: i32, item_hash: u64, meta_id: u32, start: u32, mut out: [StackHandle]) -> u32
+    /// Returns `true` when `entity` is a live adult `Animal` ready to breed (`getAge() == 0`,
+    /// `canFallInLove()`, `!isInLove()`, tamed for `AbstractHorse`) and, when `item_hash != 0`,
+    /// accepts `(item_hash, meta_id)` as breeding food. Server-only.
+    fn animal_can_breed_with(entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -5333,6 +5341,16 @@ pub shareable service WorldWrite {
     /// `.FeaturePlace`); `marrow:feature` targets invoked inside another server hook are queued to
     /// run right after the current hook returns without re-entering native dispatch. Server-only.
     fn place_feature(dim: i32, x: i32, y: i32, z: i32, feature_hash: u64) -> bool
+    /// Puts a live adult `Animal` into love mode (`player_id == 0` passes `null`; `ticks > 0` overrides
+    /// `setInLoveTime`, max `72000`). Server-only.
+    fn animal_set_in_love(entity: ai.EntityId, player_id: u32, ticks: i32) -> bool
+    /// Reads a page of snapshotted targets during `.ExplosionDetonate` (`EXPLOSION_TARGET_BLOCKS = 0`:
+    /// `i32[3]` 12 B each, max `4096`; `EXPLOSION_TARGET_ENTITIES = 1`: `u64` `EntityId` 8 B each, max `512`).
+    /// Writes up to `min(out.len() / stride, 256)` entries starting at `start` and returns total count. Server-only.
+    fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32
+    /// Marks snapshot indices (from `explosion_targets`) for removal from the active `.ExplosionDetonate`
+    /// explosion without shifting indices for subsequent calls or mods. Server-only.
+    fn explosion_remove(kind: u8, indices: [u32]) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

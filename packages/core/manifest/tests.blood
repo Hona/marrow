@@ -2206,7 +2206,7 @@ test "hook bits and terrain aliases match wire abi_schema parity" {
 
     // Explicit checks for key render, gameplay, config, command, and Vessel/generic hooks.
     assert HOOK_WORLD_POST == wire.HOOK_WORLD_POST && HOOK_WORLD_POST == (1u64 << 5u64)
-    assert HOOK_WORLD_SHADOW == wire.HOOK_WORLD_SHADOW && HOOK_WORLD_SHADOW == (1u64 << 15u64)
+    assert HOOK_WORLD_SHADOW == wire.HOOK_WORLD_SHADOW && HOOK_WORLD_SHADOW == (1u64 << 16u64)
     assert HOOK_WORLD_GBUFFER == wire.HOOK_WORLD_GBUFFER && HOOK_WORLD_GBUFFER == (1u64 << 16u64)
     assert HOOK_WORLD_TRANSLUCENT == wire.HOOK_WORLD_TRANSLUCENT && HOOK_WORLD_TRANSLUCENT == (1u64 << 18u64)
     assert HOOK_COMBAT_DAMAGE == wire.HOOK_COMBAT_DAMAGE && HOOK_COMBAT_DAMAGE == (1u64 << 34u64)
@@ -2507,7 +2507,7 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert !has_unknown_ext_hooks(EXT_HOOK_DISPENSE)
     assert !has_unknown_ext_hooks(EXT_HOOK_CLIENT_BLOCK_BREAK)
     assert !has_unknown_ext_hooks(EXT_HOOK_REDSTONE_WIRE)
-    assert has_unknown_ext_hooks(1u64 << 15u64)
+    assert has_unknown_ext_hooks(1u64 << 16u64)
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_WORLD_WRITE) != 0u64
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_ENTITY_EVENT) & SVC_BIT_UI) == 0u64
     assert unwired_host_ext_hooks(EXT_HOOK_ENTITY_EVENT, wire.MC_26_4_1) == 0u64
@@ -2532,8 +2532,12 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert ext_hook_from_name(".AnvilEval") == .Some(EXT_HOOK_ANVIL_EVAL)
     assert ext_hook_fn_name(12u32) == "on_item_pickup" && ext_hook_required_caps(12u32) == CAP_WORLD_WRITE
     assert ext_hook_fn_name(13u32) == "on_anvil_eval" && ext_hook_required_caps(13u32) == CAP_WORLD_WRITE
-    assert unwired_host_ext_hooks(EXT_HOOK_ITEM_PICKUP | EXT_HOOK_ANVIL_EVAL, wire.MC_26_4_1) == 0u64
-    assert format_hooks_all(0u64, 1u64 << 15u64) == "[]"
+    assert unwired_host_ext_hooks(EXT_HOOK_ITEM_PICKUP | EXT_HOOK_ANVIL_EVAL | EXT_HOOK_EXPLOSION_DETONATE, wire.MC_26_4_1) == 0u64
+    assert !has_unknown_ext_hooks(EXT_HOOK_EXPLOSION_DETONATE)
+    assert ext_hook_from_name(".ExplosionDetonate") == .Some(EXT_HOOK_EXPLOSION_DETONATE)
+    assert ext_hook_fn_name(15u32) == "on_explosion_detonate" && ext_hook_param_sig(15u32) == "ev: marrow.ExplosionDetonateEvent" && ext_hook_required_caps(15u32) == CAP_WORLD_WRITE
+    assert format_hooks_all(0u64, EXT_HOOK_EXPLOSION_DETONATE) == "[.ExplosionDetonate]"
+    assert format_hooks_all(0u64, 1u64 << 16u64) == "[]"
     assert ext_hook_from_name(".RedstoneWire") == .Some(EXT_HOOK_REDSTONE_WIRE)
     assert ext_hook_fn_name(9u32) == "on_redstone_wire" && ext_hook_param_sig(9u32) == "" && ext_hook_required_caps(9u32) == CAP_WORLD_WRITE
     assert (ext_hook_allowed_svc_mask(EXT_HOOK_REDSTONE_WIRE) & SVC_BIT_WORLD_WRITE) != 0u64
@@ -2582,7 +2586,7 @@ test "EntityEvent extended hook parses, requires WorldWrite, round-trips, and wi
     assert !fused.contains("BmodUiLayer")
 
     let unk: ModManifest = make_mod("unk", CAP_WORLD_WRITE, 0u64, [])
-    unk.ext_hooks_mask = 1u64 << 15u64
+    unk.ext_hooks_mask = 1u64 << 16u64
     assert topo_err_of([unk], true) == .Some(ManifestError.Syntax { line: 0u32 })
 }
 
@@ -3327,7 +3331,7 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
     assert !has_unknown_ext_hooks(EXT_HOOK_DISPENSE)
     assert !has_unknown_ext_hooks(EXT_HOOK_CLIENT_BLOCK_BREAK)
     assert !has_unknown_ext_hooks(EXT_HOOK_REDSTONE_WIRE)
-    assert has_unknown_ext_hooks(1u64 << 15u64)
+    assert has_unknown_ext_hooks(1u64 << 16u64)
     assert has_unknown_hooks(1u64 << HOOK_COUNT.to_u64())
 
     let graves: ModManifest = parse_manifest(
@@ -3366,7 +3370,7 @@ test "PlayerDeath and PlayerRespawn parse, round-trip, gate .WorldRead, and wire
 
     // Unknown ext_hooks_mask rejected by solve_pack.
     let bad_ext: ModManifest = clone_manifest(graves)
-    bad_ext.ext_hooks_mask = 1u64 << 15u64
+    bad_ext.ext_hooks_mask = 1u64 << 16u64
     assert (try solve_topo_with_allow_caps([bad_ext], 0u64)).is_err()
 
     // Namespace collision catches ext-hook-only mods.

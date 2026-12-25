@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 entity/world/item/block/fluid queries, 164 entity carrier; 165..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids, 143..144 comparator/block flag override, 145..150 crop/item-query/stonecutting ops, 151 dynamic block shape, 152..154 custom features, 155..163 telemetry/inspect/fluid info, 164 entity carrier, 165..168 animal breeding/explosion detonate; 169..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -98,6 +98,19 @@ public final class HostCallCodec {
     public static final int BLOCK_SHAPE_MIN_COORD = -32;
     public static final int BLOCK_SHAPE_MAX_COORD = 96;
     public static final int BLOCK_SHAPE_MAX_ENTRIES = 65_536;
+
+    public static final int HC_ANIMAL_CAN_BREED_WITH = 165;
+    public static final int HC_ANIMAL_SET_IN_LOVE = 166;
+    public static final int HC_EXPLOSION_TARGETS = 167;
+    public static final int HC_EXPLOSION_REMOVE = 168;
+
+    // --- .ExplosionDetonate constants ---
+    public static final int EXPLOSION_TARGET_BLOCKS = 0;
+    public static final int EXPLOSION_TARGET_ENTITIES = 1;
+    public static final int EXPLOSION_MAX_BLOCKS = 4096;
+    public static final int EXPLOSION_MAX_ENTITIES = 512;
+    public static final int EXPLOSION_TARGETS_PAGE_MAX = 256;
+    public static final int EXPLOSION_REMOVE_BATCH_MAX = 512;
 
     // --- Crop growth, item craft-property, enchantment, and stonecutting constants ---
     public static final int BONEMEAL_FORCE_SUCCESS = 1 << 0;

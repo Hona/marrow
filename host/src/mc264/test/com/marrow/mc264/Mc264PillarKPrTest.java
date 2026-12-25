@@ -397,7 +397,7 @@ public final class Mc264PillarKPrTest {
         checkEq(419, ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, "SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD");
         check(ClientVfxCodec.isClientSyncOp(419), "isClientSyncOp 419");
         check(!ClientVfxCodec.isCommonSyncOp(419), "!isCommonSyncOp 419");
-        check(!ClientVfxCodec.isClientSyncOp(423), "!isClientSyncOp 423");
+        check(!ClientVfxCodec.isClientSyncOp(424), "!isClientSyncOp 424");
         checkEq(32, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_DIM, "wf max dim");
         checkEq(64, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_CELL, "wf max cell");
         checkEq(10, ClientVfxCodec.PARTICLE_WIND_FIELD_TTL_TICKS, "wf ttl");
@@ -707,7 +707,7 @@ public final class Mc264PillarKPrTest {
         checkEq(420, ClientVfxCodec.SYNC_OP_SET_WEATHER_LEAN, "SYNC_OP_SET_WEATHER_LEAN");
         check(ClientVfxCodec.isClientSyncOp(420), "isClientSyncOp 420");
         check(!ClientVfxCodec.isCommonSyncOp(420), "!isCommonSyncOp 420");
-        check(!ClientVfxCodec.isClientSyncOp(423), "!isClientSyncOp 423");
+        check(!ClientVfxCodec.isClientSyncOp(424), "!isClientSyncOp 424");
         checkNear(0.75f, ClientVfxCodec.WEATHER_LEAN_MAX, 0.0f, "WEATHER_LEAN_MAX");
         checkEq(10, ClientVfxCodec.WEATHER_LEAN_TTL_TICKS, "WEATHER_LEAN_TTL_TICKS");
         checkEq(20, ClientVfxCodec.SET_WEATHER_LEAN_SYNC_BYTES, "SET_WEATHER_LEAN_SYNC_BYTES");

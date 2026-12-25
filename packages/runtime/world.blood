@@ -6116,6 +6116,13 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_block_tool_check_for(b_sl[0u64], item_hash, meta_id, state_id)
     }
+    fn animal_can_breed_with(entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_animal_can_breed_with(b_sl[0u64], entity, item_hash, meta_id)
+    }
     fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<marrow.FuelInfo> {
         if h == 0u64 { return .None }
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -8062,6 +8069,27 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_fluid_pickup_block(mut b_sl[0u64], dim, x, y, z, simulate)
+    }
+    fn animal_set_in_love(entity: ai.EntityId, player_id: u32, ticks: i32) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_animal_set_in_love(mut b_sl[0u64], entity, player_id, ticks)
+    }
+    fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
+        if h == 0u64 { return 0u32 }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_explosion_targets(b_sl[0u64], kind, start, mut out)
+    }
+    fn explosion_remove(kind: u8, indices: [u32]) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_explosion_remove(mut b_sl[0u64], kind, indices)
     }
     fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool {
         if h == 0u64 { return false }

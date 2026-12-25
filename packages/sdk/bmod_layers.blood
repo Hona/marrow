@@ -5400,6 +5400,16 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ITEM_FRAME_CANVAS, req)
     }
+    fn set_entity_glow_overrides(entities: [ai.EntityId]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || entities.len() > ENTITY_GLOW_MAX_PER_SLOT { return false }
+        let req: [u8; 2048] = [0u8; 2048]
+        let i: u64 = 0u64
+        while i < entities.len() {
+            wire.put_u64_le(mut req, i * 8u64, entities[i].bits)
+            i += 1u64
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ENTITY_GLOW_OVERRIDES, req[0u64..(entities.len() * 8u64)])
+    }
     fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || instances.len() == 0u64 { return 0u32 }
         let cap: u64 = if instances.len() < WORLD_ENTITY_MAX_PER_FRAME { instances.len() } else { WORLD_ENTITY_MAX_PER_FRAME }
@@ -7395,6 +7405,14 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let out: [u8; 8] = [0u8; 8]
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_FLUID_TO_BLOCK, req, mut out)
         if rc >= 8i32 && wire.get_u32_le(out, 0u64) == 1u32 { .Some(wire.get_u32_le(out, 4u64)) } else { .None }
+    }
+    fn animal_can_breed_with(entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 || meta_id == META_ID_INVALID { return false }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        wire.put_u32_le(mut req, 16u64, meta_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ANIMAL_CAN_BREED_WITH, req)
     }
     fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<FuelInfo> {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || item_hash == 0u64 || meta_id == META_ID_INVALID { return .None }
@@ -10892,6 +10910,56 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             bucket_item_hash: wire.get_u64_le(out, 16u64),
             amount_mb: wire.get_u32_le(out, 4u64),
         })
+    }
+    fn animal_set_in_love(entity: ai.EntityId, player_id: u32, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity.bits == 0u64 || ticks < 0i32 || ticks > ANIMAL_LOVE_MAX_TICKS { return false }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        wire.put_u32_le(mut req, 8u64, player_id)
+        wire.put_i32_le(mut req, 12u64, ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ANIMAL_SET_IN_LOVE, req)
+    }
+    fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return 0u32 }
+        if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }
+        let stride: u64 = if kind == EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }
+        let fit0: u64 = out.len() / stride
+        let fit: u64 = if fit0 < EXPLOSION_TARGETS_PAGE_MAX { fit0 } else { EXPLOSION_TARGETS_PAGE_MAX }
+        let req: [u8; 12] = [0u8; 12]
+        req[0u64] = kind
+        wire.put_u32_le(mut req, 4u64, start)
+        wire.put_u32_le(mut req, 8u64, fit.to_u32())
+        let resp: [u8; 3080] = [0u8; 3080]
+        let cap: u64 = 8u64 + fit * stride
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_EXPLOSION_TARGETS, req, mut resp[0u64..cap])
+        if rc < 8i32 { return 0u32 }
+        let total: u32 = wire.get_u32_le(resp, 0u64)
+        let written: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+        let bytes: u64 = written * stride
+        if written > fit || rc.to_u64() < 8u64 + bytes || bytes > out.len() { return 0u32 }
+        let i: u64 = 0u64
+        while i < bytes { out[i] = resp[8u64 + i]; i += 1u64 }
+        total
+    }
+    fn explosion_remove(kind: u8, indices: [u32]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        if (kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES) || indices.len() > EXPLOSION_MAX_BLOCKS { return false }
+        let req: [u8; 2056] = [0u8; 2056]
+        let off: u64 = 0u64
+        while off < indices.len() || indices.len() == 0u64 {
+            let rem: u64 = indices.len() - off
+            let n: u64 = if rem < EXPLOSION_REMOVE_BATCH_MAX { rem } else { EXPLOSION_REMOVE_BATCH_MAX }
+            req[0u64] = kind; req[1u64] = 0u8; req[2u64] = 0u8; req[3u64] = 0u8
+            wire.put_u32_le(mut req, 4u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n { wire.put_u32_le(mut req, 8u64 + i * 4u64, indices[off + i]); i += 1u64 }
+            if !bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_EXPLOSION_REMOVE, req[0u64..(8u64 + n * 4u64)]) {
+                return false
+            }
+            if indices.len() == 0u64 { break }
+            off += n
+        }
+        true
     }
     fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
