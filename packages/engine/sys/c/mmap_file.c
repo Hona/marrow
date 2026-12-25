@@ -60,6 +60,40 @@ static uint32_t g_mmap_active_count = 0u;
 
 static MsysMmapSlot g_maps[MSYS_MMAP_MAX_SLOTS];
 
+/* Lowest and highest address any mapping has had. The range only grows, so a
+ * reader without the lock at worst takes the locked path for nothing. */
+static uint64_t g_mmap_lo = UINT64_MAX;
+static uint64_t g_mmap_hi = 0u;
+
+static uint64_t msys_mmap_bound_load(uint64_t *p) {
+#ifdef _WIN32
+    return (uint64_t)InterlockedCompareExchange64((LONG64 volatile *)p, 0, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void msys_mmap_bound_store(uint64_t *p, uint64_t v) {
+#ifdef _WIN32
+    (void)InterlockedExchange64((LONG64 volatile *)p, (LONG64)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+/* Caller holds the write lock and has not handed out the address yet. */
+static void msys_mmap_widen_locked(const MsysMmapSlot *m) {
+    uint64_t lo = (uint64_t)(uintptr_t)m->addr;
+    uint64_t hi = lo + (m->len - 1u);
+    if (lo < msys_mmap_bound_load(&g_mmap_lo)) msys_mmap_bound_store(&g_mmap_lo, lo);
+    if (hi > msys_mmap_bound_load(&g_mmap_hi)) msys_mmap_bound_store(&g_mmap_hi, hi);
+}
+
+/* False when `addr` cannot be inside any mapped file. */
+static int msys_mmap_may_contain(uint64_t addr) {
+    return addr >= msys_mmap_bound_load(&g_mmap_lo) && addr <= msys_mmap_bound_load(&g_mmap_hi);
+}
+
 static void msys_mmap_rdlock(void) {
 #ifdef _WIN32
     AcquireSRWLockShared(&g_mmap_lock);
@@ -233,6 +267,7 @@ int64_t msys_mmap_open_ex(uint32_t slot, const uint8_t *path, size_t path_len, u
     g_maps[slot].len = file_len;
     if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
     if (gen_out) *gen_out = g_maps[slot].gen;
+    msys_mmap_widen_locked(&g_maps[slot]);
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
     msys_mmap_unmap_detached(&raced);
@@ -265,6 +300,7 @@ int64_t msys_mmap_open_ex(uint32_t slot, const uint8_t *path, size_t path_len, u
     g_maps[slot].len = file_len;
     if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
     if (gen_out) *gen_out = g_maps[slot].gen;
+    msys_mmap_widen_locked(&g_maps[slot]);
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
     msys_mmap_unmap_detached(&raced);
@@ -352,7 +388,7 @@ int64_t msys_mmap_copy(uint32_t slot, uint64_t gen, uint64_t offset, uint8_t *ds
 void msys_mem_copy(uint64_t src_addr, uint8_t *dst, size_t dst_len) {
     if (src_addr == 0u || (uint64_t)(uintptr_t)src_addr != src_addr || !dst || dst_len == 0u) return;
     uintptr_t src_u = (uintptr_t)src_addr;
-    if (msys_mmap_has_active()) {
+    if (msys_mmap_has_active() && msys_mmap_may_contain(src_addr)) {
         /* Hold the shared table lock while copying from an active mapped range
          * so a concurrent msys_mmap_close cannot unmap pages mid-copy. */
         msys_mmap_rdlock();
