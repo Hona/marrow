@@ -114,7 +114,7 @@ test "wearables_simhost_roundtrip" {
         assert WorldRead.entity_attr_value(eid, reach) == .Some(6.0f64)
 
         assert WorldWrite.entity_set_traits(eid, TRAIT_PIGLIN_SAFE | TRAIT_CAN_GLIDE, 0u32, 2i16, -1i16)
-        assert !WorldWrite.entity_set_traits(eid, 1u32 << 19u32, 0u32, 0i16, 0i16)
+        assert !WorldWrite.entity_set_traits(eid, 1u32 << 21u32, 0u32, 0i16, 0i16)
 
         assert WorldRead.entity_equip_mask(horse) == .Some(0xC0u8)
         assert !WorldWrite.entity_equip_set(horse, 5u8, elytra, 0u32, 1u32)
