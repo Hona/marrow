@@ -3595,3 +3595,52 @@ int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint3
         return MSYS_MTL_OK;
     }
 }
+
+static int fmt_supports_mipgen(uint32_t fmt, id<MTLDevice> dev) {
+    // Metal generateMipmapsForTexture: requires a color-renderable and filterable pixel format.
+    switch (fmt) {
+        case MSYS_MTL_FMT_R8_UNORM:
+        case MSYS_MTL_FMT_RG8_UNORM:
+        case MSYS_MTL_FMT_RGBA8_UNORM:
+        case MSYS_MTL_FMT_BGRA8_UNORM:
+        case MSYS_MTL_FMT_R16_FLOAT:
+        case MSYS_MTL_FMT_RG16_FLOAT:
+        case MSYS_MTL_FMT_RGBA16_FLOAT:
+        case MSYS_MTL_FMT_RGB10A2_UNORM:
+        case MSYS_MTL_FMT_RG11B10_FLOAT:
+        case MSYS_MTL_FMT_R8_SNORM:
+        case MSYS_MTL_FMT_RG8_SNORM:
+        case MSYS_MTL_FMT_RGBA8_SNORM:
+        case MSYS_MTL_FMT_R16_UNORM:
+        case MSYS_MTL_FMT_R16_SNORM:
+        case MSYS_MTL_FMT_RG16_UNORM:
+        case MSYS_MTL_FMT_RG16_SNORM:
+        case MSYS_MTL_FMT_RGBA16_UNORM:
+        case MSYS_MTL_FMT_RGBA16_SNORM:
+            return 1;
+        case MSYS_MTL_FMT_R32_FLOAT:
+        case MSYS_MTL_FMT_RG32_FLOAT:
+        case MSYS_MTL_FMT_RGBA32_FLOAT:
+            return (dev && dev.supports32BitFloatFiltering) ? 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+int32_t msys_mtl_generate_mipmaps(uint64_t tex_id) {
+    @autoreleasepool {
+        if (!g_dev) return MSYS_MTL_ERR_NOT_READY;
+        if (g_enc) return MSYS_MTL_ERR_PASS_ACTIVE;
+        MsysMtlTexEntry *te = (MsysMtlTexEntry *)slot_get(&g_texs, tex_id);
+        if (!te) return MSYS_MTL_ERR_INVALID_HANDLE;
+        if (te->mips <= 1u) return MSYS_MTL_OK;
+        if (!fmt_supports_mipgen(te->format, g_dev)) return MSYS_MTL_ERR_UNSUPPORTED;
+        int32_t frc = flush_pending_clear_one(tex_id);
+        if (frc != MSYS_MTL_OK) return frc;
+        id<MTLBlitCommandEncoder> blit = ensure_blit_enc();
+        if (!blit) return MSYS_MTL_ERR_OUT_OF_MEMORY;
+        __unsafe_unretained id<MTLTexture> tex = (__bridge __unsafe_unretained id<MTLTexture>)te->tex;
+        [blit generateMipmapsForTexture:tex];
+        return MSYS_MTL_OK;
+    }
+}

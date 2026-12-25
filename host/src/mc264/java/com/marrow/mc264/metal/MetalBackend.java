@@ -99,6 +99,18 @@ public final class MetalBackend implements GpuBackend {
     }
 
     /**
+     * Generates mipmaps for {@code tex} via Metal's hardware blit encoder when {@code tex} is a
+     * live {@link MetalTexture} with a supported format. Returns {@code false} on non-Metal
+     * backends, closed textures, older dylibs, or unsupported formats.
+     */
+    public static boolean tryGenerateMipmaps(GpuTexture tex) {
+        if (!(tex instanceof MetalTexture mt) || mt.isClosed()) {
+            return false;
+        }
+        return mt.mtl.tryGenerateMipmaps(mt.id);
+    }
+
+    /**
      * Maps a Renderpearl {@link PrimitiveTopology} to {@code MsysMtlPipelineDesc.topology},
      * matching {@code VulkanConst.toVk(PrimitiveTopology)}. Vanilla expands {@code LINES} and
      * {@code QUADS} into indexed triangle lists (via {@code RenderSystem.getSequentialBuffer}

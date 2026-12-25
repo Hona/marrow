@@ -208,6 +208,7 @@ int32_t msys_mtl_clear_stencil_texture(uint64_t tex_id, uint32_t stencil);
 int32_t msys_mtl_copy_texture_to_buffer(uint64_t tex_id, uint64_t buf_id, uint64_t buf_off, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int32_t msys_mtl_copy_buffer_to_texture(uint64_t buf_id, uint64_t buf_off, uint32_t row_bytes, uint64_t tex_id, uint32_t mip, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int32_t msys_mtl_copy_texture_to_texture(uint64_t src_id, uint64_t dst_id, uint32_t mip, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+int32_t msys_mtl_generate_mipmaps(uint64_t tex_id);
 
 // MSL libraries (fed by SPIRV-Cross / lwjgl-spvc) and pipelines.
 int32_t msys_mtl_create_msl_library(const char *msl_utf8, uint64_t len, uint64_t *out_id);

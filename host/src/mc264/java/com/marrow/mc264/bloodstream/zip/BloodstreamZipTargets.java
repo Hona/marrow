@@ -2,6 +2,7 @@ package com.marrow.mc264.bloodstream.zip;
 
 import com.marrow.hostcore.BszpBundle;
 import com.marrow.mc264.RenderpearlWorldBridge;
+import com.marrow.mc264.metal.MetalBackend;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
@@ -192,6 +193,7 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     private final GpuTexture[][] scTex = new GpuTexture[SHADOWCOLOR_COUNT][2];
     private final GpuTextureView[][] scView = new GpuTextureView[SHADOWCOLOR_COUNT][2];
     final int[] scReadIdx = new int[SHADOWCOLOR_COUNT];
+    private final PendingClears pendingClears = new PendingClears();
 
     // Noise & custom PNG textures (per-bundle, uploaded lazily on first frame with an encoder).
     private boolean packTexturesReady;
@@ -228,6 +230,201 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     private byte[] blitFragSpv;
     private Path helperCacheDir;
     private BloodstreamShaderc.TargetEnv helperEnv = BloodstreamShaderc.TargetEnv.VULKAN_1_0;
+
+    /**
+     * Zero-allocation bitmask tracker for lazy per-frame {@code LoadOp.CLEAR} folding across
+     * {@code colortex0..15} (both ping-pong sides), {@code shadowcolor0..1}, {@code depthtex0..2},
+     * and {@code shadowtex0..1}. Kept standalone so unit tests can exercise every transition
+     * without a live {@link GpuDevice}.
+     */
+    public static final class PendingClears {
+        private final int[] ct = new int[2];
+        private final int[] sc = new int[2];
+        private int depth;
+        private int shadow;
+
+        /** Clears all pending-clear bits. */
+        public void resetAll() {
+            resetViewport();
+            resetShadow();
+        }
+
+        /** Clears pending-clear bits for viewport-sized {@code colortex} and {@code depthtex} buffers. */
+        public void resetViewport() {
+            ct[0] = 0;
+            ct[1] = 0;
+            depth = 0;
+        }
+
+        /** Clears pending-clear bits for {@code shadowtex} and {@code shadowcolor} buffers. */
+        public void resetShadow() {
+            sc[0] = 0;
+            sc[1] = 0;
+            shadow = 0;
+        }
+
+        /** Arms per-frame pending clears for the active read sides of all clear-enabled targets. */
+        public void beginFrame(
+            int ctClearMask,
+            int[] ctReadIdx,
+            boolean clearDepth1,
+            boolean clearDepth2,
+            boolean hasShadow,
+            boolean clearShadow1,
+            int scAllocMask,
+            int[] scReadIdx
+        ) {
+            ct[0] = 0;
+            ct[1] = 0;
+            int m = ctClearMask & ((1 << COLORTEX_COUNT) - 1);
+            while (m != 0) {
+                int c = Integer.numberOfTrailingZeros(m);
+                m &= m - 1;
+                ct[ctReadIdx[c] & 1] |= 1 << c;
+            }
+            depth = 1 | (clearDepth1 ? 2 : 0) | (clearDepth2 ? 4 : 0);
+            sc[0] = 0;
+            sc[1] = 0;
+            if (hasShadow) {
+                shadow = 1 | (clearShadow1 ? 2 : 0);
+                for (int i = 0; i < SHADOWCOLOR_COUNT; i++) {
+                    if ((scAllocMask & (1 << i)) != 0) {
+                        sc[scReadIdx[i] & 1] |= 1 << i;
+                    }
+                }
+            } else {
+                shadow = 0;
+            }
+        }
+
+        public boolean isColortex(int c, int side) { return (ct[side & 1] & (1 << c)) != 0; }
+        public void markColortex(int c, int side) { ct[side & 1] |= 1 << c; }
+        public void dropColortex(int c, int side) { ct[side & 1] &= ~(1 << c); }
+
+        public boolean consumeColortex(int c, int side) {
+            int s = side & 1;
+            int bit = 1 << c;
+            if ((ct[s] & bit) == 0) return false;
+            ct[s] &= ~bit;
+            return true;
+        }
+
+        public boolean isShadowcolor(int si, int side) { return (sc[side & 1] & (1 << si)) != 0; }
+        public void dropShadowcolor(int si, int side) { sc[side & 1] &= ~(1 << si); }
+
+        public boolean consumeShadowcolor(int si, int side) {
+            int s = side & 1;
+            int bit = 1 << si;
+            if ((sc[s] & bit) == 0) return false;
+            sc[s] &= ~bit;
+            return true;
+        }
+
+        public boolean isDepth(int idx) { return (depth & (1 << idx)) != 0; }
+        public void dropDepth(int idx) { depth &= ~(1 << idx); }
+
+        public boolean consumeDepth(int idx) {
+            int bit = 1 << idx;
+            if ((depth & bit) == 0) return false;
+            depth &= ~bit;
+            return true;
+        }
+
+        public boolean isShadow(int idx) { return (shadow & (1 << idx)) != 0; }
+        public void dropShadow(int idx) { shadow &= ~(1 << idx); }
+
+        public boolean consumeShadow(int idx) {
+            int bit = 1 << idx;
+            if ((shadow & bit) == 0) return false;
+            shadow &= ~bit;
+            return true;
+        }
+
+        /**
+         * Updates state for a full mip-0 copy of {@code colortex[c]} from {@code srcSide} to
+         * {@code dstSide}. Returns {@code true} when the GPU copy must execute, or {@code false}
+         * when {@code srcSide} is still pending clear (propagating the pending clear to
+         * {@code dstSide} so {@code srcSide} can still fold {@code LoadOp.CLEAR}).
+         */
+        public boolean onCopyColortexMip0(int c, int srcSide, int dstSide) {
+            if (isColortex(c, srcSide)) {
+                markColortex(c, dstSide);
+                return false;
+            }
+            dropColortex(c, dstSide);
+            return true;
+        }
+
+        /**
+         * Updates state for a full copy of {@code depthtex0} to {@code depthtex[dstIdx]} (1 or 2).
+         * Returns {@code true} when the GPU copy must execute, or {@code false} when
+         * {@code depthtex0} is still pending clear to {@code 1.0}.
+         */
+        public boolean onCopyDepth0To(int dstIdx) {
+            if (isDepth(0)) {
+                depth |= 1 << dstIdx;
+                return false;
+            }
+            dropDepth(dstIdx);
+            return true;
+        }
+
+        /**
+         * Updates state for a full copy of {@code shadowtex0} to {@code shadowtex1}.
+         * Returns {@code true} when the GPU copy must execute, or {@code false} when
+         * {@code shadowtex0} is still pending clear to {@code 1.0}.
+         */
+        public boolean onCopyShadow0To1() {
+            if (isShadow(0)) {
+                shadow |= 2;
+                return false;
+            }
+            dropShadow(1);
+            return true;
+        }
+
+        /** Remaps {@code depthtex0} (bit 0) to {@code depthtex1} (bit 1) when {@code depthtex0} is attached. */
+        public static int resolveSampledDepthMask(int sampledDepthMask, boolean attachedDepth0) {
+            if (attachedDepth0 && (sampledDepthMask & 1) != 0) {
+                return (sampledDepthMask & ~1) | 2;
+            }
+            return sampledDepthMask;
+        }
+
+        /** Remaps {@code shadowtex0} (bit 0) to {@code shadowtex1} (bit 1) when {@code shadowtex0} is attached. */
+        public static int resolveSampledShadowMask(int sampledShadowMask, boolean attachedShadow0) {
+            if (attachedShadow0 && (sampledShadowMask & 1) != 0) {
+                return (sampledShadowMask & ~1) | 2;
+            }
+            return sampledShadowMask;
+        }
+
+        /** Resolves the effective sampled ping-pong side for {@code colortex[c]}. */
+        public static int resolveSampledColortexSide(
+            int c, int[] sampleSide, int attachedCtMask, int[] attachedCtSide
+        ) {
+            int side = sampleSide[c] & 1;
+            if ((attachedCtMask & (1 << c)) != 0 && side == (attachedCtSide[c] & 1)) {
+                side ^= 1;
+            }
+            return side;
+        }
+
+        /**
+         * Resolves the effective sampled ping-pong side for {@code shadowcolor[si]}, or {@code -1}
+         * when both sides alias a single attached texture (the caller binds a dummy texture).
+         */
+        public static int resolveSampledShadowcolorSide(
+            int si, int[] scReadIdx, int attachedScMask, int[] attachedScSide, boolean aliasedSides
+        ) {
+            int side = scReadIdx[si] & 1;
+            if ((attachedScMask & (1 << si)) != 0 && side == (attachedScSide[si] & 1)) {
+                if (aliasedSides) return -1;
+                side ^= 1;
+            }
+            return side;
+        }
+    }
 
     public BloodstreamZipTargets() {
         for (int i = 0; i < COLORTEX_COUNT; i++) {
@@ -418,45 +615,197 @@ public final class BloodstreamZipTargets implements AutoCloseable {
                 encoder.clearColorTexture(t, colortexClearColor[c]);
                 ctMipDirty[c][s] = false;
             }
-            if (mips > 1) {
-                // Separate scratch texture with identical mip count so copyTextureToTexture and
-                // FrontendRenderPass's same-texture hazard check are both strictly satisfied.
-                GpuTexture sc = device.createTexture("bsz_colortex" + c + "_mipscratch", RT_ALL, fmt, cw, ch, 1, mips);
-                ctScratchTex[c] = sc;
-                ctScratchMipView[c] = new GpuTextureView[mips];
-                for (int m = 0; m < mips; m++) {
-                    ctScratchMipView[c][m] = device.createTextureView(sc, m, 1);
-                }
-            }
+            // ctScratchTex[c] is allocated lazily in ensureMipScratch() only if the shader
+            // downsample path runs (Metal 3 uses hardware generateMipmapsForTexture: instead).
         }
         return true;
     }
 
-    /** Clears per-frame depth, shadow, and {@code Clear}-enabled {@code colortex} buffers. */
-    void clearForFrame(CommandEncoder encoder, boolean clearDepth2, boolean clearShadow1) {
-        encoder.clearDepthTexture(depthTex0, 1.0);
-        encoder.clearDepthTexture(depthTex1, 1.0);
-        if (clearDepth2) {
-            encoder.clearDepthTexture(depthTex2, 1.0);
-        }
+    /**
+     * Arms lazy per-frame clears for depth, shadow, and {@code Clear}-enabled {@code colortex}
+     * buffers. Clears fold into the first {@link RenderPass} attachment as {@code LoadOp.CLEAR},
+     * drop on {@code DontLoad} or full-texture overwrite, and flush via {@link CommandEncoder}
+     * only when a texture is sampled while still pending.
+     */
+    void beginFrameClears(boolean clearDepth1, boolean clearDepth2, boolean clearShadow1) {
+        int ctMask = 0;
         for (int c = 0; c < COLORTEX_COUNT; c++) {
             if (!colortexClear[c] || ctTex[c][0] == null) {
                 continue;
             }
+            ctMask |= 1 << c;
             int ri = readIdx[c];
-            encoder.clearColorTexture(ctTex[c][ri], colortexClearColor[c]);
-            ctMipDirty[c][ri] = ctMips[c] > 1;
-        }
-        if (shadowTex0 != null) {
-            encoder.clearDepthTexture(shadowTex0, 1.0);
-            if (clearShadow1) {
-                encoder.clearDepthTexture(shadowTex1, 1.0);
+            if (ctMips[c] > 1) {
+                ctMipDirty[c][ri] = true;
             }
+        }
+        int scMask = 0;
+        boolean hasSh = shadowTex0 != null;
+        if (hasSh) {
             for (int i = 0; i < SHADOWCOLOR_COUNT; i++) {
                 if (scTex[i][scReadIdx[i]] != null) {
-                    encoder.clearColorTexture(scTex[i][scReadIdx[i]], CLEAR_SHADOW_COLOR);
+                    scMask |= 1 << i;
                 }
             }
+        }
+        pendingClears.beginFrame(ctMask, readIdx, clearDepth1, clearDepth2, hasSh, clearShadow1, scMask, scReadIdx);
+    }
+
+    /** Attaches {@code colortex[c][side]} mip 0, folding or dropping any pending clear. */
+    void attachColortex(RenderPassDescriptor.Builder b, int c, int side, boolean dontLoad) {
+        GpuTextureView av = ctMipView[c][side][0];
+        if (dontLoad) {
+            pendingClears.dropColortex(c, side);
+            b.withAttachmentDontLoad(av);
+        } else if (pendingClears.consumeColortex(c, side)) {
+            b.withAttachment(av, colortexClearColor[c]);
+        } else {
+            b.withAttachment(av);
+        }
+    }
+
+    /** Attaches {@code depthtex0}, folding any pending {@code 1.0} clear into {@code LoadOp.CLEAR}. */
+    void attachDepth0(RenderPassDescriptor.Builder b) {
+        if (pendingClears.consumeDepth(0)) {
+            b.withAttachment(depthView0, 1.0f);
+        } else {
+            b.withAttachment(depthView0);
+        }
+    }
+
+    /** Attaches {@code shadowtex0}, folding any pending {@code 1.0} clear into {@code LoadOp.CLEAR}. */
+    void attachShadow0(RenderPassDescriptor.Builder b) {
+        if (pendingClears.consumeShadow(0)) {
+            b.withAttachment(shadowView0, 1.0f);
+        } else {
+            b.withAttachment(shadowView0);
+        }
+    }
+
+    /** Attaches {@code shadowcolor[si][side]}, folding or dropping any pending clear. */
+    void attachShadowcolor(RenderPassDescriptor.Builder b, int si, int side, boolean dontLoad) {
+        GpuTextureView sv = scView[si][side];
+        if (dontLoad) {
+            pendingClears.dropShadowcolor(si, side);
+            b.withAttachmentDontLoad(sv);
+        } else if (pendingClears.consumeShadowcolor(si, side)) {
+            b.withAttachment(sv, CLEAR_SHADOW_COLOR);
+        } else {
+            b.withAttachment(sv);
+        }
+    }
+
+    /** Flushes a still-pending clear on {@code colortex[c][side]} before sampling or mipgen. */
+    void flushColortexClear(CommandEncoder encoder, int c, int side) {
+        if (isColortexAllocated(c) && pendingClears.consumeColortex(c, side)) {
+            encoder.clearColorTexture(ctTex[c][side], colortexClearColor[c]);
+        }
+    }
+
+    /** Flushes a still-pending clear on {@code depthtex[idx]} (0, 1, or 2) before sampling. */
+    void flushDepthClear(CommandEncoder encoder, int idx) {
+        if (!pendingClears.consumeDepth(idx)) return;
+        GpuTexture t = idx == 0 ? depthTex0 : (idx == 1 ? depthTex1 : depthTex2);
+        if (t != null) {
+            encoder.clearDepthTexture(t, 1.0);
+        }
+    }
+
+    /** Flushes a still-pending clear on {@code shadowtex[idx]} (0 or 1) before sampling. */
+    void flushShadowClear(CommandEncoder encoder, int idx) {
+        if (!pendingClears.consumeShadow(idx)) return;
+        GpuTexture t = idx == 0 ? shadowTex0 : shadowTex1;
+        if (t != null) {
+            encoder.clearDepthTexture(t, 1.0);
+        }
+    }
+
+    /** Flushes a still-pending clear on {@code shadowcolor[si][side]} before sampling. */
+    void flushShadowcolorClear(CommandEncoder encoder, int si, int side) {
+        if (si >= 0 && si < SHADOWCOLOR_COUNT && scTex[si][side] != null
+            && pendingClears.consumeShadowcolor(si, side)) {
+            encoder.clearColorTexture(scTex[si][side], CLEAR_SHADOW_COLOR);
+        }
+    }
+
+    /**
+     * Flushes still-pending clears only for textures actually sampled by the upcoming render pass,
+     * applying the exact same attachment-hazard redirections as {@code bindOneSampler}.
+     */
+    void flushSampledClears(
+        CommandEncoder encoder,
+        int sampledCtMask,
+        int[] sampleCtSide,
+        int attachedCtMask,
+        int[] attachedCtSide,
+        int sampledScMask,
+        int attachedScMask,
+        int[] attachedScSide,
+        int sampledDepthMask,
+        boolean attachedDepth0,
+        int sampledShadowMask,
+        boolean attachedShadow0,
+        String overridePassName,
+        int overridePassKind
+    ) {
+        int cm = sampledCtMask;
+        while (cm != 0) {
+            int c = Integer.numberOfTrailingZeros(cm);
+            cm &= cm - 1;
+            if (isColortexAllocated(c)) {
+                int side = PendingClears.resolveSampledColortexSide(c, sampleCtSide, attachedCtMask, attachedCtSide);
+                if (pendingClears.isColortex(c, side)) {
+                    if (overridePassName != null && !isIntegerFormat(colortexFmt[c])
+                        && resolveCustomTexture(overridePassName, overridePassKind, "colortex" + c) != null) {
+                        continue;
+                    }
+                    flushColortexClear(encoder, c, side);
+                }
+            }
+        }
+        int dm = PendingClears.resolveSampledDepthMask(sampledDepthMask, attachedDepth0);
+        while (dm != 0) {
+            int d = Integer.numberOfTrailingZeros(dm);
+            dm &= dm - 1;
+            flushDepthClear(encoder, d);
+        }
+        if (shadowTex0 != null) {
+            int shm = PendingClears.resolveSampledShadowMask(sampledShadowMask, attachedShadow0);
+            while (shm != 0) {
+                int s = Integer.numberOfTrailingZeros(shm);
+                shm &= shm - 1;
+                flushShadowClear(encoder, s);
+            }
+            int scm = sampledScMask;
+            while (scm != 0) {
+                int si = Integer.numberOfTrailingZeros(scm);
+                scm &= scm - 1;
+                if (si < SHADOWCOLOR_COUNT) {
+                    boolean aliased = scTex[si][0] == scTex[si][1];
+                    int side = PendingClears.resolveSampledShadowcolorSide(
+                        si, scReadIdx, attachedScMask, attachedScSide, aliased);
+                    if (side >= 0) {
+                        flushShadowcolorClear(encoder, si, side);
+                    }
+                }
+            }
+        }
+    }
+
+    /** Copies {@code depthtex0} to {@code depthtex[dstIdx]} (1 or 2), skipping if still pending clear. */
+    void copyDepth0To(CommandEncoder encoder, int dstIdx) {
+        GpuTexture dst = dstIdx == 1 ? depthTex1 : depthTex2;
+        if (depthTex0 == null || dst == null) return;
+        if (pendingClears.onCopyDepth0To(dstIdx)) {
+            encoder.copyTextureToTexture(depthTex0, dst, 0, 0, 0, 0, 0, width, height);
+        }
+    }
+
+    /** Copies {@code shadowtex0} to {@code shadowtex1}, skipping if still pending clear. */
+    void copyShadow0To1(CommandEncoder encoder) {
+        if (shadowTex0 == null || shadowTex1 == null) return;
+        if (pendingClears.onCopyShadow0To1()) {
+            encoder.copyTextureToTexture(shadowTex0, shadowTex1, 0, 0, 0, 0, 0, shadowRes, shadowRes);
         }
     }
 
@@ -486,7 +835,9 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     /** Copies mip 0 of {@code colortex[c][srcSide]} to {@code colortex[c][dstSide]}. */
     void copyColortexMip0(CommandEncoder encoder, int c, int srcSide, int dstSide) {
         if (!isColortexAllocated(c) || srcSide == dstSide) return;
-        encoder.copyTextureToTexture(ctTex[c][srcSide], ctTex[c][dstSide], 0, 0, 0, 0, 0, ctW[c], ctH[c]);
+        if (pendingClears.onCopyColortexMip0(c, srcSide, dstSide)) {
+            encoder.copyTextureToTexture(ctTex[c][srcSide], ctTex[c][dstSide], 0, 0, 0, 0, 0, ctW[c], ctH[c]);
+        }
         if (ctMips[c] > 1) {
             ctMipDirty[c][dstSide] = true;
         }
@@ -516,8 +867,16 @@ public final class BloodstreamZipTargets implements AutoCloseable {
     void generateMipmaps(GpuDevice device, CommandEncoder encoder, int c, int side) {
         int mips = ctMips[c];
         GpuTexture dst = ctTex[c][side];
-        GpuTexture scratch = ctScratchTex[c];
-        if (mips <= 1 || dst == null || scratch == null) {
+        if (mips <= 1 || dst == null) {
+            return;
+        }
+        flushColortexClear(encoder, c, side);
+        if (MetalBackend.tryGenerateMipmaps(dst)) {
+            ctMipDirty[c][side] = false;
+            return;
+        }
+        GpuTexture scratch = ensureMipScratch(device, c);
+        if (scratch == null) {
             return;
         }
         CompiledRenderPipeline pipe = getOrCompileMipDown(device, colortexFmt[c]);
@@ -545,9 +904,40 @@ public final class BloodstreamZipTargets implements AutoCloseable {
         ctMipDirty[c][side] = false;
     }
 
+    private GpuTexture ensureMipScratch(GpuDevice device, int c) {
+        GpuTexture existing = ctScratchTex[c];
+        if (existing != null) {
+            return existing;
+        }
+        int mips = ctMips[c];
+        if (mips <= 1 || ctW[c] <= 0 || ctH[c] <= 0) {
+            return null;
+        }
+        // Separate scratch texture with identical mip count so copyTextureToTexture and
+        // FrontendRenderPass's same-texture hazard check are both strictly satisfied.
+        GpuTexture sc = device.createTexture("bsz_colortex" + c + "_mipscratch", RT_ALL, colortexFmt[c], ctW[c], ctH[c], 1, mips);
+        GpuTextureView[] views = new GpuTextureView[mips];
+        boolean owned = false;
+        try {
+            for (int m = 0; m < mips; m++) {
+                views[m] = device.createTextureView(sc, m, 1);
+            }
+            ctScratchTex[c] = sc;
+            ctScratchMipView[c] = views;
+            owned = true;
+            return sc;
+        } finally {
+            if (!owned) {
+                for (GpuTextureView v : views) closeView(v);
+                closeTex(sc);
+            }
+        }
+    }
+
     /** Converts forward-Z {@code depthtex0} ({@code [0..1]}) to reversed-Z ({@code 1.0 - d}) into {@code mainDepth}. */
     void writeInvertedDepth(GpuDevice device, CommandEncoder encoder, GpuTextureView mainDepthView) {
         if (depthView0 == null || mainDepthView == null) return;
+        flushDepthClear(encoder, 0);
         CompiledRenderPipeline pipe = getOrCompileDepthInvert(device);
         if (pipe == null) return;
         RenderPassDescriptor.Builder b = RenderPassDescriptor.builder(() -> "bsz:depth_invert", depthOnlyLayout);
@@ -1301,6 +1691,7 @@ public final class BloodstreamZipTargets implements AutoCloseable {
         }
         width = 0;
         height = 0;
+        pendingClears.resetViewport();
     }
 
     private void closeShadowTargets() {
@@ -1314,6 +1705,7 @@ public final class BloodstreamZipTargets implements AutoCloseable {
             scTex[i][0] = closeTex(scTex[i][0]);
         }
         shadowRes = 0;
+        pendingClears.resetShadow();
     }
 
     private void closePackTextures() {
@@ -1359,6 +1751,7 @@ public final class BloodstreamZipTargets implements AutoCloseable {
         activeBundle = null;
         Arrays.fill(readIdx, 0);
         Arrays.fill(scReadIdx, 0);
+        pendingClears.resetAll();
     }
 
     private static GpuTextureView closeView(GpuTextureView v) {

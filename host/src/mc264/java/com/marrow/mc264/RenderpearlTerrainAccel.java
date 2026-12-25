@@ -881,8 +881,8 @@ public final class RenderpearlTerrainAccel {
                         bumpOccInvalidateEpoch();
                     }
                 }
-                bumpMeshUploadEpoch();
             }
+            bumpMeshUploadEpoch();
         }
     }
 
