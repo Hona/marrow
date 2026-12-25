@@ -578,27 +578,59 @@ public final class Mc264XraySync {
         if (rc < 0) {
             return false;
         }
+        syncRemoteSubscription(runtime, isRemote, conn);
+        return true;
+    }
+
+    /**
+     * Refreshes the cached toggle key code and, when connected to a remote server, pushes an
+     * updated {@code MXR1} {@code SUBSCRIBE} frame (or unsubscribes and clears the cached remote
+     * view when disabled) after a client-side {@code marrow.xray*} config change.
+     */
+    public void syncRemoteSubscription(HostCoreRuntime runtime, boolean isRemote, Connection conn) {
+        if (runtime == null || !runtime.isInitialized()) {
+            return;
+        }
         ClientState st = queryClientState(runtime);
+        syncRemoteSubscriptionCore(
+            st,
+            isRemote,
+            frame -> sendC2s(conn, frame),
+            () -> runtime.setControlBytes(CTL_REMOTE_APPLY, EMPTY_BYTES)
+        );
+    }
+
+    /** Pure client-thread remote subscription sync after a {@code marrow.xray*} config change. */
+    void syncRemoteSubscriptionCore(
+        ClientState st,
+        boolean isRemote,
+        Consumer<byte[]> c2sSink,
+        Runnable clearRemoteView
+    ) {
         if (st != null) {
             setKeyCode(st.keyCode());
         }
-        if (isRemote) {
-            boolean enabled = st != null && st.enabled();
-            int radius = st != null ? PackSyncCodec.clampServerRadius(st.radius()) : PackSyncCodec.MXR1_MAX_SERVER_RADIUS;
-            int mask = st != null ? (st.domainMask() & PackSyncCodec.MXR1_DOMAIN_MASK_ALL) : PackSyncCodec.MXR1_DOMAIN_MASK_ALL;
-            if (mask == 0) {
-                mask = PackSyncCodec.MXR1_DOMAIN_MASK_ALL;
-            }
-            if (enabled || clientSubscribedRemote) {
-                clientSubscribedRemote = enabled;
-                sendC2s(conn, PackSyncCodec.encodeXraySubscribe(enabled, radius, mask));
-            }
-            if (!enabled && clientHasRemoteView) {
-                runtime.setControlBytes(CTL_REMOTE_APPLY, EMPTY_BYTES);
-                clientHasRemoteView = false;
+        if (!isRemote) {
+            return;
+        }
+        boolean enabled = st != null && st.enabled();
+        int radius = st != null ? PackSyncCodec.clampServerRadius(st.radius()) : PackSyncCodec.MXR1_MAX_SERVER_RADIUS;
+        int mask = st != null ? (st.domainMask() & PackSyncCodec.MXR1_DOMAIN_MASK_ALL) : PackSyncCodec.MXR1_DOMAIN_MASK_ALL;
+        if (mask == 0) {
+            mask = PackSyncCodec.MXR1_DOMAIN_MASK_ALL;
+        }
+        if (enabled || clientSubscribedRemote) {
+            clientSubscribedRemote = enabled;
+            if (c2sSink != null) {
+                c2sSink.accept(PackSyncCodec.encodeXraySubscribe(enabled, radius, mask));
             }
         }
-        return true;
+        if (!enabled && clientHasRemoteView) {
+            clientHasRemoteView = false;
+            if (clearRemoteView != null) {
+                clearRemoteView.run();
+            }
+        }
     }
 
     /**

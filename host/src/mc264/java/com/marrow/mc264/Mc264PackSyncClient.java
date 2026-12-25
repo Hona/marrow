@@ -12,10 +12,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.function.ToIntBiFunction;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +64,7 @@ public final class Mc264PackSyncClient {
     public static final String CTL_SWAP_BEGIN = "marrow.ctl.pack.swap_begin";
     public static final String CTL_SWAP_COMMIT = "marrow.ctl.pack.swap_commit";
     public static final String CTL_SWAP_ABORT = "marrow.ctl.pack.swap_abort";
+    public static final String CTL_CFG_SET_REMOTE_SCOPE = "marrow.ctl.cfg.set_remote_scope";
 
     private static final int PACK_SWAP_ERR_BUDGET = -10;
     private static final int PACK_SWAP_ERR_POLICY = -12;
@@ -716,11 +720,11 @@ public final class Mc264PackSyncClient {
 
         if (!Mc264RegistrySwap.isAppendModeDirty()) {
             if (emptyOffer && !swappedFromBaseline && curReqHash == 0L && curRegDigest == 0L && curCanonHash == 0L) {
-                completeSamePackSkip(s, curReqHash, curCanonHash, curRegDigest);
+                completeSamePackSkip(mc, s, curReqHash, curCanonHash, curRegDigest);
                 return;
             }
             if (!emptyOffer && canSkipSamePack(offer, serverDirKey, curReqHash, curCanonHash, curRegDigest)) {
-                completeSamePackSkip(s, curReqHash, curCanonHash, curRegDigest);
+                completeSamePackSkip(mc, s, curReqHash, curCanonHash, curRegDigest);
                 return;
             }
         }
@@ -1195,7 +1199,7 @@ public final class Mc264PackSyncClient {
 
         // Keep remote_session=true while tearing down an earlier remote pack so flush_mod_configs
         // writes strictly to that server's remote_cfg_dir.
-        if (swappedFromBaseline) {
+        if (swappedFromBaseline || samePackRemoteActive) {
             runtime.publishSessionState(false, true);
         }
 
@@ -1481,16 +1485,157 @@ public final class Mc264PackSyncClient {
         return true;
     }
 
-    private void completeSamePackSkip(ActiveSession s, long reqHash, long canonHash, long regDigest) {
-        s.samePackSkipped = true;
-        if (!swappedFromBaseline) {
-            this.samePackRemoteActive = true;
+    /**
+     * Collects the server's {@code SIDE_BOTH} non-{@code data_only} mod IDs for a same-pack
+     * {@code 0 ms} skip by matching advertised manifest entries against locally mounted
+     * {@code .clot}s. Excludes {@code SIDE_CLIENT}, {@code SIDE_SERVER}, {@code data_only},
+     * invalid, and reserved overlay mod IDs.
+     */
+    static List<String> collectSamePackServerModIds(
+        PackSyncCodec.OfferManifest manifest,
+        List<Path> mountedClots
+    ) throws IOException {
+        if (manifest == null || manifest.entries().isEmpty() || mountedClots == null || mountedClots.isEmpty()) {
+            return List.of();
         }
+        HashSet<String> advertisedNonDataIds = new HashSet<>();
+        HashSet<Long> advertisedUnlistedHashes = new HashSet<>();
+        for (PackSyncCodec.ManifestEntry e : manifest.entries()) {
+            if (PackSyncCodec.ENTRY_KIND_DATA_ONLY.equals(e.kind())) {
+                continue;
+            }
+            advertisedNonDataIds.add(e.id());
+            if (PackSyncCodec.ENTRY_KIND_UNLISTED_BINARY.equals(e.kind()) && e.requiredPackHash() != null) {
+                advertisedUnlistedHashes.add(Long.valueOf(TrustedServersStore.parseHexU64Strict(e.requiredPackHash())));
+            }
+        }
+        if (advertisedNonDataIds.isEmpty()) {
+            return List.of();
+        }
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        for (Path p : mountedClots) {
+            if (p == null) {
+                continue;
+            }
+            Mc264PackSync.ClotSummary cs = Mc264PackSync.inspectClot(p);
+            if (cs.isEligibleDataOnly()) {
+                continue;
+            }
+            boolean fusedUnlistedMatch = false;
+            if (cs.meta() != null
+                && advertisedUnlistedHashes.contains(Long.valueOf(cs.meta().requiredPackHash()))) {
+                for (Mc264PackSync.ClotModEntry m : cs.mods()) {
+                    if (advertisedNonDataIds.contains(m.id())) {
+                        fusedUnlistedMatch = true;
+                        break;
+                    }
+                }
+            }
+            for (Mc264PackSync.ClotModEntry m : cs.mods()) {
+                if (m.side() != Mc264PackSync.SIDE_BOTH) {
+                    continue;
+                }
+                if (!fusedUnlistedMatch && !advertisedNonDataIds.contains(m.id())) {
+                    continue;
+                }
+                if (MarrowServerConfigSync.isValidModCfgId(m.id())
+                    && !MarrowServerConfigSync.isDeniedOverlayModId(m.id())) {
+                    out.add(m.id());
+                    if (out.size() > Mc264PackSync.MAX_MOD_SLOTS) {
+                        throw new IllegalArgumentException("Remote pack exceeds " + Mc264PackSync.MAX_MOD_SLOTS + " server_mod_ids.");
+                    }
+                }
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /** Serializes a {@value #CTL_CFG_SET_REMOTE_SCOPE} UTF-8 JSON payload. */
+    static String buildRemoteScopeJson(Path remoteCfgDir, Collection<String> serverModIds) {
+        if (remoteCfgDir == null) {
+            throw new IllegalArgumentException("remoteCfgDir is required");
+        }
+        String dirStr = remoteCfgDir.toAbsolutePath().normalize().toString();
+        if (dirStr.isEmpty() || dirStr.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Invalid remoteCfgDir");
+        }
+        StringBuilder sb = new StringBuilder(64 + dirStr.length());
+        sb.append("{\"server_mod_ids\":[");
+        if (serverModIds != null) {
+            boolean first = true;
+            for (String id : serverModIds) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                HostCoreRuntime.appendJsonString(sb, id);
+            }
+        }
+        sb.append("],\"remote_cfg_dir\":");
+        HostCoreRuntime.appendJsonString(sb, dirStr);
+        sb.append('}');
+        return sb.toString();
+    }
+
+    /**
+     * Creates {@code remoteCfgDir}, computes the same-pack {@code server_mod_ids}, and sends
+     * {@value #CTL_CFG_SET_REMOTE_SCOPE} before {@code READY}.
+     */
+    static int applySamePackRemoteScope(
+        Path remoteCfgDir,
+        PackSyncCodec.OfferManifest manifest,
+        List<Path> mountedClots,
+        ToIntBiFunction<String, String> setControl
+    ) throws IOException {
+        Objects.requireNonNull(setControl, "setControl");
+        List<String> serverModIds = collectSamePackServerModIds(manifest, mountedClots);
+        Path normalized = remoteCfgDir.toAbsolutePath().normalize();
+        Files.createDirectories(normalized);
+        String json = buildRemoteScopeJson(normalized, serverModIds);
+        return setControl.applyAsInt(CTL_CFG_SET_REMOTE_SCOPE, json);
+    }
+
+    private void completeSamePackSkip(Minecraft mc, ActiveSession s, long reqHash, long canonHash, long regDigest) {
+        if (!swappedFromBaseline) {
+            // Keep remote_session=true while transferring between two same-pack servers so the
+            // outgoing flush inside set_remote_scope writes to the previous server's remote_cfg_dir.
+            if (samePackRemoteActive) {
+                runtime.publishSessionState(false, true);
+            }
+            final int scopeRc;
+            try {
+                Path remoteCfgDir = runtime.remoteServerWorldDir(s.rawAddress, s.fallbackName, s.isLan, s.isRealm)
+                    .resolve("config");
+                scopeRc = applySamePackRemoteScope(
+                    remoteCfgDir, s.offer.manifest(), runtime.mountedClotPaths(), runtime::setControl
+                );
+            } catch (IOException | IllegalArgumentException e) {
+                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_POLICY_REJECT,
+                    "Failed preparing remote config scope: " + e.getMessage());
+                return;
+            }
+            if (scopeRc < 0) {
+                runtime.diagnostics().warn("CFG_REMOTE_SCOPE_FAIL",
+                    CTL_CFG_SET_REMOTE_SCOPE + " returned rc=" + scopeRc);
+                declineAndDisconnect(mc, s, PackSyncCodec.DECLINE_POLICY_REJECT,
+                    "Failed activating remote config scope (rc=" + scopeRc + ").");
+                return;
+            }
+            runtime.invalidatePublishedSessionCaches();
+            this.samePackRemoteActive = true;
+            this.activeRemoteHasServerModIds = true;
+            this.activeRemoteServerKey = s.serverDirKey;
+        }
+        s.samePackSkipped = true;
         this.activeRemoteConnection = s.connection;
         runtime.publishSessionState(false, true);
         runtime.publishHostServiceCapsMask(HostCoreRuntime.SVC_CLIENT_REMOTE_MASK);
         if (s.pendingCfgSnapshot != null) {
-            runtime.setControlBytes(MarrowServerConfigSync.CTL_CFG_SERVER_APPLY, s.pendingCfgSnapshot);
+            int cfgRc = runtime.setControlBytes(MarrowServerConfigSync.CTL_CFG_SERVER_APPLY, s.pendingCfgSnapshot);
+            if (cfgRc < 0) {
+                runtime.diagnostics().warn("CFG_SYNC_APPLY_REJECTED",
+                    "Rejected queued same-pack MCS1 SNAPSHOT rc=" + cfgRc);
+            }
             s.pendingCfgSnapshot = null;
         }
         sendPackSync(s.listener, PackSyncCodec.encodeReady(s.offer.nonce(), reqHash, canonHash, regDigest));
@@ -1661,6 +1806,8 @@ public final class Mc264PackSyncClient {
         this.activeRemoteConnection = null;
         if (swappedFromBaseline) {
             restoreBaselineNowOrDefer(mc, true);
+        } else if (samePackRemoteActive) {
+            clearSamePackRemoteConfig();
         }
         disconnectListener(mc, conn, userMsg);
     }
@@ -1671,6 +1818,8 @@ public final class Mc264PackSyncClient {
         handleDisconnectionOnce(conn);
         if (!transferDeferred && swappedFromBaseline) {
             restoreBaselineNowOrDefer(mc, true);
+        } else if (!transferDeferred && samePackRemoteActive) {
+            clearSamePackRemoteConfig();
         }
         if (mc != null && mc.gui != null && mc.gui.screen() instanceof MarrowPackConsentScreen) {
             showFallbackDisconnected(mc, Component.literal("Connection lost during modpack sync."));

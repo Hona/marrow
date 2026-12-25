@@ -1012,11 +1012,26 @@ public final class Mc264TimelineSidecar {
      * Returns the assigned {@code snapshot_id >= 1}, or a negative error code.
      */
     public long takeSnapshot(MinecraftServer srv, HostCoreRuntime runtime, WorldHooks hooks, String label) {
+        return takeSnapshot(srv, runtime, hooks, label, System.currentTimeMillis());
+    }
+
+    /**
+     * Captures a paired native + JVM sidecar snapshot (singleplayer-gated) with an explicit
+     * wall-clock timestamp in Unix milliseconds.
+     * Returns the assigned {@code snapshot_id >= 1}, or a negative error code.
+     */
+    public long takeSnapshot(
+        MinecraftServer srv,
+        HostCoreRuntime runtime,
+        WorldHooks hooks,
+        String label,
+        long nowUnixMs
+    ) {
         if (!isSingleplayerAllowed(srv) || runtime == null || !runtime.isInitialized()) {
             return -3L;
         }
         syncPackEpoch(runtime.packEpoch());
-        return takeSnapshotWith(srv, nativeOpsFor(runtime), hooks, label, System.currentTimeMillis(), true);
+        return takeSnapshotWith(srv, nativeOpsFor(runtime), hooks, label, nowUnixMs, true);
     }
 
     long takeSnapshotWith(
@@ -1380,7 +1395,7 @@ public final class Mc264TimelineSidecar {
         nextBlockSeq = fromSeq;
     }
 
-    private static String formatRewindFailure(RewindResult res) {
+    static String formatRewindFailure(RewindResult res) {
         return switch (res.status()) {
             case BLOCK_DELTA_OVERFLOW ->
                 "Cannot rewind to #" + res.snapshotId() + ": more than " + MAX_BLOCK_DELTAS

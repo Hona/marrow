@@ -1340,13 +1340,26 @@ test "pack_swap_quarantine_enable_restart_and_disable_cleanup" {
             let ms: i32 = rt_pack_commit_single_with(mut c_sl[0u64], "{\"staged_clot_slot\":${cs},\"rev\":1}")
             assert ms == 0i32
 
-            // Seed input_write and audio stream on slot 0, then disable -> cleared!
+            // Seed input_write, audio stream, and dynamic tooltip lines on slot 0 (plus slot 1), then disable -> slot 0 cleared!
             let stream_id: u32 = {
                 let bh: u64 = bridge_handle()
                 let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
                 let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
                 assert rt_input_write_set_held(mut b_sl[0u64], 0u32, 0u32, true)
                 let sid: u32 = rt_audio_stream_open(mut b_sl[0u64], 0u32)
+                b_sl[0u64].hud.tooltip_target = .Some(marrow.HoveredTooltip {
+                    seq: 1u64
+                    item_hash: prim.id_hash_full("alpha:item")
+                    ns_hash: prim.id_hash_full("alpha")
+                    count: 1u32
+                    damage: 0u32
+                    max_damage: 0u32
+                    meta_id: 0u32
+                    slot: 0i32
+                    flags: 0u32
+                })
+                assert rt_tooltip_add_line(mut b_sl[0u64].hud, 0u32, 0xFFFFFFu32, 0u32, "from-slot-0")
+                assert rt_tooltip_add_line(mut b_sl[0u64].hud, 1u32, 0x55FFFFu32, 0u32, "from-slot-1")
                 rt_box_put<HostBridge>(bh, move b_bx)
                 sid
             }
@@ -1360,6 +1373,9 @@ test "pack_swap_quarantine_enable_restart_and_disable_cleanup" {
                 let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
                 assert b_sl[0u64].mod_held_actions[0u64] == 0u32
                 assert !rt_audio_stream_close(mut b_sl[0u64], 0u32, stream_id)
+                assert b_sl[0u64].hud.tooltip_lines.len() == 1u64
+                assert b_sl[0u64].hud.tooltip_lines[0u64].mod_slot == 1u32
+                rt_hud_clear_tooltip_all(mut b_sl[0u64].hud)
                 rt_box_put<HostBridge>(bh, move b_bx)
             }
             assert rt_mod_set_enabled_with_dyn(mut c_sl[0u64], 0u32, true) == 0i32
@@ -1933,6 +1949,330 @@ test "pack_swap_post_teardown_reset_binding_data_only_and_stale_gen" {
             c_sl[0u64].mc_font_ascii_rgba.clear()
             c_sl[0u64].mc_font_ascii_w = 0u32
             c_sl[0u64].mc_font_ascii_h = 0u32
+        }
+    }
+}
+
+test "cfg_overlay_set_remote_scope_same_pack_isolation_and_clear" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_rscope_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let rcfg1: str = path_join(gdir, ".marrow/servers/s1/config")
+        let rcfg2: str = path_join(gdir, ".marrow/servers/s2/config")
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 1. Seed local config/alpha.bcfg and a prior per-server s1/config/alpha.bcfg.
+        pst_make_dir(path_join(gdir, "config"))
+        pst_make_dir(rcfg1)
+        pst_make_dir(rcfg2)
+        let local_alpha: str = path_join(gdir, "config/alpha.bcfg")
+        let local_cli: str = path_join(gdir, "config/clientonly.bcfg")
+        pst_write_file(local_alpha, "rate = \"5\"\nkeep = \"local\"\n")
+        pst_write_file(path_join(rcfg1, "alpha.bcfg"), "prev_s1 = \"yes\"\n")
+
+        pst_reset_runtime(f_addr, gdir)
+        let bh: u64 = bridge_handle()
+        let empty: [u8; 0] = []
+        let no_unsets: [str; 0] = []
+
+        // Host-only: blocked from plain rt_set_config (Save.cfg_set / POST /config path).
+        let j_s1: str = "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}"
+        assert test_set_cfg(0u64, "marrow.ctl.cfg.set_remote_scope", j_s1) == CTL_ERR_DENIED
+
+        // 2. Strict JSON / mod_id / path / gate rejections via rt_dispatch_ctl (no state mutation).
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].local_singleplayer = true
+
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", empty) == CTL_ERR_INVALID
+            let big: Vec<u8> = Vec.filled<u8>(CFG_REMOTE_SCOPE_MAX_BYTES + 1u64, ' ')
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", big.view_of()) == CTL_ERR_INVALID
+            let bad_utf8: [u8; 2] = ['{', 0xFFu8]
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", bad_utf8) == CTL_ERR_INVALID
+            let raw_nul: str = "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":\"a\\u0000b\"}"
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", raw_nul) == CTL_ERR_INVALID
+            let emb_nul: Vec<u8> = std.bytes.of_str(j_s1)
+            emb_nul.push(0u8)
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", emb_nul.view_of()) == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "[]") == CTL_ERR_INVALID
+            let bad_dirs: [str; 8] = [
+                "",
+                "servers/../config",
+                "servers\\..\\config",
+                "\\\\srv\\share\\config",
+                "//srv/share/config",
+                "servers/a:b/config",
+                "/",
+                ".",
+            ]
+            let bdi: u64 = 0u64
+            while bdi < bad_dirs.len() {
+                let jb: str = "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":${pst_json_escape(bad_dirs[bdi])}}"
+                assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", jb) == CTL_ERR_INVALID
+                bdi += 1u64
+            }
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":\"C:\\\\\"}") == CTL_ERR_INVALID
+            assert is_safe_path_str("C:\\marrow\\servers\\s1\\config", MAX_FS_PATH_BYTES)
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[\"alpha\"]}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":${pst_json_escape(rcfg1)},\"extra\":1}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[],\"server_mod_ids\":[],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[\"../evil\"],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}") == CTL_ERR_INVALID
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", "{\"server_mod_ids\":[\"BAD!\"],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}") == CTL_ERR_INVALID
+
+            let denied_ids: [str; 4] = ["marrow", "ui", "bloodstream", "clot_path2"]
+            let di: u64 = 0u64
+            while di < denied_ids.len() {
+                let jd: str = "{\"server_mod_ids\":[\"alpha\",\"${denied_ids[di]}\"],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}"
+                assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", jd) == CTL_ERR_DENIED
+                di += 1u64
+            }
+
+            // Dedicated server and in-flight pack swap staging are rejected.
+            let prev_flags: u32 = c_sl[0u64].host_flags
+            c_sl[0u64].host_flags = prev_flags | wire.HOST_FLAG_SERVER
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", j_s1) == CTL_ERR_DENIED
+            c_sl[0u64].host_flags = prev_flags
+            c_sl[0u64].pack_swap_staging = true
+            assert rt_dispatch_ctl(mut c_sl[0u64], "marrow.ctl.cfg.set_remote_scope", j_s1) == PACK_SWAP_ERR_STATE
+            c_sl[0u64].pack_swap_staging = false
+            assert c_sl[0u64].local_singleplayer
+        }
+
+        // 3. Load local config, stage dirty local edits, then switch to s1 via set_remote_scope.
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].local_singleplayer = true
+            c_sl[0u64].xray_enabled = true
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                let _n: u32 = load_all_mod_configs(gdir, mut b_sl[0u64])
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "local_dirty", "saved")
+                rtw_save_cfg_set(mut b_sl[0u64], "clientonly", "theme", "stone")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            rt_pt_sync_bridge_flag(true)
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_s1) == CTL_OK
+
+            // Pending local edits were flushed to local config/ before switching scope.
+            let loc_after_enter: str = pst_read_text(local_alpha)
+            assert loc_after_enter.contains("local_dirty")
+            assert loc_after_enter.contains("saved")
+            assert pst_read_text(local_cli).contains("stone")
+
+            // Session flags, caps mask, agent gate, and port_telem bridge flag are synced.
+            assert !c_sl[0u64].local_singleplayer
+            assert c_sl[0u64].host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+            assert c_sl[0u64].host_svc_caps_explicit
+            assert c_sl[0u64].agent.remote_session
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.remote_cfg_dir == rcfg1
+                assert b_sl[0u64].mod_cfg.server_mod_ids.contains("alpha")
+                assert b_sl[0u64].sim.host_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+                assert !b_sl[0u64].port_telem_enabled
+                // Local alpha bucket was evicted; s1/config/alpha.bcfg was loaded; clientonly stays.
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.keep", "gone") == "gone"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.prev_s1", "no") == "yes"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "clientonly.theme", "no") == "stone"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 4. MCS1 SNAPSHOT applies cleanly for alpha, while unlisted clientonly is rejected.
+            let bad_snap: [(str, str); 1] = [("clientonly.theme", "hacked")]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(1u8, 1u8, 1u32, bad_snap, no_unsets).view_of()) == CTL_ERR_DENIED
+            let ok_snap: [(str, str); 1] = [("alpha.rate", "77")]
+            assert rt_cfg_server_apply_with(mut c_sl[0u64], pst_encode_mcs1(1u8, 1u8, 2u32, ok_snap, no_unsets).view_of()) == 1i32
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "fb") == "77"
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "note", "from-s1")
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 5. Same-pack transfer s1 -> s2 flushes s1 to rcfg1, clears overlay, isolates s2.
+            let j_s2: str = "{\"server_mod_ids\":[\"alpha\"],\"remote_cfg_dir\":${pst_json_escape(rcfg2)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_s2) == CTL_OK
+            let s1_txt: str = pst_read_text(path_join(rcfg1, "alpha.bcfg"))
+            assert s1_txt.contains("from-s1")
+            assert !s1_txt.contains("local_dirty")
+            assert !s1_txt.contains("77")
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.note", "gone") == "gone"
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "note", "from-s2")
+                // Simulate a mis-ordered session_state(remote=0) right before server_clear.
+                b_sl[0u64].mod_cfg.remote_session = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 6. server_clear still flushes dirty s2 to rcfg2, never local config/, restores caps & local .bcfg.
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            assert pst_read_text(path_join(rcfg2, "alpha.bcfg")).contains("from-s2")
+            let loc_final: str = pst_read_text(local_alpha)
+            assert loc_final == loc_after_enter
+            assert !loc_final.contains("from-s1") && !loc_final.contains("from-s2")
+            assert c_sl[0u64].host_svc_caps_mask == rt_default_host_svc_caps(c_sl[0u64].host_flags)
+            assert !c_sl[0u64].host_svc_caps_explicit
+            assert !c_sl[0u64].agent.remote_session
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].mod_cfg.remote_session
+                assert b_sl[0u64].mod_cfg.server_mod_ids.len() == 0u64
+                assert b_sl[0u64].mod_cfg.remote_cfg_dir.len() == 0u64
+                assert b_sl[0u64].mod_cfg.server_overlay.len() == 0u64
+                assert b_sl[0u64].sim.host_caps_mask == c_sl[0u64].host_svc_caps_mask
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "fb") == "5"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.local_dirty", "fb") == "saved"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.note", "gone") == "gone"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            // 7. Empty server_mod_ids (empty / data_only-only offer) + early remote_session=false
+            //    still restores host_svc_caps_mask and agent.remote_session on server_clear.
+            let j_empty: str = "{\"server_mod_ids\":[],\"remote_cfg_dir\":${pst_json_escape(rcfg1)}}"
+            assert rt_cfg_set_remote_scope_with(mut c_sl[0u64], j_empty) == CTL_OK
+            assert c_sl[0u64].host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK
+            assert c_sl[0u64].agent.remote_session
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].mod_cfg.remote_session = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            assert c_sl[0u64].host_svc_caps_mask == rt_default_host_svc_caps(c_sl[0u64].host_flags)
+            assert !c_sl[0u64].host_svc_caps_explicit
+            assert !c_sl[0u64].agent.remote_session
+
+            // 8. Non-empty server_mod_ids with empty remote_cfg_dir + early remote_session=false
+            //    never flushes dirty in-memory remote edits into local config/.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].mod_cfg.remote_session = true
+                b_sl[0u64].mod_cfg.remote_cfg_dir = ""
+                let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert("alpha")
+                rtw_save_cfg_set(mut b_sl[0u64], "alpha", "memonly", "leak-if-local")
+                b_sl[0u64].mod_cfg.remote_session = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert rt_cfg_server_clear_with(mut c_sl[0u64], empty) == CTL_OK
+            assert pst_read_text(local_alpha) == loc_after_enter
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.memonly", "gone") == "gone"
+                assert rt_cfg_lookup_with_overlay(b_sl[0u64], "alpha.rate", "fb") == "5"
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+        }
+    }
+}
+
+test "pack_swap_teardown_clears_tooltips_and_resets_lossy_net_keeping_rings" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp: std.r#test.TempDir = try {
+            std.r#test.TempDir.with_prefix("marrow_pst_td_")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        let gdir: str = tmp.path().clone()
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ring_len: u64 = 4096u64
+        let tx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let rx_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        let dh: u64 = rt_slot_new<PstDynState>(PstDynState.new())
+        defer {
+            rt_shutdown()
+            let _ = rt_slot_try_drop<PstDynState>(dh)
+            RtC.mrt_free(tx_addr)
+            RtC.mrt_free(rx_addr)
+            RtC.mrt_free(f_addr)
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        pst_reset_runtime(f_addr, gdir)
+        let bh: u64 = bridge_handle()
+        provide { PstMockDyn(dh) } {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            defer rt_box_put<RuntimeCore>(ch, move c_bx)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+
+            c_sl[0u64].tooltip_lines_wire.push(0x4Du8)
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].in_item_tooltip = true
+                b_sl[0u64].hud.tooltip_target = .Some(marrow.HoveredTooltip {
+                    seq: 9u64
+                    item_hash: prim.id_hash_full("ember:ingot")
+                    ns_hash: prim.id_hash_full("ember")
+                    count: 1u32
+                    damage: 0u32
+                    max_damage: 0u32
+                    meta_id: 0u32
+                    slot: 0i32
+                    flags: 0u32
+                })
+                assert rt_tooltip_add_line(mut b_sl[0u64].hud, 0u32, 0xFFFFFFu32, 0u32, "stale")
+                let ln: LossyNetState = rt_lossy_net_state_new()
+                ln.tx_ring_addr = tx_addr
+                ln.tx_ring_len = ring_len
+                ln.rx_ring_addr = rx_addr
+                ln.rx_ring_len = ring_len
+                ln.client.peers.push(LossyPeerEntry { peer_id: 0u32, transport: marrow.NET_TRANSPORT_UDP })
+                ln.server.peers.push(LossyPeerEntry { peer_id: 7u32, transport: marrow.NET_TRANSPORT_TCP })
+                b_sl[0u64].lossy_net = .Some(std.Box.new<LossyNetState>(move ln))
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+
+            ps_teardown_for_full_swap(mut c_sl[0u64])
+
+            assert c_sl[0u64].tooltip_lines_wire.len() == 0u64
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert !b_sl[0u64].in_item_tooltip
+                assert b_sl[0u64].hud.tooltip_target.is_none()
+                assert b_sl[0u64].hud.tooltip_lines.len() == 0u64
+                let .Some(ln_bx) = std.mem.take<Option<std.Box<LossyNetState>>>(mut b_sl[0u64].lossy_net) else {
+                    assert false
+                    rt_box_put<HostBridge>(bh, move b_bx)
+                    return
+                }
+                let ln_sl: [LossyNetState] = std.Box.view_of_mut<LossyNetState>(mut ln_bx)
+                assert ln_sl[0u64].tx_ring_addr == tx_addr && ln_sl[0u64].tx_ring_len == ring_len
+                assert ln_sl[0u64].rx_ring_addr == rx_addr && ln_sl[0u64].rx_ring_len == ring_len
+                assert ln_sl[0u64].client.peers.len() == 0u64
+                assert ln_sl[0u64].server.peers.len() == 0u64
+                b_sl[0u64].lossy_net = .Some(move ln_bx)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
         }
     }
 }

@@ -59,6 +59,8 @@ public final class Mc264CommandsTest {
         testSendUnattendedAndSuggestionBoxBytecode();
         testServerCommandAccessGates();
         testServerCommandDispatch();
+        testServerCommandTimelineSidecarWiring();
+        testClientLocalXraySyncsRemoteSubscription();
         testPackLoadRequestResultAndEffectParticleGuard();
         if (hasRuntimeDeps()) {
             testSuggestionBoxRegistration();
@@ -302,7 +304,8 @@ public final class Mc264CommandsTest {
             check(Mc264ServerCommands.checkAccess(bad, "reload-config", "") != null, "reject reload-config for " + bad);
         }
 
-        // Dedicated op 2 can snapshot/rewind/ff, cannot config reload / reload-config / xray allow_all / catchup.
+        // Dedicated op 2 passes checkAccess for snapshot/rewind (defaultSidecarHook still enforces
+        // unpublished singleplayer at execution time with rc=-3), and is denied admin/catchup subs.
         check(Mc264ServerCommands.checkAccess(op2Ded, "snapshot", "") == null, "op2 ded snapshot");
         check(Mc264ServerCommands.checkAccess(op2Ded, "rewind", "1") == null, "op2 ded rewind");
         check(Mc264ServerCommands.checkAccess(op2Ded, "config", "reload") != null, "op2 ded config reload denied");
@@ -391,6 +394,192 @@ public final class Mc264CommandsTest {
         check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow catchup").getFirst().ok(), "clamped catchup ok");
         check(calls.stream().anyMatch(c -> c.startsWith("ctl:marrow.ctl.sim.start_ff=") && c.contains("\"ticks\":576000")),
             "catchup clamps pending_catchup.ticks to MAX_SIM_TICKS");
+    }
+
+    private static void testServerCommandTimelineSidecarWiring() {
+        Mc264TimelineSidecar sidecar = new Mc264TimelineSidecar();
+        Mc264ServerCommands.TimelineSidecarHook hook = Mc264ServerCommands.defaultSidecarHook(sidecar, null);
+        // Without a local singleplayer MinecraftServer, defaultSidecarHook fails closed.
+        check(hook.snapshot(null, null, "x", 10L) == -3, "defaultSidecarHook snapshot denies null server");
+        check(hook.rewind(null, null, 0L) == -3, "defaultSidecarHook rewind denies null server");
+        check(hook.rewindDetailed(null, null, 0L).status() == Mc264TimelineSidecar.RewindStatus.DENIED_NOT_SINGLEPLAYER,
+            "defaultSidecarHook rewindDetailed denies null server");
+        check(hook.startFastForward(null, null, 100L, 1000L, false, "ff") == -3,
+            "defaultSidecarHook startFastForward denies null server");
+        check(hook.runForecast(null, null, 100L, 1000L, false) == -3,
+            "defaultSidecarHook runForecast denies null server");
+        check(hook.cancelFastForward(null, null) == -3, "defaultSidecarHook cancelFastForward denies null server");
+
+        // RewindResult -> rc and reply formatting.
+        var okPlain = new Mc264TimelineSidecar.RewindResult(
+            Mc264TimelineSidecar.RewindStatus.OK, 5L, 5, 1, 2, 0, 1, 0);
+        check(Mc264ServerCommands.rewindResultToRc(okPlain) == 5, "rewindResultToRc OK");
+        check("Rewound to snapshot #5.".equals(Mc264ServerCommands.formatRewindReply(okPlain).message()),
+            "formatRewindReply OK plain");
+        var okSkip = new Mc264TimelineSidecar.RewindResult(
+            Mc264TimelineSidecar.RewindStatus.OK, 5L, 5, 1, 2, 3, 1, 4);
+        Mc264ServerCommands.CommandReply skipReply = Mc264ServerCommands.formatRewindReply(okSkip);
+        check(skipReply.ok() && skipReply.message().contains("3 unloaded block(s)")
+            && skipReply.message().contains("4 unloaded container(s)"), "formatRewindReply skipped counts");
+        var ovf = Mc264TimelineSidecar.RewindResult.fail(
+            Mc264TimelineSidecar.RewindStatus.BLOCK_DELTA_OVERFLOW, 5L, -8);
+        check(Mc264ServerCommands.rewindResultToRc(ovf) == -8, "rewindResultToRc overflow");
+        Mc264ServerCommands.CommandReply ovfReply = Mc264ServerCommands.formatRewindReply(ovf);
+        check(!ovfReply.ok() && ovfReply.message().contains("Marrow block changes"),
+            "formatRewindReply explains block delta overflow");
+
+        // End-to-end dispatch -> Mc264TimelineSidecar -> tickWith pumps step_ff and flush_step.
+        List<String> nativeCalls = new ArrayList<>();
+        int[] nextSnap = { 1 };
+        int[] stepRc = { 1 };
+        int[] flushRc = { 2 };
+        int[] drains = { 0 };
+        Mc264TimelineSidecar.NativeOps nops = new Mc264TimelineSidecar.NativeOps() {
+            @Override
+            public int setControl(String key, String value) {
+                nativeCalls.add(key + "=" + value);
+                return switch (key) {
+                    case HostCoreRuntime.CTL_SIM_SNAPSHOT -> nextSnap[0]++;
+                    case HostCoreRuntime.CTL_SIM_RESTORE -> 1;
+                    case Mc264TimelineSidecar.CTL_STEP_FF -> stepRc[0];
+                    case Mc264TimelineSidecar.CTL_FLUSH_STEP -> {
+                        int r = flushRc[0];
+                        flushRc[0] = 0;
+                        yield r;
+                    }
+                    default -> 0;
+                };
+            }
+            @Override public int setConfig(String key, String value) { return 0; }
+            @Override public byte[] queryBytes(long kind, long arg) { return null; }
+            @Override public void drainServerCommands() { drains[0]++; }
+            @Override public void warn(String code, String msg) {}
+        };
+        Mc264ServerCommands.RuntimeOps ops = new Mc264ServerCommands.RuntimeOps() {
+            @Override public boolean isInitialized() { return true; }
+            @Override public int setControl(String key, String value) { return nops.setControl(key, value); }
+            @Override public int setConfig(String key, String value) { return 0; }
+            @Override public byte[] queryBytes(long kind, long arg) { return null; }
+            @Override public int reloadConfig() { return 0; }
+            @Override public int snapshot(String label, long unixMs) {
+                return (int) sidecar.takeSnapshotWith(null, nops, null, label, unixMs, true);
+            }
+            @Override public int rewind(long id) {
+                return Mc264ServerCommands.rewindResultToRc(sidecar.rewindToSnapshotWith(null, nops, null, id, true));
+            }
+            @Override public Mc264ServerCommands.CommandReply rewindReply(long id) {
+                return Mc264ServerCommands.formatRewindReply(sidecar.rewindToSnapshotWith(null, nops, null, id, true));
+            }
+            @Override public int startFastForward(long ticks, long maxMs, boolean exact, String reason) {
+                return sidecar.startFastForwardWith(nops, ticks, maxMs, sidecar.sliceMs(), exact, reason);
+            }
+            @Override public int runForecast(long ticks, long maxMs, boolean exact) {
+                return sidecar.runForecastWith(nops, ticks, maxMs, exact);
+            }
+            @Override public int cancelFastForward() {
+                return sidecar.cancelFastForwardWith(nops);
+            }
+            @Override public long nowMillis() { return 1_700_000_000_123L; }
+        };
+        Mc264ServerCommands.SourceGate spOwner = new Mc264ServerCommands.SourceGate(true, true, 0, false, false, true);
+
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow snapshot s1").getFirst().ok(), "sidecar snapshot ok");
+        check(sidecar.snapshotCount() == 1, "sidecar registered snapshot");
+        check(nativeCalls.contains(HostCoreRuntime.CTL_SIM_SNAPSHOT + "={\"label\":\"s1\",\"unix_ms\":1700000000123}"),
+            "snapshot preserves label and unix_ms");
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind latest").getFirst().ok(), "sidecar rewind ok");
+        check(drains[0] == 1, "sidecar rewind drained server commands");
+        check(!Mc264ServerCommands.dispatch(ops, spOwner, "marrow rewind 99").getFirst().ok(), "missing snapshot rejected");
+
+        // /marrow ff marks jobActive, blocks concurrent ff, and pumps step_ff on tickWith.
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow ff 200").getFirst().ok(), "ff starts via sidecar");
+        check(sidecar.isJobActive() && !sidecar.isFlushPending(), "ff sets jobActive");
+        check(!Mc264ServerCommands.dispatch(ops, spOwner, "marrow ff 100").getFirst().ok(), "concurrent ff rejected");
+        check(!Mc264ServerCommands.dispatch(ops, spOwner, "marrow forecast 50").getFirst().ok(), "forecast rejected while ff active");
+        sidecar.tickWith(null, nops, null, true, 1_700_000_000_200L);
+        check(nativeCalls.stream().anyMatch(c -> c.startsWith(Mc264TimelineSidecar.CTL_STEP_FF + "=")),
+            "tickWith pumps step_ff for /marrow ff");
+
+        // /marrow ff cancel transitions jobActive -> flushPending and tickWith pumps flush_step.
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow ff cancel").getFirst().ok(), "ff cancel ok");
+        check(!sidecar.isJobActive() && sidecar.isFlushPending(), "ff cancel sets flushPending");
+        sidecar.tickWith(null, nops, null, true, 1_700_000_000_300L);
+        check(!sidecar.isFlushPending() && drains[0] == 2, "tickWith drains flush_step after cancel");
+
+        // /marrow catchup also sets jobActive and completes into flush_step.
+        stepRc[0] = 0;
+        flushRc[0] = 1;
+        check(Mc264ServerCommands.dispatch(ops, spOwner, "marrow catchup 100").getFirst().ok(), "catchup starts via sidecar");
+        check(sidecar.isJobActive(), "catchup sets jobActive");
+        sidecar.tickWith(null, nops, null, true, 1_700_000_000_400L);
+        check(!sidecar.isJobActive() && !sidecar.isFlushPending() && drains[0] == 3,
+            "tickWith finishes catchup and flushes");
+    }
+
+    private static void testClientLocalXraySyncsRemoteSubscription() {
+        Mc264XraySync sync = new Mc264XraySync();
+        boolean[] enabled = { false };
+        int[] radius = { 32 };
+        int[] mask = { 0x0F };
+        int[] clears = { 0 };
+        List<com.marrow.hostcore.PackSyncCodec.XraySubscribe> sent = new ArrayList<>();
+        java.util.function.ToIntBiFunction<String, String> setCfg = (k, v) -> {
+            if ("marrow.xray.radius".equals(k)) {
+                radius[0] = Integer.parseInt(v);
+                return 0;
+            }
+            if ("marrow.xray".equals(k)) {
+                switch (v) {
+                    case "on", "1" -> enabled[0] = true;
+                    case "off", "0" -> enabled[0] = false;
+                    case "toggle" -> enabled[0] = !enabled[0];
+                    case "all" -> { enabled[0] = true; mask[0] = 0x0F; }
+                    case "item" -> { enabled[0] = true; mask[0] = 0x01; }
+                    case "fluid" -> { enabled[0] = true; mask[0] = 0x02; }
+                    case "energy" -> { enabled[0] = true; mask[0] = 0x04; }
+                    case "chemical" -> { enabled[0] = true; mask[0] = 0x08; }
+                    default -> { return -2; }
+                }
+                return 0;
+            }
+            return -2;
+        };
+        Runnable onChanged = () -> sync.syncRemoteSubscriptionCore(
+            new Mc264XraySync.ClientState(enabled[0], radius[0], mask[0], Mc264XraySync.DEFAULT_KEY_CODE, false),
+            true,
+            frame -> sent.add(Mc264XraySync.decodeServerSubscribe(frame)),
+            () -> clears[0]++
+        );
+
+        // Changing radius while off sends no spurious SUBSCRIBE.
+        check(Mc264ClientCommands.applyLocalXrayCore("radius 24", setCfg, onChanged).ok(), "radius while off ok");
+        check(sent.isEmpty() && !sync.isClientSubscribedRemote(), "radius while off sends nothing");
+
+        // /marrow xray on, <domain>, radius 96 (clamped to 48) each push MXR1 SUBSCRIBE.
+        check(Mc264ClientCommands.applyLocalXrayCore("on", setCfg, onChanged).ok(), "xray on ok");
+        check(sent.getLast().enabled() && sent.getLast().radius() == 24 && sent.getLast().domainMask() == 0x0F,
+            "xray on sends SUBSCRIBE(true, 24, 0x0F)");
+        check(Mc264ClientCommands.applyLocalXrayCore("energy", setCfg, onChanged).ok(), "xray energy ok");
+        check(sent.getLast().enabled() && sent.getLast().domainMask() == 0x04, "xray energy sends mask 0x04");
+        check(Mc264ClientCommands.applyLocalXrayCore("radius 96", setCfg, onChanged).ok(), "xray radius 96 ok");
+        check(sent.getLast().enabled() && sent.getLast().radius() == 48 && sent.getLast().domainMask() == 0x04,
+            "xray radius 96 clamps to 48 on wire");
+
+        // Simulate receiving a remote snapshot, then /marrow xray off unsubscribes and clears remote view.
+        var snap = com.marrow.hostcore.PackSyncCodec.decodeMxr1(
+            com.marrow.hostcore.PackSyncCodec.encodeXraySnapshot(1L, 0, List.of(), List.of()), false);
+        check(sync.applyClientPayloadCore(snap, true, () -> 0, () -> {})
+            == Mc264XraySync.ClientPayloadOutcome.APPLIED_SNAPSHOT, "snapshot applied");
+        check(Mc264ClientCommands.applyLocalXrayCore("off", setCfg, onChanged).ok(), "xray off ok");
+        check(!sent.getLast().enabled() && !sync.isClientSubscribedRemote() && clears[0] == 1,
+            "xray off unsubscribes and clears remote view");
+
+        // Invalid syntax and failed setConfig never trigger onConfigChanged.
+        int before = sent.size();
+        check(!Mc264ClientCommands.applyLocalXrayCore("radius 4", setCfg, onChanged).ok(), "radius 4 rejected");
+        check(!Mc264ClientCommands.applyLocalXrayCore("bogus", setCfg, onChanged).ok(), "bogus rejected");
+        check(!Mc264ClientCommands.applyLocalXrayCore("on", (k, v) -> -1, onChanged).ok(), "failed setConfig rejected");
+        check(sent.size() == before, "rejected commands do not send SUBSCRIBE");
     }
 
     private static void testPackLoadRequestResultAndEffectParticleGuard() {

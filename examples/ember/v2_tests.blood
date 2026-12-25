@@ -3472,7 +3472,7 @@ test "ember_v2_escape_and_reopen_preserves_carried_stack_and_unused_fuel" {
     }
     let dropped_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         s.dropped_items.len() == 1u64
-            && s.dropped_items[0u64].stack.key.bits == emberite_ore_key().bits
+            && s.dropped_items[0u64].stack.key.bits == emberite_ore_id()
             && s.dropped_items[0u64].stack.amount == 3i64
     })
     assert dropped_ok
@@ -4204,7 +4204,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
 
     // A reopens and recovers both ingots into player inventory without duplication.
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
@@ -4245,7 +4245,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
     }
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(2u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } { assert on_block_interact() }
-    assert v2t_count_dropped_item(sim, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 1i64
     v2t_clear_dropped(sim)
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
@@ -4316,7 +4316,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
         on_shutdown()
         assert marrow.Core.state_handle_get() == 0u64
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 3i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 3i64
     v2t_clear_dropped(sim)
 
     // 5. Shutdown with rejected drop_item retains the box until a retry succeeds, then drops pending_returns cleanly.
@@ -4350,7 +4350,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
         }
         assert marrow.Core.state_handle_get() != 0u64
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
         provide { V2tGatedCloseWorldWrite(gate) } {
@@ -4358,7 +4358,7 @@ test "ember_v2_returned_items_survive_session_replace_break_and_shutdown" {
         }
         assert marrow.Core.state_handle_get() == 0u64
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 2i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 2i64
 
     // 6. Direct open/close API also preserves A's returned ingot across B's open.
     let df: EmberForge = EmberForge.new()
@@ -4447,7 +4447,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 0i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 0i64
 
     // Once drop_item accepts again, on_server_tick flushes the 3 ore once and never duplicates them on reopen.
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
@@ -4456,7 +4456,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
             let _: u64 = on_server_tick()
         }
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 3i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 3i64
     v2t_clear_dropped(sim)
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
@@ -4500,7 +4500,7 @@ test "ember_v2_rejected_overflow_drop_retained_for_retry_and_owner_recovery" {
     provide { marrow.SimHost(sim) } {
         let _: u64 = on_server_tick()
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 0i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 0i64
 
     // 3. When pending_returns is already at capacity and drop_item is rejected, replacement aborts without loss.
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = true })
@@ -4617,7 +4617,7 @@ test "ember_v2_returning_ore_preserves_reclaimed_ingots_and_fresh_input" {
         assert snap.forge_input_count == 64i64
         assert snap.forge_output_count == 3i64
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 2i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 2i64
 
     // 3. Escape return also refreshes forge input and preserves freshly added output.
     provide { marrow.SimHost(sim) } {
@@ -4747,7 +4747,7 @@ test "ember_v2_fuel_slot_rejects_non_fuel_on_return_click_and_combustion" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 1i64
 
     // 4. consume_forge_fuel_tick refuses ingots, ore, and metadata-bearing coal, and burns plain coal only.
     let f: EmberForge = EmberForge.new()
@@ -5273,7 +5273,7 @@ test "ember_v2_moving_returned_stack_preserves_owner_across_clicks" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
     marrow.sim_set_event_context(sim, v2t_forge_interact_event(1u32, 0i32, 4i32, 64i32, 8i32))
     provide { marrow.SimHost(sim) } {
         assert on_block_interact()
@@ -5519,7 +5519,7 @@ test "ember_v2_explicit_slot_drop_queues_reserves_and_flushes_once" {
             assert on_block_interact()
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
     std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| { g.reject_drop = false })
     provide { marrow.SimHost(sim) } {
         provide { V2tGatedCloseWorldWrite(gate) } {
@@ -5527,7 +5527,7 @@ test "ember_v2_explicit_slot_drop_queues_reserves_and_flushes_once" {
             let _: u64 = on_server_tick()
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 2i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 2i64
     v2t_clear_dropped(sim)
 
     // 2. ThrowOne drops 1 of 3 returned ingots and keeps 2 tracked for A; full retry queue rejects throw without loss.
@@ -5561,7 +5561,7 @@ test "ember_v2_explicit_slot_drop_queues_reserves_and_flushes_once" {
         on_hud_2d()
         let _: u64 = on_server_tick()
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 1i64
     provide { marrow.SimHost(sim) } {
         match ehk_try_claim_existing() {
             .Ready { handle, persisted, slot } => {
@@ -5593,7 +5593,7 @@ test "ember_v2_explicit_slot_drop_queues_reserves_and_flushes_once" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 1i64
 }
 
 test "ember_v2_overflow_drop_preserves_metadata_and_retains_unconvertible" {
@@ -5624,8 +5624,24 @@ test "ember_v2_overflow_drop_preserves_metadata_and_retains_unconvertible" {
     let _: ai.EntityId = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 5.0f64, y: 64.0f64, z: 8.0f64 })
     let stone_hash: u64 = content.id_hash("minecraft", "stone")
     let meta_ok: u32 = 0x0042_1337u32
-    let want_ing_meta_bits: u64 = resource.key_with_meta(ingot_key(), meta_ok).bits
+    let want_ing_meta_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(ingot_id()), meta_ok).bits
     let want_blade_meta_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(blade_id()), 0x77u32).bits
+    // Plain internal RES_ID_* session keys translate to canonical host hashes (never TBL_ITEM[1..2]).
+    let .Some(plain_ing_drop) = ehk_slot_stack_to_drop_res(storage.SlotStack.new(ingot_key().bits, 2i32, 64i32, 0u32)) else {
+        assert false
+        return
+    }
+    assert plain_ing_drop.key.bits == ingot_id() && plain_ing_drop.amount == 2i64
+    let .Some(plain_ore_drop) = ehk_slot_stack_to_drop_res(storage.SlotStack.new(emberite_ore_key().bits, 4i32, 64i32, 0u32)) else {
+        assert false
+        return
+    }
+    assert plain_ore_drop.key.bits == emberite_ore_id() && plain_ore_drop.amount == 4i64
+    let .Some(emb_ore_drop) = ehk_slot_stack_to_drop_res(storage.SlotStack.new(resource.key_with_meta(emberite_ore_key(), 9u32).bits, 1i32, 64i32, 0u32)) else {
+        assert false
+        return
+    }
+    assert emb_ore_drop.key.bits == resource.key_new(.Item, content.canonical_fold_id28(emberite_ore_id()), 9u32).bits
 
     provide { marrow.SimHost(sim) } { on_init() }
     marrow.sim_set_event_context(sim, v2t_forge_place_event(1u32, 0i32, 4i32, 64i32, 8i32))
@@ -5651,6 +5667,7 @@ test "ember_v2_overflow_drop_preserves_metadata_and_retains_unconvertible" {
     }
     assert v2t_count_dropped_item(sim, want_ing_meta_bits) == 3i64
     assert v2t_count_dropped_item(sim, ingot_key().bits) == 0i64
+    assert v2t_count_dropped_item(sim, resource.key_with_meta(ingot_key(), meta_ok).bits) == 0i64
     v2t_clear_dropped(sim)
 
     // 2. Canonical 64-bit hash item with metadata drops using canonical_fold_id28 + meta_id.
@@ -5953,7 +5970,7 @@ test "ember_v2_live_shutdown_persists_transient_and_rejected_returns_by_world_an
         let _: u64 = on_server_tick()
         let _: u64 = on_server_tick()
     }
-    assert v2t_count_dropped_item(sim5, ing_bits) == 4i64
+    assert v2t_count_dropped_item(sim5, ingot_id()) == 4i64
 
     // 5. Corrupt pending-returns blob is ignored cleanly with a warning log.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim5, |mut s: marrow.SimState| {
@@ -6464,7 +6481,7 @@ test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim2, ing_bits) == 3i64
+    assert v2t_count_dropped_item(sim2, ingot_id()) == 3i64
     let disk_a2: Option<Vec<u8>> = v2t_take_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY)
     assert disk_a2.is_some()
 
@@ -6492,7 +6509,7 @@ test "ember_v2_pending_returns_survive_world_switch_and_update_on_delivery" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim2, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim2, ingot_id()) == 0i64
 
     // 5. Same-world reload replaces the in-memory queue when the saved blob is cleared externally.
     v2t_put_opt_save_blob(sim2, EMBER_PENDING_RETURNS_SAVE_KEY, .None)
@@ -6597,7 +6614,8 @@ test "ember_v2_pending_returns_defer_persisted_nonzero_meta_id_across_restart" {
 
     let ing_bits: u64 = ingot_key().bits
     let emb_meta_bits: u64 = resource.key_with_meta(ingot_key(), 7u32).bits
-    let want_meta1_bits: u64 = resource.key_with_meta(ingot_key(), 1u32).bits
+    let want_meta1_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(ingot_id()), 1u32).bits
+    let want_emb_meta_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(ingot_id()), 7u32).bits
     let _: ai.EntityId = marrow.sim_add_player(sim2, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
     let _: ai.EntityId = marrow.sim_add_player(sim2, 2u32, 0i32, marrow.Vec3d { x: 5.0f64, y: 64.0f64, z: 8.0f64 })
 
@@ -6670,9 +6688,10 @@ test "ember_v2_pending_returns_defer_persisted_nonzero_meta_id_across_restart" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim2, ing_bits) == 1i64
+    assert v2t_count_dropped_item(sim2, ingot_id()) == 1i64
     assert v2t_count_dropped_item(sim2, want_meta1_bits) == 0i64
     assert v2t_count_dropped_item(sim2, emb_meta_bits) == 0i64
+    assert v2t_count_dropped_item(sim2, want_emb_meta_bits) == 0i64
     let saw_defer_log: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim2, |mut s: marrow.SimState| -> bool {
         v2t_has_log(s, "ember: keeping 2 pending forge return(s) deferred; persisted non-zero metadata IDs require canonical component bytes")
     })
@@ -7273,7 +7292,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
                 }
                 _ => assert false,
             }
-            assert v2t_count_dropped_item(sim, ing_bits) == 2i64
+            assert v2t_count_dropped_item(sim, ingot_id()) == 2i64
             v2t_clear_dropped(sim)
 
             // Same-world reload while save is still rejected must keep the empty queue and not replay the stale blob.
@@ -7290,7 +7309,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
             }
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
 
     // Once save recovers, same-world reload retries the empty-blob write and clears pending_save_failed.
     std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| { g.reject_save = false })
@@ -7312,7 +7331,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
 
     // Partial delivery + failed save + same-world reload retains only the remaining undelivered entry.
     let pair: [EmberPendingReturn; 2] = [
@@ -7343,7 +7362,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
     provide { marrow.SimHost(sim) } {
         provide { V2tGatedSave(sgate) } {
             let _ = on_server_tick()
-            assert v2t_count_dropped_item(sim, ing_bits) == 3i64
+            assert v2t_count_dropped_item(sim, ingot_id()) == 3i64
             v2t_clear_dropped(sim)
         }
     }
@@ -7362,7 +7381,7 @@ test "ember_v2_pending_returns_same_world_reload_after_failed_save" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ing_bits) == 0i64
+    assert v2t_count_dropped_item(sim, ingot_id()) == 0i64
 }
 
 test "ember_v2_pending_returns_survive_early_world_load_before_init" {
@@ -7953,7 +7972,7 @@ test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
             _ => assert false,
         }
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 5i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 5i64
 
     // 2. Partial uncompensated debit with unpaid credit (host 5 + unpaid 2 = 7; pick up 4 -> host 3, session 5 with 2 unpaid, pending 2).
     v2t_clear_dropped(sim)
@@ -8099,7 +8118,7 @@ test "ember_v2_same_world_reload_preserves_flushed_debit_before_save" {
         // Clear pending returns before the second subcase.
         let _ = on_server_tick()
     }
-    assert v2t_count_dropped_item(sim, ore_bits) == 8i64
+    assert v2t_count_dropped_item(sim, emberite_ore_id()) == 8i64
 
     // 2. Same scenario while save_blob initially rejects: retains 8 ore and retries persistence on next reload.
     v2t_clear_dropped(sim)

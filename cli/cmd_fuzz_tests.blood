@@ -792,6 +792,15 @@ test "cmd_fuzz_mem1_chunk_ingest_jut_and_cold_verify_helpers" {
         assert fh_ingest_ring_push(addr, sec)
         assert fh_mem_read_u32(addr + wire.RING_HEADER_BYTES + 120u64) == FH_ING_WRAP_MARKER
         assert fh_mem_read_u64(addr + wire.RING_OFF_HEAD) == 168u64
+
+        // fh_publish_player_pose writes an 80-byte MEM1 batch with selected_slot = held_slot % 9.
+        assert fuzz_ring_init(addr, cap)
+        fh_publish_player_pose(addr, 5u8, 42u64)
+        assert fh_mem_read_u32(addr + wire.RING_HEADER_BYTES) == 80u32
+        assert fh_mem_read_u32(addr + wire.RING_HEADER_BYTES + FH_RING_PREFIX_BYTES) == 0x314D_454Du32
+        assert fh_mem_read_u32(addr + wire.RING_HEADER_BYTES + FH_RING_PREFIX_BYTES + 12u64) == 42u32
+        let slot_word: u32 = fh_mem_read_u32(addr + wire.RING_HEADER_BYTES + FH_RING_PREFIX_BYTES + 76u64)
+        assert (slot_word & 0xFFu32) == 5u32
     }
 
     // JEI utility JUP1(JUT1), bare JUT1, and JUT2 wire encodings.
