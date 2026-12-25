@@ -165,8 +165,12 @@ pub const BLOCK_BASE_WALL_SIGN: u8 = 13u8
 pub const BLOCK_BASE_CEILING_HANGING_SIGN: u8 = 14u8
 /// `MBLB` block-base kind: vanilla `WallHangingSignBlock` (`of` holds the paired ceiling hanging sign block ID).
 pub const BLOCK_BASE_WALL_HANGING_SIGN: u8 = 15u8
+/// `MBLB` block-base kind: vanilla `SkullBlock` (16-way `ROTATION`, `SkullBlockEntity`, optional `MEXT`/`MSKL` descriptor).
+pub const BLOCK_BASE_SKULL: u8 = 16u8
+/// `MBLB` block-base kind: vanilla `WallSkullBlock` (`of` holds the paired standing `BLOCK_BASE_SKULL` block ID).
+pub const BLOCK_BASE_WALL_SKULL: u8 = 17u8
 /// Highest valid `MBLB` block-base kind ID.
-pub const BLOCK_BASE_MAX: u8 = 15u8
+pub const BLOCK_BASE_MAX: u8 = 17u8
 /// Sentinel `default_text_color` keeping vanilla's default black sign text.
 pub const SIGN_COLOR_DEFAULT: u8 = 0xFFu8
 /// `MBLB` `param` byte (offset `+6`) bit indicating an explicit `DyeColor` ID (`0..=15`) in the low nibble.
@@ -356,6 +360,8 @@ pub const PART_FLAG_CONFIG_GATED: u32 = 1u32 << 10u32
 
 /// `EffectDef.flags` bit 0: allows players with this active effect to eat even when hunger is full (`Player.canEat`).
 pub const EFF_FLAG_ALLOW_ALWAYS_EAT: u32 = 1u32 << 0u32
+/// `EffectDef.flags` bit 1: prevents Enderman, Shulker, thrown Ender Pearl, and `TeleportRandomlyConsumeEffect` teleports.
+pub const EFF_FLAG_PREVENT_TELEPORT: u32 = 1u32 << 1u32
 
 /// `CustomStatDef.formatter`: plain integer (`StatFormatter.DEFAULT`).
 pub const STAT_FMT_DEFAULT: u8 = 0u8
@@ -688,6 +694,13 @@ pub enum BlockBase {
         /// Paired ceiling hanging sign block identifier (`"ns:path"`), in this pack or `minecraft:`.
         of: str
     }
+    /// Vanilla `SkullBlock` (16-angle floor skull/head, note-block and head-slot compatible; styled via `set_block_skull`).
+    Skull
+    /// Vanilla `WallSkullBlock` paired with a standing `Skull` block ID (`of`), registering a `StandingAndWallBlockItem`.
+    WallSkull {
+        /// Paired standing skull block identifier (`"ns:path"`), in this pack or `minecraft:`.
+        of: str
+    }
 }
 
 /// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
@@ -725,6 +738,12 @@ pub fn BlockBase.wall_hanging_sign(of: str) -> BlockBase {
     .WallHangingSign { of: of.clone() }
 }
 
+/// Constructs a `BlockBase.Skull` (16-way standing skull/head).
+pub fn BlockBase.skull() -> BlockBase { .Skull }
+
+/// Constructs a `BlockBase.WallSkull` paired with standing skull block ID `of` (`"ns:path"`).
+pub fn BlockBase.wall_skull(of: str) -> BlockBase { .WallSkull { of: of.clone() } }
+
 /// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
 pub fn BlockBase.kind(base: BlockBase) -> u8 {
     match base {
@@ -744,6 +763,8 @@ pub fn BlockBase.kind(base: BlockBase) -> u8 {
         .WallSign { .. } => BLOCK_BASE_WALL_SIGN,
         .CeilingHangingSign { .. } => BLOCK_BASE_CEILING_HANGING_SIGN,
         .WallHangingSign { .. } => BLOCK_BASE_WALL_HANGING_SIGN,
+        .Skull => BLOCK_BASE_SKULL,
+        .WallSkull { .. } => BLOCK_BASE_WALL_SKULL,
     }
 }
 
@@ -755,6 +776,7 @@ pub fn BlockBase.of_id(base: BlockBase) -> str {
         .WallSign { of } => of.clone(),
         .CeilingHangingSign { wood_type, .. } => wood_type.clone(),
         .WallHangingSign { of } => of.clone(),
+        .WallSkull { of } => of.clone(),
         _ => "",
     }
 }
@@ -783,6 +805,7 @@ pub fn block_base_uses_of(kind: u8) -> bool {
         || kind == BLOCK_BASE_WALL_SIGN
         || kind == BLOCK_BASE_CEILING_HANGING_SIGN
         || kind == BLOCK_BASE_WALL_HANGING_SIGN
+        || kind == BLOCK_BASE_WALL_SKULL
 }
 
 /// Returns `true` when `MBLB` `kind` references another block ID in `of` (registered in pass 2).
@@ -790,6 +813,7 @@ pub fn block_base_refs_block(kind: u8) -> bool {
     kind == BLOCK_BASE_STAIRS
         || kind == BLOCK_BASE_WALL_SIGN
         || kind == BLOCK_BASE_WALL_HANGING_SIGN
+        || kind == BLOCK_BASE_WALL_SKULL
 }
 
 /// Returns `true` when `param` is valid for `MBLB` `kind` (and `rsv_hi == 0`).

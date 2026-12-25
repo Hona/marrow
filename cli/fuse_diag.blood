@@ -197,7 +197,18 @@ priv fn fuse_tag_has_no_mcnt_table(pack_path: str) -> bool {
         return false
     }
     let tail: [u8] = pack_path[(sep + 1u64)..(n - 5u64)]
-    std.bytes.starts_with(tail, "tags/villager_trade/") && tail.len() > 20u64
+    (std.bytes.starts_with(tail, "tags/villager_trade/") && tail.len() > 20u64)
+        || (std.bytes.starts_with(tail, "tags/damage_type/") && tail.len() > 17u64)
+        || (std.bytes.starts_with(tail, "tags/enchantment/") && tail.len() > 17u64)
+        || (std.bytes.starts_with(tail, "tags/banner_pattern/") && tail.len() > 20u64)
+        || (std.bytes.starts_with(tail, "tags/painting_variant/") && tail.len() > 22u64)
+        || (std.bytes.starts_with(tail, "tags/instrument/") && tail.len() > 16u64)
+        || (std.bytes.starts_with(tail, "tags/jukebox_song/") && tail.len() > 18u64)
+        || (std.bytes.starts_with(tail, "tags/trim_material/") && tail.len() > 19u64)
+        || (std.bytes.starts_with(tail, "tags/trim_pattern/") && tail.len() > 18u64)
+        || (std.bytes.starts_with(tail, "tags/worldgen/") && tail.len() > 14u64)
+        || (std.bytes.starts_with(tail, "tags/dialog/") && tail.len() > 12u64)
+        || (std.bytes.starts_with(tail, "tags/timeline/") && tail.len() > 14u64)
 }
 
 /// Returns `true` strictly for `assets/<ns>/lang/<locale>.json` (excluding nested paths and
@@ -414,6 +425,10 @@ priv fn fuse_validate_recipe_json(pack_path: str, raw: [u8], mc_code: u32) -> Ve
         let has_rg: bool = root.get("reagent").is_some() || root.get("ingredient").is_some()
         if !has_id || !has_in || !has_rg {
             fuse_push_diag(mut out, pack_path, "marrow:custom_brewing requires 'id', 'input' (or 'base'), and 'reagent' (or 'ingredient')", true)
+        }
+    } else if (rtype == "marrow:tag_smelting" || rtype == "marrow:tag_blasting") && is_26 {
+        if root.get("ingredient").is_none() || root.get("result_tag").is_none() {
+            fuse_push_diag(mut out, pack_path, "${rtype} requires 'ingredient' and 'result_tag'", true)
         }
     } else if fuse_is_non_minecraft_id(rtype) {
         fuse_push_diag(mut out, pack_path, "custom recipe type '${rtype}' will not be loaded as a vanilla recipe", false)

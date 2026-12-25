@@ -220,6 +220,8 @@ pub struct ContentPackBuilder {
     priv proj_extras: Vec<ProjExtraEntry>
     priv item_ext2: Vec<ItemExt2Entry>
     priv item_attr_mods: Vec<ItemAttrModEntry>
+    priv skulls: Vec<SkullDefEntry>
+    priv smithing_tmpls: Vec<SmithingTemplateEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -260,6 +262,8 @@ pub struct ContentPackView {
     priv proj_extras: TableSpan
     priv item_ext2: TableSpan
     priv item_attr_mods: TableSpan
+    priv skulls: TableSpan
+    priv smithing_tmpls: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +490,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         proj_extras: Vec.new<ProjExtraEntry>()
         item_ext2: Vec.new<ItemExt2Entry>()
         item_attr_mods: Vec.new<ItemAttrModEntry>()
+        skulls: Vec.new<SkullDefEntry>()
+        smithing_tmpls: Vec.new<SmithingTemplateEntry>()
     }
 }
 
@@ -2652,6 +2658,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                             if me.kind == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN {
                                 return .Err(.InvalidBlockBase)
                             }
+                            if me.kind == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL {
+                                return .Err(.InvalidBlockBase)
+                            }
                             found = true
                             break
                         }
@@ -4620,6 +4629,9 @@ priv fn validate_mblb_body(
                             if mk == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN {
                                 return .Err(.InvalidBlockBase)
                             }
+                            if mk == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL {
+                                return .Err(.InvalidBlockBase)
+                            }
                             found = true
                             break
                         }
@@ -4841,6 +4853,8 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         proj_extras: trailing.mext.mprj
         item_ext2: trailing.mext.mit2
         item_attr_mods: trailing.mext.miam
+        skulls: trailing.mext.mskl
+        smithing_tmpls: trailing.mext.msmt
     }
 }
 

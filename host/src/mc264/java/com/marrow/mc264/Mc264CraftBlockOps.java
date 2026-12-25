@@ -154,6 +154,9 @@ public final class Mc264CraftBlockOps {
         if (self == BlockEntityTypes.HANGING_SIGN) {
             return b instanceof MarrowBlockBases.MarrowHangingSignRef;
         }
+        if (self == BlockEntityTypes.SKULL) {
+            return b instanceof MarrowBlockBases.MarrowSkullRef;
+        }
         return false;
     }
 

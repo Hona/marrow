@@ -271,6 +271,16 @@ pub struct SimEntityCombatState {
     pub last_invuln_ticks: i32
     /// Last simulated `player_start_using_item` hand (`255` = stopped/none).
     pub last_use_hand: u8
+    /// Simulated `local_player_use_state`.
+    pub local_use_state: PlayerUseState
+    /// Simulated `potion_list` entries.
+    pub potions: Vec<PotionInfo>
+    /// Parallel ID strings for `potions`.
+    pub potion_ids: Vec<str>
+    /// Last simulated `item_pickup_set_consumed` count.
+    pub last_pickup_consumed: u32
+    /// Last simulated `anvil_set_result`.
+    pub last_anvil_result: Option<SimAnvilResult>
 }
 
 /// Creates an empty `SimEntityCombatState`.
@@ -292,6 +302,11 @@ pub fn SimEntityCombatState.new() -> SimEntityCombatState {
         attack_strength: 1.0f32
         last_invuln_ticks: 0i32
         last_use_hand: 255u8
+        local_use_state: player_use_state_empty()
+        potions: Vec.new<PotionInfo>()
+        potion_ids: Vec.new<str>()
+        last_pickup_consumed: 0u32
+        last_anvil_result: .None
     }
 }
 

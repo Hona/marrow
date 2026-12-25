@@ -7561,14 +7561,14 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 92, "expected 92 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 172,
-            "expected 172 base client target classes when agent=false, got "
+        check(serverTargets.size() == 97, "expected 97 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 178,
+            "expected 178 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 173,
-            "expected 173 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 179,
+            "expected 179 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 174, "expected 174 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 180, "expected 180 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, true), "server targets WorldDimensions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, false, false, false),
             "base client targets WorldDimensions");
@@ -8508,6 +8508,9 @@ public final class Mc264HooksTest {
                         check(methodInvokes(patched, "createResult", "()V")
                                 .contains(Mc264Hooks.ITEM_DISPLAY + ".shouldVetoAnvil"),
                             "patched 26.4.1 AnvilMenu.createResult calls Mc264ItemDisplay.shouldVetoAnvil");
+                        check(methodInvokes(patched, "createResult", "()V")
+                                .contains(Mc264Hooks.PICKUP_ANVIL + ".onAnvilCreateResult"),
+                            "patched 26.4.1 AnvilMenu.createResult calls Mc264PickupAnvil.onAnvilCreateResult");
                         check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
                             "AnvilMenu patch is idempotent");
                     } else if (Mc264Hooks.CLS_VILLAGE_SIEGE.equals(internal)) {
@@ -9627,6 +9630,11 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_PIGLIN_AI.equals(internal)
                         || Mc264Hooks.CLS_POWDER_SNOW_BLOCK.equals(internal)
                         || Mc264Hooks.CLS_ITEM_ENTITY.equals(internal)
+                        || Mc264Hooks.CLS_ABSTRACT_ARROW.equals(internal)
+                        || Mc264Hooks.CLS_ENDERMAN.equals(internal)
+                        || Mc264Hooks.CLS_SHULKER.equals(internal)
+                        || Mc264Hooks.CLS_THROWN_ENDERPEARL.equals(internal)
+                        || Mc264Hooks.CLS_TELEPORT_RANDOMLY_EFFECT.equals(internal)
                         || Mc264Hooks.CLS_NODE_EVALUATOR.equals(internal)
                         || Mc264Hooks.CLS_ABSTRACT_THROWN_POTION.equals(internal)
                         || Mc264Hooks.CLS_APPLY_BONUS_COUNT.equals(internal)

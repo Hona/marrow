@@ -6995,6 +6995,50 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let v: f32 = f32.from_bits(wire.get_u32_le(resp, 0u64))
         if std.f32.is_finite(v) { v } else { 0.0f32 }
     }
+    fn local_player_use_state(partial_tick: f32) -> PlayerUseState {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || !std.f32.is_finite(partial_tick) {
+            return player_use_state_empty()
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, partial_tick.to_bits())
+        let resp: [u8; 20] = [0u8; 20]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_LOCAL_PLAYER_USE_STATE, req, mut resp) else {
+            return player_use_state_empty()
+        }
+        if n < 20u64 { player_use_state_empty() } else { decode_player_use_state(resp) }
+    }
+    fn potion_list(offset: u32, mut out: [PotionInfo]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || out.is_empty() { return 0u32 }
+        let want: u64 = if out.len() < POTION_LIST_MAX_BATCH { out.len() } else { POTION_LIST_MAX_BATCH }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, offset)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rcap: u64 = 4u64 + want * POTION_INFO_BYTES
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_POTION_LIST, req, mut resp[0u64..rcap])
+        if rc < 4i32 { return 0u32 }
+        let n: u64 = rc.to_u64()
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt > want || 4u64 + cnt * POTION_INFO_BYTES > n { return 0u32 }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * POTION_INFO_BYTES
+            out[i] = decode_potion_info(resp[off..(off + POTION_INFO_BYTES)])
+            i += 1u64
+        }
+        cnt.to_u32()
+    }
+    fn potion_id(potion_hash: u64) -> Option<str> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || potion_hash == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, potion_hash)
+        let resp: [u8; 260] = [0u8; 260]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_POTION_ID, req, mut resp)
+        if rc < 4i32 { return .None }
+        let slen: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if slen == 0u64 || slen > POTION_ID_MAX_BYTES || 4u64 + slen > rc.to_u64() { return .None }
+        try { .Some(std.text.from_utf8_slice(resp[4u64..(4u64 + slen)])?) } catch { std.Malformed { .. } => .None }
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -10236,6 +10280,27 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 0u64, player_id)
         req[4u64] = hand
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_START_USING_ITEM, req)
+    }
+    fn item_pickup_set_consumed(count: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, count)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ITEM_PICKUP_SET_CONSUMED, req)
+    }
+    fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool {
+        let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || result.key.bits == 0u64 || result.amount <= 0i64
+            || meta == META_ID_INVALID || xp_cost < 0i32 || material_cost < 0i32
+        {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, result.key.bits)
+        wire.put_u32_le(mut req, 8u64, meta)
+        wire.put_u32_le(mut req, 12u64, if result.amount > 99i64 { 99u32 } else { result.amount.to_u32() })
+        wire.put_i32_le(mut req, 16u64, xp_cost)
+        wire.put_i32_le(mut req, 20u64, material_cost)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ANVIL_SET_RESULT, req)
     }
 }
 

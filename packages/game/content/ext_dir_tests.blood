@@ -194,3 +194,23 @@ test "MEXT MPRJ, MIT2, MIAM and MENB arrow/thrown_weapon/fused_thrown round-trip
     bad.set_item_ext2("sw", "bad_arrow", bsp)
     assert bad.finish_checked() is .Err(.MalformedPacket)
 }
+
+test "MEXT MSKL, MSMT, BLOCK_BASE_SKULL/WALL_SKULL, and EFF_FLAG_PREVENT_TELEPORT" {
+    assert EFF_FLAG_PREVENT_TELEPORT == 2u32
+    assert BLOCK_BASE_SKULL == 16u8 && BLOCK_BASE_WALL_SKULL == 17u8 && BLOCK_BASE_MAX == 17u8
+    assert !block_base_uses_of(BLOCK_BASE_SKULL) && block_base_uses_of(BLOCK_BASE_WALL_SKULL) && block_base_refs_block(BLOCK_BASE_WALL_SKULL)
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.set_block_skull("sw", "enderman_head", "minecraft:textures/entity/enderman/enderman.png", "minecraft:textures/entity/enderman/enderman_eyes.png", SKULL_PRESET_MOB, SKULL_FLAG_OVERLAY_EMISSIVE, 64u16, 32u16, "minecraft:entity.enderman.ambient")
+    b.set_item_smithing_template("sw", "quiver_compartment", "item.sw.applies", "item.sw.ing", "item.sw.base", "item.sw.add", "minecraft:container/slot/chestplate", "minecraft:container/slot/ingot")
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let .Ok(v) = ContentPackView.open(raw.view_of()) else { assert false; return }
+    assert v.skull_count() == 1u32 && v.smithing_template_count() == 1u32
+    let .Some(sk) = v.skull_at(raw.view_of(), 0u32) else { assert false; return }
+    assert sk.preset == SKULL_PRESET_MOB && sk.flags == SKULL_FLAG_OVERLAY_EMISSIVE && sk.tex_w == 64u16 && sk.tex_h == 32u16
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.set_block_skull("sw", "witch_head", "minecraft:textures/entity/witch/witch.png", "", SKULL_PRESET_WITCH, 0u8, 0u16, 0u16, "")
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([raw, r2]) else { assert false; return }
+    let .Ok(vm) = ContentPackView.open(rm.view_of()) else { assert false; return }
+    assert vm.skull_count() == 2u32 && vm.smithing_template_count() == 1u32
+}

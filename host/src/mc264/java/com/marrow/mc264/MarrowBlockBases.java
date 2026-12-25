@@ -70,6 +70,38 @@ public final class MarrowBlockBases {
     /** Marker implemented by Marrow ceiling and wall hanging signs for {@code BlockEntityTypes.HANGING_SIGN.isValid}. */
     public interface MarrowHangingSignRef extends MarrowBlockRef {}
 
+    /** Marker implemented by Marrow standing and wall skulls for {@code BlockEntityTypes.SKULL.isValid}. */
+    public interface MarrowSkullRef extends MarrowBlockRef {}
+
+    /** Custom {@link net.minecraft.world.level.block.SkullBlock.Type} registered in {@code SkullBlock.Type.TYPES}. */
+    public static final class MarrowSkullType implements net.minecraft.world.level.block.SkullBlock.Type {
+        private final String name;
+        private volatile com.marrow.hostcore.McntExtDir.SkullDef def;
+
+        MarrowSkullType(String name, com.marrow.hostcore.McntExtDir.SkullDef def) {
+            this.name = name;
+            this.def = def;
+        }
+
+        @Override public String getSerializedName() { return name; }
+        public com.marrow.hostcore.McntExtDir.SkullDef def() { return def; }
+        void setDef(com.marrow.hostcore.McntExtDir.SkullDef def) { this.def = def; }
+    }
+
+    private static MarrowSkullType registerSkullType(String id, com.marrow.hostcore.McntExtDir.SkullDef def) {
+        synchronized (net.minecraft.world.level.block.SkullBlock.Type.TYPES) {
+            net.minecraft.world.level.block.SkullBlock.Type existing =
+                net.minecraft.world.level.block.SkullBlock.Type.TYPES.get(id);
+            if (existing instanceof MarrowSkullType mst) {
+                if (def != null) mst.setDef(def);
+                return mst;
+            }
+            MarrowSkullType created = new MarrowSkullType(id, def);
+            net.minecraft.world.level.block.SkullBlock.Type.TYPES.put(id, created);
+            return created;
+        }
+    }
+
     private static final ConcurrentHashMap<String, WoodType> CUSTOM_WOOD_TYPES = new ConcurrentHashMap<>();
 
     private MarrowBlockBases() {}
@@ -87,6 +119,10 @@ public final class MarrowBlockBases {
                 props.forceSolidOn().noCollision();
             case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN ->
                 props.forceSolidOn();
+            case McntDefs.BLOCK_BASE_SKULL, McntDefs.BLOCK_BASE_WALL_SKULL ->
+                props.noOcclusion()
+                    .instrument(net.minecraft.world.level.block.state.properties.NoteBlockInstrument.CUSTOM_HEAD)
+                    .pushReaction(PushReaction.POPPED);
             default -> {}
         }
     }
@@ -259,6 +295,28 @@ public final class MarrowBlockBases {
                 DyeColor col = parent instanceof MarrowCeilingHangingSignBlock mc ? mc.defaultTextColor : DyeColor.BLACK;
                 MarrowWallHangingSignBlock ws = new MarrowWallHangingSignBlock(defId, wt, col, props, runtime);
                 if (parent instanceof MarrowCeilingHangingSignBlock mc) mc.setPairedWallBlock(ws);
+                yield ws;
+            }
+            case McntDefs.BLOCK_BASE_SKULL -> {
+                long bh = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
+                com.marrow.hostcore.McntExtDir.SkullDef skDef = runtime != null ? runtime.skullDef(bh) : null;
+                MarrowSkullType st = registerSkullType(bd.id(), skDef);
+                net.minecraft.resources.Identifier noteSound =
+                    (skDef != null && !skDef.noteBlockSound().isEmpty())
+                        ? net.minecraft.resources.Identifier.tryParse(skDef.noteBlockSound())
+                        : null;
+                yield new MarrowSkullBlock(defId, st, noteSound, props, runtime);
+            }
+            case McntDefs.BLOCK_BASE_WALL_SKULL -> {
+                Block parent = stairBaseState != null ? stairBaseState.getBlock() : null;
+                net.minecraft.world.level.block.SkullBlock.Type st =
+                    parent instanceof net.minecraft.world.level.block.AbstractSkullBlock asb
+                        ? asb.getType()
+                        : net.minecraft.world.level.block.SkullBlock.Types.SKELETON;
+                net.minecraft.resources.Identifier noteSound =
+                    parent instanceof MarrowSkullBlock ms ? ms.noteBlockSound() : null;
+                MarrowWallSkullBlock ws = new MarrowWallSkullBlock(defId, st, noteSound, props, runtime);
+                if (parent instanceof MarrowSkullBlock ms) ms.setPairedWallBlock(ws);
                 yield ws;
             }
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
@@ -910,6 +968,65 @@ public final class MarrowBlockBases {
         }
         @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             applyDefaultSignColorOnPlacedBy(l, p, pl, st, defaultTextColor);
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowSkullBlock extends net.minecraft.world.level.block.SkullBlock implements MarrowSkullRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        private final net.minecraft.resources.Identifier noteBlockSound;
+        private volatile Block pairedWallBlock;
+        MarrowSkullBlock(
+            int defId, net.minecraft.world.level.block.SkullBlock.Type type,
+            net.minecraft.resources.Identifier noteBlockSound,
+            BlockBehaviour.Properties props, HostCoreRuntime runtime
+        ) {
+            super(type, props);
+            this.defId = defId;
+            this.noteBlockSound = noteBlockSound;
+            this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        net.minecraft.resources.Identifier noteBlockSound() { return noteBlockSound; }
+        Block pairedWallBlock() { return pairedWallBlock; }
+        void setPairedWallBlock(Block wall) { this.pairedWallBlock = wall; }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+    }
+
+    static final class MarrowWallSkullBlock extends net.minecraft.world.level.block.WallSkullBlock implements MarrowSkullRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        private final net.minecraft.resources.Identifier noteBlockSound;
+        MarrowWallSkullBlock(
+            int defId, net.minecraft.world.level.block.SkullBlock.Type type,
+            net.minecraft.resources.Identifier noteBlockSound,
+            BlockBehaviour.Properties props, HostCoreRuntime runtime
+        ) {
+            super(type, props);
+            this.defId = defId;
+            this.noteBlockSound = noteBlockSound;
+            this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        net.minecraft.resources.Identifier noteBlockSound() { return noteBlockSound; }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
             super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
         }
         @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {

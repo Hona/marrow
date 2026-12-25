@@ -5182,7 +5182,10 @@ public final class HostCoreRuntimeTest {
                 && McntDefs.BLK_NO_REDSTONE_CONDUCT == (1 << 15)
                 && McntDefs.BLK_ALWAYS_WATERLOGGED == (1 << 16)
                 && McntDefs.BLK_DISPENSER_TARGET == (1 << 17), "PR 3 BLK_* bits 13..17");
-            check(McntDefs.BLOCK_BASE_MAX == 15
+            check(McntDefs.BLOCK_BASE_MAX == 17
+                && !McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_SKULL)
+                && McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_WALL_SKULL)
+                && McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_WALL_SKULL)
                 && McntDefs.blockBaseUsesOf(McntDefs.BLOCK_BASE_STANDING_SIGN)
                 && !McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_STANDING_SIGN)
                 && McntDefs.blockBaseRefsBlock(McntDefs.BLOCK_BASE_WALL_SIGN)

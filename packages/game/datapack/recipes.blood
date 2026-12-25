@@ -785,7 +785,7 @@ pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
                     let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
                     has_type = true
                     let ty_norm_r: str = dp_norm_id(ty)
-                    if !is_vanilla_recipe_type(ty_norm_r) && !std.bytes.eq(ty_norm_r, "marrow:custom_crafting") && !std.bytes.eq(ty_norm_r, "marrow:custom_brewing") { mv = true }
+                    if !is_vanilla_recipe_type(ty_norm_r) && !std.bytes.eq(ty_norm_r, "marrow:custom_crafting") && !std.bytes.eq(ty_norm_r, "marrow:custom_brewing") && !std.bytes.eq(ty_norm_r, "marrow:tag_smelting") && !std.bytes.eq(ty_norm_r, "marrow:tag_blasting") { mv = true }
                 } else if std.bytes.eq(k, "neoforge:conditions")
                     || std.bytes.eq(k, "forge:conditions")
                     || std.bytes.eq(k, "fabric:load_conditions")

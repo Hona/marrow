@@ -1,0 +1,338 @@
+namespace marrow
+
+// `.ItemPickup` (`MIP1`, 72 B), `.AnvilEval` (`MAV1`, 184 B),
+// `WorldRead.local_player_use_state`, `WorldRead.potion_list`, and `WorldRead.potion_id`.
+
+/// `ItemPickupEvent.kind`: `ItemEntity.playerTouch` (after pickup-delay and owner checks).
+pub const PICKUP_KIND_ITEM_ENTITY: u8 = 0u8
+/// `ItemPickupEvent.kind`: `AbstractArrow.playerTouch` (after in-ground/no-physics/shake checks).
+pub const PICKUP_KIND_ARROW: u8 = 1u8
+/// Highest valid `PICKUP_KIND_*` value.
+pub const PICKUP_KIND_MAX: u8 = 1u8
+
+/// Maximum UTF-8 byte length of `AnvilEvalEvent.rename_bytes` (`128`).
+pub const ANVIL_RENAME_MAX_BYTES: u64 = 128u64
+/// Exact wire byte size of `PlayerUseState` (`20` bytes).
+pub const PLAYER_USE_STATE_BYTES: u64 = 20u64
+/// Exact wire byte size of one `PotionInfo` entry (`32` bytes).
+pub const POTION_INFO_BYTES: u64 = 32u64
+/// Maximum `PotionInfo` entries returned in a single `WorldRead.potion_list` call (`128`).
+pub const POTION_LIST_MAX_BATCH: u64 = 128u64
+/// Maximum UTF-8 byte length of a `WorldRead.potion_id` response (`256`).
+pub const POTION_ID_MAX_BYTES: u64 = 256u64
+
+/// `PotionInfo.flags` bit 0: potion defines at least one `MobEffectInstance`.
+pub const POTION_FLAG_HAS_EFFECTS: u32 = 1u32 << 0u32
+/// `PotionInfo.flags` bit 1: potion contains at least one `MobEffectCategory.HARMFUL` effect.
+pub const POTION_FLAG_HARMFUL: u32 = 1u32 << 1u32
+/// `PotionInfo.flags` bit 2: potion contains at least one `MobEffectCategory.BENEFICIAL` effect.
+pub const POTION_FLAG_BENEFICIAL: u32 = 1u32 << 2u32
+/// `PotionInfo.flags` bit 3: `Potion.hasInstantEffects() == true`.
+pub const POTION_FLAG_INSTANT: u32 = 1u32 << 3u32
+
+/// Typed server-side event passed to `pub fn on_item_pickup(ev: marrow.ItemPickupEvent)`.
+///
+/// Call `WorldWrite.item_pickup_set_consumed(n)` (`1..=ev.count`) to absorb items directly
+/// (for example into a quiver or a matching throwing-weapon stack); the host shrinks or
+/// discards the entity and plays the standard `Player.take` pickup sound/animation.
+@derive(Copy)
+pub struct ItemPickupEvent {
+    /// `PICKUP_KIND_ITEM_ENTITY` (`0`) or `PICKUP_KIND_ARROW` (`1`).
+    pub kind: u8
+    /// Picking-up player's numeric entity ID.
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Picked-up `ItemEntity` or `AbstractArrow` entity ID.
+    pub entity: ai.EntityId
+    /// `xxh64("ns:path", 0)` of the stack's item.
+    pub item_hash: u64
+    /// Interned component `meta_id` (`0` when unpatched).
+    pub meta_id: u32
+    /// Available stack count (`1` for arrows).
+    pub count: u32
+    /// Entity world position.
+    pub pos: Vec3d
+}
+
+/// Encodes an `ItemPickupEvent` into a 72-byte little-endian `MIP1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_item_pickup_event(mut dst: [u8], ev: ItemPickupEvent) -> bool {
+    if dst.len() < wire.ITEM_PICKUP_BYTES || ev.kind > PICKUP_KIND_MAX
+        || !std.f64.is_finite(ev.pos.x) || !std.f64.is_finite(ev.pos.y) || !std.f64.is_finite(ev.pos.z)
+    {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, wire.ITEM_PICKUP_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.ITEM_PICKUP_VERSION)
+    dst[6u64] = ev.kind
+    dst[7u64] = 0u8
+    wire.put_u32_le(mut dst, 8u64, ev.player_id)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_u64_le(mut dst, 16u64, ev.entity.bits)
+    wire.put_u64_le(mut dst, 24u64, ev.item_hash)
+    wire.put_u32_le(mut dst, 32u64, ev.meta_id)
+    wire.put_u32_le(mut dst, 36u64, ev.count)
+    wire.put_u64_le(mut dst, 40u64, ev.pos.x.to_bits())
+    wire.put_u64_le(mut dst, 48u64, ev.pos.y.to_bits())
+    wire.put_u64_le(mut dst, 56u64, ev.pos.z.to_bits())
+    wire.put_u32_le(mut dst, 64u64, 0u32)
+    wire.put_u32_le(mut dst, 68u64, 0u32)
+    true
+}
+
+/// Decodes and validates a 72-byte little-endian `MIP1` v1 `ItemPickupEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_item_pickup_event(src: [u8]) -> Option<ItemPickupEvent> {
+    if src.len() < wire.ITEM_PICKUP_BYTES
+        || wire.get_u32_le(src, 0u64) != wire.ITEM_PICKUP_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.ITEM_PICKUP_VERSION
+        || src[6u64] > PICKUP_KIND_MAX
+        || src[7u64] != 0u8
+        || wire.get_u32_le(src, 68u64) != 0u32
+    {
+        return .None
+    }
+    let px: f64 = f64.from_bits(wire.get_u64_le(src, 40u64))
+    let py: f64 = f64.from_bits(wire.get_u64_le(src, 48u64))
+    let pz: f64 = f64.from_bits(wire.get_u64_le(src, 56u64))
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) { return .None }
+    .Some(ItemPickupEvent {
+        kind: src[6u64]
+        player_id: wire.get_u32_le(src, 8u64)
+        dim: wire.get_i32_le(src, 12u64)
+        entity: ai.EntityId { bits: wire.get_u64_le(src, 16u64) }
+        item_hash: wire.get_u64_le(src, 24u64)
+        meta_id: wire.get_u32_le(src, 32u64)
+        count: wire.get_u32_le(src, 36u64)
+        pos: Vec3d { x: px, y: py, z: pz }
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_item_pickup` runs.
+@budget(max_heap_allocs: 0)
+pub fn item_pickup_event_context(ev: ItemPickupEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ITEM_PICKUP.to_u16()
+    ctx.dim = ev.dim
+    ctx.player_id = ev.player_id
+    ctx.flags = ev.kind.to_u32()
+    ctx.item_hash = ev.item_hash
+    ctx.block_hash = ev.entity.bits
+    ctx
+}
+
+/// Typed server-side event passed to `pub fn on_anvil_eval(ev: marrow.AnvilEvalEvent)`.
+///
+/// Call `WorldWrite.anvil_set_result(result, xp_cost, material_cost)` to supply a custom
+/// anvil output and skip vanilla `AnvilMenu.createResult`; omit it to pass to vanilla.
+@derive(Copy)
+pub struct AnvilEvalEvent {
+    /// Player using the anvil.
+    pub player_id: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Left input slot stack (`item_hash`, `count`, `aux_val = meta_id`).
+    pub left: StackHandle
+    /// Right input slot stack (`stack_handle_empty()` when empty).
+    pub right: StackHandle
+    /// Valid UTF-8 byte length inside `rename_bytes` (`0..=128`).
+    pub rename_len: u16
+    /// Inline UTF-8 rename text (truncated to `128` bytes; use `anvil_eval_rename(ev)` to get `str`).
+    pub rename_bytes: [u8; 128]
+}
+
+/// Returns the UTF-8 rename string from an `AnvilEvalEvent` (`""` when empty or invalid).
+pub fn anvil_eval_rename(ev: AnvilEvalEvent) -> str {
+    let n: u64 = ev.rename_len.to_u64()
+    if n == 0u64 || n > ANVIL_RENAME_MAX_BYTES { return "" }
+    try { std.text.from_utf8_slice(ev.rename_bytes[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes an `AnvilEvalEvent` into a 184-byte little-endian `MAV1` v1 payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_anvil_eval_event(mut dst: [u8], ev: AnvilEvalEvent) -> bool {
+    if dst.len() < wire.ANVIL_EVAL_BYTES || ev.rename_len.to_u64() > ANVIL_RENAME_MAX_BYTES { return false }
+    let i: u64 = 0u64
+    while i < wire.ANVIL_EVAL_BYTES { dst[i] = 0u8; i += 1u64 }
+    wire.put_u32_le(mut dst, 0u64, wire.ANVIL_EVAL_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.ANVIL_EVAL_VERSION)
+    wire.put_u16_le(mut dst, 6u64, ev.rename_len)
+    wire.put_u32_le(mut dst, 8u64, ev.player_id)
+    wire.put_i32_le(mut dst, 12u64, ev.dim)
+    wire.put_u64_le(mut dst, 16u64, ev.left.key.bits)
+    wire.put_u32_le(mut dst, 24u64, (ev.left.aux_val & 0xFFFF_FFFFu64).to_u32())
+    wire.put_u32_le(mut dst, 28u64, if ev.left.amount > 0i64 { ev.left.amount.to_u32() } else { 0u32 })
+    wire.put_u64_le(mut dst, 32u64, ev.right.key.bits)
+    wire.put_u32_le(mut dst, 40u64, (ev.right.aux_val & 0xFFFF_FFFFu64).to_u32())
+    wire.put_u32_le(mut dst, 44u64, if ev.right.amount > 0i64 { ev.right.amount.to_u32() } else { 0u32 })
+    let n: u64 = ev.rename_len.to_u64()
+    i = 0u64
+    while i < n { dst[56u64 + i] = ev.rename_bytes[i]; i += 1u64 }
+    true
+}
+
+/// Decodes and validates a 184-byte little-endian `MAV1` v1 `AnvilEvalEvent`.
+@budget(max_heap_allocs: 0)
+pub fn decode_anvil_eval_event(src: [u8]) -> Option<AnvilEvalEvent> {
+    if src.len() < wire.ANVIL_EVAL_BYTES
+        || wire.get_u32_le(src, 0u64) != wire.ANVIL_EVAL_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.ANVIL_EVAL_VERSION
+        || wire.get_u32_le(src, 52u64) != 0u32
+    {
+        return .None
+    }
+    let rlen: u16 = wire.get_u16_le(src, 6u64)
+    if rlen.to_u64() > ANVIL_RENAME_MAX_BYTES { return .None }
+    let rb: [u8; 128] = [0u8; 128]
+    let i: u64 = 0u64
+    while i < rlen.to_u64() { rb[i] = src[56u64 + i]; i += 1u64 }
+    let left: StackHandle = stack_handle_empty()
+    left.key.bits = wire.get_u64_le(src, 16u64)
+    left.aux_val = wire.get_u32_le(src, 24u64).to_u64()
+    left.amount = wire.get_u32_le(src, 28u64).to_i64()
+    let right: StackHandle = stack_handle_empty()
+    right.key.bits = wire.get_u64_le(src, 32u64)
+    right.aux_val = wire.get_u32_le(src, 40u64).to_u64()
+    right.amount = wire.get_u32_le(src, 44u64).to_i64()
+    .Some(AnvilEvalEvent {
+        player_id: wire.get_u32_le(src, 8u64)
+        dim: wire.get_i32_le(src, 12u64)
+        left: left
+        right: right
+        rename_len: rlen
+        rename_bytes: rb
+    })
+}
+
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_anvil_eval` runs.
+@budget(max_heap_allocs: 0)
+pub fn anvil_eval_event_context(ev: AnvilEvalEvent) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ANVIL_EVAL.to_u16()
+    ctx.dim = ev.dim
+    ctx.player_id = ev.player_id
+    ctx.item_hash = ev.left.key.bits
+    ctx.block_hash = ev.right.key.bits
+    ctx
+}
+
+/// Sub-tick interpolated item-use state for the local client player (`WorldRead.local_player_use_state`).
+@derive(Copy, Eq)
+pub struct PlayerUseState {
+    /// `true` when `LocalPlayer.isUsingItem()` is `true`.
+    pub is_using: bool
+    /// `0` = main hand, `1` = off hand.
+    pub hand: u8
+    /// `LocalPlayer.getTicksUsingItem(partial_tick)`.
+    pub ticks_using: f32
+    /// `useItem.getUseDuration(localPlayer)`.
+    pub use_duration: i32
+    /// `xxh64("ns:path", 0)` of `LocalPlayer.getUseItem()`, or `0` when not using.
+    pub item_hash: u64
+}
+
+/// Returns an idle (not-using) `PlayerUseState`.
+@budget(max_heap_allocs: 0)
+pub fn player_use_state_empty() -> PlayerUseState {
+    PlayerUseState { is_using: false, hand: 0u8, ticks_using: 0.0f32, use_duration: 0i32, item_hash: 0u64 }
+}
+
+/// Decodes a 20-byte little-endian `PlayerUseState`.
+@budget(max_heap_allocs: 0)
+pub fn decode_player_use_state(src: [u8]) -> PlayerUseState {
+    if src.len() < PLAYER_USE_STATE_BYTES { return player_use_state_empty() }
+    let t: f32 = f32.from_bits(wire.get_u32_le(src, 4u64))
+    PlayerUseState {
+        is_using: src[0u64] != 0u8
+        hand: src[1u64]
+        ticks_using: if std.f32.is_finite(t) { t } else { 0.0f32 }
+        use_duration: wire.get_i32_le(src, 8u64)
+        item_hash: wire.get_u64_le(src, 12u64)
+    }
+}
+
+/// Summary of one `BuiltInRegistries.POTION` entry returned by `WorldRead.potion_list` (`32` bytes).
+@derive(Copy, Eq)
+pub struct PotionInfo {
+    /// `xxh64("ns:path", 0)` of the potion ID (resolve full string via `WorldRead.potion_id`).
+    pub id_hash: u64
+    /// `xxh64("ns:path", 0)` of the first `MobEffect` (`0` when `effect_count == 0`).
+    pub primary_effect_hash: u64
+    /// Blended RGB24 color (`0x00RRGGBB`) from `PotionContents.getColorOptional`.
+    pub color_rgb: u32
+    /// `POTION_FLAG_*` bitmask.
+    pub flags: u32
+    /// Duration in ticks of the first `MobEffectInstance` (`0` when empty).
+    pub primary_duration: i32
+    /// Zero-based amplifier of the first `MobEffectInstance`.
+    pub primary_amplifier: u16
+    /// Total number of `MobEffectInstance` entries on the potion.
+    pub effect_count: u16
+}
+
+/// Returns an empty `PotionInfo` placeholder for pre-allocating output slices.
+@budget(max_heap_allocs: 0)
+pub fn potion_info_empty() -> PotionInfo {
+    PotionInfo {
+        id_hash: 0u64, primary_effect_hash: 0u64, color_rgb: 0u32, flags: 0u32,
+        primary_duration: 0i32, primary_amplifier: 0u16, effect_count: 0u16,
+    }
+}
+
+/// Decodes one 32-byte little-endian `PotionInfo`.
+@budget(max_heap_allocs: 0)
+pub fn decode_potion_info(src: [u8]) -> PotionInfo {
+    if src.len() < POTION_INFO_BYTES { return potion_info_empty() }
+    PotionInfo {
+        id_hash: wire.get_u64_le(src, 0u64)
+        primary_effect_hash: wire.get_u64_le(src, 8u64)
+        color_rgb: wire.get_u32_le(src, 16u64)
+        flags: wire.get_u32_le(src, 20u64)
+        primary_duration: wire.get_i32_le(src, 24u64)
+        primary_amplifier: wire.get_u16_le(src, 28u64)
+        effect_count: wire.get_u16_le(src, 30u64)
+    }
+}
+
+/// Encodes one 32-byte little-endian `PotionInfo`.
+@budget(max_heap_allocs: 0)
+pub fn encode_potion_info(p: PotionInfo, mut dst: [u8]) -> bool {
+    if dst.len() < POTION_INFO_BYTES { return false }
+    wire.put_u64_le(mut dst, 0u64, p.id_hash)
+    wire.put_u64_le(mut dst, 8u64, p.primary_effect_hash)
+    wire.put_u32_le(mut dst, 16u64, p.color_rgb)
+    wire.put_u32_le(mut dst, 20u64, p.flags)
+    wire.put_i32_le(mut dst, 24u64, p.primary_duration)
+    wire.put_u16_le(mut dst, 28u64, p.primary_amplifier)
+    wire.put_u16_le(mut dst, 30u64, p.effect_count)
+    true
+}
+
+/// Simulated `WorldWrite.anvil_set_result` record.
+@derive(Copy)
+pub struct SimAnvilResult {
+    /// Output stack.
+    pub result: StackHandle
+    /// XP level cost.
+    pub xp_cost: i32
+    /// Right-slot material items consumed (`0` = consume whole/1 per vanilla).
+    pub material_cost: i32
+}
+
+/// Sets the simulated `PlayerUseState` in `SimHost`.
+pub fn sim_set_local_player_use_state(s: std.sync.Shared<std.sync.Mutex<SimState>>, us: PlayerUseState) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.local_use_state = us
+    })
+}
+
+/// Adds a simulated potion entry to `SimHost`.
+pub fn sim_add_potion(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str, info: PotionInfo) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let p: PotionInfo = info
+        p.id_hash = std.hash.xxh64(id, 0u64)
+        st.entity_combat.potions.push(p)
+        st.entity_combat.potion_ids.push(id.clone())
+    })
+}

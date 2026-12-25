@@ -6998,6 +6998,20 @@ public final class VirtualPackV2 {
                 ? null
                 : recipeType + " requires a valid 'id' (ns:path)";
         }
+        if (("marrow:tag_smelting".equals(recipeType) || "marrow:tag_blasting".equals(recipeType))
+            && mcVersion >= HostAbi.MC_26_4_1) {
+            String rtag = root.getString("result_tag");
+            if (rtag != null && rtag.startsWith("#")) {
+                rtag = rtag.substring(1);
+            }
+            if (!McntDefs.isValidChannelId(rtag)) {
+                return recipeType + " requires a valid 'result_tag' (ns:path)";
+            }
+            if (root.get("ingredient") == null) {
+                return recipeType + " requires 'ingredient'";
+            }
+            return null;
+        }
         if (isNonMinecraftNamespaced(recipeType)) {
             return "unsupported recipe type '" + recipeType + "'";
         }
@@ -12774,6 +12788,14 @@ public final class VirtualPackV2 {
                     out.put("rotation", PROP_ROTATION_16);
                     out.put("attached", PROP_BOOL);
                     out.put("waterlogged", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_SKULL:
+                    out.put("rotation", PROP_ROTATION_16);
+                    out.put("powered", PROP_BOOL);
+                    break;
+                case McntDefs.BLOCK_BASE_WALL_SKULL:
+                    out.put("facing", PROP_FACING_4);
+                    out.put("powered", PROP_BOOL);
                     break;
                 default:
                     break;

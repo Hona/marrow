@@ -186,7 +186,9 @@ public final class McntDefs {
     public static final int BLOCK_BASE_WALL_SIGN = 13;
     public static final int BLOCK_BASE_CEILING_HANGING_SIGN = 14;
     public static final int BLOCK_BASE_WALL_HANGING_SIGN = 15;
-    public static final int BLOCK_BASE_MAX = 15;
+    public static final int BLOCK_BASE_SKULL = 16;
+    public static final int BLOCK_BASE_WALL_SKULL = 17;
+    public static final int BLOCK_BASE_MAX = 17;
     /** {@code MBLB} {@code param} byte bit indicating an explicit {@code DyeColor} ID ({@code 0..15}) in bits {@code 0..3}. */
     public static final int BLOCK_BASE_SIGN_COLOR_SET = 0x80;
 
@@ -250,14 +252,16 @@ public final class McntDefs {
             || kind == BLOCK_BASE_STANDING_SIGN
             || kind == BLOCK_BASE_WALL_SIGN
             || kind == BLOCK_BASE_CEILING_HANGING_SIGN
-            || kind == BLOCK_BASE_WALL_HANGING_SIGN;
+            || kind == BLOCK_BASE_WALL_HANGING_SIGN
+            || kind == BLOCK_BASE_WALL_SKULL;
     }
 
     /** Returns {@code true} when {@code MBLB} {@code kind} references another block ID (registered in pass 2). */
     public static boolean blockBaseRefsBlock(int kind) {
         return kind == BLOCK_BASE_STAIRS
             || kind == BLOCK_BASE_WALL_SIGN
-            || kind == BLOCK_BASE_WALL_HANGING_SIGN;
+            || kind == BLOCK_BASE_WALL_HANGING_SIGN
+            || kind == BLOCK_BASE_WALL_SKULL;
     }
 
     /** Returns {@code true} when {@code MBLB} {@code (param, rsvHi)} is valid for {@code kind}. */
@@ -1461,6 +1465,9 @@ public final class McntDefs {
                         if (bk == BLOCK_BASE_WALL_HANGING_SIGN && tk != BLOCK_BASE_CEILING_HANGING_SIGN) {
                             throw new IllegalArgumentException("MBLB wall hanging sign '" + bd.id() + "' must reference a ceiling hanging sign, got '" + of + "'");
                         }
+                        if (bk == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL) {
+                            throw new IllegalArgumentException("MBLB wall skull '" + bd.id() + "' must reference a standing skull, got '" + of + "'");
+                        }
                     }
                 }
             }
@@ -1842,6 +1849,8 @@ public final class McntDefs {
     public static final int EFF_NEUTRAL = 2;
     /** {@code EffectDef.flags} bit 0: allows eating while hunger is full ({@code Player.canEat}). */
     public static final int EFF_FLAG_ALLOW_ALWAYS_EAT = 1;
+    /** {@code EffectDef.flags} bit 1: prevents Enderman, Shulker, thrown Ender Pearl, and chorus-fruit teleports. */
+    public static final int EFF_FLAG_PREVENT_TELEPORT = 1 << 1;
 
     /** Table directory index for {@code AdvancementDef} (14); its {@code +12} slot points to {@code MCST}. */
     public static final int TBL_ADVANCEMENT = 14;

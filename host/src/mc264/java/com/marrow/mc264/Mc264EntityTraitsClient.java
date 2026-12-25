@@ -86,4 +86,38 @@ public final class Mc264EntityTraitsClient {
         arm.yRot = -0.1f * dir;
         arm.xRot = UPRIGHT_SPEAR_X_ROT;
     }
+
+    /**
+     * Client-only handler for {@code CombatEntityCodec.SYNC_OP_LOCAL_PLAYER_USE_STATE}
+     * ({@code 4 B partial_tick -> 20 B PlayerUseState}).
+     */
+    static int syncLocalPlayerUseState(byte[] in, int inLen, byte[] out, int outCap) {
+        final int respLen = com.marrow.hostcore.CombatEntityCodec.PLAYER_USE_STATE_BYTES;
+        if (in == null || out == null || inLen != 4 || in.length < 4 || outCap < respLen || out.length < respLen) {
+            return -1;
+        }
+        float partialTick = Float.intBitsToFloat(Mc264PickupAnvil.le32(in, 0));
+        if (!Float.isFinite(partialTick)) {
+            return -1;
+        }
+        java.util.Arrays.fill(out, 0, respLen, (byte) 0);
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+        net.minecraft.client.player.LocalPlayer lp = mc != null ? mc.player : null;
+        if (lp == null || !lp.isUsingItem()) {
+            return respLen;
+        }
+        ItemStack useItem = lp.getUseItem();
+        if (useItem == null || useItem.isEmpty()) {
+            return respLen;
+        }
+        float ticks = lp.getTicksUsingItem(Math.clamp(partialTick, 0.0f, 1.0f));
+        int dur = useItem.getUseDuration(lp);
+        long ih = Mc264PortBeOps.itemHashOf(useItem.getItem());
+        out[0] = 1;
+        out[1] = lp.getUsedItemHand() == net.minecraft.world.InteractionHand.OFF_HAND ? (byte) 1 : (byte) 0;
+        Mc264PickupAnvil.putLe32(out, 4, Float.floatToRawIntBits(Float.isFinite(ticks) ? ticks : 0.0f));
+        Mc264PickupAnvil.putLe32(out, 8, dur);
+        Mc264PickupAnvil.putLe64(out, 12, ih);
+        return respLen;
+    }
 }

@@ -52,7 +52,8 @@ public final class BlockBaseAssets {
         "tags/block/wall_hanging_signs.json",
         "tags/block/all_hanging_signs.json",
         "tags/item/signs.json",
-        "tags/item/hanging_signs.json"
+        "tags/item/hanging_signs.json",
+        "tags/item/skulls.json"
     );
 
     private static final String[] CARDINALS = { "north", "east", "south", "west" };
@@ -144,6 +145,9 @@ public final class BlockBaseAssets {
                 case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> {
                     addTag(buckets, "tags/block/wall_hanging_signs.json", id);
                     addTag(buckets, "tags/block/all_hanging_signs.json", id);
+                }
+                case McntDefs.BLOCK_BASE_SKULL -> {
+                    if (hasItem) addTag(buckets, "tags/item/skulls.json", id);
                 }
                 default -> {
                     // Pane and Pillar have no standard vanilla block/item tag in 26.4.1.
@@ -364,6 +368,20 @@ public final class BlockBaseAssets {
                 String signTex = resolveSignTex(ns, p, tex, rels, true);
                 out.put("blockstates/" + p + ".json", wallSignBlockstate(m));
                 out.put("models/block/" + p + ".json", signModel("minecraft:block/template_wall_hanging_sign", signTex, signTex));
+            }
+            case McntDefs.BLOCK_BASE_SKULL -> {
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}");
+                if (!hasExplicitItemModel) {
+                    out.put("items/" + p + ".json",
+                        "{\"model\":{\"type\":\"minecraft:special\",\"base\":\"minecraft:item/template_skull\","
+                            + "\"model\":{\"type\":\"minecraft:head\",\"kind\":\"" + ns + ":" + p + "\"},"
+                            + "\"transformation\":{\"left_rotation\":[1.0,0.0,0.0,0.0],"
+                            + "\"right_rotation\":[0.0,0.0,0.0,1.0],\"scale\":[1.0,1.0,1.0],"
+                            + "\"translation\":[0.5,0.0,0.5]}}}");
+                }
+            }
+            case McntDefs.BLOCK_BASE_WALL_SKULL -> {
+                out.put("blockstates/" + p + ".json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}");
             }
             default -> {
                 return Collections.emptyMap();

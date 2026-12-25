@@ -24,6 +24,14 @@ pub const SYNC_OP_PROJECTILE_SET_STATE: u32 = 504u32
 pub const SYNC_OP_PLAYER_ATTACK_STRENGTH: u32 = 505u32
 /// Synchronous host upcall opcode: call `Player.startUsingItem(hand)` or `stopUsingItem()`.
 pub const SYNC_OP_PLAYER_START_USING_ITEM: u32 = 506u32
+/// Synchronous host upcall opcode: set the custom output for the active `.AnvilEval` dispatch.
+pub const SYNC_OP_ANVIL_SET_RESULT: u32 = 507u32
+/// Synchronous host upcall opcode: read the local client player's interpolated item-use state.
+pub const SYNC_OP_LOCAL_PLAYER_USE_STATE: u32 = 508u32
+/// Synchronous host upcall opcode: list `BuiltInRegistries.POTION` summaries (common).
+pub const SYNC_OP_POTION_LIST: u32 = 509u32
+/// Synchronous host upcall opcode: resolve a potion `xxh64` hash to `"ns:path"` (common).
+pub const SYNC_OP_POTION_ID: u32 = 510u32
 
 /// `CMD_PLAYER_OP` sub-op: assign or clear a `RandomizableContainer` loot table and seed.
 priv const RT_PLAYER_OP_SET_CONTAINER_LOOT_TABLE: u16 = 24u16
@@ -441,10 +449,125 @@ pub fn rtw_player_start_using_item(mut b: HostBridge, player_id: u32, hand: u8) 
     true
 }
 
+/// Runtime implementation of `WorldRead.local_player_use_state`.
+pub fn rtw_local_player_use_state(b: HostBridge, partial_tick: f32) -> marrow.PlayerUseState needs { sys.SysC } {
+    if !std.f32.is_finite(partial_tick) { return marrow.player_use_state_empty() }
+    if rt_bridge_uses_live_world(b) {
+        if b.is_server_hook || b.host_sync_call_fn == 0u64 { return marrow.player_use_state_empty() }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, partial_tick.to_bits())
+        let resp: [u8; 20] = [0u8; 20]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_LOCAL_PLAYER_USE_STATE, req, mut resp)
+        return if rc == 20i32 { marrow.decode_player_use_state(resp) } else { marrow.player_use_state_empty() }
+    }
+    b.sim.entity_combat.local_use_state
+}
+
+/// Runtime implementation of `WorldRead.potion_list`.
+pub fn rtw_potion_list(b: HostBridge, offset: u32, mut out: [marrow.PotionInfo]) -> u32 needs { sys.SysC } {
+    if out.is_empty() { return 0u32 }
+    let want: u64 = if out.len() < marrow.POTION_LIST_MAX_BATCH { out.len() } else { marrow.POTION_LIST_MAX_BATCH }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return 0u32 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, offset)
+        wire.put_u32_le(mut req, 4u64, want.to_u32())
+        let resp: [u8; 4100] = [0u8; 4100]
+        let rcap: u64 = 4u64 + want * marrow.POTION_INFO_BYTES
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_POTION_LIST, req, mut resp[0u64..rcap])
+        if rc < 4i32 { return 0u32 }
+        let cnt: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if cnt > want || 4u64 + cnt * marrow.POTION_INFO_BYTES > rc.to_u64() { return 0u32 }
+        let i: u64 = 0u64
+        while i < cnt {
+            let off: u64 = 4u64 + i * marrow.POTION_INFO_BYTES
+            out[i] = marrow.decode_potion_info(resp[off..(off + marrow.POTION_INFO_BYTES)])
+            i += 1u64
+        }
+        return cnt.to_u32()
+    }
+    let i: u64 = offset.to_u64()
+    let w: u64 = 0u64
+    while i < b.sim.entity_combat.potions.len() && w < want {
+        out[w] = b.sim.entity_combat.potions[i]
+        i += 1u64; w += 1u64
+    }
+    w.to_u32()
+}
+
+/// Runtime implementation of `WorldRead.potion_id`.
+pub fn rtw_potion_id(b: HostBridge, potion_hash: u64) -> Option<str> needs { sys.SysC } {
+    if potion_hash == 0u64 { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, potion_hash)
+        let resp: [u8; 260] = [0u8; 260]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_POTION_ID, req, mut resp)
+        if rc < 4i32 { return .None }
+        let slen: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+        if slen == 0u64 || slen > marrow.POTION_ID_MAX_BYTES || 4u64 + slen > rc.to_u64() { return .None }
+        return try { .Some(std.text.from_utf8_slice(resp[4u64..(4u64 + slen)])?) } catch { std.Malformed { .. } => .None }
+    }
+    let i: u64 = 0u64
+    while i < b.sim.entity_combat.potions.len() && i < b.sim.entity_combat.potion_ids.len() {
+        if b.sim.entity_combat.potions[i].id_hash == potion_hash {
+            return .Some(b.sim.entity_combat.potion_ids[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Runtime implementation of `WorldWrite.item_pickup_set_consumed` (writes `MIP1 + 64`).
+pub fn rtw_item_pickup_set_consumed(mut b: HostBridge, count: u32) -> bool needs { sys.SysC } {
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.frame_addr == 0u64 { return false }
+        let mag: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(b.frame_addr + wire.HF_COMBAT_LOOT_MAILBOX, mut mag)
+        if wire.get_u32_le(mag, 0u64) != wire.ITEM_PICKUP_MAGIC { return false }
+        let avail_b: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(b.frame_addr + wire.HF_COMBAT_LOOT_MAILBOX + 36u64, mut avail_b)
+        let avail: u32 = wire.get_u32_le(avail_b, 0u64)
+        let clamped: u32 = if count > avail { avail } else { count }
+        raw_write_u32(b.frame_addr + wire.HF_COMBAT_LOOT_MAILBOX + 64u64, clamped)
+        return true
+    }
+    b.sim.entity_combat.last_pickup_consumed = count
+    true
+}
+
+/// Runtime implementation of `WorldWrite.anvil_set_result`.
+pub fn rtw_anvil_set_result(
+    mut b: HostBridge, result: marrow.StackHandle, xp_cost: i32, material_cost: i32,
+) -> bool needs { sys.SysC } {
+    let meta: u32 = (result.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if result.key.bits == 0u64 || result.amount <= 0i64 || meta == marrow.META_ID_INVALID
+        || xp_cost < 0i32 || material_cost < 0i32
+    {
+        return false
+    }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.host_sync_call_fn == 0u64 || b.sim_cmd_mode != SIM_CMD_LIVE { return false }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, result.key.bits)
+        wire.put_u32_le(mut req, 8u64, meta)
+        wire.put_u32_le(mut req, 12u64, if result.amount > 99i64 { 99u32 } else { result.amount.to_u32() })
+        wire.put_i32_le(mut req, 16u64, xp_cost)
+        wire.put_i32_le(mut req, 20u64, material_cost)
+        let resp: [u8; 1] = [0u8; 1]
+        let rc: i32 = rt_host_sync_call_mut(b, SYNC_OP_ANVIL_SET_RESULT, req, mut resp)
+        return rc == 1i32 && resp[0u64] == 1u8
+    }
+    b.sim.entity_combat.last_anvil_result = .Some(marrow.SimAnvilResult { result, xp_cost, material_cost })
+    true
+}
+
 priv fn rt_is_wr_entity_combat_op(op: u32) -> bool {
     op == marrow.OP_WR_MATCH_COOKING
         || op == marrow.OP_WR_COMBAT_DAMAGE_EXTRA
         || op == marrow.OP_WR_PLAYER_ATTACK_STRENGTH
+        || (op >= marrow.OP_WR_LOCAL_PLAYER_USE_STATE && op <= marrow.OP_WR_POTION_ID)
 }
 
 priv fn rt_dispatch_wr_entity_combat(
@@ -514,6 +637,69 @@ priv fn rt_dispatch_wr_entity_combat(
         wire.put_u32_le(mut buf, 0u64, v.to_bits())
         return svc_reply_bytes(out_ptr, out_cap, buf)
     }
+    if op == marrow.OP_WR_LOCAL_PLAYER_USE_STATE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 20u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let pt: f32 = f32.from_bits(wire.get_u32_le(in_bytes, 0u64))
+        if !std.f32.is_finite(pt) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let us: marrow.PlayerUseState = rtw_local_player_use_state(b_sl[0u64], pt)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 20] = [0u8; 20]
+        buf[0u64] = if us.is_using { 1u8 } else { 0u8 }
+        buf[1u64] = us.hand
+        wire.put_u32_le(mut buf, 4u64, us.ticks_using.to_bits())
+        wire.put_i32_le(mut buf, 8u64, us.use_duration)
+        wire.put_u64_le(mut buf, 12u64, us.item_hash)
+        return svc_reply_bytes(out_ptr, out_cap, buf)
+    }
+    if op == marrow.OP_WR_POTION_LIST {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let off: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let want_u: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if want_u == 0u64 || want_u > marrow.POTION_LIST_MAX_BATCH { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap.to_u64() < 4u64 + want_u * marrow.POTION_INFO_BYTES { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let tmp: [marrow.PotionInfo; 128] = [marrow.potion_info_empty(); 128]
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let cnt: u32 = rtw_potion_list(b_sl[0u64], off, mut tmp[0u64..want_u])
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 4100] = [0u8; 4100]
+        wire.put_u32_le(mut buf, 0u64, cnt)
+        let i: u64 = 0u64
+        while i < cnt.to_u64() {
+            let bo: u64 = 4u64 + i * marrow.POTION_INFO_BYTES
+            let _ = marrow.encode_potion_info(tmp[i], mut buf[bo..(bo + marrow.POTION_INFO_BYTES)])
+            i += 1u64
+        }
+        let total: u64 = 4u64 + cnt.to_u64() * marrow.POTION_INFO_BYTES
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..total])
+    }
+    if op == marrow.OP_WR_POTION_ID {
+        if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let ph: u64 = wire.get_u64_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let res: Option<str> = rtw_potion_id(b_sl[0u64], ph)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 260] = [0u8; 260]
+        return match res {
+            .None => svc_reply_bytes(out_ptr, out_cap, buf[0u64..4u64]),
+            .Some(s) => {
+                let sb: [u8] = s
+                if sb.len() > marrow.POTION_ID_MAX_BYTES || 4u64 + sb.len() > out_cap.to_u64() {
+                    return abi_vtable.SVC_ERR_TOO_SMALL
+                }
+                wire.put_u32_le(mut buf, 0u64, sb.len().to_u32())
+                let i: u64 = 0u64
+                while i < sb.len() { buf[4u64 + i] = sb[i]; i += 1u64 }
+                svc_reply_bytes(out_ptr, out_cap, buf[0u64..(4u64 + sb.len())])
+            },
+        }
+    }
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }
 
@@ -521,7 +707,7 @@ priv fn rt_is_ww_entity_combat_op(op: u32) -> bool {
     (op >= marrow.OP_WW_ENTITY_EFFECT_EX && op <= marrow.OP_WW_ENTITY_SET_PICK_ITEM)
         || op == marrow.OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT
         || op == marrow.OP_WW_EXPLODE
-        || (op >= marrow.OP_WW_SPAWN_PROJECTILE_EX && op <= marrow.OP_WW_PLAYER_START_USING_ITEM)
+        || (op >= marrow.OP_WW_SPAWN_PROJECTILE_EX && op <= marrow.OP_WW_ANVIL_SET_RESULT)
 }
 
 priv fn rt_dispatch_ww_entity_combat(
@@ -803,6 +989,43 @@ priv fn rt_dispatch_ww_entity_combat(
             return abi_vtable.SVC_ERR_DENIED
         }
         let ok: bool = rtw_player_start_using_item(mut b_sl[0u64], pid, hand)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_ITEM_PICKUP_SET_CONSUMED {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let cnt: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_item_pickup_set_consumed(mut b_sl[0u64], cnt)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_ANVIL_SET_RESULT {
+        if in_bytes.len() != 24u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let sh: marrow.StackHandle = marrow.stack_handle_empty()
+        sh.key.bits = wire.get_u64_le(in_bytes, 0u64)
+        let meta: u32 = wire.get_u32_le(in_bytes, 8u64)
+        sh.aux_val = meta.to_u64()
+        sh.amount = wire.get_u32_le(in_bytes, 12u64).to_i64()
+        let xp: i32 = wire.get_i32_le(in_bytes, 16u64)
+        let mat: i32 = wire.get_i32_le(in_bytes, 20u64)
+        if sh.key.bits == 0u64 || sh.amount <= 0i64 || meta == marrow.META_ID_INVALID || xp < 0i32 || mat < 0i32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let ok: bool = rtw_anvil_set_result(mut b_sl[0u64], sh, xp, mat)
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
     }

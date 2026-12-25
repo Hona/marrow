@@ -1329,6 +1329,9 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         // 500..599: CombatEntityCodec (1 read-only)
         || op == SYNC_OP_MATCH_COOKING
         || op == SYNC_OP_PLAYER_ATTACK_STRENGTH
+        || op == SYNC_OP_LOCAL_PLAYER_USE_STATE
+        || op == SYNC_OP_POTION_LIST
+        || op == SYNC_OP_POTION_ID
         || op == HC_BLOCK_ENTITY_NBT_GET
         || op == HC_BLOCK_CAN_SURVIVE
         || op == HC_BLOCK_STATE_TRANSFORM
@@ -1418,6 +1421,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_SPAWN_PROJECTILE_EX
         || op == SYNC_OP_PROJECTILE_SET_STATE
         || op == SYNC_OP_PLAYER_START_USING_ITEM
+        || op == SYNC_OP_ANVIL_SET_RESULT
         || op == SYNC_OP_ENTITY_EQUIP_SET
         || op == SYNC_OP_TRIGGER_CRITERION
         || op == SYNC_OP_ATTRS_CLEAR_SLOT
