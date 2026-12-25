@@ -4748,3 +4748,97 @@ test "issue_368_sim_host_world_identity_and_codec" {
     assert OP_WR_DIMENSION_LIST == 0x072Eu32
     assert is_compatible_sdk_schema_hash(0xE9C0C37F0C3634E2u64)
 }
+
+test "issue_911_event_context_meta_flags_and_helpers" {
+    assert EV_FLAG_CREATIVE == (1u32 << 2u32) && EV_FLAG_CREATIVE == 4u32
+    assert EV_FLAG_COMMITTED == (1u32 << 3u32) && EV_FLAG_COMMITTED == 8u32
+    assert EV_FLAG_ITEM_META == (1u32 << 4u32) && EV_FLAG_ITEM_META == 16u32
+    assert EV_STATE_META_SHIFT == 8u32
+    assert EV_STATE_META_MASK == (0x0FFFu32 << 8u32)
+
+    // Block-event flag bits and packed state_meta / entity-event fields are pairwise disjoint.
+    let masks: [u32; 9] = [
+        1u32,
+        2u32,
+        EV_FLAG_CREATIVE,
+        EV_FLAG_COMMITTED,
+        EV_FLAG_ITEM_META,
+        EV_FLAG_ENTITY_INTERACT,
+        EV_FLAG_CAN_HARVEST,
+        EV_STATE_META_MASK,
+        ENTITY_EVENT_KIND_MASK,
+    ]
+    let i: u64 = 0u64
+    while i < masks.len() {
+        let j: u64 = i + 1u64
+        while j < masks.len() {
+            assert (masks[i] & masks[j]) == 0u32
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    // EV_FLAG_CREATIVE remains allowed on plain HOOK_ITEM_ACTION uses.
+    let ev: EventContext = event_context_empty()
+    assert event_item_meta_id(ev) == META_ID_EMPTY
+    assert event_state_meta(ev) == 0u32
+    ev.flags = 1u32 | 2u32 | EV_FLAG_CREATIVE
+    assert event_is_plain_item_use(ev)
+
+    // event_item_meta_id returns meta_id only when EV_FLAG_ITEM_META is set and handle is valid.
+    ev.meta_id = 3u32
+    ev.flags = 3u32 << EV_STATE_META_SHIFT
+    assert event_item_meta_id(ev) == META_ID_EMPTY
+    assert event_state_meta(ev) == 3u32
+
+    ev.flags = EV_FLAG_ITEM_META | (0x0ABCu32 << EV_STATE_META_SHIFT)
+    assert event_item_meta_id(ev) == 3u32
+    assert event_state_meta(ev) == 0x0ABCu32
+
+    ev.meta_id = 0x8000_0001u32
+    assert event_item_meta_id(ev) == 0x8000_0001u32
+
+    ev.meta_id = META_ID_INVALID
+    assert event_item_meta_id(ev) == META_ID_EMPTY
+
+    ev.meta_id = META_ID_EMPTY
+    assert event_item_meta_id(ev) == META_ID_EMPTY
+
+    // event_state_meta isolates bits 8..=19 from adjacent low and high bits.
+    ev.flags = 0xFFFF_FFFFu32
+    assert event_state_meta(ev) == 0x0FFFu32
+    ev.flags = 0xFFF0_00FFu32
+    assert event_state_meta(ev) == 0u32
+
+    // SimHost preserves bare and patched block-event contexts verbatim.
+    let s = sim_new()
+    defer sim_close(move s)
+    let bare: EventContext = event_context_empty()
+    bare.hook_id = 20u16
+    bare.flags = EV_FLAG_CREATIVE | (4u32 << EV_STATE_META_SHIFT)
+    bare.meta_id = META_ID_EMPTY
+    sim_set_event_context(s, bare)
+    provide { SimHost(s) } {
+        let got: EventContext = Core.event_context()
+        assert got.meta_id == META_ID_EMPTY
+        assert event_item_meta_id(got) == META_ID_EMPTY
+        assert event_state_meta(got) == 4u32
+        assert (got.flags & EV_FLAG_CREATIVE) != 0u32
+        assert (got.flags & EV_FLAG_ITEM_META) == 0u32
+    }
+
+    let patched: EventContext = bare
+    patched.flags = bare.flags | EV_FLAG_ITEM_META
+    patched.meta_id = 4u32
+    sim_set_event_context(s, patched)
+    provide { SimHost(s) } {
+        let got: EventContext = Core.event_context()
+        assert got.meta_id == 4u32
+        assert event_item_meta_id(got) == 4u32
+        assert event_state_meta(got) == 4u32
+    }
+
+    // Schema hashes stay unchanged.
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert wire.ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+}

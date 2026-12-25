@@ -7485,7 +7485,8 @@ test "w8_rt_server_events_populate_current_event_and_clear" {
             assert e0.ev.hook_id == 20u16 && e0.ev.face == 3u8 && e0.ev.hand == 1u8 && e0.ev.flags == (3u32 | (0x45u32 << 8u32))
             assert e0.ev.x == -18i32 && e0.ev.y == -4i32 && e0.ev.z == 35i32 && e0.ev.cx == -2i32 && e0.ev.cz == 2i32
             // HF_COMBAT_LOOT_ACTOR is 0 here, so EV_BLOCK_PLACE stays 0 instead of inheriting HF_LOCAL_PLAYER_ENTITY (42).
-            assert e0.ev.dim == -1i32 && e0.ev.player_id == 0u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0x45u32
+            assert e0.ev.dim == -1i32 && e0.ev.player_id == 0u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0u32
+            assert marrow.event_state_meta(e0.ev) == 0x45u32 && (e0.ev.flags & marrow.EV_FLAG_ITEM_META) == 0u32
             assert e0.ev.item_hash == 0xCAFE_BABE_1234_5678u64
 
             let e1: W8EventRecord = s1.seen[1u64]
@@ -9282,9 +9283,9 @@ test "v17_rt_server_event_resolves_block_hash" {
 
             let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
             assert s1.seen.len() == 6u64
-            assert s1.seen[0u64].ev.block_state_id == 1u32 && s1.seen[0u64].ev.meta_id == 3u32
+            assert s1.seen[0u64].ev.block_state_id == 1u32 && s1.seen[0u64].ev.meta_id == 0u32 && marrow.event_state_meta(s1.seen[0u64].ev) == 3u32
             assert s1.seen[0u64].ev.block_hash == bd0.id_hash
-            assert s1.seen[1u64].ev.block_state_id == 2u32 && s1.seen[1u64].ev.meta_id == 7u32
+            assert s1.seen[1u64].ev.block_state_id == 2u32 && s1.seen[1u64].ev.meta_id == 0u32 && marrow.event_state_meta(s1.seen[1u64].ev) == 7u32
             assert s1.seen[1u64].ev.block_hash == bd1.id_hash
             assert s1.seen[2u64].ev.block_state_id == 3u32
             assert s1.seen[2u64].ev.block_hash == bd2.id_hash
@@ -11876,7 +11877,11 @@ test "v99_rt_decode_32bit_item_meta_and_state_meta_flags" {
         let payload: u32 = 0x123u32 | (0xABCu32 << 20u32)
         let mods_place: u16 = 2u16 | 8u16 | 16u16
 
-        // 1. Matching pos64 and non-zero drop_count populates full 32-bit meta_id and RT_EV_FLAG_ITEM_META.
+        assert RT_EV_FLAG_CREATIVE == marrow.EV_FLAG_CREATIVE && marrow.EV_FLAG_CREATIVE == 4u32
+        assert RT_EV_FLAG_COMMITTED == marrow.EV_FLAG_COMMITTED && marrow.EV_FLAG_COMMITTED == 8u32
+        assert RT_EV_FLAG_ITEM_META == marrow.EV_FLAG_ITEM_META && marrow.EV_FLAG_ITEM_META == 16u32
+
+        // 1. Matching pos64 and non-zero drop_count populates full 32-bit meta_id and EV_FLAG_ITEM_META.
         frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 1u8
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64)
         wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, 0x0012_3456u32)
@@ -11884,21 +11889,27 @@ test "v99_rt_decode_32bit_item_meta_and_state_meta_flags" {
         let ctx1: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
         assert ctx1.block_state_id == 0x123u32
         assert ctx1.meta_id == 0x0012_3456u32
-        assert ctx1.flags == (3u32 | RT_EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
+        assert marrow.event_item_meta_id(ctx1) == 0x0012_3456u32
+        assert marrow.event_state_meta(ctx1) == 0xABCu32
+        assert ctx1.flags == (3u32 | marrow.EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
 
-        // 2. Mismatched pos64 falls back to 12-bit stateMeta with RT_EV_FLAG_ITEM_META clear.
+        // 2. Mismatched pos64 reports meta_id == 0 with EV_FLAG_ITEM_META clear and keeps stateMeta in flags (#911).
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64 ^ 1u64)
         let ctx2: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
-        assert ctx2.meta_id == 0xABCu32
-        assert (ctx2.flags & RT_EV_FLAG_ITEM_META) == 0u32
+        assert ctx2.meta_id == 0u32
+        assert marrow.event_item_meta_id(ctx2) == 0u32
+        assert marrow.event_state_meta(ctx2) == 0xABCu32
+        assert (ctx2.flags & marrow.EV_FLAG_ITEM_META) == 0u32
         assert ctx2.flags == (3u32 | (0xABCu32 << 8u32))
 
-        // 3. Zero drop_count falls back to 12-bit stateMeta even when pos64 matches.
+        // 3. Zero drop_count reports meta_id == 0 even when pos64 matches and keeps stateMeta in flags (#911).
         wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64)
         frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 0u8
         let ctx3: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
-        assert ctx3.meta_id == 0xABCu32
-        assert (ctx3.flags & RT_EV_FLAG_ITEM_META) == 0u32
+        assert ctx3.meta_id == 0u32
+        assert marrow.event_item_meta_id(ctx3) == 0u32
+        assert marrow.event_state_meta(ctx3) == 0xABCu32
+        assert (ctx3.flags & marrow.EV_FLAG_ITEM_META) == 0u32
         assert ctx3.flags == (3u32 | (0xABCu32 << 8u32))
 
         // 4. EV_BLOCK_BREAK preserves creative (4), committed (8), item-meta (16), and stateMeta (bits 8..19).
@@ -11907,7 +11918,60 @@ test "v99_rt_decode_32bit_item_meta_and_state_meta_flags" {
         let ev_b: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: mods_brk, a: px, b: pyz, c: payload }
         let ctx4: marrow.EventContext = rt_decode_server_event(ev_b, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
         assert ctx4.meta_id == 0x0012_3456u32
-        assert ctx4.flags == (15u32 | RT_EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
+        assert marrow.event_item_meta_id(ctx4) == 0x0012_3456u32
+        assert marrow.event_state_meta(ctx4) == 0xABCu32
+        assert ctx4.flags == (15u32 | marrow.EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
+
+        // 5. All four block event kinds keep low directional stateMeta (e.g. facing=3) out of meta_id
+        //    when bare, while preserving real low JVM-range and high-bit Blood-range MCP1 handles (#911).
+        let kinds: [u16; 4] = [wire.EV_BLOCK_PLACE, wire.EV_BLOCK_BREAK, wire.EV_BLOCK_INTERACT, wire.EV_BLOCK_ATTACK]
+        let facing_payload: u32 = 9u32 | (3u32 << 20u32)
+        let ki: u64 = 0u64
+        while ki < kinds.len() {
+            let k: u16 = kinds[ki]
+            let ev_k: wire.EventRecord = wire.EventRecord { kind: k, mods: 1u16 | RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED | RT_EV_MOD_CAN_HARVEST, a: px, b: pyz, c: facing_payload }
+            frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 0u8
+            wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, 0u32)
+            let bare: marrow.EventContext = rt_decode_server_event(ev_k, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+            assert bare.meta_id == 0u32
+            assert marrow.event_item_meta_id(bare) == 0u32
+            assert marrow.event_state_meta(bare) == 3u32
+            assert (bare.flags & marrow.EV_FLAG_ITEM_META) == 0u32
+            assert (bare.flags & marrow.EV_FLAG_CREATIVE) != 0u32
+            let want_brk: bool = k == wire.EV_BLOCK_BREAK
+            assert ((bare.flags & marrow.EV_FLAG_COMMITTED) != 0u32) == want_brk
+            assert marrow.event_can_harvest(bare) == want_brk
+
+            frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 1u8
+            let want_mid: u32 = if (ki & 1u64) == 0u64 { 3u32 } else { 0x8000_0005u32 }
+            wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, want_mid)
+            let patched: marrow.EventContext = rt_decode_server_event(ev_k, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+            assert patched.meta_id == want_mid
+            assert marrow.event_item_meta_id(patched) == want_mid
+            assert marrow.event_state_meta(patched) == 3u32
+            assert (patched.flags & marrow.EV_FLAG_ITEM_META) != 0u32
+            ki += 1u64
+        }
+
+        // 6. Staged META_ID_EMPTY or META_ID_INVALID with non-zero drop_count fails closed to 0 without EV_FLAG_ITEM_META.
+        frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 1u8
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, marrow.META_ID_EMPTY)
+        let ctx_empty: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx_empty.meta_id == 0u32 && (ctx_empty.flags & marrow.EV_FLAG_ITEM_META) == 0u32
+        assert marrow.event_state_meta(ctx_empty) == 0xABCu32
+
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, marrow.META_ID_INVALID)
+        let ctx_inv: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx_inv.meta_id == 0u32 && (ctx_inv.flags & marrow.EV_FLAG_ITEM_META) == 0u32
+        assert marrow.event_item_meta_id(ctx_inv) == 0u32
+        assert marrow.event_state_meta(ctx_inv) == 0xABCu32
+
+        // 7. Short frame truncated before HF_COMBAT_LOOT_DROPS + 4 keeps meta_id == 0 and stateMeta in flags.
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, 0x0012_3456u32)
+        let short_frame: [u8] = frame.view_of()[0u64..wire.HF_COMBAT_LOOT_DROPS]
+        let ctx_short: marrow.EventContext = rt_decode_server_event(ev_p, short_frame, 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx_short.meta_id == 0u32 && (ctx_short.flags & marrow.EV_FLAG_ITEM_META) == 0u32
+        assert marrow.event_state_meta(ctx_short) == 0xABCu32
     }
 }
 
