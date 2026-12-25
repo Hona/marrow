@@ -42,6 +42,8 @@ public class MarrowItem extends Item {
     private volatile boolean uprightSpearHold;
     private volatile boolean defaultIndestructibleAtOne;
     private volatile int indestructibleOverride = -1;
+    private volatile boolean canSweep;
+    private volatile boolean explicitStartUse;
     private long cachedItemHash;
 
     void setNoReequipAnim(boolean noReequipAnim) {
@@ -62,6 +64,12 @@ public class MarrowItem extends Item {
         }
     }
 
+    void setCombatFlags(boolean canSweep, boolean explicitStartUse) {
+        this.canSweep = canSweep;
+        this.explicitStartUse = explicitStartUse;
+    }
+    boolean isCanSweep() { return this.canSweep; }
+    boolean isExplicitStartUse() { return this.explicitStartUse; }
     boolean isNoBlockTransform() { return this.noBlockTransform; }
     boolean isUprightSpearHold() { return this.uprightSpearHold; }
     boolean isIndestructibleAtOne() {
@@ -270,6 +278,10 @@ public class MarrowItem extends Item {
 
     @Override
     public ItemUseAnimation getUseAnimation(ItemStack stack) {
+        if (useAnimOverride == ItemUseAnimation.CROSSBOW && stack != null
+            && net.minecraft.world.item.CrossbowItem.isCharged(stack)) {
+            return ItemUseAnimation.NONE;
+        }
         return useAnimOverride != null ? useAnimOverride : super.getUseAnimation(stack);
     }
 
@@ -341,7 +353,7 @@ public class MarrowItem extends Item {
                 runtime.recordSuppressedOffhandUse(player.getId(), gt);
             }
         }
-        return handled ? InteractionResult.SUCCESS_SERVER : InteractionResult.PASS;
+        return handled ? InteractionResult.SUCCESS_SERVER : super.useOn(ctx);
     }
 
     @Override
@@ -371,7 +383,7 @@ public class MarrowItem extends Item {
             return super.use(level, player, hand);
         }
         if (level.isClientSide()) {
-            if (useTicks > 0 && player != null) {
+            if (useTicks > 0 && !explicitStartUse && player != null) {
                 player.startUsingItem(hand);
                 return InteractionResult.CONSUME;
             }
@@ -405,6 +417,15 @@ public class MarrowItem extends Item {
             true,
             player.isCreative()
         );
+        if (explicitStartUse) {
+            if (handled && hand == InteractionHand.MAIN_HAND) {
+                runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());
+            }
+            if (player.isUsingItem()) {
+                return InteractionResult.CONSUME;
+            }
+            return handled ? InteractionResult.SUCCESS_SERVER : super.use(level, player, hand);
+        }
         if (handled) {
             if (hand == InteractionHand.MAIN_HAND) {
                 runtime.recordSuppressedOffhandUse(player.getId(), level.getGameTime());

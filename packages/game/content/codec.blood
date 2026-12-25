@@ -217,6 +217,9 @@ pub struct ContentPackBuilder {
     priv fluid_extras: Vec<FluidExtrasStaged>
     priv game_events: Vec<GameEventEntry>
     priv spawn_eggs: Vec<SpawnEggEntry>
+    priv proj_extras: Vec<ProjExtraEntry>
+    priv item_ext2: Vec<ItemExt2Entry>
+    priv item_attr_mods: Vec<ItemAttrModEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -254,6 +257,9 @@ pub struct ContentPackView {
     priv fluid_extras: TableSpan
     priv game_events: TableSpan
     priv spawn_eggs: TableSpan
+    priv proj_extras: TableSpan
+    priv item_ext2: TableSpan
+    priv item_attr_mods: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +483,9 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         fluid_extras: Vec.new<FluidExtrasStaged>()
         game_events: Vec.new<GameEventEntry>()
         spawn_eggs: Vec.new<SpawnEggEntry>()
+        proj_extras: Vec.new<ProjExtraEntry>()
+        item_ext2: Vec.new<ItemExt2Entry>()
+        item_attr_mods: Vec.new<ItemAttrModEntry>()
     }
 }
 
@@ -4658,6 +4667,9 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         fluid_extras: trailing.mflx
         game_events: trailing.mext.mgev
         spawn_eggs: trailing.mext.mseg
+        proj_extras: trailing.mext.mprj
+        item_ext2: trailing.mext.mit2
+        item_attr_mods: trailing.mext.miam
     }
 }
 

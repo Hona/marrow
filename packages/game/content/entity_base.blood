@@ -34,8 +34,14 @@ priv const MCNT_MENB_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_BIOME * MCNT_
 pub const ENT_BASE_NONE: u8 = 0u8
 /// `EntityBaseDef.kind`: vanilla `ThrowableItemProjectile` rendered with `ThrownItemRenderer`.
 pub const ENT_BASE_THROWN_ITEM: u8 = 1u8
+/// `EntityBaseDef.kind`: custom `AbstractArrow` rendered with `ArrowRenderer` (supports `potion_contents` and `MPRJ` texture).
+pub const ENT_BASE_ARROW: u8 = 2u8
+/// `EntityBaseDef.kind`: custom `AbstractArrow` rendered from its synced `ItemStack` (oriented/spinning, Loyalty return, carry).
+pub const ENT_BASE_THROWN_WEAPON: u8 = 3u8
+/// `EntityBaseDef.kind`: bouncing, fused `ThrowableItemProjectile` emitting sparks and firing `PROJ_EV_FUSE_EXPIRED`.
+pub const ENT_BASE_FUSED_THROWN: u8 = 4u8
 /// Highest valid `ENT_BASE_*` kind.
-pub const ENT_BASE_MAX: u8 = 1u8
+pub const ENT_BASE_MAX: u8 = 4u8
 
 /// `EntityBaseDef.flags` bit 0: render the thrown item at full brightness (`ThrownItemRenderer(..., fullBright=true)`).
 pub const ENT_BASE_FLAG_FULL_BRIGHT: u8 = 1u8 << 0u8
@@ -43,8 +49,14 @@ pub const ENT_BASE_FLAG_FULL_BRIGHT: u8 = 1u8 << 0u8
 pub const ENT_BASE_FLAG_NO_DISPENSE: u8 = 1u8 << 1u8
 /// `EntityBaseDef.flags` bit 2: force `0.0` gravity instead of falling back to vanilla `0.03`.
 pub const ENT_BASE_FLAG_NO_GRAVITY: u8 = 1u8 << 2u8
+/// `EntityBaseDef.flags` bit 3: opt into server-side `PROJ_EV_TICK` callbacks on `.ProjectileEvent` (off by default for zero per-tick FFM).
+pub const ENT_BASE_FLAG_TICK_HOOK: u8 = 1u8 << 3u8
+/// `EntityBaseDef.flags` bit 4: bounce off blocks on impact using `MPRJ.restitution` instead of sticking or discarding.
+pub const ENT_BASE_FLAG_BOUNCE: u8 = 1u8 << 4u8
+/// `EntityBaseDef.flags` bit 5: disable `AbstractArrow.tickDespawn` for persistent thrown weapons.
+pub const ENT_BASE_FLAG_NO_DESPAWN: u8 = 1u8 << 5u8
 /// Bitmask of all defined `ENT_BASE_FLAG_*` bits.
-pub const ENT_BASE_FLAGS_MASK: u8 = 7u8
+pub const ENT_BASE_FLAGS_MASK: u8 = 0x3Fu8
 
 /// Maximum `ItemParticleOption` burst count emitted when a thrown item hits (`64`).
 pub const ENT_BASE_MAX_BREAK_PARTICLES: u8 = 64u8
@@ -174,7 +186,7 @@ priv fn menb_validate_def(d: EntityBaseDef) -> bool {
     if !std.f32.is_finite(d.render_scale) || d.render_scale < 0.0f32 || d.render_scale > 16.0f32 {
         return false
     }
-    if d.kind == ENT_BASE_THROWN_ITEM && d.default_item_hash == 0u64 {
+    if (d.kind == ENT_BASE_THROWN_ITEM || d.kind == ENT_BASE_FUSED_THROWN) && d.default_item_hash == 0u64 {
         return false
     }
     true

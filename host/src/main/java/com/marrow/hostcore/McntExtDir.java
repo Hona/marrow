@@ -53,6 +53,39 @@ public final class McntExtDir {
     public static final int STRIDE_SPAWN_EGG = 24;
     public static final int SPAWN_EGG_MAX_COUNT = 4096;
 
+    /** Little-endian {@code "MPRJ"} magic word ({@code 0x4A52504D}). */
+    public static final int MPRJ_MAGIC = 0x4A52_504D;
+    public static final int MPRJ_VERSION = 1;
+    public static final int STRIDE_PROJ_EXTRA = 40;
+    public static final int PROJ_EXTRA_MAX_COUNT = 4096;
+    public static final int PROJ_RENDER_ORIENTED = 0;
+    public static final int PROJ_RENDER_SPIN_PITCH = 1;
+    public static final int PROJ_RENDER_SPIN_YAW_FLAT = 2;
+    public static final int PROJ_RENDER_MAX = 2;
+
+    /** Little-endian {@code "MIT2"} magic word ({@code 0x3254494D}). */
+    public static final int MIT2_MAGIC = 0x3254_494D;
+    public static final int MIT2_VERSION = 1;
+    public static final int STRIDE_ITEM_EXT2 = 64;
+    public static final int ITEM_EXT2_MAX_COUNT = 8192;
+    public static final int ITEM_BASE_DEFAULT = 0;
+    public static final int ITEM_BASE_ARROW = 1;
+    public static final int ITEM_BASE_BOW = 2;
+    public static final int ITEM_BASE_CROSSBOW = 3;
+    public static final int ITEM_BASE_MAX = 3;
+    public static final int MIT2_FLAG_BLOCKS_ATTACKS = 1 << 0;
+    public static final int MIT2_FLAG_ALLOW_FIREWORKS = 1 << 1;
+    public static final int MIT2_FLAG_EXTRA_ENCHANTS_PRIMARY = 1 << 2;
+    public static final int MIT2_FLAGS_MASK = 7;
+
+    /** Little-endian {@code "MIAM"} magic word ({@code 0x4D41494D}). */
+    public static final int MIAM_MAGIC = 0x4D41_494D;
+    public static final int MIAM_VERSION = 1;
+    public static final int STRIDE_ITEM_ATTR_MOD = 48;
+    public static final int ITEM_ATTR_MOD_MAX_COUNT = 16384;
+    public static final int ITEM_ATTR_OP_MAX = 2;
+    public static final int SLOT_GROUP_MAX = 10;
+
     /** One validated {@code MEXT} directory entry. */
     public record DirEntry(int tagMagic, int offset, int length, int version, int flags) {}
 
@@ -62,13 +95,66 @@ public final class McntExtDir {
     /** Decoded 24-byte {@code MSEG} {@code SpawnEggItem} binding keyed by {@code itemHash}. */
     public record SpawnEggDef(long itemHash, String entityId, long entityHash) {}
 
+    /** Decoded 40-byte {@code MPRJ} projectile extras keyed by {@code entityHash}. */
+    public record ProjectileExtraDef(
+        long entityHash,
+        String texture,
+        int renderMode,
+        int fuseTicks,
+        float waterInertia,
+        float restitution,
+        float spinDegPerTick,
+        long damageTypeHash
+    ) {
+        public static final ProjectileExtraDef DEFAULT =
+            new ProjectileExtraDef(0L, "", PROJ_RENDER_ORIENTED, 0, 0.0f, 0.0f, 0.0f, 0L);
+    }
+
+    /** Decoded 64-byte {@code MIT2} item base and combat component extras keyed by {@code itemHash}. */
+    public record ItemExt2Def(
+        long itemHash,
+        int itemBase,
+        int flags,
+        int projRange,
+        int drawTicks,
+        float disableBlockingSecs,
+        float blockDelaySecs,
+        float blockDamageFactor,
+        float blockAngleDeg,
+        String refId,
+        String blockTransformerId,
+        String extraEnchants,
+        float armorPiercePct,
+        float velocityMult
+    ) {
+        public boolean blocksAttacks() { return (flags & MIT2_FLAG_BLOCKS_ATTACKS) != 0; }
+        public boolean allowFireworks() { return (flags & MIT2_FLAG_ALLOW_FIREWORKS) != 0; }
+        public boolean extraEnchantsPrimary() { return (flags & MIT2_FLAG_EXTRA_ENCHANTS_PRIMARY) != 0; }
+    }
+
+    /** Decoded 48-byte {@code MIAM} declarative {@code ItemAttributeModifiers} entry. */
+    public record ItemAttrModDef(
+        long itemHash,
+        long modIdHash,
+        String attrId,
+        String modifierId,
+        double amount,
+        int operation,
+        int slotGroup
+    ) {}
+
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
         Map<Integer, DirEntry> entries,
         GameEventDef[] gameEvents,
-        SpawnEggDef[] spawnEggs
+        SpawnEggDef[] spawnEggs,
+        ProjectileExtraDef[] projExtras,
+        ItemExt2Def[] itemExt2,
+        ItemAttrModDef[] itemAttrMods
     ) {
-        public static final Parsed EMPTY = new Parsed(Map.of(), new GameEventDef[0], new SpawnEggDef[0]);
+        public static final Parsed EMPTY = new Parsed(
+            Map.of(), new GameEventDef[0], new SpawnEggDef[0],
+            new ProjectileExtraDef[0], new ItemExt2Def[0], new ItemAttrModDef[0]);
     }
 
     private record Range(long start, long end) {}
@@ -192,11 +278,23 @@ public final class McntExtDir {
         SpawnEggDef[] spawnEggs = mseg != null
             ? parseSpawnEggs(mcnt, mseg, (int) poolOff, (int) poolLen)
             : new SpawnEggDef[0];
-        return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs);
+        DirEntry mprj = entries.get(Integer.valueOf(MPRJ_MAGIC));
+        ProjectileExtraDef[] projExtras = mprj != null
+            ? parseProjExtras(mcnt, mprj, (int) poolOff, (int) poolLen)
+            : new ProjectileExtraDef[0];
+        DirEntry mit2 = entries.get(Integer.valueOf(MIT2_MAGIC));
+        ItemExt2Def[] itemExt2 = mit2 != null
+            ? parseItemExt2(mcnt, mit2, (int) poolOff, (int) poolLen)
+            : new ItemExt2Def[0];
+        DirEntry miam = entries.get(Integer.valueOf(MIAM_MAGIC));
+        ItemAttrModDef[] itemAttrMods = miam != null
+            ? parseItemAttrMods(mcnt, miam, (int) poolOff, (int) poolLen)
+            : new ItemAttrModDef[0];
+        return new Parsed(Collections.unmodifiableMap(entries), gameEvents, spawnEggs, projExtras, itemExt2, itemAttrMods);
     }
 
     private static boolean isKnownTag(int tag) {
-        return tag == MGEV_MAGIC || tag == MSEG_MAGIC;
+        return tag == MGEV_MAGIC || tag == MSEG_MAGIC || tag == MPRJ_MAGIC || tag == MIT2_MAGIC || tag == MIAM_MAGIC;
     }
 
     private static GameEventDef[] parseGameEvents(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
@@ -252,6 +350,132 @@ public final class McntExtDir {
             String entityId = readUtf8(mcnt, poolOff, poolLen, eOff, eLen);
             out[i] = new SpawnEggDef(itemHash, entityId, entityHash);
             prevHash = itemHash;
+        }
+        return out;
+    }
+
+    private static ProjectileExtraDef[] parseProjExtras(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MPRJ_VERSION) {
+            throw new IllegalArgumentException("unsupported MPRJ version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MPRJ_MAGIC, STRIDE_PROJ_EXTRA, MPRJ_VERSION, PROJ_EXTRA_MAX_COUNT, "MPRJ");
+        ProjectileExtraDef[] out = new ProjectileExtraDef[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_PROJ_EXTRA;
+            long eh = le64(mcnt, at);
+            if (eh == 0L || (i > 0 && Long.compareUnsigned(eh, prev) <= 0)) {
+                throw new IllegalArgumentException("MPRJ entity_hash invalid or unsorted at " + i);
+            }
+            int tOff = Xxh64.le32(mcnt, at + 8);
+            int tLen = Xxh64.le32(mcnt, at + 12);
+            int mode = mcnt[at + 16] & 0xFF;
+            int flags = mcnt[at + 17] & 0xFF;
+            int fuse = le16u(mcnt, at + 18);
+            float wi = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 20));
+            float rest = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
+            float spin = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 28));
+            long dt = le64(mcnt, at + 32);
+            if (tLen < 0 || mode > PROJ_RENDER_MAX || flags != 0
+                || !Float.isFinite(wi) || wi < 0.0f || wi > 1.0f
+                || !Float.isFinite(rest) || rest < 0.0f || rest > 1.0f
+                || !Float.isFinite(spin) || spin < 0.0f || spin > 360.0f) {
+                throw new IllegalArgumentException("MPRJ invalid record at " + i);
+            }
+            String tex = tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen);
+            out[i] = new ProjectileExtraDef(eh, tex, mode, fuse, wi, rest, spin, dt);
+            prev = eh;
+        }
+        return out;
+    }
+
+    private static ItemExt2Def[] parseItemExt2(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MIT2_VERSION) {
+            throw new IllegalArgumentException("unsupported MIT2 version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MIT2_MAGIC, STRIDE_ITEM_EXT2, MIT2_VERSION, ITEM_EXT2_MAX_COUNT, "MIT2");
+        ItemExt2Def[] out = new ItemExt2Def[cnt];
+        long prev = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_ITEM_EXT2;
+            long ih = le64(mcnt, at);
+            if (ih == 0L || (i > 0 && Long.compareUnsigned(ih, prev) <= 0)) {
+                throw new IllegalArgumentException("MIT2 item_hash invalid or unsorted at " + i);
+            }
+            int ib = mcnt[at + 8] & 0xFF;
+            int flags = mcnt[at + 9] & 0xFF;
+            int range = le16u(mcnt, at + 10);
+            int draw = le16u(mcnt, at + 12);
+            int rsv = le16u(mcnt, at + 14);
+            float dis = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
+            float bdel = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 20));
+            float bfac = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
+            float bang = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 28));
+            int rOff = Xxh64.le32(mcnt, at + 32);
+            int rLen = Xxh64.le32(mcnt, at + 36);
+            int tOff = Xxh64.le32(mcnt, at + 40);
+            int tLen = Xxh64.le32(mcnt, at + 44);
+            int eOff = Xxh64.le32(mcnt, at + 48);
+            int eLen = Xxh64.le32(mcnt, at + 52);
+            float ap = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 56));
+            float vm = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 60));
+            if (rsv != 0 || ib > ITEM_BASE_MAX || (flags & ~MIT2_FLAGS_MASK) != 0
+                || rLen < 0 || tLen < 0 || eLen < 0 || (ib == ITEM_BASE_ARROW && rLen == 0)
+                || !Float.isFinite(dis) || dis < 0.0f || dis > 3600.0f
+                || !Float.isFinite(bdel) || bdel < 0.0f || bdel > 60.0f
+                || !Float.isFinite(bfac) || bfac < 0.0f || bfac > 1.0f
+                || !Float.isFinite(bang) || bang < 0.0f || bang > 360.0f
+                || !Float.isFinite(ap) || ap < 0.0f || ap > 1.0f
+                || !Float.isFinite(vm) || vm < 0.0f || vm > 16.0f) {
+                throw new IllegalArgumentException("MIT2 invalid record at " + i);
+            }
+            String ref = rLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, rOff, rLen);
+            String tr = tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen);
+            String en = eLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, eOff, eLen);
+            out[i] = new ItemExt2Def(ih, ib, flags, range, draw, dis, bdel, bfac, bang, ref, tr, en, ap, vm);
+            prev = ih;
+        }
+        return out;
+    }
+
+    private static ItemAttrModDef[] parseItemAttrMods(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
+        if (e.version() != MIAM_VERSION) {
+            throw new IllegalArgumentException("unsupported MIAM version: " + e.version());
+        }
+        int cnt = validateFixedHeader(mcnt, e, MIAM_MAGIC, STRIDE_ITEM_ATTR_MOD, MIAM_VERSION, ITEM_ATTR_MOD_MAX_COUNT, "MIAM");
+        ItemAttrModDef[] out = new ItemAttrModDef[cnt];
+        long prevIh = 0L;
+        long prevMh = 0L;
+        int base = e.offset() + 16;
+        for (int i = 0; i < cnt; i++) {
+            int at = base + i * STRIDE_ITEM_ATTR_MOD;
+            long ih = le64(mcnt, at);
+            long mh = le64(mcnt, at + 8);
+            int aOff = Xxh64.le32(mcnt, at + 16);
+            int aLen = Xxh64.le32(mcnt, at + 20);
+            int mOff = Xxh64.le32(mcnt, at + 24);
+            int mLen = Xxh64.le32(mcnt, at + 28);
+            double amt = Double.longBitsToDouble(le64(mcnt, at + 32));
+            int op = mcnt[at + 40] & 0xFF;
+            int sg = mcnt[at + 41] & 0xFF;
+            if (ih == 0L || aLen <= 0 || mLen <= 0 || !Double.isFinite(amt)
+                || op > ITEM_ATTR_OP_MAX || sg > SLOT_GROUP_MAX
+                || le16u(mcnt, at + 42) != 0 || Xxh64.le32(mcnt, at + 44) != 0) {
+                throw new IllegalArgumentException("MIAM invalid record at " + i);
+            }
+            if (i > 0) {
+                int cmp = Long.compareUnsigned(ih, prevIh);
+                if (cmp < 0 || (cmp == 0 && Long.compareUnsigned(mh, prevMh) <= 0)) {
+                    throw new IllegalArgumentException("MIAM unsorted or duplicate key at " + i);
+                }
+            }
+            String attr = readUtf8(mcnt, poolOff, poolLen, aOff, aLen);
+            String modId = readUtf8(mcnt, poolOff, poolLen, mOff, mLen);
+            out[i] = new ItemAttrModDef(ih, mh, attr, modId, amt, op, sg);
+            prevIh = ih;
+            prevMh = mh;
         }
         return out;
     }

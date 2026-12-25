@@ -105,6 +105,18 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_EXPLODE) {
             return syncExplode(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == CombatEntityCodec.SYNC_OP_SPAWN_PROJECTILE_EX) {
+            return Mc264Projectiles.syncSpawnProjectileEx(srv, adapter, in, inLen, out, outCap);
+        }
+        if (op == CombatEntityCodec.SYNC_OP_PROJECTILE_SET_STATE) {
+            return Mc264Projectiles.syncProjectileSetState(srv, adapter, in, inLen, out, outCap);
+        }
+        if (op == CombatEntityCodec.SYNC_OP_PLAYER_ATTACK_STRENGTH) {
+            return Mc264Projectiles.syncPlayerAttackStrength(srv, in, inLen, out, outCap);
+        }
+        if (op == CombatEntityCodec.SYNC_OP_PLAYER_START_USING_ITEM) {
+            return Mc264Projectiles.syncPlayerStartUsingItem(srv, in, inLen, out, outCap);
+        }
         return -3;
     }
 

@@ -863,6 +863,8 @@ pub const OP_WR_BLOCK_STATE_TRANSFORM: u32 = 0x0789u32
 pub const OP_WR_BLOCK_UPDATE_SHAPE: u32 = 0x078Au32
 /// Generated SDK vtable opcode for `OP_WR_COMBAT_DAMAGE_EXTRA`.
 pub const OP_WR_COMBAT_DAMAGE_EXTRA: u32 = 0x078Bu32
+/// Generated SDK vtable opcode for `OP_WR_PLAYER_ATTACK_STRENGTH`.
+pub const OP_WR_PLAYER_ATTACK_STRENGTH: u32 = 0x078Cu32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1103,6 +1105,18 @@ pub const OP_WW_ENTITY_SET_TRAIT_SCALAR: u32 = 0x0876u32
 pub const OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT: u32 = 0x0877u32
 /// Generated SDK vtable opcode for `OP_WW_EXPLODE`.
 pub const OP_WW_EXPLODE: u32 = 0x0878u32
+/// Generated SDK vtable opcode for `OP_WW_SPAWN_PROJECTILE_EX`.
+pub const OP_WW_SPAWN_PROJECTILE_EX: u32 = 0x0879u32
+/// Generated SDK vtable opcode for `OP_WW_PROJECTILE_SET_STATE`.
+pub const OP_WW_PROJECTILE_SET_STATE: u32 = 0x087Au32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_INVULNERABLE_TIME`.
+pub const OP_WW_ENTITY_SET_INVULNERABLE_TIME: u32 = 0x087Bu32
+/// Generated SDK vtable opcode for `OP_WW_SET_ARMOR_PIERCE_OUT`.
+pub const OP_WW_SET_ARMOR_PIERCE_OUT: u32 = 0x087Cu32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_RESET_ATTACK_STRENGTH`.
+pub const OP_WW_PLAYER_RESET_ATTACK_STRENGTH: u32 = 0x087Du32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_START_USING_ITEM`.
+pub const OP_WW_PLAYER_START_USING_ITEM: u32 = 0x087Eu32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1239,17 +1253,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 614u32
+pub const SDK_OP_COUNT: u32 = 621u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0xD3C57E9CAAD9DFEFu64
+pub const SDK_SCHEMA_HASH: u64 = 0x4521FA8592AC7F21u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,126,68,139,120,5,14,15,9,6,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,126,68,140,126,5,14,15,9,6,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x4521FA8592AC7F21u64 => true,
         0xD3C57E9CAAD9DFEFu64 => true,
         0x6F871F9857E340B6u64 => true,
         0x001D17BC454B0E6Du64 => true,
@@ -1355,8 +1370,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 126u32,
         6u32 => 68u32,
-        7u32 => 139u32,
-        8u32 => 120u32,
+        7u32 => 140u32,
+        8u32 => 126u32,
         9u32 => 5u32,
         10u32 => 14u32,
         11u32 => 15u32,

@@ -651,6 +651,13 @@ public final class HostCoreRuntime {
     /** Little-endian {@code "MLD1"} magic for {@code .LivingDamaged} mailbox payloads. */
     public static final int LIVING_DAMAGED_MAGIC = 0x3144_4C4D;
     public static final int LIVING_DAMAGED_VERSION = 1;
+    /** 1-based extended hook ID for server-side {@code .ProjectileEvent} ({@code on_projectile_event}). */
+    public static final int EXT_HOOK_ID_PROJECTILE_EVENT = 12;
+    /** Little-endian {@code "MPJ1"} magic for {@code .ProjectileEvent} mailbox payloads. */
+    public static final int PROJECTILE_EVENT_MAGIC = 0x314A_504D;
+    public static final int PROJECTILE_EVENT_VERSION = 1;
+    /** Result of a synchronous {@link #dispatchProjectileEvent} call. */
+    public record ProjectileEventResult(boolean cancelled, float outDamage) {}
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1886,6 +1893,10 @@ public final class HostCoreRuntime {
     private volatile McntDefs.CriterionTriggerDef[] criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
     private volatile McntExtDir.GameEventDef[] gameEventDefs = new McntExtDir.GameEventDef[0];
     private volatile Map<Long, String> spawnEggsByItemHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.ProjectileExtraDef> projExtrasByEntityHash = Collections.emptyMap();
+    private volatile Map<Long, McntExtDir.ItemExt2Def> itemExt2ByItemHash = Collections.emptyMap();
+    private volatile Map<Long, List<McntExtDir.ItemAttrModDef>> itemAttrModsByItemHash = Collections.emptyMap();
+    private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
     private volatile McntDefs.CreativeTabDef[] creativeTabDefs = new McntDefs.CreativeTabDef[0];
@@ -5884,6 +5895,9 @@ public final class HostCoreRuntime {
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
         this.gameEventDefs = new McntExtDir.GameEventDef[0];
         this.spawnEggsByItemHash = Collections.emptyMap();
+        this.projExtrasByEntityHash = Collections.emptyMap();
+        this.itemExt2ByItemHash = Collections.emptyMap();
+        this.itemAttrModsByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6082,6 +6096,7 @@ public final class HostCoreRuntime {
                 }
                 this.spawnEggsByItemHash = Collections.unmodifiableMap(mergedEggs);
             }
+            mergeExtCombatDefs(ext);
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_MEXT_INVALID", "Ignoring malformed MEXT extension directory: " + e.getMessage());
         }
@@ -6166,6 +6181,9 @@ public final class HostCoreRuntime {
         this.criterionTriggerDefs = new McntDefs.CriterionTriggerDef[0];
         this.gameEventDefs = new McntExtDir.GameEventDef[0];
         this.spawnEggsByItemHash = Collections.emptyMap();
+        this.projExtrasByEntityHash = Collections.emptyMap();
+        this.itemExt2ByItemHash = Collections.emptyMap();
+        this.itemAttrModsByItemHash = Collections.emptyMap();
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -7647,7 +7665,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_BLOCK_EVENT
             || id == EXT_HOOK_ID_DISPENSE
             || id == EXT_HOOK_ID_REDSTONE_WIRE
-            || id == EXT_HOOK_ID_LIVING_DAMAGED;
+            || id == EXT_HOOK_ID_LIVING_DAMAGED
+            || id == EXT_HOOK_ID_PROJECTILE_EVENT;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -8718,6 +8737,8 @@ public final class HostCoreRuntime {
             byte prevCnt = frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT);
             long prevD0 = frame.getLong(HostAbi.HF_COMBAT_LOOT_DROPS);
             long prevD1 = frame.getLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L);
+            float prevAp = frame.getFloat(HostAbi.HF_COMBAT_LOOT_DROPS + 16L);
+            LAST_ARMOR_PIERCE_OUT.get()[0] = -1.0f;
             try {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
@@ -8729,10 +8750,15 @@ public final class HostCoreRuntime {
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 2);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, damageTypeHash);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, directEntityId);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_DROPS + 16L, -1.0f);
                 out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
                 if (out >= 0) {
                     float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
                     outAmt = Float.isFinite(rawOut) && rawOut > 0.0f ? rawOut : 0.0f;
+                    float rawAp = frame.getFloat(HostAbi.HF_COMBAT_LOOT_DROPS + 16L);
+                    if (Float.isFinite(rawAp) && rawAp >= 0.0f && rawAp <= 1.0f) {
+                        LAST_ARMOR_PIERCE_OUT.get()[0] = rawAp;
+                    }
                 }
             } finally {
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
@@ -8742,6 +8768,7 @@ public final class HostCoreRuntime {
                 frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, prevCnt);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS, prevD0);
                 frame.putLong(HostAbi.HF_COMBAT_LOOT_DROPS + 8L, prevD1);
+                frame.putFloat(HostAbi.HF_COMBAT_LOOT_DROPS + 16L, prevAp);
             }
         }
         drainServerCommandsForActor(attackerId);
@@ -9395,6 +9422,76 @@ public final class HostCoreRuntime {
             }
         }
         drainServerCommandsForActor(attackerId);
+    }
+
+    /**
+     * Dispatches the server-side {@code .ProjectileEvent} extended hook ({@link #EXT_HOOK_ID_PROJECTILE_EVENT},
+     * {@code MPJ1}, 128 B). Offset {@code +28} matches {@link HostAbi#HF_COMBAT_LOOT_OUT_AMT} so
+     * {@code WorldWrite.set_damage_out} overrides {@code outDamage} directly.
+     */
+    public ProjectileEventResult dispatchProjectileEvent(
+        int kind, int face, int flags, int dim,
+        long projectileId, float damage, long ownerId, long targetId,
+        long entityTypeHash, long itemHash, int itemMetaId, int defId,
+        double x, double y, double z,
+        int bx, int by, int bz, int blockStateId, int ageTicks,
+        long weaponHash, int weaponMetaId
+    ) {
+        float safeDmg = Float.isFinite(damage) && damage > 0.0f ? damage : 0.0f;
+        if (shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return new ProjectileEventResult(false, safeDmg);
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_PROJECTILE_EVENT", EXT_HOOK_ACTIVE_BIT)) {
+            return new ProjectileEventResult(false, safeDmg);
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int out;
+        float outDmg = safeDmg;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return new ProjectileEventResult(false, safeDmg);
+            }
+            long[] saved = new long[16];
+            for (int i = 0; i < 16; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            try {
+                frame.putInt(base, PROJECTILE_EVENT_MAGIC);
+                frame.putShort(base + 4L, (short) PROJECTILE_EVENT_VERSION);
+                frame.putByte(base + 6L, (byte) kind);
+                frame.putByte(base + 7L, (byte) face);
+                frame.putInt(base + 8L, flags);
+                frame.putInt(base + 12L, dim);
+                frame.putLong(base + 16L, projectileId);
+                frame.putFloat(base + 24L, safeDmg);
+                frame.putFloat(base + 28L, safeDmg);
+                frame.putLong(base + 32L, ownerId);
+                frame.putLong(base + 40L, targetId);
+                frame.putLong(base + 48L, entityTypeHash);
+                frame.putLong(base + 56L, itemHash);
+                frame.putInt(base + 64L, itemMetaId);
+                frame.putInt(base + 68L, defId);
+                frame.putDouble(base + 72L, Double.isFinite(x) ? x : 0.0d);
+                frame.putDouble(base + 80L, Double.isFinite(y) ? y : 0.0d);
+                frame.putDouble(base + 88L, Double.isFinite(z) ? z : 0.0d);
+                frame.putInt(base + 96L, bx);
+                frame.putInt(base + 100L, by);
+                frame.putInt(base + 104L, bz);
+                frame.putInt(base + 108L, blockStateId);
+                frame.putInt(base + 112L, ageTicks);
+                frame.putInt(base + 116L, weaponMetaId);
+                frame.putLong(base + 120L, weaponHash);
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_PROJECTILE_EVENT));
+                if (out >= 0) {
+                    float rawOut = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+                    outDmg = Float.isFinite(rawOut) && rawOut > 0.0f ? rawOut : 0.0f;
+                }
+            } finally {
+                for (int i = 0; i < 16; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        drainServerCommandsForActor(ownerId);
+        boolean cancelled = out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return new ProjectileEventResult(cancelled, outDmg);
     }
 
     /**
@@ -14771,6 +14868,58 @@ public final class HostCoreRuntime {
         }
         this.spawnEggsByItemHash = Collections.unmodifiableMap(merged);
     }
+    /** Returns the {@code MEXT}/{@code MPRJ} projectile extras for {@code entityHash}, or {@code null}. */
+    public McntExtDir.ProjectileExtraDef projExtra(long entityHash) { return projExtrasByEntityHash.get(Long.valueOf(entityHash)); }
+    /** Returns the {@code MEXT}/{@code MIT2} item extras for {@code itemHash}, or {@code null}. */
+    public McntExtDir.ItemExt2Def itemExt2(long itemHash) { return itemExt2ByItemHash.get(Long.valueOf(itemHash)); }
+    /** Returns the {@code MEXT}/{@code MIAM} declarative attribute modifiers for {@code itemHash}. */
+    public List<McntExtDir.ItemAttrModDef> itemAttrMods(long itemHash) {
+        List<McntExtDir.ItemAttrModDef> l = itemAttrModsByItemHash.get(Long.valueOf(itemHash));
+        return l != null ? l : List.of();
+    }
+    /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */
+    public void mergeExtCombatDefs(McntExtDir.Parsed ext) {
+        if (ext == null) return;
+        if (ext.projExtras().length > 0) {
+            HashMap<Long, McntExtDir.ProjectileExtraDef> m = new HashMap<>(this.projExtrasByEntityHash);
+            for (McntExtDir.ProjectileExtraDef p : ext.projExtras()) {
+                if (p != null && p.entityHash() != 0L) m.putIfAbsent(Long.valueOf(p.entityHash()), p);
+            }
+            this.projExtrasByEntityHash = Collections.unmodifiableMap(m);
+        }
+        if (ext.itemExt2().length > 0) {
+            HashMap<Long, McntExtDir.ItemExt2Def> m = new HashMap<>(this.itemExt2ByItemHash);
+            for (McntExtDir.ItemExt2Def d : ext.itemExt2()) {
+                if (d != null && d.itemHash() != 0L) m.putIfAbsent(Long.valueOf(d.itemHash()), d);
+            }
+            this.itemExt2ByItemHash = Collections.unmodifiableMap(m);
+        }
+        if (ext.itemAttrMods().length > 0) {
+            HashMap<Long, List<McntExtDir.ItemAttrModDef>> m = new HashMap<>(this.itemAttrModsByItemHash);
+            for (McntExtDir.ItemAttrModDef a : ext.itemAttrMods()) {
+                if (a == null || a.itemHash() == 0L) continue;
+                Long k = Long.valueOf(a.itemHash());
+                List<McntExtDir.ItemAttrModDef> cur = m.get(k);
+                ArrayList<McntExtDir.ItemAttrModDef> next = cur != null ? new ArrayList<>(cur) : new ArrayList<>();
+                boolean dup = false;
+                for (int i = 0; i < next.size(); i++) {
+                    if (next.get(i).modIdHash() == a.modIdHash()) { dup = true; break; }
+                }
+                if (!dup) {
+                    next.add(a);
+                    m.put(k, Collections.unmodifiableList(next));
+                }
+            }
+            this.itemAttrModsByItemHash = Collections.unmodifiableMap(m);
+        }
+    }
+    /** Consumes the {@code set_armor_pierce_out} fraction from the last {@link #dispatchCombatDamageAmount} ({@code -1.0f} if unset). */
+    public static float consumeLastArmorPierceOut() {
+        float[] box = LAST_ARMOR_PIERCE_OUT.get();
+        float v = box[0];
+        box[0] = -1.0f;
+        return v;
+    }
     /** Returns a defensive copy of loaded {@code TBL_FLUID} (+ {@code MFLX}) fluid definitions. */
     public McntDefs.FluidDef[] fluidDefs() { return fluidDefs.clone(); }
     public McntDefs.CreativeTabDef[] creativeTabDefs() { return creativeTabDefs.clone(); }
@@ -17012,6 +17161,13 @@ public final class HostCoreRuntime {
     public HostCallCodec.CraftEvalResult invokeCraftEval(
         long recipeHash, int width, int height, HostCallCodec.CraftStack[] slots
     ) {
+        return invokeCraftEval(recipeHash, width, height, slots, HostCallCodec.CRAFT_KIND_CRAFTING, 0);
+    }
+
+    /** Synchronously evaluates a {@code .CraftEval} ({@code CRF1}) request with explicit {@code CRAFT_KIND_*} and {@code playerId}. */
+    public HostCallCodec.CraftEvalResult invokeCraftEval(
+        long recipeHash, int width, int height, HostCallCodec.CraftStack[] slots, int kind, int playerId
+    ) {
         if (shutdownDone || !initialized || !hasActiveExtHooks() || isInHostCall() || isInNativeDispatch()
             || width <= 0 || height <= 0 || width > 3 || height > 3) {
             return HostCallCodec.CraftEvalResult.NO_MATCH;
@@ -17022,7 +17178,7 @@ public final class HostCoreRuntime {
             if (reg == null) {
                 return HostCallCodec.CraftEvalResult.NO_MATCH;
             }
-            HostCallCodec.writeCraftEvalRequest(reg, recipeHash, width, height, slots);
+            HostCallCodec.writeCraftEvalRequest(reg, recipeHash, width, height, slots, kind, playerId);
             try {
                 dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_CRAFT_EVAL));
                 res = HostCallCodec.readCraftEvalResult(reg, width * height);
@@ -17030,8 +17186,12 @@ public final class HostCoreRuntime {
                 reg.putIntLE(0L, 0);
             }
         }
-        // Drain any CMD_COMPONENT_INTERN queued during on_craft_eval before building output ItemStacks.
-        drainServerCommands();
+        // Drain any CMD_COMPONENT_INTERN (or brew-take commands) queued during on_craft_eval.
+        if (playerId != 0) {
+            drainServerCommandsForActor((1L << 32) | Integer.toUnsignedLong(playerId));
+        } else {
+            drainServerCommands();
+        }
         return res;
     }
 
@@ -21020,7 +21180,9 @@ public final class HostCoreRuntime {
         "minecraft:oozing",
         "minecraft:infested",
         "minecraft:raid_omen",
-        "minecraft:trial_omen"
+        "minecraft:trial_omen",
+        "minecraft:breath_of_the_nautilus",
+        "minecraft:freezing"
     };
 
     /**

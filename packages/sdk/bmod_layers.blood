@@ -6778,6 +6778,21 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
             direct_entity: ai.EntityId { bits: wire.get_u64_le(resp, 9u64) }
         })
     }
+    fn player_attack_strength(player_id: u32, adjust_ticks: f32) -> f32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || player_id == 0u32 || !std.f32.is_finite(adjust_ticks) {
+            return 0.0f32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        wire.put_u32_le(mut req, 4u64, adjust_ticks.to_bits())
+        let resp: [u8; 4] = [0u8; 4]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_ATTACK_STRENGTH, req, mut resp) else {
+            return 0.0f32
+        }
+        if n < 4u64 { return 0.0f32 }
+        let v: f32 = f32.from_bits(wire.get_u32_le(resp, 0u64))
+        if std.f32.is_finite(v) { v } else { 0.0f32 }
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -9967,6 +9982,58 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             return false
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_EXPLODE, req)
+    }
+    fn spawn_projectile_ex(spec: ProjectileSpawnSpec) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return 0u64 }
+        let req: [u8; 128] = [0u8; 128]
+        if !encode_projectile_spawn_spec(spec, mut req) { return 0u64 }
+        let resp: [u8; 8] = [0u8; 8]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SPAWN_PROJECTILE_EX, req, mut resp) else {
+            return 0u64
+        }
+        if n < 8u64 { 0u64 } else { wire.get_u64_le(resp, 0u64) }
+    }
+    fn projectile_set_state(entity_id: u64, mask: u32, flags: u32, vel: Vec3d, carry_entity_id: u64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !projectile_set_state_args_ok(entity_id, mask, flags, vel) {
+            return false
+        }
+        let req: [u8; 48] = [0u8; 48]
+        wire.put_u64_le(mut req, 0u64, entity_id)
+        wire.put_u32_le(mut req, 8u64, mask)
+        wire.put_u32_le(mut req, 12u64, flags)
+        wire.put_u64_le(mut req, 16u64, vel.x.to_bits())
+        wire.put_u64_le(mut req, 24u64, vel.y.to_bits())
+        wire.put_u64_le(mut req, 32u64, vel.z.to_bits())
+        wire.put_u64_le(mut req, 40u64, carry_entity_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PROJECTILE_SET_STATE, req)
+    }
+    fn entity_set_invulnerable_time(entity_id: u64, ticks: i32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity_id == 0u64 { return false }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u64_le(mut req, 0u64, entity_id)
+        wire.put_i32_le(mut req, 8u64, ticks)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_INVULNERABLE_TIME, req)
+    }
+    fn set_armor_pierce_out(pct: f32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !std.f32.is_finite(pct) || pct < 0.0f32 || pct > 1.0f32 {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, pct.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_ARMOR_PIERCE_OUT, req)
+    }
+    fn player_reset_attack_strength(player_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || player_id == 0u32 { return false }
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_RESET_ATTACK_STRENGTH, req)
+    }
+    fn player_start_using_item(player_id: u32, hand: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || player_id == 0u32 || !use_hand_ok(hand) { return false }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut req, 0u64, player_id)
+        req[4u64] = hand
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_START_USING_ITEM, req)
     }
 }
 

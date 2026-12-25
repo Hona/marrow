@@ -5264,6 +5264,8 @@ priv fn rtw_resolve_vanilla_effect_id(effect_hash: u64) -> u16 {
     if effect_hash == 0x8916_688D_2708_FAA4u64 { return 37u16 } // minecraft:infested
     if effect_hash == 0x269A_B8D0_B15A_6D52u64 { return 38u16 } // minecraft:raid_omen
     if effect_hash == 0x25EA_940D_8CB5_4F62u64 { return 39u16 } // minecraft:trial_omen
+    if effect_hash == 0x5ED6_38DE_CBF4_2493u64 { return 40u16 } // minecraft:breath_of_the_nautilus
+    if effect_hash == 0x7B75_4909_88FB_5D7Cu64 { return 41u16 } // minecraft:freezing
     0u16
 }
 
@@ -5980,6 +5982,12 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_combat_damage_extra(b_sl[0u64])
+    }
+    fn player_attack_strength(player_id: u32, adjust_ticks: f32) -> f32 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_attack_strength(b_sl[0u64], player_id, adjust_ticks)
     }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
@@ -7728,6 +7736,42 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         defer rt_box_put<HostBridge>(h, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         rtw_explode(mut b_sl[0u64], dim, x, y, z, power, flags, by)
+    }
+    fn spawn_projectile_ex(spec: marrow.ProjectileSpawnSpec) -> u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_spawn_projectile_ex(mut b_sl[0u64], spec)
+    }
+    fn projectile_set_state(entity_id: u64, mask: u32, flags: u32, vel: marrow.Vec3d, carry_entity_id: u64) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_projectile_set_state(mut b_sl[0u64], entity_id, mask, flags, vel, carry_entity_id)
+    }
+    fn entity_set_invulnerable_time(entity_id: u64, ticks: i32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_entity_set_invulnerable_time(mut b_sl[0u64], entity_id, ticks)
+    }
+    fn set_armor_pierce_out(pct: f32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_set_armor_pierce_out(mut b_sl[0u64], pct)
+    }
+    fn player_reset_attack_strength(player_id: u32) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_reset_attack_strength(mut b_sl[0u64], player_id)
+    }
+    fn player_start_using_item(player_id: u32, hand: u8) -> bool {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_player_start_using_item(mut b_sl[0u64], player_id, hand)
     }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)

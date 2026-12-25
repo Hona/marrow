@@ -771,7 +771,9 @@ public final class Mc264RegistrySwap {
         if (raw.length >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES
             && readLe32(raw, 0) == ItemDef88.MCNT_MAGIC) {
             try {
-                runtime.mergeSpawnEggDefs(com.marrow.hostcore.McntExtDir.parse(raw).spawnEggs());
+                com.marrow.hostcore.McntExtDir.Parsed ext = com.marrow.hostcore.McntExtDir.parse(raw);
+                runtime.mergeSpawnEggDefs(ext.spawnEggs());
+                runtime.mergeExtCombatDefs(ext);
             } catch (IllegalArgumentException ex) {
                 if (runtime.diagnostics() != null) {
                     runtime.diagnostics().warn("MCNT_MEXT_INVALID", "Ignoring malformed slot MEXT: " + ex.getMessage());

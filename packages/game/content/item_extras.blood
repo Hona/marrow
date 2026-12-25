@@ -78,8 +78,12 @@ pub const MITX_FLAG_NO_BLOCK_TRANSFORM: u32 = 1u32 << 12u32
 pub const MITX_FLAG_UPRIGHT_SPEAR_HOLD: u32 = 1u32 << 13u32
 /// `ItemExtras.flags` bit 14: clamp `ItemStack.processDurabilityChange` to leave `1` durability remaining (like Elytra).
 pub const MITX_FLAG_INDESTRUCTIBLE_AT_ONE: u32 = 1u32 << 14u32
+/// `ItemExtras.flags` bit 15: allow `Player.isSweepAttack` without adding the item to `#minecraft:swords`.
+pub const MITX_FLAG_CAN_SWEEP: u32 = 1u32 << 15u32
+/// `ItemExtras.flags` bit 16: do not auto-call `player.startUsingItem(hand)` in `use()`; require `WorldWrite.player_start_using_item`.
+pub const MITX_FLAG_EXPLICIT_START_USE: u32 = 1u32 << 16u32
 /// Bitmask of all defined `MITX_FLAG_*` bits.
-pub const MITX_FLAGS_MASK: u32 = (1u32 << 15u32) - 1u32
+pub const MITX_FLAGS_MASK: u32 = (1u32 << 17u32) - 1u32
 
 /// `ItemExtraEffect.flags` bit 0: ambient mob effect particles (beacon-style).
 pub const MITX_EFF_AMBIENT: u8 = 1u8 << 0u8

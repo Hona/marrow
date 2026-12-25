@@ -688,7 +688,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 614u32
+        assert total_ops == 621u32
 
         // Contiguous Core opcodes through OP_CORE_NOTE_SIM_ACTIVITY (0x0029) and bounds check at 0x002A.
         let core_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_CORE)
@@ -974,7 +974,8 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_STATE_TRANSFORM) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_BLOCK_UPDATE_SHAPE) == wr_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_COMBAT_DAMAGE_EXTRA) == wr_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x078Cu32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, marrow.OP_WR_PLAYER_ATTACK_STRENGTH) == wr_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_READ, 0x078Du32) == 0u64
 
         // Contiguous WorldWrite opcodes through OP_WW_LOOT_EDIT (0x0839) and bounds check at 0x083A.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -1067,8 +1068,14 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ITEM_SET_ENCHANT_FILTER) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ENTITY_SET_TRAIT_SCALAR) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ITEM_SET_DEFAULT_COMPONENTS_SNBT) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SPAWN_PROJECTILE_EX) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_PROJECTILE_SET_STATE) == ww_bit
         assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_EXPLODE) == ww_bit
-        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x0879u32) == 0u64
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_ENTITY_SET_INVULNERABLE_TIME) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_SET_ARMOR_PIERCE_OUT) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_PLAYER_RESET_ATTACK_STRENGTH) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, marrow.OP_WW_PLAYER_START_USING_ITEM) == ww_bit
+        assert required_cap_for_op(abi_vtable.SVC_WORLD_WRITE, 0x087Fu32) == 0u64
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~ww_bit), BMOD_SLOT_FLAG_ACTIVE)
         assert mrt_svc_dispatch(abi_vtable.SVC_WORLD_WRITE, 0u64, slot, marrow.OP_WW_SET_DAMAGE_OUT, in_addr, 0u32, out_addr, 256u32) == abi_vtable.SVC_ERR_DENIED
         RtC.mrt_slot_caps_set(slot, ww_bit, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_QUARANTINED)
@@ -5593,8 +5600,8 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
         assert dual_ring_cmd_pop(sc, mut buf).is_none()
         assert dual_ring_cmd_pop(cc, mut buf).is_none()
 
-        // All 39 canonical vanilla effects resolve 1..=39 against content.id_hash.
-        let vanilla_names: [str; 39] = [
+        // All 41 canonical vanilla effects resolve 1..=41 against content.id_hash.
+        let vanilla_names: [str; 41] = [
             "speed", "slowness", "haste", "mining_fatigue", "strength",
             "instant_health", "instant_damage", "jump_boost", "nausea", "regeneration",
             "resistance", "fire_resistance", "water_breathing", "invisibility", "blindness",
@@ -5603,9 +5610,10 @@ test "issue_20_21_s2c_doorbell_broadcast_and_vanilla_effects" {
             "luck", "unluck", "slow_falling", "conduit_power", "dolphins_grace",
             "bad_omen", "hero_of_the_village", "darkness",
             "wind_charged", "weaving", "oozing", "infested", "raid_omen", "trial_omen",
+            "breath_of_the_nautilus", "freezing",
         ]
         let vi: u64 = 0u64
-        while vi < 39u64 {
+        while vi < 41u64 {
             let vh: u64 = content.id_hash("minecraft", vanilla_names[vi])
             assert rtw_resolve_vanilla_effect_id(vh) == (vi + 1u64).to_u16()
             vi += 1u64

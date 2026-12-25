@@ -78,6 +78,8 @@ public final class Mc264Hooks {
     public static final String SPAWN_HOOKS = "com/marrow/mc264/Mc264SpawnHooks";
     public static final String ENTITY_TRAITS = "com/marrow/mc264/Mc264EntityTraits";
     public static final String ENTITY_TRAITS_CLIENT = "com/marrow/mc264/Mc264EntityTraitsClient";
+    public static final String PROJECTILES = "com/marrow/mc264/Mc264Projectiles";
+    public static final String CUSTOM_BREWING = "com/marrow/mc264/MarrowCustomBrewingRecipe";
     public static final String BLOCK_OPS = "com/marrow/mc264/Mc264BlockOps";
     public static final String BLOCK_OPS_CLIENT = "com/marrow/mc264/Mc264BlockOpsClient";
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
@@ -253,6 +255,12 @@ public final class Mc264Hooks {
         "net/minecraft/world/entity/monster/Phantom$PhantomSweepAttackGoal";
     public static final String CLS_SPEAR_ANIMATIONS =
         "net/minecraft/client/model/effects/SpearAnimations";
+    public static final String CLS_ABSTRACT_SKELETON =
+        "net/minecraft/world/entity/monster/skeleton/AbstractSkeleton";
+    public static final String CLS_RANGED_BOW_ATTACK_GOAL =
+        "net/minecraft/world/entity/ai/goal/RangedBowAttackGoal";
+    public static final String CLS_BREWING_POTION_SLOT =
+        "net/minecraft/world/inventory/BrewingStandMenu$PotionSlot";
     public static final String DESC_MOB_FINALIZE_SPAWN =
         "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/world/entity/SpawnGroupData;)Lnet/minecraft/world/entity/SpawnGroupData;";
     public static final String DESC_ON_MOB_FINALIZE_SPAWN =
@@ -747,7 +755,14 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_LIVING_ENTITY, "setHealth", "(F)V"),
                 ENTITY_TRAITS, "onLivingActuallyHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
-                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3)),
+            Hook.redirectInvoke(
+                "getDamageAfterArmorAbsorb",
+                "(Lnet/minecraft/world/damagesource/DamageSource;F)F",
+                InvokeMatch.first("net/minecraft/world/damagesource/CombatRules", "getDamageAfterAbsorb",
+                    "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/damagesource/DamageSource;FF)F"),
+                PROJECTILES, "applyArmorPierceAbsorb",
+                "(Lnet/minecraft/world/entity/LivingEntity;FLnet/minecraft/world/damagesource/DamageSource;FF)F")
         )),
         Map.entry(CLS_PIGLIN_AI, List.of(
             Hook.tailFilterReturn(
@@ -1395,7 +1410,13 @@ public final class Mc264Hooks {
                 InvokeMatch.first(CLS_PLAYER, "setHealth", "(F)V"),
                 ENTITY_TRAITS, "onLivingActuallyHurt",
                 "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)V",
-                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3))
+                Arg.THIS, Arg.aload(1), Arg.aload(2), Arg.fload(3)),
+            Hook.redirectInvoke(
+                "isSweepAttack",
+                "(ZZZ)Z",
+                InvokeMatch.first(CLS_ITEM_STACK, "is", "(Lnet/minecraft/tags/TagKey;)Z"),
+                PROJECTILES, "canItemSweep",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/tags/TagKey;)Z")
         )),
         Map.entry(CLS_SIMPLE_CONTAINER, List.of(
             Hook.tail(
@@ -1637,7 +1658,70 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/world/item/ItemStack;)Z",
                 BLOCK_ENTITY_NBT, "shouldDenySupportedEnchant",
                 "(Lnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "isPrimaryItem",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "filterAllowPrimaryEnchant",
+                "(ZLnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "isSupportedItem",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "filterAllowSupportedEnchant",
+                "(ZLnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
+                Arg.THIS, Arg.aload(1)),
+            Hook.tailFilterReturn(
+                "canEnchant",
+                "(Lnet/minecraft/world/item/ItemStack;)Z",
+                BLOCK_ENTITY_NBT, "filterAllowSupportedEnchant",
+                "(ZLnet/minecraft/world/item/enchantment/Enchantment;Lnet/minecraft/world/item/ItemStack;)Z",
                 Arg.THIS, Arg.aload(1))
+        )),
+        Map.entry(CLS_ABSTRACT_SKELETON, List.of(
+            Hook.redirectInvoke(
+                "reassessWeaponGoal", "()V",
+                InvokeMatch.first("net/minecraft/world/entity/projectile/ProjectileUtil", "getWeaponHoldingHand",
+                    "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;"),
+                PROJECTILES, "getBowHoldingHand",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;"),
+            Hook.redirectInvoke(
+                "reassessWeaponGoal", "()V",
+                InvokeMatch.first(CLS_ITEM_STACK, "is", "(Ljava/lang/Object;)Z"),
+                PROJECTILES, "isBowStack",
+                "(Lnet/minecraft/world/item/ItemStack;Ljava/lang/Object;)Z"),
+            Hook.redirectInvoke(
+                "performRangedAttack", "(Lnet/minecraft/world/entity/LivingEntity;F)V",
+                InvokeMatch.first("net/minecraft/world/entity/projectile/ProjectileUtil", "getWeaponHoldingHand",
+                    "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;"),
+                PROJECTILES, "getBowHoldingHand",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;"),
+            Hook.tailFilterReturn(
+                "canUseNonMeleeWeapon", "(Lnet/minecraft/world/item/ItemStack;)Z",
+                PROJECTILES, "filterCanUseNonMeleeWeapon",
+                "(ZLnet/minecraft/world/item/ItemStack;)Z",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_RANGED_BOW_ATTACK_GOAL, List.of(
+            Hook.tailFilterReturn(
+                "isHoldingBow", "()Z",
+                PROJECTILES, "filterIsHoldingBow",
+                "(ZLnet/minecraft/world/entity/monster/Monster;)Z",
+                Arg.field(CLS_RANGED_BOW_ATTACK_GOAL, "mob", "Lnet/minecraft/world/entity/monster/Monster;")),
+            Hook.redirectInvoke(
+                "tick", "()V",
+                InvokeMatch.first("net/minecraft/world/entity/projectile/ProjectileUtil", "getWeaponHoldingHand",
+                    "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;"),
+                PROJECTILES, "getBowHoldingHand",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/InteractionHand;")
+        )),
+        Map.entry(CLS_BREWING_POTION_SLOT, List.of(
+            Hook.tail(
+                "onTake",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/ItemStack;)V",
+                CUSTOM_BREWING, "onPotionSlotTake",
+                "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/ItemStack;)V",
+                Arg.aload(1), Arg.aload(2))
         )),
         Map.entry(CLS_CREATIVE_MODE_TAB, List.of(
             Hook.headOverrideRef(

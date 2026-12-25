@@ -1,0 +1,938 @@
+namespace content
+
+// `MEXT` v1 sub-tables for custom projectiles (`MPRJ`), declarative item bases & combat
+// components (`MIT2`), and declarative `ItemAttributeModifiers` (`MIAM`).
+// Keeps `MENB` v1 (40 B) and `MITX` v1 completely binary-compatible.
+
+/// `ProjectileExtraDef.render_mode`: oriented along flight velocity (javelin, thrown dagger).
+pub const PROJ_RENDER_ORIENTED: u8 = 0u8
+/// `ProjectileExtraDef.render_mode`: tumbling end-over-end around pitch (throwing knife, tomahawk).
+pub const PROJ_RENDER_SPIN_PITCH: u8 = 1u8
+/// `ProjectileExtraDef.render_mode`: spinning flat around yaw (boomerang).
+pub const PROJ_RENDER_SPIN_YAW_FLAT: u8 = 2u8
+/// Highest valid `PROJ_RENDER_*` mode.
+pub const PROJ_RENDER_MAX: u8 = 2u8
+
+/// `ItemExt2Def.item_base`: default `MarrowItem` (or `MarrowProjectileItem` when bound to a thrown item).
+pub const ITEM_BASE_DEFAULT: u8 = 0u8
+/// `ItemExt2Def.item_base`: `MarrowArrowItem extends ArrowItem` (`ref_id` = target `ENT_BASE_ARROW` entity ID).
+pub const ITEM_BASE_ARROW: u8 = 1u8
+/// `ItemExt2Def.item_base`: `MarrowBowItem extends BowItem` (`ref_id` = optional supported ammo item tag).
+pub const ITEM_BASE_BOW: u8 = 2u8
+/// `ItemExt2Def.item_base`: `MarrowCrossbowItem extends CrossbowItem` (`ref_id` = optional supported ammo item tag).
+pub const ITEM_BASE_CROSSBOW: u8 = 3u8
+/// Highest valid `ITEM_BASE_*` kind in `MIT2` v1.
+pub const ITEM_BASE_MAX: u8 = 3u8
+
+/// `ItemExt2Def.flags` bit 0: attach `DataComponents.BLOCKS_ATTACKS` using `block_delay_secs`, `block_damage_factor`, `block_angle_deg`.
+pub const MIT2_FLAG_BLOCKS_ATTACKS: u8 = 1u8 << 0u8
+/// `ItemExt2Def.flags` bit 1: allow firework rockets in `MarrowCrossbowItem.getSupportedHeldProjectiles`.
+pub const MIT2_FLAG_ALLOW_FIREWORKS: u8 = 1u8 << 1u8
+/// `ItemExt2Def.flags` bit 2: also allow `extra_enchants` in `Enchantment.isPrimaryItem` (enchanting table).
+pub const MIT2_FLAG_EXTRA_ENCHANTS_PRIMARY: u8 = 1u8 << 2u8
+/// Bitmask of all valid `MIT2_FLAG_*` bits.
+pub const MIT2_FLAGS_MASK: u8 = 7u8
+
+/// `ItemAttrModDef.operation`: `AttributeModifier.Operation.ADD_VALUE`.
+pub const ITEM_ATTR_OP_ADD_VALUE: u8 = 0u8
+/// `ItemAttrModDef.operation`: `AttributeModifier.Operation.ADD_MULTIPLIED_BASE`.
+pub const ITEM_ATTR_OP_ADD_MULTIPLIED_BASE: u8 = 1u8
+/// `ItemAttrModDef.operation`: `AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL`.
+pub const ITEM_ATTR_OP_ADD_MULTIPLIED_TOTAL: u8 = 2u8
+/// Highest valid `ITEM_ATTR_OP_*` value.
+pub const ITEM_ATTR_OP_MAX: u8 = 2u8
+
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.ANY`.
+pub const SLOT_GROUP_ANY: u8 = 0u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.MAINHAND`.
+pub const SLOT_GROUP_MAINHAND: u8 = 1u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.OFFHAND`.
+pub const SLOT_GROUP_OFFHAND: u8 = 2u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.HAND`.
+pub const SLOT_GROUP_HAND: u8 = 3u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.FEET`.
+pub const SLOT_GROUP_FEET: u8 = 4u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.LEGS`.
+pub const SLOT_GROUP_LEGS: u8 = 5u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.CHEST`.
+pub const SLOT_GROUP_CHEST: u8 = 6u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.HEAD`.
+pub const SLOT_GROUP_HEAD: u8 = 7u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.ARMOR`.
+pub const SLOT_GROUP_ARMOR: u8 = 8u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.BODY`.
+pub const SLOT_GROUP_BODY: u8 = 9u8
+/// `ItemAttrModDef.slot_group`: `EquipmentSlotGroup.SADDLE`.
+pub const SLOT_GROUP_SADDLE: u8 = 10u8
+/// Highest valid `SLOT_GROUP_*` ordinal.
+pub const SLOT_GROUP_MAX: u8 = 10u8
+
+/// Declarative projectile extras stored in `MEXT`/`MPRJ` v1 (`40` bytes), keyed by `entity_hash`.
+@derive(Copy, Eq)
+pub struct ProjectileExtraDef {
+    /// `xxh64("ns:path", 0)` of the projectile `EntityDef`.
+    pub entity_hash: u64
+    /// String-pool offset of optional arrow texture `Identifier` (e.g. `"ns:textures/entity/projectiles/x.png"`).
+    pub texture_off: u32
+    /// String-pool byte length of optional arrow texture (`0` = default).
+    pub texture_len: u32
+    /// `PROJ_RENDER_*` mode for `ENT_BASE_THROWN_WEAPON`.
+    pub render_mode: u8
+    /// Reserved flags (must be `0`).
+    pub flags: u8
+    /// Default fuse duration in ticks for `ENT_BASE_FUSED_THROWN` (`0` = `60`).
+    pub fuse_ticks: u16
+    /// Water drag inertia (`0.0` = vanilla `0.6`, else `(0.0, 1.0]`).
+    pub water_inertia: f32
+    /// Bounce restitution in `[0.0, 1.0]` (`0.0` uses `0.5` when `ENT_BASE_FLAG_BOUNCE` is set).
+    pub restitution: f32
+    /// Spin rate in degrees/tick for spinning thrown weapons (`0.0` = default `30.0`).
+    pub spin_deg_per_tick: f32
+    /// Optional custom `DamageType` `xxh64("ns:path", 0)` (`0` = vanilla arrow/thrown).
+    pub damage_type_hash: u64
+}
+
+/// Declarative item base & combat component extras stored in `MEXT`/`MIT2` v1 (`64` bytes), keyed by `item_hash`.
+@derive(Copy, Eq)
+pub struct ItemExt2Def {
+    /// `xxh64("ns:path", 0)` of the item.
+    pub item_hash: u64
+    /// `ITEM_BASE_*` subclass selector.
+    pub item_base: u8
+    /// `MIT2_FLAG_*` bitmask.
+    pub flags: u8
+    /// Default projectile range for `BOW`/`CROSSBOW` (`0` = vanilla `15`/`8`).
+    pub proj_range: u16
+    /// Full-draw / charge duration in ticks for `BOW`/`CROSSBOW` (`0` = vanilla `20`/`25`).
+    pub draw_ticks: u16
+    /// `Weapon.disableBlockingForSeconds` (`>= 0.0`, `0.0` leaves default).
+    pub disable_blocking_secs: f32
+    /// `BlocksAttacks.blockDelaySeconds` (`>= 0.0`).
+    pub block_delay_secs: f32
+    /// `BlocksAttacks.DamageReduction.factor` (`0.0..=1.0`).
+    pub block_damage_factor: f32
+    /// `BlocksAttacks.DamageReduction.horizontalBlockingAngle` (`0.0` = `90.0`).
+    pub block_angle_deg: f32
+    /// String-pool offset of `ref_id` (arrow entity ID, or bow/crossbow ammo item tag).
+    pub ref_off: u32
+    /// String-pool length of `ref_id`.
+    pub ref_len: u32
+    /// String-pool offset of optional `Registries.BLOCK_TRANSFORMER` ID (e.g. `"minecraft:axe"`).
+    pub transformer_off: u32
+    /// String-pool length of `transformer_id`.
+    pub transformer_len: u32
+    /// String-pool offset of optional comma-separated extra supported enchantment IDs (e.g. `"minecraft:loyalty"`).
+    pub enchants_off: u32
+    /// String-pool length of `extra_enchants`.
+    pub enchants_len: u32
+    /// Default armor-pierce fraction in `[0.0, 1.0]` when this item is the attack weapon.
+    pub armor_pierce_pct: f32
+    /// Shot velocity multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`).
+    pub velocity_mult: f32
+}
+
+/// High-level input struct for `ContentPackBuilder.set_item_ext2`.
+pub struct ItemExt2Spec {
+    /// `ITEM_BASE_*` subclass selector.
+    pub item_base: u8
+    /// `MIT2_FLAG_*` bitmask.
+    pub flags: u8
+    /// Default projectile range for `BOW`/`CROSSBOW` (`0` = vanilla).
+    pub proj_range: u16
+    /// Full-draw / charge duration in ticks (`0` = vanilla).
+    pub draw_ticks: u16
+    /// `Weapon.disableBlockingForSeconds` (`>= 0.0`).
+    pub disable_blocking_secs: f32
+    /// `BlocksAttacks.blockDelaySeconds` (`>= 0.0`).
+    pub block_delay_secs: f32
+    /// `BlocksAttacks` damage reduction factor (`0.0..=1.0`).
+    pub block_damage_factor: f32
+    /// `BlocksAttacks` horizontal blocking angle in degrees (`0.0` = `90.0`).
+    pub block_angle_deg: f32
+    /// Arrow target entity ID (`ITEM_BASE_ARROW`) or ammo item tag (`ITEM_BASE_BOW`/`CROSSBOW`).
+    pub ref_id: str
+    /// Optional `Registries.BLOCK_TRANSFORMER` ID (e.g. `"minecraft:axe"`).
+    pub block_transformer_id: str
+    /// Optional comma-separated extra supported enchantment IDs (e.g. `"minecraft:loyalty"`).
+    pub extra_enchants: str
+    /// Default armor-pierce fraction in `[0.0, 1.0]`.
+    pub armor_pierce_pct: f32
+    /// Shot velocity multiplier for `BOW`/`CROSSBOW` (`0.0` = `1.0`).
+    pub velocity_mult: f32
+}
+
+/// Returns a default (no-op) `ItemExt2Spec`.
+pub fn item_ext2_empty() -> ItemExt2Spec {
+    ItemExt2Spec {
+        item_base: ITEM_BASE_DEFAULT
+        flags: 0u8
+        proj_range: 0u16
+        draw_ticks: 0u16
+        disable_blocking_secs: 0.0f32
+        block_delay_secs: 0.0f32
+        block_damage_factor: 1.0f32
+        block_angle_deg: 90.0f32
+        ref_id: ""
+        block_transformer_id: ""
+        extra_enchants: ""
+        armor_pierce_pct: 0.0f32
+        velocity_mult: 0.0f32
+    }
+}
+
+/// Declarative `ItemAttributeModifiers` entry stored in `MEXT`/`MIAM` v1 (`48` bytes).
+@derive(Copy, Eq)
+pub struct ItemAttrModDef {
+    /// `xxh64("ns:path", 0)` of the item.
+    pub item_hash: u64
+    /// `xxh64(modifier_id, 0)` dedup key within the item.
+    pub mod_id_hash: u64
+    /// String-pool offset of attribute ID (e.g. `"minecraft:entity_interaction_range"`).
+    pub attr_off: u32
+    /// String-pool length of attribute ID.
+    pub attr_len: u32
+    /// String-pool offset of modifier ID (e.g. `"spartanweaponry:reach"`).
+    pub mod_id_off: u32
+    /// String-pool length of modifier ID.
+    pub mod_id_len: u32
+    /// Modifier amount (must be finite).
+    pub amount: f64
+    /// `ITEM_ATTR_OP_*` operation.
+    pub operation: u8
+    /// `SLOT_GROUP_*` `EquipmentSlotGroup` ordinal.
+    pub slot_group: u8
+}
+
+@derive(Copy)
+priv struct ProjExtraEntry {
+    pub seq: u64
+    pub def: ProjectileExtraDef
+}
+
+@derive(Copy)
+priv struct ItemExt2Entry {
+    pub seq: u64
+    pub def: ItemExt2Def
+}
+
+@derive(Copy)
+priv struct ItemAttrModEntry {
+    pub seq: u64
+    pub def: ItemAttrModDef
+}
+
+/// Attaches `MEXT`/`MPRJ` projectile extras (texture, render mode, fuse, water inertia, restitution, spin, damage type)
+/// to entity `ns:path`.
+pub fn ContentPackBuilder.set_entity_projectile_extra(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    render_mode: u8,
+    fuse_ticks: u16,
+    water_inertia: f32,
+    restitution: f32,
+    spin_deg_per_tick: f32,
+    damage_type_hash: u64,
+) {
+    add_proj_extra_by_hash(
+        mut b, id_hash(ns, path), texture, render_mode, fuse_ticks,
+        water_inertia, restitution, spin_deg_per_tick, damage_type_hash)
+}
+
+/// Convenience helper configuring entity `ns:path` as an `ENT_BASE_ARROW` (`AbstractArrow` + `ArrowRenderer`).
+pub fn ContentPackBuilder.set_entity_arrow(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    default_item_hash: u64,
+    base_damage: f32,
+    hit_sound_hash: u64,
+    texture: str,
+    water_inertia: f32,
+    flags: u8,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_ARROW
+        break_particle_count: 0u8
+        flags: flags
+        hit_damage: base_damage
+        gravity: 0.0f32
+        render_scale: 1.0f32
+        default_item_hash: default_item_hash
+        hit_sound_hash: hit_sound_hash
+    })
+    if ok {
+        b.set_entity_projectile_extra(ns, path, texture, PROJ_RENDER_ORIENTED, 0u16, water_inertia, 0.0f32, 0.0f32, 0u64)
+    }
+    ok
+}
+
+/// Convenience helper configuring entity `ns:path` as an `ENT_BASE_THROWN_WEAPON` (3D oriented/spinning item `AbstractArrow`).
+pub fn ContentPackBuilder.set_entity_thrown_weapon(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    default_item_hash: u64,
+    base_damage: f32,
+    hit_sound_hash: u64,
+    render_mode: u8,
+    render_scale: f32,
+    water_inertia: f32,
+    spin_deg_per_tick: f32,
+    flags: u8,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_THROWN_WEAPON
+        break_particle_count: 0u8
+        flags: flags
+        hit_damage: base_damage
+        gravity: 0.0f32
+        render_scale: render_scale
+        default_item_hash: default_item_hash
+        hit_sound_hash: hit_sound_hash
+    })
+    if ok {
+        b.set_entity_projectile_extra(ns, path, "", render_mode, 0u16, water_inertia, 0.5f32, spin_deg_per_tick, 0u64)
+    }
+    ok
+}
+
+/// Convenience helper configuring entity `ns:path` as a bouncing, fused `ENT_BASE_FUSED_THROWN` projectile.
+pub fn ContentPackBuilder.set_entity_fused_thrown(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    default_item_hash: u64,
+    fuse_ticks: u16,
+    restitution: f32,
+    gravity: f32,
+    hit_sound_hash: u64,
+    flags: u8,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_FUSED_THROWN
+        break_particle_count: 0u8
+        flags: flags | ENT_BASE_FLAG_BOUNCE
+        hit_damage: 0.0f32
+        gravity: gravity
+        render_scale: 1.0f32
+        default_item_hash: default_item_hash
+        hit_sound_hash: hit_sound_hash
+    })
+    if ok {
+        b.set_entity_projectile_extra(ns, path, "", PROJ_RENDER_ORIENTED, fuse_ticks, 0.0f32, restitution, 0.0f32, 0u64)
+    }
+    ok
+}
+
+/// Sets declarative `MEXT`/`MIT2` item base and combat component extras for item `ns:path`.
+pub fn ContentPackBuilder.set_item_ext2(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    spec: ItemExt2Spec,
+) {
+    add_item_ext2_by_hash(mut b, id_hash(ns, path), spec)
+}
+
+/// Appends a declarative `ItemAttributeModifiers` entry (`MEXT`/`MIAM`) for item `ns:path`.
+pub fn ContentPackBuilder.add_item_attribute_modifier(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    attr_id: str,
+    modifier_id: str,
+    amount: f64,
+    operation: u8,
+    slot_group: u8,
+) {
+    add_item_attr_mod_by_hash(mut b, id_hash(ns, path), attr_id, modifier_id, amount, operation, slot_group)
+}
+
+priv fn add_proj_extra_by_hash(
+    mut b: ContentPackBuilder,
+    entity_hash: u64,
+    texture: str,
+    render_mode: u8,
+    fuse_ticks: u16,
+    water_inertia: f32,
+    restitution: f32,
+    spin_deg_per_tick: f32,
+    damage_type_hash: u64,
+) {
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, texture)
+    b.proj_extras.push(ProjExtraEntry {
+        seq: b.proj_extras.len()
+        def: ProjectileExtraDef {
+            entity_hash: entity_hash
+            texture_off: tid
+            texture_len: 0u32
+            render_mode: render_mode
+            flags: 0u8
+            fuse_ticks: fuse_ticks
+            water_inertia: water_inertia
+            restitution: restitution
+            spin_deg_per_tick: spin_deg_per_tick
+            damage_type_hash: damage_type_hash
+        }
+    })
+}
+
+priv fn add_item_ext2_by_hash(mut b: ContentPackBuilder, item_hash: u64, spec: ItemExt2Spec) {
+    let rid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, spec.ref_id)
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, spec.block_transformer_id)
+    let eid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, spec.extra_enchants)
+    b.item_ext2.push(ItemExt2Entry {
+        seq: b.item_ext2.len()
+        def: ItemExt2Def {
+            item_hash: item_hash
+            item_base: spec.item_base
+            flags: spec.flags
+            proj_range: spec.proj_range
+            draw_ticks: spec.draw_ticks
+            disable_blocking_secs: spec.disable_blocking_secs
+            block_delay_secs: spec.block_delay_secs
+            block_damage_factor: spec.block_damage_factor
+            block_angle_deg: spec.block_angle_deg
+            ref_off: rid
+            ref_len: 0u32
+            transformer_off: tid
+            transformer_len: 0u32
+            enchants_off: eid
+            enchants_len: 0u32
+            armor_pierce_pct: spec.armor_pierce_pct
+            velocity_mult: spec.velocity_mult
+        }
+    })
+}
+
+priv fn add_item_attr_mod_by_hash(
+    mut b: ContentPackBuilder,
+    item_hash: u64,
+    attr_id: str,
+    modifier_id: str,
+    amount: f64,
+    operation: u8,
+    slot_group: u8,
+) {
+    let aid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, attr_id)
+    let mid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, modifier_id)
+    b.item_attr_mods.push(ItemAttrModEntry {
+        seq: b.item_attr_mods.len()
+        def: ItemAttrModDef {
+            item_hash: item_hash
+            mod_id_hash: std.hash.xxh64(modifier_id, 0u64)
+            attr_off: aid
+            attr_len: 0u32
+            mod_id_off: mid
+            mod_id_len: 0u32
+            amount: amount
+            operation: operation
+            slot_group: slot_group
+        }
+    })
+}
+
+priv fn mprj_fields_ok(d: ProjectileExtraDef) -> bool {
+    d.entity_hash != 0u64
+        && d.render_mode <= PROJ_RENDER_MAX
+        && d.flags == 0u8
+        && std.f32.is_finite(d.water_inertia) && d.water_inertia >= 0.0f32 && d.water_inertia <= 1.0f32
+        && std.f32.is_finite(d.restitution) && d.restitution >= 0.0f32 && d.restitution <= 1.0f32
+        && std.f32.is_finite(d.spin_deg_per_tick) && d.spin_deg_per_tick >= 0.0f32 && d.spin_deg_per_tick <= 360.0f32
+}
+
+priv fn mit2_fields_ok(d: ItemExt2Def) -> bool {
+    d.item_hash != 0u64
+        && d.item_base <= ITEM_BASE_MAX
+        && (d.flags & (~MIT2_FLAGS_MASK)) == 0u8
+        && std.f32.is_finite(d.disable_blocking_secs) && d.disable_blocking_secs >= 0.0f32 && d.disable_blocking_secs <= 3600.0f32
+        && std.f32.is_finite(d.block_delay_secs) && d.block_delay_secs >= 0.0f32 && d.block_delay_secs <= 60.0f32
+        && std.f32.is_finite(d.block_damage_factor) && d.block_damage_factor >= 0.0f32 && d.block_damage_factor <= 1.0f32
+        && std.f32.is_finite(d.block_angle_deg) && d.block_angle_deg >= 0.0f32 && d.block_angle_deg <= 360.0f32
+        && std.f32.is_finite(d.armor_pierce_pct) && d.armor_pierce_pct >= 0.0f32 && d.armor_pierce_pct <= 1.0f32
+        && std.f32.is_finite(d.velocity_mult) && d.velocity_mult >= 0.0f32 && d.velocity_mult <= 16.0f32
+}
+
+priv fn append_mprj_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.proj_extras.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > PROJ_EXTRA_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: ProjectileExtraDef = b.proj_extras[i].def
+        if !mprj_fields_ok(d) { return .Err(.MalformedPacket) }
+        let sp: StrSpan = resolve_span(spans, d.texture_off)
+        b.proj_extras[i].def.texture_off = sp.off
+        b.proj_extras[i].def.texture_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.proj_extras.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ProjExtraEntry, c: ProjExtraEntry| -> Ordering {
+            if a.def.entity_hash < c.def.entity_hash { .Less }
+            else if a.def.entity_hash > c.def.entity_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<ProjectileExtraDef> = Vec.with_capacity<ProjectileExtraDef>(n)
+    i = 0u64
+    while i < n {
+        let d: ProjectileExtraDef = b.proj_extras[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].entity_hash == d.entity_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(PROJ_EXTRA_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_PROJ_EXTRA)
+    out.push_u32_le(PROJ_EXTRA_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: ProjectileExtraDef = uniq[i]
+        out.push_u64_le(d.entity_hash)
+        out.push_u32_le(d.texture_off)
+        out.push_u32_le(d.texture_len)
+        out.push_byte(d.render_mode)
+        out.push_byte(0u8)
+        out.push_u16_le(d.fuse_ticks)
+        out.push_u32_le(d.water_inertia.to_bits())
+        out.push_u32_le(d.restitution.to_bits())
+        out.push_u32_le(d.spin_deg_per_tick.to_bits())
+        out.push_u64_le(d.damage_type_hash)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: PROJ_EXTRA_MAGIC, off: start.to_u32(), len: len.to_u32(), version: PROJ_EXTRA_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_mit2_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.item_ext2.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > ITEM_EXT2_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: ItemExt2Def = b.item_ext2[i].def
+        if !mit2_fields_ok(d) { return .Err(.MalformedPacket) }
+        let rs: StrSpan = resolve_span(spans, d.ref_off)
+        let ts: StrSpan = resolve_span(spans, d.transformer_off)
+        let es: StrSpan = resolve_span(spans, d.enchants_off)
+        if d.item_base == ITEM_BASE_ARROW && rs.len == 0u32 { return .Err(.MalformedPacket) }
+        b.item_ext2[i].def.ref_off = rs.off
+        b.item_ext2[i].def.ref_len = rs.len
+        b.item_ext2[i].def.transformer_off = ts.off
+        b.item_ext2[i].def.transformer_len = ts.len
+        b.item_ext2[i].def.enchants_off = es.off
+        b.item_ext2[i].def.enchants_len = es.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.item_ext2.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ItemExt2Entry, c: ItemExt2Entry| -> Ordering {
+            if a.def.item_hash < c.def.item_hash { .Less }
+            else if a.def.item_hash > c.def.item_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<ItemExt2Def> = Vec.with_capacity<ItemExt2Def>(n)
+    i = 0u64
+    while i < n {
+        let d: ItemExt2Def = b.item_ext2[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].item_hash == d.item_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(ITEM_EXT2_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_ITEM_EXT2)
+    out.push_u32_le(ITEM_EXT2_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: ItemExt2Def = uniq[i]
+        out.push_u64_le(d.item_hash)
+        out.push_byte(d.item_base)
+        out.push_byte(d.flags)
+        out.push_u16_le(d.proj_range)
+        out.push_u16_le(d.draw_ticks)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.disable_blocking_secs.to_bits())
+        out.push_u32_le(d.block_delay_secs.to_bits())
+        out.push_u32_le(d.block_damage_factor.to_bits())
+        out.push_u32_le(d.block_angle_deg.to_bits())
+        out.push_u32_le(d.ref_off)
+        out.push_u32_le(d.ref_len)
+        out.push_u32_le(d.transformer_off)
+        out.push_u32_le(d.transformer_len)
+        out.push_u32_le(d.enchants_off)
+        out.push_u32_le(d.enchants_len)
+        out.push_u32_le(d.armor_pierce_pct.to_bits())
+        out.push_u32_le(d.velocity_mult.to_bits())
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: ITEM_EXT2_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ITEM_EXT2_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_miam_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.item_attr_mods.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > ITEM_ATTR_MOD_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: ItemAttrModDef = b.item_attr_mods[i].def
+        let as_: StrSpan = resolve_span(spans, d.attr_off)
+        let ms: StrSpan = resolve_span(spans, d.mod_id_off)
+        if d.item_hash == 0u64 || as_.len == 0u32 || ms.len == 0u32
+            || !std.f64.is_finite(d.amount) || d.operation > ITEM_ATTR_OP_MAX || d.slot_group > SLOT_GROUP_MAX
+        {
+            return .Err(.MalformedPacket)
+        }
+        b.item_attr_mods[i].def.attr_off = as_.off
+        b.item_attr_mods[i].def.attr_len = as_.len
+        b.item_attr_mods[i].def.mod_id_off = ms.off
+        b.item_attr_mods[i].def.mod_id_len = ms.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.item_attr_mods.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ItemAttrModEntry, c: ItemAttrModEntry| -> Ordering {
+            if a.def.item_hash < c.def.item_hash { .Less }
+            else if a.def.item_hash > c.def.item_hash { .Greater }
+            else if a.def.mod_id_hash < c.def.mod_id_hash { .Less }
+            else if a.def.mod_id_hash > c.def.mod_id_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<ItemAttrModDef> = Vec.with_capacity<ItemAttrModDef>(n)
+    i = 0u64
+    while i < n {
+        let d: ItemAttrModDef = b.item_attr_mods[i].def
+        if uniq.len() > 0u64
+            && uniq[uniq.len() - 1u64].item_hash == d.item_hash
+            && uniq[uniq.len() - 1u64].mod_id_hash == d.mod_id_hash
+        {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(ITEM_ATTR_MOD_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_ITEM_ATTR_MOD)
+    out.push_u32_le(ITEM_ATTR_MOD_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: ItemAttrModDef = uniq[i]
+        out.push_u64_le(d.item_hash)
+        out.push_u64_le(d.mod_id_hash)
+        out.push_u32_le(d.attr_off)
+        out.push_u32_le(d.attr_len)
+        out.push_u32_le(d.mod_id_off)
+        out.push_u32_le(d.mod_id_len)
+        out.push_u64_le(d.amount.to_bits())
+        out.push_byte(d.operation)
+        out.push_byte(d.slot_group)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: ITEM_ATTR_MOD_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ITEM_ATTR_MOD_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn validate_mext_combat_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) -> Result<(), ContentError> {
+    if spans.has_mprj {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mprj.count {
+            let rec: u64 = spans.mprj.off + i * spans.mprj.stride
+            let d: ProjectileExtraDef = read_mprj_at(raw, rec)
+            if i > 0u64 && d.entity_hash <= prev_h { return .Err(.TableOutOfBounds) }
+            if !mprj_fields_ok(d) { return .Err(.MalformedPacket) }
+            if d.texture_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.texture_off.to_u64(), d.texture_len.to_u64()) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            }
+            prev_h = d.entity_hash
+            i += 1u64
+        }
+    }
+    if spans.has_mit2 {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mit2.count {
+            let rec: u64 = spans.mit2.off + i * spans.mit2.stride
+            if wire.get_u16_le(raw, rec + 14u64) != 0u16 { return .Err(.MalformedPacket) }
+            let d: ItemExt2Def = read_mit2_at(raw, rec)
+            if i > 0u64 && d.item_hash <= prev_h { return .Err(.TableOutOfBounds) }
+            if !mit2_fields_ok(d) || (d.item_base == ITEM_BASE_ARROW && d.ref_len == 0u32) {
+                return .Err(.MalformedPacket)
+            }
+            if d.ref_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.ref_off.to_u64(), d.ref_len.to_u64()) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            }
+            if d.transformer_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.transformer_off.to_u64(), d.transformer_len.to_u64()) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            }
+            if d.enchants_len > 0u32 {
+                match check_pool_span(raw, po, pl, d.enchants_off.to_u64(), d.enchants_len.to_u64()) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { let _ = value },
+                }
+            }
+            prev_h = d.item_hash
+            i += 1u64
+        }
+    }
+    if spans.has_miam {
+        let prev_ih: u64 = 0u64
+        let prev_mh: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.miam.count {
+            let rec: u64 = spans.miam.off + i * spans.miam.stride
+            if wire.get_u16_le(raw, rec + 42u64) != 0u16 || wire.get_u32_le(raw, rec + 44u64) != 0u32 {
+                return .Err(.MalformedPacket)
+            }
+            let d: ItemAttrModDef = read_miam_at(raw, rec)
+            if d.item_hash == 0u64 || d.attr_len == 0u32 || d.mod_id_len == 0u32
+                || !std.f64.is_finite(d.amount) || d.operation > ITEM_ATTR_OP_MAX || d.slot_group > SLOT_GROUP_MAX
+            {
+                return .Err(.MalformedPacket)
+            }
+            if i > 0u64 && (d.item_hash < prev_ih || (d.item_hash == prev_ih && d.mod_id_hash <= prev_mh)) {
+                return .Err(.TableOutOfBounds)
+            }
+            match check_pool_span(raw, po, pl, d.attr_off.to_u64(), d.attr_len.to_u64()) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            match check_pool_span(raw, po, pl, d.mod_id_off.to_u64(), d.mod_id_len.to_u64()) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            prev_ih = d.item_hash
+            prev_mh = d.mod_id_hash
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mprj_at(raw: [u8], at: u64) -> ProjectileExtraDef {
+    ProjectileExtraDef {
+        entity_hash: wire.get_u64_le(raw, at)
+        texture_off: wire.get_u32_le(raw, at + 8u64)
+        texture_len: wire.get_u32_le(raw, at + 12u64)
+        render_mode: raw[at + 16u64]
+        flags: raw[at + 17u64]
+        fuse_ticks: wire.get_u16_le(raw, at + 18u64)
+        water_inertia: f32.from_bits(wire.get_u32_le(raw, at + 20u64))
+        restitution: f32.from_bits(wire.get_u32_le(raw, at + 24u64))
+        spin_deg_per_tick: f32.from_bits(wire.get_u32_le(raw, at + 28u64))
+        damage_type_hash: wire.get_u64_le(raw, at + 32u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_mit2_at(raw: [u8], at: u64) -> ItemExt2Def {
+    ItemExt2Def {
+        item_hash: wire.get_u64_le(raw, at)
+        item_base: raw[at + 8u64]
+        flags: raw[at + 9u64]
+        proj_range: wire.get_u16_le(raw, at + 10u64)
+        draw_ticks: wire.get_u16_le(raw, at + 12u64)
+        disable_blocking_secs: f32.from_bits(wire.get_u32_le(raw, at + 16u64))
+        block_delay_secs: f32.from_bits(wire.get_u32_le(raw, at + 20u64))
+        block_damage_factor: f32.from_bits(wire.get_u32_le(raw, at + 24u64))
+        block_angle_deg: f32.from_bits(wire.get_u32_le(raw, at + 28u64))
+        ref_off: wire.get_u32_le(raw, at + 32u64)
+        ref_len: wire.get_u32_le(raw, at + 36u64)
+        transformer_off: wire.get_u32_le(raw, at + 40u64)
+        transformer_len: wire.get_u32_le(raw, at + 44u64)
+        enchants_off: wire.get_u32_le(raw, at + 48u64)
+        enchants_len: wire.get_u32_le(raw, at + 52u64)
+        armor_pierce_pct: f32.from_bits(wire.get_u32_le(raw, at + 56u64))
+        velocity_mult: f32.from_bits(wire.get_u32_le(raw, at + 60u64))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_miam_at(raw: [u8], at: u64) -> ItemAttrModDef {
+    ItemAttrModDef {
+        item_hash: wire.get_u64_le(raw, at)
+        mod_id_hash: wire.get_u64_le(raw, at + 8u64)
+        attr_off: wire.get_u32_le(raw, at + 16u64)
+        attr_len: wire.get_u32_le(raw, at + 20u64)
+        mod_id_off: wire.get_u32_le(raw, at + 24u64)
+        mod_id_len: wire.get_u32_le(raw, at + 28u64)
+        amount: f64.from_bits(wire.get_u64_le(raw, at + 32u64))
+        operation: raw[at + 40u64]
+        slot_group: raw[at + 41u64]
+    }
+}
+
+/// Returns the number of `MEXT`/`MPRJ` projectile-extra records in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.proj_extra_count(v: ContentPackView) -> u32 { v.proj_extras.count.to_u32() }
+
+/// Returns the `ProjectileExtraDef` at sorted index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.proj_extra_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<ProjectileExtraDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.proj_extras.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mprj_at(raw, v.proj_extras.off + i * v.proj_extras.stride))
+}
+
+/// Returns the number of `MEXT`/`MIT2` item-base/combat-extra records in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_ext2_count(v: ContentPackView) -> u32 { v.item_ext2.count.to_u32() }
+
+/// Returns the `ItemExt2Def` at sorted index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_ext2_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<ItemExt2Def> {
+    let i: u64 = idx.to_u64()
+    if i >= v.item_ext2.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_mit2_at(raw, v.item_ext2.off + i * v.item_ext2.stride))
+}
+
+/// Returns the number of `MEXT`/`MIAM` item attribute-modifier records in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_attr_mod_count(v: ContentPackView) -> u32 { v.item_attr_mods.count.to_u32() }
+
+/// Returns the `ItemAttrModDef` at sorted index `idx`.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.item_attr_mod_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<ItemAttrModDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.item_attr_mods.count || raw.len() < v.total_bytes { return .None }
+    .Some(read_miam_at(raw, v.item_attr_mods.off + i * v.item_attr_mods.stride))
+}
+
+priv fn merge_mext_combat_tables(raw: [u8], view: ContentPackView, mut b: ContentPackBuilder) {
+    let pc: u32 = view.proj_extra_count()
+    let pi: u32 = 0u32
+    while pi < pc {
+        if view.proj_extra_at(raw, pi) is .Some(p) {
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < b.proj_extras.len() {
+                if b.proj_extras[k].def.entity_hash == p.entity_hash { exists = true; break }
+                k += 1u64
+            }
+            if !exists {
+                let ts: str = if p.texture_len == 0u32 { "" } else {
+                    try { std.text.from_utf8_slice(view.read_str(raw, p.texture_off, p.texture_len))? } catch { std.Malformed { .. } => "" }
+                }
+                add_proj_extra_by_hash(mut b, p.entity_hash, ts, p.render_mode, p.fuse_ticks, p.water_inertia, p.restitution, p.spin_deg_per_tick, p.damage_type_hash)
+            }
+        }
+        pi += 1u32
+    }
+    let ic: u32 = view.item_ext2_count()
+    let ii: u32 = 0u32
+    while ii < ic {
+        if view.item_ext2_at(raw, ii) is .Some(d) {
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < b.item_ext2.len() {
+                if b.item_ext2[k].def.item_hash == d.item_hash { exists = true; break }
+                k += 1u64
+            }
+            if !exists {
+                let rs: str = if d.ref_len == 0u32 { "" } else {
+                    try { std.text.from_utf8_slice(view.read_str(raw, d.ref_off, d.ref_len))? } catch { std.Malformed { .. } => "" }
+                }
+                let ts: str = if d.transformer_len == 0u32 { "" } else {
+                    try { std.text.from_utf8_slice(view.read_str(raw, d.transformer_off, d.transformer_len))? } catch { std.Malformed { .. } => "" }
+                }
+                let es: str = if d.enchants_len == 0u32 { "" } else {
+                    try { std.text.from_utf8_slice(view.read_str(raw, d.enchants_off, d.enchants_len))? } catch { std.Malformed { .. } => "" }
+                }
+                add_item_ext2_by_hash(mut b, d.item_hash, ItemExt2Spec {
+                    item_base: d.item_base
+                    flags: d.flags
+                    proj_range: d.proj_range
+                    draw_ticks: d.draw_ticks
+                    disable_blocking_secs: d.disable_blocking_secs
+                    block_delay_secs: d.block_delay_secs
+                    block_damage_factor: d.block_damage_factor
+                    block_angle_deg: d.block_angle_deg
+                    ref_id: rs
+                    block_transformer_id: ts
+                    extra_enchants: es
+                    armor_pierce_pct: d.armor_pierce_pct
+                    velocity_mult: d.velocity_mult
+                })
+            }
+        }
+        ii += 1u32
+    }
+    let ac: u32 = view.item_attr_mod_count()
+    let ai_: u32 = 0u32
+    while ai_ < ac {
+        if view.item_attr_mod_at(raw, ai_) is .Some(m) {
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < b.item_attr_mods.len() {
+                if b.item_attr_mods[k].def.item_hash == m.item_hash && b.item_attr_mods[k].def.mod_id_hash == m.mod_id_hash {
+                    exists = true; break
+                }
+                k += 1u64
+            }
+            if !exists {
+                let as_: str = try { std.text.from_utf8_slice(view.read_str(raw, m.attr_off, m.attr_len))? } catch { std.Malformed { .. } => "" }
+                let ms: str = try { std.text.from_utf8_slice(view.read_str(raw, m.mod_id_off, m.mod_id_len))? } catch { std.Malformed { .. } => "" }
+                if as_.len() > 0u64 && ms.len() > 0u64 {
+                    add_item_attr_mod_by_hash(mut b, m.item_hash, as_, ms, m.amount, m.operation, m.slot_group)
+                }
+            }
+        }
+        ai_ += 1u32
+    }
+}

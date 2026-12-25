@@ -27,12 +27,18 @@ public final class EntityBase {
 
     public static final int KIND_NONE = 0;
     public static final int KIND_THROWN_ITEM = 1;
-    public static final int KIND_MAX = 1;
+    public static final int KIND_ARROW = 2;
+    public static final int KIND_THROWN_WEAPON = 3;
+    public static final int KIND_FUSED_THROWN = 4;
+    public static final int KIND_MAX = 4;
 
     public static final int FLAG_FULL_BRIGHT = 1 << 0;
     public static final int FLAG_NO_DISPENSE = 1 << 1;
     public static final int FLAG_NO_GRAVITY = 1 << 2;
-    public static final int FLAGS_MASK = 7;
+    public static final int FLAG_TICK_HOOK = 1 << 3;
+    public static final int FLAG_BOUNCE = 1 << 4;
+    public static final int FLAG_NO_DESPAWN = 1 << 5;
+    public static final int FLAGS_MASK = 0x3F;
 
     public static final int MAX_BREAK_PARTICLES = 64;
 
@@ -70,9 +76,16 @@ public final class EntityBase {
 
     public boolean isNone() { return kind == KIND_NONE; }
     public boolean isThrownItem() { return kind == KIND_THROWN_ITEM; }
+    public boolean isArrow() { return kind == KIND_ARROW; }
+    public boolean isThrownWeapon() { return kind == KIND_THROWN_WEAPON; }
+    public boolean isFusedThrown() { return kind == KIND_FUSED_THROWN; }
+    public boolean isCustomProjectile() { return kind == KIND_ARROW || kind == KIND_THROWN_WEAPON || kind == KIND_FUSED_THROWN; }
     public boolean fullBright() { return (flags & FLAG_FULL_BRIGHT) != 0; }
     public boolean autoDispense() { return (flags & FLAG_NO_DISPENSE) == 0; }
     public boolean noGravity() { return (flags & FLAG_NO_GRAVITY) != 0; }
+    public boolean tickHook() { return (flags & FLAG_TICK_HOOK) != 0; }
+    public boolean bounce() { return (flags & FLAG_BOUNCE) != 0; }
+    public boolean noDespawn() { return (flags & FLAG_NO_DESPAWN) != 0; }
     public float effectiveRenderScale() { return renderScale > 0.0f ? renderScale : 1.0f; }
 
     /**
@@ -152,7 +165,7 @@ public final class EntityBase {
                 || !Float.isFinite(dmg) || dmg < 0.0f
                 || !Float.isFinite(grav) || grav < 0.0f
                 || !Float.isFinite(scale) || scale < 0.0f || scale > 16.0f
-                || (kind == KIND_THROWN_ITEM && itemHash == 0L)) {
+                || ((kind == KIND_THROWN_ITEM || kind == KIND_FUSED_THROWN) && itemHash == 0L)) {
                 throw new IllegalArgumentException("invalid MCNT: malformed MENB entry for entity " + idxL);
             }
             int idx = (int) idxL;

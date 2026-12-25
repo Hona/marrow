@@ -67,6 +67,10 @@ public final class PlayerOpsCodec {
     public static final int SUB_ENTITY_SET_AABB = 26;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set or clear a {@code MarrowPlainEntity} pick-result stack (28 B). */
     public static final int SUB_ENTITY_SET_PICK_ITEM = 27;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set {@code invulnerableTime} and {@code damageCooldownTime} (20 B). */
+    public static final int SUB_ENTITY_SET_INVULN_TIME = 28;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: call {@code Player.resetAttackStrengthTicker()} (8 B). */
+    public static final int SUB_PLAYER_RESET_ATTACK_STRENGTH = 29;
     /** Fixed header byte length of {@link #SUB_JIGSAW_POOL_ADD} (28 B). */
     public static final int JIGSAW_POOL_ADD_HDR_BYTES = 28;
     /** Fixed header byte length of {@link #SUB_SPAWN_ENTITY_NBT} (56 B). */

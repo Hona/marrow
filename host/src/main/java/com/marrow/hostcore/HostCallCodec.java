@@ -26,7 +26,7 @@ public final class HostCallCodec {
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
-    //   500..599 CombatEntityCodec  (500 match_cooking, 501 item_set_default_components_snbt, 502 explode; 503..599 reserved for entity/combat/projectile/brewing ops)
+    //   500..599 CombatEntityCodec  (500..506 cooking/default-snbt/explode/projectiles/attack-strength/start-use; 507..599 reserved for entity/combat/projectile/brewing ops)
     //   600..699 ClientMediaCodec   (600..603 creative-tab variants, client voices, local velocity, slot clear; 604..699 reserved)
     //   700+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
@@ -145,6 +145,12 @@ public final class HostCallCodec {
     public static final int CRAFT_IN_SLOTS_OFF = 24;
     public static final int CRAFT_OUT_RESULT_OFF = 168;
     public static final int CRAFT_OUT_REM_OFF = 184;
+    /** Trailing {@code CRF1} offset (past 184 + 9*16 = 328) storing acting {@code player_id} for {@link #CRAFT_KIND_BREW_TAKE}. */
+    public static final int CRAFT_PLAYER_ID_OFF = 328;
+    public static final int CRAFT_KIND_CRAFTING = 0;
+    public static final int CRAFT_KIND_BREWING = 1;
+    public static final int CRAFT_KIND_BREW_TAKE = 2;
+    public static final long CRAFT_BREW_TAKE_HASH = Xxh64.hash("marrow:brew_take");
 
     /** Little-endian {@code "BEV1"} magic for the 256-byte {@code .BlockEvent} off-heap mailbox. */
     public static final int BLOCK_EVENT_MAILBOX_MAGIC = 0x3156_4542;
@@ -738,14 +744,22 @@ public final class HostCallCodec {
     public static void writeCraftEvalRequest(
         OffHeapRegion reg, long recipeHash, int width, int height, CraftStack[] slots
     ) {
+        writeCraftEvalRequest(reg, recipeHash, width, height, slots, CRAFT_KIND_CRAFTING, 0);
+    }
+
+    /** Writes a {@code CRF1} v1 request with an explicit {@code CRAFT_KIND_*} and optional {@code playerId}. */
+    public static void writeCraftEvalRequest(
+        OffHeapRegion reg, long recipeHash, int width, int height, CraftStack[] slots, int kind, int playerId
+    ) {
         reg.putIntLE(0L, CRAFT_EVAL_MAILBOX_MAGIC);
         reg.putIntLE(4L, CRAFT_EVAL_MAILBOX_VERSION);
         reg.putByte(8L, (byte) width);
         reg.putByte(9L, (byte) height);
         reg.putByte(10L, (byte) CRAFT_STATUS_NO_MATCH);
         reg.putByte(11L, (byte) 0);
-        reg.putIntLE(12L, 0);
+        reg.putIntLE(12L, kind);
         reg.putLongLE(16L, recipeHash);
+        reg.putIntLE(CRAFT_PLAYER_ID_OFF, playerId);
         int n = Math.min(CRAFT_GRID_MAX_SLOTS, Math.max(0, width * height));
         for (int i = 0; i < CRAFT_GRID_MAX_SLOTS; i++) {
             long off = CRAFT_IN_SLOTS_OFF + (long) i * CRAFT_STACK_BYTES;

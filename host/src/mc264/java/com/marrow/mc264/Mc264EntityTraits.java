@@ -636,6 +636,7 @@ public final class Mc264EntityTraits {
 
     /** {@code LivingEntity.hurtServer} tailFilterReturn applying {@code TRAIT_STAT_BONUS_INVULN_TICKS}. */
     public static boolean onAfterHurtServer(boolean hurt, LivingEntity entity) {
+        if (entity != null) Mc264Projectiles.clearArmorPierce(entity.getId());
         if (hurt && activeScalarCount != 0 && entity != null && entity.damageCooldownTime == 20) {
             applyBonusInvulnTicks(entity);
         }

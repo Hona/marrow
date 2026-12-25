@@ -7000,6 +7000,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264CreativeVariants.reset();
         hasAnyMarrowAir = false;
         Mc264ThrownItem.reset();
+        Mc264Projectiles.reset();
+        Mc264BlockEntityNbt.resetExtraSupportedEnchants();
         Mc264SpawnHooks.resetCache();
         registeredBlockDefsByHash.clear();
         registeredBlocksByHash.clear();
@@ -7122,6 +7124,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ed.base != null && ed.base.isThrownItem()) {
                 Mc264ThrownItem.register(ed, parsed);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if (ed.base != null && ed.base.isCustomProjectile()) {
+                Mc264Projectiles.register(ed, parsed, runtime);
                 nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
             } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
                 MarrowPlainEntity.register(ed, parsed);
@@ -7372,7 +7377,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         McntDefs.ItemMeta meta,
         List<McntDefs.ItemTooltipLine> tooltips
     ) {
-        Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics());
+        Item.Properties props = Mc264ItemProps.buildItemProperties(it, meta, runtime.diagnostics(), runtime);
         Item regItem = Mc264ItemProps.registerResolvedItem(it, parsed, paired, props, runtime);
         registeredItemsByDefId.put(it.defId, regItem);
         if (!runtime.isDedicatedServer()) {
@@ -7771,6 +7776,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
+        Mc264ProjectilesClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
         if (registeredEntitiesByDefId.isEmpty()) {
             return;
@@ -7824,6 +7830,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
         }
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
+        Mc264ProjectilesClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
     }
 
@@ -7851,6 +7858,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public static void onBeforeRegistryFreeze() {
         verifyMc264Hooks(null);
         MarrowCustomRecipe.registerSerializer();
+        MarrowCustomBrewingRecipe.registerSerializer();
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -13844,7 +13852,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             flags = combatFlagsFor(source, attacker);
         }
-        return ad.runtime.dispatchCombatDamageAmount(
+        float outAmt = ad.runtime.dispatchCombatDamageAmount(
             attacker != null ? liveEntityId(attacker.getId()) : 0L,
             liveEntityId(victim.getId()),
             weaponHash,
@@ -13853,6 +13861,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             safeAmount,
             flags
         );
+        float ap = HostCoreRuntime.consumeLastArmorPierceOut();
+        if (outAmt >= 0.0f && ap >= 0.0f) {
+            Mc264Projectiles.stageArmorPierce(victim.getId(), ap);
+        } else {
+            Mc264Projectiles.clearArmorPierce(victim.getId());
+        }
+        return outAmt;
     }
 
     public static void onServerListenerInit(

@@ -3302,6 +3302,8 @@ pub shareable service WorldRead {
     /// Returns the separate `damage_type_hash` and `direct_entity` for the active `HOOK_COMBAT_DAMAGE`
     /// dispatch (even when a weapon item overwrites `CombatEventInfo.weapon_hash`), or `.None` outside that hook.
     fn combat_damage_extra() -> Option<CombatDamageExtra>
+    /// Returns `Player.getAttackStrengthScale(adjust_ticks)` (`0.0..=1.0`) on the server (or `0.0` when unavailable).
+    fn player_attack_strength(player_id: u32, adjust_ticks: f32) -> f32
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -4927,6 +4929,24 @@ pub shareable service WorldWrite {
     /// when `power` is outside `(0.0, EXPLODE_MAX_POWER]`, when `flags` has unknown bits, during
     /// timeline `Forecast`/`Coalesce` simulation, or when the per-drain queue is full.
     fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool
+    /// Synchronously spawns a custom `MENB` projectile (`ARROW`, `THROWN_WEAPON`, `FUSED_THROWN`, or `THROWN_ITEM`)
+    /// with full stack/meta, weapon, damage, pierce, water inertia, pickup, fuse, Loyalty, and armor-pierce fields.
+    /// Returns the live `EntityId` bits, or `0` on failure. Server-only.
+    fn spawn_projectile_ex(spec: ProjectileSpawnSpec) -> u64
+    /// Synchronously updates a live Marrow projectile's state (`PROJ_STATE_*`: `no_physics`, `returning`,
+    /// velocity, discard, bounce on active `HIT_BLOCK`, carry passenger, `no_gravity`, `crit`, `in_ground`).
+    fn projectile_set_state(entity_id: u64, mask: u32, flags: u32, vel: Vec3d, carry_entity_id: u64) -> bool
+    /// Sets an entity's post-hit invulnerability ticks (`0..=6000`), updating both `Entity.setInvulnerableTime`
+    /// and 26.4.1 `LivingEntity.damageCooldownTime`.
+    fn entity_set_invulnerable_time(entity_id: u64, ticks: i32) -> bool
+    /// Sets the armor-piercing fraction (`0.0..=1.0`) for the active `HOOK_COMBAT_DAMAGE` hit, splitting
+    /// `LivingEntity.getDamageAfterArmorAbsorb` into `(1 - p)` absorbed plus `p` unreduced.
+    fn set_armor_pierce_out(pct: f32) -> bool
+    /// Calls `Player.resetAttackStrengthTicker()` for `player_id` on the server.
+    fn player_reset_attack_strength(player_id: u32) -> bool
+    /// Synchronously calls `Player.startUsingItem(hand)` (`USE_HAND_MAIN`/`USE_HAND_OFF`) or `stopUsingItem()`
+    /// (`USE_HAND_STOP = 255`), enabling conditional draw/use with `MITX_FLAG_EXPLICIT_START_USE`.
+    fn player_start_using_item(player_id: u32, hand: u8) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
