@@ -2047,6 +2047,27 @@ priv fn pkg_uses_marrow_sdk(mod_dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+// `target_dir` and the mods beside it that it needs, directly or through another one.
+priv fn test_stage_mod_dirs(target_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let target_abs: str = resolve_abs_path(target_dir)
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push(target_abs.clone())
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let pkg: ParsedPkg = parse_package_blood(fs_read_text(pjoin(dirs[i], "package.blood")) ?? "")
+        let d: u64 = 0u64
+        while d < pkg.deps.len() {
+            let beside: str = pjoin(pparent(target_abs), pkg.deps[d])
+            if fs_exists(pjoin(beside, "marrow.blood")) && !dev_vec_contains_str(dirs, beside) {
+                dirs.push(move beside)
+            }
+            d += 1u64
+        }
+        i += 1u64
+    }
+    dirs
+}
+
 priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let target: str = ""
     let sdk_arg: str = ""
@@ -2150,7 +2171,7 @@ priv fn cmd_test(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         let stage_dir: str = temp_stage_dir("test", salt)
         fs_remove_tree_quiet(stage_dir)
         stage_cleanup = stage_dir.clone()
-        let staged: StagedWorkspace = match stage_sdk_and_mods_workspace(stage_dir, sdk_root, [target_dir.clone()]) {
+        let staged: StagedWorkspace = match stage_sdk_and_mods_workspace(stage_dir, sdk_root, test_stage_mod_dirs(target_dir)) {
             .Ok { value } => move value,
             .Err { error } => {
                 err_line("error: ${error}")
