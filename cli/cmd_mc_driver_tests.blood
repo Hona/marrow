@@ -2632,3 +2632,346 @@ test "cli_mc_driver_world_presets_and_staging" {
         }
     }
 }
+
+test "mc_driver_early_exit_formatting_and_exit_classification" {
+    // Duration rounding (half-up, one decimal place, overflow-safe).
+    assert md_format_duration_s(0u64) == "0.0 s"
+    assert md_format_duration_s(49u64) == "0.0 s"
+    assert md_format_duration_s(50u64) == "0.1 s"
+    assert md_format_duration_s(950u64) == "1.0 s"
+    assert md_format_duration_s(23_400u64) == "23.4 s"
+    assert md_format_duration_s(23_449u64) == "23.4 s"
+    assert md_format_duration_s(23_450u64) == "23.5 s"
+    assert md_format_duration_s(23_960u64) == "24.0 s"
+    assert md_format_duration_s(std.u64.MAX).ends_with(" s")
+
+    // Exit classification keeps Unknown distinct from code 1 while matching exit_code_of for signals.
+    assert md_classify_child_exit(std.sys.Exit.Code { code: 0u8 }) == MdChildExit.Code { code: 0i64 }
+    assert md_classify_child_exit(std.sys.Exit.Code { code: 1u8 }) == MdChildExit.Code { code: 1i64 }
+    assert md_classify_child_exit(std.sys.Exit.Signal { number: 9u8 }) == MdChildExit.Code { code: 137i64 }
+    assert md_classify_child_exit(std.sys.Exit.Signal { number: 11u8 }) == MdChildExit.Code { code: 139i64 }
+    assert md_classify_child_exit(std.sys.Exit.Signal { number: 200u8 }) == MdChildExit.Code { code: 255i64 }
+    assert md_classify_child_exit(std.sys.Exit.Unknown) == MdChildExit.Unknown
+    assert md_child_exit_to_opt(MdChildExit.Code { code: 0i64 }) == .Some(0i64)
+    assert md_child_exit_to_opt(MdChildExit.Unknown) == .Some(1i64)
+    assert md_child_exit_to_opt(MdChildExit.Killed) == .None
+
+    // Public early-exit formatter covers crash, clean exit, signal, unknown code, and missing log.
+    assert mc_driver_format_early_exit(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        .Some(1i64),
+        23_400u64,
+        "[02:35:34] [Render thread/FATAL]: boom\r\n",
+    ) == "Minecraft exited early while loading the world: code 1 after 23.4 s, last log line: [02:35:34] [Render thread/FATAL]: boom"
+    assert mc_driver_format_early_exit(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        .Some(0i64),
+        4_210u64,
+        "Stopping!\n",
+    ) == "Minecraft exited early while loading the world: code 0 after 4.2 s, last log line: Stopping!"
+    assert mc_driver_format_early_exit(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        .Some(137i64),
+        12_000u64,
+        "",
+    ) == "Minecraft exited early while loading the world: code 137 after 12.0 s, no log output"
+    assert mc_driver_format_early_exit(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        .None,
+        340u64,
+        "  \r\n\t ",
+    ) == "Minecraft exited early while loading the world: unknown exit code after 0.3 s, no log output"
+
+    // Still-running/killed fallback and non-early-exit (#670 / timeout) diagnostics stay intact.
+    assert md_format_start_failure(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        MdChildExit.Killed,
+        1_500u64,
+        "Preparing spawn",
+        "",
+    ) == "Minecraft exited early while loading the world: unknown exit code (still running; killed) after 1.5 s, last log line: Preparing spawn"
+    assert md_format_start_failure(
+        MC_DRIVER_EARLY_EXIT_WORLD,
+        MdChildExit.Code { code: 139i64 },
+        8_100u64,
+        "Loading",
+        "hs_err=hs_err_pid1.log",
+    ) == "Minecraft exited early while loading the world: code 139 after 8.1 s, last log line: Loading | hs_err=hs_err_pid1.log"
+    assert md_format_start_failure(
+        "the game could not load the world: Failed to load level data or datapacks",
+        MdChildExit.Killed,
+        5_000u64,
+        "ignored",
+        "",
+    ) == "the game could not load the world: Failed to load level data or datapacks (killed)"
+    assert md_format_start_failure(
+        "timed out after 30s waiting for the world to load",
+        MdChildExit.Unknown,
+        30_000u64,
+        "ignored",
+        "",
+    ) == "timed out after 30s waiting for the world to load (exit=unknown)"
+    assert md_format_start_failure(
+        "timed out after 30s waiting for the world to load",
+        MdChildExit.Code { code: 2i64 },
+        30_000u64,
+        "ignored",
+        "",
+    ) == "timed out after 30s waiting for the world to load (exit=2)"
+}
+
+test "mc_driver_last_log_line_sanitizes_controls_utf8_and_bounds" {
+    assert mc_driver_last_log_line("", false) == ""
+    assert mc_driver_last_log_line("\n\r\n  \t \r\n", false) == ""
+    assert mc_driver_last_log_line("first\nsecond\n", false) == "second"
+    assert mc_driver_last_log_line("first\r\nsecond\r\n\r\n", false) == "second"
+    assert mc_driver_last_log_line("first\rsecond\r", false) == "second"
+    assert mc_driver_last_log_line("first\nsecond", false) == "second"
+
+    // Trailing lines containing only C0/DEL/C1 controls are skipped.
+    let ctrl_only_tail: [u8; 13] = ['o', 'k', '\n', 0x00u8, 0x07u8, 0x1Bu8, 0x7Fu8, 0xC2u8, 0x9Bu8, ' ', '\r', '\n', 0x00u8]
+    assert mc_driver_last_log_line(ctrl_only_tail, false) == "ok"
+
+    // Embedded tabs become spaces; C0, DEL, and UTF-8 C1 (U+009B) are stripped; U+00A9 (0xC2 0xA9) stays.
+    let mixed: [u8; 17] = ['\t', 'a', '\t', 'b', 0x1Bu8, '[', '1', 'm', 0x7Fu8, 0xC2u8, 0x9Bu8, 0xC2u8, 0xA9u8, 0x07u8, '\r', '\n', '\n']
+    assert mc_driver_last_log_line(mixed, false) == "a b[1m\u{00A9}"
+
+    // Invalid UTF-8 and lone trailing 0xC2 decode lossily without trapping.
+    let bad_utf8: [u8; 4] = ['o', 'k', 0xFFu8, 0xC2u8]
+    let bad_out: str = mc_driver_last_log_line(bad_utf8, false)
+    assert bad_out.starts_with("ok") && bad_out.len() > 2u64
+
+    // Split UTF-8 continuation bytes at the start of a truncated tail slice are skipped cleanly.
+    let split_mid: [u8; 6] = [0x81u8, 0x82u8, 't', 'a', 'i', 'l']
+    assert mc_driver_last_log_line(split_mid, true) == "...tail"
+    let split_nl: [u8; 6] = [0x81u8, 'x', '\n', 'o', 'k', '\n']
+    assert mc_driver_last_log_line(split_nl, true) == "ok"
+
+    // Long normal line and long truncated-head line clamp on UTF-8 boundaries and stay idempotent.
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 236u64 {
+        long_b.push_byte('a')
+        i += 1u64
+    }
+    // 3-byte UTF-8 char (U+2603) straddles byte index 237 (240 - 3).
+    long_b.push_str("\u{2603}zzzzzzzz")
+    let clamped: str = mc_driver_last_log_line(long_b.view_of(), false)
+    assert clamped.len() <= MC_DRIVER_LAST_LOG_LINE_MAX_BYTES
+    assert clamped.ends_with("...")
+    assert !clamped.contains("\u{2603}")
+    assert mc_driver_last_log_line(clamped, false) == clamped
+
+    let long_tail_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_tail_b.push_str("prefix\u{2603}")
+    let j: u64 = 0u64
+    while j < 236u64 {
+        long_tail_b.push_byte('z')
+        j += 1u64
+    }
+    let clamped_head: str = mc_driver_last_log_line(long_tail_b.view_of(), true)
+    assert clamped_head.len() <= MC_DRIVER_LAST_LOG_LINE_MAX_BYTES
+    assert clamped_head.starts_with("...")
+    assert clamped_head.ends_with("zzzz")
+    assert !clamped_head.contains("\u{2603}")
+    assert mc_driver_last_log_line(clamped_head, false) == clamped_head
+    let fmt_head: str = mc_driver_format_early_exit(MC_DRIVER_EARLY_EXIT_WORLD, .Some(1i64), 100u64, clamped_head)
+    assert fmt_head.ends_with(clamped_head)
+}
+
+test "mc_driver_bounded_log_tail_read_and_relaunch_fallback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = wb_test_temp_dir("md_log_tail")
+        let cleanup: str = dir.clone()
+        defer fs_remove_tree_quiet(cleanup)
+
+        let logs_dir: str = pjoin(dir, "logs")
+        let latest: str = pjoin(logs_dir, "latest.log")
+        let out_log: str = pjoin(dir, "stdout_relaunch.log")
+        let err_log: str = pjoin(dir, "stderr_relaunch.log")
+        assert fs_mkdir_all(logs_dir)
+
+        // Missing file, directory, and zero max_bytes return .None; missing logs yield "".
+        assert md_read_file_tail_bytes(latest, 1024u64, .None) is .None
+        assert md_read_file_tail_bytes(logs_dir, 1024u64, .None) is .None
+        assert md_read_file_tail_bytes("", 1024u64, .None) is .None
+        assert md_stat_latest_log(dir) is .None
+        let cfg0: MdLaunchLogs = MdLaunchLogs {
+            game_dir: dir.clone()
+            stdout_log: out_log.clone()
+            stderr_log: err_log.clone()
+            prev_latest: .None
+        }
+        assert md_read_last_log_line(cfg0) == ""
+
+        // Empty file returns empty non-truncated tail; falls through to stdout then stderr.
+        assert fs_write_text(latest, "")
+        assert md_read_file_tail_bytes(latest, 0u64, .None) is .None
+        let .Some(empty_tail) = md_read_file_tail_bytes(latest, 1024u64, .None) else {
+            assert false
+            return
+        }
+        assert empty_tail.bytes.len() == 0u64 && !empty_tail.truncated
+        assert fs_write_text(err_log, "Error: Could not create JVM\r\n")
+        assert md_read_last_log_line(cfg0) == "Error: Could not create JVM"
+        assert fs_write_text(out_log, "# A fatal error occurred\n")
+        assert md_read_last_log_line(cfg0) == "# A fatal error occurred"
+
+        // Stale latest.log from launch_1 is skipped on relaunch until launch_2 updates it.
+        assert fs_write_text(latest, "[INFO]: launch_1 stopping\n")
+        let prev: Option<std.sys.Stat> = md_stat_latest_log(dir)
+        assert prev is .Some(_)
+        let cfg_rel: MdLaunchLogs = MdLaunchLogs {
+            game_dir: dir.clone()
+            stdout_log: out_log.clone()
+            stderr_log: err_log.clone()
+            prev_latest: prev
+        }
+        assert md_read_last_log_line(cfg_rel) == "# A fatal error occurred"
+        assert fs_write_text(out_log, "")
+        assert fs_write_text(err_log, "")
+        assert md_read_last_log_line(cfg_rel) == ""
+
+        // Once launch_2 writes to latest.log, it takes priority again.
+        assert fs_write_text(latest, "[INFO]: launch_2 boot\n[FATAL]: launch_2 world load failed\r\n")
+        assert md_read_last_log_line(cfg_rel) == "[FATAL]: launch_2 world load failed"
+
+        // Huge log (> MC_DRIVER_LOG_TAIL_MAX_BYTES) reads only the bounded tail window.
+        let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200_000u64)
+        let line_pad: str = "[00:00:00] [Worker/INFO]: padding line 0123456789abcdef0123456789abcdef\n"
+        while huge.len() < 196_608u64 {
+            huge.push_str(line_pad)
+        }
+        huge.push_str("[00:01:00] [Server thread/FATAL]: final line after huge log\r\n\r\n")
+        assert fs_write_bytes(latest, huge.view_of())
+        let .Some(huge_tail) = md_read_file_tail_bytes(latest, MC_DRIVER_LOG_TAIL_MAX_BYTES, .None) else {
+            assert false
+            return
+        }
+        assert huge_tail.truncated
+        assert huge_tail.bytes.len() == MC_DRIVER_LOG_TAIL_MAX_BYTES
+        assert md_read_last_log_line(cfg0) == "[00:01:00] [Server thread/FATAL]: final line after huge log"
+
+        // Single huge line with no newline and a multi-byte UTF-8 char split at the tail boundary.
+        let one_line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MC_DRIVER_LOG_TAIL_MAX_BYTES + 16u64)
+        one_line.push_str("0123456789")
+        // Put U+2603 (3 bytes) so its first byte falls before the 65536-byte tail window.
+        one_line.push_str("\u{2603}")
+        let rem: u64 = MC_DRIVER_LOG_TAIL_MAX_BYTES - 2u64 - 8u64
+        let k: u64 = 0u64
+        while k < rem {
+            one_line.push_byte('x')
+            k += 1u64
+        }
+        one_line.push_str("END_MARK")
+        assert fs_write_bytes(latest, one_line.view_of())
+        let one_out: str = md_read_last_log_line(cfg0)
+        assert one_out.len() <= MC_DRIVER_LAST_LOG_LINE_MAX_BYTES
+        assert one_out.starts_with("...") && one_out.ends_with("END_MARK")
+    }
+}
+
+test "mc_driver_early_exit_reaps_real_child_with_code_lifetime_and_log" {
+    let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
+    let polls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex(move polls)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let self_pid: u64 = std.sys.Process.pid().to_u64()
+        let dir: str = wb_test_temp_dir("md_early_exit_child")
+        let cleanup: str = dir.clone()
+        defer fs_remove_tree_quiet(cleanup)
+        let latest: str = pjoin(pjoin(dir, "logs"), "latest.log")
+        assert fs_mkdir_all(pjoin(dir, "logs"))
+        assert fs_write_text(latest, "[INFO]: booting\r\n[ERROR]: out of memory while loading\r\n")
+
+        // 1. Non-zero exit during md_wait_for_world reports exit code, lifetime, and last log line.
+        let t1: u64 = std.sys.Clock.now()
+        let ch1: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_exit_cmd(7u8))?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        ch1.close_stdin()
+        let pid1: u64 = ch1.pid().to_u64()
+        let err1: str = provide { MdMockLoadingWorld(polls, std.u64.MAX) } {
+            match md_wait_for_world(pid1, ctrl, dir, 30u32) {
+                .Err(e) => e,
+                .Ok(_) => "",
+            }
+        }
+        assert err1 == MC_DRIVER_EARLY_EXIT_WORLD
+        let logs1: MdLaunchLogs = MdLaunchLogs {
+            game_dir: dir.clone()
+            stdout_log: pjoin(dir, "stdout.log")
+            stderr_log: pjoin(dir, "stderr.log")
+            prev_latest: .None
+        }
+        let (det1, _lived1) = md_finish_failed_start(move ch1, self_pid, t1, err1, logs1, "")
+        assert det1.starts_with("Minecraft exited early while loading the world: code 7 after ")
+        assert det1.ends_with(" s, last log line: [ERROR]: out of memory while loading")
+
+        // 2. Clean exit (code 0) on relaunch with stale latest.log falls back to stderr_relaunch.log.
+        let prev_latest: Option<std.sys.Stat> = md_stat_latest_log(dir)
+        let err_rel: str = pjoin(dir, "stderr_relaunch.log")
+        assert fs_write_text(err_rel, "relaunch exited cleanly\n")
+        let t2: u64 = std.sys.Clock.now()
+        let ch2: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_exit_cmd(0u8))?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        ch2.close_stdin()
+        let pid2: u64 = ch2.pid().to_u64()
+        let err2: str = match md_wait_for_control(pid2, dir, 30u32) {
+            .Err(e) => e,
+            .Ok(_) => "",
+        }
+        assert err2.starts_with("Minecraft exited early before creating ")
+        let logs2: MdLaunchLogs = MdLaunchLogs {
+            game_dir: dir.clone()
+            stdout_log: pjoin(dir, "stdout_relaunch.log")
+            stderr_log: err_rel
+            prev_latest: prev_latest
+        }
+        let (det2, _lived2) = md_finish_failed_start(move ch2, self_pid, t2, err2, logs2, "")
+        assert det2.contains(": code 0 after ")
+        assert det2.ends_with(" s, last log line: relaunch exited cleanly")
+
+        // 3. wait_ms == 0 still reaps an already-exited child instead of reporting Killed.
+        let ch3: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_exit_cmd(9u8))?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        ch3.close_stdin()
+        let pid3: u64 = ch3.pid().to_u64()
+        assert md_wait_for_control(pid3, dir, 30u32) is .Err(_)
+        assert !bab_pid_is_alive(pid3)
+        let (st3, _ms3) = md_wait_or_kill_child_status(move ch3, self_pid, 0u64)
+        assert st3 == MdChildExit.Code { code: 9i64 }
+
+        // 4. Still-running child on a #670 world-load error is killed and keeps its #670 message.
+        let t4: u64 = std.sys.Clock.now()
+        let ch4: std.sys.PipeChild = try {
+            std.sys.spawn_stdin(cst_make_sleep_cmd())?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        ch4.close_stdin()
+        let logs4: MdLaunchLogs = MdLaunchLogs {
+            game_dir: dir.clone()
+            stdout_log: pjoin(dir, "stdout.log")
+            stderr_log: pjoin(dir, "stderr.log")
+            prev_latest: .None
+        }
+        let (det4, _lived4) = md_finish_failed_start(
+            move ch4,
+            self_pid,
+            t4,
+            "the game could not load the world: Failed to load level data or datapacks",
+            logs4,
+            "",
+        )
+        assert det4 == "the game could not load the world: Failed to load level data or datapacks (killed)"
+    }
+}
