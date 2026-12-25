@@ -1,14 +1,58 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.ClassFileHooker;
 import com.marrow.hostcore.ClientVfxCodec;
+import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCallCodec;
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.ItemDef88;
+import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.McntExtDir;
+import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.ServerEventCodec;
 import com.marrow.hostcore.Xxh64;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.classfile.ClassHierarchyResolver;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.function.BiFunction;
+import java.util.stream.Stream;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.BlockCollisions;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.CollisionGetter;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 /**
  * Compile-classpath unit tests for Pillar O PR 1: {@code IMITATE_*} flags, {@code MBLX_*} flags,
@@ -195,8 +239,11 @@ public final class Mc264PillarOPr1Test {
             HostCallCodec.putLe32(imFrame, 34, 3);
             check(Mc264CollisionPolicy.onClientPayload(null, imFrame), "decode MBS1_IMITATE_SET empty outline");
             checkEq(1, Mc264BlockExtras.remoteImitateCount(), "1 remote imitate");
+            checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "empty outline is not large collision");
+            check(!Mc264BlockExtras.hasAnyLargeImitates(), "no large imitates for empty outline");
             Mc264CollisionPolicy.resetRemoteClient();
             checkEq(0, Mc264BlockExtras.remoteImitateCount(), "remote imitate cleared on disconnect");
+            checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large imitate count stays 0");
         } finally {
             Mc264BlockExtras.reset();
         }
@@ -242,11 +289,426 @@ public final class Mc264PillarOPr1Test {
         }
     }
 
-    public static void main(String[] args) {
+    private static final String[] REQUIRED_RUNTIME_RESOURCES = {
+        "org/slf4j/LoggerFactory.class",
+        "com/mojang/logging/LogUtils.class",
+        "org/apache/logging/log4j/LogManager.class",
+        "org/apache/commons/lang3/StringUtils.class",
+        "com/mojang/authlib/GameProfile.class"
+    };
+
+    private static boolean hasBootstrapRuntimeDeps() {
+        ClassLoader cl = Mc264PillarOPr1Test.class.getClassLoader();
+        for (String res : REQUIRED_RUNTIME_RESOURCES) {
+            if (cl.getResource(res) == null) return false;
+        }
+        return true;
+    }
+
+    private static byte[] encodeImitateFrame(int dim, long posLong, int stateId, float maxProg, int flags, int slot) {
+        byte[] frame = new byte[10 + 28];
+        HostCallCodec.putLe32(frame, 0, HostCallCodec.MBS1_MAGIC);
+        frame[4] = (byte) HostCallCodec.MBS1_VERSION;
+        frame[6] = (byte) HostCallCodec.MBS1_IMITATE_SET;
+        frame[8] = 1;
+        HostCallCodec.putLe32(frame, 10, dim);
+        HostCallCodec.putLe64(frame, 14, posLong);
+        HostCallCodec.putLe32(frame, 22, stateId);
+        HostCallCodec.putLe32(frame, 26, Float.floatToRawIntBits(maxProg));
+        HostCallCodec.putLe32(frame, 30, flags);
+        HostCallCodec.putLe32(frame, 34, slot);
+        return frame;
+    }
+
+    /**
+     * Isolated from {@link Mc264PillarOPr1Test} so compile-only {@code MARROW_MC264_CP} never
+     * loads {@link Bootstrap} or {@link Blocks}. Regression suite for #827 ({@code > 1.0}-tall
+     * {@code IMITATE_COLLISION_SHAPE} targets such as fences, walls, and closed fence gates).
+     */
+    private static final class BootstrapRunner {
+        private static final double HALF_WIDTH = 0.125;
+        private static final double STAND_HEIGHT = 0.9875;
+        private static final double EPS = 1.0e-6;
+
+        private static final class StubLevel extends ServerLevel {
+            private Map<Long, BlockState> blocks;
+            private ResourceKey<Level> dimKey;
+            private boolean clientSide;
+
+            StubLevel() {
+                super(null, null, null, null, null, null, null, false);
+            }
+
+            void put(BlockPos pos, BlockState state) {
+                blocks.put(pos.asLong(), state);
+            }
+
+            @Override
+            public BlockState getBlockState(BlockPos pos) {
+                return blocks.getOrDefault(pos.asLong(), Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public BlockGetter getChunkForCollisions(int chunkX, int chunkZ) {
+                return this;
+            }
+
+            @Override
+            public boolean isClientSide() {
+                return clientSide;
+            }
+
+            @Override
+            public ResourceKey<Level> dimension() {
+                return dimKey;
+            }
+        }
+
+        private static final class SingleClassLoader extends ClassLoader {
+            private final String targetName;
+            private final byte[] targetBytes;
+
+            SingleClassLoader(ClassLoader parent, String targetName, byte[] targetBytes) {
+                super(parent);
+                this.targetName = targetName;
+                this.targetBytes = targetBytes;
+            }
+
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (targetName.equals(name)) {
+                    synchronized (getClassLoadingLock(name)) {
+                        Class<?> c = findLoadedClass(name);
+                        if (c == null) {
+                            c = defineClass(name, targetBytes, 0, targetBytes.length);
+                        }
+                        if (resolve) resolveClass(c);
+                        return c;
+                    }
+                }
+                return super.loadClass(name, resolve);
+            }
+        }
+
+        private static StubLevel makeLevel(Object unsafe, ResourceKey<Level> dim, boolean clientSide) throws Exception {
+            StubLevel lvl = StubLevel.class.cast(
+                Class.forName("sun.misc.Unsafe").getMethod("allocateInstance", Class.class).invoke(unsafe, StubLevel.class));
+            lvl.blocks = new HashMap<>();
+            lvl.dimKey = dim;
+            lvl.clientSide = clientSide;
+            // Stone floor at y = 63 (top surface y = 64.0) under the test column.
+            for (int x = -4; x <= 0; x++) {
+                for (int z = 0; z <= 10; z++) {
+                    lvl.put(new BlockPos(x, 63, z), Blocks.STONE.defaultBlockState());
+                }
+            }
+            return lvl;
+        }
+
+        private static Constructor<?> loadPatchedBlockCollisions(
+            ClassLoader parent, byte[] raw, boolean dedicatedServer, ClassHierarchyResolver resolver
+        ) throws Exception {
+            byte[] patched = Mc264Hooks.patchClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, raw, dedicatedServer, resolver);
+            check(patched != null && patched.length > 0, "patched BlockCollisions (dedicated=" + dedicatedServer + ")");
+            List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+            check(errs.isEmpty(), "verified patched BlockCollisions (dedicated=" + dedicatedServer + "): " + errs);
+            String binName = Mc264Hooks.CLS_BLOCK_COLLISIONS.replace('/', '.');
+            Class<?> cls = new SingleClassLoader(parent, binName, patched).loadClass(binName);
+            return cls.getConstructor(
+                CollisionGetter.class, CollisionContext.class, AABB.class, boolean.class, BiFunction.class);
+        }
+
+        private static List<VoxelShape> collectShapes(Constructor<?> ctor, CollisionGetter level, AABB box)
+            throws Exception {
+            BiFunction<BlockPos.MutableBlockPos, VoxelShape, VoxelShape> provider = (p, s) -> s;
+            Iterator<?> it = (Iterator<?>) ctor.newInstance(level, CollisionContext.empty(), box, Boolean.FALSE, provider);
+            List<VoxelShape> out = new ArrayList<>();
+            while (it.hasNext()) {
+                out.add((VoxelShape) it.next());
+            }
+            return out;
+        }
+
+        private static List<BlockPos> collectPositions(Constructor<?> ctor, CollisionGetter level, AABB box)
+            throws Exception {
+            BiFunction<BlockPos.MutableBlockPos, VoxelShape, BlockPos> provider = (p, s) -> p.immutable();
+            Iterator<?> it = (Iterator<?>) ctor.newInstance(level, CollisionContext.empty(), box, Boolean.FALSE, provider);
+            List<BlockPos> out = new ArrayList<>();
+            while (it.hasNext()) {
+                out.add((BlockPos) it.next());
+            }
+            return out;
+        }
+
+        private static AABB smallStandBox(double x, double y, double z) {
+            return new AABB(x - HALF_WIDTH, y, z - HALF_WIDTH, x + HALF_WIDTH, y + STAND_HEIGHT, z + HALF_WIDTH);
+        }
+
+        private static double simulateDrop(Constructor<?> ctor, CollisionGetter level, double x, double startY, double z)
+            throws Exception {
+            AABB box = smallStandBox(x, startY, z);
+            double vy = 0.0;
+            for (int tick = 0; tick < 25; tick++) {
+                vy -= 0.08;
+                List<VoxelShape> shapes = collectShapes(ctor, level, box.expandTowards(0.0, vy, 0.0));
+                double dy = Shapes.collide(Direction.Axis.Y, box, shapes, vy);
+                box = box.move(0.0, dy, 0.0);
+                vy = (dy != vy) ? 0.0 : vy * 0.98;
+            }
+            return box.minY;
+        }
+
+        private static double simulateMoveZ(
+            Constructor<?> ctor, CollisionGetter level, double x, double y, double startZ, double dz
+        ) throws Exception {
+            AABB box = smallStandBox(x, y, startZ);
+            List<VoxelShape> shapes = collectShapes(ctor, level, box.expandTowards(0.0, 0.0, dz));
+            double actual = Shapes.collide(Direction.Axis.Z, box, shapes, dz);
+            box = box.move(0.0, 0.0, actual);
+            return 0.5 * (box.minZ + box.maxZ);
+        }
+
+        private static void checkNear(double exp, double got, String msg) {
+            check(Math.abs(exp - got) <= EPS, msg + ": expected " + exp + " got " + got);
+        }
+
+        private static boolean setImitate(
+            Mc264Adapter ad, int dim, BlockPos pos, int stateId, int flags, int ownerSlot
+        ) {
+            byte[] in = new byte[32];
+            HostCallCodec.putLe32(in, 0, dim);
+            HostCallCodec.putLe32(in, 4, pos.getX());
+            HostCallCodec.putLe32(in, 8, pos.getY());
+            HostCallCodec.putLe32(in, 12, pos.getZ());
+            HostCallCodec.putLe32(in, 16, stateId);
+            HostCallCodec.putLe32(in, 20, Float.floatToRawIntBits(0.0f));
+            HostCallCodec.putLe32(in, 24, flags);
+            HostCallCodec.putLe32(in, 28, ownerSlot);
+            byte[] out = new byte[1];
+            int rc = Mc264BlockExtras.handleHostCall(ad, HostCallCodec.HC_SET_BLOCK_IMITATE, in, in.length, out, out.length);
+            return rc == 1 && out[0] == 1;
+        }
+
+        static void run() throws Exception {
+            SharedConstants.tryDetectVersion();
+            Bootstrap.bootStrap();
+
+            Field fr = MappedRegistry.class.getDeclaredField("frozen");
+            fr.setAccessible(true);
+            fr.setBoolean(BuiltInRegistries.BLOCK, false);
+            Field ih = MappedRegistry.class.getDeclaredField("unregisteredIntrusiveHolders");
+            ih.setAccessible(true);
+            ih.set(BuiltInRegistries.BLOCK, new IdentityHashMap<>());
+
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            Path tmpDir = Files.createTempDirectory("mc264-imitate-tall");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmpDir, HostAbi.MC_26_4_1, true, false, true);
+            Mc264BlockExtras.reset();
+            try {
+                Mc264Adapter adapter = new Mc264Adapter(rt);
+                MarrowBlock facade = adapter.registerBlock(
+                    827, "xnet_test:facade", BlockBehaviour.Properties.of(), false, Shapes.block(), Shapes.block());
+                BlockState facadeState = facade.defaultBlockState();
+                check(!facade.hasDynamicShape(), "facade keeps static shape cache");
+                check(!facadeState.hasLargeCollisionShape(), "base facade hasLargeCollisionShape is false");
+
+                BlockState oakFence = Blocks.OAK_FENCE.defaultBlockState();
+                BlockState cobbleWall = Blocks.COBBLESTONE_WALL.defaultBlockState();
+                BlockState closedGate = Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(FenceGateBlock.OPEN, false);
+                BlockState openGate = Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(FenceGateBlock.OPEN, true);
+                BlockState bottomSlab = Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.BOTTOM);
+                check(oakFence.hasLargeCollisionShape(), "oak_fence is large collision (1.5 tall)");
+                check(cobbleWall.hasLargeCollisionShape(), "cobblestone_wall is large collision (1.5 tall)");
+                check(closedGate.hasLargeCollisionShape(), "closed oak_fence_gate is large collision (1.5 tall)");
+                check(!openGate.hasLargeCollisionShape(), "open oak_fence_gate is not large collision");
+                check(!bottomSlab.hasLargeCollisionShape(), "bottom oak_slab is not large collision");
+
+                ClassLoader cl = Mc264PillarOPr1Test.class.getClassLoader();
+                byte[] rawBc;
+                try (InputStream in = cl.getResourceAsStream(Mc264Hooks.CLS_BLOCK_COLLISIONS + ".class")) {
+                    check(in != null, "BlockCollisions.class present on classpath");
+                    rawBc = in.readAllBytes();
+                }
+                ClassHierarchyResolver resolver = ClassFileHooker.resolverFor(cl);
+                Constructor<?> unpatched = BlockCollisions.class.getConstructor(
+                    CollisionGetter.class, CollisionContext.class, AABB.class, boolean.class, BiFunction.class);
+                Constructor<?> serverPatched = loadPatchedBlockCollisions(cl, rawBc, true, resolver);
+                Constructor<?> clientPatched = loadPatchedBlockCollisions(cl, rawBc, false, resolver);
+
+                BlockPos realFencePos = new BlockPos(-2, 64, 2);
+                BlockPos facadePos = new BlockPos(-2, 64, 5);
+                BlockPos otherFacadePos = new BlockPos(-2, 64, 8);
+
+                StubLevel serverLevel = makeLevel(unsafe, Level.OVERWORLD, false);
+                serverLevel.put(realFencePos, oakFence);
+                serverLevel.put(facadePos, facadeState);
+                serverLevel.put(otherFacadePos, facadeState);
+
+                StubLevel netherLevel = makeLevel(unsafe, Level.NETHER, false);
+                netherLevel.put(facadePos, facadeState);
+
+                StubLevel clientLevel = makeLevel(unsafe, Level.OVERWORLD, true);
+                clientLevel.put(facadePos, facadeState);
+
+                int bothFlags = Mc264BlockExtras.IMITATE_SHAPE | Mc264BlockExtras.IMITATE_COLLISION_SHAPE;
+
+                // 1. Imitate oak_fence at (-2, 64, 5) via HC_SET_BLOCK_IMITATE.
+                check(setImitate(adapter, 0, facadePos, Block.getId(oakFence), bothFlags, 1), "set oak_fence imitate");
+                checkEq(1, Mc264BlockExtras.largeImitateCount(), "largeImitateCount after oak_fence");
+                check(Mc264BlockExtras.hasAnyLargeImitates(), "hasAnyLargeImitates after oak_fence");
+                check(!facadeState.hasLargeCollisionShape(), "raw BlockState cache remains false");
+                check(Mc264BlockExtras.hasLargeCollisionShape(facadeState, serverLevel, facadePos),
+                    "hook returns true for oak_fence facade pos");
+                check(!Mc264BlockExtras.hasLargeCollisionShape(facadeState, serverLevel, otherFacadePos),
+                    "hook returns false for unrelated MarrowBlock pos");
+                check(!Mc264BlockExtras.hasLargeCollisionShape(facadeState, netherLevel, facadePos),
+                    "hook returns false in other dimension");
+                check(!Mc264BlockExtras.hasLargeCollisionShape(Blocks.STONE.defaultBlockState(), serverLevel, facadePos),
+                    "hook returns false for non-MarrowBlock");
+                check(!Mc264BlockExtras.hasLargeCollisionShape(facadeState, serverLevel, null),
+                    "hook returns false for null pos");
+                check(!Mc264BlockExtras.hasLargeCollisionShape(facadeState, null, facadePos),
+                    "hook returns false for null CollisionGetter");
+
+                // Negative control: unpatched BlockCollisions reproduces #827 (drops through to 64.0).
+                checkNear(65.5, simulateDrop(unpatched, serverLevel, -1.5, 66.0, 2.5), "unpatched real oak_fence");
+                checkNear(64.0, simulateDrop(unpatched, serverLevel, -1.5, 66.0, 5.5),
+                    "unpatched oak_fence facade drops through (#827 repro)");
+
+                // Patched BlockCollisions matches the real oak_fence across all four #827 probes.
+                checkNear(65.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 2.5), "fr real oak_fence");
+                checkNear(65.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "fc oak_fence facade");
+                checkNear(64.0, simulateDrop(serverPatched, serverLevel, -1.15, 65.2, 5.5), "fs beside fence post");
+                checkNear(5.75, simulateMoveZ(serverPatched, serverLevel, -1.5, 64.0, 6.2, -0.8),
+                    "fh horizontal push into fence facade");
+                // Entity.checkSupportingBlock-style thin probe at y = [65.5 - 1e-6, 65.5].
+                AABB supportProbe = new AABB(-1.5 - HALF_WIDTH, 65.5 - 1.0e-6, 5.5 - HALF_WIDTH,
+                    -1.5 + HALF_WIDTH, 65.5, 5.5 + HALF_WIDTH);
+                check(collectPositions(serverPatched, serverLevel, supportProbe).contains(facadePos),
+                    "supporting-block probe finds (-2, 64, 5) at y=65.5");
+                // Unrelated facade at (-2, 64, 8) keeps its 1.0-tall base collision.
+                checkNear(65.0, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 8.5), "unrelated facade");
+
+                // 2. Replace with cobblestone_wall (1.5 tall): count stays 1, stops at 65.5.
+                check(setImitate(adapter, 0, facadePos, Block.getId(cobbleWall), bothFlags, 1),
+                    "replace with cobblestone_wall");
+                checkEq(1, Mc264BlockExtras.largeImitateCount(), "largeImitateCount stays 1 for wall");
+                checkNear(65.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "cobblestone_wall facade");
+
+                // 3. Replace with closed oak_fence_gate (1.5 tall), then open oak_fence_gate (empty).
+                check(setImitate(adapter, 0, facadePos, Block.getId(closedGate), bothFlags, 1),
+                    "replace with closed oak_fence_gate");
+                checkEq(1, Mc264BlockExtras.largeImitateCount(), "largeImitateCount stays 1 for closed gate");
+                checkNear(65.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "closed fence gate facade");
+
+                check(setImitate(adapter, 0, facadePos, Block.getId(openGate), bothFlags, 1),
+                    "replace with open oak_fence_gate");
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "largeImitateCount drops to 0 for open gate");
+                checkNear(64.0, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "open fence gate facade");
+
+                // 4. Replace with bottom oak_slab (0.5 tall) and with IMITATE_SHAPE-only oak_fence.
+                check(setImitate(adapter, 0, facadePos, Block.getId(bottomSlab), bothFlags, 1),
+                    "replace with bottom oak_slab");
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "largeImitateCount stays 0 for slab");
+                checkNear(64.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "bottom slab facade");
+
+                check(setImitate(adapter, 0, facadePos, Block.getId(oakFence), Mc264BlockExtras.IMITATE_SHAPE, 1),
+                    "set oak_fence IMITATE_SHAPE only");
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "IMITATE_SHAPE alone does not increment count");
+                checkNear(65.0, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5),
+                    "IMITATE_SHAPE alone keeps base 1.0 collision");
+
+                // 5. Counter lifecycle: clearImitatesBySlot, clearImitate, stateId=0 clear, reset.
+                check(setImitate(adapter, 0, facadePos, Block.getId(oakFence), bothFlags, 1), "slot 1 fence");
+                check(setImitate(adapter, 0, otherFacadePos, Block.getId(cobbleWall), bothFlags, 2), "slot 2 wall");
+                checkEq(2, Mc264BlockExtras.largeImitateCount(), "2 large imitates");
+                check(Mc264BlockExtras.clearImitatesBySlot(1), "clearImitatesBySlot(1)");
+                checkEq(1, Mc264BlockExtras.largeImitateCount(), "1 large imitate after slot 1 clear");
+                checkNear(65.0, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 5.5), "slot 1 cleared to base");
+                checkNear(65.5, simulateDrop(serverPatched, serverLevel, -1.5, 66.0, 8.5), "slot 2 wall preserved");
+                Mc264BlockExtras.clearImitate(0, otherFacadePos);
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "0 large imitates after clearImitate");
+
+                check(setImitate(adapter, 0, facadePos, Block.getId(oakFence), bothFlags, 1), "re-set fence");
+                checkEq(1, Mc264BlockExtras.largeImitateCount(), "1 large imitate before stateId=0 clear");
+                check(setImitate(adapter, 0, facadePos, 0, 0, 1), "clear via stateId=0");
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "0 large imitates after stateId=0 clear");
+
+                check(setImitate(adapter, 0, facadePos, Block.getId(oakFence), bothFlags, 1), "re-set fence for reset");
+                Mc264BlockExtras.reset();
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "0 large imitates after reset");
+
+                // 6. Remote-client MBS1_IMITATE_SET path with client-patched BlockCollisions.
+                long facadeLong = facadePos.asLong();
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(oakFence), 0.0f, bothFlags, 3)),
+                    "remote oak_fence MBS1");
+                checkEq(0, Mc264BlockExtras.largeImitateCount(), "server large count stays 0");
+                checkEq(1, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count is 1");
+                checkNear(65.5, simulateDrop(clientPatched, clientLevel, -1.5, 66.0, 5.5),
+                    "remote client oak_fence facade");
+
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(cobbleWall), 0.0f, bothFlags, 3)),
+                    "remote cobblestone_wall MBS1");
+                checkEq(1, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count stays 1 for wall");
+                checkNear(65.5, simulateDrop(clientPatched, clientLevel, -1.5, 66.0, 5.5),
+                    "remote client cobblestone_wall facade");
+
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(bottomSlab), 0.0f, bothFlags, 3)),
+                    "remote oak_slab MBS1");
+                checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count drops to 0 for slab");
+                checkNear(64.5, simulateDrop(clientPatched, clientLevel, -1.5, 66.0, 5.5),
+                    "remote client oak_slab facade");
+
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(oakFence), 0.0f, bothFlags, 3)),
+                    "remote oak_fence for clear-slot");
+                check(Mc264CollisionPolicy.onClientPayload(adapter, Mc264CollisionPolicy.encodeClearSlot(3)),
+                    "remote MBS1_CLEAR_SLOT");
+                checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count 0 after clear-slot");
+
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(oakFence), 0.0f, bothFlags, 3)),
+                    "remote oak_fence for delta clear");
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, 0, 0.0f, 0, 3)),
+                    "remote delta clear");
+                checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count 0 after delta clear");
+
+                check(Mc264CollisionPolicy.onClientPayload(
+                    adapter, encodeImitateFrame(0, facadeLong, Block.getId(oakFence), 0.0f, bothFlags, 3)),
+                    "remote oak_fence for disconnect");
+                Mc264CollisionPolicy.resetRemoteClient();
+                checkEq(0, Mc264BlockExtras.remoteLargeImitateCount(), "remote large count 0 after disconnect");
+                check(!Mc264BlockExtras.hasAnyLargeImitates(), "no large imitates remaining");
+            } finally {
+                Mc264BlockExtras.reset();
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmpDir)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
         testConstantsAndChannel();
         testMbtnParse();
         testCollisionPolicyAndMbs1();
         testBlockTintBatch();
-        System.out.println("[Mc264PillarOPr1Test] PASS (" + checks + " checks)");
+        if (hasBootstrapRuntimeDeps()) {
+            BootstrapRunner.run();
+            System.out.println("[Mc264PillarOPr1Test] PASS (" + checks + " checks, including bootstrap)");
+        } else {
+            System.out.println("[Mc264PillarOPr1Test] PASS (" + checks + " checks, bootstrap skipped)");
+        }
     }
 }

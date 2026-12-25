@@ -5054,9 +5054,12 @@ pub shareable service WorldWrite {
     /// Broadcasts an allowlisted vanilla `ServerLevel.levelEvent` (including `LEVEL_EVENT_DESTROY_BLOCK = 2001`,
     /// where `data` is resolved as a `state_id`, and `LEVEL_EVENT_EXTINGUISH_FIRE = 1009`).
     fn level_event(dim: i32, event_id: u32, x: i32, y: i32, z: i32, data: u32) -> bool
-    /// Delegates a `MarrowBlock`'s `getCloneItemStack` and/or `getDestroyProgress` at `(dim, x, y, z)`
-    /// to `state_id` (capped by `max_destroy_progress` when `> 0.0`). Pass `state_id = 0` to clear.
-    /// Rejects `MarrowBlock` self-imitation and clears automatically when the block is removed.
+    /// Delegates the `MarrowBlock` behaviors selected by `IMITATE_*` `flags` (pick-block, destroy
+    /// progress, outline/interaction/visual shape, collision shape including `> 1.0`-tall blocks,
+    /// empty outline, explosion resistance, redstone, and ghost suffix) at `(dim, x, y, z)` to
+    /// `state_id` (capped by `max_destroy_progress` when `> 0.0`). Pass `flags = 0` or `state_id = 0`
+    /// (except with `IMITATE_EMPTY_OUTLINE` alone) to clear. Ignores self-imitation and clears
+    /// automatically when the block is removed.
     fn set_block_imitate(dim: i32, x: i32, y: i32, z: i32, state_id: u32, max_destroy_progress: f32, flags: u32) -> bool
     /// Opens an owner-only vanilla server-authoritative menu for `player_id` (`VANILLA_MENU_ENDER_CHEST = 0`).
     /// Fails closed (`false`) when the player is missing, removed, dead, or in spectator mode, or `kind` is unknown.

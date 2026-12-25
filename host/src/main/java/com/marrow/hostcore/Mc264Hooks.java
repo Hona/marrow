@@ -152,6 +152,7 @@ public final class Mc264Hooks {
     public static final String CLS_EQUIPMENT_LAYER_RENDERER =
         "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer";
     public static final String CLS_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
+    public static final String CLS_BLOCK_COLLISIONS = "net/minecraft/world/level/BlockCollisions";
     public static final String CLS_EXPLOSION_DAMAGE_CALC = "net/minecraft/world/level/ExplosionDamageCalculator";
     public static final String CLS_WITHER_SKULL = "net/minecraft/world/entity/projectile/hurtingprojectile/WitherSkull";
     public static final String CLS_WITHER_BOSS = "net/minecraft/world/entity/boss/wither/WitherBoss";
@@ -1980,6 +1981,21 @@ public final class Mc264Hooks {
                 ADAPTER, "onBuildCreativeTabContents",
                 "(Lnet/minecraft/world/item/CreativeModeTab;Lnet/minecraft/world/item/CreativeModeTab$ItemDisplayParameters;)V",
                 Arg.THIS, Arg.aload(1))
+        )),
+        // Include MarrowBlock positions imitating >1.0-tall (or out-of-unit-cube) collision shapes
+        // in BlockCollisions' 1-block outer cursor shell without disabling static shape caches.
+        Map.entry(CLS_BLOCK_COLLISIONS, List.of(
+            Hook.redirectInvoke(
+                "computeNext",
+                "()Ljava/lang/Object;",
+                InvokeMatch.first(
+                    "net/minecraft/world/level/block/state/BlockState",
+                    "hasLargeCollisionShape",
+                    "()Z"),
+                BLOCK_EXTRAS, "hasLargeCollisionShape",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/CollisionGetter;Lnet/minecraft/core/BlockPos;)Z",
+                Arg.field(CLS_BLOCK_COLLISIONS, "collisionGetter", "Lnet/minecraft/world/level/CollisionGetter;"),
+                Arg.field(CLS_BLOCK_COLLISIONS, "pos", "Lnet/minecraft/core/BlockPos$MutableBlockPos;"))
         )),
         Map.entry(CLS_EXPLOSION_DAMAGE_CALC, List.of(
             Hook.tailFilterReturn(
