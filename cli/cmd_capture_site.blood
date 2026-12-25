@@ -2862,7 +2862,7 @@ priv fn cs_shutdown_error(sess_name: str, shutdown: CsSessionShutdown) -> Option
 priv fn cs_wait_and_close_session_child(
     move child: std.sys.PipeChild,
     timeout_ns: u64,
-) -> CsSessionShutdown needs { std.sys.Clock, std.sys.Process } {
+) -> CsSessionShutdown needs { std.sys.Clock, std.sys.Process, sys.SysC } {
     let pid: u64 = child.pid().to_u64()
     let q0: u64 = std.sys.Clock.now()
     while true {

@@ -2219,7 +2219,7 @@ priv fn md_build_spawn_env(scenario_env: [launcher.EnvVar], audio_env: [launcher
     md_merge_spawn_env_entries(move entries, scenario_env, audio_env, mut ignored_warnings)
 }
 
-priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Clock, std.sys.Process } {
+priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Clock, std.sys.Process, sys.SysC } {
     if cpid == 0u64 || cpid == self_pid {
         return
     }
@@ -2259,7 +2259,7 @@ priv fn md_wait_or_kill_child(
     move child: std.sys.PipeChild,
     self_pid: u64,
     wait_ms: u64,
-) -> (Option<i64>, u64) needs { std.sys.Clock, std.sys.Process } {
+) -> (Option<i64>, u64) needs { std.sys.Clock, std.sys.Process, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
     let deadline: u64 = t0 + wait_ms * 1_000_000u64
     let cpid: u64 = child.pid().to_u64()
@@ -2343,7 +2343,7 @@ priv fn md_wait_for_control(
     cpid: u64,
     game_dir: str,
     timeout_sec: u32,
-) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let ctrl_path: str = control_json_path(game_dir)
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
@@ -2441,7 +2441,7 @@ priv fn md_wait_for_world(
     ctrl: ControlInfo,
     game_dir: str,
     timeout_sec: u32,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, E2eRawHttp } {
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, E2eRawHttp, sys.SysC } {
     let log_path: str = pjoin(pjoin(game_dir, "logs"), "latest.log")
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     let polls: u64 = 0u64
@@ -2485,7 +2485,7 @@ priv fn md_wait_for_scenario_start(
     plan: McDriverLaunchSpec,
     cpid: u64,
     timeout_sec: u32,
-) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
     let ctrl: ControlInfo = md_wait_for_control(cpid, plan.game_dir, timeout_sec)?
     if str_vec_contains(plan.game_args, "--quickPlaySingleplayer") {
         provide { E2eSysRawHttp } {
@@ -2500,7 +2500,7 @@ priv fn md_wait_for_splash(
     ctrl: ControlInfo,
     stdout_log: str,
     timeout_sec: u32,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
     while std.sys.Clock.now() < deadline {
         if !bab_pid_is_alive(cpid) {
@@ -3373,7 +3373,7 @@ priv fn md_exec_wait_state_watched(
     out_dir: str,
     timeout_ms: u64,
     mut st: E2eRunState,
-) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let total_ms: u64 = if step.timeout_ms > 0u64 { step.timeout_ms } else { E2E_DEFAULT_WAIT_STATE_TIMEOUT_MS }
     if st.child_pid == 0u64 || st.quit_sent || total_ms <= 1000u64 {
         return e2e_exec_one_step(sc, step, idx, ctrl, out_dir, timeout_ms, mut st)
@@ -3415,7 +3415,7 @@ priv fn md_exec_step_list_collect(
     mut passed: u64,
     mut failures: Vec<str>,
     mut results: Vec<E2eStepResult>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let i: u64 = 0u64
     while i < steps.len() {
         if st.child_died {

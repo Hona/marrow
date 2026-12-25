@@ -3720,7 +3720,7 @@ priv fn wb_spawn_and_stream_agent(
     self_pid: u64,
     agent_cfg: WbAgentConfig,
     sdk_ready: bool,
-) -> WbAgentRunResult needs { std.sys.Process, std.sys.Clock, WbHttp } {
+) -> WbAgentRunResult needs { std.sys.Process, std.sys.Clock, WbHttp, sys.SysC } {
     let cmd: std.sys.Command = std.sys.command(prog)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
@@ -3931,7 +3931,7 @@ priv fn wb_compile_mod_subprocess(
     self_pid: u64,
     agent_cfg: WbAgentConfig,
     sdk_ready: bool,
-) -> WbCompileOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp } {
+) -> WbCompileOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, sys.SysC } {
     let t0: u64 = std.sys.Clock.now()
     match wb_check_real_dir_no_link(work_dir, work_dir) {
         .Ok { .. } => (),
@@ -4054,7 +4054,7 @@ priv fn wb_invoke_workbench_compiler(
     self_pid: u64,
     agent_cfg: WbAgentConfig,
     sdk_ready: bool,
-) -> WbCompileOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler } {
+) -> WbCompileOutput needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler, sys.SysC } {
     if WbCompiler.try_compile(mod_dir, sdk_dir, db_dir, allow_input_write) is .Some(out) {
         return move out
     }
@@ -4139,7 +4139,7 @@ priv fn wb_run_agent_for_job(
     self_pid: u64,
     sdk_ready: bool,
     self_is_cli: bool,
-) -> WbAgentRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp } {
+) -> WbAgentRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, sys.SysC } {
     let timeout_ms: u64 = timeout_sec * 1000u64
     let (self_bin, is_marrow_bin) = wb_self_marrow_bin(self_is_cli)
     let base_env: Vec<str> = bab_env_entries_to_kv_strs(bab_current_process_env_entries())
@@ -4676,7 +4676,7 @@ priv fn wb_execute_job(
     sdk_ready: bool,
     self_pid: u64,
     job: WbJob,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler, sys.SysC } {
     if job.cancel_requested {
         return wb_cancel_job(ci, job.id, job.mod_id, "")
     }
@@ -5077,7 +5077,7 @@ priv fn wb_run_one_step(
     sdk_root: str,
     sdk_ready: bool,
     self_pid: u64,
-) -> WbStepOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler } {
+) -> WbStepOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler, sys.SysC } {
     let ci: ControlInfo = match wb_load_control(opts) {
         .Ok { value } => move value,
         .Err { error } => return WbStepOutcome {
@@ -5184,7 +5184,7 @@ priv fn wb_run_loop(
     sdk_root: str,
     sdk_ready: bool,
     self_pid: u64,
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler } {
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, WbHttp, WbCompiler, sys.SysC } {
     let agent_desc: str = if agent_cfg.kind == WbAgentKind.None {
         "none (offline reload/load only)"
     } else {

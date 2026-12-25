@@ -4146,14 +4146,20 @@ test "bench_ab_marrow_wait_timeout_matches_deadline_clamp" {
     }
 }
 
-test "bench_ab_posix_ps_probe_treats_exec_failure_as_alive" {
-    assert bab_posix_ps_probe_is_alive(127u8, "")
-    assert bab_posix_ps_probe_is_alive(126u8, "")
-    assert bab_posix_ps_probe_is_alive(1u8, "")
-    assert bab_posix_ps_probe_is_alive(0u8, "Sl\n")
-    assert !bab_posix_ps_probe_is_alive(0u8, "Z+\n")
-    assert !bab_posix_ps_probe_is_alive(0u8, "  Z \n")
-    assert !bab_posix_ps_probe_is_alive(0u8, "  \n")
+@budget(max_heap_allocs: 0)
+priv fn bab_test_pid_is_alive_no_alloc(pid: u64) -> bool needs { sys.SysC } {
+    bab_pid_is_alive(pid)
+}
+
+test "bench_ab_pid_is_alive_self_bounds_and_zero_alloc" {
+    provide { sys.SysC } {
+        let self_pid: u64 = sys.SysC.msys_pid()
+        assert bab_test_pid_is_alive_no_alloc(self_pid)
+        assert !bab_test_pid_is_alive_no_alloc(0u64)
+        assert !bab_test_pid_is_alive_no_alloc(0x7FFF_FFFCu64)
+        assert !bab_test_pid_is_alive_no_alloc(0x1_0000_0000u64)
+        assert !bab_test_pid_is_alive_no_alloc(std.u64.MAX)
+    }
 }
 
 priv layer BabCaptureBothStdio(
