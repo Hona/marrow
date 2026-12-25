@@ -54,6 +54,7 @@ public final class McntExtensionsTest {
         testEventAndItemFlags();
         testMbspMitmAndKeybinds();
         testScopedStatePropIds();
+        testStateBitPropertyOverlap();
         testMttpAndTooltipWire();
         testMblxV1AndV2DescKey();
         testMblxFlagsHi();
@@ -466,6 +467,148 @@ public final class McntExtensionsTest {
             McntDefs.RENDER_SOLID, 0, McntDefs.STATE_DOUBLE_HALF, McntDefs.BLK_OPAQUE, 0, 0, 0,
             McntDefs.BlockBase.NONE, List.of(halfProp));
         check(tallCompat.stateProps().size() == 1, "STATE_DOUBLE_HALF + single ext:half remains allowed");
+    }
+
+    private static McntDefs.StatePropDef makeProp(
+        String id, int kind, int bitWidth, int valueCount, int minVal, int defaultVal, List<String> enumValues
+    ) {
+        return new McntDefs.StatePropDef(
+            0, id, McntDefs.parseStatePropName(id), Xxh64.hash(id),
+            kind, bitWidth, valueCount, minVal, defaultVal, enumValues);
+    }
+
+    private static void testStateBitPropertyOverlap() {
+        // stateBitNameForProperty covers all 10 STATE_* bits, precedence, and null/unset cases.
+        check(McntDefs.stateBitNameForProperty(0, "facing") == null, "no stateBits -> null");
+        check(McntDefs.stateBitNameForProperty(McntDefs.STATE_FACING, null) == null, "null name -> null");
+        check(McntDefs.stateBitNameForProperty(McntDefs.STATE_FACING, "direction") == null, "unowned name -> null");
+        check(McntDefs.stateBitNameForProperty(McntDefs.STATE_FACING_6, "facing_6") == null, "facing_6 unowned");
+        check("STATE_FACING".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_FACING, "facing")),
+            "STATE_FACING owns facing");
+        check("STATE_FACING_6".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_FACING_6, "facing")),
+            "STATE_FACING_6 owns facing");
+        check("STATE_FACING_6".equals(McntDefs.stateBitNameForProperty(
+            McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING, "facing")),
+            "STATE_FACING_6 takes precedence over STATE_FACING");
+        check("STATE_LIT".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_LIT, "lit")), "STATE_LIT");
+        check("STATE_TIER".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_TIER, "tier")), "STATE_TIER");
+        check("STATE_AXIS".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_AXIS, "axis")), "STATE_AXIS");
+        check("STATE_OPEN".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_OPEN, "open")), "STATE_OPEN");
+        check("STATE_POWERED".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_POWERED, "powered")), "STATE_POWERED");
+        check("STATE_WATERLOGGED".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_WATERLOGGED, "waterlogged")),
+            "STATE_WATERLOGGED");
+        check("STATE_ACTIVE".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_ACTIVE, "active")), "STATE_ACTIVE");
+        check("STATE_DOUBLE_HALF".equals(McntDefs.stateBitNameForProperty(McntDefs.STATE_DOUBLE_HALF, "half")),
+            "STATE_DOUBLE_HALF");
+
+        // Null / unset stateBits never match.
+        McntDefs.StatePropDef mekActive = makeProp("mekanism:active", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        check(!McntDefs.matchesStateBitProperty(0, mekActive), "0 stateBits does not match");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_ACTIVE, null), "null prop does not match");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_LIT, mekActive), "wrong bit does not match");
+
+        // Real Marrow Tech / Workshop compatible duplicates (issue #985) match cleanly.
+        McntDefs.StatePropDef mekFacing = makeProp("mekanism:facing", McntDefs.PROP_DIR, 2, 4, 0, 0, List.of());
+        McntDefs.StatePropDef mekWater = makeProp("mekanism:waterlogged", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef eioFacing = makeProp("enderio:facing", McntDefs.PROP_DIR, 2, 4, 0, 0, List.of());
+        McntDefs.StatePropDef eioLit = makeProp("enderio:lit", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef eioPowered = makeProp("enderio:powered", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef eioWater = makeProp("enderio:waterlogged", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef rsActive = makeProp("refinedstorage:active", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef rsPowered = makeProp("refinedstorage:powered", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+        McntDefs.StatePropDef lioFacing6 = makeProp("laserio:facing", McntDefs.PROP_DIR, 3, 6, 0, 2, List.of());
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_ACTIVE, mekActive), "mekanism:active matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING, mekFacing), "mekanism:facing matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_WATERLOGGED, mekWater), "mekanism:waterlogged matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING, eioFacing), "enderio:facing matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_LIT, eioLit), "enderio:lit matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_POWERED, eioPowered), "enderio:powered matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_WATERLOGGED, eioWater), "enderio:waterlogged matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_ACTIVE, rsActive), "refinedstorage:active matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_POWERED, rsPowered), "refinedstorage:powered matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING, lioFacing6),
+            "6-way PROP_DIR matches STATE_FACING_6");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_OPEN,
+            makeProp("ext:open", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of())), "open bool matches");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_ACTIVE,
+            makeProp("ext:machine/active", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of())), "scoped active matches");
+
+        // Facing cardinality mismatches and PROP_ENUM equivalents.
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING, lioFacing6),
+            "6-way PROP_DIR conflicts with 4-way STATE_FACING");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING_6, mekFacing),
+            "4-way PROP_DIR conflicts with 6-way STATE_FACING_6");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING, mekFacing),
+            "4-way PROP_DIR conflicts when STATE_FACING_6 overrides STATE_FACING");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING,
+            makeProp("ext:facing", McntDefs.PROP_ENUM, 2, 4, 0, 0, List.of("north", "east", "south", "west"))),
+            "4-way PROP_ENUM matches STATE_FACING");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING,
+            makeProp("ext:facing", McntDefs.PROP_ENUM, 2, 4, 0, 0, List.of("north", "north", "south", "east"))),
+            "duplicate-value PROP_ENUM does not match STATE_FACING");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING_6,
+            makeProp("ext:facing", McntDefs.PROP_ENUM, 3, 6, 0, 0,
+                List.of("north", "south", "east", "west", "up", "down"))),
+            "6-way PROP_ENUM matches STATE_FACING_6");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_FACING,
+            makeProp("ext:facing", McntDefs.PROP_INT, 2, 4, 0, 0, List.of())),
+            "PROP_INT facing conflicts with STATE_FACING");
+
+        // Boolean default/kind mismatches.
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_LIT,
+            makeProp("ext:lit", McntDefs.PROP_BOOL, 1, 2, 0, 1, List.of())),
+            "PROP_BOOL default=true conflicts with STATE_LIT default=false");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_ACTIVE,
+            makeProp("ext:active", McntDefs.PROP_ENUM, 2, 3, 0, 0, List.of("off", "idle", "on"))),
+            "PROP_ENUM active conflicts with STATE_ACTIVE");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_POWERED,
+            makeProp("ext:powered", McntDefs.PROP_INT, 4, 16, 0, 0, List.of())),
+            "PROP_INT powered conflicts with STATE_POWERED");
+
+        // STATE_TIER (int 0..3, default 0) vs matching int and conflicting mod-side PROP_ENUMs.
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("ext:tier", McntDefs.PROP_INT, 2, 4, 0, 0, List.of())), "int 0..3 matches STATE_TIER");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("ext:tier", McntDefs.PROP_INT, 2, 4, 1, 0, List.of())), "int 1..4 conflicts with STATE_TIER");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("ext:tier", McntDefs.PROP_INT, 3, 5, 0, 0, List.of())), "int 0..4 conflicts with STATE_TIER");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("ext:tier", McntDefs.PROP_INT, 2, 4, 0, 1, List.of())), "int default=1 conflicts with STATE_TIER");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("mekanism:tier", McntDefs.PROP_ENUM, 3, 5, 0, 0,
+                List.of("basic", "advanced", "elite", "ultimate", "creative"))),
+            "mekanism:tier 5-value enum conflicts with STATE_TIER");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_TIER,
+            makeProp("enderio:tier", McntDefs.PROP_ENUM, 2, 4, 0, 0,
+                List.of("simple", "basic", "advanced", "vibrant"))),
+            "enderio:tier 4-value enum conflicts with STATE_TIER");
+
+        // STATE_AXIS and STATE_DOUBLE_HALF.
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_AXIS,
+            makeProp("ext:axis", McntDefs.PROP_AXIS, 2, 3, 0, 1, List.of())), "3-way PROP_AXIS matches STATE_AXIS");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_AXIS,
+            makeProp("ext:axis", McntDefs.PROP_AXIS, 1, 2, 0, 0, List.of())), "2-way PROP_AXIS conflicts with STATE_AXIS");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_AXIS,
+            makeProp("ext:axis", McntDefs.PROP_ENUM, 2, 3, 0, 1, List.of("x", "y", "z"))),
+            "x,y,z PROP_ENUM matches STATE_AXIS");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_AXIS,
+            makeProp("ext:axis", McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("x", "z"))),
+            "x,z PROP_ENUM conflicts with STATE_AXIS");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_DOUBLE_HALF,
+            makeProp("ext:half", McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("lower", "upper"))),
+            "lower,upper default=0 matches STATE_DOUBLE_HALF");
+        check(McntDefs.matchesStateBitProperty(McntDefs.STATE_DOUBLE_HALF,
+            makeProp("ext:half", McntDefs.PROP_ENUM, 1, 2, 0, 1, List.of("upper", "lower"))),
+            "upper,lower default=1 (lower) matches STATE_DOUBLE_HALF");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_DOUBLE_HALF,
+            makeProp("ext:half", McntDefs.PROP_ENUM, 1, 2, 0, 1, List.of("lower", "upper"))),
+            "lower,upper default=1 (upper) conflicts with STATE_DOUBLE_HALF");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_DOUBLE_HALF,
+            makeProp("ext:half", McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("bottom", "top"))),
+            "bottom,top conflicts with STATE_DOUBLE_HALF");
+        check(!McntDefs.matchesStateBitProperty(McntDefs.STATE_DOUBLE_HALF,
+            makeProp("ext:half", McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of())),
+            "PROP_BOOL half conflicts with STATE_DOUBLE_HALF");
     }
 
     private static void testMttpAndTooltipWire() {

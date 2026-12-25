@@ -8,6 +8,7 @@ import com.marrow.bridge.MarrowStatTypeReset;
 import com.marrow.hostcore.ClassFileHooker;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
+import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
@@ -943,6 +944,192 @@ public final class Mc264RegistrySwapTest {
             }
             check(dupMarrowBlockThrew,
                 "MarrowBlock.create fails closed on distinct stateProps sharing derived propName");
+
+            // 9d1b. Issue #985: MBSP properties matching a block's built-in stateBits are skipped
+            // quietly, while conflicting stateBits overlaps, invalid tokens, repeated custom
+            // entries, and unsupported kinds still emit MCNT_STATE_PROP_SKIP.
+            runtime.diagnostics().clear();
+            McntDefs.StatePropDef i985Active = new McntDefs.StatePropDef(
+                0, "i985_mek:active", "active", Xxh64.hash("i985_mek:active"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985Facing4 = new McntDefs.StatePropDef(
+                1, "i985_mek:facing", "facing", Xxh64.hash("i985_mek:facing"),
+                McntDefs.PROP_DIR, 2, 4, 0, 0, List.of());
+            McntDefs.StatePropDef i985Powered = new McntDefs.StatePropDef(
+                2, "i985_rs:powered", "powered", Xxh64.hash("i985_rs:powered"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985Lit = new McntDefs.StatePropDef(
+                3, "i985_eio:lit", "lit", Xxh64.hash("i985_eio:lit"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985Water = new McntDefs.StatePropDef(
+                4, "i985_eio:waterlogged", "waterlogged", Xxh64.hash("i985_eio:waterlogged"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985Io = new McntDefs.StatePropDef(
+                5, "i985_eio:io_mode", "io_mode", Xxh64.hash("i985_eio:io_mode"),
+                McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("none", "push"));
+            McntDefs.StatePropDef i985Facing6 = new McntDefs.StatePropDef(
+                6, "i985_lio:facing", "facing", Xxh64.hash("i985_lio:facing"),
+                McntDefs.PROP_DIR, 3, 6, 0, 2, List.of());
+            McntDefs.StatePropDef i985Axis = new McntDefs.StatePropDef(
+                7, "i985_ext:axis", "axis", Xxh64.hash("i985_ext:axis"),
+                McntDefs.PROP_AXIS, 2, 3, 0, 1, List.of());
+            McntDefs.StatePropDef i985Open = new McntDefs.StatePropDef(
+                8, "i985_ext:open", "open", Xxh64.hash("i985_ext:open"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985TierInt = new McntDefs.StatePropDef(
+                9, "i985_ext:tier", "tier", Xxh64.hash("i985_ext:tier"),
+                McntDefs.PROP_INT, 2, 4, 0, 0, List.of());
+            McntDefs.StatePropDef i985HalfLu = new McntDefs.StatePropDef(
+                10, "i985_ext:half", "half", Xxh64.hash("i985_ext:half"),
+                McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("lower", "upper"));
+            // 4 * 2 * 2 * 2 * 2 * 2 = 128 states (io_mode is the only custom prop added).
+            McntDefs.BlockDef i985Machine = new McntDefs.BlockDef(
+                0, "ext:i985_machine", Xxh64.hash("ext:i985_machine"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0,
+                McntDefs.STATE_FACING | McntDefs.STATE_ACTIVE | McntDefs.STATE_POWERED
+                    | McntDefs.STATE_LIT | McntDefs.STATE_WATERLOGGED,
+                McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(i985Facing4, i985Active, i985Powered, i985Lit, i985Water, i985Io));
+            // 6 * 3 * 2 = 36 states.
+            McntDefs.BlockDef i985Pipe = new McntDefs.BlockDef(
+                1, "ext:i985_pipe", Xxh64.hash("ext:i985_pipe"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0,
+                McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING | McntDefs.STATE_AXIS | McntDefs.STATE_OPEN,
+                McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(i985Facing6, i985Axis, i985Open));
+            // 4 * 2 = 8 states.
+            McntDefs.BlockDef i985Pillar = new McntDefs.BlockDef(
+                2, "ext:i985_pillar", Xxh64.hash("ext:i985_pillar"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0,
+                McntDefs.STATE_TIER | McntDefs.STATE_DOUBLE_HALF,
+                McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(i985TierInt, i985HalfLu));
+            checkEq(128, Mc264RegistrySwap.expectedStateCount(i985Machine), "i985 machine expected 128 states");
+            checkEq(36, Mc264RegistrySwap.expectedStateCount(i985Pipe), "i985 pipe expected 36 states");
+            checkEq(8, Mc264RegistrySwap.expectedStateCount(i985Pillar), "i985 pillar expected 8 states");
+            Mc264RegistrySwap.AppendResult appI985Ok = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { i985Machine, i985Pipe, i985Pillar },
+                    null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(appI985Ok.ok() && appI985Ok.addedBlocks() == 3 && appI985Ok.addedBlockStates() == 172,
+                "i985 compatible overlap blocks appended: " + appI985Ok.reason());
+            List<String> i985QuietSkips = runtime.diagnostics().snapshot().stream()
+                .filter(e -> "MCNT_STATE_PROP_SKIP".equals(e.code()))
+                .map(HostDiagRing.Entry::message)
+                .toList();
+            check(i985QuietSkips.isEmpty(),
+                "i985 compatible stateBits duplicates emit 0 MCNT_STATE_PROP_SKIP, got: " + i985QuietSkips);
+            Block i985MachineBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i985_machine"));
+            check(i985MachineBlk.getStateDefinition().getProperty("facing")
+                    == net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING
+                    && i985MachineBlk.getStateDefinition().getProperty("active") == MarrowBlock.ACTIVE
+                    && i985MachineBlk.getStateDefinition().getProperty("powered")
+                        == net.minecraft.world.level.block.state.properties.BlockStateProperties.POWERED
+                    && i985MachineBlk.getStateDefinition().getProperty("io_mode") instanceof MarrowBlock.MarrowEnumProperty,
+                "i985 machine keeps built-in stateBits properties and adds io_mode");
+            Block i985PipeBlk = BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i985_pipe"));
+            check(i985PipeBlk.getStateDefinition().getProperty("facing")
+                    == net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,
+                "i985 pipe keeps 6-way FACING");
+
+            // Conflicting stateBits overlaps, invalid token, repeated custom entry, and bad kind still warn.
+            runtime.diagnostics().clear();
+            McntDefs.StatePropDef i985MekTier = new McntDefs.StatePropDef(
+                0, "i985_mek:tier", "tier", Xxh64.hash("i985_mek:tier"),
+                McntDefs.PROP_ENUM, 3, 5, 0, 0,
+                List.of("basic", "advanced", "elite", "ultimate", "creative"));
+            McntDefs.StatePropDef i985EioTier = new McntDefs.StatePropDef(
+                1, "i985_eio:tier", "tier", Xxh64.hash("i985_eio:tier"),
+                McntDefs.PROP_ENUM, 2, 4, 0, 0,
+                List.of("simple", "basic", "advanced", "vibrant"));
+            McntDefs.StatePropDef i985BadFacing = new McntDefs.StatePropDef(
+                2, "i985_bad:facing", "facing", Xxh64.hash("i985_bad:facing"),
+                McntDefs.PROP_DIR, 3, 6, 0, 0, List.of());
+            McntDefs.StatePropDef i985LitTrue = new McntDefs.StatePropDef(
+                3, "i985_bad:lit", "lit", Xxh64.hash("i985_bad:lit"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 1, List.of());
+            McntDefs.StatePropDef i985HalfBt = new McntDefs.StatePropDef(
+                4, "i985_bad:half", "half", Xxh64.hash("i985_bad:half"),
+                McntDefs.PROP_ENUM, 1, 2, 0, 0, List.of("bottom", "top"));
+            McntDefs.StatePropDef i985BadToken = new McntDefs.StatePropDef(
+                5, "i985_bad:Bad", "Bad", Xxh64.hash("i985_bad:Bad"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985DupCustom = new McntDefs.StatePropDef(
+                6, "i985_bad:flag", "flag", Xxh64.hash("i985_bad:flag"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            McntDefs.StatePropDef i985BadKind = new McntDefs.StatePropDef(
+                7, "i985_bad:weird", "weird", Xxh64.hash("i985_bad:weird"),
+                99, 1, 2, 0, 0, List.of());
+            // 4 * 4 * 2 * 2 = 64 states (all 4 conflicting MBSP entries skipped).
+            McntDefs.BlockDef i985ConflictA = new McntDefs.BlockDef(
+                0, "ext:i985_conflict_a", Xxh64.hash("ext:i985_conflict_a"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0,
+                McntDefs.STATE_TIER | McntDefs.STATE_FACING | McntDefs.STATE_LIT | McntDefs.STATE_DOUBLE_HALF,
+                McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(i985MekTier, i985BadFacing, i985LitTrue, i985HalfBt));
+            // 4 (STATE_TIER) * 2 (flag once) = 8 states.
+            McntDefs.BlockDef i985ConflictB = new McntDefs.BlockDef(
+                1, "ext:i985_conflict_b", Xxh64.hash("ext:i985_conflict_b"), 2.0f, 6.0f, 0, 0,
+                McntDefs.RENDER_SOLID, 0,
+                McntDefs.STATE_TIER,
+                McntDefs.BLK_OPAQUE, 0, 0, 0, McntDefs.BlockBase.NONE,
+                List.of(i985EioTier, i985BadToken, i985DupCustom, i985DupCustom, i985BadKind));
+            checkEq(64, Mc264RegistrySwap.expectedStateCount(i985ConflictA), "i985 conflict A expected 64 states");
+            checkEq(8, Mc264RegistrySwap.expectedStateCount(i985ConflictB), "i985 conflict B expected 8 states");
+            Mc264RegistrySwap.AppendResult appI985Warn = Mc264ClientRegistrySwap.appendContent(
+                adapter,
+                new Mc264RegistrySwap.SlotContent(
+                    new McntDefs.BlockDef[] { i985ConflictA, i985ConflictB },
+                    null, null, null, null, null, true),
+                List.of(), null, reloadableLookup);
+            check(appI985Warn.ok() && appI985Warn.addedBlocks() == 2 && appI985Warn.addedBlockStates() == 72,
+                "i985 conflicting blocks appended with built-in props kept: " + appI985Warn.reason());
+            List<String> i985WarnMsgs = runtime.diagnostics().snapshot().stream()
+                .filter(e -> "MCNT_STATE_PROP_SKIP".equals(e.code()))
+                .map(HostDiagRing.Entry::message)
+                .toList();
+            checkEq(8, i985WarnMsgs.size(), "i985 emits 8 MCNT_STATE_PROP_SKIP warnings, got: " + i985WarnMsgs);
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_mek:tier") && m.contains("STATE_TIER")),
+                "i985 warns on 5-value enum tier vs STATE_TIER");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_eio:tier") && m.contains("STATE_TIER")),
+                "i985 warns on 4-value enum tier vs STATE_TIER");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:facing") && m.contains("STATE_FACING")),
+                "i985 warns on 6-way facing vs STATE_FACING");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:lit") && m.contains("STATE_LIT")),
+                "i985 warns on default=true lit vs STATE_LIT");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:half") && m.contains("STATE_DOUBLE_HALF")),
+                "i985 warns on bottom/top half vs STATE_DOUBLE_HALF");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:Bad")),
+                "i985 warns on invalid property token");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:flag")),
+                "i985 warns on repeated custom property");
+            check(i985WarnMsgs.stream().anyMatch(m -> m.contains("i985_bad:weird") && m.contains("kind=99")),
+                "i985 warns on unsupported property kind");
+            check(BuiltInRegistries.BLOCK.getValue(Identifier.parse("ext:i985_conflict_a"))
+                    .getStateDefinition().getProperty("tier") == MarrowBlock.TIER,
+                "i985 conflict A keeps built-in MarrowBlock.TIER");
+
+            // Distinct MBSP entries sharing a stateBits-owned propName still fail closed (#781).
+            boolean dupOwnedThrew = false;
+            McntDefs.StatePropDef i985ActiveOther = new McntDefs.StatePropDef(
+                1, "i985_mek:alt/active", "active", Xxh64.hash("i985_mek:alt/active"),
+                McntDefs.PROP_BOOL, 1, 2, 0, 0, List.of());
+            try {
+                MarrowBlock.create(
+                    1000, McntDefs.STATE_ACTIVE, false, false, List.of(i985Active, i985ActiveOther),
+                    net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+                        .setId(ResourceKey.create(Registries.BLOCK, Identifier.parse("ext:i985_dup_active"))),
+                    false,
+                    net.minecraft.world.phys.shapes.Shapes.block(),
+                    net.minecraft.world.phys.shapes.Shapes.block(),
+                    null, runtime);
+            } catch (IllegalArgumentException expected) {
+                dupOwnedThrew = true;
+            }
+            check(dupOwnedThrew,
+                "i985 distinct MBSP entries sharing a stateBits-owned propName still fail closed");
 
             // 9d2. BlockSound 1:1 parity with vanilla 26.4.1 BlockSoundSets, buildBlockProperties,
             // rebaseBlockDef preservation, and BlockSetType door override.

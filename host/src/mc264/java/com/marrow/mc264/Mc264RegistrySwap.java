@@ -878,21 +878,14 @@ public final class Mc264RegistrySwap {
         if (!defs.isEmpty()) {
             // Mirror MarrowBlock.buildCustomProps filtering and duplicate-name skipping exactly.
             HashSet<String> used = new HashSet<>();
-            if ((bits & (McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING)) != 0) used.add("facing");
-            if ((bits & McntDefs.STATE_LIT) != 0) used.add("lit");
-            if ((bits & McntDefs.STATE_TIER) != 0) used.add("tier");
-            if ((bits & McntDefs.STATE_AXIS) != 0) used.add("axis");
-            if ((bits & McntDefs.STATE_OPEN) != 0) used.add("open");
-            if ((bits & McntDefs.STATE_POWERED) != 0) used.add("powered");
-            if ((bits & McntDefs.STATE_WATERLOGGED) != 0) used.add("waterlogged");
-            if ((bits & McntDefs.STATE_ACTIVE) != 0) used.add("active");
-            if ((bits & McntDefs.STATE_DOUBLE_HALF) != 0) used.add("half");
             for (McntDefs.StatePropDef sp : defs) {
                 if (sp == null) {
                     continue;
                 }
                 String name = sp.propName();
-                if (!McntDefs.isValidPropertyToken(name) || !used.add(name)) {
+                if (!McntDefs.isValidPropertyToken(name)
+                    || McntDefs.stateBitNameForProperty(bits, name) != null
+                    || !used.add(name)) {
                     continue;
                 }
                 int card = customPropCardinality(sp);
