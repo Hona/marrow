@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalDouble;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Standalone, zero-reflection unit tests for {@link RenderpearlWorldBridge} built-in X-Ray
@@ -419,6 +420,178 @@ public final class RenderpearlWorldBridgeTest {
         check(java.util.Arrays.equals(snap, buf.array()), "sanitizeJoinFlags is idempotent on buffer bytes");
     }
 
+    private static CompiledRenderPipeline fakeLightPipeline(boolean[] closed, boolean throwOnClose) {
+        return new CompiledRenderPipeline() {
+            @Override
+            public boolean isClosed() {
+                return closed[0];
+            }
+
+            @Override
+            public void close() {
+                closed[0] = true;
+                if (throwOnClose) {
+                    throw new IllegalStateException("simulated close failure");
+                }
+            }
+        };
+    }
+
+    private static void testLightPassVariantSelectionAndLifecycle() throws IOException {
+        check(LightPass.EXT_MASK == 0x00FF_7C00, "EXT_MASK equals 0x00FF7C00 (got 0x"
+            + Integer.toHexString(LightPass.EXT_MASK) + ")");
+        check(LightShaders.LIGHT_VERTEX.contains("0x00FF7C00"),
+            "LIGHT_VERTEX filter mask matches LightPass.EXT_MASK");
+        check("LIGHT_EXT".equals(LightShaders.EXT_DEFINE), "EXT_DEFINE is LIGHT_EXT");
+
+        ByteBuffer one = ByteBuffer.allocate(LightPass.LIGHT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        check(!LightPass.needsExtendedShader(one, 0), "empty frame uses fast path");
+        check(LightPass.classifyDrawBatches(one, 0) == 0, "empty frame emits no draw batch");
+
+        // Default lights (all non-lens shapes, PIXEL / NO_SHADOW, taper 0, unused bit 15) stay fast.
+        int[] plainFlags = {
+            0,
+            LightPass.FLAG_PIXEL,
+            LightPass.FLAG_NO_SHADOW,
+            LightPass.FLAG_PIXEL | LightPass.FLAG_NO_SHADOW,
+            1 << 15,
+        };
+        for (int shape = 0; shape < LightPass.LENS; shape++) {
+            for (int fl : plainFlags) {
+                int tag = shape | fl;
+                check(!LightPass.usesExtendedOptions(tag), "plain tag is fast: 0x" + Integer.toHexString(tag));
+                putLightTag(one, 0, tag);
+                check(!LightPass.needsExtendedShader(one, 1),
+                    "needsExtendedShader false for plain tag 0x" + Integer.toHexString(tag));
+                check(LightPass.classifyDrawBatches(one, 1) == LightPass.BATCH_FAST,
+                    "classifyDrawBatches is BATCH_FAST for plain tag 0x" + Integer.toHexString(tag));
+            }
+        }
+
+        // Every #415 flag selects the extended variant on every non-lens shape.
+        int[] extFlags = {
+            LightPass.FLAG_EVEN_FADE,
+            LightPass.FLAG_CALM,
+            LightPass.FLAG_SOFT_EDGE,
+            LightPass.FLAG_CONTACT,
+            LightPass.FLAG_JOIN,
+            LightPass.FLAG_NATURAL,
+        };
+        for (int shape = 0; shape < LightPass.LENS; shape++) {
+            for (int fl : extFlags) {
+                int tag = shape | LightPass.FLAG_PIXEL | fl;
+                check(LightPass.usesExtendedOptions(tag), "ext flag detected: 0x" + Integer.toHexString(tag));
+                putLightTag(one, 0, tag);
+                check(LightPass.needsExtendedShader(one, 1),
+                    "needsExtendedShader true for ext tag 0x" + Integer.toHexString(tag));
+                check(LightPass.classifyDrawBatches(one, 1) == LightPass.BATCH_EXT,
+                    "classifyDrawBatches is BATCH_EXT for ext tag 0x" + Integer.toHexString(tag));
+            }
+        }
+
+        // Every non-default 8-bit taper value (1..255) selects the extended variant.
+        for (int q = 1; q <= 255; q++) {
+            int tag = 1 | LightPass.FLAG_PIXEL | (q << LightPass.TAPER_SHIFT);
+            check(LightPass.usesExtendedOptions(tag), "taper detected: " + q);
+            putLightTag(one, 0, tag);
+            check(LightPass.needsExtendedShader(one, 1), "needsExtendedShader true for taper=" + q);
+            check(LightPass.classifyDrawBatches(one, 1) == LightPass.BATCH_EXT,
+                "classifyDrawBatches is BATCH_EXT for taper=" + q);
+        }
+
+        // Lenses and invalid tags are never drawn by DRAW and do not trigger either batch.
+        for (float bad : new float[] {
+            LightPass.LENS,
+            LightPass.LENS | LightPass.FLAG_CALM | (128 << LightPass.TAPER_SHIFT),
+            Float.NaN,
+            Float.POSITIVE_INFINITY,
+            -1.0f,
+            (float) (1 << 24),
+            (float) (5 | LightPass.FLAG_CALM),
+        }) {
+            putLightTag(one, 0, bad);
+            check(!LightPass.needsExtendedShader(one, 1), "lens/invalid tag skips ext: " + bad);
+            check(LightPass.classifyDrawBatches(one, 1) == 0, "lens/invalid tag emits no batch: " + bad);
+        }
+
+        // A plain light immediately before a LIGHT_JOIN light joins BATCH_EXT (rounded ends).
+        ByteBuffer seq = ByteBuffer.allocate(4 * LightPass.LIGHT_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        putLightTag(seq, 0, 1 | LightPass.FLAG_PIXEL);
+        putLightTag(seq, 1, 1 | LightPass.FLAG_PIXEL | LightPass.FLAG_JOIN);
+        check(LightPass.classifyDrawBatches(seq, 2) == LightPass.BATCH_EXT,
+            "plain head + joined tail stays entirely in BATCH_EXT");
+        check(LightPass.needsExtendedShader(seq, 2), "joined pair needs extended shader");
+
+        // Mixed frame: unrelated plain light stays in BATCH_FAST alongside a joined or calm light.
+        putLightTag(seq, 0, 0 | LightPass.FLAG_PIXEL);
+        putLightTag(seq, 1, 1 | LightPass.FLAG_PIXEL);
+        putLightTag(seq, 2, 1 | LightPass.FLAG_PIXEL | LightPass.FLAG_JOIN);
+        check(LightPass.classifyDrawBatches(seq, 3) == (LightPass.BATCH_FAST | LightPass.BATCH_EXT),
+            "plain orb + joined beam pair splits across BATCH_FAST | BATCH_EXT");
+
+        putLightTag(seq, 0, 0 | LightPass.FLAG_PIXEL);
+        putLightTag(seq, 1, 1 | LightPass.FLAG_PIXEL | LightPass.FLAG_CALM);
+        check(LightPass.classifyDrawBatches(seq, 2) == (LightPass.BATCH_FAST | LightPass.BATCH_EXT),
+            "plain orb + calm beam splits across BATCH_FAST | BATCH_EXT");
+
+        // A lens with FLAG_JOIN does not pull the preceding plain beam into BATCH_EXT.
+        putLightTag(seq, 0, 1 | LightPass.FLAG_PIXEL);
+        putLightTag(seq, 1, LightPass.LENS | LightPass.FLAG_JOIN);
+        putLightTag(seq, 2, 1 | LightPass.FLAG_PIXEL | LightPass.FLAG_JOIN);
+        check(LightPass.classifyDrawBatches(seq, 2) == LightPass.BATCH_FAST,
+            "lens with JOIN does not promote preceding plain beam");
+        LightPass.sanitizeJoinFlags(seq, 3);
+        check(LightPass.classifyDrawBatches(seq, 3) == LightPass.BATCH_FAST,
+            "sanitized post-lens JOIN stays on BATCH_FAST");
+        check(!LightPass.needsExtendedShader(seq, 3), "sanitized post-lens JOIN needs no ext shader");
+
+        // Oversized count is clamped to buffer capacity without throwing.
+        putLightTag(seq, 3, 0 | LightPass.FLAG_PIXEL);
+        check(LightPass.classifyDrawBatches(seq, 999) == LightPass.BATCH_FAST,
+            "classifyDrawBatches clamps oversized count");
+
+        // Pipeline lifecycle: ext compile never blocks base.ready(), and closePipelines closes both.
+        boolean[] fastClosed = {false};
+        boolean[] extClosed = {false};
+        CompiledRenderPipeline fastPipe = fakeLightPipeline(fastClosed, false);
+        CompiledRenderPipeline extPipe = fakeLightPipeline(extClosed, false);
+        Passes base = new Passes("light", "LightUbo");
+        Passes ext = new Passes("light", "LightUbo");
+        base.addPending("draw", CompletableFuture.completedFuture(() -> fastPipe));
+        CompletableFuture<CompiledRenderPipeline.Pending> extFuture = new CompletableFuture<>();
+        ext.addPending("draw_ext", extFuture);
+        check(base.ready(), "base passes ready while draw_ext is still compiling");
+        check(!ext.ready(), "ext passes not ready before draw_ext finishes");
+        extFuture.complete(() -> extPipe);
+        check(ext.ready(), "ext passes ready once draw_ext completes");
+        LightPass.closePipelines(base, ext);
+        check(fastClosed[0] && fastPipe.isClosed(), "fast draw pipeline closed");
+        check(extClosed[0] && extPipe.isClosed(), "extended draw_ext pipeline closed");
+        check(base.size() == 0 && ext.size() == 0, "both Passes groups cleared on close");
+        check(base.ready() && ext.ready(), "both Passes groups reset cleanly after close");
+
+        // Pending (never-polled) and throwing extended pipelines still close cleanly and close base.
+        boolean[] fastClosed2 = {false};
+        boolean[] extClosed2 = {false};
+        CompiledRenderPipeline fastPipe2 = fakeLightPipeline(fastClosed2, false);
+        CompiledRenderPipeline extPipe2 = fakeLightPipeline(extClosed2, true);
+        base.addPending("draw", CompletableFuture.completedFuture(() -> fastPipe2));
+        ext.addPending("draw_ext", CompletableFuture.completedFuture(() -> extPipe2));
+        check(base.ready(), "reused base passes becomes ready");
+        LightPass.closePipelines(base, ext);
+        check(extClosed2[0], "unpolled pending draw_ext pipeline finalized and closed");
+        check(fastClosed2[0], "fast draw pipeline still closed when draw_ext close throws");
+        check(base.size() == 0 && ext.size() == 0, "both Passes groups cleared after error close");
+
+        // Verify LightPass wires closePipelines in both constructor teardown and close().
+        String lpSrc = Files.readString(
+            Path.of("host/src/mc264/java/com/marrow/mc264/LightPass.java"), StandardCharsets.UTF_8);
+        check(countOccurrences(lpSrc, "closePipelines(passes, extPasses);") == 2,
+            "LightPass calls closePipelines(passes, extPasses) in constructor catch and close()");
+        check(lpSrc.contains("extPasses.compile(\"draw_ext\""),
+            "LightPass compiles draw_ext in extPasses");
+    }
+
     private static Path findShaderTool(String name) {
         boolean win = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
         String exe = win ? name + ".exe" : name;
@@ -498,12 +671,17 @@ public final class RenderpearlWorldBridgeTest {
         String scene = LightShaders.UBO + LightShaders.SCENE;
         String lightVertex = LightShaders.GLARE + LightShaders.LIGHT_VERTEX;
         String screenVertex = LightShaders.UBO + LightShaders.SCREEN_VERTEX;
+        String drawVertex = LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex;
+        String drawFragment = lamp + LightShaders.GLARE + LightShaders.DRAW;
+        String extDef = LightShaders.EXT_DEFINE + "=1";
         String[][] variants = {
             {"trace_v", "vert", LightShaders.UBO + "const bool ONLY_LIT = true;\n" + lightVertex, ""},
-            {"draw_v", "vert", LightShaders.UBO + "const bool ONLY_LIT = false;\n" + lightVertex, ""},
+            {"draw_v", "vert", drawVertex, ""},
+            {"draw_ext_v", "vert", drawVertex, extDef},
             {"screen_v", "vert", screenVertex, ""},
             {"trace_f", "frag", lamp + LightShaders.TRACE, ""},
-            {"draw_f", "frag", lamp + LightShaders.GLARE + LightShaders.DRAW, ""},
+            {"draw_f", "frag", drawFragment, ""},
+            {"draw_ext_f", "frag", drawFragment, extDef},
             {"history_f", "frag", scene + LightShaders.HISTORY, ""},
             {"smooth1_f", "frag", scene + LightShaders.SMOOTH, "STEP=1"},
             {"smooth2_f", "frag", scene + LightShaders.SMOOTH, "STEP=2"},
@@ -562,6 +740,28 @@ public final class RenderpearlWorldBridgeTest {
                     }
                 }
             }
+            // Fast draw variant stays close to pre-#415 (~34 KB) and strictly smaller than LIGHT_EXT.
+            for (String mode : new String[] {"vk10", "vk10_z01"}) {
+                long fastBytes = Files.size(tmp.resolve("draw_f." + mode + ".spv"));
+                long extBytes = Files.size(tmp.resolve("draw_ext_f." + mode + ".spv"));
+                check(fastBytes < extBytes,
+                    "draw_f (" + fastBytes + " B) < draw_ext_f (" + extBytes + " B) in " + mode);
+                check(fastBytes <= 40_000L,
+                    "draw_f stays near pre-#415 size in " + mode + " (got " + fastBytes + " B)");
+                check(fastBytes * 10L < extBytes * 7L,
+                    "draw_f is at least 30% smaller than draw_ext_f in " + mode
+                        + " (" + fastBytes + " vs " + extBytes + " B)");
+            }
+            long fastDbg = Files.size(tmp.resolve("draw_f.vk12_dbg.spv"));
+            long extDbg = Files.size(tmp.resolve("draw_ext_f.vk12_dbg.spv"));
+            check(fastDbg < extDbg,
+                "draw_f (" + fastDbg + " B) < draw_ext_f (" + extDbg + " B) in vk12_dbg");
+            String fastMsl = Files.readString(tmp.resolve("draw_f.metal"), StandardCharsets.UTF_8);
+            String extMsl = Files.readString(tmp.resolve("draw_ext_f.metal"), StandardCharsets.UTF_8);
+            check(!fastMsl.contains("dfdx") && !fastMsl.contains("dfdy"),
+                "fast draw_f compiles out dFdx/dFdy screen-space derivatives");
+            check(extMsl.contains("dfdx") && extMsl.contains("dfdy"),
+                "extended draw_ext_f retains dFdx/dFdy for planar LIGHT_CONTACT");
         } finally {
             try (var stream = Files.list(tmp)) {
                 for (Path p : stream.toList()) {
@@ -830,6 +1030,7 @@ public final class RenderpearlWorldBridgeTest {
         testResetUserResourcesAndArenaWatermarks();
         testItemIconBakerReset();
         testLightPassFlagsAndJoinSanitization();
+        testLightPassVariantSelectionAndLifecycle();
         testLightShadersInvariantsAndCompile();
         testBloodstreamWaterAndGlassClassificationAndSpirv();
         System.out.println("[RenderpearlWorldBridgeTest] PASS (" + checks + " checks)");
