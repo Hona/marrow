@@ -543,6 +543,7 @@ public final class Mc264MimicModels {
             cachedModelSet = modelManager.getBlockStateModelSet();
         }
         Mc264LayeredItemModel.onModelsReloaded();
+        Mc264EntityItemRenderer.onModelsReloaded();
         Mc264ArmorLayers.onModelsReloaded();
         Mc264ConnectedModels.onModelsReloaded();
         Mc264ConnectedRadiusModel.onModelsReloaded();
@@ -564,6 +565,7 @@ public final class Mc264MimicModels {
         blockByHash = Collections.emptyMap();
         indexedBlockCount = -1;
         indexedItemCount = -1;
+        Mc264EntityItemRenderer.reset();
     }
 
     /** Applies a {@code CMD_MRHI_RESOURCE} packet ({@code 30..32}) on the client/render thread. */
@@ -1145,6 +1147,7 @@ public final class Mc264MimicModels {
         Registry.register(registry, id, RetexturedItemModel.Unbaked.MAP_CODEC);
         Mc264LayeredItemModel.register(registry);
         Mc264FluidBoxModel.register(registry);
+        Mc264EntityItemRenderer.registerItemModel(registry);
     }
 
     /**

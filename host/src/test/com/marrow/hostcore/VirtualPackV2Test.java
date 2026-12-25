@@ -7318,6 +7318,30 @@ public final class VirtualPackV2Test {
             "[1, 2, 3]".getBytes(StandardCharsets.UTF_8)) == null,
             "i341 valid custom json array");
 
+        // #906: marrow:entity_item item definitions (minecraft:special and standalone with/without base).
+        VirtualPackV2.DevAssetInspection eiSpecial = VirtualPackV2.inspectDevAsset(
+            "assets/demo/items/catcher_special.json",
+            ("{\"model\":{\"type\":\"minecraft:special\",\"base\":\"demo:item/catcher\","
+                + "\"model\":{\"type\":\"marrow:entity_item\",\"entity_key\":\"marrow:entity_preview\","
+                + "\"scale\":0.6,\"offset\":[0,0,0.2],\"rotation\":[15,-35,0]}}}")
+                .getBytes(StandardCharsets.UTF_8));
+        check(eiSpecial.error == null && eiSpecial.referencedModels.contains("demo:item/catcher"),
+            "i906 minecraft:special marrow:entity_item extracts base ref: err=" + eiSpecial.error
+                + " refs=" + eiSpecial.referencedModels);
+        VirtualPackV2.DevAssetInspection eiStandalone = VirtualPackV2.inspectDevAsset(
+            "assets/demo/items/catcher_standalone.json",
+            "{\"model\":{\"type\":\"marrow:entity_item\",\"base\":\"demo:item/vial\",\"scale\":0.5}}"
+                .getBytes(StandardCharsets.UTF_8));
+        check(eiStandalone.error == null && eiStandalone.referencedModels.contains("demo:item/vial"),
+            "i906 standalone marrow:entity_item extracts base ref: err=" + eiStandalone.error
+                + " refs=" + eiStandalone.referencedModels);
+        VirtualPackV2.DevAssetInspection eiNoBase = VirtualPackV2.inspectDevAsset(
+            "assets/demo/items/catcher_bare.json",
+            "{\"model\":{\"type\":\"marrow:entity_item\"}}".getBytes(StandardCharsets.UTF_8));
+        check(eiNoBase.error == null && eiNoBase.referencedModels.isEmpty(),
+            "i906 bare marrow:entity_item valid with no model refs: err=" + eiNoBase.error
+                + " refs=" + eiNoBase.referencedModels);
+
         // Half-saved JSON from #341 repro: {"parent":
         String halfErr = VirtualPackV2.validateDevAssetBytes(
             "assets/devprobe/models/block/cube.json",

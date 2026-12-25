@@ -61,6 +61,7 @@ public final class Mc264Hooks {
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String MIMIC_MODELS = "com/marrow/mc264/Mc264MimicModels";
+    public static final String ENTITY_ITEM_RENDERER = "com/marrow/mc264/Mc264EntityItemRenderer";
     public static final String ARMOR_LAYERS = "com/marrow/mc264/Mc264ArmorLayers";
     public static final String TERRAIN_MATERIAL = "com/marrow/mc264/TerrainMaterialClassifier";
     public static final String TERRAIN_SUBDIV = "com/marrow/mc264/TerrainStrandSubdivider";
@@ -164,6 +165,8 @@ public final class Mc264Hooks {
     public static final String CLS_MODEL_BLOCK_RENDERER = "net/minecraft/client/renderer/block/ModelBlockRenderer";
     public static final String CLS_SECTION_BUFFER_BUILDER = "com/mojang/blaze3d/vertex/SectionBufferBuilder";
     public static final String CLS_ITEM_MODELS = "net/minecraft/client/renderer/item/ItemModels";
+    public static final String CLS_SPECIAL_MODEL_RENDERERS =
+        "net/minecraft/client/renderer/special/SpecialModelRenderers";
     public static final String CLS_SPRITE_SOURCES = "net/minecraft/client/renderer/texture/atlas/SpriteSources";
     public static final String CLS_EQUIPMENT_LAYER_RENDERER =
         "net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer";
@@ -3283,6 +3286,14 @@ public final class Mc264Hooks {
                 "bootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 MIMIC_MODELS, "onItemModelsBootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                Arg.aload(0))
+        )),
+        Map.entry(CLS_SPECIAL_MODEL_RENDERERS, List.of(
+            Hook.tail(
+                "bootstrap",
+                "(Lnet/minecraft/core/WritableRegistry;)V",
+                ENTITY_ITEM_RENDERER, "onSpecialModelRenderersBootstrap",
                 "(Lnet/minecraft/core/WritableRegistry;)V",
                 Arg.aload(0))
         )),
