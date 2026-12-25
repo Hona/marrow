@@ -1347,6 +1347,12 @@ public final class Mc264BlockOps {
         } else {
             return 4;
         }
+        HostCallCodec.putLe32(out, 0, computeToolCheckMask(stack, state));
+        return 4;
+    }
+
+    /** Computes the {@code TOOL_CHECK_*} bitmask for an arbitrary {@code stack} and {@code state}. */
+    static int computeToolCheckMask(ItemStack stack, BlockState state) {
         boolean needs = state.requiresCorrectToolForDrops();
         boolean correct = stack != null && !stack.isEmpty() && stack.isCorrectToolForDrops(state);
         float hardness = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
@@ -1360,14 +1366,12 @@ public final class Mc264BlockOps {
                 dmgPerBlock = Math.min(255, tool.damagePerBlock());
             }
         }
-        int mask = HostCallCodec.TOOL_CHECK_KNOWN
+        return HostCallCodec.TOOL_CHECK_KNOWN
             | (canHarvest ? HostCallCodec.TOOL_CHECK_CAN_HARVEST : 0)
             | (correct ? HostCallCodec.TOOL_CHECK_ITEM_CORRECT : 0)
             | (needs ? HostCallCodec.TOOL_CHECK_NEEDS_TOOL : 0)
             | (fast ? HostCallCodec.TOOL_CHECK_FAST_TOOL : 0)
             | (dmgPerBlock << HostCallCodec.TOOL_CHECK_DAMAGE_SHIFT);
-        HostCallCodec.putLe32(out, 0, mask);
-        return 4;
     }
 
     /** Filters {@code Abilities.instabuild} in {@code ServerPlayerGameMode.handleBlockBreakAction}. */

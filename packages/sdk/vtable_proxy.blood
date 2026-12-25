@@ -6891,6 +6891,18 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while k < got.len() { out[k] = got[k]; k += 1u64 }
         got.len().to_u32()
     }
+    fn block_tool_check_for(item_hash: u64, meta_id: u32, state_id: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return 0u32 }
+            sim_block_tool_check_for_locked(st.automation, item_hash, meta_id, state_id)
+        })
+    }
+    fn fluid_to_block(fluid_hash: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
+            sim_fluid_to_block_locked(st.automation, fluid_hash)
+        })
+    }
     fn potion_id(potion_hash: u64) -> Option<str> {
         if potion_hash == 0u64 { return .None }
         std.sync.Shared.with_mutex<SimState, Option<str>>(s, |mut st: SimState| -> Option<str> {
@@ -9747,6 +9759,98 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         if !lectern_op_valid(op) { return false }
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_lectern_set_locked(mut st.media_extras, dim, x, y, z, op, page, player_id)
+        })
+    }
+    fn synthetic_player_act(req: SyntheticActReq, mut overflow_out: [StackHandle]) -> SyntheticActResult {
+        let cap: u64 = if overflow_out.len() > SYNTH_MAX_OVERFLOW { SYNTH_MAX_OVERFLOW } else { overflow_out.len() }
+        let (res, ov): (SyntheticActResult, Vec<StackHandle>) = std.sync.Shared.with_mutex<SimState, (SyntheticActResult, Vec<StackHandle>)>(s, |mut st: SimState| -> (SyntheticActResult, Vec<StackHandle>) {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return (SyntheticActResult { status: SYNTH_STATUS_DENIED, main_hand: req.held, overflow_count: 0u32, placed_state_id: 0u32 }, Vec.new<StackHandle>())
+            }
+            let tmp: [StackHandle; 40] = [stack_handle_empty(); 40]
+            let r: SyntheticActResult = sim_synthetic_player_act_locked(mut st.automation, req, mut tmp[0u64..cap])
+            let v: Vec<StackHandle> = Vec.with_capacity<StackHandle>(r.overflow_count.to_u64())
+            let i: u64 = 0u64
+            while i < r.overflow_count.to_u64() { v.push(tmp[i]); i += 1u64 }
+            (r, move v)
+        })
+        let k: u64 = 0u64
+        while k < ov.len() && k < overflow_out.len() { overflow_out[k] = ov[k]; k += 1u64 }
+        res
+    }
+    fn apply_damage_ex(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId, flags: u32, looting_level: u8) -> bool {
+        if target.bits == 0u64 || !amount.is_finite() || amount < 0.0f32 || (flags & (~DMG_EX_FLAGS_MASK)) != 0u32 { return false }
+        let loot: u8 = if looting_level > DMG_EX_MAX_LOOTING { DMG_EX_MAX_LOOTING } else { looting_level }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            st.automation.damage_ex_calls.push(SimDamageExCall { target, damage_type, amount, attacker, flags, looting_level: loot })
+            true
+        })
+    }
+    fn player_ender_chest_transfer(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult {
+        std.sync.Shared.with_mutex<SimState, TransferResult>(s, |mut st: SimState| -> TransferResult {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+            }
+            sim_player_ender_chest_transfer_locked(mut st, player_id, slot, item_hash, meta_id, signed_delta, keep_per_slot, simulate)
+        })
+    }
+    fn block_spawn_after_break(dim: i32, x: i32, y: i32, z: i32, state_id: u32, tool_item_hash: u64, tool_meta_id: u32, drop_xp: bool) -> bool {
+        if state_id == 0u32 || tool_meta_id == META_ID_INVALID { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            st.automation.spawn_after_break_calls.push(SimSpawnAfterBreakCall { dim, x, y, z, state_id, tool_item_hash, tool_meta_id, drop_xp })
+            true
+        })
+    }
+    fn entity_teleport(entity: ai.EntityId, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, flags: u32) -> ai.EntityId {
+        if entity.bits == 0u64 || (flags & (~ENTITY_TP_FLAGS_MASK)) != 0u32
+            || !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite()
+            || !yaw.is_finite() || !pitch.is_finite()
+        {
+            return ai.ENTITY_NULL
+        }
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return ai.ENTITY_NULL }
+            st.automation.teleport_calls.push(SimEntityTeleportCall { entity, dim, pos, yaw, pitch, flags })
+            entity
+        })
+    }
+    fn fluid_pickup_block(dim: i32, x: i32, y: i32, z: i32, simulate: bool) -> Option<FluidPickupResult> {
+        std.sync.Shared.with_mutex<SimState, Option<FluidPickupResult>>(s, |mut st: SimState| -> Option<FluidPickupResult> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return .None }
+            let cur: u32 = get_block_locked(st, dim, x, y, z)
+            if cur == 0u32 { return .None }
+            let i: u64 = 0u64
+            while i < st.automation.fluid_blocks.len() {
+                let (fh, sid): (u64, u32) = st.automation.fluid_blocks[i]
+                if sid == cur {
+                    let bh: u64 = 0u64
+                    let j: u64 = 0u64
+                    while j < st.automation.fluid_buckets.len() {
+                        let (bfh, bbh): (u64, u64) = st.automation.fluid_buckets[j]
+                        if bfh == fh { bh = bbh; break }
+                        j += 1u64
+                    }
+                    if !simulate { set_block_locked(mut st, dim, x, y, z, 0u32) }
+                    return .Some(FluidPickupResult { fluid_hash: fh, bucket_item_hash: bh, amount_mb: 1000u32 })
+                }
+                i += 1u64
+            }
+            .None
+        })
+    }
+    fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8 {
+        if fluid_hash == 0u64 || (flags & (~FLUID_PLACE_FLAGS_MASK)) != 0u32 { return FLUID_PLACE_FAILED }
+        std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return FLUID_PLACE_FAILED }
+            let .Some(sid) = sim_fluid_to_block_locked(st.automation, fluid_hash) else { return FLUID_PLACE_FAILED }
+            let cur: u32 = get_block_locked(st, dim, x, y, z)
+            if cur != 0u32 && (flags & FLUID_PLACE_FORCE_REPLACE) == 0u32 { return FLUID_PLACE_FAILED }
+            if (flags & FLUID_PLACE_SIMULATE) == 0u32 {
+                set_block_locked(mut st, dim, x, y, z, sid)
+            }
+            FLUID_PLACE_PLACED
         })
     }
 

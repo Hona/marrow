@@ -1993,7 +1993,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 49] = [
+        let read_ops: [u32; 51] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2042,9 +2042,11 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_BLOCK_CAN_SURVIVE,
             HC_BLOCK_STATE_TRANSFORM,
             HC_BLOCK_UPDATE_SHAPE,
+            HC_BLOCK_TOOL_CHECK_FOR,
+            HC_FLUID_TO_BLOCK,
             SYNC_OP_CLIPBOARD_GET,
         ]
-        let mut_ops: [u32; 82] = [
+        let mut_ops: [u32; 89] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2114,6 +2116,13 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_SET_BLOCK_COLLISION_POLICY,
             HC_SET_BLOCK_BLAST_RESISTANCE,
             HC_BLOCK_POLICY_CLEAR_SLOT,
+            HC_SYNTHETIC_PLAYER_ACT,
+            HC_APPLY_DAMAGE_EX,
+            HC_PLAYER_ENDER_CHEST_TRANSFER,
+            HC_BLOCK_SPAWN_AFTER_BREAK,
+            HC_ENTITY_TELEPORT,
+            HC_FLUID_PICKUP_BLOCK,
+            HC_FLUID_PLACE_BLOCK,
             SYNC_OP_CLIPBOARD_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_CREATIVE_TAB_SET_STACKS,

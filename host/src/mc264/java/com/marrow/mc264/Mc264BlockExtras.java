@@ -122,6 +122,7 @@ public final class Mc264BlockExtras {
         IMITATES.clear();
         imitateCount = 0;
         Mc264CollisionPolicy.reset();
+        Mc264FakePlayer.reset();
     }
 
     static void resetRemoteClient() {

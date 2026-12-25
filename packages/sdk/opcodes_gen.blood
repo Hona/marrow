@@ -909,6 +909,10 @@ pub const OP_WR_POTION_LIST: u32 = 0x078Eu32
 pub const OP_WR_POTION_ID: u32 = 0x078Fu32
 /// Generated SDK vtable opcode for `OP_WR_LECTERN_GET`.
 pub const OP_WR_LECTERN_GET: u32 = 0x0790u32
+/// Generated SDK vtable opcode for `OP_WR_BLOCK_TOOL_CHECK_FOR`.
+pub const OP_WR_BLOCK_TOOL_CHECK_FOR: u32 = 0x0791u32
+/// Generated SDK vtable opcode for `OP_WR_FLUID_TO_BLOCK`.
+pub const OP_WR_FLUID_TO_BLOCK: u32 = 0x0792u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1173,6 +1177,20 @@ pub const OP_WW_SET_BLOCK_COLLISION_POLICY: u32 = 0x0882u32
 pub const OP_WW_SET_BLOCK_BLAST_RESISTANCE: u32 = 0x0883u32
 /// Generated SDK vtable opcode for `OP_WW_LECTERN_SET`.
 pub const OP_WW_LECTERN_SET: u32 = 0x0884u32
+/// Generated SDK vtable opcode for `OP_WW_SYNTHETIC_PLAYER_ACT`.
+pub const OP_WW_SYNTHETIC_PLAYER_ACT: u32 = 0x0885u32
+/// Generated SDK vtable opcode for `OP_WW_APPLY_DAMAGE_EX`.
+pub const OP_WW_APPLY_DAMAGE_EX: u32 = 0x0886u32
+/// Generated SDK vtable opcode for `OP_WW_PLAYER_ENDER_CHEST_TRANSFER`.
+pub const OP_WW_PLAYER_ENDER_CHEST_TRANSFER: u32 = 0x0887u32
+/// Generated SDK vtable opcode for `OP_WW_BLOCK_SPAWN_AFTER_BREAK`.
+pub const OP_WW_BLOCK_SPAWN_AFTER_BREAK: u32 = 0x0888u32
+/// Generated SDK vtable opcode for `OP_WW_ENTITY_TELEPORT`.
+pub const OP_WW_ENTITY_TELEPORT: u32 = 0x0889u32
+/// Generated SDK vtable opcode for `OP_WW_FLUID_PICKUP_BLOCK`.
+pub const OP_WW_FLUID_PICKUP_BLOCK: u32 = 0x088Au32
+/// Generated SDK vtable opcode for `OP_WW_FLUID_PLACE_BLOCK`.
+pub const OP_WW_FLUID_PLACE_BLOCK: u32 = 0x088Bu32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1315,17 +1333,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 652u32
+pub const SDK_OP_COUNT: u32 = 661u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x8C08984EE81225F9u64
+pub const SDK_SCHEMA_HASH: u64 = 0x4300B5E946B6B30Fu64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,129,83,144,132,5,15,15,9,7,5,3,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,129,83,146,139,5,15,15,9,7,5,3,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x4300B5E946B6B30Fu64 => true,
         0x8C08984EE81225F9u64 => true,
         0x726AA560EC18A9F7u64 => true,
         0xA7F67FB6E97AB12Fu64 => true,
@@ -1443,8 +1462,8 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         4u32 => 4u32,
         5u32 => 129u32,
         6u32 => 83u32,
-        7u32 => 144u32,
-        8u32 => 132u32,
+        7u32 => 146u32,
+        8u32 => 139u32,
         9u32 => 5u32,
         10u32 => 15u32,
         11u32 => 15u32,

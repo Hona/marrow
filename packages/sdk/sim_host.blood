@@ -1685,6 +1685,8 @@ pub struct SimState {
     pub block_scene: SimBlockSceneState
     /// Deterministic in-memory collision policies, blast-resistance overrides, and block tints.
     pub block_policy: SimBlockPolicyState
+    /// Deterministic in-memory server automation and fluid world-op state.
+    pub automation: SimAutomationState
     /// Simulated Minecraft world time in ticks (`24000` ticks per day).
     pub world_time: i64
     /// Simulated local player or camera world-space position.
@@ -2644,6 +2646,7 @@ pub fn SimState.new() -> SimState {
         builder_ops: sim_builder_ops_state_new()
         block_scene: sim_block_scene_state_new()
         block_policy: sim_block_policy_state_new()
+        automation: sim_automation_state_new()
         world_time: 0i64
         pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
         yaw: 0.0f32

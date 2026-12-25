@@ -1336,6 +1336,8 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_BLOCK_CAN_SURVIVE
         || op == HC_BLOCK_STATE_TRANSFORM
         || op == HC_BLOCK_UPDATE_SHAPE
+        || op == HC_BLOCK_TOOL_CHECK_FOR
+        || op == HC_FLUID_TO_BLOCK
         // 200..299: DebugScreenCodec (5 read-only)
         || op == SYNC_OP_DEBUG_OVERLAY_STATE
         || op == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT
@@ -1405,6 +1407,13 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == HC_SET_BLOCK_COLLISION_POLICY
         || op == HC_SET_BLOCK_BLAST_RESISTANCE
         || op == HC_BLOCK_POLICY_CLEAR_SLOT
+        || op == HC_SYNTHETIC_PLAYER_ACT
+        || op == HC_APPLY_DAMAGE_EX
+        || op == HC_PLAYER_ENDER_CHEST_TRANSFER
+        || op == HC_BLOCK_SPAWN_AFTER_BREAK
+        || op == HC_ENTITY_TELEPORT
+        || op == HC_FLUID_PICKUP_BLOCK
+        || op == HC_FLUID_PLACE_BLOCK
         // 200..299: DebugScreenCodec (6 mutating)
         || op == SYNC_OP_DEBUG_OVERLAY_CONTROL
         || op == SYNC_OP_DEBUG_REGISTER_ENTRY

@@ -3484,6 +3484,12 @@ pub shareable service WorldRead {
     /// including `MITX_FLAG_LECTERN_BOOK` items and their clamped `marrow:page_count` and
     /// comparator signal. Returns `.None` when unloaded, not a lectern, empty, or off the server thread.
     fn lectern_get(dim: i32, x: i32, y: i32, z: i32) -> Option<LecternInfo>
+    /// Evaluates the `TOOL_CHECK_*` bitmask for an arbitrary `(item_hash, meta_id)` stack against
+    /// `state_id` with no live player required (`item_hash == 0` checks an empty hand). Common.
+    fn block_tool_check_for(item_hash: u64, meta_id: u32, state_id: u32) -> u32
+    /// Resolves a `BuiltInRegistries.FLUID` entry (`xxh64("ns:path", 0)`) to its source
+    /// `Block.getId(createLegacyBlock())`, or `.None` for empty/unknown/air fluids. Common.
+    fn fluid_to_block(fluid_hash: u64) -> Option<u32>
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -5157,6 +5163,35 @@ pub shareable service WorldWrite {
     /// `1` = off hand), or `LECTERN_OP_SET_BOOK_META` (`3`, `page` = new interned `meta_id`).
     /// Server-only.
     fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool
+    /// Executes one bounded, non-re-entrant synthetic-player action (`SYNTH_ACT_*`: `useItemOn`,
+    /// `BlockItem.useOn`, `useItem`, `interactOn`, or `attack`) using a cached `[Marrow]`
+    /// `ServerPlayer` that is never added to `PlayerList`, never saved, and never triggers real-player
+    /// advancements or packets. Enforces loaded chunks, world border, spawn protection, `mayInteract`,
+    /// and rejects operator-only blocks/items. Returns the updated main-hand stack and copies extra
+    /// inventory stacks into `overflow_out` (dropping any beyond `overflow_out.len()` at `actor_pos`). Server-only.
+    fn synthetic_player_act(req: SyntheticActReq, mut overflow_out: [StackHandle]) -> SyntheticActResult
+    /// Deals `amount` damage of `damage_type` (`0` defaults to `player_attack` when attributed to a
+    /// player, else `generic`) to `target`. With `DMG_EX_AS_PLAYER` and `attacker == ai.ENTITY_NULL`,
+    /// attributes the hit to the cached offline synthetic `ServerPlayer` for `LAST_DAMAGE_PLAYER` loot
+    /// and XP orbs. `looting_level` (`0..=10`) applies synthetic `minecraft:looting`. Server-only.
+    fn apply_damage_ex(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId, flags: u32, looting_level: u8) -> bool
+    /// Atomically inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `(item_hash, meta_id)`
+    /// in `player_id`'s 27-slot Ender Chest (`0..=26` or `STORAGE_SLOT_ANY`), preserving full `MCP1`
+    /// components and bumping the Ender Chest revision on commit. Fails closed when the player is
+    /// missing, dead, removed, or in spectator mode. Server-only.
+    fn player_ender_chest_transfer(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, signed_delta: i64, keep_per_slot: u16, simulate: bool) -> TransferResult
+    /// Calls `BlockStateBase.spawnAfterBreak(level, pos, toolStack, drop_xp, null)` on a loaded chunk
+    /// (for ore XP and infested-block spawns, honoring Silk Touch on `tool_meta_id`). Server-only.
+    fn block_spawn_after_break(dim: i32, x: i32, y: i32, z: i32, state_id: u32, tool_item_hash: u64, tool_meta_id: u32, drop_xp: bool) -> bool
+    /// Teleports a live non-player entity (same- or cross-dimension) via `Entity.teleport(TeleportTransition)`,
+    /// resetting fall distance. Returns the resulting live `ai.EntityId` or `ai.ENTITY_NULL`. Server-only.
+    fn entity_teleport(entity: ai.EntityId, dim: i32, pos: Vec3d, yaw: f32, pitch: f32, flags: u32) -> ai.EntityId
+    /// Picks up a source fluid (or non-fluid `BucketPickup` such as powder snow) at `(dim, x, y, z)`
+    /// via `BucketPickup.pickupBlock` (dry-run when `simulate` is `true`). Server-only.
+    fn fluid_pickup_block(dim: i32, x: i32, y: i32, z: i32, simulate: bool) -> Option<FluidPickupResult>
+    /// Places `fluid_hash` at `(dim, x, y, z)`, honoring `EnvironmentAttributes.WATER_EVAPORATES`,
+    /// `LiquidBlockContainer`, and `canBeReplaced(fluid)`. Returns `FLUID_PLACE_*` (`0..=3`). Server-only.
+    fn fluid_place_block(dim: i32, x: i32, y: i32, z: i32, fluid_hash: u64, flags: u32) -> u8
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

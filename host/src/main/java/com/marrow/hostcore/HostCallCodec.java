@@ -22,7 +22,7 @@ public final class HostCallCodec {
     // Enforced across Java and Blood by SyncOpRegistryTest; keep ranges strictly disjoint:
     //   1..49    PlayerOpsCodec     (1..2 player ops, 3..6 XP orb/entity data, 7..12 entity inspect, 13..19 bee/nav/anger, 20..30 world/SNBT/item/shape/menu/container/team ops)
     //   50..99   PublishedSlotTable (50..54 published container slots; 55..99 reserved)
-    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear; 134..199 reserved)
+    //   100..199 HostCallCodec      (101..103 block ops, 104..113 port/BE ops, 114..119 craft/block extras, 120..122 RWE1 redstone wire, 123..129 BE NBT/builder ops/enchant filter, 130..133 collision policy/blast res/slot clear, 134..142 server automation/fluids; 143..199 reserved)
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr, 414..418 client world-block/block-scene, 419 client particle wind field, 420 client weather lean, 421 block tint batch; 422..499 reserved)
@@ -64,6 +64,49 @@ public final class HostCallCodec {
     public static final int HC_SET_BLOCK_COLLISION_POLICY = 131;
     public static final int HC_SET_BLOCK_BLAST_RESISTANCE = 132;
     public static final int HC_BLOCK_POLICY_CLEAR_SLOT = 133;
+    public static final int HC_BLOCK_TOOL_CHECK_FOR = 134;
+    public static final int HC_FLUID_TO_BLOCK = 135;
+    public static final int HC_SYNTHETIC_PLAYER_ACT = 136;
+    public static final int HC_APPLY_DAMAGE_EX = 137;
+    public static final int HC_PLAYER_ENDER_CHEST_TRANSFER = 138;
+    public static final int HC_BLOCK_SPAWN_AFTER_BREAK = 139;
+    public static final int HC_ENTITY_TELEPORT = 140;
+    public static final int HC_FLUID_PICKUP_BLOCK = 141;
+    public static final int HC_FLUID_PLACE_BLOCK = 142;
+
+    // --- Server automation & fluid world-op constants ---
+    public static final int SYNTH_ACT_USE_ON_BLOCK = 1;
+    public static final int SYNTH_ACT_USE_ITEM = 2;
+    public static final int SYNTH_ACT_INTERACT_ENTITY = 3;
+    public static final int SYNTH_ACT_ATTACK_ENTITY = 4;
+    public static final int SYNTH_FLAG_FALLBACK_USE_ITEM = 1 << 0;
+    public static final int SYNTH_FLAG_BLOCK_ITEM_ONLY = 1 << 1;
+    public static final int SYNTH_FLAG_FULL_COOLDOWN = 1 << 2;
+    public static final int SYNTH_FLAG_SNEAKING = 1 << 3;
+    public static final int SYNTH_FLAG_HIT_MISS = 1 << 4;
+    public static final int SYNTH_FLAG_HIT_INSIDE = 1 << 5;
+    public static final int SYNTH_FLAGS_MASK = 0x3F;
+    public static final int SYNTH_STATUS_PASS = 0;
+    public static final int SYNTH_STATUS_CONSUMED = 1;
+    public static final int SYNTH_STATUS_DENIED = 2;
+    public static final int SYNTH_STATUS_THREW = 3;
+    public static final int SYNTH_STATUS_INVALID = 4;
+    public static final int SYNTH_ACT_REQ_BYTES = 128;
+    public static final int SYNTH_MAX_OVERFLOW = 40;
+    public static final int DMG_EX_AS_PLAYER = 1 << 0;
+    public static final int DMG_EX_FLAGS_MASK = DMG_EX_AS_PLAYER;
+    public static final int DMG_EX_MAX_LOOTING = 10;
+    public static final int ENTITY_TP_KEEP_VELOCITY = 1 << 0;
+    public static final int ENTITY_TP_FLAGS_MASK = ENTITY_TP_KEEP_VELOCITY;
+    public static final int FLUID_PLACE_FORCE_REPLACE = 1 << 0;
+    public static final int FLUID_PLACE_SIMULATE = 1 << 1;
+    public static final int FLUID_PLACE_DROP_REPLACED = 1 << 2;
+    public static final int FLUID_PLACE_FLAGS_MASK =
+        FLUID_PLACE_FORCE_REPLACE | FLUID_PLACE_SIMULATE | FLUID_PLACE_DROP_REPLACED;
+    public static final int FLUID_PLACE_FAILED = 0;
+    public static final int FLUID_PLACE_PLACED = 1;
+    public static final int FLUID_PLACE_WATERLOGGED = 2;
+    public static final int FLUID_PLACE_EVAPORATED = 3;
 
     // --- Selective collision policy, blast resistance, and marrow:block_sync (MBS1) constants ---
     public static final int COLL_MATCH_ALL = 0;

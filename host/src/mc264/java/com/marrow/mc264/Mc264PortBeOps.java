@@ -621,6 +621,25 @@ final class Mc264PortBeOps {
             }
             slots = new int[] { reqSlot };
         }
+        long moved = applyContainerDelta(target, dir, slots, template, delta, keepPerSlot, simulate);
+        if (!simulate && moved != 0L && ad.runtime().isPortMirrorActive()) {
+            ad.markContainerPortDirty(dim, pos, rc.state);
+            ad.reconcilePortMirror(dim, x, y, z, face, dir, target);
+        }
+        HostCallCodec.putLe64(out, 0, moved);
+        return 8;
+    }
+
+    /** Shared atomic insert/extract helper over a vanilla {@link Container} (preserves components). */
+    static long applyContainerDelta(
+        Container target,
+        Direction dir,
+        int[] slots,
+        ItemStack template,
+        long delta,
+        int keepPerSlot,
+        boolean simulate
+    ) {
         ContainerTransfer.ExternalSlotView view = new ContainerTransfer.ExternalSlotView() {
             @Override
             public boolean isEmpty(int slot) {
@@ -685,13 +704,7 @@ final class Mc264PortBeOps {
                 target.setChanged();
             }
         };
-        long moved = ContainerTransfer.applyDelta(view, slots, delta, keepPerSlot, simulate);
-        if (!simulate && moved != 0L && ad.runtime().isPortMirrorActive()) {
-            ad.markContainerPortDirty(dim, pos, rc.state);
-            ad.reconcilePortMirror(dim, x, y, z, face, dir, target);
-        }
-        HostCallCodec.putLe64(out, 0, moved);
-        return 8;
+        return ContainerTransfer.applyDelta(view, slots, delta, keepPerSlot, simulate);
     }
 
     // in: dim:i32, x:i32, y:i32, z:i32, weak[6]:u8@16, strong[6]:u8@22 (28 B) -> out: ok:u8 (1 B)

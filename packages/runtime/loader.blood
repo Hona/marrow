@@ -11692,6 +11692,12 @@ priv fn svc_dispatch_with_handles_aux_raw(
     if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_block_policy_op(op) {
         return rt_dispatch_ww_block_policy_raw(bh, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
+    if svc_id == abi_vtable.SVC_WORLD_READ && rt_is_wr_automation_op(op) {
+        return rt_dispatch_wr_automation_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_WORLD_WRITE && rt_is_ww_automation_op(op) {
+        return rt_dispatch_ww_automation_raw(bh, op, in_ptr, in_len, out_ptr, out_cap)
+    }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_builder_op(op) {
         return rt_dispatch_ui_builder_raw(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
