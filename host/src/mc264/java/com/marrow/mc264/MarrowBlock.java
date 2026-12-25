@@ -365,6 +365,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         if (defs == null || defs.isEmpty()) {
             return EMPTY_PROPS;
         }
+        McntDefs.validateDistinctStatePropNames(null, defs);
         Set<String> used = new HashSet<>();
         if ((stateBits & (McntDefs.STATE_FACING_6 | McntDefs.STATE_FACING)) != 0) used.add("facing");
         if ((stateBits & McntDefs.STATE_LIT) != 0) used.add("lit");

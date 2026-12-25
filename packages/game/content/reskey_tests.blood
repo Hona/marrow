@@ -764,3 +764,108 @@ test "MCNT keep-first merge skips what it cannot read and strict merge reports i
     let unreadable: Vec<Vec<u8>> = [junk.clone()]
     assert merge_content_packs_keep_first(unreadable.view_of()) is .Err(.NoReadableInput)
 }
+
+test "MCNT scoped TBL_STATE_PROP IDs round-trip merge and fail closed on invalid or colliding names" {
+    let h_north: u64 = id_hash("tconstruct", "north")
+    let h_ch_north: u64 = id_hash("tconstruct", "channel/north")
+    let h_pipe_north: u64 = id_hash("tconstruct", "smeltery/pipe_2/north")
+    let h_active: u64 = id_hash("my-mod.v2", "scope_1/active")
+    assert h_north != h_ch_north && h_north != h_pipe_north && h_ch_north != h_pipe_north
+
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_state_prop("tconstruct", "north", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    b.add_state_prop("tconstruct", "channel/north", "none,in,out", rkt_prop(PROP_ENUM, 2u8, 3u16, 0u16))
+    b.add_state_prop("tconstruct", "smeltery/pipe_2/north", "", rkt_prop(PROP_INT, 2u8, 4u16, 0u16))
+    b.add_state_prop("my-mod.v2", "scope_1/active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    b.add_block_with_state_props("tconstruct", "platform", make_block_def(1u32), [h_north])
+    // Repeating the same scoped property hash on one block still deduplicates cleanly.
+    b.add_block_with_state_props("tconstruct", "seared_channel", make_block_def(2u32), [h_ch_north, h_active, h_ch_north])
+    b.add_block_with_state_props("tconstruct", "pipe", make_block_def(3u32), [h_pipe_north])
+
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    assert verify_digest(raw.view_of()) is .Ok { .. }
+    assert count_of(raw.view_of(), TBL_STATE_PROP) == 4u32
+    assert block_state_prop_count(raw.view_of()) == 3u32
+
+    let .Ok(view) = ContentPackView.open(raw.view_of()) else { assert false; return }
+    let .Some(ch_idx) = find_index(raw.view_of(), TBL_BLOCK, id_hash("tconstruct", "seared_channel")) else { assert false; return }
+    let .Some(ch_span) = view.block_state_props(raw.view_of(), ch_idx) else { assert false; return }
+    assert ch_span.prop_count == 2u8
+    let .Some(ch_p0) = view.linked_state_prop(raw.view_of(), ch_span, 0u8) else { assert false; return }
+    assert ch_p0.id_hash == h_ch_north && ch_p0.kind == PROP_ENUM
+    assert std.bytes.eq(view.read_str(raw.view_of(), ch_p0.name_off, ch_p0.name_len), "tconstruct:channel/north")
+
+    // Zero-allocation budget holds on scoped MBSP reads and validation.
+    let mmdl: Vec<u8> = rkt_make_mmdl(1u32, 1u32)
+    let mloc: Vec<u8> = rkt_make_mloc(1u32, 1u32)
+    assert rkt_zero_alloc_probe(raw.view_of(), mmdl, mloc, id_hash("tconstruct", "seared_channel")) > 0u64
+
+    // Strict merge keeps unscoped and scoped same-name properties in the same namespace distinct.
+    let m0: ContentPackBuilder = ContentPackBuilder.new()
+    m0.add_state_prop("tconstruct", "north", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    m0.add_block_with_state_props("tconstruct", "platform", make_block_def(1u32), [h_north])
+    let m1: ContentPackBuilder = ContentPackBuilder.new()
+    m1.add_state_prop("tconstruct", "channel/north", "none,in,out", rkt_prop(PROP_ENUM, 2u8, 3u16, 0u16))
+    m1.add_block_with_state_props("tconstruct", "seared_channel", make_block_def(2u32), [h_ch_north])
+    let merge_in: Vec<Vec<u8>> = [m0.finish(), m1.finish()]
+    let .Ok(merged) = merge_content_packs_strict(merge_in.view_of()) else { assert false; return }
+    assert count_of(merged.view_of(), TBL_STATE_PROP) == 2u32
+    assert find_state_prop(merged.view_of(), h_north).is_some()
+    assert find_state_prop(merged.view_of(), h_ch_north).is_some()
+
+    // Invalid namespaces, empty segments, trailing slashes, and invalid characters fail closed.
+    let bad_ns: [str; 12] = ["ns", "ns", "ns", "ns", "ns", "", "ns", "ns", "ns", "ns", "ns", "NS"]
+    let bad_path: [str; 12] = [
+        "scope/", "/north", "/", "a//north", "", "north",
+        "Scope/north", "scope/North", "a-b/north", "../north", "a:b", "north"
+    ]
+    let bi: u64 = 0u64
+    while bi < 12u64 {
+        let bb: ContentPackBuilder = ContentPackBuilder.new()
+        bb.add_state_prop(bad_ns[bi], bad_path[bi], "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+        assert bb.finish_checked() is .Err(.MalformedPacket)
+        bi += 1u64
+    }
+
+    // One block attaching two distinct TBL_STATE_PROP entries with the same derived name fails closed.
+    let c0: ContentPackBuilder = ContentPackBuilder.new()
+    c0.add_state_prop("tconstruct", "north", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    c0.add_state_prop("tconstruct", "channel/north", "none,in,out", rkt_prop(PROP_ENUM, 2u8, 3u16, 0u16))
+    c0.add_block_with_state_props("tconstruct", "broken", make_block_def(1u32), [h_north, h_ch_north])
+    assert c0.finish_checked() is .Err(.MalformedPacket)
+
+    let c1: ContentPackBuilder = ContentPackBuilder.new()
+    c1.add_state_prop("tconstruct", "a/north", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    c1.add_state_prop("tconstruct", "b/north", "none,in,out", rkt_prop(PROP_ENUM, 2u8, 3u16, 0u16))
+    c1.add_block_with_state_props("tconstruct", "broken", make_block_def(1u32), [id_hash("tconstruct", "a/north"), id_hash("tconstruct", "b/north")])
+    assert c1.finish_checked() is .Err(.MalformedPacket)
+
+    let c2: ContentPackBuilder = ContentPackBuilder.new()
+    c2.add_state_prop("mod_a", "north", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    c2.add_state_prop("mod_b", "north", "none,in,out", rkt_prop(PROP_ENUM, 2u8, 3u16, 0u16))
+    c2.add_block_with_state_props("mod_a", "broken", make_block_def(1u32), [id_hash("mod_a", "north"), id_hash("mod_b", "north")])
+    assert c2.finish_checked() is .Err(.MalformedPacket)
+
+    // Adversarial resigned raw MCNT: trailing slash in TBL_STATE_PROP ID is rejected.
+    let bad_id_raw: Vec<u8> = rkt_copy(raw.view_of())
+    let po: u64 = wire.get_u32_le(bad_id_raw.view_of(), 24u64).to_u64()
+    let last_byte: u64 = po + ch_p0.name_off.to_u64() + ch_p0.name_len.to_u64() - 1u64
+    bad_id_raw[last_byte] = '/'
+    resign_mcnt(mut bad_id_raw)
+    assert verify_digest(bad_id_raw.view_of()) is .Err(.MalformedPacket)
+    assert block_state_prop_count(bad_id_raw.view_of()) == 0u32
+
+    // Adversarial resigned raw MCNT: rewrite seared_channel's second MBSP link to tconstruct:north.
+    let .Some(north_pidx) = find_index(raw.view_of(), TBL_STATE_PROP, h_north) else { assert false; return }
+    let mbsp_dir_off: u64 = CONTENT_HEADER_BYTES + TBL_STATE_PROP * 16u64 + 12u64
+    let mbsp_off: u64 = wire.get_u32_le(raw.view_of(), mbsp_dir_off).to_u64()
+    let mbsp_entries: u64 = wire.get_u32_le(raw.view_of(), mbsp_off + 4u64).to_u64()
+    let idx_pool_off: u64 = mbsp_off + 16u64 + mbsp_entries * 8u64
+    let bad_dup_raw: Vec<u8> = rkt_copy(raw.view_of())
+    let link1_off: u64 = idx_pool_off + (ch_span.prop_start.to_u64() + 1u64) * 4u64
+    wire.put_u32_le(mut bad_dup_raw.view_of_mut(), link1_off, north_pidx)
+    resign_mcnt(mut bad_dup_raw)
+    assert verify_digest(bad_dup_raw.view_of()) is .Err(.MalformedPacket)
+    assert find_block_state_props(bad_dup_raw.view_of(), id_hash("tconstruct", "seared_channel")).is_none()
+    assert block_state_prop_count(bad_dup_raw.view_of()) == 0u32
+}
