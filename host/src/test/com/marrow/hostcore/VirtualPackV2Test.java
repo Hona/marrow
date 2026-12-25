@@ -75,6 +75,7 @@ public final class VirtualPackV2Test {
             testUnloadedServerDataReasonsAndReport();
             testMultiSlotTagMerge();
             testMultiSlotLangMerge();
+            testMultiSlotAtlasMerge();
             testMc264BlockToolTagSynthesis();
             testMc264AdvancementNormalizationAndDeferral();
             testMc264LootTableNormalization();
@@ -7758,6 +7759,142 @@ public final class VirtualPackV2Test {
             }
         }
         return mcnt;
+    }
+
+    private static void testMultiSlotAtlasMerge() throws IOException {
+        String soloPretty = "{\n  \"sources\": [\n    {\"type\": \"minecraft:single\", \"resource\": \"alpha:p/spark\"}\n  ]\n}\n";
+        String blocks0 = "{\"sources\":["
+            + "{\"type\":\"marrow:concentric_rings\",\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"dt:block/oak\",\"scale\":3,\"border\":0},"
+            + "{\"type\":\"minecraft:directory\",\"source\":\"slots\",\"prefix\":\"slots/\"}"
+            + "]}";
+        String blocks1 = "{\"sources\":["
+            + "{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},"
+            + "{\"type\":\"minecraft:single\",\"resource\":\"sw:block/extra\"}"
+            + "]}";
+        String items0 = "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"a:entity/chest\"}]}";
+        String items1 = "{\"sources\":[{\"type\":\"minecraft:directory\",\"source\":\"entity/wearable\",\"prefix\":\"entity/wearable/\"}]}";
+        String gui0 = "{\"sources\":[{\"type\":\"minecraft:directory\",\"source\":\"hud\",\"prefix\":\"hud/\"}]}";
+        String gui1 = "{\"sources\":[{\"type\":\"minecraft:filter\",\"pattern\":{\"path\":\"hud/old\"}}]}";
+        String gui255 = "{\"sources\":[{\"prefix\":\"hud/\",\"type\":\"minecraft:directory\",\"source\":\"hud\"}]}";
+        String sounds0 = "{\n  \"s.a\": {\"sounds\": []}\n}";
+        String sounds1 = "{\"s.b\": {\"sounds\": []}}";
+
+        // 1-slot fast path: byte-identical and uncached.
+        VirtualPackV2 vpSingle = new VirtualPackV2(HostAbi.MC_26_4_1);
+        VfsSection only = buildVfs(entry("assets/minecraft/atlases/particles.json", soloPretty));
+        vpSingle.mountSlot(0, only.vfs, only.arena);
+        checkStr(soloPretty, vpSingle.getResource(false, "minecraft", "atlases/particles.json"), "1-slot atlas byte-identical");
+        checkEq(0, vpSingle.mergedAtlasCacheSize(), "1-slot atlas not cached");
+
+        // Multi-slot setup (slots 0, 1, 255), including legacy colon key in slot 255.
+        VfsSection s0 = buildVfs(
+            entry("assets/minecraft/atlases/blocks.json", blocks0),
+            entry("assets/minecraft/atlases/items.json", items0),
+            entry("assets/minecraft/atlases/gui.json", gui0),
+            entry("assets/minecraft/atlases/chests.json", "{not-json"),
+            entry("assets/minecraft/atlases/paintings.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"leak:x\"},42]}"),
+            entry("assets/minecraft/atlases/shulker_boxes.json", "{}"),
+            entry("assets/minecraft/atlases/banner_patterns.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"\\uD800\"}]}"),
+            entry("assets/minecraft/atlases/shield_patterns.json", "{bad0"),
+            entry("assets/demo/atlases/sub/custom.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"demo:sub/a\"}]}"),
+            entry("assets/minecraft/sounds.json", sounds0)
+        );
+        VfsSection s1 = buildVfs(
+            entry("assets/minecraft/atlases/blocks.json", blocks1),
+            entry("assets/minecraft/atlases/items.json", items1),
+            entry("assets/minecraft/atlases/gui.json", gui1),
+            entry("assets/minecraft/atlases/particles.json", soloPretty),
+            entry("assets/minecraft/atlases/chests.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"ok:chest\"}]}"),
+            entry("assets/minecraft/atlases/paintings.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"ok:paint\"}]}"),
+            entry("assets/minecraft/atlases/shulker_boxes.json", "{\"sources\":[]}"),
+            entry("assets/minecraft/atlases/banner_patterns.json", "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"ok:banner\"}]}"),
+            entry("assets/minecraft/atlases/shield_patterns.json", "{bad1"),
+            entry("assets/demo/atlases/sub/custom.json", "{\"replace\":true,\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"demo:sub/b\"}]}"),
+            entry("assets/minecraft/sounds.json", sounds1)
+        );
+        VfsSection s255 = buildVfs(
+            entry("minecraft:atlases/gui.json", gui255)
+        );
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_26_4_1);
+        vp.mountSlot(0, s0.vfs, s0.arena);
+        vp.mountSlot(1, s1.vfs, s1.arena);
+        vp.mountSlot(255, s255.vfs, s255.arena);
+
+        String expectedBlocks = "{\"sources\":["
+            + "{\"border\":0,\"scale\":3,\"source\":\"minecraft:block/oak_log_top\",\"sprite\":\"dt:block/oak\",\"type\":\"marrow:concentric_rings\"},"
+            + "{\"prefix\":\"slots/\",\"source\":\"slots\",\"type\":\"minecraft:directory\"},"
+            + "{\"resource\":\"sw:block/extra\",\"type\":\"minecraft:single\"}"
+            + "]}";
+        String expectedItems = "{\"sources\":["
+            + "{\"resource\":\"a:entity/chest\",\"type\":\"minecraft:single\"},"
+            + "{\"prefix\":\"entity/wearable/\",\"source\":\"entity/wearable\",\"type\":\"minecraft:directory\"}"
+            + "]}";
+        String expectedGui = "{\"sources\":["
+            + "{\"pattern\":{\"path\":\"hud/old\"},\"type\":\"minecraft:filter\"},"
+            + "{\"prefix\":\"hud/\",\"source\":\"hud\",\"type\":\"minecraft:directory\"}"
+            + "]}";
+        String expectedSub = "{\"sources\":["
+            + "{\"resource\":\"demo:sub/a\",\"type\":\"minecraft:single\"},"
+            + "{\"resource\":\"demo:sub/b\",\"type\":\"minecraft:single\"}"
+            + "]}";
+
+        checkStr(expectedBlocks, vp.getResource(false, "minecraft", "atlases/blocks.json"), "multi-slot blocks.json merged & deduped");
+        checkStr(blocks0, vp.getRaw("assets/minecraft/atlases/blocks.json"), "getRaw keeps slot 0 blocks.json");
+        checkStr(expectedItems, vp.getResource(false, "minecraft", "atlases/items.json"), "multi-slot items.json merged");
+        checkStr(expectedGui, vp.getResource(false, "minecraft", "atlases/gui.json"), "multi-slot gui.json last-seen dedup across filter + colon key");
+        checkStr(soloPretty, vp.getResource(false, "minecraft", "atlases/particles.json"), "single-hit atlas stays byte-identical");
+        checkStr(expectedSub, vp.getResource(false, "demo", "atlases/sub/custom.json"), "nested custom atlas merged and replace ignored");
+
+        // Malformed inputs skipped atomically; all-malformed returns slot 0 raw without caching.
+        checkStr("{\"sources\":[{\"resource\":\"ok:chest\",\"type\":\"minecraft:single\"}]}",
+            vp.getResource(false, "minecraft", "atlases/chests.json"), "syntax error atlas skipped");
+        checkStr("{\"sources\":[{\"resource\":\"ok:paint\",\"type\":\"minecraft:single\"}]}",
+            vp.getResource(false, "minecraft", "atlases/paintings.json"), "non-object source entry skipped atomically");
+        checkStr("{\"sources\":[]}",
+            vp.getResource(false, "minecraft", "atlases/shulker_boxes.json"), "missing sources skipped, empty valid kept");
+        checkStr("{\"sources\":[{\"resource\":\"ok:banner\",\"type\":\"minecraft:single\"}]}",
+            vp.getResource(false, "minecraft", "atlases/banner_patterns.json"), "unpaired surrogate atlas skipped");
+        int cacheBeforeBad = vp.mergedAtlasCacheSize();
+        checkStr("{bad0", vp.getResource(false, "minecraft", "atlases/shield_patterns.json"), "all-malformed atlas returns slot 0 raw");
+        checkEq(cacheBeforeBad, vp.mergedAtlasCacheSize(), "all-malformed atlas not cached");
+        checkStr(sounds0, vp.getResource(false, "minecraft", "sounds.json"), "non-atlas sounds.json stays first-wins");
+
+        // listResources returns merged atlas bytes.
+        Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources(false, "minecraft", "atlases", (rel, bytes) ->
+            listed.put(rel, new String(bytes, StandardCharsets.UTF_8)));
+        checkEq(expectedBlocks, listed.get("atlases/blocks.json"), "listResources merged blocks.json");
+        checkEq(expectedItems, listed.get("atlases/items.json"), "listResources merged items.json");
+        checkEq(expectedGui, listed.get("atlases/gui.json"), "listResources merged gui.json");
+        checkEq(soloPretty, listed.get("atlases/particles.json"), "listResources single-hit particles.json");
+
+        // Cache invalidation on invalidateIndex and unmountSlot.
+        vp.invalidateIndex();
+        checkEq(0, vp.mergedAtlasCacheSize(), "invalidateIndex clears mergedAtlasCache");
+        checkStr(expectedItems, vp.getResource(false, "minecraft", "atlases/items.json"), "re-merged after invalidateIndex");
+        vp.unmountSlot(0);
+        checkEq(0, vp.mergedAtlasCacheSize(), "unmountSlot clears mergedAtlasCache");
+        checkStr(items1, vp.getResource(false, "minecraft", "atlases/items.json"), "down to 1 slot returns raw items1");
+
+        // Multi-slot blocks.json combined with synthesized marrow_item_alias entry and a malformed slot.
+        VirtualPackV2 vpAlias = new VirtualPackV2(HostAbi.MC_26_4_1);
+        VfsSection a0 = buildVfs(
+            entry("assets/minecraft/atlases/blocks.json", blocks0),
+            entry("assets/demo/models/block/b.json", "{\"textures\":{\"particle\":\"demo:block/p\",\"t\":\"item/book\"}}")
+        );
+        VfsSection a1 = buildVfs(entry("assets/minecraft/atlases/blocks.json", blocks1));
+        VfsSection a2 = buildVfs(entry("assets/minecraft/atlases/blocks.json", "{broken"));
+        vpAlias.mountSlot(0, a0.vfs, a0.arena);
+        vpAlias.mountSlot(1, a1.vfs, a1.arena);
+        vpAlias.mountSlot(2, a2.vfs, a2.arena);
+        String aliasOut = new String(vpAlias.getResource(false, "minecraft", "atlases/blocks.json"), StandardCharsets.UTF_8);
+        check(aliasOut.contains("dt:block/oak"), "alias blocks.json keeps slot 0 ring source: " + aliasOut);
+        check(aliasOut.contains("sw:block/extra"), "alias blocks.json keeps slot 1 extra source: " + aliasOut);
+        check(aliasOut.contains("minecraft:block/marrow_item_alias/book"), "alias blocks.json appends book alias: " + aliasOut);
+        int firstSlots = aliasOut.indexOf("\"slots/\"");
+        int lastSlots = aliasOut.lastIndexOf("\"slots/\"");
+        check(firstSlots > 0 && firstSlots == lastSlots, "alias blocks.json deduplicates slots/ directory: " + aliasOut);
     }
 
     private static void testMultiSlotLangMerge() throws IOException {

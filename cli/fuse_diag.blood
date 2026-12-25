@@ -401,6 +401,47 @@ priv fn fuse_is_lang_json_pack_path(pack_path: str) -> bool {
     true
 }
 
+/// Returns `true` for `assets/<ns>/atlases/<path>.json` (including nested atlas IDs, matching
+/// Minecraft `26.4.1`'s `SpriteSourceList` `FileToIdConverter("atlases", ".json")`), rejecting
+/// empty namespaces, empty or `.`/`..` path segments, `data/`, and `marrow_packs/` paths.
+priv fn fuse_is_atlas_json_pack_path(pack_path: str) -> bool {
+    if !pack_path.starts_with("assets/") || !pack_path.ends_with(".json") {
+        return false
+    }
+    let n: u64 = pack_path.len()
+    let sep: u64 = 7u64
+    while sep < n && pack_path.byte(sep) != '/' {
+        sep += 1u64
+    }
+    if sep <= 7u64 || sep + 1u64 >= n - 5u64 {
+        return false
+    }
+    let tail: [u8] = pack_path[(sep + 1u64)..(n - 5u64)]
+    if !std.bytes.starts_with(tail, "atlases/") || tail.len() <= 8u64 {
+        return false
+    }
+    let rel: [u8] = tail[8u64..tail.len()]
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= rel.len() {
+        if i == rel.len() || rel[i] == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && rel[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && rel[seg_start] == '.' && rel[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn fuse_push_diag(mut out: Vec<FuseDataDiag>, path: str, reason: str, is_error: bool) {
     out.push(FuseDataDiag {
         path: path.clone()
