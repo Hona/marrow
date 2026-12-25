@@ -1,0 +1,54 @@
+namespace runtime
+
+// Regression tests for the entity mirror ring drain scratch buffer.
+
+priv fn emdr_make_one_batch(n: u64, flags: u16) -> Vec<u8> {
+    let len: u64 = 16u64 + n * 136u64
+    let b: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let bv = b.view_of_mut()
+    assert world_mirror.encode_entity_mirror_header(mut bv, 0u64, flags, 0u16, n.to_u32(), 1u32)
+    let i: u64 = 0u64
+    while i < n {
+        let eid: u64 = (1u64 << 32u64) | (i + 1u64)
+        let ent: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(
+            eid, 2u64, world_mirror.DIM_OVERWORLD,
+            (i % 64u64).to_f64() * 8.0f64 + 1.0f64,
+            64.0f64,
+            (i / 64u64).to_f64() * 8.0f64,
+            0.3f64, 1.8f64, 20.0f32,
+        )
+        assert world_mirror.encode_entity_mirror_entity(mut bv, 16u64 + i * 136u64, ent)
+        i += 1u64
+    }
+    b
+}
+
+// One drain of a 400-entity MEM1 batch (16 + 400 * 136 = 54,416 bytes) may allocate
+// the resized scratch buffer once, never the byte-by-byte growth chain (13 allocations).
+@budget(max_heap_allocs: 1)
+priv fn emdr_drain_one_batch_probe(
+    mut wm: world_mirror.WorldMirror,
+    ring_addr: u64,
+    ring_len: u64,
+) -> u32 needs { sys.SysC } {
+    rt_drain_entity_mirror_ring(mut wm, ring_addr, ring_len, 16u32)
+}
+
+test "reading the entity mirror sizes its buffer once instead of growing it byte by byte" {
+    provide { sys.SysC, RtC } {
+        let ring_len: u64 = dual_ring_total_bytes(512u64 * 1024u64)
+        let ring_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        assert ring_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        assert dual_ring_init(ring_addr, 512u64 * 1024u64)
+        let flags: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        let batch: Vec<u8> = emdr_make_one_batch(400u64, flags)
+        let wm: world_mirror.WorldMirror = world_mirror.WorldMirror.new()
+        // Warm the mirror's own capacity outside the allocation budget.
+        assert dual_ring_push(ring_addr, batch.view_of())
+        assert rt_drain_entity_mirror_ring(mut wm, ring_addr, ring_len, 16u32) == 1u32
+        assert dual_ring_push(ring_addr, batch.view_of())
+        assert emdr_drain_one_batch_probe(mut wm, ring_addr, ring_len) == 1u32
+        assert world_mirror.entity_count(wm.entities) == 400u64
+    }
+}
