@@ -3870,6 +3870,25 @@ pub shareable service WorldWrite {
     /// Queues a `LootEdit` (`LOOT_EDIT_*`) for the active `HOOK_LOOT_MODIFY` dispatch.
     /// Returns `false` outside that hook, on invalid edits, or when `LOOT_MAX_EDITS` is reached.
     fn loot_edit(edit: LootEdit) -> bool
+    /// Sets the comparator analog output signal (`0..=15`, clamped) emitted by the `MarrowBlock` at
+    /// `(dim, x, y, z)` and notifies adjacent comparators (including through one solid conductor).
+    /// Passing `0` clears the stored level; entries also evict on block break/replace, chunk unload,
+    /// and world reset. Server-only.
+    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8)
+    /// Publishes (`spec.expected_seq == 0`) or CAS-updates (`spec.expected_seq == current_seq`) one
+    /// host-authoritative slot at `(dim, x, y, z)` exposed to vanilla hoppers and droppers via
+    /// `WorldlyContainer`. Rejects with `PUBLISHED_SLOT_PENDING_DELTAS` while undrained vanilla
+    /// deltas remain for this slot, and with `PUBLISHED_SLOT_STALE_SEQ` on sequence mismatch.
+    /// Plain-only by default (rejects component-bearing stacks unless `PUBLISHED_SLOT_ALLOW_COMPONENTS`
+    /// is set). Server-only.
+    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: PublishedSlotSpec) -> PublishedSlotResult
+    /// Removes one published slot (`0..MAX_PUBLISHED_SLOTS_PER_POS`) or the entire position
+    /// (`PUBLISHED_SLOT_ALL`) at `(dim, x, y, z)` when owned by the calling mod, stopping further
+    /// hopper/dropper I/O while retaining any undrained deltas. Server-only.
+    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool
+    /// Drains up to `out.len()` oldest vanilla hopper/dropper deltas belonging to the calling mod in
+    /// strict FIFO `seq` order, returning the exact number of entries written into `out`. Server-only.
+    fn container_drain_deltas(mut out: [PublishedSlotDelta]) -> u32
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

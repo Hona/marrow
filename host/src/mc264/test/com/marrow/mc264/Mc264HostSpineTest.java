@@ -385,6 +385,7 @@ public final class Mc264HostSpineTest {
                         .containsKey(Identifier.fromNamespaceAndPath("testgen", "chests/camp")),
                     "RegistryDataLoader froze testgen:chests/camp loot_table");
             }
+            Runner.testPublishedWorldlyContainerWithRealHopper();
         }
     }
 
@@ -422,6 +423,178 @@ public final class Mc264HostSpineTest {
                 "MarrowMobEffect instant ticks when duration >= 1");
 
             check(Mc264Particles.handlesReady(), "Mc264Particles resolved ParticleResources handles");
+        }
+
+        private static void testPublishedWorldlyContainerWithRealHopper() {
+            HolderLookup.Provider worldLookup = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+            HolderLookup.Provider reloadableLookup = net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(worldLookup);
+            for (net.minecraft.core.component.DataComponentInitializers.PendingComponents<?> pending
+                : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(reloadableLookup)) {
+                pending.apply();
+            }
+            com.marrow.hostcore.PublishedSlotTable table = new com.marrow.hostcore.PublishedSlotTable();
+            java.util.HashMap<Integer, net.minecraft.core.component.DataComponentPatch> patches = new java.util.HashMap<>();
+            java.util.HashMap<net.minecraft.core.component.DataComponentPatch, Integer> patchIds = new java.util.HashMap<>();
+            int[] nextMeta = { 1 };
+            int[] internCalls = { 0 };
+            Mc264PublishedContainers.StackBridge sb = new Mc264PublishedContainers.StackBridge() {
+                @Override
+                public long itemHash(net.minecraft.world.item.Item item) {
+                    Identifier key = BuiltInRegistries.ITEM.getKey(item);
+                    return key != null ? Xxh64.hash(key.toString()) : 0L;
+                }
+
+                @Override
+                public net.minecraft.world.item.Item resolveItem(long h) {
+                    for (net.minecraft.world.item.Item it : BuiltInRegistries.ITEM) {
+                        Identifier key = BuiltInRegistries.ITEM.getKey(it);
+                        if (key != null && Xxh64.hash(key.toString()) == h) {
+                            return it;
+                        }
+                    }
+                    return null;
+                }
+
+                @Override
+                public int internMeta(net.minecraft.world.item.ItemStack stack) {
+                    internCalls[0]++;
+                    net.minecraft.core.component.DataComponentPatch p = stack.getComponentsPatch();
+                    if (p.isEmpty()) {
+                        return 0;
+                    }
+                    Integer id = patchIds.get(p);
+                    if (id == null) {
+                        id = Integer.valueOf(nextMeta[0]++);
+                        patchIds.put(p, id);
+                        patches.put(id, p);
+                    }
+                    return id.intValue();
+                }
+
+                @Override
+                public net.minecraft.world.item.ItemStack buildStack(
+                    net.minecraft.world.item.Item item, long h, int count, int metaId
+                ) {
+                    if (metaId == 0) {
+                        return new net.minecraft.world.item.ItemStack(item, count);
+                    }
+                    net.minecraft.core.component.DataComponentPatch p = patches.get(Integer.valueOf(metaId));
+                    if (p == null) {
+                        return null;
+                    }
+                    return new net.minecraft.world.item.ItemStack(BuiltInRegistries.ITEM.wrapAsHolder(item), count, p);
+                }
+
+                @Override
+                public boolean hasJvmMeta(int metaId) {
+                    return patches.containsKey(Integer.valueOf(metaId));
+                }
+
+                @Override
+                public void warn(String code, String message) {}
+            };
+
+            Mc264PublishedContainers mgr = new Mc264PublishedContainers(table, sb);
+            long owner = 0x481L;
+            long diamondH = Xxh64.hash("minecraft:diamond");
+            long cobbleH = Xxh64.hash("minecraft:cobblestone");
+
+            // Slot 0: plain-only, UP insert, DOWN extract, limit=3 (below 64).
+            check(table.publishSlot(owner, 0, 2, 64, 3, 1,
+                new com.marrow.hostcore.PublishedSlotTable.SlotSpec(0, 1 << 1, 1 << 0, 0, 0, 3, 0L, 0, 0L, 0, 0L)).ok(),
+                "publish slot 0");
+            // Slot 1: extract-only DOWN with 5 diamonds (tests origCount > 1 silent rollback).
+            check(table.publishSlot(owner, 0, 2, 64, 3, 1,
+                new com.marrow.hostcore.PublishedSlotTable.SlotSpec(1, 0, 1 << 0, 0, 5, 64, diamondH, 0, 0L, 0, 0L)).ok(),
+                "publish slot 1");
+            // Slot 2: extract-only DOWN with 1 diamond (tests origCount == 1 setItem rollback on extract-only slot).
+            check(table.publishSlot(owner, 0, 2, 64, 3, 1,
+                new com.marrow.hostcore.PublishedSlotTable.SlotSpec(2, 0, 1 << 0, 0, 1, 64, diamondH, 0, 0L, 0, 0L)).ok(),
+                "publish slot 2");
+            // Slot 3: ALLOW_COMPONENTS, NORTH insert, DOWN extract.
+            check(table.publishSlot(owner, 0, 2, 64, 3, 1,
+                new com.marrow.hostcore.PublishedSlotTable.SlotSpec(
+                    3, 1 << 2, 1 << 0, com.marrow.hostcore.PublishedSlotTable.FLAG_ALLOW_COMPONENTS,
+                    0, 64, 0L, 0, 0L, 0, 0L)).ok(),
+                "publish slot 3");
+
+            net.minecraft.world.WorldlyContainer wc = mgr.getContainer(null, 0, 2, 64, 3);
+            check(wc != null, "getContainer returns live WorldlyContainer");
+
+            // Non-plain named diamond is rejected on plain-only slot 0 WITHOUT calling internMeta.
+            net.minecraft.world.item.ItemStack named = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 1);
+            named.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, Component.literal("Shiny"));
+            net.minecraft.world.item.ItemStack remNamed = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                null, wc, named.copy(), net.minecraft.core.Direction.UP);
+            check(remNamed.getCount() == 1 && internCalls[0] == 0, "plain-only rejects named stack without interning");
+
+            // Real HopperBlockEntity.addItem inserts 1 into empty slot 0, then merges 2 more via in-place grow(), then rejects 4th.
+            for (int i = 1; i <= 3; i++) {
+                net.minecraft.world.item.ItemStack rem = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                    null, wc, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 1),
+                    net.minecraft.core.Direction.UP);
+                check(rem.isEmpty(), "hopper insert #" + i + " accepted");
+            }
+            net.minecraft.world.item.ItemStack rem4 = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                null, wc, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 1),
+                net.minecraft.core.Direction.UP);
+            check(rem4.getCount() == 1, "hopper insert #4 rejected at per-slot limit=3");
+            check(table.snapshotSlot(0, 2, 64, 3, 0).count() == 3
+                && table.snapshotSlot(0, 2, 64, 3, 0).itemHash() == cobbleH, "in-place grow committed to count=3");
+
+            // Named diamond accepted on ALLOW_COMPONENTS slot 3 via NORTH and preserves CUSTOM_NAME on extract.
+            net.minecraft.world.item.ItemStack remComp = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                null, wc, named.copy(), net.minecraft.core.Direction.NORTH);
+            check(remComp.isEmpty(), "ALLOW_COMPONENTS accepts named stack");
+            int storedMeta = table.snapshotSlot(0, 2, 64, 3, 3).metaId();
+            check(storedMeta != 0, "ALLOW_COMPONENTS stores non-zero metaId");
+            mgr.flushAll();
+            net.minecraft.world.item.ItemStack pulledNamed = wc.removeItem(3, 1);
+            wc.setChanged();
+            check(Component.literal("Shiny").equals(pulledNamed.get(net.minecraft.core.component.DataComponents.CUSTOM_NAME)),
+                "extracted stack preserves CUSTOM_NAME");
+
+            // Drain setup deltas so rollback check sees exact 0 new deltas.
+            ArrayList<com.marrow.hostcore.PublishedSlotTable.Delta> drained = new ArrayList<>();
+            table.drainDeltas(owner, 64, drained);
+            check(drained.size() == 5, "3 cobble inserts + 1 named insert + 1 named extract");
+
+            // Simulate exact HopperBlockEntity.tryTakeInItemFromSlot rollback into a full SimpleContainer (origCount == 5).
+            net.minecraft.world.SimpleContainer fullHopper = new net.minecraft.world.SimpleContainer(1);
+            fullHopper.setItem(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIRT, 64));
+            net.minecraft.world.item.ItemStack live5 = wc.getItem(1);
+            int orig5 = live5.getCount();
+            net.minecraft.world.item.ItemStack left5 = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                wc, fullHopper, wc.removeItem(1, 1), null);
+            check(!left5.isEmpty(), "full hopper rejects diamond");
+            live5.setCount(orig5); // No setItem and no setChanged!
+            mgr.flushAll();
+            check(table.snapshotSlot(0, 2, 64, 3, 1).count() == 5 && table.totalPendingDeltas() == 0,
+                "origCount=5 silent rollback loses 0 items and emits 0 deltas");
+
+            // Simulate exact tryTakeInItemFromSlot rollback when origCount == 1 on extract-only slot 2.
+            net.minecraft.world.item.ItemStack live1 = wc.getItem(2);
+            int orig1 = live1.getCount();
+            net.minecraft.world.item.ItemStack left1 = net.minecraft.world.level.block.entity.HopperBlockEntity.addItem(
+                wc, fullHopper, wc.removeItem(2, 1), null);
+            check(!left1.isEmpty(), "full hopper rejects last diamond");
+            live1.setCount(orig1);
+            wc.setItem(2, live1);
+            mgr.flushAll();
+            check(table.snapshotSlot(0, 2, 64, 3, 2).count() == 1 && table.totalPendingDeltas() == 0,
+                "origCount=1 rollback on extract-only slot loses 0 items and emits 0 deltas");
+
+            // Unload owner: getContainer returns null and held wrapper rejects inserts/extracts.
+            mgr.unloadOwnerNow(owner);
+            check(mgr.getContainer(null, 0, 2, 64, 3) == null, "getContainer returns null after owner unload");
+            check(wc.getSlotsForFace(net.minecraft.core.Direction.DOWN).length == 0, "held wrapper exposes 0 slots after unload");
+            check(wc.removeItem(1, 1).isEmpty(), "held wrapper removeItem returns EMPTY after unload");
+
+            // MarrowBlock.Waterlogged inherits MarrowBlock's WorldlyContainerHolder and comparator overrides.
+            check(MarrowBlock.class.isAssignableFrom(MarrowBlock.Waterlogged.class),
+                "MarrowBlock.Waterlogged extends MarrowBlock");
+            check(net.minecraft.world.WorldlyContainerHolder.class.isAssignableFrom(MarrowBlock.Waterlogged.class),
+                "MarrowBlock.Waterlogged implements WorldlyContainerHolder");
         }
 
         private static void testPlainChatScreenClassification() {

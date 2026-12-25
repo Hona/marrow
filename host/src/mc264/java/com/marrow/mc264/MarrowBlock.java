@@ -79,6 +79,7 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     private final boolean airLike;
     private final boolean signalSource;
     private volatile boolean dynamicSignalSource;
+    private volatile boolean dynamicAnalogOutput;
     private final VoxelShape outlineShape;
     private final VoxelShape collisionShape;
     private final IdentityHashMap<BlockState, VoxelShape> outlineByState;
@@ -936,6 +937,16 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
         this.dynamicSignalSource = true;
     }
 
+    /** Marks this block type as a comparator analog output source after a live {@code comparator_set} call. */
+    public void markDynamicAnalogOutput() {
+        this.dynamicAnalogOutput = true;
+    }
+
+    /** Returns {@code true} once {@link #markDynamicAnalogOutput()} has been called for this block type. */
+    public boolean hasDynamicAnalogOutput() {
+        return this.dynamicAnalogOutput;
+    }
+
     private int emittedSignal(BlockGetter level, BlockPos pos) {
         if (runtime == null || !(level instanceof Level lvl) || pos == null) {
             return 0;
@@ -961,6 +972,23 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     @Override
     protected int ownSignal(BlockState state, BlockGetter level, BlockPos pos) {
         return emittedSignal(level, pos);
+    }
+
+    @Override
+    protected boolean hasAnalogOutputSignal(BlockState state) {
+        return dynamicAnalogOutput;
+    }
+
+    @Override
+    protected int getAnalogOutputSignal(BlockState state, Level level, BlockPos pos, Direction direction) {
+        if (runtime == null || level == null || level.isClientSide() || pos == null) {
+            return 0;
+        }
+        return Math.clamp(
+            runtime.getEmittedComparator(Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ()),
+            0,
+            15
+        );
     }
 
     @Override
@@ -1139,6 +1167,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
     @Override
     public BlockState playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
         if (runtime != null) {
+            if (!level.isClientSide() && pos != null) {
+                Mc264Adapter.flushPublishedContainerAt(level, pos);
+            }
             int flags = (player != null && player.isCreative()) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
             if (player != null && state != null && player.hasCorrectToolForDrops(state)) {
                 flags |= WorldEventGate.EV_FLAG_CAN_HARVEST;
@@ -1196,6 +1227,10 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
                     }
                 }
             }
+            if (runtime.setEmittedComparator(dim, pos.getX(), pos.getY(), pos.getZ(), 0) != 0) {
+                level.updateNeighbourForOutputSignal(pos, this);
+            }
+            Mc264Adapter.onMarrowBlockRemoved(level, pos);
             runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
             runtime.onBlockEvent(
                 false,
@@ -1248,6 +1283,9 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
 
     @Override
     public WorldlyContainer getContainer(BlockState state, LevelAccessor level, BlockPos pos) {
-        return null;
+        if (runtime == null || !(level instanceof ServerLevel sl) || pos == null) {
+            return null;
+        }
+        return Mc264Adapter.getPublishedContainer(sl, pos);
     }
 }

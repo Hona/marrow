@@ -2094,6 +2094,8 @@ pub struct SimState {
     pub player_ops: SimPlayerOpsState
     /// Simulated XP orb events, orb fields, pickup/spawn logs, and mod-scoped entity data.
     pub xp: SimXpState
+    /// Simulated comparator output signals and host-authoritative published container slots.
+    pub containers: SimPublishedContainers
 }
 
 /// Simulated UUID, custom name, held, dropped, or worn item state, and attack target for one entity in `SimState`.
@@ -2705,6 +2707,7 @@ pub fn SimState.new() -> SimState {
         faults: SimFaultConfig.none()
         player_ops: SimPlayerOpsState.new()
         xp: SimXpState.new()
+        containers: SimPublishedContainers.new()
     }
 }
 

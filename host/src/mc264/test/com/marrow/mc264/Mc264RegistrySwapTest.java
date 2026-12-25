@@ -487,6 +487,17 @@ public final class Mc264RegistrySwapTest {
             SoundEvent humA2 = BuiltInRegistries.SOUND_EVENT.getValue(Identifier.parse("packa:hum"));
             check(smelterA2 != smelterA, "Pack A rebuild creates fresh Block instance");
             checkEq(smelterAId, BuiltInRegistries.BLOCK.getId(smelterA2), "smelter numeric ID matches");
+            // Comparator analog output stays off until marked, then reads live through BlockStateBase.
+            check(!crateA2.defaultBlockState().hasAnalogOutputSignal(), "MarrowBlock analog output off by default");
+            check(!smelterA2.defaultBlockState().hasAnalogOutputSignal(), "sibling MarrowBlock analog output off");
+            crateA2.markDynamicAnalogOutput();
+            check(crateA2.defaultBlockState().hasAnalogOutputSignal(), "MarrowBlock analog output on after mark");
+            check(!smelterA2.defaultBlockState().hasAnalogOutputSignal(), "sibling MarrowBlock stays off");
+            checkEq(0, crateA2.getAnalogOutputSignal(
+                crateA2.defaultBlockState(), null, BlockPos.ZERO, net.minecraft.core.Direction.NORTH),
+                "getAnalogOutputSignal returns 0 on null level");
+            check(crateA2.getContainer(crateA2.defaultBlockState(), null, BlockPos.ZERO) == null,
+                "getContainer returns null on non-ServerLevel");
             checkEq(smelterAStateId, Block.BLOCK_STATE_REGISTRY.getId(smelterA2.defaultBlockState()),
                 "smelter default BlockState ID matches");
             checkEq(pickaxeAId, BuiltInRegistries.ITEM.getId(pickaxeA2), "pickaxe numeric ID matches");

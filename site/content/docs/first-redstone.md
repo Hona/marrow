@@ -165,3 +165,13 @@ marrow drive shot --stage final -o redstone-on.png
 :::
 
 The 2x2 relay ring settles in one linear pass and powers the lamp without recursion.
+
+## 6. Comparators, hoppers, and droppers {#vanilla-interop}
+
+Vanilla blocks can also read comparator output from a `MarrowBlock` and move items in or out through `WorldlyContainer`. All four calls are server-only and require `.WorldWrite`:
+
+- **Comparator output:** Call `marrow.WorldWrite.comparator_set(dim, x, y, z, level)` with `0..=15` (clamped). The host marks that block type as an analog output source and calls `updateNeighbourForOutputSignal` so adjacent comparators (and comparators reading through one solid block) update. Decorative blocks that never call `comparator_set` stay transparent to comparators reading through them. Stored levels clear on `0`, block break or replace, chunk unload, and world reset.
+- **Publish hopper/dropper slots:** Call `marrow.WorldWrite.container_publish_slot(dim, x, y, z, spec)` with a `marrow.PublishedSlotSpec` (up to `128` slots per block, `16,384` active positions, `65,536` total slots, count and limit `0..=99`, per-face `insert_mask` and `extract_mask` using `1 << face`). Pass `expected_seq: 0` for a fresh bind, and the latest `seq` for updates.
+- **Drain ordered changes:** Between server ticks the host holds the published slot table as the truth. Call `marrow.WorldWrite.container_drain_deltas(mut out)` at the start of your server tick (and before saving or dropping items on break) to apply every vanilla insert or extract in strict `seq` order. If a slot has undrained deltas, `container_publish_slot` returns `PUBLISHED_SLOT_PENDING_DELTAS`. If `expected_seq` is stale, it returns `PUBLISHED_SLOT_STALE_SEQ`.
+- **Components and filters:** Slots are plain-only by default and reject stacks with non-empty data component patches so enchanted or custom-data items are never stripped. Set `PUBLISHED_SLOT_ALLOW_COMPONENTS` to accept and preserve interned `MCP1` `meta_id` values, and `PUBLISHED_SLOT_FILTERED` (optionally with `PUBLISHED_SLOT_FILTER_MATCH_META`) to restrict inserts.
+- **Unpublish and reload:** Call `marrow.WorldWrite.container_unpublish(dim, x, y, z, slot)` (or `PUBLISHED_SLOT_ALL` for the whole block). Unpublishing, block removal, chunk unload, and mod unload stop hopper I/O immediately while keeping undrained deltas queued for the owning `mod_id` so nothing is lost or doubled across a reload.

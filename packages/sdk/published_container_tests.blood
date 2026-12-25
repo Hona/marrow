@@ -1,0 +1,632 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn pc_codecs_zero_alloc(
+    spec: PublishedSlotSpec,
+    res: PublishedSlotResult,
+    delta: PublishedSlotDelta,
+) -> bool {
+    let sb: [u8; 48] = [0u8; 48]
+    let rb: [u8; 40] = [0u8; 40]
+    let db: [u8; 56] = [0u8; 56]
+    if !encode_published_slot_spec(mut sb, spec) { return false }
+    if !encode_published_slot_result(mut rb, res) { return false }
+    if !encode_published_slot_delta(mut db, delta) { return false }
+    if !published_slot_spec_valid(spec) { return false }
+    decode_published_slot_spec(sb) == .Some(spec)
+        && decode_published_slot_result(rb) == .Some(res)
+        && decode_published_slot_delta(db) == .Some(delta)
+}
+
+@overflow(wrap)
+priv fn pc_rng_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn pc_find_kind(hashes: [u64; 4], metas: [u32; 4], h: u64, m: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if hashes[i] == h && metas[i] == m {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "published_container codecs, validation, and zero-alloc budget" {
+    let spec: PublishedSlotSpec = PublishedSlotSpec {
+        slot: 127u16,
+        insert_mask: 0x15u8,
+        extract_mask: 0x2Au8,
+        flags: PUBLISHED_SLOT_FILTERED | PUBLISHED_SLOT_ALLOW_COMPONENTS | PUBLISHED_SLOT_FILTER_MATCH_META,
+        count: 12u32,
+        limit: 64u32,
+        item_hash: 0x1122_3344_5566_7788u64,
+        meta_id: 0x8000_0007u32,
+        filter_item_hash: 0xAABB_CCDD_EEFF_0011u64,
+        filter_meta_id: 42u32,
+        expected_seq: 9876543210u64,
+    }
+    let res: PublishedSlotResult = PublishedSlotResult {
+        status: PUBLISHED_SLOT_PENDING_DELTAS,
+        seq: 42u64,
+        epoch: 7u64,
+        item_hash: 0xDEAD_BEEFu64,
+        meta_id: 19u32,
+        count: 5u32,
+        pending_deltas: 3u32,
+    }
+    let delta: PublishedSlotDelta = PublishedSlotDelta {
+        seq: 100u64,
+        epoch: 9u64,
+        item_hash: 0xCAFE_BABEu64,
+        dim: -1i32,
+        x: -17i32,
+        y: 64i32,
+        z: 300i32,
+        meta_id: 55u32,
+        delta: -4i32,
+        new_count: 11u32,
+        slot: 3u16,
+        kind: PUBLISHED_DELTA_EXTRACT,
+        flags: 0u8,
+    }
+    assert pc_codecs_zero_alloc(spec, res, delta)
+
+    let sb: [u8; 48] = [0u8; 48]
+    assert encode_published_slot_spec(mut sb, spec)
+    assert decode_published_slot_spec(sb[0u64..47u64]) is .None
+    sb[47u64] = 1u8
+    assert decode_published_slot_spec(sb) is .None
+
+    let bad: PublishedSlotSpec = published_slot_plain(0u16, 10u64, 1u32, 64u32, 0x3Fu8, 0x3Fu8, 0u64)
+    assert published_slot_spec_valid(bad)
+    let b1: PublishedSlotSpec = bad
+    b1.slot = 128u16
+    assert !published_slot_spec_valid(b1)
+    let b2: PublishedSlotSpec = bad
+    b2.meta_id = 5u32
+    assert !published_slot_spec_valid(b2)
+    let b3: PublishedSlotSpec = bad
+    b3.flags = PUBLISHED_SLOT_ALLOW_COMPONENTS
+    b3.meta_id = PUBLISHED_META_ID_INVALID
+    assert !published_slot_spec_valid(b3)
+    let b4: PublishedSlotSpec = bad
+    b4.count = 0u32
+    assert !published_slot_spec_valid(b4)
+    let b5: PublishedSlotSpec = bad
+    b5.insert_mask = 0x40u8
+    assert !published_slot_spec_valid(b5)
+    let b6: PublishedSlotSpec = bad
+    b6.limit = 100u32
+    assert !published_slot_spec_valid(b6)
+    let b7: PublishedSlotSpec = bad
+    b7.flags = PUBLISHED_SLOT_FILTER_MATCH_META
+    assert !published_slot_spec_valid(b7)
+
+    assert published_face_bit(0u8) == 1u8
+    assert published_face_bit(5u8) == 32u8
+    assert published_face_bit(6u8) == 0u8
+    assert published_owner_key_for_mod_id("storagedrawers") == published_owner_key_for_mod_id("storagedrawers")
+    assert published_owner_key_for_mod_id("storagedrawers") != published_owner_key_for_mod_id("toms_storage")
+    assert published_owner_key_for_mod_id("storagedrawers") != published_owner_key_for_slot(0u16)
+}
+
+test "comparator_set and published_container SimHost lifecycle, filters, and >64 drain" {
+    let s = sim_new()
+    let owner_a: u64 = published_owner_key_for_mod_id("mod_a")
+    let owner_b: u64 = published_owner_key_for_mod_id("mod_b")
+    sim_container_set_owner(s, owner_a)
+
+    provide { SimHost(s) } {
+        assert sim_comparator_get(s, 0i32, -1i32, 64i32, -1i32) == 0u8
+        WorldWrite.comparator_set(0i32, -1i32, 64i32, -1i32, 99u8)
+        assert sim_comparator_get(s, 0i32, -1i32, 64i32, -1i32) == 15u8
+        WorldWrite.comparator_set(0i32, 20i32, 64i32, 0i32, 7u8)
+        assert sim_comparator_get(s, 0i32, 20i32, 64i32, 0i32) == 7u8
+
+        let r0: PublishedSlotResult = WorldWrite.container_publish_slot(
+            0i32, -1i32, 64i32, -1i32,
+            published_slot_plain(0u16, 0u64, 0u32, 99u32, published_face_bit(1u8), published_face_bit(0u8), 0u64),
+        )
+        assert r0.is_ok()
+
+        // Plain-only rejects component-bearing stack.
+        assert sim_container_hopper_insert(s, 0i32, -1i32, 64i32, -1i32, 0u16, 1u8, 0x10u64, 7u32, 1u32, 64u32) == 0u32
+        // Push 80 single-item inserts to verify >64 chunked drain through WorldWrite.
+        let k: u32 = 0u32
+        while k < 80u32 {
+            assert sim_container_hopper_insert(s, 0i32, -1i32, 64i32, -1i32, 0u16, 1u8, 0x10u64, 0u32, 1u32, 99u32) == 1u32
+            k += 1u32
+        }
+
+        // Cross-mod publish and unpublish rejected.
+        sim_container_set_owner(s, owner_b)
+        let rb: PublishedSlotResult = WorldWrite.container_publish_slot(
+            0i32, -1i32, 64i32, -1i32,
+            published_slot_plain(1u16, 0u64, 0u32, 64u32, 0x3Fu8, 0x3Fu8, 0u64),
+        )
+        assert rb.status == PUBLISHED_SLOT_NOT_OWNER
+        assert !WorldWrite.container_unpublish(0i32, -1i32, 64i32, -1i32, PUBLISHED_SLOT_ALL)
+
+        // Chunk unload (-1, -1) evicts comparator and slot while keeping all 80 deltas and chunk (1, 0).
+        assert sim_container_evict_chunk(s, 0i32, -1i32, -1i32) == 1u32
+        assert sim_comparator_get(s, 0i32, -1i32, 64i32, -1i32) == 0u8
+        assert sim_comparator_get(s, 0i32, 20i32, 64i32, 0i32) == 7u8
+
+        sim_container_set_owner(s, owner_a)
+        let blocked: PublishedSlotResult = WorldWrite.container_publish_slot(
+            0i32, -1i32, 64i32, -1i32,
+            published_slot_plain(0u16, 0u64, 0u32, 64u32, 0x3Fu8, 0x3Fu8, 0u64),
+        )
+        assert blocked.status == PUBLISHED_SLOT_PENDING_DELTAS && blocked.pending_deltas == 80u32
+
+        let out: [PublishedSlotDelta; 100] = [published_slot_delta_empty(); 100]
+        let got: u32 = WorldWrite.container_drain_deltas(mut out)
+        assert got == 80u32
+        assert out[0u64].new_count == 1u32 && out[79u64].new_count == 80u32
+
+        // Clearing comparator with 0 removes entry.
+        WorldWrite.comparator_set(0i32, 20i32, 64i32, 0i32, 0u8)
+        assert sim_comparator_get(s, 0i32, 20i32, 64i32, 0i32) == 0u8
+    }
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
+
+test "published_container 6000-step randomized conservation with unload and reload" {
+    let s = sim_new()
+    let owner: u64 = published_owner_key_for_mod_id("conservation_mod")
+    sim_container_set_owner(s, owner)
+
+    let hashes: [u64; 4] = [0x1001u64, 0x1002u64, 0x1003u64, 0x1001u64]
+    let metas: [u32; 4] = [0u32, 0u32, 0u32, 42u32]
+    let max_stacks: [u32; 4] = [64u32, 16u32, 1u32, 16u32]
+    let limits: [u32; 4] = [1u32, 4u32, 16u32, 64u32]
+
+    let hopper: [i64; 4] = [400i64, 400i64, 400i64, 400i64]
+    let reserve: [i64; 4] = [400i64, 400i64, 400i64, 400i64]
+    let initial: [i64; 4] = [800i64, 800i64, 800i64, 800i64]
+
+    // 2 positions (x = 0 and x = -20) x 4 slots = 8 flat slots.
+    let mod_kind: [i32; 8] = [-1i32; 8]
+    let mod_count: [u32; 8] = [0u32; 8]
+    let mod_seq: [u64; 8] = [0u64; 8]
+    let slot_lim: [u32; 8] = [1u32, 4u32, 16u32, 64u32, 4u32, 16u32, 64u32, 16u32]
+    let slot_ins: [u8; 8] = [0x02u8, 0x3Cu8, 0x3Fu8, 0x00u8, 0x02u8, 0x3Cu8, 0x3Fu8, 0x00u8]
+    let slot_ext: [u8; 8] = [0x01u8, 0x01u8, 0x3Fu8, 0x3Fu8, 0x01u8, 0x01u8, 0x3Fu8, 0x3Fu8]
+    let slot_flags: [u16; 8] = [
+        0u16, PUBLISHED_SLOT_FILTERED, PUBLISHED_SLOT_ALLOW_COMPONENTS, 0u16,
+        0u16, PUBLISHED_SLOT_FILTERED, PUBLISHED_SLOT_ALLOW_COMPONENTS, 0u16,
+    ]
+
+    provide { SimHost(s) } {
+        let init_i: u64 = 0u64
+        while init_i < 8u64 {
+            let px: i32 = if init_i < 4u64 { 0i32 } else { -20i32 }
+            let sl: u16 = (init_i % 4u64).to_u16()
+            if sl == 3u16 {
+                mod_kind[init_i] = 0i32
+                mod_count[init_i] = 6u32
+                reserve[0u64] -= 6i64
+            }
+            let spec: PublishedSlotSpec = PublishedSlotSpec {
+                slot: sl,
+                insert_mask: slot_ins[init_i],
+                extract_mask: slot_ext[init_i],
+                flags: slot_flags[init_i],
+                count: mod_count[init_i],
+                limit: slot_lim[init_i],
+                item_hash: if mod_count[init_i] == 0u32 { 0u64 } else { hashes[0u64] },
+                meta_id: 0u32,
+                filter_item_hash: if (slot_flags[init_i] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                filter_meta_id: 0u32,
+                expected_seq: 0u64,
+            }
+            let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, px, 64i32, 0i32, spec)
+            assert pr.is_ok()
+            mod_seq[init_i] = pr.seq
+            init_i += 1u64
+        }
+
+        let rng: u64 = 0x6D61_7272_6F77_0481u64
+        let loaded: bool = true
+        let last_seq: u64 = 0u64
+        let inserts: u32 = 0u32
+        let extracts: u32 = 0u32
+        let produces: u32 = 0u32
+        let consumes: u32 = 0u32
+        let stale_rej: u32 = 0u32
+        let pend_rej: u32 = 0u32
+        let unloads: u32 = 0u32
+        let reloads: u32 = 0u32
+        let drain_buf: [PublishedSlotDelta; 16] = [published_slot_delta_empty(); 16]
+
+        let step: u32 = 0u32
+        while step < 6000u32 {
+            let fi: u64 = pc_rng_next(mut rng) % 8u64
+            let px: i32 = if fi < 4u64 { 0i32 } else { -20i32 }
+            let sl: u16 = (fi % 4u64).to_u16()
+            let face: u8 = (pc_rng_next(mut rng) % 6u64).to_u8()
+            let act: u64 = pc_rng_next(mut rng) % 100u64
+            if !loaded && (pc_rng_next(mut rng) % 5u64) == 0u64 {
+                act = 99u64
+            }
+
+            if act < 32u64 {
+                let k: u64 = pc_rng_next(mut rng) % 4u64
+                if (pc_rng_next(mut rng) % 10u64) < 7u64 {
+                    if sim_container_slot_get(s, 0i32, px, 64i32, 0i32, sl) is .Some(cs) {
+                        if cs.insert_mask != 0u8 {
+                            let fb: u8 = 0u8
+                            while fb < 6u8 {
+                                if (cs.insert_mask & (1u8 << fb)) != 0u8 {
+                                    face = fb
+                                    break
+                                }
+                                fb += 1u8
+                            }
+                        }
+                        if cs.count > 0u32 {
+                            if pc_find_kind(hashes, metas, cs.item_hash, cs.meta_id) is .Some(ck) {
+                                k = ck
+                            }
+                        } else if (cs.flags & PUBLISHED_SLOT_FILTERED) != 0u16 {
+                            k = 0u64
+                        } else if (cs.flags & PUBLISHED_SLOT_ALLOW_COMPONENTS) == 0u16 {
+                            k = pc_rng_next(mut rng) % 3u64
+                        }
+                    }
+                }
+                let want: u32 = if act < 18u64 { 1u32 } else { 1u32 + (pc_rng_next(mut rng) % 8u64).to_u32() }
+                if hopper[k] > 0i64 {
+                    let avail: u32 = if hopper[k] < want.to_i64() { hopper[k].to_u32() } else { want }
+                    let moved: u32 = sim_container_hopper_insert(
+                        s, 0i32, px, 64i32, 0i32, sl, face, hashes[k], metas[k], avail, max_stacks[k],
+                    )
+                    if !loaded { assert moved == 0u32 }
+                    if metas[k] != 0u32 && (slot_flags[fi] & PUBLISHED_SLOT_ALLOW_COMPONENTS) == 0u16 {
+                        assert moved == 0u32
+                    }
+                    hopper[k] -= moved.to_i64()
+                    if moved > 0u32 { inserts += 1u32 }
+                }
+            } else if act < 52u64 {
+                if (pc_rng_next(mut rng) % 10u64) < 7u64 {
+                    if sim_container_slot_get(s, 0i32, px, 64i32, 0i32, sl) is .Some(cs) {
+                        if cs.extract_mask != 0u8 {
+                            let fb: u8 = 0u8
+                            while fb < 6u8 {
+                                if (cs.extract_mask & (1u8 << fb)) != 0u8 {
+                                    face = fb
+                                    break
+                                }
+                                fb += 1u8
+                            }
+                        }
+                    }
+                }
+                let want: u32 = if act < 42u64 { 1u32 } else { 1u32 + (pc_rng_next(mut rng) % 6u64).to_u32() }
+                let ex: SimPublishedExtracted = sim_container_hopper_extract(s, 0i32, px, 64i32, 0i32, sl, face, want)
+                if !loaded { assert ex.count == 0u32 }
+                if ex.count > 0u32 {
+                    let .Some(k) = pc_find_kind(hashes, metas, ex.item_hash, ex.meta_id) else {
+                        assert false
+                        return
+                    }
+                    hopper[k] += ex.count.to_i64()
+                    extracts += 1u32
+                }
+            } else if act < 64u64 {
+                if loaded {
+                    let batch: u64 = if (pc_rng_next(mut rng) & 1u64) == 0u64 { 1u64 + (pc_rng_next(mut rng) % 4u64) } else { 16u64 }
+                    let got: u32 = WorldWrite.container_drain_deltas(mut drain_buf[0u64..batch])
+                    let di: u64 = 0u64
+                    while di < got.to_u64() {
+                        let d: PublishedSlotDelta = drain_buf[di]
+                        assert d.seq > last_seq
+                        last_seq = d.seq
+                        let dfi: u64 = (if d.x == 0i32 { 0u64 } else { 4u64 }) + d.slot.to_u64()
+                        let .Some(dk) = pc_find_kind(hashes, metas, d.item_hash, d.meta_id) else {
+                            assert false
+                            return
+                        }
+                        if d.delta > 0i32 {
+                            assert mod_count[dfi] == 0u32 || mod_kind[dfi] == dk.to_i32()
+                            mod_kind[dfi] = dk.to_i32()
+                            mod_count[dfi] += d.delta.to_u32()
+                        } else {
+                            let sub: u32 = (-d.delta).to_u32()
+                            assert mod_kind[dfi] == dk.to_i32() && mod_count[dfi] >= sub
+                            mod_count[dfi] -= sub
+                            if mod_count[dfi] == 0u32 { mod_kind[dfi] = -1i32 }
+                        }
+                        assert mod_count[dfi] == d.new_count
+                        if sim_container_slot_get(s, 0i32, d.x, 64i32, 0i32, d.slot).is_some() {
+                            mod_seq[dfi] = d.seq
+                        } else {
+                            mod_seq[dfi] = 0u64
+                        }
+                        di += 1u64
+                    }
+                    if (pc_rng_next(mut rng) % 3u64) == 0u64 {
+                        let bi: u64 = 0u64
+                        while bi < 8u64 {
+                            let bx: i32 = if bi < 4u64 { 0i32 } else { -20i32 }
+                            let bsl: u16 = (bi % 4u64).to_u16()
+                            if sim_container_slot_get(s, 0i32, bx, 64i32, 0i32, bsl).is_none() {
+                                let mk: i32 = mod_kind[bi]
+                                let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, bx, 64i32, 0i32, PublishedSlotSpec {
+                                    slot: bsl,
+                                    insert_mask: slot_ins[bi],
+                                    extract_mask: slot_ext[bi],
+                                    flags: slot_flags[bi],
+                                    count: mod_count[bi],
+                                    limit: slot_lim[bi],
+                                    item_hash: if mk < 0i32 { 0u64 } else { hashes[mk.to_u64()] },
+                                    meta_id: if mk < 0i32 { 0u32 } else { metas[mk.to_u64()] },
+                                    filter_item_hash: if (slot_flags[bi] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                                    filter_meta_id: 0u32,
+                                    expected_seq: 0u64,
+                                })
+                                if pr.is_ok() { mod_seq[bi] = pr.seq }
+                            }
+                            bi += 1u64
+                        }
+                    }
+                }
+            } else if act < 74u64 {
+                if loaded {
+                    let allow_c: bool = (slot_flags[fi] & PUBLISHED_SLOT_ALLOW_COMPONENTS) != 0u16
+                    let k: u64 = if mod_count[fi] > 0u32 {
+                        mod_kind[fi].to_u64()
+                    } else if allow_c {
+                        pc_rng_next(mut rng) % 4u64
+                    } else {
+                        pc_rng_next(mut rng) % 3u64
+                    }
+                    let add: u32 = 1u32 + (pc_rng_next(mut rng) % 4u64).to_u32()
+                    if reserve[k] >= add.to_i64() && mod_count[fi] + add <= MAX_PUBLISHED_SLOT_LIMIT {
+                        let nc: u32 = mod_count[fi] + add
+                        let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, px, 64i32, 0i32, PublishedSlotSpec {
+                            slot: sl,
+                            insert_mask: slot_ins[fi],
+                            extract_mask: slot_ext[fi],
+                            flags: slot_flags[fi],
+                            count: nc,
+                            limit: slot_lim[fi],
+                            item_hash: hashes[k],
+                            meta_id: metas[k],
+                            filter_item_hash: if (slot_flags[fi] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                            filter_meta_id: 0u32,
+                            expected_seq: mod_seq[fi],
+                        })
+                        if pr.is_ok() {
+                            reserve[k] -= add.to_i64()
+                            mod_kind[fi] = k.to_i32()
+                            mod_count[fi] = nc
+                            mod_seq[fi] = pr.seq
+                            produces += 1u32
+                        } else if pr.status == PUBLISHED_SLOT_PENDING_DELTAS {
+                            pend_rej += 1u32
+                        } else if pr.status == PUBLISHED_SLOT_STALE_SEQ {
+                            if pr.seq == 0u64 { mod_seq[fi] = 0u64 }
+                            stale_rej += 1u32
+                        }
+                    }
+                }
+            } else if act < 84u64 {
+                if loaded && mod_count[fi] > 0u32 {
+                    let k: u64 = mod_kind[fi].to_u64()
+                    let take: u32 = 1u32 + (pc_rng_next(mut rng) % mod_count[fi].to_u64()).to_u32()
+                    let nc: u32 = mod_count[fi] - take
+                    let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, px, 64i32, 0i32, PublishedSlotSpec {
+                        slot: sl,
+                        insert_mask: slot_ins[fi],
+                        extract_mask: slot_ext[fi],
+                        flags: slot_flags[fi],
+                        count: nc,
+                        limit: slot_lim[fi],
+                        item_hash: if nc == 0u32 { 0u64 } else { hashes[k] },
+                        meta_id: if nc == 0u32 { 0u32 } else { metas[k] },
+                        filter_item_hash: if (slot_flags[fi] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                        filter_meta_id: 0u32,
+                        expected_seq: mod_seq[fi],
+                    })
+                    if pr.is_ok() {
+                        reserve[k] += take.to_i64()
+                        mod_count[fi] = nc
+                        if nc == 0u32 { mod_kind[fi] = -1i32 }
+                        mod_seq[fi] = pr.seq
+                        consumes += 1u32
+                    } else if pr.status == PUBLISHED_SLOT_PENDING_DELTAS {
+                        pend_rej += 1u32
+                    } else if pr.status == PUBLISHED_SLOT_STALE_SEQ {
+                        if pr.seq == 0u64 { mod_seq[fi] = 0u64 }
+                        stale_rej += 1u32
+                    }
+                }
+            } else if act < 90u64 {
+                if loaded {
+                    let snap: Option<SimPublishedSlot> = sim_container_slot_get(s, 0i32, px, 64i32, 0i32, sl)
+                    let bogus: u64 = match snap {
+                        .Some(sp) => sp.seq - 1u64,
+                        .None => 1u64 + (pc_rng_next(mut rng) % 30u64),
+                    }
+                    let pr: PublishedSlotResult = WorldWrite.container_publish_slot(
+                        0i32, px, 64i32, 0i32,
+                        published_slot_plain(sl, hashes[0u64], 64u32, 64u32, 0x3Fu8, 0x3Fu8, bogus),
+                    )
+                    assert !pr.is_ok()
+                    assert pr.status == PUBLISHED_SLOT_STALE_SEQ || pr.status == PUBLISHED_SLOT_PENDING_DELTAS
+                    stale_rej += 1u32
+                }
+            } else if act < 94u64 {
+                if loaded {
+                    let new_lim: u32 = limits[pc_rng_next(mut rng) % 4u64]
+                    let new_ins: u8 = (pc_rng_next(mut rng) % 64u64).to_u8()
+                    let new_ext: u8 = (pc_rng_next(mut rng) % 64u64).to_u8()
+                    let mk: i32 = mod_kind[fi]
+                    let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, px, 64i32, 0i32, PublishedSlotSpec {
+                        slot: sl,
+                        insert_mask: new_ins,
+                        extract_mask: new_ext,
+                        flags: slot_flags[fi],
+                        count: mod_count[fi],
+                        limit: new_lim,
+                        item_hash: if mk < 0i32 { 0u64 } else { hashes[mk.to_u64()] },
+                        meta_id: if mk < 0i32 { 0u32 } else { metas[mk.to_u64()] },
+                        filter_item_hash: if (slot_flags[fi] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                        filter_meta_id: 0u32,
+                        expected_seq: mod_seq[fi],
+                    })
+                    if pr.is_ok() {
+                        slot_lim[fi] = new_lim
+                        slot_ins[fi] = new_ins
+                        slot_ext[fi] = new_ext
+                        mod_seq[fi] = pr.seq
+                    } else if pr.status == PUBLISHED_SLOT_STALE_SEQ && pr.seq == 0u64 {
+                        mod_seq[fi] = 0u64
+                    }
+                }
+            } else if act < 97u64 {
+                let sub: u64 = pc_rng_next(mut rng) % 3u64
+                if sub == 0u64 && loaded {
+                    if WorldWrite.container_unpublish(0i32, px, 64i32, 0i32, sl) {
+                        mod_seq[fi] = 0u64
+                    }
+                } else if sub == 1u64 {
+                    let _ = sim_container_evict_pos(s, 0i32, px, 64i32, 0i32)
+                } else {
+                    let _ = sim_container_evict_chunk(s, 0i32, px >> 4i32, 0i32)
+                }
+            } else if loaded {
+                let _ = sim_container_unload_owner(s, owner)
+                loaded = false
+                unloads += 1u32
+            } else {
+                loaded = true
+                let ri: u64 = 0u64
+                while ri < 8u64 {
+                    mod_seq[ri] = 0u64
+                    let rx: i32 = if ri < 4u64 { 0i32 } else { -20i32 }
+                    let rsl: u16 = (ri % 4u64).to_u16()
+                    let mk: i32 = mod_kind[ri]
+                    let pr: PublishedSlotResult = WorldWrite.container_publish_slot(0i32, rx, 64i32, 0i32, PublishedSlotSpec {
+                        slot: rsl,
+                        insert_mask: slot_ins[ri],
+                        extract_mask: slot_ext[ri],
+                        flags: slot_flags[ri],
+                        count: mod_count[ri],
+                        limit: slot_lim[ri],
+                        item_hash: if mk < 0i32 { 0u64 } else { hashes[mk.to_u64()] },
+                        meta_id: if mk < 0i32 { 0u32 } else { metas[mk.to_u64()] },
+                        filter_item_hash: if (slot_flags[ri] & PUBLISHED_SLOT_FILTERED) != 0u16 { hashes[0u64] } else { 0u64 },
+                        filter_meta_id: 0u32,
+                        expected_seq: 0u64,
+                    })
+                    if pr.is_ok() {
+                        mod_seq[ri] = pr.seq
+                    } else {
+                        assert pr.status == PUBLISHED_SLOT_PENDING_DELTAS
+                        pend_rej += 1u32
+                    }
+                    ri += 1u64
+                }
+                reloads += 1u32
+            }
+
+            // Per-step exact conservation check across every (item_hash, meta_id).
+            let pend_sum: [i64; 4] = std.sync.Shared.with_mutex<SimState, [i64; 4]>(
+                s,
+                |mut st: SimState| -> [i64; 4] {
+                    let acc: [i64; 4] = [0i64; 4]
+                    let pi: u64 = 0u64
+                    while pi < st.containers.deltas.len() {
+                        let d: PublishedSlotDelta = st.containers.deltas[pi].delta
+                        if pc_find_kind(hashes, metas, d.item_hash, d.meta_id) is .Some(dk) {
+                            acc[dk] += d.delta.to_i64()
+                        }
+                        pi += 1u64
+                    }
+                    acc
+                },
+            )
+            let seen: [i64; 4] = [0i64; 4]
+            let ki: u64 = 0u64
+            while ki < 4u64 {
+                seen[ki] = hopper[ki] + reserve[ki] + pend_sum[ki]
+                ki += 1u64
+            }
+            let si: u64 = 0u64
+            while si < 8u64 {
+                if mod_count[si] > 0u32 {
+                    seen[mod_kind[si].to_u64()] += mod_count[si].to_i64()
+                }
+                si += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < 4u64 {
+                assert seen[ci] == initial[ci]
+                ci += 1u64
+            }
+            step += 1u32
+        }
+
+        // Final full drain and exact parity check.
+        while true {
+            let got: u32 = WorldWrite.container_drain_deltas(mut drain_buf)
+            if got == 0u32 { break }
+            let di: u64 = 0u64
+            while di < got.to_u64() {
+                let d: PublishedSlotDelta = drain_buf[di]
+                assert d.seq > last_seq
+                last_seq = d.seq
+                let dfi: u64 = (if d.x == 0i32 { 0u64 } else { 4u64 }) + d.slot.to_u64()
+                let .Some(dk) = pc_find_kind(hashes, metas, d.item_hash, d.meta_id) else {
+                    assert false
+                    return
+                }
+                if d.delta > 0i32 {
+                    mod_kind[dfi] = dk.to_i32()
+                    mod_count[dfi] += d.delta.to_u32()
+                } else {
+                    mod_count[dfi] -= (-d.delta).to_u32()
+                    if mod_count[dfi] == 0u32 { mod_kind[dfi] = -1i32 }
+                }
+                assert mod_count[dfi] == d.new_count
+                di += 1u64
+            }
+        }
+        let end_tot: [i64; 4] = [0i64; 4]
+        let ek: u64 = 0u64
+        while ek < 4u64 {
+            end_tot[ek] = hopper[ek] + reserve[ek]
+            ek += 1u64
+        }
+        let es: u64 = 0u64
+        while es < 8u64 {
+            if mod_count[es] > 0u32 {
+                end_tot[mod_kind[es].to_u64()] += mod_count[es].to_i64()
+            }
+            es += 1u64
+        }
+        let ec: u64 = 0u64
+        while ec < 4u64 {
+            assert end_tot[ec] == initial[ec]
+            ec += 1u64
+        }
+        assert inserts > 200u32 && extracts > 100u32
+        assert produces > 50u32 && consumes > 30u32
+        assert stale_rej > 50u32 && pend_rej > 20u32
+        assert unloads > 10u32 && reloads > 10u32
+    }
+
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

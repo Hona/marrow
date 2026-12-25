@@ -243,6 +243,9 @@ pub const RT_REDSTONE_OP_SET: u8 = 1u8
 /// `MRS1` record opcode: native-to-host watch subscription for a queried block position.
 pub const RT_REDSTONE_OP_WATCH: u8 = 2u8
 
+/// `MRS1` record opcode: native-to-host emitted comparator analog output update (`0..=15`).
+pub const RT_REDSTONE_OP_COMPARATOR_SET: u8 = 3u8
+
 /// Maximum queued `MRS1` redstone actions retained on `HostBridge` before dropping new entries.
 pub const RT_REDSTONE_MAX_PENDING: u64 = 4096u64
 
@@ -885,6 +888,16 @@ pub struct HostBridge {
     pub pending_act_cancels: [u64; 4]
     /// Whether an unscoped caller (no active mod slot) has queued a live `wire.CMD_ACT`.
     pub act_unscoped_seen: bool
+    /// 256-bit mask of mod slots that have published at least one container slot.
+    pub container_slots_seen: [u64; 4]
+    /// 256-bit mask of mod slots awaiting a host-side `SYNC_OP_CONTAINER_UNLOAD_OWNER`.
+    pub pending_container_unloads: [u64; 4]
+    /// Stable owner key recorded per mod slot for container unload after `mod_ids` clears.
+    pub container_slot_owners: [u64; 256]
+    /// Whether an unscoped caller has published a container slot.
+    pub container_unscoped_seen: bool
+    /// Whether a host-side `SYNC_OP_CONTAINER_UNLOAD_ALL` is pending flush.
+    pub pending_container_unload_all: bool
     /// Whether a host-side cancel-all `wire.CMD_ACT` frame is awaiting flush.
     pub pending_act_cancel_all: bool
     /// Pending numeric widget focus ID staged by `Ui.set_focus` (`0` when unset or cleared).
@@ -1815,6 +1828,11 @@ pub fn HostBridge.new() -> HostBridge {
         act_slots_seen: [0u64; 4],
         pending_act_cancels: [0u64; 4],
         act_unscoped_seen: false,
+        container_slots_seen: [0u64; 4],
+        pending_container_unloads: [0u64; 4],
+        container_slot_owners: [0u64; 256],
+        container_unscoped_seen: false,
+        pending_container_unload_all: false,
         pending_act_cancel_all: false,
         pending_ui_focus_id: 0u64,
         pending_clipboard: .None,

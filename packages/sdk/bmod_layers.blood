@@ -7051,6 +7051,92 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         if !encode_loot_edit(mut req, edit) { return false }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_EDIT, req)
     }
+    fn comparator_set(dim: i32, x: i32, y: i32, z: i32, level: u8) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return
+        }
+        let req: [u8; 17] = [0u8; 17]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        req[16u64] = level
+        bmod_call_void(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPARATOR_SET, req)
+    }
+    fn container_publish_slot(dim: i32, x: i32, y: i32, z: i32, spec: PublishedSlotSpec) -> PublishedSlotResult {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return published_slot_result_status(PUBLISHED_SLOT_UNAVAILABLE)
+        }
+        if !published_slot_spec_valid(spec) {
+            return published_slot_result_status(PUBLISHED_SLOT_INVALID)
+        }
+        let req: [u8; 64] = [0u8; 64]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let _enc: bool = encode_published_slot_spec(mut req[16u64..64u64], spec)
+        let resp: [u8; 40] = [0u8; 40]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CONTAINER_PUBLISH_SLOT, req, mut resp) else {
+            return published_slot_result_status(PUBLISHED_SLOT_UNAVAILABLE)
+        }
+        if n < PUBLISHED_SLOT_RESULT_WIRE_BYTES {
+            return published_slot_result_status(PUBLISHED_SLOT_UNAVAILABLE)
+        }
+        decode_published_slot_result(resp) ?? published_slot_result_status(PUBLISHED_SLOT_UNAVAILABLE)
+    }
+    fn container_unpublish(dim: i32, x: i32, y: i32, z: i32, slot: u16) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u16_le(mut req, 16u64, slot)
+        wire.put_u16_le(mut req, 18u64, 0u16)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CONTAINER_UNPUBLISH, req)
+    }
+    fn container_drain_deltas(mut out: [PublishedSlotDelta]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || out.len() == 0u64 {
+            return 0u32
+        }
+        let total: u64 = 0u64
+        let max_call: u64 = MAX_PUBLISHED_DRAIN_PER_CALL.to_u64()
+        let req: [u8; 4] = [0u8; 4]
+        let resp: [u8; 3592] = [0u8; 3592]
+        while total < out.len() {
+            let rem_cap: u64 = out.len() - total
+            let want: u64 = if rem_cap < max_call { rem_cap } else { max_call }
+            wire.put_u32_le(mut req, 0u64, want.to_u32())
+            let need: u64 = PUBLISHED_DELTA_DRAIN_HDR_BYTES + want * PUBLISHED_SLOT_DELTA_WIRE_BYTES
+            let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CONTAINER_DRAIN_DELTAS, req, mut resp[0u64..need]) else {
+                break
+            }
+            if n < PUBLISHED_DELTA_DRAIN_HDR_BYTES {
+                break
+            }
+            let written: u64 = wire.get_u32_le(resp, 0u64).to_u64()
+            let remaining: u32 = wire.get_u32_le(resp, 4u64)
+            let avail: u64 = (n - PUBLISHED_DELTA_DRAIN_HDR_BYTES) / PUBLISHED_SLOT_DELTA_WIRE_BYTES
+            let cnt: u64 = if written < want { written } else { want }
+            let lim: u64 = if cnt < avail { cnt } else { avail }
+            let i: u64 = 0u64
+            while i < lim {
+                let at: u64 = PUBLISHED_DELTA_DRAIN_HDR_BYTES + i * PUBLISHED_SLOT_DELTA_WIRE_BYTES
+                if decode_published_slot_delta(resp[at..(at + PUBLISHED_SLOT_DELTA_WIRE_BYTES)]) is .Some(d) {
+                    out[total + i] = d
+                }
+                i += 1u64
+            }
+            total += lim
+            if lim == 0u64 || remaining == 0u32 {
+                break
+            }
+        }
+        total.to_u32()
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {
