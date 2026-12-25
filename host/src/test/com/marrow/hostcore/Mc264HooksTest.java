@@ -7449,17 +7449,122 @@ public final class Mc264HooksTest {
             "public addQuad returns early without reserving when tryAddSubdivided returns true");
     }
 
+    private static void testWorldDimensionsBakeHookSynthetic() throws Exception {
+        ClassFile cf = ClassFile.of();
+        ClassDesc cdWd = ClassDesc.ofInternalName(Mc264Hooks.CLS_WORLD_DIMENSIONS);
+        ClassDesc cdComplete = ClassDesc.ofInternalName(Mc264Hooks.CLS_WORLD_DIMENSIONS + "$Complete");
+        ClassDesc cdReg = ClassDesc.ofInternalName("net/minecraft/core/Registry");
+        ClassDesc cdAdapter = ClassDesc.ofInternalName(Mc264Hooks.ADAPTER);
+        int pub = ClassFile.ACC_PUBLIC;
+        int pubStatic = ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC;
+
+        byte[] regBytes = cf.build(cdReg, cb -> cb.withFlags(pub | ClassFile.ACC_INTERFACE | ClassFile.ACC_ABSTRACT));
+        byte[] completeBytes = cf.build(cdComplete, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, pub, code -> {
+                code.aload(0);
+                code.invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void);
+                code.return_();
+            });
+        });
+        byte[] wdRaw = cf.build(cdWd, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("initial", cdComplete, pub);
+            cb.withMethodBody("<init>", ConstantDescs.MTD_void, pub, code -> {
+                code.aload(0);
+                code.invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void);
+                code.return_();
+            });
+            cb.withMethodBody("bake", MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_WORLD_DIMENSIONS_BAKE), pub, code -> {
+                code.aload(0);
+                code.getfield(cdWd, "initial", cdComplete);
+                code.areturn();
+            });
+        });
+        byte[] adapterBytes = cf.build(cdAdapter, cb -> {
+            cb.withFlags(pub | ClassFile.ACC_FINAL);
+            cb.withField("calls", ConstantDescs.CD_int, pubStatic);
+            cb.withField("lastComplete", cdComplete, pubStatic);
+            cb.withField("lastReg", cdReg, pubStatic);
+            cb.withField("replacement", cdComplete, pubStatic);
+            cb.withMethodBody(
+                "filterBakedDimensions",
+                MethodTypeDesc.ofDescriptor(Mc264Hooks.DESC_FILTER_BAKED_DIMENSIONS),
+                pubStatic,
+                code -> {
+                    code.getstatic(cdAdapter, "calls", ConstantDescs.CD_int);
+                    code.iconst_1();
+                    code.iadd();
+                    code.putstatic(cdAdapter, "calls", ConstantDescs.CD_int);
+                    code.aload(0);
+                    code.putstatic(cdAdapter, "lastComplete", cdComplete);
+                    code.aload(1);
+                    code.putstatic(cdAdapter, "lastReg", cdReg);
+                    code.getstatic(cdAdapter, "replacement", cdComplete);
+                    code.areturn();
+                });
+        });
+
+        ClassHierarchyResolver resolver = ClassFileHooker.offlineResolver(null);
+        for (boolean dedicated : new boolean[] { false, true }) {
+            byte[] patched = Mc264Hooks.patchClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, wdRaw, dedicated, resolver);
+            check(patched != null && patched.length > 0,
+                "synthetic WorldDimensions patched (dedicated=" + dedicated + ")");
+            List<VerifyError> errs = ClassFileHooker.verify(patched, resolver);
+            check(errs.isEmpty(),
+                "synthetic WorldDimensions verifies (dedicated=" + dedicated + "): " + errs);
+            Map<String, byte[]> defs = Map.of(
+                "net.minecraft.core.Registry", regBytes,
+                "net.minecraft.world.level.levelgen.WorldDimensions$Complete", completeBytes,
+                "net.minecraft.world.level.levelgen.WorldDimensions", patched,
+                "com.marrow.mc264.Mc264Adapter", adapterBytes
+            );
+            ClassLoader cl = new ClassLoader(ClassLoader.getPlatformClassLoader()) {
+                @Override
+                protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    byte[] b = defs.get(name);
+                    if (b == null) {
+                        throw new ClassNotFoundException(name);
+                    }
+                    return defineClass(name, b, 0, b.length);
+                }
+            };
+            Class<?> regCls = cl.loadClass("net.minecraft.core.Registry");
+            Class<?> compCls = cl.loadClass("net.minecraft.world.level.levelgen.WorldDimensions$Complete");
+            Class<?> wdCls = cl.loadClass("net.minecraft.world.level.levelgen.WorldDimensions");
+            Class<?> adCls = cl.loadClass("com.marrow.mc264.Mc264Adapter");
+            Object initial = compCls.getConstructor().newInstance();
+            Object replacement = compCls.getConstructor().newInstance();
+            Object reg = Proxy.newProxyInstance(cl, new Class<?>[] { regCls }, (p, m, a) -> null);
+            Object wd = wdCls.getConstructor().newInstance();
+            wdCls.getField("initial").set(wd, initial);
+            adCls.getField("replacement").set(null, replacement);
+            Object out = wdCls.getMethod("bake", regCls).invoke(wd, reg);
+            check(out == replacement
+                    && adCls.getField("calls").getInt(null) == 1
+                    && adCls.getField("lastComplete").get(null) == initial
+                    && adCls.getField("lastReg").get(null) == reg,
+                "patched WorldDimensions.bake passes (complete, datapackDimensions) to filterBakedDimensions (dedicated="
+                    + dedicated + ")");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 88, "expected 88 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 166,
-            "expected 166 base client target classes when agent=false, got "
+        check(serverTargets.size() == 89, "expected 89 dedicated-server target classes, got " + serverTargets.size());
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 167,
+            "expected 167 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 167,
-            "expected 167 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 168,
+            "expected 168 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 168, "expected 168 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 169, "expected 169 client target classes, got " + clientTargets.size());
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, true), "server targets WorldDimensions");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, false, false, false),
+            "base client targets WorldDimensions");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_WORLD_DIMENSIONS, true).size() == 1,
+            "WorldDimensions has 1 common hook");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ENCHANTMENT, true), "server targets Enchantment");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_ENCHANTMENT, true).size() == 3, "Enchantment has 3 common hooks");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_REDSTONE_WIRE_BLOCK, true), "server targets RedstoneWireBlock");
@@ -8099,6 +8204,7 @@ public final class Mc264HooksTest {
         testHeadlessSdl3Synthetic();
         testMc264ClassTransformerSynthetic();
         testNonSaveableMountHooksSynthetic();
+        testWorldDimensionsBakeHookSynthetic();
         Path tmpGame = Files.createTempDirectory("marrow-mc264-test-");
         HostCoreRuntime rt = new HostCoreRuntime(new FfmNativeBackend(), tmpGame, HostAbi.MC_26_4_1, true, false, false);
         try {
@@ -8515,6 +8621,10 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z")
                                 .contains(Mc264Hooks.WORLD_OPS + ".shouldBypassSpawnProtection"),
                             "patched 26.4.1 DedicatedServer.isUnderSpawnProtection calls shouldBypassSpawnProtection");
+                    } else if (Mc264Hooks.CLS_WORLD_DIMENSIONS.equals(internal)) {
+                        check(methodInvokes(patched, "bake", Mc264Hooks.DESC_WORLD_DIMENSIONS_BAKE)
+                                .contains(Mc264Hooks.ADAPTER + ".filterBakedDimensions"),
+                            "patched 26.4.1 WorldDimensions.bake calls Mc264Adapter.filterBakedDimensions");
                     } else if (Mc264Hooks.CLS_END_PLATFORM_FEATURE.equals(internal)) {
                         check(methodInvokes(patched, "createEndPlatform",
                                 "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Z)V")
@@ -9452,6 +9562,7 @@ public final class Mc264HooksTest {
                         || Mc264Hooks.CLS_DISPENSER_BLOCK.equals(internal)
                         || Mc264Hooks.CLS_SERVER_PLACE_RECIPE.equals(internal)
                         || Mc264Hooks.CLS_ORE_FEATURE.equals(internal)
+                        || Mc264Hooks.CLS_WORLD_DIMENSIONS.equals(internal)
                         || Mc264Hooks.CLS_MAPPED_REGISTRY.equals(internal)
                         || Mc264Hooks.CLS_ID_MAPPER.equals(internal)
                         || Mc264Hooks.CLS_DATA_COMPONENT_INITIALIZERS.equals(internal)

@@ -5,7 +5,10 @@ import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
+import com.marrow.hostcore.ClassFileHooker;
+import com.marrow.hostcore.Mc264Hooks;
 import com.marrow.hostcore.McntDefs;
+import com.mojang.serialization.Lifecycle;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PackSyncCodec;
@@ -57,7 +60,16 @@ import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.tags.TagLoader;
+import net.minecraft.core.Holder;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.flag.FeatureFlagSet;
+import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.levelgen.WorldDimensions;
+import net.minecraft.world.level.levelgen.presets.WorldPresets;
 
 /**
  * Direct-typed Minecraft {@code 26.4.1} unit tests for {@link MarrowPayload} pre-allocation caps,
@@ -393,6 +405,7 @@ public final class Mc264HostSpineTest {
                 check(dimRegs.lookupOrThrow(Registries.LEVEL_STEM)
                         .containsKey(Identifier.fromNamespaceAndPath("testgen", "sky_dim")),
                     "RegistryDataLoader froze testgen:sky_dim dimension");
+                testModDimensionStability(vp, worldLookups, dimLookups, worldRegs, dimRegs, loc, vanillaOverworldDimType);
                 layers = layers.replaceFrom(RegistryLayer.DIMENSIONS, dimRegs);
 
                 List<HolderLookup.RegistryLookup<?>> reloadLookups =
@@ -409,6 +422,261 @@ public final class Mc264HostSpineTest {
                 TerrainMaterialBootstrapChecks.runAll(staticTags, staticAccess);
             }
             Runner.testPublishedWorldlyContainerWithRealHopper();
+        }
+
+        private static void testModDimensionStability(
+            VirtualPackV2 vp,
+            List<HolderLookup.RegistryLookup<?>> worldLookups,
+            List<HolderLookup.RegistryLookup<?>> dimLookups,
+            RegistryAccess.Frozen worldRegs,
+            RegistryAccess.Frozen dimRegs,
+            PackLocationInfo marrowLoc,
+            String vanillaOverworldDimType
+        ) throws Exception {
+            ResourceKey<LevelStem> skyKey = ResourceKey.create(
+                Registries.LEVEL_STEM, Identifier.fromNamespaceAndPath("testgen", "sky_dim"));
+            Registry<LevelStem> datapackDims = dimRegs.lookupOrThrow(Registries.LEVEL_STEM);
+            LevelStem skyStem = datapackDims.getValue(skyKey.identifier());
+            check(skyStem != null, "i728 testgen:sky_dim loaded from MarrowPackResources");
+
+            // 1. Mod dimension_type and worldgen entries from MarrowPackResources stay stable via KnownPack.
+            check(worldRegs.allRegistriesLifecycle() == Lifecycle.stable(),
+                "i728 mod worldgen + dimension_type registries are Lifecycle.stable(), got "
+                    + worldRegs.allRegistriesLifecycle());
+            check(datapackDims.registryLifecycle() == Lifecycle.stable(),
+                "i728 datapack LEVEL_STEM registry from MarrowPackResources is Lifecycle.stable()");
+            RegistrationInfo skyDpInfo = datapackDims.registrationInfo(skyKey).orElseThrow();
+            check(skyDpInfo.lifecycle() == Lifecycle.stable()
+                    && skyDpInfo.knownPackInfo().isPresent()
+                    && McntDefs.KNOWN_PACK_ID.equals(skyDpInfo.knownPackInfo().get().id()),
+                "i728 testgen:sky_dim carries marrow_virtual KnownPack");
+
+            // 2. Unpatched WorldDimensions.bake marks the world experimental; filterBakedDimensions restores stable.
+            WorldDimensions normal = WorldPresets.createNormalWorldDimensions(worldRegs);
+            WorldDimensions.Complete rawBaked = normal.bake(datapackDims);
+            check(rawBaked.lifecycle() == Lifecycle.experimental(),
+                "i728 unpatched WorldDimensions.bake marks mod dimension experimental");
+            WorldDimensions.Complete filtered = MarrowPackResources.filterBakedDimensions(rawBaked, datapackDims, vp);
+            check(filtered.lifecycle() == Lifecycle.stable(),
+                "i728 mounted mod dimension bakes as Lifecycle.stable()");
+            check(filtered.lifecycle().add(worldRegs.allRegistriesLifecycle()) == Lifecycle.stable(),
+                "i728 combined worldGenSettingsLifecycle is Lifecycle.stable()");
+            check(filtered.specialWorldProperty() == rawBaked.specialWorldProperty(),
+                "i728 filterBakedDimensions preserves specialWorldProperty");
+            List<ResourceKey<LevelStem>> rawOrder = rawBaked.dimensions().listElements()
+                .map(Holder.Reference::key).toList();
+            List<ResourceKey<LevelStem>> filteredOrder = filtered.dimensions().listElements()
+                .map(Holder.Reference::key).toList();
+            check(rawOrder.equals(filteredOrder) && filteredOrder.contains(skyKey),
+                "i728 filterBakedDimensions preserves exact dimension registration order");
+            check(filtered.dimensions().registrationInfo(skyKey).orElseThrow().lifecycle() == Lifecycle.stable(),
+                "i728 testgen:sky_dim per-entry registrationInfo is Lifecycle.stable()");
+
+            // 3. Vanilla-only world hits the fast path and returns the exact same Complete instance.
+            MappedRegistry<LevelStem> emptyDp = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable());
+            emptyDp.freeze();
+            WorldDimensions.Complete vanillaOnly = normal.bake(emptyDp);
+            check(vanillaOnly.lifecycle() == Lifecycle.stable(), "i728 vanilla-only world is stable");
+            check(MarrowPackResources.filterBakedDimensions(vanillaOnly, emptyDp, vp) == vanillaOnly,
+                "i728 already-stable Complete is returned unchanged");
+
+            // 4. Saved mod dimension absent from datapackDimensions (e.g. safe mode or unmounted) still warns.
+            java.util.LinkedHashMap<ResourceKey<LevelStem>, LevelStem> savedWithSky =
+                new java.util.LinkedHashMap<>(normal.dimensions());
+            savedWithSky.put(skyKey, new LevelStem(skyStem.type(), skyStem.generator()));
+            WorldDimensions.Complete safeModeRaw = new WorldDimensions(savedWithSky).bake(emptyDp);
+            check(MarrowPackResources.filterBakedDimensions(safeModeRaw, emptyDp, vp).lifecycle()
+                    == Lifecycle.experimental(),
+                "i728 saved mod dimension absent from datapackDimensions stays experimental");
+
+            // 5. Unmounted mod (empty VirtualPackV2) still warns even if datapackDims carried the entry.
+            VirtualPackV2 emptyVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            check(MarrowPackResources.filterBakedDimensions(rawBaked, datapackDims, emptyVp).lifecycle()
+                    == Lifecycle.experimental(),
+                "i728 unmounted mod dimension stays experimental");
+
+            // 6. Third-party datapack dimension (other namespace and same namespace) still warns.
+            RegistrationInfo thirdPartyInfo = new RegistrationInfo(Optional.empty(), Lifecycle.experimental());
+            for (String[] idParts : new String[][] { { "other", "dp_dim" }, { "testgen", "dp_extra" } }) {
+                ResourceKey<LevelStem> dpKey = ResourceKey.create(
+                    Registries.LEVEL_STEM, Identifier.fromNamespaceAndPath(idParts[0], idParts[1]));
+                MappedRegistry<LevelStem> mixedDp = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable());
+                mixedDp.register(skyKey, new LevelStem(skyStem.type(), skyStem.generator()), skyDpInfo);
+                mixedDp.register(dpKey, new LevelStem(skyStem.type(), skyStem.generator()), thirdPartyInfo);
+                mixedDp.freeze();
+                WorldDimensions.Complete mixed = MarrowPackResources.filterBakedDimensions(
+                    normal.bake(mixedDp), mixedDp, vp);
+                check(mixed.lifecycle() == Lifecycle.experimental(),
+                    "i728 third-party datapack dimension " + idParts[0] + ":" + idParts[1] + " stays experimental");
+                check(mixed.dimensions().registrationInfo(skyKey).orElseThrow().lifecycle() == Lifecycle.stable()
+                        && mixed.dimensions().registrationInfo(dpKey).orElseThrow().lifecycle()
+                            == Lifecycle.experimental(),
+                    "i728 only mounted mod dimension is promoted alongside " + idParts[0] + ":" + idParts[1]);
+            }
+
+            // 7. Third-party datapack overriding a mounted mod's dimension or adding a dimension_type still warns.
+            String skyJson = "{\"type\":\"testgen:sky_type\",\"generator\":{\"type\":\"minecraft:noise\","
+                + "\"biome_source\":{\"type\":\"minecraft:fixed\",\"biome\":\"testgen:skylands\"},"
+                + "\"settings\":\"minecraft:overworld\"}}";
+            VirtualPackV2 thirdPartyVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            Runner.mountEntries(thirdPartyVp, 0, List.of(
+                new String[] { "data/testgen/dimension/sky_dim.json", skyJson },
+                new String[] { "data/other/dimension_type/dp_type.json", vanillaOverworldDimType }
+            ));
+            MarrowPackResources.syncRuntimeRegistries(thirdPartyVp);
+            PackLocationInfo userLoc = new PackLocationInfo(
+                "file/user_dp", Component.literal("User DP"), PackSource.WORLD, Optional.empty());
+            try (MultiPackResourceManager overrideRm = new MultiPackResourceManager(
+                PackType.SERVER_DATA,
+                List.of(
+                    ServerPacksSource.createVanillaPackSource().fullResources(),
+                    new MarrowPackResources(marrowLoc, vp),
+                    new MarrowPackResources(userLoc, thirdPartyVp)
+                )
+            )) {
+                RegistryAccess.Frozen overrideWorld = RegistryDataLoader
+                    .load(overrideRm, worldLookups, RegistryDataLoader.WORLD_REGISTRIES, Runnable::run)
+                    .join();
+                check(overrideWorld.allRegistriesLifecycle() == Lifecycle.experimental(),
+                    "i728 third-party dimension_type keeps world registries experimental");
+                RegistryAccess.Frozen overrideDims = RegistryDataLoader
+                    .load(overrideRm, dimLookups, RegistryDataLoader.DIMENSION_REGISTRIES, Runnable::run)
+                    .join();
+                Registry<LevelStem> overrideStemReg = overrideDims.lookupOrThrow(Registries.LEVEL_STEM);
+                WorldDimensions.Complete overrideBaked = MarrowPackResources.filterBakedDimensions(
+                    normal.bake(overrideStemReg), overrideStemReg, vp);
+                check(overrideBaked.lifecycle() == Lifecycle.experimental(),
+                    "i728 third-party override of a mod dimension stays experimental");
+            }
+
+            // 8. Extra stacked data layer (marrow_layers/1/...) mod dimension is also treated as stable.
+            VirtualPackV2 layeredVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            Runner.mountEntries(layeredVp, 0, java.util.Collections.singletonList(
+                new String[] { "marrow_layers/1/data/testgen/dimension/layer_dim.json", skyJson }
+            ));
+            MarrowPackResources.syncRuntimeRegistries(layeredVp);
+            ResourceKey<LevelStem> layerKey = ResourceKey.create(
+                Registries.LEVEL_STEM, Identifier.fromNamespaceAndPath("testgen", "layer_dim"));
+            MappedRegistry<LevelStem> layeredDp = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable());
+            layeredDp.register(layerKey, new LevelStem(skyStem.type(), skyStem.generator()), skyDpInfo);
+            layeredDp.freeze();
+            check(MarrowPackResources.filterBakedDimensions(normal.bake(layeredDp), layeredDp, layeredVp).lifecycle()
+                    == Lifecycle.stable(),
+                "i728 extra data layer mod dimension bakes as Lifecycle.stable()");
+
+            // 9. Replaced vanilla dimensions (and any minecraft:* dimension) still warn, even from a mounted mod.
+            VirtualPackV2 replaceVp = new VirtualPackV2(HostAbi.MC_26_4_1);
+            Runner.mountEntries(replaceVp, 0, List.of(
+                new String[] { "data/minecraft/dimension/overworld.json", skyJson },
+                new String[] { "data/minecraft/dimension/the_nether.json", skyJson },
+                new String[] { "data/minecraft/dimension/the_end.json", skyJson },
+                new String[] { "data/minecraft/dimension/custom.json", skyJson }
+            ));
+            MarrowPackResources.syncRuntimeRegistries(replaceVp);
+            for (ResourceKey<LevelStem> vanillaKey : List.of(
+                LevelStem.OVERWORLD,
+                LevelStem.NETHER,
+                LevelStem.END,
+                ResourceKey.create(Registries.LEVEL_STEM, Identifier.withDefaultNamespace("custom"))
+            )) {
+                MappedRegistry<LevelStem> replDp = new MappedRegistry<>(Registries.LEVEL_STEM, Lifecycle.stable());
+                replDp.register(vanillaKey, new LevelStem(skyStem.type(), skyStem.generator()), skyDpInfo);
+                replDp.freeze();
+                WorldDimensions.Complete replBaked = MarrowPackResources.filterBakedDimensions(
+                    normal.bake(replDp), replDp, replaceVp);
+                check(replBaked.lifecycle() == Lifecycle.experimental(),
+                    "i728 replaced/minecraft-namespace dimension " + vanillaKey.identifier() + " stays experimental");
+            }
+
+            // 10. Missing a built-in vanilla dimension (no END) still warns even with a mounted mod dimension.
+            java.util.LinkedHashMap<ResourceKey<LevelStem>, LevelStem> noEnd =
+                new java.util.LinkedHashMap<>(normal.dimensions());
+            noEnd.remove(LevelStem.END);
+            WorldDimensions.Complete noEndBaked = MarrowPackResources.filterBakedDimensions(
+                new WorldDimensions(noEnd).bake(datapackDims), datapackDims, vp);
+            check(noEndBaked.lifecycle() == Lifecycle.experimental(),
+                "i728 world missing minecraft:the_end stays experimental");
+
+            // 11. Vanilla experimental feature flags remain experimental.
+            FeatureFlagSet expFlags = FeatureFlagSet.of(FeatureFlags.VANILLA, FeatureFlags.TRADE_REBALANCE);
+            check(FeatureFlags.isExperimental(expFlags), "i728 vanilla experimental feature flag still detected");
+            check(filtered.lifecycle().add(Lifecycle.experimental()) == Lifecycle.experimental(),
+                "i728 combining experimental feature flag lifecycle stays experimental");
+
+            // 12. End-to-end execution of real 26.4.1 WorldDimensions.class patched by Mc264Hooks.
+            ClassLoader parent = Mc264HostSpineTest.class.getClassLoader();
+            byte[] wdRaw;
+            byte[] entryRaw;
+            try (java.io.InputStream in = parent.getResourceAsStream(Mc264Hooks.CLS_WORLD_DIMENSIONS + ".class");
+                 java.io.InputStream ein = parent.getResourceAsStream(
+                     Mc264Hooks.CLS_WORLD_DIMENSIONS + "$1Entry.class")) {
+                check(in != null && ein != null, "i728 real WorldDimensions class bytes readable");
+                wdRaw = in.readAllBytes();
+                entryRaw = ein.readAllBytes();
+            }
+            java.lang.classfile.ClassHierarchyResolver resolver = ClassFileHooker.resolverFor(parent);
+            byte[] wdPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_WORLD_DIMENSIONS, wdRaw, false, resolver);
+            check(wdPatched != null && ClassFileHooker.verify(wdPatched, resolver).isEmpty(),
+                "i728 real 26.4.1 WorldDimensions patches and verifies cleanly");
+            String wdName = "net.minecraft.world.level.levelgen.WorldDimensions";
+            String entryName = wdName + "$1Entry";
+            ClassLoader patchedCl = new ClassLoader(parent) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if (wdName.equals(name) || entryName.equals(name)) {
+                        synchronized (getClassLoadingLock(name)) {
+                            Class<?> loaded = findLoadedClass(name);
+                            if (loaded == null) {
+                                byte[] bytes = wdName.equals(name) ? wdPatched : entryRaw;
+                                loaded = defineClass(name, bytes, 0, bytes.length);
+                            }
+                            if (resolve) {
+                                resolveClass(loaded);
+                            }
+                            return loaded;
+                        }
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            Class<?> patchedWdCls = patchedCl.loadClass(wdName);
+            Object patchedWd = patchedWdCls.getConstructor(java.util.Map.class).newInstance(normal.dimensions());
+            java.lang.reflect.Method bakeMethod = patchedWdCls.getMethod("bake", Registry.class);
+
+            Path tmp = Files.createTempDirectory("marrow-i728-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true
+            );
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            try {
+                Runner.mountEntries(rt.getVirtualPack(), 0, java.util.Collections.singletonList(
+                    new String[] { "data/testgen/dimension/sky_dim.json", skyJson }
+                ));
+                MarrowPackResources.syncRuntimeRegistries(rt.getVirtualPack());
+                adapter.install();
+                WorldDimensions.Complete liveStable =
+                    (WorldDimensions.Complete) bakeMethod.invoke(patchedWd, datapackDims);
+                check(liveStable.lifecycle() == Lifecycle.stable(),
+                    "i728 patched 26.4.1 WorldDimensions.bake returns stable with mounted mod");
+
+                rt.getVirtualPack().unmountSlot(0);
+                WorldDimensions.Complete liveUnmounted =
+                    (WorldDimensions.Complete) bakeMethod.invoke(patchedWd, datapackDims);
+                check(liveUnmounted.lifecycle() == Lifecycle.experimental(),
+                    "i728 patched 26.4.1 WorldDimensions.bake returns experimental after unmountSlot");
+            } finally {
+                adapter.uninstall();
+                rt.shutdown();
+                try (Stream<Path> walk = Files.walk(tmp)) {
+                    for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+            WorldDimensions.Complete liveNoAdapter =
+                (WorldDimensions.Complete) bakeMethod.invoke(patchedWd, datapackDims);
+            check(liveNoAdapter.lifecycle() == Lifecycle.experimental(),
+                "i728 patched 26.4.1 WorldDimensions.bake returns experimental when no adapter is active");
         }
     }
 
