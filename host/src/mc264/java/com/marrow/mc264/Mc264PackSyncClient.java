@@ -837,8 +837,7 @@ public final class Mc264PackSyncClient {
         }
         Mc264PackSync.SyncResult plan = Mc264PackSync.parseSyncResult(run.stdout(), run.exitCode(), "plan");
         if (!plan.ok()) {
-            int code = plan.policyRejected() ? PackSyncCodec.DECLINE_POLICY_REJECT : PackSyncCodec.DECLINE_FETCH_FAIL;
-            declineAndDisconnect(mc, s, code, plan.errorSummary());
+            declineAndDisconnect(mc, s, plan.declineReasonCode(), plan.errorSummary());
             return;
         }
         List<PackSyncCodec.ManifestEntry> offerEntries = s.offer.manifest().entries();
@@ -1002,8 +1001,7 @@ public final class Mc264PackSyncClient {
         }
         Mc264PackSync.SyncResult applied = Mc264PackSync.parseSyncResult(run.stdout(), run.exitCode(), "apply");
         if (!applied.ok()) {
-            int code = applied.policyRejected() ? PackSyncCodec.DECLINE_POLICY_REJECT : PackSyncCodec.DECLINE_FETCH_FAIL;
-            declineAndDisconnect(mc, s, code, applied.errorSummary());
+            declineAndDisconnect(mc, s, applied.declineReasonCode(), applied.errorSummary());
             return;
         }
         List<Mc264PackSync.SyncModReport> plannedMods = s.planResult.mods();
@@ -1412,13 +1410,40 @@ public final class Mc264PackSyncClient {
         long curCanonHash,
         long curRegDigest
     ) {
+        return canSkipSamePack(
+            offer,
+            serverDirKey,
+            curReqHash,
+            curCanonHash,
+            curRegDigest,
+            swappedFromBaseline,
+            activeRemoteHasServerModIds,
+            activeRemoteServerKey,
+            runtime.mountedClotPaths()
+        );
+    }
+
+    static boolean canSkipSamePack(
+        PackSyncCodec.Offer offer,
+        String serverDirKey,
+        long curReqHash,
+        long curCanonHash,
+        long curRegDigest,
+        boolean swappedFromBaseline,
+        boolean activeRemoteHasServerModIds,
+        String activeRemoteServerKey,
+        List<Path> mounted
+    ) {
         if (curRegDigest != offer.registryIdDigest()) {
             return false;
         }
-        if (curCanonHash != offer.canonicalContentHash()) {
-            return false;
-        }
-        if (curReqHash != offer.requiredPackHash()) {
+        // Match executeRemoteSwap and MarrowPackSyncTask.onReady: a non-zero canonical content
+        // hash equates split and fused .clot layouts, while 0L still requires exact equality on
+        // both canonicalContentHash and requiredPackHash.
+        boolean contentMatches = offer.canonicalContentHash() != 0L
+            ? (curCanonHash == offer.canonicalContentHash())
+            : (curCanonHash == 0L && curReqHash == offer.requiredPackHash());
+        if (!contentMatches) {
             return false;
         }
         // When already swapped onto a remote server, only skip if it is the exact same server key
@@ -1427,8 +1452,7 @@ public final class Mc264PackSyncClient {
             return false;
         }
         // Verify every advertised entry ID, version, and data_only BLAKE3 is mounted locally.
-        List<Path> mounted = runtime.mountedClotPaths();
-        if (mounted.isEmpty()) {
+        if (mounted == null || mounted.isEmpty()) {
             return false;
         }
         HashMap<String, String> localMods = new HashMap<>();
@@ -1997,23 +2021,61 @@ public final class Mc264PackSyncClient {
         return (prop == null || prop.trim().isEmpty()) ? null : prop.trim();
     }
 
-    private static String resolveRawAddress(String transferredAddr, ServerData sd, Connection conn) {
+    /**
+     * Returns the recorded {@code /transfer} destination {@code host:port} for {@code conn},
+     * or {@code null} when {@code conn} was not opened by a server transfer.
+     */
+    String transferredAddressFor(Connection conn) {
+        return conn != null ? transferredAddresses.get(conn) : null;
+    }
+
+    /**
+     * Resolves the effective remote server address for {@code sd} and {@code conn}, preferring
+     * any recorded {@code /transfer} destination over vanilla's retained {@code ServerData.ip}.
+     */
+    String resolveServerAddress(ServerData sd, Connection conn) {
+        return resolveRawAddress(transferredAddressFor(conn), sd, conn);
+    }
+
+    /**
+     * Resolves the effective remote server address for {@code mc}'s active connection, or
+     * {@code ""} when disconnected.
+     */
+    String resolveCurrentServerAddress(Minecraft mc) {
+        if (mc == null) {
+            return "";
+        }
+        ClientPacketListener listener = mc.getConnection();
+        ServerData sd = mc.getCurrentServer();
+        if (sd == null && listener != null) {
+            sd = listener.getServerData();
+        }
+        Connection conn = listener != null ? listener.getConnection() : null;
+        return resolveServerAddress(sd, conn);
+    }
+
+    static String resolveRawAddress(String transferredAddr, String serverDataIp, SocketAddress remoteAddr) {
         if (transferredAddr != null && !transferredAddr.isBlank()) {
             return transferredAddr.trim();
         }
-        if (sd != null && sd.ip != null && !sd.ip.isBlank()) {
-            return sd.ip.trim();
+        if (serverDataIp != null && !serverDataIp.isBlank()) {
+            return serverDataIp.trim();
         }
-        if (conn != null) {
-            SocketAddress sa = conn.getRemoteAddress();
-            if (sa instanceof InetSocketAddress isa) {
-                String norm = TrustedServersStore.normalizeServerKey(isa.getHostString(), isa.getPort());
-                if (norm != null) {
-                    return norm;
-                }
+        if (remoteAddr instanceof InetSocketAddress isa) {
+            String norm = TrustedServersStore.normalizeServerKey(isa.getHostString(), isa.getPort());
+            if (norm != null) {
+                return norm;
             }
         }
         return "";
+    }
+
+    private static String resolveRawAddress(String transferredAddr, ServerData sd, Connection conn) {
+        return resolveRawAddress(
+            transferredAddr,
+            sd != null ? sd.ip : null,
+            conn != null ? conn.getRemoteAddress() : null
+        );
     }
 
     private void submitWorker(Runnable task, Runnable onRejected) {

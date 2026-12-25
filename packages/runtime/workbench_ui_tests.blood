@@ -1462,3 +1462,140 @@ test "workbench_ui_caps_badge_distinguishes_svc_bits_and_manifest_caps" {
         assert b5.label == "on"
     }
 }
+
+test "workbench_ui_data_only_remote_pack_badge_and_version" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            let ch_d: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            if ch_d != 0u64 {
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch_d)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let si: u64 = 0u64
+                while si < 4u64 {
+                    c_sl[0u64].loader.slots[si].active = false
+                    c_sl[0u64].loader.slots[si].quarantined = false
+                    c_sl[0u64].loader.slots[si].version = ""
+                    c_sl[0u64].loader.slots[si].granted_caps = 0u64
+                    c_sl[0u64].loader.slots[si].mods.clear()
+                    si += 1u64
+                }
+                rt_box_put<RuntimeCore>(ch_d, move c_bx)
+            }
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+
+        // Slot 0: remote .bmod in server_mod_ids.
+        // Slot 1: remote data_only pack (0 .bmod, omitted from server_mod_ids, owned by server clot slot 1).
+        // Slot 2: retained local data_only pack (0 .bmod, owned by local clot slot 2).
+        // Slot 3: retained local client .bmod.
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mods.clear()
+            b_sl[0u64].mods.push(ModMeta { slot: 0u32, id: "alpha", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK, traps: 0u32, enabled: true, quarantined: false, last_us: 10u32, has_manifest_caps: true, version: "2.0.0" })
+            b_sl[0u64].mods.push(ModMeta { slot: 1u32, id: "smp_decor", caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32, has_manifest_caps: true, version: "1.2.3" })
+            b_sl[0u64].mods.push(ModMeta { slot: 2u32, id: "local_pack", caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 0u32, has_manifest_caps: true, version: "0.4.0" })
+            b_sl[0u64].mods.push(ModMeta { slot: 3u32, id: "client_hud", caps_mask: 0u64, hooks_mask: wire.HOOK_HUD_2D, traps: 0u32, enabled: true, quarantined: false, last_us: 5u32, has_manifest_caps: true, version: "0.9.0" })
+            let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert("alpha")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let si: u64 = 0u64
+            while si < 4u64 {
+                c_sl[0u64].agent.mod_enabled[si] = true
+                si += 1u64
+            }
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].version = "2.0.0"
+            // Stale version on an inactive loader slot must not mask ModMeta.version.
+            c_sl[0u64].loader.slots[1u64].version = "9.9.9"
+            c_sl[0u64].loader.slots[3u64].active = true
+            c_sl[0u64].loader.slots[3u64].version = "0.9.0"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let a_bx: std.Box<RtGlAux> = rt_box_take<RtGlAux>(ah)
+            let a_sl: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut a_bx)
+            a_sl[0u64].clot_meta_owner[1u64] = 1u16
+            a_sl[0u64].clot_meta_owner[2u64] = 2u16
+            rt_box_put<RtGlAux>(ah, move a_bx)
+        }
+        {
+            let ph: u64 = ps_ensure_handle()
+            let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+            let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+            let bits: [u64; 16] = rt_slot_bit_set([0u64; 16], 0u32)
+            bits = rt_slot_bit_set(bits, 1u32)
+            p_sl[0u64].server_clot_bits = bits
+            rt_box_put<PackSwapBox>(ph, move p_bx)
+        }
+
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        wbt_open_0xff01(f_addr, cc)
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+
+        let .Some(d_row) = wbt_find_node("mod:marrow/wb.mods.smp_decor") else { assert false; return }
+        assert d_row.label.contains("v1.2.3") && !d_row.label.contains("v9.9.9")
+        let .Some(l_row) = wbt_find_node("mod:marrow/wb.mods.local_pack") else { assert false; return }
+        assert l_row.label.contains("v0.4.0")
+
+        let .Some(b_alpha) = wbt_find_node("mod:marrow/wb.mods.alpha.badge") else { assert false; return }
+        let .Some(b_decor) = wbt_find_node("mod:marrow/wb.mods.smp_decor.badge") else { assert false; return }
+        let .Some(b_local) = wbt_find_node("mod:marrow/wb.mods.local_pack.badge") else { assert false; return }
+        let .Some(b_hud) = wbt_find_node("mod:marrow/wb.mods.client_hud.badge") else { assert false; return }
+        assert b_alpha.label == "server"
+        assert b_decor.label == "server"
+        assert b_local.label == "data"
+        assert b_hud.label == "on"
+
+        // Selecting smp_decor shows its SECT_MOD_TABLE version and Server-owned status.
+        wbt_inject_click("mod:marrow/wb.mods.smp_decor")
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(det) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert det.label.contains("smp_decor") && det.label.contains("v1.2.3") && det.label.contains("Server-owned")
+
+        // Filtering by "data" matches both data_only packs and excludes .bmod rows.
+        wbt_inject_text("mod:marrow/wb.filter", "data")
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.mods.smp_decor").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.local_pack").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.alpha").is_none()
+        assert wbt_find_node("mod:marrow/wb.mods.client_hud").is_none()
+        wbt_inject_text("mod:marrow/wb.filter", "")
+
+        // cfg_overlay firewall stays strict: server_mod_ids must not gain smp_decor.
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert !b_sl[0u64].mod_cfg.server_mod_ids.contains("smp_decor")
+            assert b_sl[0u64].mod_cfg.server_mod_ids.contains("alpha")
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+
+        // Outside a remote session (or on a same-pack session without server_clot_bits), data_only renders "data".
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b_decor_local) = wbt_find_node("mod:marrow/wb.mods.smp_decor.badge") else { assert false; return }
+        assert b_decor_local.label == "data"
+    }
+}

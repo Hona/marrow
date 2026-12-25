@@ -70,7 +70,8 @@ public final class Mc264WorldIdentityClient {
             if (sd == null && mc != null) {
                 sd = mc.getCurrentServer();
             }
-            String rawAddr = sd != null ? sd.ip : null;
+            Mc264PackSyncClient psc = ad.packSyncClient();
+            String rawAddr = psc != null ? psc.resolveServerAddress(sd, conn) : (sd != null ? sd.ip : null);
             String fallbackName = sd != null ? sd.name : null;
             if ((rawAddr == null || rawAddr.isBlank()) && conn != null) {
                 SocketAddress remote = conn.getRemoteAddress();

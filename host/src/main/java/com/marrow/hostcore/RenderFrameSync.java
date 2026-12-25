@@ -289,6 +289,22 @@ public final class RenderFrameSync {
         activeOverride = CameraOverride.INACTIVE;
     }
 
+    /** Clears world-space camera pose, history, submersion, and active camera override. */
+    public void clearCamera() {
+        camX = 0.0;
+        camY = 0.0;
+        camZ = 0.0;
+        prevCamX = 0.0;
+        prevCamY = 0.0;
+        prevCamZ = 0.0;
+        hasPrevCam = false;
+        yaw = 0.0f;
+        pitch = 0.0f;
+        eyeInWater = EYE_IN_AIR;
+        cameraOverrideActive = false;
+        activeOverride = CameraOverride.INACTIVE;
+    }
+
     /** Sets OpenGL framebuffer and texture IDs, clamping negative handles to {@code 0}. */
     public void setTargets(int mainFboId, int terrainAtlasTexId, int lightmapTexId) {
         this.mainFboId = Math.max(0, mainFboId);

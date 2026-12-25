@@ -679,6 +679,15 @@ test "pack_swap_full_baseline_a_b_baseline_and_preservation" {
                 rtw_save_cfg_set(mut b_sl[0u64], "alpha", "note", "from-a")
                 rt_box_put<HostBridge>(bh, move b_bx)
             }
+            {
+                let ph: u64 = ps_handle()
+                let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+                let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+                assert rt_slot_bit_get(p_sl[0u64].server_clot_bits, 0u32)
+                assert rt_slot_bit_get(p_sl[0u64].server_clot_bits, 1u32)
+                assert !rt_slot_bit_get(p_sl[0u64].server_clot_bits, 2u32)
+                rt_box_put<PackSwapBox>(ph, move p_bx)
+            }
             // Quarantine & unquarantine `.Both` mod on remote client succeeds!
             assert rt_mod_quarantine_ctl_with(mut c_sl[0u64], "set:alpha") == 0i32
             assert c_sl[0u64].loader.slots[0u64].quarantined
@@ -708,6 +717,13 @@ test "pack_swap_full_baseline_a_b_baseline_and_preservation" {
             assert rt_cfg_server_apply_with(mut c_sl[0u64], snap.view_of()) == 1i32
             assert rt_pack_swap_abort(mut c_sl[0u64], empty) == 0i32
             assert !c_sl[0u64].pack_swap_staging
+            {
+                let ph: u64 = ps_handle()
+                let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+                let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+                assert !wb_any_slot_bit(p_sl[0u64].server_clot_bits)
+                rt_box_put<PackSwapBox>(ph, move p_bx)
+            }
             assert c_sl[0u64].clot_addrs[0u64] == 0u64
             assert c_sl[0u64].host_svc_caps_mask == abi_vtable.SVC_ALL_MASK
             assert rt_pack_swap_commit_with(mut c_sl[0u64], "{\"pack_epoch\":99}") == PACK_SWAP_ERR_STATE

@@ -7,10 +7,12 @@ import com.marrow.hostcore.Blake3;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
+import com.marrow.hostcore.OffHeapRegion;
 import com.marrow.hostcore.PackSyncCodec;
 import com.marrow.hostcore.VersionPolicy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -91,6 +93,7 @@ public final class Mc264PackSyncTest {
             testServerConfigSync(tmp.resolve("cfg"));
             testHostCoreRuntimeSwapSync(tmp.resolve("hcr"));
             testSamePackRemoteScope(tmp.resolve("samepack"));
+            testTransferAddressSamePackSkipAndDisconnect(tmp.resolve("polish"));
             if (hasResources(REQUIRED_NET_RESOURCES)) {
                 testRealPacketSink(tmp.resolve("pkt"));
             } else {
@@ -680,6 +683,45 @@ public final class Mc264PackSyncTest {
         check(!badSens.ok() && badSens.policyRejected(), "reject sensitive bit leaked in allowed_svc_mask_hex");
         var badCap = Mc264PackSync.parseSyncResult(ndjson.replace("0x84001", "0x10001"), 0, "apply");
         check(!badCap.ok() && badCap.policyRejected(), "reject CAP_FS in caps_mask_hex");
+        check(badCap.declineReasonCode() == PackSyncCodec.DECLINE_POLICY_REJECT,
+            "policy-rejected SyncResult maps to DECLINE_POLICY_REJECT");
+
+        // MPS1 DECLINE reason classification for CLI error strings (plan and apply).
+        for (String policyErr : List.of(
+            "evil@1.0.0: rejected due to remote-denied mod capabilities [.Host]",
+            "evil@1.0.0: unknown capability 'Foo'",
+            "evil@1.0.0: .clot requests remote-denied capabilities [.Fs]"
+        )) {
+            var pr = Mc264PackSync.parseSyncResult(syncErrJson("plan", policyErr), 1, "plan");
+            check(!pr.ok() && pr.policyRejected()
+                && pr.declineReasonCode() == PackSyncCodec.DECLINE_POLICY_REJECT,
+                "policy error maps to DECLINE_POLICY_REJECT: " + policyErr);
+        }
+        for (String verifyErr : List.of(
+            "alpha@1.0.0: target_blake3 mismatch for windows-x86_64 (manifest=aa, registry=bb)",
+            "blake3 mismatch for clot layer (expected deadbeef)",
+            ".clot failed embedded BLAKE3 digest validation",
+            "decor@1.0.0: cached data-only .clot deadbeef is corrupt or tampered",
+            "alpha@1.0.0: cached .clot failed strict-remote verification: bad section",
+            "alpha@1.0.0: failed to verify archive",
+            "size mismatch for clot layer (expected 10, got 9)",
+            "clot layer failed .clot header validation"
+        )) {
+            var vr = Mc264PackSync.parseSyncResult(syncErrJson("apply", verifyErr), 1, "apply");
+            check(!vr.ok() && !vr.policyRejected()
+                && vr.declineReasonCode() == PackSyncCodec.DECLINE_VERIFY_FAIL,
+                "verify error maps to DECLINE_VERIFY_FAIL: " + verifyErr);
+        }
+        for (String fetchErr : List.of(
+            "download failed for 'https://example.invalid/alpha.clot' (exit=22)",
+            "offline: missing layer deadbeef",
+            "failed to write verified layer into 'store/v1/layers/de/deadbeef'"
+        )) {
+            var fr = Mc264PackSync.parseSyncResult(syncErrJson("plan", fetchErr), 1, "plan");
+            check(!fr.ok() && !fr.policyRejected()
+                && fr.declineReasonCode() == PackSyncCodec.DECLINE_FETCH_FAIL,
+                "fetch/io error maps to DECLINE_FETCH_FAIL: " + fetchErr);
+        }
 
         // buildRemoteSwapPlan: fused server sub-mods, data_only, retained bloodstream, colliding + vessel skipped.
         Path fusedSrv = writeClot(dir.resolve("fused-srv.clot"), 0x10L,
@@ -1467,6 +1509,215 @@ public final class Mc264PackSyncTest {
                 "restoreBaselineNowOrDefer re-checks mc.isRunning() before reloadResourcePacks (last="
                     + lastIsRunning + ", reload=" + reloadIdx + ")");
         }
+    }
+
+    private static String syncErrJson(String mode, String err) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("event", "result");
+        obj.addProperty("ok", false);
+        obj.addProperty("mode", mode);
+        JsonArray errs = new JsonArray();
+        errs.add(err);
+        obj.add("errors", errs);
+        return obj.toString() + "\n";
+    }
+
+    private static boolean classMethodInvokes(String resourcePath, String methodName, String targetName)
+        throws IOException {
+        try (java.io.InputStream in = Mc264PackSyncTest.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            check(in != null, resourcePath + " readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(in.readAllBytes());
+            for (java.lang.classfile.ClassElement ce : cm) {
+                if (ce instanceof java.lang.classfile.MethodModel mm
+                    && methodName.equals(mm.methodName().stringValue())) {
+                    for (java.lang.classfile.CodeElement el : mm.code().orElseThrow()) {
+                        if (el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && targetName.equals(inv.name().stringValue())) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // 8c. /transfer address resolution, split-vs-fused skip, disconnect pose
+    // -------------------------------------------------------------------------
+
+    private static void testTransferAddressSamePackSkipAndDisconnect(Path dir) throws Exception {
+        Files.createDirectories(dir);
+
+        // 1. /transfer address resolution prefers transferred host:port over stale ServerData.ip.
+        InetSocketAddress sockB = InetSocketAddress.createUnresolved("127.0.0.1", 25662);
+        String addrA = Mc264PackSyncClient.resolveRawAddress(null, "127.0.0.1:25661", sockB);
+        String addrB = Mc264PackSyncClient.resolveRawAddress(" 127.0.0.1:25662 ", "127.0.0.1:25661", sockB);
+        check("127.0.0.1:25661".equals(addrA), "null transferredAddr uses ServerData.ip");
+        check("127.0.0.1:25662".equals(addrB), "transferredAddr overrides stale ServerData.ip and trims");
+        check("127.0.0.1:25661".equals(Mc264PackSyncClient.resolveRawAddress("  ", " 127.0.0.1:25661 ", null)),
+            "blank transferredAddr falls back to trimmed ServerData.ip");
+        check("127.0.0.1:25662".equals(Mc264PackSyncClient.resolveRawAddress(null, "", sockB)),
+            "empty ServerData.ip falls back to normalized SocketAddress");
+        check("".equals(Mc264PackSyncClient.resolveRawAddress(null, null, null)),
+            "all-null address inputs resolve to empty string");
+        String keyA = HostCoreRuntime.remoteServerDirKey(addrA, "Server", false, false);
+        String keyB = HostCoreRuntime.remoteServerDirKey(addrB, "Server", false, false);
+        check(!keyA.equals(keyB) && keyA.contains("25661") && keyB.contains("25662"),
+            "transferred server gets distinct remoteServerDirKey (" + keyA + " vs " + keyB + ")");
+
+        check(classMethodInvokes("com/marrow/mc264/Mc264Adapter.class",
+            "syncRemoteServerWorldDir", "resolveCurrentServerAddress"),
+            "Mc264Adapter.syncRemoteServerWorldDir uses resolveCurrentServerAddress");
+        check(classMethodInvokes("com/marrow/mc264/Mc264Adapter.class",
+            "syncServerAddressMirror", "resolveCurrentServerAddress"),
+            "Mc264Adapter.syncServerAddressMirror uses resolveCurrentServerAddress");
+        check(classMethodInvokes("com/marrow/mc264/Mc264WorldIdentityClient.class",
+            "onClientLogin", "resolveServerAddress"),
+            "Mc264WorldIdentityClient.onClientLogin uses resolveServerAddress");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class",
+            "resolveServerAddress", "transferredAddressFor"),
+            "Mc264PackSyncClient.resolveServerAddress consults transferredAddressFor");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class",
+            "onPlanFinished", "declineReasonCode"),
+            "Mc264PackSyncClient.onPlanFinished uses declineReasonCode");
+        check(classMethodInvokes("com/marrow/mc264/Mc264PackSyncClient.class",
+            "onApplyFinished", "declineReasonCode"),
+            "Mc264PackSyncClient.onApplyFinished uses declineReasonCode");
+
+        // 2. canSkipSamePack accepts split-vs-fused equivalence via non-zero canonicalContentHash.
+        Path splitAlpha = writeClot(dir.resolve("alpha.clot"), 0x11L,
+            List.of(new ModSpec("alpha", "1.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path splitBeta = writeClot(dir.resolve("beta.clot"), 0x22L,
+            List.of(new ModSpec("beta", "2.0.0", Mc264PackSync.SIDE_BOTH, 1L, 0L)),
+            VersionPolicy.FOURCC_BWIN, false, false, null);
+        Path decor = writeClot(dir.resolve("decor.clot"), 0L,
+            List.of(new ModSpec("decor", "1.0.0", Mc264PackSync.SIDE_BOTH, 0L, 0L)),
+            0, false, false, null);
+        String decorB3 = Mc264PackSync.computeFileBlake3Hex(decor, Mc264DataClotTransfer.MAX_ENTRY_BYTES);
+        long decorSz = Files.size(decor);
+        List<Path> mounted = List.of(splitAlpha, splitBeta, decor);
+
+        String regMfJson = "{\"schema\":1,\"entries\":["
+            + "{\"kind\":\"registry\",\"id\":\"alpha\",\"version\":\"1.0.0\"},"
+            + "{\"kind\":\"registry\",\"id\":\"beta\",\"version\":\"2.0.0\"},"
+            + "{\"kind\":\"data_only\",\"id\":\"decor\",\"version\":\"1.0.0\",\"blake3\":\""
+            + decorB3 + "\",\"size\":" + decorSz + "}"
+            + "]}";
+        PackSyncCodec.OfferManifest regMf = PackSyncCodec.parseManifestJson(regMfJson);
+        long fusedReq = 0xF00DL;
+        long splitReq = 0x33L;
+        long canon = 0xCAFE_BABE_1234L;
+        long regDig = 0x9988L;
+        PackSyncCodec.Offer offer = new PackSyncCodec.Offer(
+            1, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            fusedReq, canon, regDig, VersionPolicy.SDK_SCHEMA_HASH, regMfJson, regMf
+        );
+        check(Mc264PackSyncClient.canSkipSamePack(offer, keyA, fusedReq, canon, regDig, false, false, null, mounted),
+            "exact reqHash + canonHash + regDigest skips");
+        check(Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, regDig, false, false, null, mounted),
+            "split-vs-fused reqHash skips when non-zero canonicalContentHash matches");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, fusedReq, 0xBADL, regDig, false, false, null, mounted),
+            "mismatched canonicalContentHash rejected even when reqHash matches");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, fusedReq, 0L, regDig, false, false, null, mounted),
+            "0L client canonicalContentHash rejected against non-zero offer");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, 0xDEADL, false, false, null, mounted),
+            "mismatched registryIdDigest rejected");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, regDig, false, false, null, List.of()),
+            "empty mounted list rejected");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, regDig, false, false, null,
+            List.of(splitAlpha, decor)),
+            "missing advertised mod rejected");
+
+        // Zero canonicalContentHash requires both curCanonHash == 0L and exact requiredPackHash.
+        PackSyncCodec.Offer zeroCanonOffer = new PackSyncCodec.Offer(
+            2, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            fusedReq, 0L, regDig, VersionPolicy.SDK_SCHEMA_HASH, regMfJson, regMf
+        );
+        check(Mc264PackSyncClient.canSkipSamePack(zeroCanonOffer, keyA, fusedReq, 0L, regDig, false, false, null, mounted),
+            "zero canonicalContentHash skips when reqHash matches");
+        check(!Mc264PackSyncClient.canSkipSamePack(zeroCanonOffer, keyA, splitReq, 0L, regDig, false, false, null, mounted),
+            "zero canonicalContentHash rejects differing reqHash");
+        check(!Mc264PackSyncClient.canSkipSamePack(zeroCanonOffer, keyA, 0L, 0L, regDig, false, false, null, mounted),
+            "zero canonicalContentHash rejects 0L vs non-zero reqHash");
+        check(!Mc264PackSyncClient.canSkipSamePack(zeroCanonOffer, keyA, fusedReq, canon, regDig, false, false, null, mounted),
+            "zero offer canonicalContentHash rejects non-zero client canonicalContentHash");
+
+        // Wrong mod version, wrong data_only BLAKE3, and wrong unlisted_binary required_pack_hash fail closed.
+        String badVerJson = regMfJson.replace("\"2.0.0\"", "\"2.0.1\"");
+        PackSyncCodec.Offer badVer = new PackSyncCodec.Offer(
+            3, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            fusedReq, canon, regDig, VersionPolicy.SDK_SCHEMA_HASH, badVerJson, PackSyncCodec.parseManifestJson(badVerJson)
+        );
+        check(!Mc264PackSyncClient.canSkipSamePack(badVer, keyA, splitReq, canon, regDig, false, false, null, mounted),
+            "mod version mismatch rejected");
+        String badB3 = (decorB3.startsWith("0") ? "1" : "0") + decorB3.substring(1);
+        String badB3Json = regMfJson.replace(decorB3, badB3);
+        PackSyncCodec.Offer badData = new PackSyncCodec.Offer(
+            4, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            fusedReq, canon, regDig, VersionPolicy.SDK_SCHEMA_HASH, badB3Json, PackSyncCodec.parseManifestJson(badB3Json)
+        );
+        check(!Mc264PackSyncClient.canSkipSamePack(badData, keyA, splitReq, canon, regDig, false, false, null, mounted),
+            "data_only BLAKE3 mismatch rejected");
+        String unlJson = "{\"schema\":1,\"entries\":["
+            + "{\"kind\":\"unlisted_binary\",\"id\":\"alpha\",\"version\":\"1.0.0\",\"required_pack_hash\":\"0000000000000099\"}"
+            + "]}";
+        PackSyncCodec.Offer badUnl = new PackSyncCodec.Offer(
+            5, HostAbi.MC_26_4_1, VersionPolicy.BMOD_ABI_VERSION,
+            fusedReq, canon, regDig, VersionPolicy.SDK_SCHEMA_HASH, unlJson, PackSyncCodec.parseManifestJson(unlJson)
+        );
+        check(!Mc264PackSyncClient.canSkipSamePack(badUnl, keyA, splitReq, canon, regDig, false, false, null, mounted),
+            "unlisted_binary required_pack_hash mismatch rejected");
+
+        // When swappedFromBaseline, only exact same serverDirKey with server_mod_ids scope may skip.
+        check(Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, regDig, true, true, keyA, mounted),
+            "swapped same serverDirKey skips");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyB, splitReq, canon, regDig, true, true, keyA, mounted),
+            "swapped different serverDirKey does not skip");
+        check(!Mc264PackSyncClient.canSkipSamePack(offer, keyA, splitReq, canon, regDig, true, false, keyA, mounted),
+            "swapped without server_mod_ids scope does not skip");
+
+        // 3. Disconnect clears HF_WORLD_TIME_TICKS, HF_CAM_POS, and RenderFrameSync camera pose.
+        HostCoreRuntime rt = new HostCoreRuntime(
+            NativeBackend.create(), dir.resolve("rt"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.renderFrameSync().setTargets(3, 11, 12);
+            check(rt.renderFrameSync().setCamera(12.5, 64.25, -30.0, 90.0f, -15.0f), "seed camera");
+            rt.flushRenderToHostFrame();
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, 12250L);
+            check(frame.getDouble(HostAbi.HF_CAM_POS) == 12.5
+                && frame.getLong(HostAbi.HF_WORLD_TIME_TICKS) == 12250L,
+                "pre-disconnect pose populated");
+
+            rt.onDisconnect();
+            check(frame.getLong(HostAbi.HF_WORLD_TIME_TICKS) == 0L, "onDisconnect clears HF_WORLD_TIME_TICKS");
+            check(frame.getDouble(HostAbi.HF_CAM_POS) == 0.0
+                && frame.getDouble(HostAbi.HF_CAM_POS + 8L) == 0.0
+                && frame.getDouble(HostAbi.HF_CAM_POS + 16L) == 0.0,
+                "onDisconnect clears HF_CAM_POS");
+            check(frame.getDouble(HostAbi.HF_PREV_CAM_POS) == 0.0
+                && frame.getDouble(HostAbi.HF_PREV_CAM_POS + 8L) == 0.0
+                && frame.getDouble(HostAbi.HF_PREV_CAM_POS + 16L) == 0.0,
+                "onDisconnect clears HF_PREV_CAM_POS");
+            check(rt.renderFrameSync().getMainFboId() == 3, "clearCamera preserves render target IDs");
+
+            // Subsequent menu-frame flush must not restore stale camera coordinates.
+            rt.flushRenderToHostFrame();
+            check(frame.getDouble(HostAbi.HF_CAM_POS) == 0.0
+                && frame.getDouble(HostAbi.HF_CAM_POS + 8L) == 0.0
+                && frame.getDouble(HostAbi.HF_CAM_POS + 16L) == 0.0,
+                "post-disconnect flushRenderToHostFrame keeps HF_CAM_POS zero");
+        } finally {
+            rt.shutdown();
+        }
+        check(classMethodInvokes("com/marrow/mc264/Mc264Adapter.class",
+            "onClientDisconnect", "clearWorldFramePose"),
+            "Mc264Adapter.onClientDisconnect invokes clearWorldFramePose");
+        check(classMethodInvokes("com/marrow/mc264/RenderpearlWorldBridge.class",
+            "syncCamera", "clearCamera"),
+            "RenderpearlWorldBridge.syncCamera clears camera when mc.level is null");
     }
 
     // -------------------------------------------------------------------------
