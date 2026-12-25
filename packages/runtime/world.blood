@@ -446,7 +446,8 @@ priv fn rtw_tag_has(mut b: HostBridge, tag_hash: u64, key: resource.ResourceKey)
     }
 }
 
-priv const RT_TRANSIENT_ENTITY_GEN: u32 = 0x8000_0000u32
+priv const RT_TRANSIENT_ENTITY_GEN: u32 = world_mirror.TRANSIENT_ENTITY_GEN
+priv const RT_DROP_FLAG_HAS_TRANSIENT_ID: u16 = 1u16
 
 priv fn rt_bridge_uses_live_world(b: HostBridge) -> bool {
     b.world_borrowed || (!b.is_headless_sim && (b.frame_addr != 0u64 || b.ring_routes.is_dual))
@@ -3409,19 +3410,38 @@ priv fn rtw_drop_item(
     if rt_consume_fuzz_fault(mut b, FUZZ_FAULT_DROP_ITEM) {
         return ai.ENTITY_NULL
     }
+    let live: bool = rt_bridge_uses_live_world(b)
+    let attach_tid: bool = live && b.sim_cmd_mode == SIM_CMD_LIVE
     if rt_bridge_has_cmd_ring(b) || b.sim_cmd_mode == SIM_CMD_FORECAST {
-        let payload: [u8; 32] = [0u8; 32]
-        wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
-        wire.put_u16_le(mut payload, 2u64, 1u16)
-        wire.put_u32_le(mut payload, 4u64, 0u32)
-        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(fx.to_i32(), fy.to_i32(), fz.to_i32()))
-        wire.put_u64_le(mut payload, 16u64, key.bits)
-        wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
-        if !rt_bridge_cmd_push(b, wire.CMD_DROP_ITEMS, 0u16, payload) {
-            return ai.ENTITY_NULL
+        let pos64: u64 = marrow.pack_block_pos(fx.to_i32(), fy.to_i32(), fz.to_i32())
+        if attach_tid {
+            let pending_idx: u32 = if b.next_pending_entity_id == 0u32 { 1u32 } else { b.next_pending_entity_id }
+            let pending_eid: ai.EntityId = ai.EntityId.from_parts(pending_idx, RT_TRANSIENT_ENTITY_GEN)
+            let payload: [u8; 40] = [0u8; 40]
+            wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
+            wire.put_u16_le(mut payload, 2u64, 1u16)
+            wire.put_u32_le(mut payload, 4u64, 0u32)
+            wire.put_u64_le(mut payload, 8u64, pos64)
+            wire.put_u64_le(mut payload, 16u64, key.bits)
+            wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
+            wire.put_u64_le(mut payload, 32u64, pending_eid.bits)
+            if !rt_bridge_cmd_push(b, wire.CMD_DROP_ITEMS, RT_DROP_FLAG_HAS_TRANSIENT_ID, payload) {
+                return ai.ENTITY_NULL
+            }
+        } else {
+            let payload: [u8; 32] = [0u8; 32]
+            wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
+            wire.put_u16_le(mut payload, 2u64, 1u16)
+            wire.put_u32_le(mut payload, 4u64, 0u32)
+            wire.put_u64_le(mut payload, 8u64, pos64)
+            wire.put_u64_le(mut payload, 16u64, key.bits)
+            wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
+            if !rt_bridge_cmd_push(b, wire.CMD_DROP_ITEMS, 0u16, payload) {
+                return ai.ENTITY_NULL
+            }
         }
     }
-    if rt_bridge_uses_live_world(b) {
+    if live {
         rt_next_transient_entity_id(mut b)
     } else {
         let spawned: ai.EntityId = ai.EntityWorld.spawn(
@@ -4228,11 +4248,12 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
                 }
             }
             if rt_bridge_has_cmd_ring(b_sl30[0u64]) {
+                let attacker_bits: u64 = rtw_resolve_entity_id(b_sl30[0u64], attacker.bits)
                 let payload: [u8; 24] = [0u8; 24]
                 wire.put_u32_le(mut payload, 0u64, player_id)
                 wire.put_u32_le(mut payload, 4u64, safe_in.to_bits())
                 wire.put_u64_le(mut payload, 8u64, damage_type)
-                wire.put_u64_le(mut payload, 16u64, attacker.bits)
+                wire.put_u64_le(mut payload, 16u64, attacker_bits)
                 let _ok: bool = rt_bridge_cmd_push(b_sl30[0u64], wire.CMD_APPLY_DAMAGE, 0u16, payload)
             }
             return marrow.DamageEvent {
@@ -4389,9 +4410,13 @@ priv layer RuntimeWorld(h: u64): RtWorld needs { sys.SysC } {
         }
         let ok: bool = if rt_bridge_uses_live_world(b_sl35[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl35[0u64])
-            let removed: bool = world_mirror.remove_entity(mut b_sl35[0u64].world_mirror.entities, id.bits)
-            let is_transient: bool = (id.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
-            removed || (is_transient && (id.bits & 0xFFFF_FFFFu64) != 0u64)
+            let is_transient: bool = rtw_is_transient_entity_id(id.bits)
+            let eid: u64 = rtw_resolve_entity_id(b_sl35[0u64], id.bits)
+            let removed: bool = world_mirror.remove_entity(mut b_sl35[0u64].world_mirror.entities, eid)
+            if is_transient {
+                let _ra: bool = world_mirror.remove_entity_alias(mut b_sl35[0u64].world_mirror.entities, id.bits)
+            }
+            removed || is_transient
         } else {
             let rm: bool = ai.EntityWorld.despawn(mut b_sl35[0u64].sim.entities, id)
             if rm {
@@ -5080,7 +5105,16 @@ priv fn rtw_player_effect(
         rt_sim_sink_note_suppressed(b.sim_sink_handle)
         return true
     }
-    let cmd_entity_id: u32 = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
+    let eff_target_id: u64 = player_entity_id
+    if live && (player_entity_id >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN {
+        let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let resolved_eid: u64 = rtw_resolve_entity_id(b, player_entity_id)
+        if (resolved_eid >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN {
+            return false
+        }
+        eff_target_id = resolved_eid
+    }
+    let cmd_entity_id: u32 = (eff_target_id & 0xFFFF_FFFFu64).to_u32()
     let combat_changed: bool = false
     if !live {
         let found_pi: Option<u64> = .None
@@ -5111,7 +5145,7 @@ priv fn rtw_player_effect(
     }
     let rec_changed: bool = rtw_upsert_player_effect_record(
         mut b.sim.player_effects,
-        player_entity_id,
+        eff_target_id,
         effect_hash,
         duration_ticks,
         amplifier,
@@ -5955,7 +5989,8 @@ priv fn rtw_entity_uuid(mut b: HostBridge, entity: ai.EntityId) -> Option<(u64, 
         return marrow.sim_entity_uuid_locked(b.sim, entity)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    world_mirror.get_entity_uuid(b.world_mirror.entities, entity.bits)
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    world_mirror.get_entity_uuid(b.world_mirror.entities, eid)
 }
 
 priv fn rtw_entity_target(mut b: HostBridge, entity: ai.EntityId) -> ai.EntityId needs { sys.SysC } {
@@ -5970,7 +6005,8 @@ priv fn rtw_entity_target(mut b: HostBridge, entity: ai.EntityId) -> ai.EntityId
         return ai.ENTITY_NULL
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    ai.EntityId { bits: world_mirror.get_entity_target(b.world_mirror.entities, entity.bits) }
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    ai.EntityId { bits: world_mirror.get_entity_target(b.world_mirror.entities, eid) }
 }
 
 priv fn rtw_entity_custom_name(mut b: HostBridge, entity: ai.EntityId, mut out: [u8]) -> i64 needs { sys.SysC } {
@@ -5981,7 +6017,8 @@ priv fn rtw_entity_custom_name(mut b: HostBridge, entity: ai.EntityId, mut out: 
         return marrow.sim_entity_custom_name_locked(b.sim, entity, mut out)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    world_mirror.get_entity_custom_name(b.world_mirror.entities, entity.bits, mut out)
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    world_mirror.get_entity_custom_name(b.world_mirror.entities, eid, mut out)
 }
 
 priv fn rtw_entity_item(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> marrow.StackHandle needs { sys.SysC } {
@@ -5992,7 +6029,8 @@ priv fn rtw_entity_item(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> mar
         return marrow.sim_entity_item_locked(b.sim, entity, hand)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    rt_mirror_stack_to_handle(world_mirror.get_entity_item(b.world_mirror.entities, entity.bits, hand))
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    rt_mirror_stack_to_handle(world_mirror.get_entity_item(b.world_mirror.entities, eid, hand))
 }
 
 priv fn rtw_entity_item_details(mut b: HostBridge, entity: ai.EntityId, hand: u8) -> Option<marrow.ItemDetails> needs { sys.SysC } {
@@ -6003,7 +6041,8 @@ priv fn rtw_entity_item_details(mut b: HostBridge, entity: ai.EntityId, hand: u8
         return marrow.sim_entity_item_details_locked(b.sim, entity, hand)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    let .Some(d) = world_mirror.get_entity_item_details(b.world_mirror.entities, entity.bits, hand) else {
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    let .Some(d) = world_mirror.get_entity_item_details(b.world_mirror.entities, eid, hand) else {
         return .None
     }
     .Some(rt_mirrored_item_details_to_sdk(d))
@@ -6017,7 +6056,8 @@ priv fn rtw_entity_get(mut b: HostBridge, entity: ai.EntityId) -> Option<marrow.
         return marrow.sim_entity_get_locked(b.sim, entity)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-    let .Some(e) = world_mirror.get_entity(b.world_mirror.entities, entity.bits) else {
+    let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+    let .Some(e) = world_mirror.get_entity(b.world_mirror.entities, eid) else {
         return .None
     }
     .Some(marrow.EntityInfo {
@@ -6137,10 +6177,11 @@ priv fn rtw_entity_passengers(mut b: HostBridge, vehicle: ai.EntityId, mut out: 
     }
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
+        let vid: u64 = rtw_resolve_entity_id(b, vehicle.bits)
         let cap: u64 = out.len()
         if cap <= 32u64 {
             let raw: [u64; 32] = [0u64; 32]
-            let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vehicle.bits, mut raw[0u64..cap])
+            let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vid, mut raw[0u64..cap])
             let i: u64 = 0u64
             while i < n.to_u64() {
                 out[i] = ai.EntityId { bits: raw[i] }
@@ -6149,7 +6190,7 @@ priv fn rtw_entity_passengers(mut b: HostBridge, vehicle: ai.EntityId, mut out: 
             return n
         }
         let raw: Vec<u64> = Vec.filled<u64>(cap, 0u64)
-        let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vehicle.bits, mut raw.view_of_mut())
+        let n: u32 = world_mirror.entity_passengers(b.world_mirror.entities, vid, mut raw.view_of_mut())
         let i: u64 = 0u64
         while i < n.to_u64() {
             out[i] = ai.EntityId { bits: raw[i] }
@@ -6180,9 +6221,10 @@ priv fn rtw_rider_input(mut b: HostBridge, rider: ai.EntityId) -> marrow.RiderIn
     }
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let bits: u8 = world_mirror.get_player_input_bits(b.world_mirror.players, rider.bits)
-        if bits == 0u8 && (rider.bits >> 32u64) == 0u64 {
-            let live_id: u64 = (1u64 << 32u64) | (rider.bits & 0xFFFF_FFFFu64)
+        let rid: u64 = rtw_resolve_entity_id(b, rider.bits)
+        let bits: u8 = world_mirror.get_player_input_bits(b.world_mirror.players, rid)
+        if bits == 0u8 && (rid >> 32u64) == 0u64 {
+            let live_id: u64 = (1u64 << 32u64) | (rid & 0xFFFF_FFFFu64)
             return rtw_rider_input_from_bits(world_mirror.get_player_input_bits(b.world_mirror.players, live_id))
         }
         return rtw_rider_input_from_bits(bits)
@@ -6199,7 +6241,22 @@ priv fn rtw_normalize_live_entity_id(bits: u64) -> u64 {
 }
 
 priv fn rtw_is_transient_entity_id(bits: u64) -> bool {
-    (bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN && (bits & 0xFFFF_FFFFu64) != 0u64
+    world_mirror.is_transient_entity_id(bits)
+}
+
+/// Resolves a transient `spawn_entity` / `drop_item` handle to its canonical live entity ID on
+/// the server or integrated host that spawned it. Never resolves on remote client-only sessions.
+@budget(max_heap_allocs: 0)
+priv fn rtw_resolve_entity_id(b: HostBridge, bits: u64) -> u64 {
+    if (bits >> 32u64).to_u32() != RT_TRANSIENT_ENTITY_GEN {
+        return bits
+    }
+    if b.mod_cfg.remote_session
+        || (b.sim.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64
+    {
+        return bits
+    }
+    world_mirror.resolve_entity_id(b.world_mirror.entities, bits)
 }
 
 priv fn rtw_live_entity_known(b: HostBridge, bits: u64) -> bool {
@@ -6251,8 +6308,8 @@ priv fn rtw_entity_mount(mut b: HostBridge, rider: ai.EntityId, vehicle: ai.Enti
     }
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let r_norm: u64 = rtw_normalize_live_entity_id(rider.bits)
-        let v_norm: u64 = rtw_normalize_live_entity_id(vehicle.bits)
+        let r_norm: u64 = rtw_normalize_live_entity_id(rtw_resolve_entity_id(b, rider.bits))
+        let v_norm: u64 = rtw_normalize_live_entity_id(rtw_resolve_entity_id(b, vehicle.bits))
         if r_norm == v_norm {
             return false
         }
@@ -6311,7 +6368,7 @@ priv fn rtw_entity_dismount(mut b: HostBridge, rider: ai.EntityId) -> bool needs
     }
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let r_norm: u64 = rtw_normalize_live_entity_id(rider.bits)
+        let r_norm: u64 = rtw_normalize_live_entity_id(rtw_resolve_entity_id(b, rider.bits))
         let rm_raw: bool = world_mirror.remove_passenger_link(mut b.world_mirror.entities, rider.bits)
         let rm_norm: bool = if r_norm != rider.bits {
             world_mirror.remove_passenger_link(mut b.world_mirror.entities, r_norm)
@@ -6362,10 +6419,10 @@ priv fn rtw_entity_set_pose(
     }
     if rt_bridge_uses_live_world(b) {
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let is_transient: bool = (entity.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
-            && (entity.bits & 0xFFFF_FFFFu64) != 0u64
-        let updated: bool = world_mirror.set_entity_pose(mut b.world_mirror.entities, entity.bits, x, y, z, yaw, pitch)
-        let is_player: bool = world_mirror.get_player(b.world_mirror.players, entity.bits).is_some()
+        let is_transient: bool = rtw_is_transient_entity_id(entity.bits)
+        let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+        let updated: bool = world_mirror.set_entity_pose(mut b.world_mirror.entities, eid, x, y, z, yaw, pitch)
+        let is_player: bool = world_mirror.get_player(b.world_mirror.players, eid).is_some()
         if !updated && !is_transient && !is_player {
             return false
         }
@@ -6428,14 +6485,14 @@ priv fn rtw_entity_set_velocity(
             return false
         }
         let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
-        let is_transient: bool = (entity.bits >> 32u64).to_u32() == RT_TRANSIENT_ENTITY_GEN
-            && (entity.bits & 0xFFFF_FFFFu64) != 0u64
-        if world_mirror.player_exists(b.world_mirror.players, entity.bits)
-            || (b.local_player_entity_id != 0u64 && entity.bits == b.local_player_entity_id)
+        let is_transient: bool = rtw_is_transient_entity_id(entity.bits)
+        let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
+        if world_mirror.player_exists(b.world_mirror.players, eid)
+            || (b.local_player_entity_id != 0u64 && eid == b.local_player_entity_id)
         {
             return false
         }
-        let mirrored: Option<world_mirror.MirroredEntity> = world_mirror.get_entity(b.world_mirror.entities, entity.bits)
+        let mirrored: Option<world_mirror.MirroredEntity> = world_mirror.get_entity(b.world_mirror.entities, eid)
         let known: bool = is_transient || mirrored.is_some()
         if !known || !rt_bridge_has_cmd_ring(b) {
             return false
@@ -6487,13 +6544,14 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let safe_in: f32 = if valid_amt && amount > 0.0f32 { amount } else { 0.0f32 }
         if rt_bridge_uses_live_world(b_sl60[0u64]) {
             let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b_sl60[0u64])
-            let is_player: bool = target.bits != 0u64
-                && world_mirror.player_exists(b_sl60[0u64].world_mirror.players, target.bits)
+            let target_bits: u64 = rtw_resolve_entity_id(b_sl60[0u64], target.bits)
+            let is_player: bool = target_bits != 0u64
+                && world_mirror.player_exists(b_sl60[0u64].world_mirror.players, target_bits)
             let exists: bool = is_player
-                || (target.bits != 0u64
-                    && world_mirror.get_entity(b_sl60[0u64].world_mirror.entities, target.bits).is_some())
+                || (target_bits != 0u64
+                    && world_mirror.get_entity(b_sl60[0u64].world_mirror.entities, target_bits).is_some())
             if !exists || !valid_amt {
-                if !exists && target.bits != 0u64 && !is_player {
+                if !exists && target_bits != 0u64 && !is_player {
                     rtw_warn_entity_mirror_unwired(mut b_sl60[0u64])
                 }
                 return marrow.DamageEvent {
@@ -6507,15 +6565,16 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
                 }
             }
             if rt_bridge_has_cmd_ring(b_sl60[0u64]) {
+                let attacker_bits: u64 = rtw_resolve_entity_id(b_sl60[0u64], attacker.bits)
                 let payload: [u8; 24] = [0u8; 24]
-                wire.put_u32_le(mut payload, 0u64, (target.bits & 0xFFFF_FFFFu64).to_u32())
+                wire.put_u32_le(mut payload, 0u64, (target_bits & 0xFFFF_FFFFu64).to_u32())
                 wire.put_u32_le(mut payload, 4u64, safe_in.to_bits())
                 wire.put_u64_le(mut payload, 8u64, damage_type)
-                wire.put_u64_le(mut payload, 16u64, attacker.bits)
+                wire.put_u64_le(mut payload, 16u64, attacker_bits)
                 let _ok: bool = rt_bridge_cmd_push(b_sl60[0u64], wire.CMD_APPLY_DAMAGE, 0u16, payload)
             }
             return marrow.DamageEvent {
-                target
+                target: ai.EntityId { bits: target_bits }
                 attacker
                 damage_type
                 amount: safe_in

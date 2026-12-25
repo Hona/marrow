@@ -10824,6 +10824,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     world_mirror.clear_player_item_details_all(mut b_sl62[0u64].world_mirror.players)
     world_mirror.clear_entity_extras_all(mut core_sl59[0u64].world_mirror.entities)
     world_mirror.clear_entity_extras_all(mut b_sl62[0u64].world_mirror.entities)
+    world_mirror.clear_entity_aliases_all(mut core_sl59[0u64].world_mirror.entities)
+    world_mirror.clear_entity_aliases_all(mut b_sl62[0u64].world_mirror.entities)
     world_mirror.clear_block_facts(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_tool_table(mut core_sl59[0u64].world_mirror)
     world_mirror.clear_appearance_all(mut core_sl59[0u64].world_mirror)
@@ -13815,6 +13817,7 @@ priv fn apply_config_inner(
             return frc
         }
     }
+    let world_dir_changed: bool = false
     if key == "game_dir" {
         if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
             return -2i32
@@ -13827,6 +13830,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         if core.world_dir != val {
+            world_dir_changed = true
             let _jw: u32 = job_pool_on_world_change()
         }
         core.world_dir = val.clone()
@@ -14476,6 +14480,8 @@ priv fn apply_config_inner(
                 world_mirror.clear_entities_all(mut b_sl87[0u64].world_mirror.entities)
                 world_mirror.clear_players_all(mut b_sl87[0u64].world_mirror.players)
                 world_mirror.sense_clear(mut b_sl87[0u64].world_mirror.senses)
+            } else if world_dir_changed {
+                world_mirror.clear_entity_aliases_all(mut b_sl87[0u64].world_mirror.entities)
             }
         } else if !core.world_borrowed_to_bridge && !b_sl87[0u64].world_borrowed {
             let _aligned: bool = wsave_sync_store_to_core_dir(mut core.save_blobs, mut core.dirty_saves, core.world_dir)
@@ -14483,6 +14489,8 @@ priv fn apply_config_inner(
                 world_mirror.clear_entities_all(mut core.world_mirror.entities)
                 world_mirror.clear_players_all(mut core.world_mirror.players)
                 world_mirror.sense_clear(mut core.world_mirror.senses)
+            } else if world_dir_changed {
+                world_mirror.clear_entity_aliases_all(mut core.world_mirror.entities)
             }
         }
         if cleared_world_dir {

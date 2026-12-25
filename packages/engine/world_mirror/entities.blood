@@ -269,6 +269,8 @@ pub struct EntityMirror {
     priv passenger_links: Vec<PassengerLink>
     /// Lazily allocated sparse UUID, custom name, and held/dropped item store fed by `EEX1`.
     priv extras: EntityExtrasStore
+    /// Lazily allocated, bounded 1:1 transient-to-live entity ID alias map fed by `MEM1`.
+    priv aliases: EntityAliasTable
 }
 
 @derive(Copy, Eq)
@@ -304,6 +306,7 @@ pub fn EntityMirror.with_capacity(cap: u64) -> EntityMirror {
         next_gen: 0u32,
         passenger_links: Vec.new<PassengerLink>(),
         extras: EntityExtrasStore.new(MAX_ENTITIES, ENTITY_EXTRAS_MAX_NAME_BYTES),
+        aliases: entity_alias_table_new(MAX_ENTITY_ALIASES),
     }
 }
 
@@ -694,6 +697,7 @@ priv fn entity_remove_dense(mut em: EntityMirror, di: u32) {
         entity_id_remove_at(mut em, ti)
     }
     let _ex_rm: bool = entity_extras_remove(mut em.extras, victim_id)
+    let _al_rm: bool = entity_alias_remove_by_live(mut em.aliases, victim_id)
     em.count -= 1u64
     let last_u: u64 = em.count
     if du != last_u {
@@ -737,11 +741,13 @@ pub fn clear_entities_dim(mut em: EntityMirror, dim: i32) -> u32 {
     removed
 }
 
-/// Removes all entities and mirrored entity extras across every dimension while preserving allocated storage.
+/// Removes all entities, mirrored entity extras, and transient entity aliases across every
+/// dimension while preserving allocated storage.
 @budget(max_heap_allocs: 0)
 pub fn clear_entities_all(mut em: EntityMirror) {
     clear_entities_snapshot(mut em)
     entity_extras_clear_all(mut em.extras)
+    entity_alias_clear_all(mut em.aliases)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1601,6 +1607,7 @@ pub fn decode_entity_mirror_batch(
     let has_effects: bool = (flags & MEM1_FLAG_HAS_PLAYER_EFFECTS) != 0u16
     let has_mining: bool = (flags & MEM1_FLAG_HAS_PLAYER_MINING) != 0u16
     let has_ext: bool = (flags & MEM1_FLAG_HAS_PLAYER_EXT) != 0u16
+    let has_aliases: bool = (flags & MEM1_FLAG_HAS_ENTITY_ALIASES) != 0u16
     let expected: u64 = MEM1_HEADER_BYTES + pc * MEM1_PLAYER_BYTES + ec * MEM1_ENTITY_BYTES
     let link_count: u64 = 0u64
     if has_passengers {
@@ -1729,6 +1736,25 @@ pub fn decode_entity_mirror_batch(
         }
         expected += ext_count * PLAYER_EXT_RECORD_BYTES
     }
+    let alias_count: u64 = 0u64
+    let alias_flags: u16 = 0u16
+    if has_aliases {
+        if expected > raw.len() || raw.len() - expected < MEM1_ENTITY_ALIAS_HEADER_BYTES {
+            return .None
+        }
+        alias_count = wire.get_u16_le(raw, expected).to_u64()
+        alias_flags = wire.get_u16_le(raw, expected + 2u64)
+        if alias_count > MEM1_MAX_ENTITY_ALIASES_PER_BATCH
+            || (alias_flags & (0xFFFFu16 ^ MEM1_ENTITY_ALIAS_FLAG_MASK)) != 0u16
+        {
+            return .None
+        }
+        expected += MEM1_ENTITY_ALIAS_HEADER_BYTES
+        if raw.len() - expected < alias_count * MEM1_ENTITY_ALIAS_RECORD_BYTES {
+            return .None
+        }
+        expected += alias_count * MEM1_ENTITY_ALIAS_RECORD_BYTES
+    }
     if raw.len() != expected {
         return .None
     }
@@ -1770,8 +1796,8 @@ pub fn decode_entity_mirror_batch(
     let begin_clear: bool = (flags & MEM1_FLAG_BEGIN_TICK_CLEAR) != 0u16
     let commit_players: bool = (flags & MEM1_FLAG_COMMIT_PLAYERS) != 0u16
     if begin_clear {
-        // Keep delta-tracked EEX1 extras across per-tick MEM1 snapshots; reads gate on live
-        // entity membership, EEX1 removes despawned IDs, and clear_entities_all wipes both.
+        // Keep delta-tracked EEX1 extras and transient aliases across per-tick MEM1 snapshots;
+        // reads gate on live entity membership, delta removals drop despawned IDs, and clear_entities_all wipes all.
         clear_entities_snapshot(mut em)
         player_begin_commit(mut pm, tick)
     } else if commit_players && !player_commit_matches(pm, tick) {
@@ -2010,6 +2036,24 @@ pub fn decode_entity_mirror_batch(
             }
             cur += PLAYER_EXT_RECORD_BYTES
             exi += 1u64
+        }
+    }
+    if has_aliases {
+        cur += MEM1_ENTITY_ALIAS_HEADER_BYTES
+        if (alias_flags & MEM1_ENTITY_ALIAS_FLAG_CLEAR_ALL) != 0u16 {
+            entity_alias_clear_all(mut em.aliases)
+        }
+        let ali: u64 = 0u64
+        while ali < alias_count {
+            let tid: u64 = wire.get_u64_le(raw, cur)
+            let lid: u64 = wire.get_u64_le(raw, cur + 8u64)
+            if lid == 0u64 {
+                let _rm: bool = remove_entity_alias(mut em, tid)
+            } else {
+                let _ok: bool = set_entity_alias(mut em, tid, lid)
+            }
+            cur += MEM1_ENTITY_ALIAS_RECORD_BYTES
+            ali += 1u64
         }
     }
     .Some(EntityMirrorBatchHeader { flags, player_count, entity_count, tick })

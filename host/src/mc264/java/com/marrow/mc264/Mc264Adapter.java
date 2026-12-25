@@ -8,6 +8,7 @@ import com.marrow.hostcore.ClientText;
 import com.marrow.hostcore.ComponentInternBridge;
 import com.marrow.hostcore.ContainerTransfer;
 import com.marrow.hostcore.DualSpscRing;
+import com.marrow.hostcore.EntityAliasCodec;
 import com.marrow.hostcore.HostAbi;
 import com.marrow.hostcore.HostAdapter;
 import com.marrow.hostcore.HostCoreAgent;
@@ -437,7 +438,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static final java.util.function.Predicate<BlockState> IS_MARROW_AIR =
         st -> st != null && st.isAir() && st.getBlock() instanceof MarrowBlockBases.MarrowBlockRef;
     private volatile boolean hasAnyMarrowAir;
-    private final ConcurrentHashMap<Long, Integer> transientToMcId = new ConcurrentHashMap<>();
+    private final EntityAliasCodec.Tracker transientAliases = new EntityAliasCodec.Tracker();
+    private boolean transientAliasFullWarned;
     private final ConcurrentHashMap<EntityType<?>, Long> entityTypeHashes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<MobEffect, Long> mobEffectHashes = new ConcurrentHashMap<>();
     private volatile CrosshairSnapshot localCrosshair = CrosshairSnapshot.NONE;
@@ -1212,7 +1214,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             active = null;
         }
         runtime.flushPreBootstrapLogs();
-        transientToMcId.clear();
+        transientAliases.clear(false);
+        transientAliasFullWarned = false;
         menuDataSlots.clear();
         lastMenuOpen = false;
         lastMenuSnapLen = 0;
@@ -1924,18 +1927,57 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return null;
     }
 
+    private static boolean isLiveServerEntity(MinecraftServer srv, int mcId) {
+        Entity e = findEntityByMcId(srv, mcId);
+        return e != null && !e.isRemoved();
+    }
+
+    private void bindTransientEntity(MinecraftServer srv, long transientId, int mcId) {
+        if (!EntityAliasCodec.isTransientId(transientId) || mcId == 0) {
+            return;
+        }
+        if (transientAliases.bind(transientId, mcId)) {
+            transientAliasFullWarned = false;
+            return;
+        }
+        if (srv != null) {
+            transientAliases.prune(id -> isLiveServerEntity(srv, id));
+            if (transientAliases.bind(transientId, mcId)) {
+                transientAliasFullWarned = false;
+                return;
+            }
+        }
+        if (!transientAliasFullWarned) {
+            transientAliasFullWarned = true;
+            runtime.diagnostics().warn(
+                "ENTITY_ALIAS_TABLE_FULL",
+                "Transient entity alias table is full (max=" + EntityAliasCodec.MAX_ALIASES
+                    + "); dropped alias for 0x" + Long.toHexString(transientId)
+            );
+        }
+    }
+
+    private void syncTransientAliases(MinecraftServer srv, byte[] buf, int tick) {
+        if (!transientAliases.isEmpty()) {
+            transientAliases.prune(id -> isLiveServerEntity(srv, id));
+        }
+        if (transientAliases.hasPending()) {
+            transientAliases.flush(runtime::publishEntityMirrorBatch, buf, tick);
+        }
+    }
+
     Entity resolveTargetEntity(MinecraftServer srv, long rawIdBits, int lowId) {
         if (srv == null) {
             return null;
         }
         if ((rawIdBits >>> 32) == TRANSIENT_ENTITY_GEN) {
-            Integer mapped = transientToMcId.get(rawIdBits);
-            if (mapped == null) {
+            int mapped = transientAliases.getMcId(rawIdBits);
+            if (mapped == 0) {
                 return null;
             }
             Entity e = findEntityByMcId(srv, mapped);
             if (e == null || e.isRemoved()) {
-                transientToMcId.remove(rawIdBits, mapped);
+                transientAliases.unbindIfMatches(rawIdBits, mapped);
                 return null;
             }
             return e;
@@ -2149,6 +2191,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         int tick = ++mirrorTick;
         try {
+            // Publish transient-to-live alias deltas before the entity snapshot so readers see
+            // both the alias and the entity's first mirrored frame together.
+            syncTransientAliases(srv, mirrorBatchBuf, tick);
             publishEntityMirror(players, mirrorEntities, mirrorBatchBuf, tick, null, null, 0);
             publishServerPlayerDetails(players, tick);
             publishPassengerLinks(mirrorBatchBuf, tick);
@@ -2871,6 +2916,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.publishSessionState(false, true);
         worldIdentity.republish(runtime);
         runtime.onWorldLoad(dir);
+        if (this.server == null) {
+            this.transientAliases.clear(false);
+            this.transientAliasFullWarned = false;
+        }
         this.clientEntityExtras.resetLocal();
         this.releaseClientPlayerInvMeta();
         this.releaseClientMenuSlotMeta();
@@ -2893,6 +2942,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         this.clientItemDetails.resetLocal();
         this.menuItemDetails.resetLocal();
         this.clientEntityExtras.resetLocal();
+        if (this.server == null) {
+            this.transientAliases.clear(false);
+            this.transientAliasFullWarned = false;
+        }
         this.releaseClientPlayerInvMeta();
         this.releaseClientMenuSlotMeta();
         this.resetClientWorldMetaLocal();
@@ -2996,7 +3049,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 yield true;
             }
             case HostAbi.CMD_DROP_ITEMS -> {
-                handleDropItemsCommand(payload, offset, length);
+                handleDropItemsCommand(srv, flags, payload, offset, length);
                 yield true;
             }
             case HostAbi.CMD_STORAGE_TRANSFER -> {
@@ -3034,7 +3087,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     yield false;
                 }
                 if (transientId != 0L) {
-                    transientToMcId.put(transientId, ent.getId());
+                    bindTransientEntity(srv, transientId, ent.getId());
                 }
                 yield true;
             }
@@ -3289,12 +3342,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 long rawId = le64(payload, offset);
                 Entity target = resolveTargetEntity(srv, rawId, (int) rawId);
                 if ((rawId >>> 32) == TRANSIENT_ENTITY_GEN) {
-                    transientToMcId.remove(rawId);
+                    transientAliases.unbind(rawId);
                 }
                 if (target instanceof ServerPlayer) {
                     // Runtime optimistically drops the entity from EntityMirror; resend its EEX1 extras.
                     serverEntityExtras.invalidate(liveEntityId(target.getId()));
                 } else if (target != null) {
+                    transientAliases.unbindByMcId(target.getId());
                     target.discard();
                     yield true;
                 }
@@ -3729,25 +3783,37 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private void handleDropItemsCommand(byte[] payload, int offset, int length) {
+    private void handleDropItemsCommand(MinecraftServer srv, int flags, byte[] payload, int offset, int length) {
+        if ((flags & ~EntityAliasCodec.CMD_DROP_FLAG_HAS_TRANSIENT_ID) != 0) {
+            runtime.diagnostics().error(
+                "CMD_DROP_ITEMS_BAD_FLAGS",
+                "CMD_DROP_ITEMS unknown flags=0x" + Integer.toHexString(flags)
+            );
+            return;
+        }
         if (length < CMD_DROP_ITEMS_HEADER_BYTES) {
             runtime.diagnostics().error("CMD_DROP_ITEMS_BAD_LEN", "CMD_DROP_ITEMS too short: len=" + length);
             return;
         }
+        boolean hasTransientId = (flags & EntityAliasCodec.CMD_DROP_FLAG_HAS_TRANSIENT_ID) != 0;
         int dim = (short) le16(payload, offset);
         int count = le16(payload, offset + 2);
         long pos64 = le64(payload, offset + 8);
-        long expected = CMD_DROP_ITEMS_HEADER_BYTES + (long) count * CMD_DROP_ITEMS_ENTRY_BYTES;
+        long expected = CMD_DROP_ITEMS_HEADER_BYTES + (long) count * CMD_DROP_ITEMS_ENTRY_BYTES
+            + (hasTransientId ? 8L : 0L);
         if (length != expected) {
             runtime.diagnostics().error(
                 "CMD_DROP_ITEMS_BAD_LEN",
-                "CMD_DROP_ITEMS length mismatch: count=" + count + " len=" + length
+                "CMD_DROP_ITEMS length mismatch: count=" + count + " flags=" + flags + " len=" + length
             );
             return;
         }
         if (count == 0) {
             return;
         }
+        long transientId = (hasTransientId && count == 1)
+            ? le64(payload, offset + (int) (expected - 8L))
+            : 0L;
         ServerLevel lvl = levelForDim(dim);
         if (lvl == null) {
             runtime.diagnostics().error("CMD_DROP_ITEMS_NO_DIM", "CMD_DROP_ITEMS unknown dim=" + dim);
@@ -3760,6 +3826,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         double sx = WorldEventGate.unpackX(pos64) + 0.5d;
         double sy = WorldEventGate.unpackY(pos64) + 0.5d;
         double sz = WorldEventGate.unpackZ(pos64) + 0.5d;
+        boolean boundTransient = false;
         for (ItemStack stack : toSpawn) {
             ItemEntity entity = new ItemEntity(lvl, sx, sy, sz, stack);
             entity.setDefaultPickUpDelay();
@@ -3769,6 +3836,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     "CMD_DROP_ITEMS addFreshEntity returned false at dim=" + dim
                         + " pos=(" + sx + "," + sy + "," + sz + ") count=" + stack.getCount()
                 );
+            } else if (!boundTransient && transientId != 0L) {
+                bindTransientEntity(srv, transientId, entity.getId());
+                boundTransient = true;
             }
         }
     }
@@ -6628,7 +6698,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         nextEntityDefId = 0;
         nextSoundDefId = 0;
         nextTabDefId = 0;
-        transientToMcId.clear();
+        transientAliases.clear(true);
+        transientAliasFullWarned = false;
         serverPlayerOverflow.reset();
         clientPlayerOverflow.reset();
         serverItemDetails.resetLocal();
@@ -9501,8 +9572,11 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (mc == null || mc.level == null || rawIdBits == 0L) return null;
         long gen = rawIdBits >>> 32;
         if (gen == TRANSIENT_ENTITY_GEN) {
-            Integer mapped = transientToMcId.get(rawIdBits);
-            return mapped != null ? mc.level.getEntity(mapped) : null;
+            if (this.server == null || this.activeRemoteServerDir != null) {
+                return null;
+            }
+            int mapped = transientAliases.getMcId(rawIdBits);
+            return mapped != 0 ? mc.level.getEntity(mapped) : null;
         }
         if (gen != 1L) return null;
         return mc.level.getEntity((int) rawIdBits);
@@ -10076,7 +10150,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         ad.serverStopping = false;
         ad.serverSavedDuringStop = false;
         ad.serverStopped = false;
-        ad.transientToMcId.clear();
+        ad.transientAliases.clear(true);
+        ad.transientAliasFullWarned = false;
         ad.acts.stop(srv);
         ad.serverPlayerInvHashes.clear();
         ad.serverPlayerInvGens.clear();
@@ -12342,6 +12417,14 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (ad.runtime.isEntityMirrorActive()) {
                 ad.streamEntityMirror(srv);
             } else {
+                if (srv != null && !ad.transientAliases.isEmpty()) {
+                    ad.transientAliases.prune(id -> isLiveServerEntity(srv, id));
+                }
+                ad.transientAliases.onInactive(
+                    ad.runtime.entityMirrorRingAddress() != 0L ? ad.runtime::publishEntityMirrorBatch : null,
+                    ad.mirrorBatchBuf,
+                    ad.mirrorTick
+                );
                 ad.serverItemDetails.onInactive(ad.runtime);
                 ad.serverEntityExtras.onInactive(ad.runtime);
                 if (!ad.serverPlayerInvMeta.isEmpty()) {
@@ -12502,7 +12585,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.serverTerrainIngestWasActive = false;
             ad.chunkIngestQueue.unloadAllTracked();
             ad.pendingHandshakes.clear();
-            ad.transientToMcId.clear();
+            ad.transientAliases.clear(false);
+            ad.transientAliasFullWarned = false;
             ad.acts.stop(srv);
             ad.bulkNet.onServerStop();
             ad.lossyNet.onServerStop();
@@ -12885,7 +12969,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         long tid = target.marrowTransientId();
         if (tid != 0L) {
-            ad.transientToMcId.remove(tid, target.getId());
+            ad.transientAliases.unbindIfMatches(tid, target.getId());
         }
         if (!ad.runtime.hasActiveExtHooks()) {
             return;

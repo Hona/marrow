@@ -5075,3 +5075,227 @@ test "issue_549_host_filtered_slot_flags_and_mpf1_codec" {
     bad_key[7u64] = 0xFFu8
     assert decode_port_filter_record(bad_key) is .None
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_alias_resolve_zero_alloc(em: EntityMirror, id: u64) -> u64 {
+    resolve_entity_id(em, id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_alias_remove_zero_alloc(mut em: EntityMirror, id: u64) -> bool {
+    remove_entity_alias(mut em, id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_alias_clear_zero_alloc(mut em: EntityMirror) {
+    clear_entity_aliases_all(mut em)
+}
+
+test "issue_534_entity_alias_table_and_mem1_codec" {
+    let wm: WorldMirror = WorldMirror.new()
+    let t1: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 1u64
+    let t2: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 2u64
+    let t3: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 3u64
+    let t_zero: u64 = TRANSIENT_ENTITY_GEN.to_u64() << 32u64
+    let l1: u64 = (1u64 << 32u64) | 0x13Eu64
+    let l2: u64 = (1u64 << 32u64) | 0x13Fu64
+    let l3: u64 = (1u64 << 32u64) | 0x140u64
+
+    // Empty / lazy table: zero-alloc fast path and zero heap slots.
+    assert entity_alias_count(wm.entities) == 0u64
+    assert wm.entities.aliases.fwd.len() == 0u64
+    assert probe_alias_resolve_zero_alloc(wm.entities, 0u64) == 0u64
+    assert probe_alias_resolve_zero_alloc(wm.entities, l1) == l1
+    assert probe_alias_resolve_zero_alloc(wm.entities, t1) == t1
+    assert !probe_alias_remove_zero_alloc(mut wm.entities, t1)
+    probe_alias_clear_zero_alloc(mut wm.entities)
+
+    // Validation rejects non-transient keys, zero low 32 bits, and transient-to-transient chains.
+    assert is_transient_entity_id(t1)
+    assert !is_transient_entity_id(0u64)
+    assert !is_transient_entity_id(t_zero)
+    assert !is_transient_entity_id(l1)
+    assert !set_entity_alias(mut wm.entities, 0u64, l1)
+    assert !set_entity_alias(mut wm.entities, t_zero, l1)
+    assert !set_entity_alias(mut wm.entities, l1, l2)
+    assert !set_entity_alias(mut wm.entities, t1, 0u64)
+    assert !set_entity_alias(mut wm.entities, t1, 1u64 << 32u64)
+    assert !set_entity_alias(mut wm.entities, t1, t2)
+    assert entity_alias_count(wm.entities) == 0u64
+
+    // Strictly 1:1 rebinding drops stale keys so reused live IDs never stay aliased.
+    assert set_entity_alias(mut wm.entities, t1, l1)
+    assert set_entity_alias(mut wm.entities, t1, l1)
+    assert entity_alias_count(wm.entities) == 1u64
+    assert probe_alias_resolve_zero_alloc(wm.entities, t1) == l1
+    assert probe_alias_resolve_zero_alloc(wm.entities, l1) == l1
+    assert set_entity_alias(mut wm.entities, t1, l2)
+    assert entity_alias_count(wm.entities) == 1u64
+    assert probe_alias_resolve_zero_alloc(wm.entities, t1) == l2
+    assert set_entity_alias(mut wm.entities, t2, l2)
+    assert entity_alias_count(wm.entities) == 1u64
+    assert probe_alias_resolve_zero_alloc(wm.entities, t1) == t1
+    assert probe_alias_resolve_zero_alloc(wm.entities, t2) == l2
+
+    // remove_entity and clear_entities_dim drop aliases targeting the removed live ID.
+    let e2: MirroredEntity = mirrored_entity_box(l2, 0xCA47u64, 0i32, 1.0f64, 64.0f64, 2.0f64, 0.5f64, 1.0f64, 20.0f32)
+    let e3: MirroredEntity = mirrored_entity_box(l3, 0xCA47u64, -1i32, 1.0f64, 64.0f64, 2.0f64, 0.5f64, 1.0f64, 20.0f32)
+    assert upsert_entity(mut wm.entities, e2)
+    assert upsert_entity(mut wm.entities, e3)
+    assert set_entity_alias(mut wm.entities, t3, l3)
+    assert remove_entity(mut wm.entities, l2)
+    assert probe_alias_resolve_zero_alloc(wm.entities, t2) == t2
+    // Re-inserting l2 does not resurrect t2's alias.
+    assert upsert_entity(mut wm.entities, e2)
+    assert probe_alias_resolve_zero_alloc(wm.entities, t2) == t2
+    assert clear_entities_dim(mut wm.entities, -1i32) == 1u32
+    assert probe_alias_resolve_zero_alloc(wm.entities, t3) == t3
+    assert entity_alias_count(wm.entities) == 0u64
+
+    // Rehash and backward-shift deletion integrity across 200 bindings.
+    let i: u64 = 1u64
+    while i <= 200u64 {
+        let ti: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | i
+        let li: u64 = (1u64 << 32u64) | (1000u64 + i)
+        assert set_entity_alias(mut wm.entities, ti, li)
+        i += 1u64
+    }
+    assert entity_alias_count(wm.entities) == 200u64
+    i = 2u64
+    while i <= 200u64 {
+        let ti: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | i
+        assert probe_alias_remove_zero_alloc(mut wm.entities, ti)
+        i += 2u64
+    }
+    assert entity_alias_count(wm.entities) == 100u64
+    i = 1u64
+    while i <= 200u64 {
+        let ti: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | i
+        let li: u64 = (1u64 << 32u64) | (1000u64 + i)
+        let got: u64 = probe_alias_resolve_zero_alloc(wm.entities, ti)
+        if (i & 1u64) == 0u64 {
+            assert got == ti
+        } else {
+            assert got == li
+        }
+        i += 1u64
+    }
+
+    // MEM1_FLAG_HAS_ENTITY_ALIASES encoder checks and CLEAR_ALL + bind + remove decode.
+    let bad_hdr: [u8; 3] = [0u8; 3]
+    assert !encode_entity_mirror_alias_header(mut bad_hdr, 0u64, 0u16, 0u16)
+    let frame: [u8; 52] = [0u8; 52] // 16 + 4 + 2 * 16
+    assert !encode_entity_mirror_alias_header(mut frame, 16u64, 0u16, 2u16)
+    assert !encode_entity_mirror_alias_header(mut frame, 16u64, 4095u16, 0u16)
+    assert !encode_entity_mirror_alias(mut frame, 20u64, l1, l2)
+    assert !encode_entity_mirror_alias(mut frame, 20u64, t1, t2)
+    assert encode_entity_mirror_header(mut frame, 0u64, MEM1_FLAG_HAS_ENTITY_ALIASES, 0u16, 0u32, 7u32)
+    assert encode_entity_mirror_alias_header(mut frame, 16u64, 2u16, MEM1_ENTITY_ALIAS_FLAG_CLEAR_ALL)
+    assert encode_entity_mirror_alias(mut frame, 20u64, t1, l1)
+    assert encode_entity_mirror_alias(mut frame, 36u64, t2, l2)
+
+    // Truncated header, truncated record, trailing byte, unknown alias flag, and over-cap count fail closed.
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, frame[0u64..19u64]) is .None
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, frame[0u64..51u64]) is .None
+    let trailing: [u8; 53] = [0u8; 53]
+    let ci: u64 = 0u64
+    while ci < 52u64 {
+        trailing[ci] = frame[ci]
+        ci += 1u64
+    }
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, trailing) is .None
+    let bad_flag: [u8; 52] = frame
+    wire.put_u16_le(mut bad_flag, 18u64, 0x0002u16)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, bad_flag) is .None
+    let bad_cnt: [u8; 20] = [0u8; 20]
+    assert encode_entity_mirror_header(mut bad_cnt, 0u64, MEM1_FLAG_HAS_ENTITY_ALIASES, 0u16, 0u32, 7u32)
+    wire.put_u16_le(mut bad_cnt, 16u64, 4095u16)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, bad_cnt) is .None
+    assert entity_alias_count(wm.entities) == 100u64
+
+    // OWN_PLAYER frames never mutate entity aliases.
+    let own_frame: [u8; 52] = frame
+    wire.put_u16_le(mut own_frame, 4u64, MEM1_FLAG_OWN_PLAYER | MEM1_FLAG_HAS_ENTITY_ALIASES)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, own_frame).is_some()
+    assert entity_alias_count(wm.entities) == 100u64
+
+    // Valid CLEAR_ALL + 2 binds replaces the 100 entries.
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, frame).is_some()
+    assert entity_alias_count(wm.entities) == 2u64
+    assert resolve_entity_id(wm.entities, t1) == l1
+    assert resolve_entity_id(wm.entities, t2) == l2
+
+    // Per-tick BEGIN_TICK_CLEAR preserves aliases.
+    let snap: [u8; 16] = [0u8; 16]
+    assert encode_entity_mirror_header(mut snap, 0u64, MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_COMMIT_PLAYERS, 0u16, 0u32, 8u32)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, snap).is_some()
+    assert entity_alias_count(wm.entities) == 2u64
+    assert resolve_entity_id(wm.entities, t1) == l1
+
+    // Combined snapshot + passenger + alias removal (plus invalid record skipped cleanly).
+    // 16 hdr + 136 entity + 4 + 16 passenger + 4 + 2 * 16 aliases = 208 bytes.
+    let comb: [u8; 208] = [0u8; 208]
+    let cfl: u16 = MEM1_FLAG_BEGIN_TICK_CLEAR | MEM1_FLAG_HAS_PASSENGERS | MEM1_FLAG_HAS_ENTITY_ALIASES
+    assert encode_entity_mirror_header(mut comb, 0u64, cfl, 0u16, 1u32, 9u32)
+    assert encode_entity_mirror_entity(mut comb, 16u64, e2)
+    wire.put_u32_le(mut comb, 152u64, 1u32)
+    wire.put_u64_le(mut comb, 156u64, l2)
+    wire.put_u64_le(mut comb, 164u64, l3)
+    assert encode_entity_mirror_alias_header(mut comb, 172u64, 2u16, 0u16)
+    assert encode_entity_mirror_alias(mut comb, 176u64, t1, 0u64)
+    // Raw invalid transient-to-transient record is skipped without aborting the batch.
+    wire.put_u64_le(mut comb, 192u64, t3)
+    wire.put_u64_le(mut comb, 200u64, t2)
+    assert decode_entity_mirror_batch(mut wm.entities, mut wm.players, comb).is_some()
+    assert entity_alias_count(wm.entities) == 1u64
+    assert resolve_entity_id(wm.entities, t1) == t1
+    assert resolve_entity_id(wm.entities, t2) == l2
+    assert resolve_entity_id(wm.entities, t3) == t3
+
+    // WorldMirror clear_all wipes aliases.
+    clear_all(mut wm)
+    assert entity_alias_count(wm.entities) == 0u64
+    assert resolve_entity_id(wm.entities, t2) == t2
+}
+
+test "issue_534_entity_alias_cap_and_overflow" {
+    let small: EntityAliasTable = entity_alias_table_new(4u64)
+    let i: u64 = 1u64
+    while i <= 4u64 {
+        let ti: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | i
+        let li: u64 = (1u64 << 32u64) | (10u64 + i)
+        assert entity_alias_set(mut small, ti, li)
+        i += 1u64
+    }
+    let t5: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 5u64
+    let l5: u64 = (1u64 << 32u64) | 15u64
+    assert !entity_alias_set(mut small, t5, l5)
+    assert small.count == 4u64
+    // Updating an existing key or replacing an existing live target still succeeds at cap.
+    let t1: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | 1u64
+    assert entity_alias_set(mut small, t1, (1u64 << 32u64) | 99u64)
+    assert entity_alias_set(mut small, t5, (1u64 << 32u64) | 99u64)
+    assert small.count == 4u64
+    assert entity_alias_resolve(small, t1) == t1
+    assert entity_alias_resolve(small, t5) == ((1u64 << 32u64) | 99u64)
+
+    // Full MAX_ENTITY_ALIASES cap on EntityMirror.
+    let em: EntityMirror = EntityMirror.with_capacity(4u64)
+    let k: u64 = 1u64
+    while k <= MAX_ENTITY_ALIASES {
+        let tk: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | k
+        let lk: u64 = (1u64 << 32u64) | k
+        assert set_entity_alias(mut em, tk, lk)
+        k += 1u64
+    }
+    assert entity_alias_count(em) == MAX_ENTITY_ALIASES
+    let t_over: u64 = (TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | (MAX_ENTITY_ALIASES + 1u64)
+    let l_over: u64 = (1u64 << 32u64) | (MAX_ENTITY_ALIASES + 1u64)
+    assert !set_entity_alias(mut em, t_over, l_over)
+    assert resolve_entity_id(em, t_over) == t_over
+    assert remove_entity_alias(mut em, t1)
+    assert set_entity_alias(mut em, t_over, l_over)
+    assert resolve_entity_id(em, t_over) == l_over
+    clear_entity_aliases_all(mut em)
+    assert entity_alias_count(em) == 0u64
+}

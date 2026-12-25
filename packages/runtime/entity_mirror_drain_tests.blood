@@ -52,3 +52,429 @@ test "reading the entity mirror sizes its buffer once instead of growing it byte
         assert world_mirror.entity_count(wm.entities) == 400u64
     }
 }
+
+priv fn emdr_push_aliases(
+    ring_addr: u64,
+    alias_flags: u16,
+    pairs: [(u64, u64)],
+    tick: u32,
+) -> bool needs { sys.SysC } {
+    let n: u64 = pairs.len()
+    let total: u64 = world_mirror.MEM1_HEADER_BYTES
+        + world_mirror.MEM1_ENTITY_ALIAS_HEADER_BYTES
+        + n * world_mirror.MEM1_ENTITY_ALIAS_RECORD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let bv = buf.view_of_mut()
+    if !world_mirror.encode_entity_mirror_header(mut bv, 0u64, world_mirror.MEM1_FLAG_HAS_ENTITY_ALIASES, 0u16, 0u32, tick) {
+        return false
+    }
+    if !world_mirror.encode_entity_mirror_alias_header(mut bv, 16u64, n.to_u16(), alias_flags) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let (tid, lid): (u64, u64) = pairs[i]
+        if !world_mirror.encode_entity_mirror_alias(mut bv, 20u64 + i * 16u64, tid, lid) {
+            return false
+        }
+        i += 1u64
+    }
+    dual_ring_push(ring_addr, buf.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emdr_resolve_zero_alloc(b: HostBridge, bits: u64) -> u64 {
+    rtw_resolve_entity_id(b, bits)
+}
+
+test "issue_534_spawn_entity_and_drop_item_transient_aliases" {
+    provide { sys.SysC, RtC } {
+        let em_cap: u64 = 65536u64
+        let em_len: u64 = dual_ring_total_bytes(em_cap)
+        let em_addr: u64 = RtC.mrt_alloc_zero(em_len)
+        let sc_addr: u64 = lt_alloc_ring(4096u64)
+        let cc_addr: u64 = lt_alloc_ring(4096u64)
+        assert em_addr != 0u64 && sc_addr != 0u64 && cc_addr != 0u64
+        defer RtC.mrt_free(em_addr)
+        defer RtC.mrt_free(sc_addr)
+        defer RtC.mrt_free(cc_addr)
+        assert dual_ring_init(em_addr, em_cap)
+
+        let player_id: u64 = (1u64 << 32u64) | 19u64
+        let live_cart: u64 = (1u64 << 32u64) | 0x13Eu64
+        let live_drop: u64 = (1u64 << 32u64) | 0x13Fu64
+        let live_rider: u64 = (1u64 << 32u64) | 0x140u64
+        let speed_hash: u64 = 0x85ED_A809_A2B2_E4ADu64
+
+        let b: HostBridge = HostBridge.new()
+        b.world_borrowed = true
+        b.is_headless_sim = false
+        b.is_server_hook = true
+        b.local_player_entity_id = player_id
+        b.ring_routes.is_dual = true
+        b.ring_routes.server_cmd = sc_addr
+        b.ring_routes.client_cmd = cc_addr
+        b.config.insert(CFG_ENTITY_MIRROR_RING.clone(), "${em_addr}:${em_len}")
+        let bh: u64 = rt_slot_new<HostBridge>(move b)
+        defer {
+            let _drop: bool = rt_slot_try_drop<HostBridge>(bh)
+        }
+
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 }
+        let drop_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 7u32, 0u32)
+        let (cart, dropped, rider_mob): (ai.EntityId, ai.EntityId, ai.EntityId) = provide { RuntimeWorldWrite(bh) } {
+            let c: ai.EntityId = marrow.WorldWrite.spawn_entity(0u32, 0i32, pos, 0.6f32, 0.8f32, 20.0f32)
+            let d: ai.EntityId = marrow.WorldWrite.drop_item(0i32, pos, resource.ResourceStack { key: drop_key, amount: 3i64 })
+            let r: ai.EntityId = marrow.WorldWrite.spawn_entity(1u32, 0i32, pos, 0.3f32, 1.0f32, 10.0f32)
+            (c, d, r)
+        }
+        assert cart.bits == 0x8000_0000_0000_0001u64
+        assert dropped.bits == 0x8000_0000_0000_0002u64
+        assert rider_mob.bits == 0x8000_0000_0000_0003u64
+
+        // Verify queued CMD_ENTITY_SPAWN and CMD_DROP_ITEMS (flags bit 0 + trailing transient ID).
+        let cbuf: [u8; 128] = [0u8; 128]
+        let .Some((op0, _f0, l0)) = dual_ring_cmd_pop(sc_addr, mut cbuf) else { assert false; return }
+        assert op0 == wire.CMD_ENTITY_SPAWN && l0 == 40u32 && wire.get_u64_le(cbuf, 32u64) == cart.bits
+        let .Some((op1, f1, l1)) = dual_ring_cmd_pop(sc_addr, mut cbuf) else { assert false; return }
+        assert op1 == wire.CMD_DROP_ITEMS && f1 == RT_DROP_FLAG_HAS_TRANSIENT_ID && l1 == 40u32
+        assert wire.get_u64_le(cbuf, 32u64) == dropped.bits
+        let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc_addr, mut cbuf) else { assert false; return }
+        assert op2 == wire.CMD_ENTITY_SPAWN && l2 == 40u32 && wire.get_u64_le(cbuf, 32u64) == rider_mob.bits
+
+        // Same-tick window before the host drains and mirrors: reads return absent, 32-bit-target
+        // writes fail closed instead of hitting MC entity #1.
+        let out4: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        let name_buf: [u8; 16] = [0u8; 16]
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart) is .None
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 0u32
+            assert marrow.WorldRead.entity_uuid(cart) is .None
+            assert marrow.WorldRead.entity_custom_name(cart, mut name_buf) == -1i64
+            assert ai.EntityId.is_null(marrow.WorldRead.entity_target(cart))
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.entity_item(cart, marrow.ENTITY_HAND_MAIN))
+            assert marrow.WorldRead.entity_item_details(cart, marrow.ENTITY_HAND_MAIN) is .None
+        }
+        provide { RuntimeWorldWrite(bh) } {
+            let ev0: marrow.DamageEvent = marrow.WorldWrite.apply_damage(cart, 0x11u64, 5.0f32, ai.ENTITY_NULL)
+            assert ev0.cancelled && ai.EntityId.is_null(ev0.target)
+            assert !marrow.WorldWrite.player_effect(cart.bits, speed_hash, 100i32, 0u8, false, true)
+        }
+        assert dual_ring_peek_len(sc_addr) == DUAL_RING_EMPTY
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert !rt_pose_add(mut sl[0u64], 1u32, cart, marrow.POSE_PART_HEAD, [0.2f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Host publishes alias batch BEFORE the first MEM1 snapshot, passenger links, and EEX1 extras.
+        let pairs: [(u64, u64); 3] = [(cart.bits, live_cart), (dropped.bits, live_drop), (rider_mob.bits, live_rider)]
+        assert emdr_push_aliases(em_addr, 0u16, pairs, 10u32)
+
+        // 16 hdr + 64 player + 3 * 136 entities = 488 bytes.
+        let snap: [u8; 488] = [0u8; 488]
+        let sfl: u16 = world_mirror.MEM1_FLAG_BEGIN_TICK_CLEAR | world_mirror.MEM1_FLAG_COMMIT_PLAYERS
+        assert world_mirror.encode_entity_mirror_header(mut snap, 0u64, sfl, 1u16, 3u32, 10u32)
+        assert world_mirror.encode_entity_mirror_player(
+            mut snap, 16u64, player_id, 0xA1u64, 0xB2u64,
+            4.0f64, 64.0f64, 8.0f64, 0.0f32, 0.0f32, 0i32, 0u8, world_mirror.GAME_MODE_SURVIVAL,
+        )
+        let e_cart: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(live_cart, 0xCA47u64, 0i32, 4.0f64, 64.0f64, 8.0f64, 0.6f64, 0.8f64, 20.0f32)
+        let e_drop: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(live_drop, 0x17E4u64, 0i32, 4.5f64, 64.5f64, 8.5f64, 0.125f64, 0.25f64, 0.0f32)
+        let e_rider: world_mirror.MirroredEntity = world_mirror.mirrored_entity_box(live_rider, 0x41DEu64, 0i32, 4.0f64, 64.5f64, 8.0f64, 0.3f64, 1.0f64, 10.0f32)
+        assert world_mirror.encode_entity_mirror_entity(mut snap, 80u64, e_cart)
+        assert world_mirror.encode_entity_mirror_entity(mut snap, 216u64, e_drop)
+        assert world_mirror.encode_entity_mirror_entity(mut snap, 352u64, e_rider)
+        assert dual_ring_push(em_addr, snap)
+
+        // Passenger links: player and live_rider both ride live_cart.
+        let pbatch: [u8; 52] = [0u8; 52]
+        assert world_mirror.encode_entity_mirror_header(mut pbatch, 0u64, world_mirror.MEM1_FLAG_HAS_PASSENGERS, 0u16, 0u32, 10u32)
+        wire.put_u32_le(mut pbatch, 16u64, 2u32)
+        wire.put_u64_le(mut pbatch, 20u64, live_cart)
+        wire.put_u64_le(mut pbatch, 28u64, player_id)
+        wire.put_u64_le(mut pbatch, 36u64, live_cart)
+        wire.put_u64_le(mut pbatch, 44u64, live_rider)
+        assert dual_ring_push(em_addr, pbatch)
+
+        // EEX1 extras for live_cart and live_drop.
+        let sword: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0x504Du64, count: 1i32, max_stack: 1i32, meta_id: 9u32 }
+        let sword_det: world_mirror.MirroredItemDetails = world_mirror.mirrored_item_details_empty()
+        sword_det.max_stack = 1u32
+        sword_det.damage = 12u32
+        sword_det.max_damage = 250u32
+        let gem: world_mirror.MirrorStack = world_mirror.MirrorStack { item_hash: 0x6E40u64, count: 3i32, max_stack: 64i32, meta_id: 0u32 }
+        let gem_det: world_mirror.MirroredItemDetails = world_mirror.mirrored_item_details_empty()
+        gem_det.max_stack = 64u32
+        let eex: [u8; 256] = [0u8; 256]
+        let cart_name: [u8] = "Cart"
+        let empty_name: [u8; 0] = []
+        let w1: u64 = world_mirror.encode_eex1_set_with_target(
+            mut eex, 16u64, live_cart,
+            .Some((0x1122_3344u64, 0x5566_7788u64)),
+            true, cart_name,
+            .Some((sword, sword_det)), .None,
+            player_id,
+        )
+        assert w1 > 0u64
+        let w2: u64 = world_mirror.encode_eex1_set(
+            mut eex, 16u64 + w1, live_drop,
+            .None, false, empty_name,
+            .Some((gem, gem_det)), .None,
+        )
+        assert w2 > 0u64
+        assert world_mirror.encode_eex1_header(mut eex, 0u64, 0u8, 2u32, 10u32)
+        assert dual_ring_push(em_addr, eex[0u64..(16u64 + w1 + w2)])
+
+        // Every mirror-backed read resolves both spawn_entity and drop_item handles.
+        let out33: [ai.EntityId; 33] = [ai.ENTITY_NULL; 33]
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 2u32
+            assert out4[0u64].bits == player_id && out4[1u64].bits == live_rider
+            assert marrow.WorldRead.entity_passengers(cart, mut out33) == 2u32
+            assert out33[0u64].bits == player_id && out33[1u64].bits == live_rider
+
+            let .Some(info) = marrow.WorldRead.entity_get(cart) else { assert false; return }
+            assert info.type_hash == 0xCA47u64 && info.pos.x == 4.0f64 && info.health == 20.0f32
+
+            let .Some((uhi, ulo)) = marrow.WorldRead.entity_uuid(cart) else { assert false; return }
+            assert uhi == 0x1122_3344u64 && ulo == 0x5566_7788u64
+
+            assert marrow.WorldRead.entity_custom_name(cart, mut name_buf) == 4i64
+            assert name_buf[0u64] == 'C' && name_buf[1u64] == 'a' && name_buf[2u64] == 'r' && name_buf[3u64] == 't'
+
+            assert marrow.WorldRead.entity_target(cart).bits == player_id
+
+            let sh: marrow.StackHandle = marrow.WorldRead.entity_item(cart, marrow.ENTITY_HAND_MAIN)
+            assert sh.key.bits == 0x504Du64 && sh.amount == 1i64 && sh.aux_val == 9u64
+            let .Some(det) = marrow.WorldRead.entity_item_details(cart, marrow.ENTITY_HAND_MAIN) else { assert false; return }
+            assert det.damage == 12u32 && det.max_damage == 250u32
+
+            let dsh: marrow.StackHandle = marrow.WorldRead.entity_item(dropped, marrow.ENTITY_HAND_MAIN)
+            assert dsh.key.bits == 0x6E40u64 && dsh.amount == 3i64
+            let .Some(ddet) = marrow.WorldRead.entity_item_details(dropped, marrow.ENTITY_HAND_MAIN) else { assert false; return }
+            assert ddet.max_stack == 64u32
+        }
+
+        // Zero-alloc helper probe and pose offset resolution to live MC ID 0x13E.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert emdr_resolve_zero_alloc(sl[0u64], cart.bits) == live_cart
+            assert emdr_resolve_zero_alloc(sl[0u64], live_cart) == live_cart
+            assert rt_pose_add(mut sl[0u64], 1u32, cart, marrow.POSE_PART_HEAD, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+            assert rt_flush_pending_pose(mut sl[0u64]) == 1u64
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let pbuf: [u8; 128] = [0u8; 128]
+        let .Some((pop_op, _, _)) = dual_ring_cmd_pop(cc_addr, mut pbuf) else { assert false; return }
+        assert pop_op == wire.CMD_MRHI_RESOURCE && wire.get_u32_le(pbuf, 16u64) == 0x13Eu32
+
+        // apply_damage, player_effect, mount/dismount, set_pose, and set_velocity resolve aliases.
+        provide { RuntimeWorldWrite(bh) } {
+            let ev: marrow.DamageEvent = marrow.WorldWrite.apply_damage(cart, 0x99u64, 5.0f32, rider_mob)
+            assert !ev.cancelled && ev.target.bits == live_cart && ev.final_damage == 5.0f32
+            assert marrow.WorldWrite.player_effect(cart.bits, speed_hash, 120i32, 1u8, false, true)
+            // Self-mount across transient and live ID of the same entity is rejected.
+            assert !marrow.WorldWrite.entity_mount(cart, ai.EntityId { bits: live_cart }, 0u32)
+            // Dismount and re-mount using transient rider and vehicle handles.
+            assert marrow.WorldWrite.entity_dismount(rider_mob)
+            assert marrow.WorldWrite.entity_set_pose(cart, 9.0f64, 65.0f64, 12.0f64, 45.0f32, 0.0f32)
+            assert marrow.WorldWrite.entity_set_velocity(cart, 0.5f32, 0.0f32, -0.25f32)
+        }
+        let .Some((dop, _, dlen)) = dual_ring_cmd_pop(sc_addr, mut cbuf) else { assert false; return }
+        assert dop == wire.CMD_APPLY_DAMAGE && dlen == 24u32
+        assert wire.get_u32_le(cbuf, 0u64) == 0x13Eu32
+        assert wire.get_u64_le(cbuf, 16u64) == live_rider
+        let .Some((eop, _, elen)) = dual_ring_cmd_pop(sc_addr, mut cbuf) else { assert false; return }
+        assert eop == wire.CMD_EFFECT_SYNC && elen == 16u32
+        assert wire.get_u32_le(cbuf, 0u64) == 0x13Eu32
+        // Drain dismount, pose, velocity commands.
+        let _ = dual_ring_cmd_pop(sc_addr, mut cbuf)
+        let _ = dual_ring_cmd_pop(sc_addr, mut cbuf)
+        let _ = dual_ring_cmd_pop(sc_addr, mut cbuf)
+
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 1u32 && out4[0u64].bits == player_id
+            let .Some(moved) = marrow.WorldRead.entity_get(ai.EntityId { bits: live_cart }) else { assert false; return }
+            assert moved.pos.x == 9.0f64 && moved.yaw == 45.0f32
+            assert moved.vel.x == 0.5f64 && moved.vel.z == -0.25f64
+        }
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.entity_mount(rider_mob, cart, 1u32)
+        }
+        let _ = dual_ring_cmd_pop(sc_addr, mut cbuf)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_passengers(ai.EntityId { bits: live_cart }, mut out4) == 2u32
+            assert out4[1u64].bits == live_rider
+        }
+
+        // Client hook on integrated host still hides server-only entity_target; remote client
+        // sessions and hosts without SVC_BIT_WORLD_WRITE never resolve transient handles.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].is_server_hook = false
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert ai.EntityId.is_null(marrow.WorldRead.entity_target(cart))
+            assert marrow.WorldRead.entity_get(cart).is_some()
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].mod_cfg.remote_session = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart) is .None
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 0u32
+            assert marrow.WorldRead.entity_get(ai.EntityId { bits: live_cart }).is_some()
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].mod_cfg.remote_session = false
+            sl[0u64].sim.host_caps_mask = abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart) is .None
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            sl[0u64].sim.host_caps_mask = abi_vtable.SVC_ALL_MASK
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Next-tick MEM1 snapshot without alias section keeps the alias alive.
+        wire.put_u32_le(mut snap, 12u64, 11u32)
+        assert dual_ring_push(em_addr, snap)
+        assert dual_ring_push(em_addr, pbatch)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 2u32
+        }
+
+        // Host alias removal delta drops cart without affecting live_cart.
+        let rm_cart: [(u64, u64); 1] = [(cart.bits, 0u64)]
+        assert emdr_push_aliases(em_addr, 0u16, rm_cart, 12u32)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart) is .None
+            assert marrow.WorldRead.entity_passengers(cart, mut out4) == 0u32
+            assert marrow.WorldRead.entity_get(ai.EntityId { bits: live_cart }).is_some()
+        }
+        provide { RuntimeWorldWrite(bh) } {
+            assert marrow.WorldWrite.apply_damage(cart, 0x99u64, 1.0f32, ai.ENTITY_NULL).cancelled
+            // Despawning via transient ID or live ID drops the alias with no stale reuse.
+            assert marrow.WorldWrite.entity_despawn(dropped)
+            assert marrow.WorldWrite.entity_despawn(ai.EntityId { bits: live_rider })
+        }
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert world_mirror.upsert_entity(mut sl[0u64].world_mirror.entities, e_drop)
+            assert world_mirror.upsert_entity(mut sl[0u64].world_mirror.entities, e_rider)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(dropped) is .None
+            assert marrow.WorldRead.entity_get(rider_mob) is .None
+        }
+
+        // CLEAR_ALL frame wipes aliases on world reset.
+        let rebind: [(u64, u64); 1] = [(cart.bits, live_cart)]
+        assert emdr_push_aliases(em_addr, 0u16, rebind, 13u32)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart).is_some()
+        }
+        let no_pairs: [(u64, u64); 0] = []
+        assert emdr_push_aliases(em_addr, world_mirror.MEM1_ENTITY_ALIAS_FLAG_CLEAR_ALL, no_pairs, 14u32)
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_get(cart) is .None
+        }
+    }
+}
+
+test "issue_534_entity_aliases_clear_on_world_change_remote_session_and_cap" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        defer {
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let nb: HostBridge = HostBridge.new()
+        nb.world_borrowed = false
+        rt_slot_put<HostBridge>(bh, move nb)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.world_dir = "world_a"
+        let t1: u64 = 0x8000_0000_0000_0001u64
+        let l1: u64 = (1u64 << 32u64) | 77u64
+        assert world_mirror.set_entity_alias(mut core.world_mirror.entities, t1, l1)
+
+        // Direct world_dir switch (world_a -> world_b) clears aliases without needing an empty reset.
+        assert apply_config_inner(mut core, 0u64, "world_dir", "world_b") == 0i32
+        assert world_mirror.entity_alias_count(core.world_mirror.entities) == 0u64
+
+        // Clearing world_dir to "" clears aliases.
+        assert world_mirror.set_entity_alias(mut core.world_mirror.entities, t1, l1)
+        assert apply_config_inner(mut core, 0u64, "world_dir", "") == 0i32
+        assert world_mirror.entity_alias_count(core.world_mirror.entities) == 0u64
+
+        // Entering a remote session clears aliases on both core and bridge.
+        assert world_mirror.set_entity_alias(mut core.world_mirror.entities, t1, l1)
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert world_mirror.set_entity_alias(mut sl[0u64].world_mirror.entities, t1, l1)
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        let rem_payload: [u8] = "local_sp=0;remote=1"
+        assert ctl_handle_session_state(mut core, rem_payload) == CTL_OK
+        assert world_mirror.entity_alias_count(core.world_mirror.entities) == 0u64
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert world_mirror.entity_alias_count(sl[0u64].world_mirror.entities) == 0u64
+            assert sl[0u64].mod_cfg.remote_session
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+
+        // Ring-drained overflow stops cleanly at MAX_ENTITY_ALIASES.
+        let ring_cap: u64 = 512u64 * 1024u64
+        let ring_len: u64 = dual_ring_total_bytes(ring_cap)
+        let ring_addr: u64 = RtC.mrt_alloc_zero(ring_len)
+        assert ring_addr != 0u64
+        defer RtC.mrt_free(ring_addr)
+        assert dual_ring_init(ring_addr, ring_cap)
+        let wm: world_mirror.WorldMirror = world_mirror.WorldMirror.new()
+        let per_batch: u64 = 4000u64
+        let sent: u64 = 0u64
+        let target_total: u64 = world_mirror.MAX_ENTITY_ALIASES + 5u64
+        let batch_pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(per_batch)
+        let tick: u32 = 1u32
+        while sent < target_total {
+            batch_pairs.clear()
+            let take: u64 = if target_total - sent < per_batch { target_total - sent } else { per_batch }
+            let j: u64 = 0u64
+            while j < take {
+                let id: u64 = sent + j + 1u64
+                batch_pairs.push(((RT_TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | id, (1u64 << 32u64) | id))
+                j += 1u64
+            }
+            assert emdr_push_aliases(ring_addr, 0u16, batch_pairs.view_of(), tick)
+            sent += take
+            tick += 1u32
+        }
+        assert rt_drain_entity_mirror_ring(mut wm, ring_addr, ring_len, 16u32) == 5u32
+        assert world_mirror.entity_alias_count(wm.entities) == world_mirror.MAX_ENTITY_ALIASES
+        let over_t: u64 = (RT_TRANSIENT_ENTITY_GEN.to_u64() << 32u64) | (world_mirror.MAX_ENTITY_ALIASES + 1u64)
+        assert world_mirror.resolve_entity_id(wm.entities, over_t) == over_t
+    }
+}
