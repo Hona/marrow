@@ -11273,6 +11273,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return this.activeChunkGenTarget;
     }
 
+    /** Marks chunk-gen tracking active after queuing a deferred {@code HOOK_CHUNK_GEN} write. */
+    void markDeferredChunkGenTracked() {
+        this.hasTrackedChunkGen = true;
+    }
+
+    private boolean hasDeferredChunkGenWrites() {
+        return this.deferredChunkGenWriteCount > 0 || Mc264EntityCombat.hasDeferredLootTables();
+    }
+
     private void flushDeferredChunkGenWritesForChunk(ServerLevel sl, LevelChunk chunk, boolean notifyClients) {
         if (sl == null || chunk == null || chunk.isEmpty()) {
             return;
@@ -11464,7 +11473,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (srv == null || Thread.currentThread() != srv.getRunningThread()) {
             return;
         }
-        if (ad.deferredChunkGenWriteCount > 0) {
+        if (ad.hasDeferredChunkGenWrites()) {
             ad.flushDeferredChunkGenWritesForChunk(sl, chunk, false);
         }
         if (!ad.newlyPromotedChunks.remove(chunk)) {
@@ -11591,7 +11600,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (wantDeferredWrites && level instanceof ServerLevel sl) {
             MinecraftServer srv = sl.getServer();
             if (srv != null && Thread.currentThread() == srv.getRunningThread()
-                && ad.deferredChunkGenWriteCount > 0) {
+                && ad.hasDeferredChunkGenWrites()) {
                 ad.flushDeferredChunkGenWritesForChunk(sl, chunk, false);
             }
         }
@@ -13446,7 +13455,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             if (!ad.deferredChunkGen.isEmpty()) {
                 ad.flushPendingChunkGen(srv, ad.deferredChunkGen, true);
             }
-            if (ad.deferredChunkGenWriteCount > 0) {
+            if (ad.hasDeferredChunkGenWrites()) {
                 ad.drainDeferredChunkGenWrites(true);
             }
             if (ad.portSync.hasPending()) {
@@ -13490,7 +13499,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (ad.serverStopping) {
             ad.serverSavedDuringStop = true;
             ad.finishServerCommands(srv);
-            if (ad.deferredChunkGenWriteCount > 0) {
+            if (ad.hasDeferredChunkGenWrites()) {
                 ad.drainDeferredChunkGenWrites(false);
             }
         }
@@ -13512,7 +13521,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (srv != null && ad.runtime.isInitialized() && Thread.currentThread() == srv.getRunningThread()) {
             ad.timelineSidecar.onBeforeServerStop(ad.runtime);
             ad.finishServerCommands(srv);
-            if (ad.deferredChunkGenWriteCount > 0) {
+            if (ad.hasDeferredChunkGenWrites()) {
                 ad.drainDeferredChunkGenWrites(false);
             }
         }

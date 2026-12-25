@@ -585,7 +585,9 @@ final class Mc264EntityCombat {
 
     /** Handles queued {@link PlayerOpsCodec#SUB_SET_CONTAINER_LOOT_TABLE} (safe during {@code HOOK_CHUNK_GEN}). */
     static boolean handleSetContainerLootTable(Mc264Adapter adapter, byte[] payload, int offset, int length) {
-        if (length < CombatEntityCodec.SET_CONTAINER_LOOT_TABLE_HDR_BYTES) {
+        if (payload == null || offset < 0
+            || length < CombatEntityCodec.SET_CONTAINER_LOOT_TABLE_HDR_BYTES
+            || offset > payload.length - length) {
             return false;
         }
         int dim = PlayerOpsCodec.le32(payload, offset + 8);
@@ -607,6 +609,9 @@ final class Mc264EntityCombat {
             }
             key = ResourceKey.create(Registries.LOOT_TABLE, id);
         }
+        if (adapter == null) {
+            return false;
+        }
         ServerLevel lvl = adapter.levelForDim(dim);
         if (lvl == null) {
             return false;
@@ -615,40 +620,49 @@ final class Mc264EntityCombat {
         if (!lvl.isInValidBounds(pos)) {
             return false;
         }
+        int cx = x >> 4;
+        int cz = z >> 4;
         LevelChunk target = adapter.activeChunkGenTarget();
         if (target != null) {
-            int cx = x >> 4;
-            int cz = z >> 4;
             if (lvl == target.getLevel()) {
                 ChunkPos tp = target.getPos();
                 if (cx == tp.x() && cz == tp.z()) {
-                    return applyLootTableToChunk(lvl, target, pos, key, seed);
+                    applyLootTableToChunk(lvl, target, pos, key, seed, false);
+                    return true;
                 }
             }
             LevelChunk loaded = lvl.getChunkSource().getChunkNow(cx, cz);
             if (loaded != null && !loaded.isEmpty()) {
-                return applyLootTableToChunk(lvl, loaded, pos, key, seed);
+                // Skip BlockEntity.setChanged() while HOOK_CHUNK_GEN is active so comparator
+                // neighbor updates cannot read across a chunk border into target or unloaded chunks.
+                applyLootTableToChunk(lvl, loaded, pos, key, seed, false);
+                return true;
             }
-            enqueueDeferredLootTable(dim, cx, cz, new DeferredLootTable(x, y, z, key, seed));
+            enqueueDeferredLootTable(Mc264Adapter.dimensionId(lvl), cx, cz, new DeferredLootTable(x, y, z, key, seed));
+            adapter.markDeferredChunkGenTracked();
             return true;
         }
-        LevelChunk loaded = lvl.getChunkSource().getChunkNow(x >> 4, z >> 4);
+        LevelChunk loaded = lvl.getChunkSource().getChunkNow(cx, cz);
         if (loaded == null || loaded.isEmpty()) {
-            return false;
+            // Target chunk unloaded before the queued command drained; treat as consumed.
+            return true;
         }
-        return applyLootTableToChunk(lvl, loaded, pos, key, seed);
+        applyLootTableToChunk(lvl, loaded, pos, key, seed, true);
+        return true;
     }
 
-    private static boolean applyLootTableToChunk(
+    private static void applyLootTableToChunk(
         ServerLevel lvl,
         LevelChunk chunk,
         BlockPos pos,
         ResourceKey<LootTable> key,
-        long seed
+        long seed,
+        boolean notifyLevel
     ) {
         BlockEntity be = chunk.getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
         if (!(be instanceof RandomizableContainer rc)) {
-            return false;
+            // Target block is absent or no longer a RandomizableContainer; treat as consumed.
+            return;
         }
         if (key == null) {
             rc.setLootTable(null, 0L);
@@ -658,8 +672,16 @@ final class Mc264EntityCombat {
         } else {
             rc.setLootTable(key, seed);
         }
-        be.setChanged();
-        return true;
+        if (notifyLevel) {
+            be.setChanged();
+        } else {
+            // BlockEntity.setChanged() calls Level.blockEntityChanged (getChunkAt, which deadlocks
+            // on an in-flight ChunkStatusTasks.full chunk) and updateNeighbourForOutputSignal
+            // (which reads horizontal neighbors up to 2 blocks away). Mark the chunk dirty directly
+            // and notify Marrow's non-blocking mirror hook.
+            chunk.markUnsaved();
+            Mc264Adapter.onBlockEntityChanged(lvl, pos, be.getBlockState());
+        }
     }
 
     private static void enqueueDeferredLootTable(int dim, int cx, int cz, DeferredLootTable entry) {
@@ -669,6 +691,11 @@ final class Mc264EntityCombat {
         ChunkIngestQueue.ColumnKey ck = new ChunkIngestQueue.ColumnKey(dim, cx, cz);
         DEFERRED_LOOT.computeIfAbsent(ck, k -> new ArrayDeque<>()).addLast(entry);
         deferredLootCount++;
+    }
+
+    /** Returns {@code true} when deferred {@code HOOK_CHUNK_GEN} loot-table writes are queued. */
+    static boolean hasDeferredLootTables() {
+        return deferredLootCount > 0;
     }
 
     /** Flushes any deferred {@code HOOK_CHUNK_GEN} loot-table writes for {@code chunk}. */
@@ -683,7 +710,7 @@ final class Mc264EntityCombat {
         deferredLootCount -= q.size();
         while (!q.isEmpty()) {
             DeferredLootTable d = q.pollFirst();
-            applyLootTableToChunk(sl, chunk, new BlockPos(d.x(), d.y(), d.z()), d.key(), d.seed());
+            applyLootTableToChunk(sl, chunk, new BlockPos(d.x(), d.y(), d.z()), d.key(), d.seed(), false);
         }
     }
 
