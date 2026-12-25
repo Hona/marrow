@@ -123,6 +123,8 @@ public final class MarrowBlockBases {
                 props.noOcclusion()
                     .instrument(net.minecraft.world.level.block.state.properties.NoteBlockInstrument.CUSTOM_HEAD)
                     .pushReaction(PushReaction.POPPED);
+            case McntDefs.BLOCK_BASE_FLOWER_POT ->
+                props.noOcclusion().pushReaction(PushReaction.POPPED);
             default -> {}
         }
     }
@@ -337,6 +339,16 @@ public final class MarrowBlockBases {
                 if (parent instanceof MarrowSkullBlock ms) ms.setPairedWallBlock(ws);
                 yield ws;
             }
+            case McntDefs.BLOCK_BASE_FLOWER_POT -> {
+                if (stairBaseState == null) {
+                    throw new IllegalStateException("FlowerPot block '" + bd.id() + "' missing resolved potted plant block");
+                }
+                if (stairBaseState.getBlock() instanceof net.minecraft.world.level.block.FlowerPotBlock) {
+                    throw new IllegalStateException("FlowerPot block '" + bd.id() + "' cannot reference another flower pot");
+                }
+                Mc264FlowerPots.captureVanillaOnce();
+                yield new MarrowFlowerPotBlock(defId, stairBaseState.getBlock(), props, runtime);
+            }
             default -> throw new IllegalArgumentException("Unsupported MBLB block base kind " + kind + " for '" + bd.id() + "'");
         };
     }
@@ -493,6 +505,40 @@ public final class MarrowBlockBases {
             Mc264Adapter.dimensionId(level), pos.getX(), pos.getY(), pos.getZ(),
             0, self, 0, false, ItemStack.EMPTY
         );
+    }
+
+    static final class MarrowFlowerPotBlock extends net.minecraft.world.level.block.FlowerPotBlock implements MarrowBlockRef {
+        private final int defId;
+        private final HostCoreRuntime runtime;
+        MarrowFlowerPotBlock(int defId, Block potted, BlockBehaviour.Properties props, HostCoreRuntime runtime) {
+            super(potted, props); this.defId = defId; this.runtime = runtime;
+        }
+        @Override public int defId() { return defId; }
+        @Override public int wireDefId() { return defId + 1; }
+        @Override protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) {
+            return fireInteract(runtime, this, s, l, p, pl, h, 0, ItemStack.EMPTY) ? InteractionResult.SUCCESS_SERVER : super.useWithoutItem(s, l, p, pl, h);
+        }
+        @Override protected InteractionResult useItemOn(ItemStack st, BlockState s, Level l, BlockPos p, Player pl, InteractionHand hd, BlockHitResult h) {
+            if (st != null && !st.isEmpty() && fireInteract(runtime, this, s, l, p, pl, h, hd.ordinal(), st)) {
+                return InteractionResult.SUCCESS_SERVER;
+            }
+            return super.useItemOn(st, s, l, p, pl, hd, h);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity pl, ItemStack st) {
+            super.setPlacedBy(l, p, s, pl, st); firePlaced(runtime, this, s, l, p, pl, st);
+        }
+        @Override public BlockState playerWillDestroy(Level l, BlockPos p, BlockState s, Player pl) {
+            firePlayerBreak(runtime, this, s, l, p, pl); return super.playerWillDestroy(l, p, s, pl);
+        }
+        @Override public void playerDestroy(ServerLevel l, ServerPlayer pl, BlockPos p, BlockState s, BlockEntity be, ItemStack tool) {
+            if (!suppressPlayerDestroy(runtime, this, l, pl, p)) { super.playerDestroy(l, pl, p, s, be, tool); }
+        }
+        @Override protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) {
+            super.affectNeighborsAfterRemoval(s, l, p, m); fireRemoved(runtime, this, l, p);
+        }
+        @Override protected void neighborChanged(BlockState s, Level l, BlockPos p, Block nb, Orientation o, boolean m) {
+            super.neighborChanged(s, l, p, nb, o, m); fireNeighbor(runtime, this, l, p);
+        }
     }
 
     static final class MarrowStairBlock extends StairBlock implements MarrowBlockRef {

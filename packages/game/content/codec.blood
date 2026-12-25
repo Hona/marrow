@@ -227,6 +227,9 @@ pub struct ContentPackBuilder {
     priv block_tint_procs: Vec<BlockTintProcEntry>
     priv spawn_placements: Vec<SpawnPlacementEntry>
     priv zombies: Vec<ZombieDefEntry>
+    priv potions: Vec<PotionEntry>
+    priv potion_effects: Vec<PotionEffectDef>
+    priv entity_exts: Vec<EntityExtEntry>
     priv block_ext2: Vec<BlockExt2Entry>
     priv poi_types: Vec<PoiTypeEntry>
     priv villager_profs: Vec<VillagerProfEntry>
@@ -277,6 +280,9 @@ pub struct ContentPackView {
     priv block_tint_procs: TableSpan
     priv spawn_placements: TableSpan
     priv zombies: TableSpan
+    priv potions: TableSpan
+    priv potion_effects: TableSpan
+    priv entity_exts: TableSpan
     priv block_ext2: TableSpan
     priv poi_types: TableSpan
     priv villager_profs: TableSpan
@@ -513,6 +519,9 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         block_tint_procs: Vec.new<BlockTintProcEntry>()
         spawn_placements: Vec.new<SpawnPlacementEntry>()
         zombies: Vec.new<ZombieDefEntry>()
+        potions: Vec.new<PotionEntry>()
+        potion_effects: Vec.new<PotionEffectDef>()
+        entity_exts: Vec.new<EntityExtEntry>()
         block_ext2: Vec.new<BlockExt2Entry>()
         poi_types: Vec.new<PoiTypeEntry>()
         villager_profs: Vec.new<VillagerProfEntry>()
@@ -2685,6 +2694,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
                             if me.kind == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL {
                                 return .Err(.InvalidBlockBase)
                             }
+                            if me.kind == BLOCK_BASE_FLOWER_POT && tk == BLOCK_BASE_FLOWER_POT {
+                                return .Err(.InvalidBlockBase)
+                            }
                             found = true
                             break
                         }
@@ -4656,6 +4668,9 @@ priv fn validate_mblb_body(
                             if mk == BLOCK_BASE_WALL_SKULL && tk != BLOCK_BASE_SKULL {
                                 return .Err(.InvalidBlockBase)
                             }
+                            if mk == BLOCK_BASE_FLOWER_POT && tk == BLOCK_BASE_FLOWER_POT {
+                                return .Err(.InvalidBlockBase)
+                            }
                             found = true
                             break
                         }
@@ -4887,6 +4902,9 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         block_ext2: trailing.mext.mbx2
         poi_types: trailing.mext.mpoi
         villager_profs: trailing.mext.mvpr
+        potions: trailing.mext.mpot
+        potion_effects: trailing.mext.mpot_eff
+        entity_exts: trailing.mext.menx
     }
 }
 

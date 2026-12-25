@@ -32,8 +32,10 @@ pub const MFLX_NO_BLOCK: u32 = 1u32 << 8u32
 pub const MFLX_TRANSLUCENT: u32 = 1u32 << 9u32
 /// `MFLX` flag bit 10: mark `Fluid.Properties.pathfindable()`.
 pub const MFLX_PATHFINDABLE: u32 = 1u32 << 10u32
+/// `MFLX` flag bit 11: flow upward (`Direction.UP`), pool on ceilings, and render vertically inverted (lighter-than-air fluids).
+pub const MFLX_INVERTED_FLOW: u32 = 1u32 << 11u32
 /// Bitmask of all defined `MFLX_*` flags.
-pub const MFLX_FLAGS_MASK: u32 = (1u32 << 11u32) - 1u32
+pub const MFLX_FLAGS_MASK: u32 = (1u32 << 12u32) - 1u32
 
 /// Optional declarative flow, rendering, fog, flammability, and block-linking extras for a `TBL_FLUID` entry.
 pub struct FluidExtras {

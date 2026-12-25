@@ -39,6 +39,7 @@ public final class Mc264Hooks {
     public static final String WEARABLES = "com/marrow/mc264/Mc264Wearables";
     public static final String ATTRIBUTES = "com/marrow/mc264/Mc264Attributes";
     public static final String BLOCK_EXTRAS = "com/marrow/mc264/Mc264BlockExtras";
+    public static final String FLOWER_POTS = "com/marrow/mc264/Mc264FlowerPots";
     public static final String COLLISION_POLICY = "com/marrow/mc264/Mc264CollisionPolicy";
     public static final String VIRTUAL_REDSTONE = "com/marrow/mc264/Mc264VirtualRedstone";
     public static final String BLOCK_LIFECYCLE = "com/marrow/mc264/Mc264BlockLifecycle";
@@ -306,6 +307,9 @@ public final class Mc264Hooks {
     public static final String CLS_MOB = "net/minecraft/world/entity/Mob";
     public static final String CLS_PIGLIN_AI = "net/minecraft/world/entity/monster/piglin/PiglinAi";
     public static final String CLS_POWDER_SNOW_BLOCK = "net/minecraft/world/level/block/PowderSnowBlock";
+    public static final String CLS_FLOWER_POT_BLOCK = "net/minecraft/world/level/block/FlowerPotBlock";
+    public static final String CLS_PISTON_STRUCTURE_RESOLVER =
+        "net/minecraft/world/level/block/piston/PistonStructureResolver";
     public static final String CLS_ITEM_ENTITY = "net/minecraft/world/entity/item/ItemEntity";
     public static final String CLS_ABSTRACT_ARROW = "net/minecraft/world/entity/projectile/arrow/AbstractArrow";
     public static final String CLS_ENDERMAN = "net/minecraft/world/entity/monster/Enderman";
@@ -905,7 +909,48 @@ public final class Mc264Hooks {
                 "onClimbable", "()Z",
                 BLOCK_LIFECYCLE, "filterOnClimbable",
                 "(ZLnet/minecraft/world/entity/LivingEntity;)Z",
+                Arg.THIS),
+            Hook.redirectInvoke(
+                "getDamageAfterMagicAbsorb",
+                "(Lnet/minecraft/world/damagesource/DamageSource;F)F",
+                InvokeMatch.first("net/minecraft/world/damagesource/CombatRules", "getDamageAfterMagicAbsorb",
+                    "(FF)F"),
+                ENTITY_TRAITS, "applyMagicAbsorb",
+                "(FFLnet/minecraft/world/entity/LivingEntity;)F",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "getEntityBounciness",
+                "()D",
+                ENTITY_TRAITS, "filterEntityBounciness",
+                "(DLnet/minecraft/world/entity/LivingEntity;)D",
+                Arg.THIS),
+            Hook.headVeto(
+                "causeFallDamage",
+                "(DFLnet/minecraft/world/damagesource/DamageSource;)Z",
+                ENTITY_TRAITS, "shouldCancelBouncyFallDamage",
+                "(Lnet/minecraft/world/entity/LivingEntity;)Z",
                 Arg.THIS)
+        )),
+        Map.entry(CLS_PISTON_STRUCTURE_RESOLVER, List.of(
+            Hook.tailFilterReturn(
+                "isSticky",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                BLOCK_EXTRAS, "filterPistonIsSticky",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(0)),
+            Hook.tailFilterReturn(
+                "canStickToEachOther",
+                "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                BLOCK_EXTRAS, "filterPistonCanStick",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(0), Arg.aload(1))
+        )),
+        Map.entry(CLS_FLOWER_POT_BLOCK, List.of(
+            Hook.tail(
+                "<clinit>", "()V",
+                FLOWER_POTS, "onFlowerPotClinit",
+                "(Ljava/util/Map;)V",
+                Arg.staticField(CLS_FLOWER_POT_BLOCK, "POTTED_BY_CONTENT", "Ljava/util/Map;"))
         )),
         Map.entry(CLS_PIGLIN_AI, List.of(
             Hook.tailFilterReturn(
@@ -3114,7 +3159,16 @@ public final class Mc264Hooks {
                     "tesselateBlock",
                     "(Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V"),
                 MIMIC_MODELS, "onTesselateBlock",
-                "(Lnet/minecraft/client/renderer/block/ModelBlockRenderer;Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V")
+                "(Lnet/minecraft/client/renderer/block/ModelBlockRenderer;Lnet/minecraft/client/renderer/block/BlockQuadOutput;FFFLnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;J)V"),
+            Hook.redirectInvoke(
+                "compile",
+                "(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/block/FluidRenderer",
+                    "tesselate",
+                    "(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/client/renderer/block/FluidRenderer$Output;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)V"),
+                FLUIDS_CLIENT, "onTesselateFluid",
+                "(Lnet/minecraft/client/renderer/block/FluidRenderer;Lnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/client/renderer/block/FluidRenderer$Output;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)V")
         )),
         Map.entry(CLS_ITEM_MODELS, List.of(
             Hook.tail(
@@ -3702,6 +3756,16 @@ public final class Mc264Hooks {
             Hook.head("sendChanges", "()V",
                 ENTITY_CARRIER_CLIENT, "onBeforeSendChanges",
                 "(Lnet/minecraft/client/player/LocalPlayer;)V",
+                Arg.THIS),
+            Hook.tailFilterReturn("itemUseSpeedMultiplier",
+                "()F",
+                ENTITY_TRAITS_CLIENT, "filterItemUseSpeedMultiplier",
+                "(FLnet/minecraft/client/player/LocalPlayer;)F",
+                Arg.THIS),
+            Hook.tail("aiStep",
+                "()V",
+                ENTITY_TRAITS_CLIENT, "onLocalPlayerAiStep",
+                "(Lnet/minecraft/client/player/LocalPlayer;)V",
                 Arg.THIS)
         )),
         Map.entry(CLS_LIGHTMAP, List.of(
@@ -4126,6 +4190,18 @@ public final class Mc264Hooks {
             return null;
         }
         byte[] patched = ClassFileHooker.apply(classBytes, hooks, List.of(), resolver);
+        if (CLS_LIVING_ENTITY.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchLivingEntityEffectsAndTraits(base, resolver);
+            if (next != null) {
+                patched = next;
+            }
+        }
+        if (CLS_PLAYER.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = patchPlayerCritDamage(base, resolver);
+            return next != null ? next : patched;
+        }
         if (CLS_SERVER_PLAYER_GAME_MODE.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = patchCreativeInstabuild(base, resolver, false);
@@ -6211,6 +6287,152 @@ public final class Mc264Hooks {
                 code.exceptionCatchAll(tryStart, tryEnd, handler);
             }
         };
+    }
+
+    /**
+     * Idempotently patches {@code LivingEntity.addEffect(MobEffectInstance, Entity)} to filter or
+     * cancel incoming effects via {@code Mc264EntityTraits.filterAddEffect} (applying
+     * {@code TRAIT_STAT_{GOOD,BAD}_EFFECT_DURATION_MULT} and dispatching {@code .EffectApply}),
+     * and {@code LivingEntity.knockback(DDD,DamageSource,FZ)V} to scale incoming strength via
+     * {@code Mc264EntityTraits.scaleKnockback}.
+     */
+    private static byte[] patchLivingEntityEffectsAndTraits(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String addDesc = "(Lnet/minecraft/world/effect/MobEffectInstance;Lnet/minecraft/world/entity/Entity;)Z";
+        String kbDesc = "(DDDLnet/minecraft/world/damagesource/DamageSource;FZ)V";
+        boolean needAdd = !methodCalls(classBytes, "addEffect", addDesc, ENTITY_TRAITS, "filterAddEffect");
+        boolean needKb = !methodCalls(classBytes, "knockback", kbDesc, ENTITY_TRAITS, "scaleKnockback");
+        if (!needAdd && !needKb) {
+            return null;
+        }
+        var cdTraits = java.lang.constant.ClassDesc.ofInternalName(ENTITY_TRAITS);
+        var mtdAdd = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Lnet/minecraft/world/entity/LivingEntity;"
+                + "Lnet/minecraft/world/effect/MobEffectInstance;"
+                + "Lnet/minecraft/world/entity/Entity;)"
+                + "Lnet/minecraft/world/effect/MobEffectInstance;");
+        var mtdKb = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(DLnet/minecraft/world/entity/LivingEntity;)D");
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        var cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        var model = cf.parse(classBytes);
+        boolean[] matchedAdd = { !needAdd };
+        boolean[] matchedKb = { !needKb };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm && mm.code().isPresent()) {
+                String mn = mm.methodName().stringValue();
+                String md = mm.methodType().stringValue();
+                if (needAdd && "addEffect".equals(mn) && addDesc.equals(md)) {
+                    matchedAdd[0] = true;
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            @Override
+                            public void atStart(java.lang.classfile.CodeBuilder code) {
+                                code.aload(0);
+                                code.aload(1);
+                                code.aload(2);
+                                code.invokestatic(cdTraits, "filterAddEffect", mtdAdd);
+                                code.dup();
+                                code.astore(1);
+                                var cont = code.newLabel();
+                                code.ifnonnull(cont);
+                                code.iconst_0();
+                                code.ireturn();
+                                code.labelBinding(cont);
+                            }
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                    return;
+                }
+                if (needKb && "knockback".equals(mn) && kbDesc.equals(md)) {
+                    matchedKb[0] = true;
+                    cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                        new java.lang.classfile.CodeTransform() {
+                            @Override
+                            public void atStart(java.lang.classfile.CodeBuilder code) {
+                                code.dload(1);
+                                code.aload(0);
+                                code.invokestatic(cdTraits, "scaleKnockback", mtdKb);
+                                code.dstore(1);
+                            }
+
+                            @Override
+                            public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                                code.with(el);
+                            }
+                        }));
+                    return;
+                }
+            }
+            cb.with(ce);
+        });
+        if (!matchedAdd[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing addEffect anchor in " + CLS_LIVING_ENTITY);
+        }
+        if (!matchedKb[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing knockback anchor in " + CLS_LIVING_ENTITY);
+        }
+        return out;
+    }
+
+    /**
+     * Idempotently scales vanilla's {@code 1.5f} critical-hit multiplier immediately after
+     * {@code canCriticalAttack} inside {@code Player.attack(Entity)} via
+     * {@code Mc264EntityTraits.scaleCriticalFactor}.
+     */
+    private static byte[] patchPlayerCritDamage(byte[] classBytes, ClassHierarchyResolver resolver) {
+        String atkDesc = "(Lnet/minecraft/world/entity/Entity;)V";
+        if (methodCalls(classBytes, "attack", atkDesc, ENTITY_TRAITS, "scaleCriticalFactor")) {
+            return null;
+        }
+        var cdTraits = java.lang.constant.ClassDesc.ofInternalName(ENTITY_TRAITS);
+        var mtdCrit = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(FLnet/minecraft/world/entity/player/Player;)F");
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        var cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        var model = cf.parse(classBytes);
+        boolean[] matched = { false };
+        byte[] out = cf.transformClass(model, (cb, ce) -> {
+            if (ce instanceof java.lang.classfile.MethodModel mm && mm.code().isPresent()
+                && "attack".equals(mm.methodName().stringValue())
+                && atkDesc.equals(mm.methodType().stringValue())) {
+                cb.transformMethod(mm, java.lang.classfile.MethodTransform.transformingCode(
+                    new java.lang.classfile.CodeTransform() {
+                        private boolean sawCritCheck;
+                        private boolean done;
+
+                        @Override
+                        public void accept(java.lang.classfile.CodeBuilder code, java.lang.classfile.CodeElement el) {
+                            code.with(el);
+                            if (done) return;
+                            if (!sawCritCheck && el instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                                && "canCriticalAttack".equals(inv.name().stringValue())
+                                && "(Lnet/minecraft/world/entity/Entity;)Z".equals(inv.type().stringValue())) {
+                                sawCritCheck = true;
+                            } else if (sawCritCheck
+                                && el instanceof java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction ldc
+                                && ldc.constantValue() instanceof Float fv
+                                && fv.floatValue() == 1.5f) {
+                                code.aload(0);
+                                code.invokestatic(cdTraits, "scaleCriticalFactor", mtdCrit);
+                                done = true;
+                                matched[0] = true;
+                            }
+                        }
+                    }));
+                return;
+            }
+            cb.with(ce);
+        });
+        if (!matched[0]) {
+            throw new IllegalStateException("Mc264Hooks: missing canCriticalAttack/1.5f anchor in " + CLS_PLAYER);
+        }
+        return out;
     }
 
     /**

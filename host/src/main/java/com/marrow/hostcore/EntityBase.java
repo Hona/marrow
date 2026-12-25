@@ -33,7 +33,10 @@ public final class EntityBase {
     public static final int KIND_BOAT = 5;
     public static final int KIND_CHEST_BOAT = 6;
     public static final int KIND_ZOMBIE = 7;
-    public static final int KIND_MAX = 7;
+    public static final int KIND_SLIME = 8;
+    public static final int KIND_ARMOR_STAND = 9;
+    public static final int KIND_ITEM_FRAME = 10;
+    public static final int KIND_MAX = 10;
 
     public static final int FLAG_FULL_BRIGHT = 1 << 0;
     public static final int FLAG_NO_DISPENSE = 1 << 1;
@@ -87,6 +90,10 @@ public final class EntityBase {
     public boolean isAnyBoat() { return kind == KIND_BOAT || kind == KIND_CHEST_BOAT; }
     public boolean isZombie() { return kind == KIND_ZOMBIE; }
     public boolean isCustomProjectile() { return kind == KIND_ARROW || kind == KIND_THROWN_WEAPON || kind == KIND_FUSED_THROWN; }
+    public boolean isSlime() { return kind == KIND_SLIME; }
+    public boolean isArmorStand() { return kind == KIND_ARMOR_STAND; }
+    public boolean isItemFrame() { return kind == KIND_ITEM_FRAME; }
+    public boolean isExtendedBase() { return kind == KIND_SLIME || kind == KIND_ARMOR_STAND || kind == KIND_ITEM_FRAME; }
     public boolean fullBright() { return (flags & FLAG_FULL_BRIGHT) != 0; }
     public boolean autoDispense() { return (flags & FLAG_NO_DISPENSE) == 0; }
     public boolean noGravity() { return (flags & FLAG_NO_GRAVITY) != 0; }

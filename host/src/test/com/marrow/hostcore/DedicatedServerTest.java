@@ -90,6 +90,7 @@ public final class DedicatedServerTest {
         "Mc264EntityCarrierClient",
         "Mc264EntityTraitsClient",
         "Mc264ProjectilesClient",
+        "Mc264EntityBasesClient",
         "Mc264SkullsClient",
         "Mc264Wearables",
         "Mc264HudPhases",

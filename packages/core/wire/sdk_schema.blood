@@ -51,10 +51,10 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 703 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 705 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(703u64)
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(705u64)
     svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 41u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
@@ -542,7 +542,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 162u32, name: "OP_WR_ENTITY_SAVE_NBT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 163u32, name: "OP_WR_SAMPLE_GEN_COLUMNS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 7u32, local_idx: 164u32, name: "OP_WR_CHUNK_STRUCTURE_REFS", wire_rev: 1u32 })
-    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 156u32 })
+    svcs.push(SdkServiceSpec { id: 8u32, name: "WorldWrite", side: .Server, cap_bit: 1u64 << 8u64, op_count: 158u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 1u32, name: "OP_WW_SET_BLOCK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 2u32, name: "OP_WW_FILL_BOX", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 3u32, name: "OP_WW_SPAWN_ENTITY", wire_rev: 1u32 })
@@ -699,6 +699,8 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 154u32, name: "OP_WW_WRITE_CHUNK_SECTIONS", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 155u32, name: "OP_WW_SET_SPAWNER_ENTITY", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 156u32, name: "OP_WW_SET_WORLD_SPAWN", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 157u32, name: "OP_WW_ENTITY_SET_SIZE", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 8u32, local_idx: 158u32, name: "OP_WW_EFFECT_APPLY_SET_RESULT", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 9u32, name: "Save", side: .Common, cap_bit: 1u64 << 9u64, op_count: 5u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 1u32, name: "OP_SAVE_SAVE_BLOB", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 9u32, local_idx: 2u32, name: "OP_SAVE_LOAD_BLOB", wire_rev: 1u32 })
@@ -960,6 +962,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     let cur: u64 = sdk_schema_hash(schema)
     if cur != 0u64 {
         out.push(cur)
+    }
+    // 703-opcode ABI v4 snapshot (17 services, #894 chunk decorate, world spawn, structure refs).
+    let p703_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 133u32, 85u32, 164u32, 156u32, 5u32, 16u32, 15u32, 9u32, 7u32, 5u32, 3u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p703_counts) is .Some(h703) {
+        if !out.contains(h703) {
+            out.push(h703)
+        }
     }
     // 698-opcode ABI v4 snapshot (17 services, #891 entity_save_nbt, tick_block_entity, entity flags/target/air, break speed).
     let p698_counts: [u32; 17] = [41u32, 26u32, 4u32, 22u32, 4u32, 133u32, 85u32, 162u32, 153u32, 5u32, 16u32, 15u32, 9u32, 7u32, 5u32, 3u32, 8u32]
@@ -1794,7 +1803,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(703u32)
+    assert validate_sdk_schema(schema) == .Ok(705u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -2252,7 +2261,10 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_WW_WRITE_CHUNK_SECTIONS: u32 = 0x089Au32")
     assert emitted.contains("pub const OP_WW_SET_SPAWNER_ENTITY: u32 = 0x089Bu32")
     assert emitted.contains("pub const OP_WW_SET_WORLD_SPAWN: u32 = 0x089Cu32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 703u32")
+    assert emitted.contains("pub const OP_WW_ENTITY_SET_SIZE: u32 = 0x089Du32")
+    assert emitted.contains("pub const OP_WW_EFFECT_APPLY_SET_RESULT: u32 = 0x089Eu32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 705u32")
+    assert emitted.contains("0xE66624EAB263E943u64 => true,")
     assert emitted.contains("0xCF022E7E8374E09Au64 => true,")
     assert emitted.contains("0x861DD81587EEE901u64 => true,")
     assert emitted.contains("0x14EDE9F0A71C9F16u64 => true,")

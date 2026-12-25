@@ -48,12 +48,18 @@ import net.minecraft.world.phys.Vec3;
 public final class Mc264Fluids {
     private static final CopyOnWriteArrayList<MarrowFlowingFluid> REGISTERED = new CopyOnWriteArrayList<>();
     private static volatile boolean hasFogFluids;
+    private static volatile boolean hasInvertedFluids;
 
     private Mc264Fluids() {}
 
     /** Returns {@code true} when at least one registered mod fluid defines custom submerged fog. */
     public static boolean hasFogFluids() {
         return hasFogFluids;
+    }
+
+    /** Returns {@code true} when at least one registered mod fluid sets {@link McntDefs#MFLX_INVERTED_FLOW}. */
+    public static boolean hasInvertedFluids() {
+        return hasInvertedFluids;
     }
 
     /** Returns a snapshot list of all registered {@link MarrowFlowingFluid} instances. */
@@ -94,6 +100,240 @@ public final class Mc264Fluids {
             return extras;
         }
 
+        /** Returns {@code true} when this fluid carries {@link McntDefs#MFLX_INVERTED_FLOW} (flows upward). */
+        public boolean isInverted() {
+            return extras.hasFlag(McntDefs.MFLX_INVERTED_FLOW);
+        }
+
+        @Override
+        public float getHeight(FluidState state, BlockGetter level, BlockPos pos) {
+            if (isInverted()) {
+                return level.getFluidState(pos.below()).getType() == this ? 1.0f : state.getOwnHeight();
+            }
+            return super.getHeight(state, level, pos);
+        }
+
+        @Override
+        public net.minecraft.world.phys.shapes.VoxelShape getShape(FluidState state, BlockGetter level, BlockPos pos) {
+            if (isInverted()) {
+                if (state.getAmount() == 9 && level.getFluidState(pos.below()).getType() == this) {
+                    return net.minecraft.world.phys.shapes.Shapes.block();
+                }
+                double h = Math.clamp(getHeight(state, level, pos), 0.0, 1.0);
+                return h >= 1.0
+                    ? net.minecraft.world.phys.shapes.Shapes.block()
+                    : net.minecraft.world.phys.shapes.Shapes.box(0.0, 1.0 - h, 0.0, 1.0, 1.0, 1.0);
+            }
+            return super.getShape(state, level, pos);
+        }
+
+        @Override
+        protected void spread(ServerLevel level, BlockPos pos, BlockState state, FluidState fluidState) {
+            if (!isInverted()) {
+                super.spread(level, pos, state, fluidState);
+                return;
+            }
+            if (fluidState.isEmpty()) return;
+            BlockPos abovePos = pos.above();
+            if (abovePos.getY() <= level.getMaxY()) {
+                BlockState aboveState = level.getBlockState(abovePos);
+                FluidState aboveFluid = aboveState.getFluidState();
+                if (canMaybePassInverted(level, pos, state, Direction.UP, abovePos, aboveState, aboveFluid)) {
+                    FluidState next = getNewLiquid(level, abovePos, aboveState);
+                    if (aboveFluid.canBeReplacedWith(level, abovePos, next, Direction.UP)
+                        && canHoldSpecificInverted(level, abovePos, aboveState, next)) {
+                        spreadTo(level, abovePos, aboveState, Direction.UP, next);
+                        if (countSourceNeighbors(level, pos) >= 3) {
+                            spreadToSidesInverted(level, pos, fluidState, state);
+                        }
+                        return;
+                    }
+                }
+                if (fluidState.isSource() || !isHoleAbove(level, pos, state, abovePos, aboveState)) {
+                    spreadToSidesInverted(level, pos, fluidState, state);
+                }
+            } else {
+                spreadToSidesInverted(level, pos, fluidState, state);
+            }
+        }
+
+        private void spreadToSidesInverted(ServerLevel level, BlockPos pos, FluidState fluidState, BlockState state) {
+            int nextAmt = fluidState.getAmount() - getDropOff(level);
+            if (isFalling(fluidState)) {
+                nextAmt = 7;
+            }
+            if (nextAmt <= 0) return;
+            Map<Direction, FluidState> dirs = getSpread(level, pos, state);
+            for (Map.Entry<Direction, FluidState> e : dirs.entrySet()) {
+                Direction d = e.getKey();
+                FluidState fs = e.getValue();
+                BlockPos np = pos.relative(d);
+                BlockState ns = level.getBlockState(np);
+                if (canPassInverted(level, pos, state, d, np, ns, fs)) {
+                    spreadTo(level, np, ns, d, fs);
+                }
+            }
+        }
+
+        @Override
+        protected FluidState getNewLiquid(ServerLevel level, BlockPos pos, BlockState state) {
+            if (!isInverted()) {
+                return super.getNewLiquid(level, pos, state);
+            }
+            int highest = 0;
+            int sources = 0;
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                BlockPos np = pos.relative(d);
+                BlockState ns = level.getBlockState(np);
+                FluidState nf = ns.getFluidState();
+                if (nf.getType() == this && canPassWallInverted(d, level, pos, state, np, ns)) {
+                    if (nf.isSource()) sources++;
+                    highest = Math.max(highest, nf.getAmount());
+                }
+            }
+            if (sources >= 2 && canConvertToSource(level)) {
+                BlockPos abovePos = pos.above();
+                if (abovePos.getY() <= level.getMaxY()) {
+                    BlockState aboveState = level.getBlockState(abovePos);
+                    if (aboveState.isSolidRender() || aboveState.getFluidState().isSourceOfType(this)) {
+                        return getSource();
+                    }
+                }
+            }
+            BlockPos belowPos = pos.below();
+            if (belowPos.getY() >= level.getMinY()) {
+                BlockState belowState = level.getBlockState(belowPos);
+                FluidState belowFluid = belowState.getFluidState();
+                if (!belowFluid.isEmpty() && belowFluid.getType() == this
+                    && canPassWallInverted(Direction.DOWN, level, pos, state, belowPos, belowState)) {
+                    return getFlowing(8);
+                }
+            }
+            int amt = highest - getDropOff(level);
+            return amt <= 0 ? net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState() : getFlowing(amt);
+        }
+
+        @Override
+        protected Map<Direction, FluidState> getSpread(ServerLevel level, BlockPos pos, BlockState state) {
+            if (!isInverted()) {
+                return super.getSpread(level, pos, state);
+            }
+            int best = 1000;
+            java.util.EnumMap<Direction, FluidState> out = new java.util.EnumMap<>(Direction.class);
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                BlockPos np = pos.relative(d);
+                BlockState ns = level.getBlockState(np);
+                FluidState nf = ns.getFluidState();
+                if (!canMaybePassInverted(level, pos, state, d, np, ns, nf)) continue;
+                FluidState next = getNewLiquid(level, np, ns);
+                if (next.isEmpty() || !canHoldSpecificInverted(level, np, ns, next)) continue;
+                BlockPos na = np.above();
+                int dist;
+                if (na.getY() <= level.getMaxY() && isHoleAbove(level, np, ns, na, level.getBlockState(na))) {
+                    dist = 0;
+                } else {
+                    dist = slopeDistInverted(level, np, 1, d.getOpposite(), ns);
+                }
+                if (dist < best) out.clear();
+                if (dist <= best) {
+                    if (nf.canBeReplacedWith(level, np, next, d)) {
+                        out.put(d, next);
+                    }
+                    best = dist;
+                }
+            }
+            return out;
+        }
+
+        private int slopeDistInverted(LevelReader level, BlockPos pos, int depth, Direction from, BlockState state) {
+            int best = 1000;
+            int maxDist = getSlopeFindDistance(level);
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                if (d == from) continue;
+                BlockPos np = pos.relative(d);
+                BlockState ns = level.getBlockState(np);
+                FluidState nf = ns.getFluidState();
+                if (!canPassInverted(level, pos, state, d, np, ns, getFlowing(1))) continue;
+                if (nf.isSourceOfType(this)) continue;
+                BlockPos na = np.above();
+                if (na.getY() <= level.getMaxY() && isHoleAbove(level, np, ns, na, level.getBlockState(na))) {
+                    return depth;
+                }
+                if (depth < maxDist) {
+                    int sub = slopeDistInverted(level, np, depth + 1, d.getOpposite(), ns);
+                    if (sub < best) best = sub;
+                }
+            }
+            return best;
+        }
+
+        private int countSourceNeighbors(LevelReader level, BlockPos pos) {
+            int c = 0;
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                if (level.getFluidState(pos.relative(d)).isSourceOfType(this)) c++;
+            }
+            return c;
+        }
+
+        private boolean isHoleAbove(BlockGetter level, BlockPos pos, BlockState state, BlockPos abovePos, BlockState aboveState) {
+            if (!canPassWallInverted(Direction.UP, level, pos, state, abovePos, aboveState)) return false;
+            if (aboveState.getFluidState().getType() == this) return true;
+            return canHoldAnyInverted(aboveState) && canHoldSpecificInverted(level, abovePos, aboveState, getFlowing(1));
+        }
+
+        private boolean canMaybePassInverted(
+            BlockGetter level, BlockPos fromPos, BlockState fromState, Direction dir,
+            BlockPos toPos, BlockState toState, FluidState toFluid
+        ) {
+            return !toFluid.isSourceOfType(this)
+                && canHoldAnyInverted(toState)
+                && canPassWallInverted(dir, level, fromPos, fromState, toPos, toState);
+        }
+
+        private boolean canPassInverted(
+            BlockGetter level, BlockPos fromPos, BlockState fromState, Direction dir,
+            BlockPos toPos, BlockState toState, FluidState incoming
+        ) {
+            FluidState toFluid = toState.getFluidState();
+            return canMaybePassInverted(level, fromPos, fromState, dir, toPos, toState, toFluid)
+                && canHoldSpecificInverted(level, toPos, toState, incoming)
+                && toFluid.canBeReplacedWith(level, toPos, incoming, dir);
+        }
+
+        private static boolean canPassWallInverted(
+            Direction dir, BlockGetter level, BlockPos fromPos, BlockState fromState,
+            BlockPos toPos, BlockState toState
+        ) {
+            net.minecraft.world.phys.shapes.VoxelShape s1 = fromState.getCollisionShape(level, fromPos);
+            net.minecraft.world.phys.shapes.VoxelShape s2 = toState.getCollisionShape(level, toPos);
+            if (s1.isEmpty() && s2.isEmpty()) return true;
+            return !net.minecraft.world.phys.shapes.Shapes.mergedFaceOccludes(s1, s2, dir);
+        }
+
+        private static boolean canHoldAnyInverted(BlockState state) {
+            if (state.isAir()) return true;
+            Block b = state.getBlock();
+            if (b instanceof net.minecraft.world.level.block.LiquidBlockContainer) return true;
+            if (b instanceof LiquidBlock) return true;
+            if (b instanceof net.minecraft.world.level.block.DoorBlock
+                || state.is(Blocks.LADDER) || state.is(Blocks.SUGAR_CANE)
+                || state.is(Blocks.BUBBLE_COLUMN) || state.is(Blocks.NETHER_PORTAL)
+                || state.is(Blocks.END_PORTAL) || state.is(Blocks.END_GATEWAY)
+                || state.is(Blocks.STRUCTURE_VOID)) {
+                return false;
+            }
+            return state.canBeReplaced();
+        }
+
+        private static boolean canHoldSpecificInverted(
+            BlockGetter level, BlockPos pos, BlockState state, FluidState incoming
+        ) {
+            if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlockContainer lbc) {
+                return lbc.canPlaceLiquid(null, level, pos, state, incoming);
+            }
+            return true;
+        }
+
         @Override
         protected boolean canConvertToSource(ServerLevel level) {
             return extras.hasFlag(McntDefs.MFLX_CAN_CONVERT_SOURCE);
@@ -126,7 +366,8 @@ public final class Mc264Fluids {
             if (extras.hasFlag(McntDefs.MFLX_NO_PUSH)) {
                 return Vec3.ZERO;
             }
-            return super.getFlow(level, pos, state);
+            Vec3 v = super.getFlow(level, pos, state);
+            return isInverted() ? new Vec3(v.x, -v.y, v.z) : v;
         }
 
         @Override
@@ -271,6 +512,9 @@ public final class Mc264Fluids {
                 REGISTERED.add(fluid);
                 if ((ex.fogRgba() & 0xFF) != 0) {
                     hasFogFluids = true;
+                }
+                if (ex.hasFlag(McntDefs.MFLX_INVERTED_FLOW)) {
+                    hasInvertedFluids = true;
                 }
                 count++;
             }

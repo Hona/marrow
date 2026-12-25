@@ -84,7 +84,7 @@ public final class Mc264PillarMPr2Test {
             // MTR1 S2C round-trip + clear + malformed rejection.
             int mask = WearablesCodec.TRAIT_WALK_ON_WATER | WearablesCodec.TRAIT_SWIM_IN_AIR;
             byte[] pkt = Mc264EntityTraits.encodeMtr1(42, mask, m);
-            check(pkt.length == WearablesCodec.MTR1_SET_BYTES, "MTR1 set 40 B");
+            check(pkt.length == WearablesCodec.MTR1_SET_BYTES, "MTR1 set 56 B");
             check(Mc264EntityTraits.onClientTraitsPayload(pkt), "MTR1 decode ok");
             check(Mc264EntityTraits.remoteTraitMaskOf(42) == mask, "remote trait mask matches");
             check(!Mc264EntityTraits.onClientTraitsPayload(new byte[5]), "reject truncated MTR1");
@@ -106,8 +106,8 @@ public final class Mc264PillarMPr2Test {
             check(Mc264EntityTraits.activeScalarCount() == 0, "entity 42 evicted after slot 1 clear");
 
             // Extended trait bits accepted in Mc264Attributes.
-            check(Mc264Attributes.setTraitsForTest(1, 42, WearablesCodec.TRAIT_MASK, 0, 0, 0), "accept all 19 trait bits");
-            check(Mc264Attributes.traitMaskOfId(42) == WearablesCodec.TRAIT_MASK, "all 19 trait bits stored");
+            check(Mc264Attributes.setTraitsForTest(1, 42, WearablesCodec.TRAIT_MASK, 0, 0, 0), "accept all 21 trait bits");
+            check(Mc264Attributes.traitMaskOfId(42) == WearablesCodec.TRAIT_MASK, "all 21 trait bits stored");
             Mc264Attributes.clearTraitsForSlot(1);
             check(Mc264Attributes.traitMaskOfId(42) == 0, "traits cleared on slot clear");
 

@@ -24,7 +24,38 @@ public final class Mc264EntityTraitsClient {
     static final float UPRIGHT_SPEAR_X_ROT =
         -((float) Math.PI * 0.5f) - ((float) Math.PI * 0.25f) + 0.8f;
 
+    private static int airJumpsUsed;
+    private static boolean wasJumpPressed;
+
     private Mc264EntityTraitsClient() {}
+
+    /** {@code LocalPlayer.itemUseSpeedMultiplier()} tailFilterReturn ({@code TRAIT_STAT_USE_ITEM_SPEED_MULT}). */
+    public static float filterItemUseSpeedMultiplier(float orig, net.minecraft.client.player.LocalPlayer player) {
+        Mc264EntityTraits.MergedScalars sc = Mc264EntityTraits.scalarsOf(player);
+        if (sc == null || sc.useItemSpeedMult() == 1.0f) return orig;
+        return Math.clamp(orig * sc.useItemSpeedMult(), 0.0f, 1.0f);
+    }
+
+    /** {@code LocalPlayer.aiStep()} tail hook granting bonus mid-air jumps ({@code TRAIT_STAT_JUMP_COUNT}). */
+    public static void onLocalPlayerAiStep(net.minecraft.client.player.LocalPlayer player) {
+        if (player == null || player.input == null) return;
+        boolean jumpNow = player.input.keyPresses.jump();
+        boolean grounded = player.onGround() || player.isInWater() || player.isInLava()
+            || player.onClimbable() || player.isPassenger() || player.getAbilities().flying;
+        if (grounded) {
+            airJumpsUsed = 0;
+            wasJumpPressed = jumpNow;
+            return;
+        }
+        Mc264EntityTraits.MergedScalars sc = Mc264EntityTraits.scalarsOf(player);
+        int bonus = sc != null ? sc.jumpCount() : 0;
+        if (bonus > 0 && jumpNow && !wasJumpPressed && !player.isFallFlying() && airJumpsUsed < bonus) {
+            player.jumpFromGround();
+            player.resetFallDistance();
+            airJumpsUsed++;
+        }
+        wasJumpPressed = jumpNow;
+    }
 
     /**
      * {@code GameRenderer.nightVisionScale(LivingEntity, float)} tailFilterReturn.

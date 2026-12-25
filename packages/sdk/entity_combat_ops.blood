@@ -281,6 +281,10 @@ pub struct SimEntityCombatState {
     pub last_pickup_consumed: u32
     /// Last simulated `anvil_set_result`.
     pub last_anvil_result: Option<SimAnvilResult>
+    /// Last simulated `entity_set_size`.
+    pub last_entity_size: Option<SimEntitySize>
+    /// Last simulated `effect_apply_set_result`.
+    pub last_effect_apply_result: Option<SimEffectApplyResult>
 }
 
 /// Creates an empty `SimEntityCombatState`.
@@ -307,6 +311,8 @@ pub fn SimEntityCombatState.new() -> SimEntityCombatState {
         potion_ids: Vec.new<str>()
         last_pickup_consumed: 0u32
         last_anvil_result: .None
+        last_entity_size: .None
+        last_effect_apply_result: .None
     }
 }
 
@@ -635,6 +641,11 @@ pub fn trait_stat_default(stat: u16) -> f32 {
         || stat == TRAIT_STAT_XP_DROP_MULT
         || stat == TRAIT_STAT_MOB_DETECT_RANGE_MULT
         || stat == TRAIT_STAT_BREAK_SPEED_MULT
+        || stat == TRAIT_STAT_USE_ITEM_SPEED_MULT
+        || stat == TRAIT_STAT_CRITICAL_DAMAGE_MULT
+        || stat == TRAIT_STAT_KNOCKBACK_MULT
+        || stat == TRAIT_STAT_GOOD_EFFECT_DURATION_MULT
+        || stat == TRAIT_STAT_BAD_EFFECT_DURATION_MULT
     {
         1.0f32
     } else {

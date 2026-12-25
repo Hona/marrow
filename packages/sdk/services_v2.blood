@@ -5305,6 +5305,12 @@ pub shareable service WorldWrite {
     /// Sets the custom output stack, XP level cost (`>= 0`), and right-slot material cost (`>= 0`)
     /// for the active `.AnvilEval` dispatch, skipping vanilla `AnvilMenu.createResult`.
     fn anvil_set_result(result: StackHandle, xp_cost: i32, material_cost: i32) -> bool
+    /// Sets the size (`1..=127`) of a live `AbstractCubeMob` (vanilla slime/magma cube or `ENT_BASE_SLIME`),
+    /// optionally resetting health to the new size's max health. Server-only.
+    fn entity_set_size(entity: ai.EntityId, size: i32, reset_health: bool) -> bool
+    /// Cancels or overrides the duration (`-1` = infinite) and amplifier (`0..=255`) of the active
+    /// `.EffectApply` (`LivingEntity.addEffect`) dispatch. Server-only.
+    fn effect_apply_set_result(cancel: bool, duration_ticks: i32, amplifier: i32) -> bool
     /// Defines, replaces, or deletes (when `rules` is empty) a mod-slot-scoped per-entity selective
     /// collision policy (`policy_id != 0`, up to `COLL_POLICY_MAX_RULES = 32` rules,
     /// `COLL_POLICY_MAX_PER_SLOT = 4096` policies/mod). Evaluated in pure Java on both server and

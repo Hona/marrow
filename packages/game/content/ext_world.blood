@@ -71,8 +71,33 @@ pub const ZOMBIE_SOUND_MAX: u8 = 3u8
 pub const MBX2_BEACON_BEAM_RAINBOW: u32 = 1u32 << 0u32
 /// `BlockExt2Def.flags` bit 1: implement `BeaconBeamBlock` with static `beacon_beam_argb`.
 pub const MBX2_BEACON_BEAM_COLOR: u32 = 1u32 << 1u32
+/// `MBX2` flag bit 2: always return `15` from `getLightDampening` and `false` from `propagatesSkylightDown` (tinted glass).
+pub const MBX2_LIGHT_DAMPEN_FULL: u32 = 1u32 << 2u32
+/// `MBX2` bit shift for the 3-bit piston stickiness mode (`STICKY_*`, bits `3..5`).
+pub const MBX2_STICKY_SHIFT: u32 = 3u32
+/// `MBX2` bitmask for the 3-bit piston stickiness mode (`STICKY_*`, bits `3..5`).
+pub const MBX2_STICKY_MASK: u32 = 7u32 << MBX2_STICKY_SHIFT
 /// Bitmask of all valid `MBX2_*` flag bits.
-pub const MBX2_FLAGS_MASK: u32 = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR
+pub const MBX2_FLAGS_MASK: u32 = MBX2_BEACON_BEAM_RAINBOW | MBX2_BEACON_BEAM_COLOR | MBX2_LIGHT_DAMPEN_FULL | MBX2_STICKY_MASK
+
+/// `MBX2` piston stickiness mode: not sticky (default).
+pub const STICKY_NONE: u8 = 0u8
+/// `MBX2` piston stickiness mode: sticks to everything including vanilla slime, honey, and other groups (e.g. sky slime).
+pub const STICKY_ALL: u8 = 1u8
+/// `MBX2` piston stickiness mode: sticks only to the exact same block (e.g. ender slime).
+pub const STICKY_SELF_ONLY: u8 = 2u8
+/// `MBX2` piston stickiness mode: sticks to every block except the exact same block (e.g. ichor slime).
+pub const STICKY_NOT_SELF: u8 = 3u8
+/// `MBX2` piston stickiness mode: independent sticky group A (sticks to non-sticky, group A, or `STICKY_ALL`).
+pub const STICKY_GROUP_A: u8 = 4u8
+/// `MBX2` piston stickiness mode: independent sticky group B.
+pub const STICKY_GROUP_B: u8 = 5u8
+/// `MBX2` piston stickiness mode: independent sticky group C.
+pub const STICKY_GROUP_C: u8 = 6u8
+/// `MBX2` piston stickiness mode: independent sticky group D.
+pub const STICKY_GROUP_D: u8 = 7u8
+/// Highest valid `STICKY_*` mode.
+pub const STICKY_MODE_MAX: u8 = 7u8
 
 /// One declarative `SpawnPlacements` record in `MEXT`/`MSPN` v1 (`16` bytes).
 @derive(Copy, Eq)
@@ -296,6 +321,27 @@ pub fn ContentPackBuilder.set_block_beacon_beam_color(mut b: ContentPackBuilder,
     let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
     b.block_ext2[idx].def.flags = b.block_ext2[idx].def.flags | MBX2_BEACON_BEAM_COLOR
     b.block_ext2[idx].def.beacon_beam_argb = argb
+}
+
+/// Sets the `MBX2` piston stickiness mode (`STICKY_*`, `0..=STICKY_MODE_MAX`) for `ns:path`.
+///
+/// Sticky blocks with `BlockExtras.push_reaction == PUSH_DEFAULT` automatically default to `PushReaction.PUSH_PULL`.
+/// Out-of-range modes fail `finish_checked()` with `.MalformedPacket`.
+pub fn ContentPackBuilder.set_block_sticky(mut b: ContentPackBuilder, ns: str, path: str, sticky_mode: u8) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    let cur: u32 = b.block_ext2[idx].def.flags & (~MBX2_STICKY_MASK)
+    if sticky_mode > STICKY_MODE_MAX {
+        b.block_ext2[idx].def.flags = cur | (1u32 << 31u32)
+    } else {
+        b.block_ext2[idx].def.flags = cur | (sticky_mode.to_u32() << MBX2_STICKY_SHIFT)
+    }
+}
+
+/// Sets or clears `MBX2_LIGHT_DAMPEN_FULL` on `ns:path` (always returns `15` from `getLightDampening` and `false` from `propagatesSkylightDown`).
+pub fn ContentPackBuilder.set_block_light_dampen_full(mut b: ContentPackBuilder, ns: str, path: str, enabled: bool) {
+    let idx: u64 = find_or_add_mbx2(mut b, id_hash(ns, path))
+    let cur: u32 = b.block_ext2[idx].def.flags
+    b.block_ext2[idx].def.flags = if enabled { cur | MBX2_LIGHT_DAMPEN_FULL } else { cur & (~MBX2_LIGHT_DAMPEN_FULL) }
 }
 
 priv fn is_valid_mbx2(d: BlockExt2Def) -> bool {

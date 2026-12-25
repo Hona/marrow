@@ -78,7 +78,7 @@ public final class Mc264PillarSPr3Test {
         checkEq(5, EntityBase.KIND_BOAT, "KIND_BOAT");
         checkEq(6, EntityBase.KIND_CHEST_BOAT, "KIND_CHEST_BOAT");
         checkEq(7, EntityBase.KIND_ZOMBIE, "KIND_ZOMBIE");
-        checkEq(7, EntityBase.KIND_MAX, "KIND_MAX");
+        checkEq(10, EntityBase.KIND_MAX, "KIND_MAX");
         checkEq(1 << 11, McntDefs.PART_FLAG_COLORED, "PART_FLAG_COLORED");
         checkEq(0x4E50_534D, McntExtDir.MSPN_MAGIC, "MSPN_MAGIC");
         checkEq(0x424D_5A4D, McntExtDir.MZMB_MAGIC, "MZMB_MAGIC");

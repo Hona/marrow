@@ -133,6 +133,7 @@ public final class Mc264RegistrySwap {
         RegistrySnapshot item,
         RegistrySnapshot entityType,
         RegistrySnapshot mobEffect,
+        RegistrySnapshot potion,
         RegistrySnapshot soundEvent,
         RegistrySnapshot particleType,
         RegistrySnapshot creativeModeTab,
@@ -145,6 +146,7 @@ public final class Mc264RegistrySwap {
             Objects.requireNonNull(item, "item");
             Objects.requireNonNull(entityType, "entityType");
             Objects.requireNonNull(mobEffect, "mobEffect");
+            Objects.requireNonNull(potion, "potion");
             Objects.requireNonNull(soundEvent, "soundEvent");
             Objects.requireNonNull(particleType, "particleType");
             Objects.requireNonNull(creativeModeTab, "creativeModeTab");
@@ -397,6 +399,8 @@ public final class Mc264RegistrySwap {
             RegistrySnapshot item = snapshotRegistry(BuiltInRegistries.ITEM);
             RegistrySnapshot entityType = snapshotRegistry(BuiltInRegistries.ENTITY_TYPE);
             RegistrySnapshot mobEffect = snapshotRegistry(BuiltInRegistries.MOB_EFFECT);
+            RegistrySnapshot potion = snapshotRegistry(BuiltInRegistries.POTION);
+            Mc264FlowerPots.captureVanillaOnce();
             RegistrySnapshot soundEvent = snapshotRegistry(BuiltInRegistries.SOUND_EVENT);
             RegistrySnapshot particleType = snapshotRegistry(BuiltInRegistries.PARTICLE_TYPE);
             RegistrySnapshot creativeTab = snapshotRegistry(BuiltInRegistries.CREATIVE_MODE_TAB);
@@ -405,13 +409,14 @@ public final class Mc264RegistrySwap {
             Set<Block> byBlock = Collections.newSetFromMap(new IdentityHashMap<>(Item.BY_BLOCK.size() * 2));
             byBlock.addAll(Item.BY_BLOCK.keySet());
             VanillaSnapshot snap = new VanillaSnapshot(
-                block, item, entityType, mobEffect, soundEvent, particleType, creativeTab,
+                block, item, entityType, mobEffect, potion, soundEvent, particleType, creativeTab,
                 stateCount, dciCount, Collections.unmodifiableSet(byBlock)
             );
             registerVanillaFloor(block);
             registerVanillaFloor(item);
             registerVanillaFloor(entityType);
             registerVanillaFloor(mobEffect);
+            registerVanillaFloor(potion);
             registerVanillaFloor(soundEvent);
             registerVanillaFloor(particleType);
             registerVanillaFloor(creativeTab);
@@ -627,6 +632,8 @@ public final class Mc264RegistrySwap {
             () -> requireListReset(BuiltInRegistries.DATA_COMPONENT_INITIALIZERS)
                 .marrow$truncate(snap.dataComponentInitializerCount()));
         rollbackRegistryToVanilla(primary, BuiltInRegistries.ENTITY_TYPE, snap.entityType());
+        runRollbackStep(primary, Mc264FlowerPots::revertToVanilla);
+        rollbackRegistryToVanilla(primary, BuiltInRegistries.POTION, snap.potion());
         rollbackRegistryToVanilla(primary, BuiltInRegistries.MOB_EFFECT, snap.mobEffect());
         rollbackRegistryToVanilla(primary, BuiltInRegistries.SOUND_EVENT, snap.soundEvent());
         rollbackRegistryToVanilla(primary, BuiltInRegistries.PARTICLE_TYPE, snap.particleType());
@@ -678,6 +685,8 @@ public final class Mc264RegistrySwap {
         revertAndUnfreeze(BuiltInRegistries.BLOCK, snap.block());
         revertAndUnfreeze(BuiltInRegistries.ITEM, snap.item());
         revertAndUnfreeze(BuiltInRegistries.ENTITY_TYPE, snap.entityType());
+        Mc264FlowerPots.revertToVanilla();
+        revertAndUnfreeze(BuiltInRegistries.POTION, snap.potion());
         revertAndUnfreeze(BuiltInRegistries.MOB_EFFECT, snap.mobEffect());
         revertAndUnfreeze(BuiltInRegistries.SOUND_EVENT, snap.soundEvent());
         revertAndUnfreeze(BuiltInRegistries.PARTICLE_TYPE, snap.particleType());
@@ -692,6 +701,7 @@ public final class Mc264RegistrySwap {
         freezeWithEmptyTags(BuiltInRegistries.ITEM);
         freezeWithEmptyTags(BuiltInRegistries.ENTITY_TYPE);
         freezeWithEmptyTags(BuiltInRegistries.MOB_EFFECT);
+        freezeWithEmptyTags(BuiltInRegistries.POTION);
         freezeWithEmptyTags(BuiltInRegistries.SOUND_EVENT);
         freezeWithEmptyTags(BuiltInRegistries.PARTICLE_TYPE);
         freezeWithEmptyTags(BuiltInRegistries.CREATIVE_MODE_TAB);
@@ -827,6 +837,7 @@ public final class Mc264RegistrySwap {
                 case McntDefs.BLOCK_BASE_WALL_HANGING_SIGN -> Blocks.OAK_WALL_HANGING_SIGN;
                 case McntDefs.BLOCK_BASE_SKULL -> Blocks.SKELETON_SKULL;
                 case McntDefs.BLOCK_BASE_WALL_SKULL -> Blocks.SKELETON_WALL_SKULL;
+                case McntDefs.BLOCK_BASE_FLOWER_POT -> Blocks.POTTED_POPPY;
                 default -> throw new IllegalArgumentException(
                     "Unsupported MBLB block base kind " + bd.base().kind() + " for '" + bd.id() + "'");
             };
@@ -1848,6 +1859,7 @@ public final class Mc264RegistrySwap {
                 || key.equals(Registries.BLOCK)
                 || key.equals(Registries.ENTITY_TYPE)
                 || key.equals(Registries.MOB_EFFECT)
+                || key.equals(Registries.POTION)
                 || key.equals(Registries.SOUND_EVENT)
                 || key.equals(Registries.PARTICLE_TYPE)
                 || key.equals(Registries.CREATIVE_MODE_TAB)) {
@@ -2137,6 +2149,7 @@ public final class Mc264RegistrySwap {
         int soundSize = BuiltInRegistries.SOUND_EVENT.size();
         int stateSize = Block.BLOCK_STATE_REGISTRY.size();
         int mobEffectSize = BuiltInRegistries.MOB_EFFECT.size();
+        int potionSize = BuiltInRegistries.POTION.size();
         int particleSize = BuiltInRegistries.PARTICLE_TYPE.size();
         if (blockSize == snap.block().count()
             && itemSize == snap.item().count()
@@ -2144,6 +2157,7 @@ public final class Mc264RegistrySwap {
             && soundSize == snap.soundEvent().count()
             && stateSize == snap.blockStateCount()
             && mobEffectSize == snap.mobEffect().count()
+            && potionSize == snap.potion().count()
             && particleSize == snap.particleType().count()) {
             return 0L;
         }
@@ -2190,6 +2204,9 @@ public final class Mc264RegistrySwap {
             appendRegistryDigest(out, "minecraft:mob_effect", BuiltInRegistries.MOB_EFFECT, snap.mobEffect().count());
             appendRegistryDigest(
                 out, "minecraft:particle_type", BuiltInRegistries.PARTICLE_TYPE, snap.particleType().count());
+        }
+        if (potionSize != snap.potion().count()) {
+            appendRegistryDigest(out, "minecraft:potion", BuiltInRegistries.POTION, snap.potion().count());
         }
         byte[] bytes = out.toByteArray();
         long h = Xxh64.hash(bytes, 0, bytes.length, 0L);

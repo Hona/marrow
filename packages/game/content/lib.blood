@@ -502,6 +502,29 @@ pub const STRIDE_BLOCK_TINT_PROC: u32 = 48u32
 /// Maximum `MBTP` records in one sub-table (`8192`).
 pub const BLOCK_TINT_PROC_MAX_COUNT: u64 = 8192u64
 
+/// Little-endian 4-byte magic word (`"MPOT"`, `0x544F504D`) for the `MEXT` custom `Potion` sub-table.
+pub const POTION_DEF_MAGIC: u32 = 0x544F_504Du32
+/// Binary format version of the `MPOT` sub-table (`1`).
+pub const POTION_DEF_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MPOT` potion header record (`32` bytes).
+pub const STRIDE_POTION_DEF: u32 = 32u32
+/// Fixed byte stride of one trailing `MPOT` effect record (`16` bytes).
+pub const STRIDE_POTION_EFF: u32 = 16u32
+/// Maximum `MPOT` potion records in one sub-table (`4096`).
+pub const POTION_DEF_MAX_COUNT: u64 = 4096u64
+/// Maximum `MobEffectInstance` entries per `MPOT` potion (`16`).
+pub const POTION_MAX_EFFECTS: u64 = 16u64
+
+/// Little-endian 4-byte magic word (`"MENX"`, `0x584E454D`) for the `MEXT` entity-base extras sub-table.
+pub const ENTITY_EXT_MAGIC: u32 = 0x584E_454Du32
+/// Binary format version of the `MENX` sub-table (`1`).
+pub const ENTITY_EXT_VERSION: u32 = 1u32
+/// Fixed byte stride of one `MENX` record (`40` bytes).
+pub const STRIDE_ENTITY_EXT: u32 = 40u32
+/// Maximum `MENX` records in one sub-table (`4096`).
+pub const ENTITY_EXT_MAX_COUNT: u64 = 4096u64
+
+
 /// Little-endian 4-byte magic word (`"MSPN"`, `0x4E50534D`) for the `MEXT` `SpawnPlacements` sub-table.
 pub const SPAWN_PLACEMENT_MAGIC: u32 = 0x4E50_534Du32
 /// Binary format version of the `MSPN` sub-table (`1`).

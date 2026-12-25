@@ -1,0 +1,712 @@
+namespace content
+
+// `MEXT` v1 sub-tables:
+// - `MPOT` (`0x544F504D`): declarative `BuiltInRegistries.POTION` registrations (32 B headers +
+//   trailing 16 B `PotionEffectDef` entries, sorted strictly ascending by `id_hash`).
+// - `MENX` (`0x584E454D`): declarative extras for `ENT_BASE_SLIME`, `ENT_BASE_ARMOR_STAND`, and
+//   `ENT_BASE_ITEM_FRAME` (40 B fixed-stride, sorted strictly ascending by `entity_hash`).
+//   Keeps `MENB` v1 (40 B) completely binary-compatible.
+
+/// `PotionEffectSpec.flags` bit 0: ambient effect (beacon-style translucent particles).
+pub const POTION_EFF_AMBIENT: u8 = 1u8 << 0u8
+/// `PotionEffectSpec.flags` bit 1: hide effect particles (`MobEffectInstance.visible = false`).
+pub const POTION_EFF_HIDE_PARTICLES: u8 = 1u8 << 1u8
+/// `PotionEffectSpec.flags` bit 2: hide HUD effect icon (`MobEffectInstance.showIcon = false`).
+pub const POTION_EFF_HIDE_ICON: u8 = 1u8 << 2u8
+/// Bitmask of all defined `POTION_EFF_*` flags.
+pub const POTION_EFF_FLAGS_MASK: u8 = 7u8
+
+/// `EntityExtDef.extra_flags` bit 0: omit the translucent outer slime layer (for example `terracube`).
+pub const MENX_FLAG_NO_OUTER_LAYER: u32 = 1u32 << 0u32
+/// `EntityExtDef.extra_flags` bit 1: spawn `ENT_BASE_ARMOR_STAND` as a small stand (`CLIENT_FLAG_SMALL`).
+pub const MENX_FLAG_SMALL: u32 = 1u32 << 1u32
+/// `EntityExtDef.extra_flags` bit 2: show arms on `ENT_BASE_ARMOR_STAND`.
+pub const MENX_FLAG_SHOW_ARMS: u32 = 1u32 << 2u32
+/// `EntityExtDef.extra_flags` bit 3: hide the stone base plate on `ENT_BASE_ARMOR_STAND`.
+pub const MENX_FLAG_NO_BASE_PLATE: u32 = 1u32 << 3u32
+/// `EntityExtDef.extra_flags` bit 4: hide the armor stand body when dressed, or the item frame when holding an item.
+pub const MENX_FLAG_HIDE_WHEN_OCCUPIED: u32 = 1u32 << 4u32
+/// `EntityExtDef.extra_flags` bit 5: render the entity (or framed item) at full brightness.
+pub const MENX_FLAG_FULL_BRIGHT: u32 = 1u32 << 5u32
+/// `EntityExtDef.extra_flags` bit 6: allow 16 rotation steps (`22.5` deg) on `ENT_BASE_ITEM_FRAME` instead of 8.
+pub const MENX_FLAG_ROTATIONS_16: u32 = 1u32 << 6u32
+/// `EntityExtDef.extra_flags` bit 7: rotate counter-clockwise on `ENT_BASE_ITEM_FRAME` interact.
+pub const MENX_FLAG_REVERSE_ROTATION: u32 = 1u32 << 7u32
+/// `EntityExtDef.extra_flags` bit 8: prevent `ENT_BASE_SLIME` from splitting into smaller cubes on death.
+pub const MENX_FLAG_NO_SPLIT: u32 = 1u32 << 8u32
+/// `EntityExtDef.extra_flags` bit 9: make `ENT_BASE_SLIME` passive (no targeting goals or contact damage).
+pub const MENX_FLAG_PASSIVE: u32 = 1u32 << 9u32
+/// `EntityExtDef.extra_flags` bit 10: ignore explosion and fire damage on `ENT_BASE_ARMOR_STAND` / `ENT_BASE_ITEM_FRAME`.
+pub const MENX_FLAG_EXPLOSION_IMMUNE: u32 = 1u32 << 10u32
+/// `EntityExtDef.extra_flags` bit 11: always render a framed item's name tag when in range on `ENT_BASE_ITEM_FRAME`.
+pub const MENX_FLAG_SHOW_NAME_ALWAYS: u32 = 1u32 << 11u32
+/// Bitmask of all defined `MENX_FLAG_*` bits.
+pub const MENX_FLAGS_MASK: u32 = (1u32 << 12u32) - 1u32
+
+/// Maximum `AbstractCubeMob` size accepted in `MENX` v1 (`127`).
+pub const MENX_MAX_CUBE_SIZE: u8 = 127u8
+
+/// Builder input describing one `MobEffectInstance` attached to a custom `MPOT` potion.
+pub struct PotionEffectSpec {
+    /// `MobEffect` registry ID (`"ns:path"`, vanilla or `TBL_EFFECT`).
+    pub effect_id: str
+    /// Duration in ticks (`-1` for infinite, `>= 1` for timed or instant effects).
+    pub duration_ticks: i32
+    /// Zero-based amplifier (`0` = level I).
+    pub amplifier: u8
+    /// Bitmask of `POTION_EFF_*` flags.
+    pub flags: u8
+}
+
+/// Decoded 32-byte `MPOT` v1 custom `Potion` header referencing the `MCNT` string pool.
+@derive(Copy, Eq)
+pub struct PotionDef {
+    /// `xxh64("ns:path", 0)` lookup key.
+    pub id_hash: u64
+    /// String-pool offset of `"ns:path"`.
+    pub name_off: u32
+    /// String-pool byte length of `"ns:path"`.
+    pub name_len: u32
+    /// String-pool offset of the `Potion` base translation suffix (empty defaults to `path`).
+    pub base_name_off: u32
+    /// String-pool byte length of the `Potion` base translation suffix.
+    pub base_name_len: u32
+    /// Start index into the trailing `MPOT` effect array.
+    pub eff_start: u32
+    /// Number of `PotionEffectDef` entries (`0..=16`).
+    pub eff_count: u16
+    /// Reserved flags (`0`).
+    pub flags: u16
+}
+
+/// Decoded 16-byte `MPOT` v1 effect entry referencing the `MCNT` string pool.
+@derive(Copy, Eq)
+pub struct PotionEffectDef {
+    /// String-pool offset of the `MobEffect` ID (`"ns:path"`).
+    pub effect_off: u32
+    /// String-pool byte length of the `MobEffect` ID.
+    pub effect_len: u32
+    /// Duration in ticks (`>= -1`, `-1` = infinite).
+    pub duration_ticks: i32
+    /// Zero-based amplifier (`0..=255`).
+    pub amplifier: u8
+    /// Bitmask of `POTION_EFF_*` flags.
+    pub flags: u8
+}
+
+/// Decoded 40-byte `MENX` v1 entity-base extras record keyed by `entity_hash`.
+@derive(Copy, Eq)
+pub struct EntityExtDef {
+    /// `xxh64("ns:path", 0)` of the target entity.
+    pub entity_hash: u64
+    /// String-pool offset of the optional custom texture ID (`""` uses `ns:textures/entity/<path>.png`).
+    pub texture_off: u32
+    /// String-pool byte length of the optional custom texture ID.
+    pub texture_len: u32
+    /// String-pool offset of the optional auxiliary ID (slime squish `SimpleParticleType`, or frame back texture).
+    pub aux_id_off: u32
+    /// String-pool byte length of the optional auxiliary ID.
+    pub aux_id_len: u32
+    /// Bitmask of `MENX_FLAG_*` bits.
+    pub extra_flags: u32
+    /// Optional `0xAARRGGBB` tint (`0` = untinted).
+    pub tint_argb: u32
+    /// Fixed default `AbstractCubeMob` size (`0` = vanilla random `1`/`2`/`4`, `1..=127` = fixed).
+    pub default_size: u8
+    /// Optional minimum natural slime size (`0` = default `1`).
+    pub min_size: u8
+    /// Optional maximum natural slime size (`0` = default `4`).
+    pub max_size: u8
+    /// Optional visual scale multiplier (`0.0` = default `1.0`, `0.0..=16.0`).
+    pub model_scale: f32
+}
+
+@derive(Copy)
+priv struct PotionEntry {
+    pub seq: u64
+    pub def: PotionDef
+}
+
+@derive(Copy)
+priv struct EntityExtEntry {
+    pub seq: u64
+    pub def: EntityExtDef
+}
+
+/// Registers a custom `BuiltInRegistries.POTION` entry `ns:path` via `MEXT`/`MPOT` v1.
+///
+/// `base_name` is passed to `new Potion(base_name, ...)` (for example `"experienced"` shared by
+/// `experienced`, `long_experienced`, and `strong_experienced`; `""` defaults to `path`).
+/// Works automatically with vanilla potions, splash/lingering potions, tipped arrows, and
+/// `26.4.1` `minecraft:brewing` JSON recipes.
+pub fn ContentPackBuilder.add_potion(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    base_name: str,
+    effects: [PotionEffectSpec],
+) {
+    let full: str = "${ns}:${path}"
+    let h: u64 = id_hash(ns, path)
+    let nid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let bid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, base_name)
+    let start: u32 = b.potion_effects.len().to_u32()
+    let i: u64 = 0u64
+    while i < effects.len() {
+        let eid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, effects[i].effect_id)
+        b.potion_effects.push(PotionEffectDef {
+            effect_off: eid
+            effect_len: 0u32
+            duration_ticks: effects[i].duration_ticks
+            amplifier: effects[i].amplifier
+            flags: effects[i].flags
+        })
+        i += 1u64
+    }
+    let cnt: u16 = if effects.len() > 0xFFFFu64 { 0xFFFFu16 } else { effects.len().to_u16() }
+    b.potions.push(PotionEntry {
+        seq: b.potions.len()
+        def: PotionDef {
+            id_hash: h
+            name_off: nid
+            name_len: 0u32
+            base_name_off: bid
+            base_name_len: 0u32
+            eff_start: start
+            eff_count: cnt
+            flags: 0u16
+        }
+    })
+}
+
+/// Convenience helper registering a single-effect custom `Potion` `ns:path` via `MEXT`/`MPOT` v1.
+pub fn ContentPackBuilder.add_potion_simple(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    base_name: str,
+    effect_id: str,
+    duration_ticks: i32,
+    amplifier: u8,
+) {
+    let eff: [PotionEffectSpec; 1] = [PotionEffectSpec {
+        effect_id: effect_id.clone()
+        duration_ticks: duration_ticks
+        amplifier: amplifier
+        flags: 0u8
+    }]
+    b.add_potion(ns, path, base_name, eff)
+}
+
+/// Attaches an `MEXT`/`MENX` v1 entity-base extras record to entity `ns:path`.
+pub fn ContentPackBuilder.set_entity_base_extra(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    aux_id: str,
+    extra_flags: u32,
+    tint_argb: u32,
+    default_size: u8,
+    min_size: u8,
+    max_size: u8,
+    model_scale: f32,
+) {
+    add_entity_ext_by_hash(
+        mut b, id_hash(ns, path), texture, aux_id, extra_flags,
+        tint_argb, default_size, min_size, max_size, model_scale)
+}
+
+/// Configures entity `ns:path` as an `ENT_BASE_SLIME` (`Slime` / `AbstractCubeMob` with squish,
+/// hopping AI, size, death splitting, and custom-textured inner + optional translucent outer layer).
+pub fn ContentPackBuilder.set_entity_slime(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    particle_id: str,
+    extra_flags: u32,
+    tint_argb: u32,
+    default_size: u8,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_SLIME
+        break_particle_count: 0u8
+        flags: if (extra_flags & MENX_FLAG_FULL_BRIGHT) != 0u32 { ENT_BASE_FLAG_FULL_BRIGHT } else { 0u8 }
+        hit_damage: 0.0f32
+        gravity: 0.0f32
+        render_scale: 0.0f32
+        default_item_hash: 0u64
+        hit_sound_hash: 0u64
+    })
+    if !ok { return false }
+    add_entity_ext_by_hash(mut b, id_hash(ns, path), texture, particle_id, extra_flags, tint_argb, default_size, 0u8, 0u8, 0.0f32)
+    true
+}
+
+/// Configures entity `ns:path` as an `ENT_BASE_ARMOR_STAND` (vanilla `ArmorStand` subclass with
+/// optional `MENX_FLAG_SMALL`, `SHOW_ARMS`, `NO_BASE_PLATE`, `HIDE_WHEN_OCCUPIED`, `FULL_BRIGHT`,
+/// `EXPLOSION_IMMUNE`, custom texture, and custom pick/drop item hash).
+pub fn ContentPackBuilder.set_entity_armor_stand(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    drop_item_hash: u64,
+    extra_flags: u32,
+    tint_argb: u32,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_ARMOR_STAND
+        break_particle_count: 0u8
+        flags: ENT_BASE_FLAG_NO_DISPENSE | (if (extra_flags & MENX_FLAG_FULL_BRIGHT) != 0u32 { ENT_BASE_FLAG_FULL_BRIGHT } else { 0u8 })
+        hit_damage: 0.0f32
+        gravity: 0.0f32
+        render_scale: 0.0f32
+        default_item_hash: drop_item_hash
+        hit_sound_hash: 0u64
+    })
+    if !ok { return false }
+    add_entity_ext_by_hash(mut b, id_hash(ns, path), texture, "", extra_flags, tint_argb, 0u8, 0u8, 0u8, 0.0f32)
+    true
+}
+
+/// Configures entity `ns:path` as an `ENT_BASE_ITEM_FRAME` (vanilla `ItemFrame` subclass with
+/// optional `MENX_FLAG_ROTATIONS_16`, `REVERSE_ROTATION`, `HIDE_WHEN_OCCUPIED`, `FULL_BRIGHT`,
+/// `EXPLOSION_IMMUNE`, `SHOW_NAME_ALWAYS`, custom frame texture, and custom drop item hash).
+pub fn ContentPackBuilder.set_entity_item_frame(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    texture: str,
+    drop_item_hash: u64,
+    extra_flags: u32,
+    tint_argb: u32,
+) -> bool {
+    let ok: bool = b.set_entity_base(ns, path, EntityBaseDef {
+        kind: ENT_BASE_ITEM_FRAME
+        break_particle_count: 0u8
+        flags: ENT_BASE_FLAG_NO_DISPENSE | (if (extra_flags & MENX_FLAG_FULL_BRIGHT) != 0u32 { ENT_BASE_FLAG_FULL_BRIGHT } else { 0u8 })
+        hit_damage: 0.0f32
+        gravity: 0.0f32
+        render_scale: 0.0f32
+        default_item_hash: drop_item_hash
+        hit_sound_hash: 0u64
+    })
+    if !ok { return false }
+    add_entity_ext_by_hash(mut b, id_hash(ns, path), texture, "", extra_flags, tint_argb, 0u8, 0u8, 0u8, 0.0f32)
+    true
+}
+
+priv fn add_entity_ext_by_hash(
+    mut b: ContentPackBuilder,
+    entity_hash: u64,
+    texture: str,
+    aux_id: str,
+    extra_flags: u32,
+    tint_argb: u32,
+    default_size: u8,
+    min_size: u8,
+    max_size: u8,
+    model_scale: f32,
+) {
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, texture)
+    let aid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, aux_id)
+    b.entity_exts.push(EntityExtEntry {
+        seq: b.entity_exts.len()
+        def: EntityExtDef {
+            entity_hash: entity_hash
+            texture_off: tid
+            texture_len: 0u32
+            aux_id_off: aid
+            aux_id_len: 0u32
+            extra_flags: extra_flags
+            tint_argb: tint_argb
+            default_size: default_size
+            min_size: min_size
+            max_size: max_size
+            model_scale: model_scale
+        }
+    })
+}
+
+priv fn append_mpot_subtable(
+    mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.potions.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > POTION_DEF_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: PotionDef = b.potions[i].def
+        let ns_sp: StrSpan = resolve_span(spans, d.name_off)
+        let bn_sp: StrSpan = resolve_span(spans, d.base_name_off)
+        if d.id_hash == 0u64 || ns_sp.len == 0u32 || d.eff_count.to_u64() > POTION_MAX_EFFECTS || d.flags != 0u16 {
+            return .Err(.MalformedPacket)
+        }
+        let es: u64 = d.eff_start.to_u64()
+        let ec: u64 = d.eff_count.to_u64()
+        if es > b.potion_effects.len() || ec > b.potion_effects.len() - es {
+            return .Err(.TableOutOfBounds)
+        }
+        b.potions[i].def.name_off = ns_sp.off
+        b.potions[i].def.name_len = ns_sp.len
+        b.potions[i].def.base_name_off = bn_sp.off
+        b.potions[i].def.base_name_len = bn_sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.potions.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: PotionEntry, c: PotionEntry| -> Ordering {
+            if a.def.id_hash < c.def.id_hash { .Less }
+            else if a.def.id_hash > c.def.id_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    // Keep last-write-wins for duplicate id_hash within a single builder, matching MSKL/MBTN.
+    let uniq: Vec<PotionDef> = Vec.with_capacity<PotionDef>(n)
+    i = 0u64
+    while i < n {
+        let d: PotionDef = b.potions[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].id_hash == d.id_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    let flat_effs: Vec<PotionEffectDef> = Vec.new<PotionEffectDef>()
+    i = 0u64
+    while i < uniq.len() {
+        let d: PotionDef = uniq[i]
+        let new_start: u32 = flat_effs.len().to_u32()
+        let k: u64 = 0u64
+        while k < d.eff_count.to_u64() {
+            let ef: PotionEffectDef = b.potion_effects[d.eff_start.to_u64() + k]
+            let esp: StrSpan = resolve_span(spans, ef.effect_off)
+            if esp.len == 0u32 || ef.duration_ticks < -1i32 || (ef.flags & (~POTION_EFF_FLAGS_MASK)) != 0u8 {
+                return .Err(.MalformedPacket)
+            }
+            flat_effs.push(PotionEffectDef {
+                effect_off: esp.off
+                effect_len: esp.len
+                duration_ticks: ef.duration_ticks
+                amplifier: ef.amplifier
+                flags: ef.flags
+            })
+            k += 1u64
+        }
+        uniq[i].eff_start = new_start
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(POTION_DEF_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_POTION_DEF)
+    out.push_u32_le(POTION_DEF_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: PotionDef = uniq[i]
+        out.push_u64_le(d.id_hash)
+        out.push_u32_le(d.name_off); out.push_u32_le(d.name_len)
+        out.push_u32_le(d.base_name_off); out.push_u32_le(d.base_name_len)
+        out.push_u32_le(d.eff_start)
+        out.push_u16_le(d.eff_count)
+        out.push_u16_le(0u16)
+        i += 1u64
+    }
+    i = 0u64
+    while i < flat_effs.len() {
+        let ef: PotionEffectDef = flat_effs[i]
+        out.push_u32_le(ef.effect_off); out.push_u32_le(ef.effect_len)
+        out.push_u32_le(ef.duration_ticks.to_u32())
+        out.push_byte(ef.amplifier)
+        out.push_byte(ef.flags)
+        out.push_u16_le(0u16)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: POTION_DEF_MAGIC, off: start.to_u32(), len: len.to_u32(), version: POTION_DEF_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn append_menx_subtable(
+    mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.entity_exts.len()
+    if n == 0u64 { return .Ok(.None) }
+    if n > ENTITY_EXT_MAX_COUNT { return .Err(.TableOutOfBounds) }
+    let i: u64 = 0u64
+    while i < n {
+        let d: EntityExtDef = b.entity_exts[i].def
+        let ts: StrSpan = resolve_span(spans, d.texture_off)
+        let ax: StrSpan = resolve_span(spans, d.aux_id_off)
+        if d.entity_hash == 0u64
+            || (d.extra_flags & (~MENX_FLAGS_MASK)) != 0u32
+            || d.default_size > MENX_MAX_CUBE_SIZE
+            || d.min_size > MENX_MAX_CUBE_SIZE
+            || d.max_size > MENX_MAX_CUBE_SIZE
+            || (d.min_size > 0u8 && d.max_size > 0u8 && d.min_size > d.max_size)
+            || !std.f32.is_finite(d.model_scale)
+            || d.model_scale < 0.0f32
+            || d.model_scale > 16.0f32
+        {
+            return .Err(.MalformedPacket)
+        }
+        b.entity_exts[i].def.texture_off = ts.off; b.entity_exts[i].def.texture_len = ts.len
+        b.entity_exts[i].def.aux_id_off = ax.off; b.entity_exts[i].def.aux_id_len = ax.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.entity_exts.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: EntityExtEntry, c: EntityExtEntry| -> Ordering {
+            if a.def.entity_hash < c.def.entity_hash { .Less }
+            else if a.def.entity_hash > c.def.entity_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    let uniq: Vec<EntityExtDef> = Vec.with_capacity<EntityExtDef>(n)
+    i = 0u64
+    while i < n {
+        let d: EntityExtDef = b.entity_exts[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].entity_hash == d.entity_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    out.push_u32_le(ENTITY_EXT_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_ENTITY_EXT)
+    out.push_u32_le(ENTITY_EXT_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: EntityExtDef = uniq[i]
+        out.push_u64_le(d.entity_hash)
+        out.push_u32_le(d.texture_off); out.push_u32_le(d.texture_len)
+        out.push_u32_le(d.aux_id_off); out.push_u32_le(d.aux_id_len)
+        out.push_u32_le(d.extra_flags)
+        out.push_u32_le(d.tint_argb)
+        out.push_byte(d.default_size)
+        out.push_byte(d.min_size)
+        out.push_byte(d.max_size)
+        out.push_byte(0u8)
+        out.push_u32_le(d.model_scale.to_bits())
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
+    .Ok(.Some(MextDirRec { tag_magic: ENTITY_EXT_MAGIC, off: start.to_u32(), len: len.to_u32(), version: ENTITY_EXT_VERSION.to_u16(), flags: 0u16 }))
+}
+
+priv fn validate_mpot_subtable_header(raw: [u8], e_off: u64, e_len: u64) -> Result<(TableSpan, TableSpan), ContentError> {
+    if e_len < 16u64 || e_off > raw.len() || e_len > raw.len() - e_off {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, e_off) != POTION_DEF_MAGIC { return .Err(.BadMagic) }
+    let cnt: u64 = wire.get_u32_le(raw, e_off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, e_off + 8u64)
+    let ver: u32 = wire.get_u32_le(raw, e_off + 12u64)
+    if ver != POTION_DEF_VERSION { return .Err(.BadVersion) }
+    if stride != STRIDE_POTION_DEF { return .Err(.BadStride) }
+    let rem: u64 = e_len - 16u64
+    if cnt > POTION_DEF_MAX_COUNT || cnt > rem / STRIDE_POTION_DEF.to_u64() {
+        return .Err(.TableOutOfBounds)
+    }
+    let hdr_bytes: u64 = cnt * STRIDE_POTION_DEF.to_u64()
+    let eff_bytes: u64 = rem - hdr_bytes
+    if (eff_bytes % STRIDE_POTION_EFF.to_u64()) != 0u64 {
+        return .Err(.MalformedPacket)
+    }
+    let eff_cnt: u64 = eff_bytes / STRIDE_POTION_EFF.to_u64()
+    if eff_cnt > cnt * POTION_MAX_EFFECTS {
+        return .Err(.TableOutOfBounds)
+    }
+    let p_span: TableSpan = TableSpan { off: e_off + 16u64, count: cnt, stride: STRIDE_POTION_DEF.to_u64() }
+    let e_span: TableSpan = TableSpan { off: e_off + 16u64 + hdr_bytes, count: eff_cnt, stride: STRIDE_POTION_EFF.to_u64() }
+    .Ok((p_span, e_span))
+}
+
+priv fn validate_mext_potion_entity_body(raw: [u8], po: u64, pl: u64, spans: MextSpans) -> Result<(), ContentError> {
+    if spans.has_mpot {
+        let prev_h: u64 = 0u64
+        let expected_start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mpot.count {
+            let rec: u64 = spans.mpot.off + i * spans.mpot.stride
+            let h: u64 = wire.get_u64_le(raw, rec)
+            if h == 0u64 || (i > 0u64 && h <= prev_h) { return .Err(.MalformedPacket) }
+            let n_len: u32 = wire.get_u32_le(raw, rec + 12u64)
+            if n_len == 0u32 { return .Err(.MalformedPacket) }
+            if check_rec_span(raw, po, pl, rec + 8u64) is .Err(e) { return .Err(e) }
+            if check_rec_span(raw, po, pl, rec + 16u64) is .Err(e) { return .Err(e) }
+            let es: u64 = wire.get_u32_le(raw, rec + 24u64).to_u64()
+            let ec: u64 = wire.get_u16_le(raw, rec + 28u64).to_u64()
+            let fl: u16 = wire.get_u16_le(raw, rec + 30u64)
+            if fl != 0u16 || ec > POTION_MAX_EFFECTS || es != expected_start || ec > spans.mpot_eff.count - es {
+                return .Err(.MalformedPacket)
+            }
+            expected_start = es + ec
+            prev_h = h
+            i += 1u64
+        }
+        if expected_start != spans.mpot_eff.count { return .Err(.MalformedPacket) }
+        i = 0u64
+        while i < spans.mpot_eff.count {
+            let rec: u64 = spans.mpot_eff.off + i * spans.mpot_eff.stride
+            let elen: u32 = wire.get_u32_le(raw, rec + 4u64)
+            if elen == 0u32 { return .Err(.MalformedPacket) }
+            if check_rec_span(raw, po, pl, rec) is .Err(e) { return .Err(e) }
+            let dur: i32 = wire.get_i32_le(raw, rec + 8u64)
+            let fl: u8 = raw[rec + 13u64]
+            let rsv: u16 = wire.get_u16_le(raw, rec + 14u64)
+            if dur < -1i32 || (fl & (~POTION_EFF_FLAGS_MASK)) != 0u8 || rsv != 0u16 {
+                return .Err(.MalformedPacket)
+            }
+            i += 1u64
+        }
+    }
+    if spans.has_menx {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.menx.count {
+            let rec: u64 = spans.menx.off + i * spans.menx.stride
+            let h: u64 = wire.get_u64_le(raw, rec)
+            if h == 0u64 || (i > 0u64 && h <= prev_h) { return .Err(.MalformedPacket) }
+            if check_rec_span(raw, po, pl, rec + 8u64) is .Err(e) { return .Err(e) }
+            if check_rec_span(raw, po, pl, rec + 16u64) is .Err(e) { return .Err(e) }
+            let fl: u32 = wire.get_u32_le(raw, rec + 24u64)
+            let ds: u8 = raw[rec + 32u64]
+            let mn: u8 = raw[rec + 33u64]
+            let mx: u8 = raw[rec + 34u64]
+            let rsv: u8 = raw[rec + 35u64]
+            let sc: f32 = wire.get_f32_le(raw, rec + 36u64)
+            if rsv != 0u8 || (fl & (~MENX_FLAGS_MASK)) != 0u32
+                || ds > MENX_MAX_CUBE_SIZE || mn > MENX_MAX_CUBE_SIZE || mx > MENX_MAX_CUBE_SIZE
+                || (mn > 0u8 && mx > 0u8 && mn > mx)
+                || !std.f32.is_finite(sc) || sc < 0.0f32 || sc > 16.0f32
+            {
+                return .Err(.MalformedPacket)
+            }
+            prev_h = h
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+/// Returns the number of custom `Potion` definitions in this view's `MEXT`/`MPOT` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.potion_count(v: ContentPackView) -> u32 {
+    v.potions.count.to_u32()
+}
+
+/// Returns the `idx`-th `PotionDef` from this view's `MEXT`/`MPOT` table, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.potion_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<PotionDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.potions.count || raw.len() < v.total_bytes { return .None }
+    let at: u64 = v.potions.off + i * v.potions.stride
+    .Some(PotionDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        base_name_off: wire.get_u32_le(raw, at + 16u64)
+        base_name_len: wire.get_u32_le(raw, at + 20u64)
+        eff_start: wire.get_u32_le(raw, at + 24u64)
+        eff_count: wire.get_u16_le(raw, at + 28u64)
+        flags: wire.get_u16_le(raw, at + 30u64)
+    })
+}
+
+/// Returns the `eff_idx`-th `PotionEffectDef` from this view's `MEXT`/`MPOT` effect array.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.potion_effect_at(v: ContentPackView, raw: [u8], eff_idx: u32) -> Option<PotionEffectDef> {
+    let i: u64 = eff_idx.to_u64()
+    if i >= v.potion_effects.count || raw.len() < v.total_bytes { return .None }
+    let at: u64 = v.potion_effects.off + i * v.potion_effects.stride
+    .Some(PotionEffectDef {
+        effect_off: wire.get_u32_le(raw, at)
+        effect_len: wire.get_u32_le(raw, at + 4u64)
+        duration_ticks: wire.get_i32_le(raw, at + 8u64)
+        amplifier: raw[at + 12u64]
+        flags: raw[at + 13u64]
+    })
+}
+
+/// Returns the number of `MEXT`/`MENX` entity-base extras records in this view.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.entity_ext_count(v: ContentPackView) -> u32 {
+    v.entity_exts.count.to_u32()
+}
+
+/// Returns the `idx`-th `EntityExtDef` from this view's `MEXT`/`MENX` table, or `.None` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.entity_ext_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<EntityExtDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.entity_exts.count || raw.len() < v.total_bytes { return .None }
+    let at: u64 = v.entity_exts.off + i * v.entity_exts.stride
+    .Some(EntityExtDef {
+        entity_hash: wire.get_u64_le(raw, at)
+        texture_off: wire.get_u32_le(raw, at + 8u64)
+        texture_len: wire.get_u32_le(raw, at + 12u64)
+        aux_id_off: wire.get_u32_le(raw, at + 16u64)
+        aux_id_len: wire.get_u32_le(raw, at + 20u64)
+        extra_flags: wire.get_u32_le(raw, at + 24u64)
+        tint_argb: wire.get_u32_le(raw, at + 28u64)
+        default_size: raw[at + 32u64]
+        min_size: raw[at + 33u64]
+        max_size: raw[at + 34u64]
+        model_scale: wire.get_f32_le(raw, at + 36u64)
+    })
+}
+
+priv fn merge_mext_potion_entity_tables(raw: [u8], view: ContentPackView, mut b: ContentPackBuilder) {
+    let pn: u32 = view.potion_count()
+    let pi: u32 = 0u32
+    while pi < pn {
+        if view.potion_at(raw, pi) is .Some(pd) {
+            let id_raw: [u8] = view.read_str(raw, pd.name_off, pd.name_len)
+            if split_content_id(id_raw) is .Some((ns, path)) {
+                let bn: str = if pd.base_name_len > 0u32 { pool_text(view, raw, pd.base_name_off, pd.base_name_len) } else { "" }
+                let effs: Vec<PotionEffectSpec> = Vec.with_capacity<PotionEffectSpec>(pd.eff_count.to_u64())
+                let k: u32 = 0u32
+                while k < pd.eff_count.to_u32() {
+                    if view.potion_effect_at(raw, pd.eff_start + k) is .Some(ef) {
+                        effs.push(PotionEffectSpec {
+                            effect_id: pool_text(view, raw, ef.effect_off, ef.effect_len)
+                            duration_ticks: ef.duration_ticks
+                            amplifier: ef.amplifier
+                            flags: ef.flags
+                        })
+                    }
+                    k += 1u32
+                }
+                b.add_potion(ns, path, bn, effs.view_of())
+            }
+        }
+        pi += 1u32
+    }
+    let en: u32 = view.entity_ext_count()
+    let ei: u32 = 0u32
+    while ei < en {
+        if view.entity_ext_at(raw, ei) is .Some(ed) {
+            let tx: str = if ed.texture_len > 0u32 { pool_text(view, raw, ed.texture_off, ed.texture_len) } else { "" }
+            let ax: str = if ed.aux_id_len > 0u32 { pool_text(view, raw, ed.aux_id_off, ed.aux_id_len) } else { "" }
+            add_entity_ext_by_hash(
+                mut b, ed.entity_hash, tx, ax, ed.extra_flags, ed.tint_argb,
+                ed.default_size, ed.min_size, ed.max_size, ed.model_scale)
+        }
+        ei += 1u32
+    }
+}

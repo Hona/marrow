@@ -173,8 +173,10 @@ pub const BLOCK_BASE_WALL_HANGING_SIGN: u8 = 15u8
 pub const BLOCK_BASE_SKULL: u8 = 16u8
 /// `MBLB` block-base kind: vanilla `WallSkullBlock` (`of` holds the paired standing `BLOCK_BASE_SKULL` block ID).
 pub const BLOCK_BASE_WALL_SKULL: u8 = 17u8
+/// `MBLB` block-base kind: vanilla `FlowerPotBlock` (`of` holds the potted plant block ID, registered in `POTTED_BY_CONTENT`).
+pub const BLOCK_BASE_FLOWER_POT: u8 = 18u8
 /// Highest valid `MBLB` block-base kind ID.
-pub const BLOCK_BASE_MAX: u8 = 17u8
+pub const BLOCK_BASE_MAX: u8 = 18u8
 /// Sentinel `default_text_color` keeping vanilla's default black sign text.
 pub const SIGN_COLOR_DEFAULT: u8 = 0xFFu8
 /// `MBLB` `param` byte (offset `+6`) bit indicating an explicit `DyeColor` ID (`0..=15`) in the low nibble.
@@ -707,6 +709,11 @@ pub enum BlockBase {
         /// Paired standing skull block identifier (`"ns:path"`), in this pack or `minecraft:`.
         of: str
     }
+    /// Vanilla `FlowerPotBlock` holding plant block `of` (auto-registered in `FlowerPotBlock.POTTED_BY_CONTENT` and `#minecraft:flower_pots`).
+    FlowerPot {
+        /// Potted plant block identifier (`"ns:path"`), in this pack or `minecraft:`.
+        of: str
+    }
 }
 
 /// Constructs a `BlockBase.Stairs` referencing `of` (`"ns:path"`).
@@ -750,6 +757,9 @@ pub fn BlockBase.skull() -> BlockBase { .Skull }
 /// Constructs a `BlockBase.WallSkull` paired with standing skull block ID `of` (`"ns:path"`).
 pub fn BlockBase.wall_skull(of: str) -> BlockBase { .WallSkull { of: of.clone() } }
 
+/// Constructs a `BlockBase.FlowerPot` holding plant block ID `of` (`"ns:path"`).
+pub fn BlockBase.flower_pot(of: str) -> BlockBase { .FlowerPot { of: of.clone() } }
+
 /// Returns the canonical `MBLB` wire kind byte (`BLOCK_BASE_*`) for `base`.
 pub fn BlockBase.kind(base: BlockBase) -> u8 {
     match base {
@@ -771,6 +781,7 @@ pub fn BlockBase.kind(base: BlockBase) -> u8 {
         .WallHangingSign { .. } => BLOCK_BASE_WALL_HANGING_SIGN,
         .Skull => BLOCK_BASE_SKULL,
         .WallSkull { .. } => BLOCK_BASE_WALL_SKULL,
+        .FlowerPot { .. } => BLOCK_BASE_FLOWER_POT,
     }
 }
 
@@ -783,6 +794,7 @@ pub fn BlockBase.of_id(base: BlockBase) -> str {
         .CeilingHangingSign { wood_type, .. } => wood_type.clone(),
         .WallHangingSign { of } => of.clone(),
         .WallSkull { of } => of.clone(),
+        .FlowerPot { of } => of.clone(),
         _ => "",
     }
 }
@@ -812,6 +824,7 @@ pub fn block_base_uses_of(kind: u8) -> bool {
         || kind == BLOCK_BASE_CEILING_HANGING_SIGN
         || kind == BLOCK_BASE_WALL_HANGING_SIGN
         || kind == BLOCK_BASE_WALL_SKULL
+        || kind == BLOCK_BASE_FLOWER_POT
 }
 
 /// Returns `true` when `MBLB` `kind` references another block ID in `of` (registered in pass 2).
@@ -820,6 +833,7 @@ pub fn block_base_refs_block(kind: u8) -> bool {
         || kind == BLOCK_BASE_WALL_SIGN
         || kind == BLOCK_BASE_WALL_HANGING_SIGN
         || kind == BLOCK_BASE_WALL_SKULL
+        || kind == BLOCK_BASE_FLOWER_POT
 }
 
 /// Returns `true` when `param` is valid for `MBLB` `kind` (and `rsv_hi == 0`).

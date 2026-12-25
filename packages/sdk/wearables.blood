@@ -247,8 +247,24 @@ pub const TRAIT_STAT_NIGHT_VISION_SCALE: u16 = 11u16
 pub const TRAIT_STAT_MOB_DETECT_RANGE_MULT: u16 = 12u16
 /// `WorldWrite.entity_set_trait_scalar` stat: multiplier applied to `Player.getDestroySpeed` on server and synced client (default `1.0`, multiplicative, `[0, 100000]`).
 pub const TRAIT_STAT_BREAK_SPEED_MULT: u16 = 13u16
+/// `WorldWrite.entity_set_trait_scalar` stat: movement-speed multiplier while using an item (default `1.0`, multiplicative, `[0, 5]`; final `itemUseSpeedMultiplier` clamped to `[0, 1]`).
+pub const TRAIT_STAT_USE_ITEM_SPEED_MULT: u16 = 14u16
+/// `WorldWrite.entity_set_trait_scalar` stat: entity bounce restitution in `LivingEntity.getEntityBounciness` (default `0.0`, max across mods, `[0, 2]`; suppresses fall damage when `> 0` and not sneaking).
+pub const TRAIT_STAT_BOUNCY: u16 = 15u16
+/// `WorldWrite.entity_set_trait_scalar` stat: bonus mid-air jumps before landing (default `0.0`, additive, `[0, 16]`).
+pub const TRAIT_STAT_JUMP_COUNT: u16 = 16u16
+/// `WorldWrite.entity_set_trait_scalar` stat: additive delta to vanilla's `20.0` enchantment-protection (EPF) cap in `CombatRules.getDamageAfterMagicAbsorb` (default `0.0`, additive, `[-20, 4.75]`, effective cap `[0, 24.75]` / up to `99%`).
+pub const TRAIT_STAT_PROTECTION_CAP: u16 = 17u16
+/// `WorldWrite.entity_set_trait_scalar` stat: multiplier applied to vanilla's `1.5x` critical-hit damage factor in `Player.attack` (default `1.0`, multiplicative, `[0, 16]`).
+pub const TRAIT_STAT_CRITICAL_DAMAGE_MULT: u16 = 18u16
+/// `WorldWrite.entity_set_trait_scalar` stat: multiplier applied to incoming knockback strength in `LivingEntity.knockback` (default `1.0`, multiplicative, `[0, 16]`).
+pub const TRAIT_STAT_KNOCKBACK_MULT: u16 = 19u16
+/// `WorldWrite.entity_set_trait_scalar` stat: duration multiplier for incoming non-instant, non-infinite `BENEFICIAL` mob effects (default `1.0`, multiplicative, `[0, 16]`).
+pub const TRAIT_STAT_GOOD_EFFECT_DURATION_MULT: u16 = 20u16
+/// `WorldWrite.entity_set_trait_scalar` stat: duration multiplier for incoming non-instant, non-infinite `HARMFUL` mob effects (default `1.0`, multiplicative, `[0, 16]`).
+pub const TRAIT_STAT_BAD_EFFECT_DURATION_MULT: u16 = 21u16
 /// Highest valid `TRAIT_STAT_*` identifier.
-pub const TRAIT_STAT_MAX: u16 = 13u16
+pub const TRAIT_STAT_MAX: u16 = 21u16
 
 // ---------------------------------------------------------------------------
 // Server-side `.Dispense` extended hook (`MDS1`, `EXT_HOOK_ID_DISPENSE = 8`)

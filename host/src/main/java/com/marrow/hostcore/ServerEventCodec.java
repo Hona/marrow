@@ -144,6 +144,8 @@ public final class ServerEventCodec {
 
     /** Exact wire size of one {@code EntityDetails} payload ({@code 72 B}). */
     public static final int ENTITY_DETAILS_BYTES = 72;
+    /** Extended {@code EntityDetails} v2 wire size (v1 72 B + {@code type_hash} 8 B + {@code pos} 24 B). */
+    public static final int ENTITY_DETAILS_V2_BYTES = 104;
     public static final int ED_FLAG_LIVING = 1;
     public static final int ED_FLAG_MOB = 1 << 1;
     public static final int ED_FLAG_TAMABLE = 1 << 2;

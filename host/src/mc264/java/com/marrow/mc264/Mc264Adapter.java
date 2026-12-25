@@ -3533,6 +3533,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                             yield true;
                         }
                     }
+                    if (Mc264EntityBases.hasAny()) {
+                        Entity ext = Mc264EntityBases.spawnAt(lvl, defId, x, y, z);
+                        if (ext != null) {
+                            if (transientId != 0L) bindTransientEntity(srv, transientId, ext.getId());
+                            yield true;
+                        }
+                    }
                     yield Mc264Boats.spawnAt(lvl, defId, x, y, z) || Mc264ThrownItem.spawnAt(lvl, defId, x, y, z);
                 }
                 McntDefs.EntityDef ed = registeredEntityDefsByType.get(type);
@@ -3595,7 +3602,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         }
                         yield true;
                     }
-                    boolean mounted = seat == 0 && rider.startRiding(vehicle, false, true);
+                    boolean mounted = Mc264EntityBases.mountEntity(rider, vehicle, seat);
                     if (!mounted) {
                         runtime.diagnostics().warn("ENTITY_MOUNT_FAIL",
                             "startRiding failed for rider=" + rider.getId()
@@ -3618,7 +3625,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                         // Rider was removed or already dismounted before drain; treat as consumed.
                         yield true;
                     }
+                    Entity prevVehicle = rider.getVehicle();
                     rider.stopRiding();
+                    Mc264EntityBases.sendSelfPassengers(prevVehicle);
                     yield true;
                 }
                 if ((mask & SYNC_ENTITY_POSE) != 0) {
@@ -7214,6 +7223,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264Projectiles.reset();
         Mc264Boats.reset();
         Mc264BlockPolish.reset();
+        Mc264EntityBases.reset();
         Mc264BlockEntityNbt.resetExtraSupportedEnchants();
         Mc264SpawnHooks.resetCache();
         registeredBlockDefsByHash.clear();
@@ -7347,6 +7357,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             } else if (ed.base != null && ed.base.isZombie()) {
                 Mc264Boats.registerZombie(ed, parsed, runtime);
                 nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
+            } else if (ed.base != null && ed.base.isExtendedBase()) {
+                Mc264EntityBases.register(ed, parsed, runtime);
+                nextEntityDefId = Math.max(nextEntityDefId, ed.defId + 1);
             } else if ((ed.flags & McntDefs.ENT_NON_LIVING) != 0) {
                 MarrowPlainEntity.register(ed, parsed);
                 Mc264BlockExtras.markPlainEntityRegistered();
@@ -7397,6 +7410,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         McntDefs.EffectDef[] effects = runtime.effectDefs();
         nextEffectDefId = Math.max(nextEffectDefId, effects.length);
         registered += registerLoadedEffects(effects);
+        registered += Mc264Potions.registerPotions(runtime.potionDefs(), runtime.diagnostics());
         McntDefs.SoundDef[] sounds = runtime.soundDefs();
         nextSoundDefId = Math.max(nextSoundDefId, sounds.length);
         registered += registerLoadedSounds(sounds);
@@ -7533,6 +7547,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             BlockBehaviour.Properties props = buildBlockProperties(bd, allColEmpty);
             long blkHash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
             Mc264BlockPolish.applyProperties(runtime, blkHash, props);
+            com.marrow.hostcore.McntExtDir.BlockExt2Def ext2 = runtime != null ? runtime.blockExt2(blkHash) : null;
+            if (ext2 != null && ext2.stickyMode() != 0 && bd.extras().pushReaction() == McntDefs.PUSH_DEFAULT) {
+                props.pushReaction(net.minecraft.world.level.material.PushReaction.PUSH_PULL);
+            }
             if (allColEmpty) {
                 props.noCollision();
             } else if (anyNonFull) {
@@ -7568,6 +7586,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 mb.markDynamicAnalogOutput();
             }
             mb.applyExtraFlags(bd.flags());
+            if (ext2 != null && ext2.lightDampenFull()) {
+                mb.setLightDampenFull(true);
+            }
             blk = registerBlockInstance(bd.defId(), key, mb);
             if (blk.defaultBlockState().isAir()) {
                 hasAnyMarrowAir = true;
@@ -7602,6 +7623,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         long hash = Mc264RegistrySwap.effectiveHash(bd.idHash(), bd.id());
         Mc264CraftBlockOps.registerBlockMetadata(blk, hash, bd);
         Mc264BlockPolish.registerBlock(blk, hash, runtime);
+        com.marrow.hostcore.McntExtDir.BlockExt2Def regExt2 = runtime != null ? runtime.blockExt2(hash) : null;
+        if (regExt2 != null && regExt2.stickyMode() != 0) {
+            Mc264BlockExtras.registerBlockSticky(blk, regExt2.stickyMode());
+        }
         registeredBlocksByHash.put(hash, blk);
         registeredBlockDefsByHash.put(hash, bd);
         nextBlockDefId = Math.max(nextBlockDefId, bd.defId() + 1);
@@ -7984,6 +8009,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 AttributeSupplier supplier = ad.attributesFor(type);
                 if (supplier != null) return supplier;
             }
+            AttributeSupplier extSup = Mc264EntityBases.attributesFor(type);
+            if (extSup != null) {
+                return extSup;
+            }
         }
         return DefaultAttributes.getSupplier(type);
     }
@@ -7993,7 +8022,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (type == null) return false;
         if (Mc264Boats.hasZombieAttributes(type)) return true;
         Mc264Adapter ad = active;
-        return ad != null && ad.registeredEntityDefsByType.containsKey(type);
+        return (ad != null && ad.registeredEntityDefsByType.containsKey(type)) || Mc264EntityBases.hasAttributes(type);
     }
 
     /**
@@ -8024,6 +8053,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
         Mc264ProjectilesClient.registerAll(registry);
         Mc264BoatsClient.registerAll(registry);
+        Mc264EntityBasesClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
         if (registeredEntitiesByDefId.isEmpty()) {
             return;
@@ -8083,6 +8113,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         Mc264ThrownItem.ClientRenderers.registerAll(registry);
         Mc264ProjectilesClient.registerAll(registry);
         Mc264BoatsClient.registerAll(registry);
+        Mc264EntityBasesClient.registerAll(registry);
         Mc264FluidsClient.registerPlainEntityRenderers(registry);
     }
 
@@ -13878,6 +13909,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
      */
     public static boolean canEntityAcceptServerRider(EntityType<?> type, Entity vehicle) {
         if (type != null && type.canSerialize()) {
+            return true;
+        }
+        if (vehicle instanceof ServerPlayer && Mc264EntityBases.isPlayerVehicleMountAllowed()) {
             return true;
         }
         return vehicle instanceof MarrowSeatedEntity me && !me.seats().isEmpty();

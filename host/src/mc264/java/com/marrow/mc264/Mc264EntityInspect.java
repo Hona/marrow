@@ -918,9 +918,24 @@ public final class Mc264EntityInspect {
         PlayerOpsCodec.putLe64(out, o + 48, ownerHi);
         PlayerOpsCodec.putLe64(out, o + 56, ownerLo);
         out[o + 64] = (byte) collar;
+        int cubeSize = (e instanceof net.minecraft.world.entity.monster.cubemob.AbstractCubeMob cm)
+            ? Math.clamp(cm.getSize(), 0, 127) : 0;
         out[o + 65] = (byte) itemRot;
-        PlayerOpsCodec.putLe16(out, o + 66, 0);
+        out[o + 66] = (byte) cubeSize;
+        out[o + 67] = 0;
         PlayerOpsCodec.putLe32(out, o + 68, Float.floatToRawIntBits(health));
+        if (outCap >= 1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES) {
+            Identifier tk = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
+            long typeHash = tk != null ? Xxh64.hash(tk.toString()) : 0L;
+            double ex = Double.isFinite(e.getX()) ? e.getX() : 0.0;
+            double ey = Double.isFinite(e.getY()) ? e.getY() : 0.0;
+            double ez = Double.isFinite(e.getZ()) ? e.getZ() : 0.0;
+            PlayerOpsCodec.putLe64(out, o + 72, typeHash);
+            PlayerOpsCodec.putLe64(out, o + 80, Double.doubleToRawLongBits(ex));
+            PlayerOpsCodec.putLe64(out, o + 88, Double.doubleToRawLongBits(ey));
+            PlayerOpsCodec.putLe64(out, o + 96, Double.doubleToRawLongBits(ez));
+            return 1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES;
+        }
         return 1 + ServerEventCodec.ENTITY_DETAILS_BYTES;
     }
 

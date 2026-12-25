@@ -46,8 +46,14 @@ pub const ENT_BASE_BOAT: u8 = 5u8
 pub const ENT_BASE_CHEST_BOAT: u8 = 6u8
 /// `EntityBaseDef.kind`: vanilla `Zombie` subclass with optional `MEXT`/`MZMB` texture, emissive eyes, flags, and sound preset.
 pub const ENT_BASE_ZOMBIE: u8 = 7u8
+/// `EntityBaseDef.kind`: vanilla `Slime` / `AbstractCubeMob` (size, squish, hopping AI, death splitting, custom texture via `MENX`).
+pub const ENT_BASE_SLIME: u8 = 8u8
+/// `EntityBaseDef.kind`: vanilla `ArmorStand` (small, arms, base plate, fullbright, hide-when-dressed, custom texture via `MENX`).
+pub const ENT_BASE_ARMOR_STAND: u8 = 9u8
+/// `EntityBaseDef.kind`: vanilla `ItemFrame` (8/16 rotations, reverse rotation, fullbright, hide-when-filled, custom texture via `MENX`).
+pub const ENT_BASE_ITEM_FRAME: u8 = 10u8
 /// Highest valid `ENT_BASE_*` kind.
-pub const ENT_BASE_MAX: u8 = 7u8
+pub const ENT_BASE_MAX: u8 = 10u8
 
 /// `EntityBaseDef.flags` bit 0: render the thrown item at full brightness (`ThrownItemRenderer(..., fullBright=true)`).
 pub const ENT_BASE_FLAG_FULL_BRIGHT: u8 = 1u8 << 0u8

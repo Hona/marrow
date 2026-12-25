@@ -130,6 +130,9 @@ final class Mc264EntityCombat {
             && op <= CombatEntityCodec.SYNC_OP_PLAYER_SET_BREAK_SPEED_MULT) {
             return Mc264EntityControl.handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
         }
+        if (op == CombatEntityCodec.SYNC_OP_ENTITY_SET_SIZE) {
+            return Mc264EntityBases.syncEntitySetSize(srv, adapter, in, inLen, out, outCap);
+        }
         return -3;
     }
 

@@ -1109,6 +1109,8 @@ public final class Mc264TerrainHooks {
             + "Lnet/minecraft/client/renderer/block/FluidRenderer$Output;"
             + "Lnet/minecraft/world/level/block/state/BlockState;"
             + "Lnet/minecraft/world/level/material/FluidState;)V";
+        String fluidTessRedirectDesc = "(Lnet/minecraft/client/renderer/block/FluidRenderer;"
+            + fluidTessDesc.substring(1);
         MethodTypeDesc startDesc = MethodTypeDesc.ofDescriptor("(Lnet/minecraft/core/SectionPos;)[B");
         MethodTypeDesc opaqueDesc = MethodTypeDesc.ofDescriptor(
             "(Lnet/minecraft/core/BlockPos;[BLnet/minecraft/world/level/block/state/BlockState;)V"
@@ -1157,7 +1159,8 @@ public final class Mc264TerrainHooks {
                             code.aload(stateSlot);
                             code.invokestatic(CD_ACCEL, "onSectionOpaqueBlock", opaqueDesc);
                             code.labelBinding(skipOcc);
-                        } else if (isInvoke(el, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidTessDesc)) {
+                        } else if (isInvoke(el, "net/minecraft/client/renderer/block/FluidRenderer", "tesselate", fluidTessDesc)
+                            || isInvoke(el, Mc264Hooks.FLUIDS_CLIENT, "onTesselateFluid", fluidTessRedirectDesc)) {
                             matched[1] = true;
                             // Top of stack is FluidState; peek it without touching local slots.
                             code.dup();

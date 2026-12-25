@@ -12973,6 +12973,8 @@ public final class VirtualPackV2 {
                     out.put("facing", PROP_FACING_4);
                     out.put("powered", PROP_BOOL);
                     break;
+                case McntDefs.BLOCK_BASE_FLOWER_POT:
+                    break;
                 default:
                     break;
             }

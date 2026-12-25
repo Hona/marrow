@@ -197,7 +197,7 @@ test "MEXT MPRJ, MIT2, MIAM and MENB arrow/thrown_weapon/fused_thrown round-trip
 
 test "MEXT MSKL, MSMT, BLOCK_BASE_SKULL/WALL_SKULL, and EFF_FLAG_PREVENT_TELEPORT" {
     assert EFF_FLAG_PREVENT_TELEPORT == 2u32
-    assert BLOCK_BASE_SKULL == 16u8 && BLOCK_BASE_WALL_SKULL == 17u8 && BLOCK_BASE_MAX == 17u8
+    assert BLOCK_BASE_SKULL == 16u8 && BLOCK_BASE_WALL_SKULL == 17u8 && BLOCK_BASE_FLOWER_POT == 18u8 && BLOCK_BASE_MAX == 18u8
     assert !block_base_uses_of(BLOCK_BASE_SKULL) && block_base_uses_of(BLOCK_BASE_WALL_SKULL) && block_base_refs_block(BLOCK_BASE_WALL_SKULL)
     let b: ContentPackBuilder = ContentPackBuilder.new()
     b.set_block_skull("sw", "enderman_head", "minecraft:textures/entity/enderman/enderman.png", "minecraft:textures/entity/enderman/enderman_eyes.png", SKULL_PRESET_MOB, SKULL_FLAG_OVERLAY_EMISSIVE, 64u16, 32u16, "minecraft:entity.enderman.ambient")
@@ -494,4 +494,82 @@ test "mpoi_and_mvpr_round_trip_and_merge" {
     assert vp.id_hash == id_hash("aa", "engineer")
     assert std.bytes.eq(vm.read_str(raw, vp.poi_off, vp.poi_len), "aa:engineer")
     assert std.bytes.eq(vm.read_str(raw, vp.trades_off, vp.trades_len), "1=aa:engineer/level_1,2=aa:engineer/level_2")
+}
+
+test "MEXT MPOT, MENX, BLOCK_BASE_FLOWER_POT, MFLX_INVERTED_FLOW, and MBX2 sticky/dampen round-trip and merge" {
+    assert MFLX_INVERTED_FLOW == (1u32 << 11u32) && MFLX_FLAGS_MASK == ((1u32 << 12u32) - 1u32)
+    assert MBX2_LIGHT_DAMPEN_FULL == (1u32 << 2u32) && MBX2_STICKY_SHIFT == 3u32 && MBX2_FLAGS_MASK == 0x3Fu32 && STICKY_MODE_MAX == 7u8
+    assert ENT_BASE_SLIME == 8u8 && ENT_BASE_ARMOR_STAND == 9u8 && ENT_BASE_ITEM_FRAME == 10u8 && ENT_BASE_MAX == 10u8
+    assert block_base_uses_of(BLOCK_BASE_FLOWER_POT) && block_base_refs_block(BLOCK_BASE_FLOWER_POT)
+
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_potion_simple("tc", "levitation", "levitation", "minecraft:levitation", 1200i32, 0u8)
+    let multi: [PotionEffectSpec; 2] = [
+        PotionEffectSpec { effect_id: "minecraft:speed".clone(), duration_ticks: 600i32, amplifier: 1u8, flags: POTION_EFF_AMBIENT },
+        PotionEffectSpec { effect_id: "minecraft:jump_boost".clone(), duration_ticks: -1i32, amplifier: 2u8, flags: POTION_EFF_HIDE_PARTICLES | POTION_EFF_HIDE_ICON },
+    ]
+    b1.add_potion("tc", "sky_brew", "sky_brew", multi)
+    let empty_eff: [PotionEffectSpec; 0] = []
+    b1.add_potion("tc", "base_brew", "", empty_eff)
+
+    let bd: BlockDef = BlockDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        hardness: 0.0f32, blast_res: 0.0f32, light_level: 0u8,
+        min_tool_tier: 0u8, tool_kind_mask: 0u16, render_layer: RENDER_CUTOUT,
+        flags: BLK_TICKLESS, state_bits: 0u16, model_id: 0u32, loot_table_id: 0u32, map_color: 0u32,
+    }
+    b1.add_block("tc", "sky_fern", bd)
+    b1.add_block_with_base("tc", "potted_sky_fern", bd, BlockBase.flower_pot("tc:sky_fern"))
+    b1.add_block("tc", "sky_slime", bd)
+    b1.set_block_sticky("tc", "sky_slime", STICKY_ALL)
+    b1.set_block_light_dampen_full("tc", "sky_slime", true)
+
+    let ed: EntityDef = EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: 0.52f32, height: 0.52f32, eye_height: 0.325f32,
+        max_hp: 16.0f32, move_speed: 0.2f32, attack_dmg: 2.0f32, armor: 0.0f32,
+        tracking_range: 10u16, update_interval: 3u8, spawn_group: 0u8, flags: 0u32,
+        model_id: 0u32,
+    }
+    b1.add_entity("tc", "sky_slime", ed)
+    assert b1.set_entity_slime("tc", "sky_slime", "tc:textures/entity/sky_slime.png", "tc:sky_slime", MENX_FLAG_NO_SPLIT, 0xFF44_EEFFu32, 2u8)
+    b1.add_entity("tc", "bamboo_stand", ed)
+    assert b1.set_entity_armor_stand("tc", "bamboo_stand", "tc:textures/entity/bamboo_stand.png", id_hash("tc", "bamboo_stand"), MENX_FLAG_SMALL | MENX_FLAG_SHOW_ARMS, 0u32)
+    b1.add_entity("tc", "gold_frame", ed)
+    assert b1.set_entity_item_frame("tc", "gold_frame", "tc:textures/entity/gold_frame.png", id_hash("tc", "gold_frame"), MENX_FLAG_ROTATIONS_16 | MENX_FLAG_FULL_BRIGHT | MENX_FLAG_HIDE_WHEN_OCCUPIED, 0u32)
+
+    let r1: Vec<u8> = match b1.finish_checked() {
+        .Ok { value } => value,
+        .Err { .. } => { assert false; return },
+    }
+    let .Ok { value: v1 } = ContentPackView.open(r1.view_of()) else { assert false; return }
+    assert v1.potion_count() == 3u32
+    assert v1.entity_ext_count() == 3u32
+    assert v1.block_ext2_count() == 1u32
+    let .Some(be2) = v1.block_ext2_at(r1.view_of(), 0u32) else { assert false; return }
+    assert be2.block_hash == id_hash("tc", "sky_slime") && be2.flags == (MBX2_LIGHT_DAMPEN_FULL | (STICKY_ALL.to_u32() << MBX2_STICKY_SHIFT))
+    let .Some(fp) = find_block_base_by_hash(r1.view_of(), id_hash("tc", "potted_sky_fern")) else { assert false; return }
+    assert fp.kind == BLOCK_BASE_FLOWER_POT
+
+    // Merge with second pack containing another potion.
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_potion_simple("tc2", "ricochet", "ricochet", "minecraft:resistance", 400i32, 0u8)
+    let r2: Vec<u8> = b2.finish()
+    let blobs: Vec<Vec<u8>> = [r1, r2]
+    let .Ok { value: merged } = merge_content_packs_strict(blobs.view_of()) else { assert false; return }
+    let .Ok { value: vm } = ContentPackView.open(merged.view_of()) else { assert false; return }
+    assert vm.potion_count() == 4u32
+    assert vm.entity_ext_count() == 3u32
+    assert vm.block_ext2_count() == 1u32
+
+    // Reject flower pot targeting another flower pot, and invalid potion duration < -1.
+    let bad_fp: ContentPackBuilder = ContentPackBuilder.new()
+    bad_fp.add_block("tc", "fern", bd)
+    bad_fp.add_block_with_base("tc", "p1", bd, BlockBase.flower_pot("tc:fern"))
+    bad_fp.add_block_with_base("tc", "p2", bd, BlockBase.flower_pot("tc:p1"))
+    assert bad_fp.finish_checked() is .Err { .. }
+
+    let bad_pot: ContentPackBuilder = ContentPackBuilder.new()
+    bad_pot.add_potion_simple("tc", "bad", "bad", "minecraft:speed", -2i32, 0u8)
+    assert bad_pot.finish_checked() is .Err { .. }
 }
