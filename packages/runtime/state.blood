@@ -1277,10 +1277,14 @@ pub struct RuntimeCore {
     pub active_dyn_slots: Vec<u32>
     /// Cached mod labels parallel to `active_dyn_slots`, swapped into `HostBridge.active_mod_id` with zero clones.
     pub active_dyn_labels: Vec<str>
+    /// Dense reverse map from mod slot (`0..255`) to index in `active_dyn_slots` (`0xFFFF` when absent).
+    pub active_dyn_slot_pos: Vec<u16>
     /// Snapshot of `loader.active_hooks_mask` when `active_dyn_slots` was last rebuilt.
     pub active_dyn_slots_mask: u64
     /// Snapshot of `loader.quarantined_count` when `active_dyn_slots` was last rebuilt.
     pub active_dyn_slots_quarantined: u32
+    /// Snapshot of `loader.hook_subs_gen` when `active_dyn_slots` was last rebuilt.
+    pub active_dyn_slots_subs_gen: u64
     /// `true` when `active_dyn_slots` matches the current `loader.slots` table.
     pub active_dyn_slots_valid: bool
     /// 256-bit mask of dynamic mod slots that emitted visible `UiLayer.Popover` nodes or rects on the last `HOOK_HUD_2D` pass.
@@ -2530,8 +2534,10 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         loader: BmodLoader.new(),
         active_dyn_slots: Vec.new<u32>(),
         active_dyn_labels: Vec.new<str>(),
+        active_dyn_slot_pos: Vec.new<u16>(),
         active_dyn_slots_mask: 0u64,
         active_dyn_slots_quarantined: 0u32,
+        active_dyn_slots_subs_gen: 0u64,
         active_dyn_slots_valid: false,
         hud_popover_slots: [0u64; 4],
         hud_focus_slot: NO_ACTIVE_MOD_SLOT,
@@ -9337,24 +9343,33 @@ pub fn compute_active_caps(
     caps
 }
 
-/// Rebuilds `core.active_dyn_slots` in ascending slot order and clears cached dispatch labels.
+/// Rebuilds `core.active_dyn_slots` in ascending slot order, refreshes the per-hook CSR subscriber
+/// table and `active_dyn_slot_pos` reverse map, and clears cached dispatch labels.
 pub fn rt_rebuild_active_dyn_slots(mut core: RuntimeCore) {
     core.active_dyn_slots.clear()
     core.active_dyn_labels.clear()
+    core.active_dyn_slot_pos.clear()
     let n: u64 = core.loader.slots.len()
+    core.active_dyn_slot_pos.reserve(n)
     let i: u64 = 0u64
     while i < n {
         if core.loader.slots[i].active
             && core.loader.slots[i].enabled
             && !core.loader.slots[i].quarantined
         {
+            let pos: u16 = core.active_dyn_slots.len().to_u16()
             core.active_dyn_slots.push(i.to_u32())
             core.active_dyn_labels.push("")
+            core.active_dyn_slot_pos.push(pos)
+        } else {
+            core.active_dyn_slot_pos.push(0xFFFFu16)
         }
         i += 1u64
     }
+    loader_rebuild_hook_subscribers(mut core.loader)
     core.active_dyn_slots_mask = core.loader.active_hooks_mask
     core.active_dyn_slots_quarantined = core.loader.quarantined_count
+    core.active_dyn_slots_subs_gen = core.loader.hook_subs_gen
     core.active_dyn_slots_valid = true
 }
 
@@ -9583,6 +9598,7 @@ pub fn sync_mod_tables(mut core: RuntimeCore, mut bridge: HostBridge) {
         core.agent.mod_ids.push(bridge.mods[i].id.clone())
         i += 1u64
     }
+    loader_rebuild_hook_subscribers(mut core.loader)
 }
 
 /// Clamps `v` into `[lo, hi]` using `math.clamp_f32` (keeps `math` dependency live).

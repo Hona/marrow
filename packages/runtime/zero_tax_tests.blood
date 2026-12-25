@@ -272,3 +272,234 @@ test "zero_tax_cached_frame_sync_compact_slots_and_perf_hooks_40_44" {
         rt_slot_put<HostBridge>(bh, move b_trap)
     }
 }
+@derive(Copy)
+priv struct CsrTestState {
+    pub order: [u32; 8]
+    pub count: u32
+    pub trap_slot: u32
+    pub now_ns: u64
+    pub advance_ns: u64
+    pub clock_reads: u32
+}
+
+priv layer CsrTestClock(sh: u64): std.sys.Clock {
+    fn now() -> u64 {
+        let st: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        st.clock_reads += 1u32
+        let v: u64 = st.now_ns
+        std.hot.box_put<CsrTestState>(sh, move st)
+        v
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer CsrTestDyn(sh: u64): LoaderDyn {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        if st.count.to_u64() < 8u64 {
+            st.order[st.count.to_u64()] = slot
+        }
+        st.count += 1u32
+        st.now_ns += st.advance_ns
+        let do_trap: bool = slot == st.trap_slot
+        std.hot.box_put<CsrTestState>(sh, move st)
+        if do_trap {
+            mock_write_trap(mut trap_out, "csr-trap")
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_tax_warm_loader_dispatch(
+    mut ldr: BmodLoader,
+    hook_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
+    dispatch_hook_with_dyn(mut ldr, 0u64, hook_bit)
+}
+
+test "loader_csr_subscribers_order_clock_and_mid_dispatch_quarantine" {
+    provide { sys.SysC, RtC } {
+        let ldr: BmodLoader = BmodLoader.new()
+        let slots: [u32; 4] = [255u32, 7u32, 128u32, 0u32]
+        let si: u64 = 0u64
+        while si < 4u64 {
+            let s: u32 = slots[si]
+            let su: u64 = s.to_u64()
+            ldr.slots[su].active = true
+            ldr.slots[su].enabled = true
+            ldr.slots[su].dyn_slot = s
+            ldr.slots[su].hooks_mask = if s == 128u32 {
+                wire.HOOK_CLIENT_TICK | wire.HOOK_STATE_DEDUP
+            } else {
+                wire.HOOK_CLIENT_TICK
+            }
+            si += 1u64
+        }
+        // Unrelated disabled slot must be excluded from CSR.
+        ldr.slots[50u64].active = true
+        ldr.slots[50u64].enabled = false
+        ldr.slots[50u64].dyn_slot = 50u32
+        ldr.slots[50u64].hooks_mask = wire.HOOK_CLIENT_TICK
+        loader_refresh_hooks(mut ldr)
+
+        let ct_idx: u64 = std.u64.trailing_zeros(wire.HOOK_CLIENT_TICK)
+        let r_ct: (u64, u64) = loader_hook_subscribers_range(ldr, ct_idx)
+        assert r_ct.1 - r_ct.0 == 4u64
+        assert ldr.hook_sub_slots[r_ct.0] == 0u16
+        assert ldr.hook_sub_slots[r_ct.0 + 1u64] == 7u16
+        assert ldr.hook_sub_slots[r_ct.0 + 2u64] == 128u16
+        assert ldr.hook_sub_slots[r_ct.0 + 3u64] == 255u16
+
+        let sd_idx: u64 = std.u64.trailing_zeros(wire.HOOK_STATE_DEDUP)
+        let r_sd: (u64, u64) = loader_hook_subscribers_range(ldr, sd_idx)
+        assert r_sd.1 - r_sd.0 == 1u64
+        assert ldr.hook_sub_slots[r_sd.0] == 128u16
+        assert loader_hook_subscribers_range(ldr, LOADER_HOOK_SLOTS) == (0u64, 0u64)
+
+        let sh: u64 = std.hot.box_new<CsrTestState>(CsrTestState {
+            order: [0u32; 8],
+            count: 0u32,
+            trap_slot: 999u32,
+            now_ns: 1_000_000u64,
+            advance_ns: 12_000u64,
+            clock_reads: 0u32,
+        })
+        defer {
+            let _drop: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        }
+
+        // Warm dispatch performs 0 heap allocations and N+1 (5) Clock.now() calls for 4 subscribers.
+        provide { CsrTestClock(sh), CsrTestDyn(sh) } {
+            let _rc: u32 = zero_tax_warm_loader_dispatch(mut ldr, wire.HOOK_CLIENT_TICK)
+        }
+        let st1: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        assert st1.count == 4u32
+        assert st1.order[0u64] == 0u32
+        assert st1.order[1u64] == 7u32
+        assert st1.order[2u64] == 128u32
+        assert st1.order[3u64] == 255u32
+        assert st1.clock_reads == 5u32
+        assert ldr.slots[0u64].last_us == 12u32
+        assert ldr.slots[7u64].last_us == 12u32
+        assert ldr.slots[128u64].last_us == 12u32
+        assert ldr.slots[255u64].last_us == 12u32
+
+        // Trigger quarantine of slot 7 on the 3rd trap mid-dispatch: slots 128 and 255 must still run once.
+        st1.trap_slot = 7u32
+        std.hot.box_put<CsrTestState>(sh, move st1)
+        let round: u32 = 0u32
+        while round < 3u32 {
+            let sr: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+            sr.count = 0u32
+            sr.order = [0u32; 8]
+            std.hot.box_put<CsrTestState>(sh, move sr)
+            provide { CsrTestClock(sh), CsrTestDyn(sh) } {
+                let _rc: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_CLIENT_TICK)
+            }
+            let sa: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+            assert sa.count == 4u32
+            assert sa.order[0u64] == 0u32
+            assert sa.order[1u64] == 7u32
+            assert sa.order[2u64] == 128u32
+            assert sa.order[3u64] == 255u32
+            std.hot.box_put<CsrTestState>(sh, move sa)
+            round += 1u32
+        }
+        assert ldr.slots[7u64].quarantined
+        let r_after: (u64, u64) = loader_hook_subscribers_range(ldr, ct_idx)
+        assert r_after.1 - r_after.0 == 3u64
+        assert ldr.hook_sub_slots[r_after.0] == 0u16
+        assert ldr.hook_sub_slots[r_after.0 + 1u64] == 128u16
+        assert ldr.hook_sub_slots[r_after.0 + 2u64] == 255u16
+
+        // Direct disable without refresh is still skipped by the live slot re-check.
+        ldr.slots[128u64].enabled = false
+        let s4: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        s4.count = 0u32
+        s4.order = [0u32; 8]
+        std.hot.box_put<CsrTestState>(sh, move s4)
+        provide { CsrTestClock(sh), CsrTestDyn(sh) } {
+            let _rc: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_CLIENT_TICK)
+        }
+        let s5: CsrTestState = std.hot.box_take<CsrTestState>(sh)
+        assert s5.count == 2u32
+        assert s5.order[0u64] == 0u32
+        assert s5.order[1u64] == 255u32
+        std.hot.box_put<CsrTestState>(sh, move s5)
+
+        // Unload and shutdown keep CSR compact and empty.
+        assert unload_bmod_slot(mut ldr, 0u32)
+        let r_un: (u64, u64) = loader_hook_subscribers_range(ldr, ct_idx)
+        assert r_un.1 - r_un.0 == 1u64
+        assert ldr.hook_sub_slots[r_un.0] == 255u16
+        loader_shutdown_all(mut ldr)
+        assert ldr.hook_sub_slots.len() == 0u64
+        assert loader_hook_subscribers_range(ldr, ct_idx) == (0u64, 0u64)
+    }
+}
+
+test "rt_copy_host_frame_for_hook_copies_only_needed_slices" {
+    provide { sys.SysC, RtC } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+
+        let src: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0xA5u8)
+        wire.put_u64_le(mut src.view_of_mut(), wire.HF_FRAME_INDEX, 12345u64)
+        wire.put_u32_le(mut src.view_of_mut(), wire.HF_CLOCK_MODE, 1u32)
+        wire.put_f32_le(mut src.view_of_mut(), wire.HF_FPS_EWMA, 120.0f32)
+        wire.put_u64_le(mut src.view_of_mut(), wire.HF_COMBAT_LOOT_ACTOR, 0xBEEFu64)
+        wire.put_u32_le(mut src.view_of_mut(), wire.HF_STATUS_LEN, 4u32)
+        src[wire.HF_STATUS_DATA] = 'p'
+        src[wire.HF_STATUS_DATA + 1u64] = 'i'
+        src[wire.HF_STATUS_DATA + 2u64] = 'n'
+        src[wire.HF_STATUS_DATA + 3u64] = 'g'
+        sys.SysC.msys_mem_write(f_addr, src.view_of())
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.frame.bytes = [0u8; 4096]
+
+        // Normal tick hook copies 0x000..0x440 only.
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.HOOK_CLIENT_TICK)
+        assert wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX) == 12345u64
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_CLOCK_MODE) == 1u32
+        assert wire.get_f32_le(core.frame.bytes, wire.HF_FPS_EWMA) == 120.0f32
+        assert core.frame.bytes[wire.HF_PER_MOD_US_TOP32] == 0u8
+        assert wire.get_u64_le(core.frame.bytes, wire.HF_COMBAT_LOOT_ACTOR) == 0u64
+        assert core.frame.bytes[wire.HF_UBO] == 0u8
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 0u32
+
+        // Combat hook adds 0x540..0x600 mailbox without copying PER_MOD_US_TOP32, UBO, or STATUS.
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.HOOK_COMBAT_DAMAGE)
+        assert wire.get_u64_le(core.frame.bytes, wire.HF_COMBAT_LOOT_ACTOR) == 0xBEEFu64
+        assert core.frame.bytes[wire.HF_UBO - 1u64] == 0xA5u8
+        assert core.frame.bytes[wire.HF_PER_MOD_US_TOP32] == 0u8
+        assert core.frame.bytes[wire.HF_UBO] == 0u8
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 0u32
+
+        // Command hook copies HF_STATUS_LEN and only the valid payload bytes (4 B, not all 764 B).
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.HOOK_COMMAND_EXEC)
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 4u32
+        assert core.frame.bytes[wire.HF_STATUS_DATA] == 'p'
+        assert core.frame.bytes[wire.HF_STATUS_DATA + 3u64] == 'g'
+        assert core.frame.bytes[wire.HF_STATUS_DATA + 4u64] == 0u8
+        assert core.frame.bytes[wire.HF_UBO] == 0u8
+
+        // Oversized HF_STATUS_LEN clamps payload copy to STATUS_MAX_BYTES while keeping raw length.
+        raw_write_u32(f_addr + wire.HF_STATUS_LEN, 9999u32)
+        rt_copy_host_frame_for_hook(mut core, f_addr, wire.HOOK_COMMAND_EXEC)
+        assert wire.get_u32_le(core.frame.bytes, wire.HF_STATUS_LEN) == 9999u32
+        assert core.frame.bytes[wire.HF_STATUS_DATA + wire.STATUS_MAX_BYTES - 1u64] == 0xA5u8
+    }
+}

@@ -3652,7 +3652,8 @@ priv fn test_mount_module(mut core: RuntimeCore, slot: u32, hooks_mask: u64) {
     core.loader.slots[idx].enabled = true
     core.loader.slots[idx].dyn_slot = slot
     core.loader.slots[idx].hooks_mask = hooks_mask
-    core.loader.active_hooks_mask = loader_active_hooks_mask(core.loader)
+    loader_refresh_hooks(mut core.loader)
+    core.active_dyn_slots_valid = false
 }
 
 priv fn mock_write_trap(mut out: [u8], msg: str) {

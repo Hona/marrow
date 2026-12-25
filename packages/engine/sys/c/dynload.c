@@ -125,11 +125,31 @@ typedef struct MsysDynModule {
 #endif
 } MsysDynModule;
 
+#if !defined(__STDC_NO_ATOMICS__)
+typedef _Atomic uint32_t msys_dyn_atomic_u32;
+#elif defined(_WIN32)
+typedef volatile LONG msys_dyn_atomic_u32;
+#elif defined(__GNUC__) || defined(__clang__)
+typedef uint32_t msys_dyn_atomic_u32;
+#else
+#error "C11 atomics or platform 32-bit atomic intrinsics required"
+#endif
+
+/* Per-slot fast-path reader gate packed into MsysDynSlot.state.
+ * Bit 31 (MSYS_DYN_SLOT_SLOW) diverts new msys_dyn_call callers to g_dyn_lock
+ * while a load, retire, or init-failure transition is pending or draining.
+ * Bits 0..30 count in-flight fast-path readers currently using fast_mod. */
+#define MSYS_DYN_SLOT_SLOW 0x80000000u
+#define MSYS_DYN_SLOT_COUNT_MASK 0x7FFFFFFFu
+
 typedef struct MsysDynSlot {
-    MsysDynModule *mod;
+    msys_dyn_atomic_u32 state;
+    int fast_mod_pinned;     /* g_dyn_lock: 1 iff fast_mod holds 1 extra hook_ref */
+    MsysDynModule *fast_mod; /* written only under g_dyn_lock while SLOW && count == 0 */
+    MsysDynModule *mod;      /* g_dyn_lock: authoritative live module */
     uint32_t gen;
-    uint64_t shadow_gen;
     uint32_t loading;
+    uint64_t shadow_gen;
 } MsysDynSlot;
 
 typedef struct MsysDynFrame {
@@ -198,6 +218,74 @@ MSYS_DYN_HIDDEN void msys_dyn_record_cdylib_loaded(void) {
     }
 #else
 #error "C11 atomics or platform 32-bit atomic intrinsics required"
+#endif
+}
+
+static uint32_t msys_dyn_load_u32_relaxed(msys_dyn_atomic_u32 *p) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_load_explicit(p, memory_order_relaxed);
+#elif defined(_WIN32)
+    return (uint32_t)ReadAcquire((LONG const volatile *)p);
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+static uint32_t msys_dyn_load_u32_acq(msys_dyn_atomic_u32 *p) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_load_explicit(p, memory_order_acquire);
+#elif defined(_WIN32)
+    return (uint32_t)ReadAcquire((LONG const volatile *)p);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void msys_dyn_store_u32_rel(msys_dyn_atomic_u32 *p, uint32_t v) {
+#if !defined(__STDC_NO_ATOMICS__)
+    atomic_store_explicit(p, v, memory_order_release);
+#elif defined(_WIN32)
+    WriteRelease((LONG volatile *)p, (LONG)v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+static int msys_dyn_cas_weak_u32_acq(msys_dyn_atomic_u32 *p, uint32_t *expected, uint32_t desired) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_compare_exchange_weak_explicit(
+        p, expected, desired, memory_order_acquire, memory_order_relaxed
+    ) ? 1 : 0;
+#elif defined(_WIN32)
+    LONG exp_v = (LONG)(*expected);
+    LONG prev = InterlockedCompareExchange((LONG volatile *)p, (LONG)desired, exp_v);
+    if (prev == exp_v) return 1;
+    *expected = (uint32_t)prev;
+    return 0;
+#else
+    return __atomic_compare_exchange_n(
+        p, expected, desired, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED
+    ) ? 1 : 0;
+#endif
+}
+
+static uint32_t msys_dyn_fetch_or_u32_acq_rel(msys_dyn_atomic_u32 *p, uint32_t mask) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_fetch_or_explicit(p, mask, memory_order_acq_rel);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedOr((LONG volatile *)p, (LONG)mask);
+#else
+    return __atomic_fetch_or(p, mask, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static uint32_t msys_dyn_fetch_sub_u32_acq_rel(msys_dyn_atomic_u32 *p, uint32_t delta) {
+#if !defined(__STDC_NO_ATOMICS__)
+    return atomic_fetch_sub_explicit(p, delta, memory_order_acq_rel);
+#elif defined(_WIN32)
+    return (uint32_t)InterlockedExchangeAdd((LONG volatile *)p, (LONG)(0u - delta));
+#else
+    return __atomic_fetch_sub(p, delta, __ATOMIC_ACQ_REL);
 #endif
 }
 
@@ -886,6 +974,61 @@ static void msys_dyn_run_shutdown_and_release(MsysDynModule *mod, uint8_t *trap_
     }
 }
 
+/* Caller must hold g_dyn_lock. Closes the per-slot fast path before mutating
+ * s->mod. On the 0 -> SLOW transition, if any fast-path readers are active on
+ * s->fast_mod, pins s->fast_mod with one hook_ref (reserved by keeping
+ * slow-path hook_refs < UINT32_MAX - 1) so s->fast_mod stays alive and
+ * immutable until the last in-flight fast-path reader exits. */
+static void msys_dyn_slot_enter_slow_locked(MsysDynSlot *s) {
+    uint32_t prev = msys_dyn_fetch_or_u32_acq_rel(&s->state, MSYS_DYN_SLOT_SLOW);
+    if ((prev & MSYS_DYN_SLOT_SLOW) == 0u) {
+        if ((prev & MSYS_DYN_SLOT_COUNT_MASK) > 0u && s->fast_mod != NULL) {
+            s->fast_mod->hook_refs++;
+            s->fast_mod_pinned = 1;
+        }
+    }
+}
+
+/* Caller must hold g_dyn_lock. If s is in SLOW mode and all in-flight
+ * fast-path readers have exited, drops any pinned hook_ref on the previous
+ * s->fast_mod, publishes the current live s->mod (or NULL) into s->fast_mod,
+ * and reopens the fast path with a release store. Returns a module that the
+ * caller must pass to msys_dyn_run_shutdown_and_release after unlocking
+ * g_dyn_lock (when a deferred re-entrant retirement just dropped to 0 refs). */
+static MsysDynModule *msys_dyn_slot_try_reopen_locked(MsysDynSlot *s) {
+    uint32_t st = msys_dyn_load_u32_acq(&s->state);
+    if ((st & MSYS_DYN_SLOT_SLOW) == 0u || (st & MSYS_DYN_SLOT_COUNT_MASK) != 0u) {
+        return NULL;
+    }
+    MsysDynModule *to_shutdown = NULL;
+    if (s->fast_mod_pinned) {
+        MsysDynModule *fm = s->fast_mod;
+        s->fast_mod_pinned = 0;
+        s->fast_mod = NULL;
+        fm->hook_refs--;
+        if (fm->hook_refs > 0u && fm->retired) {
+            msys_dyn_cv_wake_all();
+        } else if (fm->hook_refs == 0u && !fm->shutdown_done) {
+            fm->shutdown_done = 1;
+            fm->shutdown_running = 1;
+            to_shutdown = fm;
+        }
+    }
+    MsysDynModule *cur = s->mod;
+    s->fast_mod = (cur != NULL && !cur->retired && cur->entry != NULL) ? cur : NULL;
+    msys_dyn_store_u32_rel(&s->state, 0u);
+    return to_shutdown;
+}
+
+static void msys_dyn_slot_finish_drain(MsysDynSlot *s) {
+    msys_dyn_lock();
+    MsysDynModule *to_shutdown = msys_dyn_slot_try_reopen_locked(s);
+    msys_dyn_unlock();
+    if (to_shutdown) {
+        msys_dyn_run_shutdown_and_release(to_shutdown, NULL, 0u);
+    }
+}
+
 /* Caller must hold g_dyn_lock, own the slot's 1 hook_ref to old, and have
  * already detached old from g_slots[slot].mod with old->retired = 1.
  * Only top-level callers (g_tls_frames == NULL) wait synchronously for active
@@ -1008,14 +1151,20 @@ void msys_dyn_retire_slot_wait(uint32_t slot, uint32_t job_wait_ms, uint8_t *tra
     if (trap_out && trap_len > 0u) trap_out[0] = 0u;
     if (slot >= MSYS_DYN_MAX_SLOTS) return;
     msys_dyn_lock();
-    MsysDynModule *old = g_slots[slot].mod;
+    MsysDynSlot *s = &g_slots[slot];
+    MsysDynModule *old = s->mod;
     if (!old) {
         msys_dyn_unlock();
         return;
     }
-    g_slots[slot].mod = NULL;
+    msys_dyn_slot_enter_slow_locked(s);
+    s->mod = NULL;
     old->retired = 1;
+    MsysDynModule *reopen_shutdown = msys_dyn_slot_try_reopen_locked(s);
     msys_dyn_drain_and_finalize_locked(old, job_wait_ms, trap_out, trap_len);
+    if (reopen_shutdown) {
+        msys_dyn_run_shutdown_and_release(reopen_shutdown, NULL, 0u);
+    }
 }
 
 void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) {
@@ -1260,17 +1409,28 @@ int32_t msys_dyn_load_slot_ex(
 
     for (;;) {
         msys_dyn_lock();
-        MsysDynModule *old = g_slots[slot].mod;
+        MsysDynSlot *s = &g_slots[slot];
+        MsysDynModule *old = s->mod;
         if (!old) {
-            mod->gen = msys_next_nonzero_u32(&g_slots[slot].gen);
-            g_slots[slot].mod = mod;
-            g_slots[slot].loading--;
+            msys_dyn_slot_enter_slow_locked(s);
+            mod->gen = msys_next_nonzero_u32(&s->gen);
+            s->mod = mod;
+            s->loading--;
+            MsysDynModule *reopen_shutdown = msys_dyn_slot_try_reopen_locked(s);
             msys_dyn_unlock();
+            if (reopen_shutdown) {
+                msys_dyn_run_shutdown_and_release(reopen_shutdown, NULL, 0u);
+            }
             return 0;
         }
-        g_slots[slot].mod = NULL;
+        msys_dyn_slot_enter_slow_locked(s);
+        s->mod = NULL;
         old->retired = 1;
+        MsysDynModule *reopen_shutdown = msys_dyn_slot_try_reopen_locked(s);
         msys_dyn_drain_and_finalize_locked(old, MSYS_DYN_DEFAULT_JOB_WAIT_MS, NULL, 0u);
+        if (reopen_shutdown) {
+            msys_dyn_run_shutdown_and_release(reopen_shutdown, NULL, 0u);
+        }
     }
 }
 
@@ -1294,9 +1454,35 @@ int64_t msys_dyn_call(
      * calls cannot bypass retirement ordering or double-shut-down a module. */
     if (op == BMOD_OP_SHUTDOWN) return -1;
 
+    MsysDynSlot *s = &g_slots[slot];
+    /* Fast path for steady-state calls: acquire a per-slot reader count with
+     * zero g_dyn_lock traffic. INIT/DESERIALIZE take the slow path because a
+     * failure detaches s->mod. While SLOW is clear, s->fast_mod is immutable
+     * and only its immutable function-pointer fields are read during invoke. */
+    if (op != BMOD_OP_INIT && op != BMOD_OP_DESERIALIZE) {
+        uint32_t st = msys_dyn_load_u32_relaxed(&s->state);
+        while ((st & MSYS_DYN_SLOT_SLOW) == 0u && st < MSYS_DYN_SLOT_COUNT_MASK) {
+            if (msys_dyn_cas_weak_u32_acq(&s->state, &st, st + 1u)) {
+                MsysDynModule *fast_mod = s->fast_mod;
+                int64_t fast_res = -1;
+                if (fast_mod != NULL) {
+                    fast_res = msys_dyn_invoke_entry(
+                        fast_mod, op, a0, a1, trap_out, trap_len, NULL
+                    );
+                }
+                uint32_t prev = msys_dyn_fetch_sub_u32_acq_rel(&s->state, 1u);
+                if (prev == (MSYS_DYN_SLOT_SLOW | 1u)) {
+                    msys_dyn_slot_finish_drain(s);
+                }
+                return fast_res;
+            }
+        }
+    }
+
     msys_dyn_lock();
-    MsysDynModule *mod = g_slots[slot].mod;
-    if (!mod || !mod->entry || mod->retired || mod->hook_refs == UINT32_MAX) {
+    MsysDynModule *mod = s->mod;
+    /* Reserve 1 hook_ref below UINT32_MAX for msys_dyn_slot_enter_slow_locked. */
+    if (!mod || !mod->entry || mod->retired || mod->hook_refs >= UINT32_MAX - 1u) {
         msys_dyn_unlock();
         return -1;
     }
@@ -1308,12 +1494,15 @@ int64_t msys_dyn_call(
     int init_fail = ((op == BMOD_OP_INIT || op == BMOD_OP_DESERIALIZE) && (trapped || res != 0));
 
     msys_dyn_lock();
+    MsysDynModule *reopen_shutdown = NULL;
     if (init_fail) {
         mod->init_failed = 1;
-        if (g_slots[slot].mod == mod && !mod->retired) {
-            g_slots[slot].mod = NULL;
+        if (s->mod == mod && !mod->retired) {
+            msys_dyn_slot_enter_slow_locked(s);
+            s->mod = NULL;
             mod->retired = 1;
             mod->hook_refs--;
+            reopen_shutdown = msys_dyn_slot_try_reopen_locked(s);
         }
     }
     mod->hook_refs--;
@@ -1330,6 +1519,9 @@ int64_t msys_dyn_call(
 
     if (do_shutdown) {
         msys_dyn_run_shutdown_and_release(mod, NULL, 0u);
+    }
+    if (reopen_shutdown) {
+        msys_dyn_run_shutdown_and_release(reopen_shutdown, NULL, 0u);
     }
     return res;
 }

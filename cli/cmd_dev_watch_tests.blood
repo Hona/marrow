@@ -588,6 +588,7 @@ test "issue_412_bench_watch_args_and_json_smoke" {
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Clock.Live,
+        std.sys.SystemProcess,
         sys.SysC,
         InstallCaptureStdio(out_cap, err_cap),
     } {

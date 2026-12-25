@@ -99,7 +99,7 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow drive \<verb> | Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench` \[`GET /bench` emits `frame_min_us` and `frame_max_us` alongside percentiles\], `logs`, `cmd`, `look`, `goto`, `place`, `interact`). |
 | marrow mcp | Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`). |
 | marrow skill | Prints the self-contained `SKILL.md` guide for agents. |
-| marrow bench | Runs native fuse, mmap, SoA, and trigram benchmarks, or `--watch` save-to-detect watcher latency (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--watch`, `--watch-iters`, `--out`, `--json`). |
+| marrow bench | Runs native fuse, mmap, SoA, trigram, and optional runtime dispatch benchmarks, or `--watch` save-to-detect watcher latency (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--runtime`, `--dispatch-iters`, `--watch`, `--watch-iters`, `--out`, `--json`). |
 | marrow bench-ab | Runs the 3-machine A/B performance parity suite (`--list-arms`, `--dry-run`, `--check-idle`, `--summarize`, `--init-receipt`, `--run`, `--arms`, `--machine`, `--runs`, `--out`, `--json`). |
 | marrow bench-all | Runs the full cross-platform benchmark harness (`--dry-run`, `--skip-java`, `--skip-fps`, `--skip-gen`, `--skip-marrow`, `--all-prism`, `--mods`, `--runs`, `--machine`, `--out-dir`, `--json`). |
 | marrow audit-legacy \<dir> | Pure-Blood ZIP Central Directory scan of a legacy `mods/` folder (`--json`, `--verbose`). |
