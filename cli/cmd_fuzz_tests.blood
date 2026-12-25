@@ -285,7 +285,18 @@ test "cmd_fuzz_self_drop_and_retain_on_break_oracle" {
     let bh: u64 = std.hash.xxh64("mod:chest", 0u64)
     let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
     FuzzValidator.register_item(mut v, "mod:chest", bh, 64i32, true)
-    let info: FuzzBlockInfo = FuzzBlockInfo { id: "mod:chest", id_hash: bh, wire_def_id: 1u32, has_gui: true, retains_on_break: false }
+    let info: FuzzBlockInfo = FuzzBlockInfo {
+        id: "mod:chest",
+        id_hash: bh,
+        wire_def_id: 1u32,
+        owner_mod: "mod",
+        has_gui: true,
+        retains_on_break: false,
+        has_block_item: true,
+        has_loot_table: true,
+        self_drop_hash: bh,
+        self_drop_count: 1u8,
+    }
     let sh: [u64; 1] = [bh]
     let empty_inv: [FuzzInvEntry; 0] = []
     let empty_pb: [FuzzPortBusEntry; 0] = []
@@ -430,8 +441,10 @@ test "cmd_fuzz_repro_json_roundtrip_all_17_ops" {
     }
     let ep: FuzzEpisode = FuzzEpisode {
         clot_blake3: "deadbeef",
+        clot_blake3s: ["deadbeef", "cafebabe"],
         mc: "26.4.1",
         blocks: ["ember:furnace", "ember:pedestal"],
+        retains_on_break: [true, false],
         initial_inv: [FuzzInvEntry {
             slot: 7u8,
             item: "minecraft:iron_ingot",
@@ -446,8 +459,10 @@ test "cmd_fuzz_repro_json_roundtrip_all_17_ops" {
     let js: str = fuzz_encode_repro_json(ep)
     let .Ok(dec) = fuzz_decode_repro_json(js) else { assert false; return }
     assert dec.clot_blake3 == "deadbeef"
+    assert dec.clot_blake3s.len() == 2u64 && dec.clot_blake3s[0u64] == "deadbeef" && dec.clot_blake3s[1u64] == "cafebabe"
     assert dec.mc == "26.4.1"
     assert dec.blocks.len() == 2u64 && dec.blocks[1u64] == "ember:pedestal"
+    assert dec.retains_on_break.len() == 2u64 && dec.retains_on_break[0u64] && !dec.retains_on_break[1u64]
     assert dec.initial_inv.len() == 1u64 && dec.initial_inv[0u64] == ep.initial_inv[0u64]
     assert dec.steps.len() == 17u64
     assert dec.expected_violation == .MetaLoss
@@ -621,4 +636,223 @@ test "cmd_fuzz_report_json_schema" {
     let cur: std.json.Cursor = std.json.Cursor.new(js)
     let valid: bool = try { let _r: [u8] = cur.raw()?; true } catch { std.json.Bad { .. } => false }
     assert valid
+}
+
+test "cmd_fuzz_ui_tree_owner_partition_and_large_overlay" {
+    // Build 600 JEI overlay slots ahead of 2 refinedstorage slots to prove per-bucket capping
+    // and symmetric primary indexing regardless of --clot mount order.
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    b.push_str("{\"gui_size\":[640,360],\"gui_scale\":2,\"focused_id\":null,\"nodes\":[")
+    let i: u64 = 0u64
+    while i < 600u64 {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"id\":\"mod:jei/ov.")
+        b.push_u64(i)
+        b.push_str("\",\"role\":\"slot\",\"owner_mod\":\"jei\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":420,\"y\":10,\"w\":18,\"h\":18}}")
+        i += 1u64
+    }
+    b.push_str(",{\"id\":\"mod:jei/next\",\"role\":\"button\",\"owner_mod\":\"jei\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":500,\"y\":2,\"w\":12,\"h\":12}}")
+    b.push_str(",{\"id\":\"mod:refinedstorage/sec_0\",\"role\":\"slot\",\"owner_mod\":\"refinedstorage\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":100,\"y\":50,\"w\":18,\"h\":18}}")
+    b.push_str(",{\"id\":\"mod:refinedstorage/inv_0\",\"role\":\"slot\",\"owner_mod\":\"refinedstorage\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":120,\"y\":90,\"w\":18,\"h\":18}}")
+    b.push_str(",{\"id\":\"mod:refinedstorage/pop_0\",\"role\":\"slot\",\"owner_mod\":\"refinedstorage\",\"layer\":\"popover\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":140,\"y\":90,\"w\":18,\"h\":18}}")
+    b.push_str(",{\"id\":\"mod:refinedstorage/cfg\",\"role\":\"button\",\"owner_mod\":\"refinedstorage\",\"enabled\":true,\"visible\":true,\"bounds\":{\"x\":80,\"y\":50,\"w\":16,\"h\":16}}")
+    b.push_str("]}")
+    let raw: str = bytes_to_str_lossy(b)
+    let t: FuzzUiTree = fuzz_parse_ui_tree_json_for_owner(raw, "refinedstorage")
+    assert t.slots.len() == 2u64
+    assert t.slots[0u64].id == "mod:refinedstorage/sec_0" && !t.slots[0u64].is_player_slot
+    assert t.slots[1u64].id == "mod:refinedstorage/inv_0" && t.slots[1u64].is_player_slot
+    assert t.buttons.len() == 1u64 && t.buttons[0u64].id == "mod:refinedstorage/cfg"
+    assert t.overlay_slots.len() == FH_MAX_UI_NODES
+    assert t.overlay_buttons.len() == 1u64 && t.overlay_buttons[0u64].owner_mod == "jei"
+
+    // Fused multi-mod .clot owner resolution never misassigns sub-namespaces to an unrelated first mod.
+    let fused: [str; 2] = ["jei", "mekanism"]
+    assert fh_pick_clot_block_owner(fused, "mekanism") == "mekanism"
+    assert fh_pick_clot_block_owner(fused, "mekanismgenerators") == "mekanism"
+    assert fh_pick_clot_block_owner(fused, "unrelated") == ""
+    let single: [str; 1] = ["mekanism"]
+    assert fh_pick_clot_block_owner(single, "unrelated") == "mekanism"
+}
+
+test "cmd_fuzz_mod_interned_meta_shift_and_conduit_self_drop" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let holder: u64 = std.hash.xxh64("laserio:card_holder", 0u64)
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    // Register as non-mod first, then upgrade via TBL_ITEM (matches block-item registration).
+    FuzzValidator.register_item(mut v, "laserio:card_holder", holder, 64i32, false)
+    FuzzValidator.register_item(mut v, "laserio:card_holder", holder, 1i32, true)
+    assert FuzzValidator.is_mod_item(v, holder)
+    assert !FuzzValidator.is_mod_item(v, iron)
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+
+    // 1. Mod-owned item 0 -> freshly interned 0xA000_0000: Ok under Auto, MetaLoss under Strict.
+    let inv_h: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 16u8, item: "laserio:card_holder", item_hash: holder, count: 1i32, max_stack: 1i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv_h, empty_sh)
+    let ci: Vec<u8> = fzt_make_intern(0xA000_0000u32, 0u32, "holder-active", false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(16i32, 1i32, holder, FUZZ_PLAYER_EID, 0xA000_0000u32))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .MetaLoss
+
+    // 2. Vanilla canary 0 -> 0xA000_0000 still fails as MetaLoss under Auto.
+    let inv_i: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 1i32, max_stack: 64i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv_i, empty_sh)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, iron, FUZZ_PLAYER_EID, 0xA000_0000u32))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .MetaLoss
+
+    // 3. Host-seeded meta_id != 0 on a mod item stripped to 0 (even if re-interned) still fails under Auto.
+    let inv_s: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 16u8, item: "laserio:card_holder", item_hash: holder, count: 1i32, max_stack: 1i32, meta_id: 3u32 }]
+    FuzzValidator.reset_episode(mut v, inv_s, empty_sh)
+    let ci_seed: Vec<u8> = fzt_make_intern(3u32, 0u32, "re-intern", false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci_seed.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(16i32, 1i32, holder, FUZZ_PLAYER_EID, 0u32))
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .MetaLoss
+
+    // 4. Conduit block without loot table dropping 1x mod-owned energy_conduit (no phantom vanilla self-drop).
+    let bundle_h: u64 = std.hash.xxh64("enderio:conduit_bundle", 0u64)
+    let econ_h: u64 = std.hash.xxh64("enderio:energy_conduit", 0u64)
+    FuzzValidator.register_item(mut v, "enderio:energy_conduit", econ_h, 64i32, true)
+    let empty_inv: [FuzzInvEntry; 0] = []
+    FuzzValidator.reset_episode(mut v, empty_inv, [bundle_h])
+    let probe_info: FuzzBlockInfo = FuzzBlockInfo {
+        id: "enderio:conduit_bundle",
+        id_hash: bundle_h,
+        wire_def_id: 9u32,
+        owner_mod: "enderio",
+        has_gui: true,
+        retains_on_break: false,
+        has_block_item: false,
+        has_loot_table: false,
+        self_drop_hash: 0u64,
+        self_drop_count: 0u8,
+    }
+    FuzzValidator.record_block_place(mut v, 0u8, probe_info, false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(econ_h, 2i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, 0u32)
+    // Baseline caps at 1 even if a buggy probe dropped 2.
+    let (bd_h, bd_c): (u64, u8) = fh_classify_probed_self_drop(v, bundle_h)
+    assert bd_h == econ_h && bd_c == 1u8
+
+    let resolved: FuzzBlockInfo = FuzzBlockInfo.clone_info(probe_info)
+    resolved.self_drop_hash = bd_h
+    resolved.self_drop_count = bd_c
+    // 1x drop without OUT_SUPPRESS_VANILLA_DROPS -> Ok (no phantom conduit_bundle drop).
+    FuzzValidator.reset_episode(mut v, empty_inv, [bundle_h, econ_h])
+    FuzzValidator.record_block_place(mut v, 0u8, resolved, false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(econ_h, 1i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, false, 0u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    // 2x drop -> still caught as SelfDropMismatch!
+    FuzzValidator.reset_episode(mut v, empty_inv, [bundle_h, econ_h])
+    FuzzValidator.record_block_place(mut v, 0u8, resolved, false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(econ_h, 2i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, false, 0u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .SelfDropMismatch
+}
+
+test "cmd_fuzz_mem1_chunk_ingest_jut_and_cold_verify_helpers" {
+    // MEM1 80-byte pose + 16-byte clear batch layout.
+    let pose: [u8; 80] = fh_encode_mem1_player_batch(
+        FUZZ_PLAYER_EID, FH_PLAYER_UUID_HI, FH_PLAYER_UUID_LO,
+        0.5f64, 64.0f64, 0.5f64, 0i32, 2u8, 0u8, 7u32,
+    )
+    assert wire.get_u32_le(pose, 0u64) == 0x314D_454Du32
+    assert wire.get_u16_le(pose, 4u64) == 3u16
+    assert wire.get_u16_le(pose, 6u64) == 1u16
+    assert wire.get_u32_le(pose, 12u64) == 7u32
+    assert wire.get_u64_le(pose, 16u64) == FUZZ_PLAYER_EID
+    assert wire.get_u64_le(pose, 24u64) == FH_PLAYER_UUID_HI
+    assert wire.get_u64_le(pose, 32u64) == FH_PLAYER_UUID_LO
+    assert pose[76u64] == 2u8 && pose[77u64] == 0u8
+    let clr: [u8; 16] = fh_encode_mem1_clear_players(8u32)
+    assert wire.get_u32_le(clr, 0u64) == 0x314D_454Du32
+    assert wire.get_u16_le(clr, 4u64) == 3u16 && wire.get_u16_le(clr, 6u64) == 0u16
+
+    // ChunkIngestRing 40-byte uniform-air record + wrap marker.
+    let sec: [u8; 40] = fh_encode_uniform_air_section(0i32, -1i32, 4i32, 0i32, true)
+    assert wire.get_u32_le(sec, 0u64) == 40u32 && sec[4u64] == 0u8 && sec[5u64] == 0u8
+    assert wire.get_u16_le(sec, 6u64) == ((15u16 << 4u16) | (1u16 << 15u16))
+    assert wire.get_i32_le(sec, 12u64) == -1i32 && wire.get_i32_le(sec, 16u64) == 4i32
+    assert wire.get_u16_le(sec, 24u64) == 1u16 && wire.get_u16_le(sec, 32u64) == 0u16
+    provide { sys.SysC } {
+        let cap: u64 = 128u64
+        let addr: u64 = sys.SysC.msys_mem_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        assert addr != 0u64
+        defer sys.SysC.msys_mem_free(addr)
+        assert fuzz_ring_init(addr, cap)
+        assert fh_ingest_ring_push(addr, sec)
+        assert fh_ingest_ring_push(addr, sec)
+        assert fh_ingest_ring_push(addr, sec)
+        // Consume first three (head=120, tail=120); next 40 B record writes wrap marker at pos 120 and wraps to 0.
+        fh_ring_discard_all(addr)
+        assert fh_ingest_ring_push(addr, sec)
+        assert fh_mem_read_u32(addr + wire.RING_HEADER_BYTES + 120u64) == FH_ING_WRAP_MARKER
+        assert fh_mem_read_u64(addr + wire.RING_OFF_HEAD) == 168u64
+    }
+
+    // JEI utility JUP1(JUT1), bare JUT1, and JUT2 wire encodings.
+    let j1: Vec<u8> = fh_encode_jei_jut1_pkt(0u32)
+    assert j1.len() == 36u64
+    assert wire.get_u32_le(j1.view_of(), 0u64) == 0x4A55_5031u32
+    assert wire.get_u32_le(j1.view_of(), 12u64) == 0x4A55_5431u32
+    assert j1[18u64] == 12u8
+    let j1_bare: Vec<u8> = fh_encode_jei_jut1_pkt(0x8000_0001u32)
+    assert j1_bare.len() == 24u64 && j1_bare[6u64] == 10u8
+    let j2: [u8; 32] = fh_encode_jei_jut2_pkt(2u32)
+    assert wire.get_u32_le(j2, 0u64) == 0x4A55_5432u32
+    assert wire.get_u16_le(j2, 4u64) == 1u16
+    assert j2[9u64] == 0u8 && j2[10u64] == 0u8 && j2[11u64] == 0u8
+
+    // Cold-verify overwrites stale warm delta/host_rejections and distinguishes signatures.
+    let v: FuzzViolation = FuzzViolation {
+        kind: .Dupe,
+        block_id: "mekanism:basic_injecting_factory",
+        episode: 29u64,
+        episode_seed: 1u64,
+        raw_steps: 100u64,
+        shrunk_steps: 1u64,
+        delta: [FuzzDeltaRow { item: "marrow_fuzz:collide_a", item_hash: FUZZ_COLLIDE_HASH_A, meta_id: 0u32, expected: 0i64, actual: 7i64 }],
+        host_rejections: Vec.new<str>(),
+        repro_path: "",
+        cand_repro_path: "",
+        raw_repro_path: "",
+    }
+    let warm_sig: str = fz_violation_sig(v.block_id, v.kind, v.delta.view_of(), v.host_rejections.view_of())
+    let hit: FzColdVerifyHit = FzColdVerifyHit {
+        has_details: true,
+        delta: [FuzzDeltaRow { item: "marrow_fuzz:collide_b", item_hash: FUZZ_COLLIDE_HASH_B, meta_id: 0u32, expected: 9i64, actual: 0i64 }],
+        host_rejections: ["CMD_DROP_ITEMS_AMBIGUOUS_ID28"],
+    }
+    fz_apply_cold_verify_hit(mut v, move hit, true)
+    assert v.shrunk_steps == 100u64
+    assert v.delta.len() == 1u64 && v.delta[0u64].item_hash == FUZZ_COLLIDE_HASH_B
+    assert v.host_rejections.len() == 1u64 && v.host_rejections[0u64] == "CMD_DROP_ITEMS_AMBIGUOUS_ID28"
+    let cold_sig: str = fz_violation_sig(v.block_id, v.kind, v.delta.view_of(), v.host_rejections.view_of())
+    assert warm_sig != cold_sig
+
+    // Legacy repro.json without clot_blake3s/retains_on_break stays valid; bad types fail closed.
+    let .Ok(leg) = fuzz_decode_repro_json(r#"{"schema":1,"clot_blake3":"aa","mc":"26.4.1","blocks":["m:a"],"initial_inv":[],"steps":[]}"#) else {
+        assert false
+        return
+    }
+    assert leg.clot_blake3s.len() == 0u64 && leg.retains_on_break.len() == 0u64
+    assert fuzz_decode_repro_json(r#"{"schema":1,"clot_blake3s":"bad","blocks":[],"initial_inv":[],"steps":[]}"#) is .Err
+    assert fuzz_decode_repro_json(r#"{"schema":1,"retains_on_break":[1],"blocks":[],"initial_inv":[],"steps":[]}"#) is .Err
+
+    // Stale .msav.tmp detection helper.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-fzt-tmp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert !fh_has_stale_msav_tmp(tmp.path())
+        let sd: str = pjoin(pjoin(tmp.path(), "data"), "marrow")
+        assert fs_mkdir_all(sd)
+        assert fs_write_text(pjoin(sd, "mod.msav"), "ok")
+        assert !fh_has_stale_msav_tmp(tmp.path())
+        assert fs_write_text(pjoin(sd, "mod.msav.tmp"), "stuck")
+        assert fh_has_stale_msav_tmp(tmp.path())
+    }
 }

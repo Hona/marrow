@@ -422,3 +422,88 @@ test "rt_virtual_marrow_screen_menu_and_hover_refresh" {
     let .Some(vsi3) = b.menu.virt.screen_info else { assert false; return }
     assert vsi3.screen_gen != old_gen
 }
+
+test "rt_virtual_marrow_screen_excludes_popover_and_non_owner_slots" {
+    let b: HostBridge = HostBridge.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+    b.marrow_screen_open = true
+    b.active_screen_id = 7u32
+
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = "minecraft:iron_ingot"
+    iv.count = 5u32
+
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 110.0f32, 55.0f32, false, false, 0.0f32)
+    // Overlay mod draws on Popover before the screen owner (and another mod draws a stray Base slot).
+    ui.set_owner_mod(mut ctx, "jei")
+    ui.push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    let _ov = ui.slot_ex(mut ctx, "jei.overlay.slot.0", marrow.item_view_clone(iv), marrow.rect(420.0f32, 10.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_NO_FRAME)
+    ui.pop_layer(mut ctx)
+    ui.set_owner_mod(mut ctx, "stray_hud")
+    let _st = ui.slot_ex(mut ctx, "badge", marrow.item_view_clone(iv), marrow.rect(2.0f32, 2.0f32, 18.0f32, 18.0f32), 0u8)
+
+    // Screen owner draws input, ignored upgrade, and player-inv slots on Base.
+    ui.set_owner_mod(mut ctx, "refinedstorage")
+    ui.set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_empty())
+    let _s0 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), marrow.rect(100.0f32, 50.0f32, 18.0f32, 18.0f32), 0u8)
+    let _s1 = ui.slot_ex(mut ctx, "upg0", marrow.item_view_empty(), marrow.rect(120.0f32, 50.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_IGNORED)
+    let _s2 = ui.slot_ex(mut ctx, "inv0", marrow.item_view_empty(), marrow.rect(140.0f32, 50.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_PLAYER_INV)
+    // Trailing overlay tooltip slot must not break trailing player_slot_count or bounds.
+    ui.set_owner_mod(mut ctx, "jei")
+    ui.push_ui_layer(mut ctx, marrow.UiLayer.Tooltip)
+    let _tp = ui.slot_ex(mut ctx, "tip", marrow.item_view_clone(iv), marrow.rect(500.0f32, 300.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_NO_FRAME)
+    ui.pop_layer(mut ctx)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+
+    assert !ctx.publish_screen_slots && ctx.publish_screen_owner_hash == 0u64
+    let .Some(vi) = b.menu.virt.info else { assert false; return }
+    let .Some(vsi) = b.menu.virt.screen_info else { assert false; return }
+    assert vi.slot_count == 3u32 && vi.player_slot_count == 1u32
+    assert vsi.left_pos == 100i32 && vsi.top_pos == 50i32
+    assert vsi.image_width == 58i32 && vsi.image_height == 18i32
+    assert vsi.hovered_slot == 0i32
+    assert (b.menu.virt.slot_meta[1u64].flags & marrow.MENU_SLOT_FLAG_IGNORED) != 0u32
+
+    // Next frame: synthetic click on slot 2 routes to refinedstorage's inv0 despite stray_hud & jei.
+    assert rt_menu_enqueue_click(mut b, 2u32, -1007i32, 2i32, 0i32, marrow.MENU_CLICK_QUICK_MOVE) == .Ok(true)
+    rt_virt_menu_begin_hud(mut b, mut ctx)
+    ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 145.0f32, 55.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "stray_hud")
+    let st2 = ui.slot_ex(mut ctx, "badge", marrow.item_view_clone(iv), marrow.rect(2.0f32, 2.0f32, 18.0f32, 18.0f32), 0u8)
+    ui.set_owner_mod(mut ctx, "refinedstorage")
+    let _r0 = ui.slot_ex(mut ctx, "in0", marrow.item_view_clone(iv), marrow.rect(100.0f32, 50.0f32, 18.0f32, 18.0f32), 0u8)
+    let _r1 = ui.slot_ex(mut ctx, "upg0", marrow.item_view_empty(), marrow.rect(120.0f32, 50.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_IGNORED)
+    let r2 = ui.slot_ex(mut ctx, "inv0", marrow.item_view_empty(), marrow.rect(140.0f32, 50.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_PLAYER_INV)
+    rt_virt_menu_end_hud(mut b, mut ctx)
+    assert st2.action == marrow.SlotAction.None
+    assert r2.action == marrow.SlotAction.QuickMove
+}
+
+test "rt_world_load_clears_pending_component_interns" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert test_set_cfg(0u64, "world_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let bh: u64 = bridge_handle()
+        let b1: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert rt_stage_pending_component_intern(mut b1, 0x8000_0099u32, b"stale-world-a")
+        assert b1.pending_component_interns.len() == 1u64
+        assert b1.pending_component_intern_bytes > 0u64
+        rt_slot_put<HostBridge>(bh, move b1)
+
+        let _of: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+
+        let b2: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b2.pending_component_interns.len() == 0u64
+        assert b2.pending_component_intern_bytes == 0u64
+        rt_slot_put<HostBridge>(bh, move b2)
+    }
+}

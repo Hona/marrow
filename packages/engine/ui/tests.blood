@@ -1753,3 +1753,47 @@ test "slot_ex publishes MarrowScreen slots and drains synthetic FIFO 1-per-frame
     begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
     assert slot_ex(mut ctx, "s0", marrow.item_view_clone(a), r0, 0u8).action == marrow.SlotAction.None
 }
+
+test "slot_ex excludes Popover, Drag, Tooltip, and non-owner slots from frame_slots" {
+    let ctx: UiContext = UiContext.new()
+    ctx.publish_screen_slots = true
+    let r_ov: marrow.Rect = marrow.rect(240.0f32, 10.0f32, 18.0f32, 18.0f32)
+    let r_in: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = "minecraft:iron_ingot"
+    iv.count = 4u32
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    set_screen_menu_meta(mut ctx, marrow.MENU_SCREEN_FLAG_DISABLE_TWEAKS, marrow.item_view_clone(iv))
+    let _p = slot_ex(mut ctx, "ov.0", marrow.item_view_clone(iv), r_ov, marrow.SLOT_FLAG_NO_FRAME)
+    pop_layer(mut ctx)
+    push_ui_layer(mut ctx, marrow.UiLayer.Drag)
+    let _d = slot_ex(mut ctx, "drag.0", marrow.item_view_clone(iv), r_ov, marrow.SLOT_FLAG_NO_FRAME)
+    pop_layer(mut ctx)
+    push_ui_layer(mut ctx, marrow.UiLayer.Tooltip)
+    let _t = slot_ex(mut ctx, "tip.0", marrow.item_view_clone(iv), r_ov, marrow.SLOT_FLAG_NO_FRAME)
+    pop_layer(mut ctx)
+
+    set_owner_mod(mut ctx, "machine_mod")
+    let _s = slot_ex(mut ctx, "in.0", marrow.item_view_clone(iv), r_in, 0u8)
+    assert ctx.frame_slots.len() == 1u64
+    assert ctx.frame_menu_flags == 0u32 && ctx.frame_menu_owner_hash == 0u64
+    let want_owner: u64 = std.hash.xxh64("machine_mod", 0u64)
+    assert ctx.frame_slots[0u64].owner_mod_hash == want_owner
+    assert ctx.frame_slots[0u64].layer == LAYER_BASE
+    let h_in: u64 = ctx.frame_slots[0u64].id_hash
+
+    // Owner filter blocks another mod's Base-layer slot while keeping synthetic index 0 aligned.
+    ctx.publish_screen_owner_hash = want_owner
+    assert push_synth_slot_action(mut ctx, SynthSlotAction { slot_index: 0u32, id_hash: h_in, action: marrow.SlotAction.QuickMove, mod_slot: 1u32 })
+    begin_frame_logical(mut ctx, 320i32, 200i32, 2.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "other_mod")
+    let o_ev: SlotExEvent = slot_ex(mut ctx, "hud.0", marrow.item_view_clone(iv), r_ov, 0u8)
+    set_owner_mod(mut ctx, "machine_mod")
+    let m_ev: SlotExEvent = slot_ex(mut ctx, "in.0", marrow.item_view_clone(iv), r_in, 0u8)
+    assert ctx.frame_slots.len() == 1u64
+    assert o_ev.action == marrow.SlotAction.None
+    assert m_ev.action == marrow.SlotAction.QuickMove
+}

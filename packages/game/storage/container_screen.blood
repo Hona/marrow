@@ -1046,6 +1046,9 @@ priv fn cs_apply_ghost_click(
                 cs_mark_dirty(mut s, sid_u16, mut dirty_count)
                 return .Applied
             }
+            if cs_is_invalid_meta(carried) {
+                return .NoChange
+            }
             if !cs_tag_matches(s, carried.item_hash, def.allowed_tag_hash) {
                 return .NoChange
             }
@@ -1085,7 +1088,7 @@ priv fn cs_apply_ghost_click(
             if !is_creative {
                 return .NotCreative
             }
-            if !SlotStack.is_empty(carried) || SlotStack.is_empty(cur) {
+            if !SlotStack.is_empty(carried) || SlotStack.is_empty(cur) || cs_is_invalid_meta(cur) {
                 return .NoChange
             }
             let cloned: SlotStack = SlotStack.new(cur.item_hash, SlotStack.effective_max(cur), SlotStack.effective_max(cur), cur.meta_id)
@@ -1343,6 +1346,9 @@ priv fn cs_apply_swap_hotbar(
     let hb_def: SlotDef = s.defs[hb_idx]
     let slot: SlotStack = cs_norm_stack(s.slots[idx])
     let hb: SlotStack = cs_norm_stack(s.slots[hb_idx])
+    if cs_is_invalid_meta(slot) || cs_is_invalid_meta(hb) {
+        return false
+    }
     if slot == hb {
         return false
     }
@@ -1431,7 +1437,7 @@ priv fn cs_apply_pickup_all(
     let mapped_clicked: i32 = -1i32
     let i: u64 = 0u64
     while i < count {
-        if SlotKind.is_writable(s.defs[i].kind) {
+        if SlotKind.is_writable(s.defs[i].kind) && !cs_is_invalid_meta(s.slots[i]) {
             if i == clicked_idx {
                 mapped_clicked = extra.len().to_i32()
             }
@@ -1478,12 +1484,22 @@ priv fn cs_apply_pickup_all(
     true
 }
 
+priv fn cs_is_invalid_meta(stack: SlotStack) -> bool {
+    !SlotStack.is_empty(stack) && stack.meta_id == META_ID_INVALID
+}
+
 priv fn cs_drag_slot_accepts(s: ContainerSession, idx: u64, carried: SlotStack) -> bool {
+    if cs_is_invalid_meta(carried) {
+        return false
+    }
     let def: SlotDef = s.defs[idx]
     if !cs_slot_accepts_item(s, def, carried.item_hash) {
         return false
     }
     let cur: SlotStack = cs_norm_stack(s.slots[idx])
+    if cs_is_invalid_meta(cur) {
+        return false
+    }
     SlotStack.is_empty(cur) || SlotStack.can_merge(cur, carried)
 }
 
@@ -1504,6 +1520,10 @@ priv fn cs_apply_quick_craft(
         return .NotCreative
     }
     let carried: SlotStack = cs_norm_stack(s.carried)
+    if cs_is_invalid_meta(carried) {
+        DragState.clear(mut s.drag_state)
+        return .NoChange
+    }
     if header == CS_DRAG_HEADER_BEGIN {
         DragState.clear(mut s.drag_state)
         if !SlotStack.is_empty(carried) {
@@ -1652,7 +1672,10 @@ priv fn cs_apply_quick_craft(
 /// Rejects `!can_reach` (`OutOfReach`), `rev != s.screen_rev` (`StaleRevision`), and out-of-range
 /// `slot_id` (`InvalidSlot`) without mutating any field of `s`. Pass `CONTAINER_SLOT_OUTSIDE`
 /// (`-999`) for outside clicks on `PickupLeft`, `PickupRight`, `ThrowOne`, `ThrowAll`, and
-/// `QuickCraft` begin/end steps.
+/// `QuickCraft` begin/end steps. Any click that would move, swap, split, quick-move,
+/// hotbar-swap, clone, or drop a non-empty stack carrying `META_ID_INVALID` returns `NoChange`
+/// without mutating slots, `carried`, `dropped_items`, or `screen_rev`, matching live
+/// `WorldWrite` fail-closed rejection.
 pub fn apply_click(
     mut s: ContainerSession,
     rev: u32,
@@ -1699,6 +1722,9 @@ pub fn apply_click(
     }
 
     if is_outside {
+        if cs_is_invalid_meta(s.carried) {
+            return cs_click_result(.NoChange, false, false, 0u32, dropped, s.screen_rev)
+        }
         let pim_kind: ContainerClickKind = match action {
             .PickupLeft => .PickupLeft,
             .PickupRight => .PickupRight,
@@ -1722,6 +1748,10 @@ pub fn apply_click(
             return cs_click_result(.Applied, true, carried_changed, dirty_count, dropped, s.screen_rev)
         }
         return cs_click_result(g_status, false, false, 0u32, dropped, s.screen_rev)
+    }
+
+    if cs_is_invalid_meta(s.slots[idx]) || cs_is_invalid_meta(s.carried) {
+        return cs_click_result(.NoChange, false, false, 0u32, dropped, s.screen_rev)
     }
 
     let changed: bool = match action {

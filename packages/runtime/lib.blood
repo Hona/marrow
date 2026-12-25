@@ -11810,6 +11810,7 @@ priv fn rt_dispatch_world_load_core(
         rt_world_query_reset_world(mut b_wl_sl[0u64])
         rt_tp_flush_cancels(mut b_wl_sl[0u64], job_pool_handle())
         rt_item_comp_reset_world(mut b_wl_sl[0u64])
+        rt_pending_component_interns_clear(mut b_wl_sl[0u64])
         let was_open_wl: bool = rt_clear_bs_transient_ui(mut core, mut b_wl_sl[0u64])
         if was_open_wl || had_prev_drawer || had_builtin_wl {
             let next_mask: u64 = rt_compute_active_hooks_for_bridge(core, b_wl_sl[0u64])

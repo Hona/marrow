@@ -350,55 +350,67 @@ test "3-pass EpisodeShrinker minimizes 100 steps, fault bits, and initial invent
     assert sb_rep.kind == .OverMaxStack && sb_rep.deltas.len() == 2u64
 }
 
-test "ContainerSession never merges META_ID_INVALID stacks and preserves max_stack on swap" {
+test "ContainerSession rejects META_ID_INVALID clicks and preserves max_stack on valid swap" {
     let s: ContainerSession = cf_build_session()
     let a: SlotStack = SlotStack.new(CF_ITEM_IRON, 2i32, 16i32, META_ID_INVALID)
     let b: SlotStack = SlotStack.new(CF_ITEM_IRON, 20i32, 64i32, META_ID_INVALID)
+    let plain: SlotStack = SlotStack.new(CF_ITEM_IRON, 12i32, 64i32, 0u32)
     assert ContainerSession.set_slot(mut s, 0u16, a)
-    s.carried = b
-
-    // Left-click swaps the two distinct opaque stacks and preserves each stack's own max_stack.
-    let r1: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .PickupLeft, 0i32, false, true)
-    assert r1.status == .Applied
-    assert s.slots[0u64] == b
-    assert s.carried == a
-    assert ConservationReport.is_ok(check_session_stack_bounds(s))
-
-    // Right-click also swaps instead of merging 1 item into slot 0.
-    let r2: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .PickupRight, 0i32, false, true)
-    assert r2.status == .Applied
-    assert s.slots[0u64] == a
-    assert s.carried == b
-
-    // PickupAll on an empty slot while carrying META_ID_INVALID never gathers slot 0.
-    let r3: ClickResult = apply_click(mut s, s.screen_rev, 1i32, .PickupAll, 0i32, false, true)
-    assert r3.status == .NoChange
-    assert s.slots[0u64] == a && s.carried == b
-
-    // MachineOutput holding META_ID_INVALID never merges into carried META_ID_INVALID.
+    assert ContainerSession.set_slot(mut s, 1u16, plain)
     assert ContainerSession.set_slot(mut s, CF_SLOT_OUTPUT.to_u16(), SlotStack.new(CF_ITEM_IRON, 1i32, 64i32, META_ID_INVALID))
-    let r4: ClickResult = apply_click(mut s, s.screen_rev, CF_SLOT_OUTPUT.to_i32(), .PickupLeft, 0i32, false, true)
-    assert r4.status == .NoChange
+    ContainerSession.clear_dirty(mut s)
+    let rev0: u32 = s.screen_rev
 
-    // QuickMove routes META_ID_INVALID into an empty slot instead of merging onto slot 0.
-    assert ContainerSession.set_slot(mut s, CF_SLOT_INPUT_0.to_u16(), SlotStack.new(CF_ITEM_IRON, 3i32, 64i32, META_ID_INVALID))
-    let r5: ClickResult = apply_click(mut s, s.screen_rev, 0i32, .QuickMove, 0i32, false, true)
-    assert r5.status == .Applied
-    assert s.slots[CF_SLOT_INPUT_0].count == 3i32
-    assert s.slots[CF_SLOT_INPUT_1] == a
+    // With empty carried, META_ID_INVALID slot 0 is pinned against pickup, split, quick-move,
+    // hotbar-swap (as source or target), drop, creative clone, and MachineOutput pickup.
+    assert apply_click(mut s, rev0, 0i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .PickupRight, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .QuickMove, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .SwapHotbar, 1i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 1i32, .SwapHotbar, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .ThrowOne, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .ThrowAll, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .CloneCreative, 0i32, true, true).status == .NoChange
+    assert apply_click(mut s, rev0, CF_SLOT_OUTPUT.to_i32(), .PickupLeft, 0i32, false, true).status == .NoChange
+    assert s.slots[0u64] == a && s.slots[1u64] == plain && SlotStack.is_empty(s.carried)
+    assert s.dropped_items.len() == 0u64 && s.dirty_slots.len() == 0u64 && s.screen_rev == rev0
 
-    // QuickCraft drag never merges carried META_ID_INVALID onto occupied META_ID_INVALID slot.
-    let _ = apply_click(mut s, s.screen_rev, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
-    let _ = apply_click(mut s, s.screen_rev, CF_SLOT_INPUT_0.to_i32(), .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
-    let r6: ClickResult = apply_click(mut s, s.screen_rev, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
-    assert r6.status == .NoChange
-    assert s.slots[CF_SLOT_INPUT_0].count == 3i32
-    assert s.carried == b
+    // With valid carried, clicking a META_ID_INVALID slot cannot swap or overwrite it.
+    s.carried = plain
+    assert apply_click(mut s, rev0, 0i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 0i32, .PickupRight, 0i32, false, true).status == .NoChange
+    assert s.slots[0u64] == a && s.carried == plain && s.screen_rev == rev0
 
-    // Identical-count, identical-max META_ID_INVALID swap reports NoChange (no phantom Applied).
-    assert ContainerSession.set_slot(mut s, 2u16, b)
-    let r7: ClickResult = apply_click(mut s, s.screen_rev, 2i32, .PickupLeft, 0i32, false, true)
-    assert r7.status == .NoChange && r7.dirty_count == 0u32 && !r7.carried_changed
+    // With META_ID_INVALID carried, pickup/place/swap, outside drop, PickupAll, QuickMove,
+    // and QuickCraft (even onto empty slots) all return NoChange without mutating state.
+    s.carried = b
+    assert apply_click(mut s, rev0, 0i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 2i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 2i32, .PickupRight, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 1i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 2i32, .PickupAll, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, 1i32, .QuickMove, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, rev0, CONTAINER_SLOT_OUTSIDE, .ThrowAll, 0i32, false, true).status == .NoChange
+    let _ = apply_click(mut s, rev0, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    assert !s.drag_state.active
+    let _ = apply_click(mut s, rev0, CF_SLOT_INPUT_0.to_i32(), .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let r_qc: ClickResult = apply_click(mut s, rev0, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
+    assert r_qc.status == .NoChange && !r_qc.carried_changed && r_qc.dirty_count == 0u32
+    assert SlotStack.is_empty(s.slots[CF_SLOT_INPUT_0]) && SlotStack.is_empty(s.slots[2u64])
+    assert s.slots[0u64] == a && s.slots[1u64] == plain && s.carried == b
+    assert s.dropped_items.len() == 0u64 && s.dirty_slots.len() == 0u64 && s.screen_rev == rev0
+
+    // Distinct valid meta_id stacks still swap cleanly and preserve each stack's own max_stack.
+    let va: SlotStack = SlotStack.new(CF_ITEM_IRON, 2i32, 16i32, 11u32)
+    let vb: SlotStack = SlotStack.new(CF_ITEM_IRON, 20i32, 64i32, 12u32)
+    assert ContainerSession.set_slot(mut s, 3u16, va)
+    s.carried = vb
+    let r_sw1: ClickResult = apply_click(mut s, s.screen_rev, 3i32, .PickupLeft, 0i32, false, true)
+    assert r_sw1.status == .Applied && s.slots[3u64] == vb && s.carried == va
+    assert ConservationReport.is_ok(check_session_stack_bounds(s))
+    let r_sw2: ClickResult = apply_click(mut s, s.screen_rev, 3i32, .PickupRight, 0i32, false, true)
+    assert r_sw2.status == .Applied && s.slots[3u64] == va && s.carried == vb
 }
 
 test "fuzz_container_session conserves exact mass across all SlotActions and profiles" {
