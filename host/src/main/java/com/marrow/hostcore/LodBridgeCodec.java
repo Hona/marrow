@@ -73,6 +73,36 @@ public final class LodBridgeCodec {
     public static final int MRHI_RES_CAMERA_CTRL = 25;
     /** Exact byte size of {@link #MRHI_RES_CAMERA_CTRL}. */
     public static final int MRHI_RES_CAMERA_CTRL_BYTES = 16;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: batched per-frame additive entity pose offsets. */
+    public static final int MRHI_RES_ENTITY_POSE = 29;
+    /** Byte size of the {@link #MRHI_RES_ENTITY_POSE} header ({@code 16} bytes). */
+    public static final int MRHI_RES_ENTITY_POSE_HDR_BYTES = 16;
+    /** Byte size of one {@link #MRHI_RES_ENTITY_POSE} entry ({@code 32} bytes). */
+    public static final int MRHI_RES_ENTITY_POSE_ENTRY_BYTES = 32;
+    /** Maximum entries packed into one {@link #MRHI_RES_ENTITY_POSE} packet ({@code 64}). */
+    public static final int MRHI_RES_ENTITY_POSE_MAX_BATCH = 64;
+    /** Maximum byte size of one {@link #MRHI_RES_ENTITY_POSE} packet ({@code 2064} bytes). */
+    public static final int MRHI_RES_ENTITY_POSE_MAX_BYTES =
+        MRHI_RES_ENTITY_POSE_HDR_BYTES + MRHI_RES_ENTITY_POSE_MAX_BATCH * MRHI_RES_ENTITY_POSE_ENTRY_BYTES;
+    /** {@link #MRHI_RES_ENTITY_POSE} flag: clear the host's per-frame pose table before applying entries. */
+    public static final int ENTITY_POSE_FLAG_CLEAR = 1;
+    /** Bitmask of all recognized {@link #MRHI_RES_ENTITY_POSE} flags. */
+    public static final int ENTITY_POSE_FLAG_VALID_MASK = ENTITY_POSE_FLAG_CLEAR;
+
+    /** Canonical {@code Gpu.entity_pose_offset} body-part indices (mirrors {@code packages/sdk/entity_pose.blood}). */
+    public static final int POSE_PART_HEAD = 0;
+    public static final int POSE_PART_BODY = 1;
+    public static final int POSE_PART_RIGHT_ARM = 2;
+    public static final int POSE_PART_LEFT_ARM = 3;
+    public static final int POSE_PART_RIGHT_LEG = 4;
+    public static final int POSE_PART_LEFT_LEG = 5;
+    public static final int POSE_PART_COUNT = 6;
+    /** Maximum distinct entities tracked in the per-frame additive pose table. */
+    public static final int POSE_MAX_ENTITIES = 256;
+    /** Maximum absolute additive rotation per axis in radians ({@code 2 * pi}). */
+    public static final float POSE_ROT_MAX_RAD = 6.2831855f;
+    /** Maximum absolute additive translation per axis in blocks ({@code 32} model pixels). */
+    public static final float POSE_POS_MAX_BLOCKS = 2.0f;
 
     /** {@link #MRHI_RES_CAMERA_CTRL} flag: hide first-person hands and held items. */
     public static final int CAM_CTRL_FLAG_HAND_HIDDEN = 1;
@@ -837,6 +867,111 @@ public final class LodBridgeCodec {
             (flags & CAM_CTRL_FLAG_OUTLINE_HIDDEN) != 0,
             applyFov,
             applyFov ? fs : 1.0f
+        );
+    }
+
+    /** Decoded 32-byte {@link #MRHI_RES_ENTITY_POSE} entry. */
+    public record EntityPoseEntry(
+        int entityId,
+        int part,
+        float rotX,
+        float rotY,
+        float rotZ,
+        float posX,
+        float posY,
+        float posZ
+    ) {}
+
+    /** Clamps a finite pose rotation offset in radians to {@code [-POSE_ROT_MAX_RAD, POSE_ROT_MAX_RAD]}. */
+    public static float clampPoseRot(float v) {
+        if (!Float.isFinite(v)) {
+            return 0.0f;
+        }
+        return Math.max(-POSE_ROT_MAX_RAD, Math.min(POSE_ROT_MAX_RAD, v));
+    }
+
+    /** Clamps a finite pose translation offset in blocks to {@code [-POSE_POS_MAX_BLOCKS, POSE_POS_MAX_BLOCKS]}. */
+    public static float clampPosePos(float v) {
+        if (!Float.isFinite(v)) {
+            return 0.0f;
+        }
+        return Math.max(-POSE_POS_MAX_BLOCKS, Math.min(POSE_POS_MAX_BLOCKS, v));
+    }
+
+    /** Validates the 16-byte {@link #MRHI_RES_ENTITY_POSE} header against the exact packet byte length. */
+    public static boolean isValidEntityPoseHeader(int subop, int flags, int count, int reserved, int totalBytes) {
+        if (subop != MRHI_RES_ENTITY_POSE
+            || (flags & ~ENTITY_POSE_FLAG_VALID_MASK) != 0
+            || reserved != 0
+            || count < 0
+            || count > MRHI_RES_ENTITY_POSE_MAX_BATCH) {
+            return false;
+        }
+        return totalBytes == MRHI_RES_ENTITY_POSE_HDR_BYTES + count * MRHI_RES_ENTITY_POSE_ENTRY_BYTES;
+    }
+
+    /** Encodes a 16-byte {@link #MRHI_RES_ENTITY_POSE} header into {@code dst[off..off+16]}, or {@code -1}. */
+    public static int encodeEntityPoseHeader(byte[] dst, int off, int flags, int count) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_ENTITY_POSE_HDR_BYTES
+            || (flags & ~ENTITY_POSE_FLAG_VALID_MASK) != 0
+            || count < 0 || count > MRHI_RES_ENTITY_POSE_MAX_BATCH) {
+            return -1;
+        }
+        putIntLE(dst, off, MRHI_RES_ENTITY_POSE);
+        putIntLE(dst, off + 4, flags);
+        putIntLE(dst, off + 8, count);
+        putIntLE(dst, off + 12, 0);
+        return MRHI_RES_ENTITY_POSE_HDR_BYTES;
+    }
+
+    /** Encodes one 32-byte {@link #MRHI_RES_ENTITY_POSE} entry into {@code dst[off..off+32]}, or {@code -1}. */
+    public static int encodeEntityPoseEntry(
+        byte[] dst, int off,
+        int entityId, int part,
+        float rotX, float rotY, float rotZ,
+        float posX, float posY, float posZ
+    ) {
+        if (dst == null || off < 0 || off > dst.length - MRHI_RES_ENTITY_POSE_ENTRY_BYTES
+            || entityId == 0 || part < 0 || part >= POSE_PART_COUNT
+            || !Float.isFinite(rotX) || !Float.isFinite(rotY) || !Float.isFinite(rotZ)
+            || !Float.isFinite(posX) || !Float.isFinite(posY) || !Float.isFinite(posZ)) {
+            return -1;
+        }
+        putIntLE(dst, off, entityId);
+        putIntLE(dst, off + 4, part);
+        putIntLE(dst, off + 8, Float.floatToRawIntBits(clampPoseRot(rotX)));
+        putIntLE(dst, off + 12, Float.floatToRawIntBits(clampPoseRot(rotY)));
+        putIntLE(dst, off + 16, Float.floatToRawIntBits(clampPoseRot(rotZ)));
+        putIntLE(dst, off + 20, Float.floatToRawIntBits(clampPosePos(posX)));
+        putIntLE(dst, off + 24, Float.floatToRawIntBits(clampPosePos(posY)));
+        putIntLE(dst, off + 28, Float.floatToRawIntBits(clampPosePos(posZ)));
+        return MRHI_RES_ENTITY_POSE_ENTRY_BYTES;
+    }
+
+    /** Decodes one 32-byte {@link #MRHI_RES_ENTITY_POSE} entry at {@code src[off..off+32]}, or {@code null}. */
+    public static EntityPoseEntry decodeEntityPoseEntry(byte[] src, int off) {
+        if (src == null || off < 0 || off > src.length - MRHI_RES_ENTITY_POSE_ENTRY_BYTES) {
+            return null;
+        }
+        int entityId = getIntLE(src, off);
+        int part = getIntLE(src, off + 4);
+        if (entityId == 0 || part < 0 || part >= POSE_PART_COUNT) {
+            return null;
+        }
+        float rx = Float.intBitsToFloat(getIntLE(src, off + 8));
+        float ry = Float.intBitsToFloat(getIntLE(src, off + 12));
+        float rz = Float.intBitsToFloat(getIntLE(src, off + 16));
+        float px = Float.intBitsToFloat(getIntLE(src, off + 20));
+        float py = Float.intBitsToFloat(getIntLE(src, off + 24));
+        float pz = Float.intBitsToFloat(getIntLE(src, off + 28));
+        if (!Float.isFinite(rx) || !Float.isFinite(ry) || !Float.isFinite(rz)
+            || !Float.isFinite(px) || !Float.isFinite(py) || !Float.isFinite(pz)) {
+            return null;
+        }
+        return new EntityPoseEntry(
+            entityId, part,
+            clampPoseRot(rx), clampPoseRot(ry), clampPoseRot(rz),
+            clampPosePos(px), clampPosePos(py), clampPosePos(pz)
         );
     }
 

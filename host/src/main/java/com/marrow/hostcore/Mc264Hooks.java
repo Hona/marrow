@@ -28,6 +28,8 @@ public final class Mc264Hooks {
     public static final String CONTAINER_SCREEN_ACCESS = "com/marrow/hostcore/ContainerScreenAccess";
     public static final String CREATIVE_SCREEN_ACCESS = "com/marrow/hostcore/CreativeScreenAccess";
     public static final String PLAYER_TAB_ACCESS = "com/marrow/hostcore/PlayerTabAccess";
+    public static final String ENTITY_RENDER_STATE_ACCESS = "com/marrow/hostcore/EntityRenderStateAccess";
+    public static final String ENTITY_POSE = "com/marrow/mc264/Mc264EntityPose";
     public static final String WORLD_IDENTITY_CLIENT = "com/marrow/mc264/Mc264WorldIdentityClient";
     public static final String BLOCK_APPEARANCE = "com/marrow/mc264/Mc264BlockAppearance";
     public static final String BRIDGE = "com/marrow/bridge/MarrowBridge";
@@ -66,6 +68,12 @@ public final class Mc264Hooks {
     public static final String CLS_FIRST_PERSON_HANDS = "net/minecraft/client/renderer/FirstPersonHandsAndItemsRenderer";
     public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
     public static final String CLS_LEVEL_EXTRACTOR = "net/minecraft/client/renderer/extract/LevelExtractor";
+    public static final String CLS_LIVING_ENTITY_RENDER_STATE =
+        "net/minecraft/client/renderer/entity/state/LivingEntityRenderState";
+    public static final String CLS_LIVING_ENTITY_RENDERER =
+        "net/minecraft/client/renderer/entity/LivingEntityRenderer";
+    public static final String CLS_MODEL_FEATURE_RENDERER =
+        "net/minecraft/client/renderer/feature/ModelFeatureRenderer";
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
     public static final String CLS_TEXTURE_ATLAS = "net/minecraft/client/renderer/texture/TextureAtlas";
     public static final String CLS_SPRITE_CONTENTS = "net/minecraft/client/renderer/texture/SpriteContents";
@@ -854,6 +862,37 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/Camera;)V",
                 Arg.aload(2))
         )),
+        Map.entry(CLS_LIVING_ENTITY_RENDERER, List.of(
+            Hook.tail(
+                "extractRenderState",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V",
+                ENTITY_POSE, "onExtractRenderState",
+                "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;)V",
+                Arg.aload(1), Arg.aload(2)),
+            Hook.afterInvoke(
+                "submit",
+                "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/model/EntityModel",
+                    "setupAnim",
+                    "(Ljava/lang/Object;)V"),
+                ENTITY_POSE, "onAfterSetupAnim",
+                "(Lnet/minecraft/client/model/Model;Ljava/lang/Object;)V",
+                Arg.field(CLS_LIVING_ENTITY_RENDERER, "model", "Lnet/minecraft/client/model/EntityModel;"),
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_MODEL_FEATURE_RENDERER, List.of(
+            Hook.afterInvoke(
+                "prepareModel",
+                "(Lnet/minecraft/client/renderer/feature/ModelFeatureRenderer$Submit;)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/model/Model",
+                    "setupAnim",
+                    "(Ljava/lang/Object;)V"),
+                ENTITY_POSE, "onAfterPrepareModel",
+                "(Lnet/minecraft/client/renderer/feature/ModelFeatureRenderer$Submit;)V",
+                Arg.aload(1))
+        )),
         Map.entry(CLS_RENDER_SYSTEM, List.of(
             Hook.head(
                 "setCurrentPipelineCache",
@@ -1336,6 +1375,7 @@ public final class Mc264Hooks {
         cli.addAll(CLIENT_HOOKS.keySet());
         cli.add(CLS_ABSTRACT_CONTAINER_SCREEN);
         cli.add(CLS_PLAYER_TAB_OVERLAY);
+        cli.add(CLS_LIVING_ENTITY_RENDER_STATE);
         CLIENT_BASE_TARGETS = Set.copyOf(cli);
 
         java.util.Set<String> cliAgent = new java.util.LinkedHashSet<>(cli);
@@ -1483,6 +1523,9 @@ public final class Mc264Hooks {
         }
         if (!dedicatedServer && CLS_PLAYER_TAB_OVERLAY.equals(internalName)) {
             return patchPlayerTabAccess(classBytes, resolver);
+        }
+        if (!dedicatedServer && CLS_LIVING_ENTITY_RENDER_STATE.equals(internalName)) {
+            return patchLivingEntityRenderStateAccess(classBytes, resolver);
         }
         if (CLS_FOOD_DATA.equals(internalName)) {
             return ClassFileHooker.implementFieldAccessors(
@@ -1916,6 +1959,49 @@ public final class Mc264Hooks {
                 cb.withInterfaceSymbols(ifaces);
                 cb.withMethodBody("marrow$playerInfos", mtdList, pubSynth,
                     c -> c.aload(0).invokevirtual(cdSelf, "getPlayerInfos", mtdList).areturn());
+            }
+        });
+    }
+
+    /** Implements {@link EntityRenderStateAccess} with a synthetic {@code int marrow$entityId} field. */
+    static byte[] patchLivingEntityRenderStateAccess(byte[] classBytes, ClassHierarchyResolver resolver) {
+        ClassHierarchyResolver eff = ClassFileHooker.offlineResolver(resolver);
+        java.lang.classfile.ClassFile cf = java.lang.classfile.ClassFile.of(
+            java.lang.classfile.ClassFile.ClassHierarchyResolverOption.of(eff));
+        java.lang.classfile.ClassModel model = cf.parse(classBytes);
+        if (hasInterface(model, ENTITY_RENDER_STATE_ACCESS)) {
+            return null;
+        }
+        java.lang.constant.ClassDesc cdSelf = java.lang.constant.ClassDesc.ofInternalName(CLS_LIVING_ENTITY_RENDER_STATE);
+        java.lang.constant.ClassDesc cdAccess = java.lang.constant.ClassDesc.ofInternalName(ENTITY_RENDER_STATE_ACCESS);
+        java.lang.constant.ClassDesc cdInt = java.lang.constant.ConstantDescs.CD_int;
+        boolean addField = !hasField(model, "marrow$entityId", "I");
+        int privSynth = java.lang.classfile.ClassFile.ACC_PRIVATE | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        int pubSynth = java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_SYNTHETIC;
+        java.util.List<java.lang.constant.ClassDesc> ifaces = new java.util.ArrayList<>();
+        for (java.lang.classfile.constantpool.ClassEntry ie : model.interfaces()) {
+            ifaces.add(ie.asSymbol());
+        }
+        ifaces.add(cdAccess);
+        return cf.transformClass(model, new java.lang.classfile.ClassTransform() {
+            @Override
+            public void accept(java.lang.classfile.ClassBuilder cb, java.lang.classfile.ClassElement ce) {
+                if (ce instanceof java.lang.classfile.Interfaces) {
+                    return;
+                }
+                cb.with(ce);
+            }
+
+            @Override
+            public void atEnd(java.lang.classfile.ClassBuilder cb) {
+                cb.withInterfaceSymbols(ifaces);
+                if (addField) {
+                    cb.withField("marrow$entityId", cdInt, privSynth);
+                }
+                cb.withMethodBody("marrow$entityId", java.lang.constant.MethodTypeDesc.ofDescriptor("()I"), pubSynth,
+                    c -> c.aload(0).getfield(cdSelf, "marrow$entityId", cdInt).ireturn());
+                cb.withMethodBody("marrow$setEntityId", java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V"), pubSynth,
+                    c -> c.aload(0).iload(1).putfield(cdSelf, "marrow$entityId", cdInt).return_());
             }
         });
     }

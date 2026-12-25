@@ -6201,13 +6201,13 @@ public final class Mc264HooksTest {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
         check(serverTargets.size() == 43, "expected 43 dedicated-server target classes, got " + serverTargets.size());
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 82,
-            "expected 82 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 85,
+            "expected 85 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 83,
-            "expected 83 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 86,
+            "expected 86 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 84, "expected 84 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 87, "expected 87 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, false),
             "client targets ParticleResources");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PARTICLE_RESOURCES, true),
@@ -6268,6 +6268,14 @@ public final class Mc264HooksTest {
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BOSS_HEALTH_OVERLAY, true), "dedicated server skips BossHealthOverlay");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_TAB_OVERLAY, false), "client targets PlayerTabOverlay");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_PLAYER_TAB_OVERLAY, true), "dedicated server skips PlayerTabOverlay");
+        for (String poseCls : List.of(
+            Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE,
+            Mc264Hooks.CLS_LIVING_ENTITY_RENDERER,
+            Mc264Hooks.CLS_MODEL_FEATURE_RENDERER
+        )) {
+            check(Mc264Hooks.isTargetClass(poseCls, false, false, false), "base client targets " + poseCls);
+            check(!Mc264Hooks.isTargetClass(poseCls, true), "dedicated server skips " + poseCls);
+        }
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, false), "client targets ClientRecipeBook");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_RECIPE_BOOK, true), "dedicated server skips ClientRecipeBook");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false), "client targets ClientPacketListener");
@@ -7326,6 +7334,55 @@ public final class Mc264HooksTest {
                             "AbstractContainerScreen ContainerScreenAccess patch is idempotent");
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 AbstractContainerScreen");
+                    } else if (Mc264Hooks.CLS_LIVING_ENTITY_RENDER_STATE.equals(internal)) {
+                        ClassModel lers = ClassFile.of().parse(patched);
+                        check(lers.interfaces().stream()
+                                .anyMatch(ie -> Mc264Hooks.ENTITY_RENDER_STATE_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 LivingEntityRenderState implements EntityRenderStateAccess");
+                        check(lers.fields().stream()
+                                .anyMatch(fm -> "marrow$entityId".equals(fm.fieldName().stringValue())
+                                    && "I".equals(fm.fieldType().stringValue())),
+                            "patched 26.4.1 LivingEntityRenderState defines synthetic int marrow$entityId");
+                        check(lers.methods().stream()
+                                .anyMatch(mm -> "marrow$entityId".equals(mm.methodName().stringValue())
+                                    && "()I".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 LivingEntityRenderState defines marrow$entityId()I");
+                        check(lers.methods().stream()
+                                .anyMatch(mm -> "marrow$setEntityId".equals(mm.methodName().stringValue())
+                                    && "(I)V".equals(mm.methodType().stringValue())),
+                            "patched 26.4.1 LivingEntityRenderState defines marrow$setEntityId(I)V");
+                        check(Mc264Hooks.patchClass(internal, patched, false, resolver) == null,
+                            "LivingEntityRenderState EntityRenderStateAccess patch is idempotent");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 LivingEntityRenderState");
+                    } else if (Mc264Hooks.CLS_LIVING_ENTITY_RENDERER.equals(internal)) {
+                        Set<String> extInv = methodInvokes(
+                            patched,
+                            "extractRenderState",
+                            "(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;F)V");
+                        check(extInv.contains(Mc264Hooks.ENTITY_POSE + ".onExtractRenderState"),
+                            "patched 26.4.1 LivingEntityRenderer.extractRenderState calls onExtractRenderState: " + extInv);
+                        Set<String> subInv = methodInvokes(
+                            patched,
+                            "submit",
+                            "(Lnet/minecraft/client/renderer/entity/state/LivingEntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V");
+                        check(subInv.contains(Mc264Hooks.ENTITY_POSE + ".onAfterSetupAnim"),
+                            "patched 26.4.1 LivingEntityRenderer.submit calls onAfterSetupAnim: " + subInv);
+                        check(subInv.contains("net/minecraft/client/model/EntityModel.setupAnim"),
+                            "patched 26.4.1 LivingEntityRenderer.submit preserves EntityModel.setupAnim");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 LivingEntityRenderer");
+                    } else if (Mc264Hooks.CLS_MODEL_FEATURE_RENDERER.equals(internal)) {
+                        Set<String> prepInv = methodInvokes(
+                            patched,
+                            "prepareModel",
+                            "(Lnet/minecraft/client/renderer/feature/ModelFeatureRenderer$Submit;)V");
+                        check(prepInv.contains(Mc264Hooks.ENTITY_POSE + ".onAfterPrepareModel"),
+                            "patched 26.4.1 ModelFeatureRenderer.prepareModel calls onAfterPrepareModel: " + prepInv);
+                        check(prepInv.contains("net/minecraft/client/model/Model.setupAnim"),
+                            "patched 26.4.1 ModelFeatureRenderer.prepareModel preserves Model.setupAnim");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server skips patching 26.4.1 ModelFeatureRenderer");
                     } else if (Mc264Hooks.CLS_PLAYER_TAB_OVERLAY.equals(internal)) {
                         check(ClassFile.of().parse(patched).interfaces().stream()
                                 .anyMatch(ie -> Mc264Hooks.PLAYER_TAB_ACCESS.equals(ie.asInternalName())),

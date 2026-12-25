@@ -156,10 +156,291 @@ public final class Mc264CameraOpsTest {
         checkNear(ops.lastProjScale(), 1.0f, 1.0e-6f, "reset projScale");
     }
 
+    private static net.minecraft.client.model.geom.ModelPart emptyPart(
+        java.util.Map<String, net.minecraft.client.model.geom.ModelPart> children
+    ) {
+        return new net.minecraft.client.model.geom.ModelPart(java.util.List.of(), children);
+    }
+
+    private static final class TaggedState implements com.marrow.hostcore.EntityRenderStateAccess {
+        private int entityId;
+
+        @Override
+        public int marrow$entityId() {
+            return entityId;
+        }
+
+        @Override
+        public void marrow$setEntityId(int entityId) {
+            this.entityId = entityId;
+        }
+    }
+
+    private static final class TaggedLivingState
+        extends net.minecraft.client.renderer.entity.state.LivingEntityRenderState
+        implements com.marrow.hostcore.EntityRenderStateAccess {
+        private int entityId;
+
+        @Override
+        public int marrow$entityId() {
+            return entityId;
+        }
+
+        @Override
+        public void marrow$setEntityId(int entityId) {
+            this.entityId = entityId;
+        }
+    }
+
+    private static final class TaggedHumanoidState
+        extends net.minecraft.client.renderer.entity.state.HumanoidRenderState
+        implements com.marrow.hostcore.EntityRenderStateAccess {
+        private int entityId;
+
+        @Override
+        public int marrow$entityId() {
+            return entityId;
+        }
+
+        @Override
+        public void marrow$setEntityId(int entityId) {
+            this.entityId = entityId;
+        }
+    }
+
+    private static final class DummyQuadrupedModel
+        extends net.minecraft.client.model.QuadrupedModel<net.minecraft.client.renderer.entity.state.LivingEntityRenderState> {
+        DummyQuadrupedModel(net.minecraft.client.model.geom.ModelPart root) {
+            super(root, id -> null);
+        }
+    }
+
+    private static boolean hasModelRuntimeDeps() {
+        ClassLoader cl = Mc264CameraOpsTest.class.getClassLoader();
+        for (String res : new String[] {
+            "org/apache/commons/lang3/StringEscapeUtils.class",
+            "org/slf4j/LoggerFactory.class",
+            "com/mojang/logging/LogUtils.class",
+            "org/apache/logging/log4j/LogManager.class",
+            "com/mojang/authlib/GameProfile.class",
+            "io/netty/handler/codec/DecoderException.class"
+        }) {
+            if (cl.getResource(res) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void testRealVanillaModels() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+
+        // Real 26.4.1 HumanoidModel (hat is a child of head, must NOT be double-offset).
+        net.minecraft.client.model.geom.ModelPart hmRoot =
+            net.minecraft.client.model.HumanoidModel.createMesh(
+                net.minecraft.client.model.geom.builders.CubeDeformation.NONE, 0.0f)
+            .getRoot().bake(64, 64);
+        net.minecraft.client.model.HumanoidModel<net.minecraft.client.renderer.entity.state.HumanoidRenderState> hm =
+            new net.minecraft.client.model.HumanoidModel<>(hmRoot, id -> null);
+        TaggedHumanoidState hs = new TaggedHumanoidState();
+        hs.marrow$setEntityId(7);
+        float baseHeadX = hm.head.x;
+        float baseHatRotX = hm.hat.xRot;
+        float baseArmRotX = hm.rightArm.xRot;
+        float baseArmZ = hm.rightArm.z;
+        Mc264EntityPose.onAfterSetupAnim(hm, hs);
+        checkNear(hm.head.xRot, 0.75f, 1.0e-6f, "HumanoidModel head.xRot");
+        checkNear(hm.head.x, baseHeadX + 0.125f * 16.0f, 1.0e-5f, "HumanoidModel head.x in model pixels");
+        checkNear(hm.hat.xRot, baseHatRotX, 1.0e-6f, "HumanoidModel hat child not double-offset");
+        checkNear(hm.rightArm.xRot, baseArmRotX - 1.0f, 1.0e-6f, "HumanoidModel rightArm.xRot");
+        checkNear(hm.rightArm.z, baseArmZ + 0.25f * 16.0f, 1.0e-5f, "HumanoidModel rightArm.z in model pixels");
+
+        // Real 26.4.1 QuadrupedModel mesh.
+        net.minecraft.client.model.geom.ModelPart qRoot =
+            net.minecraft.client.model.QuadrupedModel.createBodyMesh(
+                6, false, false, net.minecraft.client.model.geom.builders.CubeDeformation.NONE)
+            .getRoot().bake(64, 32);
+        DummyQuadrupedModel qm = new DummyQuadrupedModel(qRoot);
+        TaggedLivingState ls = new TaggedLivingState();
+        ls.marrow$setEntityId(11);
+        float baseQFrontZ = qRoot.getChild("right_front_leg").zRot;
+        float baseQHindX = qRoot.getChild("left_hind_leg").xRot;
+        Mc264EntityPose.onAfterSetupAnim(qm, ls);
+        checkNear(qRoot.getChild("right_front_leg").zRot, baseQFrontZ - 0.4f, 1.0e-6f, "real QuadrupedModel right_front_leg");
+        checkNear(qRoot.getChild("left_hind_leg").xRot, baseQHindX + 0.1f, 1.0e-6f, "real QuadrupedModel left_hind_leg");
+
+        // Real 26.4.1 ParrotModel mesh (head, body, right_wing, left_leg).
+        net.minecraft.client.model.geom.ModelPart prRoot =
+            net.minecraft.client.model.animal.parrot.ParrotModel.createBodyLayer().bakeRoot();
+        DummyEntityModel pm = new DummyEntityModel(prRoot);
+        float basePHeadX = prRoot.getChild("head").xRot;
+        float basePWingZ = prRoot.getChild("right_wing").zRot;
+        Mc264EntityPose.onAfterSetupAnim(pm, ls);
+        checkNear(prRoot.getChild("head").xRot, basePHeadX + 0.2f, 1.0e-6f, "real ParrotModel head.xRot");
+        checkNear(prRoot.getChild("right_wing").zRot, basePWingZ - 0.4f, 1.0e-6f, "real ParrotModel right_wing.zRot");
+
+        // onExtractRenderState with null entity resets tag to 0.
+        Mc264EntityPose.onExtractRenderState(null, ls);
+        check(ls.marrow$entityId() == 0, "null entity clears render-state entityId");
+    }
+
+    private static final class DummyEntityModel
+        extends net.minecraft.client.model.EntityModel<net.minecraft.client.renderer.entity.state.LivingEntityRenderState> {
+        DummyEntityModel(net.minecraft.client.model.geom.ModelPart root) {
+            super(root, id -> null);
+        }
+    }
+
+    private static void testEntityPoseCodecTableAndModels() {
+        Mc264EntityPose.reset();
+        try {
+            // Codec validation and clamping.
+            byte[] pkt = new byte[LodBridgeCodec.MRHI_RES_ENTITY_POSE_HDR_BYTES
+                + 2 * LodBridgeCodec.MRHI_RES_ENTITY_POSE_ENTRY_BYTES];
+            check(LodBridgeCodec.encodeEntityPoseHeader(pkt, 0, 0, 2) == 16, "pose hdr encodes 16");
+            check(LodBridgeCodec.encodeEntityPoseHeader(pkt, 0, 0x80, 0) == -1, "reject unknown pose flag");
+            check(LodBridgeCodec.encodeEntityPoseHeader(pkt, 0, 0, 65) == -1, "reject batch > 64");
+            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f) == -1, "reject entityId 0");
+            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, 6, 0f, 0f, 0f, 0f, 0f, 0f) == -1, "reject part 6");
+            check(LodBridgeCodec.encodeEntityPoseEntry(pkt, 16, 7, 0, Float.NaN, 0f, 0f, 0f, 0f, 0f) == -1, "reject NaN rot");
+            check(LodBridgeCodec.encodeEntityPoseEntry(
+                pkt, 16, 7, LodBridgeCodec.POSE_PART_HEAD, 0.25f, 99.0f, -0.5f, 0.125f, -9.0f, 0.0f) == 32,
+                "encode pose entry 0");
+            check(LodBridgeCodec.encodeEntityPoseEntry(
+                pkt, 48, 7, LodBridgeCodec.POSE_PART_RIGHT_ARM, -1.0f, 0.0f, 0.2f, 0.0f, 0.0f, 0.25f) == 32,
+                "encode pose entry 1");
+            LodBridgeCodec.EntityPoseEntry dec = LodBridgeCodec.decodeEntityPoseEntry(pkt, 16);
+            check(dec != null && dec.entityId() == 7 && dec.part() == LodBridgeCodec.POSE_PART_HEAD, "decode entry 0");
+            checkNear(dec.rotY(), LodBridgeCodec.POSE_ROT_MAX_RAD, 1.0e-6f, "decode clamped rotY");
+            checkNear(dec.posY(), -LodBridgeCodec.POSE_POS_MAX_BLOCKS, 1.0e-6f, "decode clamped posY");
+
+            // Immediate sink dispatch via RenderpearlWorldBridge.
+            try (RenderpearlWorldBridge bridge = new RenderpearlWorldBridge()) {
+                Mc264EntityPose.installSink(bridge);
+                bridge.enqueueResourceCommand(pkt);
+                check(Mc264EntityPose.activeCount() == 1, "entityPoseSink applied 1 entity");
+                Mc264EntityPose.detachSink(bridge);
+            }
+
+            // Malformed packet with FLAG_CLEAR must fail closed and leave existing pose intact.
+            byte[] bad = pkt.clone();
+            LodBridgeCodec.putIntLE(bad, 4, LodBridgeCodec.ENTITY_POSE_FLAG_CLEAR);
+            LodBridgeCodec.putIntLE(bad, 48 + 8, Float.floatToRawIntBits(Float.POSITIVE_INFINITY));
+            check(!Mc264EntityPose.applyResourcePacket(ByteBuffer.wrap(bad).order(ByteOrder.LITTLE_ENDIAN)),
+                "reject packet with Inf entry");
+            check(Mc264EntityPose.activeCount() == 1, "rejected FLAG_CLEAR packet did not wipe table");
+            bad = pkt.clone();
+            LodBridgeCodec.putIntLE(bad, 12, 1); // non-zero reserved
+            check(!Mc264EntityPose.applyResourcePacket(ByteBuffer.wrap(bad)), "reject non-zero reserved");
+            check(!Mc264EntityPose.applyResourcePacket(ByteBuffer.wrap(pkt, 0, pkt.length - 1)), "reject truncated packet");
+
+            // Additive accumulation and clamping across calls, plus all-zero no-op.
+            check(Mc264EntityPose.addOffset(7, LodBridgeCodec.POSE_PART_HEAD, 0.5f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f),
+                "additive head offset");
+            check(Mc264EntityPose.addOffset(999, LodBridgeCodec.POSE_PART_HEAD, 0f, 0f, 0f, 0f, 0f, 0f),
+                "all-zero offset is valid no-op");
+            check(Mc264EntityPose.activeCount() == 1, "all-zero offset uses no slot");
+            float[] out6 = new float[6];
+            check(Mc264EntityPose.readOffset(7, LodBridgeCodec.POSE_PART_HEAD, out6), "read head offset");
+            checkNear(out6[0], 0.75f, 1.0e-6f, "summed rotX");
+            checkNear(out6[1], LodBridgeCodec.POSE_ROT_MAX_RAD, 1.0e-6f, "clamped summed rotY");
+            checkNear(out6[2], -0.5f, 1.0e-6f, "summed rotZ");
+            checkNear(out6[3], 0.125f, 1.0e-6f, "summed posX");
+            checkNear(out6[4], -LodBridgeCodec.POSE_POS_MAX_BLOCKS, 1.0e-6f, "clamped summed posY");
+            checkNear(out6[5], 0.5f, 1.0e-6f, "summed posZ");
+
+            // Compile-only CP model checks (no Bootstrap/commons-lang3 required).
+            net.minecraft.client.model.geom.ModelPart hHat = emptyPart(java.util.Map.of());
+            net.minecraft.client.model.geom.ModelPart hHead = emptyPart(java.util.Map.of("hat", hHat));
+            net.minecraft.client.model.geom.ModelPart hArm = emptyPart(java.util.Map.of());
+            DummyEntityModel allayLike = new DummyEntityModel(emptyPart(java.util.Map.of(
+                "root", emptyPart(java.util.Map.of(
+                    "head", hHead,
+                    "body", emptyPart(java.util.Map.of("right_arm", hArm)))))));
+            Mc264EntityPose.applyToModelForEntity(allayLike, 7, false);
+            checkNear(hHead.xRot, 0.75f, 1.0e-6f, "nested root head.xRot");
+            checkNear(hHead.x, 0.125f * 16.0f, 1.0e-5f, "nested root head.x in model pixels");
+            checkNear(hHat.xRot, 0.0f, 1.0e-6f, "hat child not double-offset");
+            checkNear(hArm.xRot, -1.0f, 1.0e-6f, "body/right_arm.xRot");
+            checkNear(hArm.z, 0.25f * 16.0f, 1.0e-5f, "body/right_arm.z in model pixels");
+
+            // Winged model on a HumanoidRenderState (e.g. elytra layer) must NOT flap when waving an arm.
+            net.minecraft.client.model.geom.ModelPart elytraWing = emptyPart(java.util.Map.of());
+            DummyEntityModel wingOnHumanoid = new DummyEntityModel(emptyPart(java.util.Map.of("right_wing", elytraWing)));
+            Mc264EntityPose.applyToModelForEntity(wingOnHumanoid, 7, true);
+            checkNear(elytraWing.xRot, 0.0f, 1.0e-6f, "humanoid wing layer ignores RIGHT_ARM");
+
+            // Parrot-like model (head, body, right_wing, left_leg) via EntityRenderStateAccess.
+            net.minecraft.client.model.geom.ModelPart pHead = emptyPart(java.util.Map.of());
+            net.minecraft.client.model.geom.ModelPart pWing = emptyPart(java.util.Map.of());
+            net.minecraft.client.model.geom.ModelPart pLeg = emptyPart(java.util.Map.of());
+            DummyEntityModel parrotLike = new DummyEntityModel(emptyPart(java.util.Map.of(
+                "head", pHead,
+                "body", emptyPart(java.util.Map.of()),
+                "right_wing", pWing,
+                "left_leg", pLeg)));
+            check(Mc264EntityPose.addOffset(11, LodBridgeCodec.POSE_PART_HEAD, 0.2f, 0f, 0.3f, 0f, 0f, 0f), "parrot head");
+            check(Mc264EntityPose.addOffset(11, LodBridgeCodec.POSE_PART_RIGHT_ARM, 0f, 0f, -0.4f, 0f, 0f, 0f), "parrot wing");
+            check(Mc264EntityPose.addOffset(11, LodBridgeCodec.POSE_PART_LEFT_LEG, 0.1f, 0f, 0f, 0f, 0f, 0f), "parrot leg");
+            TaggedState ps = new TaggedState();
+            ps.marrow$setEntityId(11);
+            Mc264EntityPose.onAfterSetupAnim(parrotLike, ps);
+            checkNear(pHead.xRot, 0.2f, 1.0e-6f, "parrot head.xRot");
+            checkNear(pHead.zRot, 0.3f, 1.0e-6f, "parrot head.zRot");
+            checkNear(pWing.zRot, -0.4f, 1.0e-6f, "parrot right_wing.zRot");
+            checkNear(pLeg.xRot, 0.1f, 1.0e-6f, "parrot left_leg.xRot");
+
+            // Quadruped-like model (right_front_leg, left_hind_leg) via Model.root().
+            net.minecraft.client.model.geom.ModelPart qFront = emptyPart(java.util.Map.of());
+            net.minecraft.client.model.geom.ModelPart qHind = emptyPart(java.util.Map.of());
+            DummyEntityModel quadLike = new DummyEntityModel(emptyPart(java.util.Map.of(
+                "head", emptyPart(java.util.Map.of()),
+                "body", emptyPart(java.util.Map.of()),
+                "right_front_leg", qFront,
+                "left_hind_leg", qHind)));
+            Mc264EntityPose.onAfterSetupAnim(quadLike, ps);
+            checkNear(qFront.zRot, -0.4f, 1.0e-6f, "quadruped right_front_leg mapped from RIGHT_ARM");
+            checkNear(qHind.xRot, 0.1f, 1.0e-6f, "quadruped left_hind_leg mapped from LEFT_LEG");
+
+            if (hasModelRuntimeDeps()) {
+                testRealVanillaModels();
+            } else {
+                System.out.println("[Mc264CameraOpsTest] SKIP real HumanoidModel/QuadrupedModel/ParrotModel (compile-only MARROW_MC264_CP)");
+            }
+
+            // FLAG_CLEAR packet wipes table.
+            byte[] clr = new byte[LodBridgeCodec.MRHI_RES_ENTITY_POSE_HDR_BYTES];
+            LodBridgeCodec.encodeEntityPoseHeader(clr, 0, LodBridgeCodec.ENTITY_POSE_FLAG_CLEAR, 0);
+            check(Mc264EntityPose.applyResourcePacket(ByteBuffer.wrap(clr)), "apply FLAG_CLEAR");
+            check(Mc264EntityPose.activeCount() == 0, "FLAG_CLEAR empties table");
+
+            // 256-entity cap (including negative entity IDs) and O(activeCount) clearFrame().
+            for (int i = 1; i <= Mc264EntityPose.MAX_ENTITIES; i++) {
+                int id = (i == 1) ? -42 : i;
+                check(Mc264EntityPose.addOffset(id, LodBridgeCodec.POSE_PART_BODY, 0.05f, 0f, 0f, 0f, 0f, 0f),
+                    "insert entity " + i);
+            }
+            check(Mc264EntityPose.activeCount() == Mc264EntityPose.MAX_ENTITIES, "activeCount == 256");
+            check(!Mc264EntityPose.addOffset(99999, LodBridgeCodec.POSE_PART_BODY, 0.05f, 0f, 0f, 0f, 0f, 0f),
+                "reject 257th entity");
+            check(Mc264EntityPose.addOffset(-42, LodBridgeCodec.POSE_PART_HEAD, 0.1f, 0f, 0f, 0f, 0f, 0f),
+                "existing entity still accepts updates when full");
+            Mc264EntityPose.clearFrame();
+            check(Mc264EntityPose.activeCount() == 0, "clearFrame empties table");
+            check(!Mc264EntityPose.readOffset(-42, LodBridgeCodec.POSE_PART_HEAD, out6), "cleared slot not found");
+            check(Mc264EntityPose.addOffset(99999, LodBridgeCodec.POSE_PART_BODY, 0.05f, 0f, 0f, 0f, 0f, 0f),
+                "insert succeeds after clearFrame");
+        } finally {
+            Mc264EntityPose.reset();
+        }
+    }
+
     public static void main(String[] args) {
         testCodecs();
         testProjectionAndCullFov();
         testSmoothCameraSaveRestoreAndSink();
+        testEntityPoseCodecTableAndModels();
         System.out.println("[Mc264CameraOpsTest] PASS (" + checks + " checks)");
     }
 }

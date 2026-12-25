@@ -6235,6 +6235,8 @@ priv fn svc_dispatch_gpu(
         rt_svc_dispatch_gpu_cam(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_GPU_WORLD_ITEM_DRAW || op == marrow.OP_GPU_WORLD_TEXT_DRAW {
         rt_svc_dispatch_gpu_world_render(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op == marrow.OP_GPU_ENTITY_POSE_OFFSET {
+        rt_svc_dispatch_gpu_pose(bh, mod_slot, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

@@ -1,0 +1,207 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn ep_t_roundtrip_zero_alloc(
+    entity: ai.EntityId,
+    part: u32,
+    rot: [f32; 3],
+    pos: [f32; 3],
+) -> Option<EntityPoseReq> {
+    let buf: [u8; 36] = [0u8; 36]
+    if !encode_entity_pose_req(mut buf, entity, part, rot, pos) {
+        return .None
+    }
+    decode_entity_pose_req(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ep_t_empty_lookup_zero_alloc(t: SimEntityPoseTable, entity: ai.EntityId) -> bool {
+    sim_entity_pose_table_get(t, entity, POSE_PART_HEAD).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ep_t_zero_noop_zero_alloc(mut t: SimEntityPoseTable, entity: ai.EntityId) -> bool {
+    sim_entity_pose_table_add(mut t, entity, POSE_PART_HEAD, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ep_t_clear_zero_alloc(mut t: SimEntityPoseTable) {
+    sim_entity_pose_table_clear(mut t)
+}
+
+test "entity_pose codec roundtrip, clamping, and validation are zero-alloc" {
+    let eid: ai.EntityId = ai.EntityId.from_parts(42u32, 1u32)
+    let rot: [f32; 3] = [0.25f32, -0.5f32, 0.125f32]
+    let pos: [f32; 3] = [0.0625f32, -0.5f32, 0.25f32]
+    let .Some(got) = ep_t_roundtrip_zero_alloc(eid, POSE_PART_RIGHT_ARM, rot, pos) else {
+        assert false
+        return
+    }
+    assert got.entity == eid
+    assert got.part == POSE_PART_RIGHT_ARM
+    assert got.rot_rad == rot
+    assert got.pos_off == pos
+
+    // Clamping on encode and decode.
+    let .Some(clamped) = ep_t_roundtrip_zero_alloc(
+        eid,
+        POSE_PART_LEFT_LEG,
+        [99.0f32, -99.0f32, 0.0f32],
+        [10.0f32, -10.0f32, 2.0f32],
+    ) else {
+        assert false
+        return
+    }
+    assert clamped.rot_rad == [POSE_ROT_MAX_RAD, -POSE_ROT_MAX_RAD, 0.0f32]
+    assert clamped.pos_off == [POSE_POS_MAX_BLOCKS, -POSE_POS_MAX_BLOCKS, POSE_POS_MAX_BLOCKS]
+
+    let raw: [u8; 36] = [0u8; 36]
+    assert encode_entity_pose_req(mut raw, eid, POSE_PART_HEAD, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    wire.put_f32_le(mut raw, 12u64, 50.0f32)
+    wire.put_f32_le(mut raw, 28u64, -50.0f32)
+    let .Some(dec_clamped) = decode_entity_pose_req(raw) else { assert false; return }
+    assert dec_clamped.rot_rad[0u64] == POSE_ROT_MAX_RAD
+    assert dec_clamped.pos_off[1u64] == -POSE_POS_MAX_BLOCKS
+
+    // Wrong lengths, null entity (gen == 0), invalid part, and NaN/Inf.
+    let short_buf: [u8; 35] = [0u8; 35]
+    assert !encode_entity_pose_req(mut short_buf, eid, POSE_PART_HEAD, rot, pos)
+    assert decode_entity_pose_req(short_buf).is_none()
+    let long_buf: [u8; 37] = [0u8; 37]
+    assert decode_entity_pose_req(long_buf).is_none()
+
+    assert ep_t_roundtrip_zero_alloc(ai.ENTITY_NULL, POSE_PART_HEAD, rot, pos).is_none()
+    assert ep_t_roundtrip_zero_alloc(ai.EntityId { bits: 42u64 }, POSE_PART_HEAD, rot, pos).is_none()
+    assert ep_t_roundtrip_zero_alloc(eid, POSE_PART_COUNT, rot, pos).is_none()
+
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+    assert ep_t_roundtrip_zero_alloc(eid, POSE_PART_HEAD, [nan, 0.0f32, 0.0f32], pos).is_none()
+    assert ep_t_roundtrip_zero_alloc(eid, POSE_PART_HEAD, [0.0f32, pinf, 0.0f32], pos).is_none()
+    assert ep_t_roundtrip_zero_alloc(eid, POSE_PART_HEAD, rot, [0.0f32, 0.0f32, ninf]).is_none()
+
+    wire.put_u32_le(mut raw, 24u64, 0x7FC0_0000u32)
+    assert decode_entity_pose_req(raw).is_none()
+    wire.put_f32_le(mut raw, 24u64, 0.0f32)
+    wire.put_u32_le(mut raw, 8u64, 6u32)
+    assert decode_entity_pose_req(raw).is_none()
+    wire.put_u32_le(mut raw, 8u64, 0u32)
+    wire.put_u64_le(mut raw, 0u64, 7u64)
+    assert decode_entity_pose_req(raw).is_none()
+}
+
+test "SimHost entity_pose_offset accumulates additively, caps at 256 entities, and clears on frame advance" {
+    let empty_t: SimEntityPoseTable = sim_entity_pose_table_new()
+    let e0: ai.EntityId = ai.EntityId.from_parts(0u32, 1u32)
+    assert ep_t_empty_lookup_zero_alloc(empty_t, e0)
+    assert ep_t_zero_noop_zero_alloc(mut empty_t, e0)
+    assert sim_entity_pose_table_len(empty_t) == 0u32
+    ep_t_clear_zero_alloc(mut empty_t)
+
+    let sh = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move sh)
+    let e1: ai.EntityId = ai.EntityId.from_parts(1u32, 1u32)
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+
+    provide { SimHost(sh) } {
+        // Invalid inputs rejected without inserting.
+        assert !Gpu.entity_pose_offset(ai.ENTITY_NULL, POSE_PART_HEAD, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert !Gpu.entity_pose_offset(e1, POSE_PART_COUNT, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert !Gpu.entity_pose_offset(e1, POSE_PART_HEAD, [nan, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+
+        // All-zero is a valid no-op that consumes no slot.
+        assert Gpu.entity_pose_offset(e1, POSE_PART_HEAD, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+
+        // Slot 0 adds a head offset and body offset.
+        assert Gpu.entity_pose_offset(e1, POSE_PART_HEAD, [0.2f32, 4.0f32, 0.0f32], [0.0f32, 1.5f32, -0.25f32])
+        assert Gpu.entity_pose_offset(e1, POSE_PART_BODY, [0.0f32, 0.0f32, 0.1f32], [0.0f32, 0.5f32, 0.0f32])
+    }
+
+    // Slot 2 adds onto the same entity/part and clamps the sum.
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        st.active_mod_slot = 2u16
+    })
+    provide { SimHost(sh) } {
+        assert Gpu.entity_pose_offset(e1, POSE_PART_HEAD, [0.3f32, 4.0f32, -0.1f32], [0.0f32, 1.5f32, 0.0f32])
+    }
+
+    let .Some(head) = sim_entity_pose_offset(sh, e1, POSE_PART_HEAD) else { assert false; return }
+    assert std.f32.abs(head.rot_rad[0u64] - 0.5f32) < 1.0e-6f32
+    assert head.rot_rad[1u64] == POSE_ROT_MAX_RAD
+    assert std.f32.abs(head.rot_rad[2u64] + 0.1f32) < 1.0e-6f32
+    assert head.pos_off[1u64] == POSE_POS_MAX_BLOCKS
+    assert std.f32.abs(head.pos_off[2u64] + 0.25f32) < 1.0e-6f32
+    assert sim_entity_pose_offset(sh, e1, POSE_PART_LEFT_ARM).is_none()
+
+    // Fill to POSE_MAX_ENTITIES (256); 257th distinct entity is rejected while existing entities still accept updates.
+    provide { SimHost(sh) } {
+        let idx: u32 = 2u32
+        while idx <= POSE_MAX_ENTITIES {
+            let ei: ai.EntityId = ai.EntityId.from_parts(idx, 1u32)
+            assert Gpu.entity_pose_offset(ei, POSE_PART_HEAD, [0.05f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+            idx += 1u32
+        }
+        let overflow: ai.EntityId = ai.EntityId.from_parts(POSE_MAX_ENTITIES + 1u32, 1u32)
+        assert !Gpu.entity_pose_offset(overflow, POSE_PART_HEAD, [0.05f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+        assert Gpu.entity_pose_offset(e1, POSE_PART_RIGHT_LEG, [0.2f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+
+    // Frame advance clears every entry.
+    sim_advance_frame(sh)
+    assert sim_entity_pose_offset(sh, e1, POSE_PART_HEAD).is_none()
+    std.sync.Shared.with_mutex<SimState, ()>(sh, |mut st: SimState| {
+        assert sim_entity_pose_table_len(st.entity_pose_offsets) == 0u32
+    })
+
+    // Explicit clear helper and index-0 SimHost entity work.
+    provide { SimHost(sh) } {
+        assert Gpu.entity_pose_offset(e0, POSE_PART_LEFT_ARM, [0.1f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    assert sim_entity_pose_offset(sh, e0, POSE_PART_LEFT_ARM).is_some()
+    sim_clear_entity_poses(sh)
+    assert sim_entity_pose_offset(sh, e0, POSE_PART_LEFT_ARM).is_none()
+}
+
+priv layer EpMockInvoker(): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_GPU || op != OP_GPU_ENTITY_POSE_OFFSET {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some(req) = decode_entity_pose_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out.len() < 1u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        out[0u64] = if req.part == POSE_PART_HEAD && req.rot_rad[0u64] == 0.25f32 { 1u8 } else { 0u8 }
+        1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ep_t_bmod_layer_zero_alloc() -> bool {
+    let ok: bool = true
+    let eid: ai.EntityId = ai.EntityId.from_parts(9u32, 1u32)
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    provide { marrow.VtableInvoker = EpMockInvoker() } {
+        provide { marrow.Gpu = BmodGpuLayer(granted) } {
+            if !Gpu.entity_pose_offset(eid, POSE_PART_HEAD, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+            if Gpu.entity_pose_offset(eid, POSE_PART_BODY, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+            if Gpu.entity_pose_offset(ai.ENTITY_NULL, POSE_PART_HEAD, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+            if Gpu.entity_pose_offset(eid, POSE_PART_COUNT, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+            if Gpu.entity_pose_offset(eid, POSE_PART_HEAD, [nan, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+        }
+        provide { marrow.Gpu = BmodGpuLayer(denied) } {
+            if Gpu.entity_pose_offset(eid, POSE_PART_HEAD, [0.25f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]) { ok = false }
+        }
+    }
+    ok
+}
+
+test "BmodGpuLayer.entity_pose_offset forwards valid requests and rejects denied or invalid calls with zero allocs" {
+    assert ep_t_bmod_layer_zero_alloc()
+}

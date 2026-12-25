@@ -1692,6 +1692,26 @@ pub shareable service Gpu {
     /// Call from `on_world_render_instanced`. Returns the number of valid commands accepted within
     /// `WORLD_TEXT_MAX_PER_FRAME` (`4096`).
     fn world_text_draw(cmds: [WorldTextCmd], utf8_pool: [u8]) -> u32
+    /// Adds a per-frame rotation and translation offset to one canonical body part (`POSE_PART_*`)
+    /// of a vanilla player or living creature on top of vanilla's animation.
+    ///
+    /// Call from `on_frame_begin` (`.FrameBegin`) each frame before vanilla entity models render
+    /// (offsets are cleared automatically at the end of every frame, and on disconnect, world
+    /// change, or shutdown). `rot_rad` is `[x_rot, y_rot, z_rot]` in radians (clamped to
+    /// `[-POSE_ROT_MAX_RAD, POSE_ROT_MAX_RAD]`, vanilla `ModelPart` `ZYX` order). `pos_off` is
+    /// `[x, y, z]` in blocks in vanilla `ModelPart` space (`+X` entity left, `+Y` down, `+Z` back;
+    /// clamped to `[-POSE_POS_MAX_BLOCKS, POSE_POS_MAX_BLOCKS]`, `1.0` block = `16` model pixels).
+    ///
+    /// Multiple calls and multiple mods accumulate additively and clamp per axis. In Minecraft
+    /// `26.4.1`, `hat`, `jacket`, sleeves, and pants are children of their parent `ModelPart`, so
+    /// moving `POSE_PART_HEAD`..`POSE_PART_LEFT_LEG` moves outer layers and matching armor/held-item
+    /// layers too. On quadrupeds, arms map to front legs and legs map to hind legs; on non-humanoid
+    /// winged creatures (such as parrots and chickens), arms map to wings.
+    ///
+    /// All-zero valid offsets return `true` without using a slot. Returns `false` for null entities,
+    /// reserved live entity ID `0`, unknown parts, non-finite floats, server-side/denied calls, or
+    /// when the per-frame table already holds `POSE_MAX_ENTITIES` (`256`) distinct entities.
+    fn entity_pose_offset(entity: ai.EntityId, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

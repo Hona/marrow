@@ -1,0 +1,330 @@
+namespace runtime
+
+// Client-only, per-frame additive entity body-part pose bridge:
+// - Blood -> Java: `MRHI_RES_ENTITY_POSE` (`29`) via `CMD_MRHI_RESOURCE`.
+//   Header (16 B): `[subop: u32 = 29, flags: u32, count: u32, reserved: u32 = 0]`
+//   Entries (32 B * count, 0 <= count <= 64):
+//     `[mc_entity_id: u32, part: u32, rx: f32, ry: f32, rz: f32, px: f32, py: f32, pz: f32]`
+//
+// Zero `HostAbi` / `ABI_SCHEMA_HASH` impact and zero new `HOOK_*` bits.
+// Idle frames (no pending pose entries and no pending clear) do zero work and zero allocations.
+
+/// `CMD_MRHI_RESOURCE` sub-op: batched per-frame additive entity pose offsets.
+pub const MRHI_RES_ENTITY_POSE: u32 = 29u32
+/// Byte size of the `MRHI_RES_ENTITY_POSE` header (`16` bytes).
+pub const MRHI_RES_ENTITY_POSE_HDR_BYTES: u64 = 16u64
+/// Byte size of one `MRHI_RES_ENTITY_POSE` entry (`32` bytes).
+pub const MRHI_RES_ENTITY_POSE_ENTRY_BYTES: u64 = 32u64
+/// Maximum entries packed into a single `MRHI_RES_ENTITY_POSE` packet (`64`).
+pub const MRHI_RES_ENTITY_POSE_MAX_BATCH: u32 = 64u32
+/// Maximum byte size of a single `MRHI_RES_ENTITY_POSE` packet (`16 + 64 * 32 = 2064` bytes).
+pub const MRHI_RES_ENTITY_POSE_MAX_BYTES: u64 = 2064u64
+
+/// `MRHI_RES_ENTITY_POSE` `flags` bit 0: clear the host's per-frame pose table before applying entries.
+pub const ENTITY_POSE_FLAG_CLEAR: u32 = 1u32 << 0u32
+/// Bitmask of all recognized `MRHI_RES_ENTITY_POSE` flags.
+pub const ENTITY_POSE_FLAG_VALID_MASK: u32 = ENTITY_POSE_FLAG_CLEAR
+
+/// Per-frame additive entity pose accumulator stored on `LodBridgeState`.
+pub struct EntityPoseBridgeState {
+    /// Pending unflushed additive pose deltas for the current frame (capped at `POSE_MAX_ENTITIES`).
+    pub table: marrow.SimEntityPoseTable
+    /// 256-bit mask of mod slots that contributed a non-zero pose offset in the current frame.
+    pub contrib_slots: [u64; 4]
+    /// `true` when an `ENTITY_POSE_FLAG_CLEAR` packet must be pushed to `clientCmd`.
+    pub pending_clear: bool
+    /// `true` once at least one non-empty pose packet was pushed since the last frame end or clear.
+    pub sent_this_frame: bool
+}
+
+/// Creates an empty `EntityPoseBridgeState` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_pose_state_new() -> EntityPoseBridgeState {
+    EntityPoseBridgeState {
+        table: marrow.sim_entity_pose_table_new(),
+        contrib_slots: [0u64; 4],
+        pending_clear: false,
+        sent_this_frame: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_mask_any(m: [u64; 4]) -> bool {
+    m[0u64] != 0u64 || m[1u64] != 0u64 || m[2u64] != 0u64 || m[3u64] != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_mask_has(m: [u64; 4], slot: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS {
+        return false
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    (m[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_mask_set(mut m: [u64; 4], slot: u32, on: bool) {
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let w: u64 = (slot >> 6u32).to_u64()
+    let bit: u64 = 1u64 << (slot & 63u32).to_u64()
+    if on {
+        m[w] = m[w] | bit
+    } else {
+        m[w] = m[w] & (std.u64.MAX ^ bit)
+    }
+}
+
+/// Encodes a 16-byte `MRHI_RES_ENTITY_POSE` header into `out[0..16]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_entity_pose_hdr(mut out: [u8], flags: u32, count: u32) -> bool {
+    if out.len() < MRHI_RES_ENTITY_POSE_HDR_BYTES
+        || (flags & (std.u32.MAX ^ ENTITY_POSE_FLAG_VALID_MASK)) != 0u32
+        || count > MRHI_RES_ENTITY_POSE_MAX_BATCH
+    {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, MRHI_RES_ENTITY_POSE)
+    wire.put_u32_le(mut out, 4u64, flags)
+    wire.put_u32_le(mut out, 8u64, count)
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    true
+}
+
+/// Encodes one 32-byte `MRHI_RES_ENTITY_POSE` entry at `out[off..off + 32]`.
+@budget(max_heap_allocs: 0)
+pub fn rt_mrhi_encode_entity_pose_entry(
+    mut out: [u8],
+    off: u64,
+    mc_entity_id: u32,
+    part: u32,
+    rot_rad: [f32; 3],
+    pos_off: [f32; 3],
+) -> bool {
+    if out.len() < MRHI_RES_ENTITY_POSE_ENTRY_BYTES
+        || off > out.len() - MRHI_RES_ENTITY_POSE_ENTRY_BYTES
+        || mc_entity_id == 0u32
+        || !marrow.entity_pose_part_valid(part)
+        || !std.f32.is_finite(rot_rad[0u64])
+        || !std.f32.is_finite(rot_rad[1u64])
+        || !std.f32.is_finite(rot_rad[2u64])
+        || !std.f32.is_finite(pos_off[0u64])
+        || !std.f32.is_finite(pos_off[1u64])
+        || !std.f32.is_finite(pos_off[2u64])
+    {
+        return false
+    }
+    wire.put_u32_le(mut out, off, mc_entity_id)
+    wire.put_u32_le(mut out, off + 4u64, part)
+    wire.put_f32_le(mut out, off + 8u64, marrow.entity_pose_clamp_rot(rot_rad[0u64]))
+    wire.put_f32_le(mut out, off + 12u64, marrow.entity_pose_clamp_rot(rot_rad[1u64]))
+    wire.put_f32_le(mut out, off + 16u64, marrow.entity_pose_clamp_rot(rot_rad[2u64]))
+    wire.put_f32_le(mut out, off + 20u64, marrow.entity_pose_clamp_pos(pos_off[0u64]))
+    wire.put_f32_le(mut out, off + 24u64, marrow.entity_pose_clamp_pos(pos_off[1u64]))
+    wire.put_f32_le(mut out, off + 28u64, marrow.entity_pose_clamp_pos(pos_off[2u64]))
+    true
+}
+
+/// Drops all pending entity pose offsets locally, optionally scheduling an `ENTITY_POSE_FLAG_CLEAR`
+/// packet if any pose packet was already sent to the host this frame.
+@budget(max_heap_allocs: 0)
+pub fn rt_pose_drop_all_local(mut pose: EntityPoseBridgeState, emit_host_clear: bool) {
+    let need_host_clear: bool = pose.sent_this_frame || pose.pending_clear
+    marrow.sim_entity_pose_table_clear(mut pose.table)
+    pose.contrib_slots = [0u64; 4]
+    pose.sent_this_frame = false
+    if emit_host_clear && need_host_clear {
+        pose.pending_clear = true
+    } else if !emit_host_clear {
+        pose.pending_clear = false
+    }
+}
+
+/// Resets runtime-side per-frame pose tracking at end of frame (the host clears its own table in
+/// `Mc264Adapter.onFrameEnd`). Keeps reserved `Vec` capacity with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn rt_pose_end_frame(mut pose: EntityPoseBridgeState) {
+    marrow.sim_entity_pose_table_clear(mut pose.table)
+    pose.contrib_slots = [0u64; 4]
+    pose.sent_this_frame = false
+}
+
+/// Clears `slot` from the current frame's pose contributors. When `slot` was the sole contributor
+/// this frame, drops the frame's pending poses and schedules a host clear immediately (for example
+/// on mid-frame quarantine, disable, or unload).
+@budget(max_heap_allocs: 0)
+pub fn rt_pose_clear_slot(mut b: HostBridge, slot: u32) {
+    if !pose_mask_has(b.lod.pose.contrib_slots, slot) {
+        return
+    }
+    pose_mask_set(mut b.lod.pose.contrib_slots, slot, false)
+    if !pose_mask_any(b.lod.pose.contrib_slots) {
+        rt_pose_drop_all_local(mut b.lod.pose, true)
+    }
+}
+
+/// Accumulates an additive, clamped body-part pose offset for `entity` on behalf of `mod_slot`.
+///
+/// Rejects out-of-range slots, null entities, Minecraft's reserved entity ID `0`, unknown parts,
+/// non-finite floats, and overflow past `POSE_MAX_ENTITIES` (`256`).
+pub fn rt_pose_add(
+    mut b: HostBridge,
+    mod_slot: u32,
+    entity: ai.EntityId,
+    part: u32,
+    rot_rad: [f32; 3],
+    pos_off: [f32; 3],
+) -> bool {
+    if mod_slot >= MAX_MOD_SLOTS || !marrow.entity_pose_args_valid(entity, part, rot_rad, pos_off) {
+        return false
+    }
+    let mc_id: u32 = (entity.bits & 0xFFFF_FFFFu64).to_u32()
+    if mc_id == 0u32 {
+        return false
+    }
+    if marrow.entity_pose_is_zero(rot_rad, pos_off) {
+        return true
+    }
+    let key: ai.EntityId = ai.EntityId.from_parts(mc_id, 1u32)
+    if !marrow.sim_entity_pose_table_add(mut b.lod.pose.table, key, part, rot_rad, pos_off) {
+        return false
+    }
+    pose_mask_set(mut b.lod.pose.contrib_slots, mod_slot, true)
+    true
+}
+
+priv fn pose_push_packet(mut b: HostBridge, pkt: [u8]) -> bool needs { sys.SysC } {
+    if b.mrhi_arena_addr != 0u64 && pkt.len() > MRHI_RES_ENTITY_POSE_HDR_BYTES {
+        let empty: [u8; 0] = []
+        if mrhi_try_push_arena_parts(mut b, wire.CMD_MRHI_RESOURCE, 0u16, empty, pkt, 0u64, 0u64) {
+            return true
+        }
+    }
+    mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, pkt)
+}
+
+/// Flushes pending `MRHI_RES_ENTITY_POSE` (`29`) packets onto `clientCmd` in batches of up to `64`
+/// entries. Returns the number of packets pushed (`0` immediately when idle).
+pub fn rt_flush_pending_pose(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if !b.lod.pose.pending_clear && b.lod.pose.table.entries.is_empty() {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let buf: [u8; 2064] = [0u8; 2064]
+    let batch_ei: [u16; 64] = [0u16; 64]
+    let batch_p: [u8; 64] = [0u8; 64]
+    let n_ent: u64 = b.lod.pose.table.entries.len()
+    let ei: u64 = 0u64
+    let pi: u32 = 0u32
+    let stopped: bool = false
+
+    while ei < n_ent && !stopped {
+        let count: u32 = 0u32
+        while ei < n_ent && count < MRHI_RES_ENTITY_POSE_MAX_BATCH {
+            let mask: u32 = b.lod.pose.table.entries[ei].part_mask
+            if mask == 0u32 {
+                ei += 1u64
+                pi = 0u32
+                continue
+            }
+            let mc_id: u32 = (b.lod.pose.table.entries[ei].entity_bits & 0xFFFF_FFFFu64).to_u32()
+            while pi < marrow.POSE_PART_COUNT && count < MRHI_RES_ENTITY_POSE_MAX_BATCH {
+                let bit: u32 = 1u32 << pi
+                if (mask & bit) != 0u32 {
+                    let base: u64 = pi.to_u64() * 6u64
+                    let rot: [f32; 3] = [
+                        b.lod.pose.table.entries[ei].vals[base],
+                        b.lod.pose.table.entries[ei].vals[base + 1u64],
+                        b.lod.pose.table.entries[ei].vals[base + 2u64],
+                    ]
+                    let pos: [f32; 3] = [
+                        b.lod.pose.table.entries[ei].vals[base + 3u64],
+                        b.lod.pose.table.entries[ei].vals[base + 4u64],
+                        b.lod.pose.table.entries[ei].vals[base + 5u64],
+                    ]
+                    let off: u64 = MRHI_RES_ENTITY_POSE_HDR_BYTES + count.to_u64() * MRHI_RES_ENTITY_POSE_ENTRY_BYTES
+                    if rt_mrhi_encode_entity_pose_entry(mut buf, off, mc_id, pi, rot, pos) {
+                        batch_ei[count.to_u64()] = ei.to_u16()
+                        batch_p[count.to_u64()] = pi.to_u8()
+                        count += 1u32
+                    }
+                }
+                pi += 1u32
+            }
+            if pi >= marrow.POSE_PART_COUNT {
+                ei += 1u64
+                pi = 0u32
+            }
+        }
+        if count == 0u32 {
+            break
+        }
+        let flags: u32 = if b.lod.pose.pending_clear { ENTITY_POSE_FLAG_CLEAR } else { 0u32 }
+        let _hok: bool = rt_mrhi_encode_entity_pose_hdr(mut buf, flags, count)
+        let total: u64 = MRHI_RES_ENTITY_POSE_HDR_BYTES + count.to_u64() * MRHI_RES_ENTITY_POSE_ENTRY_BYTES
+        if !pose_push_packet(mut b, buf[0u64..total]) {
+            stopped = true
+            break
+        }
+        b.lod.pose.pending_clear = false
+        b.lod.pose.sent_this_frame = true
+        pushed += 1u64
+        let k: u64 = 0u64
+        while k < count.to_u64() {
+            let cei: u64 = batch_ei[k].to_u64()
+            let cp: u32 = batch_p[k].to_u32()
+            let cbit: u32 = 1u32 << cp
+            b.lod.pose.table.entries[cei].part_mask = b.lod.pose.table.entries[cei].part_mask & (std.u32.MAX ^ cbit)
+            k += 1u64
+        }
+    }
+
+    if !stopped {
+        marrow.sim_entity_pose_table_clear(mut b.lod.pose.table)
+        if b.lod.pose.pending_clear {
+            let hdr: [u8; 16] = [0u8; 16]
+            let _hok: bool = rt_mrhi_encode_entity_pose_hdr(mut hdr, ENTITY_POSE_FLAG_CLEAR, 0u32)
+            if mrhi_push_client_cmd(b, wire.CMD_MRHI_RESOURCE, hdr) {
+                b.lod.pose.pending_clear = false
+                b.lod.pose.sent_this_frame = false
+                pushed += 1u64
+            }
+        }
+    }
+    pushed
+}
+
+/// Dispatches `OP_GPU_ENTITY_POSE_OFFSET` for `mod_slot` (client-only, gated on `.Render`).
+pub fn rt_svc_dispatch_gpu_pose(
+    bh: u64,
+    mod_slot: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if in_bytes.len() != marrow.ENTITY_POSE_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let .Some(req) = marrow.decode_entity_pose_req(in_bytes) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let ok: bool = rt_pose_add(mut b_sl[0u64], mod_slot, req.entity, req.part, req.rot_rad, req.pos_off)
+    svc_reply_bool(out_ptr, out_cap, ok)
+}

@@ -1414,6 +1414,7 @@ priv layer MinimalGpuV2Compat: Gpu {
     fn set_block_outline_hidden(_hidden: bool) -> bool { false }
     fn world_item_draw(_instances: [WorldItemInstance]) -> u32 { 0u32 }
     fn world_text_draw(_cmds: [WorldTextCmd], _utf8_pool: [u8]) -> u32 { 0u32 }
+    fn entity_pose_offset(_entity: ai.EntityId, _part: u32, _rot_rad: [f32; 3], _pos_off: [f32; 3]) -> bool { false }
 }
 
 priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
@@ -4229,7 +4230,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 344u32
+    assert SDK_OP_COUNT == 345u32
+    assert is_compatible_sdk_schema_hash(0x25691876300EC79Du64)
     assert is_compatible_sdk_schema_hash(0xA8CDE4E180470A45u64)
     assert is_compatible_sdk_schema_hash(0x5B10CFC87C3EC92Au64)
     assert is_compatible_sdk_schema_hash(0xE9B187D02C71154Au64)

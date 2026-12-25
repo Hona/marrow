@@ -1,0 +1,358 @@
+namespace marrow
+
+// Client-only, per-frame additive body-part pose offsets for vanilla players and
+// living creatures (`Gpu.entity_pose_offset`, `OP_GPU_ENTITY_POSE_OFFSET`).
+//
+// In Minecraft 26.4.1, `HumanoidModel.hat` is a child of `head` (and `PlayerModel`
+// sleeves, pants, and jacket are children of their matching limbs/body), so moving
+// `POSE_PART_HEAD`..`POSE_PART_LEFT_LEG` moves the outer skin layers automatically.
+
+/// `Gpu.entity_pose_offset` part: head (includes `HumanoidModel.hat` and worn head layers in `26.4.1`).
+pub const POSE_PART_HEAD: u32 = 0u32
+/// `Gpu.entity_pose_offset` part: torso/body (includes `PlayerModel.jacket` and cape).
+pub const POSE_PART_BODY: u32 = 1u32
+/// `Gpu.entity_pose_offset` part: right arm (maps to `right_front_leg` on quadrupeds and `right_wing` on non-humanoid winged creatures such as parrots and chickens).
+pub const POSE_PART_RIGHT_ARM: u32 = 2u32
+/// `Gpu.entity_pose_offset` part: left arm (maps to `left_front_leg` on quadrupeds and `left_wing` on non-humanoid winged creatures such as parrots and chickens).
+pub const POSE_PART_LEFT_ARM: u32 = 3u32
+/// `Gpu.entity_pose_offset` part: right leg (maps to `right_hind_leg` on quadrupeds).
+pub const POSE_PART_RIGHT_LEG: u32 = 4u32
+/// `Gpu.entity_pose_offset` part: left leg (maps to `left_hind_leg` on quadrupeds).
+pub const POSE_PART_LEFT_LEG: u32 = 5u32
+/// Number of canonical `POSE_PART_*` indices (`0..POSE_PART_COUNT`).
+pub const POSE_PART_COUNT: u32 = 6u32
+
+/// Maximum distinct entities tracked in the per-frame additive pose table.
+pub const POSE_MAX_ENTITIES: u32 = 256u32
+/// Maximum absolute additive rotation per axis in radians (`2 * pi`).
+pub const POSE_ROT_MAX_RAD: f32 = 6.2831855f32
+/// Maximum absolute additive translation per axis in blocks (`2.0` blocks = `32` model pixels).
+pub const POSE_POS_MAX_BLOCKS: f32 = 2.0f32
+
+/// Exact little-endian vtable request size for `OP_GPU_ENTITY_POSE_OFFSET` (`36` bytes).
+pub const ENTITY_POSE_REQ_WIRE_BYTES: u64 = 36u64
+
+priv const POSE_FLOATS_PER_PART: u64 = 6u64
+
+/// Accumulated additive rotation and translation offset for one entity body part.
+@repr(C)
+@derive(Copy, Eq)
+pub struct EntityPoseOffset {
+    /// Additive Euler rotation `[x_rot, y_rot, z_rot]` in radians (vanilla `ModelPart` `ZYX` order).
+    pub rot_rad: [f32; 3]
+    /// Additive translation `[x, y, z]` in blocks in vanilla `ModelPart` space (`+X` entity left, `+Y` down, `+Z` back).
+    pub pos_off: [f32; 3]
+}
+
+/// Decoded `OP_GPU_ENTITY_POSE_OFFSET` request payload.
+@repr(C)
+@derive(Copy, Eq)
+pub struct EntityPoseReq {
+    /// Target entity handle (non-zero generation).
+    pub entity: ai.EntityId
+    /// Canonical `POSE_PART_*` index (`0..POSE_PART_COUNT`).
+    pub part: u32
+    /// Clamped additive rotation `[x_rot, y_rot, z_rot]` in radians.
+    pub rot_rad: [f32; 3]
+    /// Clamped additive translation `[x, y, z]` in blocks.
+    pub pos_off: [f32; 3]
+}
+
+/// One entity's accumulated per-frame body-part offsets in `SimEntityPoseTable`.
+@derive(Eq)
+pub struct SimEntityPoseEntry {
+    /// Packed `ai.EntityId.bits` key for this entity.
+    pub entity_bits: u64
+    /// Bitmask of active `POSE_PART_*` indices (`bits 0..5`).
+    pub part_mask: u32
+    /// Flat `[rx, ry, rz, px, py, pz]` values for each of the `6` canonical parts.
+    pub vals: [f32; 36]
+}
+
+/// Bounded per-frame additive entity pose table shared by `SimHost` and the live runtime.
+/// Starts empty with zero heap allocations and retains its buffer across `clear()` calls.
+pub struct SimEntityPoseTable {
+    /// Active entity entries for the current frame (at most `POSE_MAX_ENTITIES`).
+    pub entries: Vec<SimEntityPoseEntry>
+}
+
+/// Returns a zeroed `EntityPoseOffset`.
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_offset_zero() -> EntityPoseOffset {
+    EntityPoseOffset {
+        rot_rad: [0.0f32, 0.0f32, 0.0f32],
+        pos_off: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+/// Returns `true` when `part` is a canonical `POSE_PART_*` index (`0..POSE_PART_COUNT`).
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_part_valid(part: u32) -> bool {
+    part < POSE_PART_COUNT
+}
+
+/// Returns `true` when `entity` is non-null (`gen != 0`), `part` is valid, and all 6 floats are finite.
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_args_valid(
+    entity: ai.EntityId,
+    part: u32,
+    rot_rad: [f32; 3],
+    pos_off: [f32; 3],
+) -> bool {
+    (entity.bits >> 32u64) != 0u64
+        && part < POSE_PART_COUNT
+        && std.f32.is_finite(rot_rad[0u64])
+        && std.f32.is_finite(rot_rad[1u64])
+        && std.f32.is_finite(rot_rad[2u64])
+        && std.f32.is_finite(pos_off[0u64])
+        && std.f32.is_finite(pos_off[1u64])
+        && std.f32.is_finite(pos_off[2u64])
+}
+
+/// Returns `true` when every component of `rot_rad` and `pos_off` equals `0.0`.
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_is_zero(rot_rad: [f32; 3], pos_off: [f32; 3]) -> bool {
+    rot_rad[0u64] == 0.0f32
+        && rot_rad[1u64] == 0.0f32
+        && rot_rad[2u64] == 0.0f32
+        && pos_off[0u64] == 0.0f32
+        && pos_off[1u64] == 0.0f32
+        && pos_off[2u64] == 0.0f32
+}
+
+/// Clamps a finite rotation offset in radians to `[-POSE_ROT_MAX_RAD, POSE_ROT_MAX_RAD]`.
+/// Returns `0.0` for non-finite inputs.
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_clamp_rot(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        0.0f32
+    } else if v < -POSE_ROT_MAX_RAD {
+        -POSE_ROT_MAX_RAD
+    } else if v > POSE_ROT_MAX_RAD {
+        POSE_ROT_MAX_RAD
+    } else {
+        v
+    }
+}
+
+/// Clamps a finite translation offset in blocks to `[-POSE_POS_MAX_BLOCKS, POSE_POS_MAX_BLOCKS]`.
+/// Returns `0.0` for non-finite inputs.
+@budget(max_heap_allocs: 0)
+pub fn entity_pose_clamp_pos(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        0.0f32
+    } else if v < -POSE_POS_MAX_BLOCKS {
+        -POSE_POS_MAX_BLOCKS
+    } else if v > POSE_POS_MAX_BLOCKS {
+        POSE_POS_MAX_BLOCKS
+    } else {
+        v
+    }
+}
+
+/// Encodes a 36-byte little-endian `OP_GPU_ENTITY_POSE_OFFSET` request into `out[0..36]`.
+/// Rejects short buffers, null entities, unknown parts, and non-finite floats; clamps finite values.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_pose_req(
+    mut out: [u8],
+    entity: ai.EntityId,
+    part: u32,
+    rot_rad: [f32; 3],
+    pos_off: [f32; 3],
+) -> bool {
+    if out.len() < ENTITY_POSE_REQ_WIRE_BYTES || !entity_pose_args_valid(entity, part, rot_rad, pos_off) {
+        return false
+    }
+    wire.put_u64_le(mut out, 0u64, entity.bits)
+    wire.put_u32_le(mut out, 8u64, part)
+    wire.put_f32_le(mut out, 12u64, entity_pose_clamp_rot(rot_rad[0u64]))
+    wire.put_f32_le(mut out, 16u64, entity_pose_clamp_rot(rot_rad[1u64]))
+    wire.put_f32_le(mut out, 20u64, entity_pose_clamp_rot(rot_rad[2u64]))
+    wire.put_f32_le(mut out, 24u64, entity_pose_clamp_pos(pos_off[0u64]))
+    wire.put_f32_le(mut out, 28u64, entity_pose_clamp_pos(pos_off[1u64]))
+    wire.put_f32_le(mut out, 32u64, entity_pose_clamp_pos(pos_off[2u64]))
+    true
+}
+
+/// Decodes a 36-byte little-endian `OP_GPU_ENTITY_POSE_OFFSET` request.
+/// Rejects wrong lengths, null entities (`gen == 0`), unknown parts, and non-finite floats; clamps finite values.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_pose_req(src: [u8]) -> Option<EntityPoseReq> {
+    if src.len() != ENTITY_POSE_REQ_WIRE_BYTES {
+        return .None
+    }
+    let entity: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(src, 0u64) }
+    let part: u32 = wire.get_u32_le(src, 8u64)
+    let rot: [f32; 3] = [
+        wire.get_f32_le(src, 12u64),
+        wire.get_f32_le(src, 16u64),
+        wire.get_f32_le(src, 20u64),
+    ]
+    let pos: [f32; 3] = [
+        wire.get_f32_le(src, 24u64),
+        wire.get_f32_le(src, 28u64),
+        wire.get_f32_le(src, 32u64),
+    ]
+    if !entity_pose_args_valid(entity, part, rot, pos) {
+        return .None
+    }
+    .Some(EntityPoseReq {
+        entity: entity,
+        part: part,
+        rot_rad: [
+            entity_pose_clamp_rot(rot[0u64]),
+            entity_pose_clamp_rot(rot[1u64]),
+            entity_pose_clamp_rot(rot[2u64]),
+        ],
+        pos_off: [
+            entity_pose_clamp_pos(pos[0u64]),
+            entity_pose_clamp_pos(pos[1u64]),
+            entity_pose_clamp_pos(pos[2u64]),
+        ],
+    })
+}
+
+/// Creates an empty `SimEntityPoseTable` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_pose_table_new() -> SimEntityPoseTable {
+    SimEntityPoseTable {
+        entries: Vec.new<SimEntityPoseEntry>(),
+    }
+}
+
+/// Clears all accumulated per-frame pose entries while keeping reserved capacity.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_pose_table_clear(mut t: SimEntityPoseTable) {
+    if !t.entries.is_empty() {
+        t.entries.clear()
+    }
+}
+
+/// Returns the number of distinct entities currently stored in `t`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_pose_table_len(t: SimEntityPoseTable) -> u32 {
+    t.entries.len().to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_entry_accum(mut e: SimEntityPoseEntry, part: u32, rot_rad: [f32; 3], pos_off: [f32; 3]) {
+    let base: u64 = part.to_u64() * POSE_FLOATS_PER_PART
+    let bit: u32 = 1u32 << part
+    let rx: f32 = entity_pose_clamp_rot(rot_rad[0u64])
+    let ry: f32 = entity_pose_clamp_rot(rot_rad[1u64])
+    let rz: f32 = entity_pose_clamp_rot(rot_rad[2u64])
+    let px: f32 = entity_pose_clamp_pos(pos_off[0u64])
+    let py: f32 = entity_pose_clamp_pos(pos_off[1u64])
+    let pz: f32 = entity_pose_clamp_pos(pos_off[2u64])
+    if (e.part_mask & bit) == 0u32 {
+        e.vals[base] = rx
+        e.vals[base + 1u64] = ry
+        e.vals[base + 2u64] = rz
+        e.vals[base + 3u64] = px
+        e.vals[base + 4u64] = py
+        e.vals[base + 5u64] = pz
+        e.part_mask = e.part_mask | bit
+    } else {
+        e.vals[base] = entity_pose_clamp_rot(e.vals[base] + rx)
+        e.vals[base + 1u64] = entity_pose_clamp_rot(e.vals[base + 1u64] + ry)
+        e.vals[base + 2u64] = entity_pose_clamp_rot(e.vals[base + 2u64] + rz)
+        e.vals[base + 3u64] = entity_pose_clamp_pos(e.vals[base + 3u64] + px)
+        e.vals[base + 4u64] = entity_pose_clamp_pos(e.vals[base + 4u64] + py)
+        e.vals[base + 5u64] = entity_pose_clamp_pos(e.vals[base + 5u64] + pz)
+    }
+}
+
+/// Additively accumulates a clamped pose offset for `(entity, part)` in `t`.
+///
+/// All-zero valid offsets return `true` without consuming a slot. Returns `false` for invalid
+/// arguments or when `t` already holds `POSE_MAX_ENTITIES` distinct entities.
+pub fn sim_entity_pose_table_add(
+    mut t: SimEntityPoseTable,
+    entity: ai.EntityId,
+    part: u32,
+    rot_rad: [f32; 3],
+    pos_off: [f32; 3],
+) -> bool {
+    if !entity_pose_args_valid(entity, part, rot_rad, pos_off) {
+        return false
+    }
+    if entity_pose_is_zero(rot_rad, pos_off) {
+        return true
+    }
+    let key: u64 = entity.bits
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if t.entries[i].entity_bits == key {
+            pose_entry_accum(mut t.entries[i], part, rot_rad, pos_off)
+            return true
+        }
+        i += 1u64
+    }
+    if n >= POSE_MAX_ENTITIES.to_u64() {
+        return false
+    }
+    let entry: SimEntityPoseEntry = SimEntityPoseEntry {
+        entity_bits: key,
+        part_mask: 0u32,
+        vals: [0.0f32; 36],
+    }
+    pose_entry_accum(mut entry, part, rot_rad, pos_off)
+    t.entries.push(move entry)
+    true
+}
+
+/// Returns the accumulated `EntityPoseOffset` for `(entity, part)` in `t`, or `.None` if unset.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_pose_table_get(
+    t: SimEntityPoseTable,
+    entity: ai.EntityId,
+    part: u32,
+) -> Option<EntityPoseOffset> {
+    if t.entries.is_empty() || !entity_pose_part_valid(part) || (entity.bits >> 32u64) == 0u64 {
+        return .None
+    }
+    let bit: u32 = 1u32 << part
+    let n: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if t.entries[i].entity_bits == entity.bits {
+            if (t.entries[i].part_mask & bit) == 0u32 {
+                return .None
+            }
+            let base: u64 = part.to_u64() * POSE_FLOATS_PER_PART
+            return .Some(EntityPoseOffset {
+                rot_rad: [
+                    t.entries[i].vals[base],
+                    t.entries[i].vals[base + 1u64],
+                    t.entries[i].vals[base + 2u64],
+                ],
+                pos_off: [
+                    t.entries[i].vals[base + 3u64],
+                    t.entries[i].vals[base + 4u64],
+                    t.entries[i].vals[base + 5u64],
+                ],
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the accumulated `EntityPoseOffset` recorded in `SimHost` for `(entity, part)` this frame.
+pub fn sim_entity_pose_offset(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    part: u32,
+) -> Option<EntityPoseOffset> {
+    std.sync.Shared.with_mutex<SimState, Option<EntityPoseOffset>>(s, |mut st: SimState| -> Option<EntityPoseOffset> {
+        sim_entity_pose_table_get(st.entity_pose_offsets, entity, part)
+    })
+}
+
+/// Clears all accumulated per-frame entity pose offsets in `SimHost`.
+pub fn sim_clear_entity_poses(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        sim_entity_pose_table_clear(mut st.entity_pose_offsets)
+    })
+}
