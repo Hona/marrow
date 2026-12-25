@@ -1804,7 +1804,7 @@ pub const EXT_HOOK_DISPATCH_TAG: u64 = 1u64 << 62u64
 pub const EXT_HOOK_ID_MASK: u64 = 0xFFFF_FFFFu64
 
 /// Number of assigned extended hooks dispatched through `BMOD_OP_EXT_HOOK`.
-pub const EXT_HOOK_COUNT: u64 = 15u64
+pub const EXT_HOOK_COUNT: u64 = 16u64
 
 /// 1-based extended hook ID for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_ID_PLAYER_DEATH: u32 = 1u32
@@ -1851,6 +1851,9 @@ pub const EXT_HOOK_ID_ANVIL_EVAL: u32 = 14u32
 /// 1-based extended hook ID for server-side `.FeaturePlace` (`on_feature_place`).
 pub const EXT_HOOK_ID_FEATURE_PLACE: u32 = 15u32
 
+/// 1-based extended hook ID for server-side `.ExplosionDetonate` (`on_explosion_detonate`).
+pub const EXT_HOOK_ID_EXPLOSION_DETONATE: u32 = 16u32
+
 /// Extended hook subscription bit (`0`) for server-side `.PlayerDeath` (`on_player_death`).
 pub const EXT_HOOK_PLAYER_DEATH: u64 = 1u64 << 0u64
 
@@ -1895,6 +1898,9 @@ pub const EXT_HOOK_ANVIL_EVAL: u64 = 1u64 << 13u64
 
 /// Extended hook subscription bit (`14`) for server-side `.FeaturePlace` (`on_feature_place`).
 pub const EXT_HOOK_FEATURE_PLACE: u64 = 1u64 << 14u64
+
+/// Extended hook subscription bit (`15`) for server-side `.ExplosionDetonate` (`on_explosion_detonate`).
+pub const EXT_HOOK_EXPLOSION_DETONATE: u64 = 1u64 << 15u64
 
 /// Bitmask covering all assigned extended hooks (`0..EXT_HOOK_COUNT`).
 pub const EXT_HOOK_VALID_MASK: u64 = (1u64 << EXT_HOOK_COUNT) - 1u64
@@ -2011,6 +2017,13 @@ pub const FEATURE_PLACE_BYTES: u64 = 192u64
 pub const FEATURE_PLACE_FLAG_WORLDGEN_REGION: u32 = 1u32 << 0u32
 /// Bitmask of all valid `MFP1` flag bits.
 pub const FEATURE_PLACE_FLAG_MASK: u32 = FEATURE_PLACE_FLAG_WORLDGEN_REGION
+
+/// Little-endian FourCC magic (`"MEX1"`) for `.ExplosionDetonate` mailbox payloads.
+pub const EXPLOSION_DETONATE_MAGIC: u32 = 0x3158_454Du32
+/// Wire format version for `MEX1` `.ExplosionDetonate` mailbox payloads.
+pub const EXPLOSION_DETONATE_VERSION: u16 = 1u16
+/// Fixed little-endian byte size of one `MEX1` payload (`<= PLAYER_LIFE_BYTES`).
+pub const EXPLOSION_DETONATE_BYTES: u64 = 56u64
 
 /// Wire format version for `MCB1` client block-break prediction mailbox payloads.
 pub const CLIENT_BLOCK_BREAK_VERSION: u16 = 1u16

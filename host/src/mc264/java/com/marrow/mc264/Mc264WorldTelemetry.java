@@ -79,7 +79,7 @@ public final class Mc264WorldTelemetry {
             case HostCallCodec.HC_ITEM_TOOLTIP_LINES_SERVER -> hcItemTooltipLinesServer(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_BLOCK_POSSIBLE_PROPS -> hcBlockPossibleProps(ad, in, inLen, out, outCap);
             case HostCallCodec.HC_FLUID_INFO -> hcFluidInfo(in, inLen, out, outCap);
-            default -> HostCallCodec.HC_ERR_UNKNOWN_OP;
+            default -> Mc264ExplosionAnimalOps.handleHostCall(ad, op, in, inLen, out, outCap);
         };
     }
 

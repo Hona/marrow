@@ -300,6 +300,8 @@ public final class PlayerOpsCodec {
         | ITEM_DEFAULT_FIRE_IMMUNE | ITEM_DEFAULT_CLEAR_FIRE_IMMUNE;
     /** {@link #SYNC_OP_OPEN_VANILLA_MENU} kind: player's own 9x3 {@code PlayerEnderChestContainer}. */
     public static final int VANILLA_MENU_ENDER_CHEST = 0;
+    /** {@link #SYNC_OP_OPEN_VANILLA_MENU} kind: portable 3x3 {@code CraftingMenu} ({@code container.crafting}). */
+    public static final int VANILLA_MENU_CRAFTING = 1;
     /** Maximum slot count accepted by {@link #SYNC_OP_COMPONENT_SET_CONTAINER}. */
     public static final int CONTAINER_SET_MAX_SLOTS = 256;
     /** Maximum stack count per slot accepted by {@link #SYNC_OP_COMPONENT_SET_CONTAINER}. */

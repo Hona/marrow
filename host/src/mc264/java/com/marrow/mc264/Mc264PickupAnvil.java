@@ -36,6 +36,22 @@ import net.minecraft.world.item.alchemy.PotionContents;
  */
 public final class Mc264PickupAnvil {
     private static final int DEFAULT_WATER_COLOR_RGB = 0x0038_5DC6;
+    /** Tracks server-side {@code AnvilMenu.cost} slots whose active {@code .AnvilEval} result set {@code xp_cost == 0}. */
+    private static final java.util.Set<DataSlot> ZERO_COST_ANVILS =
+        java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    /**
+     * Tail filter on {@code AnvilMenu.mayPickup(Player, boolean)} allowing pickup when a custom
+     * {@code .AnvilEval} result explicitly set {@code xp_cost == 0}.
+     */
+    public static boolean filterAnvilMayPickup(boolean orig, DataSlot cost, boolean hasStack, Player player) {
+        if (orig) return true;
+        if (!hasStack || cost == null || cost.get() != 0 || player == null) return false;
+        if (player instanceof ServerPlayer) {
+            return ZERO_COST_ANVILS.contains(cost);
+        }
+        return player.level().isClientSide();
+    }
     private static volatile int cachedPotionSize = -1;
     private static volatile Map<Long, byte[]> cachedPotionIds = Collections.emptyMap();
 
@@ -143,6 +159,9 @@ public final class Mc264PickupAnvil {
     public static int onAnvilCreateResult(
         Player player, Container inputSlots, ResultContainer resultSlots, DataSlot cost, String itemName
     ) {
+        if (cost != null) {
+            ZERO_COST_ANVILS.remove(cost);
+        }
         if (!(player instanceof ServerPlayer sp) || inputSlots == null || resultSlots == null || cost == null) {
             return -1;
         }
@@ -187,7 +206,11 @@ public final class Mc264PickupAnvil {
             return -1;
         }
         resultSlots.setItem(0, built);
-        cost.set(Math.max(0, res.xpCost()));
+        int effCost = Math.max(0, res.xpCost());
+        cost.set(effCost);
+        if (effCost == 0) {
+            ZERO_COST_ANVILS.add(cost);
+        }
         return Math.max(0, res.materialCost());
     }
 

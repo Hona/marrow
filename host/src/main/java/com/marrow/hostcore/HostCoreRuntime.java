@@ -678,6 +678,11 @@ public final class HostCoreRuntime {
     /** Custom output returned by {@link #dispatchAnvilEval} when a mod calls {@code WorldWrite.anvil_set_result}. */
     public record AnvilEvalResult(long itemHash, int metaId, int count, int xpCost, int materialCost) {}
     private static final ThreadLocal<AnvilEvalResult[]> ACTIVE_ANVIL_RESULT = new ThreadLocal<>();
+    /** 1-based extended hook ID for server-side {@code .ExplosionDetonate} ({@code on_explosion_detonate}). */
+    public static final int EXT_HOOK_ID_EXPLOSION_DETONATE = 16;
+    /** Little-endian {@code "MEX1"} magic for {@code .ExplosionDetonate} mailbox payloads (56 B). */
+    public static final int EXPLOSION_DETONATE_MAGIC = 0x3158_454D;
+    public static final int EXPLOSION_DETONATE_VERSION = 1;
 
     /** Little-endian FourCC magic ({@code "MPL1"}) for player death/respawn mailbox records. */
     public static final int PLAYER_LIFE_MAGIC = 0x314C504D;
@@ -1925,6 +1930,8 @@ public final class HostCoreRuntime {
     private volatile McntExtDir.SpawnPlacementDef[] spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
     private volatile Map<Long, McntExtDir.ZombieDef> zombiesByEntityHash = Collections.emptyMap();
     private volatile Map<Long, McntExtDir.BlockExt2Def> blockExt2ByHash = Collections.emptyMap();
+    private volatile McntExtDir.PoiTypeDef[] poiTypeDefs = new McntExtDir.PoiTypeDef[0];
+    private volatile McntExtDir.VillagerProfDef[] villagerProfDefs = new McntExtDir.VillagerProfDef[0];
     private static final ThreadLocal<float[]> LAST_ARMOR_PIERCE_OUT = ThreadLocal.withInitial(() -> new float[] { -1.0f });
     private volatile McntDefs.FluidDef[] fluidDefs = new McntDefs.FluidDef[0];
     private volatile NativeBackend.HostSyncCallHandler hostSyncCallHandler;
@@ -5940,6 +5947,8 @@ public final class HostCoreRuntime {
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
         this.blockExt2ByHash = Collections.emptyMap();
+        this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
+        this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
             this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
             this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -6235,6 +6244,8 @@ public final class HostCoreRuntime {
         this.spawnPlacementDefs = new McntExtDir.SpawnPlacementDef[0];
         this.zombiesByEntityHash = Collections.emptyMap();
         this.blockExt2ByHash = Collections.emptyMap();
+        this.poiTypeDefs = new McntExtDir.PoiTypeDef[0];
+        this.villagerProfDefs = new McntExtDir.VillagerProfDef[0];
         this.fluidDefs = new McntDefs.FluidDef[0];
         this.creativeTabDefs = new McntDefs.CreativeTabDef[0];
         this.keybindDefs = new McntDefs.KeybindDef[0];
@@ -7720,7 +7731,8 @@ public final class HostCoreRuntime {
             || id == EXT_HOOK_ID_PROJECTILE_EVENT
             || id == EXT_HOOK_ID_ITEM_PICKUP
             || id == EXT_HOOK_ID_ANVIL_EVAL
-            || id == EXT_HOOK_ID_FEATURE_PLACE;
+            || id == EXT_HOOK_ID_FEATURE_PLACE
+            || id == EXT_HOOK_ID_EXPLOSION_DETONATE;
     }
 
     /** Returns {@code true} when at least one active mod slot subscribes to an extended hook. */
@@ -9732,6 +9744,51 @@ public final class HostCoreRuntime {
         if (box == null || res == null) return false;
         box[0] = res;
         return true;
+    }
+
+    /**
+     * Dispatches the server-side {@code .ExplosionDetonate} extended hook
+     * ({@link #EXT_HOOK_ID_EXPLOSION_DETONATE}, {@code MEX1}, 56 B). Returns {@code true} when
+     * a subscribed mod cancelled the entire explosion via {@code Core.cancel_event()}.
+     */
+    public boolean dispatchExplosionDetonate(
+        int dim, double cx, double cy, double cz, float radius,
+        long sourceEntityBits, int blockCount, int entityCount
+    ) {
+        if (shutdownDone || !initialized || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+            return false;
+        }
+        if (skipIfInNativeDispatch("EXT_HOOK_EXPLOSION_DETONATE", EXT_HOOK_ACTIVE_BIT)) {
+            return false;
+        }
+        final long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null || shutdownDone || (activeHooksMask & EXT_HOOK_ACTIVE_BIT) == 0L) {
+                return false;
+            }
+            long[] saved = new long[7];
+            for (int i = 0; i < 7; i++) saved[i] = frame.getLong(base + (long) i * 8L);
+            try {
+                frame.putInt(base, EXPLOSION_DETONATE_MAGIC);
+                frame.putShort(base + 4L, (short) EXPLOSION_DETONATE_VERSION);
+                frame.putShort(base + 6L, (short) 0);
+                frame.putInt(base + 8L, dim);
+                frame.putInt(base + 12L, Float.floatToRawIntBits(radius));
+                frame.putLong(base + 16L, Double.doubleToRawLongBits(cx));
+                frame.putLong(base + 24L, Double.doubleToRawLongBits(cy));
+                frame.putLong(base + 32L, Double.doubleToRawLongBits(cz));
+                frame.putLong(base + 40L, sourceEntityBits);
+                frame.putInt(base + 48L, Math.max(0, blockCount));
+                frame.putInt(base + 52L, Math.max(0, entityCount));
+                out = dispatch(EXT_HOOK_DISPATCH_TAG | Integer.toUnsignedLong(EXT_HOOK_ID_EXPLOSION_DETONATE));
+            } finally {
+                for (int i = 0; i < 7; i++) frame.putLong(base + (long) i * 8L, saved[i]);
+            }
+        }
+        drainServerCommands();
+        return out > 0 && (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
     /** Truncates a UTF-8 byte array length to {@code <= maxBytes} without splitting a multi-byte sequence. */
@@ -15148,6 +15205,10 @@ public final class HostCoreRuntime {
     public McntExtDir.ZombieDef zombieDef(long entityHash) { return zombiesByEntityHash.get(Long.valueOf(entityHash)); }
     /** Returns the {@code MEXT}/{@code MBX2} block extras v2 descriptor for {@code blockHash}, or {@code null}. */
     public McntExtDir.BlockExt2Def blockExt2(long blockHash) { return blockExt2ByHash.get(Long.valueOf(blockHash)); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MPOI} {@code PoiType} definitions. */
+    public McntExtDir.PoiTypeDef[] poiTypeDefs() { return poiTypeDefs.clone(); }
+    /** Returns a defensive copy of loaded {@code MEXT}/{@code MVPR} {@code VillagerProfession} definitions. */
+    public McntExtDir.VillagerProfDef[] villagerProfDefs() { return villagerProfDefs.clone(); }
     /** Returns {@code true} when at least one {@code MEXT}/{@code MBAP} {@code animateTick} particle binding is loaded. */
     public boolean hasBlockAnimParticles() { return !blockAnimParticlesByHash.isEmpty(); }
     /** Returns the {@code MEXT}/{@code MBAP} {@code animateTick} particle binding for {@code blockHash}, or {@code null}. */
@@ -15208,6 +15269,20 @@ public final class HostCoreRuntime {
                 if (b2 != null && b2.blockHash() != 0L) m.put(Long.valueOf(b2.blockHash()), b2);
             }
             this.blockExt2ByHash = Collections.unmodifiableMap(m);
+        }
+        McntExtDir.PoiTypeDef[] addPoi = ext.poiTypes();
+        if (addPoi.length > 0) {
+            McntExtDir.PoiTypeDef[] prev = this.poiTypeDefs;
+            McntExtDir.PoiTypeDef[] merged = java.util.Arrays.copyOf(prev, prev.length + addPoi.length);
+            System.arraycopy(addPoi, 0, merged, prev.length, addPoi.length);
+            this.poiTypeDefs = merged;
+        }
+        McntExtDir.VillagerProfDef[] addVp = ext.villagerProfs();
+        if (addVp.length > 0) {
+            McntExtDir.VillagerProfDef[] prev = this.villagerProfDefs;
+            McntExtDir.VillagerProfDef[] merged = java.util.Arrays.copyOf(prev, prev.length + addVp.length);
+            System.arraycopy(addVp, 0, merged, prev.length, addVp.length);
+            this.villagerProfDefs = merged;
         }
     }
     /** Merges {@code MPRJ}, {@code MIT2}, and {@code MIAM} sub-tables from a parsed {@code MEXT} bundle. */

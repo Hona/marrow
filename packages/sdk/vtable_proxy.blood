@@ -4654,6 +4654,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_item_frame_canvas_locked(mut st.media_extras, slot, item_hash, meta_id, tex_id, frame_tex_id, flags)
         })
     }
+    fn set_entity_glow_overrides(entities: [ai.EntityId]) -> bool {
+        if entities.len() > ENTITY_GLOW_MAX_PER_SLOT { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_entity_glow_locked(mut st.expl_animal, slot, entities)
+        })
+    }
     fn world_entity_draw(instances: [WorldEntityInstance]) -> u32 {
         if instances.len() == 0u64 { return 0u32 }
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
@@ -6977,6 +6985,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, Option<u32>>(s, |mut st: SimState| -> Option<u32> {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return .None }
             sim_fluid_to_block_locked(st.automation, fluid_hash)
+        })
+    }
+    fn animal_can_breed_with(entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 { return false }
+            sim_animal_can_breed_with_locked(st.expl_animal, entity, item_hash, meta_id)
         })
     }
     fn item_fuel_info(dim: i32, item_hash: u64, meta_id: u32) -> Option<FuelInfo> {
@@ -10019,6 +10033,43 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 i += 1u64
             }
             .None
+        })
+    }
+    fn animal_set_in_love(entity: ai.EntityId, player_id: u32, ticks: i32) -> bool {
+        let _p: u32 = player_id
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_animal_set_in_love_locked(mut st.expl_animal, entity, ticks)
+        })
+    }
+    fn explosion_targets(kind: u8, start: u32, mut out: [u8]) -> u32 {
+        if kind != EXPLOSION_TARGET_BLOCKS && kind != EXPLOSION_TARGET_ENTITIES { return 0u32 }
+        let stride: u64 = if kind == EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }
+        let fit0: u64 = out.len() / stride
+        let fit: u64 = if fit0 < EXPLOSION_TARGETS_PAGE_MAX { fit0 } else { EXPLOSION_TARGETS_PAGE_MAX }
+        let want_bytes: u64 = fit * stride
+        let res: (u32, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (u32, Vec<u8>)>(
+            s, |mut st: SimState| -> (u32, Vec<u8>) {
+                if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                    return (0u32, Vec.new<u8>())
+                }
+                let tmp: Vec<u8> = Vec.filled<u8>(want_bytes, 0u8)
+                let tm: [u8] = tmp.view_of_mut()
+                let total: u32 = sim_explosion_targets_locked(st.expl_animal, kind, start, mut tm)
+                (total, move tmp)
+            })
+        let rem: u64 = if start.to_u64() < res.0.to_u64() { res.0.to_u64() - start.to_u64() } else { 0u64 }
+        let w: u64 = if rem < fit { rem } else { fit }
+        let bytes: u64 = w * stride
+        let bv: [u8] = res.1.view_of()
+        let i: u64 = 0u64
+        while i < bytes && i < bv.len() { out[i] = bv[i]; i += 1u64 }
+        res.0
+    }
+    fn explosion_remove(kind: u8, indices: [u32]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 { return false }
+            sim_explosion_remove_locked(mut st.expl_animal, kind, indices)
         })
     }
     fn random_tick_block(dim: i32, x: i32, y: i32, z: i32) -> bool {

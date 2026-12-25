@@ -191,6 +191,8 @@ public final class Mc264Hooks {
     public static final String WORLD_OPS = "com/marrow/mc264/Mc264WorldOps";
     public static final String ITEM_PROPS = "com/marrow/mc264/Mc264ItemProps";
     public static final String RANGED_ITEMS = "com/marrow/mc264/MarrowRangedItems";
+    public static final String EXPLOSION_ANIMAL_OPS = "com/marrow/mc264/Mc264ExplosionAnimalOps";
+    public static final String VILLAGER_POI = "com/marrow/mc264/Mc264VillagerPoi";
     public static final String BIOME_CLIMATE = "com/marrow/mc264/Mc264BiomeClimate";
     public static final String CLIENT_PARTICLES = "com/marrow/mc264/Mc264ClientParticles";
     public static final String WEATHER_CTRL = "com/marrow/mc264/Mc264WeatherControl";
@@ -370,6 +372,8 @@ public final class Mc264Hooks {
     public static final String CLS_BEEHIVE_BLOCK = "net/minecraft/world/level/block/BeehiveBlock";
     public static final String CLS_TRIP_WIRE_BLOCK = "net/minecraft/world/level/block/TripWireBlock";
     public static final String CLS_MATCH_TOOL = "net/minecraft/world/level/storage/loot/predicates/MatchTool";
+    public static final String CLS_SERVER_EXPLOSION = "net/minecraft/world/level/ServerExplosion";
+    public static final String CLS_POI_TYPES = "net/minecraft/world/entity/ai/village/poi/PoiTypes";
     public static final String CLS_TOOLTIP_FLAG = "net/minecraft/world/item/TooltipFlag";
     public static final String DESC_ADD_DETAILS_TO_TOOLTIP =
         "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/item/component/TooltipDisplay;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;Ljava/util/function/Consumer;)V";
@@ -2339,6 +2343,43 @@ public final class Mc264Hooks {
                     "(Lnet/minecraft/world/item/ItemInstance;)Z"),
                 RANGED_ITEMS, "testMatchToolPredicate",
                 "(Lnet/minecraft/advancements/predicates/ItemPredicate;Lnet/minecraft/world/item/ItemInstance;)Z")
+        )),
+        // .ExplosionDetonate: filter affected blocks and entities before hurtEntities / interactWithBlocks.
+        Map.entry(CLS_SERVER_EXPLOSION, List.of(
+            Hook.beforeInvoke(
+                "explode", "()I",
+                InvokeMatch.first(CLS_SERVER_EXPLOSION, "hurtEntities", "()V"),
+                EXPLOSION_ANIMAL_OPS, "onBeforeHurtEntities",
+                "(Lnet/minecraft/world/level/ServerExplosion;Ljava/util/List;)V",
+                Arg.THIS, Arg.aload(1)),
+            Hook.redirectInvoke(
+                "hurtEntities", "()V",
+                InvokeMatch.first(
+                    "net/minecraft/server/level/ServerLevel",
+                    "getEntities",
+                    "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;"),
+                EXPLOSION_ANIMAL_OPS, "filterHurtEntities",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;"),
+            Hook.exit(
+                "explode", "()I",
+                EXPLOSION_ANIMAL_OPS, "onExplodeExit",
+                "(Lnet/minecraft/world/level/ServerExplosion;)V",
+                Arg.THIS)
+        )),
+        // MEXT/MPOI zero-reflection PoiTypes.TYPE_BY_STATE lookup.
+        Map.entry(CLS_POI_TYPES, List.of(
+            Hook.tailFilterReturn(
+                "forState",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/Optional;",
+                VILLAGER_POI, "filterPoiForState",
+                "(Ljava/util/Optional;Lnet/minecraft/world/level/block/state/BlockState;)Ljava/util/Optional;",
+                Arg.aload(0)),
+            Hook.tailFilterReturn(
+                "hasPoi",
+                "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                VILLAGER_POI, "filterHasPoi",
+                "(ZLnet/minecraft/world/level/block/state/BlockState;)Z",
+                Arg.aload(0))
         ))
     );
 
@@ -4660,8 +4701,26 @@ public final class Mc264Hooks {
                 }
             }
         );
+        var mtdMayPickup = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(ZLnet/minecraft/world/inventory/DataSlot;ZLnet/minecraft/world/entity/player/Player;)Z");
+        var mayPickupXform = java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "mayPickup".equals(mm.methodName().stringValue())
+                && "(Lnet/minecraft/world/entity/player/Player;Z)Z".equals(mm.methodType().stringValue()),
+            (cb, ce) -> {
+                if (ce instanceof java.lang.classfile.instruction.ReturnInstruction ri
+                    && ri.typeKind() == java.lang.classfile.TypeKind.INT) {
+                    cb.aload(0)
+                        .getfield(cdSelf, "cost", cdDataSlot)
+                        .iload(2)
+                        .aload(1)
+                        .invokestatic(cdPickupAnvil, "filterAnvilMayPickup", mtdMayPickup);
+                }
+                cb.with(ce);
+            }
+        );
         byte[] step1 = cf.transformClass(model, createResultXform);
-        return cf.transformClass(cf.parse(step1), setItemNameXform);
+        byte[] step2 = cf.transformClass(cf.parse(step1), setItemNameXform);
+        return cf.transformClass(cf.parse(step2), mayPickupXform);
     }
 
     /**

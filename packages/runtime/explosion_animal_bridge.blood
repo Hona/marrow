@@ -1,0 +1,295 @@
+namespace runtime
+
+// Runtime bridge for Pillar O PR 4 opcodes:
+//   - `WorldRead.animal_can_breed_with` (`HC_ANIMAL_CAN_BREED_WITH = 165`, read-only, Server)
+//   - `WorldWrite.animal_set_in_love` (`HC_ANIMAL_SET_IN_LOVE = 166`, mutating, Server)
+//   - `WorldWrite.explosion_targets` (`HC_EXPLOSION_TARGETS = 167`, read-only, Server)
+//   - `WorldWrite.explosion_remove` (`HC_EXPLOSION_REMOVE = 168`, mutating, Server)
+//   - `Gpu.set_entity_glow_overrides` (`SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423`, mutating, Client)
+
+/// Host sync opcode: check whether a live adult `Animal` can breed (optionally with an item stack).
+pub const HC_ANIMAL_CAN_BREED_WITH: u32 = 165u32
+/// Host sync opcode: put a live adult `Animal` in love mode with optional player credit and duration.
+pub const HC_ANIMAL_SET_IN_LOVE: u32 = 166u32
+/// Host sync opcode: read a page of affected blocks or candidate entities in the active `.ExplosionDetonate`.
+pub const HC_EXPLOSION_TARGETS: u32 = 167u32
+/// Host sync opcode: mark snapshot indices for removal in the active `.ExplosionDetonate`.
+pub const HC_EXPLOSION_REMOVE: u32 = 168u32
+/// Host sync opcode: replace or clear one mod slot's client-side glowing entity override set.
+pub const SYNC_OP_SET_ENTITY_GLOW_OVERRIDES: u32 = 423u32
+
+/// Returns `true` when `op` is a PR 4 `WorldWrite` opcode.
+@budget(max_heap_allocs: 0)
+pub fn rt_is_ww_expl_animal_op(op: u32) -> bool {
+    op >= marrow.OP_WW_ANIMAL_SET_IN_LOVE && op <= marrow.OP_WW_EXPLOSION_REMOVE
+}
+
+priv fn rtw_animal_can_breed_with(b: HostBridge, entity: ai.EntityId, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64 || meta_id == marrow.META_ID_INVALID { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_animal_can_breed_with_locked(b.sim.expl_animal, entity, item_hash, meta_id)
+    }
+    if !b.is_server_hook { return false }
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_u64_le(mut req, 8u64, item_hash)
+    wire.put_u32_le(mut req, 16u64, meta_id)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_read(b, HC_ANIMAL_CAN_BREED_WITH, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_animal_set_in_love(mut b: HostBridge, entity: ai.EntityId, player_id: u32, ticks: i32) -> bool needs { sys.SysC } {
+    if entity.bits == 0u64 || ticks < 0i32 || ticks > marrow.ANIMAL_LOVE_MAX_TICKS { return false }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_animal_set_in_love_locked(mut b.sim.expl_animal, entity, ticks)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut req, 0u64, entity.bits)
+    wire.put_u32_le(mut req, 8u64, player_id)
+    wire.put_i32_le(mut req, 12u64, ticks)
+    let out: [u8; 1] = [0u8; 1]
+    rt_host_sync_call_mut(b, HC_ANIMAL_SET_IN_LOVE, req, mut out) == 1i32 && out[0u64] == 1u8
+}
+
+priv fn rtw_explosion_targets(b: HostBridge, kind: u8, start: u32, mut out: [u8]) -> u32 needs { sys.SysC } {
+    if kind != marrow.EXPLOSION_TARGET_BLOCKS && kind != marrow.EXPLOSION_TARGET_ENTITIES { return 0u32 }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return 0u32 }
+        return marrow.sim_explosion_targets_locked(b.sim.expl_animal, kind, start, mut out)
+    }
+    if !b.is_server_hook { return 0u32 }
+    let stride: u64 = if kind == marrow.EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }
+    let fit0: u64 = out.len() / stride
+    let fit: u64 = if fit0 < marrow.EXPLOSION_TARGETS_PAGE_MAX { fit0 } else { marrow.EXPLOSION_TARGETS_PAGE_MAX }
+    let req: [u8; 12] = [0u8; 12]
+    req[0u64] = kind
+    wire.put_u32_le(mut req, 4u64, start)
+    wire.put_u32_le(mut req, 8u64, fit.to_u32())
+    let resp: [u8; 3080] = [0u8; 3080]
+    let cap: u64 = 8u64 + fit * stride
+    let rc: i32 = rt_host_sync_call_read(b, HC_EXPLOSION_TARGETS, req, mut resp[0u64..cap])
+    if rc < 8i32 { return 0u32 }
+    let total: u32 = wire.get_u32_le(resp, 0u64)
+    let written: u64 = wire.get_u32_le(resp, 4u64).to_u64()
+    let bytes: u64 = written * stride
+    if written > fit || rc.to_u64() < 8u64 + bytes || bytes > out.len() { return 0u32 }
+    let i: u64 = 0u64
+    while i < bytes { out[i] = resp[8u64 + i]; i += 1u64 }
+    total
+}
+
+priv fn rtw_explosion_remove(mut b: HostBridge, kind: u8, indices: [u32]) -> bool needs { sys.SysC } {
+    if (kind != marrow.EXPLOSION_TARGET_BLOCKS && kind != marrow.EXPLOSION_TARGET_ENTITIES)
+        || indices.len() > marrow.EXPLOSION_MAX_BLOCKS
+    {
+        return false
+    }
+    if b.host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b) { return false }
+        return marrow.sim_explosion_remove_locked(mut b.sim.expl_animal, kind, indices)
+    }
+    if !rt_host_sync_mut_allowed(b) { return false }
+    let off: u64 = 0u64
+    let req: [u8; 2056] = [0u8; 2056]
+    let out: [u8; 1] = [0u8; 1]
+    while off < indices.len() || indices.len() == 0u64 {
+        let rem: u64 = indices.len() - off
+        let n: u64 = if rem < marrow.EXPLOSION_REMOVE_BATCH_MAX { rem } else { marrow.EXPLOSION_REMOVE_BATCH_MAX }
+        req[0u64] = kind; req[1u64] = 0u8; req[2u64] = 0u8; req[3u64] = 0u8
+        wire.put_u32_le(mut req, 4u64, n.to_u32())
+        let i: u64 = 0u64
+        while i < n {
+            wire.put_u32_le(mut req, 8u64 + i * 4u64, indices[off + i])
+            i += 1u64
+        }
+        let rc: i32 = rt_host_sync_call_mut(b, HC_EXPLOSION_REMOVE, req[0u64..(8u64 + n * 4u64)], mut out)
+        if rc != 1i32 || out[0u64] != 1u8 { return false }
+        if indices.len() == 0u64 { break }
+        off += n
+    }
+    true
+}
+
+/// Raw-pointer dispatcher for `OP_WR_ANIMAL_CAN_BREED_WITH`.
+pub fn rt_dispatch_wr_animal_breed_raw(
+    bh: u64,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    if in_len != 20u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 20] = [0u8; 20]
+    sys.SysC.msys_mem_copy(in_ptr, mut req)
+    let eid: ai.EntityId = ai.ENTITY_NULL
+    eid.bits = wire.get_u64_le(req, 0u64)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let ok: bool = rtw_animal_can_breed_with(b_sl[0u64], eid, wire.get_u64_le(req, 8u64), wire.get_u32_le(req, 16u64))
+    svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+}
+
+/// Raw-pointer dispatcher for PR 4 `WorldWrite` opcodes (`animal_set_in_love`, `explosion_targets`, `explosion_remove`).
+pub fn rt_dispatch_ww_expl_animal_raw(
+    bh: u64,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if op == marrow.OP_WW_ANIMAL_SET_IN_LOVE {
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 16u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let ticks: i32 = wire.get_i32_le(req, 12u64)
+        if ticks < 0i32 || ticks > marrow.ANIMAL_LOVE_MAX_TICKS { return abi_vtable.SVC_ERR_BAD_ARG }
+        let eid: ai.EntityId = ai.ENTITY_NULL
+        eid.bits = wire.get_u64_le(req, 0u64)
+        let ok: bool = rtw_animal_set_in_love(mut b_sl[0u64], eid, wire.get_u32_le(req, 8u64), ticks)
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if op == marrow.OP_WW_EXPLOSION_TARGETS {
+        if out_cap < 8u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if in_len != 12u32 || in_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let req: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let kind: u8 = req[0u64]
+        if kind != marrow.EXPLOSION_TARGET_BLOCKS && kind != marrow.EXPLOSION_TARGET_ENTITIES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let start: u32 = wire.get_u32_le(req, 4u64)
+        let req_max: u64 = wire.get_u32_le(req, 8u64).to_u64()
+        let stride: u64 = if kind == marrow.EXPLOSION_TARGET_BLOCKS { 12u64 } else { 8u64 }
+        let fit0: u64 = (out_cap.to_u64() - 8u64) / stride
+        let fit1: u64 = if req_max < fit0 { req_max } else { fit0 }
+        let fit: u64 = if fit1 < marrow.EXPLOSION_TARGETS_PAGE_MAX { fit1 } else { marrow.EXPLOSION_TARGETS_PAGE_MAX }
+        let resp: [u8; 3080] = [0u8; 3080]
+        if b_sl[0u64].host_sync_call_fn == 0u64 {
+            if rt_bridge_uses_live_world(b_sl[0u64]) {
+                sys.SysC.msys_mem_write(out_ptr, resp[0u64..8u64])
+                return 8i32
+            }
+            let total: u32 = marrow.sim_explosion_targets_locked(
+                b_sl[0u64].sim.expl_animal, kind, start, mut resp[8u64..(8u64 + fit * stride)])
+            let rem: u64 = if start.to_u64() < total.to_u64() { total.to_u64() - start.to_u64() } else { 0u64 }
+            let w: u64 = if rem < fit { rem } else { fit }
+            wire.put_u32_le(mut resp, 0u64, total)
+            wire.put_u32_le(mut resp, 4u64, w.to_u32())
+            let wn: u64 = 8u64 + w * stride
+            sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+            return wn.to_i32()
+        }
+        wire.put_u32_le(mut req, 8u64, fit.to_u32())
+        let cap: u64 = 8u64 + fit * stride
+        let rc: i32 = rt_host_sync_call_read(b_sl[0u64], HC_EXPLOSION_TARGETS, req, mut resp[0u64..cap])
+        if rc < 8i32 {
+            let z: [u8; 8] = [0u8; 8]
+            sys.SysC.msys_mem_write(out_ptr, z)
+            return 8i32
+        }
+        let wn: u64 = if rc.to_u64() <= cap { rc.to_u64() } else { 8u64 }
+        sys.SysC.msys_mem_write(out_ptr, resp[0u64..wn])
+        return wn.to_i32()
+    }
+    // OP_WW_EXPLOSION_REMOVE (kind:u8@0, pad[3], count:u32@4, indices[count]*4@8, count <= 512)
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let il: u64 = in_len.to_u64()
+    if in_ptr == 0u64 || il < 8u64 || il > 8u64 + marrow.EXPLOSION_REMOVE_BATCH_MAX * 4u64 {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let req: [u8; 2056] = [0u8; 2056]
+    sys.SysC.msys_mem_copy(in_ptr, mut req[0u64..il])
+    let kind: u8 = req[0u64]
+    let count: u64 = wire.get_u32_le(req, 4u64).to_u64()
+    if (kind != marrow.EXPLOSION_TARGET_BLOCKS && kind != marrow.EXPLOSION_TARGET_ENTITIES)
+        || count > marrow.EXPLOSION_REMOVE_BATCH_MAX || il != 8u64 + count * 4u64
+    {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+        let idxs: [u32; 512] = [0u32; 512]
+        let i: u64 = 0u64
+        while i < count { idxs[i] = wire.get_u32_le(req, 8u64 + i * 4u64); i += 1u64 }
+        let ok: bool = marrow.sim_explosion_remove_locked(mut b_sl[0u64].sim.expl_animal, kind, idxs[0u64..count])
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if !rt_host_sync_mut_allowed(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+    let out: [u8; 1] = [0u8; 1]
+    let ok: bool = rt_host_sync_call_mut(b_sl[0u64], HC_EXPLOSION_REMOVE, req[0u64..il], mut out) == 1i32 && out[0u64] == 1u8
+    svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+}
+
+/// Raw-pointer dispatcher for `OP_GPU_SET_ENTITY_GLOW_OVERRIDES` (`SYNC_OP_SET_ENTITY_GLOW_OVERRIDES = 423`).
+pub fn rt_dispatch_gpu_entity_glow_raw(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 { return abi_vtable.SVC_ERR_UNSUPPORTED }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let il: u64 = in_len.to_u64()
+    if (il % 8u64) != 0u64 || (il > 0u64 && in_ptr == 0u64) { return abi_vtable.SVC_ERR_BAD_ARG }
+    let count: u64 = il / 8u64
+    if count > marrow.ENTITY_GLOW_MAX_PER_SLOT { return abi_vtable.SVC_ERR_BAD_ARG }
+    let req: [u8; 2056] = [0u8; 2056]
+    wire.put_u32_le(mut req, 0u64, mod_slot)
+    wire.put_u32_le(mut req, 4u64, count.to_u32())
+    if il > 0u64 {
+        sys.SysC.msys_mem_copy(in_ptr, mut req[8u64..(8u64 + il)])
+    }
+    if b_sl[0u64].host_sync_call_fn == 0u64 {
+        if rt_bridge_uses_live_world(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+        let eids: [ai.EntityId; 256] = [ai.ENTITY_NULL; 256]
+        let i: u64 = 0u64
+        while i < count { eids[i].bits = wire.get_u64_le(req, 8u64 + i * 8u64); i += 1u64 }
+        let ok: bool = marrow.sim_set_entity_glow_locked(mut b_sl[0u64].sim.expl_animal, mod_slot, eids[0u64..count])
+        if ok && mod_slot < CVFX_MAX_SLOTS {
+            let w: u64 = (mod_slot / 64u32).to_u64()
+            let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+            if count > 0u64 {
+                b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] | bit
+            } else {
+                b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] & (~bit)
+            }
+        }
+        return svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+    }
+    if !rt_host_sync_mut_allowed(b_sl[0u64]) { return svc_reply_u8(out_ptr, out_cap, 0u8) }
+    let out: [u8; 1] = [0u8; 1]
+    let ok: bool = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_ENTITY_GLOW_OVERRIDES, req[0u64..(8u64 + il)], mut out) == 1i32 && out[0u64] == 1u8
+    if ok && mod_slot < CVFX_MAX_SLOTS {
+        let w: u64 = (mod_slot / 64u32).to_u64()
+        let bit: u64 = 1u64 << (mod_slot % 64u32).to_u64()
+        if count > 0u64 {
+            b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] | bit
+        } else {
+            b_sl[0u64].client_vfx.active_entity_glow[w] = b_sl[0u64].client_vfx.active_entity_glow[w] & (~bit)
+        }
+    }
+    svc_reply_u8(out_ptr, out_cap, if ok { 1u8 } else { 0u8 })
+}

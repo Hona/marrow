@@ -476,3 +476,22 @@ test "mit2_v2_ranged_scaling_and_rod_shears_bases_round_trip" {
     }
     assert found_bow && found_rod && found_sh
 }
+
+test "mpoi_and_mvpr_round_trip_and_merge" {
+    let b1: ContentPackBuilder = ContentPackBuilder.new()
+    b1.add_poi_type("aa", "engineer", "aa:coffee_machine", 1u16, 1u16)
+    b1.add_villager_profession("aa", "engineer", "aa:engineer", "aa:work_engineer", "entity.minecraft.villager.aa.engineer", "1=aa:engineer/level_1,2=aa:engineer/level_2")
+    let .Ok(r1) = b1.finish_checked() else { assert false; return }
+    let b2: ContentPackBuilder = ContentPackBuilder.new()
+    b2.add_poi_type("mi", "industrialist", "mi:forge_hammer", 1u16, 2u16)
+    let .Ok(r2) = b2.finish_checked() else { assert false; return }
+    let .Ok(rm) = merge_content_packs_strict([r1, r2]) else { assert false; return }
+    let raw: [u8] = rm.view_of()
+    let .Ok(vm) = ContentPackView.open(raw) else { assert false; return }
+    assert vm.poi_type_count() == 2u32
+    assert vm.villager_prof_count() == 1u32
+    let .Some(vp) = vm.villager_prof_at(raw, 0u32) else { assert false; return }
+    assert vp.id_hash == id_hash("aa", "engineer")
+    assert std.bytes.eq(vm.read_str(raw, vp.poi_off, vp.poi_len), "aa:engineer")
+    assert std.bytes.eq(vm.read_str(raw, vp.trades_off, vp.trades_len), "1=aa:engineer/level_1,2=aa:engineer/level_2")
+}

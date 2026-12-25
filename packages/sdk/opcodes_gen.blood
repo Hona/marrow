@@ -631,6 +631,8 @@ pub const OP_GPU_SET_HELD_CANVAS: u32 = 0x0652u32
 pub const OP_GPU_SET_ITEM_FRAME_CANVAS: u32 = 0x0653u32
 /// Generated SDK vtable opcode for `OP_GPU_WORLD_ENTITY_DRAW`.
 pub const OP_GPU_WORLD_ENTITY_DRAW: u32 = 0x0654u32
+/// Generated SDK vtable opcode for `OP_GPU_SET_ENTITY_GLOW_OVERRIDES`.
+pub const OP_GPU_SET_ENTITY_GLOW_OVERRIDES: u32 = 0x0655u32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -949,6 +951,8 @@ pub const OP_WR_ITEM_COMPONENTS_SNBT: u32 = 0x079Du32
 pub const OP_WR_ITEM_TOOLTIP_LINES_SERVER: u32 = 0x079Eu32
 /// Generated SDK vtable opcode for `OP_WR_BLOCK_POSSIBLE_PROPS`.
 pub const OP_WR_BLOCK_POSSIBLE_PROPS: u32 = 0x079Fu32
+/// Generated SDK vtable opcode for `OP_WR_ANIMAL_CAN_BREED_WITH`.
+pub const OP_WR_ANIMAL_CAN_BREED_WITH: u32 = 0x07A0u32
 /// Generated SDK vtable opcode for `OP_WW_SET_BLOCK`.
 pub const OP_WW_SET_BLOCK: u32 = 0x0801u32
 /// Generated SDK vtable opcode for `OP_WW_FILL_BOX`.
@@ -1239,6 +1243,12 @@ pub const OP_WW_SET_BLOCK_SHAPE: u32 = 0x088Fu32
 pub const OP_WW_PLACE_FEATURE: u32 = 0x0890u32
 /// Generated SDK vtable opcode for `OP_WW_ENTITY_SET_CARRIER`.
 pub const OP_WW_ENTITY_SET_CARRIER: u32 = 0x0891u32
+/// Generated SDK vtable opcode for `OP_WW_ANIMAL_SET_IN_LOVE`.
+pub const OP_WW_ANIMAL_SET_IN_LOVE: u32 = 0x0892u32
+/// Generated SDK vtable opcode for `OP_WW_EXPLOSION_TARGETS`.
+pub const OP_WW_EXPLOSION_TARGETS: u32 = 0x0893u32
+/// Generated SDK vtable opcode for `OP_WW_EXPLOSION_REMOVE`.
+pub const OP_WW_EXPLOSION_REMOVE: u32 = 0x0894u32
 /// Generated SDK vtable opcode for `OP_SAVE_SAVE_BLOB`.
 pub const OP_SAVE_SAVE_BLOB: u32 = 0x0901u32
 /// Generated SDK vtable opcode for `OP_SAVE_LOAD_BLOB`.
@@ -1383,17 +1393,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 686u32
+pub const SDK_OP_COUNT: u32 = 691u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x951DB858ADF1B546u64
+pub const SDK_SCHEMA_HASH: u64 = 0x14EDE9F0A71C9F16u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,84,159,145,5,16,15,9,7,5,3,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,133,85,160,148,5,16,15,9,7,5,3,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x14EDE9F0A71C9F16u64 => true,
         0x951DB858ADF1B546u64 => true,
         0x7AFAFDFFFF39A1FDu64 => true,
         0xEBFE82A142B3FF4Cu64 => true,
@@ -1518,9 +1529,9 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 22u32,
         4u32 => 4u32,
         5u32 => 133u32,
-        6u32 => 84u32,
-        7u32 => 159u32,
-        8u32 => 145u32,
+        6u32 => 85u32,
+        7u32 => 160u32,
+        8u32 => 148u32,
         9u32 => 5u32,
         10u32 => 16u32,
         11u32 => 15u32,

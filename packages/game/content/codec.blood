@@ -228,6 +228,8 @@ pub struct ContentPackBuilder {
     priv spawn_placements: Vec<SpawnPlacementEntry>
     priv zombies: Vec<ZombieDefEntry>
     priv block_ext2: Vec<BlockExt2Entry>
+    priv poi_types: Vec<PoiTypeEntry>
+    priv villager_profs: Vec<VillagerProfEntry>
 }
 
 /// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
@@ -276,6 +278,8 @@ pub struct ContentPackView {
     priv spawn_placements: TableSpan
     priv zombies: TableSpan
     priv block_ext2: TableSpan
+    priv poi_types: TableSpan
+    priv villager_profs: TableSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +514,8 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         spawn_placements: Vec.new<SpawnPlacementEntry>()
         zombies: Vec.new<ZombieDefEntry>()
         block_ext2: Vec.new<BlockExt2Entry>()
+        poi_types: Vec.new<PoiTypeEntry>()
+        villager_profs: Vec.new<VillagerProfEntry>()
     }
 }
 
@@ -4879,6 +4885,8 @@ priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
         spawn_placements: trailing.mext.mspn
         zombies: trailing.mext.mzmb
         block_ext2: trailing.mext.mbx2
+        poi_types: trailing.mext.mpoi
+        villager_profs: trailing.mext.mvpr
     }
 }
 

@@ -951,13 +951,32 @@ public final class Mc264WorldOps {
         int kind = in[4] & 0xFF;
         if (in[5] != 0 || in[6] != 0 || in[7] != 0
             || srv == null || !srv.isSameThread()
-            || kind != PlayerOpsCodec.VANILLA_MENU_ENDER_CHEST) {
+            || (kind != PlayerOpsCodec.VANILLA_MENU_ENDER_CHEST && kind != PlayerOpsCodec.VANILLA_MENU_CRAFTING)) {
             out[0] = 0;
             return 1;
         }
         ServerPlayer sp = findPlayer(srv, mcId);
         if (sp == null || sp.isRemoved() || !sp.isAlive() || sp.isSpectator()) {
             out[0] = 0;
+            return 1;
+        }
+        if (kind == PlayerOpsCodec.VANILLA_MENU_CRAFTING) {
+            OptionalInt cid = sp.openMenu(new SimpleMenuProvider(
+                (syncId, inv, p) -> {
+                    if (p != sp) return null;
+                    return new net.minecraft.world.inventory.CraftingMenu(
+                        syncId, inv,
+                        net.minecraft.world.inventory.ContainerLevelAccess.create(sp.level(), sp.blockPosition())
+                    ) {
+                        @Override
+                        public boolean stillValid(Player viewer) {
+                            return viewer == sp && !sp.isRemoved() && sp.isAlive() && !sp.isSpectator();
+                        }
+                    };
+                },
+                Component.translatable("container.crafting")
+            ));
+            out[0] = (byte) (cid.isPresent() ? 1 : 0);
             return 1;
         }
         // Owner-only: always bind sp's own PlayerEnderChestContainer. Clear activeChest inside

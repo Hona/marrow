@@ -116,6 +116,10 @@ priv struct MextSpans {
     pub mzmb: TableSpan
     pub has_mbx2: bool
     pub mbx2: TableSpan
+    pub has_mpoi: bool
+    pub mpoi: TableSpan
+    pub has_mvpr: bool
+    pub mvpr: TableSpan
 }
 
 priv fn empty_mext_spans() -> MextSpans {
@@ -149,6 +153,10 @@ priv fn empty_mext_spans() -> MextSpans {
         mzmb: empty_span()
         has_mbx2: false
         mbx2: empty_span()
+        has_mpoi: false
+        mpoi: empty_span()
+        has_mvpr: false
+        mvpr: empty_span()
     }
 }
 
@@ -416,6 +424,14 @@ priv fn append_mext_tables(
         .Err { error } => return .Err(error),
         .Ok { value } => { if value is .Some(r) { recs.push(r) } },
     }
+    match append_mpoi_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
+    match append_mvpr_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { if value is .Some(r) { recs.push(r) } },
+    }
     if recs.len() == 0u64 {
         return .Ok(0u32)
     }
@@ -666,6 +682,18 @@ priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, 
                     .Err { error } => return .Err(error),
                     .Ok { value } => { spans.has_mbx2 = true; spans.mbx2 = value },
                 }
+            } else if tag == POI_TYPE_MAGIC {
+                if e_ver.to_u32() != POI_TYPE_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, POI_TYPE_MAGIC, STRIDE_POI_TYPE, POI_TYPE_VERSION, POI_TYPE_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mpoi = true; spans.mpoi = value },
+                }
+            } else if tag == VILLAGER_PROF_MAGIC {
+                if e_ver.to_u32() != VILLAGER_PROF_VERSION { return .Err(.BadVersion) }
+                match validate_fixed_subtable_header(raw, e_off, e_len, VILLAGER_PROF_MAGIC, STRIDE_VILLAGER_PROF, VILLAGER_PROF_VERSION, VILLAGER_PROF_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => { spans.has_mvpr = true; spans.mvpr = value },
+                }
             } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
                 return .Err(.BadVersion)
             }
@@ -745,7 +773,10 @@ priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Re
     if validate_mext_block_body(raw, spans) is .Err(e) {
         return .Err(e)
     }
-    validate_mext_world_body(raw, po, pl, spans)
+    if validate_mext_world_body(raw, po, pl, spans) is .Err(e) {
+        return .Err(e)
+    }
+    validate_mext_villager_body(raw, po, pl, spans)
 }
 
 /// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.

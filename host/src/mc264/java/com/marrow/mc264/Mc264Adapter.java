@@ -7403,6 +7403,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         registered += playerOps.registerGameRules(runtime.gameRuleDefs());
         registered += attributes.registerCriterionTriggers(runtime.criterionTriggerDefs());
         registered += Mc264EntityCombat.registerGameEvents(runtime.gameEventDefs(), runtime.diagnostics());
+        registered += Mc264VillagerPoi.registerPoiTypes(runtime.poiTypeDefs(), runtime.diagnostics());
+        registered += Mc264VillagerPoi.registerVillagerProfessions(runtime.villagerProfDefs(), runtime.diagnostics());
         playerOps.refreshAlwaysEatEffects(runtime.effectDefs());
         McntDefs.CreativeTabDef[] tabs = runtime.creativeTabDefs();
         nextTabDefId = Math.max(nextTabDefId, tabs.length);
@@ -10447,6 +10449,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         return resolveItemStackForIcon(itemHash);
     }
+
+    Entity resolveClientEntityForGlow(long rawIdBits) { return resolveClientEntity(rawIdBits); }
 
     private Entity resolveClientEntity(long rawIdBits) {
         Minecraft mc = this.client;
