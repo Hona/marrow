@@ -732,14 +732,18 @@ pub struct UiContext {
     pub hovered_ingredient: u64
     /// Full `marrow.ItemView` currently hovered in a `slot` widget, cleared each frame.
     pub hovered_item: Option<marrow.ItemView>
-    /// When `true`, `slot_ex` appends emitted slots into `frame_slots` for cross-mod `MarrowScreen` interop.
+    /// When `true`, `slot_ex` appends emitted base-layer slots into `frame_slots` for cross-mod `MarrowScreen` interop.
     pub publish_screen_slots: bool
+    /// Optional `xxh64(owner_mod, 0)` filter applied while `publish_screen_slots` is `true` (`0` allows any owner).
+    pub publish_screen_owner_hash: u64
     /// Slots emitted by `slot_ex` during the current frame while `publish_screen_slots` is `true` (capped at `marrow.MENU_MAX_SLOTS`).
     pub frame_slots: Vec<PublishedSlot>
     /// Opt-out flags published via `Ui.set_screen_menu_meta` during the current frame (`marrow.MENU_SCREEN_META_OPT_MASK`).
     pub frame_menu_flags: u32
     /// Cursor-carried `ItemView` published via `Ui.set_screen_menu_meta` during the current frame.
     pub frame_menu_carried: marrow.ItemView
+    /// `xxh64(owner_mod, 0)` of the base-layer mod that called `Ui.set_screen_menu_meta` this frame (`0` when unset).
+    pub frame_menu_owner_hash: u64
     /// Bounded FIFO of synthetic `SlotAction`s queued by external mods against an open `MarrowScreen`.
     pub synth_slot_queue: Vec<SynthSlotAction>
     /// Single synthetic `SlotAction` popped from `synth_slot_queue` for the current frame.
@@ -1017,9 +1021,11 @@ pub fn UiContext.new() -> UiContext {
         hovered_ingredient: 0u64
         hovered_item: .None
         publish_screen_slots: false
+        publish_screen_owner_hash: 0u64
         frame_slots: Vec.new<PublishedSlot>()
         frame_menu_flags: 0u32
         frame_menu_carried: marrow.item_view_empty()
+        frame_menu_owner_hash: 0u64
         synth_slot_queue: Vec.new<SynthSlotAction>()
         active_synth_slot: .None
         synth_slot_consumed: false
@@ -1706,6 +1712,7 @@ pub fn begin_frame(
     ctx.frame_slots.clear()
     ctx.frame_menu_flags = 0u32
     ctx.frame_menu_carried = marrow.item_view_empty()
+    ctx.frame_menu_owner_hash = 0u64
     ctx.synth_slot_consumed = false
     if ctx.synth_slot_queue.len() > 0u64 {
         let head: SynthSlotAction = ctx.synth_slot_queue[0u64]
@@ -5692,6 +5699,10 @@ pub struct PublishedSlot {
     pub w: u16
     /// Snapped height in logical GUI pixels (clamped to `u16`).
     pub h: u16
+    /// `xxh64(owner_mod, 0)` of the emitting mod (`0` when `owner_mod` is empty).
+    pub owner_mod_hash: u64
+    /// Z-layer index (`LAYER_*`) active when `slot_ex` emitted this slot.
+    pub layer: u8
     /// Raw `marrow.SLOT_FLAG_*` bitmask passed to `slot_ex`.
     pub slot_flags: u8
     /// Whether the pointer hovered this slot when emitted.
@@ -5766,8 +5777,14 @@ priv fn ui_clamp_f32_u16(v: f32) -> u16 {
 
 /// Records `Ui.set_screen_menu_meta` opt-out flags and carried stack for the current `Hud2d` frame.
 pub fn set_screen_menu_meta(mut ctx: UiContext, flags: u32, carried: marrow.ItemView) {
+    if ctx.current_layer >= LAYER_POPOVER {
+        return
+    }
     ctx.frame_menu_flags = flags & marrow.MENU_SCREEN_META_OPT_MASK
     ctx.frame_menu_carried = marrow.item_view_clone(carried)
+    if ctx.owner_mod.len() > 0u64 {
+        ctx.frame_menu_owner_hash = std.hash.xxh64(ctx.owner_mod, 0u64)
+    }
 }
 
 /// Enqueues one synthetic `SlotAction` for FIFO 1-per-frame delivery. Returns `false` when full.
@@ -5911,25 +5928,39 @@ pub fn slot_ex(
     let pub_slot_idx: u32 = ctx.frame_slots.len().to_u32()
     let pub_id_hash: u64 = 0u64
     let pub_recorded: bool = false
-    if ctx.publish_screen_slots && ctx.frame_slots.len() < marrow.MENU_MAX_SLOTS.to_u64() {
-        let qid: str = qualify_id(ctx.owner_mod, id)
-        pub_id_hash = std.hash.xxh64(qid, 0u64)
-        let sr_pub: marrow.Rect = snap_rect(r)
-        let (pk, pamt, paux, peq): (u64, i64, u64, u64) = item_view_menu_identity(stack)
-        ctx.frame_slots.push(PublishedSlot {
-            id_hash: pub_id_hash
-            key: pk
-            count: pamt
-            aux: paux
-            eq_id: peq
-            x: ui_clamp_f32_i16(sr_pub.x)
-            y: ui_clamp_f32_i16(sr_pub.y)
-            w: ui_clamp_f32_u16(sr_pub.w)
-            h: ui_clamp_f32_u16(sr_pub.h)
-            slot_flags: flags
-            hovered
-        })
-        pub_recorded = true
+    // Exclude elevated overlay layers (Popover, Drag, Tooltip) and non-owning mods so overlays
+    // such as ingredient rails cannot pollute the open MarrowScreen's virtual container menu.
+    if ctx.publish_screen_slots
+        && ctx.current_layer < LAYER_POPOVER
+        && ctx.frame_slots.len() < marrow.MENU_MAX_SLOTS.to_u64()
+    {
+        let owner_hash: u64 = if ctx.owner_mod.len() > 0u64 {
+            std.hash.xxh64(ctx.owner_mod, 0u64)
+        } else {
+            0u64
+        }
+        if ctx.publish_screen_owner_hash == 0u64 || owner_hash == ctx.publish_screen_owner_hash {
+            let qid: str = qualify_id(ctx.owner_mod, id)
+            pub_id_hash = std.hash.xxh64(qid, 0u64)
+            let sr_pub: marrow.Rect = snap_rect(r)
+            let (pk, pamt, paux, peq): (u64, i64, u64, u64) = item_view_menu_identity(stack)
+            ctx.frame_slots.push(PublishedSlot {
+                id_hash: pub_id_hash
+                key: pk
+                count: pamt
+                aux: paux
+                eq_id: peq
+                x: ui_clamp_f32_i16(sr_pub.x)
+                y: ui_clamp_f32_i16(sr_pub.y)
+                w: ui_clamp_f32_u16(sr_pub.w)
+                h: ui_clamp_f32_u16(sr_pub.h)
+                owner_mod_hash: owner_hash
+                layer: ctx.current_layer
+                slot_flags: flags
+                hovered
+            })
+            pub_recorded = true
+        }
     }
 
     let synth_act: Option<marrow.SlotAction> = if ctx.synth_slot_suppress_raw {

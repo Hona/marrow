@@ -13,7 +13,9 @@ priv const FZ_MAX_TIMEOUT_MS: u64 = 3_600_000u64
 priv const FZ_MAX_REPRO_STEPS: u64 = 100_000u64
 priv const FZ_MAX_REPRO_INV: u64 = 64u64
 priv const FZ_MAX_REPRO_BLOCKS: u64 = 16u64
+priv const FZ_MAX_REPRO_CLOTS: u64 = 256u64
 priv const FZ_MAX_SHRINK_DISTINCT: u64 = 16u64
+priv const FZ_MAX_RAW_STAGE: u64 = 64u64
 priv const FZ_MAX_COLD_VERIFY: u64 = 16u64
 priv const FZ_SELF_TEST_PREFIX: str = "self-test:"
 priv const FZ_SELF_TEST_STEPS: u64 = 100u64
@@ -484,6 +486,16 @@ pub fn fuzz_encode_repro_json(ep: FuzzEpisode) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + ep.initial_inv.len() * 128u64 + ep.steps.len() * 160u64)
     b.push_str("{\"schema\":1,\"clot_blake3\":")
     json_push_str(mut b, ep.clot_blake3)
+    if ep.clot_blake3s.len() > 0u64 {
+        b.push_str(",\"clot_blake3s\":[")
+        let ci: u64 = 0u64
+        while ci < ep.clot_blake3s.len() {
+            if ci > 0u64 { b.push_byte(',') }
+            json_push_str(mut b, ep.clot_blake3s[ci])
+            ci += 1u64
+        }
+        b.push_byte(']')
+    }
     b.push_str(",\"mc\":")
     json_push_str(mut b, ep.mc)
     b.push_str(",\"blocks\":[")
@@ -493,7 +505,18 @@ pub fn fuzz_encode_repro_json(ep: FuzzEpisode) -> str {
         json_push_str(mut b, ep.blocks[bi])
         bi += 1u64
     }
-    b.push_str("],\"initial_inv\":[")
+    b.push_byte(']')
+    if ep.retains_on_break.len() > 0u64 {
+        b.push_str(",\"retains_on_break\":[")
+        let ri: u64 = 0u64
+        while ri < ep.retains_on_break.len() {
+            if ri > 0u64 { b.push_byte(',') }
+            b.push_str(if ep.retains_on_break[ri] { "true" } else { "false" })
+            ri += 1u64
+        }
+        b.push_byte(']')
+    }
+    b.push_str(",\"initial_inv\":[")
     let ii: u64 = 0u64
     while ii < ep.initial_inv.len() {
         if ii > 0u64 { b.push_byte(',') }
@@ -604,6 +627,21 @@ pub fn fuzz_decode_repro_json(raw: [u8]) -> Result<FuzzEpisode, str> {
         .Err(e) => return .Err(e),
     }
 
+    let clot_blake3s: Vec<str> = Vec.new<str>()
+    let b3s_opt: Option<std.json.Cursor> = try { .Some(root.field("clot_blake3s")?) } catch { std.json.Bad { .. } => .None }
+    if b3s_opt is .Some(b3c_init) {
+        let is_arr: bool = try { b3c_init.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr { return .Err("repro clot_blake3s must be an array") }
+        let b3c: std.json.Cursor = b3c_init
+        loop {
+            let nxt: Option<std.json.Cursor> = try { b3c.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed repro clot_blake3s") }
+            let .Some(el) = nxt else { break }
+            if clot_blake3s.len() >= FZ_MAX_REPRO_CLOTS { return .Err("repro clot_blake3s exceeds ${FZ_MAX_REPRO_CLOTS}") }
+            let s: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("repro clot_blake3s entry must be a string") }
+            clot_blake3s.push(move s)
+        }
+    }
+
     let blocks: Vec<str> = Vec.new<str>()
     let bc: std.json.Cursor = bc_init
     loop {
@@ -612,6 +650,21 @@ pub fn fuzz_decode_repro_json(raw: [u8]) -> Result<FuzzEpisode, str> {
         if blocks.len() >= FZ_MAX_REPRO_BLOCKS { return .Err("repro blocks exceeds ${FZ_MAX_REPRO_BLOCKS}") }
         let s: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("repro block entry must be a string") }
         blocks.push(move s)
+    }
+
+    let retains_on_break: Vec<bool> = Vec.new<bool>()
+    let rob_opt: Option<std.json.Cursor> = try { .Some(root.field("retains_on_break")?) } catch { std.json.Bad { .. } => .None }
+    if rob_opt is .Some(rc_init) {
+        let is_arr: bool = try { rc_init.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr { return .Err("repro retains_on_break must be an array") }
+        let rc: std.json.Cursor = rc_init
+        loop {
+            let nxt: Option<std.json.Cursor> = try { rc.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed repro retains_on_break") }
+            let .Some(el) = nxt else { break }
+            if retains_on_break.len() >= FZ_MAX_REPRO_BLOCKS { return .Err("repro retains_on_break exceeds ${FZ_MAX_REPRO_BLOCKS}") }
+            let bv: bool = try { el.as_bool()? } catch { std.json.Bad { .. } => return .Err("repro retains_on_break entry must be a boolean") }
+            retains_on_break.push(bv)
+        }
     }
 
     let initial_inv: Vec<FuzzInvEntry> = Vec.new<FuzzInvEntry>()
@@ -724,8 +777,10 @@ pub fn fuzz_decode_repro_json(raw: [u8]) -> Result<FuzzEpisode, str> {
 
     .Ok(FuzzEpisode {
         clot_blake3: move clot_blake3,
+        clot_blake3s: move clot_blake3s,
         mc: move mc,
         blocks: move blocks,
+        retains_on_break: move retains_on_break,
         initial_inv: move initial_inv,
         steps: move steps,
         expected_violation,
@@ -1126,8 +1181,13 @@ pub fn fuzz_run_synthetic_fixture(fixture: str, ep: FuzzEpisode, mode: FuzzOracl
         id: blk_id,
         id_hash: blk_hash,
         wire_def_id: 1u32,
+        owner_mod: "selftest",
         has_gui: true,
         retains_on_break: false,
+        has_block_item: true,
+        has_loot_table: true,
+        self_drop_hash: blk_hash,
+        self_drop_count: 1u8,
     }
     FuzzValidator.record_block_place(mut v, 0u8, binfo, false)
 
@@ -1361,8 +1421,10 @@ priv fn fz_build_self_test_episode(fixture: str) -> FuzzEpisode {
 
     FuzzEpisode {
         clot_blake3: "${FZ_SELF_TEST_PREFIX}${fixture}",
+        clot_blake3s: Vec.new<str>(),
         mc: "26.4.1",
         blocks: ["selftest:box"],
+        retains_on_break: [false],
         initial_inv: move inv,
         steps: move steps,
         expected_violation: .Ok,
@@ -1617,6 +1679,12 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
         },
     }
     let primary_b3: str = if clots_meta.len() > 0u64 { clots_meta[0u64].blake3.clone() } else { "" }
+    let all_b3: Vec<str> = Vec.with_capacity<str>(clots_meta.len())
+    let cmi: u64 = 0u64
+    while cmi < clots_meta.len() {
+        all_b3.push(clots_meta[cmi].blake3.clone())
+        cmi += 1u64
+    }
 
     let salt: u64 = std.sys.Clock.now() ^ (std.sys.Process.pid().to_u64() << 16u64) ^ start
     let work_dir: str = if opts.worker_work_dir.len() > 0u64 {
@@ -1660,6 +1728,40 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
         let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "<none>" }
         if ep.blocks.len() > 0u64 {
             wr.fuzzed_blocks.push(bid.clone())
+            let has_retains: bool = ep.retains_on_break.len() == ep.blocks.len()
+            if has_retains {
+                FuzzHost.apply_block_retains(mut host, ep.blocks.view_of(), ep.retains_on_break.view_of())
+            }
+            // Probe only the replay's target blocks when retains_on_break is absent (legacy repro)
+            // or when a block lacks a TBL_ITEM / loot table and needs its 0-action self-drop baseline.
+            if !has_retains || FuzzHost.needs_self_drop_probe(host, ep.blocks.view_of()) {
+                let empty_skip: [str; 0] = []
+                let rdisc: FuzzDiscoveryResult = FuzzHost.discover_target_blocks(mut host, ep.blocks.view_of(), empty_skip)
+                if rdisc.trapped_block is .Some(bad_bid) {
+                    wr.next_episode = 1u64
+                    wr.traps = 1u64
+                    wr.violations.push(FuzzViolation {
+                        kind: .Trap,
+                        block_id: move bad_bid,
+                        episode: 0u64,
+                        episode_seed: opts.seed,
+                        raw_steps: ep.steps.len(),
+                        shrunk_steps: ep.steps.len(),
+                        delta: Vec.new<FuzzDeltaRow>(),
+                        host_rejections: ["DISCOVERY_TRAP"],
+                        repro_path: "",
+                        cand_repro_path: "",
+                        raw_repro_path: "",
+                    })
+                    FuzzHost.close(mut host)
+                    fs_remove_tree_quiet(work_dir)
+                    fz_write_worker_out(opts.worker_out, wr)
+                    return 0u8
+                }
+                if has_retains {
+                    FuzzHost.apply_block_retains(mut host, ep.blocks.view_of(), ep.retains_on_break.view_of())
+                }
+            }
         }
         let out: FuzzEpisodeOutcome = FuzzHost.run_episode(mut host, ep, opts.oracle)
         wr.total_steps = out.steps_executed
@@ -1701,8 +1803,10 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
         if opts.worker_repro_dir.len() > 0u64 && bad_bid != "<world_load>" {
             let rep_ep: FuzzEpisode = FuzzEpisode {
                 clot_blake3: primary_b3.clone(),
+                clot_blake3s: fh_clone_strs(all_b3.view_of()),
                 mc: "26.4.1",
                 blocks: [bad_bid.clone()],
+                retains_on_break: Vec.new<bool>(),
                 initial_inv: Vec.new<FuzzInvEntry>(),
                 steps: Vec.new<FuzzStep>(),
                 expected_violation: .Trap,
@@ -1745,6 +1849,7 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
         return 2u8
     }
     let shrunk_keys: Set<str> = Set.new<str>()
+    let raw_staged_count: u64 = 0u64
     let end_ep: u64 = std.u64.saturating_add(start, count)
     let ep_idx: u64 = start
     while ep_idx < end_ep {
@@ -1761,6 +1866,7 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
             opts.fault_rate,
             ep_idx,
         )
+        ep.clot_blake3s = fh_clone_strs(all_b3.view_of())
         let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "<none>" }
         if ep.blocks.len() > 0u64 && !str_vec_contains(wr.fuzzed_blocks, bid) {
             wr.fuzzed_blocks.push(bid.clone())
@@ -1797,10 +1903,9 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
 
         if out.kind != .Ok {
             let raw_steps: u64 = ep.steps.len()
-            let key: str = "${bid}|${storage.ViolationKind.as_str(out.kind)}"
-            let do_shrink: bool = !opts.no_shrink
-                && !shrunk_keys.contains(key)
-                && shrunk_keys.len() < FZ_MAX_SHRINK_DISTINCT
+            let key: str = fz_violation_sig(bid, out.kind, out.deltas.view_of(), out.host_rejections.view_of())
+            let is_new_sig: bool = !shrunk_keys.contains(key) && shrunk_keys.len() < FZ_MAX_SHRINK_DISTINCT
+            let do_shrink: bool = !opts.no_shrink && is_new_sig
             let raw_p: str = ""
             let cand_p: str = ""
             let final_steps: u64 = raw_steps
@@ -1815,6 +1920,7 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
                     raw_ep.expected_violation = out.kind
                     raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
                     let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(raw_ep))
+                    raw_staged_count += 1u64
                 }
                 let (best_ep, best_out, saw_trap) = FuzzHost.shrink_episode(
                     mut host,
@@ -1831,7 +1937,7 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
                     cand_p = pjoin(opts.worker_repro_dir, "cand-${ep_idx}.json")
                     let _w: bool = fs_write_text(cand_p, fuzz_encode_repro_json(best_ep))
                 }
-            } else if opts.no_shrink && !shrunk_keys.contains(key) && shrunk_keys.len() < FZ_MAX_SHRINK_DISTINCT {
+            } else if opts.no_shrink && is_new_sig {
                 let _ins: bool = shrunk_keys.insert(key)
                 if opts.worker_repro_dir.len() > 0u64 {
                     let raw_ep: FuzzEpisode = FuzzEpisode.clone_episode(ep)
@@ -1839,7 +1945,16 @@ priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
                     raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
                     let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(raw_ep))
                     cand_p = raw_p.clone()
+                    raw_staged_count += 1u64
                 }
+            } else if opts.worker_repro_dir.len() > 0u64 && raw_staged_count < FZ_MAX_RAW_STAGE {
+                // Stage raw repro for duplicate warm signatures without shrinking so the supervisor
+                // can still cold-verify it if the earlier candidate fails or resolves differently.
+                let raw_ep: FuzzEpisode = FuzzEpisode.clone_episode(ep)
+                raw_ep.expected_violation = out.kind
+                raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
+                let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(raw_ep))
+                raw_staged_count += 1u64
             }
 
             wr.violations.push(FuzzViolation {
@@ -1902,6 +2017,67 @@ priv fn fz_read_progress_ep(path: str) -> Option<u64> needs { std.sys.Fs } {
     parse_u64_dec_opt(txt.trim())
 }
 
+priv struct FzColdVerifyHit {
+    /// `true` when the cold worker emitted a structured violation record.
+    pub has_details: bool
+    /// Labeled mass deltas reported by the cold worker.
+    pub delta: Vec<FuzzDeltaRow>
+    /// Host rejection codes reported by the cold worker.
+    pub host_rejections: Vec<str>
+}
+
+/// Computes a deduplication signature capturing `(block_id, kind, first_rejection, delta_shape)`
+/// so distinct bugs on the same block and kind (or divergent cold-verify results) do not collide.
+priv fn fz_violation_sig(
+    block_id: str,
+    kind: storage.ViolationKind,
+    deltas: [FuzzDeltaRow],
+    host_rejections: [str],
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str(block_id)
+    b.push_byte('|')
+    b.push_str(storage.ViolationKind.as_str(kind))
+    b.push_byte('|')
+    let ri: u64 = 0u64
+    while ri < host_rejections.len() {
+        if host_rejections[ri] != "NOT_REPRODUCED_IN_COLD_WORKER" {
+            b.push_str(host_rejections[ri])
+            break
+        }
+        ri += 1u64
+    }
+    b.push_byte('|')
+    let lim: u64 = if deltas.len() < 4u64 { deltas.len() } else { 4u64 }
+    let di: u64 = 0u64
+    while di < lim {
+        if di > 0u64 { b.push_byte(',') }
+        let mid: u32 = deltas[di].meta_id
+        b.push_str(fuzz_fmt_hex64(deltas[di].item_hash))
+        b.push_byte(':')
+        if mid == 0u32 {
+            b.push_byte('0')
+        } else if mid == storage.META_ID_INVALID {
+            b.push_byte('i')
+        } else {
+            b.push_byte('m')
+        }
+        b.push_byte(if deltas[di].actual > deltas[di].expected { '+' } else { '-' })
+        di += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn fz_apply_cold_verify_hit(mut v: FuzzViolation, move hit: FzColdVerifyHit, used_raw: bool) {
+    if used_raw {
+        v.shrunk_steps = v.raw_steps
+    }
+    if hit.has_details {
+        v.delta = move hit.delta
+        v.host_rejections = move hit.host_rejections
+    }
+}
+
 priv fn fz_cold_verify_repro(
     self_exe: str,
     opts: FuzzOptions,
@@ -1910,9 +2086,9 @@ priv fn fz_cold_verify_repro(
     verify_out: str,
     verify_work_dir: str,
     expected: storage.ViolationKind,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> Option<FzColdVerifyHit> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if repro_path.len() == 0u64 || !fs_exists(repro_path) {
-        return false
+        return .None
     }
     fs_remove_quiet(verify_out)
     fs_remove_tree_quiet(verify_work_dir)
@@ -1926,21 +2102,40 @@ priv fn fz_cold_verify_repro(
     let tr: TimedCmdResult = run_cmd_capture_env_timeout(self_exe, args, "", .None, opts.timeout_ms)
     fs_remove_tree_quiet(verify_work_dir)
     if tr.timed_out {
-        return expected == .Timeout
+        if expected == .Timeout {
+            return .Some(FzColdVerifyHit { has_details: false, delta: Vec.new<FuzzDeltaRow>(), host_rejections: Vec.new<str>() })
+        }
+        return .None
     }
     let .Some(raw) = fs_read_bytes(verify_out) else {
-        return expected == .Trap && tr.code != 0u8
+        if expected == .Trap && tr.code != 0u8 {
+            return .Some(FzColdVerifyHit { has_details: false, delta: Vec.new<FuzzDeltaRow>(), host_rejections: Vec.new<str>() })
+        }
+        return .None
     }
     let .Some(wr) = fz_decode_worker_result(raw.view_of()) else {
-        return expected == .Trap && tr.code != 0u8
+        if expected == .Trap && tr.code != 0u8 {
+            return .Some(FzColdVerifyHit { has_details: false, delta: Vec.new<FuzzDeltaRow>(), host_rejections: Vec.new<str>() })
+        }
+        return .None
     }
     if wr.error.len() > 0u64 {
-        return false
+        return .None
     }
     if wr.violations.len() == 0u64 {
-        return expected == .Ok
+        if expected == .Ok {
+            return .Some(FzColdVerifyHit { has_details: true, delta: Vec.new<FuzzDeltaRow>(), host_rejections: Vec.new<str>() })
+        }
+        return .None
     }
-    wr.violations[0u64].kind == expected
+    if wr.violations[0u64].kind != expected {
+        return .None
+    }
+    .Some(FzColdVerifyHit {
+        has_details: true,
+        delta: fh_clone_deltas(wr.violations[0u64].delta.view_of()),
+        host_rejections: fh_clone_strs(wr.violations[0u64].host_rejections.view_of()),
+    })
 }
 
 priv fn fz_save_repro_file(out_repro: str, src_path: str, seq: u64) -> str needs { std.sys.Fs } {
@@ -2172,6 +2367,7 @@ priv fn fz_run_supervisor(opts: FuzzOptions, t0: u64) -> FuzzReport needs {
     let violations: Vec<FuzzViolation> = Vec.new<FuzzViolation>()
     let skip_blocks: Vec<str> = Vec.new<str>()
     let verified_count: u64 = 0u64
+    let verified_sigs: Set<str> = Set.new<str>()
     let saved_repro_seq: u64 = 0u64
     let fatal_err: str = ""
 
@@ -2284,19 +2480,36 @@ priv fn fz_run_supervisor(opts: FuzzOptions, t0: u64) -> FuzzReport needs {
                 cand_repro_path: wr.violations[vi].cand_repro_path.clone(),
                 raw_repro_path: wr.violations[vi].raw_repro_path.clone(),
             }
-            if v.cand_repro_path.len() > 0u64 && verified_count < FZ_MAX_COLD_VERIFY {
+            let warm_sig: str = fz_violation_sig(v.block_id, v.kind, v.delta.view_of(), v.host_rejections.view_of())
+            let has_cand: bool = v.cand_repro_path.len() > 0u64
+            let has_backup_raw: bool = !has_cand && v.raw_repro_path.len() > 0u64 && !verified_sigs.contains(warm_sig)
+            if (has_cand || has_backup_raw) && verified_count < FZ_MAX_COLD_VERIFY {
                 verified_count += 1u64
                 let vout: str = pjoin(sup_dir, "verify-${verified_count}.json")
                 let vwork: str = pjoin(sup_dir, "verify-work-${verified_count}")
-                if fz_cold_verify_repro(self_exe, opts, dll, v.cand_repro_path, vout, vwork, v.kind) {
+                let cand_hit: Option<FzColdVerifyHit> = if has_cand {
+                    fz_cold_verify_repro(self_exe, opts, dll, v.cand_repro_path, vout, vwork, v.kind)
+                } else {
+                    .None
+                }
+                if cand_hit is .Some(hit) {
+                    fz_apply_cold_verify_hit(mut v, move hit, false)
+                    let cold_sig: str = fz_violation_sig(v.block_id, v.kind, v.delta.view_of(), v.host_rejections.view_of())
+                    let _vs: bool = verified_sigs.insert(move cold_sig)
                     saved_repro_seq += 1u64
                     v.repro_path = fz_save_repro_file(opts.out_repro, v.cand_repro_path, saved_repro_seq)
-                } else if v.raw_repro_path.len() > 0u64 && v.raw_repro_path != v.cand_repro_path
-                    && fz_cold_verify_repro(self_exe, opts, dll, v.raw_repro_path, vout, vwork, v.kind)
-                {
-                    v.shrunk_steps = v.raw_steps
-                    saved_repro_seq += 1u64
-                    v.repro_path = fz_save_repro_file(opts.out_repro, v.raw_repro_path, saved_repro_seq)
+                } else if v.raw_repro_path.len() > 0u64 && (!has_cand || v.raw_repro_path != v.cand_repro_path) {
+                    let raw_hit: Option<FzColdVerifyHit> =
+                        fz_cold_verify_repro(self_exe, opts, dll, v.raw_repro_path, vout, vwork, v.kind)
+                    if raw_hit is .Some(rhit) {
+                        fz_apply_cold_verify_hit(mut v, move rhit, true)
+                        let cold_sig: str = fz_violation_sig(v.block_id, v.kind, v.delta.view_of(), v.host_rejections.view_of())
+                        let _vs: bool = verified_sigs.insert(move cold_sig)
+                        saved_repro_seq += 1u64
+                        v.repro_path = fz_save_repro_file(opts.out_repro, v.raw_repro_path, saved_repro_seq)
+                    } else {
+                        v.host_rejections.push("NOT_REPRODUCED_IN_COLD_WORKER")
+                    }
                 } else {
                     v.host_rejections.push("NOT_REPRODUCED_IN_COLD_WORKER")
                 }
