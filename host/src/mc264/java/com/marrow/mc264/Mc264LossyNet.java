@@ -40,6 +40,8 @@ public final class Mc264LossyNet {
     private final LossyNetTransport.RxSink rxSink;
     private final byte[] serverTxScratch = new byte[LossyNetTransport.MAX_MLN1_RECORD_BYTES];
     private final byte[] clientTxScratch = new byte[LossyNetTransport.MAX_MLN1_RECORD_BYTES];
+    private final Object clientPumpLock = new Object();
+    private final byte[] pumpTxScratch = new byte[LossyNetTransport.MAX_MLN1_RECORD_BYTES];
     private volatile long lastServerResetEpoch = -1L;
     private volatile long lastClientResetEpoch = -1L;
     private volatile LossyNetTransport.Policy lastAppliedServerPolicy;
@@ -272,6 +274,37 @@ public final class Mc264LossyNet {
             );
         }
         if (runtime.isLossyNetAllocated()) {
+            clientTransport.flushRx(rxSink);
+        }
+    }
+
+    /**
+     * Pumps client-side {@code MLN1} TX/RX rings, UDP keepalives, and TCP-fallback frames from the
+     * background {@code marrow-audio-pump} thread using a render-thread-snapshotted
+     * {@link Connection}. Never allocates rings or touches {@code net.minecraft.client.*} state.
+     */
+    void pumpClientOffThread(Connection clientConn) {
+        if (clientTransport == null || !runtime.isInitialized() || !runtime.isLossyNetAllocated()) {
+            return;
+        }
+        synchronized (clientPumpLock) {
+            drainTxRing(pumpTxScratch);
+            clientTransport.tick();
+            if (clientConn != null && clientConn.isConnected() && clientTransport.peerCount() > 0) {
+                clientTransport.drainTcpOutbound(
+                    peerId -> {
+                        BulkNetScheduler.LinkState ls = Mc264BulkNet.probeConnection(clientConn);
+                        return ls.connected() && (ls.memoryLocal() || ls.writable());
+                    },
+                    (peerId, frame) -> {
+                        if (!clientConn.isConnected() || frame.length > MarrowPayload.MAX_C2S_PAYLOAD_BYTES) {
+                            return false;
+                        }
+                        clientConn.send(new ServerboundCustomPayloadPacket(new MarrowPayload(payloadType(), frame)));
+                        return true;
+                    }
+                );
+            }
             clientTransport.flushRx(rxSink);
         }
     }

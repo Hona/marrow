@@ -4338,6 +4338,14 @@ pub const AUDIO_MAX_QUEUED_SAMPLES: u32 = 96000u32
 pub const AUDIO_MAX_GAIN: f32 = 4.0f32
 /// Upper clamp bound for `Audio.stream_spread` `degrees` (lower bound is `0.0`).
 pub const AUDIO_MAX_SPREAD: f32 = 180.0f32
+/// Default `.AudioTick` timer interval in milliseconds (`20` ms, 960 samples at 48 kHz).
+pub const AUDIO_TICK_DEFAULT_MS: u32 = wire.AUDIO_TICK_DEFAULT_MS
+/// Minimum configurable `.AudioTick` timer interval in milliseconds (`10` ms).
+pub const AUDIO_TICK_MIN_MS: u32 = wire.AUDIO_TICK_MIN_MS
+/// Maximum configurable `.AudioTick` timer interval in milliseconds (`20` ms).
+pub const AUDIO_TICK_MAX_MS: u32 = wire.AUDIO_TICK_MAX_MS
+/// `EventContext.hook_id` exposed via `Core.event_context()` inside `on_audio_tick`.
+pub const AUDIO_TICK_EVENT_ID: u16 = wire.AUDIO_TICK_EVENT_ID
 
 /// `Mic.mic_state` value: no capture device is open.
 pub const MIC_CLOSED: u32 = 0u32

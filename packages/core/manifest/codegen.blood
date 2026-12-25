@@ -366,6 +366,7 @@ priv fn resolve_slot_namespaces(
         let clean_ns: str = sanitize_ident_str(raw_ns)
         if (mods[midx].hooks_mask & HOOK_VALID_MASK) != 0u64
             || (mods[midx].ext_hooks_mask & EXT_HOOK_VALID_MASK) != 0u64
+            || mods[midx].audio_tick
             || mods[midx].keeps_state
             || mods[midx].has_jobs
             || mods[midx].terrain_preview
@@ -850,6 +851,8 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_OP_TERRAIN_PREVIEW: u64 = 9u64\n")
     b.push_str("/// Opcode 10: dispatch typed extended hook (`wire.BMOD_OP_EXT_HOOK`).\n")
     b.push_str("pub const BMOD_OP_EXT_HOOK: u64 = 10u64\n")
+    b.push_str("/// Opcode 11: dispatch steady client-side audio tick (`wire.BMOD_OP_AUDIO_TICK`).\n")
+    b.push_str("pub const BMOD_OP_AUDIO_TICK: u64 = 11u64\n")
     b.push_str("/// Upper-32-bit magic tag (`\"BMF1\"`) for `bmod_entry(0, 4, slot_off)` feature queries.\n")
     b.push_str("pub const BMOD_SLOT_FEAT_TAG: u64 = 0x424D_4631_0000_0000u64\n")
     b.push_str("/// Per-slot feature bit marking `has_jobs: true`.\n")
@@ -858,6 +861,8 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_SLOT_FEAT_GEN_PREVIEW: u64 = 8u64\n")
     b.push_str("/// Per-slot feature bit marking extended hook subscriptions (`BMOD_OP_EXT_HOOK`).\n")
     b.push_str("pub const BMOD_SLOT_FEAT_EXT_HOOKS: u64 = 16u64\n")
+    b.push_str("/// Per-slot feature bit marking `.AudioTick` subscription (`BMOD_OP_AUDIO_TICK`).\n")
+    b.push_str("pub const BMOD_SLOT_FEAT_AUDIO_TICK: u64 = 32u64\n")
     b.push_str("/// Upper-32-bit magic tag (`\"BMH1\"`) for `bmod_entry(0, 5, (word << 16) | slot_off)` queries.\n")
     b.push_str("pub const BMOD_EXT_HOOKS_TAG: u64 = 0x424D_4831_0000_0000u64\n")
     b.push_str("/// Status code: call succeeded (`abi_vtable.SVC_ERR_OK`).\n")
@@ -1104,7 +1109,8 @@ priv fn push_bmod_slot_features_fn(
         let hj: bool = mods[midx].has_jobs
         let hp: bool = mods[midx].terrain_preview
         let he: bool = (mods[midx].ext_hooks_mask & EXT_HOOK_VALID_MASK) != 0u64
-        if hj || hp || he {
+        let ha: bool = mods[midx].audio_tick
+        if hj || hp || he || ha {
             b.push_str("        ${s}u64 => ")
             let first: bool = true
             if hj {
@@ -1119,6 +1125,11 @@ priv fn push_bmod_slot_features_fn(
             if he {
                 if !first { b.push_str(" | ") }
                 b.push_str("BMOD_SLOT_FEAT_EXT_HOOKS")
+                first = false
+            }
+            if ha {
+                if !first { b.push_str(" | ") }
+                b.push_str("BMOD_SLOT_FEAT_AUDIO_TICK")
             }
             b.push_str(",\n")
         }
@@ -1427,6 +1438,49 @@ priv fn bmod_run_terrain_preview(desc_ptr: u64, slot_off: u64) -> i64 needs { Bm
     }
 }
 
+priv fn push_bmod_audio_tick_fn(
+    mut b: std.bytes.Bytes,
+    mods: Vec<ModManifest>,
+    slots: Vec<u32>,
+    slot_ns: Vec<str>,
+) {
+    b.push_str("priv fn bmod_dispatch_audio_tick(dt_ms_raw: u64, slot_off: u64) -> i64 needs { BmodC } {\n")
+    b.push_str("    let dt_ms: u32 = if dt_ms_raw > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dt_ms_raw.to_u32() }\n")
+    b.push_str("    let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()\n")
+    b.push_str("    provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+    b.push_str("        match slot_off {\n")
+    let s: u64 = 0u64
+    while s < slots.len() && s < BMOD_MAX_MOD_SLOTS {
+        let midx: u64 = slots[s].to_u64()
+        if mods[midx].audio_tick {
+            let m_caps: u64 = mods[midx].caps_mask & CAP_VALID_MASK
+            let m_svc: u64 = caps_to_svc_mask_for_audio_tick(m_caps)
+            b.push_str("            ")
+            push_dec_u64(mut b, s)
+            b.push_str("u64 => {\n")
+            b.push_str("                let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, ")
+            push_hex_u64(mut b, m_svc)
+            b.push_str("u64, ")
+            push_dec_u64(mut b, s)
+            b.push_str("u32)\n")
+            b.push_str("                provide { ")
+            push_bmod_provide_list_for_svc(mut b, m_svc)
+            b.push_str(" } {\n")
+            b.push_str("                    let _ = ")
+            b.push_str(slot_ns[s])
+            b.push_str(".on_audio_tick(dt_ms)\n")
+            b.push_str("                }\n")
+            b.push_str("            },\n")
+        }
+        s += 1u64
+    }
+    b.push_str("            _ => {},\n")
+    b.push_str("        }\n")
+    b.push_str("    }\n")
+    b.push_str("    0i64\n")
+    b.push_str("}\n\n")
+}
+
 priv fn push_bmod_entry_fn(
     mut b: std.bytes.Bytes,
     clean_hooks: u64,
@@ -1434,6 +1488,7 @@ priv fn push_bmod_entry_fn(
     has_jobs: bool,
     has_preview: bool,
     has_ext_hooks: bool,
+    has_audio_tick: bool,
 ) {
     b.push_str("/// Dynamic `.bmod` C-ABI entrypoint resolved by `msys_dyn_load_slot` in `dynload.c`.\n")
     b.push_str("@export(\"bmod_entry\")\n")
@@ -1441,7 +1496,7 @@ priv fn push_bmod_entry_fn(
     b.push_str("    match op {\n")
     if has_ext_hooks {
         b.push_str("        0u64 => if a0 == 1u64 { (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() } else if a0 == 2u64 { (marrow.SDK_SCHEMA_PREFIX_TAG | marrow.SDK_SERVICE_COUNT.to_u64()).to_i64() } else if a0 == 3u64 { if a1 <= 0xFFFF_FFFFu64 { marrow.op_count_for_service(a1.to_u32()).to_i64() } else { 0i64 } } else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() } else if a0 == 5u64 { (BMOD_EXT_HOOKS_TAG | bmod_slot_ext_hooks(a1)).to_i64() } else { BMOD_ABI_VERSION.to_i64() },\n")
-    } else if has_jobs || has_preview {
+    } else if has_jobs || has_preview || has_audio_tick {
         b.push_str("        0u64 => if a0 == 1u64 { (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() } else if a0 == 2u64 { (marrow.SDK_SCHEMA_PREFIX_TAG | marrow.SDK_SERVICE_COUNT.to_u64()).to_i64() } else if a0 == 3u64 { if a1 <= 0xFFFF_FFFFu64 { marrow.op_count_for_service(a1.to_u32()).to_i64() } else { 0i64 } } else if a0 == 4u64 { (BMOD_SLOT_FEAT_TAG | bmod_slot_features(a1)).to_i64() } else { BMOD_ABI_VERSION.to_i64() },\n")
     } else {
         b.push_str("        0u64 => if a0 == 1u64 { (marrow.SDK_SCHEMA_HASH & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() } else if a0 == 2u64 { (marrow.SDK_SCHEMA_PREFIX_TAG | marrow.SDK_SERVICE_COUNT.to_u64()).to_i64() } else if a0 == 3u64 { if a1 <= 0xFFFF_FFFFu64 { marrow.op_count_for_service(a1.to_u32()).to_i64() } else { 0i64 } } else { BMOD_ABI_VERSION.to_i64() },\n")
@@ -1513,6 +1568,9 @@ priv fn push_bmod_entry_fn(
     }
     if has_ext_hooks {
         b.push_str("        10u64 => provide { BmodC } { bmod_dispatch_ext_hook(a1, a0) },\n")
+    }
+    if has_audio_tick {
+        b.push_str("        11u64 => provide { BmodC } { bmod_dispatch_audio_tick(a0, a1) },\n")
     }
     b.push_str("        _ => BMOD_ERR_UNKNOWN_OP.to_i64(),\n")
     b.push_str("    }\n")
@@ -1603,7 +1661,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
         b.push_str("}\n\n")
     }
 
-    push_bmod_entry_fn(mut b, clean_hooks, false, false, false, false)
+    push_bmod_entry_fn(mut b, clean_hooks, false, false, false, false, false)
     finish_utf8(b)
 }
 
@@ -1656,6 +1714,7 @@ pub fn emit_fused_bmod_shim_checked(
     let keeps_state: bool = false
     let has_jobs: bool = false
     let has_preview: bool = false
+    let has_audio_tick: bool = false
 
     let i: u64 = 0u64
     while i < order.len() {
@@ -1679,6 +1738,7 @@ pub fn emit_fused_bmod_shim_checked(
             keeps_state = keeps_state || mods[idx].keeps_state
             has_jobs = has_jobs || mods[idx].has_jobs
             has_preview = has_preview || mods[idx].terrain_preview
+            has_audio_tick = has_audio_tick || mods[idx].audio_tick
             seen[idx] = true
             valid_slots.push(order[i])
             union_hooks = union_hooks | (mods[idx].hooks_mask & HOOK_VALID_MASK)
@@ -1703,7 +1763,7 @@ pub fn emit_fused_bmod_shim_checked(
         canon_id,
         union_hooks,
         union_caps,
-        union_hooks != 0u64 || has_ext_hooks || keeps_state,
+        union_hooks != 0u64 || has_ext_hooks || has_audio_tick || keeps_state,
         BMOD_FN_DISPATCH_PER_SLOT,
     )
 
@@ -1781,15 +1841,18 @@ pub fn emit_fused_bmod_shim_checked(
     if keeps_state {
         push_bmod_state_fns(mut b, mods, valid_slots, slot_ns)
     }
-    if has_jobs || has_preview || has_ext_hooks {
+    if has_jobs || has_preview || has_ext_hooks || has_audio_tick {
         push_bmod_slot_features_fn(mut b, mods, valid_slots)
     }
     if has_ext_hooks {
         push_bmod_ext_hook_fns(mut b, mods, valid_slots, slot_ns, union_ext_hooks)
     }
+    if has_audio_tick {
+        push_bmod_audio_tick_fn(mut b, mods, valid_slots, slot_ns)
+    }
     if has_jobs || has_preview {
         push_bmod_job_fns(mut b, mods, valid_slots, slot_ns, has_jobs, has_preview)
     }
-    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs, has_preview, has_ext_hooks)
+    push_bmod_entry_fn(mut b, union_hooks, keeps_state, has_jobs, has_preview, has_ext_hooks, has_audio_tick)
     .Ok(finish_utf8(b))
 }

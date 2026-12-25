@@ -489,7 +489,7 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             other => return .Err("${manifest_path}: ${manifest.format_solve_error(other)}"),
         },
     }
-    if (m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
+    if (m.hooks_mask == 0u64 && m.ext_hooks_mask == 0u64 && !m.audio_tick && !m.has_jobs && !m.terrain_preview) || !fs_exists(pjoin(mod_dir, "package.blood")) {
         return .Ok(())
     }
     let sigs: Vec<HookFnSig> = scan_mod_hook_sigs(mod_dir)
@@ -582,6 +582,43 @@ pub fn verify_mod_hook_capabilities(mod_dir: str, m: manifest.ModManifest) -> Re
             }
         }
         ebit += 1u32
+    }
+    if m.audio_tick {
+        let allowed_audio: u64 = manifest.audio_tick_allowed_svc_mask()
+        match mpf_find_hook_sig(sigs, "on_audio_tick") {
+            .None => {
+                return .Err("${manifest_path}: mod '${m.id}' subscribes to '.AudioTick' but defines no 'pub fn on_audio_tick(dt_ms: u32)' in ${mod_dir}")
+            },
+            .Some(sidx) => {
+                let file_ref: str = mpf_display_path(mod_dir, sigs[sidx].rel_path)
+                let line: u64 = sigs[sidx].line
+                if sigs[sidx].param_count != 1u32 {
+                    return .Err("${file_ref}:${line}: 'on_audio_tick' must take 1 argument: (dt_ms: u32)")
+                }
+                let ni: u64 = 0u64
+                while ni < sigs[sidx].needs_svcs.len() {
+                    let svc: str = sigs[sidx].needs_svcs[ni]
+                    if manifest.legacy_service_replacement_hint(svc) is .Some(hint) {
+                        return .Err("${file_ref}:${line}: 'on_audio_tick' uses legacy service '${svc}'; ${hint}")
+                    }
+                    match manifest.svc_bit_from_name(svc) {
+                        .Some(sbit) => {
+                            if (allowed_audio & sbit) == 0u64 {
+                                return .Err("${file_ref}:${line}: 'on_audio_tick' needs '${svc}', which is not available on audio-tick hook '.AudioTick' (only Core, Audio, Mic, and Net are allowed)")
+                            }
+                            if (granted & sbit) == 0u64 {
+                                let cap_hint: str = manifest.svc_required_caps_hint(sbit)
+                                return .Err("${file_ref}:${line}: 'on_audio_tick' uses '${svc}', but mod '${m.id}' does not grant it; add ${cap_hint} to caps in ${manifest_path}")
+                            }
+                        },
+                        .None => {
+                            return .Err("${file_ref}:${line}: 'on_audio_tick' needs '${svc}', which Marrow does not provide to mod hooks")
+                        },
+                    }
+                    ni += 1u64
+                }
+            },
+        }
     }
     if m.has_jobs {
         match mpf_find_hook_sig(sigs, "on_job") {
@@ -1005,6 +1042,35 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         let d_ee_ok: str = pjoin(base, "ee-ok")
         mpf_write_case(d_ee_ok, ".WorldWrite", ".EntityEvent", "namespace demo\npub fn on_entity_event() needs { marrow.Core, marrow.WorldWrite } {}\n")
         assert check_mod_dir_manifest_hooks(d_ee_ok) is .Ok
+
+        // 9g. .AudioTick validates on_audio_tick(dt_ms: u32) and restricts needs to Core/Audio/Mic/Net.
+        let d_at_miss: str = pjoin(base, "at-miss")
+        mpf_write_case(d_at_miss, ".Audio", ".AudioTick", "namespace demo\n")
+        match check_mod_dir_manifest_hooks(d_at_miss) {
+            .Err { error } => assert error.contains("on_audio_tick(dt_ms: u32)"),
+            .Ok { .. } => assert false,
+        }
+        let d_at_arity: str = pjoin(base, "at-arity")
+        mpf_write_case(d_at_arity, ".Audio", ".AudioTick", "namespace demo\npub fn on_audio_tick() {}\n")
+        match check_mod_dir_manifest_hooks(d_at_arity) {
+            .Err { error } => assert error.contains("must take 1 argument"),
+            .Ok { .. } => assert false,
+        }
+        let d_at_denied: str = pjoin(base, "at-denied")
+        mpf_write_case(d_at_denied, ".Audio, .WorldRead", ".AudioTick", "namespace demo\npub fn on_audio_tick(_dt_ms: u32) needs { marrow.Audio, marrow.WorldRead } {}\n")
+        match check_mod_dir_manifest_hooks(d_at_denied) {
+            .Err { error } => assert error.contains("marrow.WorldRead") && error.contains(".AudioTick"),
+            .Ok { .. } => assert false,
+        }
+        let d_at_ungrant: str = pjoin(base, "at-ungrant")
+        mpf_write_case(d_at_ungrant, ".Audio", ".AudioTick", "namespace demo\npub fn on_audio_tick(_dt_ms: u32) needs { marrow.Mic } {}\n")
+        match check_mod_dir_manifest_hooks(d_at_ungrant) {
+            .Err { error } => assert error.contains("marrow.Mic") && error.contains(".Mic"),
+            .Ok { .. } => assert false,
+        }
+        let d_at_ok: str = pjoin(base, "at-ok")
+        mpf_write_case(d_at_ok, ".Audio, .Mic, .Net", ".AudioTick", "namespace demo\npub fn on_audio_tick(_dt_ms: u32) needs { marrow.Core, marrow.Audio, marrow.Mic, marrow.Net } {}\n")
+        assert check_mod_dir_manifest_hooks(d_at_ok) is .Ok
 
         // 10. Multi-line needs with comments, trailing comma, generic return type, and decoy literals passes.
         let d_multi: str = pjoin(base, "multi-ok")

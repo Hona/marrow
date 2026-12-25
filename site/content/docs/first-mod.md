@@ -107,8 +107,8 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections, registry ID listings |
 | `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), death/sleeping screen buttons (`respawn`, `leave_bed`), and sign/book editing (`sign_set_line`, `sign_done`, `book_set_page`, `book_done`) |
 | `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, merchant trade selection, and anvil rename (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`, `menu_rename`, `menu_cancel_quick_craft`, `menu_request_continue`, `menu_select_bundle_item`) |
-| `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`) |
-| `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`) |
+| `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_queued`, `stream_close`); pair with `.AudioTick` to keep sound flowing during frame drops |
+| `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`); pair with `.AudioTick` to read samples off the render thread |
 | `marrow.Files` | `.Files` | Client-only stateless read-only access to `<gameDir>/config/<mod_id>/` (`list`, `read`, 1 MiB / 1,024-entry limits, no symlinks) |
 | `marrow.Cache` | `.Cache` | Async, rebuildable per-world `MCH1` disk cache under `<gameDir>/.marrow/mod-cache/<mod_id>/<world_key>/` (`get`, `put`, `delete`, `poll`, `take`, `stats`, `clear`, `flush`, 4 MiB entry cap, no symlinks) |
 

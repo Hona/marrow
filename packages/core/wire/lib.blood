@@ -1728,6 +1728,32 @@ pub const BMOD_OP_EXT_HOOK: u64 = 10u64
 /// one or more extended hooks (`BMOD_OP_EXT_HOOK`) and answers `bmod_entry(BMOD_OP_ABI_VER, 5, arg)`.
 pub const BMOD_SLOT_FEAT_EXT_HOOKS: u64 = 16u64
 
+/// Run a steady client-side audio tick on the dedicated audio domain thread with
+/// `a0 = dt_ms` (elapsed milliseconds, clamped to `1..=1000`) and `a1 = slot_off`.
+/// Additive runtime-only opcode kept outside `AbiSchema.bmod_ops` to preserve `ABI_SCHEMA_HASH`
+/// and consume zero canonical `HOOK_*` bits.
+pub const BMOD_OP_AUDIO_TICK: u64 = 11u64
+
+/// Per-slot feature bit (returned under `BMOD_SLOT_FEAT_TAG`) indicating the slot subscribes to
+/// `.AudioTick` (`on_audio_tick(dt_ms: u32)`, dispatched via `BMOD_OP_AUDIO_TICK`).
+pub const BMOD_SLOT_FEAT_AUDIO_TICK: u64 = 32u64
+
+/// Reserved `HF_ACTIVE_HOOKS_MASK` bit (`1 << 61`) set on the client whenever at least one active,
+/// enabled, non-quarantined mod slot subscribes to `.AudioTick`. Never passed to `BMOD_OP_DISPATCH`.
+pub const AUDIO_TICK_ACTIVE_BIT: u64 = 1u64 << 61u64
+
+/// Default `.AudioTick` timer interval in milliseconds (`20` ms, matching 960-sample 48 kHz Opus frames).
+pub const AUDIO_TICK_DEFAULT_MS: u32 = 20u32
+
+/// Minimum configurable `.AudioTick` timer interval in milliseconds (`10` ms).
+pub const AUDIO_TICK_MIN_MS: u32 = 10u32
+
+/// Maximum configurable `.AudioTick` timer interval in milliseconds (`20` ms).
+pub const AUDIO_TICK_MAX_MS: u32 = 20u32
+
+/// `EventContext.hook_id` exposed inside `on_audio_tick` (disjoint from `0..63` and `EXT_HOOK_EVENT_ID_BASE`).
+pub const AUDIO_TICK_EVENT_ID: u16 = 1100u16
+
 /// Upper-32-bit magic tag (`"BMH1"`) returned by `bmod_entry(BMOD_OP_ABI_VER, 5, (word << 16) | slot_off)`
 /// OR'd with the 32-bit extended hook subscription mask word for `slot_off` (`word == 0` covers bits `0..31`).
 pub const BMOD_EXT_HOOKS_TAG: u64 = 0x424D_4831_0000_0000u64

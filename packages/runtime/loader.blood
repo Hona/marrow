@@ -92,6 +92,8 @@ pub struct BmodSlot {
     pub has_jobs: bool
     /// `true` when this slot's manifest declared `terrain_preview: true` with `.Gen` (exports `BMOD_OP_TERRAIN_PREVIEW`).
     pub gen_preview: bool
+    /// `true` when this slot's manifest declared `.AudioTick` in `hooks` (exports `BMOD_OP_AUDIO_TICK`).
+    pub audio_tick: bool
     /// `true` when this slot's manifest declared `manifest.CAP_GEN` (`.Gen`).
     pub has_cap_gen: bool
     /// Canonical `SECT_TOPO_ORDER` sort key (`TP_TOPO_RANK_DEFAULT` uses `slot * 256`).
@@ -154,6 +156,8 @@ pub struct BmodLoader {
     pub active_hooks_mask: u64
     /// Cached union of `ext_hooks_mask` across all active, enabled, non-quarantined slots.
     pub active_ext_hooks_mask: u64
+    /// Cached count of active, enabled, non-quarantined slots subscribed to `.AudioTick`.
+    pub active_audio_tick_count: u32
     /// Count of slots currently in `quarantined == true`.
     pub quarantined_count: u32
     /// Cumulative count of trapped `.bmod` invocations across all slots.
@@ -190,6 +194,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         enabled: false,
         has_jobs: false,
         gen_preview: false,
+        audio_tick: false,
         has_cap_gen: false,
         topo_rank: TP_TOPO_RANK_DEFAULT,
         version: "",
@@ -225,6 +230,7 @@ pub fn BmodLoader.new() -> BmodLoader {
         host_ctx: 0u64,
         active_hooks_mask: 0u64,
         active_ext_hooks_mask: 0u64,
+        active_audio_tick_count: 0u32,
         quarantined_count: 0u32,
         total_traps: 0u64,
         last_error: "",
@@ -356,6 +362,21 @@ pub fn loader_active_ext_hooks_mask(ldr: BmodLoader) -> u64 {
     mask
 }
 
+/// Counts active, enabled, non-quarantined slots subscribed to `.AudioTick`.
+@budget(max_heap_allocs: 0)
+pub fn loader_active_audio_tick_count(ldr: BmodLoader) -> u32 {
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = ldr.slots.len()
+    while i < n {
+        if ldr.slots[i].active && ldr.slots[i].enabled && !ldr.slots[i].quarantined && ldr.slots[i].audio_tick {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
 /// Rebuilds `ldr`'s flat CSR per-hook subscriber table (`hook_sub_offsets` and `hook_sub_slots`)
 /// in strictly ascending slot order while reusing existing buffer capacity.
 pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
@@ -422,6 +443,7 @@ pub fn loader_rebuild_hook_subscribers(mut ldr: BmodLoader) {
 pub fn loader_refresh_hooks(mut ldr: BmodLoader) {
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
     ldr.active_ext_hooks_mask = loader_active_ext_hooks_mask(ldr)
+    ldr.active_audio_tick_count = loader_active_audio_tick_count(ldr)
     loader_rebuild_hook_subscribers(mut ldr)
 }
 
@@ -572,6 +594,24 @@ pub fn loader_ext_dispatch_target(ldr: BmodLoader, slot: u32, ext_hook_id: u32) 
         return (ldr.slots[ridx].dyn_slot, abi_vtable.encode_per_slot_ext_hook_arg(off, ext_hook_id))
     }
     (ldr.slots[idx].dyn_slot, ext_hook_id.to_u64())
+}
+
+/// Resolves the `(dyn_slot, slot_off)` pair for invoking `wire.BMOD_OP_AUDIO_TICK` on `slot`.
+///
+/// For per-slot fused packs, routes through the pack owner's `dyn_slot` and passes `slot - root`
+/// as `a1`; solo modules pass `0`.
+@budget(max_heap_allocs: 0)
+pub fn loader_audio_tick_target(ldr: BmodLoader, slot: u32) -> (u32, u64) {
+    let idx: u64 = slot.to_u64()
+    if slot >= MAX_MOD_SLOTS || idx >= ldr.slots.len() {
+        return (NO_DYN_SLOT, 0u64)
+    }
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    let ridx: u64 = root.to_u64()
+    if root < MAX_MOD_SLOTS && ridx < ldr.slots.len() && ldr.per_slot_dispatch[ridx] {
+        return (ldr.slots[ridx].dyn_slot, (slot - root).to_u64())
+    }
+    (ldr.slots[idx].dyn_slot, 0u64)
 }
 
 /// Returns `true` if `slot` is in range and currently active or quarantined in `ldr`.
@@ -1074,6 +1114,7 @@ priv fn quarantine_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u
             ldr.slots[su].quarantined = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].ext_hooks_mask = 0u64
+            ldr.slots[su].audio_tick = false
             ldr.slots[su].granted_caps = 0u64
             ldr.slots[su].vtable_bytes = [0u8; 200]
         }
@@ -1129,6 +1170,7 @@ priv fn activate_fused_siblings_c_and_loader(
             ldr.slots[su].enabled = false
             ldr.slots[su].hooks_mask = 0u64
             ldr.slots[su].ext_hooks_mask = 0u64
+            ldr.slots[su].audio_tick = false
             ldr.slots[su].granted_caps = child_svc
         }
         RtC.mrt_slot_caps_set(s, child_svc, BMOD_SLOT_FLAG_ACTIVE)
@@ -1222,6 +1264,7 @@ priv fn quarantine_pack_slots(mut ldr: BmodLoader, slot: u32, reason: str) needs
     ldr.slots[idx].quarantined = true
     ldr.slots[idx].hooks_mask = 0u64
     ldr.slots[idx].ext_hooks_mask = 0u64
+    ldr.slots[idx].audio_tick = false
     ldr.slots[idx].granted_caps = 0u64
     ldr.slots[idx].vtable_bytes = [0u8; 200]
     ldr.last_error = reason.clone()
@@ -1263,6 +1306,7 @@ pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC 
     ldr.slots[in_idx].quarantined = true
     ldr.slots[in_idx].hooks_mask = 0u64
     ldr.slots[in_idx].ext_hooks_mask = 0u64
+    ldr.slots[in_idx].audio_tick = false
     ldr.slots[in_idx].granted_caps = 0u64
     if slot != root {
         ldr.slots[in_idx].vtable_bytes = [0u8; 200]
@@ -2103,6 +2147,7 @@ priv fn rehearse_module(
     let snap_caps: Vec<u64> = Vec.with_capacity<u64>(if was_per_slot { run_len.to_u64() } else { 0u64 })
     let snap_jobs: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_prev: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
+    let snap_audio: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_ext: Vec<u64> = Vec.with_capacity<u64>(run_len.to_u64())
     let snap_gen: Vec<bool> = Vec.with_capacity<bool>(run_len.to_u64())
     let snap_ver: Vec<str> = Vec.with_capacity<str>(run_len.to_u64())
@@ -2111,6 +2156,7 @@ priv fn rehearse_module(
         let jsu: u64 = (slot + jk).to_u64()
         snap_jobs.push(ldr.slots[jsu].has_jobs)
         snap_prev.push(ldr.slots[jsu].gen_preview)
+        snap_audio.push(ldr.slots[jsu].audio_tick)
         snap_ext.push(ldr.slots[jsu].ext_hooks_mask)
         snap_gen.push(ldr.slots[jsu].has_cap_gen)
         snap_ver.push(ldr.slots[jsu].version.clone())
@@ -2155,6 +2201,7 @@ priv fn rehearse_module(
             let gp: bool = ki < snap_prev.len() && snap_prev[ki]
             ldr.slots[su].has_jobs = hj
             ldr.slots[su].gen_preview = gp
+            ldr.slots[su].audio_tick = ki < snap_audio.len() && snap_audio[ki]
             ldr.slots[su].ext_hooks_mask = if ki < snap_ext.len() { snap_ext[ki] } else { 0u64 }
             if ki < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ki] }
             if ki < snap_ver.len() { ldr.slots[su].version = snap_ver[ki].clone() }
@@ -2177,6 +2224,7 @@ priv fn rehearse_module(
             if su < ldr.slots.len() {
                 ldr.slots[su].has_jobs = hj
                 ldr.slots[su].gen_preview = gp
+                ldr.slots[su].audio_tick = ri < snap_audio.len() && snap_audio[ri]
                 ldr.slots[su].ext_hooks_mask = if ri < snap_ext.len() { snap_ext[ri] } else { 0u64 }
                 if ri < snap_gen.len() { ldr.slots[su].has_cap_gen = snap_gen[ri] }
                 if ri < snap_ver.len() { ldr.slots[su].version = snap_ver[ri].clone() }
@@ -2850,6 +2898,7 @@ pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     }
     ldr.active_hooks_mask = 0u64
     ldr.active_ext_hooks_mask = 0u64
+    ldr.active_audio_tick_count = 0u32
     ldr.quarantined_count = 0u32
     ldr.hook_sub_offsets.clear()
     ldr.hook_sub_slots.clear()
@@ -2888,6 +2937,7 @@ priv fn loader_shutdown_all_with_dyn(mut ldr: BmodLoader) needs { sys.SysC, RtC,
     }
     ldr.active_hooks_mask = 0u64
     ldr.active_ext_hooks_mask = 0u64
+    ldr.active_audio_tick_count = 0u32
     ldr.quarantined_count = 0u32
     ldr.hook_sub_offsets.clear()
     ldr.hook_sub_slots.clear()
@@ -10858,6 +10908,10 @@ priv fn mrt_svc_dispatch_inner(
     if RtC.mrt_is_in_job_worker() != 0i32 {
         return abi_vtable.SVC_ERR_DENIED
     }
+    let dom: u32 = RtC.mrt_active_domain()
+    if dom == MRT_DOMAIN_AUDIO && !rt_audio_tick_svc_op_allowed(svc_id, op) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
     let locked_here: bool = RtC.mrt_state_lock_if_needed() != 0i32
     defer {
         if locked_here {
@@ -10865,12 +10919,16 @@ priv fn mrt_svc_dispatch_inner(
         }
     }
     let bh: u64 = bridge_handle()
-    let dom: u32 = RtC.mrt_active_domain()
-    if bh != 0u64 && dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+    if bh != 0u64 && dom < 3u32 && RtC.mrt_mounted_domain_get() != dom {
         rt_bridge_mount_domain_boxed(bh, dom.to_u8())
     }
     let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
-    let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+    let raw_granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+    let granted: u64 = if dom == MRT_DOMAIN_AUDIO {
+        raw_granted & manifest.SVC_MASK_AUDIO_TICK
+    } else {
+        raw_granted
+    }
     let ah: u64 = if svc_id == abi_vtable.SVC_UI && (op == marrow.OP_UI_SPRITE || op == marrow.OP_UI_SPRITE_EX) {
         rt_gl_aux_ensure_slot()
     } else if (svc_id == abi_vtable.SVC_CORE && rt_jobs_is_core_job_op(op))

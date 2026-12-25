@@ -1459,6 +1459,7 @@ priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC
         write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
         raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
     }
+    rt_audio_tick_sync_desired(core)
 }
 
 priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
@@ -2196,9 +2197,10 @@ priv fn rt_hook_domain(hook_bit: u64) -> u32 {
 }
 
 @inline
-priv fn rt_slot_is_dual_domain(hooks_mask: u64) -> bool {
-    (hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64
-        && (hooks_mask & RT_HOOK_DOMAIN_SERVER_CONCURRENT_MASK) != 0u64
+priv fn rt_slot_is_multi_domain(hooks_mask: u64, audio_tick: bool) -> bool {
+    let has_cli: bool = (hooks_mask & RT_HOOK_DOMAIN_CLIENT_MASK) != 0u64
+    let has_srv: bool = (hooks_mask & RT_HOOK_DOMAIN_SERVER_CONCURRENT_MASK) != 0u64
+    (has_cli && has_srv) || (audio_tick && (has_cli || has_srv))
 }
 
 @inline
@@ -2990,7 +2992,7 @@ priv fn rt_server_domain_in_command_exec() -> bool needs { RtC } {
         let srv_hid: u16 = if b_sl[0u64].ctx_domain == 1u8 {
             b_sl[0u64].current_event.hook_id
         } else {
-            b_sl[0u64].alt_ctx.current_event.hook_id
+            b_sl[0u64].parked_ctx[1u64].current_event.hook_id
         }
         srv_hid == loader_hook_bit_id(wire.HOOK_COMMAND_EXEC)
     }
@@ -5033,6 +5035,7 @@ priv fn reload_slot_with_dyn(
             raw_write_u32(core.frame_addr + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
         }
     }
+    rt_audio_tick_sync_desired(core)
     match move res {
         .Ok { value } => {
             let kept: bool = value.state_error.len() == 0u64
@@ -5701,6 +5704,7 @@ priv fn drain_agent_actions(
         core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl36[0u64])
         core.active_caps_mask = compute_active_caps(core, b_sl36[0u64].mods)
         write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
+        rt_audio_tick_sync_desired(core)
     }
     if any_cfg_reload {
         if can_run_exclusive {
@@ -5758,6 +5762,7 @@ priv fn rt_drain_deferred_exclusive_agent_ops_locked(ch: u64) needs { sys.SysC, 
     if do_cfg {
         rt_dispatch_config_reload(mut core_sl[0u64])
     }
+    rt_audio_tick_reconcile()
 }
 
 priv fn parse_bool_cfg(val: str) -> Option<bool> {
@@ -5919,6 +5924,9 @@ priv fn flush_bridge_outputs(
         let _menu_n: u64 = rt_flush_pending_menu_actions(mut b_sl37[0u64])
         let _kb_n: u64 = rt_flush_pending_keybind_actions(mut b_sl37[0u64])
         let _audio_n: u64 = rt_flush_pending_audio(mut b_sl37[0u64])
+        if !b_sl37[0u64].is_server_hook {
+            b_sl37[0u64].audio_c2s_bell_pending = false
+        }
         let _gm_n: u32 = rt_drain_gpu_meta_if_bound(mut b_sl37[0u64])
         let _lod_n: u64 = rt_flush_pending_lod(mut b_sl37[0u64])
         if b_sl37[0u64].fov_dirty || b_sl37[0u64].lod.cam.pending_fov_frame {
@@ -6048,6 +6056,9 @@ priv fn flush_bridge_outputs(
             }
         }
         ti += 1u64
+    }
+    if toggles.len() > 0u64 {
+        rt_audio_tick_sync_desired(core)
     }
     if !toggles.is_empty() {
         let tp_bx2: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
@@ -7191,7 +7202,7 @@ priv fn rt_dyn_pick_next_boxed(
             && !core_sl[0u64].loader.slots[li].quarantined
             && (core_sl[0u64].loader.slots[li].hooks_mask & hook_bit) != 0u64
         {
-            if rt_slot_is_dual_domain(core_sl[0u64].loader.slots[li].hooks_mask) {
+            if rt_slot_is_multi_domain(core_sl[0u64].loader.slots[li].hooks_mask, core_sl[0u64].loader.slots[li].audio_tick) {
                 let p: RtDynPrep = rt_dyn_prep_empty()
                 p.found = true
                 p.need_slot_lock = true
@@ -7491,6 +7502,7 @@ priv fn rt_sync_after_dyn_quarantine(mut core: RuntimeCore, frame_addr: u64) nee
         raw_write_u32(core.frame_addr + wire.HF_TRAP_COUNT, core.agent.traps.total_traps)
         raw_write_u32(core.frame_addr + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
     }
+    rt_audio_tick_sync_desired(core)
 }
 
 priv fn dispatch_dynamic_ext_mods_with(
@@ -10400,10 +10412,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     let b_bx58: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
     defer rt_box_put<HostBridge>(bh, move b_bx58)
     let b_sl58: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx58)
-    b_sl58[0u64].ctx_domain = 0u8
-    b_sl58[0u64].domain_active_mask = 0u8
-    b_sl58[0u64].alt_ctx = DomainCallCtx.new()
-    RtC.mrt_mounted_domain_set(0u32)
+    rt_bridge_reset_domains(mut b_sl58[0u64])
     if b_sl58[0u64].mods.len() < BUILTIN_MOD_COUNT.to_u64() {
         b_sl58[0u64].mods = default_mod_metas()
     }
@@ -10471,6 +10480,8 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     apply_pending_mc_fonts(core_sl56[0u64])
     core_sl56[0u64].ui_icons_dirty = true
     core_sl56[0u64].initialized = true
+    rt_audio_tick_sync_desired(core_sl56[0u64])
+    rt_audio_tick_reconcile()
 
     raw_write_u64(frame_addr + wire.HF_BOOT_US, core_sl56[0u64].boot_us)
     if core_sl56[0u64].clot_mmap_us > 0u64 {
@@ -10487,6 +10498,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         return
     }
     defer RtC.mrt_leave()
+    // Domain 2 is held exclusively here, so any in-flight on_audio_tick has finished
+    // and the timer thread joins cleanly without deadlock before modules shut down.
+    rt_audio_tick_stop_and_join()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         return
     }
@@ -10560,6 +10574,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     close_all_mmaps()
 
     core_sl59[0u64].initialized = false
+    core_sl59[0u64].audio_tick_paused = false
+    core_sl59[0u64].audio_tick_ms = wire.AUDIO_TICK_DEFAULT_MS
     core_sl59[0u64].gl_ready = false
     core_sl59[0u64].gl_attempted = false
     core_sl59[0u64].clot_addr = 0u64
@@ -10813,10 +10829,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].fuzz_fault_skip = 0u16
     b_sl62[0u64].fuzz_fault_count = 0u16
     b_sl62[0u64].known_item_max_stack.clear()
-    b_sl62[0u64].ctx_domain = 0u8
-    b_sl62[0u64].domain_active_mask = 0u8
-    b_sl62[0u64].alt_ctx = DomainCallCtx.new()
-    RtC.mrt_mounted_domain_set(0u32)
+    rt_bridge_reset_domains(mut b_sl62[0u64])
     b_sl62[0u64].mods = default_mod_metas()
     let _cfg_flushed: u32 = flush_mod_configs(core_sl59[0u64].game_dir, mut b_sl62[0u64])
     mod_cfg_reset_session(mut b_sl62[0u64])
@@ -10880,6 +10893,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             return 0u32
         }
         let (out_flags, _need_excl): (u32, bool) = rt_dispatch_boxed(ch, MRT_DOMAIN_EXCLUSIVE, frame_addr, hook_bit)
+        rt_audio_tick_reconcile()
         return out_flags
     }
     if RtC.mrt_domain_try_enter(domain) == 0i32 {
@@ -10911,6 +10925,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if domain == MRT_DOMAIN_CLIENT && need_excl {
         rt_drain_deferred_exclusive_agent_ops(ch)
     }
+    rt_audio_tick_reconcile()
     out_flags
 }
 
@@ -12016,6 +12031,8 @@ priv fn rt_dispatch_world_load_core(
     let had_prev_drawer: bool = core.shader_prev_drawer_open
     core.shader_prev_drawer_open = false
     core.bsv2_has_sent = false
+    core.audio_tick_paused = false
+    rt_audio_tick_sync_desired(core)
     if bh != 0u64 {
         let b_wl_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_wl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wl_bx)
@@ -12955,6 +12972,7 @@ pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, RtC, std.sys.Cl
     if need_excl {
         rt_drain_deferred_exclusive_agent_ops(ch)
     }
+    rt_audio_tick_reconcile()
     rc
 }
 
@@ -12992,10 +13010,12 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
         core_sl76[0u64].loader.shadow_dir = bytes_to_str(sd_vec.view_of())
     }
     let _cfg_flushed: u32 = rt_flush_mod_configs(core_sl76[0u64].game_dir)
-    match reload_slot(mut core_sl76[0u64], slot.to_u32(), bytes_to_str(dll_vec.view_of())) {
+    let rrc: i32 = match reload_slot(mut core_sl76[0u64], slot.to_u32(), bytes_to_str(dll_vec.view_of())) {
         .Ok { .. } => 0i32,
         .Err { error } => error.code,
     }
+    rt_audio_tick_reconcile()
+    rrc
 }
 
 /// Maps and verifies a `.clot` image into `slot`, returning its mapped byte length or `< 0`
@@ -13033,6 +13053,7 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
         try_load_clot_bmod_post_init(mut core_sl78[0u64], slot.to_u32())
         if core_sl78[0u64].initialized {
             sync_clot_mod_tables_locked(mut core_sl78[0u64])
+            rt_audio_tick_reconcile()
         }
     }
     sz
@@ -13702,7 +13723,9 @@ priv fn rt_apply_server_event_region(val: str) -> bool needs { RtC } {
             b_sl[0u64].server_event_mailbox_addr = 0u64
             b_sl[0u64].server_event_mailbox_len = 0u64
             b_sl[0u64].current_xp_orb_event = .None
-            b_sl[0u64].alt_ctx.current_xp_orb_event = .None
+            b_sl[0u64].parked_ctx[0u64].current_xp_orb_event = .None
+            b_sl[0u64].parked_ctx[1u64].current_xp_orb_event = .None
+            b_sl[0u64].parked_ctx[2u64].current_xp_orb_event = .None
             b_sl[0u64].current_living_death_event = .None
             b_sl[0u64].current_entity_interact_event = .None
         }
@@ -14347,6 +14370,25 @@ priv fn apply_config_inner(
         if core.initialized {
             let _wp_ok: bool = worker_pool_init(clamped)
         }
+    } else if key == CFG_AUDIO_TICK_MS || key == CFG_AUDIO_TICK_MS_FULL {
+        let .Some(ms) = rt_audio_tick_parse_ms(val) else {
+            return -2i32
+        }
+        key = CFG_AUDIO_TICK_MS_FULL.clone()
+        val = "${ms}"
+        core.audio_tick_ms = ms
+        if core.initialized {
+            rt_audio_tick_sync_desired(core)
+        }
+    } else if key == CFG_AUDIO_CONNECTED {
+        let .Some(conn) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        val = if conn { "true" } else { "false" }
+        core.audio_tick_paused = !conn
+        if core.initialized {
+            rt_audio_tick_sync_desired(core)
+        }
     } else if key == CFG_JOBS_THREADS || key == CFG_JOBS_THREADS_FULL {
         let .Some(clamped) = job_pool_parse_threads(val) else {
             return -2i32
@@ -14470,6 +14512,10 @@ priv fn apply_config_inner(
         }
     }
     if is_world_dir_key {
+        if !cleared_world_dir && core.audio_tick_paused {
+            core.audio_tick_paused = false
+            rt_audio_tick_sync_desired(core)
+        }
         if core.world_borrowed_to_bridge && b_sl87[0u64].world_borrowed {
             wsave_sync_borrowed_bridge(mut core, mut b_sl87[0u64])
             if cleared_world_dir {
@@ -14498,6 +14544,8 @@ priv fn apply_config_inner(
             rt_block_changes_clear_local(mut b_sl87[0u64])
             rt_world_meta_clear_local(mut b_sl87[0u64])
             world_mirror.item_details_clear_all(mut b_sl87[0u64].menu.item_details)
+            core.audio_tick_paused = true
+            rt_audio_tick_sync_desired(core)
             rt_audio_close_all(mut b_sl87[0u64], true)
             let _af_wd: u64 = rt_flush_pending_audio(mut b_sl87[0u64])
             rt_lod_clear_all(mut b_sl87[0u64], true)
@@ -14684,6 +14732,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     }
     let (rc, need_reload): (i32, bool) = rt_set_config_apply_locked(flags, key_ptr, key_len, val_ptr, val_len)
     RtC.mrt_state_unlock()
+    rt_audio_tick_reconcile()
     if need_reload && RtC.mrt_try_enter() != 0i32 {
         defer RtC.mrt_leave()
         let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
@@ -14713,10 +14762,12 @@ pub fn c_init(frame_addr: u64, gl_loader: u64) -> i32 {
     provide {
         sys.SysC,
         RtC,
+        RtAudioTickSym,
         std.sys.SystemFs,
         std.sys.Clock.Live,
         std.sys.Random.Live,
     } {
+        rt_audio_tick_register_syms()
         rt_init(frame_addr, gl_loader)
     }
 }

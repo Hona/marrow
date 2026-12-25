@@ -8946,6 +8946,56 @@ pub fn sim_audio_drain_stream(
     })
 }
 
+/// Builds the `EventContext` exposed via `Core.event_context()` while `on_audio_tick(dt_ms)` runs.
+@budget(max_heap_allocs: 0)
+pub fn audio_tick_event_context(dt_ms: u32) -> EventContext {
+    let ctx: EventContext = event_context_empty()
+    ctx.hook_id = AUDIO_TICK_EVENT_ID
+    ctx.flags = dt_ms
+    ctx
+}
+
+/// Steps simulated audio time by `dt_ms` (defaulting `0` to `AUDIO_TICK_DEFAULT_MS`, clamped to
+/// `1..=1000`) without advancing `SimState.frame`, drains `dt_ms * 48` played samples from every
+/// open simulated `Audio` stream, updates `SimState.current_event` to `audio_tick_event_context`,
+/// and returns the effective `dt_ms` ready to pass to `on_audio_tick(dt_ms)`.
+pub fn sim_audio_tick(s: std.sync.Shared<std.sync.Mutex<SimState>>, dt_ms: u32) -> u32 {
+    let eff_dt: u32 = if dt_ms == 0u32 {
+        AUDIO_TICK_DEFAULT_MS
+    } else if dt_ms > 1000u32 {
+        1000u32
+    } else {
+        dt_ms
+    }
+    let drain_samples: u64 = eff_dt.to_u64() * (AUDIO_SAMPLE_RATE / 1000u32).to_u64()
+    let delta_ns: u64 = eff_dt.to_u64() * 1_000_000u64
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {
+        st.time_ns = std.u64.saturating_add(st.time_ns, delta_ns)
+        let i: u64 = 0u64
+        while i < st.audio.streams.len() {
+            let n: u64 = st.audio.streams[i].queued.len()
+            if n > 0u64 {
+                if drain_samples >= n {
+                    st.audio.streams[i].queued.clear()
+                } else {
+                    let rem: u64 = n - drain_samples
+                    let k: u64 = 0u64
+                    while k < rem {
+                        st.audio.streams[i].queued[k] = st.audio.streams[i].queued[drain_samples + k]
+                        k += 1u64
+                    }
+                    while st.audio.streams[i].queued.len() > rem {
+                        let _ = try { st.audio.streams[i].queued.pop()? } catch { NotFound { .. } => 0i16 }
+                    }
+                }
+            }
+            i += 1u64
+        }
+        st.current_event = audio_tick_event_context(eff_dt)
+    })
+    eff_dt
+}
+
 /// Closes all simulated audio streams and releases any microphone hold owned by `mod_slot`.
 pub fn sim_audio_close_slot(s: std.sync.Shared<std.sync.Mutex<SimState>>, mod_slot: u32) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| -> () {

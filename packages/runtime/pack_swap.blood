@@ -2031,7 +2031,9 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].in_combat_damage = false
         b_sl[0u64].current_combat_info = marrow.combat_event_info_empty()
         b_sl[0u64].current_xp_orb_event = .None
-        b_sl[0u64].alt_ctx.current_xp_orb_event = .None
+        b_sl[0u64].parked_ctx[0u64].current_xp_orb_event = .None
+        b_sl[0u64].parked_ctx[1u64].current_xp_orb_event = .None
+        b_sl[0u64].parked_ctx[2u64].current_xp_orb_event = .None
         b_sl[0u64].screen_open = false
         b_sl[0u64].marrow_screen_open = false
         b_sl[0u64].marrow_screen_host_acked = false
@@ -2082,6 +2084,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
     write_right_excl_x(mut core, fa, 0i32)
     write_terrain_draw_pass_mask(mut core, fa, 0u32)
     write_active_masks(fa, 0u64, 0u64)
+    rt_audio_tick_sync_desired(core)
 }
 
 priv fn ps_sync_tables_and_masks(mut core: RuntimeCore) needs { sys.SysC, RtC } {
@@ -2103,6 +2106,8 @@ priv fn ps_sync_tables_and_masks(mut core: RuntimeCore) needs { sys.SysC, RtC } 
         raw_write_u32(fa + wire.HF_MOD_COUNT, core.mod_count)
         raw_write_u32(fa + wire.HF_QUARANTINED_COUNT, core.agent.traps.quarantined_count)
     }
+    rt_audio_tick_sync_desired(core)
+    rt_audio_tick_reconcile()
 }
 
 // -----------------------------------------------------------------------------

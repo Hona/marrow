@@ -614,6 +614,21 @@ priv layer RuntimeHost(h: u64): RtHost needs { sys.SysC } {
             return false  // there is no local player yet, and the server could not tell who sent it
         }
         let empty: [u8; 0] = []
+        if b_sl21[0u64].ctx_domain == MRT_DOMAIN_AUDIO.to_u8() {
+            // During a render-thread freeze, the host's audio pump drains PacketArena C2S directly
+            // without waiting on clientCmd. Never fail C2S sends on a full clientCmd ring, and emit
+            // at most one coalesced CMD_NET_SEND doorbell per client flush when space permits.
+            if !raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload) {
+                return false
+            }
+            if !b_sl21[0u64].audio_c2s_bell_pending
+                && rt_bridge_cmd_has_space(b_sl21[0u64], wire.CMD_NET_SEND, 0u64)
+                && rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty)
+            {
+                b_sl21[0u64].audio_c2s_bell_pending = true
+            }
+            return true
+        }
         rt_bridge_cmd_has_space(b_sl21[0u64], wire.CMD_NET_SEND, 0u64)
             && raw_packet_push(arena + wire.PACKET_C2S_OFF, channel, sender, payload)
             && rt_bridge_cmd_push(b_sl21[0u64], wire.CMD_NET_SEND, 0u16, empty)

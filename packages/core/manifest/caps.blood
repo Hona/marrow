@@ -713,6 +713,11 @@ pub fn format_hooks(mask: u64) -> str {
 
 /// Formats canonical and extended hook bitmasks as one canonical Blood list literal.
 pub fn format_hooks_all(mask: u64, ext_mask: u64) -> str {
+    format_hooks_with_audio(mask, ext_mask, false)
+}
+
+/// Formats canonical hooks, extended hooks, and optional `.AudioTick` as one canonical Blood list literal.
+pub fn format_hooks_with_audio(mask: u64, ext_mask: u64, audio_tick: bool) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_byte('[')
     let first: bool = true
@@ -739,6 +744,12 @@ pub fn format_hooks_all(mask: u64, ext_mask: u64) -> str {
             first = false
         }
         ebit += 1u32
+    }
+    if audio_tick {
+        if !first {
+            b.push_str(", ")
+        }
+        b.push_str(".AudioTick")
     }
     b.push_byte(']')
     finish_utf8(b)
@@ -929,6 +940,32 @@ pub const SVC_MASK_CLIENT_ONLY: u64 = SVC_BIT_INPUT | SVC_BIT_UI | SVC_BIT_GPU |
 
 /// Server-only services (matches `wire.SdkSide.Server`). Never provided to `.Client` hooks.
 pub const SVC_MASK_SERVER_ONLY: u64 = SVC_BIT_ADMIN | SVC_BIT_WORLD_WRITE
+
+/// Strict SDK service bitmask allowed inside client-only `.AudioTick` (`on_audio_tick(dt_ms: u32)`).
+/// Only `Core` (safe read-only, log, time, and state-handle ops), `Audio`, `Mic`, and `Net` are permitted.
+pub const SVC_MASK_AUDIO_TICK: u64 = SVC_BIT_CORE | SVC_BIT_AUDIO | SVC_BIT_MIC | SVC_BIT_NET
+
+/// Returns `true` when `name` (with or without a single leading `.`) names the `.AudioTick` hook.
+pub fn is_audio_tick_hook_name(name: str) -> bool {
+    let raw: [u8] = name
+    let key: [u8] = if raw.len() > 0u64 && raw[0u64] == '.' { raw[1u64..] } else { raw }
+    bytes_eq(key, "AudioTick")
+}
+
+/// Returns the strict SDK service bitmask allowed inside `.AudioTick` (`SVC_MASK_AUDIO_TICK`).
+pub fn audio_tick_allowed_svc_mask() -> u64 {
+    SVC_MASK_AUDIO_TICK
+}
+
+/// Translates `caps_mask` into the SDK service bitmask permitted inside `.AudioTick`.
+pub fn caps_to_svc_mask_for_audio_tick(caps_mask: u64) -> u64 {
+    caps_to_svc_mask(caps_mask) & SVC_MASK_AUDIO_TICK
+}
+
+/// Returns `true` when the live host for packed Minecraft version `mc_code` dispatches `.AudioTick`.
+pub fn host_dispatches_audio_tick(mc_code: u32) -> bool {
+    mc_code == wire.MC_26_4_1
+}
 
 /// Hook bits whose canonical `wire.AbiDomain` is `.Shared`.
 pub const HOOK_SHARED_MASK: u64 = HOOK_INIT

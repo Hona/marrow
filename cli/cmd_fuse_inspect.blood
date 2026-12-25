@@ -834,13 +834,14 @@ priv fn fuse_detect_missing_mcnt_warnings(
     out
 }
 
-priv fn format_unwired_hook_warning(mod_id: str, hooks_mask: u64, ext_hooks_mask: u64, mc_code: u32, mc_label: str) -> Option<str> {
+priv fn format_unwired_hook_warning(mod_id: str, hooks_mask: u64, ext_hooks_mask: u64, audio_tick: bool, mc_code: u32, mc_label: str) -> Option<str> {
     let unwired: u64 = manifest.unwired_host_hooks(hooks_mask, mc_code)
     let unwired_ext: u64 = manifest.unwired_host_ext_hooks(ext_hooks_mask, mc_code)
-    if unwired == 0u64 && unwired_ext == 0u64 {
+    let unwired_audio: bool = audio_tick && !manifest.host_dispatches_audio_tick(mc_code)
+    if unwired == 0u64 && unwired_ext == 0u64 && !unwired_audio {
         return .None
     }
-    let list: str = manifest.format_hooks_all(unwired, unwired_ext)
+    let list: str = manifest.format_hooks_with_audio(unwired, unwired_ext, unwired_audio)
     .Some("mod '${mod_id}' declares hook(s) ${list} not dispatched by the ${mc_label} host (runs in SimHost only)")
 }
 
@@ -855,7 +856,7 @@ priv fn fuse_detect_unwired_hook_warnings(
     while i < order.len() {
         let idx: u64 = order[i].to_u64()
         if idx < mods.len() {
-            match format_unwired_hook_warning(mods[idx].id, mods[idx].hooks_mask, mods[idx].ext_hooks_mask, mc_code, mc_label) {
+            match format_unwired_hook_warning(mods[idx].id, mods[idx].hooks_mask, mods[idx].ext_hooks_mask, mods[idx].audio_tick, mc_code, mc_label) {
                 .Some(msg) => out.push(move msg),
                 .None => (),
             }
@@ -6785,7 +6786,7 @@ priv fn compile_mods_to_bmod_with_opts(
             }
             stage_mod_dirs.push(mdir.clone())
             stage_mod_orig_idx.push(orig_idx)
-        } else if mods[orig_idx].hooks_mask != 0u64 || mods[orig_idx].ext_hooks_mask != 0u64 {
+        } else if mods[orig_idx].hooks_mask != 0u64 || mods[orig_idx].ext_hooks_mask != 0u64 || mods[orig_idx].audio_tick {
             return .Err("mod '${mods[orig_idx].id}' declares hooks but is missing package.blood in '${mdir}'")
         } else if mods[orig_idx].has_jobs || mods[orig_idx].terrain_preview {
             return .Err("mod '${mods[orig_idx].id}' declares worker entrypoints but is missing package.blood in '${mdir}'")
