@@ -69,6 +69,21 @@ pub const TOOL_SHEARS: u16 = 1u16 << 4u16
 /// `BlockDef.tool_kind_mask`: sword effective (bit 5 in the locked canonical `MCNT` wire order).
 pub const TOOL_SWORD: u16 = 1u16 << 5u16
 
+/// `BlockDef.min_tool_tier`: harvestable by hand or any item (no tool tier required).
+pub const TOOL_TIER_HAND: u8 = 0u8
+/// `BlockDef.min_tool_tier`: requires a wood- or gold-tier tool (or higher).
+pub const TOOL_TIER_WOOD: u8 = 1u8
+/// `BlockDef.min_tool_tier`: requires a stone- or copper-tier tool (or higher; `minecraft:needs_stone_tool`).
+pub const TOOL_TIER_STONE: u8 = 2u8
+/// `BlockDef.min_tool_tier`: requires an iron-tier tool (or higher; `minecraft:needs_iron_tool`).
+pub const TOOL_TIER_IRON: u8 = 3u8
+/// `BlockDef.min_tool_tier`: requires a diamond-tier tool (or higher; `minecraft:needs_diamond_tool`).
+pub const TOOL_TIER_DIAMOND: u8 = 4u8
+/// `BlockDef.min_tool_tier`: requires a netherite-tier tool (vanilla has no `needs_netherite_tool` tag, so `VirtualPackV2` emits `minecraft:needs_diamond_tool`).
+pub const TOOL_TIER_NETHERITE: u8 = 5u8
+/// Highest canonical `TOOL_TIER_*` value accepted by `BlockMiningOverride.min_tool_tier` (`TOOL_TIER_NETHERITE`).
+pub const TOOL_TIER_MAX: u8 = TOOL_TIER_NETHERITE
+
 /// `BlockDef.flags`: drops require an appropriate tool at `min_tool_tier`.
 pub const BLK_REQUIRES_TOOL: u32 = 1u32 << 0u32
 /// `BlockDef.flags`: block occludes adjacent faces and light.
@@ -555,7 +570,8 @@ pub struct BlockDef {
     pub blast_res: f32
     /// Emitted block light level (`0..=15`).
     pub light_level: u8
-    /// Minimum harvest tool tier (`0` hand, `1` wood, `2` stone, `3` iron, `4` diamond, ...).
+    /// Minimum harvest tool tier (`TOOL_TIER_*`: `0` hand, `1` wood/gold, `2` stone/copper, `3` iron, `4` diamond, `5` netherite).
+    /// Distinct from `ItemDef.harvest_tier`, which uses `combat.TIER_*` (`0` wood/gold through `4` netherite).
     pub min_tool_tier: u8
     /// Effective tool kind bitmask (`TOOL_*`).
     pub tool_kind_mask: u16
@@ -1111,7 +1127,8 @@ pub struct ItemDef {
     pub attack_speed: f32
     /// Mining efficiency multiplier on matching blocks.
     pub mining_speed: f32
-    /// Harvest tool tier.
+    /// Harvest tool tier using `combat.TIER_*` (`0` wood/gold, `1` stone, `2` iron, `3` diamond, `4` netherite).
+    /// Distinct from `BlockDef.min_tool_tier`, which uses `TOOL_TIER_*` (`0` hand through `5` netherite).
     pub harvest_tier: u8
     /// Enchanting table affinity.
     pub enchantability: u16

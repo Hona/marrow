@@ -95,7 +95,7 @@ pub const MINING_KIND_BLOCK: u8 = 0u8
 pub const MINING_KIND_POS: u8 = 1u8
 /// `BlockMiningOverride.flags`: remove the existing override for this block type or position.
 pub const MINING_FLAG_CLEAR: u8 = 1u8 << 0u8
-/// `BlockMiningOverride.flags`: apply `min_tool_tier` (`0..=4`) on `MINING_KIND_BLOCK`.
+/// `BlockMiningOverride.flags`: apply `min_tool_tier` (`TOOL_TIER_HAND..=TOOL_TIER_NETHERITE`, `0..=5`) on `MINING_KIND_BLOCK`.
 pub const MINING_FLAG_SET_TIER: u8 = 1u8 << 1u8
 /// `BlockMiningOverride.flags`: apply `min_perm_level` (`0..=4`); players below it get `0.0` destroy progress.
 pub const MINING_FLAG_SET_PERM: u8 = 1u8 << 2u8
@@ -113,6 +113,21 @@ pub const MINING_FLAG_KEEP_HARDNESS: u8 = 1u8 << 7u8
 pub const MINING_FLAG_BLOCK_ONLY_MASK: u8 = MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_MINE_SIDE | MINING_FLAG_CREATIVE_NO_BREAK_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_SIDE | MINING_FLAG_KEEP_HARDNESS
 /// Bitmask of all valid `MINING_FLAG_*` bits.
 pub const MINING_FLAGS_MASK: u8 = MINING_FLAG_CLEAR | MINING_FLAG_SET_TIER | MINING_FLAG_SET_PERM | MINING_FLAG_BLOCK_ONLY_MASK
+
+/// Canonical block minimum harvest tool tier: hand or any item (`0`; mirrors `content.TOOL_TIER_HAND`).
+pub const TOOL_TIER_HAND: u8 = content.TOOL_TIER_HAND
+/// Canonical block minimum harvest tool tier: wood or gold (`1`; mirrors `content.TOOL_TIER_WOOD`).
+pub const TOOL_TIER_WOOD: u8 = content.TOOL_TIER_WOOD
+/// Canonical block minimum harvest tool tier: stone or copper (`2`; mirrors `content.TOOL_TIER_STONE`).
+pub const TOOL_TIER_STONE: u8 = content.TOOL_TIER_STONE
+/// Canonical block minimum harvest tool tier: iron (`3`; mirrors `content.TOOL_TIER_IRON`).
+pub const TOOL_TIER_IRON: u8 = content.TOOL_TIER_IRON
+/// Canonical block minimum harvest tool tier: diamond (`4`; mirrors `content.TOOL_TIER_DIAMOND`).
+pub const TOOL_TIER_DIAMOND: u8 = content.TOOL_TIER_DIAMOND
+/// Canonical block minimum harvest tool tier: netherite (`5`; mirrors `content.TOOL_TIER_NETHERITE`).
+pub const TOOL_TIER_NETHERITE: u8 = content.TOOL_TIER_NETHERITE
+/// Highest valid `BlockMiningOverride.min_tool_tier` value (`5`; mirrors `content.TOOL_TIER_MAX`).
+pub const TOOL_TIER_MAX: u8 = content.TOOL_TIER_MAX
 
 /// Server-side block lifecycle or dispenser-target event read via `WorldWrite.block_event()` inside `on_block_event()`.
 @derive(Copy, Eq)
@@ -195,7 +210,9 @@ pub struct BlockMiningOverride {
     pub kind: u8
     /// Option bits (`MINING_FLAG_*`).
     pub flags: u8
-    /// Minimum harvest tool tier (`0..=4`) when `MINING_FLAG_SET_TIER` is set.
+    /// Minimum harvest tool tier (`TOOL_TIER_*`, `0..=5`) when `MINING_FLAG_SET_TIER` is set,
+    /// matching `content.BlockDef.min_tool_tier` and `TRAIT_STAT_BASE_HARVEST_TIER`:
+    /// `0` hand, `1` wood/gold, `2` stone/copper, `3` iron, `4` diamond, `5` netherite.
     pub min_tool_tier: u8
     /// Minimum command permission level (`0..=4`) when `MINING_FLAG_SET_PERM` is set.
     pub min_perm_level: u8
@@ -363,7 +380,7 @@ pub fn merge_block_event_reply(prev: BlockEventReply, flags: u32, damage: u32, s
 pub fn block_mining_override_valid(ov: BlockMiningOverride) -> bool {
     if ov.kind > MINING_KIND_POS { return false }
     if (ov.flags & (0xFFu8 ^ MINING_FLAGS_MASK)) != 0u8 { return false }
-    if ov.min_tool_tier > 4u8 || ov.min_perm_level > 4u8 { return false }
+    if ov.min_tool_tier > TOOL_TIER_MAX || ov.min_perm_level > 4u8 { return false }
     if ov.kind == MINING_KIND_BLOCK && ov.block_hash == 0u64 { return false }
     if ov.kind == MINING_KIND_POS && (ov.flags & MINING_FLAG_BLOCK_ONLY_MASK) != 0u8 { return false }
     if (ov.flags & (MINING_FLAG_CREATIVE_MINE_FRONT | MINING_FLAG_CREATIVE_NO_BREAK_FRONT))
@@ -431,8 +448,8 @@ pub fn set_craft_output_from(out: CraftOutput) -> bool needs { WorldWrite } {
     WorldWrite.set_craft_output(out.result, out.remainders.view_of())
 }
 
-/// Convenience helper setting a runtime hardness, optional minimum tool tier, and optional permission level
-/// on a registered `MarrowBlock` type (`hardness < 0.0` makes it unbreakable with 0 mining cracks).
+/// Convenience helper setting a runtime hardness, minimum tool tier (`TOOL_TIER_*`, `0..=5`, matching `content.BlockDef.min_tool_tier`),
+/// and optional permission level (`0..=4`) on a registered `MarrowBlock` type (`hardness < 0.0` makes it unbreakable with 0 mining cracks).
 pub fn set_block_hardness(block_hash: u64, hardness: f32, min_tool_tier: u8, min_perm_level: u8) -> bool needs { WorldWrite } {
     let flags: u8 = MINING_FLAG_SET_TIER | (if min_perm_level > 0u8 { MINING_FLAG_SET_PERM } else { 0u8 })
     WorldWrite.set_block_mining(BlockMiningOverride {

@@ -12,17 +12,21 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.NonNullList;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.dispenser.BlockSource;
 import net.minecraft.core.dispenser.DispenseBehavior;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.Tool;
 import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
@@ -497,22 +501,87 @@ public final class Mc264CraftBlockOps {
         return Float.isFinite(prog) && prog >= 0.0f ? prog : 0.0f;
     }
 
-    private static boolean meetsToolTier(Player player, BlockState state, int minTier) {
-        if (minTier <= 0) return true;
-        Block exemplar = switch (minTier) {
-            case 1 -> Blocks.IRON_ORE;       // needs_stone_tool
-            case 2 -> Blocks.DIAMOND_ORE;    // needs_iron_tool
-            case 3 -> Blocks.OBSIDIAN;       // needs_diamond_tool
-            default -> Blocks.ANCIENT_DEBRIS; // tier 4 (diamond+ in vanilla; check netherite via hasCorrectToolForDrops)
-        };
-        return player.hasCorrectToolForDrops(exemplar.defaultBlockState())
-            && (minTier < 4 || isNetheriteTool(player.getMainHandItem()));
+    /** Returns {@code true} when {@code minTier} is in {@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_MAX}. */
+    static boolean isValidToolTier(int minTier) {
+        return minTier >= McntDefs.TOOL_TIER_HAND && minTier <= McntDefs.TOOL_TIER_MAX;
     }
 
-    private static boolean isNetheriteTool(ItemStack stack) {
+    /**
+     * Maps a canonical {@link McntDefs} {@code TOOL_TIER_*} value ({@code 1..=5}, matching
+     * {@code BlockDef.min_tool_tier}) to a vanilla pickaxe exemplar block, or {@code null} for
+     * {@link McntDefs#TOOL_TIER_HAND} and out-of-range tiers.
+     */
+    static Block toolTierExemplar(int minTier) {
+        return switch (minTier) {
+            case McntDefs.TOOL_TIER_WOOD -> Blocks.STONE;               // requires tool (wood/gold+)
+            case McntDefs.TOOL_TIER_STONE -> Blocks.IRON_ORE;           // needs_stone_tool (stone/copper+)
+            case McntDefs.TOOL_TIER_IRON -> Blocks.DIAMOND_ORE;         // needs_iron_tool
+            case McntDefs.TOOL_TIER_DIAMOND -> Blocks.OBSIDIAN;         // needs_diamond_tool
+            case McntDefs.TOOL_TIER_NETHERITE -> Blocks.ANCIENT_DEBRIS; // needs_diamond_tool + netherite check
+            default -> null;
+        };
+    }
+
+    /**
+     * Returns {@code true} when {@code stack} alone satisfies canonical {@code minTier}
+     * ({@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_NETHERITE}). Fails closed for
+     * out-of-range tiers.
+     */
+    static boolean stackMeetsToolTier(ItemStack stack, int minTier) {
+        if (minTier == McntDefs.TOOL_TIER_HAND) return true;
+        if (stack == null || stack.isEmpty() || !isValidToolTier(minTier)) return false;
+        Block exemplar = toolTierExemplar(minTier);
+        if (exemplar == null || !stack.isCorrectToolForDrops(exemplar.defaultBlockState())) {
+            return false;
+        }
+        return minTier < McntDefs.TOOL_TIER_NETHERITE || isNetheriteTool(stack);
+    }
+
+    /**
+     * Evaluates whether {@code player} satisfies canonical {@code minTier}
+     * ({@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_NETHERITE}, matching
+     * {@code BlockDef.min_tool_tier} and {@code TRAIT_STAT_BASE_HARVEST_TIER}) against the
+     * vanilla pickaxe exemplar for that tier. Fails closed for out-of-range tiers.
+     */
+    static boolean meetsToolTier(Player player, BlockState state, int minTier) {
+        if (minTier == McntDefs.TOOL_TIER_HAND) return true;
+        if (player == null || !isValidToolTier(minTier)) return false;
+        Block exemplar = toolTierExemplar(minTier);
+        if (exemplar == null) return false;
+        BlockState exemplarState = exemplar.defaultBlockState();
+        if (minTier < McntDefs.TOOL_TIER_NETHERITE) {
+            return player.hasCorrectToolForDrops(exemplarState);
+        }
+        ItemStack held = player.getMainHandItem();
+        if (held != null && !held.isEmpty()
+            && held.isCorrectToolForDrops(exemplarState)
+            && isNetheriteTool(held)) {
+            return true;
+        }
+        Mc264EntityTraits.MergedScalars sc = Mc264EntityTraits.scalarsOf(player);
+        return sc != null && sc.baseHarvestTier() >= McntDefs.TOOL_TIER_NETHERITE
+            && player.hasCorrectToolForDrops(exemplarState);
+    }
+
+    /**
+     * Returns {@code true} when {@code stack}'s {@link DataComponents#TOOL} carries a
+     * {@code deniesDrops} rule for {@link BlockTags#INCORRECT_FOR_NETHERITE_TOOL} (emitted by
+     * both vanilla {@code ToolMaterial.NETHERITE} and {@link Mc264ItemProps} for
+     * {@code harvest_tier >= 4}).
+     */
+    static boolean isNetheriteTool(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return false;
-        Identifier id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem());
-        return id != null && id.getPath().startsWith("netherite_");
+        Tool tool = stack.get(DataComponents.TOOL);
+        if (tool == null) return false;
+        for (Tool.Rule rule : tool.rules()) {
+            if (rule.correctForDrops().isPresent()
+                && !rule.correctForDrops().get().booleanValue()
+                && rule.blocks() instanceof HolderSet.Named<Block> named
+                && named.key().equals(BlockTags.INCORRECT_FOR_NETHERITE_TOOL)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // in: dim:i32@0, w:u8@4, h:u8@5, pad:u16@6, grid[9]*16@8 (152 B)
@@ -659,6 +728,14 @@ public final class Mc264CraftBlockOps {
         if (srv == null || !srv.isSameThread() || rt == null) {
             return 1;
         }
+        return applySetBlockMining(rt, in, inLen, out, outCap);
+    }
+
+    /** Validates and applies a 32-byte {@code HC_SET_BLOCK_MINING} payload to {@code rt} (caller verifies server thread). */
+    static int applySetBlockMining(HostCoreRuntime rt, byte[] in, int inLen, byte[] out, int outCap) {
+        if (rt == null || in == null || inLen != 32 || in.length < 32) return HostCallCodec.HC_ERR_BAD_ARG;
+        if (out == null || outCap < 1 || out.length < 1) return HostCallCodec.HC_ERR_TOO_SMALL;
+        out[0] = 0;
         int kind = in[0] & 0xFF;
         int flags = in[1] & 0xFF;
         int tier = in[2] & 0xFF;
@@ -669,7 +746,7 @@ public final class Mc264CraftBlockOps {
         int x = HostCallCodec.getLe32(in, 20);
         int y = HostCallCodec.getLe32(in, 24);
         int z = HostCallCodec.getLe32(in, 28);
-        if ((flags & ~HostCallCodec.MINING_FLAGS_MASK) != 0 || tier > 4 || perm > 4) {
+        if ((flags & ~HostCallCodec.MINING_FLAGS_MASK) != 0 || !isValidToolTier(tier) || perm > 4) {
             return HostCallCodec.HC_ERR_BAD_ARG;
         }
         boolean clear = (flags & HostCallCodec.MINING_FLAG_CLEAR) != 0;

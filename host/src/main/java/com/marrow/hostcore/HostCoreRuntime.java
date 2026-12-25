@@ -1305,7 +1305,11 @@ public final class HostCoreRuntime {
     public static final int CREATIVE_MINE = 1;
     /** Creative-mode break behavior for {@link BlockMiningOverride}: cannot break (progress clamped to 0). */
     public static final int CREATIVE_NO_BREAK = 2;
-    /** Runtime per-block-type {@code MarrowBlock.getDestroyProgress} and Creative mining override. */
+    /**
+     * Runtime per-block-type {@code MarrowBlock.getDestroyProgress} and Creative mining override.
+     * {@code minToolTier} uses {@link McntDefs#TOOL_TIER_HAND}..{@link McntDefs#TOOL_TIER_NETHERITE}
+     * ({@code 0} hand, {@code 1} wood/gold, {@code 2} stone/copper, {@code 3} iron, {@code 4} diamond, {@code 5} netherite).
+     */
     public record BlockMiningOverride(
         float hardness,
         int minToolTier,
