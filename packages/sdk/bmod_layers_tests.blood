@@ -572,6 +572,12 @@ priv fn mock_dispatch(
             let _ = encode_bool_resp(mut out, wire.get_u64_le(in_bytes, 0u64) != 0u64)
             mock_finish(lm, 1u64)
         },
+        0x08A8u32 => {
+            if in_bytes.len() != CHUNK_TICKET_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+            let .Some(v) = decode_chunk_ticket_req(in_bytes) else { return abi_vtable.SVC_ERR_BAD_ARG }
+            let _ = encode_bool_resp(mut out, chunk_ticket_args_valid(v.1, v.2, v.3, v.4))
+            mock_finish(lm, 1u64)
+        },
 
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -1656,6 +1662,7 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
             0x0812u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0813u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0814u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x08A8u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0815u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0816u32 => abi_vtable.SVC_ERR_OK,
             0x0A03u32 => { out[0u64] = 1u8; wire.put_u32_le(mut out, 1u64, 9u32); 5i32 },
@@ -5272,5 +5279,85 @@ test "issue_997_bmod_world_write_set_biome_wire_and_guards" {
             assert !WorldWrite.set_biome(0i32, 0i32, 64i32, 0i32, desert_h)
             assert mock_call_count(s) == 1u64
         }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_chunk_ticket_probe() -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    provide { marrow.VtableInvoker = ZeroAllocInvoker() } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(granted) } {
+            if !WorldWrite.chunk_ticket(0i32, 1i32, 2i32, 0u8, 100u32) { ok = false }
+            if !WorldWrite.chunk_ticket(-1i32, -CHUNK_TICKET_MAX_COORD, CHUNK_TICKET_MAX_COORD, 4u8, 1200u32) { ok = false }
+            if !WorldWrite.chunk_ticket(0i32, 1i32, 2i32, 0u8, 0u32) { ok = false }
+            if WorldWrite.chunk_ticket(0i32, std.i32.MIN, 0i32, 0u8, 10u32) { ok = false }
+            if WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 5u8, 10u32) { ok = false }
+            if WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 1201u32) { ok = false }
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(denied) } {
+            if WorldWrite.chunk_ticket(0i32, 1i32, 2i32, 0u8, 10u32) { ok = false }
+        }
+    }
+    ok
+}
+
+test "issue_1006_bmod_chunk_ticket_wire_gates_and_zero_alloc" {
+    assert bmod_zero_alloc_chunk_ticket_probe()
+    let short_buf: [u8; 19] = [0u8; 19]
+    assert !encode_chunk_ticket_req(mut short_buf, 0i32, 0i32, 0i32, 0u8, 1u32)
+    assert decode_chunk_ticket_req(short_buf).is_none()
+    let bad_pad: [u8; 20] = [0u8; 20]
+    assert encode_chunk_ticket_req(mut bad_pad, -1i32, 5i32, -6i32, 2u8, 40u32)
+    assert decode_chunk_ticket_req(bad_pad) is .Some(d0) && d0.0 == -1i32 && d0.1 == 5i32 && d0.2 == -6i32 && d0.3 == 2u8 && d0.4 == 40u32
+    bad_pad[13u64] = 1u8
+    assert decode_chunk_ticket_req(bad_pad).is_none()
+    bad_pad[13u64] = 0u8
+    bad_pad[14u64] = 1u8
+    assert decode_chunk_ticket_req(bad_pad).is_none()
+    bad_pad[14u64] = 0u8
+    bad_pad[15u64] = 1u8
+    assert decode_chunk_ticket_req(bad_pad).is_none()
+
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx) } {
+            assert WorldWrite.chunk_ticket(-1i32, -1_875_000i32, 1_875_000i32, 4u8, 1200u32)
+            let r1: Vec<u8> = mock_last_req(s)
+            assert r1.len() == CHUNK_TICKET_REQ_WIRE_BYTES
+            assert decode_chunk_ticket_req(r1.view_of()) is .Some(d1) && d1.0 == -1i32 && d1.1 == -1_875_000i32 && d1.2 == 1_875_000i32 && d1.3 == 4u8 && d1.4 == 1200u32
+
+            assert WorldWrite.chunk_ticket(0i32, 7i32, -8i32, 0u8, 0u32)
+            let r2: Vec<u8> = mock_last_req(s)
+            assert decode_chunk_ticket_req(r2.view_of()) is .Some(d2) && d2.0 == 0i32 && d2.1 == 7i32 && d2.2 == -8i32 && d2.3 == 0u8 && d2.4 == 0u32
+
+            // Out-of-range arguments fail closed without invoking the vtable.
+            let before: u64 = mock_call_count(s)
+            assert !WorldWrite.chunk_ticket(0i32, std.i32.MIN, 0i32, 0u8, 10u32)
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 1_875_001i32, 0u8, 10u32)
+            assert !WorldWrite.chunk_ticket(0i32, -1_875_001i32, 0i32, 0u8, 10u32)
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 5u8, 10u32)
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 1201u32)
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, std.u32.MAX)
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(ctx_no) } {
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 10u32)
+        }
+        provide { marrow.WorldWrite = BmodWorldWriteLayer(unbound) } {
+            assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 10u32)
+        }
+        assert mock_call_count(s) == before_no
     }
 }

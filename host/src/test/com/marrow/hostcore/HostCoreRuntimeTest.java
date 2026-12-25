@@ -16731,7 +16731,7 @@ public final class HostCoreRuntimeTest {
             sRt.shutdown();
         }
 
-        // Prior 724-op, 725-op (v0.3.11), and 726-op ABI v4 snapshots stay compatible alongside the new 727-op hash.
+        // Prior 724-op, 725-op (v0.3.11), 726-op, and 727-op ABI v4 snapshots stay compatible alongside the new 728-op hash.
         check(VersionPolicy.checkClotCompat("prev.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xC49AAAA7E45C1A9EL, 0L, 5141, "0.3.10"),
             HostAbi.MC_26_4_1, true).ok(), "i981: prior 724-op SDK_SCHEMA_HASH stays compatible");
@@ -16741,7 +16741,25 @@ public final class HostCoreRuntimeTest {
         check(VersionPolicy.checkClotCompat("prev-726.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x0073FC91A9F06DA3L, 0L, 5141, "0.3.11"),
             HostAbi.MC_26_4_1, true).ok(), "i997: prior 726-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 116, "i997: at least 116 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-727.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0xAA4D8A43C45D537BL, 0L, 5141, "0.3.11"),
+            HostAbi.MC_26_4_1, true).ok(), "i1006: prior 727-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 117, "i1006: at least 117 compatible ABI v4 hashes");
+
+        // #1006: HostCallCodec.HC_CHUNK_TICKET and overflow-safe argument bounds.
+        checkEq(173, HostCallCodec.HC_CHUNK_TICKET, "i1006: HC_CHUNK_TICKET == 173");
+        check(HostCallCodec.isHostCallOp(HostCallCodec.HC_CHUNK_TICKET), "i1006: HC_CHUNK_TICKET in range");
+        check(HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 0L), "i1006: release at origin valid");
+        check(HostCallCodec.isValidChunkTicketArgs(-1_875_000, 1_875_000, 4, 1_200L), "i1006: max bounds valid");
+        check(!HostCallCodec.isValidChunkTicketArgs(Integer.MIN_VALUE, 0, 0, 1L), "i1006: cx MIN_VALUE rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, Integer.MIN_VALUE, 0, 1L), "i1006: cz MIN_VALUE rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(1_875_001, 0, 0, 1L), "i1006: cx overflow rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, -1_875_001, 0, 1L), "i1006: cz underflow rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, 0, -1, 1L), "i1006: negative radius rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 5, 1L), "i1006: radius 5 rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, -1L), "i1006: negative ticks rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 1_201L), "i1006: ticks 1201 rejected");
+        check(!HostCallCodec.isValidChunkTicketArgs(0, 0, 0, 0xFFFF_FFFFL), "i1006: u32 max ticks rejected");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

@@ -140,6 +140,8 @@ pub const FILL_BOX_REQ_WIRE_BYTES: u64 = 32u64
 pub const CHUNK_POS_REQ_WIRE_BYTES: u64 = 12u64
 /// Encoded byte length of a `WorldWrite.chunk_force` request (`16` bytes: `dim: i32`, `cx: i32`, `cz: i32`, `force: u8`, 3 zero pad bytes).
 pub const CHUNK_FORCE_REQ_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `WorldWrite.chunk_ticket` request (`20` bytes: `dim: i32`, `cx: i32`, `cz: i32`, `radius: u8`, 3 zero pad bytes, `ticks: u32`).
+pub const CHUNK_TICKET_REQ_WIRE_BYTES: u64 = 20u64
 /// Encoded header byte length of a `WorldWrite.component_intern` request (`8` bytes: `meta_id: u32`, `payload_len: u32`).
 pub const COMPONENT_INTERN_REQ_HDR_WIRE_BYTES: u64 = 8u64
 /// Lowest Blood-originated `meta_id` accepted by `WorldWrite.component_intern` (`0x8000_0000`, matching `ComponentInternBridge.BLOOD_META_ID_MIN`).
@@ -1227,6 +1229,43 @@ pub fn decode_chunk_force_req(src: [u8]) -> Option<(i32, i32, i32, bool)> {
         wire.get_i32_le(src, 4u64),
         wire.get_i32_le(src, 8u64),
         byte_bool(src[12u64]),
+    ))
+}
+
+/// Encodes a `WorldWrite.chunk_ticket` request into `out` (`CHUNK_TICKET_REQ_WIRE_BYTES` = `20` bytes:
+/// `dim: i32`, `cx: i32`, `cz: i32`, `radius: u8`, 3 zero pad bytes, `ticks: u32`).
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_ticket_req(mut out: [u8], dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, CHUNK_TICKET_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, cx)
+    wire.put_i32_le(mut out, 8u64, cz)
+    out[12u64] = radius
+    out[13u64] = 0u8
+    out[14u64] = 0u8
+    out[15u64] = 0u8
+    wire.put_u32_le(mut out, 16u64, ticks)
+    true
+}
+
+/// Decodes a `WorldWrite.chunk_ticket` request `(dim, cx, cz, radius, ticks)` from `src`
+/// (`CHUNK_TICKET_REQ_WIRE_BYTES` = `20` bytes), rejecting non-zero reserved padding bytes.
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_ticket_req(src: [u8]) -> Option<(i32, i32, i32, u8, u32)> {
+    if !prim.has_range(src.len(), 0u64, CHUNK_TICKET_REQ_WIRE_BYTES) {
+        return .None
+    }
+    if src[13u64] != 0u8 || src[14u64] != 0u8 || src[15u64] != 0u8 {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        src[12u64],
+        wire.get_u32_le(src, 16u64),
     ))
 }
 
@@ -5085,6 +5124,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if sim_is_chunk_ticketed_locked(st.block_policy, st.frame, dim, cx, cz) {
+                return true
+            }
             let .Some(idx) = find_dim_idx(st, dim) else {
                 return false
             }
@@ -9495,6 +9537,19 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
                 true
             }
+        })
+    }
+    fn chunk_ticket(dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32) -> bool {
+        if !chunk_ticket_args_valid(cx, cz, radius, ticks) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return false
+            }
+            let now: u64 = st.frame
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_chunk_ticket_locked(mut st.block_policy, now, slot, dim, cx, cz, radius, ticks)
         })
     }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {

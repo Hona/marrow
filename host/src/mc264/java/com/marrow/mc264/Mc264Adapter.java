@@ -1007,6 +1007,10 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return server;
     }
 
+    boolean isServerStoppingOrStopped() {
+        return serverStopping || serverStopped;
+    }
+
     /** Chat, commands and clipboard as the game's own chat box and text fields do them; signing is the game's. */
     private final ClientText.Game clientText = new ClientText.Game() {
         @Override
@@ -1415,6 +1419,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.clearEmittedRedstone();
         runtime.clearEmittedComparator();
         publishedContainers.onServerStop();
+        Mc264ChunkTickets.reset();
         Mc264WorldOps.resetAll();
         warnedNonMarrowRedstoneSet = false;
         warnedNonMarrowComparatorSet = false;
@@ -8178,6 +8183,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         MarrowCellularDensityFunction.registerType();
         Mc264BiomeModifiers.registerTypes();
         Mc264CustomFeatures.registerTypes();
+        Mc264ChunkTickets.registerType();
         Mc264RegistrySwap.captureVanillaSnapshotOnce();
         Mc264Adapter ad = active;
         if (ad == null) {
@@ -11189,6 +11195,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             return;
         }
         ad.acts.stop(ad.server != null ? ad.server : srv);
+        Mc264ChunkTickets.reset();
         ad.server = srv;
         ad.serverWorldLoaded = false;
         ad.serverStopping = false;
@@ -12674,7 +12681,15 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             sets[count] = forced;
             count++;
         }
-        return forcedColumnsFromSets(dims, sets, count);
+        ChunkIngestQueue.ForcedColumnPredicate forcedPred = forcedColumnsFromSets(dims, sets, count);
+        ChunkIngestQueue.ForcedColumnPredicate ticketPred = Mc264ChunkTickets.snapshotCoveredPredicate();
+        if (ticketPred == null) {
+            return forcedPred;
+        }
+        if (forcedPred == null) {
+            return ticketPred;
+        }
+        return (dim, cx, cz) -> forcedPred.isForced(dim, cx, cz) || ticketPred.isForced(dim, cx, cz);
     }
 
     void syncChunkMirrorBudget() {
@@ -14027,6 +14042,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (srv != null && !ad.pendingHandshakes.isEmpty()) {
             ad.sweepExpiredHandshakes(srv);
         }
+        if (srv != null && !ad.isServerStoppingOrStopped()) {
+            Mc264ChunkTickets.onServerTickBefore(ad, srv);
+        }
         if (ad.runtime.isDedicatedServer()) {
             OffHeapRegion frame = ad.runtime.hostFrame();
             if (frame != null && frame.address() != 0L) {
@@ -14211,6 +14229,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 ad.runtime.drainAllNativeDiag();
             }
         }
+        Mc264ChunkTickets.onBeforeServerStop(ad, srv);
         Mc264EntityCarrier.reset();
         ad.acts.stop(srv);
         ad.worldQuery.onServerStop();
@@ -14308,6 +14327,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             ad.runtime.clearEmittedRedstone();
             ad.runtime.clearEmittedComparator();
             ad.publishedContainers.onServerStop();
+            Mc264ChunkTickets.reset();
             Mc264WorldOps.resetAll();
             ad.warnedNonMarrowRedstoneSet = false;
             ad.warnedNonMarrowComparatorSet = false;

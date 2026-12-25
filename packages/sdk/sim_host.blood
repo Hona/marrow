@@ -5656,6 +5656,8 @@ priv fn sim_effective_actions(st: SimState) -> u32 {
 pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.frame += 1u64
+        let now_frame: u64 = st.frame
+        let _expired_tickets: u32 = sim_chunk_tickets_purge_locked(mut st.block_policy, now_frame)
         if st.dt > 0.0f32 && std.f32.is_finite(st.dt) {
             let step_ns: f64 = st.dt.to_f64() * 1000000000.0f64
             let add_ns: u64 = if step_ns >= SIM_MAX_STEP_NS {

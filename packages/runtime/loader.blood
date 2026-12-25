@@ -1097,6 +1097,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     world_mirror.PortBus.clear(mut b_sl7[0u64].port_bus)
     b_sl7[0u64].session_sim_activity = false
     rt_pending_chunk_forces_clear(mut b_sl7[0u64])
+    b_sl7[0u64].sim.block_policy.chunk_tickets.clear()
     let di: u64 = 0u64
     while di < b_sl7[0u64].sim.dims.len() {
         b_sl7[0u64].sim.dims[di].forced_chunks.clear()

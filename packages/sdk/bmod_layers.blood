@@ -9524,6 +9524,16 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CHUNK_FORCE, req)
     }
+    fn chunk_ticket(dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || !chunk_ticket_args_valid(cx, cz, radius, ticks) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_chunk_ticket_req(mut req, dim, cx, cz, radius, ticks) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_CHUNK_TICKET, req)
+    }
     fn component_intern(meta_id: u32, payload: [u8]) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
             return false

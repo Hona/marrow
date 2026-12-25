@@ -280,6 +280,8 @@ pub struct SimBlockPolicyState {
     pub layer_tints: Vec<SimBlockLayerTint>
     /// Active server-side `WorldWrite.entity_bind_home` bindings.
     pub home_bindings: Vec<SimEntityHomeBinding>
+    /// Active server-side `WorldWrite.chunk_ticket` temporary chunk loading tickets.
+    pub chunk_tickets: Vec<SimChunkTicket>
 }
 
 /// Recorded client-side per-position, per-layer block-tint override in `SimHost`.
@@ -568,6 +570,7 @@ pub fn sim_block_policy_state_new() -> SimBlockPolicyState {
         shapes: Vec.new<SimBlockShape>(),
         layer_tints: Vec.new<SimBlockLayerTint>(),
         home_bindings: Vec.new<SimEntityHomeBinding>(),
+        chunk_tickets: Vec.new<SimChunkTicket>(),
     }
 }
 
@@ -958,6 +961,15 @@ pub fn sim_block_policy_clear_slot_locked(mut st: SimBlockPolicyState, slot: u32
             i += 1u64
         }
     }
+    i = 0u64
+    while i < st.chunk_tickets.len() {
+        if st.chunk_tickets[i].owner_slot == slot {
+            let _rm = st.chunk_tickets.swap_remove(i) ?? SimChunkTicket { owner_slot: 0u32, dim: 0i32, cx: 0i32, cz: 0i32, radius: 0u8, expires_at: 0u64 }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
     removed
 }
 
@@ -1096,6 +1108,177 @@ pub fn sim_entity_home_of(s: std.sync.Shared<std.sync.Mutex<SimState>>, entity: 
             i += 1u64
         }
         .None
+    })
+}
+
+priv const CHUNK_TICKET_MAX_SLOTS: u32 = 1024u32
+
+/// One active per-mod-slot temporary chunk loading ticket recorded in `SimHost`.
+@derive(Copy, Eq)
+pub struct SimChunkTicket {
+    /// Owning mod slot (`0..1024`).
+    pub owner_slot: u32
+    /// Dimension ID.
+    pub dim: i32
+    /// Center chunk X coordinate (`-CHUNK_TICKET_MAX_COORD..=CHUNK_TICKET_MAX_COORD`).
+    pub cx: i32
+    /// Center chunk Z coordinate (`-CHUNK_TICKET_MAX_COORD..=CHUNK_TICKET_MAX_COORD`).
+    pub cz: i32
+    /// Chebyshev radius in chunks (`0..=CHUNK_TICKET_MAX_RADIUS`).
+    pub radius: u8
+    /// Exclusive `SimState.frame` tick at which this ticket expires.
+    pub expires_at: u64
+}
+
+/// Returns `true` when `(cx, cz, radius, ticks)` satisfies `WorldWrite.chunk_ticket` bounds.
+@budget(max_heap_allocs: 0)
+pub fn chunk_ticket_args_valid(cx: i32, cz: i32, radius: u8, ticks: u32) -> bool {
+    cx >= -CHUNK_TICKET_MAX_COORD
+        && cx <= CHUNK_TICKET_MAX_COORD
+        && cz >= -CHUNK_TICKET_MAX_COORD
+        && cz <= CHUNK_TICKET_MAX_COORD
+        && radius <= CHUNK_TICKET_MAX_RADIUS
+        && ticks <= CHUNK_TICKET_MAX_TICKS
+}
+
+/// Removes all simulated temporary chunk tickets whose `expires_at <= now` and returns the count removed.
+@budget(max_heap_allocs: 0)
+pub fn sim_chunk_tickets_purge_locked(mut st: SimBlockPolicyState, now: u64) -> u32 {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.chunk_tickets.len() {
+        if st.chunk_tickets[i].expires_at <= now {
+            let _rm = st.chunk_tickets.swap_remove(i) ?? SimChunkTicket {
+                owner_slot: 0u32,
+                dim: 0i32,
+                cx: 0i32,
+                cz: 0i32,
+                radius: 0u8,
+                expires_at: 0u64,
+            }
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Applies `WorldWrite.chunk_ticket` for `slot` at tick `now` against `SimBlockPolicyState`.
+pub fn sim_chunk_ticket_locked(
+    mut st: SimBlockPolicyState,
+    now: u64,
+    slot: u32,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    radius: u8,
+    ticks: u32,
+) -> bool {
+    if slot >= CHUNK_TICKET_MAX_SLOTS || !chunk_ticket_args_valid(cx, cz, radius, ticks) {
+        return false
+    }
+    let _purged: u32 = sim_chunk_tickets_purge_locked(mut st, now)
+    if ticks == 0u32 {
+        let i: u64 = 0u64
+        while i < st.chunk_tickets.len() {
+            let e: SimChunkTicket = st.chunk_tickets[i]
+            if e.owner_slot == slot && e.dim == dim && e.cx == cx && e.cz == cz {
+                let _rm = st.chunk_tickets.swap_remove(i) ?? e
+                return true
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let new_exp: u64 = std.u64.saturating_add(now, ticks.to_u64())
+    if new_exp <= now {
+        return false
+    }
+    let slot_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.chunk_tickets.len() {
+        let e: SimChunkTicket = st.chunk_tickets[i]
+        if e.owner_slot == slot {
+            if e.dim == dim && e.cx == cx && e.cz == cz {
+                let merged_r: u8 = if radius > e.radius { radius } else { e.radius }
+                let merged_exp: u64 = if new_exp > e.expires_at { new_exp } else { e.expires_at }
+                st.chunk_tickets[i] = SimChunkTicket {
+                    owner_slot: slot,
+                    dim,
+                    cx,
+                    cz,
+                    radius: merged_r,
+                    expires_at: merged_exp,
+                }
+                return true
+            }
+            slot_count += 1u64
+        }
+        i += 1u64
+    }
+    if slot_count >= CHUNK_TICKET_MAX_PER_SLOT || st.chunk_tickets.len() >= CHUNK_TICKET_MAX_GLOBAL {
+        return false
+    }
+    st.chunk_tickets.push(SimChunkTicket {
+        owner_slot: slot,
+        dim,
+        cx,
+        cz,
+        radius,
+        expires_at: new_exp,
+    })
+    true
+}
+
+/// Returns `true` when any unexpired simulated chunk ticket at tick `now` covers `(dim, cx, cz)`.
+@budget(max_heap_allocs: 0)
+pub fn sim_is_chunk_ticketed_locked(
+    st: SimBlockPolicyState,
+    now: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    let i: u64 = 0u64
+    while i < st.chunk_tickets.len() {
+        let e: SimChunkTicket = st.chunk_tickets[i]
+        if e.expires_at > now && e.dim == dim {
+            let r: i32 = e.radius.to_i32()
+            if cx >= e.cx - r && cx <= e.cx + r && cz >= e.cz - r && cz <= e.cz + r {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when chunk `(cx, cz)` in dimension `dim` is covered by an active temporary ticket on `SimHost`.
+pub fn sim_is_chunk_ticketed(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        sim_is_chunk_ticketed_locked(st.block_policy, st.frame, dim, cx, cz)
+    })
+}
+
+/// Returns the number of unexpired per-slot temporary chunk tickets across all dimensions on `SimHost`.
+pub fn sim_chunk_ticket_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let now: u64 = st.frame
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.block_policy.chunk_tickets.len() {
+            if st.block_policy.chunk_tickets[i].expires_at > now {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
     })
 }
 

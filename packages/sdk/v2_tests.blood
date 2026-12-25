@@ -1660,6 +1660,154 @@ test "sdk_v2_chunk_force_sim_host_dedup_negative_coords_and_capacity" {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn v2t_zero_alloc_chunk_ticket_codec_and_sim(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    existing_cx: i32,
+    overflow_cx: i32,
+) -> bool {
+    let buf: [u8; 20] = [0u8; 20]
+    if !encode_chunk_ticket_req(mut buf, -1i32, -9i32, 12i32, 2u8, 100u32) {
+        return false
+    }
+    let .Some(dec) = decode_chunk_ticket_req(buf) else {
+        return false
+    }
+    if dec.0 != -1i32 || dec.1 != -9i32 || dec.2 != 12i32 || dec.3 != 2u8 || dec.4 != 100u32 {
+        return false
+    }
+    let ok: bool = true
+    provide { SimHost(s) } {
+        // Renewing an existing ticket and rejecting at capacity must not allocate.
+        if !WorldWrite.chunk_ticket(0i32, existing_cx, 0i32, 0u8, 80u32) { ok = false }
+        if WorldWrite.chunk_ticket(0i32, overflow_cx, 0i32, 0u8, 80u32) { ok = false }
+        if !WorldRead.is_loaded(0i32, existing_cx, 0i32) { ok = false }
+        if WorldRead.is_loaded(0i32, std.i32.MIN, std.i32.MAX) { ok = false }
+    }
+    ok && sim_is_chunk_ticketed(s, 0i32, existing_cx, 0i32)
+        && !sim_is_chunk_forced(s, 0i32, existing_cx, 0i32)
+}
+
+test "issue_1006_sim_host_chunk_ticket_lifecycle_bounds_and_caps" {
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Bounds & capability gate.
+    provide { SimHost(s) } {
+        assert !WorldWrite.chunk_ticket(0i32, std.i32.MIN, 0i32, 0u8, 10u32)
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, std.i32.MAX, 0u8, 10u32)
+        assert !WorldWrite.chunk_ticket(0i32, 1_875_001i32, 0i32, 0u8, 10u32)
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, -1_875_001i32, 0u8, 10u32)
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 5u8, 10u32)
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 1201u32)
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, std.u32.MAX)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask & (~abi_vtable.SVC_BIT_WORLD_WRITE)
+    })
+    provide { SimHost(s) } {
+        assert !WorldWrite.chunk_ticket(0i32, 0i32, 0i32, 0u8, 10u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = st.host_caps_mask | abi_vtable.SVC_BIT_WORLD_WRITE
+    })
+
+    // Ticket in a previously untouched dimension (-1) loads the (2r+1)^2 square without forcing it.
+    provide { SimHost(s) } {
+        assert WorldWrite.chunk_ticket(-1i32, 10i32, -20i32, 1u8, 3u32)
+        assert WorldRead.is_loaded(-1i32, 10i32, -20i32)
+        assert WorldRead.is_loaded(-1i32, 9i32, -21i32)
+        assert WorldRead.is_loaded(-1i32, 11i32, -19i32)
+        assert !WorldRead.is_loaded(-1i32, 12i32, -20i32)
+        assert !WorldRead.is_loaded(0i32, 10i32, -20i32)
+        let coords: [ChunkCoord; 16] = [ChunkCoord { cx: 0i32, cz: 0i32, generation: 0u32, section_count: 0u16, flags: 0u16 }; 16]
+        assert WorldRead.loaded_chunks(-1i32, 0u32, mut coords) == 9u32
+        // Shorter re-request does not shrink TTL or radius.
+        assert WorldWrite.chunk_ticket(-1i32, 10i32, -20i32, 0u8, 1u32)
+        assert WorldRead.is_loaded(-1i32, 11i32, -19i32)
+    }
+    assert !sim_is_chunk_forced(s, -1i32, 10i32, -20i32)
+    assert sim_chunk_ticket_count(s) == 1u64
+
+    // Advance 2 ticks: still loaded; extend by 2 more ticks (now=2 -> expires 4).
+    sim_advance_frame(s)
+    sim_advance_frame(s)
+    provide { SimHost(s) } {
+        assert WorldRead.is_loaded(-1i32, 10i32, -20i32)
+        assert WorldWrite.chunk_ticket(-1i32, 10i32, -20i32, 1u8, 2u32)
+    }
+    sim_advance_frame(s)
+    provide { SimHost(s) } {
+        assert WorldRead.is_loaded(-1i32, 10i32, -20i32)
+    }
+    sim_advance_frame(s)
+    provide { SimHost(s) } {
+        assert !WorldRead.is_loaded(-1i32, 10i32, -20i32)
+        assert !WorldRead.is_loaded(-1i32, 9i32, -21i32)
+    }
+    assert sim_chunk_ticket_count(s) == 0u64
+
+    // Multi-slot sharing, early release (ticks == 0), and chunk_force independence.
+    provide { SimHost(s) } {
+        assert WorldWrite.chunk_force(0i32, 50i32, 50i32, true)
+        assert WorldWrite.chunk_ticket(0i32, 50i32, 50i32, 0u8, 10u32)
+        assert WorldWrite.chunk_ticket(0i32, 60i32, 60i32, 2u8, 10u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 1u16 })
+    provide { SimHost(s) } {
+        assert WorldWrite.chunk_ticket(0i32, 60i32, 60i32, 0u8, 10u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+    provide { SimHost(s) } {
+        assert WorldWrite.chunk_ticket(0i32, 50i32, 50i32, 0u8, 0u32)
+        assert WorldRead.is_loaded(0i32, 50i32, 50i32)
+        assert WorldWrite.chunk_ticket(0i32, 60i32, 60i32, 0u8, 0u32)
+        // Slot 1 still holds r=0 at (60, 60), while slot 0's r=2 ring is gone.
+        assert WorldRead.is_loaded(0i32, 60i32, 60i32)
+        assert !WorldRead.is_loaded(0i32, 62i32, 60i32)
+        assert WorldWrite.chunk_force(0i32, 50i32, 50i32, false)
+        assert !WorldRead.is_loaded(0i32, 50i32, 50i32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert sim_block_policy_clear_slot_locked(mut st.block_policy, 1u32) == 1u32
+    })
+    assert sim_chunk_ticket_count(s) == 0u64
+
+    // Per-slot cap (64) and global cap (256), plus zero-alloc renew/reject at cap.
+    let sl: u16 = 0u16
+    while sl < 4u16 {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = sl })
+        provide { SimHost(s) } {
+            let i: i32 = 0i32
+            while i < 64i32 {
+                assert WorldWrite.chunk_ticket(0i32, sl.to_i32() * 100i32 + i, 0i32, 0u8, 50u32)
+                i += 1i32
+            }
+            assert !WorldWrite.chunk_ticket(0i32, 9999i32, sl.to_i32(), 0u8, 50u32)
+        }
+        sl += 1u16
+    }
+    assert sim_chunk_ticket_count(s) == CHUNK_TICKET_MAX_GLOBAL
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 0u16 })
+    assert v2t_zero_alloc_chunk_ticket_codec_and_sim(s, 0i32, 99_999i32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.active_mod_slot = 5u16 })
+    provide { SimHost(s) } {
+        assert !WorldWrite.chunk_ticket(0i32, 777i32, 777i32, 0u8, 50u32)
+    }
+    // Direct frame jump also expires tickets and lets slot 5 acquire cleanly.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.frame += 100u64 })
+    assert sim_chunk_ticket_count(s) == 0u64
+    provide { SimHost(s) } {
+        assert WorldWrite.chunk_ticket(0i32, 777i32, 777i32, 0u8, 10u32)
+        assert WorldRead.is_loaded(0i32, 777i32, 777i32)
+    }
+    // Boundary u64::MAX cannot overflow expiry.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.frame = std.u64.MAX })
+    provide { SimHost(s) } {
+        assert !WorldWrite.chunk_ticket(0i32, 1i32, 1i32, 0u8, 1u32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
 priv fn v2t_zero_alloc_focus_edges_and_rejects(
     s: std.sync.Shared<std.sync.Mutex<SimState>>,
     over_clip: str,
@@ -4514,7 +4662,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 727u32
+    assert SDK_OP_COUNT == 728u32
+    assert is_compatible_sdk_schema_hash(0xAA4D8A43C45D537Bu64)
     assert is_compatible_sdk_schema_hash(0x0073FC91A9F06DA3u64)
     assert is_compatible_sdk_schema_hash(0x47C895948F105D80u64)
     assert is_compatible_sdk_schema_hash(0xC49AAAA7E45C1A9Eu64)

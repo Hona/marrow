@@ -2351,6 +2351,7 @@ priv fn ps_teardown_for_full_swap(mut core: RuntimeCore) needs { sys.SysC, RtC, 
         b_sl[0u64].sim.evicting_chunks.clear()
         rt_pending_component_interns_clear(mut b_sl[0u64])
         rt_pending_chunk_forces_clear(mut b_sl[0u64])
+        b_sl[0u64].sim.block_policy.chunk_tickets.clear()
         rt_pending_redstone_clear(mut b_sl[0u64])
         rt_input_write_clear_all(mut b_sl[0u64])
         let _iw: bool = rt_flush_pending_input_write(mut b_sl[0u64])
