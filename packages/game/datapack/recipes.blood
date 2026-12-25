@@ -279,8 +279,8 @@ pub struct RecipeRecord {
 // Path parsing, `26.1.2` routing, and `1.21.1 -> 26.1.2` normalization
 // ---------------------------------------------------------------------------
 
-/// Returns `true` when `ty` is one of the 12 vanilla Minecraft `26.1.2` data-driven
-/// recipe types under the `minecraft:` namespace.
+/// Returns `true` when `ty` is one of the 22 recipe types Minecraft `26.4.1` loads,
+/// written with the `minecraft:` namespace.
 pub fn is_vanilla_recipe_type(ty: str) -> bool {
     let raw: [u8] = ty
     if !std.bytes.starts_with(raw, "minecraft:") {
@@ -299,6 +299,16 @@ pub fn is_vanilla_recipe_type(ty: str) -> bool {
         || std.bytes.eq(rest, "crafting_transmute")
         || std.bytes.eq(rest, "crafting_dye")
         || std.bytes.eq(rest, "crafting_imbue")
+        || std.bytes.eq(rest, "crafting_decorated_pot")
+        || std.bytes.eq(rest, "crafting_special_bookcloning")
+        || std.bytes.eq(rest, "crafting_special_mapextending")
+        || std.bytes.eq(rest, "crafting_special_firework_rocket")
+        || std.bytes.eq(rest, "crafting_special_firework_star")
+        || std.bytes.eq(rest, "crafting_special_firework_star_fade")
+        || std.bytes.eq(rest, "crafting_special_bannerduplicate")
+        || std.bytes.eq(rest, "crafting_special_shielddecoration")
+        || std.bytes.eq(rest, "crafting_special_repairitem")
+        || std.bytes.eq(rest, "brewing")
 }
 
 /// Parses a recipe JSON path into `"<ns>:<rest>"`.
@@ -774,7 +784,7 @@ pub fn classify_recipe_route(raw: [u8], loaded_mods: [u64]) -> RecipeRoute {
                     if !(vk is .Str) { return .Malformed }
                     let ty: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Malformed }
                     has_type = true
-                    if !is_vanilla_recipe_type(ty) { mv = true }
+                    if !is_vanilla_recipe_type(dp_norm_id(ty)) { mv = true }
                 } else if std.bytes.eq(k, "neoforge:conditions")
                     || std.bytes.eq(k, "forge:conditions")
                     || std.bytes.eq(k, "fabric:load_conditions")

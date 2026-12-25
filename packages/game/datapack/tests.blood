@@ -1164,6 +1164,31 @@ test "custom_registry_tags_mtag_compat_and_zero_alloc" {
     assert std.bytes.eq(res1.mtag.view_of(), res2.mtag.view_of())
 }
 
+test "every recipe type 26.4.1 loads stays in the recipe folder" {
+    let loaded: [u64; 0] = []
+    let types: [str; 22] = [
+        "crafting_shaped", "crafting_shapeless", "crafting_dye", "crafting_imbue", "crafting_transmute",
+        "crafting_decorated_pot", "crafting_special_bookcloning", "crafting_special_mapextending",
+        "crafting_special_firework_rocket", "crafting_special_firework_star", "crafting_special_firework_star_fade",
+        "crafting_special_bannerduplicate", "crafting_special_shielddecoration", "crafting_special_repairitem",
+        "smelting", "blasting", "smoking", "campfire_cooking", "stonecutting", "smithing_transform", "smithing_trim",
+        "brewing",
+    ]
+    for ty in types {
+        assert classify_recipe_route("{\"type\":\"minecraft:${ty}\"}", loaded[0u64..0u64]) == .VanillaOk
+        assert classify_recipe_route("{\"type\":\"${ty}\"}", loaded[0u64..0u64]) == .VanillaOk
+    }
+    assert classify_recipe_route("{\"type\":\"minecraft:crafting_special_armordye\"}", loaded[0u64..0u64]) == .MoveToMarrowRecipe
+    assert classify_recipe_route("{\"type\":\"create:mixing\"}", loaded[0u64..0u64]) == .MoveToMarrowRecipe
+
+    let brewing: str = "{\"type\":\"minecraft:brewing\",\"input\":{\"item\":\"minecraft:potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"output\":{\"id\":\"demo:tonic\"},\"reagent\":{\"item\":\"demo:leaf\"}}"
+    assert classify_recipe_route(brewing, loaded[0u64..0u64]) == .VanillaOk
+    match normalize_recipe_json_121_to_26(brewing) {
+        .Some(norm) => assert std.bytes.eq(norm.view_of(), brewing),
+        .None => assert false,
+    }
+}
+
 test "classify_recipe_route_conditions_and_fabric_load_conditions" {
     let loaded: [u64; 1] = [id_hash("demo")]
     let empty: Vec<u64> = Vec.new<u64>()
