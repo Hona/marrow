@@ -13,7 +13,7 @@ namespace runtime
 //   1. `CMD_STORAGE_TRANSFER` extractions (`delta < 0`)
 //   2. `CMD_STORAGE_TRANSFER` insertions (`delta > 0`)
 //   3. `CMD_SET_BLOCK` (last-write-wins; drops `A -> B -> A` when pre-loop state is known)
-//   4. `CMD_DROP_ITEMS` (up to 256 distinct stacks, chunked `<= 256` items/record)
+//   4. `CMD_DROP_ITEMS` and `CMD_PLAYER_OP` / `PLAYER_OP_DROP_ITEM_EX` (shared cap of 256 distinct stacks, chunked `<= 256` items/record)
 //   5. `CMD_MARK_SECTION_DIRTY` / `CMD_DIRTY_CHUNK` (deduped, routed to `client_cmd`)
 //   6. `CMD_CHUNK_FORCE` (last-write-wins by `(dim, cx, cz)`)
 //   7. `MRS1` redstone actions (last-write-wins by `(dim, x, y, z, op)`)
@@ -30,16 +30,16 @@ pub const SIM_FLUSH_MAX_RECORDS: u64 = 512u64
 /// allowed alone when `pushed == 0` and the destination ring has room, avoiding deadlock.
 pub const SIM_FLUSH_MAX_BYTES: u64 = 49_152u64
 
-/// Maximum distinct `(dim, block_pos, key_bits)` stacks aggregated for `CMD_DROP_ITEMS`.
-/// Once full, new distinct drops return `false` (`ENTITY_NULL`) so mods retain overflow.
+/// Maximum distinct stacks aggregated across `CMD_DROP_ITEMS` and `PLAYER_OP_DROP_ITEM_EX`.
+/// Once full, new distinct drops return `false` (`ENTITY_NULL` for `drop_item`) so mods retain overflow.
 pub const SIM_DROP_MAX_DISTINCT: u64 = 256u64
 
-/// Maximum item count emitted in a single flushed `CMD_DROP_ITEMS` record.
+/// Maximum item count emitted in a single flushed `CMD_DROP_ITEMS` or `PLAYER_OP_DROP_ITEM_EX` record.
 /// Matches the host's 256-entity-per-drop cap even for unstackable (`maxStack == 1`) items.
 pub const SIM_DROP_CHUNK_MAX: u64 = 256u64
 
-/// Maximum aggregated item count kept for one distinct `CMD_DROP_ITEMS` key (`256 * 64`).
-/// Further drops for that key return `false` (`ENTITY_NULL`) so mods retain overflow.
+/// Maximum aggregated item count kept for one distinct `CMD_DROP_ITEMS` or `PLAYER_OP_DROP_ITEM_EX` key (`256 * 64`).
+/// Further drops for that key return `false` (`ENTITY_NULL` for `drop_item`) so mods retain overflow.
 pub const SIM_DROP_MAX_PER_STACK: u64 = 16_384u64
 
 /// Return code from `rt_sim_sink_flush_step` when records remain queued but the target
@@ -164,6 +164,26 @@ priv struct SimDropEntry {
 }
 
 @derive(Copy, Eq, Hash)
+priv struct SimDropExKey {
+    pub dim: i32
+    pub pickup_delay: i32
+    pub x_bits: u64
+    pub y_bits: u64
+    pub z_bits: u64
+    pub vx_bits: u64
+    pub vy_bits: u64
+    pub vz_bits: u64
+    pub key_bits: u64
+    pub meta_id: u32
+}
+
+@derive(Copy, Eq)
+priv struct SimDropExEntry {
+    pub key: SimDropExKey
+    pub remaining: u64
+}
+
+@derive(Copy, Eq, Hash)
 priv struct SimDirtyKey {
     pub opcode: u16
     pub flags: u16
@@ -231,6 +251,10 @@ pub struct SimCmdSink {
     priv drop_idx: Map<SimDropKey, u64>
     priv drop_cursor: u64
 
+    priv drops_ex: Vec<SimDropExEntry>
+    priv drop_ex_idx: Map<SimDropExKey, u64>
+    priv drop_ex_cursor: u64
+
     priv dirty: Vec<SimDirtyEntry>
     priv dirty_idx: Map<SimDirtyKey, u64>
     priv dirty_cursor: u64
@@ -276,6 +300,9 @@ pub fn SimCmdSink.new() -> SimCmdSink {
         drops: Vec.new<SimDropEntry>(),
         drop_idx: Map.new<SimDropKey, u64>(),
         drop_cursor: 0u64,
+        drops_ex: Vec.new<SimDropExEntry>(),
+        drop_ex_idx: Map.new<SimDropExKey, u64>(),
+        drop_ex_cursor: 0u64,
         dirty: Vec.new<SimDirtyEntry>(),
         dirty_idx: Map.new<SimDirtyKey, u64>(),
         dirty_cursor: 0u64,
@@ -365,6 +392,10 @@ priv fn sim_sink_clear_queues(mut s: SimCmdSink) {
     s.drops.clear()
     s.drop_idx.clear()
     s.drop_cursor = 0u64
+
+    s.drops_ex.clear()
+    s.drop_ex_idx.clear()
+    s.drop_ex_cursor = 0u64
 
     s.dirty.clear()
     s.dirty_idx.clear()
@@ -486,6 +517,21 @@ priv fn sim_sink_compact_if_flushing(mut s: SimCmdSink) {
         s.drops = move rem
         s.drop_cursor = 0u64
     }
+    if s.drop_ex_cursor > 0u64 {
+        let rem: Vec<SimDropExEntry> = Vec.new<SimDropExEntry>()
+        s.drop_ex_idx.clear()
+        let i: u64 = s.drop_ex_cursor
+        while i < s.drops_ex.len() {
+            let e: SimDropExEntry = s.drops_ex[i]
+            if e.remaining > 0u64 {
+                s.drop_ex_idx.insert(e.key, rem.len())
+                rem.push(e)
+            }
+            i += 1u64
+        }
+        s.drops_ex = move rem
+        s.drop_ex_cursor = 0u64
+    }
     if s.dirty_cursor > 0u64 {
         let rem: Vec<SimDirtyEntry> = Vec.new<SimDirtyEntry>()
         s.dirty_idx.clear()
@@ -568,6 +614,15 @@ priv fn sim_sink_pending_count_inner(s: SimCmdSink) -> u64 {
             total = std.u64.saturating_add(total, chunks)
         }
         di += 1u64
+    }
+    let dei: u64 = s.drop_ex_cursor
+    while dei < s.drops_ex.len() {
+        let rem: u64 = s.drops_ex[dei].remaining
+        if rem > 0u64 {
+            let chunks: u64 = (rem - 1u64) / SIM_DROP_CHUNK_MAX + 1u64
+            total = std.u64.saturating_add(total, chunks)
+        }
+        dei += 1u64
     }
     if s.dirty_cursor < s.dirty.len() {
         total = std.u64.saturating_add(total, s.dirty.len() - s.dirty_cursor)
@@ -904,7 +959,7 @@ priv fn sim_sink_handle_drop_items(mut s: SimCmdSink, mode: u8, payload: [u8]) -
             }
             if !seen_earlier {
                 new_keys += 1u64
-                if s.drops.len() + new_keys > SIM_DROP_MAX_DISTINCT {
+                if s.drops.len() + s.drops_ex.len() + new_keys > SIM_DROP_MAX_DISTINCT {
                     return false
                 }
             }
@@ -927,6 +982,95 @@ priv fn sim_sink_handle_drop_items(mut s: SimCmdSink, mode: u8, payload: [u8]) -
         s.drops_total_items = std.u64.saturating_add(s.drops_total_items, amt)
         i += 1u64
     }
+    s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+    s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_is_drop_item_ex(opcode: u16, payload: [u8]) -> bool {
+    opcode == wire.CMD_PLAYER_OP
+        && payload.len() >= wire.CMD_PLAYER_OP_MIN_BYTES
+        && wire.get_u16_le(payload, 0u64) == wire.PLAYER_OP_DROP_ITEM_EX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sim_sink_canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0f64 { 0u64 } else { v.to_bits() }
+}
+
+priv fn sim_sink_handle_drop_item_ex(mut s: SimCmdSink, mode: u8, flags: u16, payload: [u8]) -> bool {
+    if flags != 0u16 || payload.len() != wire.PLAYER_OP_DROP_ITEM_EX_BYTES {
+        return false
+    }
+    if wire.get_u16_le(payload, 2u64) != 0u16 {
+        return false
+    }
+    let dim: i32 = wire.get_i32_le(payload, 8u64)
+    let raw_delay: i32 = wire.get_i32_le(payload, 12u64)
+    let x: f64 = wire.get_f64_le(payload, 16u64)
+    let y: f64 = wire.get_f64_le(payload, 24u64)
+    let z: f64 = wire.get_f64_le(payload, 32u64)
+    let vx: f64 = wire.get_f64_le(payload, 40u64)
+    let vy: f64 = wire.get_f64_le(payload, 48u64)
+    let vz: f64 = wire.get_f64_le(payload, 56u64)
+    let key_bits: u64 = wire.get_u64_le(payload, 64u64)
+    let amt_i64: i64 = wire.get_i64_le(payload, 72u64)
+    let aux_val: u64 = wire.get_u64_le(payload, 80u64)
+    if key_bits == 0u64
+        || amt_i64 <= 0i64
+        || amt_i64 > RT_I32_MAX_I64
+        || aux_val > 0xFFFF_FFFFu64
+        || aux_val.to_u32() == RT_META_ID_INVALID
+        || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f64.is_finite(vx) || !std.f64.is_finite(vy) || !std.f64.is_finite(vz)
+    {
+        return false
+    }
+    let amt: u64 = amt_i64.to_u64()
+    if mode == SIM_CMD_FORECAST {
+        s.drops_total_items = std.u64.saturating_add(s.drops_total_items, amt)
+        s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
+        s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
+        return true
+    }
+    if amt > SIM_DROP_MAX_PER_STACK {
+        return false
+    }
+    let pickup_delay: i32 = if raw_delay < 0i32 {
+        -1i32
+    } else if raw_delay > 32767i32 {
+        32767i32
+    } else {
+        raw_delay
+    }
+    let dk: SimDropExKey = SimDropExKey {
+        dim,
+        pickup_delay,
+        x_bits: sim_sink_canon_f64_bits(x),
+        y_bits: sim_sink_canon_f64_bits(y),
+        z_bits: sim_sink_canon_f64_bits(z),
+        vx_bits: sim_sink_canon_f64_bits(vx),
+        vy_bits: sim_sink_canon_f64_bits(vy),
+        vz_bits: sim_sink_canon_f64_bits(vz),
+        key_bits,
+        meta_id: aux_val.to_u32(),
+    }
+    if s.drop_ex_idx.lookup(dk) is .Some(idx) {
+        let cur: u64 = s.drops_ex[idx].remaining
+        if cur > SIM_DROP_MAX_PER_STACK || amt > SIM_DROP_MAX_PER_STACK - cur {
+            return false
+        }
+        s.drops_ex[idx].remaining = cur + amt
+    } else {
+        if s.drops.len() + s.drops_ex.len() >= SIM_DROP_MAX_DISTINCT {
+            return false
+        }
+        let idx: u64 = s.drops_ex.len()
+        s.drops_ex.push(SimDropExEntry { key: dk, remaining: amt })
+        s.drop_ex_idx.insert(dk, idx)
+    }
+    s.drops_total_items = std.u64.saturating_add(s.drops_total_items, amt)
     s.mutation_seq = std.u64.saturating_add(s.mutation_seq, 1u64)
     s.cmds_coalesced = std.u64.saturating_add(s.cmds_coalesced, 1u64)
     true
@@ -1023,7 +1167,8 @@ priv fn sim_sink_intercept_inner(
         s.cmds_suppressed = std.u64.saturating_add(s.cmds_suppressed, 1u64)
         return true
     }
-    if mode == SIM_CMD_COALESCE && sim_sink_is_coalesced_opcode(opcode) {
+    let is_drop_ex: bool = sim_sink_is_drop_item_ex(opcode, payload)
+    if mode == SIM_CMD_COALESCE && (sim_sink_is_coalesced_opcode(opcode) || is_drop_ex) {
         sim_sink_compact_if_flushing(mut s)
     }
     if opcode == wire.CMD_COMPONENT_INTERN {
@@ -1040,6 +1185,9 @@ priv fn sim_sink_intercept_inner(
     }
     if opcode == wire.CMD_DROP_ITEMS {
         return sim_sink_handle_drop_items(mut s, mode, payload)
+    }
+    if is_drop_ex {
+        return sim_sink_handle_drop_item_ex(mut s, mode, flags, payload)
     }
     if opcode == wire.CMD_MARK_SECTION_DIRTY || opcode == wire.CMD_DIRTY_CHUNK {
         return sim_sink_handle_dirty(mut s, mode, opcode, flags, payload)
@@ -1987,6 +2135,41 @@ priv fn sim_sink_flush_inner(mut s: SimCmdSink, mut b: HostBridge) -> i32 needs 
             s.drops[s.drop_cursor].remaining = left
             if left == 0u64 {
                 s.drop_cursor += 1u64
+            }
+        } else {
+            srv_blocked = rc
+        }
+    }
+
+    // Phase 4b: CMD_PLAYER_OP / PLAYER_OP_DROP_ITEM_EX (chunked to <= 256 items per record).
+    let drop88: [u8; 88] = [0u8; 88]
+    while srv_blocked == 0u8 && s.drop_ex_cursor < s.drops_ex.len() {
+        let e: SimDropExEntry = s.drops_ex[s.drop_ex_cursor]
+        if e.remaining == 0u64 {
+            s.drop_ex_cursor += 1u64
+            continue
+        }
+        let chunk: u64 = if e.remaining > SIM_DROP_CHUNK_MAX { SIM_DROP_CHUNK_MAX } else { e.remaining }
+        wire.put_u16_le(mut drop88, 0u64, wire.PLAYER_OP_DROP_ITEM_EX)
+        wire.put_u16_le(mut drop88, 2u64, 0u16)
+        wire.put_u32_le(mut drop88, 4u64, 0u32)
+        wire.put_i32_le(mut drop88, 8u64, e.key.dim)
+        wire.put_i32_le(mut drop88, 12u64, e.key.pickup_delay)
+        wire.put_u64_le(mut drop88, 16u64, e.key.x_bits)
+        wire.put_u64_le(mut drop88, 24u64, e.key.y_bits)
+        wire.put_u64_le(mut drop88, 32u64, e.key.z_bits)
+        wire.put_u64_le(mut drop88, 40u64, e.key.vx_bits)
+        wire.put_u64_le(mut drop88, 48u64, e.key.vy_bits)
+        wire.put_u64_le(mut drop88, 56u64, e.key.vz_bits)
+        wire.put_u64_le(mut drop88, 64u64, e.key.key_bits)
+        wire.put_i64_le(mut drop88, 72u64, chunk.to_i64())
+        wire.put_u64_le(mut drop88, 80u64, e.key.meta_id.to_u64())
+        let rc: u8 = sim_sink_try_push_cmd(is_dual, srv_ring, wire.CMD_PLAYER_OP, 0u16, drop88, mut pushed, mut bytes_used)
+        if rc == 0u8 {
+            let left: u64 = e.remaining - chunk
+            s.drops_ex[s.drop_ex_cursor].remaining = left
+            if left == 0u64 {
+                s.drop_ex_cursor += 1u64
             }
         } else {
             srv_blocked = rc

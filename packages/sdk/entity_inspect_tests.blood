@@ -360,3 +360,34 @@ test "sim_host_block_state_prop_beehive_mob_nav_and_anger" {
 
     std.sync.Shared.release_mutex<SimState>(move s)
 }
+
+test "sim_host_drop_item_ex_meta_validation_and_fault_injection" {
+    let s = sim_new()
+    let pos: Vec3d = Vec3d { x: 2.5f64, y: 64.5f64, z: -3.25f64 }
+    let vel: Vec3d = Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    let hash_a: resource.ResourceKey = resource.key_from_bits(0xA123_4567_89AB_CDEFu64)
+    let hash_b: resource.ResourceKey = resource.key_from_bits(0xB123_4567_89AB_CDEFu64)
+    let inv_meta: StackHandle = StackHandle { key: hash_a, amount: 1i64, aux_val: 0xFFFF_FFFFu64 }
+    let over_meta: StackHandle = StackHandle { key: hash_a, amount: 1i64, aux_val: 0x1_0000_0000u64 }
+    let max_meta: StackHandle = StackHandle { key: hash_a, amount: 4i64, aux_val: 0xFFFF_FFFEu64 }
+    let blood_meta: StackHandle = StackHandle { key: hash_b, amount: 2i64, aux_val: 0x8000_0001u64 }
+
+    // Invalid aux_val fails closed and does not consume an armed SIM_FAULT_DROP_ITEM.
+    sim_set_faults(s, SimFaultConfig.fail_next(SIM_FAULT_DROP_ITEM, 1u16))
+    provide { SimHost(s) } {
+        assert !WorldWrite.drop_item_ex(0i32, pos, vel, inv_meta, -1i32)
+        assert !WorldWrite.drop_item_ex(0i32, pos, vel, over_meta, -1i32)
+        assert !WorldWrite.drop_item_ex(0i32, pos, vel, StackHandle { key: hash_a, amount: 1i64, aux_val: 0xFFFF_FFFF_FFFF_FFFFu64 }, 0i32)
+        // First valid call consumes the armed fault.
+        assert !WorldWrite.drop_item_ex(0i32, pos, vel, max_meta, -1i32)
+        // Subsequent valid calls preserve full 64-bit keys and meta_id without folding.
+        assert WorldWrite.drop_item_ex(0i32, pos, vel, max_meta, -1i32)
+        assert WorldWrite.drop_item_ex(0i32, pos, vel, blood_meta, 10i32)
+    }
+    let drops: Vec<SimDroppedItemEx> = sim_dropped_items_ex(s)
+    assert drops.len() == 2u64
+    assert drops[0u64].stack.key.bits == 0xA123_4567_89AB_CDEFu64 && drops[0u64].stack.aux_val == 0xFFFF_FFFEu64
+    assert drops[1u64].stack.key.bits == 0xB123_4567_89AB_CDEFu64 && drops[1u64].stack.aux_val == 0x8000_0001u64
+    assert drops[0u64].pickup_delay == -1i32 && drops[1u64].pickup_delay == 10i32
+    std.sync.Shared.release_mutex<SimState>(move s)
+}

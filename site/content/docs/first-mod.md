@@ -146,7 +146,7 @@ test "coords_smoke" {
 }
 ```
 
-To see how your mod copes when the host refuses a call, `marrow.sim_set_faults` makes `set_player_slot`, `set_carried`, `drop_item`, `component_intern` or `save_blob` fail. For any other op, write a layer that overrides just that op and ends with `..`, which passes all the others on to `SimHost`:
+To see how your mod copes when the host refuses a call, `marrow.sim_set_faults` makes `set_player_slot`, `set_carried`, `drop_item` (and `drop_item_ex`), `component_intern` or `save_blob` fail. For any other op, write a layer that overrides just that op and ends with `..`, which passes all the others on to `SimHost`:
 
 ```blood
 priv layer NoClipboard: marrow.Ui needs { marrow.Ui } {

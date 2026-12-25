@@ -1373,3 +1373,110 @@ test "cmd_fuzz_mcd1_delta_ring_publish_evict_and_mid1_after_reload" {
         assert fzt_has_rej(v.rejections.view_of(), "COMPONENT_DELTA_RING_FULL")
     }
 }
+
+priv fn fzt_make_drop_item_ex(key_bits: u64, amount: i64, aux_val: u64) -> [u8; 88] {
+    let p: [u8; 88] = [0u8; 88]
+    wire.put_u16_le(mut p, 0u64, wire.PLAYER_OP_DROP_ITEM_EX)
+    wire.put_u16_le(mut p, 2u64, 0u16)
+    wire.put_u32_le(mut p, 4u64, 0u32)
+    wire.put_i32_le(mut p, 8u64, 0i32)
+    wire.put_i32_le(mut p, 12u64, -1i32)
+    wire.put_u64_le(mut p, 16u64, (0.5f64).to_bits())
+    wire.put_u64_le(mut p, 24u64, (64.5f64).to_bits())
+    wire.put_u64_le(mut p, 32u64, (2.5f64).to_bits())
+    wire.put_u64_le(mut p, 64u64, key_bits)
+    wire.put_i64_le(mut p, 72u64, amount)
+    wire.put_u64_le(mut p, 80u64, aux_val)
+    p
+}
+
+test "cmd_fuzz_validator_drop_item_ex_full_hash_and_meta" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let bh: u64 = std.hash.xxh64("demo:crate", 0u64)
+    FuzzValidator.register_item(mut v, "demo:crate", bh, 64i32, true)
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let sh: [u64; 1] = [bh]
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    let pick: u64 = std.hash.xxh64("minecraft:diamond_pickaxe", 0u64)
+    let ok_p: [u8; 88] = fzt_make_drop_item_ex(iron, 4i64, 0u64)
+
+    // Domain and framing checks.
+    assert !FuzzValidator.apply_cmd(mut v, false, wire.CMD_PLAYER_OP, 0u16, ok_p)
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_WRONG_DOMAIN")
+    let short4: [u8; 4] = [0u8; 4]
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, short4)
+    assert fzt_has_rej(v.rejections.view_of(), "CMD_PLAYER_OP_BAD_LEN")
+    let heal: [u8; 12] = [0u8; 12]
+    wire.put_u16_le(mut heal, 0u64, wire.PLAYER_OP_HEAL)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, heal)
+
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, ok_p[0u64..87u64])
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_BAD_LEN")
+    let long89: [u8; 89] = [0u8; 89]
+    wire.put_u16_le(mut long89, 0u64, wire.PLAYER_OP_DROP_ITEM_EX)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, long89)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 1u16, ok_p)
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_BAD_FLAGS")
+    let bad_sf: [u8; 88] = fzt_make_drop_item_ex(iron, 1i64, 0u64)
+    wire.put_u16_le(mut bad_sf, 2u64, 2u16)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, bad_sf)
+
+    // Invalid scalars and non-finite coords/velocity.
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(0u64, 1i64, 0u64))
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 0i64, 0u64))
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 0x8000_0000i64, 0u64))
+    let bad_nan: [u8; 88] = fzt_make_drop_item_ex(iron, 1i64, 0u64)
+    wire.put_u64_le(mut bad_nan, 48u64, 0x7FF8_0000_0000_0001u64)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, bad_nan)
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_INVALID")
+
+    // META_ID_INVALID, > u32::MAX, unknown meta, poisoned meta, unknown item.
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 1i64, 0xFFFF_FFFFu64))
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_META_ID_INVALID")
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 1i64, 0x1_0000_0000u64))
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 1i64, 0x8000_9999u64))
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_UNKNOWN_META")
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(0xDEAD_BEEF_CAFE_0001u64, 1i64, 0u64))
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_UNKNOWN_ITEM")
+
+    // Intern meta_id 0x8000_0077; also verify batch poison blocks a previously interned meta_id.
+    FuzzValidator.begin_drain_batch(mut v)
+    let mcp1_77: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "drop-ex-77")
+    let good_ci: Vec<u8> = fzt_make_intern(0x8000_0077u32, 0u32, mcp1_77.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, good_ci.view_of())
+    let bad_ci: Vec<u8> = fzt_make_intern(0x8000_0077u32, 0u32, mcp1_77.view_of(), true)
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, bad_ci.view_of())
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(iron, 1i64, 0x8000_0077u64))
+
+    // Next drain batch: full 64-bit id28-colliding hashes with meta_id != 0 stay distinct without AMBIGUOUS_ID28.
+    FuzzValidator.begin_drain_batch(mut v)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(FUZZ_COLLIDE_HASH_A, 5i64, 0x8000_0077u64))
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(FUZZ_COLLIDE_HASH_B, 9i64, 0x8000_0077u64))
+    assert !fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_AMBIGUOUS_ID28")
+    assert storage.MassLedger.get(v.dropped_canaries, FUZZ_COLLIDE_HASH_A, 0x8000_0077u32) == 5i64
+    assert storage.MassLedger.get(v.dropped_canaries, FUZZ_COLLIDE_HASH_B, 0x8000_0077u32) == 9i64
+
+    // Legacy folded key with foldedMeta == 0 honors explicit aux_val; folded META_ID_INVALID is rejected.
+    let folded_plain_iron: u64 = storage.pack_folded_item_key(iron, 0u32).bits
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(folded_plain_iron, 2i64, 0x8000_0077u64))
+    assert storage.MassLedger.get(v.dropped_canaries, iron, 0x8000_0077u32) == 2i64
+    let folded_inv_iron: u64 = storage.pack_folded_item_key(iron, storage.META_ID_INVALID).bits
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(folded_inv_iron, 1i64, 0u64))
+    let folded_collide: u64 = storage.pack_folded_item_key(FUZZ_COLLIDE_HASH_A, 0x8000_0077u32).bits
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(folded_collide, 1i64, 0u64))
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_AMBIGUOUS_ID28")
+
+    // Stateful self-block drop via full 64-bit hash + meta_id records stateful_self_drops.
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(bh, 1i64, 0x8000_0077u64))
+    assert v.saw_stateful_container_drop && v.stateful_self_drops.len() == 1u64
+    assert v.stateful_self_drops[0u64].0 == bh && v.stateful_self_drops[0u64].1 == 0x8000_0077u32
+
+    // 256-entity cap (fail closed, no partial addition).
+    assert !FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(pick, 257i64, 0u64))
+    assert fzt_has_rej(v.rejections.view_of(), "DROP_ITEM_EX_TOO_MANY")
+    assert storage.MassLedger.get(v.dropped_canaries, pick, 0u32) == 0i64
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(pick, 256i64, 0u64))
+    assert storage.MassLedger.get(v.dropped_canaries, pick, 0u32) == 256i64
+}

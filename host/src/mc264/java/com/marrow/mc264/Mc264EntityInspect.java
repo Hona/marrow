@@ -9,8 +9,10 @@ import com.marrow.hostcore.Xxh64;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -1188,8 +1190,57 @@ public final class Mc264EntityInspect {
         return true;
     }
 
+    /**
+     * Resolves and splits one {@link PlayerOpsCodec#SUB_DROP_ITEM_EX} stack into at most
+     * {@link PlayerOpsCodec#DROP_ITEM_EX_MAX_ENTITIES} {@link ItemStack}s, failing closed with an
+     * empty list (never silently truncating) on invalid metadata, unknown items, or cap overflow.
+     */
+    List<ItemStack> resolveDropItemExStacks(Mc264Adapter adapter, long keyBits, long amount, long auxVal) {
+        if (adapter == null || keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE) {
+            return List.of();
+        }
+        if (!PlayerOpsCodec.isValidDropItemExMeta(auxVal)) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_META_ID_INVALID",
+                "DROP_ITEM_EX rejected invalid auxVal=0x" + Long.toHexString(auxVal)
+            );
+            return List.of();
+        }
+        ItemStack template = adapter.resolveStackTemplateForDrop(keyBits, (int) auxVal, "DROP_ITEM_EX_META");
+        if (template == null || template.isEmpty()) {
+            return List.of();
+        }
+        int maxStack = Math.max(1, template.getMaxStackSize());
+        int needed = PlayerOpsCodec.dropItemExEntityCount(amount, maxStack);
+        if (needed < 0) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_TOO_MANY",
+                "DROP_ITEM_EX rejected split exceeding cap=" + PlayerOpsCodec.DROP_ITEM_EX_MAX_ENTITIES
+                    + " (amount=" + amount + " maxStack=" + maxStack + ")"
+            );
+            return List.of();
+        }
+        ArrayList<ItemStack> toSpawn = new ArrayList<>(needed);
+        long rem = amount;
+        while (rem > 0L) {
+            int n = (int) Math.min(rem, maxStack);
+            toSpawn.add(template.copyWithCount(n));
+            rem -= n;
+        }
+        return toSpawn;
+    }
+
     boolean handleDropItemEx(Mc264Adapter adapter, byte[] payload, int offset, int length) {
-        if (length != 88) {
+        if (length != PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES) {
+            runtime.diagnostics().error("DROP_ITEM_EX_BAD_LEN", "DROP_ITEM_EX bad length=" + length);
+            return false;
+        }
+        int subFlags = PlayerOpsCodec.le16(payload, offset + 2);
+        if (subFlags != 0) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_BAD_FLAGS",
+                "DROP_ITEM_EX unknown subFlags=0x" + Integer.toHexString(subFlags)
+            );
             return false;
         }
         int dim = PlayerOpsCodec.le32(payload, offset + 8);
@@ -1206,30 +1257,42 @@ public final class Mc264EntityInspect {
         if (keyBits == 0L || amount <= 0L || amount > Integer.MAX_VALUE
             || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
             || !Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_INVALID",
+                "DROP_ITEM_EX rejected key=0x" + Long.toHexString(keyBits) + " amount=" + amount
+            );
+            return false;
+        }
+        if (!PlayerOpsCodec.isValidDropItemExMeta(auxVal)) {
+            runtime.diagnostics().error(
+                "DROP_ITEM_EX_META_ID_INVALID",
+                "DROP_ITEM_EX rejected invalid auxVal=0x" + Long.toHexString(auxVal)
+            );
             return false;
         }
         ServerLevel lvl = adapter.levelForDim(dim);
         if (lvl == null) {
+            runtime.diagnostics().error("DROP_ITEM_EX_NO_DIM", "DROP_ITEM_EX unknown dim=" + dim);
             return true;
         }
-        ItemStack template = adapter.resolveStackTemplateForDrop(keyBits, (int) auxVal, "DROP_ITEM_EX_META");
-        if (template == null || template.isEmpty()) {
+        List<ItemStack> toSpawn = resolveDropItemExStacks(adapter, keyBits, amount, auxVal);
+        if (toSpawn.isEmpty()) {
             return true;
         }
-        int maxStack = Math.max(1, template.getMaxStackSize());
-        long rem = amount;
-        int spawned = 0;
-        while (rem > 0L && spawned < 64) {
-            int n = (int) Math.min(rem, maxStack);
-            ItemEntity ie = new ItemEntity(lvl, x, y, z, template.copyWithCount(n), vx, vy, vz);
+        for (ItemStack stack : toSpawn) {
+            ItemEntity ie = new ItemEntity(lvl, x, y, z, stack, vx, vy, vz);
             if (pickupDelay < 0) {
                 ie.setDefaultPickUpDelay();
             } else {
                 ie.setPickUpDelay(Math.min(pickupDelay, 32767));
             }
-            lvl.addFreshEntity(ie);
-            rem -= n;
-            spawned++;
+            if (!lvl.addFreshEntity(ie)) {
+                runtime.diagnostics().error(
+                    "DROP_ITEM_EX_SPAWN_FAIL",
+                    "DROP_ITEM_EX addFreshEntity returned false at dim=" + dim
+                        + " pos=(" + x + "," + y + "," + z + ") count=" + stack.getCount()
+                );
+            }
         }
         return true;
     }

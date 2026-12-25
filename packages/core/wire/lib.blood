@@ -507,8 +507,12 @@ pub const PLAYER_OP_ABSORB_XP_BATCH: u16 = 13u16
 pub const PLAYER_OP_SPAWN_XP_ORB: u16 = 14u16
 /// `CMD_PLAYER_OP` sub-op: emit particles via `ServerLevel.sendParticles` (`88 B`).
 pub const PLAYER_OP_SPAWN_PARTICLE: u16 = 15u16
-/// `CMD_PLAYER_OP` sub-op: spawn an `ItemEntity` with exact velocity and pickup delay (`88 B`).
+/// `CMD_PLAYER_OP` sub-op: spawn one or more `ItemEntity` stacks with full 64-bit item hash,
+/// `meta_id`, exact velocity, and pickup delay (`88 B`: header + `dim: i32, pickup_delay: i32,
+/// x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, key_bits: u64, amount: i64, aux_val: u64`).
 pub const PLAYER_OP_DROP_ITEM_EX: u16 = 16u16
+/// Exact byte size of one `CMD_PLAYER_OP` `PLAYER_OP_DROP_ITEM_EX` (`16`) payload (`88 B`).
+pub const PLAYER_OP_DROP_ITEM_EX_BYTES: u64 = 88u64
 /// `CMD_PLAYER_OP` sub-op: heal a `LivingEntity` (`20 B`: header + `entity_id: u64, amount: f32`).
 pub const PLAYER_OP_ENTITY_HEAL: u16 = 17u16
 /// `CMD_PLAYER_OP` sub-op: set or clear `Entity` remaining fire ticks (`20 B`: header + `entity_id: u64, ticks: i32`).

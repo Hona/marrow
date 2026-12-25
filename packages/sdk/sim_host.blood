@@ -29,7 +29,7 @@ priv const SIM_CARRIED_SLOT: u16 = 41u16
 pub const SIM_FAULT_SET_PLAYER_SLOT: u8 = 1u8
 /// `SimFaultConfig.mask` bit selecting `WorldWrite.set_carried` (returns `false`).
 pub const SIM_FAULT_SET_CARRIED: u8 = 2u8
-/// `SimFaultConfig.mask` bit selecting `WorldWrite.drop_item` (returns `ai.ENTITY_NULL`).
+/// `SimFaultConfig.mask` bit selecting `WorldWrite.drop_item` (returns `ai.ENTITY_NULL`) and `WorldWrite.drop_item_ex` (returns `false`).
 pub const SIM_FAULT_DROP_ITEM: u8 = 4u8
 /// `SimFaultConfig.mask` bit selecting `WorldWrite.component_intern` (returns `false`).
 pub const SIM_FAULT_COMPONENT_INTERN: u8 = 8u8

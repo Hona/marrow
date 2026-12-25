@@ -8933,6 +8933,7 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
             || stack_handle_is_empty(stack)
             || stack.amount > 2147483647i64
+            || stack.aux_val >= 0xFFFF_FFFFu64
             || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
             || !std.f64.is_finite(vel.x) || !std.f64.is_finite(vel.y) || !std.f64.is_finite(vel.z)
         {

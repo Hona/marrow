@@ -37,8 +37,12 @@ public final class PlayerOpsCodec {
     public static final int SUB_SPAWN_XP_ORB = 14;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code ServerLevel.sendParticles} (88 B). */
     public static final int SUB_SPAWN_PARTICLE = 15;
-    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: exact-velocity {@code ItemEntity} spawn (88 B). */
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: lossless full-hash + {@code meta_id} exact-velocity {@code ItemEntity} spawn (88 B). */
     public static final int SUB_DROP_ITEM_EX = 16;
+    /** Exact byte length of {@link #SUB_DROP_ITEM_EX} (88 B). */
+    public static final int DROP_ITEM_EX_CMD_BYTES = 88;
+    /** Maximum {@code ItemEntity} stacks allowed per {@link #SUB_DROP_ITEM_EX} or {@link HostAbi#CMD_DROP_ITEMS} record. */
+    public static final int DROP_ITEM_EX_MAX_ENTITIES = 256;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.heal} (20 B). */
     public static final int SUB_ENTITY_HEAL = 17;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code Entity.setRemainingFireTicks} / {@code clearFire} (20 B). */
@@ -502,6 +506,59 @@ public final class PlayerOpsCodec {
             n--;
         }
         return n;
+    }
+
+    /**
+     * Returns {@code true} when {@code auxVal} encodes a valid 32-bit {@code meta_id}
+     * ({@code 0..=0xFFFF_FFFE}), rejecting {@link ComponentInternBridge#META_ID_INVALID}
+     * and any unsigned value above {@code 0xFFFF_FFFF}.
+     */
+    public static boolean isValidDropItemExMeta(long auxVal) {
+        return (auxVal >>> 32) == 0L && (int) auxVal != ComponentInternBridge.META_ID_INVALID;
+    }
+
+    /**
+     * Validates the framing and scalar fields of one 88-byte {@link #SUB_DROP_ITEM_EX}
+     * {@link HostAbi#CMD_PLAYER_OP} payload (sub-op, zero sub-flags, finite position and
+     * velocity, non-zero item key, positive {@code int}-bounded amount, and valid {@code meta_id}).
+     */
+    public static boolean isValidDropItemExPayload(byte[] payload, int offset, int length) {
+        if (payload == null || offset < 0 || length != DROP_ITEM_EX_CMD_BYTES
+            || offset > payload.length - DROP_ITEM_EX_CMD_BYTES) {
+            return false;
+        }
+        if (le16(payload, offset) != SUB_DROP_ITEM_EX || le16(payload, offset + 2) != 0) {
+            return false;
+        }
+        double x = Double.longBitsToDouble(le64(payload, offset + 16));
+        double y = Double.longBitsToDouble(le64(payload, offset + 24));
+        double z = Double.longBitsToDouble(le64(payload, offset + 32));
+        double vx = Double.longBitsToDouble(le64(payload, offset + 40));
+        double vy = Double.longBitsToDouble(le64(payload, offset + 48));
+        double vz = Double.longBitsToDouble(le64(payload, offset + 56));
+        long keyBits = le64(payload, offset + 64);
+        long amount = le64(payload, offset + 72);
+        long auxVal = le64(payload, offset + 80);
+        return keyBits != 0L
+            && amount > 0L
+            && amount <= Integer.MAX_VALUE
+            && isValidDropItemExMeta(auxVal)
+            && Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)
+            && Double.isFinite(vx) && Double.isFinite(vy) && Double.isFinite(vz);
+    }
+
+    /**
+     * Returns the number of {@code ItemEntity} stacks ({@code 1..=DROP_ITEM_EX_MAX_ENTITIES})
+     * needed to split {@code amount} at {@code max(1, maxStackSize)}, or {@code -1} when
+     * {@code amount} is out of range or splitting would exceed {@link #DROP_ITEM_EX_MAX_ENTITIES}.
+     */
+    public static int dropItemExEntityCount(long amount, int maxStackSize) {
+        if (amount <= 0L || amount > Integer.MAX_VALUE) {
+            return -1;
+        }
+        int maxStack = Math.max(1, maxStackSize);
+        long needed = (amount + maxStack - 1L) / maxStack;
+        return needed <= DROP_ITEM_EX_MAX_ENTITIES ? (int) needed : -1;
     }
 
     /** Writes a 16-bit little-endian integer. */

@@ -445,6 +445,18 @@ test "spine_fuzz_fault_headless_gated_all_five_hooks" {
             assert ai.EntityId.is_null(rtw_drop_item(mut b_sl[0u64], 0i32, pos, rs))
             assert !ai.EntityId.is_null(rtw_drop_item(mut b_sl[0u64], 0i32, pos, rs))
 
+            // FUZZ_FAULT_DROP_ITEM also covers drop_item_ex; invalid aux_val does not consume it.
+            b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_DROP_ITEM
+            b_sl[0u64].fuzz_fault_count = 1u16
+            let zero_v: marrow.Vec3d = marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+            let ex_inv: marrow.StackHandle = marrow.StackHandle { key: item_k, amount: 2i64, aux_val: 0xFFFF_FFFFu64 }
+            let ex_hi: marrow.StackHandle = marrow.StackHandle { key: item_k, amount: 2i64, aux_val: 0x1_0000_0000u64 }
+            let ex_ok: marrow.StackHandle = marrow.StackHandle { key: item_k, amount: 2i64, aux_val: 0x8000_0001u64 }
+            assert !rtw_drop_item_ex(mut b_sl[0u64], 0i32, pos, zero_v, ex_inv, -1i32)
+            assert !rtw_drop_item_ex(mut b_sl[0u64], 0i32, pos, zero_v, ex_hi, -1i32)
+            assert !rtw_drop_item_ex(mut b_sl[0u64], 0i32, pos, zero_v, ex_ok, -1i32)
+            assert rtw_drop_item_ex(mut b_sl[0u64], 0i32, pos, zero_v, ex_ok, -1i32)
+
             b_sl[0u64].fuzz_fault_mask = FUZZ_FAULT_COMPONENT_INTERN
             b_sl[0u64].fuzz_fault_count = 1u16
             let mcp: [u8; 4] = [1u8, 2u8, 3u8, 4u8]

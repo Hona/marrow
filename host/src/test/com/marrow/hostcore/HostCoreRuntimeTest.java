@@ -114,6 +114,7 @@ public final class HostCoreRuntimeTest {
             testDevClotConfinementSingleSlotMountAndNotices(tmp);
             testStreamMinecraftFontsIncludesAccentedSheet(tmp);
             testServerCommandsOfOneHook(tmp);
+            testIssue676DropItemExBatchMetaPoisonAndFlags(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -14329,6 +14330,111 @@ public final class HostCoreRuntimeTest {
             int cleared = rt.streamMinecraftFonts(null, null, jar2);
             check(cleared >= 1, "missing accented.png clears stale config");
             checkEq("", backend.configs.get(HostCoreRuntime.CFG_MC_FONT_ACCENTED_HEX), "accented config cleared");
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testIssue676DropItemExBatchMetaPoisonAndFlags(Path tmp) throws Exception {
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("i676-drop-ex"), HostAbi.MC_26_4_1, true, false, false);
+        try {
+            rt.init(0L);
+            final List<Long> seenDropExAux = new ArrayList<>();
+            final int[] seenOtherSubOp = { 0 };
+            final int[] seenClient = { 0 };
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int op, int fl, byte[] p, int off, int len) {
+                    if (op == HostAbi.CMD_PLAYER_OP && len >= HostAbi.CMD_PLAYER_OP_MIN_BYTES) {
+                        int sub = PlayerOpsCodec.le16(p, off);
+                        if (sub == PlayerOpsCodec.SUB_DROP_ITEM_EX && len == PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES) {
+                            seenDropExAux.add(Long.valueOf(PlayerOpsCodec.le64(p, off + 80)));
+                        } else {
+                            seenOtherSubOp[0]++;
+                        }
+                    }
+                    return true;
+                }
+            });
+            rt.setClientCommandListener((op, fl, p, off, len) -> {
+                if (op == HostAbi.CMD_PLAYER_OP) {
+                    seenClient[0]++;
+                }
+                return true;
+            });
+
+            int metaId = 0x8000_0676;
+            byte[] patch = makeI489Patch(ComponentInternBridge.KEY_CUSTOM_NAME,
+                "i676".getBytes(StandardCharsets.UTF_8));
+            byte[] goodCi = HostCoreRuntime.encodeComponentInternPayload(metaId, 0, patch);
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, goodCi, 0, goodCi.length)),
+                "i676: push good intern");
+            rt.drainServerCommands();
+
+            // Corrupt CMD_COMPONENT_INTERN poisons metaId for the remainder of the drain batch.
+            byte[] badCi = goodCi.clone();
+            badCi[8] ^= 1;
+            byte[] dropStateful = new byte[PlayerOpsCodec.DROP_ITEM_EX_CMD_BYTES];
+            PlayerOpsCodec.putLe16(dropStateful, 0, PlayerOpsCodec.SUB_DROP_ITEM_EX);
+            PlayerOpsCodec.putLe64(dropStateful, 64, 0xA123_4567_89AB_CDEFL);
+            PlayerOpsCodec.putLe64(dropStateful, 72, 2L);
+            PlayerOpsCodec.putLe64(dropStateful, 80, Integer.toUnsignedLong(metaId));
+
+            byte[] dropPlain = dropStateful.clone();
+            PlayerOpsCodec.putLe64(dropPlain, 80, 0L);
+
+            byte[] heal = new byte[12];
+            PlayerOpsCodec.putLe16(heal, 0, PlayerOpsCodec.SUB_HEAL);
+
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, badCi, 0, badCi.length)),
+                "i676: push bad intern");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, dropStateful, 0, dropStateful.length)),
+                "i676: push poisoned drop_item_ex");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 1, dropPlain, 0, dropPlain.length)),
+                "i676: push flagged drop_item_ex");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, dropPlain, 0, dropPlain.length)),
+                "i676: push plain drop_item_ex");
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, heal, 0, heal.length)),
+                "i676: push other sub-op");
+            rt.drainServerCommands();
+
+            checkEq(1, seenDropExAux.size(), "i676: only plain unflagged drop_item_ex forwarded in poisoned batch");
+            checkEq(0L, seenDropExAux.get(0).longValue(), "i676: forwarded plain meta_id == 0");
+            checkEq(1, seenOtherSubOp[0], "i676: other CMD_PLAYER_OP sub-op forwarded");
+
+            // Next batch forwards clean stateful drop_item_ex.
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, dropStateful, 0, dropStateful.length)),
+                "i676: push clean stateful drop_item_ex");
+            rt.drainServerCommands();
+            checkEq(2, seenDropExAux.size(), "i676: clean batch forwards stateful drop_item_ex");
+            checkEq(Integer.toUnsignedLong(metaId), seenDropExAux.get(1).longValue(), "i676: preserves meta_id");
+
+            // clientCmd rejects CMD_PLAYER_OP with CMD_WRONG_DOMAIN.
+            check(rt.rings().clientCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PLAYER_OP, 0, dropPlain, 0, dropPlain.length)),
+                "i676: push CMD_PLAYER_OP to clientCmd");
+            rt.drainClientCommands();
+            checkEq(0, seenClient[0], "i676: CMD_PLAYER_OP rejected on clientCmd");
+
+            boolean sawPoison = false;
+            boolean sawBadFlags = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("DROP_ITEM_EX_POISONED_META".equals(e.code())) {
+                    sawPoison = true;
+                } else if ("DROP_ITEM_EX_BAD_FLAGS".equals(e.code())) {
+                    sawBadFlags = true;
+                }
+            }
+            check(sawPoison, "i676: logged DROP_ITEM_EX_POISONED_META");
+            check(sawBadFlags, "i676: logged DROP_ITEM_EX_BAD_FLAGS");
         } finally {
             rt.shutdown();
         }
