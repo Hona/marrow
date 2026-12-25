@@ -1948,7 +1948,20 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
                 WEATHER_CTRL, "onWeatherExtractTail",
                 "(Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
-                Arg.aload(4))
+                Arg.aload(4)),
+            // Per-mod-slot additive vanilla rain/snow column lean (Gpu.set_weather_lean).
+            Hook.head(
+                "prepare",
+                "(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                WEATHER_CTRL, "onWeatherPrepareHead",
+                "(Lnet/minecraft/client/renderer/state/level/WeatherRenderState;)V",
+                Arg.aload(2)),
+            Hook.head(
+                "uploadVertexBuffer",
+                "(Ljava/nio/ByteBuffer;)V",
+                WEATHER_CTRL, "onWeatherUploadHead",
+                "(Ljava/nio/ByteBuffer;)V",
+                Arg.aload(1))
         )),
         Map.entry(CLS_PARTICLE_ENGINE, List.of(
             // Per-mod-slot SingleQuadParticle tint rules & wind-coupled spawn tracking.

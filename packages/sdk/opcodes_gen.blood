@@ -609,6 +609,8 @@ pub const OP_GPU_CAPTURE_WORLD_POLL: u32 = 0x064Cu32
 pub const OP_GPU_SET_LOOK_SENSITIVITY_SCALE: u32 = 0x064Du32
 /// Generated SDK vtable opcode for `OP_GPU_BLOCK_ENTITY_POSE_OFFSET`.
 pub const OP_GPU_BLOCK_ENTITY_POSE_OFFSET: u32 = 0x064Eu32
+/// Generated SDK vtable opcode for `OP_GPU_SET_WEATHER_LEAN`.
+pub const OP_GPU_SET_WEATHER_LEAN: u32 = 0x064Fu32
 /// Generated SDK vtable opcode for `OP_WR_GET_BLOCK`.
 pub const OP_WR_GET_BLOCK: u32 = 0x0701u32
 /// Generated SDK vtable opcode for `OP_WR_IS_LOADED`.
@@ -1289,17 +1291,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 639u32
+pub const SDK_OP_COUNT: u32 = 640u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x945960E9E3034B77u64
+pub const SDK_SCHEMA_HASH: u64 = 0x03BA03F618F7E186u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,78,143,128,5,14,15,9,7,5,2,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[41,26,4,22,4,128,79,143,128,5,14,15,9,7,5,2,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0x03BA03F618F7E186u64 => true,
         0x945960E9E3034B77u64 => true,
         0xFD34F9D848D2AAF2u64 => true,
         0x8B370C11F1674C4Fu64 => true,
@@ -1412,7 +1415,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 22u32,
         4u32 => 4u32,
         5u32 => 128u32,
-        6u32 => 78u32,
+        6u32 => 79u32,
         7u32 => 143u32,
         8u32 => 128u32,
         9u32 => 5u32,

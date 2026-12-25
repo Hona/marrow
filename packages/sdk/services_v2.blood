@@ -2777,6 +2777,19 @@ pub shareable service Gpu {
     /// Composed multiplicatively across active mod slots and clamped to `[0.01, 4.0]`. Auto-reset on
     /// disable, quarantine, unload, world swap, disconnect, and shutdown. Client-only.
     fn set_look_sensitivity_scale(scale: f32) -> bool
+    /// Leans falling vanilla rain and snow columns by moving each column's top vertices against the
+    /// wind while keeping its bottom vertices fixed (so rain still lands on splash particles and
+    /// stops at roofs). Each value is blocks shifted sideways per block of fall (`0.3` is about
+    /// 17 degrees), with separate `(rain_x, rain_z)` and `(snow_x, snow_z)` pairs.
+    ///
+    /// Rejects non-finite values (`false`). Each mod's contribution and the summed total across
+    /// active mods are clamped to `[-WEATHER_LEAN_MAX, WEATHER_LEAN_MAX]` (`+-0.75`); passing all
+    /// zeros clears this mod's contribution. Each entry expires after `WEATHER_LEAN_TTL_TICKS`
+    /// (`10`) unpaused client ticks unless refreshed, and the host eases smoothly toward the target
+    /// across frames (leaving the vanilla path untouched at zero). Cleared on mod disable, reload,
+    /// unload, quarantine, pack swap, world change, disconnect, and shutdown. Client-only; returns
+    /// `false` on server, audio, job, and dedicated-server calls or without `.Render`.
+    fn set_weather_lean(rain_x: f32, rain_z: f32, snow_x: f32, snow_z: f32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,

@@ -3364,6 +3364,7 @@ priv fn ps_cleanup_slot_resources(mut core: RuntimeCore, slot: u32, run_len: u32
     let _ac: u64 = rt_flush_pending_act_cancels(mut b_sl[0u64])
     let _cu: u64 = rt_flush_pending_container_unloads(mut b_sl[0u64])
     rt_rwe_flush_pending(mut b_sl[0u64])
+    rt_client_vfx_flush_pending(mut b_sl[0u64])
     let _bn: u64 = rt_flush_pending_bulk_net(mut b_sl[0u64])
     let _wq: u64 = rt_flush_pending_world_query(mut b_sl[0u64])
     rt_tp_sync_from_loader(core.loader, mut b_sl[0u64])

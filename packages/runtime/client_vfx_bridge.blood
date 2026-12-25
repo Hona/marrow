@@ -38,6 +38,8 @@ pub const SYNC_OP_ENTITY_VISUAL_META: u32 = 412u32
 pub const SYNC_OP_ITEM_ATTRIBUTE_MODIFIER: u32 = 413u32
 /// Host sync opcode: set or clear one mod slot's 2D client particle wind field.
 pub const SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD: u32 = 419u32
+/// Host sync opcode: set or clear one mod slot's vanilla rain/snow column lean.
+pub const SYNC_OP_SET_WEATHER_LEAN: u32 = 420u32
 
 priv const CVFX_SLOT_WORDS: u64 = 16u64
 priv const CVFX_MAX_SLOTS: u32 = 1024u32
@@ -47,7 +49,7 @@ priv const CVFX_MAX_SLOTS: u32 = 1024u32
 pub struct ClientVfxBridgeState {
     /// 1024-bit mask of mod slots with an active client particle filter.
     pub active_filters: [u64; 16]
-    /// 1024-bit mask of mod slots with active weather suppression, particle tint rules, or wind-coupled particles.
+    /// 1024-bit mask of mod slots with active weather suppression, weather lean, particle tint rules, or wind-coupled particles.
     pub active_weather: [u64; 16]
     /// 1024-bit mask of mod slots awaiting `SYNC_OP_PARTICLE_FILTER_CLEAR_SLOT`.
     /// 1024-bit mask of mod slots that have created at least one retained block scene.
@@ -72,6 +74,7 @@ pub fn rt_client_vfx_clear_slot(mut b: HostBridge, slot: u32) {
     if slot >= MAX_MOD_SLOTS || slot >= CVFX_MAX_SLOTS {
         return
     }
+    marrow.sim_clear_weather_lean_slot_locked(mut b.sim, slot)
     let w: u64 = (slot / 64u32).to_u64()
     let bit: u64 = 1u64 << (slot % 64u32).to_u64()
     if ((b.client_vfx.active_filters[w] | b.client_vfx.active_weather[w] | b.client_vfx.active_scenes[w]) & bit) != 0u64 {
@@ -116,6 +119,7 @@ pub fn rt_is_gpu_client_vfx_op(op: u32) -> bool {
     (op >= marrow.OP_GPU_SPAWN_CLIENT_PARTICLE && op <= marrow.OP_GPU_PARTICLES_DRAW_TEXTURED)
         || (op >= marrow.OP_GPU_SET_WEATHER_SUPPRESS && op <= marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND)
         || op == marrow.OP_GPU_SET_CLIENT_PARTICLE_WIND_FIELD
+        || op == marrow.OP_GPU_SET_WEATHER_LEAN
 }
 
 @budget(max_heap_allocs: 0)
@@ -668,6 +672,40 @@ priv fn rt_dispatch_gpu_client_vfx(
         let ok: bool = marrow.sim_set_client_particle_wind_field_locked(
             mut b_sl[0u64].sim, mod_slot, x0, z0, cell, nx, nz, flow.view_of()
         )
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_SET_WEATHER_LEAN {
+        if in_bytes.len() != marrow.WEATHER_LEAN_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let rx: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 0u64))
+        let rz: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 4u64))
+        let sx: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 8u64))
+        let sz: f32 = std.f32.from_bits(wire.get_u32_le(in_bytes, 12u64))
+        if !marrow.weather_lean_valid(rx, rz, sx, sz) { return abi_vtable.SVC_ERR_BAD_ARG }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if b_sl[0u64].is_server_hook || (b_sl[0u64].host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        if rt_bridge_uses_live_world(b_sl[0u64]) {
+            if !rt_host_sync_mut_allowed(b_sl[0u64]) {
+                rt_box_put<HostBridge>(bh, move b_bx)
+                return svc_reply_bool(out_ptr, out_cap, false)
+            }
+            let req: [u8; 20] = [0u8; 20]
+            wire.put_u32_le(mut req, 0u64, mod_slot)
+            rtx_copy_bytes(in_bytes, mut req, 4u64)
+            let resp: [u8; 1] = [0u8; 1]
+            let rc: i32 = rt_host_sync_call_mut(b_sl[0u64], SYNC_OP_SET_WEATHER_LEAN, req, mut resp)
+            let ok: bool = rc == 1i32 && resp[0u64] == 1u8
+            if ok && (rx != 0.0f32 || rz != 0.0f32 || sx != 0.0f32 || sz != 0.0f32) {
+                cvfx_mark_weather_active(mut b_sl[0u64].client_vfx, mod_slot)
+            }
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return svc_reply_bool(out_ptr, out_cap, ok)
+        }
+        let ok: bool = marrow.sim_set_weather_lean_locked(mut b_sl[0u64].sim, mod_slot, rx, rz, sx, sz)
         rt_box_put<HostBridge>(bh, move b_bx)
         return svc_reply_bool(out_ptr, out_cap, ok)
     }

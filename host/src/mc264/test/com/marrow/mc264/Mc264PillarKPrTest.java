@@ -397,7 +397,7 @@ public final class Mc264PillarKPrTest {
         checkEq(419, ClientVfxCodec.SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD, "SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD");
         check(ClientVfxCodec.isClientSyncOp(419), "isClientSyncOp 419");
         check(!ClientVfxCodec.isCommonSyncOp(419), "!isCommonSyncOp 419");
-        check(!ClientVfxCodec.isClientSyncOp(420), "!isClientSyncOp 420");
+        check(!ClientVfxCodec.isClientSyncOp(421), "!isClientSyncOp 421");
         checkEq(32, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_DIM, "wf max dim");
         checkEq(64, ClientVfxCodec.PARTICLE_WIND_FIELD_MAX_CELL, "wf max cell");
         checkEq(10, ClientVfxCodec.PARTICLE_WIND_FIELD_TTL_TICKS, "wf ttl");
@@ -669,9 +669,236 @@ public final class Mc264PillarKPrTest {
         checkEq(0, out[0], "handleOptionSet refuses OPT_WEATHER_RADIUS");
     }
 
+    private static void checkNear(float want, float got, float eps, String msg) {
+        checks++;
+        if (!Float.isFinite(got) || Math.abs(want - got) > eps) {
+            throw new AssertionError("[Mc264PillarKPrTest] FAIL: " + msg + " (want=" + want + ", got=" + got + ")");
+        }
+    }
+
+    private static void putWeatherQuad(
+        ByteBuffer buf, int base, int stride, int q,
+        float x0, float x1, float topY, float bottomY, float z0, float z1, int tag
+    ) {
+        int o = base + q * stride * 4;
+        float[][] verts = {
+            { x0, topY, z0 },
+            { x1, topY, z1 },
+            { x1, bottomY, z1 },
+            { x0, bottomY, z0 },
+        };
+        for (int v = 0; v < 4; v++) {
+            int vo = o + v * stride;
+            buf.putFloat(vo, verts[v][0]);
+            buf.putFloat(vo + 4, verts[v][1]);
+            buf.putFloat(vo + 8, verts[v][2]);
+            for (int b = 12; b < stride; b += 4) {
+                buf.putInt(vo + b, tag ^ (v * 31 + b));
+            }
+        }
+    }
+
+    private static void testWeatherLean() {
+        Mc264ClientParticles.reset();
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "lean starts inactive");
+        check(!Mc264WeatherControl.hasAnyWeatherLeanEntry(), "lean starts empty");
+
+        // Codec checks.
+        checkEq(420, ClientVfxCodec.SYNC_OP_SET_WEATHER_LEAN, "SYNC_OP_SET_WEATHER_LEAN");
+        check(ClientVfxCodec.isClientSyncOp(420), "isClientSyncOp 420");
+        check(!ClientVfxCodec.isCommonSyncOp(420), "!isCommonSyncOp 420");
+        check(!ClientVfxCodec.isClientSyncOp(421), "!isClientSyncOp 421");
+        checkNear(0.75f, ClientVfxCodec.WEATHER_LEAN_MAX, 0.0f, "WEATHER_LEAN_MAX");
+        checkEq(10, ClientVfxCodec.WEATHER_LEAN_TTL_TICKS, "WEATHER_LEAN_TTL_TICKS");
+        checkEq(20, ClientVfxCodec.SET_WEATHER_LEAN_SYNC_BYTES, "SET_WEATHER_LEAN_SYNC_BYTES");
+        check(ClientVfxCodec.isValidWeatherLean(0.3f, -0.2f, 0.5f, -0.4f), "finite lean valid");
+        check(!ClientVfxCodec.isValidWeatherLean(Float.NaN, 0f, 0f, 0f), "NaN rx rejected");
+        check(!ClientVfxCodec.isValidWeatherLean(0f, Float.POSITIVE_INFINITY, 0f, 0f), "+Inf rz rejected");
+        check(!ClientVfxCodec.isValidWeatherLean(0f, 0f, Float.NEGATIVE_INFINITY, 0f), "-Inf sx rejected");
+        check(!ClientVfxCodec.isValidWeatherLean(0f, 0f, 0f, Float.NaN), "NaN sz rejected");
+        checkEq(0, Float.floatToRawIntBits(ClientVfxCodec.clampWeatherLean(-0.0f)), "-0.0 normalized");
+        checkNear(0.75f, ClientVfxCodec.clampWeatherLean(9.0f), 0.0f, "clamp hi");
+        checkNear(-0.75f, ClientVfxCodec.clampWeatherLean(-9.0f), 0.0f, "clamp lo");
+
+        // Zero-lean fast path leaves buffer untouched without loading Minecraft.
+        WeatherRenderState wrs = new WeatherRenderState();
+        wrs.rainColumns.add(new WeatherEffectRenderer.ColumnInstance(1, 2, 60, 70, 0f, 0f, 0));
+        wrs.snowColumns.add(new WeatherEffectRenderer.ColumnInstance(3, 4, 62, 68, 0f, 0f, 0));
+        ByteBuffer untouched = ByteBuffer.allocate(2 * 4 * 28).order(ByteOrder.nativeOrder());
+        putWeatherQuad(untouched, 0, 28, 0, 1.0f, 2.0f, 10.0f, 0.0f, 3.0f, 3.0f, 0x1111);
+        putWeatherQuad(untouched, 0, 28, 1, -1.0f, 0.0f, 6.0f, 0.0f, 2.0f, 2.0f, 0x2222);
+        byte[] before = untouched.array().clone();
+        Mc264WeatherControl.onWeatherPrepareHead(wrs);
+        Mc264WeatherControl.onWeatherUploadHead(untouched);
+        check(java.util.Arrays.equals(before, untouched.array()), "zero lean leaves buffer untouched");
+
+        // Sync-op validation and per-slot clamp-before-sum + total clamp.
+        byte[] req = new byte[20];
+        byte[] out = new byte[1];
+        checkEq(-1, Mc264WeatherControl.syncSetWeatherLean(null, req, 19, out, 1), "short lean -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetWeatherLean(null, req, 21, out, 1), "long lean -> -1");
+        checkEq(-1, Mc264WeatherControl.syncSetWeatherLean(null, req, 20, out, 0), "small out -> -1");
+        PlayerOpsCodec.putLe32(req, 0, 1024);
+        checkEq(1, Mc264WeatherControl.syncSetWeatherLean(null, req, 20, out, 1), "bad slot rc");
+        checkEq(0, out[0], "bad slot rejected");
+        PlayerOpsCodec.putLe32(req, 0, 1);
+        PlayerOpsCodec.putLe32(req, 4, Float.floatToRawIntBits(Float.NaN));
+        checkEq(1, Mc264WeatherControl.syncSetWeatherLean(null, req, 20, out, 1), "NaN rc");
+        checkEq(0, out[0], "NaN rejected");
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "rejected calls stay inactive");
+
+        // Slot 1: (1.0, 0.5, 0.25, -2.0) -> clamped (0.75, 0.5, 0.25, -0.75).
+        PlayerOpsCodec.putLe32(req, 0, 1);
+        PlayerOpsCodec.putLe32(req, 4, Float.floatToRawIntBits(1.0f));
+        PlayerOpsCodec.putLe32(req, 8, Float.floatToRawIntBits(0.5f));
+        PlayerOpsCodec.putLe32(req, 12, Float.floatToRawIntBits(0.25f));
+        PlayerOpsCodec.putLe32(req, 16, Float.floatToRawIntBits(-2.0f));
+        checkEq(1, Mc264WeatherControl.syncSetWeatherLean(null, req, 20, out, 1), "slot 1 rc");
+        checkEq(1, out[0], "slot 1 ok");
+        check(Mc264WeatherControl.isWeatherLeanActive(), "lean active after slot 1");
+
+        // Slot 2: (-0.5, 0.5, 0.125, -0.5) -> sum (0.25, 0.75, 0.375, -0.75).
+        check(Mc264WeatherControl.setWeatherLean(2, -0.5f, 0.5f, 0.125f, -0.5f), "slot 2 ok");
+        float[] tgt = Mc264WeatherControl.weatherLeanTarget();
+        checkNear(0.25f, tgt[0], 1e-6f, "sum rx (per-mod clamped before sum)");
+        checkNear(0.75f, tgt[1], 1e-6f, "sum rz (total clamped hi)");
+        checkNear(0.375f, tgt[2], 1e-6f, "sum sx");
+        checkNear(-0.75f, tgt[3], 1e-6f, "sum sz (total clamped lo)");
+
+        // 10-tick TTL expiry and refresh.
+        for (int i = 0; i < 5; i++) {
+            Mc264WeatherControl.stepWeatherLeanTick();
+        }
+        check(Mc264WeatherControl.setWeatherLean(2, -0.5f, 0.5f, 0.125f, -0.5f), "slot 2 refresh");
+        for (int i = 0; i < 4; i++) {
+            Mc264WeatherControl.stepWeatherLeanTick();
+        }
+        checkNear(0.25f, Mc264WeatherControl.weatherLeanTarget()[0], 1e-6f, "slot 1 alive at tick 9");
+        Mc264WeatherControl.stepWeatherLeanTick();
+        tgt = Mc264WeatherControl.weatherLeanTarget();
+        checkNear(-0.5f, tgt[0], 1e-6f, "slot 1 expired at tick 10");
+        checkNear(0.5f, tgt[1], 1e-6f, "slot 2 remains at tick 10");
+        for (int i = 0; i < 5; i++) {
+            Mc264WeatherControl.stepWeatherLeanTick();
+        }
+        check(!Mc264WeatherControl.hasAnyWeatherLeanEntry(), "slot 2 expired at tick 15");
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "inactive when target and cur both 0");
+
+        // Frame-rate-independent easing: 60 Hz (6 steps) vs 120 Hz (12 steps) over 100 ms match.
+        Mc264WeatherControl.clearWeatherLean();
+        check(Mc264WeatherControl.setWeatherLean(1, 0.4f, 0.0f, 0.0f, -0.6f), "ease 60 set");
+        long t0 = 1_000_000_000L;
+        Mc264WeatherControl.stepWeatherLeanAt(t0);
+        float first = Mc264WeatherControl.weatherLeanCurrent()[0];
+        check(first > 0.0f && first < 0.4f, "first step eases smoothly without jumping");
+        long dt60 = 16_666_666L;
+        for (int i = 1; i <= 6; i++) {
+            Mc264WeatherControl.stepWeatherLeanAt(t0 + i * dt60);
+        }
+        float at60 = Mc264WeatherControl.weatherLeanCurrent()[0];
+
+        Mc264WeatherControl.clearWeatherLean();
+        check(Mc264WeatherControl.setWeatherLean(1, 0.4f, 0.0f, 0.0f, -0.6f), "ease 120 set");
+        Mc264WeatherControl.stepWeatherLeanAt(t0);
+        long dt120 = 8_333_333L;
+        for (int i = 1; i <= 12; i++) {
+            Mc264WeatherControl.stepWeatherLeanAt(t0 + i * dt120);
+        }
+        float at120 = Mc264WeatherControl.weatherLeanCurrent()[0];
+        checkNear(at60, at120, 1e-4f, "60 Hz and 120 Hz easing match");
+
+        // Paused frame freezes eased value and advances anchor without jumping.
+        Mc264WeatherControl.prepareWeatherLean(wrs, t0 + 5_000_000_000L, true);
+        checkNear(at120, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "paused freezes lean");
+
+        // Converges and snaps cleanly to target, then decays and snaps to 0 after clearSlot.
+        long tn = t0 + 5_000_000_000L;
+        for (int i = 1; i <= 20; i++) {
+            Mc264WeatherControl.stepWeatherLeanAt(tn + i * 100_000_000L);
+        }
+        checkNear(0.4f, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "snaps to target rx");
+        checkNear(-0.6f, Mc264WeatherControl.weatherLeanCurrent()[3], 0.0f, "snaps to target sz");
+
+        Mc264ClientParticles.clearSlot(1);
+        checkNear(0.0f, Mc264WeatherControl.weatherLeanTarget()[0], 0.0f, "clearSlot zeros target");
+        check(Mc264WeatherControl.isWeatherLeanActive(), "still active while easing back to 0");
+        tn += 2_000_000_000L;
+        for (int i = 1; i <= 20; i++) {
+            Mc264WeatherControl.stepWeatherLeanAt(tn + i * 100_000_000L);
+        }
+        checkNear(0.0f, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "decays and snaps to 0");
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "deactivates after snapping to 0");
+
+        // Vertex buffer tilt: top vertices (0, 1) move against wind (-lean * height);
+        // bottom vertices (2, 3), UVs/color/light, and buffer position/limit stay exact.
+        int stride = 28;
+        int lead = 16;
+        ByteBuffer vb = ByteBuffer.allocate(lead + 2 * 4 * stride).order(ByteOrder.nativeOrder());
+        putWeatherQuad(vb, lead, stride, 0, 1.0f, 2.0f, 10.0f, 0.0f, 3.0f, 3.5f, 0xAAAA);
+        putWeatherQuad(vb, lead, stride, 1, -2.0f, -1.0f, 8.0f, 2.0f, 4.0f, 4.5f, 0x5555);
+        vb.position(lead);
+        int savedLimit = vb.limit();
+        // Rain height = 10, lean = (0.3, -0.2) -> top delta = (-3.0, +2.0).
+        // Snow height = 6,  lean = (-0.5, 0.25) -> top delta = (+3.0, -1.5).
+        Mc264WeatherControl.applyWeatherLeanToBuffer(vb, stride, 0, 1, 1, 0.3f, -0.2f, -0.5f, 0.25f);
+        checkEq(lead, vb.position(), "position preserved");
+        checkEq(savedLimit, vb.limit(), "limit preserved");
+        // Rain quad.
+        checkNear(-2.0f, vb.getFloat(lead), 1e-5f, "rain v0.x");
+        checkNear(10.0f, vb.getFloat(lead + 4), 0.0f, "rain v0.y");
+        checkNear(5.0f, vb.getFloat(lead + 8), 1e-5f, "rain v0.z");
+        checkNear(-1.0f, vb.getFloat(lead + stride), 1e-5f, "rain v1.x");
+        checkNear(5.5f, vb.getFloat(lead + stride + 8), 1e-5f, "rain v1.z");
+        checkNear(2.0f, vb.getFloat(lead + 2 * stride), 0.0f, "rain v2.x fixed");
+        checkNear(0.0f, vb.getFloat(lead + 2 * stride + 4), 0.0f, "rain v2.y fixed");
+        checkNear(3.5f, vb.getFloat(lead + 2 * stride + 8), 0.0f, "rain v2.z fixed");
+        checkNear(1.0f, vb.getFloat(lead + 3 * stride), 0.0f, "rain v3.x fixed");
+        checkNear(3.0f, vb.getFloat(lead + 3 * stride + 8), 0.0f, "rain v3.z fixed");
+        checkEq(0xAAAA ^ 12, vb.getInt(lead + 12), "rain v0 attrs preserved");
+        // Snow quad.
+        int so = lead + 4 * stride;
+        checkNear(1.0f, vb.getFloat(so), 1e-5f, "snow v0.x");
+        checkNear(2.5f, vb.getFloat(so + 8), 1e-5f, "snow v0.z");
+        checkNear(2.0f, vb.getFloat(so + stride), 1e-5f, "snow v1.x");
+        checkNear(3.0f, vb.getFloat(so + stride + 8), 1e-5f, "snow v1.z");
+        checkNear(-1.0f, vb.getFloat(so + 2 * stride), 0.0f, "snow v2.x fixed");
+        checkNear(4.5f, vb.getFloat(so + 2 * stride + 8), 0.0f, "snow v2.z fixed");
+        checkNear(-2.0f, vb.getFloat(so + 3 * stride), 0.0f, "snow v3.x fixed");
+        checkNear(4.0f, vb.getFloat(so + 3 * stride + 8), 0.0f, "snow v3.z fixed");
+        checkEq(0x5555 ^ 12, vb.getInt(so + 12), "snow v0 attrs preserved");
+
+        // Read-only and undersized buffers are ignored safely.
+        Mc264WeatherControl.applyWeatherLeanToBuffer(vb.asReadOnlyBuffer(), stride, 0, 1, 1, 0.5f, 0f, 0f, 0f);
+        Mc264WeatherControl.applyWeatherLeanToBuffer(vb, stride, 0, 5, 5, 0.5f, 0f, 0f, 0f);
+        checkNear(-2.0f, vb.getFloat(lead), 1e-5f, "undersized/ro ignored");
+
+        // onWorldSwap clears and snaps lean immediately while preserving weatherSuppressMask.
+        check(Mc264WeatherControl.setWeatherSuppress(3, ClientVfxCodec.WEATHER_SUPPRESS_SNOW_RENDER), "ws 3");
+        check(Mc264WeatherControl.setWeatherLean(3, 0.5f, 0.25f, 0.0f, 0.0f), "lean 3");
+        Mc264WeatherControl.stepWeatherLeanAt(10_000_000_000L);
+        check(Mc264WeatherControl.weatherLeanCurrent()[0] > 0.0f, "cur nonzero before world swap");
+        Mc264WeatherControl.onWorldSwap();
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "world swap clears leanActive");
+        checkNear(0.0f, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "world swap snaps cur to 0");
+        checkNear(0.0f, Mc264WeatherControl.weatherLeanTarget()[0], 0.0f, "world swap clears target");
+        checkEq(ClientVfxCodec.WEATHER_SUPPRESS_SNOW_RENDER,
+            Mc264WeatherControl.weatherSuppressMask(), "world swap keeps suppress");
+
+        // All-zero clears slot; reset (disconnect/shutdown) snaps immediately.
+        check(Mc264WeatherControl.setWeatherLean(3, 0.5f, 0f, 0f, 0f), "lean 3 again");
+        check(Mc264WeatherControl.setWeatherLean(3, -0.0f, 0f, 0f, 0f), "lean 3 zero clear");
+        check(!Mc264WeatherControl.hasAnyWeatherLeanEntry(), "zero removes slot");
+        check(Mc264WeatherControl.setWeatherLean(4, 0.3f, 0.3f, 0.3f, 0.3f), "lean 4");
+        Mc264WeatherControl.stepWeatherLeanAt(20_000_000_000L);
+        Mc264ClientParticles.reset();
+        check(!Mc264WeatherControl.isWeatherLeanActive(), "reset snaps lean inactive");
+        checkNear(0.0f, Mc264WeatherControl.weatherLeanCurrent()[0], 0.0f, "reset snaps cur to 0");
+    }
+
     public static void main(String[] args) throws Exception {
         testCodecAndWindScale();
         testWeatherSuppressAndSlotIsolation();
+        testWeatherLean();
         testTintRules();
         testWindTracking();
         testWindField();

@@ -64,11 +64,13 @@ public final class ClientVfxCodec {
     public static final int SYNC_OP_UI_BLOCK_SCENE = 418;
     /** Set or clear one mod slot's 2D client particle wind field. */
     public static final int SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD = 419;
+    /** Set or clear one mod slot's vanilla rain/snow column lean ({@code Gpu.set_weather_lean}). */
+    public static final int SYNC_OP_SET_WEATHER_LEAN = 420;
 
     /** Returns {@code true} when {@code op} is a client-only {@link ClientVfxCodec} sync op. */
     public static boolean isClientSyncOp(int op) {
         return (op >= SYNC_OP_SPAWN_CLIENT_PARTICLE && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND)
-            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_CLIENT_PARTICLE_WIND_FIELD);
+            || (op >= SYNC_OP_WORLD_BLOCK_DRAW && op <= SYNC_OP_SET_WEATHER_LEAN);
     }
 
     /** Returns {@code true} when {@code op} is a common (client or server) {@link ClientVfxCodec} sync op. */
@@ -100,6 +102,12 @@ public final class ClientVfxCodec {
         WEATHER_SUPPRESS_RAIN_RENDER | WEATHER_SUPPRESS_SNOW_RENDER
             | WEATHER_SUPPRESS_SPLASH_PARTICLES | WEATHER_SUPPRESS_RAIN_SOUND;
     public static final int SET_WEATHER_SUPPRESS_SYNC_BYTES = 8;
+
+    // ---- Gpu.set_weather_lean (420) ----
+
+    public static final float WEATHER_LEAN_MAX = 0.75f;
+    public static final int WEATHER_LEAN_TTL_TICKS = 10;
+    public static final int SET_WEATHER_LEAN_SYNC_BYTES = 20;
 
     // ---- Gpu.set_particle_tint_rule (408) ----
 
@@ -232,6 +240,18 @@ public final class ClientVfxCodec {
             return false;
         }
         return Float.isFinite(mix) && mix >= 0.0f && mix <= 1.0f;
+    }
+
+    /** Returns {@code true} when all four {@code Gpu.set_weather_lean} components are finite. */
+    public static boolean isValidWeatherLean(float rainX, float rainZ, float snowX, float snowZ) {
+        return Float.isFinite(rainX) && Float.isFinite(rainZ)
+            && Float.isFinite(snowX) && Float.isFinite(snowZ);
+    }
+
+    /** Clamps one finite weather-lean component to {@code [-WEATHER_LEAN_MAX, WEATHER_LEAN_MAX]} and normalizes {@code -0.0f}. */
+    public static float clampWeatherLean(float v) {
+        float c = Math.clamp(v, -WEATHER_LEAN_MAX, WEATHER_LEAN_MAX);
+        return c == 0.0f ? 0.0f : c;
     }
 
     /** Returns {@code true} when {@code (ax, ay, az, flags)} is a valid particle wind request. */
