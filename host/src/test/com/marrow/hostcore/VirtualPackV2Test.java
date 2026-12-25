@@ -93,6 +93,7 @@ public final class VirtualPackV2Test {
             testMc264ExtraDataLayerAdvancementCascades();
             testBuiltinResourcePacks();
             testIssue410ZeroCopyMountCompactSlotsAndCloseSafety();
+            testIssue725MtagSlot10AndMalformedMcntSourceLabels();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -9966,6 +9967,320 @@ public final class VirtualPackV2Test {
         // clear() resets built-in packs.
         vp.clear();
         check(vp.getBuiltinPacks().isEmpty(), "bp: clear empties builtinPacks");
+    }
+
+    private static void testIssue725MtagSlot10AndMalformedMcntSourceLabels() throws Exception {
+        // 1. Build a small valid MTAG v1 (48 < len < 320) and a large valid named MTAG v1 (> 320 B,
+        //    6 tags, > 1 KiB) so it clears readMcntFrom*'s MCNT_HEADER_AND_DIR_BYTES (320 B) cutoff
+        //    and reaches extractContentBlockIds directly.
+        Map<Long, long[]> smallTags = new LinkedHashMap<>();
+        Map<Long, String> smallNames = new LinkedHashMap<>();
+        long smallHash = Xxh64.hash("tagonly:small");
+        smallTags.put(smallHash, new long[] { Xxh64.hash("minecraft:wheat"), Xxh64.hash("minecraft:carrots") });
+        smallNames.put(smallHash, "tagonly:small");
+        byte[] smallMtag = HostCoreRuntime.encodeMtagV1Named(smallTags, null, null, null, null, smallNames);
+        check(smallMtag.length > 48 && smallMtag.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES,
+            "i725: small MTAG sits between 48 B and 320 B (" + smallMtag.length + ")");
+        check(HostCoreRuntime.isValidMtagV1(smallMtag), "i725: small MTAG is valid v1");
+
+        Map<Long, long[]> largeTags = new LinkedHashMap<>();
+        Map<Long, String> largeNames = new LinkedHashMap<>();
+        for (int t = 0; t < 6; t++) {
+            String name = "rightclickharvest:tag_" + t;
+            long th = Xxh64.hash(name);
+            long[] members = new long[18];
+            for (int m = 0; m < members.length; m++) {
+                members[m] = Xxh64.hash("minecraft:crop_" + t + "_" + m);
+            }
+            largeTags.put(th, members);
+            largeNames.put(th, name);
+        }
+        byte[] largeMtag = HostCoreRuntime.encodeMtagV1Named(largeTags, null, null, null, null, largeNames);
+        // Also verify MTAG_FLAG_OPTIONAL (1 << 1) stays accepted cleanly.
+        Xxh64.putLe32(largeMtag, 40, Xxh64.le32(largeMtag, 40) | (1 << 1));
+        check(largeMtag.length > ItemDef88.MCNT_HEADER_AND_DIR_BYTES,
+            "i725: large MTAG exceeds 320 B (" + largeMtag.length + ")");
+        check(HostCoreRuntime.isValidMtagV1(largeMtag), "i725: large MTAG is valid v1");
+
+        String oreTin = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":8,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+            + "\"state\":{\"Name\":\"mekanism:tin_ore\"}}]}}";
+        String oreMissing = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:always_true\"},"
+            + "\"state\":{\"Name\":\"mekanism:unmounted_ore\"}}]}}";
+        String oreMc = "{\"type\":\"minecraft:scattered_ore\",\"config\":{\"size\":3,\"discard_chance_on_air_exposure\":1.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:base_stone_nether\"},"
+            + "\"state\":{\"Name\":\"minecraft:ancient_debris\"}}]}}";
+        VfsSection wgVfs = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/ore_tin.json", oreTin),
+            entry("data/mekanism/worldgen/configured_feature/ore_missing.json", oreMissing),
+            entry("data/mekanism/worldgen/configured_feature/ore_mc.json", oreMc)
+        );
+
+        Path tmpDir = Files.createTempDirectory("marrow-vpack-i725-");
+        try {
+            // 2. Valid MTAG v1 produces zero warnings across mountClotImage, mountClotFile, and
+            //    off-heap mountSlot (the HostCoreRuntime native-view path) on MC 26.4.1.
+            Path rchFile = tmpDir.resolve("rightclickharvest-0.0.1.clot");
+            byte[] rchImg = buildClotImageWithModsAndContent(new String[] { "rightclickharvest" }, largeMtag);
+            Files.write(rchFile, rchImg);
+            byte[] smallImg = buildClotImageWithModsAndContent(new String[] { "tagonly" }, smallMtag);
+
+            try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+                java.lang.foreign.MemorySegment mtagSeg = backing.allocate(largeMtag.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    largeMtag, 0, mtagSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, largeMtag.length
+                );
+                java.lang.foreign.Arena view = java.lang.foreign.Arena.ofShared();
+                OffHeapRegion mtagReg = FfmNativeBackend.wrapReadOnly(mtagSeg.address(), largeMtag.length, view);
+                VirtualPackV2 vp264 = new VirtualPackV2(HostAbi.MC_26_4_1);
+                String validLog = captureStdout(() -> {
+                    vp264.mountClotImage(0, smallImg, true);
+                    vp264.mountClotImage(1, rchImg, true);
+                    vp264.mountClotFile(2, rchFile);
+                    vp264.mountSlot(3, null, null, mtagReg, view::close, rchFile);
+                });
+                checkEq("", validLog, "i725: valid MTAG v1 emits no warning on any mount path");
+                checkEq(4, vp264.mountedSlotCount(), "i725: all 4 valid MTAG slots mounted");
+                vp264.close();
+            }
+
+            // 3. knownBlockIds semantics: valid MTAG returns null (unknown, matching < 320 B MTAG
+            //    and absent slot 10), not an empty set, while still composing with real MCNT slots.
+            VirtualPackV2 vpMtagOnly = new VirtualPackV2(HostAbi.MC_1_21_1);
+            String mtagOnlyLog = captureStdout(() -> {
+                vpMtagOnly.mountClotImage(0, rchImg, true);
+                vpMtagOnly.mountSlot(1, wgVfs.vfs, wgVfs.arena);
+            });
+            checkEq("", mtagOnlyLog, "i725: MTAG-only mount with worldgen slot emits no warning");
+            checkStr(oreTin, vpMtagOnly.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin.json"),
+                "i725: MTAG-only slot leaves knownBlockIds null (does not drop modded block feature)");
+            checkStr(oreMc, vpMtagOnly.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"),
+                "i725: MTAG-only slot keeps minecraft block feature");
+
+            // Alongside a real MCNT declaring mekanism:tin_ore: tin_ore kept, unmounted_ore rejected.
+            VirtualPackV2 vpWithMcnt = new VirtualPackV2(HostAbi.MC_1_21_1);
+            String withMcntLog = captureStdout(() -> {
+                vpWithMcnt.mountClotImage(0, rchImg, true);
+                vpWithMcnt.mountClotImage(
+                    1,
+                    buildClotImageWithMcnt(wgVfs.vfs, wgVfs.count, wgVfs.arena, buildMcntWithBlocks("mekanism:tin_ore")),
+                    true
+                );
+            });
+            checkEq("", withMcntLog, "i725: MTAG alongside valid MCNT emits no warning");
+            checkStr(oreTin, vpWithMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin.json"),
+                "i725: MTAG + MCNT keeps declared modded block");
+            check(vpWithMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_missing.json") == null,
+                "i725: MTAG + MCNT rejects undeclared modded block");
+            checkStr(oreMc, vpWithMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"),
+                "i725: MTAG + MCNT keeps minecraft block");
+
+            // Alongside an empty-block MCNT: empty MCNT still enforces zero modded blocks.
+            VirtualPackV2 vpWithEmptyMcnt = new VirtualPackV2(HostAbi.MC_1_21_1);
+            vpWithEmptyMcnt.mountClotImage(0, rchImg, true);
+            vpWithEmptyMcnt.mountClotImage(
+                1,
+                buildClotImageWithMcnt(wgVfs.vfs, wgVfs.count, wgVfs.arena, buildMcntWithBlocks()),
+                true
+            );
+            check(vpWithEmptyMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin.json") == null,
+                "i725: MTAG + empty-block MCNT still rejects modded block");
+            checkStr(oreMc, vpWithEmptyMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"),
+                "i725: MTAG + empty-block MCNT keeps minecraft block");
+
+            // 4. Unknown magic (>= 320 B) warns with slot, mod ID, and filename, and fails closed.
+            byte[] unknownMagic = new byte[ItemDef88.MCNT_HEADER_AND_DIR_BYTES];
+            Xxh64.putLe32(unknownMagic, 0, 0xDEADBEEF);
+            Path brokenFile = tmpDir.resolve("brokenmod-0.1.0.clot");
+            Files.write(brokenFile, buildClotImageWithModsAndContent(new String[] { "brokenmod" }, unknownMagic));
+            VirtualPackV2 vpUnknown = new VirtualPackV2(HostAbi.MC_1_21_1);
+            String unknownLog = captureStdout(() -> {
+                vpUnknown.mountClotFile(7, brokenFile);
+                vpUnknown.mountSlot(8, wgVfs.vfs, wgVfs.arena);
+            });
+            check(
+                unknownLog.contains(
+                    "[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT block table "
+                        + "(slot 7, mod brokenmod, brokenmod-0.1.0.clot): invalid header"
+                ),
+                "i725: unknown magic warns with slot, mod ID, and filename: " + unknownLog
+            );
+            check(!unknownLog.contains(tmpDir.toString()),
+                "i725: warning logs basename only, not full parent path: " + unknownLog);
+            check(vpUnknown.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin.json") == null,
+                "i725: unknown magic fails closed for modded block");
+            checkStr(oreMc, vpUnknown.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"),
+                "i725: unknown magic still allows minecraft block");
+
+            // 5. Corrupt MTAG (bad version and unknown flag bit) via off-heap mountSlot warns and fails closed.
+            byte[] badVerMtag = Arrays.copyOf(largeMtag, largeMtag.length);
+            Xxh64.putLe32(badVerMtag, 4, 2);
+            check(!HostCoreRuntime.isValidMtagV1(badVerMtag), "i725: bad-version MTAG rejected by validator");
+            byte[] badFlagMtag = Arrays.copyOf(largeMtag, largeMtag.length);
+            Xxh64.putLe32(badFlagMtag, 40, Xxh64.le32(badFlagMtag, 40) | (1 << 7));
+            check(!HostCoreRuntime.isValidMtagV1(badFlagMtag), "i725: bad-flag MTAG rejected by validator");
+            Path badTagsFile = tmpDir.resolve("badtags-0.2.0.clot");
+            Files.write(badTagsFile, buildClotImageWithModsAndContent(new String[] { "badtags" }, badVerMtag));
+
+            try (java.lang.foreign.Arena backing = java.lang.foreign.Arena.ofShared()) {
+                java.lang.foreign.MemorySegment verSeg = backing.allocate(badVerMtag.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    badVerMtag, 0, verSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, badVerMtag.length
+                );
+                java.lang.foreign.MemorySegment flagSeg = backing.allocate(badFlagMtag.length, 64L);
+                java.lang.foreign.MemorySegment.copy(
+                    badFlagMtag, 0, flagSeg, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, badFlagMtag.length
+                );
+                OffHeapRegion verReg = FfmNativeBackend.wrapReadOnly(verSeg.address(), badVerMtag.length, backing);
+                OffHeapRegion flagReg = FfmNativeBackend.wrapReadOnly(flagSeg.address(), badFlagMtag.length, backing);
+
+                VirtualPackV2 vpBadMtag = new VirtualPackV2(HostAbi.MC_1_21_1);
+                String badVerLog = captureStdout(() -> {
+                    vpBadMtag.mountSlot(4, null, null, verReg, null, badTagsFile);
+                    vpBadMtag.mountSlot(9, wgVfs.vfs, wgVfs.arena);
+                });
+                check(
+                    badVerLog.contains("ignoring malformed MCNT block table (slot 4, mod badtags, badtags-0.2.0.clot): invalid header"),
+                    "i725: corrupt MTAG via off-heap mountSlot names slot/mod/file: " + badVerLog
+                );
+                check(vpBadMtag.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin.json") == null,
+                    "i725: corrupt MTAG fails closed for modded block");
+
+                VirtualPackV2 vpNoPath = new VirtualPackV2(HostAbi.MC_26_4_1);
+                String noPathLog = captureStdout(() -> {
+                    vpNoPath.mountSlot(2, null, null, flagReg, null);
+                    vpNoPath.mountSlot(6, null, null, flagReg, null, tmpDir.resolve("missing-on-disk.clot"));
+                });
+                check(noPathLog.contains("ignoring malformed MCNT block table (slot 2): invalid header"),
+                    "i725: mountSlot without path names slot: " + noPathLog);
+                check(noPathLog.contains("ignoring malformed MCNT block table (slot 6, missing-on-disk.clot): invalid header"),
+                    "i725: mountSlot with unreadable path still names slot and filename: " + noPathLog);
+            }
+
+            // 6. Remaining malformed MCNT table warnings (block defs, item, entity, enchantment),
+            //    in-memory fused mod lists, missing SECT_MOD_TABLE, and control-char sanitization.
+            byte[] badAll = buildMcntWithBlocks("mekanism:tin_ore");
+            Xxh64.putLe32(badAll, ItemDef88.MCNT_HEADER_BYTES + McntDefs.TBL_BLOCK * 16 + 8, 999);
+            Xxh64.putLe32(badAll, ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * 16 + 4, 1);
+            Xxh64.putLe32(badAll, ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * 16 + 8, 999);
+            byte[] badEnt = buildMcntWithEntities("ember:wisp");
+            Xxh64.putLe32(badEnt, McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_ENTITY * 16 + 8, 999);
+            byte[] badEnch = buildMcntWithEnchantments(makeEnchantDef("ember:scorching", 3, McntDefs.TOOL_SWORD));
+            Xxh64.putLe32(badEnch, McntDefs.MCNT_HEADER_BYTES + McntDefs.TBL_ENCHANTMENT * 16 + 8, 44);
+            byte[] badHeader = buildMcntWithBlocks();
+            Xxh64.putLe32(badHeader, 4, 99);
+
+            VirtualPackV2 vpTables = new VirtualPackV2(HostAbi.MC_26_4_1);
+            String tablesLog = captureStdout(() -> {
+                vpTables.mountClotImage(3, buildClotImageWithModsAndContent(new String[] { "alpha", "beta" }, badAll), true);
+                vpTables.mountClotImage(5, buildMcntOnlyClotImage(badHeader), true);
+                vpTables.mountClotImage(
+                    8,
+                    buildClotImageWithModsAndContent(new String[] { "m1", "m2", "m3", "m4", "m5" }, badEnt),
+                    true
+                );
+                vpTables.mountClotImage(
+                    10,
+                    buildClotImageWithModsAndContent(new String[] { "evil\n[Marrow] fake" }, badEnch),
+                    true
+                );
+            });
+            check(tablesLog.contains("ignoring malformed MCNT item table (slot 3, mods [alpha, beta]):"),
+                "i725: item table warning names fused mods: " + tablesLog);
+            check(tablesLog.contains("ignoring malformed MCNT block table (slot 3, mods [alpha, beta]):"),
+                "i725: block table warning names fused mods: " + tablesLog);
+            check(tablesLog.contains("ignoring malformed MCNT block defs (slot 3, mods [alpha, beta]):"),
+                "i725: block defs warning names fused mods: " + tablesLog);
+            check(tablesLog.contains("ignoring malformed MCNT block table (slot 5): invalid header"),
+                "i725: image without SECT_MOD_TABLE names slot only: " + tablesLog);
+            check(tablesLog.contains("ignoring malformed MCNT entity table (slot 8, mods [m1, m2, m3, m4, +1 more]):"),
+                "i725: entity table warning caps fused mod list: " + tablesLog);
+            check(tablesLog.contains("ignoring malformed MCNT enchantment table (slot 10, mod evil?[Marrow] fake):"),
+                "i725: enchantment table warning sanitizes control chars in mod ID: " + tablesLog);
+            check(!tablesLog.contains("\n[Marrow] fake"),
+                "i725: control char in mod ID cannot forge a new log line: " + tablesLog);
+        } finally {
+            deleteTreeQuiet(tmpDir);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    private static String captureStdout(ThrowingRunnable action) throws Exception {
+        java.io.PrintStream prevOut = System.out;
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        java.io.PrintStream capOut = new java.io.PrintStream(cap, true, StandardCharsets.UTF_8);
+        System.setOut(capOut);
+        try {
+            action.run();
+        } finally {
+            System.setOut(prevOut);
+            capOut.flush();
+        }
+        return new String(cap.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static byte[] buildClotImageWithModsAndContent(String[] modIds, byte[] contentDefs) {
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        byte[] modTable = new byte[modIds.length * 32];
+        for (int i = 0; i < modIds.length; i++) {
+            byte[] idBytes = modIds[i].getBytes(StandardCharsets.UTF_8);
+            int base = i * 32;
+            Xxh64.putLe32(modTable, base, arenaOut.size());
+            modTable[base + 4] = (byte) (idBytes.length & 0xFF);
+            modTable[base + 5] = (byte) ((idBytes.length >>> 8) & 0xFF);
+            arenaOut.write(idBytes, 0, idBytes.length);
+        }
+        byte[] arena = arenaOut.toByteArray();
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES], 0, HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES);
+        int[] offGran = new int[16];
+        int[] elems = new int[16];
+        long[] lens = new long[16];
+        if (modTable.length > 0) {
+            pad64(out);
+            offGran[0] = out.size() >>> 6;
+            elems[0] = modIds.length;
+            lens[0] = modTable.length;
+            out.write(modTable, 0, modTable.length);
+        }
+        if (arena.length > 0) {
+            pad64(out);
+            offGran[VirtualPackV2.SECT_DATA_ARENA] = out.size() >>> 6;
+            elems[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+            lens[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+            out.write(arena, 0, arena.length);
+        }
+        pad64(out);
+        offGran[HostCoreRuntime.SECT_CONTENT_DEFS] = out.size() >>> 6;
+        elems[HostCoreRuntime.SECT_CONTENT_DEFS] = 1;
+        lens[HostCoreRuntime.SECT_CONTENT_DEFS] = contentDefs.length;
+        out.write(contentDefs, 0, contentDefs.length);
+        pad64(out);
+
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.SECT_CONTENT_DEFS + 1);
+        for (int i = 0; i < 16; i++) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + i * 16;
+            Xxh64.putLe32(img, base, offGran[i]);
+            Xxh64.putLe32(img, base + 4, elems[i]);
+            HostCoreRuntime.putLe64(img, base + 8, lens[i]);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
     }
 
     private static void expectIae(Runnable r, String msg) {

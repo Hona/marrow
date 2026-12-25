@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /**
  * Unified 16-slot virtual filesystem backed directly by {@code .clot}
@@ -1396,8 +1397,9 @@ public final class VirtualPackV2 {
 
     /**
      * Mounts immutable, already-verified {@link OffHeapRegion} views of {@code SECT_ASSET_VFS},
-     * {@code SECT_DATA_ARENA}, and optional {@code SECT_CONTENT_DEFS} ({@code MCNT}) into
-     * {@code slot} ({@code 0..1023}) without copying the asset VFS or data arena onto the Java heap.
+     * {@code SECT_DATA_ARENA}, and optional {@code SECT_CONTENT_DEFS} ({@code MCNT} or
+     * {@code MTAG}) into {@code slot} ({@code 0..1023}) without copying the asset VFS or data arena
+     * onto the Java heap.
      *
      * <p>When {@code onClose} is non-null, it is invoked once when the slot is replaced, unmounted
      * via {@link #unmountSlot(int)}, or cleared via {@link #clear()} / {@link #close()} (or
@@ -1411,16 +1413,28 @@ public final class VirtualPackV2 {
         OffHeapRegion contentDefs,
         Runnable onClose
     ) {
+        mountSlot(slot, assetVfs, dataArena, contentDefs, onClose, null);
+    }
+
+    void mountSlot(
+        int slot,
+        OffHeapRegion assetVfs,
+        OffHeapRegion dataArena,
+        OffHeapRegion contentDefs,
+        Runnable onClose,
+        Path sourcePath
+    ) {
         checkSlotIndex(slot);
         byte[] mcnt = readMcntFromRegion(contentDefs);
-        Set<String> contentItems = extractContentItemIds(mcnt);
-        Set<String> contentBlocks = extractContentBlockIds(mcnt);
-        Set<String> contentEntities = extractContentEntityIds(mcnt);
+        Supplier<String> source = mcnt != null ? () -> describeSlotSource(slot, sourcePath) : null;
+        Set<String> contentItems = extractContentItemIds(mcnt, source);
+        Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
+        Set<String> contentEntities = extractContentEntityIds(mcnt, source);
         Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
-            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
-            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
+            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt, source) : null;
         McntDefs.BlockDef[] contentBlockBases =
             isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (assetVfs == null || assetVfs.byteSize() == 0L) {
@@ -1483,14 +1497,15 @@ public final class VirtualPackV2 {
         SectionSpan vfsSpan = sectionSpan(clotBytes, total, SECT_ASSET_VFS);
         SectionSpan arenaSpan = sectionSpan(clotBytes, total, SECT_DATA_ARENA);
         byte[] mcnt = readMcntFromBytes(clotBytes, total);
-        Set<String> contentItems = extractContentItemIds(mcnt);
-        Set<String> contentBlocks = extractContentBlockIds(mcnt);
-        Set<String> contentEntities = extractContentEntityIds(mcnt);
+        Supplier<String> source = mcnt != null ? () -> describeSlotSource(slot, clotBytes, total) : null;
+        Set<String> contentItems = extractContentItemIds(mcnt, source);
+        Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
+        Set<String> contentEntities = extractContentEntityIds(mcnt, source);
         Set<String> contentTriggers = extractContentTriggerIds(mcnt);
         McntDefs.EnchantmentDef[] contentEnchantments =
-            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+            isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
         Map<String, McntDefs.BlockDef> contentBlockDefs =
-            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
+            isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt, source) : null;
         McntDefs.BlockDef[] contentBlockBases =
             isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
         if (vfsSpan == null) {
@@ -1544,14 +1559,15 @@ public final class VirtualPackV2 {
             SectionSpan vfsSpan = sectionSpan(hdr, total, SECT_ASSET_VFS);
             SectionSpan arenaSpan = sectionSpan(hdr, total, SECT_DATA_ARENA);
             byte[] mcnt = readMcntFromFile(raf, hdr, total);
-            Set<String> contentItems = extractContentItemIds(mcnt);
-            Set<String> contentBlocks = extractContentBlockIds(mcnt);
-            Set<String> contentEntities = extractContentEntityIds(mcnt);
-        Set<String> contentTriggers = extractContentTriggerIds(mcnt);
+            Supplier<String> source = mcnt != null ? () -> describeSlotSource(slot, clotPath) : null;
+            Set<String> contentItems = extractContentItemIds(mcnt, source);
+            Set<String> contentBlocks = extractContentBlockIds(mcnt, source);
+            Set<String> contentEntities = extractContentEntityIds(mcnt, source);
+            Set<String> contentTriggers = extractContentTriggerIds(mcnt);
             McntDefs.EnchantmentDef[] contentEnchantments =
-                isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
+                isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt, source) : null;
             Map<String, McntDefs.BlockDef> contentBlockDefs =
-                isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt) : null;
+                isModernMcVersion(mcVersion) ? extractContentBlockDefs(mcnt, source) : null;
             McntDefs.BlockDef[] contentBlockBases =
                 isModernMcVersion(mcVersion) ? extractContentBlockBases(mcnt, contentBlockDefs) : null;
             if (vfsSpan == null) {
@@ -6282,7 +6298,10 @@ public final class VirtualPackV2 {
         return out;
     }
 
-    private static McntDefs.EnchantmentDef[] extractContentEnchantments(byte[] mcnt) {
+    private static McntDefs.EnchantmentDef[] extractContentEnchantments(
+        byte[] mcnt,
+        Supplier<String> source
+    ) {
         if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
@@ -6300,18 +6319,16 @@ public final class VirtualPackV2 {
         try {
             defs = McntDefs.parseEnchantments(mcnt);
         } catch (IllegalArgumentException e) {
-            PrintStream out = System.out;
-            if (out != null) {
-                out.println(
-                    "[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT enchantment table: " + e.getMessage()
-                );
-            }
+            warnMalformedMcnt("enchantment table", source, e.getMessage());
             return null;
         }
         return defs.length == 0 ? null : defs;
     }
 
-    private static Map<String, McntDefs.BlockDef> extractContentBlockDefs(byte[] mcnt) {
+    private static Map<String, McntDefs.BlockDef> extractContentBlockDefs(
+        byte[] mcnt,
+        Supplier<String> source
+    ) {
         if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
@@ -6322,10 +6339,7 @@ public final class VirtualPackV2 {
         try {
             defs = McntDefs.decodeBlocksFromMcnt(mcnt, 0);
         } catch (IllegalArgumentException e) {
-            PrintStream out = System.out;
-            if (out != null) {
-                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT block defs: " + e.getMessage());
-            }
+            warnMalformedMcnt("block defs", source, e.getMessage());
             return null;
         }
         if (defs.length == 0) {
@@ -6370,7 +6384,7 @@ public final class VirtualPackV2 {
         return out;
     }
 
-    private static Set<String> extractContentItemIds(byte[] mcnt) {
+    private static Set<String> extractContentItemIds(byte[] mcnt, Supplier<String> source) {
         if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
@@ -6381,10 +6395,7 @@ public final class VirtualPackV2 {
         try {
             defs = ItemDef88.decodeTableFromMcnt(mcnt);
         } catch (IllegalArgumentException e) {
-            PrintStream out = System.out;
-            if (out != null) {
-                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT item table: " + e.getMessage());
-            }
+            warnMalformedMcnt("item table", source, e.getMessage());
             return null;
         }
         if (defs.length == 0) {
@@ -6402,6 +6413,9 @@ public final class VirtualPackV2 {
 
     private static Set<String> extractContentTriggerIds(byte[] mcnt) {
         if (mcnt == null || mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
+            return null;
+        }
+        if (Xxh64.le32(mcnt, 0) != McntDefs.MCNT_MAGIC) {
             return null;
         }
         if ((Xxh64.le32(mcnt, 8) & McntDefs.MCNT_FLAG_CRITERION_TRIGGERS) == 0) {
@@ -6439,7 +6453,7 @@ public final class VirtualPackV2 {
         return false;
     }
 
-    private static Set<String> extractContentEntityIds(byte[] mcnt) {
+    private static Set<String> extractContentEntityIds(byte[] mcnt, Supplier<String> source) {
         if (mcnt == null || mcnt.length < McntDefs.MCNT_HEADER_AND_DIR_BYTES) {
             return null;
         }
@@ -6457,10 +6471,7 @@ public final class VirtualPackV2 {
         try {
             defs = McntDefs.parseEntities(mcnt);
         } catch (IllegalArgumentException e) {
-            PrintStream out = System.out;
-            if (out != null) {
-                out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT entity table: " + e.getMessage());
-            }
+            warnMalformedMcnt("entity table", source, e.getMessage());
             return null;
         }
         if (defs.length == 0) {
@@ -6476,20 +6487,21 @@ public final class VirtualPackV2 {
         return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
     }
 
-    private static Set<String> extractContentBlockIds(byte[] mcnt) {
-        if (mcnt == null) {
+    private static Set<String> extractContentBlockIds(byte[] mcnt, Supplier<String> source) {
+        // Valid MTAG v1 tables carry tags only (no MCNT block catalog); leave knownBlockIds unknown.
+        if (mcnt == null || HostCoreRuntime.isValidMtagV1(mcnt)) {
             return null;
         }
         if (mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES
             || Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC
             || Xxh64.le32(mcnt, 4) != ItemDef88.MCNT_VERSION
             || Xxh64.le32(mcnt, 12) != ItemDef88.MCNT_TABLE_COUNT) {
-            warnMalformedMcntBlockTable("invalid header");
+            warnMalformedMcnt("block table", source, "invalid header");
             return Collections.emptySet();
         }
         long total = Xxh64.le64(mcnt, 16);
         if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
-            warnMalformedMcntBlockTable("bad total length " + total);
+            warnMalformedMcnt("block table", source, "bad total length " + total);
             return Collections.emptySet();
         }
         long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
@@ -6498,7 +6510,7 @@ public final class VirtualPackV2 {
             ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
             : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
         if (!poolValid) {
-            warnMalformedMcntBlockTable("string pool out of bounds");
+            warnMalformedMcnt("block table", source, "string pool out of bounds");
             return Collections.emptySet();
         }
         int dirBase = ItemDef88.MCNT_HEADER_BYTES
@@ -6508,17 +6520,17 @@ public final class VirtualPackV2 {
         int stride = Xxh64.le32(mcnt, dirBase + 8);
         if (blkCnt == 0L) {
             if (stride != 0 && stride != McntDefs.STRIDE_BLOCK) {
-                warnMalformedMcntBlockTable("bad TBL_BLOCK stride " + stride);
+                warnMalformedMcnt("block table", source, "bad TBL_BLOCK stride " + stride);
             }
             return Collections.emptySet();
         }
         if (stride != McntDefs.STRIDE_BLOCK || blkCnt > MAX_MCNT_BLOCKS) {
-            warnMalformedMcntBlockTable("bad TBL_BLOCK stride/count " + stride + "/" + blkCnt);
+            warnMalformedMcnt("block table", source, "bad TBL_BLOCK stride/count " + stride + "/" + blkCnt);
             return Collections.emptySet();
         }
         long byteLen = blkCnt * McntDefs.STRIDE_BLOCK;
         if (blkOff < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || blkOff > total || byteLen > total - blkOff) {
-            warnMalformedMcntBlockTable("TBL_BLOCK out of bounds");
+            warnMalformedMcnt("block table", source, "TBL_BLOCK out of bounds");
             return Collections.emptySet();
         }
         int count = (int) blkCnt;
@@ -6548,11 +6560,104 @@ public final class VirtualPackV2 {
         return ids.isEmpty() ? Collections.<String>emptySet() : Collections.unmodifiableSet(ids);
     }
 
-    private static void warnMalformedMcntBlockTable(String reason) {
+    private static void warnMalformedMcnt(String table, Supplier<String> source, String reason) {
         PrintStream out = System.out;
         if (out != null) {
-            out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT block table: " + reason);
+            String label = source != null ? source.get() : null;
+            String where = (label != null && !label.isEmpty()) ? " (" + label + ")" : "";
+            out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT " + table + where + ": " + reason);
         }
+    }
+
+    private static String describeSlotSource(int slot, Path clotPath) {
+        if (clotPath == null) {
+            return "slot " + slot;
+        }
+        Path name = clotPath.getFileName();
+        String fileName = name != null ? name.toString() : null;
+        return formatSlotSource(slot, HostCoreRuntime.readClotModIds(clotPath), fileName);
+    }
+
+    private static String describeSlotSource(int slot, byte[] clotBytes, long total) {
+        return formatSlotSource(slot, readModIdsFromClotBytes(clotBytes, total), null);
+    }
+
+    private static String formatSlotSource(int slot, List<String> modIds, String fileName) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("slot ").append(slot);
+        if (modIds != null && !modIds.isEmpty()) {
+            if (modIds.size() == 1) {
+                sb.append(", mod ").append(sanitizeLogToken(modIds.get(0)));
+            } else {
+                sb.append(", mods [");
+                int shown = Math.min(modIds.size(), 4);
+                for (int i = 0; i < shown; i++) {
+                    if (i > 0) {
+                        sb.append(", ");
+                    }
+                    sb.append(sanitizeLogToken(modIds.get(i)));
+                }
+                if (modIds.size() > shown) {
+                    sb.append(", +").append(modIds.size() - shown).append(" more");
+                }
+                sb.append(']');
+            }
+        }
+        if (fileName != null && !fileName.isEmpty()) {
+            sb.append(", ").append(sanitizeLogToken(fileName));
+        }
+        return sb.toString();
+    }
+
+    private static List<String> readModIdsFromClotBytes(byte[] clotBytes, long total) {
+        if (clotBytes == null) {
+            return Collections.emptyList();
+        }
+        try {
+            SectionSpan arena = sectionSpan(clotBytes, total, SECT_DATA_ARENA);
+            SectionSpan mt = sectionSpan(clotBytes, total, 0);
+            if (arena == null || mt == null || mt.elemCount <= 0L
+                || mt.elemCount > MAX_SLOTS || mt.elemCount * 32L != mt.byteLen) {
+                return Collections.emptyList();
+            }
+            int count = (int) mt.elemCount;
+            List<String> out = new ArrayList<String>(count);
+            for (int i = 0; i < count; i++) {
+                int base = (int) mt.offset + i * 32;
+                long idOff = Integer.toUnsignedLong(Xxh64.le32(clotBytes, base));
+                int idLen = (clotBytes[base + 4] & 0xFF) | ((clotBytes[base + 5] & 0xFF) << 8);
+                if (idLen > 0 && idLen <= 64 && idOff <= arena.byteLen && idLen <= arena.byteLen - idOff) {
+                    int start = (int) (arena.offset + idOff);
+                    String cand = decodeStrictUtf8(Arrays.copyOfRange(clotBytes, start, start + idLen));
+                    if (cand != null && cand.indexOf('\0') < 0) {
+                        out.add(cand);
+                    }
+                }
+            }
+            return out;
+        } catch (IllegalArgumentException e) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static String sanitizeLogToken(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = null;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                if (sb == null) {
+                    sb = new StringBuilder(raw.length());
+                    sb.append(raw, 0, i);
+                }
+                sb.append('?');
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb != null ? sb.toString() : raw;
     }
 
     private static Set<String> collectVfsItemTags(Map<String, TreeSet<String>> serverMap) {

@@ -5173,7 +5173,7 @@ public final class HostCoreRuntime {
                     "Malformed SECT_ASSET_VFS: elemCount=" + view.assetVfsElems() + " byteLen=" + vfsLen
                 );
             }
-            virtualPack.mountSlot(slot, vfs, view.dataArena(), view.contentDefs(), view::close);
+            virtualPack.mountSlot(slot, vfs, view.dataArena(), view.contentDefs(), view::close, clotPath);
             installed = true;
         } catch (IllegalArgumentException | IllegalStateException e) {
             diagRing.warn(
