@@ -78,7 +78,7 @@ marrow inspect pack.clot --json
 When you launch Minecraft with `--agent --headless`, `marrow drive` can open your HUD, advance an exact number of frames, and save a PNG without stealing focus from your editor.
 
 
-## All 48 CLI commands {#commands}
+## All 49 CLI commands {#commands}
 
 Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `-V` for the version.
 
@@ -87,7 +87,8 @@ Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `
 | marrow new \<mod-id> | Scaffolds a starter Blood mod (`--dir`, `--ui`, `--gpu`, `--world` or `--sim`, `--json`). |
 | marrow check \[root\] | Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--json` checks. |
 | marrow test \[dir\] | Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`). |
-| marrow prop | Runs all 8 deterministic property-based test suites (`800/800` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`; `--seed`, `--cases`, `--json`). |
+| marrow prop | Runs all 9 deterministic property-based test suites (`900/900` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`, `storage`; `--seed`, `--cases`, `--json`). |
+| marrow fuzz | Black-box `.clot` item conservation and dupe fuzzer over a headless in-process host with fault injection, 3-pass `ddmin` shrinking, and cold-worker replay (`--clot`, `--dll`, `--seed`, `--runs`, `--steps`, `--fault-rate`, `--blocks`, `--oracle`, `--no-shrink`, `--replay`, `--out-repro`, `--max-episodes-per-proc`, `--timeout-ms`, `--self-test`, `--json`). |
 | marrow abi-gen | Emits or `--check`s Blood, Java, and SDK v3 opcode ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`, `--out-sdk-opcodes`). |
 | marrow build-host | Builds the JDK 25 FFM-only `host-core` Java host JARs (`marrow-agent-core.jar` and `marrow-bridge-core.jar`; `--out-dir`, `--root`). |
 | marrow build \<dir> | Compiles one mod, or a folder of mods, into the same `.bmod` library that `fuse --compile` packs (`--dev\|--release`, `-o`, `--sdk`, `--json`). |

@@ -20,5 +20,9 @@ Package {
         Dep { name: "datapack", caps: [] },
         Dep { name: "abi_vtable", caps: [] },
         Dep { name: "semver", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "component", caps: [] },
+        Dep { name: "net", caps: [] },
+        Dep { name: "storage", caps: [] },
     ]
 }

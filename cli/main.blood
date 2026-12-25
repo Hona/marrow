@@ -29,6 +29,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  check [root] [--blood] [--strict-wiring] [--json] verify DAG, mod manifest & wiring rules\n")
     b.push_str("  test [mod-dir] [--sdk <d>] [--db <d>] [args]  run `blood test` (auto-stages SDK)\n")
     b.push_str("  prop [--seed <N|0xHEX>] [--cases <N>] [--json] run deterministic property-based test suites\n")
+    b.push_str("  fuzz --clot <p>... [--dll <p>] [--replay <f>] [--self-test] [opts] fuzz .clot item conservation\n")
     b.push_str("  abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check] emit ABI files\n")
     b.push_str("  build-host [--out-dir <path>]                 build standalone Java host JARs\n")
     b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod (.bmod)\n")
@@ -84,6 +85,7 @@ pub fn registered_cli_subcommands() -> Vec<str> {
         "check",
         "test",
         "prop",
+        "fuzz",
         "abi-gen",
         "build-host", "parity", "mod-parity", "snapshot", "sdk",
         "build",
@@ -159,6 +161,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_test(args)
     } else if cmd == "prop" {
         return cmd_prop(args)
+    } else if cmd == "fuzz" {
+        return cmd_fuzz(args)
     } else if cmd == "abi-gen" {
         return cmd_abi_gen(args)
     } else if cmd == "build-host" {
@@ -2464,7 +2468,8 @@ priv fn main_test_has_cmd(list: [str], name: str) -> bool {
 
 test "cli_blk006_subcommands_registered_and_help" {
     let reg: Vec<str> = registered_cli_subcommands()
-    assert reg.len() == 48u64
+    assert reg.len() == 49u64
+    assert main_test_has_cmd(reg.view_of(), "fuzz")
     assert main_test_has_cmd(reg.view_of(), "cache")
     assert main_test_has_cmd(reg.view_of(), "logo")
     assert main_test_has_cmd(reg.view_of(), "bench-ab")

@@ -1,0 +1,2413 @@
+namespace cli
+
+// `marrow fuzz` (49th CLI subcommand): black-box `.clot` item conservation and
+// dupe fuzzer with supervisor/recycling `--worker` isolation (`BLD-001`),
+// 3-pass `ddmin` shrinking, cold-worker `repro.json` re-verification,
+// `--replay`, `--self-test`, and `--json` reporting.
+
+priv const FZ_MAX_RUNS: u64 = 1_000_000u64
+priv const FZ_MAX_STEPS: u64 = 10_000u64
+priv const FZ_MAX_EP_PER_PROC: u64 = 100_000u64
+priv const FZ_MIN_TIMEOUT_MS: u64 = 100u64
+priv const FZ_MAX_TIMEOUT_MS: u64 = 3_600_000u64
+priv const FZ_MAX_REPRO_STEPS: u64 = 100_000u64
+priv const FZ_MAX_REPRO_INV: u64 = 64u64
+priv const FZ_MAX_REPRO_BLOCKS: u64 = 16u64
+priv const FZ_MAX_SHRINK_DISTINCT: u64 = 16u64
+priv const FZ_MAX_COLD_VERIFY: u64 = 16u64
+priv const FZ_SELF_TEST_PREFIX: str = "self-test:"
+priv const FZ_SELF_TEST_STEPS: u64 = 100u64
+priv const FZ_SELF_TEST_MAX_SHRUNK: u64 = 5u64
+
+/// Parsed command-line options for `marrow fuzz`.
+pub struct FuzzOptions {
+    /// One or more `.clot` archive paths to mount together.
+    pub clots: Vec<str>
+    /// Optional explicit path to `marrow.dll` / `libmarrow.so` / `libmarrow.dylib`.
+    pub dll_path: str
+    /// Root 64-bit SplitMix64 seed.
+    pub seed: u64
+    /// Total number of episodes to run.
+    pub runs: u64
+    /// Number of generated steps per episode.
+    pub steps: u64
+    /// Per-step fault injection probability in `[0.0, 1.0]`.
+    pub fault_rate: f64
+    /// Optional `ns:path` block filter list (empty means auto-discover GUI blocks).
+    pub blocks: Vec<str>
+    /// Conservation oracle mode (`auto`, `strict`, or `no-dupe`).
+    pub oracle: FuzzOracleMode
+    /// Skip 3-pass `ddmin` shrinking when `true`.
+    pub no_shrink: bool
+    /// Optional `repro.json` path to replay deterministically.
+    pub replay_path: str
+    /// Optional output directory or `.json` file path for minimized `repro.json` files.
+    pub out_repro: str
+    /// Maximum episodes executed in one `--worker` subprocess before recycling.
+    pub max_episodes_per_proc: u64
+    /// Per-worker subprocess timeout in milliseconds.
+    pub timeout_ms: u64
+    /// Run pure-Blood synthetic buggy-mod self-test fixtures.
+    pub self_test: bool
+    /// Emit compact RFC 8259 JSON output.
+    pub as_json: bool
+    /// Print usage help and exit `0`.
+    pub show_help: bool
+    /// Internal: run as a supervisor-spawned worker subprocess.
+    pub worker: bool
+    /// Internal: starting 0-based episode index for `--worker`.
+    pub worker_start: u64
+    /// Internal: episode count for `--worker` (`0` uses `runs`).
+    pub worker_count: u64
+    /// Internal: JSON result file written by `--worker`.
+    pub worker_out: str
+    /// Internal: progress file recording the currently executing episode index.
+    pub worker_progress: str
+    /// Internal: staging directory for candidate/raw `repro.json` files written by `--worker`.
+    pub worker_repro_dir: str
+    /// Internal: supervisor-owned working directory for `--worker` (reaped on crash or timeout).
+    pub worker_work_dir: str
+    /// Internal: block IDs skipped during discovery after a prior worker trapped probing them.
+    pub worker_skip_blocks: Vec<str>
+}
+
+/// Metadata recorded for each mounted `.clot` in the `marrow fuzz --json` report.
+pub struct FuzzClotMeta {
+    /// Display path of the `.clot` archive.
+    pub path: str
+    /// Lowercase 64-char BLAKE3-256 hex digest of the `.clot` file bytes.
+    pub blake3: str
+    /// Mod IDs read from `SECT_MOD_TABLE`.
+    pub mods: Vec<str>
+}
+
+/// One conservation violation entry in `FuzzReport`.
+pub struct FuzzViolation {
+    /// Violation classification.
+    pub kind: storage.ViolationKind
+    /// Primary block ID fuzzed in the episode (or `"<none>"`).
+    pub block_id: str
+    /// 0-based episode index.
+    pub episode: u64
+    /// Derived per-episode 64-bit seed.
+    pub episode_seed: u64
+    /// Original (unshrunk) step count.
+    pub raw_steps: u64
+    /// Minimized step count after `ddmin` (equals `raw_steps` when unshrunk).
+    pub shrunk_steps: u64
+    /// Labeled item mass deltas.
+    pub delta: Vec<FuzzDeltaRow>
+    /// Diagnostic codes rejected by the `Mc264Adapter`-faithful validator.
+    pub host_rejections: Vec<str>
+    /// Saved `repro.json` path, or empty string when not written.
+    pub repro_path: str
+    /// Internal worker staging path for the shrunk candidate `repro.json`.
+    priv cand_repro_path: str
+    /// Internal worker staging path for the raw unshrunk `repro.json`.
+    priv raw_repro_path: str
+}
+
+/// Top-level report produced by `marrow fuzz`.
+pub struct FuzzReport {
+    /// `true` when no failing violations or runtime errors occurred.
+    pub ok: bool
+    /// `"pass"`, `"fail"`, or `"error"`.
+    pub status: str
+    /// Optional error message when `status == "error"`.
+    pub error: str
+    /// Marrow version string (`wire.MARROW_VERSION`).
+    pub marrow_version: str
+    /// Canonical SDK schema hash (`0x` + 16 hex digits).
+    pub sdk_schema_hash: str
+    /// Mounted `.clot` metadata entries.
+    pub clots: Vec<FuzzClotMeta>
+    /// Root 64-bit seed.
+    pub seed: u64
+    /// Requested (or completed on replay) episode count.
+    pub runs: u64
+    /// Requested steps per episode.
+    pub steps_per_run: u64
+    /// Total action steps executed across all episodes.
+    pub total_steps: u64
+    /// Configured fault injection probability.
+    pub fault_rate: f64
+    /// Active oracle mode.
+    pub oracle: FuzzOracleMode
+    /// Elapsed wall-clock time in milliseconds.
+    pub elapsed_ms: f64
+    /// Total `MCNT` blocks discovered across mounted `.clot`s.
+    pub blocks_discovered: u64
+    /// Distinct target blocks fuzzed.
+    pub blocks_fuzzed: u64
+    /// Total runtime traps, quarantines, or worker crashes observed.
+    pub traps: u64
+    /// Recorded violations (including non-failing `retained_unrecovered` under `auto`).
+    pub violations: Vec<FuzzViolation>
+}
+
+/// One fixture result from `marrow fuzz --self-test`.
+pub struct FuzzSelfTestCase {
+    /// Fixture name (`"dupe"`, `"void"`, `"meta_loss"`, `"over_max_stack"`, `"clean_retry"`).
+    pub name: str
+    /// Expected violation kind.
+    pub expected: storage.ViolationKind
+    /// Observed violation kind on the 100-step episode.
+    pub observed: storage.ViolationKind
+    /// Original step count (`100`).
+    pub raw_steps: u64
+    /// Minimized step count after 3-pass `ddmin`.
+    pub shrunk_steps: u64
+    /// Remaining initial inventory slots after Pass 3 shrinking.
+    pub shrunk_inv: u64
+    /// Remaining active fault steps after Pass 2 shrinking.
+    pub shrunk_fault_steps: u64
+    /// `true` when `repro.json` round-trip replay reproduced `expected`.
+    pub replay_ok: bool
+    /// `true` when all assertions for this fixture passed.
+    pub ok: bool
+    /// Failure reason when `!ok`.
+    pub detail: str
+}
+
+/// Summary report returned by `fuzz_run_self_test`.
+pub struct FuzzSelfTestReport {
+    /// `true` when every synthetic fixture passed.
+    pub ok: bool
+    /// Elapsed wall-clock milliseconds.
+    pub elapsed_ms: f64
+    /// Per-fixture results.
+    pub cases: Vec<FuzzSelfTestCase>
+}
+
+priv fn fz_default_options() -> FuzzOptions {
+    FuzzOptions {
+        clots: Vec.new<str>(),
+        dll_path: "",
+        seed: FUZZ_DEFAULT_SEED,
+        runs: FUZZ_DEFAULT_RUNS,
+        steps: FUZZ_DEFAULT_STEPS,
+        fault_rate: 0.0f64,
+        blocks: Vec.new<str>(),
+        oracle: .Auto,
+        no_shrink: false,
+        replay_path: "",
+        out_repro: "",
+        max_episodes_per_proc: FUZZ_DEFAULT_MAX_EPISODES_PER_PROC,
+        timeout_ms: FUZZ_DEFAULT_TIMEOUT_MS,
+        self_test: false,
+        as_json: false,
+        show_help: false,
+        worker: false,
+        worker_start: 0u64,
+        worker_count: 0u64,
+        worker_out: "",
+        worker_progress: "",
+        worker_repro_dir: "",
+        worker_work_dir: "",
+        worker_skip_blocks: Vec.new<str>(),
+    }
+}
+
+priv fn fz_push_block_filter(mut out: Vec<str>, raw: str) -> bool {
+    let parts: Vec<str> = raw.split(",")
+    let added: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let t: str = parts[i].trim()
+        if t.len() > 0u64 {
+            if !str_vec_contains(out, t) {
+                out.push(move t)
+            }
+            added += 1u64
+        }
+        i += 1u64
+    }
+    added > 0u64
+}
+
+priv fn fz_take_arg(args: Vec<str>, mut i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("missing value for ${flag}")
+    }
+    i += 1u64
+    .Ok(args[i].clone())
+}
+
+/// Parses `marrow fuzz` CLI arguments (`args[0]` is `"fuzz"`).
+pub fn parse_fuzz_args(args: Vec<str>) -> Result<FuzzOptions, str> {
+    let opts: FuzzOptions = fz_default_options()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return .Ok(move opts)
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--no-shrink" {
+            opts.no_shrink = true
+        } else if a == "--self-test" {
+            opts.self_test = true
+        } else if a == "--worker" {
+            opts.worker = true
+        } else if a == "--clot" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if v.len() == 0u64 { return .Err("--clot path cannot be empty") }
+            opts.clots.push(move v)
+        } else if a == "--dll" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if v.len() == 0u64 { return .Err("--dll path cannot be empty") }
+            opts.dll_path = move v
+        } else if a == "--seed" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(s) = parse_prop_seed(v) else {
+                return .Err("invalid --seed '${v}' (expected unsigned integer or 0xHEX)")
+            }
+            opts.seed = s
+        } else if a == "--runs" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --runs '${v}'") }
+            if n == 0u64 || n > FZ_MAX_RUNS { return .Err("--runs must be in 1..=${FZ_MAX_RUNS}") }
+            opts.runs = n
+        } else if a == "--steps" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --steps '${v}'") }
+            if n == 0u64 || n > FZ_MAX_STEPS { return .Err("--steps must be in 1..=${FZ_MAX_STEPS}") }
+            opts.steps = n
+        } else if a == "--fault-rate" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(r) = parse_f64_opt(v) else { return .Err("invalid --fault-rate '${v}'") }
+            if !std.f64.is_finite(r) || r < 0.0f64 || r > 1.0f64 {
+                return .Err("--fault-rate must be a finite number in 0.0..=1.0")
+            }
+            opts.fault_rate = r
+        } else if a == "--blocks" || a == "--block" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !fz_push_block_filter(mut opts.blocks, v) {
+                return .Err("${a} requires at least one non-empty block ID")
+            }
+        } else if a == "--oracle" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(m) = parse_fuzz_oracle_mode(v) else {
+                return .Err("invalid --oracle '${v}' (expected auto, strict, or no-dupe)")
+            }
+            opts.oracle = m
+        } else if a == "--replay" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if v.len() == 0u64 { return .Err("--replay path cannot be empty") }
+            opts.replay_path = move v
+        } else if a == "--out-repro" || a == "--out-dir" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if v.len() == 0u64 { return .Err("${a} path cannot be empty") }
+            opts.out_repro = move v
+        } else if a == "--max-episodes-per-proc" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --max-episodes-per-proc '${v}'") }
+            if n == 0u64 || n > FZ_MAX_EP_PER_PROC {
+                return .Err("--max-episodes-per-proc must be in 1..=${FZ_MAX_EP_PER_PROC}")
+            }
+            opts.max_episodes_per_proc = n
+        } else if a == "--timeout-ms" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --timeout-ms '${v}'") }
+            if n < FZ_MIN_TIMEOUT_MS || n > FZ_MAX_TIMEOUT_MS {
+                return .Err("--timeout-ms must be in ${FZ_MIN_TIMEOUT_MS}..=${FZ_MAX_TIMEOUT_MS}")
+            }
+            opts.timeout_ms = n
+        } else if a == "--timeout-sec" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --timeout-sec '${v}'") }
+            if n == 0u64 || n > FZ_MAX_TIMEOUT_MS / 1000u64 {
+                return .Err("--timeout-sec must be in 1..=3600")
+            }
+            opts.timeout_ms = n * 1000u64
+        } else if a == "--worker-start" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --worker-start '${v}'") }
+            opts.worker_start = n
+        } else if a == "--worker-count" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let .Some(n) = parse_u64_dec_opt(v) else { return .Err("invalid --worker-count '${v}'") }
+            opts.worker_count = n
+        } else if a == "--worker-out" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            opts.worker_out = move v
+        } else if a == "--worker-progress" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            opts.worker_progress = move v
+        } else if a == "--worker-repro-dir" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            opts.worker_repro_dir = move v
+        } else if a == "--worker-work-dir" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            opts.worker_work_dir = move v
+        } else if a == "--worker-skip-block" {
+            let v: str = match fz_take_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if v.len() > 0u64 && !str_vec_contains(opts.worker_skip_blocks, v) {
+                opts.worker_skip_blocks.push(move v)
+            }
+        } else {
+            return .Err("unknown option '${a}' (run `marrow fuzz --help`)")
+        }
+        i += 1u64
+    }
+    if !opts.self_test && opts.replay_path.len() == 0u64 && opts.clots.len() == 0u64 {
+        return .Err("pass at least one --clot <path>, --replay <repro.json>, or --self-test")
+    }
+    .Ok(move opts)
+}
+
+priv fn fz_print_usage() needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("usage: marrow fuzz --clot <path>... [options]\n")
+    b.push_str("       marrow fuzz --replay <repro.json> [--clot <path>...] [--dll <path>] [--json]\n")
+    b.push_str("       marrow fuzz --self-test [--json]\n\n")
+    b.push_str("options:\n")
+    b.push_str("  --clot <path>                compiled .clot archive to mount (repeatable)\n")
+    b.push_str("  --dll <path>                 path to marrow runtime cdylib (auto-resolved if omitted)\n")
+    b.push_str("  --seed <N|0xHEX>             64-bit SplitMix64 seed (default: 0x6D6172726F77)\n")
+    b.push_str("  --runs <N>                   number of episodes (default: 100)\n")
+    b.push_str("  --steps <N>                  actions per episode (default: 60)\n")
+    b.push_str("  --fault-rate <0.0..1.0>      per-step Tier A/B fault probability (default: 0.0)\n")
+    b.push_str("  --blocks <id1,id2,...>       restrict to specific block IDs (alias: --block, repeatable)\n")
+    b.push_str("  --oracle <auto|strict|no-dupe> conservation oracle mode (default: auto)\n")
+    b.push_str("  --no-shrink                  skip 3-pass ddmin shrinking on violations\n")
+    b.push_str("  --replay <repro.json>        replay a saved repro in a fresh cold worker\n")
+    b.push_str("  --out-repro <dir|file.json>  write minimized repro files (alias: --out-dir)\n")
+    b.push_str("  --max-episodes-per-proc <N>  recycle worker subprocess every N episodes (default: 500)\n")
+    b.push_str("  --timeout-ms <N>             per-worker timeout in ms (default: 60000; or --timeout-sec)\n")
+    b.push_str("  --self-test                  run synthetic buggy-mod detection, shrink, and replay checks\n")
+    b.push_str("  --json                       emit compact RFC 8259 JSON report\n")
+    b.push_str("  -h, --help                   show this help message\n")
+    out_bytes(b.view_of())
+}
+
+priv fn fz_self_exe_path() -> Result<str, str> needs { std.sys.Process } {
+    try {
+        let p: str = std.sys.Process.self_path()?
+        if p.len() == 0u64 {
+            .Err("std.sys.Process.self_path() returned an empty path")
+        } else {
+            .Ok(move p)
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to resolve current marrow executable path"),
+    }
+}
+
+/// Resolves the runtime shared library (`marrow.dll` / `libmarrow.so` / `libmarrow.dylib`)
+/// from an explicit `--dll` flag, `MARROW_LIB` / `MARROW_DLL`, sibling/`lib` paths, or cwd.
+pub fn fuzz_resolve_dll_path(explicit: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if explicit.len() > 0u64 {
+        if fs_exists(explicit) && !fs_is_dir(explicit) {
+            return .Ok(resolve_abs_path(explicit))
+        }
+        return .Err("runtime library not found: ${explicit}")
+    }
+    let lib_name: str = runtime_lib_name()
+    let cands: Vec<str> = Vec.new<str>()
+    if std.sys.Env.var("MARROW_LIB") is .Some(v) {
+        if v.len() > 0u64 { cands.push(move v) }
+    }
+    if std.sys.Env.var("MARROW_DLL") is .Some(v) {
+        if v.len() > 0u64 { cands.push(move v) }
+    }
+    if fz_self_exe_path() is .Ok(sp) {
+        let sdir: str = pparent(sp)
+        if sdir.len() > 0u64 {
+            cands.push(pjoin(sdir, lib_name))
+            cands.push(pjoin(pjoin(sdir, "lib"), lib_name))
+            let parent: str = pparent(sdir)
+            if parent.len() > 0u64 {
+                cands.push(pjoin(pjoin(parent, "lib"), lib_name))
+                cands.push(pjoin(parent, lib_name))
+            }
+        }
+    }
+    cands.push(lib_name.clone())
+    cands.push(pjoin("lib", lib_name))
+    cands.push(pjoin("build", lib_name))
+    cands.push(pjoin(".marrow", lib_name))
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if fs_exists(cands[i]) && !fs_is_dir(cands[i]) {
+            return .Ok(resolve_abs_path(cands[i]))
+        }
+        i += 1u64
+    }
+    .Err("could not locate ${lib_name}; pass --dll <path> or set MARROW_LIB")
+}
+
+priv fn fz_inspect_clots(paths: [str]) -> Result<Vec<FuzzClotMeta>, str> needs { std.sys.Fs } {
+    let out: Vec<FuzzClotMeta> = Vec.with_capacity<FuzzClotMeta>(paths.len())
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let p: str = paths[i]
+        let .Some(raw) = fs_read_bytes(p) else {
+            return .Err("failed to read .clot file: ${p}")
+        }
+        if pack.verify_header(raw.view_of()) is .Err(e) {
+            return .Err("invalid .clot header in '${p}': ${format_clot_err(e)}")
+        }
+        let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+        let b3: str = fmt_hex_bytes(digest)
+        let mc: u32 = pack.section_elem_count(raw.view_of(), pack.SECT_MOD_TABLE)
+        let mods: Vec<str> = Vec.with_capacity<str>(mc.to_u64())
+        let mi: u32 = 0u32
+        while mi < mc {
+            let sl: [u8] = pack.mod_id_slice(raw.view_of(), mi)
+            if sl.len() > 0u64 {
+                mods.push(slice_to_str_lossy(sl))
+            }
+            mi += 1u32
+        }
+        out.push(FuzzClotMeta { path: p.clone(), blake3: move b3, mods: move mods })
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn fz_sdk_schema_hash_hex() -> str {
+    fuzz_fmt_hex64(wire.sdk_schema_hash(wire.canonical_sdk_schema()))
+}
+
+priv fn fz_elapsed_ms(t0: u64, t1: u64) -> f64 {
+    if t1 <= t0 { 0.0f64 } else { (t1 - t0).to_f64() / 1_000_000.0f64 }
+}
+
+// ---------------------------------------------------------------------------
+// `repro.json` encoder / decoder (schema 1)
+// ---------------------------------------------------------------------------
+
+/// Encodes a `FuzzEpisode` into compact RFC 8259 `repro.json` (schema 1).
+pub fn fuzz_encode_repro_json(ep: FuzzEpisode) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + ep.initial_inv.len() * 128u64 + ep.steps.len() * 160u64)
+    b.push_str("{\"schema\":1,\"clot_blake3\":")
+    json_push_str(mut b, ep.clot_blake3)
+    b.push_str(",\"mc\":")
+    json_push_str(mut b, ep.mc)
+    b.push_str(",\"blocks\":[")
+    let bi: u64 = 0u64
+    while bi < ep.blocks.len() {
+        if bi > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, ep.blocks[bi])
+        bi += 1u64
+    }
+    b.push_str("],\"initial_inv\":[")
+    let ii: u64 = 0u64
+    while ii < ep.initial_inv.len() {
+        if ii > 0u64 { b.push_byte(',') }
+        let e: FuzzInvEntry = FuzzInvEntry.clone_entry(ep.initial_inv[ii])
+        b.push_str("{\"slot\":")
+        b.push_u64(e.slot.to_u64())
+        b.push_str(",\"item\":")
+        json_push_str(mut b, e.item)
+        b.push_str(",\"item_hash_hex\":")
+        json_push_str(mut b, fuzz_fmt_hex64(e.item_hash))
+        b.push_str(",\"count\":")
+        b.push_i64(e.count.to_i64())
+        b.push_str(",\"max_stack\":")
+        b.push_i64(e.max_stack.to_i64())
+        b.push_str(",\"meta_id\":")
+        b.push_u64(e.meta_id.to_u64())
+        b.push_byte('}')
+        ii += 1u64
+    }
+    b.push_str("],\"steps\":[")
+    let si: u64 = 0u64
+    while si < ep.steps.len() {
+        if si > 0u64 { b.push_byte(',') }
+        let s: FuzzStep = ep.steps[si]
+        b.push_str("{\"op\":")
+        json_push_str(mut b, FuzzOp.as_str(s.op))
+        b.push_str(",\"target\":")
+        b.push_u64(s.target.to_u64())
+        b.push_str(",\"node_idx\":")
+        b.push_u64(s.node_idx.to_u64())
+        b.push_str(",\"button\":")
+        b.push_u64(s.button.to_u64())
+        b.push_str(",\"arg\":")
+        b.push_u64(s.arg.to_u64())
+        b.push_str(",\"flag_a\":")
+        b.push_str(if s.flag_a { "true" } else { "false" })
+        b.push_str(",\"flag_b\":")
+        b.push_str(if s.flag_b { "true" } else { "false" })
+        b.push_str(",\"dt_ms\":")
+        b.push_u64(s.dt_ms.to_u64())
+        b.push_str(",\"param\":")
+        b.push_u64(s.param.to_u64())
+        if s.drag_len > 0u8 {
+            b.push_str(",\"drag_nodes\":[")
+            let dl: u64 = if s.drag_len > 6u8 { 6u64 } else { s.drag_len.to_u64() }
+            let di: u64 = 0u64
+            while di < dl {
+                if di > 0u64 { b.push_byte(',') }
+                b.push_u64(s.drag_nodes[di].to_u64())
+                di += 1u64
+            }
+            b.push_byte(']')
+        }
+        b.push_str(",\"fault\":")
+        if FuzzFault.is_none(s.fault) {
+            b.push_str("null")
+        } else {
+            b.push_str("{\"ctl_mask\":")
+            b.push_u64(s.fault.ctl_mask.to_u64())
+            b.push_str(",\"ctl_skip\":")
+            b.push_u64(s.fault.ctl_skip.to_u64())
+            b.push_str(",\"ctl_count\":")
+            b.push_u64(s.fault.ctl_count.to_u64())
+            b.push_str(",\"ring_limit_active\":")
+            b.push_str(if s.fault.ring_limit_active { "true" } else { "false" })
+            b.push_str(",\"ring_headroom_recs\":")
+            b.push_u64(s.fault.ring_headroom_recs.to_u64())
+            b.push_byte('}')
+        }
+        b.push_byte('}')
+        si += 1u64
+    }
+    b.push_str("],\"expected_violation\":")
+    json_push_str(mut b, storage.ViolationKind.as_str(ep.expected_violation))
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+/// Decodes and validates a schema-1 `repro.json` payload into a `FuzzEpisode`.
+pub fn fuzz_decode_repro_json(raw: [u8]) -> Result<FuzzEpisode, str> {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let hdr_res: Result<(str, str, storage.ViolationKind, std.json.Cursor, std.json.Cursor, std.json.Cursor), str> = try {
+        if root.kind()? != .Object {
+            return .Err("repro.json root must be a JSON object")
+        }
+        let schema: u64 = root.u64_or("schema", 0u64)?
+        if schema != 1u64 {
+            return .Err("unsupported repro.json schema ${schema} (expected 1)")
+        }
+        let b3: str = root.str_or("clot_blake3", "")?
+        let mc: str = root.str_or("mc", "26.4.1")?
+        let ev_s: str = root.str_or("expected_violation", "ok")?
+        let .Some(ev) = parse_fuzz_violation_kind(ev_s) else {
+            return .Err("unknown expected_violation '${ev_s}'")
+        }
+        let bc: std.json.Cursor = root.field("blocks")?
+        let ic: std.json.Cursor = root.field("initial_inv")?
+        let sc: std.json.Cursor = root.field("steps")?
+        if bc.kind()? != .Array || ic.kind()? != .Array || sc.kind()? != .Array {
+            return .Err("repro.json blocks, initial_inv, and steps must be arrays")
+        }
+        .Ok((move b3, move mc, ev, bc, ic, sc))
+    } catch {
+        std.json.Bad { .. } => .Err("invalid repro.json header"),
+    }
+    let (clot_blake3, mc, expected_violation, bc_init, ic_init, sc_init) = match hdr_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let blocks: Vec<str> = Vec.new<str>()
+    let bc: std.json.Cursor = bc_init
+    loop {
+        let nxt: Option<std.json.Cursor> = try { bc.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed repro blocks") }
+        let .Some(el) = nxt else { break }
+        if blocks.len() >= FZ_MAX_REPRO_BLOCKS { return .Err("repro blocks exceeds ${FZ_MAX_REPRO_BLOCKS}") }
+        let s: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("repro block entry must be a string") }
+        blocks.push(move s)
+    }
+
+    let initial_inv: Vec<FuzzInvEntry> = Vec.new<FuzzInvEntry>()
+    let ic: std.json.Cursor = ic_init
+    loop {
+        let nxt: Option<std.json.Cursor> = try { ic.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed repro initial_inv") }
+        let .Some(el) = nxt else { break }
+        if initial_inv.len() >= FZ_MAX_REPRO_INV { return .Err("repro initial_inv exceeds ${FZ_MAX_REPRO_INV}") }
+        let entry_res: Result<FuzzInvEntry, str> = try {
+            let slot_u: u64 = el.field("slot")?.as_u64()?
+            let item: str = el.str_or("item", "")?
+            let hhex: str = el.str_or("item_hash_hex", "")?
+            let count_i: i64 = el.field("count")?.as_i64()?
+            let ms_u: u64 = el.u64_or("max_stack", 64u64)?
+            let meta_u: u64 = el.u64_or("meta_id", 0u64)?
+            if slot_u >= FUZZ_PLAYER_INV_SLOTS || count_i <= 0i64 || count_i > 99i64
+                || ms_u == 0u64 || ms_u > 99u64 || meta_u > 0xFFFF_FFFFu64
+            {
+                return .Err("repro initial_inv entry out of bounds")
+            }
+            let ih: u64 = if hhex.len() > 0u64 {
+                match fuzz_parse_hex64(hhex) {
+                    .Some(v) => v,
+                    .None => return .Err("invalid item_hash_hex '${hhex}'"),
+                }
+            } else if item.len() > 0u64 {
+                std.hash.xxh64(item, 0u64)
+            } else {
+                return .Err("repro initial_inv entry missing item and item_hash_hex")
+            }
+            .Ok(FuzzInvEntry {
+                slot: slot_u.to_u8(),
+                item: move item,
+                item_hash: ih,
+                count: count_i.to_i32(),
+                max_stack: ms_u.to_i32(),
+                meta_id: meta_u.to_u32(),
+            })
+        } catch {
+            std.json.Bad { .. } => .Err("malformed repro initial_inv entry"),
+        }
+        match entry_res {
+            .Ok(e) => initial_inv.push(move e),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let steps: Vec<FuzzStep> = Vec.new<FuzzStep>()
+    let sc: std.json.Cursor = sc_init
+    loop {
+        let nxt: Option<std.json.Cursor> = try { sc.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed repro steps") }
+        let .Some(el) = nxt else { break }
+        if steps.len() >= FZ_MAX_REPRO_STEPS { return .Err("repro steps exceeds ${FZ_MAX_REPRO_STEPS}") }
+        let step_res: Result<FuzzStep, str> = try {
+            let op_s: str = el.field("op")?.as_str()?
+            let .Some(op) = parse_fuzz_op(op_s) else {
+                return .Err("unknown repro step op '${op_s}'")
+            }
+            let st: FuzzStep = FuzzStep.new(op)
+            st.target = (el.u64_or("target", 0u64)? & 0xFFu64).to_u8()
+            st.node_idx = (el.u64_or("node_idx", 0u64)? & 0xFFFFu64).to_u16()
+            st.button = (el.u64_or("button", 0u64)? & 0xFFu64).to_u8()
+            st.arg = (el.u64_or("arg", 0u64)? & 0xFFFFu64).to_u16()
+            st.flag_a = el.bool_or("flag_a", false)?
+            st.flag_b = el.bool_or("flag_b", false)?
+            st.dt_ms = (el.u64_or("dt_ms", 500u64)? & 0xFFFF_FFFFu64).to_u32()
+            st.param = (el.u64_or("param", 0u64)? & 0xFFFF_FFFFu64).to_u32()
+            let dn_opt: Option<std.json.Cursor> = try { .Some(el.field("drag_nodes")?) } catch { std.json.Bad { .. } => .None }
+            if dn_opt is .Some(dnc_init) {
+                if dnc_init.kind()? == .Array {
+                    let dnc: std.json.Cursor = dnc_init
+                    let di: u64 = 0u64
+                    while di < 6u64 {
+                        let .Some(de) = dnc.next_elem()? else { break }
+                        st.drag_nodes[di] = (de.as_u64()? & 0xFFFFu64).to_u16()
+                        di += 1u64
+                    }
+                    st.drag_len = di.to_u8()
+                }
+            }
+            let fc_opt: Option<std.json.Cursor> = try { .Some(el.field("fault")?) } catch { std.json.Bad { .. } => .None }
+            if fc_opt is .Some(fc) {
+                if fc.kind()? == .Object {
+                    let cm: u64 = fc.u64_or("ctl_mask", 0u64)?
+                    let cs: u64 = fc.u64_or("ctl_skip", 0u64)?
+                    let cc: u64 = fc.u64_or("ctl_count", 0u64)?
+                    let ra: bool = fc.bool_or("ring_limit_active", false)?
+                    let rh: u64 = fc.u64_or("ring_headroom_recs", 0u64)?
+                    if cm > FUZZ_CTL_FAULT_ALL.to_u64() || cs > 0xFFFFu64 || cc > 0xFFFFu64 || rh > 3u64 {
+                        return .Err("repro step fault field out of bounds")
+                    }
+                    st.fault = FuzzFault {
+                        ctl_mask: cm.to_u8(),
+                        ctl_skip: cs.to_u16(),
+                        ctl_count: cc.to_u16(),
+                        ring_limit_active: ra,
+                        ring_headroom_recs: rh.to_u8(),
+                    }
+                }
+            }
+            .Ok(st)
+        } catch {
+            std.json.Bad { .. } => .Err("malformed repro step entry"),
+        }
+        match step_res {
+            .Ok(s) => steps.push(s),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    .Ok(FuzzEpisode {
+        clot_blake3: move clot_blake3,
+        mc: move mc,
+        blocks: move blocks,
+        initial_inv: move initial_inv,
+        steps: move steps,
+        expected_violation,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Report formatters (JSON + human text) and worker IPC JSON
+// ---------------------------------------------------------------------------
+
+priv fn fz_push_violation_json(mut b: std.bytes.Bytes, v: FuzzViolation, include_internal: bool) {
+    b.push_str("{\"kind\":")
+    json_push_str(mut b, storage.ViolationKind.as_str(v.kind))
+    b.push_str(",\"block_id\":")
+    json_push_str(mut b, v.block_id)
+    b.push_str(",\"episode\":")
+    b.push_u64(v.episode)
+    b.push_str(",\"episode_seed_hex\":")
+    json_push_str(mut b, fuzz_fmt_hex64(v.episode_seed))
+    b.push_str(",\"raw_steps\":")
+    b.push_u64(v.raw_steps)
+    b.push_str(",\"shrunk_steps\":")
+    b.push_u64(v.shrunk_steps)
+    b.push_str(",\"delta\":[")
+    let di: u64 = 0u64
+    while di < v.delta.len() {
+        if di > 0u64 { b.push_byte(',') }
+        b.push_str("{\"item\":")
+        json_push_str(mut b, v.delta[di].item)
+        b.push_str(",\"item_hash_hex\":")
+        json_push_str(mut b, fuzz_fmt_hex64(v.delta[di].item_hash))
+        b.push_str(",\"meta_id\":")
+        b.push_u64(v.delta[di].meta_id.to_u64())
+        b.push_str(",\"expected\":")
+        b.push_i64(v.delta[di].expected)
+        b.push_str(",\"actual\":")
+        b.push_i64(v.delta[di].actual)
+        b.push_byte('}')
+        di += 1u64
+    }
+    b.push_str("],\"host_rejections\":[")
+    let ri: u64 = 0u64
+    while ri < v.host_rejections.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, v.host_rejections[ri])
+        ri += 1u64
+    }
+    b.push_str("],\"repro_path\":")
+    if v.repro_path.len() == 0u64 {
+        b.push_str("null")
+    } else {
+        json_push_str(mut b, v.repro_path)
+    }
+    if include_internal {
+        b.push_str(",\"cand_repro_path\":")
+        json_push_str(mut b, v.cand_repro_path)
+        b.push_str(",\"raw_repro_path\":")
+        json_push_str(mut b, v.raw_repro_path)
+    }
+    b.push_byte('}')
+}
+
+/// Formats a `FuzzReport` as compact RFC 8259 JSON matching the `marrow fuzz` schema 1 contract.
+pub fn format_fuzz_report_json(rep: FuzzReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64 + rep.violations.len() * 256u64)
+    b.push_str("{\"schema\":1,\"ok\":")
+    b.push_str(if rep.ok { "true" } else { "false" })
+    b.push_str(",\"status\":")
+    json_push_str(mut b, rep.status)
+    if rep.error.len() > 0u64 {
+        b.push_str(",\"error\":")
+        json_push_str(mut b, rep.error)
+    }
+    b.push_str(",\"marrow_version\":")
+    json_push_str(mut b, rep.marrow_version)
+    b.push_str(",\"sdk_schema_hash\":")
+    json_push_str(mut b, rep.sdk_schema_hash)
+    b.push_str(",\"clots\":[")
+    let ci: u64 = 0u64
+    while ci < rep.clots.len() {
+        if ci > 0u64 { b.push_byte(',') }
+        b.push_str("{\"path\":")
+        json_push_str(mut b, rep.clots[ci].path)
+        b.push_str(",\"blake3\":")
+        json_push_str(mut b, rep.clots[ci].blake3)
+        b.push_str(",\"mods\":[")
+        let mi: u64 = 0u64
+        while mi < rep.clots[ci].mods.len() {
+            if mi > 0u64 { b.push_byte(',') }
+            json_push_str(mut b, rep.clots[ci].mods[mi])
+            mi += 1u64
+        }
+        b.push_str("]}")
+        ci += 1u64
+    }
+    b.push_str("],\"seed_hex\":")
+    json_push_str(mut b, fuzz_fmt_hex64(rep.seed))
+    b.push_str(",\"runs\":")
+    b.push_u64(rep.runs)
+    b.push_str(",\"steps_per_run\":")
+    b.push_u64(rep.steps_per_run)
+    b.push_str(",\"total_steps\":")
+    b.push_u64(rep.total_steps)
+    b.push_str(",\"fault_rate\":")
+    json_push_f64(mut b, rep.fault_rate, 4u8)
+    b.push_str(",\"oracle\":")
+    json_push_str(mut b, FuzzOracleMode.as_str(rep.oracle))
+    b.push_str(",\"elapsed_ms\":")
+    json_push_f64(mut b, rep.elapsed_ms, 3u8)
+    b.push_str(",\"blocks_discovered\":")
+    b.push_u64(rep.blocks_discovered)
+    b.push_str(",\"blocks_fuzzed\":")
+    b.push_u64(rep.blocks_fuzzed)
+    b.push_str(",\"traps\":")
+    b.push_u64(rep.traps)
+    b.push_str(",\"violations\":[")
+    let vi: u64 = 0u64
+    while vi < rep.violations.len() {
+        if vi > 0u64 { b.push_byte(',') }
+        fz_push_violation_json(mut b, rep.violations[vi], false)
+        vi += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+/// Formats a `FuzzReport` as concise human-readable text.
+pub fn format_fuzz_report_text(rep: FuzzReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + rep.violations.len() * 128u64)
+    b.push_str("marrow fuzz: ${rep.status}  seed=${fuzz_fmt_hex64(rep.seed)}  runs=${rep.runs}  steps=${rep.total_steps}  fault_rate=${fmt_f64_2(rep.fault_rate)}  oracle=${FuzzOracleMode.as_str(rep.oracle)}  (${fmt_f64_2(rep.elapsed_ms)} ms)\n")
+    if rep.error.len() > 0u64 {
+        b.push_str("  error: ${rep.error}\n")
+        return bytes_to_str_lossy(b)
+    }
+    b.push_str("  blocks: ${rep.blocks_fuzzed}/${rep.blocks_discovered} fuzzed  traps=${rep.traps}  violations=${rep.violations.len()}\n")
+    let i: u64 = 0u64
+    while i < rep.violations.len() {
+        let ks: str = storage.ViolationKind.as_str(rep.violations[i].kind)
+        b.push_str("  [${ks}] block=${rep.violations[i].block_id} ep=${rep.violations[i].episode} seed=${fuzz_fmt_hex64(rep.violations[i].episode_seed)} steps=${rep.violations[i].raw_steps}->${rep.violations[i].shrunk_steps}")
+        if rep.violations[i].repro_path.len() > 0u64 {
+            b.push_str(" repro=${rep.violations[i].repro_path}")
+        }
+        b.push_byte('\n')
+        let di: u64 = 0u64
+        while di < rep.violations[i].delta.len() && di < 6u64 {
+            let d: FuzzDeltaRow = FuzzDeltaRow {
+                item: rep.violations[i].delta[di].item.clone(),
+                item_hash: rep.violations[i].delta[di].item_hash,
+                meta_id: rep.violations[i].delta[di].meta_id,
+                expected: rep.violations[i].delta[di].expected,
+                actual: rep.violations[i].delta[di].actual,
+            }
+            b.push_str("    delta ${d.item} meta=${d.meta_id}: expected=${d.expected} actual=${d.actual}\n")
+            di += 1u64
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn fz_make_error_report(opts: FuzzOptions, msg: str, elapsed_ms: f64) -> FuzzReport {
+    FuzzReport {
+        ok: false,
+        status: "error",
+        error: msg.clone(),
+        marrow_version: wire.MARROW_VERSION.clone(),
+        sdk_schema_hash: fz_sdk_schema_hash_hex(),
+        clots: Vec.new<FuzzClotMeta>(),
+        seed: opts.seed,
+        runs: opts.runs,
+        steps_per_run: opts.steps,
+        total_steps: 0u64,
+        fault_rate: opts.fault_rate,
+        oracle: opts.oracle,
+        elapsed_ms,
+        blocks_discovered: 0u64,
+        blocks_fuzzed: 0u64,
+        traps: 0u64,
+        violations: Vec.new<FuzzViolation>(),
+    }
+}
+
+priv fn fz_emit_report(rep: FuzzReport, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        out_line(format_fuzz_report_json(rep))
+    } else {
+        out_str(format_fuzz_report_text(rep))
+    }
+    if rep.status == "error" {
+        2u8
+    } else if rep.ok {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv struct FzWorkerResult {
+    priv error: str
+    priv next_episode: u64
+    priv total_steps: u64
+    priv blocks_discovered: u64
+    priv fuzzed_blocks: Vec<str>
+    priv traps: u64
+    priv recycle_reason: str
+    priv violations: Vec<FuzzViolation>
+}
+
+priv fn fz_encode_worker_result(wr: FzWorkerResult) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + wr.violations.len() * 256u64)
+    b.push_str("{\"error\":")
+    json_push_str(mut b, wr.error)
+    b.push_str(",\"next_episode\":")
+    b.push_u64(wr.next_episode)
+    b.push_str(",\"total_steps\":")
+    b.push_u64(wr.total_steps)
+    b.push_str(",\"blocks_discovered\":")
+    b.push_u64(wr.blocks_discovered)
+    b.push_str(",\"fuzzed_blocks\":[")
+    let fi: u64 = 0u64
+    while fi < wr.fuzzed_blocks.len() {
+        if fi > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, wr.fuzzed_blocks[fi])
+        fi += 1u64
+    }
+    b.push_str("],\"traps\":")
+    b.push_u64(wr.traps)
+    b.push_str(",\"recycle_reason\":")
+    json_push_str(mut b, wr.recycle_reason)
+    b.push_str(",\"violations\":[")
+    let vi: u64 = 0u64
+    while vi < wr.violations.len() {
+        if vi > 0u64 { b.push_byte(',') }
+        fz_push_violation_json(mut b, wr.violations[vi], true)
+        vi += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn fz_decode_worker_result(raw: [u8]) -> Option<FzWorkerResult> {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        if root.kind()? != .Object { return .None }
+        let error: str = root.str_or("error", "")?
+        let next_episode: u64 = root.u64_or("next_episode", 0u64)?
+        let total_steps: u64 = root.u64_or("total_steps", 0u64)?
+        let blocks_discovered: u64 = root.u64_or("blocks_discovered", 0u64)?
+        let traps: u64 = root.u64_or("traps", 0u64)?
+        let recycle_reason: str = root.str_or("recycle_reason", "")?
+        let fuzzed_blocks: Vec<str> = Vec.new<str>()
+        let fbc: std.json.Cursor = root.field("fuzzed_blocks")?
+        if fbc.kind()? == .Array {
+            loop {
+                let .Some(el) = fbc.next_elem()? else { break }
+                fuzzed_blocks.push(el.as_str()?)
+            }
+        }
+        let violations: Vec<FuzzViolation> = Vec.new<FuzzViolation>()
+        let vc: std.json.Cursor = root.field("violations")?
+        if vc.kind()? == .Array {
+            loop {
+                let .Some(el) = vc.next_elem()? else { break }
+                let ks: str = el.str_or("kind", "trap")?
+                let kind: storage.ViolationKind = parse_fuzz_violation_kind(ks) ?? .Trap
+                let block_id: str = el.str_or("block_id", "<none>")?
+                let episode: u64 = el.u64_or("episode", 0u64)?
+                let es_hex: str = el.str_or("episode_seed_hex", "0x0")?
+                let episode_seed: u64 = fuzz_parse_hex64(es_hex) ?? 0u64
+                let raw_steps: u64 = el.u64_or("raw_steps", 0u64)?
+                let shrunk_steps: u64 = el.u64_or("shrunk_steps", raw_steps)?
+                let cand_p: str = el.str_or("cand_repro_path", "")?
+                let raw_p: str = el.str_or("raw_repro_path", "")?
+                let delta: Vec<FuzzDeltaRow> = Vec.new<FuzzDeltaRow>()
+                let dc: std.json.Cursor = el.field("delta")?
+                if dc.kind()? == .Array {
+                    loop {
+                        let .Some(de) = dc.next_elem()? else { break }
+                        let item: str = de.str_or("item", "")?
+                        let ih_s: str = de.str_or("item_hash_hex", "0x0")?
+                        let ih: u64 = fuzz_parse_hex64(ih_s) ?? 0u64
+                        let mid: u32 = (de.u64_or("meta_id", 0u64)? & 0xFFFF_FFFFu64).to_u32()
+                        let exp: i64 = de.field("expected")?.as_i64()?
+                        let act: i64 = de.field("actual")?.as_i64()?
+                        delta.push(FuzzDeltaRow { item: move item, item_hash: ih, meta_id: mid, expected: exp, actual: act })
+                    }
+                }
+                let rej: Vec<str> = Vec.new<str>()
+                let rc: std.json.Cursor = el.field("host_rejections")?
+                if rc.kind()? == .Array {
+                    loop {
+                        let .Some(re) = rc.next_elem()? else { break }
+                        rej.push(re.as_str()?)
+                    }
+                }
+                violations.push(FuzzViolation {
+                    kind,
+                    block_id: move block_id,
+                    episode,
+                    episode_seed,
+                    raw_steps,
+                    shrunk_steps,
+                    delta: move delta,
+                    host_rejections: move rej,
+                    repro_path: "",
+                    cand_repro_path: move cand_p,
+                    raw_repro_path: move raw_p,
+                })
+            }
+        }
+        .Some(FzWorkerResult {
+            error: move error,
+            next_episode,
+            total_steps,
+            blocks_discovered,
+            fuzzed_blocks: move fuzzed_blocks,
+            traps,
+            recycle_reason: move recycle_reason,
+            violations: move violations,
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood synthetic buggy-mod fixtures (`--self-test` + `self-test:*` replay)
+// ---------------------------------------------------------------------------
+
+priv fn fz_st_cmd_set_slot(mut v: FuzzValidator, slot: i32, amount: i32, item_hash: u64, meta_id: u32, fault: FuzzFault) -> bool {
+    if (fault.ctl_mask & FUZZ_CTL_FAULT_SET_PLAYER_SLOT) != 0u8 && fault.ctl_count > 0u16 {
+        return false
+    }
+    if fault.ring_limit_active && fault.ring_headroom_recs == 0u8 {
+        return false
+    }
+    let p: [u8; 28] = [0u8; 28]
+    wire.put_i32_le(mut p, 0u64, slot)
+    wire.put_i32_le(mut p, 4u64, amount)
+    wire.put_u64_le(mut p, 8u64, item_hash)
+    wire.put_u64_le(mut p, 16u64, FUZZ_PLAYER_EID)
+    wire.put_u32_le(mut p, 24u64, meta_id)
+    FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, p)
+}
+
+priv fn fz_st_cmd_set_carried(mut v: FuzzValidator, amount: i32, item_hash: u64, meta_id: u32, fault: FuzzFault) -> bool {
+    if (fault.ctl_mask & FUZZ_CTL_FAULT_SET_CARRIED) != 0u8 && fault.ctl_count > 0u16 {
+        return false
+    }
+    if fault.ring_limit_active && fault.ring_headroom_recs == 0u8 {
+        return false
+    }
+    let p: [u8; 24] = [0u8; 24]
+    wire.put_i32_le(mut p, 0u64, amount)
+    wire.put_u32_le(mut p, 4u64, meta_id)
+    wire.put_u64_le(mut p, 8u64, item_hash)
+    wire.put_u64_le(mut p, 16u64, FUZZ_PLAYER_EID)
+    FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_CARRIED, 0u16, p)
+}
+
+priv fn fz_st_cmd_drop_items(mut v: FuzzValidator, key_bits: u64, amount: i64, fault: FuzzFault) -> bool {
+    if (fault.ctl_mask & FUZZ_CTL_FAULT_DROP_ITEM) != 0u8 && fault.ctl_count > 0u16 {
+        return false
+    }
+    if fault.ring_limit_active && fault.ring_headroom_recs == 0u8 {
+        return false
+    }
+    let p: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut p, 0u64, 0u16)
+    wire.put_u16_le(mut p, 2u64, 1u16)
+    wire.put_u32_le(mut p, 4u64, 0u32)
+    wire.put_u64_le(mut p, 8u64, fuzz_pack_pos64(0i32, 64i32, 2i32))
+    wire.put_u64_le(mut p, 16u64, key_bits)
+    wire.put_i64_le(mut p, 24u64, amount)
+    FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, p)
+}
+
+/// Returns `true` when `name` is a recognized built-in `--self-test` fixture.
+pub fn fuzz_is_known_self_test_fixture(name: str) -> bool {
+    name == "dupe"
+        || name == "void"
+        || name == "meta_loss"
+        || name == "over_max_stack"
+        || name == "clean_retry"
+}
+
+/// Executes one `FuzzEpisode` against a named pure-Blood synthetic `--self-test` fixture
+/// (`"dupe"`, `"void"`, `"meta_loss"`, `"over_max_stack"`, or `"clean_retry"`), routing
+/// every mutation through the real `FuzzValidator` and `storage.MassLedger` oracle.
+pub fn fuzz_run_synthetic_fixture(fixture: str, ep: FuzzEpisode, mode: FuzzOracleMode) -> FuzzEpisodeOutcome {
+    let v: FuzzValidator = FuzzValidator.new()
+    let blk_id: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "selftest:box" }
+    let blk_hash: u64 = std.hash.xxh64(blk_id, 0u64)
+    FuzzValidator.register_item(mut v, blk_id, blk_hash, 64i32, false)
+    let sh: [u64; 1] = [blk_hash]
+    FuzzValidator.reset_episode(mut v, ep.initial_inv.view_of(), sh)
+    let binfo: FuzzBlockInfo = FuzzBlockInfo {
+        id: blk_id,
+        id_hash: blk_hash,
+        wire_def_id: 1u32,
+        has_gui: true,
+        retains_on_break: false,
+    }
+    FuzzValidator.record_block_place(mut v, 0u8, binfo, false)
+
+    let machine: FuzzSlot = FuzzSlot.empty()
+    let retry_drop: FuzzSlot = FuzzSlot.empty()
+    let no_fault: FuzzFault = FuzzFault.none()
+
+    let si: u64 = 0u64
+    while si < ep.steps.len() {
+        let st: FuzzStep = ep.steps[si]
+        FuzzValidator.begin_drain_batch(mut v)
+        match st.op {
+            .SlotClick => {
+                let sidx: u64 = st.node_idx.to_u64()
+                if sidx < 36u64 {
+                    if st.flag_a && FuzzSlot.is_empty(machine) && !FuzzSlot.is_empty(v.slots[sidx]) && v.target_a.active {
+                        // Shift-click inserts player slot into machine buffer.
+                        let cur: FuzzSlot = v.slots[sidx]
+                        if cur.meta_id != storage.META_ID_INVALID && fz_st_cmd_set_slot(mut v, sidx.to_i32(), 0i32, 0u64, 0u32, st.fault) {
+                            machine = cur
+                        }
+                    } else if !st.flag_a && FuzzSlot.is_empty(v.carried) && !FuzzSlot.is_empty(v.slots[sidx]) {
+                        // Pick up slot into carried.
+                        let cur: FuzzSlot = v.slots[sidx]
+                        if cur.meta_id != storage.META_ID_INVALID {
+                            if fz_st_cmd_set_carried(mut v, cur.count, cur.item_hash, cur.meta_id, st.fault) {
+                                if !fz_st_cmd_set_slot(mut v, sidx.to_i32(), 0i32, 0u64, 0u32, st.fault) {
+                                    let _rb: bool = fz_st_cmd_set_carried(mut v, 0i32, 0u64, 0u32, no_fault)
+                                }
+                            }
+                        }
+                    } else if !st.flag_a && !FuzzSlot.is_empty(v.carried) && !FuzzSlot.is_empty(v.slots[sidx]) {
+                        let cur: FuzzSlot = v.slots[sidx]
+                        let car: FuzzSlot = v.carried
+                        if fixture == "over_max_stack" && cur.item_hash == car.item_hash && cur.meta_id == car.meta_id {
+                            // Bug: ignores max_stack == 1 and attempts to merge 1 + 1 -> 2.
+                            let _ok: bool = fz_st_cmd_set_slot(mut v, sidx.to_i32(), cur.count + car.count, cur.item_hash, cur.meta_id, st.fault)
+                        }
+                    }
+                }
+            },
+            .CloseKey => {
+                if !FuzzSlot.is_empty(v.carried) && FuzzSlot.is_empty(v.slots[1u64]) {
+                    let car: FuzzSlot = v.carried
+                    if fixture == "dupe" {
+                        // Bug: refunds slot 1 and ignores a failed set_carried(empty) under fault injection.
+                        if fz_st_cmd_set_slot(mut v, 1i32, car.count, car.item_hash, car.meta_id, st.fault) {
+                            let _ignored: bool = fz_st_cmd_set_carried(mut v, 0i32, 0u64, 0u32, st.fault)
+                        }
+                    } else if fz_st_cmd_set_carried(mut v, 0i32, 0u64, 0u32, st.fault) {
+                        if !fz_st_cmd_set_slot(mut v, 1i32, car.count, car.item_hash, car.meta_id, st.fault) {
+                            let _rb: bool = fz_st_cmd_set_carried(mut v, car.count, car.item_hash, car.meta_id, no_fault)
+                        }
+                    }
+                }
+            },
+            .BlockBreak => {
+                if v.target_a.active {
+                    v.in_block_break = true
+                    if !FuzzSlot.is_empty(machine) {
+                        let m: FuzzSlot = machine
+                        let key_bits: u64 = if fixture == "meta_loss" || m.meta_id == 0u32 {
+                            // Bug for meta_loss: drops raw XXH64, stripping meta_id!
+                            m.item_hash
+                        } else {
+                            storage.pack_folded_item_key(m.item_hash, m.meta_id).bits
+                        }
+                        let ok: bool = fz_st_cmd_drop_items(mut v, key_bits, m.count.to_i64(), st.fault)
+                        if ok {
+                            machine = FuzzSlot.empty()
+                        } else if fixture == "void" {
+                            // Bug: clears internal buffer on failed drop_item instead of queuing retry.
+                            machine = FuzzSlot.empty()
+                        } else {
+                            // Clean mod: queues failed drop for retry on next fault-free server tick.
+                            retry_drop = m
+                            machine = FuzzSlot.empty()
+                        }
+                    }
+                    let _br: bool = FuzzValidator.finish_block_break(mut v, 0u8, st.flag_a, 0u32)
+                }
+            },
+            .ServerTick => {
+                if !FuzzSlot.is_empty(retry_drop) && st.arg > 0u16 {
+                    let r: FuzzSlot = retry_drop
+                    let kb: u64 = if r.meta_id == 0u32 { r.item_hash } else { storage.pack_folded_item_key(r.item_hash, r.meta_id).bits }
+                    if fz_st_cmd_drop_items(mut v, kb, r.count.to_i64(), st.fault) {
+                        retry_drop = FuzzSlot.empty()
+                    }
+                }
+            },
+            _ => {},
+        }
+        if v.need_republish {
+            v.inv_gen += 1u32
+            v.need_republish = false
+        }
+        if FuzzValidator.check_mid_episode(v, mode) is .Some((mk, md)) {
+            return FuzzEpisodeOutcome {
+                kind: mk,
+                fail_step: .Some(si),
+                steps_executed: si + 1u64,
+                trapped: false,
+                deltas: move md,
+                host_rejections: fh_clone_strs(v.rejections.view_of()),
+            }
+        }
+        si += 1u64
+    }
+
+    // Fault-free teardown: K=8 server ticks (flushes retry_drop) + Survival break + K=8 ticks.
+    let ti: u64 = 0u64
+    while ti < FUZZ_TEARDOWN_TICKS {
+        if !FuzzSlot.is_empty(retry_drop) {
+            let r: FuzzSlot = retry_drop
+            let kb: u64 = if r.meta_id == 0u32 { r.item_hash } else { storage.pack_folded_item_key(r.item_hash, r.meta_id).bits }
+            if fz_st_cmd_drop_items(mut v, kb, r.count.to_i64(), no_fault) {
+                retry_drop = FuzzSlot.empty()
+            }
+        }
+        ti += 1u64
+    }
+    if v.target_a.active {
+        v.in_block_break = true
+        if !FuzzSlot.is_empty(machine) {
+            let m: FuzzSlot = machine
+            let kb: u64 = if fixture == "meta_loss" || m.meta_id == 0u32 {
+                m.item_hash
+            } else {
+                storage.pack_folded_item_key(m.item_hash, m.meta_id).bits
+            }
+            if fz_st_cmd_drop_items(mut v, kb, m.count.to_i64(), no_fault) {
+                machine = FuzzSlot.empty()
+            }
+        }
+        let _br: bool = FuzzValidator.finish_block_break(mut v, 0u8, true, 0u32)
+    }
+
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let (kind, deltas): (storage.ViolationKind, Vec<FuzzDeltaRow>) = FuzzValidator.check_final(v, mode, empty_pb)
+    FuzzEpisodeOutcome {
+        kind,
+        fail_step: .None,
+        steps_executed: ep.steps.len(),
+        trapped: false,
+        deltas: move deltas,
+        host_rejections: fh_clone_strs(v.rejections.view_of()),
+    }
+}
+
+priv fn fz_build_self_test_episode(fixture: str) -> FuzzEpisode {
+    let inv: Vec<FuzzInvEntry> = Vec.new<FuzzInvEntry>()
+    inv.push(FuzzInvEntry { slot: 0u8, item: "minecraft:cobblestone", item_hash: std.hash.xxh64("minecraft:cobblestone", 0u64), count: 32i32, max_stack: 64i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 1u8, item: "minecraft:iron_ingot", item_hash: std.hash.xxh64("minecraft:iron_ingot", 0u64), count: 16i32, max_stack: 64i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 2u8, item: "minecraft:ender_pearl", item_hash: std.hash.xxh64("minecraft:ender_pearl", 0u64), count: 8i32, max_stack: 16i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 3u8, item: "minecraft:diamond_pickaxe", item_hash: std.hash.xxh64("minecraft:diamond_pickaxe", 0u64), count: 1i32, max_stack: 1i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 4u8, item: "minecraft:diamond_pickaxe", item_hash: std.hash.xxh64("minecraft:diamond_pickaxe", 0u64), count: 1i32, max_stack: 1i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 5u8, item: "minecraft:diamond_pickaxe", item_hash: std.hash.xxh64("minecraft:diamond_pickaxe", 0u64), count: 1i32, max_stack: 1i32, meta_id: 1u32 })
+    inv.push(FuzzInvEntry { slot: 6u8, item: "minecraft:dirt", item_hash: std.hash.xxh64("minecraft:dirt", 0u64), count: 64i32, max_stack: 64i32, meta_id: 0u32 })
+    inv.push(FuzzInvEntry { slot: 7u8, item: "minecraft:iron_ingot", item_hash: std.hash.xxh64("minecraft:iron_ingot", 0u64), count: 5i32, max_stack: 64i32, meta_id: 3u32 })
+
+    // 100-step sequence padded with deterministic noise actions and decoy faults.
+    let steps: Vec<FuzzStep> = Vec.with_capacity<FuzzStep>(FZ_SELF_TEST_STEPS)
+    let i: u64 = 0u64
+    while i < FZ_SELF_TEST_STEPS {
+        let s: FuzzStep = if (i % 4u64) == 0u64 {
+            let t: FuzzStep = FuzzStep.new(.ServerTick)
+            t.arg = 1u16
+            t
+        } else if (i % 4u64) == 1u64 {
+            FuzzStep.new(.ClientTick)
+        } else if (i % 4u64) == 2u64 {
+            FuzzStep.new(.HostRepublishInv)
+        } else {
+            let c: FuzzStep = FuzzStep.new(.ClickOutside)
+            c.button = 0u8
+            c
+        }
+        if (i % 13u64) == 0u64 {
+            s.fault = FuzzFault { ctl_mask: FUZZ_CTL_FAULT_SAVE_BLOB, ctl_skip: 0u16, ctl_count: 1u16, ring_limit_active: false, ring_headroom_recs: 0u8 }
+        }
+        steps.push(s)
+        i += 1u64
+    }
+
+    if fixture == "dupe" {
+        let s1: FuzzStep = FuzzStep.new(.SlotClick)
+        s1.node_idx = 1u16
+        s1.fault = FuzzFault { ctl_mask: FUZZ_CTL_FAULT_SAVE_BLOB, ctl_skip: 0u16, ctl_count: 1u16, ring_limit_active: false, ring_headroom_recs: 0u8 }
+        steps[20u64] = s1
+        let s2: FuzzStep = FuzzStep.new(.CloseKey)
+        s2.fault = FuzzFault {
+            ctl_mask: FUZZ_CTL_FAULT_SET_CARRIED | FUZZ_CTL_FAULT_DROP_ITEM,
+            ctl_skip: 0u16,
+            ctl_count: 1u16,
+            ring_limit_active: false,
+            ring_headroom_recs: 0u8,
+        }
+        steps[73u64] = s2
+    } else if fixture == "void" || fixture == "clean_retry" {
+        let s1: FuzzStep = FuzzStep.new(.SlotClick)
+        s1.node_idx = 1u16
+        s1.flag_a = true
+        steps[31u64] = s1
+        let s2: FuzzStep = FuzzStep.new(.BlockBreak)
+        s2.target = 0u8
+        s2.fault = FuzzFault {
+            ctl_mask: FUZZ_CTL_FAULT_DROP_ITEM | FUZZ_CTL_FAULT_SAVE_BLOB,
+            ctl_skip: 0u16,
+            ctl_count: 1u16,
+            ring_limit_active: false,
+            ring_headroom_recs: 0u8,
+        }
+        steps[65u64] = s2
+    } else if fixture == "meta_loss" {
+        let s1: FuzzStep = FuzzStep.new(.SlotClick)
+        s1.node_idx = 7u16
+        s1.flag_a = true
+        steps[25u64] = s1
+        let s2: FuzzStep = FuzzStep.new(.BlockBreak)
+        s2.target = 0u8
+        steps[80u64] = s2
+    } else if fixture == "over_max_stack" {
+        let s1: FuzzStep = FuzzStep.new(.SlotClick)
+        s1.node_idx = 3u16
+        steps[18u64] = s1
+        let s2: FuzzStep = FuzzStep.new(.SlotClick)
+        s2.node_idx = 4u16
+        steps[62u64] = s2
+    }
+
+    FuzzEpisode {
+        clot_blake3: "${FZ_SELF_TEST_PREFIX}${fixture}",
+        mc: "26.4.1",
+        blocks: ["selftest:box"],
+        initial_inv: move inv,
+        steps: move steps,
+        expected_violation: .Ok,
+    }
+}
+
+priv fn fz_shrink_synthetic(fixture: str, orig: FuzzEpisode, initial: FuzzEpisodeOutcome) -> FuzzEpisode {
+    let masks: Vec<u32> = fuzz_episode_fault_masks(orig.steps.view_of())
+    let sh: storage.EpisodeShrinker = storage.EpisodeShrinker.new(
+        orig.steps.len(),
+        initial.fail_step,
+        masks.view_of(),
+        orig.initial_inv.len(),
+        initial.kind,
+    )
+    loop {
+        let .Some(cand) = storage.EpisodeShrinker.next_candidate(mut sh) else { break }
+        let trial: FuzzEpisode = fuzz_apply_shrink_candidate(orig, cand)
+        let out: FuzzEpisodeOutcome = fuzz_run_synthetic_fixture(fixture, trial, .Auto)
+        storage.EpisodeShrinker.report(mut sh, out.kind)
+    }
+    let res: storage.ShrinkResult = storage.EpisodeShrinker.finish(sh)
+    let best: FuzzEpisode = fuzz_apply_shrink_candidate(orig, res.best)
+    best.expected_violation = initial.kind
+    best
+}
+
+priv fn fz_count_fault_steps(steps: [FuzzStep]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if !FuzzFault.is_none(steps[i].fault) { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn fz_verify_self_test_replay_subproc(
+    self_exe: str,
+    repro_path: str,
+    expected: storage.ViolationKind,
+) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["fuzz", "--replay", repro_path.clone(), "--json"]
+    let tr: TimedCmdResult = run_cmd_capture_env_timeout(self_exe, args, "", .None, 15_000u64)
+    if tr.timed_out { return false }
+    let want_s: str = storage.ViolationKind.as_str(expected)
+    let want_needle: str = "\"kind\":\"${want_s}\""
+    if expected == .Ok {
+        tr.code == 0u8 && tr.output.contains("\"status\":\"pass\"")
+    } else {
+        tr.code == 1u8 && tr.output.contains("\"status\":\"fail\"") && tr.output.contains(want_needle)
+    }
+}
+
+/// Runs the pure-Blood `--self-test` suite (4 buggy fixtures + 1 clean retry-queuing control).
+/// When `cold_subproc` is `true`, each shrunk `repro.json` is also replayed in a fresh
+/// `marrow fuzz --replay` subprocess via `std.sys.Process.self_path()`.
+pub fn fuzz_run_self_test(cold_subproc: bool) -> FuzzSelfTestReport needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let t0: u64 = std.sys.Clock.now()
+    let specs: [(str, storage.ViolationKind); 5] = [
+        ("dupe", .Dupe),
+        ("void", .Void),
+        ("meta_loss", .MetaLoss),
+        ("over_max_stack", .OverMaxStack),
+        ("clean_retry", .Ok),
+    ]
+    let tmp_dir: str = temp_stage_dir("marrow-fuzz-selftest", t0 ^ std.sys.Process.pid().to_u64())
+    let has_tmp: bool = if cold_subproc { fs_mkdir_all(tmp_dir) } else { false }
+    let self_exe: str = if cold_subproc {
+        match fz_self_exe_path() { .Ok(p) => p, .Err(_) => "" }
+    } else {
+        ""
+    }
+
+    let cases: Vec<FuzzSelfTestCase> = Vec.with_capacity<FuzzSelfTestCase>(5u64)
+    let all_ok: bool = true
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (name, expected): (str, storage.ViolationKind) = (specs[i].0.clone(), specs[i].1)
+        let orig: FuzzEpisode = fz_build_self_test_episode(name)
+        let raw_steps: u64 = orig.steps.len()
+        let out: FuzzEpisodeOutcome = fuzz_run_synthetic_fixture(name, orig, .Auto)
+        let observed: storage.ViolationKind = out.kind
+        let shrunk: FuzzEpisode = if expected != .Ok && observed == expected {
+            fz_shrink_synthetic(name, orig, out)
+        } else {
+            let c: FuzzEpisode = FuzzEpisode.clone_episode(orig)
+            c.expected_violation = expected
+            c
+        }
+        let shrunk_steps: u64 = shrunk.steps.len()
+        let shrunk_inv: u64 = shrunk.initial_inv.len()
+        let shrunk_faults: u64 = fz_count_fault_steps(shrunk.steps.view_of())
+
+        // Always verify JSON round-trip replay in-process.
+        let encoded: str = fuzz_encode_repro_json(shrunk)
+        let replay_ok: bool = match fuzz_decode_repro_json(encoded) {
+            .Ok(dec) => {
+                let rout: FuzzEpisodeOutcome = fuzz_run_synthetic_fixture(name, dec, .Auto)
+                rout.kind == expected
+            },
+            .Err(_) => false,
+        }
+        // When invoked from the real CLI binary, also replay in a fresh cold subprocess.
+        if replay_ok && cold_subproc && expected != .Ok {
+            if has_tmp && self_exe.len() > 0u64 {
+                let rp: str = pjoin(tmp_dir, "repro-${name}.json")
+                if fs_write_text(rp, encoded) {
+                    replay_ok = fz_verify_self_test_replay_subproc(self_exe, rp, expected)
+                } else {
+                    replay_ok = false
+                }
+            } else {
+                replay_ok = false
+            }
+        }
+
+        let detail: str = ""
+        let ok: bool = true
+        if observed != expected {
+            ok = false
+            detail = "expected ${storage.ViolationKind.as_str(expected)}, got ${storage.ViolationKind.as_str(observed)}"
+        } else if expected != .Ok && shrunk_steps > FZ_SELF_TEST_MAX_SHRUNK {
+            ok = false
+            detail = "shrunk_steps=${shrunk_steps} exceeds max ${FZ_SELF_TEST_MAX_SHRUNK}"
+        } else if !replay_ok {
+            ok = false
+            detail = "repro.json replay did not reproduce ${storage.ViolationKind.as_str(expected)}"
+        }
+        if !ok { all_ok = false }
+        cases.push(FuzzSelfTestCase {
+            name: move name,
+            expected,
+            observed,
+            raw_steps,
+            shrunk_steps,
+            shrunk_inv,
+            shrunk_fault_steps: shrunk_faults,
+            replay_ok,
+            ok,
+            detail: move detail,
+        })
+        i += 1u64
+    }
+    if has_tmp {
+        fs_remove_tree_quiet(tmp_dir)
+    }
+    FuzzSelfTestReport {
+        ok: all_ok,
+        elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+        cases: move cases,
+    }
+}
+
+/// Formats a `FuzzSelfTestReport` as compact RFC 8259 JSON.
+pub fn format_fuzz_self_test_json(rep: FuzzSelfTestReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"schema\":1,\"mode\":\"self-test\",\"ok\":")
+    b.push_str(if rep.ok { "true" } else { "false" })
+    b.push_str(",\"status\":")
+    json_push_str(mut b, if rep.ok { "pass" } else { "fail" })
+    b.push_str(",\"marrow_version\":")
+    json_push_str(mut b, wire.MARROW_VERSION)
+    b.push_str(",\"elapsed_ms\":")
+    json_push_f64(mut b, rep.elapsed_ms, 3u8)
+    b.push_str(",\"cases\":[")
+    let i: u64 = 0u64
+    while i < rep.cases.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"name\":")
+        json_push_str(mut b, rep.cases[i].name)
+        b.push_str(",\"ok\":")
+        b.push_str(if rep.cases[i].ok { "true" } else { "false" })
+        b.push_str(",\"expected\":")
+        json_push_str(mut b, storage.ViolationKind.as_str(rep.cases[i].expected))
+        b.push_str(",\"observed\":")
+        json_push_str(mut b, storage.ViolationKind.as_str(rep.cases[i].observed))
+        b.push_str(",\"raw_steps\":")
+        b.push_u64(rep.cases[i].raw_steps)
+        b.push_str(",\"shrunk_steps\":")
+        b.push_u64(rep.cases[i].shrunk_steps)
+        b.push_str(",\"shrunk_inv\":")
+        b.push_u64(rep.cases[i].shrunk_inv)
+        b.push_str(",\"shrunk_fault_steps\":")
+        b.push_u64(rep.cases[i].shrunk_fault_steps)
+        b.push_str(",\"replay_ok\":")
+        b.push_str(if rep.cases[i].replay_ok { "true" } else { "false" })
+        if rep.cases[i].detail.len() > 0u64 {
+            b.push_str(",\"detail\":")
+            json_push_str(mut b, rep.cases[i].detail)
+        }
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+// ---------------------------------------------------------------------------
+// Worker subprocess execution and supervisor recycling loop (`BLD-001`)
+// ---------------------------------------------------------------------------
+
+priv fn fz_write_worker_out(path: str, wr: FzWorkerResult) needs { std.sys.Fs, std.sys.Stdio } {
+    let js: str = fz_encode_worker_result(wr)
+    if path.len() > 0u64 {
+        let _ok: bool = fs_write_text(path, js)
+    } else {
+        out_line(js)
+    }
+}
+
+priv fn fz_run_worker(opts: FuzzOptions) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let start: u64 = opts.worker_start
+    let count: u64 = if opts.worker_count > 0u64 { opts.worker_count } else { opts.runs }
+    let wr: FzWorkerResult = FzWorkerResult {
+        error: "",
+        next_episode: start,
+        total_steps: 0u64,
+        blocks_discovered: 0u64,
+        fuzzed_blocks: Vec.new<str>(),
+        traps: 0u64,
+        recycle_reason: "",
+        violations: Vec.new<FuzzViolation>(),
+    }
+
+    let dll: str = match fuzz_resolve_dll_path(opts.dll_path) {
+        .Ok(p) => p,
+        .Err(e) => {
+            wr.error = e
+            fz_write_worker_out(opts.worker_out, wr)
+            return 2u8
+        },
+    }
+    let clots_meta: Vec<FuzzClotMeta> = match fz_inspect_clots(opts.clots.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => {
+            wr.error = e
+            fz_write_worker_out(opts.worker_out, wr)
+            return 2u8
+        },
+    }
+    let primary_b3: str = if clots_meta.len() > 0u64 { clots_meta[0u64].blake3.clone() } else { "" }
+
+    let salt: u64 = std.sys.Clock.now() ^ (std.sys.Process.pid().to_u64() << 16u64) ^ start
+    let work_dir: str = if opts.worker_work_dir.len() > 0u64 {
+        opts.worker_work_dir.clone()
+    } else {
+        temp_stage_dir("marrow-fuzz-w", salt)
+    }
+    let host: FuzzHost = match FuzzHost.open(dll, opts.clots.view_of(), work_dir) {
+        .Ok(h) => h,
+        .Err(e) => {
+            fs_remove_tree_quiet(work_dir)
+            wr.error = e
+            fz_write_worker_out(opts.worker_out, wr)
+            return 2u8
+        },
+    }
+    wr.blocks_discovered = host.all_blocks.len()
+
+    // Cold-worker replay mode.
+    if opts.replay_path.len() > 0u64 {
+        let .Some(raw) = fs_read_bytes(opts.replay_path) else {
+            FuzzHost.close(mut host)
+            fs_remove_tree_quiet(work_dir)
+            wr.error = "failed to read replay file: ${opts.replay_path}"
+            fz_write_worker_out(opts.worker_out, wr)
+            return 2u8
+        }
+        let ep: FuzzEpisode = match fuzz_decode_repro_json(raw.view_of()) {
+            .Ok(e) => e,
+            .Err(msg) => {
+                FuzzHost.close(mut host)
+                fs_remove_tree_quiet(work_dir)
+                wr.error = msg
+                fz_write_worker_out(opts.worker_out, wr)
+                return 2u8
+            },
+        }
+        if opts.worker_progress.len() > 0u64 {
+            let _pw: bool = fs_write_text(opts.worker_progress, "0\n")
+        }
+        let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "<none>" }
+        if ep.blocks.len() > 0u64 {
+            wr.fuzzed_blocks.push(bid.clone())
+        }
+        let out: FuzzEpisodeOutcome = FuzzHost.run_episode(mut host, ep, opts.oracle)
+        wr.total_steps = out.steps_executed
+        wr.next_episode = 1u64
+        if out.trapped { wr.traps = 1u64 }
+        if out.kind != .Ok {
+            wr.violations.push(FuzzViolation {
+                kind: out.kind,
+                block_id: move bid,
+                episode: 0u64,
+                episode_seed: opts.seed,
+                raw_steps: ep.steps.len(),
+                shrunk_steps: ep.steps.len(),
+                delta: move out.deltas,
+                host_rejections: move out.host_rejections,
+                repro_path: "",
+                cand_repro_path: "",
+                raw_repro_path: "",
+            })
+        }
+        FuzzHost.close(mut host)
+        fs_remove_tree_quiet(work_dir)
+        fz_write_worker_out(opts.worker_out, wr)
+        return 0u8
+    }
+
+    // Normal batch fuzzing mode.
+    let disc: FuzzDiscoveryResult = FuzzHost.discover_target_blocks(
+        mut host,
+        opts.blocks.view_of(),
+        opts.worker_skip_blocks.view_of(),
+    )
+    if disc.trapped_block is .Some(bad_bid) {
+        wr.traps += 1u64
+        if bad_bid != "<world_load>" && !str_vec_contains(wr.fuzzed_blocks, bad_bid) {
+            wr.fuzzed_blocks.push(bad_bid.clone())
+        }
+        let raw_p: str = ""
+        if opts.worker_repro_dir.len() > 0u64 && bad_bid != "<world_load>" {
+            let rep_ep: FuzzEpisode = FuzzEpisode {
+                clot_blake3: primary_b3.clone(),
+                mc: "26.4.1",
+                blocks: [bad_bid.clone()],
+                initial_inv: Vec.new<FuzzInvEntry>(),
+                steps: Vec.new<FuzzStep>(),
+                expected_violation: .Trap,
+            }
+            raw_p = pjoin(opts.worker_repro_dir, "disc-trap-${start}-${opts.worker_skip_blocks.len()}.json")
+            let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(rep_ep))
+        }
+        wr.violations.push(FuzzViolation {
+            kind: .Trap,
+            block_id: move bad_bid,
+            episode: start,
+            episode_seed: storage.episode_seed(opts.seed, start),
+            raw_steps: 0u64,
+            shrunk_steps: 0u64,
+            delta: Vec.new<FuzzDeltaRow>(),
+            host_rejections: ["DISCOVERY_TRAP"],
+            repro_path: "",
+            cand_repro_path: raw_p.clone(),
+            raw_repro_path: move raw_p,
+        })
+        wr.recycle_reason = "discovery_trap"
+        FuzzHost.close(mut host)
+        fs_remove_tree_quiet(work_dir)
+        fz_write_worker_out(opts.worker_out, wr)
+        return 0u8
+    }
+    let targets: Vec<FuzzBlockInfo> = move disc.targets
+    if targets.len() == 0u64 && opts.worker_skip_blocks.len() > 0u64 {
+        wr.next_episode = std.u64.saturating_add(start, count)
+        FuzzHost.close(mut host)
+        fs_remove_tree_quiet(work_dir)
+        fz_write_worker_out(opts.worker_out, wr)
+        return 0u8
+    }
+    if opts.blocks.len() > 0u64 && targets.len() == 0u64 {
+        FuzzHost.close(mut host)
+        fs_remove_tree_quiet(work_dir)
+        wr.error = "no MCNT blocks matched --blocks filter"
+        fz_write_worker_out(opts.worker_out, wr)
+        return 2u8
+    }
+    let shrunk_keys: Set<str> = Set.new<str>()
+    let end_ep: u64 = std.u64.saturating_add(start, count)
+    let ep_idx: u64 = start
+    while ep_idx < end_ep {
+        if opts.worker_progress.len() > 0u64 {
+            let _pw: bool = fs_write_text(opts.worker_progress, "${ep_idx}\n")
+        }
+        let ep_seed: u64 = storage.episode_seed(opts.seed, ep_idx)
+        let ep: FuzzEpisode = fuzz_generate_episode(
+            ep_seed,
+            primary_b3,
+            targets.view_of(),
+            host.mod_items.view_of(),
+            opts.steps,
+            opts.fault_rate,
+            ep_idx,
+        )
+        let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "<none>" }
+        if ep.blocks.len() > 0u64 && !str_vec_contains(wr.fuzzed_blocks, bid) {
+            wr.fuzzed_blocks.push(bid.clone())
+        }
+        let out: FuzzEpisodeOutcome = FuzzHost.run_episode(mut host, ep, opts.oracle)
+        wr.total_steps += out.steps_executed
+        wr.next_episode = ep_idx + 1u64
+
+        if out.trapped {
+            wr.traps += 1u64
+            let raw_p: str = ""
+            if opts.worker_repro_dir.len() > 0u64 {
+                let rep_ep: FuzzEpisode = FuzzEpisode.clone_episode(ep)
+                rep_ep.expected_violation = .Trap
+                raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
+                let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(rep_ep))
+            }
+            wr.violations.push(FuzzViolation {
+                kind: .Trap,
+                block_id: move bid,
+                episode: ep_idx,
+                episode_seed: ep_seed,
+                raw_steps: ep.steps.len(),
+                shrunk_steps: ep.steps.len(),
+                delta: move out.deltas,
+                host_rejections: move out.host_rejections,
+                repro_path: "",
+                cand_repro_path: raw_p.clone(),
+                raw_repro_path: move raw_p,
+            })
+            wr.recycle_reason = "trap"
+            break
+        }
+
+        if out.kind != .Ok {
+            let raw_steps: u64 = ep.steps.len()
+            let key: str = "${bid}|${storage.ViolationKind.as_str(out.kind)}"
+            let do_shrink: bool = !opts.no_shrink
+                && !shrunk_keys.contains(key)
+                && shrunk_keys.len() < FZ_MAX_SHRINK_DISTINCT
+            let raw_p: str = ""
+            let cand_p: str = ""
+            let final_steps: u64 = raw_steps
+            let final_deltas: Vec<FuzzDeltaRow> = fh_clone_deltas(out.deltas.view_of())
+            let final_rej: Vec<str> = fh_clone_strs(out.host_rejections.view_of())
+            let shrink_trapped: bool = false
+
+            if do_shrink {
+                let _ins: bool = shrunk_keys.insert(key)
+                if opts.worker_repro_dir.len() > 0u64 {
+                    let raw_ep: FuzzEpisode = FuzzEpisode.clone_episode(ep)
+                    raw_ep.expected_violation = out.kind
+                    raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
+                    let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(raw_ep))
+                }
+                let (best_ep, best_out, saw_trap) = FuzzHost.shrink_episode(
+                    mut host,
+                    ep,
+                    out,
+                    opts.oracle,
+                    FUZZ_LIVE_SHRINK_MAX_PROBES,
+                )
+                shrink_trapped = saw_trap
+                final_steps = best_ep.steps.len()
+                final_deltas = move best_out.deltas
+                final_rej = move best_out.host_rejections
+                if opts.worker_repro_dir.len() > 0u64 {
+                    cand_p = pjoin(opts.worker_repro_dir, "cand-${ep_idx}.json")
+                    let _w: bool = fs_write_text(cand_p, fuzz_encode_repro_json(best_ep))
+                }
+            } else if opts.no_shrink && !shrunk_keys.contains(key) && shrunk_keys.len() < FZ_MAX_SHRINK_DISTINCT {
+                let _ins: bool = shrunk_keys.insert(key)
+                if opts.worker_repro_dir.len() > 0u64 {
+                    let raw_ep: FuzzEpisode = FuzzEpisode.clone_episode(ep)
+                    raw_ep.expected_violation = out.kind
+                    raw_p = pjoin(opts.worker_repro_dir, "raw-${ep_idx}.json")
+                    let _w: bool = fs_write_text(raw_p, fuzz_encode_repro_json(raw_ep))
+                    cand_p = raw_p.clone()
+                }
+            }
+
+            wr.violations.push(FuzzViolation {
+                kind: out.kind,
+                block_id: move bid,
+                episode: ep_idx,
+                episode_seed: ep_seed,
+                raw_steps,
+                shrunk_steps: final_steps,
+                delta: move final_deltas,
+                host_rejections: move final_rej,
+                repro_path: "",
+                cand_repro_path: move cand_p,
+                raw_repro_path: move raw_p,
+            })
+            if shrink_trapped {
+                wr.recycle_reason = "shrink_trap"
+                break
+            }
+        }
+        ep_idx += 1u64
+    }
+
+    FuzzHost.close(mut host)
+    fs_remove_tree_quiet(work_dir)
+    fz_write_worker_out(opts.worker_out, wr)
+    0u8
+}
+
+priv fn fz_build_worker_base_args(opts: FuzzOptions, dll: str) -> Vec<str> {
+    let args: Vec<str> = ["fuzz", "--worker", "--dll", dll.clone()]
+    let ci: u64 = 0u64
+    while ci < opts.clots.len() {
+        args.push("--clot")
+        args.push(opts.clots[ci].clone())
+        ci += 1u64
+    }
+    args.push("--seed")
+    args.push(fuzz_fmt_hex64(opts.seed))
+    args.push("--steps")
+    args.push("${opts.steps}")
+    args.push("--fault-rate")
+    args.push(fmt_f64_n(opts.fault_rate, 6u8))
+    args.push("--oracle")
+    args.push(FuzzOracleMode.as_str(opts.oracle))
+    if opts.no_shrink {
+        args.push("--no-shrink")
+    }
+    let bi: u64 = 0u64
+    while bi < opts.blocks.len() {
+        args.push("--block")
+        args.push(opts.blocks[bi].clone())
+        bi += 1u64
+    }
+    args
+}
+
+priv fn fz_read_progress_ep(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(txt) = fs_read_text(path) else { return .None }
+    parse_u64_dec_opt(txt.trim())
+}
+
+priv fn fz_cold_verify_repro(
+    self_exe: str,
+    opts: FuzzOptions,
+    dll: str,
+    repro_path: str,
+    verify_out: str,
+    verify_work_dir: str,
+    expected: storage.ViolationKind,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if repro_path.len() == 0u64 || !fs_exists(repro_path) {
+        return false
+    }
+    fs_remove_quiet(verify_out)
+    fs_remove_tree_quiet(verify_work_dir)
+    let args: Vec<str> = fz_build_worker_base_args(opts, dll)
+    args.push("--replay")
+    args.push(repro_path.clone())
+    args.push("--worker-out")
+    args.push(verify_out.clone())
+    args.push("--worker-work-dir")
+    args.push(verify_work_dir.clone())
+    let tr: TimedCmdResult = run_cmd_capture_env_timeout(self_exe, args, "", .None, opts.timeout_ms)
+    fs_remove_tree_quiet(verify_work_dir)
+    if tr.timed_out {
+        return expected == .Timeout
+    }
+    let .Some(raw) = fs_read_bytes(verify_out) else {
+        return expected == .Trap && tr.code != 0u8
+    }
+    let .Some(wr) = fz_decode_worker_result(raw.view_of()) else {
+        return expected == .Trap && tr.code != 0u8
+    }
+    if wr.error.len() > 0u64 {
+        return false
+    }
+    if wr.violations.len() == 0u64 {
+        return expected == .Ok
+    }
+    wr.violations[0u64].kind == expected
+}
+
+priv fn fz_save_repro_file(out_repro: str, src_path: str, seq: u64) -> str needs { std.sys.Fs } {
+    if out_repro.len() == 0u64 || src_path.len() == 0u64 {
+        return ""
+    }
+    let .Some(bytes) = fs_read_bytes(src_path) else {
+        return ""
+    }
+    let dst: str = if out_repro.ends_with(".json") && seq == 1u64 {
+        let par: str = pparent(out_repro)
+        if par.len() > 0u64 { let _m: bool = fs_mkdir_all(par) }
+        out_repro.clone()
+    } else if out_repro.ends_with(".json") {
+        let par: str = pparent(out_repro)
+        let base_dir: str = if par.len() > 0u64 { par } else { "." }
+        let _m: bool = fs_mkdir_all(base_dir)
+        pjoin_os(base_dir, "repro-${seq}.json")
+    } else {
+        if !fs_mkdir_all(out_repro) { return "" }
+        pjoin_os(out_repro, "repro-${seq}.json")
+    }
+    if fs_write_bytes(dst, bytes.view_of()) { dst } else { "" }
+}
+
+priv fn fz_run_replay_supervisor(opts: FuzzOptions, t0: u64) -> FuzzReport needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let .Some(raw) = fs_read_bytes(opts.replay_path) else {
+        return fz_make_error_report(opts, "failed to read replay file: ${opts.replay_path}", fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+    let ep: FuzzEpisode = match fuzz_decode_repro_json(raw.view_of()) {
+        .Ok(e) => e,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+
+    // Synthetic self-test repro replay (no .clot or runtime cdylib required).
+    if ep.clot_blake3.starts_with(FZ_SELF_TEST_PREFIX) {
+        let fixture: str = ep.clot_blake3[FZ_SELF_TEST_PREFIX.len()..ep.clot_blake3.len()].clone()
+        if !fuzz_is_known_self_test_fixture(fixture) {
+            return fz_make_error_report(opts, "unknown self-test fixture '${fixture}'", fz_elapsed_ms(t0, std.sys.Clock.now()))
+        }
+        let out: FuzzEpisodeOutcome = fuzz_run_synthetic_fixture(fixture, ep, opts.oracle)
+        let violations: Vec<FuzzViolation> = Vec.new<FuzzViolation>()
+        let failed: bool = fuzz_violation_is_failure(out.kind, opts.oracle)
+        if out.kind != .Ok {
+            let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "selftest:box" }
+            violations.push(FuzzViolation {
+                kind: out.kind,
+                block_id: move bid,
+                episode: 0u64,
+                episode_seed: opts.seed,
+                raw_steps: ep.steps.len(),
+                shrunk_steps: ep.steps.len(),
+                delta: move out.deltas,
+                host_rejections: move out.host_rejections,
+                repro_path: opts.replay_path.clone(),
+                cand_repro_path: "",
+                raw_repro_path: "",
+            })
+        }
+        return FuzzReport {
+            ok: !failed,
+            status: if failed { "fail" } else { "pass" },
+            error: "",
+            marrow_version: wire.MARROW_VERSION.clone(),
+            sdk_schema_hash: fz_sdk_schema_hash_hex(),
+            clots: Vec.new<FuzzClotMeta>(),
+            seed: opts.seed,
+            runs: 1u64,
+            steps_per_run: ep.steps.len(),
+            total_steps: out.steps_executed,
+            fault_rate: opts.fault_rate,
+            oracle: opts.oracle,
+            elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+            blocks_discovered: 1u64,
+            blocks_fuzzed: 1u64,
+            traps: 0u64,
+            violations: move violations,
+        }
+    }
+
+    if opts.clots.len() == 0u64 {
+        return fz_make_error_report(opts, "--replay of a .clot repro requires at least one --clot <path>", fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+    let dll: str = match fuzz_resolve_dll_path(opts.dll_path) {
+        .Ok(p) => p,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let clots_meta: Vec<FuzzClotMeta> = match fz_inspect_clots(opts.clots.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let self_exe: str = match fz_self_exe_path() {
+        .Ok(p) => p,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let sup_dir: str = temp_stage_dir("marrow-fuzz-rep", t0 ^ std.sys.Process.pid().to_u64())
+    if !fs_mkdir_all(sup_dir) {
+        return fz_make_error_report(opts, "failed to create temp directory", fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+    let wout: str = pjoin(sup_dir, "replay.json")
+    let wprog: str = pjoin(sup_dir, "replay.prog")
+    let wwork: str = pjoin(sup_dir, "replay-work")
+    let args: Vec<str> = fz_build_worker_base_args(opts, dll)
+    args.push("--replay")
+    args.push(resolve_abs_path(opts.replay_path))
+    args.push("--worker-out")
+    args.push(wout.clone())
+    args.push("--worker-progress")
+    args.push(wprog.clone())
+    args.push("--worker-work-dir")
+    args.push(wwork.clone())
+    let tr: TimedCmdResult = run_cmd_capture_env_timeout(self_exe, args, "", .None, opts.timeout_ms)
+    let bid: str = if ep.blocks.len() > 0u64 { ep.blocks[0u64].clone() } else { "<none>" }
+
+    let rep: FuzzReport = if tr.timed_out {
+        let vs: Vec<FuzzViolation> = [FuzzViolation {
+            kind: .Timeout,
+            block_id: move bid,
+            episode: 0u64,
+            episode_seed: opts.seed,
+            raw_steps: ep.steps.len(),
+            shrunk_steps: ep.steps.len(),
+            delta: Vec.new<FuzzDeltaRow>(),
+            host_rejections: ["WORKER_TIMEOUT"],
+            repro_path: opts.replay_path.clone(),
+            cand_repro_path: "",
+            raw_repro_path: "",
+        }]
+        FuzzReport {
+            ok: false, status: "fail", error: "",
+            marrow_version: wire.MARROW_VERSION.clone(), sdk_schema_hash: fz_sdk_schema_hash_hex(),
+            clots: move clots_meta, seed: opts.seed, runs: 1u64, steps_per_run: ep.steps.len(),
+            total_steps: 0u64, fault_rate: opts.fault_rate, oracle: opts.oracle,
+            elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+            blocks_discovered: 0u64, blocks_fuzzed: 1u64, traps: 0u64, violations: move vs,
+        }
+    } else if fs_read_bytes(wout) is .Some(wb) {
+        match fz_decode_worker_result(wb.view_of()) {
+            .Some(wr) => {
+                if wr.error.len() > 0u64 {
+                    fz_make_error_report(opts, wr.error, fz_elapsed_ms(t0, std.sys.Clock.now()))
+                } else {
+                    let any_fail: bool = false
+                    let vi: u64 = 0u64
+                    while vi < wr.violations.len() {
+                        if fuzz_violation_is_failure(wr.violations[vi].kind, opts.oracle) {
+                            any_fail = true
+                        }
+                        wr.violations[vi].repro_path = opts.replay_path.clone()
+                        vi += 1u64
+                    }
+                    FuzzReport {
+                        ok: !any_fail, status: if any_fail { "fail" } else { "pass" }, error: "",
+                        marrow_version: wire.MARROW_VERSION.clone(), sdk_schema_hash: fz_sdk_schema_hash_hex(),
+                        clots: move clots_meta, seed: opts.seed, runs: 1u64, steps_per_run: ep.steps.len(),
+                        total_steps: wr.total_steps, fault_rate: opts.fault_rate, oracle: opts.oracle,
+                        elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+                        blocks_discovered: wr.blocks_discovered, blocks_fuzzed: wr.fuzzed_blocks.len(),
+                        traps: wr.traps, violations: move wr.violations,
+                    }
+                }
+            },
+            .None => fz_make_error_report(opts, "failed to parse replay worker output", fz_elapsed_ms(t0, std.sys.Clock.now())),
+        }
+    } else if fz_read_progress_ep(wprog) is .Some(_) {
+        let vs: Vec<FuzzViolation> = [FuzzViolation {
+            kind: .Trap,
+            block_id: move bid,
+            episode: 0u64,
+            episode_seed: opts.seed,
+            raw_steps: ep.steps.len(),
+            shrunk_steps: ep.steps.len(),
+            delta: Vec.new<FuzzDeltaRow>(),
+            host_rejections: ["WORKER_CRASH_EXIT_${tr.code}"],
+            repro_path: opts.replay_path.clone(),
+            cand_repro_path: "",
+            raw_repro_path: "",
+        }]
+        FuzzReport {
+            ok: false, status: "fail", error: "",
+            marrow_version: wire.MARROW_VERSION.clone(), sdk_schema_hash: fz_sdk_schema_hash_hex(),
+            clots: move clots_meta, seed: opts.seed, runs: 1u64, steps_per_run: ep.steps.len(),
+            total_steps: 0u64, fault_rate: opts.fault_rate, oracle: opts.oracle,
+            elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+            blocks_discovered: 0u64, blocks_fuzzed: 1u64, traps: 1u64, violations: move vs,
+        }
+    } else {
+        fz_make_error_report(opts, "replay worker exited ${tr.code}: ${tr.output.trim()}", fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+    fs_remove_tree_quiet(sup_dir)
+    rep
+}
+
+priv fn fz_run_supervisor(opts: FuzzOptions, t0: u64) -> FuzzReport needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let dll: str = match fuzz_resolve_dll_path(opts.dll_path) {
+        .Ok(p) => p,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let clots_meta: Vec<FuzzClotMeta> = match fz_inspect_clots(opts.clots.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let self_exe: str = match fz_self_exe_path() {
+        .Ok(p) => p,
+        .Err(e) => return fz_make_error_report(opts, e, fz_elapsed_ms(t0, std.sys.Clock.now())),
+    }
+    let sup_dir: str = temp_stage_dir("marrow-fuzz-sup", t0 ^ std.sys.Process.pid().to_u64())
+    let repro_stage: str = pjoin(sup_dir, "repros")
+    if !fs_mkdir_all(repro_stage) {
+        return fz_make_error_report(opts, "failed to create supervisor temp directory", fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+
+    let cursor: u64 = 0u64
+    let worker_seq: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let blocks_discovered: u64 = 0u64
+    let fuzzed_blocks: Vec<str> = Vec.new<str>()
+    let traps: u64 = 0u64
+    let violations: Vec<FuzzViolation> = Vec.new<FuzzViolation>()
+    let skip_blocks: Vec<str> = Vec.new<str>()
+    let verified_count: u64 = 0u64
+    let saved_repro_seq: u64 = 0u64
+    let fatal_err: str = ""
+
+    while cursor < opts.runs {
+        worker_seq += 1u64
+        let rem: u64 = opts.runs - cursor
+        let batch: u64 = if rem < opts.max_episodes_per_proc { rem } else { opts.max_episodes_per_proc }
+        let wout: str = pjoin(sup_dir, "w-${worker_seq}.json")
+        let wprog: str = pjoin(sup_dir, "w-${worker_seq}.prog")
+        let wwork: str = pjoin(sup_dir, "work-${worker_seq}")
+
+        let args: Vec<str> = fz_build_worker_base_args(opts, dll)
+        args.push("--worker-start")
+        args.push("${cursor}")
+        args.push("--worker-count")
+        args.push("${batch}")
+        args.push("--worker-out")
+        args.push(wout.clone())
+        args.push("--worker-progress")
+        args.push(wprog.clone())
+        args.push("--worker-repro-dir")
+        args.push(repro_stage.clone())
+        args.push("--worker-work-dir")
+        args.push(wwork.clone())
+        let sbi: u64 = 0u64
+        while sbi < skip_blocks.len() {
+            args.push("--worker-skip-block")
+            args.push(skip_blocks[sbi].clone())
+            sbi += 1u64
+        }
+
+        let tr: TimedCmdResult = run_cmd_capture_env_timeout(self_exe, args, "", .None, opts.timeout_ms)
+        fs_remove_tree_quiet(wwork)
+        if tr.timed_out {
+            let bad_ep: u64 = fz_read_progress_ep(wprog) ?? cursor
+            violations.push(FuzzViolation {
+                kind: .Timeout,
+                block_id: "<unknown>",
+                episode: bad_ep,
+                episode_seed: storage.episode_seed(opts.seed, bad_ep),
+                raw_steps: opts.steps,
+                shrunk_steps: opts.steps,
+                delta: Vec.new<FuzzDeltaRow>(),
+                host_rejections: ["WORKER_TIMEOUT_${opts.timeout_ms}MS"],
+                repro_path: "",
+                cand_repro_path: "",
+                raw_repro_path: "",
+            })
+            cursor = if bad_ep >= cursor { bad_ep + 1u64 } else { cursor + 1u64 }
+            continue
+        }
+
+        let wr_opt: Option<FzWorkerResult> = match fs_read_bytes(wout) {
+            .Some(wb) => fz_decode_worker_result(wb.view_of()),
+            .None => .None,
+        }
+        let .Some(wr) = wr_opt else {
+            if fz_read_progress_ep(wprog) is .Some(bad_ep) {
+                traps += 1u64
+                violations.push(FuzzViolation {
+                    kind: .Trap,
+                    block_id: "<unknown>",
+                    episode: bad_ep,
+                    episode_seed: storage.episode_seed(opts.seed, bad_ep),
+                    raw_steps: opts.steps,
+                    shrunk_steps: opts.steps,
+                    delta: Vec.new<FuzzDeltaRow>(),
+                    host_rejections: ["WORKER_CRASH_EXIT_${tr.code}"],
+                    repro_path: "",
+                    cand_repro_path: "",
+                    raw_repro_path: "",
+                })
+                cursor = if bad_ep >= cursor { bad_ep + 1u64 } else { cursor + 1u64 }
+                continue
+            }
+            fatal_err = "fuzz worker failed before starting episode ${cursor} (exit ${tr.code}): ${tr.output.trim()}"
+            break
+        }
+
+        if wr.error.len() > 0u64 {
+            fatal_err = wr.error.clone()
+            break
+        }
+        if wr.blocks_discovered > blocks_discovered {
+            blocks_discovered = wr.blocks_discovered
+        }
+        let fi: u64 = 0u64
+        while fi < wr.fuzzed_blocks.len() {
+            if !str_vec_contains(fuzzed_blocks, wr.fuzzed_blocks[fi]) {
+                fuzzed_blocks.push(wr.fuzzed_blocks[fi].clone())
+            }
+            fi += 1u64
+        }
+        total_steps += wr.total_steps
+        traps += wr.traps
+
+        // Cold-worker re-verify every shrunk candidate repro.json.
+        let vi: u64 = 0u64
+        while vi < wr.violations.len() {
+            let v: FuzzViolation = FuzzViolation {
+                kind: wr.violations[vi].kind,
+                block_id: wr.violations[vi].block_id.clone(),
+                episode: wr.violations[vi].episode,
+                episode_seed: wr.violations[vi].episode_seed,
+                raw_steps: wr.violations[vi].raw_steps,
+                shrunk_steps: wr.violations[vi].shrunk_steps,
+                delta: fh_clone_deltas(wr.violations[vi].delta.view_of()),
+                host_rejections: fh_clone_strs(wr.violations[vi].host_rejections.view_of()),
+                repro_path: "",
+                cand_repro_path: wr.violations[vi].cand_repro_path.clone(),
+                raw_repro_path: wr.violations[vi].raw_repro_path.clone(),
+            }
+            if v.cand_repro_path.len() > 0u64 && verified_count < FZ_MAX_COLD_VERIFY {
+                verified_count += 1u64
+                let vout: str = pjoin(sup_dir, "verify-${verified_count}.json")
+                let vwork: str = pjoin(sup_dir, "verify-work-${verified_count}")
+                if fz_cold_verify_repro(self_exe, opts, dll, v.cand_repro_path, vout, vwork, v.kind) {
+                    saved_repro_seq += 1u64
+                    v.repro_path = fz_save_repro_file(opts.out_repro, v.cand_repro_path, saved_repro_seq)
+                } else if v.raw_repro_path.len() > 0u64 && v.raw_repro_path != v.cand_repro_path
+                    && fz_cold_verify_repro(self_exe, opts, dll, v.raw_repro_path, vout, vwork, v.kind)
+                {
+                    v.shrunk_steps = v.raw_steps
+                    saved_repro_seq += 1u64
+                    v.repro_path = fz_save_repro_file(opts.out_repro, v.raw_repro_path, saved_repro_seq)
+                } else {
+                    v.host_rejections.push("NOT_REPRODUCED_IN_COLD_WORKER")
+                }
+            }
+            violations.push(move v)
+            vi += 1u64
+        }
+
+        if wr.recycle_reason == "discovery_trap" {
+            let added_skip: bool = false
+            if wr.violations.len() > 0u64 {
+                let tb: str = wr.violations[0u64].block_id.clone()
+                if tb != "<world_load>" && !str_vec_contains(skip_blocks, tb) {
+                    skip_blocks.push(move tb)
+                    added_skip = true
+                }
+            }
+            if !added_skip {
+                break
+            }
+            continue
+        }
+        cursor = if wr.next_episode > cursor { wr.next_episode } else { cursor + 1u64 }
+    }
+
+    fs_remove_tree_quiet(sup_dir)
+    if fatal_err.len() > 0u64 {
+        return fz_make_error_report(opts, fatal_err, fz_elapsed_ms(t0, std.sys.Clock.now()))
+    }
+
+    let any_fail: bool = false
+    let vi: u64 = 0u64
+    while vi < violations.len() {
+        if fuzz_violation_is_failure(violations[vi].kind, opts.oracle) {
+            any_fail = true
+        }
+        vi += 1u64
+    }
+    FuzzReport {
+        ok: !any_fail,
+        status: if any_fail { "fail" } else { "pass" },
+        error: "",
+        marrow_version: wire.MARROW_VERSION.clone(),
+        sdk_schema_hash: fz_sdk_schema_hash_hex(),
+        clots: move clots_meta,
+        seed: opts.seed,
+        runs: opts.runs,
+        steps_per_run: opts.steps,
+        total_steps,
+        fault_rate: opts.fault_rate,
+        oracle: opts.oracle,
+        elapsed_ms: fz_elapsed_ms(t0, std.sys.Clock.now()),
+        blocks_discovered,
+        blocks_fuzzed: fuzzed_blocks.len(),
+        traps,
+        violations: move violations,
+    }
+}
+
+/// Entrypoint for the `marrow fuzz` CLI subcommand.
+pub fn cmd_fuzz(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let t0: u64 = std.sys.Clock.now()
+    let want_json: bool = has_flag(args, "--json")
+    let opts: FuzzOptions = match parse_fuzz_args(args) {
+        .Ok(o) => o,
+        .Err(e) => {
+            if want_json {
+                let d: FuzzOptions = fz_default_options()
+                return fz_emit_report(fz_make_error_report(d, e, 0.0f64), true)
+            }
+            err_line("error: ${e}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        fz_print_usage()
+        return 0u8
+    }
+    if opts.self_test {
+        let rep: FuzzSelfTestReport = fuzz_run_self_test(true)
+        if opts.as_json {
+            out_line(format_fuzz_self_test_json(rep))
+        } else {
+            let st: str = if rep.ok { "pass" } else { "fail" }
+            out_line("marrow fuzz --self-test: ${st} (${fmt_f64_2(rep.elapsed_ms)} ms)")
+            let i: u64 = 0u64
+            while i < rep.cases.len() {
+                let tag: str = if rep.cases[i].ok { "ok" } else { "FAIL" }
+                out_line("  [${tag}] ${rep.cases[i].name}: observed=${storage.ViolationKind.as_str(rep.cases[i].observed)} steps=${rep.cases[i].raw_steps}->${rep.cases[i].shrunk_steps} inv=${rep.cases[i].shrunk_inv} faults=${rep.cases[i].shrunk_fault_steps} replay=${rep.cases[i].replay_ok}")
+                if rep.cases[i].detail.len() > 0u64 {
+                    out_line("         ${rep.cases[i].detail}")
+                }
+                i += 1u64
+            }
+        }
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    if opts.worker {
+        return fz_run_worker(opts)
+    }
+    let rep: FuzzReport = if opts.replay_path.len() > 0u64 {
+        fz_run_replay_supervisor(opts, t0)
+    } else {
+        fz_run_supervisor(opts, t0)
+    }
+    fz_emit_report(rep, opts.as_json)
+}

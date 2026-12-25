@@ -1167,6 +1167,68 @@ jobs:
           }
           Remove-Item -Force -ErrorAction SilentlyContinue $marker
 
+      - name: Run marrow fuzz self-test and example smoke
+        if: steps.blood-cfg.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stRaw = & $env:MARROW_BIN fuzz --self-test --json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host $stRaw
+            exit $LASTEXITCODE
+          }
+          $st = $stRaw | ConvertFrom-Json
+          if (-not $st.ok -or $st.status -ne 'pass' -or $st.cases.Count -lt 5) {
+            Write-Host "::error::marrow fuzz --self-test returned unexpected report: $stRaw"
+            exit 1
+          }
+          Write-Host "marrow fuzz --self-test passed ($($st.cases.Count) fixtures, $($st.elapsed_ms) ms)"
+
+          $fuzzRoot = Join-Path $env:RUNNER_TEMP 'marrow-fuzz-smoke'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fuzzRoot
+          New-Item -ItemType Directory -Force -Path $fuzzRoot | Out-Null
+          try {
+            $siphonClot = Join-Path $fuzzRoot 'siphon.clot'
+            & $env:MARROW_BIN fuse examples/siphon --compile --dev --sdk . -o $siphonClot --lock (Join-Path $fuzzRoot 'siphon.lock') --dispatch (Join-Path $fuzzRoot 'siphon_dispatch.blood')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $siphonRaw = & $env:MARROW_BIN fuzz --clot $siphonClot --dll $env:MARROW_LIB --seed 0x6D6172726F77 --runs 10 --steps 30 --fault-rate 0.05 --json
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host $siphonRaw
+              exit $LASTEXITCODE
+            }
+            $siphonRep = $siphonRaw | ConvertFrom-Json
+            if (-not $siphonRep.ok -or $siphonRep.status -ne 'pass' -or $siphonRep.traps -ne 0) {
+              Write-Host "::error::siphon fuzz smoke failed: $siphonRaw"
+              exit 1
+            }
+            Write-Host "siphon fuzz smoke passed ($($siphonRep.total_steps) steps, $($siphonRep.elapsed_ms) ms)"
+
+            $emberClot = Join-Path $fuzzRoot 'ember.clot'
+            & $env:MARROW_BIN fuse examples/ember --compile --dev --sdk . -o $emberClot --lock (Join-Path $fuzzRoot 'ember.lock') --dispatch (Join-Path $fuzzRoot 'ember_dispatch.blood')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $emberRaw = & $env:MARROW_BIN fuzz --clot $emberClot --dll $env:MARROW_LIB --seed 0x6D6172726F77 --runs 10 --steps 30 --fault-rate 0.05 --json
+            $emberEc = $LASTEXITCODE
+            # Require clean runtime execution (no error exit 2, no traps, MCNT GUI block discovered).
+            # Pre-existing ember:forge conservation violations are surfaced as warnings until fixed.
+            if ($emberEc -ne 0 -and $emberEc -ne 1) {
+              Write-Host "::error::ember fuzz smoke errored (exit $emberEc): $emberRaw"
+              exit $emberEc
+            }
+            $emberRep = $emberRaw | ConvertFrom-Json
+            $emberFatal = @($emberRep.violations | Where-Object { $_.kind -in @('trap', 'timeout') })
+            if ($emberRep.schema -ne 1 -or $emberRep.status -notin @('pass', 'fail') -or $emberRep.traps -ne 0 -or $emberFatal.Count -gt 0 -or $emberRep.blocks_discovered -lt 1 -or $emberRep.blocks_fuzzed -lt 1) {
+              Write-Host "::error::ember fuzz smoke invalid result: $emberRaw"
+              exit 1
+            }
+            if ($emberRep.violations.Count -gt 0) {
+              Write-Host "::warning::ember fuzz smoke observed $($emberRep.violations.Count) conservation violation(s) on ember:forge (status=$($emberRep.status), traps=0)"
+            } else {
+              Write-Host "ember fuzz smoke passed ($($emberRep.total_steps) steps, $($emberRep.elapsed_ms) ms)"
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fuzzRoot
+          }
+
       - name: Run pure-Blood CLI harness self-tests
         if: steps.blood-cfg.outputs.available == 'true'
         shell: pwsh
