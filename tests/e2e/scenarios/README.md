@@ -51,7 +51,7 @@ marrow mc-driver --mc 26.4.1 --clot <all6.clot> --scenario-dir tests/e2e/scenari
 
 ## Schema & Protocol Contract
 
-Every HTTP step in `preamble`, `steps`, and `reload_steps` follows the `tests/e2e/parity_cases.json` shape (`method`, `path`, optional `body`, `save`, `requires`) plus optional runner metadata (`phase`, `note`, `auth`, `headers`, `expect_status`, `expect_content_type`, `expect_json`, `max_503`, `expect_exit_code`, `max_exit_ms`).
+Every HTTP step in `preamble`, `steps`, and `reload_steps` follows the `tests/e2e/parity_cases.json` shape (`method`, `path`, optional `body`, `save`, `requires`) plus optional runner metadata (`phase`, `note`, `auth`, `headers`, `expect_status`, `expect_content_type`, `expect_json`, `max_503`, `expect_exit_code`, `max_exit_ms`). `expect_json` works on every route that replies with JSON; `/screenshot` rejects it.
 
 - **Allowed `POST /act` verbs (38 total):** the 12 core verbs in `packages/agent/agent/lib.blood` (`parse_action_bytes`) plus the 26 bot/world verbs delegated to `packages/agent/agent/bot_media.blood` (`handle_bot_media_action` and `dispatch_world_act`).
   - Because the HTTP protocol exposes no literal `mouse` or `char` verb, `hostcore_smoke.json` exercises mouse input with `look` and `click`, and char/text input with `type_text`.
