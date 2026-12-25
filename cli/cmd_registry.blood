@@ -1846,7 +1846,9 @@ priv fn is_pack_code_file(rel: str) -> bool {
     if rel == "marrow.blood" || rel == "package.blood" || rel == "import.bcfg" || rel == "README.md" {
         return true
     }
-    if rel.starts_with("LICENSE") || rel.starts_with("THIRD_PARTY") || rel.starts_with("ATTRIBUTION") {
+    if rel.starts_with("LICENSE") || rel.starts_with("NOTICE") || rel.starts_with("COPYING")
+        || rel.starts_with("THIRD_PARTY") || rel.starts_with("ATTRIBUTION")
+    {
         return true
     }
     if rel.ends_with(".blood") && !rel.starts_with("build/") && !rel.starts_with("dist/") {
