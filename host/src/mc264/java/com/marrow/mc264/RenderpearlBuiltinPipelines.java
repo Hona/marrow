@@ -1157,12 +1157,128 @@ public final class RenderpearlBuiltinPipelines {
         return List.copyOf(unis);
     }
 
+    /** Compiled fullscreen post-pass pipeline paired with whether its fragment shader may read {@code u1}. */
+    public record CompiledPostPass(CompiledRenderPipeline pipeline, boolean readsSceneColor) {}
+
+    /**
+     * Returns {@code true} when {@code fsRefl} declares {@code set = 0, binding = 1} ({@code u1},
+     * {@code SCENE_COLOR_COPY}), or when reflection is unavailable.
+     */
+    public static boolean postPassReadsSceneColor(SpvModule.Reflection fsRefl) {
+        return postPassReadsSceneColor(fsRefl, null);
+    }
+
+    /**
+     * Returns {@code true} when a post-pass fragment shader may statically read {@code u1}
+     * ({@code set = 0, binding = 1}, {@code SCENE_COLOR_COPY}).
+     *
+     * <p>Returns {@code false} only when SPIR-V reflection omits {@code (set = 0, binding = 1)}
+     * or, for unoptimized modules that retain an unused {@code u1} declaration, when a conservative
+     * scan of {@code fragSpv} function bodies confirms the variable ID is never referenced. Missing
+     * reflection, malformed bytecode, or uncommon constructs return {@code true} so a needed
+     * scene-color copy is never skipped.
+     */
+    public static boolean postPassReadsSceneColor(SpvModule.Reflection fsRefl, byte[] fragSpv) {
+        if (fsRefl == null) {
+            return true;
+        }
+        List<SpvModule.Reflection.Descriptor> descs = fsRefl.descriptors();
+        if (descs == null) {
+            return true;
+        }
+        boolean declared = false;
+        for (int i = 0; i < descs.size(); i++) {
+            SpvModule.Reflection.Descriptor d = descs.get(i);
+            if (d != null && d.descriptorSetIndex() == 0 && d.binding() == 1) {
+                declared = true;
+                break;
+            }
+        }
+        if (!declared) {
+            return false;
+        }
+        return fragSpv == null || spirvMayReferenceSet0Binding1(fragSpv);
+    }
+
+    private static boolean spirvMayReferenceSet0Binding1(byte[] spv) {
+        if (spv.length < 20 || (spv.length & 3) != 0) {
+            return true;
+        }
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(spv).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        if (bb.getInt(0) != org.lwjgl.util.spvc.Spv.SpvMagicNumber || bb.getInt(12) <= 0) {
+            return true;
+        }
+        int words = spv.length >>> 2;
+        int binding1Id = 0;
+        it.unimi.dsi.fastutil.ints.IntOpenHashSet nonZeroSetIds = null;
+        boolean inFunction = false;
+        boolean sawFunction = false;
+        int targetId = 0;
+        boolean targetResolved = false;
+        int pos = 5;
+        while (pos < words) {
+            int w0 = bb.getInt(pos << 2);
+            int op = w0 & 0xFFFF;
+            int wc = w0 >>> 16;
+            if (wc == 0 || pos + wc > words) {
+                return true;
+            }
+            if (!inFunction) {
+                if (op == org.lwjgl.util.spvc.Spv.SpvOpDecorationGroup
+                    || op == org.lwjgl.util.spvc.Spv.SpvOpGroupDecorate
+                    || op == org.lwjgl.util.spvc.Spv.SpvOpSpecConstantOp) {
+                    return true;
+                } else if (op == org.lwjgl.util.spvc.Spv.SpvOpDecorate && wc >= 4) {
+                    int id = bb.getInt((pos + 1) << 2);
+                    int dec = bb.getInt((pos + 2) << 2);
+                    int lit = bb.getInt((pos + 3) << 2);
+                    if (dec == org.lwjgl.util.spvc.Spv.SpvDecorationBinding && lit == 1) {
+                        if (binding1Id == 0) {
+                            binding1Id = id;
+                        } else if (id != binding1Id) {
+                            return true;
+                        }
+                    } else if (dec == org.lwjgl.util.spvc.Spv.SpvDecorationDescriptorSet && lit != 0) {
+                        if (nonZeroSetIds == null) {
+                            nonZeroSetIds = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
+                        }
+                        nonZeroSetIds.add(id);
+                    }
+                } else if (op == org.lwjgl.util.spvc.Spv.SpvOpVariable && wc >= 5
+                    && binding1Id != 0 && bb.getInt((pos + 4) << 2) == binding1Id) {
+                    return true;
+                } else if (op == org.lwjgl.util.spvc.Spv.SpvOpFunction) {
+                    if (!targetResolved) {
+                        if (binding1Id == 0 || (nonZeroSetIds != null && nonZeroSetIds.contains(binding1Id))) {
+                            return true;
+                        }
+                        targetId = binding1Id;
+                        targetResolved = true;
+                    }
+                    inFunction = true;
+                    sawFunction = true;
+                }
+            } else if (op == org.lwjgl.util.spvc.Spv.SpvOpFunctionEnd) {
+                inFunction = false;
+            } else if (op != org.lwjgl.util.spvc.Spv.SpvOpLine
+                && op != org.lwjgl.util.spvc.Spv.SpvOpNoLine) {
+                for (int k = 1; k < wc; k++) {
+                    if (bb.getInt((pos + k) << 2) == targetId) {
+                        return true;
+                    }
+                }
+            }
+            pos += wc;
+        }
+        return inFunction || !sawFunction;
+    }
+
     /** Compiles a custom mod-supplied fullscreen post-processing pass using {@code fullscreen.vert}. */
     public static CompiledRenderPipeline compilePostPass(
         GpuDevice device, String name, RenderPassLayout layout,
         byte[] fragSpv, BlendFunction blend, int pushConstBytes, boolean readsDepth
     ) throws ShaderCompileException {
-        return compilePostPass(device, name, layout, fragSpv, blend, pushConstBytes, readsDepth, 0);
+        return compilePostPass(device, name, layout, fragSpv, blend, pushConstBytes, readsDepth, 0).pipeline();
     }
 
     /**
@@ -1170,7 +1286,7 @@ public final class RenderpearlBuiltinPipelines {
      * and up to 4 optional extra {@code set = 0} bindings ({@code u3..u6}) packed as 2 bits per slot
      * in {@code extraBindingLayout}, validated against fragment SPIR-V reflection.
      */
-    public static CompiledRenderPipeline compilePostPass(
+    public static CompiledPostPass compilePostPass(
         GpuDevice device, String name, RenderPassLayout layout,
         byte[] fragSpv, BlendFunction blend, int pushConstBytes, boolean readsDepth,
         int extraBindingLayout
@@ -1188,15 +1304,17 @@ public final class RenderpearlBuiltinPipelines {
                  device, name + ".vert", fullscreenVertSpv(), ShaderType.VERTEX, "main");
              SpvModule fs = RenderpearlWorldBridge.createSpvModule(
                  device, name + ".frag", fragSpv, ShaderType.FRAGMENT, "main")) {
+            SpvModule.Reflection fsRefl = fs.reflect();
             List<CreateInfo.Uniform> unis = buildAndValidatePostPassUniforms(
-                name, readsDepth, extraBindingLayout, pushConstBytes, fs.reflect());
+                name, readsDepth, extraBindingLayout, pushConstBytes, fsRefl);
+            boolean readsSceneColor = postPassReadsSceneColor(fsRefl, fragSpv);
             DepthStencilState ds = new DepthStencilState(CompareOp.ALWAYS_PASS, false);
             ColorTargetState ct = blend != null ? new ColorTargetState(blend) : ColorTargetState.DEFAULT;
             CreateInfo ci = new CreateInfo(
                 name, List.of(vs, fs), List.of(), List.of(), unis, pushConstBytes, ds,
                 PolygonMode.FILL, false, List.of(ct), PrimitiveTopology.TRIANGLES, layout.subpass(0)
             );
-            return device.compilePipeline(ci).finishCompile();
+            return new CompiledPostPass(device.compilePipeline(ci).finishCompile(), readsSceneColor);
         }
     }
 }
