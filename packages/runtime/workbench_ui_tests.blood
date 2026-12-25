@@ -1,0 +1,1453 @@
+namespace runtime
+
+// Unit and integration tests for `workbench_ui.blood` (`SCREEN_WORKBENCH = 0xFF01`,
+// `SLOT_WORKBENCH = 11`) and the compact active-job HUD toast (`wb.toast`).
+
+priv struct WbtNode {
+    pub id: str
+    pub label: str
+    pub enabled: bool
+    pub checked: bool
+    pub focused: bool
+    pub value: f32
+    pub owner_mod: str
+    pub bounds: marrow.Rect
+}
+
+priv fn wbt_find_node(full_id: str) -> Option<WbtNode> needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return .None
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let found: Option<WbtNode> = .None
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id == full_id {
+            found = .Some(WbtNode {
+                id: u_sl[0u64].nodes[i].id.clone(),
+                label: u_sl[0u64].nodes[i].label.clone(),
+                enabled: u_sl[0u64].nodes[i].enabled,
+                checked: u_sl[0u64].nodes[i].checked,
+                focused: u_sl[0u64].nodes[i].focused,
+                value: u_sl[0u64].nodes[i].value,
+                owner_mod: u_sl[0u64].nodes[i].owner_mod.clone(),
+                bounds: u_sl[0u64].nodes[i].bounds,
+            })
+            break
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    found
+}
+
+priv fn wbt_count_wb_nodes() -> u64 needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return 0u64
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        if u_sl[0u64].nodes[i].id.starts_with("mod:marrow/wb.") {
+            assert u_sl[0u64].nodes[i].owner_mod == "marrow"
+            n += 1u64
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    n
+}
+
+priv fn wbt_rects_overlap(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Asserts every `mod:marrow/wb.*` node has `owner_mod == "marrow"`, unique ID,
+/// finite non-negative positive-area bounds inside `wb.panel` (and `wb.panel`
+/// inside `[0, log_w] x [0, log_h]`), and zero overlap among sibling leaf nodes.
+priv fn wbt_assert_layout_clean(log_w: f32, log_h: f32) needs { RtC } {
+    let uh: u64 = ui_handle()
+    assert uh != 0u64
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let panel_opt: Option<marrow.Rect> = .None
+    let leaves: Vec<(str, marrow.Rect)> = Vec.new<(str, marrow.Rect)>()
+    let i: u64 = 0u64
+    while i < u_sl[0u64].nodes.len() {
+        let id: str = u_sl[0u64].nodes[i].id.clone()
+        if id.starts_with("mod:marrow/wb.") {
+            assert u_sl[0u64].nodes[i].owner_mod == "marrow"
+            let r: marrow.Rect = u_sl[0u64].nodes[i].bounds
+            assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+            assert std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+            assert r.x >= 0.0f32 && r.y >= 0.0f32 && r.w > 0.0f32 && r.h > 0.0f32
+            assert r.x + r.w <= log_w && r.y + r.h <= log_h
+            if id == "mod:marrow/wb.panel" {
+                assert panel_opt.is_none()
+                panel_opt = .Some(r)
+            } else {
+                leaves.push((move id, r))
+            }
+        }
+        i += 1u64
+    }
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+
+    let .Some(pr) = panel_opt else { assert false; return }
+    let a: u64 = 0u64
+    while a < leaves.len() {
+        let ra: marrow.Rect = leaves[a].1
+        assert ra.x >= pr.x && ra.y >= pr.y
+        assert ra.x + ra.w <= pr.x + pr.w
+        assert ra.y + ra.h <= pr.y + pr.h
+        let b: u64 = a + 1u64
+        while b < leaves.len() {
+            assert leaves[a].0 != leaves[b].0
+            assert !wbt_rects_overlap(ra, leaves[b].1)
+            b += 1u64
+        }
+        a += 1u64
+    }
+}
+
+priv fn wbt_inject_click(full_id: str) needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    ui.inject_click(mut u_sl[0u64], full_id)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+}
+
+priv fn wbt_inject_text(full_id: str, text: str) needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    ui.inject_text(mut u_sl[0u64], full_id, text)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+}
+
+priv fn wbt_text_field_value(id: str) -> str needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let prev: str = u_sl[0u64].owner_mod.clone()
+    ui.set_owner_mod(mut u_sl[0u64], "marrow")
+    let val: str = ui.text_field_text(u_sl[0u64], id)
+    ui.set_owner_mod(mut u_sl[0u64], prev)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    val
+}
+
+priv fn wbt_tree_json() -> str needs { RtC } {
+    let uh: u64 = ui_handle()
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let s: str = ui.encode_tree_json(u_sl[0u64])
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+    s
+}
+
+priv fn wbt_claim_q29() -> Option<str> needs { sys.SysC, RtC } {
+    let need: i64 = rt_query(QUERY_AGENT_PACK_LOAD, 0u64, 0u64, 0u64)
+    if need == 0i64 {
+        return .None
+    }
+    assert need > 0i64
+    let n: u64 = need.to_u64()
+    let addr: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(addr)
+    let got: i64 = rt_query(QUERY_AGENT_PACK_LOAD, 0u64, addr, n)
+    assert got == need
+    let bytes: Vec<u8> = read_abi_bytes(addr, n)
+    .Some(bytes_to_str(bytes.view_of()))
+}
+
+priv fn wbt_open_0xff01(f_addr: u64, cc: u64) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+    assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF01") == CTL_OK
+    let of: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert (of & wire.OUT_UNGRAB_CURSOR) != 0u32
+    let pop_buf: [u8; 64] = [0u8; 64]
+    let .Some((op, fl, len)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+    assert op == wire.CMD_OPEN_SCREEN && fl == 1u16 && len == 16u32
+    assert wire.get_u16_le(pop_buf, 2u64) == SCREEN_WORKBENCH
+    raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+}
+
+priv fn wbt_seed_mods() needs { RtC } {
+    {
+        let bh: u64 = bridge_handle()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].mods.clear()
+        b_sl[0u64].mods.push(ModMeta { slot: 0u32, id: "grapple", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK, traps: 0u32, enabled: true, quarantined: false, last_us: 42u32 })
+        b_sl[0u64].mods.push(ModMeta { slot: 1u32, id: "buggy", caps_mask: 0u64, hooks_mask: wire.HOOK_SERVER_TICK, traps: 3u32, enabled: false, quarantined: true, last_us: 0u32 })
+        b_sl[0u64].mods.push(ModMeta { slot: 2u32, id: "quiet", caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, quarantined: false, last_us: 0u32 })
+        b_sl[0u64].mods.push(ModMeta { slot: 3u32, id: "srvmod", caps_mask: 0u64, hooks_mask: wire.HOOK_CLIENT_TICK, traps: 0u32, enabled: true, quarantined: false, last_us: 11u32 })
+        let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert("srvmod")
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    {
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+        c_sl[0u64].agent.mod_enabled[0u64] = true
+        c_sl[0u64].agent.mod_last_us[0u64] = 42u32
+        c_sl[0u64].loader.slots[0u64].version = "0.2.0"
+
+        c_sl[0u64].agent.mod_enabled[1u64] = false
+        c_sl[0u64].agent.traps.quarantined[1u64] = true
+        c_sl[0u64].agent.traps.counts[1u64] = 3u32
+        c_sl[0u64].loader.slots[1u64].quarantined = true
+        c_sl[0u64].loader.slots[1u64].version = "1.0.0"
+
+        c_sl[0u64].agent.mod_enabled[2u64] = false
+        c_sl[0u64].agent.mod_enabled[3u64] = true
+        c_sl[0u64].agent.mod_last_us[3u64] = 11u32
+        c_sl[0u64].loader.slots[3u64].version = "2.0.0"
+        rt_box_put<RuntimeCore>(ch, move c_bx)
+    }
+    {
+        let ph: u64 = ps_ensure_handle()
+        let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+        let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+        p_sl[0u64].rev_rings.clear()
+        p_sl[0u64].rev_rings.push(ModRevRing {
+            mod_id: "grapple",
+            slot: 0u32,
+            clot_slot: 0u32,
+            current_rev: 2u32,
+            loaded: true,
+            entries: [
+                ModRevEntry { rev: 1u32, path: "r1.clot", rel_path: "revs/grapple/r1.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+                ModRevEntry { rev: 2u32, path: "r2.clot", rel_path: "revs/grapple/r2.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+            ],
+        })
+        p_sl[0u64].rev_rings.push(ModRevRing {
+            mod_id: "buggy",
+            slot: 1u32,
+            clot_slot: 1u32,
+            current_rev: 1u32,
+            loaded: true,
+            entries: [
+                ModRevEntry { rev: 1u32, path: "b1.clot", rel_path: "revs/buggy/r1.clot", policy: 1u8, allowed_svc_mask: 0u64, saved_state: [], has_saved_state: false },
+            ],
+        })
+        rt_box_put<PackSwapBox>(ph, move p_bx)
+    }
+}
+
+priv fn wbt_set_heartbeat(now_ns: u64, label: str) needs { RtC } {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+    let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+    if c_sl[0u64].agent.wb_ext.is_empty() {
+        c_sl[0u64].agent.wb_ext.push(agent.AgentModExt.new())
+    }
+    c_sl[0u64].agent.wb_ext[0u64].companion = agent.CompanionStatus {
+        seen: true,
+        pid: 4242u64,
+        agent_configured: true,
+        agent_label: label.clone(),
+        sdk_ready: true,
+        last_heartbeat_ns: now_ns,
+    }
+    rt_box_put<RuntimeCore>(ch, move c_bx)
+}
+
+priv fn wbt_clear_wb_ext() needs { RtC } {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    if ch != 0u64 {
+        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+        c_sl[0u64].agent.wb_ext.clear()
+        c_sl[0u64].agent.pending_reloads.clear()
+        c_sl[0u64].agent.pending_toggles.clear()
+        rt_box_put<RuntimeCore>(ch, move c_bx)
+    }
+}
+
+priv fn wbt_init_frame(f_addr: u64, ce: u64, cc: u64, sc: u64, dev: bool, auto_confirm: bool) needs { sys.SysC, RtC, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS)
+    raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+    raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+    raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+    raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+    raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+    raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+    let dv: str = if dev { "1" } else { "0" }
+    let av: str = if auto_confirm { "1" } else { "0" }
+    assert sp_call_c_set_config(0u64, "marrow.ctl.dev_flags", "dev=${dv};auto_confirm=${av}") == CTL_OK
+    assert rt_init(f_addr, 0u64) == 0i32
+    rt_on_resize(f_addr, 1280i32, 720i32)
+    wbt_clear_wb_ext()
+    assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=1;remote=0") == CTL_OK
+}
+
+@derive(Copy)
+priv struct WbtPrivacyState {
+    pub input_calls: u32
+    pub hud_calls: u32
+    pub saw_bridge_chars: u64
+    pub saw_keys_down: u64
+    pub saw_keys_tapped: u64
+    pub saw_key_mods: u8
+    pub saw_ctx_chars: u16
+    pub saw_ctx_keys: u8
+}
+
+priv layer WbtPrivacyDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn retire_slot(_slot: u32) -> str { "" }
+    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 {
+            trap_out[0u64] = 0u8
+        }
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
+        if a1 == wire.HOOK_INPUT {
+            st.input_calls += 1u32
+        } else if a1 == wire.HOOK_HUD_2D {
+            st.hud_calls += 1u32
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                st.saw_bridge_chars += b_sl[0u64].typed_chars.len()
+                let ki: u64 = 0u64
+                while ki < 8u64 {
+                    st.saw_keys_down = st.saw_keys_down | b_sl[0u64].keys_down[ki]
+                    st.saw_keys_tapped = st.saw_keys_tapped | b_sl[0u64].keys_tapped[ki]
+                    ki += 1u64
+                }
+                st.saw_key_mods = st.saw_key_mods | b_sl[0u64].key_mods
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let uh: u64 = ui_handle()
+            if uh != 0u64 {
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                st.saw_ctx_chars += u_sl[0u64].char_count
+                st.saw_ctx_keys += u_sl[0u64].key_count
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+            }
+        }
+        std.hot.box_put<WbtPrivacyState>(sh, move st)
+        0i64
+    }
+}
+
+test "workbench_ui_pure_phase_budget_and_prompt_clamp" {
+    assert rt_workbench_phase_step("queued") == 0u8
+    assert rt_workbench_phase_step("scaffolding") == 1u8
+    assert rt_workbench_phase_step("generating") == 2u8
+    assert rt_workbench_phase_step("checking") == 3u8
+    assert rt_workbench_phase_step("compiling") == 4u8
+    assert rt_workbench_phase_step("loading") == 5u8
+    assert rt_workbench_phase_step("verifying") == 6u8
+    assert rt_workbench_phase_step("ready") == 7u8
+    assert rt_workbench_phase_step("failed") == 255u8
+    assert rt_workbench_phase_step("cancelled") == 255u8
+    assert rt_workbench_phase_step("other") == 255u8
+
+    assert rt_workbench_budget_color(CdylibBudget { total_loaded: 10u32, warn_at: 192u32, hard_cap: 320u32, os_limit: 512u32 }) == BUILTIN_COL_INK_MUTED
+    assert rt_workbench_budget_color(CdylibBudget { total_loaded: 192u32, warn_at: 192u32, hard_cap: 320u32, os_limit: 512u32 }) == BUILTIN_COL_STATUS_WARN
+    assert rt_workbench_budget_color(CdylibBudget { total_loaded: 319u32, warn_at: 192u32, hard_cap: 320u32, os_limit: 512u32 }) == BUILTIN_COL_STATUS_WARN
+    assert rt_workbench_budget_color(CdylibBudget { total_loaded: 320u32, warn_at: 192u32, hard_cap: 320u32, os_limit: 512u32 }) == BUILTIN_COL_STATUS_ERR
+
+    // 4096 ASCII bytes preserved; 4097 clamped to 4096; multi-byte UTF-8 clamped on boundary.
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4097u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        b.push_byte('a')
+        i += 1u64
+    }
+    let exact: str = wb_bytes_str(b)
+    let (e_out, e_cl) = wb_clamp_prompt_bytes(exact)
+    assert !e_cl && e_out.len() == 4096u64
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4098u64)
+    let j: u64 = 0u64
+    while j < 4095u64 {
+        b2.push_byte('x')
+        j += 1u64
+    }
+    // Append a 2-byte UTF-8 code point (U+00E9, 0xC3 0xA9) straddling byte 4096.
+    b2.push_byte(0xC3u8)
+    b2.push_byte(0xA9u8)
+    let (u_out, u_cl) = wb_clamp_prompt_bytes(wb_bytes_str(b2))
+    assert u_cl && u_out.len() == 4095u64
+    assert std.bytes.is_valid_utf8(u_out)
+
+    assert wb_text_needs_restart("palette overflow (needs_restart)")
+    assert wb_text_needs_restart("needs_restart: state_bits changed")
+    assert wb_text_needs_restart("needs_restart=true")
+    assert wb_text_needs_restart("{\"needs_restart\":true}")
+    assert wb_text_needs_restart("Restart Required")
+    assert !wb_text_needs_restart("needs_restart=false")
+    assert !wb_text_needs_restart("needs_restart: false")
+    assert !wb_text_needs_restart("{\"needs_restart\":false}")
+    assert !wb_text_needs_restart("{\"needs_restart\": false}")
+    assert !wb_text_needs_restart("{\"needs_restart\":[]}")
+    assert !wb_text_needs_restart("needs_restart=0")
+    assert !wb_text_needs_restart("no restart required")
+    assert !wb_text_needs_restart("compiled cleanly")
+
+    assert wb_text_rolled_back("trap during verify; Rolled Back to r1")
+    assert wb_text_rolled_back("compile did not finish; rolled back to r1")
+    assert wb_text_rolled_back("auto-rollback complete")
+    assert wb_text_rolled_back("auto-rollback to r1")
+    assert !wb_text_rolled_back("trapped during verification; rollback to r1 failed (409): boom")
+    assert !wb_text_rolled_back("auto-rollback failed")
+    assert !wb_text_rolled_back("auto-rollback to r1 failed (409): boom")
+    assert !wb_text_rolled_back("not rolled back")
+    assert !wb_text_rolled_back("could not be rolled back")
+    assert !wb_text_rolled_back("failed to roll back to r1")
+    assert !wb_text_rolled_back("starting auto-rollback to r1")
+    assert !wb_text_rolled_back("rollback")
+    assert !wb_text_rolled_back("ok")
+}
+
+test "workbench_ui_0xff01_zero_mod_bounds_640x360_and_426x240_and_f1" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+
+        // Closed 0-mod: zero-tax (SLOT_WORKBENCH stays 0, no extra hooks, no wb.* nodes).
+        assert RtC.mrt_slot_get(SLOT_WORKBENCH) == 0u64
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            rt_workbench_poll_ext(mut c_sl[0u64], f_addr)
+            assert !c_sl[0u64].wb_toast_active
+            assert rt_builtin_ui_extra_hooks(c_sl[0u64]) == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_count_wb_nodes() == 0u64
+        assert RtC.mrt_slot_get(SLOT_WORKBENCH) == 0u64
+
+        // Open 0xFF01 with 0 mods at 1280x720 gui_scale=2 (640x360).
+        wbt_open_0xff01(f_addr, cc)
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert RtC.mrt_slot_get(SLOT_WORKBENCH) != 0u64
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+
+        let mods_ids: [str; 12] = [
+            "mod:marrow/wb.panel",
+            "mod:marrow/wb.close",
+            "mod:marrow/wb.tab.mods",
+            "mod:marrow/wb.tab.build",
+            "mod:marrow/wb.filter",
+            "mod:marrow/wb.reload",
+            "mod:marrow/wb.rollback",
+            "mod:marrow/wb.toggle",
+            "mod:marrow/wb.edit_mode",
+            "mod:marrow/wb.budget",
+            "mod:marrow/wb.detail",
+            "mod:marrow/wb.status",
+        ]
+        let tree_mods: str = wbt_tree_json()
+        let mi: u64 = 0u64
+        while mi < mods_ids.len() {
+            assert wbt_find_node(mods_ids[mi]).is_some()
+            assert tree_mods.contains(mods_ids[mi])
+            mi += 1u64
+        }
+        let .Some(rel0) = wbt_find_node("mod:marrow/wb.reload") else { assert false; return }
+        let .Some(rb0) = wbt_find_node("mod:marrow/wb.rollback") else { assert false; return }
+        let .Some(tog0) = wbt_find_node("mod:marrow/wb.toggle") else { assert false; return }
+        let .Some(ed0) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert !rel0.enabled && !rb0.enabled && !tog0.enabled && !ed0.enabled
+        let .Some(st0) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert st0.label.contains("Offline - run: marrow dev --workbench")
+
+        // Same Mods tab at gui_scale=3 (426x240).
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 3.0f32)
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(426.0f32, 240.0f32)
+
+        // Switch to Build tab with BOTH Allow Agent plate AND a failed-job banner (worst-case height).
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let _ = agent.enqueue_mod_job(mut c_sl[0u64].agent, "reload", "grapple", "", "", 100u64)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "failed"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].error = "needs_restart: state_bits changed"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        wbt_inject_click("mod:marrow/wb.tab.build")
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(426.0f32, 240.0f32)
+
+        let build_ids: [str; 13] = [
+            "mod:marrow/wb.panel",
+            "mod:marrow/wb.close",
+            "mod:marrow/wb.tab.mods",
+            "mod:marrow/wb.tab.build",
+            "mod:marrow/wb.edit_mode",
+            "mod:marrow/wb.prompt",
+            "mod:marrow/wb.submit",
+            "mod:marrow/wb.cancel",
+            "mod:marrow/wb.confirm_agent",
+            "mod:marrow/wb.confirm_cancel",
+            "mod:marrow/wb.phases",
+            "mod:marrow/wb.banner",
+            "mod:marrow/wb.log",
+        ]
+        let tree_build: str = wbt_tree_json()
+        let bi: u64 = 0u64
+        while bi < build_ids.len() {
+            assert wbt_find_node(build_ids[bi]).is_some()
+            assert tree_build.contains(build_ids[bi])
+            bi += 1u64
+        }
+
+        // Build tab at gui_scale=2 (640x360).
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+
+        // Modal 0xFF01 stays visible under F1 so it never traps the cursor invisibly.
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "true") == CTL_OK
+        let _hf1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.panel").is_some()
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+        assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "false") == CTL_OK
+
+        // Safe in-draw close via wb.close emits OUT_GRAB_CURSOR and CMD_OPEN_SCREEN(0).
+        wbt_inject_click("mod:marrow/wb.close")
+        let hc: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (hc & wire.OUT_GRAB_CURSOR) != 0u32
+        let pop_buf: [u8; 64] = [0u8; 64]
+        let .Some((cop, cfl, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].builtin_screen == 0u16
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // First-frame close (wb.close clicked on the very first HOOK_HUD_2D after opening)
+        // still emits OUT_GRAB_CURSOR and CMD_OPEN_SCREEN(0).
+        wbt_open_0xff01(f_addr, cc)
+        wbt_inject_click("mod:marrow/wb.close")
+        let hc_first: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert (hc_first & wire.OUT_GRAB_CURSOR) != 0u32
+        let .Some((cop_f, cfl_f, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+        assert cop_f == wire.CMD_OPEN_SCREEN && cfl_f == 0u16
+
+        // Shutdown drops and zeroes SLOT_WORKBENCH.
+        rt_shutdown()
+        assert RtC.mrt_slot_get(SLOT_WORKBENCH) == 0u64
+    }
+}
+
+test "workbench_ui_mods_tab_actions_rev_ring_filter_and_edit_flow" {
+    let now_h: u64 = std.hot.box_new<u64>(10_000_000_000u64)
+    provide { sys.SysC, RtC, std.sys.SystemFs, MockVarClock(now_h), std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+        wbt_seed_mods()
+        wbt_open_0xff01(f_addr, cc)
+
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+        assert wbt_find_node("mod:marrow/wb.mods.grapple").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.grapple.rev").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.buggy").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.quiet").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.srvmod").is_some()
+
+        let .Some(g_node) = wbt_find_node("mod:marrow/wb.mods.grapple") else { assert false; return }
+        assert g_node.checked && g_node.label.contains("v0.2.0") && g_node.label.contains("r2")
+        let .Some(b_badge) = wbt_find_node("mod:marrow/wb.mods.buggy.badge") else { assert false; return }
+        assert b_badge.label == "quar"
+        let .Some(q_badge) = wbt_find_node("mod:marrow/wb.mods.quiet.badge") else { assert false; return }
+        assert q_badge.label == "off"
+        let .Some(s_badge) = wbt_find_node("mod:marrow/wb.mods.srvmod.badge") else { assert false; return }
+        assert s_badge.label == "server"
+
+        // Check populated list bounds at 426x240 as well.
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 3.0f32)
+        let _h1b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(426.0f32, 240.0f32)
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+
+        // Filter narrows rows and clearing restores them.
+        wbt_inject_text("mod:marrow/wb.filter", "buggy")
+        let _hf: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.mods.buggy").is_some()
+        assert wbt_find_node("mod:marrow/wb.mods.grapple").is_none()
+        wbt_inject_text("mod:marrow/wb.filter", "")
+        let _hfc: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.mods.grapple").is_some()
+
+        // Selected grapple (r2, has r1): offline Reload -> pending_reloads, Rollback -> Q29, [ON] -> pending_toggles(0, false).
+        let .Some(rb_g) = wbt_find_node("mod:marrow/wb.rollback") else { assert false; return }
+        let .Some(tog_g) = wbt_find_node("mod:marrow/wb.toggle") else { assert false; return }
+        assert rb_g.enabled && tog_g.label == "[ON]" && tog_g.checked
+
+        wbt_inject_click("mod:marrow/wb.reload")
+        let _hr: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_inject_click("mod:marrow/wb.rollback")
+        let _hrb: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_inject_click("mod:marrow/wb.toggle")
+        let _ht: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.pending_reloads.len() == 1u64
+            assert c_sl[0u64].agent.pending_reloads[0u64].slot == 0u32
+            assert c_sl[0u64].agent.pending_toggles.len() == 1u64
+            assert c_sl[0u64].agent.pending_toggles[0u64] == (0u32, false)
+            c_sl[0u64].agent.pending_reloads.clear()
+            c_sl[0u64].agent.pending_toggles.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let .Some(q29) = wbt_claim_q29() else { assert false; return }
+        assert q29.contains("\"rollback\"") && q29.contains("\"grapple\"")
+
+        // Select quarantined buggy (r1 only): Rollback disabled, [OFF] queues (1, true) to restart.
+        wbt_inject_click("mod:marrow/wb.mods.buggy")
+        let _hsb: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(rb_b) = wbt_find_node("mod:marrow/wb.rollback") else { assert false; return }
+        let .Some(tog_b) = wbt_find_node("mod:marrow/wb.toggle") else { assert false; return }
+        assert !rb_b.enabled && tog_b.label == "[OFF]" && !tog_b.checked
+        wbt_inject_click("mod:marrow/wb.toggle")
+        let _htb: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.pending_toggles.len() == 1u64
+            assert c_sl[0u64].agent.pending_toggles[0u64] == (1u32, true)
+            c_sl[0u64].agent.pending_toggles.clear()
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Select server-owned srvmod: all mutating controls disabled.
+        wbt_inject_click("mod:marrow/wb.mods.srvmod")
+        let _hss: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(rel_s) = wbt_find_node("mod:marrow/wb.reload") else { assert false; return }
+        let .Some(tog_s) = wbt_find_node("mod:marrow/wb.toggle") else { assert false; return }
+        let .Some(ed_s) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert !rel_s.enabled && !tog_s.enabled && !ed_s.enabled
+
+        // Companion heartbeat connected -> status says Connected & Reload queues a ModJob.
+        wbt_set_heartbeat(10_000_000_000u64, "local")
+        wbt_inject_click("mod:marrow/wb.mods.grapple")
+        wbt_inject_click("mod:marrow/wb.reload")
+        let _hrc: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(st_on) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert st_on.label.contains("Workbench: Connected (local)")
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.pending_reloads.is_empty()
+            let sum: agent.ModJobSummary = agent.mod_job_summary(c_sl[0u64].agent)
+            assert sum.total == 1u64 && sum.latest_kind == "reload" && sum.latest_mod_id == "grapple"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Expire 5 s heartbeat TTL -> status returns to Offline.
+        lt_set_clock(now_h, 10_000_000_000u64 + agent.WORKBENCH_HEARTBEAT_TTL_NS + 1u64)
+        let _hexp: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(st_off) = wbt_find_node("mod:marrow/wb.status") else { assert false; return }
+        assert st_off.label.contains("Offline - run: marrow dev --workbench")
+
+        // Edit button switches Mods -> Build pre-targeted at grapple; clicking [x] clears to New mod.
+        wbt_inject_click("mod:marrow/wb.edit_mode")
+        let _hed1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _hed2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(em_on) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert em_on.label == "x" && em_on.checked && em_on.enabled
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            assert w_sl[0u64].ui.active_tab == WB_TAB_BUILD
+            assert w_sl[0u64].ui.edit_mod_id == "grapple"
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+        wbt_inject_click("mod:marrow/wb.edit_mode")
+        let _hed3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _hed4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(em_off) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert em_off.label == "New mod" && !em_off.checked && !em_off.enabled
+
+        // Pack-swap reset clears SLOT_WORKBENCH AND wipes stale wb.prompt / wb.filter text.
+        wbt_inject_text("mod:marrow/wb.prompt", "stale secret prompt")
+        let _hp: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_text_field_value("wb.prompt") == "stale secret prompt"
+        rt_reset_ext_for_pack_swap()
+        assert RtC.mrt_slot_get(SLOT_WORKBENCH) == 0u64
+        assert wbt_text_field_value("wb.prompt") == ""
+        assert wbt_text_field_value("wb.filter") == ""
+    }
+}
+
+test "workbench_ui_build_tab_consent_prompt_4096_phases_log_and_cancel_reap" {
+    let now_h: u64 = std.hot.box_new<u64>(20_000_000_000u64)
+    provide { sys.SysC, RtC, std.sys.SystemFs, MockVarClock(now_h), std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+        wbt_open_0xff01(f_addr, cc)
+        wbt_inject_click("mod:marrow/wb.tab.build")
+        let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_some()
+
+        // Submit without consent must NOT enqueue a job and must preserve prompt text.
+        wbt_inject_text("mod:marrow/wb.prompt", "add grapple hook")
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert !agent.is_agent_allowed(c_sl[0u64].agent)
+            assert agent.mod_job_summary(c_sl[0u64].agent).total == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert wbt_text_field_value("wb.prompt") == "add grapple hook"
+
+        // Dismiss with Cancel -> hides plate; clicking Build brings it back without submitting.
+        wbt_inject_click("mod:marrow/wb.confirm_cancel")
+        let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _h2b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_none()
+
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_some()
+
+        // Click Allow Agent -> sets session consent only (still 0 jobs until explicit submit).
+        wbt_inject_click("mod:marrow/wb.confirm_agent")
+        let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let _h4b: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_none()
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert agent.is_agent_allowed(c_sl[0u64].agent)
+            assert agent.mod_job_summary(c_sl[0u64].agent).total == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Pressing Enter while wb.prompt is focused submits job #1.
+        {
+            let uh: u64 = ui_handle()
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            u_sl[0u64].focused_id = "mod:marrow/wb.prompt"
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].typed_keys.push(marrow.KEY_ENTER)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let sum: agent.ModJobSummary = agent.mod_job_summary(c_sl[0u64].agent)
+            assert sum.total == 1u64 && sum.latest_kind == "new" && sum.latest_phase == "queued"
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].prompt == "add grapple hook"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        assert wbt_text_field_value("wb.prompt") == ""
+
+        // Full 4,096 B prompt accepted on edit job.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let bi: u64 = 0u64
+        while bi < 4096u64 {
+            big.push_byte('p')
+            bi += 1u64
+        }
+        let big_s: str = wb_bytes_str(big)
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            w_sl[0u64].ui.edit_mod_id = "grapple"
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+        wbt_inject_text("mod:marrow/wb.prompt", big_s)
+        wbt_inject_click("mod:marrow/wb.submit")
+        let _h6: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs.len() == 2u64
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].kind == "edit"
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].mod_id == "grapple"
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].prompt.len() == 4096u64
+            // Mark job #1 terminal so job #2 stays focused through all phases.
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "cancelled"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Walk all 7 non-terminal phases + ready + failed (rolled back) + needs_restart.
+        let phases: [str; 7] = ["queued", "scaffolding", "generating", "checking", "compiling", "loading", "verifying"]
+        let pi: u64 = 0u64
+        while pi < 7u64 {
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].phase = phases[pi].clone()
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            let _hp: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let .Some(pn) = wbt_find_node("mod:marrow/wb.phases") else { assert false; return }
+            assert pn.label == phases[pi] && pn.value == pi.to_f32()
+            pi += 1u64
+        }
+
+        // Log well auto-scrolls to newest line, pauses when scrolled up, resumes at bottom.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].phase = "compiling"
+            let li: u64 = 0u64
+            while li < 30u64 {
+                c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].log_lines.push("line ${li}")
+                li += 1u64
+            }
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hl1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(ln1) = wbt_find_node("mod:marrow/wb.log") else { assert false; return }
+        assert ln1.checked && ln1.value > 0.0f32
+        let bot_off: f32 = ln1.value
+        let mid_x: f32 = ln1.bounds.x + 20.0f32
+        let mid_y: f32 = ln1.bounds.y + 20.0f32
+
+        // Scroll up directly via rt_workbench_ui_draw_at with scroll_y = +2 (step 3).
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_owner_mod(mut ctx, "marrow")
+            ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, mid_x, mid_y, false, false, 2.0f32)
+            rt_workbench_ui_draw_at(mut c_sl[0u64], mut ctx, 640.0f32, 360.0f32, 20_000_000_000u64)
+            // Append 5 more lines while paused: scroll offset must stay pinned where user scrolled.
+            let li: u64 = 30u64
+            while li < 35u64 {
+                c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].log_lines.push("line ${li}")
+                li += 1u64
+            }
+            ui.begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_workbench_ui_draw_at(mut c_sl[0u64], mut ctx, 640.0f32, 360.0f32, 20_000_000_000u64)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        {
+            let wh: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+            let w_bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(wh)
+            let w_sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut w_bx)
+            assert !w_sl[0u64].ui.log_follow
+            assert w_sl[0u64].ui.log_scroll.to_f32() < bot_off
+            rt_box_put<WorkbenchUiBox>(wh, move w_bx)
+        }
+
+        // Dead-companion cancel reap via wb.cancel button.
+        wbt_set_heartbeat(20_000_000_000u64, "local")
+        lt_set_clock(now_h, 20_000_000_000u64 + agent.WORKBENCH_HEARTBEAT_TTL_NS + 100u64)
+        wbt_inject_click("mod:marrow/wb.cancel")
+        let _hcan: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].phase == "cancelled"
+            // Check rollback banner rendering on failed job.
+            c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].phase = "failed"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[1u64].error = "trap on tick 3; rolled back to r1"
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _hfb: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(ban) = wbt_find_node("mod:marrow/wb.banner") else { assert false; return }
+        assert ban.label.contains("Failed (rolled back)")
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+    }
+}
+
+test "workbench_ui_read_only_remote_lan_and_dev_off" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+
+        // Case A: dev_mode = false in local singleplayer.
+        wbt_init_frame(f_addr, ce, cc, sc, false, false)
+        wbt_seed_mods()
+        wbt_open_0xff01(f_addr, cc)
+        raw_write_f32(f_addr + wire.HF_GUI_SCALE, 3.0f32)
+        let _ha: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(426.0f32, 240.0f32)
+        let .Some(ro_a) = wbt_find_node("mod:marrow/wb.readonly") else { assert false; return }
+        assert ro_a.label.contains("Dev mode off (-Dmarrow.dev=true)")
+        // Mods remain inspectable & selectable, mutating buttons disabled.
+        wbt_inject_click("mod:marrow/wb.mods.buggy")
+        wbt_inject_click("mod:marrow/wb.reload")
+        wbt_inject_click("mod:marrow/wb.rollback")
+        wbt_inject_click("mod:marrow/wb.toggle")
+        wbt_inject_click("mod:marrow/wb.edit_mode")
+        let _ha2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(det_a) = wbt_find_node("mod:marrow/wb.detail") else { assert false; return }
+        assert det_a.label.contains("buggy") && det_a.label.contains("v1.0.0") && det_a.label.contains(" · ")
+        let .Some(ra_rel) = wbt_find_node("mod:marrow/wb.reload") else { assert false; return }
+        let .Some(ra_rb) = wbt_find_node("mod:marrow/wb.rollback") else { assert false; return }
+        let .Some(ra_tog) = wbt_find_node("mod:marrow/wb.toggle") else { assert false; return }
+        let .Some(ra_ed) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert !ra_rel.enabled && !ra_rb.enabled && !ra_tog.enabled && !ra_ed.enabled
+        assert wbt_claim_q29().is_none()
+
+        // Build tab in read-only hides Allow Agent and disables Build/Cancel/prompt edits.
+        wbt_inject_click("mod:marrow/wb.tab.build")
+        wbt_inject_text("mod:marrow/wb.prompt", "should be ignored")
+        wbt_inject_click("mod:marrow/wb.submit")
+        wbt_inject_click("mod:marrow/wb.confirm_agent")
+        let _ha3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        wbt_assert_layout_clean(426.0f32, 240.0f32)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_none()
+        let .Some(ra_sub) = wbt_find_node("mod:marrow/wb.submit") else { assert false; return }
+        let .Some(ra_can) = wbt_find_node("mod:marrow/wb.cancel") else { assert false; return }
+        assert !ra_sub.enabled && !ra_can.enabled
+        assert wbt_text_field_value("wb.prompt") == ""
+        // Pressing Enter while wb.prompt is focused is also ignored in read-only mode.
+        {
+            let uh: u64 = ui_handle()
+            let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+            let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+            let prev_o: str = u_sl[0u64].owner_mod.clone()
+            ui.set_owner_mod(mut u_sl[0u64], "marrow")
+            ui.text_field_set_text(mut u_sl[0u64], "wb.prompt", "draft")
+            ui.set_owner_mod(mut u_sl[0u64], prev_o)
+            u_sl[0u64].focused_id = "mod:marrow/wb.prompt"
+            rt_box_put<ui.UiContext>(uh, move u_bx)
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].typed_keys.push(marrow.KEY_ENTER)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        let _ha4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.confirm_agent").is_none()
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert c_sl[0u64].agent.pending_reloads.is_empty()
+            assert c_sl[0u64].agent.pending_toggles.is_empty()
+            assert !agent.is_agent_allowed(c_sl[0u64].agent)
+            assert agent.mod_job_summary(c_sl[0u64].agent).total == 0u64
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Case B & C: dev_mode = true, remote server and LAN published.
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+        wbt_seed_mods()
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            agent.set_agent_allowed(mut c_sl[0u64].agent, true)
+            assert agent.is_agent_allowed(c_sl[0u64].agent)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+        wbt_open_0xff01(f_addr, cc)
+
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=1") == CTL_OK
+        let _hb: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(ro_b) = wbt_find_node("mod:marrow/wb.readonly") else { assert false; return }
+        assert ro_b.label.contains("Remote server")
+        let .Some(rb_rel) = wbt_find_node("mod:marrow/wb.reload") else { assert false; return }
+        assert !rb_rel.enabled
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            assert !agent.is_agent_allowed(c_sl[0u64].agent)
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        assert sp_call_c_set_config(0u64, "marrow.ctl.session_state", "local_sp=0;remote=0") == CTL_OK
+        let _hc: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(ro_c) = wbt_find_node("mod:marrow/wb.readonly") else { assert false; return }
+        assert ro_c.label.contains("LAN published")
+        let .Some(rc_ed) = wbt_find_node("mod:marrow/wb.edit_mode") else { assert false; return }
+        assert !rc_ed.enabled
+        wbt_assert_layout_clean(640.0f32, 360.0f32)
+    }
+}
+
+test "workbench_ui_escape_blur_then_close_and_input_privacy" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, true)
+
+        let sh: u64 = std.hot.box_new<WbtPrivacyState>(WbtPrivacyState {
+            input_calls: 0u32,
+            hud_calls: 0u32,
+            saw_bridge_chars: 0u64,
+            saw_keys_down: 0u64,
+            saw_keys_tapped: 0u64,
+            saw_key_mods: 0u8,
+            saw_ctx_chars: 0u16,
+            saw_ctx_keys: 0u8,
+        })
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].enabled = true
+            c_sl[0u64].loader.slots[0u64].hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
+            c_sl[0u64].loader.active_hooks_mask = wire.HOOK_INPUT | wire.HOOK_HUD_2D
+            c_sl[0u64].active_dyn_slots_valid = false
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        let pop_buf: [u8; 64] = [0u8; 64]
+        provide { WbtPrivacyDyn(sh) } {
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF01") == CTL_OK
+            let _t: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _ = dual_ring_cmd_pop(cc, mut pop_buf)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+
+            wbt_inject_click("mod:marrow/wb.tab.build")
+            let _h0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+
+            // Focus wb.prompt and push secret typed chars + keys.
+            {
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                u_sl[0u64].focused_id = "mod:marrow/wb.prompt"
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].typed_chars.push('p')
+                c_sl[0u64].typed_chars.push('w')
+                c_sl[0u64].key_mods = marrow.MOD_SHIFT
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            // Also set a raw host key bitmap bit (key 80 = word 1, bit 16) while held across HOOK_HUD_2D.
+            raw_write_u64(f_addr + wire.HF_KEY_BITMAP + 8u64, 1u64 << 16u32)
+            sp_push_key(ce, 80u32, 1i32)
+            let _in1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            let h1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            raw_write_u64(f_addr + wire.HF_KEY_BITMAP + 8u64, 0u64)
+            sp_push_key(ce, 80u32, 0i32)
+            let _in1u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].key_mods = 0u8
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            assert (h1 & wire.OUT_TEXT_INPUT) != 0u32
+            assert wbt_text_field_value("wb.prompt") == "pw"
+
+            let st: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
+            assert st.input_calls == 0u32
+            assert st.hud_calls >= 2u32
+            assert st.saw_bridge_chars == 0u64
+            assert st.saw_keys_down == 0u64
+            assert st.saw_keys_tapped == 0u64
+            assert st.saw_key_mods == 0u8
+            assert st.saw_ctx_chars == 0u16
+            assert st.saw_ctx_keys == 0u8
+            std.hot.box_put<WbtPrivacyState>(sh, move st)
+
+            // 1st Escape blurs wb.prompt without closing 0xFF01.
+            sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+            let esc1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+            let _esc1u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (esc1 & wire.OUT_CANCEL_EVENT) != 0u32
+            assert dual_ring_cmd_pop(cc, mut pop_buf).is_none()
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].builtin_screen == SCREEN_WORKBENCH
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+                let uh: u64 = ui_handle()
+                let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+                let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+                assert u_sl[0u64].focused_id.is_empty()
+                rt_box_put<ui.UiContext>(uh, move u_bx)
+            }
+
+            // 2nd Escape closes 0xFF01, clears buffered typed input, and emits CMD_OPEN_SCREEN(0).
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].typed_chars.push('z')
+                c_sl[0u64].typed_keys.push(90u32)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            sp_push_key(ce, marrow.KEY_ESCAPE, 1i32)
+            let esc2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            sp_push_key(ce, marrow.KEY_ESCAPE, 0i32)
+            let _esc2u: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+            assert (esc2 & (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR))
+                == (wire.OUT_CANCEL_EVENT | wire.OUT_GRAB_CURSOR)
+            let .Some((cop, cfl, _)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert cop == wire.CMD_OPEN_SCREEN && cfl == 0u16
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                assert c_sl[0u64].typed_chars.is_empty()
+                assert c_sl[0u64].typed_keys.is_empty()
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // Same-frame wb.close clears buffered typed_chars/typed_keys so the next HUD pass cannot leak them.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF01") == CTL_OK
+            let _t2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            let _ = dual_ring_cmd_pop(cc, mut pop_buf)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32 | RT_MC_SCREEN_MARROW)
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].typed_chars.push('q')
+                c_sl[0u64].typed_keys.push(81u32)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            wbt_inject_click("mod:marrow/wb.close")
+            let hc_same: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            assert (hc_same & wire.OUT_GRAB_CURSOR) != 0u32
+            let _ = dual_ring_cmd_pop(cc, mut pop_buf)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let _h_after: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            let st2: WbtPrivacyState = std.hot.box_take<WbtPrivacyState>(sh)
+            assert st2.saw_bridge_chars == 0u64
+            assert st2.saw_ctx_chars == 0u16
+            assert st2.saw_ctx_keys == 0u8
+            assert st2.saw_keys_tapped == 0u64
+            std.hot.box_put<WbtPrivacyState>(sh, move st2)
+        }
+    }
+}
+
+test "workbench_ui_active_job_toast_f1_no_capture_and_auto_expire" {
+    let t0: u64 = 50_000_000_000u64
+    let now_h: u64 = std.hot.box_new<u64>(t0)
+    provide { sys.SysC, RtC, std.sys.SystemFs, MockVarClock(now_h), std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, true)
+
+        // Enqueue an active job while 0xFF01 is closed; poll_ext arms wb_toast_active without allocating SLOT_WORKBENCH.
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let res = agent.enqueue_mod_job(mut c_sl[0u64].agent, "edit", "grapple", "faster pull", "", t0)
+            assert res.is_ok()
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "compiling"
+            rt_workbench_poll_ext(mut c_sl[0u64], f_addr)
+            assert c_sl[0u64].wb_toast_active
+            assert (rt_builtin_ui_extra_hooks(c_sl[0u64]) & wire.HOOK_HUD_2D) != 0u64
+            assert RtC.mrt_slot_get(SLOT_WORKBENCH) == 0u64
+
+            // Hover directly over top-right toast at 426x240: zero mouse capture, clears X-Ray's 220px left plate.
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx, 426i32, 240i32, 3.0f32, 410.0f32, 10.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx, false, 426.0f32, 240.0f32, false)
+            assert !ui.want_capture_mouse(ctx)
+            let .Some(tb) = ui.find_node_bounds(ctx, "mod:marrow/wb.toast") else { assert false; return }
+            assert tb.x >= 224.0f32 && tb.y == 4.0f32 && tb.x + tb.w <= 426.0f32
+            assert ctx.nodes[0u64].owner_mod == "marrow"
+            assert ctx.nodes[0u64].label.contains("grapple")
+            assert ctx.nodes[0u64].label.contains("Compiling")
+            assert ctx.nodes[0u64].label.contains("[/mod]")
+
+            // Hidden under F1.
+            let ctx_f1: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_f1, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_f1, true, 640.0f32, 360.0f32, false)
+            assert ctx_f1.nodes.is_empty()
+
+            // Failed with rollback stays visible through 4 s hold, then auto-expires to zero-tax.
+            let t1: u64 = t0 + 2_000_000_000u64
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "failed"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].error = "auto-rollback to r1"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].updated_ns = t1
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].seq = 2u64
+            lt_set_clock(now_h, t1 + WB_TOAST_HOLD_NS)
+            let ctx_fail: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_fail, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_fail, false, 640.0f32, 360.0f32, false)
+            assert ctx_fail.nodes.len() == 1u64
+            assert ctx_fail.nodes[0u64].label.contains("Failed (rolled back)")
+            assert c_sl[0u64].wb_toast_active
+
+            lt_set_clock(now_h, t1 + WB_TOAST_HOLD_NS + 1u64)
+            let ctx_exp: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_exp, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_exp, false, 640.0f32, 360.0f32, false)
+            assert ctx_exp.nodes.is_empty()
+            assert !c_sl[0u64].wb_toast_active
+            assert rt_builtin_ui_extra_hooks(c_sl[0u64]) == 0u64
+
+            // Ready toast shows Done (r2) and is suppressed while 0xFF01 is open.
+            let t2: u64 = t1 + 10_000_000_000u64
+            lt_set_clock(now_h, t2)
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "ready"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].error = ""
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].has_rev = true
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].rev = 2u32
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].updated_ns = t2
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].seq = 3u64
+            rt_workbench_poll_ext(mut c_sl[0u64], f_addr)
+            assert c_sl[0u64].wb_toast_active
+            let ctx_ok: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_ok, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_ok, false, 640.0f32, 360.0f32, false)
+            assert ctx_ok.nodes.len() == 1u64
+            assert ctx_ok.nodes[0u64].label.contains("Done (r2)")
+            assert !ctx_ok.nodes[0u64].label.contains("restart")
+
+            // Ready with needs_restart=false stays plain Done; needs_restart=true appends restart hint.
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].log_lines.push("{\"needs_restart\":false}")
+            let ctx_nrf: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_nrf, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_nrf, false, 640.0f32, 360.0f32, false)
+            assert !ctx_nrf.nodes[0u64].label.contains("restart")
+
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].log_lines.push("needs_restart=true")
+            let ctx_nr: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_nr, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_nr, false, 640.0f32, 360.0f32, false)
+            assert ctx_nr.nodes[0u64].label.contains("Done (r2) · restart")
+
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].has_rev = false
+            let ctx_nr2: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_nr2, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_nr2, false, 640.0f32, 360.0f32, false)
+            assert ctx_nr2.nodes[0u64].label.contains("Done · restart needed")
+
+            // Failed rollback (even after an earlier auto-rollback log line) must NOT say "rolled back".
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].log_lines.clear()
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].log_lines.push("auto-rollback to r1")
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].phase = "failed"
+            c_sl[0u64].agent.wb_ext[0u64].jobs[0u64].error = "trapped during verification; rollback to r1 failed (409): boom"
+            let ctx_rbf: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame_logical(mut ctx_rbf, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            rt_builtin_ui_draw(mut c_sl[0u64], mut ctx_rbf, false, 640.0f32, 360.0f32, false)
+            assert ctx_rbf.nodes[0u64].label.contains("Failed")
+            assert !ctx_rbf.nodes[0u64].label.contains("rolled back")
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        // Opening 0xFF01 suppresses wb.toast while open.
+        wbt_open_0xff01(f_addr, cc)
+        let _ho: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        assert wbt_find_node("mod:marrow/wb.panel").is_some()
+        assert wbt_find_node("mod:marrow/wb.toast").is_none()
+    }
+}
+
+test "workbench_ui_caps_badge_distinguishes_svc_bits_and_manifest_caps" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        let ce: u64 = lt_alloc_ring(4096u64)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let sc: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(f_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        rt_shutdown()
+        sp_reset_clean_core_flags()
+        defer {
+            let ch_d: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            if ch_d != 0u64 {
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch_d)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                let si: u64 = 0u64
+                while si < 6u64 {
+                    c_sl[0u64].loader.slots[si].active = false
+                    c_sl[0u64].loader.slots[si].quarantined = false
+                    c_sl[0u64].loader.slots[si].granted_caps = 0u64
+                    c_sl[0u64].loader.slots[si].mods.clear()
+                    si += 1u64
+                }
+                rt_box_put<RuntimeCore>(ch_d, move c_bx)
+            }
+            wbt_clear_wb_ext()
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+        }
+        wbt_init_frame(f_addr, ce, cc, sc, true, false)
+
+        let normal_svc: u64 = abi_vtable.SVC_BIT_WORLD_WRITE | abi_vtable.SVC_BIT_SAVE | abi_vtable.SVC_BIT_CACHE
+        {
+            let bh: u64 = bridge_handle()
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].mods.clear()
+            b_sl[0u64].mods.push(ModMeta { slot: 0u32, id: "normal_bmod", caps_mask: normal_svc, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 1u32, id: "admin_bmod", caps_mask: abi_vtable.SVC_BIT_ADMIN, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 2u32, id: "fs_bmod", caps_mask: abi_vtable.SVC_BIT_CORE, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 3u32, id: "pure_sib", caps_mask: normal_svc, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 4u32, id: "meta_host", caps_mask: manifest.CAP_HOST_MASK, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            b_sl[0u64].mods.push(ModMeta { slot: 5u32, id: "bare_bmod", caps_mask: normal_svc, hooks_mask: 0u64, traps: 0u32, enabled: true, quarantined: false, last_us: 1u32 })
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        {
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+            let si: u64 = 0u64
+            while si < 6u64 {
+                c_sl[0u64].agent.mod_enabled[si] = true
+                si += 1u64
+            }
+            c_sl[0u64].loader.slots[0u64].active = true
+            c_sl[0u64].loader.slots[0u64].granted_caps = normal_svc
+            c_sl[0u64].loader.slots[0u64].mods = [FusedSiblingEntry { id: "normal_bmod", caps_mask: 0u64, hooks_mask: 0u64 }]
+
+            c_sl[0u64].loader.slots[1u64].active = true
+            c_sl[0u64].loader.slots[1u64].granted_caps = abi_vtable.SVC_BIT_ADMIN
+
+            c_sl[0u64].loader.slots[2u64].active = true
+            c_sl[0u64].loader.slots[2u64].granted_caps = abi_vtable.SVC_BIT_CORE
+            c_sl[0u64].loader.slots[2u64].mods = [
+                FusedSiblingEntry { id: "fs_bmod", caps_mask: manifest.CAP_HOST_MASK, hooks_mask: 0u64 },
+                FusedSiblingEntry { id: "pure_sib", caps_mask: 0u64, hooks_mask: 0u64 },
+            ]
+
+            c_sl[0u64].loader.slots[5u64].active = true
+            c_sl[0u64].loader.slots[5u64].granted_caps = normal_svc
+            rt_box_put<RuntimeCore>(ch, move c_bx)
+        }
+
+        wbt_open_0xff01(f_addr, cc)
+        let _h: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+        let .Some(b0) = wbt_find_node("mod:marrow/wb.mods.normal_bmod.badge") else { assert false; return }
+        let .Some(b1) = wbt_find_node("mod:marrow/wb.mods.admin_bmod.badge") else { assert false; return }
+        let .Some(b2) = wbt_find_node("mod:marrow/wb.mods.fs_bmod.badge") else { assert false; return }
+        let .Some(b3) = wbt_find_node("mod:marrow/wb.mods.pure_sib.badge") else { assert false; return }
+        let .Some(b4) = wbt_find_node("mod:marrow/wb.mods.meta_host.badge") else { assert false; return }
+        let .Some(b5) = wbt_find_node("mod:marrow/wb.mods.bare_bmod.badge") else { assert false; return }
+        assert b0.label == "on"
+        assert b1.label == "host"
+        assert b2.label == "host"
+        assert b3.label == "on"
+        assert b4.label == "host"
+        assert b5.label == "on"
+    }
+}

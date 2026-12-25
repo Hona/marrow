@@ -1,0 +1,2640 @@
+namespace runtime
+
+// Built-in Mod Workbench screen (`SCREEN_WORKBENCH = 0xFF01`) and compact
+// active-job HUD toast (`wb.toast`).
+//
+// Follows `site/docs/specs/DESIGN_BIBLE.md`: strictly achromatic neutral-deepslate
+// `StudioTheme` from `builtin_ui.blood`, `0px` radius on every rectangle,
+// integer-snapped logical GUI coordinates, stepped 1px notched panel corners,
+// crisp 1-2px bevels, one recessed inset well per list/log with flat borderless
+// rows and chunky pixel scrollbars, beveled stone tabs (`Mods` | `Build`), at
+// most one crimson primary CTA per view, blocky `[ON]`/`[OFF]` toggle buttons,
+// and hard 1px drop shadows.
+//
+// Safety invariants:
+// - State lives in lazily allocated `SLOT_WORKBENCH` (`11`) via `rt_box_take` /
+//   `rt_box_put` (never raw `std.hot.box_*`).
+// - Never runs `pack_swap`, `reload_slot`, or `HOOK_WORLD_SAVE` inside
+//   `HOOK_HUD_2D` while `SLOT_UI` is held. All mutating actions queue through
+//   `core.agent` (`ModJob`, `Q29` pack-load queue, `pending_toggles`, or
+//   `pending_reloads`).
+// - Closing inside `HOOK_HUD_2D` clears focus on the borrowed `ctx` directly
+//   without re-entering `SLOT_UI`, and sets `prev_builtin_screen_open = true`
+//   so `HOOK_HUD_2D` emits `OUT_GRAB_CURSOR`.
+
+/// Tab index for the loaded-mods inspector and action bar.
+pub const WB_TAB_MODS: u8 = 0u8
+
+/// Tab index for the prompt-to-mod builder, phase bar, and job log well.
+pub const WB_TAB_BUILD: u8 = 1u8
+
+/// Duration in nanoseconds that a completed, failed, or cancelled job stays
+/// visible in the compact `wb.toast` HUD plate (4 seconds).
+pub const WB_TOAST_HOLD_NS: u64 = 4_000_000_000u64
+
+/// Number of non-terminal pipeline phases rendered in the Workbench phase bar.
+pub const WB_PHASE_COUNT: u64 = 7u64
+
+// Neutral-deepslate bevel and state colors matching `DESIGN_BIBLE.md`.
+priv const WB_COL_SHADOW: u32 = 0x0000008Cu32
+priv const WB_COL_BTN_HI: u32 = 0x5C5C5CFFu32
+priv const WB_COL_BTN_LO: u32 = 0x1A1A1AFFu32
+priv const WB_COL_BTN_DISABLED: u32 = 0x282828FFu32
+priv const WB_COL_BTN_DISABLED_HI: u32 = 0x333333FFu32
+priv const WB_COL_BTN_DISABLED_LO: u32 = 0x181818FFu32
+priv const WB_COL_BTN_SEL: u32 = 0x3D3D3DFFu32
+priv const WB_COL_BTN_SEL_HI: u32 = 0x646464FFu32
+priv const WB_COL_RED_HI: u32 = 0xEA5269FFu32
+priv const WB_COL_RED_LO: u32 = 0x610C19FFu32
+priv const WB_COL_TAB_IDLE: u32 = 0x1B1B1BFFu32
+priv const WB_COL_TAB_HOVER: u32 = 0x2A2A2AFFu32
+priv const WB_COL_INPUT_HOVER: u32 = 0x787878FFu32
+priv const WB_COL_SCROLL_TRACK: u32 = 0x0E0E0EFFu32
+priv const WB_COL_SCROLL_THUMB: u32 = 0x4A4A4AFFu32
+priv const WB_COL_SCROLL_HI: u32 = 0x787878FFu32
+priv const WB_COL_SCROLL_LO: u32 = 0x242424FFu32
+priv const WB_COL_INK_WHITE: u32 = 0xFFFFFFFFu32
+priv const WB_COL_OK_HI: u32 = 0x9BE8AEFFu32
+priv const WB_COL_WARN_HI: u32 = 0xFAE3A2FFu32
+priv const WB_COL_ERR_HI: u32 = 0xF7A09EFFu32
+priv const WB_COL_CONSENT_BG: u32 = 0x1C1A14FFu32
+priv const WB_COL_BANNER_OK_BG: u32 = 0x152219FFu32
+priv const WB_COL_BANNER_WARN_BG: u32 = 0x231E12FFu32
+priv const WB_COL_BANNER_ERR_BG: u32 = 0x251516FFu32
+priv const WB_COL_BANNER_IDLE_BG: u32 = 0x1B1B1BFFu32
+
+priv const WB_PANEL_MAX_W: f32 = 460.0f32
+priv const WB_PANEL_MAX_H: f32 = 296.0f32
+priv const WB_PANEL_PAD: f32 = 8.0f32
+priv const WB_SCROLL_W: f32 = 6.0f32
+priv const WB_FONT_H: f32 = 8.0f32
+priv const WB_LOG_ROW_H: f32 = 10.0f32
+priv const WB_MAX_FILTER_CHARS: u32 = 64u32
+priv const WB_MAX_PROMPT_CHARS: u32 = 4096u32
+priv const WB_MAX_PENDING_RELOADS: u64 = 16u64
+priv const WB_MAX_PENDING_TOGGLES: u64 = 64u64
+priv const WB_TOAST_MAX_W: f32 = 194.0f32
+priv const WB_TOAST_MIN_W: f32 = 112.0f32
+priv const WB_TOAST_MARGIN: f32 = 4.0f32
+
+/// Persistent per-session UI state for the built-in `0xFF01` Mod Workbench screen.
+/// Stored lazily inside `WorkbenchUiBox` (`SLOT_WORKBENCH = 11`).
+pub struct WorkbenchUiState {
+    /// Active tab (`WB_TAB_MODS` or `WB_TAB_BUILD`).
+    pub active_tab: u8
+    /// Canonical `mod_id` currently selected in the `Mods` tab (empty when none).
+    pub selected_mod_id: str
+    /// Target `mod_id` when the `Build` tab is in edit mode (empty for `New mod`).
+    pub edit_mod_id: str
+    /// `true` after the user clicks `Cancel` on the first-run `Allow Agent` plate;
+    /// cleared again if the user attempts to submit a prompt without consent.
+    pub consent_dismissed: bool
+    /// First visible line index in the `Build` tab log well.
+    pub log_scroll: u64
+    /// `true` while the log well stays pinned to the newest line.
+    pub log_follow: bool
+    /// `ModJob.id` whose scroll position `log_scroll` currently tracks.
+    pub log_job_id: u64
+    /// `ModJob.id` whose last observed non-terminal step is in `last_active_step`.
+    pub last_phase_job_id: u64
+    /// Last observed non-terminal step index (`0..=6`) for `last_phase_job_id`.
+    pub last_active_step: u8
+    /// Highest terminal `ModJob.seq` already viewed on the open `Build` tab.
+    pub dismissed_terminal_seq: u64
+    /// `true` once `wb.prompt` and `wb.filter` have been freshly cleared for this box.
+    pub fields_initialized: bool
+    /// Short transient feedback or validation message shown in the footer.
+    pub status_msg: str
+    /// `true` when `status_msg` represents an error or rejection.
+    pub status_is_err: bool
+}
+
+/// Heap-backed state stored in `SLOT_WORKBENCH` (`11`) via `std.Box<WorkbenchUiBox>`.
+pub struct WorkbenchUiBox {
+    /// Workbench screen UI state.
+    pub ui: WorkbenchUiState
+}
+
+/// Constructs the default `WorkbenchUiState` anchored on the `Mods` tab.
+pub fn WorkbenchUiState.new() -> WorkbenchUiState {
+    WorkbenchUiState {
+        active_tab: WB_TAB_MODS,
+        selected_mod_id: "",
+        edit_mod_id: "",
+        consent_dismissed: false,
+        log_scroll: 0u64,
+        log_follow: true,
+        log_job_id: 0u64,
+        last_phase_job_id: 0u64,
+        last_active_step: 0u8,
+        dismissed_terminal_seq: 0u64,
+        fields_initialized: false,
+        status_msg: "",
+        status_is_err: false,
+    }
+}
+
+/// Constructs a fresh `WorkbenchUiBox`.
+pub fn WorkbenchUiBox.new() -> WorkbenchUiBox {
+    WorkbenchUiBox { ui: WorkbenchUiState.new() }
+}
+
+// -----------------------------------------------------------------------------
+// SLOT_WORKBENCH (11) lifecycle helpers
+// -----------------------------------------------------------------------------
+
+priv fn wb_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_WORKBENCH)
+}
+
+priv fn wb_ensure_handle() -> u64 needs { RtC } {
+    let existing: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+    if existing != 0u64 {
+        return existing
+    }
+    let h: u64 = rt_slot_new<WorkbenchUiBox>(WorkbenchUiBox.new())
+    RtC.mrt_slot_set(SLOT_WORKBENCH, h)
+    h
+}
+
+priv fn wb_clear_pooled_text_fields() needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return
+    }
+    let u_bx: std.Box<ui.UiContext> = rt_box_take<ui.UiContext>(uh)
+    let u_sl: [ui.UiContext] = std.Box.view_of_mut<ui.UiContext>(mut u_bx)
+    let prev_owner: str = u_sl[0u64].owner_mod.clone()
+    ui.set_owner_mod(mut u_sl[0u64], "marrow")
+    ui.text_field_set_text(mut u_sl[0u64], "wb.prompt", "")
+    ui.text_field_set_text(mut u_sl[0u64], "wb.filter", "")
+    ui.set_owner_mod(mut u_sl[0u64], prev_owner)
+    rt_box_put<ui.UiContext>(uh, move u_bx)
+}
+
+/// Drops and zeroes `SLOT_WORKBENCH` during `rt_shutdown`.
+/// Note: `rt_shutdown` already holds `SLOT_UI`, so this must not take `SLOT_UI`;
+/// a fresh `WorkbenchUiBox` clears `wb.prompt` and `wb.filter` on its first draw.
+priv fn rt_workbench_ui_shutdown() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+    if h != 0u64 {
+        RtC.mrt_slot_set(SLOT_WORKBENCH, 0u64)
+        let _dropped: bool = rt_slot_try_drop<WorkbenchUiBox>(h)
+    }
+}
+
+/// Clears `SLOT_WORKBENCH` and any cached Workbench prompt/filter text during
+/// `marrow.ctl.pack.swap_begin` so no stale prompt or selection survives a swap.
+priv fn rt_workbench_ui_reset() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_WORKBENCH)
+    if h != 0u64 {
+        RtC.mrt_slot_set(SLOT_WORKBENCH, 0u64)
+        let _dropped: bool = rt_slot_try_drop<WorkbenchUiBox>(h)
+        wb_clear_pooled_text_fields()
+    }
+}
+
+priv fn wb_read_dismissed_seq() -> u64 needs { RtC } {
+    let h: u64 = wb_handle()
+    if h == 0u64 {
+        return 0u64
+    }
+    let bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(h)
+    let sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut bx)
+    let seq: u64 = sl[0u64].ui.dismissed_terminal_seq
+    rt_box_put<WorkbenchUiBox>(h, move bx)
+    seq
+}
+
+// -----------------------------------------------------------------------------
+// Pure string, phase, and snapshot helpers
+// -----------------------------------------------------------------------------
+
+priv fn wb_bytes_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_contains_icase(hay: str, needle: str) -> bool {
+    let h: [u8] = hay
+    let n: [u8] = needle
+    if n.len() == 0u64 {
+        return true
+    }
+    if n.len() > h.len() {
+        return false
+    }
+    let limit: u64 = h.len() - n.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < n.len() {
+            if wb_ascii_lower(h[i + j]) != wb_ascii_lower(n[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_starts_with_icase(hay: str, pfx: str) -> bool {
+    let h: [u8] = hay
+    let p: [u8] = pfx
+    if p.len() > h.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        if wb_ascii_lower(h[i]) != wb_ascii_lower(p[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Maps a canonical `ModJob.phase` string to its 0-based phase-bar step (`0..=6`),
+/// `7` for `ready`, or `255` for `failed`, `cancelled`, or unknown phases.
+@budget(max_heap_allocs: 0)
+pub fn rt_workbench_phase_step(phase: str) -> u8 {
+    if phase == "queued" { return 0u8 }
+    if phase == "scaffolding" { return 1u8 }
+    if phase == "generating" { return 2u8 }
+    if phase == "checking" { return 3u8 }
+    if phase == "compiling" { return 4u8 }
+    if phase == "loading" { return 5u8 }
+    if phase == "verifying" { return 6u8 }
+    if phase == "ready" { return 7u8 }
+    255u8
+}
+
+priv fn wb_phase_label(step: u64) -> str {
+    if step == 0u64 { return "Queue" }
+    if step == 1u64 { return "Scaffold" }
+    if step == 2u64 { return "Generate" }
+    if step == 3u64 { return "Check" }
+    if step == 4u64 { return "Compile" }
+    if step == 5u64 { return "Load" }
+    "Verify"
+}
+
+priv fn wb_phase_label_short(step: u64) -> str {
+    if step == 0u64 { return "Que" }
+    if step == 1u64 { return "Scaf" }
+    if step == 2u64 { return "Gen" }
+    if step == 3u64 { return "Chk" }
+    if step == 4u64 { return "Cmp" }
+    if step == 5u64 { return "Load" }
+    "Ver"
+}
+
+priv fn wb_phase_toast_text(phase: str, cancel_requested: bool) -> str {
+    if cancel_requested && !agent.is_terminal_mod_job_phase(phase) {
+        return "Cancelling..."
+    }
+    if phase == "queued" { return "Queued (1/7)" }
+    if phase == "scaffolding" { return "Scaffolding (2/7)" }
+    if phase == "generating" { return "Generating (3/7)" }
+    if phase == "checking" { return "Checking (4/7)" }
+    if phase == "compiling" { return "Compiling (5/7)" }
+    if phase == "loading" { return "Loading (6/7)" }
+    if phase == "verifying" { return "Verifying (7/7)" }
+    phase.clone()
+}
+
+/// Returns the status color for a `CdylibBudget` reading: muted below `warn_at`,
+/// amber at or above `warn_at`, and red at or above `hard_cap`.
+@budget(max_heap_allocs: 0)
+pub fn rt_workbench_budget_color(budget: CdylibBudget) -> u32 {
+    if budget.hard_cap > 0u32 && budget.total_loaded >= budget.hard_cap {
+        return BUILTIN_COL_STATUS_ERR
+    }
+    if budget.warn_at > 0u32 && budget.total_loaded >= budget.warn_at {
+        return BUILTIN_COL_STATUS_WARN
+    }
+    BUILTIN_COL_INK_MUTED
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_bytes_match_icase_at(h: [u8], pos: u64, needle: str) -> bool {
+    let n: [u8] = needle
+    if pos > h.len() || n.len() > h.len() - pos {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < n.len() {
+        if wb_ascii_lower(h[pos + j]) != wb_ascii_lower(n[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_bytes_find_icase(h: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
+    let n: [u8] = needle
+    let hi: u64 = if end <= h.len() { end } else { h.len() }
+    if n.len() == 0u64 {
+        return if start <= hi { .Some(start) } else { .None }
+    }
+    if start >= hi || n.len() > hi - start {
+        return .None
+    }
+    let limit: u64 = hi - n.len()
+    let i: u64 = start
+    while i <= limit {
+        if wb_bytes_match_icase_at(h, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_clause_bounds(h: [u8], pos: u64) -> (u64, u64) {
+    let lo: u64 = pos
+    while lo > 0u64 {
+        let c: u8 = h[lo - 1u64]
+        if c == ';' || c == '.' || c == '\n' {
+            break
+        }
+        lo -= 1u64
+    }
+    let hi: u64 = pos
+    while hi < h.len() {
+        let c: u8 = h[hi]
+        if c == ';' || c == '.' || c == '\n' {
+            break
+        }
+        hi += 1u64
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_text_needs_restart(s: str) -> bool {
+    if (wb_contains_icase(s, "restart required") && !wb_contains_icase(s, "no restart required"))
+        || wb_contains_icase(s, "requires restart")
+    {
+        return true
+    }
+    let h: [u8] = s
+    let key: str = "needs_restart"
+    let klen: u64 = key.len()
+    let pos: u64 = 0u64
+    while pos < h.len() {
+        let .Some(hit) = wb_bytes_find_icase(h, pos, h.len(), key) else {
+            break
+        }
+        let p: u64 = hit + klen
+        // Skip optional JSON quote/whitespace and '=' or ':' delimiter to detect negated values
+        // such as `needs_restart=false`, `needs_restart: false`, `needs_restart":false`, or `[]`.
+        while p < h.len() && (h[p] == '"' || h[p] == '\'' || h[p] == ' ' || h[p] == '\t') {
+            p += 1u64
+        }
+        let negated: bool = if p < h.len() && (h[p] == '=' || h[p] == ':') {
+            let v: u64 = p + 1u64
+            while v < h.len() && (h[v] == ' ' || h[v] == '\t') {
+                v += 1u64
+            }
+            wb_bytes_match_icase_at(h, v, "false")
+                || wb_bytes_match_icase_at(h, v, "[]")
+                || (v < h.len() && h[v] == '0' && (v + 1u64 == h.len() || h[v + 1u64] < '0' || h[v + 1u64] > '9'))
+        } else {
+            false
+        }
+        if !negated {
+            return true
+        }
+        pos = hit + klen
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_text_rollback_failed(s: str) -> bool {
+    let h: [u8] = s
+    if wb_contains_icase(s, "not rolled back")
+        || wb_contains_icase(s, "never rolled back")
+        || wb_contains_icase(s, "failed to roll back")
+        || wb_contains_icase(s, "failed to rollback")
+        || wb_contains_icase(s, "could not roll back")
+        || wb_contains_icase(s, "could not rollback")
+    {
+        return true
+    }
+    let pos: u64 = 0u64
+    while pos < h.len() {
+        let .Some(hit) = wb_bytes_find_icase(h, pos, h.len(), "rollback") else {
+            break
+        }
+        let (lo, hi) = wb_clause_bounds(h, hit)
+        let after: u64 = hit + 8u64
+        if wb_bytes_find_icase(h, after, hi, "fail").is_some()
+            || wb_bytes_find_icase(h, after, hi, "error").is_some()
+            || wb_bytes_find_icase(h, after, hi, "denied").is_some()
+            || wb_bytes_find_icase(h, after, hi, "abort").is_some()
+            || wb_bytes_find_icase(h, after, hi, "skipped").is_some()
+            || wb_bytes_find_icase(h, after, hi, "unavailable").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "failed ").is_some()
+        {
+            return true
+        }
+        pos = after
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_text_rolled_back(s: str) -> bool {
+    let h: [u8] = s
+    let pos: u64 = 0u64
+    while pos < h.len() {
+        let .Some(hit) = wb_bytes_find_icase(h, pos, h.len(), "rolled back") else {
+            break
+        }
+        let (lo, hi) = wb_clause_bounds(h, hit)
+        let after: u64 = hit + 11u64
+        let negated: bool = wb_bytes_find_icase(h, lo, hit, "not ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "n't ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "never ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "without ").is_some()
+            || wb_bytes_find_icase(h, after, hi, "fail").is_some()
+        if !negated {
+            return true
+        }
+        pos = after
+    }
+    let apos: u64 = 0u64
+    while apos < h.len() {
+        let .Some(hit) = wb_bytes_find_icase(h, apos, h.len(), "auto-rollback") else {
+            break
+        }
+        let (lo, hi) = wb_clause_bounds(h, hit)
+        let after: u64 = hit + 13u64
+        let bad: bool = wb_bytes_find_icase(h, lo, hit, "not ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "no ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "failed ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "starting ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "attempting ").is_some()
+            || wb_bytes_find_icase(h, lo, hit, "trying ").is_some()
+            || wb_bytes_find_icase(h, after, hi, "fail").is_some()
+            || wb_bytes_find_icase(h, after, hi, "error").is_some()
+            || wb_bytes_find_icase(h, after, hi, "denied").is_some()
+            || wb_bytes_find_icase(h, after, hi, "abort").is_some()
+            || wb_bytes_find_icase(h, after, hi, "skipped").is_some()
+            || wb_bytes_find_icase(h, after, hi, "unavailable").is_some()
+        if !bad {
+            return true
+        }
+        apos = after
+    }
+    false
+}
+
+priv fn wb_job_flags(j: agent.ModJob) -> (bool, bool) {
+    let needs_restart: bool = wb_text_needs_restart(j.error)
+    let rolled_back: bool = false
+    let n: u64 = j.log_lines.len()
+    let start: u64 = if n > 8u64 { n - 8u64 } else { 0u64 }
+    let i: u64 = start
+    while i < n {
+        if !needs_restart && wb_text_needs_restart(j.log_lines[i]) {
+            needs_restart = true
+        }
+        if wb_text_rollback_failed(j.log_lines[i]) {
+            rolled_back = false
+        } else if wb_text_rolled_back(j.log_lines[i]) {
+            rolled_back = true
+        }
+        i += 1u64
+    }
+    if wb_text_rollback_failed(j.error) {
+        rolled_back = false
+    } else if wb_text_rolled_back(j.error) {
+        rolled_back = true
+    }
+    (needs_restart, rolled_back)
+}
+
+priv fn wb_clamp_prompt_bytes(s: str) -> (str, bool) {
+    if s.len() <= agent.MOD_JOB_MAX_PROMPT_BYTES {
+        return (s.clone(), false)
+    }
+    let cut: u64 = prim.utf8_clamp_boundary(s, agent.MOD_JOB_MAX_PROMPT_BYTES)
+    (s[0u64..cut].clone(), true)
+}
+
+priv fn wb_read_only_labels(core: RuntimeCore, is_remote: bool) -> (str, str) {
+    if is_remote {
+        return ("Read-only: Remote server", "Read-only: Remote server")
+    }
+    if !core.dev_mode {
+        return ("Read-only: Dev mode off", "Read-only: Dev mode off (-Dmarrow.dev=true)")
+    }
+    ("Read-only: LAN published", "Read-only: LAN published")
+}
+
+priv fn wb_companion_label(comp: agent.CompanionSnapshot) -> str {
+    if comp.connected {
+        if comp.agent_label.len() > 0u64 {
+            "Workbench: Connected (${comp.agent_label})"
+        } else {
+            "Workbench: Connected"
+        }
+    } else {
+        "Offline - run: marrow dev --workbench"
+    }
+}
+
+priv struct WbJobView {
+    pub id: u64
+    pub seq: u64
+    pub kind: str
+    pub mod_id: str
+    pub phase: str
+    pub cancel_requested: bool
+    pub has_rev: bool
+    pub rev: u32
+    pub error: str
+    pub needs_restart: bool
+    pub rolled_back: bool
+    pub log_lines: Vec<str>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_pick_focus_job_idx(srv: agent.AgentServer) -> Option<u64> {
+    if srv.wb_ext.is_empty() || srv.wb_ext[0u64].jobs.is_empty() {
+        return .None
+    }
+    let n: u64 = srv.wb_ext[0u64].jobs.len()
+    // Prefer the newest active (claimed) job, then newest queued, then highest seq.
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if agent.is_active_mod_job_phase(srv.wb_ext[0u64].jobs[i].phase) {
+            return .Some(i)
+        }
+    }
+    let q: u64 = n
+    while q > 0u64 {
+        q -= 1u64
+        if srv.wb_ext[0u64].jobs[q].phase == "queued" {
+            return .Some(q)
+        }
+    }
+    let best: u64 = 0u64
+    let best_seq: u64 = srv.wb_ext[0u64].jobs[0u64].seq
+    let k: u64 = 1u64
+    while k < n {
+        let ks: u64 = srv.wb_ext[0u64].jobs[k].seq
+        if ks >= best_seq {
+            best_seq = ks
+            best = k
+        }
+        k += 1u64
+    }
+    .Some(best)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_has_cancellable_job(srv: agent.AgentServer) -> bool {
+    if srv.wb_ext.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < srv.wb_ext[0u64].jobs.len() {
+        if !agent.is_terminal_mod_job_phase(srv.wb_ext[0u64].jobs[i].phase) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn wb_snapshot_focus_job(srv: agent.AgentServer) -> Option<WbJobView> {
+    let .Some(idx) = wb_pick_focus_job_idx(srv) else {
+        return .None
+    }
+    let (nr, rb) = wb_job_flags(srv.wb_ext[0u64].jobs[idx])
+    let n: u64 = srv.wb_ext[0u64].jobs[idx].log_lines.len()
+    let lines: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        lines.push(srv.wb_ext[0u64].jobs[idx].log_lines[i].clone())
+        i += 1u64
+    }
+    .Some(WbJobView {
+        id: srv.wb_ext[0u64].jobs[idx].id,
+        seq: srv.wb_ext[0u64].jobs[idx].seq,
+        kind: srv.wb_ext[0u64].jobs[idx].kind.clone(),
+        mod_id: srv.wb_ext[0u64].jobs[idx].mod_id.clone(),
+        phase: srv.wb_ext[0u64].jobs[idx].phase.clone(),
+        cancel_requested: srv.wb_ext[0u64].jobs[idx].cancel_requested,
+        has_rev: srv.wb_ext[0u64].jobs[idx].has_rev,
+        rev: srv.wb_ext[0u64].jobs[idx].rev,
+        error: srv.wb_ext[0u64].jobs[idx].error.clone(),
+        needs_restart: nr,
+        rolled_back: rb,
+        log_lines: move lines,
+    })
+}
+
+priv struct WbModExtra {
+    pub prev_rev: u32
+}
+
+priv fn wb_lookup_mod_version(core: RuntimeCore, slot: u32, mod_id: str) -> str {
+    let su: u64 = slot.to_u64()
+    if su < core.loader.slots.len() {
+        if core.loader.slots[su].version.len() > 0u64 {
+            return core.loader.slots[su].version.clone()
+        }
+        let k: u64 = 0u64
+        while k < core.loader.slots[su].mods.len() {
+            if core.loader.slots[su].mods[k].id == mod_id
+                && core.loader.slots[su].mods[k].version.len() > 0u64
+            {
+                return core.loader.slots[su].mods[k].version.clone()
+            }
+            k += 1u64
+        }
+    }
+    // Check fused parent slots in case `mod_id` is a sibling entry.
+    let si: u64 = 0u64
+    while si < core.loader.slots.len() {
+        if core.loader.slots[si].mods.len() > 1u64 {
+            let k: u64 = 0u64
+            while k < core.loader.slots[si].mods.len() {
+                if core.loader.slots[si].mods[k].id == mod_id
+                    && core.loader.slots[si].mods[k].version.len() > 0u64
+                {
+                    return core.loader.slots[si].mods[k].version.clone()
+                }
+                k += 1u64
+            }
+        }
+        si += 1u64
+    }
+    ""
+}
+
+/// Returns `true` when `mod_id` at `slot` declares or holds privileged host capabilities.
+///
+/// For active or quarantined `.bmod` slots (and fused siblings), `b.mods[i].caps_mask`
+/// stores `abi_vtable.SVC_BIT_*` rather than `manifest.CAP_*`, so inspect
+/// `granted_caps & SVC_BIT_ADMIN` and `FusedSiblingEntry.caps_mask & CAP_REMOTE_DENY_MASK`
+/// instead of conflating the two bitmask domains. Only metadata-only (non-`.bmod`) slots
+/// test `meta_caps` directly against `manifest.CAP_REMOTE_DENY_MASK`.
+priv fn wb_mod_has_host_caps(core: RuntimeCore, slot: u32, mod_id: str, meta_caps: u64) -> bool {
+    let su: u64 = slot.to_u64()
+    let is_bmod_slot: bool = false
+    if su < core.loader.slots.len() {
+        if core.loader.slots[su].active || core.loader.slots[su].quarantined {
+            is_bmod_slot = true
+            if (core.loader.slots[su].granted_caps & abi_vtable.SVC_BIT_ADMIN) != 0u64 {
+                return true
+            }
+            if core.loader.slots[su].quarantined
+                && (core.loader.slots[su].pack_caps & abi_vtable.SVC_BIT_ADMIN) != 0u64
+            {
+                return true
+            }
+        }
+        let k: u64 = 0u64
+        while k < core.loader.slots[su].mods.len() {
+            if core.loader.slots[su].mods[k].id == mod_id {
+                return (core.loader.slots[su].mods[k].caps_mask & manifest.CAP_REMOTE_DENY_MASK) != 0u64
+            }
+            k += 1u64
+        }
+    }
+    let si: u64 = 0u64
+    while si < core.loader.slots.len() {
+        if core.loader.slots[si].mods.len() > 1u64 {
+            let k: u64 = 0u64
+            while k < core.loader.slots[si].mods.len() {
+                if core.loader.slots[si].mods[k].id == mod_id {
+                    return (core.loader.slots[si].mods[k].caps_mask & manifest.CAP_REMOTE_DENY_MASK) != 0u64
+                }
+                k += 1u64
+            }
+        }
+        si += 1u64
+    }
+    if is_bmod_slot {
+        return (meta_caps & abi_vtable.SVC_BIT_ADMIN) != 0u64
+    }
+    (meta_caps & manifest.CAP_REMOTE_DENY_MASK) != 0u64
+}
+
+priv fn wb_collect_mods(core: RuntimeCore) -> (Vec<kit_studio.ModRowDataEx>, Vec<WbModExtra>) needs { RtC } {
+    let rows: Vec<kit_studio.ModRowDataEx> = Vec.new<kit_studio.ModRowDataEx>()
+    let extras: Vec<WbModExtra> = Vec.new<WbModExtra>()
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let i: u64 = 0u64
+        while i < b_sl[0u64].mods.len() {
+            let slot: u32 = b_sl[0u64].mods[i].slot
+            if slot < MAX_MOD_SLOTS && b_sl[0u64].mods[i].id.len() > 0u64 {
+                let su: u64 = slot.to_u64()
+                let id: str = b_sl[0u64].mods[i].id.clone()
+                let caps: u64 = b_sl[0u64].mods[i].caps_mask
+                let has_host: bool = wb_mod_has_host_caps(core, slot, id, caps)
+                let quar: bool = b_sl[0u64].mods[i].quarantined
+                    || core.agent.traps.quarantined[su]
+                    || (su < core.loader.slots.len() && core.loader.slots[su].quarantined)
+                let en: bool = !quar && core.agent.mod_enabled[su]
+                let srv_owned: bool = b_sl[0u64].mod_cfg.server_mod_ids.contains(id)
+                let t_ag: u32 = core.agent.traps.counts[su]
+                let t_bm: u32 = b_sl[0u64].mods[i].traps
+                let traps: u32 = if t_ag >= t_bm { t_ag } else { t_bm }
+                let us_ag: u32 = core.agent.mod_last_us[su]
+                let last_us: u32 = if us_ag > 0u32 { us_ag } else { b_sl[0u64].mods[i].last_us }
+                let ver: str = wb_lookup_mod_version(core, slot, id)
+                let caps_lbl: str = if has_host { "host" } else { "on" }
+                rows.push(kit_studio.ModRowDataEx {
+                    slot: slot,
+                    id: id.clone(),
+                    name: move id,
+                    version: move ver,
+                    caps_label: move caps_lbl,
+                    has_host_caps: has_host,
+                    enabled: en,
+                    quarantined: quar,
+                    server_owned: srv_owned,
+                    traps: traps,
+                    last_us: last_us,
+                    has_rev: false,
+                    rev: 0u32,
+                    can_rollback: false,
+                })
+                extras.push(WbModExtra { prev_rev: 0u32 })
+            }
+            i += 1u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+    }
+    if rows.is_empty() {
+        return (move rows, move extras)
+    }
+    let ph: u64 = ps_handle()
+    if ph != 0u64 {
+        let p_bx: std.Box<PackSwapBox> = rt_box_take<PackSwapBox>(ph)
+        let p_sl: [PackSwapBox] = std.Box.view_of_mut<PackSwapBox>(mut p_bx)
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            let k: u64 = 0u64
+            while k < p_sl[0u64].rev_rings.len() {
+                if p_sl[0u64].rev_rings[k].loaded && p_sl[0u64].rev_rings[k].mod_id == rows[ri].id {
+                    let cur_rev: u32 = p_sl[0u64].rev_rings[k].current_rev
+                    rows[ri].has_rev = true
+                    rows[ri].rev = cur_rev
+                    // Match `ps_pick_rollback_target`: highest retained rev strictly below `current_rev`.
+                    let has_prev: bool = false
+                    let best_prev: u32 = 0u32
+                    let ei: u64 = 0u64
+                    while ei < p_sl[0u64].rev_rings[k].entries.len() {
+                        let er: u32 = p_sl[0u64].rev_rings[k].entries[ei].rev
+                        if er < cur_rev && (!has_prev || er > best_prev) {
+                            has_prev = true
+                            best_prev = er
+                        }
+                        ei += 1u64
+                    }
+                    rows[ri].can_rollback = has_prev
+                    extras[ri].prev_rev = best_prev
+                    break
+                }
+                k += 1u64
+            }
+            ri += 1u64
+        }
+        rt_box_put<PackSwapBox>(ph, move p_bx)
+    }
+    (move rows, move extras)
+}
+
+// -----------------------------------------------------------------------------
+// Integer-snapped, 0px-radius neutral-deepslate drawing primitives
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn wb_floor(v: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return 0.0f32
+    }
+    let r: f32 = std.f32.floor(v)
+    if r == 0.0f32 { 0.0f32 } else { r }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_min(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wb_max(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn wb_fill(mut ctx: ui.UiContext, x: f32, y: f32, w: f32, h: f32, rgba: u32) {
+    if !(w > 0.0f32) || !(h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.rect_fill(
+        mut ctx,
+        marrow.Rect { x: wb_floor(x), y: wb_floor(y), w: wb_floor(w), h: wb_floor(h) },
+        rgba,
+        0u8,
+    )
+}
+
+priv fn wb_frame1(mut ctx: ui.UiContext, r: marrow.Rect, rgba: u32) {
+    if !(r.w >= 1.0f32) || !(r.h >= 1.0f32) {
+        return
+    }
+    wb_fill(mut ctx, r.x, r.y, r.w, 1.0f32, rgba)
+    if r.h > 1.0f32 {
+        wb_fill(mut ctx, r.x, r.y + r.h - 1.0f32, r.w, 1.0f32, rgba)
+    }
+    if r.h > 2.0f32 {
+        wb_fill(mut ctx, r.x, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        if r.w > 1.0f32 {
+            wb_fill(mut ctx, r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32, rgba)
+        }
+    }
+}
+
+priv fn wb_bevel1(mut ctx: ui.UiContext, x: f32, y: f32, w: f32, h: f32, face: u32, tl: u32, br: u32) {
+    if !(w >= 1.0f32) || !(h >= 1.0f32) {
+        return
+    }
+    wb_fill(mut ctx, x, y, w, h, face)
+    wb_fill(mut ctx, x, y, w, 1.0f32, tl)
+    if h > 2.0f32 {
+        wb_fill(mut ctx, x, y + 1.0f32, 1.0f32, h - 2.0f32, tl)
+    }
+    if h > 1.0f32 {
+        wb_fill(mut ctx, x, y + h - 1.0f32, w, 1.0f32, br)
+    }
+    if w > 1.0f32 && h > 2.0f32 {
+        wb_fill(mut ctx, x + w - 1.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, br)
+    }
+}
+
+priv fn wb_draw_panel(mut ctx: ui.UiContext, th: kit_studio.StudioTheme, r: marrow.Rect) {
+    let x: f32 = wb_floor(r.x)
+    let y: f32 = wb_floor(r.y)
+    let w: f32 = wb_floor(r.w)
+    let h: f32 = wb_floor(r.h)
+    if w < 8.0f32 || h < 8.0f32 {
+        return
+    }
+    wb_fill(mut ctx, x + 4.0f32, y + 4.0f32, w, h, WB_COL_SHADOW)
+
+    let out_col: u32 = th.tokens.border_outer
+    wb_fill(mut ctx, x + 1.0f32, y, w - 2.0f32, 1.0f32, out_col)
+    wb_fill(mut ctx, x + 1.0f32, y + h - 1.0f32, w - 2.0f32, 1.0f32, out_col)
+    wb_fill(mut ctx, x, y + 1.0f32, 1.0f32, h - 2.0f32, out_col)
+    wb_fill(mut ctx, x + w - 1.0f32, y + 1.0f32, 1.0f32, h - 2.0f32, out_col)
+
+    wb_fill(mut ctx, x + 1.0f32, y + 1.0f32, w - 2.0f32, h - 2.0f32, th.tokens.surface_bg)
+    wb_fill(mut ctx, x + 1.0f32, y + 1.0f32, w - 3.0f32, 2.0f32, th.tokens.bevel_light)
+    wb_fill(mut ctx, x + 1.0f32, y + 1.0f32, 2.0f32, h - 3.0f32, th.tokens.bevel_light)
+    wb_fill(mut ctx, x + 2.0f32, y + h - 3.0f32, w - 3.0f32, 2.0f32, th.tokens.bevel_dark)
+    wb_fill(mut ctx, x + w - 3.0f32, y + 2.0f32, 2.0f32, h - 3.0f32, th.tokens.bevel_dark)
+}
+
+priv fn wb_text(mut ctx: ui.UiContext, s: str, x: f32, y: f32, rgba: u32) {
+    if s.len() == 0u64 || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    ui.draw_text_shadow(mut ctx, s, wb_floor(x), wb_floor(y), 1.0f32, rgba)
+}
+
+priv fn wb_truncate(ctx: ui.UiContext, s: str, max_w: f32) -> str {
+    if !(max_w > 0.0f32) || s.len() == 0u64 {
+        return ""
+    }
+    if ui.measure_text_ctx(ctx, s, 1.0f32) <= max_w {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let ell_w: f32 = ui.measure_text_ctx(ctx, "..", 1.0f32)
+    let use_ell: bool = max_w > ell_w
+    let budget: f32 = if use_ell { max_w - ell_w } else { max_w }
+    let pos: u64 = 0u64
+    let used: f32 = 0.0f32
+    while pos < raw.len() {
+        let (slot, step): (u32, u64) = ui.decode_utf8_glyph(raw, pos)
+        if step == 0u64 {
+            break
+        }
+        let adv: f32 = ui.glyph_advance_ctx(ctx, slot)
+        if used + adv > budget {
+            break
+        }
+        used += adv
+        pos += step
+    }
+    if !use_ell {
+        return s[0u64..pos].clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos + 2u64)
+    out.push_str(s[0u64..pos])
+    out.push_str("..")
+    wb_bytes_str(out)
+}
+
+priv fn wb_button_role(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    role: marrow.UiRole,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    primary: bool,
+    checked: bool,
+    ink_override: u32,
+) -> bool {
+    let sr: marrow.Rect = marrow.Rect {
+        x: wb_floor(r.x),
+        y: wb_floor(r.y),
+        w: wb_floor(r.w),
+        h: wb_floor(r.h),
+    }
+    let over: bool = ui.is_hovered(ctx, sr)
+    if over {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let hovered: bool = enabled && over
+    let injected: bool = ui.consume_click(mut ctx, id)
+    let clicked: bool = enabled && ((hovered && ctx.mouse_clicked) || injected)
+    let pressed: bool = hovered && ctx.mouse_down
+
+    if sr.w >= 4.0f32 && sr.h >= 4.0f32 {
+        let outer: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        let (face, hi, lo, base_ink): (u32, u32, u32, u32) = if !enabled {
+            (WB_COL_BTN_DISABLED, WB_COL_BTN_DISABLED_HI, WB_COL_BTN_DISABLED_LO, th.tokens.text_muted)
+        } else if primary {
+            let f: u32 = if hovered { th.tokens.accent_hover } else { th.tokens.accent }
+            (f, WB_COL_RED_HI, WB_COL_RED_LO, WB_COL_INK_WHITE)
+        } else if checked {
+            let f: u32 = if hovered { th.tokens.surface_3 } else { WB_COL_BTN_SEL }
+            (f, WB_COL_BTN_SEL_HI, WB_COL_BTN_LO, WB_COL_INK_WHITE)
+        } else {
+            let f: u32 = if hovered { th.tokens.surface_3 } else { th.tokens.surface_2 }
+            (f, WB_COL_BTN_HI, WB_COL_BTN_LO, th.tokens.text_primary)
+        }
+        let ink: u32 = if enabled && (ink_override & 0xFFu32) != 0u32 { ink_override } else { base_ink }
+        wb_frame1(mut ctx, sr, outer)
+        let tl_c: u32 = if pressed { lo } else { hi }
+        let br_c: u32 = if pressed { hi } else { lo }
+        wb_bevel1(mut ctx, sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32, face, tl_c, br_c)
+        if label.len() > 0u64 && sr.w > 6.0f32 {
+            let fit: str = wb_truncate(ctx, label, sr.w - 6.0f32)
+            let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+            let tx: f32 = sr.x + wb_floor((sr.w - tw) * 0.5f32)
+            let ty: f32 = sr.y + wb_floor((sr.h - WB_FONT_H) * 0.5f32) + (if pressed { 1.0f32 } else { 0.0f32 })
+            wb_text(mut ctx, fit, tx, ty, ink)
+        }
+    }
+
+    ui.push_ui_node(
+        mut ctx,
+        id,
+        role,
+        label,
+        if checked { 1.0f32 } else { 0.0f32 },
+        checked,
+        enabled,
+        pressed,
+        sr,
+    )
+    clicked
+}
+
+priv fn wb_button(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    enabled: bool,
+    primary: bool,
+) -> bool {
+    wb_button_role(mut ctx, th, id, marrow.UiRole.Button, label, r, enabled, primary, false, 0u32)
+}
+
+priv fn wb_tab(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    label: str,
+    r: marrow.Rect,
+    active: bool,
+) -> bool {
+    let sr: marrow.Rect = marrow.Rect {
+        x: wb_floor(r.x),
+        y: wb_floor(r.y),
+        w: wb_floor(r.w),
+        h: wb_floor(r.h),
+    }
+    let hovered: bool = ui.is_hovered(ctx, sr)
+    if hovered {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let injected: bool = ui.consume_click(mut ctx, id)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+
+    if sr.w >= 6.0f32 && sr.h >= 6.0f32 {
+        let dy: f32 = if active { 0.0f32 } else { 2.0f32 }
+        let ty0: f32 = sr.y + dy
+        let th0: f32 = sr.h - dy
+        let outer: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        let face: u32 = if active {
+            th.tokens.surface_2
+        } else if hovered {
+            WB_COL_TAB_HOVER
+        } else {
+            WB_COL_TAB_IDLE
+        }
+        let hi: u32 = if active { WB_COL_BTN_HI } else { th.tokens.bevel_light }
+        let lo: u32 = if active { WB_COL_BTN_LO } else { th.tokens.bevel_dark }
+        wb_fill(mut ctx, sr.x + 1.0f32, ty0, sr.w - 2.0f32, 1.0f32, outer)
+        wb_fill(mut ctx, sr.x, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, outer)
+        wb_fill(mut ctx, sr.x + sr.w - 1.0f32, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, outer)
+        wb_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, sr.w - 2.0f32, th0 - 1.0f32, face)
+        wb_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, sr.w - 2.0f32, 1.0f32, hi)
+        wb_fill(mut ctx, sr.x + 1.0f32, ty0 + 1.0f32, 1.0f32, th0 - 1.0f32, hi)
+        wb_fill(mut ctx, sr.x + sr.w - 2.0f32, ty0 + 2.0f32, 1.0f32, th0 - 2.0f32, lo)
+        if !active {
+            wb_fill(mut ctx, sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32, th.tokens.border_outer)
+        }
+        let ink: u32 = if active {
+            WB_COL_INK_WHITE
+        } else if hovered {
+            th.tokens.text_primary
+        } else {
+            th.tokens.text_secondary
+        }
+        let fit: str = wb_truncate(ctx, label, sr.w - 8.0f32)
+        let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+        let tx: f32 = sr.x + wb_floor((sr.w - tw) * 0.5f32)
+        let ty: f32 = ty0 + wb_floor((th0 - WB_FONT_H) * 0.5f32) + 1.0f32
+        wb_text(mut ctx, fit, tx, ty, ink)
+    }
+
+    ui.push_ui_node(
+        mut ctx,
+        id,
+        marrow.UiRole.Tab,
+        label,
+        if active { 1.0f32 } else { 0.0f32 },
+        active,
+        true,
+        hovered && ctx.mouse_down,
+        sr,
+    )
+    clicked
+}
+
+priv fn wb_text_field(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    read_only: bool,
+    no_history: bool,
+) -> ui.TextFieldEvent {
+    let sr: marrow.Rect = marrow.Rect {
+        x: wb_floor(r.x),
+        y: wb_floor(r.y),
+        w: wb_floor(r.w),
+        h: wb_floor(r.h),
+    }
+    let bg: u32 = if read_only { BUILTIN_COL_WELL_BG } else { th.tokens.surface_1 }
+    wb_fill(mut ctx, sr.x, sr.y, sr.w, sr.h, bg)
+    let inner: marrow.Rect = marrow.Rect {
+        x: sr.x + 3.0f32,
+        y: sr.y + 1.0f32,
+        w: wb_max(sr.w - 6.0f32, 0.0f32),
+        h: wb_max(sr.h - 2.0f32, 0.0f32),
+    }
+    let opts: u8 = marrow.EDIT_FLAG_BORDERLESS
+        | (if read_only { marrow.EDIT_FLAG_READ_ONLY } else { 0u8 })
+        | (if no_history { marrow.EDIT_FLAG_NO_HISTORY } else { 0u8 })
+    let ev: ui.TextFieldEvent = ui.draw_text_field_flags(mut ctx, id, inner, placeholder, max_chars, false, opts)
+    let outer_hov: bool = ev.hovered || ui.is_hovered(ctx, sr)
+    if outer_hov {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    let border_col: u32 = if read_only {
+        WB_COL_BTN_DISABLED_HI
+    } else if ev.focused {
+        th.tokens.border_focus
+    } else if outer_hov {
+        WB_COL_INPUT_HOVER
+    } else {
+        th.tokens.border_inner
+    }
+    wb_frame1(mut ctx, sr, border_col)
+    ev
+}
+
+priv fn wb_scroll_well(
+    mut ctx: ui.UiContext,
+    well_r: marrow.Rect,
+    track_r: marrow.Rect,
+    offset: u64,
+    visible: u64,
+    total: u64,
+) -> u64 {
+    if visible == 0u64 || total <= visible {
+        return 0u64
+    }
+    let max_off: u64 = total - visible
+    let cur: u64 = if offset > max_off { max_off } else { offset }
+    if ui.is_hovered(ctx, well_r) && ctx.scroll_y != 0.0f32 && std.f32.is_finite(ctx.scroll_y) {
+        if ctx.scroll_y > 0.0f32 {
+            let step: u64 = if ctx.scroll_y >= 2.0f32 { 3u64 } else { 1u64 }
+            cur = if cur > step { cur - step } else { 0u64 }
+        } else {
+            let step: u64 = if ctx.scroll_y <= -2.0f32 { 3u64 } else { 1u64 }
+            let next: u64 = std.u64.saturating_add(cur, step)
+            cur = if next > max_off { max_off } else { next }
+        }
+    }
+
+    let tx: f32 = wb_floor(track_r.x)
+    let ty: f32 = wb_floor(track_r.y)
+    let tw: f32 = wb_floor(track_r.w)
+    let th: f32 = wb_floor(track_r.h)
+    if tw >= 4.0f32 && th >= 8.0f32 {
+        let ratio: f32 = visible.to_f32() / total.to_f32()
+        let min_thumb: f32 = wb_min(10.0f32, th)
+        let thumb_h: f32 = wb_max(min_thumb, wb_floor(th * ratio))
+        let travel: f32 = wb_max(th - thumb_h, 0.0f32)
+        if ui.is_hovered(ctx, track_r) && ctx.mouse_down && travel > 0.0f32 {
+            let rel: f32 = (ctx.mouse_y - ty - thumb_h * 0.5f32) / travel
+            let clamped_rel: f32 = if rel <= 0.0f32 { 0.0f32 } else if rel >= 1.0f32 { 1.0f32 } else { rel }
+            let picked: u64 = std.f32.round(clamped_rel * max_off.to_f32()).to_u64()
+            cur = if picked > max_off { max_off } else { picked }
+        }
+        let thumb_y: f32 = if travel > 0.0f32 {
+            ty + wb_floor(travel * (cur.to_f32() / max_off.to_f32()))
+        } else {
+            ty
+        }
+        wb_fill(mut ctx, tx, ty, tw, th, WB_COL_SCROLL_TRACK)
+        wb_bevel1(mut ctx, tx, thumb_y, tw, thumb_h, WB_COL_SCROLL_THUMB, WB_COL_SCROLL_HI, WB_COL_SCROLL_LO)
+    }
+    cur
+}
+
+priv fn wb_draw_footer_status(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    comp: agent.CompanionSnapshot,
+    status_msg: str,
+    status_is_err: bool,
+    ro_full: str,
+) {
+    let comp_lbl: str = wb_companion_label(comp)
+    let dot_col: u32 = if comp.connected { BUILTIN_COL_STATUS_OK } else { BUILTIN_COL_STATUS_IDLE }
+    let comp_col: u32 = if comp.connected { th.tokens.text_secondary } else { th.tokens.text_muted }
+    let text_y: f32 = y + 1.0f32
+    wb_fill(mut ctx, x, y + 3.0f32, 4.0f32, 4.0f32, dot_col)
+    let lx: f32 = x + 7.0f32
+    let avail: f32 = wb_max(w - 7.0f32, 0.0f32)
+
+    let (right_txt, right_col): (str, u32) = if status_msg.len() > 0u64 {
+        (status_msg.clone(), if status_is_err { BUILTIN_COL_STATUS_ERR } else { th.tokens.text_secondary })
+    } else if ro_full.len() > 0u64 {
+        (ro_full.clone(), BUILTIN_COL_STATUS_WARN)
+    } else {
+        ("", th.tokens.text_muted)
+    }
+
+    let left_fit: str = wb_truncate(ctx, comp_lbl, avail)
+    let left_w: f32 = ui.measure_text_ctx(ctx, left_fit, 1.0f32)
+    wb_text(mut ctx, left_fit, lx, text_y, comp_col)
+
+    if right_txt.len() > 0u64 {
+        let rem: f32 = avail - left_w - 8.0f32
+        if rem >= 36.0f32 {
+            let r_fit: str = wb_truncate(ctx, right_txt, rem)
+            let rw: f32 = ui.measure_text_ctx(ctx, r_fit, 1.0f32)
+            wb_text(mut ctx, r_fit, x + w - rw, text_y, right_col)
+        }
+    }
+
+    let node_lbl: str = if status_msg.len() > 0u64 {
+        "${comp_lbl} | ${status_msg}"
+    } else {
+        comp_lbl
+    }
+    ui.push_ui_node(
+        mut ctx,
+        "wb.status",
+        marrow.UiRole.Text,
+        node_lbl,
+        if comp.connected { 1.0f32 } else { 0.0f32 },
+        comp.connected,
+        true,
+        false,
+        marrow.Rect { x: wb_floor(x), y: wb_floor(y), w: wb_floor(w), h: 10.0f32 },
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Safe in-draw close and queued agent actions (never re-enters SLOT_UI)
+// -----------------------------------------------------------------------------
+
+priv fn wb_close_screen_in_draw(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+) needs { sys.SysC, RtC } {
+    core.pending_builtin_screen = 0u16
+    if core.builtin_screen != SCREEN_WORKBENCH {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let owns_bridge: bool = rt_bridge_has_marrow_screen(b_sl[0u64])
+            && b_sl[0u64].active_screen_id == SCREEN_WORKBENCH.to_u32()
+        let ok: bool = if owns_bridge {
+            rtw_close_screen(mut b_sl[0u64])
+        } else {
+            true
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if !ok {
+            return
+        }
+    }
+    core.builtin_screen = 0u16
+    // Drop buffered prompt input and key-tap edges so same-frame close cannot leak to mods.
+    core.typed_chars.clear()
+    core.typed_keys.clear()
+    core.keys_tapped_frame = [0u64; 8]
+    core.keys_tapped_tick = [0u64; 8]
+    // Ensure HOOK_HUD_2D emits OUT_GRAB_CURSOR even when closed on its first rendered frame.
+    core.prev_builtin_screen_open = true
+    let shown_now: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN)
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, shown_now & (~RT_MC_SCREEN_MARROW))
+    ui.clear_focus(mut ctx)
+    core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
+    rt_release_focused_captured_keys(mut core)
+    if core.initialized {
+        rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+    }
+}
+
+priv fn wb_queue_reload(
+    mut core: RuntimeCore,
+    mut st: WorkbenchUiState,
+    slot: u32,
+    mod_id: str,
+    now_ns: u64,
+) needs { RtC } {
+    if !agent.is_dev_mutation_allowed(core.agent) || slot >= MAX_MOD_SLOTS {
+        return
+    }
+    if agent.is_companion_connected(core.agent, now_ns) && agent.is_valid_agent_mod_id(mod_id) {
+        match agent.enqueue_mod_job(mut core.agent, "reload", mod_id, "", "", now_ns) {
+            .Ok { value: id } => {
+                rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued reload job #${id} for ${mod_id}.")
+                st.status_msg = "Queued reload #${id}."
+                st.status_is_err = false
+            },
+            .Err { error } => {
+                st.status_msg = error.2
+                st.status_is_err = true
+            },
+        }
+        return
+    }
+    let i: u64 = 0u64
+    while i < core.agent.pending_reloads.len() {
+        if core.agent.pending_reloads[i].slot == slot && core.agent.pending_reloads[i].path.len() == 0u64 {
+            st.status_msg = "Reload already queued."
+            st.status_is_err = false
+            return
+        }
+        i += 1u64
+    }
+    if core.agent.pending_reloads.len() >= WB_MAX_PENDING_RELOADS {
+        st.status_msg = "Reload queue full."
+        st.status_is_err = true
+        return
+    }
+    core.agent.pending_reloads.push(agent.PendingReload {
+        slot: slot,
+        path: "",
+        client_id: .None,
+    })
+    rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Queued reload for ${mod_id} (slot ${slot}).")
+    st.status_msg = "Queued reload for ${mod_id}."
+    st.status_is_err = false
+}
+
+priv fn wb_queue_rollback(
+    mut core: RuntimeCore,
+    mut st: WorkbenchUiState,
+    mod_id: str,
+    prev_rev: u32,
+    now_ns: u64,
+) needs { RtC } {
+    if !agent.is_dev_mutation_allowed(core.agent) || !agent.is_valid_agent_mod_id(mod_id) {
+        return
+    }
+    let hints: agent.ClotHeaderHints = agent.ClotHeaderHints {
+        has_mcnt: false,
+        has_assets: false,
+        has_data: false,
+        mod_id: "",
+    }
+    match agent.enqueue_pack_load_request(
+        mut core.agent,
+        .None,
+        "rollback",
+        "",
+        "",
+        mod_id,
+        false,
+        0u32,
+        false,
+        "workbench",
+        "",
+        hints,
+        now_ns,
+    ) {
+        .Ok { value: req_id } => {
+            rt_pack_swap_push_notice(CLIENT_NOTICE_INFO, "Rolling back ${mod_id} to r${prev_rev} (req #${req_id})...")
+            st.status_msg = "Rolling back to r${prev_rev}..."
+            st.status_is_err = false
+        },
+        .Err { error } => {
+            st.status_msg = error.2
+            st.status_is_err = true
+        },
+    }
+}
+
+priv fn wb_queue_toggle(
+    mut core: RuntimeCore,
+    mut st: WorkbenchUiState,
+    slot: u32,
+    mod_id: str,
+    want_on: bool,
+    was_quarantined: bool,
+) {
+    if !agent.is_dev_mutation_allowed(core.agent) || slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let i: u64 = 0u64
+    let updated: bool = false
+    while i < core.agent.pending_toggles.len() {
+        if core.agent.pending_toggles[i].0 == slot {
+            core.agent.pending_toggles[i] = (slot, want_on)
+            updated = true
+            break
+        }
+        i += 1u64
+    }
+    if !updated {
+        if core.agent.pending_toggles.len() >= WB_MAX_PENDING_TOGGLES {
+            st.status_msg = "Toggle queue full."
+            st.status_is_err = true
+            return
+        }
+        core.agent.pending_toggles.push((slot, want_on))
+    }
+    st.status_msg = if want_on && was_quarantined {
+        "Restarting ${mod_id}..."
+    } else if want_on {
+        "Enabling ${mod_id}..."
+    } else {
+        "Disabling ${mod_id}..."
+    }
+    st.status_is_err = false
+}
+
+// -----------------------------------------------------------------------------
+// Mods tab
+// -----------------------------------------------------------------------------
+
+priv fn wb_draw_budget_meter(
+    mut ctx: ui.UiContext,
+    budget: CdylibBudget,
+    right_x: f32,
+    y: f32,
+    max_w: f32,
+    h: f32,
+) {
+    if max_w < 36.0f32 {
+        return
+    }
+    let lbl: str = "libs ${budget.total_loaded}/${budget.hard_cap}"
+    let fit: str = wb_truncate(ctx, lbl, max_w)
+    let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+    let mw: f32 = wb_floor(wb_min(max_w, wb_max(tw, 56.0f32)))
+    let mx: f32 = wb_floor(right_x - mw)
+    let col: u32 = rt_workbench_budget_color(budget)
+    let fill_col: u32 = if col == BUILTIN_COL_INK_MUTED { BUILTIN_COL_INK_SECONDARY } else { col }
+
+    wb_text(mut ctx, fit, right_x - tw, y + 1.0f32, col)
+
+    let bar_y: f32 = y + h - 5.0f32
+    let bar_h: f32 = 4.0f32
+    wb_fill(mut ctx, mx, bar_y, mw, bar_h, BUILTIN_COL_WELL_BG)
+    wb_frame1(mut ctx, marrow.Rect { x: mx, y: bar_y, w: mw, h: bar_h }, BUILTIN_COL_WELL_BEVEL_BR)
+    if budget.hard_cap > 0u32 && budget.total_loaded > 0u32 && mw > 2.0f32 {
+        let inner_w: f32 = mw - 2.0f32
+        let frac: f32 = wb_min(1.0f32, budget.total_loaded.to_f32() / budget.hard_cap.to_f32())
+        let fw: f32 = wb_max(1.0f32, wb_floor(inner_w * frac))
+        wb_fill(mut ctx, mx + 1.0f32, bar_y + 1.0f32, fw, bar_h - 2.0f32, fill_col)
+    }
+
+    let warn: bool = budget.warn_at > 0u32 && budget.total_loaded >= budget.warn_at
+    ui.push_ui_node(
+        mut ctx,
+        "wb.budget",
+        marrow.UiRole.Text,
+        lbl,
+        budget.total_loaded.to_f32(),
+        warn,
+        true,
+        false,
+        marrow.Rect { x: mx, y: wb_floor(y), w: mw, h: wb_floor(h) },
+    )
+}
+
+priv fn wb_format_detail_line(row: kit_studio.ModRowDataEx, prev_rev: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str(row.id)
+    if row.version.len() > 0u64 {
+        out.push_byte(' ')
+        if !row.version.starts_with("v") && !row.version.starts_with("V") {
+            out.push_byte('v')
+        }
+        out.push_str(row.version)
+    }
+    if row.has_rev {
+        out.push_str(" r")
+        out.push_u64(row.rev.to_u64())
+    }
+    out.push_str(" · ")
+    if row.quarantined {
+        out.push_str("Quarantined")
+    } else if !row.enabled {
+        out.push_str("Disabled")
+    } else if row.server_owned {
+        out.push_str("Server-owned")
+    } else {
+        out.push_str("Enabled")
+    }
+    if row.server_owned && (row.quarantined || !row.enabled) {
+        out.push_str(" (server)")
+    }
+    out.push_str(" · ")
+    out.push_u64(row.last_us.to_u64())
+    out.push_str(" us/t")
+    if row.traps > 0u32 {
+        out.push_str(" · traps=")
+        out.push_u64(row.traps.to_u64())
+    }
+    if row.can_rollback {
+        out.push_str(" · prev r")
+        out.push_u64(prev_rev.to_u64())
+    }
+    out.push_str(" · slot ")
+    out.push_u64(row.slot.to_u64())
+    wb_bytes_str(out)
+}
+
+priv fn wb_draw_mods_tab(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    body: marrow.Rect,
+    mut st: WorkbenchUiState,
+    comp: agent.CompanionSnapshot,
+    budget: CdylibBudget,
+    can_mutate: bool,
+    ro_full: str,
+    now_ns: u64,
+) needs { RtC } {
+    let bx: f32 = body.x
+    let bw: f32 = body.w
+    let cy: f32 = body.y
+    let filter_h: f32 = 16.0f32
+    let detail_h: f32 = 10.0f32
+    let action_h: f32 = 16.0f32
+    let status_h: f32 = 10.0f32
+    let fixed_h: f32 = (filter_h + 4.0f32) + 4.0f32 + (detail_h + 3.0f32) + (action_h + 4.0f32) + status_h
+    let well_h: f32 = wb_max(wb_floor(body.h - fixed_h), 24.0f32)
+
+    let (rows, extras) = wb_collect_mods(core)
+
+    // 1. Filter input + mod count label.
+    let count_lbl: str = if rows.len() == 1u64 { "1 mod" } else { "${rows.len()} mods" }
+    let count_w: f32 = wb_floor(ui.measure_text_ctx(ctx, count_lbl, 1.0f32))
+    let show_count: bool = bw >= count_w + 80.0f32
+    let filter_w: f32 = if show_count { bw - count_w - 8.0f32 } else { bw }
+    let f_ev: ui.TextFieldEvent = wb_text_field(
+        mut ctx,
+        th,
+        "wb.filter",
+        marrow.Rect { x: bx, y: cy, w: filter_w, h: filter_h },
+        "Filter mods...",
+        WB_MAX_FILTER_CHARS,
+        false,
+        true,
+    )
+    if show_count {
+        wb_text(mut ctx, count_lbl, bx + bw - count_w, cy + 4.0f32, th.tokens.text_muted)
+    }
+    cy += filter_h + 4.0f32
+
+    // Resolve current selection by mod_id (auto-select first row when none selected).
+    let sel_idx: Option<u64> = .None
+    if st.selected_mod_id.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows[i].id == st.selected_mod_id {
+                sel_idx = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    if sel_idx is .None {
+        if !rows.is_empty() {
+            sel_idx = .Some(0u64)
+            st.selected_mod_id = rows[0u64].id.clone()
+        } else {
+            st.selected_mod_id = ""
+        }
+    }
+    let sel_slot: Option<u32> = match sel_idx {
+        .Some(idx) => .Some(rows[idx].slot),
+        .None => .None,
+    }
+
+    // 2. Single recessed scrollable mod list well via `kit_studio.mod_list_view_ex`.
+    let well_lr: layout.Rect = layout.rect(bx, cy, bw, well_h)
+    let list_opts: kit_studio.ModListViewOpts = kit_studio.ModListViewOpts {
+        read_only: !can_mutate,
+        show_inline_actions: false,
+        show_rollback: false,
+        selected_slot: sel_slot,
+    }
+    let list_act: kit_studio.ModListActionEx = kit_studio.mod_list_view_ex(
+        mut ctx,
+        th,
+        "wb.mods",
+        rows.view_of(),
+        f_ev.text,
+        well_lr,
+        list_opts,
+    )
+    if rows.is_empty() && well_h >= 38.0f32 && bw > 24.0f32 {
+        let hint: str = if can_mutate {
+            "Switch to Build to create a mod, or run /mod load."
+        } else {
+            "No Marrow mods are active in this session."
+        }
+        wb_text(mut ctx, wb_truncate(ctx, hint, bw - 16.0f32), bx + 8.0f32, cy + 20.0f32, th.tokens.text_muted)
+    }
+    match list_act {
+        .Select { slot } => {
+            let i: u64 = 0u64
+            while i < rows.len() {
+                if rows[i].slot == slot {
+                    st.selected_mod_id = rows[i].id.clone()
+                    sel_idx = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+        },
+        .None => {},
+        .Toggle { .. } => {},
+        .Reload { .. } => {},
+        .Rollback { .. } => {},
+    }
+    cy += well_h + 4.0f32
+
+    // 3. Selected-mod detail line.
+    let (det_txt, det_col): (str, u32) = match sel_idx {
+        .Some(idx) => {
+            let c: u32 = if rows[idx].quarantined {
+                BUILTIN_COL_STATUS_ERR
+            } else {
+                th.tokens.text_secondary
+            }
+            (wb_format_detail_line(rows[idx], extras[idx].prev_rev), c)
+        },
+        .None => ("No mod selected.", th.tokens.text_muted),
+    }
+    wb_text(mut ctx, wb_truncate(ctx, det_txt, bw), bx, cy + 1.0f32, det_col)
+    ui.push_ui_node(
+        mut ctx,
+        "wb.detail",
+        marrow.UiRole.Text,
+        det_txt,
+        0.0f32,
+        false,
+        true,
+        false,
+        marrow.Rect { x: wb_floor(bx), y: wb_floor(cy), w: wb_floor(bw), h: detail_h },
+    )
+    cy += detail_h + 3.0f32
+
+    // 4. Selected-mod action bar + subtle BLD-001 cdylib budget meter.
+    let (has_sel, s_slot, s_id, s_en, s_quar, s_srv, s_can_rb, s_prev_rev): (bool, u32, str, bool, bool, bool, bool, u32) = match sel_idx {
+        .Some(idx) => (
+            true,
+            rows[idx].slot,
+            rows[idx].id.clone(),
+            rows[idx].enabled,
+            rows[idx].quarantined,
+            rows[idx].server_owned,
+            rows[idx].can_rollback,
+            extras[idx].prev_rev,
+        ),
+        .None => (false, 0u32, "", false, false, false, false, 0u32),
+    }
+    let sel_mut: bool = can_mutate && has_sel && !s_srv
+    let valid_id: bool = has_sel && agent.is_valid_agent_mod_id(s_id)
+
+    let gap: f32 = 4.0f32
+    let base_rel_w: f32 = 54.0f32
+    let base_rb_w: f32 = 62.0f32
+    let base_tog_w: f32 = 48.0f32
+    let base_ed_w: f32 = 48.0f32
+    let base_sum: f32 = base_rel_w + base_rb_w + base_tog_w + base_ed_w + gap * 3.0f32
+    let scale: f32 = if bw < base_sum && base_sum > 0.0f32 { (bw - gap * 3.0f32) / (base_sum - gap * 3.0f32) } else { 1.0f32 }
+    let rel_w: f32 = wb_max(16.0f32, wb_floor(base_rel_w * scale))
+    let rb_w: f32 = wb_max(16.0f32, wb_floor(base_rb_w * scale))
+    let tog_w: f32 = wb_max(16.0f32, wb_floor(base_tog_w * scale))
+    let ed_w: f32 = wb_max(16.0f32, wb_floor(base_ed_w * scale))
+
+    let ax: f32 = bx
+    if wb_button(mut ctx, th, "wb.reload", "Reload", marrow.Rect { x: ax, y: cy, w: rel_w, h: action_h }, sel_mut, false) {
+        wb_queue_reload(mut core, mut st, s_slot, s_id, now_ns)
+    }
+    ax += rel_w + gap
+
+    if wb_button(mut ctx, th, "wb.rollback", "Rollback", marrow.Rect { x: ax, y: cy, w: rb_w, h: action_h }, sel_mut && s_can_rb && valid_id, false) {
+        wb_queue_rollback(mut core, mut st, s_id, s_prev_rev, now_ns)
+    }
+    ax += rb_w + gap
+
+    let is_on: bool = has_sel && s_en && !s_quar
+    let tog_lbl: str = if is_on { "[ON]" } else { "[OFF]" }
+    let tog_ink: u32 = if is_on { BUILTIN_COL_STATUS_OK } else if s_quar { BUILTIN_COL_STATUS_WARN } else { th.tokens.text_secondary }
+    if wb_button_role(
+        mut ctx,
+        th,
+        "wb.toggle",
+        marrow.UiRole.Toggle,
+        tog_lbl,
+        marrow.Rect { x: ax, y: cy, w: tog_w, h: action_h },
+        sel_mut,
+        false,
+        is_on,
+        tog_ink,
+    ) {
+        let want_on: bool = if s_quar { true } else { !s_en }
+        wb_queue_toggle(mut core, mut st, s_slot, s_id, want_on, s_quar)
+    }
+    ax += tog_w + gap
+
+    if wb_button(mut ctx, th, "wb.edit_mode", "Edit", marrow.Rect { x: ax, y: cy, w: ed_w, h: action_h }, sel_mut && valid_id, true) {
+        st.edit_mod_id = s_id.clone()
+        st.active_tab = WB_TAB_BUILD
+        st.status_msg = ""
+        st.status_is_err = false
+        ui.clear_focus(mut ctx)
+    }
+    ax += ed_w
+
+    let budget_avail: f32 = (bx + bw) - (ax + 8.0f32)
+    wb_draw_budget_meter(mut ctx, budget, bx + bw, cy, budget_avail, action_h)
+    cy += action_h + 4.0f32
+
+    // 5. Companion status & transient feedback line.
+    wb_draw_footer_status(mut ctx, th, bx, cy, bw, comp, st.status_msg, st.status_is_err, ro_full)
+}
+
+// -----------------------------------------------------------------------------
+// Build tab
+// -----------------------------------------------------------------------------
+
+priv fn wb_draw_phase_bar(
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    job_opt: Option<WbJobView>,
+    last_phase_job_id: u64,
+    last_active_step: u8,
+) {
+    let (phase_str, cancel_req, jid): (str, bool, u64) = match job_opt {
+        .Some(j) => (j.phase.clone(), j.cancel_requested, j.id),
+        .None => ("idle", false, 0u64),
+    }
+    let is_ready: bool = phase_str == "ready"
+    let is_failed: bool = phase_str == "failed"
+    let is_cancelled: bool = phase_str == "cancelled"
+    let is_idle: bool = phase_str == "idle"
+    let cur_step: u8 = rt_workbench_phase_step(phase_str)
+    let fail_step: u8 = if jid != 0u64 && last_phase_job_id == jid { last_active_step } else { 255u8 }
+
+    let gap: f32 = 2.0f32
+    let total_gap: f32 = gap * 6.0f32
+    let usable: f32 = wb_max(w - total_gap, 7.0f32)
+    let base_seg: f32 = wb_floor(usable / 7.0f32)
+    let bar_h: f32 = 6.0f32
+    let sx: f32 = wb_floor(x)
+    let i: u64 = 0u64
+    while i < WB_PHASE_COUNT {
+        let seg_w: f32 = if i == WB_PHASE_COUNT - 1u64 {
+            wb_max(1.0f32, wb_floor(x + w) - sx)
+        } else {
+            wb_max(1.0f32, base_seg)
+        }
+        let iu: u8 = i.to_u8()
+        let (fill, hi, rim, lbl_col): (u32, u32, u32, u32) = if is_idle {
+            (BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BEVEL_BR, th.tokens.text_muted)
+        } else if is_ready {
+            (BUILTIN_COL_STATUS_OK, WB_COL_OK_HI, BUILTIN_COL_OUTLINE, BUILTIN_COL_STATUS_OK)
+        } else if is_failed {
+            if fail_step != 255u8 && iu < fail_step {
+                (BUILTIN_COL_STATUS_OK, WB_COL_OK_HI, BUILTIN_COL_OUTLINE, th.tokens.text_secondary)
+            } else if fail_step == iu || (fail_step == 255u8 && iu == 0u8) {
+                (BUILTIN_COL_STATUS_ERR, WB_COL_ERR_HI, BUILTIN_COL_OUTLINE, BUILTIN_COL_STATUS_ERR)
+            } else {
+                (BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BEVEL_BR, th.tokens.text_muted)
+            }
+        } else if is_cancelled {
+            if fail_step != 255u8 && iu <= fail_step {
+                (BUILTIN_COL_STATUS_IDLE, WB_COL_BTN_HI, BUILTIN_COL_OUTLINE, th.tokens.text_muted)
+            } else {
+                (BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BEVEL_BR, th.tokens.text_muted)
+            }
+        } else if cur_step < 7u8 && iu < cur_step {
+            (BUILTIN_COL_STATUS_OK, WB_COL_OK_HI, BUILTIN_COL_OUTLINE, th.tokens.text_secondary)
+        } else if cur_step < 7u8 && iu == cur_step {
+            if cancel_req {
+                (BUILTIN_COL_STATUS_ERR, WB_COL_ERR_HI, BUILTIN_COL_OUTLINE, BUILTIN_COL_STATUS_ERR)
+            } else {
+                (BUILTIN_COL_STATUS_WARN, WB_COL_WARN_HI, BUILTIN_COL_OUTLINE, th.tokens.text_primary)
+            }
+        } else {
+            (BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BG, BUILTIN_COL_WELL_BEVEL_BR, th.tokens.text_muted)
+        }
+
+        wb_frame1(mut ctx, marrow.Rect { x: sx, y: y, w: seg_w, h: bar_h }, rim)
+        if seg_w > 2.0f32 {
+            wb_fill(mut ctx, sx + 1.0f32, y + 1.0f32, seg_w - 2.0f32, bar_h - 2.0f32, fill)
+            wb_fill(mut ctx, sx + 1.0f32, y + 1.0f32, seg_w - 2.0f32, 1.0f32, hi)
+        }
+
+        if h >= bar_h + WB_FONT_H + 1.0f32 && seg_w >= 12.0f32 {
+            let full_l: str = wb_phase_label(i)
+            let pick_l: str = if ui.measure_text_ctx(ctx, full_l, 1.0f32) <= seg_w {
+                full_l
+            } else {
+                wb_truncate(ctx, wb_phase_label_short(i), seg_w)
+            }
+            let lw: f32 = ui.measure_text_ctx(ctx, pick_l, 1.0f32)
+            let lx: f32 = sx + wb_floor((seg_w - lw) * 0.5f32)
+            wb_text(mut ctx, pick_l, lx, y + bar_h + 2.0f32, lbl_col)
+        }
+
+        sx += seg_w + gap
+        i += 1u64
+    }
+
+    let val: f32 = if cur_step <= 7u8 { cur_step.to_f32() } else { -1.0f32 }
+    ui.push_ui_node(
+        mut ctx,
+        "wb.phases",
+        marrow.UiRole.Region,
+        phase_str,
+        val,
+        is_ready,
+        true,
+        false,
+        marrow.Rect { x: wb_floor(x), y: wb_floor(y), w: wb_floor(w), h: wb_floor(h) },
+    )
+}
+
+priv fn wb_job_banner(job_opt: Option<WbJobView>) -> Option<(str, u32, u32)> {
+    let .Some(j) = job_opt else {
+        return .None
+    }
+    if j.needs_restart {
+        let msg: str = if j.error.len() > 0u64 {
+            "Restart required: ${j.error}"
+        } else {
+            "Restart required to apply registry changes."
+        }
+        return .Some((move msg, WB_COL_BANNER_WARN_BG, BUILTIN_COL_STATUS_WARN))
+    }
+    if j.phase == "failed" {
+        if j.rolled_back {
+            let msg: str = if j.error.len() > 0u64 {
+                "Failed (rolled back): ${j.error}"
+            } else {
+                "Job #${j.id} failed (rolled back to previous revision)."
+            }
+            return .Some((move msg, WB_COL_BANNER_ERR_BG, BUILTIN_COL_STATUS_ERR))
+        }
+        let msg: str = if j.error.len() > 0u64 {
+            "Error: ${j.error}"
+        } else {
+            "Job #${j.id} failed."
+        }
+        return .Some((move msg, WB_COL_BANNER_ERR_BG, BUILTIN_COL_STATUS_ERR))
+    }
+    if j.phase == "cancelled" {
+        let msg: str = if j.error.len() > 0u64 {
+            "Job #${j.id}: ${j.error}"
+        } else {
+            "Job #${j.id} cancelled."
+        }
+        return .Some((move msg, WB_COL_BANNER_IDLE_BG, BUILTIN_COL_STATUS_WARN))
+    }
+    if j.error.len() > 0u64 {
+        return .Some(("Error: ${j.error}", WB_COL_BANNER_ERR_BG, BUILTIN_COL_STATUS_ERR))
+    }
+    if j.phase == "ready" {
+        let who: str = if j.mod_id.len() > 0u64 { j.mod_id.clone() } else { "job #${j.id}" }
+        let msg: str = if j.has_rev { "Ready: ${who} r${j.rev}" } else { "Ready: ${who}" }
+        return .Some((move msg, WB_COL_BANNER_OK_BG, BUILTIN_COL_STATUS_OK))
+    }
+    .None
+}
+
+priv fn wb_log_line_color(th: kit_studio.StudioTheme, line: str) -> u32 {
+    if wb_starts_with_icase(line, "error") || wb_starts_with_icase(line, "[err") || wb_starts_with_icase(line, "err:") {
+        return BUILTIN_COL_STATUS_ERR
+    }
+    if wb_starts_with_icase(line, "warn") || wb_starts_with_icase(line, "[warn") {
+        return BUILTIN_COL_STATUS_WARN
+    }
+    if wb_starts_with_icase(line, "ok:") || wb_starts_with_icase(line, "[ok") || wb_starts_with_icase(line, "ready") {
+        return BUILTIN_COL_STATUS_OK
+    }
+    th.tokens.text_secondary
+}
+
+priv fn wb_draw_build_tab(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    th: kit_studio.StudioTheme,
+    body: marrow.Rect,
+    mut st: WorkbenchUiState,
+    comp: agent.CompanionSnapshot,
+    can_mutate: bool,
+    ro_full: str,
+    now_ns: u64,
+) needs { RtC } {
+    let bx: f32 = body.x
+    let bw: f32 = body.w
+    let cy: f32 = body.y
+    let gap: f32 = 4.0f32
+
+    let hdr_h: f32 = 14.0f32
+    let prompt_h: f32 = 16.0f32
+    let consent_h: f32 = 44.0f32
+    let phase_h: f32 = 18.0f32
+    let banner_h: f32 = 13.0f32
+    let status_h: f32 = 10.0f32
+
+    let agent_allowed: bool = agent.is_agent_allowed(core.agent)
+    let show_consent: bool = can_mutate && !agent_allowed && !st.consent_dismissed
+
+    // 1. Mode / target header (`New mod` or `Editing: <mod_id> [x]`).
+    let cur_prompt_len: u64 = ui.text_field_text(ctx, "wb.prompt").len()
+    let right_hdr: str = if cur_prompt_len > 0u64 {
+        "${cur_prompt_len}/${agent.MOD_JOB_MAX_PROMPT_BYTES} B"
+    } else {
+        match wb_pick_focus_job_idx(core.agent) {
+            .Some(ji) => {
+                let jid: u64 = core.agent.wb_ext[0u64].jobs[ji].id
+                let jk: str = core.agent.wb_ext[0u64].jobs[ji].kind.clone()
+                "Job #${jid} (${jk})"
+            },
+            .None => "",
+        }
+    }
+    let rh_w: f32 = if right_hdr.len() > 0u64 { ui.measure_text_ctx(ctx, right_hdr, 1.0f32) } else { 0.0f32 }
+    let left_hdr_max: f32 = if rh_w > 0.0f32 && bw > rh_w + 80.0f32 { bw - rh_w - 8.0f32 } else { bw }
+
+    if st.edit_mod_id.len() > 0u64 {
+        let clr_w: f32 = 18.0f32
+        let lbl_max: f32 = wb_max(left_hdr_max - clr_w - 4.0f32, 16.0f32)
+        let raw_lbl: str = "Editing: ${st.edit_mod_id}"
+        let fit_lbl: str = wb_truncate(ctx, raw_lbl, lbl_max)
+        let lw: f32 = wb_floor(ui.measure_text_ctx(ctx, fit_lbl, 1.0f32))
+        wb_text(mut ctx, fit_lbl, bx, cy + 3.0f32, th.tokens.text_primary)
+        let clr_x: f32 = wb_min(bx + lw + 4.0f32, bx + bw - clr_w)
+        if wb_button_role(
+            mut ctx,
+            th,
+            "wb.edit_mode",
+            marrow.UiRole.Button,
+            "x",
+            marrow.Rect { x: clr_x, y: cy, w: clr_w, h: hdr_h },
+            can_mutate,
+            false,
+            true,
+            0u32,
+        ) {
+            st.edit_mod_id = ""
+            st.status_msg = "Switched to New mod."
+            st.status_is_err = false
+        }
+    } else {
+        let nm: str = "New mod"
+        let nm_w: f32 = wb_max(24.0f32, wb_floor(ui.measure_text_ctx(ctx, nm, 1.0f32)) + 2.0f32)
+        wb_text(mut ctx, nm, bx, cy + 3.0f32, th.tokens.text_primary)
+        ui.push_ui_node(
+            mut ctx,
+            "wb.edit_mode",
+            marrow.UiRole.Button,
+            nm,
+            0.0f32,
+            false,
+            false,
+            false,
+            marrow.Rect { x: wb_floor(bx), y: wb_floor(cy), w: wb_min(nm_w, bw), h: hdr_h },
+        )
+    }
+    if rh_w > 0.0f32 && bw > rh_w + 80.0f32 {
+        wb_text(mut ctx, right_hdr, bx + bw - rh_w, cy + 3.0f32, th.tokens.text_muted)
+    }
+    cy += hdr_h + 3.0f32
+
+    // 2. Prompt bar (up to 4,096 B) + `Build` (primary CTA) + `Cancel`.
+    let sub_w: f32 = wb_min(50.0f32, wb_max(24.0f32, wb_floor(bw * 0.20f32)))
+    let can_w: f32 = wb_min(52.0f32, wb_max(24.0f32, wb_floor(bw * 0.20f32)))
+    let pr_w: f32 = wb_max(bw - sub_w - can_w - gap * 2.0f32, 24.0f32)
+    let ph_txt: str = if !can_mutate {
+        "Read-only session"
+    } else if st.edit_mod_id.len() > 0u64 {
+        "Describe changes to ${st.edit_mod_id}..."
+    } else {
+        "Describe a mod to build..."
+    }
+    let p_ev: ui.TextFieldEvent = wb_text_field(
+        mut ctx,
+        th,
+        "wb.prompt",
+        marrow.Rect { x: bx, y: cy, w: pr_w, h: prompt_h },
+        ph_txt,
+        WB_MAX_PROMPT_CHARS,
+        !can_mutate,
+        false,
+    )
+    let (prompt_txt, was_clamped) = wb_clamp_prompt_bytes(p_ev.text)
+    if was_clamped {
+        ui.text_field_set_text(mut ctx, "wb.prompt", prompt_txt)
+        st.status_msg = "Prompt clamped to 4096 bytes."
+        st.status_is_err = false
+    }
+
+    let sub_x: f32 = bx + pr_w + gap
+    let submit_primary: bool = can_mutate && !show_consent
+    let submit_clicked: bool = wb_button(
+        mut ctx,
+        th,
+        "wb.submit",
+        "Build",
+        marrow.Rect { x: sub_x, y: cy, w: sub_w, h: prompt_h },
+        can_mutate,
+        submit_primary,
+    )
+
+    let has_cancellable: bool = wb_has_cancellable_job(core.agent)
+    let cancel_pending: bool = match wb_pick_focus_job_idx(core.agent) {
+        .Some(ji) => !agent.is_terminal_mod_job_phase(core.agent.wb_ext[0u64].jobs[ji].phase)
+            && core.agent.wb_ext[0u64].jobs[ji].cancel_requested,
+        .None => false,
+    }
+    let can_lbl: str = if cancel_pending && comp.connected { "Stopping" } else { "Cancel" }
+    let can_x: f32 = sub_x + sub_w + gap
+    let cancel_clicked: bool = wb_button(
+        mut ctx,
+        th,
+        "wb.cancel",
+        can_lbl,
+        marrow.Rect { x: can_x, y: cy, w: can_w, h: prompt_h },
+        can_mutate && has_cancellable,
+        false,
+    )
+
+    if can_mutate && (submit_clicked || p_ev.submitted) {
+        if !agent.is_agent_allowed(core.agent) {
+            st.consent_dismissed = false
+            show_consent = true
+            st.status_msg = "Click Allow Agent first."
+            st.status_is_err = false
+        } else if prompt_txt.trim().len() == 0u64 {
+            st.status_msg = "Enter a prompt first."
+            st.status_is_err = true
+        } else {
+            let is_edit: bool = st.edit_mod_id.len() > 0u64
+            let kind: str = if is_edit { "edit" } else { "new" }
+            let target_id: str = st.edit_mod_id.clone()
+            match agent.enqueue_mod_job(mut core.agent, kind, target_id, prompt_txt, "", now_ns) {
+                .Ok { value: jid } => {
+                    if submit_clicked && !p_ev.submitted {
+                        ui.text_field_push_history(mut ctx, "wb.prompt", prompt_txt)
+                    }
+                    ui.text_field_set_text(mut ctx, "wb.prompt", "")
+                    st.log_job_id = jid
+                    st.log_scroll = 0u64
+                    st.log_follow = true
+                    st.last_phase_job_id = jid
+                    st.last_active_step = 0u8
+                    if is_edit {
+                        rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued edit job #${jid} for ${target_id}.")
+                    } else {
+                        rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "Queued new mod job #${jid}.")
+                    }
+                    mc_warn_if_companion_offline(core, now_ns)
+                    st.status_msg = "Queued ${kind} job #${jid}."
+                    st.status_is_err = false
+                },
+                .Err { error } => {
+                    st.status_msg = error.2
+                    st.status_is_err = true
+                },
+            }
+        }
+    }
+    if can_mutate && cancel_clicked {
+        match agent.cancel_mod_job(mut core.agent, .None, now_ns) {
+            .Some((jid, phase, _cr)) => {
+                rt_mod_drain_agent_notices(mut core)
+                st.status_msg = if phase == "cancelled" {
+                    "Job #${jid} cancelled."
+                } else {
+                    "Cancel requested for #${jid}."
+                }
+                st.status_is_err = false
+            },
+            .None => {
+                st.status_msg = "No active job to cancel."
+                st.status_is_err = false
+            },
+        }
+    }
+    cy += prompt_h + 4.0f32
+
+    // 3. First-run `Allow Agent` confirmation plate (session-only, local SP dev mode only).
+    if show_consent {
+        let cr: marrow.Rect = marrow.Rect { x: bx, y: cy, w: bw, h: consent_h }
+        wb_fill(mut ctx, cr.x, cr.y, cr.w, cr.h, WB_COL_CONSENT_BG)
+        wb_frame1(mut ctx, cr, BUILTIN_COL_STATUS_WARN)
+
+        let pad: f32 = 6.0f32
+        let cw: f32 = wb_max(bw - pad * 2.0f32, 16.0f32)
+        wb_text(
+            mut ctx,
+            wb_truncate(ctx, "Allow local agent for this session?", cw),
+            bx + pad,
+            cy + 4.0f32,
+            BUILTIN_COL_STATUS_WARN,
+        )
+        wb_text(
+            mut ctx,
+            wb_truncate(ctx, "marrow dev --workbench can create/edit code in .marrow/dev/", cw),
+            bx + pad,
+            cy + 14.0f32,
+            th.tokens.text_secondary,
+        )
+        let allow_w: f32 = wb_min(78.0f32, wb_max(32.0f32, wb_floor(cw * 0.45f32)))
+        let cc_w: f32 = wb_min(50.0f32, wb_max(28.0f32, wb_floor(cw * 0.30f32)))
+        let btn_h: f32 = 15.0f32
+        let btn_y: f32 = cy + consent_h - btn_h - 4.0f32
+        let allow_x: f32 = bx + bw - pad - allow_w
+        let cc_x: f32 = allow_x - gap - cc_w
+        let line3_w: f32 = cc_x - (bx + pad) - 6.0f32
+        if line3_w >= 40.0f32 {
+            wb_text(
+                mut ctx,
+                wb_truncate(ctx, "and compile it under --sandbox.", line3_w),
+                bx + pad,
+                cy + 25.0f32,
+                th.tokens.text_secondary,
+            )
+        }
+        if wb_button(mut ctx, th, "wb.confirm_cancel", "Cancel", marrow.Rect { x: cc_x, y: btn_y, w: cc_w, h: btn_h }, true, false) {
+            st.consent_dismissed = true
+            st.status_msg = "Agent blocked for now."
+            st.status_is_err = false
+        }
+        // Keep at most one crimson primary CTA on the frame `wb.submit` re-opens a dismissed plate.
+        if wb_button(mut ctx, th, "wb.confirm_agent", "Allow Agent", marrow.Rect { x: allow_x, y: btn_y, w: allow_w, h: btn_h }, true, !submit_primary) {
+            agent.set_agent_allowed(mut core.agent, true)
+            st.consent_dismissed = false
+            rt_pack_swap_push_notice(CLIENT_NOTICE_OK, "External mod agent allowed for this local session.")
+            st.status_msg = "Agent allowed for this session."
+            st.status_is_err = false
+        }
+        cy += consent_h + 4.0f32
+    }
+
+    // Snapshot displayed job after handling any submit/cancel above.
+    let job_opt: Option<WbJobView> = wb_snapshot_focus_job(core.agent)
+    if job_opt is .Some(jv) {
+        let step: u8 = rt_workbench_phase_step(jv.phase)
+        if step < 7u8 {
+            st.last_phase_job_id = jv.id
+            st.last_active_step = step
+        } else if agent.is_terminal_mod_job_phase(jv.phase) && jv.seq > st.dismissed_terminal_seq {
+            st.dismissed_terminal_seq = jv.seq
+        }
+    }
+
+    // 4. 7-step chunky pixel phase bar.
+    wb_draw_phase_bar(mut ctx, th, bx, cy, bw, phase_h, job_opt, st.last_phase_job_id, st.last_active_step)
+    cy += phase_h + 3.0f32
+
+    // 5. Optional error / needs_restart / rollback / ready banner.
+    let banner_opt: Option<(str, u32, u32)> = wb_job_banner(job_opt)
+    if banner_opt is .Some((b_txt, b_bg, b_col)) {
+        let br: marrow.Rect = marrow.Rect { x: bx, y: cy, w: bw, h: banner_h }
+        wb_fill(mut ctx, br.x, br.y, br.w, br.h, b_bg)
+        wb_frame1(mut ctx, br, b_col)
+        wb_text(mut ctx, wb_truncate(ctx, b_txt, wb_max(bw - 8.0f32, 0.0f32)), bx + 4.0f32, cy + 3.0f32, b_col)
+        ui.push_ui_node(mut ctx, "wb.banner", marrow.UiRole.Text, b_txt, 0.0f32, false, true, false, br)
+        cy += banner_h + 3.0f32
+    }
+
+    // 6. Single recessed scrollable log well (auto-scrolls unless user scrolls up).
+    let bot_y: f32 = body.y + body.h
+    let status_y: f32 = bot_y - status_h
+    let well_h: f32 = wb_max(wb_floor(status_y - 3.0f32 - cy), 16.0f32)
+    let well_r: marrow.Rect = marrow.Rect { x: wb_floor(bx), y: wb_floor(cy), w: wb_floor(bw), h: well_h }
+    kit_studio.recessed_well(mut ctx, th, layout.rect(well_r.x, well_r.y, well_r.w, well_r.h))
+
+    let inner_x: f32 = well_r.x + 2.0f32
+    let inner_y: f32 = well_r.y + 2.0f32
+    let inner_w: f32 = wb_max(well_r.w - 4.0f32, 0.0f32)
+    let inner_h: f32 = wb_max(well_r.h - 4.0f32, 0.0f32)
+    let vis_rows: u64 = if inner_h >= WB_LOG_ROW_H { wb_floor(inner_h / WB_LOG_ROW_H).to_u64() } else { 0u64 }
+
+    let total_lines: u64 = match job_opt {
+        .Some(j) => j.log_lines.len(),
+        .None => 0u64,
+    }
+    let has_scroll: bool = vis_rows > 0u64 && total_lines > vis_rows && inner_w > WB_SCROLL_W + 24.0f32
+    let max_off: u64 = if vis_rows > 0u64 && total_lines > vis_rows { total_lines - vis_rows } else { 0u64 }
+
+    match job_opt {
+        .Some(j) => {
+            if st.log_job_id != j.id {
+                st.log_job_id = j.id
+                st.log_follow = true
+                st.log_scroll = max_off
+            }
+            let start_off: u64 = if st.log_follow { max_off } else { st.log_scroll }
+            let track_r: marrow.Rect = marrow.Rect {
+                x: inner_x + inner_w - WB_SCROLL_W,
+                y: inner_y,
+                w: WB_SCROLL_W,
+                h: inner_h,
+            }
+            let next_off: u64 = if has_scroll {
+                wb_scroll_well(mut ctx, well_r, track_r, start_off, vis_rows, total_lines)
+            } else {
+                0u64
+            }
+            st.log_scroll = next_off
+            st.log_follow = next_off >= max_off
+
+            let text_w: f32 = if has_scroll { inner_w - WB_SCROLL_W - 6.0f32 } else { inner_w - 4.0f32 }
+            let clip_w: f32 = if has_scroll { inner_w - WB_SCROLL_W - 2.0f32 } else { inner_w }
+            if clip_w > 0.0f32 && inner_h > 0.0f32 {
+                let _cl: u8 = ui.push_clip(mut ctx, marrow.Rect { x: inner_x, y: inner_y, w: clip_w, h: inner_h })
+                if total_lines == 0u64 && inner_h >= WB_FONT_H {
+                    let empty_s: str = if agent.is_terminal_mod_job_phase(j.phase) {
+                        "Job #${j.id} (${j.phase}) - no log output."
+                    } else {
+                        "Waiting for companion output..."
+                    }
+                    wb_text(mut ctx, wb_truncate(ctx, empty_s, text_w), inner_x + 3.0f32, inner_y + 2.0f32, th.tokens.text_muted)
+                } else {
+                    let ri: u64 = 0u64
+                    while ri < vis_rows && next_off + ri < total_lines {
+                        let ln: str = j.log_lines[next_off + ri].clone()
+                        let ly: f32 = inner_y + ri.to_f32() * WB_LOG_ROW_H + 1.0f32
+                        let lc: u32 = wb_log_line_color(th, ln)
+                        wb_text(mut ctx, wb_truncate(ctx, ln, text_w), inner_x + 3.0f32, ly, lc)
+                        ri += 1u64
+                    }
+                }
+                ui.pop_clip(mut ctx)
+            }
+        },
+        .None => {
+            st.log_scroll = 0u64
+            st.log_follow = true
+            if inner_w > 8.0f32 && inner_h >= WB_FONT_H {
+                let empty_s: str = if can_mutate {
+                    "No build jobs yet. Enter a prompt and click Build."
+                } else {
+                    "No build jobs in this session."
+                }
+                wb_text(mut ctx, wb_truncate(ctx, empty_s, inner_w - 6.0f32), inner_x + 3.0f32, inner_y + 2.0f32, th.tokens.text_muted)
+            }
+        },
+    }
+
+    let log_lbl: str = match job_opt {
+        .Some(j) => "Job #${j.id} (${total_lines} lines)",
+        .None => "No build jobs",
+    }
+    ui.push_ui_node(
+        mut ctx,
+        "wb.log",
+        marrow.UiRole.Region,
+        log_lbl,
+        st.log_scroll.to_f32(),
+        st.log_follow,
+        true,
+        false,
+        well_r,
+    )
+
+    // 7. Companion status & transient feedback line.
+    wb_draw_footer_status(mut ctx, th, bx, status_y, bw, comp, st.status_msg, st.status_is_err, ro_full)
+}
+
+// -----------------------------------------------------------------------------
+// Active-job HUD toast & zero-tax poll sync
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn wb_pick_toast_job_idx(core: RuntimeCore, now_ns: u64, dismissed_seq: u64) -> Option<u64> {
+    if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 || core.agent.remote_session {
+        return .None
+    }
+    let .Some(idx) = wb_pick_focus_job_idx(core.agent) else {
+        return .None
+    }
+    let phase: str = core.agent.wb_ext[0u64].jobs[idx].phase
+    if !agent.is_terminal_mod_job_phase(phase) {
+        return .Some(idx)
+    }
+    let seq: u64 = core.agent.wb_ext[0u64].jobs[idx].seq
+    if seq <= dismissed_seq {
+        return .None
+    }
+    let upd: u64 = core.agent.wb_ext[0u64].jobs[idx].updated_ns
+    if now_ns >= upd && (now_ns - upd) > WB_TOAST_HOLD_NS {
+        return .None
+    }
+    .Some(idx)
+}
+
+/// Synchronizes `core.wb_toast_active` (and refreshes `active_hooks_mask` when it flips).
+/// Never allocates `SLOT_WORKBENCH` and stays zero-alloc when no `ModJob` exists.
+priv fn rt_workbench_sync_toast_at(
+    mut core: RuntimeCore,
+    now_ns: u64,
+    frame_addr: u64,
+) needs { sys.SysC, RtC } {
+    let dismissed: u64 = wb_read_dismissed_seq()
+    let want: bool = wb_pick_toast_job_idx(core, now_ns, dismissed).is_some()
+    if want != core.wb_toast_active {
+        core.wb_toast_active = want
+        if core.initialized {
+            let fa: u64 = if frame_addr != 0u64 { frame_addr } else { core.frame_addr }
+            rt_refresh_active_hooks_mask(mut core, fa)
+        }
+    }
+}
+
+/// `rt_poll_ext` hook for `[SECTION: WORKBENCH]`. Zero-alloc when no job exists and toast is idle.
+priv fn rt_workbench_poll_ext(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+) needs { sys.SysC, RtC, std.sys.Clock } {
+    let no_jobs: bool = core.agent.wb_ext.is_empty() || core.agent.wb_ext[0u64].jobs.is_empty()
+    if no_jobs && !core.wb_toast_active {
+        return
+    }
+    rt_workbench_sync_toast_at(mut core, std.sys.Clock.now(), frame_addr)
+}
+
+/// Renders the compact top-right active-job HUD toast (`wb.toast`) when `0xFF01` is closed.
+/// Hidden under `F1` (`hud_hidden`) and while another built-in screen is open, never
+/// captures the mouse, and clears `core.wb_toast_active` once the 4 s hold expires.
+priv fn rt_workbench_draw_toast(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    hud_hidden: bool,
+    log_w: f32,
+    log_h: f32,
+) needs { sys.SysC, RtC, std.sys.Clock } {
+    rt_workbench_draw_toast_at(mut core, mut ctx, hud_hidden, log_w, log_h, std.sys.Clock.now())
+}
+
+priv fn rt_workbench_draw_toast_at(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    hud_hidden: bool,
+    log_w: f32,
+    log_h: f32,
+    now_ns: u64,
+) needs { sys.SysC, RtC } {
+    let dismissed: u64 = wb_read_dismissed_seq()
+    let .Some(idx) = wb_pick_toast_job_idx(core, now_ns, dismissed) else {
+        if core.wb_toast_active {
+            core.wb_toast_active = false
+            if core.initialized {
+                rt_refresh_active_hooks_mask(mut core, core.frame_addr)
+            }
+        }
+        return
+    }
+    if hud_hidden || core.builtin_screen != 0u16
+        || !std.f32.is_finite(log_w) || !std.f32.is_finite(log_h)
+        || log_w < 100.0f32 || log_h < 32.0f32
+    {
+        return
+    }
+
+    let j_id: u64 = core.agent.wb_ext[0u64].jobs[idx].id
+    let j_mod: str = core.agent.wb_ext[0u64].jobs[idx].mod_id.clone()
+    let j_kind: str = core.agent.wb_ext[0u64].jobs[idx].kind.clone()
+    let j_phase: str = core.agent.wb_ext[0u64].jobs[idx].phase.clone()
+    let j_cr: bool = core.agent.wb_ext[0u64].jobs[idx].cancel_requested
+    let j_has_rev: bool = core.agent.wb_ext[0u64].jobs[idx].has_rev
+    let j_rev: u32 = core.agent.wb_ext[0u64].jobs[idx].rev
+    let (nr, rb) = wb_job_flags(core.agent.wb_ext[0u64].jobs[idx])
+
+    let who: str = if j_mod.len() > 0u64 {
+        j_mod
+    } else if j_kind == "new" {
+        "new mod #${j_id}"
+    } else {
+        "${j_kind} #${j_id}"
+    }
+    let is_active: bool = !agent.is_terminal_mod_job_phase(j_phase)
+    let (state_lbl, tone): (str, u32) = if is_active {
+        let t: u32 = if j_cr { BUILTIN_COL_STATUS_ERR } else { BUILTIN_COL_STATUS_WARN }
+        (wb_phase_toast_text(j_phase, j_cr), t)
+    } else if j_phase == "ready" {
+        if nr {
+            let s: str = if j_has_rev { "Done (r${j_rev}) · restart" } else { "Done · restart needed" }
+            (move s, BUILTIN_COL_STATUS_WARN)
+        } else {
+            let s: str = if j_has_rev { "Done (r${j_rev})" } else { "Done" }
+            (move s, BUILTIN_COL_STATUS_OK)
+        }
+    } else if j_phase == "failed" {
+        let s: str = if rb {
+            "Failed (rolled back)"
+        } else if nr {
+            "Failed (restart required)"
+        } else {
+            "Failed"
+        }
+        (move s, BUILTIN_COL_STATUS_ERR)
+    } else {
+        ("Cancelled", BUILTIN_COL_STATUS_IDLE)
+    }
+
+    let hint: str = "[/mod]"
+    let pad: f32 = 5.0f32
+    let hint_w: f32 = ui.measure_text_ctx(ctx, hint, 1.0f32)
+    let who_w: f32 = ui.measure_text_ctx(ctx, who, 1.0f32)
+    let state_w: f32 = ui.measure_text_ctx(ctx, state_lbl, 1.0f32)
+    let line1_need: f32 = 7.0f32 + who_w + 8.0f32 + hint_w
+    let max_w: f32 = wb_floor(wb_min(WB_TOAST_MAX_W, log_w - WB_TOAST_MARGIN * 2.0f32))
+    let min_w: f32 = wb_min(WB_TOAST_MIN_W, max_w)
+    let pw: f32 = wb_floor(wb_max(min_w, wb_min(max_w, wb_max(line1_need, state_w) + pad * 2.0f32)))
+    let ph: f32 = if is_active { 26.0f32 } else { 24.0f32 }
+    let px: f32 = wb_floor(log_w - WB_TOAST_MARGIN - pw)
+    let py: f32 = WB_TOAST_MARGIN
+    let plate_r: marrow.Rect = marrow.Rect { x: px, y: py, w: pw, h: ph }
+
+    // Sharp 0px Jade/F3-style translucent plate (never captures mouse).
+    wb_fill(mut ctx, px, py, pw, ph, BUILTIN_COL_HUD_PLATE)
+    wb_frame1(mut ctx, plate_r, BUILTIN_COL_HUD_BORDER)
+    wb_fill(mut ctx, px + pad, py + 5.0f32, 4.0f32, 4.0f32, tone)
+
+    let who_max: f32 = wb_max(pw - pad * 2.0f32 - 7.0f32 - hint_w - 4.0f32, 12.0f32)
+    wb_text(mut ctx, wb_truncate(ctx, who, who_max), px + pad + 7.0f32, py + 3.0f32, BUILTIN_COL_INK_PRIMARY)
+    wb_text(mut ctx, hint, px + pw - pad - hint_w, py + 3.0f32, BUILTIN_COL_INK_MUTED)
+    wb_text(mut ctx, wb_truncate(ctx, state_lbl, pw - pad * 2.0f32), px + pad, py + 13.0f32, tone)
+
+    let step: u8 = rt_workbench_phase_step(j_phase)
+    if is_active && pw > 4.0f32 {
+        let bar_w: f32 = pw - 2.0f32
+        let done_steps: f32 = if step < 7u8 { (step.to_u64() + 1u64).to_f32() } else { 1.0f32 }
+        let fw: f32 = wb_max(2.0f32, wb_floor(bar_w * (done_steps / 7.0f32)))
+        wb_fill(mut ctx, px + 1.0f32, py + ph - 3.0f32, bar_w, 2.0f32, BUILTIN_COL_WELL_BG)
+        wb_fill(mut ctx, px + 1.0f32, py + ph - 3.0f32, fw, 2.0f32, tone)
+    }
+
+    let node_lbl: str = "${who}: ${state_lbl} ${hint}"
+    let node_val: f32 = if step <= 7u8 { step.to_f32() } else { -1.0f32 }
+    ui.push_ui_node(mut ctx, "wb.toast", marrow.UiRole.Panel, node_lbl, node_val, false, false, false, plate_r)
+}
+
+// -----------------------------------------------------------------------------
+// Entry point invoked from `builtin_ui.blood` `[SECTION: WORKBENCH]`
+// -----------------------------------------------------------------------------
+
+/// Renders the built-in `0xFF01` Mod Workbench modal screen under `owner_mod = "marrow"`.
+/// Caller must gate on `core.builtin_screen == SCREEN_WORKBENCH`. Stays visible under
+/// `F1` (`hud_hidden`) so an open modal `MarrowScreen` never traps the cursor invisibly.
+priv fn rt_workbench_ui_draw(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    log_w: f32,
+    log_h: f32,
+) needs { sys.SysC, RtC, std.sys.Clock } {
+    rt_workbench_ui_draw_at(mut core, mut ctx, log_w, log_h, std.sys.Clock.now())
+}
+
+priv fn rt_workbench_ui_draw_at(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    log_w: f32,
+    log_h: f32,
+    now_ns: u64,
+) needs { sys.SysC, RtC } {
+    if !std.f32.is_finite(log_w) || !std.f32.is_finite(log_h)
+        || log_w < 120.0f32 || log_h < 96.0f32
+        || (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
+    {
+        return
+    }
+    rt_mod_sync_agent_gate(mut core)
+    let is_remote: bool = core.agent.remote_session
+    let can_mutate: bool = core.initialized && agent.is_dev_mutation_allowed(core.agent)
+    let (ro_short, ro_full): (str, str) = if can_mutate {
+        ("", "")
+    } else {
+        wb_read_only_labels(core, is_remote)
+    }
+    let comp: agent.CompanionSnapshot = agent.companion_snapshot(core.agent, now_ns)
+    let budget: CdylibBudget = rt_read_cdylib_budget()
+
+    let th: kit_studio.StudioTheme = builtin_studio_theme()
+    let prev_tokens: theme.ThemeTokens = ctx.active_tokens
+    ctx.active_tokens = th.tokens
+
+    // Flat modal backdrop (no blur, matching Minecraft menu dim).
+    wb_fill(mut ctx, 0.0f32, 0.0f32, log_w, log_h, BUILTIN_COL_BACKDROP)
+    ui.set_capture_mouse(mut ctx, true)
+
+    let pw: f32 = wb_floor(wb_min(WB_PANEL_MAX_W, log_w - 16.0f32))
+    let ph: f32 = wb_floor(wb_min(WB_PANEL_MAX_H, log_h - 12.0f32))
+    let px: f32 = wb_floor((log_w - pw) * 0.5f32)
+    let py: f32 = wb_floor((log_h - ph) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.Rect { x: px, y: py, w: pw, h: ph }
+
+    wb_draw_panel(mut ctx, th, panel_r)
+    ui.push_ui_node(mut ctx, "wb.panel", marrow.UiRole.Panel, "Mod Workbench", 0.0f32, false, true, false, panel_r)
+
+    let ix: f32 = px + WB_PANEL_PAD
+    let iw: f32 = wb_max(pw - WB_PANEL_PAD * 2.0f32, 32.0f32)
+    let hy: f32 = py + 6.0f32
+    let tab_h: f32 = 16.0f32
+
+    let want_close: bool = false
+    let h: u64 = wb_ensure_handle()
+    {
+        let bx: std.Box<WorkbenchUiBox> = rt_box_take<WorkbenchUiBox>(h)
+        let sl: [WorkbenchUiBox] = std.Box.view_of_mut<WorkbenchUiBox>(mut bx)
+        if !sl[0u64].ui.fields_initialized {
+            ui.text_field_set_text(mut ctx, "wb.prompt", "")
+            ui.text_field_set_text(mut ctx, "wb.filter", "")
+            sl[0u64].ui.fields_initialized = true
+        }
+
+        // Header: beveled stone tabs (`Mods` | `Build`), read-only badge or title, and `[X]`.
+        let tab_w: f32 = wb_min(56.0f32, wb_max(28.0f32, wb_floor((iw - 26.0f32) * 0.45f32)))
+        let r_t0: marrow.Rect = marrow.Rect { x: ix, y: hy, w: tab_w, h: tab_h }
+        let r_t1: marrow.Rect = marrow.Rect { x: ix + tab_w + 4.0f32, y: hy, w: tab_w, h: tab_h }
+        let close_sz: f32 = 14.0f32
+        let r_close: marrow.Rect = marrow.Rect { x: ix + iw - close_sz, y: hy, w: close_sz, h: close_sz }
+
+        wb_fill(mut ctx, px + 3.0f32, hy + tab_h - 1.0f32, pw - 6.0f32, 1.0f32, th.tokens.border_outer)
+        wb_fill(mut ctx, px + 3.0f32, hy + tab_h, pw - 6.0f32, 1.0f32, th.tokens.bevel_light)
+
+        if wb_tab(mut ctx, th, "wb.tab.mods", "Mods", r_t0, sl[0u64].ui.active_tab == WB_TAB_MODS) {
+            if sl[0u64].ui.active_tab != WB_TAB_MODS {
+                sl[0u64].ui.active_tab = WB_TAB_MODS
+                sl[0u64].ui.status_msg = ""
+                sl[0u64].ui.status_is_err = false
+                ui.clear_focus(mut ctx)
+            }
+        }
+        if wb_tab(mut ctx, th, "wb.tab.build", "Build", r_t1, sl[0u64].ui.active_tab == WB_TAB_BUILD) {
+            if sl[0u64].ui.active_tab != WB_TAB_BUILD {
+                sl[0u64].ui.active_tab = WB_TAB_BUILD
+                sl[0u64].ui.status_msg = ""
+                sl[0u64].ui.status_is_err = false
+                ui.clear_focus(mut ctx)
+            }
+        }
+
+        let mid_x: f32 = r_t1.x + r_t1.w + 6.0f32
+        let mid_avail: f32 = r_close.x - 6.0f32 - mid_x
+        if !can_mutate && mid_avail >= 44.0f32 {
+            let full_w: f32 = ui.measure_text_ctx(ctx, ro_full, 1.0f32) + 8.0f32
+            let shown: str = if full_w <= mid_avail {
+                ro_full.clone()
+            } else {
+                wb_truncate(ctx, ro_short, mid_avail - 8.0f32)
+            }
+            let sw: f32 = ui.measure_text_ctx(ctx, shown, 1.0f32)
+            let badge_w: f32 = wb_floor(wb_min(mid_avail, sw + 8.0f32))
+            let badge_h: f32 = 13.0f32
+            let badge_r: marrow.Rect = marrow.Rect {
+                x: wb_floor(r_close.x - 6.0f32 - badge_w),
+                y: hy + 1.0f32,
+                w: badge_w,
+                h: badge_h,
+            }
+            wb_fill(mut ctx, badge_r.x, badge_r.y, badge_r.w, badge_r.h, WB_COL_BANNER_WARN_BG)
+            wb_frame1(mut ctx, badge_r, BUILTIN_COL_STATUS_WARN)
+            wb_text(mut ctx, shown, badge_r.x + 4.0f32, badge_r.y + 3.0f32, BUILTIN_COL_STATUS_WARN)
+            ui.push_ui_node(mut ctx, "wb.readonly", marrow.UiRole.Text, ro_full, 0.0f32, false, true, false, badge_r)
+        } else if mid_avail >= 64.0f32 {
+            let title_s: str = "Mod Workbench"
+            let tw: f32 = ui.measure_text_ctx(ctx, title_s, 1.0f32)
+            if tw <= mid_avail {
+                wb_text(mut ctx, title_s, r_close.x - 6.0f32 - tw, hy + 3.0f32, th.tokens.text_muted)
+            }
+        }
+
+        if wb_button(mut ctx, th, "wb.close", "X", r_close, true, false) {
+            want_close = true
+        }
+
+        let body_y: f32 = hy + tab_h + 5.0f32
+        let body_h: f32 = wb_max(py + ph - 6.0f32 - body_y, 24.0f32)
+        let body: marrow.Rect = marrow.Rect { x: ix, y: body_y, w: iw, h: body_h }
+
+        if sl[0u64].ui.active_tab == WB_TAB_BUILD {
+            wb_draw_build_tab(mut core, mut ctx, th, body, mut sl[0u64].ui, comp, can_mutate, ro_full, now_ns)
+        } else {
+            wb_draw_mods_tab(mut core, mut ctx, th, body, mut sl[0u64].ui, comp, budget, can_mutate, ro_full, now_ns)
+        }
+        rt_box_put<WorkbenchUiBox>(h, move bx)
+    }
+
+    ctx.active_tokens = prev_tokens
+    if want_close {
+        wb_close_screen_in_draw(mut core, mut ctx)
+    }
+    rt_workbench_sync_toast_at(mut core, now_ns, core.frame_addr)
+}

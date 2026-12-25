@@ -491,10 +491,10 @@ test "timeline_ui_0xff02_nodes_actions_f1_escape_and_close" {
         let .Some((_, can_en0, _, _, _, _)) = tlui_find_node("mod:marrow/tl.cancel") else { assert false; return }
         assert !app_en0 && !skp_en0 && !can_en0
 
-        // Hidden under F1 (hud_hidden = true).
+        // Stays visible under F1 (hud_hidden = true) so the modal screen never traps the cursor.
         assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "true") == CTL_OK
         let _hf1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
-        assert tlui_count_tl_nodes() == 0u64
+        assert tlui_find_node("mod:marrow/tl.panel").is_some()
         assert sp_call_c_set_config(0u64, gpu.HUD_HIDDEN_CFG_KEY, "false") == CTL_OK
 
         // Select 1h preset + toggle Exact + click Simulate -> queues ff action (no pending catch-up).

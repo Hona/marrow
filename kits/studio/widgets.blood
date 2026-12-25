@@ -1522,6 +1522,627 @@ pub fn mod_list_view(
     action
 }
 
+priv const MOD_EX_BADGE_W: f32 = 44.0f32
+priv const MOD_EX_ROLLBACK_W: f32 = 54.0f32
+priv const MOD_EX_BTN_H: f32 = 13.0f32
+
+/// Extended display snapshot for one loaded mod row rendered by `mod_list_view_ex`.
+/// Adds version text, `r<N>` revision tracking, rollback availability, quarantine,
+/// and server-ownership flags without changing `ModRowData` or `mod_list_view`.
+pub struct ModRowDataEx {
+    /// Zero-based loader slot index assigned to this mod.
+    pub slot: u32
+    /// Unique mod identifier (for example `"grapple"`).
+    pub id: str
+    /// Human-readable display name (falls back to `id` when empty).
+    pub name: str
+    /// Optional mod version string (for example `"0.1.0"`, empty when unknown).
+    pub version: str
+    /// Compact capability or status label when enabled and healthy (for example `"on"` or `"host"`).
+    pub caps_label: str
+    /// `true` when this mod declares privileged host capabilities.
+    pub has_host_caps: bool
+    /// `true` when this mod is currently enabled for dispatch.
+    pub enabled: bool
+    /// `true` when the trap firewall has quarantined this mod.
+    pub quarantined: bool
+    /// `true` when this mod is supplied by a connected remote server pack.
+    pub server_owned: bool
+    /// Cumulative runtime trap count recorded for this mod.
+    pub traps: u32
+    /// Most recent hook dispatch duration in microseconds.
+    pub last_us: u32
+    /// `true` when `rev` holds a tracked live-reload revision number.
+    pub has_rev: bool
+    /// Active live-reload revision number rendered as `r<N>` when `has_rev` is `true`.
+    pub rev: u32
+    /// `true` when an older revision exists and can be rolled back to.
+    pub can_rollback: bool
+    /// `true` when this mod is statically fused into the runtime.
+    pub is_builtin: bool = false
+}
+
+/// Display and interaction options for `mod_list_view_ex`.
+@derive(Copy, Eq)
+pub struct ModListViewOpts {
+    /// When `true`, hides all inline mutating controls (toggle, `Reload`, `Rollback`).
+    pub read_only: bool
+    /// When `true` and `!read_only`, renders inline enable toggle and `Reload` controls per row.
+    pub show_inline_actions: bool
+    /// When `true` and `!read_only`, renders an inline `Rollback` button on rows with `can_rollback`.
+    pub show_rollback: bool
+    /// Currently selected loader slot index for sharp rectangular row highlighting, if any.
+    pub selected_slot: Option<u32>
+}
+
+/// Returns default `ModListViewOpts` with inline actions and `Rollback` enabled and no selection.
+pub fn ModListViewOpts.default() -> ModListViewOpts {
+    ModListViewOpts {
+        read_only: false,
+        show_inline_actions: true,
+        show_rollback: true,
+        selected_slot: .None,
+    }
+}
+
+/// User interaction returned by `mod_list_view_ex` for the current frame.
+@derive(Copy, Eq)
+pub enum ModListActionEx {
+    /// No row or inline control was triggered this frame.
+    None
+    /// The user clicked a mod row to select or inspect `slot`.
+    Select {
+        /// Zero-based loader slot index of the selected mod.
+        slot: u32
+    }
+    /// The user clicked a mod's inline enable toggle.
+    Toggle {
+        /// Zero-based loader slot index of the toggled mod.
+        slot: u32
+        /// Requested enabled state.
+        enabled: bool
+    }
+    /// The user clicked a mod's inline reload button.
+    Reload {
+        /// Zero-based loader slot index of the mod to reload.
+        slot: u32
+    }
+    /// The user clicked a mod's inline rollback button.
+    Rollback {
+        /// Zero-based loader slot index of the mod to roll back.
+        slot: u32
+    }
+}
+
+priv fn mod_ex_badge_info(th: StudioTheme, m: ModRowDataEx) -> (str, u32) {
+    if m.quarantined {
+        return ("quar", th.tokens.accent)
+    }
+    if m.traps > 0u32 {
+        return ("trap", th.tokens.danger)
+    }
+    if !m.enabled {
+        return ("off", th.tokens.text_muted)
+    }
+    if m.server_owned {
+        return ("server", th.tokens.text_secondary)
+    }
+    if m.has_host_caps {
+        let lbl: str = if m.caps_label.len() > 0u64 { m.caps_label.clone() } else { "host" }
+        return (move lbl, th.tokens.warning)
+    }
+    if m.caps_label.len() > 0u64 {
+        let tone: u32 = if m.caps_label == "on" { th.tokens.success } else { th.tokens.text_secondary }
+        return (m.caps_label.clone(), tone)
+    }
+    ("on", th.tokens.success)
+}
+
+priv fn mod_ex_matches(m: ModRowDataEx, badge_label: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if contains_ascii_icase(m.id, needle)
+        || contains_ascii_icase(m.name, needle)
+        || contains_ascii_icase(m.version, needle)
+        || contains_ascii_icase(m.caps_label, needle)
+        || contains_ascii_icase(badge_label, needle)
+    {
+        return true
+    }
+    if m.has_rev {
+        let rt: str = "r${m.rev}"
+        if contains_ascii_icase(rt, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mod_ex_clip_rect(r: layout.Rect, clip: layout.Rect) -> Option<marrow.Rect> {
+    let x0: f32 = max_f32(r.x, clip.x)
+    let y0: f32 = max_f32(r.y, clip.y)
+    let x1: f32 = min_f32(r.x + r.w, clip.x + clip.w)
+    let y1: f32 = min_f32(r.y + r.h, clip.y + clip.h)
+    if x1 > x0 && y1 > y0 {
+        .Some(marrow.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    } else {
+        .None
+    }
+}
+
+priv fn mod_ex_themed_button(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    label: str,
+    r: layout.Rect,
+    clip: layout.Rect,
+) -> bool {
+    let sr: layout.Rect = snap_lrect(r)
+    let mr: marrow.Rect = to_mrect(sr)
+    let hovered: bool = ui.is_hovered(ctx, mr)
+    if hovered { ui.set_capture_mouse(mut ctx, true) }
+    let injected: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
+    let clicked: bool = (hovered && ctx.mouse_clicked) || injected
+    let pressed: bool = hovered && ctx.mouse_down
+
+    if sr.w >= 4.0f32 && sr.h >= 4.0f32 {
+        let outer: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        let face: u32 = if hovered { th.tokens.surface_3 } else { th.tokens.surface_2 }
+        let tl: u32 = if pressed { th.tokens.bevel_dark } else { th.tokens.bevel_light }
+        let br: u32 = if pressed { th.tokens.bevel_light } else { th.tokens.bevel_dark }
+        draw_frame_1px(mut ctx, sr, outer)
+        let inner: layout.Rect = layout.inset(sr, layout.edges_all(1.0f32))
+        if !layout.rect_is_empty(inner) {
+            draw_bevel_1px(mut ctx, inner, face, tl, br)
+        }
+        if label.len() > 0u64 && sr.w > 6.0f32 {
+            let fit: str = truncate_head(ctx, label, sr.w - 6.0f32)
+            let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
+            let tx: f32 = sr.x + floor_f32((sr.w - tw) * 0.5f32)
+            let ty_off: f32 = if pressed { 1.0f32 } else { 0.0f32 }
+            let ty: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32) + ty_off
+            let ink: u32 = if hovered { COL_WHITE } else { th.tokens.text_primary }
+            draw_text_shadowed(mut ctx, fit, tx, ty, ink)
+        }
+    }
+    if mod_ex_clip_rect(sr, clip) is .Some(nr) {
+        ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, true, pressed, nr)
+    }
+    clicked
+}
+
+priv fn mod_ex_flat_badge(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id: str,
+    label: str,
+    tone_rgba: u32,
+    r: layout.Rect,
+    clip: layout.Rect,
+) {
+    if label.len() == 0u64 || r.w < 4.0f32 || r.h < 4.0f32 {
+        return
+    }
+    let hc: bool = is_high_contrast(th)
+    let base_tone: u32 = if (tone_rgba & 0xFFu32) == 0u32 {
+        th.tokens.text_secondary
+    } else {
+        with_alpha(tone_rgba, 0xFFu8)
+    }
+    let luma: u32 = rgb_luma(base_tone)
+    let (bg, rim, ink): (u32, u32, u32) = if hc {
+        let rc: u32 = if luma < 96u32 { th.tokens.border_outer } else { base_tone }
+        (th.tokens.slot_bg, rc, th.tokens.text_primary)
+    } else {
+        let fill: u32 = blend_over(th.tokens.slot_bg, base_tone, 42u32)
+        let edge: u32 = blend_over(th.tokens.slot_bg, base_tone, 150u32)
+        let fg: u32 = if luma < 120u32 {
+            blend_over(base_tone, th.tokens.text_primary, 96u32)
+        } else {
+            base_tone
+        }
+        (fill, edge, fg)
+    }
+    fill_sharp(mut ctx, r.x, r.y, r.w, r.h, bg)
+    draw_frame_1px(mut ctx, r, rim)
+    if r.w > 6.0f32 {
+        let shown: str = truncate_head(ctx, label, r.w - 6.0f32)
+        let tw: f32 = ui.measure_text_ctx(ctx, shown, 1.0f32)
+        let tx: f32 = r.x + floor_f32((r.w - tw) * 0.5f32)
+        let ty: f32 = r.y + floor_f32((r.h - ui.FONT_LINE_H) * 0.5f32)
+        draw_text_shadowed(mut ctx, shown, tx, ty, ink)
+    }
+    if mod_ex_clip_rect(r, clip) is .Some(nr) {
+        ui.push_ui_node(mut ctx, id, marrow.UiRole.Text, label, 0.0f32, false, true, false, nr)
+    }
+}
+
+priv fn mod_ex_format_version(ver: str) -> str {
+    if ver.len() == 0u64 {
+        return ""
+    }
+    if ver.starts_with("v") || ver.starts_with("V") {
+        ver.clone()
+    } else {
+        "v${ver}"
+    }
+}
+
+/// Renders an extended scrollable mod list inside one recessed inset well at `area`,
+/// leaving `mod_list_view` completely unchanged.
+///
+/// Uses `th.tokens` directly for all fills, borders, and highlights (so strictly
+/// achromatic neutral-deepslate themes stay tint-free), draws `r<N>` revision tags,
+/// optional version text, quarantine/disabled/server-owned/enabled badges, sharp
+/// rectangular selection highlights, and optional inline `Rollback`, `Reload`, and
+/// enable controls (all hidden when `opts.read_only` is `true`). Emits each visible
+/// row's semantic node as `"${id_prefix}.${id}"` with bounds clamped to the well.
+pub fn mod_list_view_ex(
+    mut ctx: ui.UiContext,
+    th: StudioTheme,
+    id_prefix: str,
+    mods: [ModRowDataEx],
+    filter: str,
+    area: layout.Rect,
+    opts: ModListViewOpts,
+) -> ModListActionEx {
+    let sr: layout.Rect = snap_lrect(area)
+    if layout.rect_is_empty(sr) {
+        let _: f32 = ui.update_scrollbar_drag(mut ctx, id_prefix, marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32, 12.0f32)
+        return ModListActionEx.None
+    }
+    recessed_well(mut ctx, th, sr)
+    let inner: layout.Rect = layout.inset(sr, layout.edges_all(MOD_WELL_PAD))
+    if layout.rect_is_empty(inner) {
+        let _: f32 = ui.update_scrollbar_drag(mut ctx, id_prefix, marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32, 12.0f32)
+        return ModListActionEx.None
+    }
+
+    let needle: str = filter.trim()
+    let total_matches: u64 = 0u64
+    let i: u64 = 0u64
+    while i < mods.len() {
+        let (bl, _bt) = mod_ex_badge_info(th, mods[i])
+        if mod_ex_matches(mods[i], bl, needle) {
+            total_matches += 1u64
+        }
+        i += 1u64
+    }
+
+    let content_h: f32 = total_matches.to_f32() * MOD_ROW_HEIGHT
+    let has_scroll: bool = content_h > inner.h && inner.w > MOD_SCROLL_W + 24.0f32
+    let track: layout.Rect = layout.rect(
+        inner.x + inner.w - MOD_SCROLL_W,
+        inner.y,
+        MOD_SCROLL_W,
+        inner.h,
+    )
+    let _: f32 = ui.update_scroll_offset(
+        mut ctx,
+        id_prefix,
+        to_mrect(sr),
+        content_h,
+        inner.h,
+        MOD_ROW_HEIGHT,
+    )
+    let drag_track: marrow.Rect = if has_scroll {
+        to_mrect(track)
+    } else {
+        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let scroll_y: f32 = ui.update_scrollbar_drag(
+        mut ctx,
+        id_prefix,
+        drag_track,
+        content_h,
+        inner.h,
+        12.0f32,
+    )
+    let scroll_px: f32 = snap_f32(scroll_y)
+    let content_w: f32 = if has_scroll {
+        inner.w - MOD_SCROLL_W - 2.0f32
+    } else {
+        inner.w
+    }
+    let content_r: layout.Rect = layout.rect(inner.x, inner.y, content_w, inner.h)
+    let view_top: f32 = inner.y
+    let view_bot: f32 = inner.y + inner.h
+    let _clip: u8 = ui.push_clip(mut ctx, to_mrect(content_r))
+
+    let hc: bool = is_high_contrast(th)
+    let row_alt_bg: u32 = if hc {
+        th.tokens.slot_bg
+    } else {
+        blend_over(th.tokens.slot_bg, th.tokens.surface_bg, 72u32)
+    }
+    let row_hov_bg: u32 = if hc {
+        th.tokens.surface_2
+    } else {
+        blend_over(th.tokens.slot_bg, th.tokens.surface_2, 128u32)
+    }
+    let row_sel_bg: u32 = th.tokens.surface_2
+
+    let action: ModListActionEx = ModListActionEx.None
+    let ry: f32 = inner.y - scroll_px
+    let match_idx: u64 = 0u64
+    i = 0u64
+    while i < mods.len() {
+        let (badge_label, badge_tone) = mod_ex_badge_info(th, mods[i])
+        if mod_ex_matches(mods[i], badge_label, needle) {
+            if ry >= view_bot {
+                break
+            }
+            if ry + MOD_ROW_HEIGHT > view_top {
+                let m_slot: u32 = mods[i].slot
+                let m_id: str = mods[i].id.clone()
+                let m_name: str = mods[i].name.clone()
+                let m_ver: str = mod_ex_format_version(mods[i].version)
+                let m_enabled: bool = mods[i].enabled && !mods[i].quarantined
+                let m_quar: bool = mods[i].quarantined
+                let m_srv: bool = mods[i].server_owned
+                let m_traps: u32 = mods[i].traps
+                let m_us: u32 = mods[i].last_us
+                let m_has_rev: bool = mods[i].has_rev
+                let m_rev: u32 = mods[i].rev
+                let m_can_rb: bool = mods[i].can_rollback
+
+                let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, MOD_ROW_HEIGHT)
+                let row_mut: bool = !opts.read_only && !m_srv
+                let cursor_r: f32 = max_f32(row_r.x, row_r.x + row_r.w - MOD_ROW_PAD_R)
+                let btn_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_EX_BTN_H) * 0.5f32)
+
+                let show_reload: bool = row_mut && opts.show_inline_actions
+                    && (cursor_r - row_r.x >= MOD_RELOAD_W + MOD_ROW_PAD_L + 40.0f32)
+                let reload_r: layout.Rect = if show_reload {
+                    let rx: f32 = cursor_r - MOD_RELOAD_W
+                    cursor_r = rx - MOD_CTRL_GAP
+                    layout.rect(rx, btn_y, MOD_RELOAD_W, MOD_EX_BTN_H)
+                } else {
+                    layout.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+
+                let show_rb: bool = row_mut && opts.show_rollback && m_can_rb
+                    && (cursor_r - row_r.x >= MOD_EX_ROLLBACK_W + MOD_ROW_PAD_L + 40.0f32)
+                let rb_r: layout.Rect = if show_rb {
+                    let rx: f32 = cursor_r - MOD_EX_ROLLBACK_W
+                    cursor_r = rx - MOD_CTRL_GAP
+                    layout.rect(rx, btn_y, MOD_EX_ROLLBACK_W, MOD_EX_BTN_H)
+                } else {
+                    layout.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+
+                let show_chk: bool = row_mut && opts.show_inline_actions
+                    && (cursor_r - row_r.x >= CHECKBOX_SIZE + MOD_ROW_PAD_L + 32.0f32)
+                let chk_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - CHECKBOX_SIZE) * 0.5f32)
+                let chk_r: layout.Rect = if show_chk {
+                    let cx: f32 = cursor_r - CHECKBOX_SIZE
+                    cursor_r = cx - MOD_CTRL_GAP
+                    layout.rect(cx, chk_y, CHECKBOX_SIZE, CHECKBOX_SIZE)
+                } else {
+                    layout.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                }
+
+                let is_sel: bool = match opts.selected_slot {
+                    .Some(ss) => ss == m_slot,
+                    .None => false,
+                }
+                let over_ctrl: bool = (show_reload && ui.is_hovered(ctx, to_mrect(reload_r)))
+                    || (show_rb && ui.is_hovered(ctx, to_mrect(rb_r)))
+                    || (show_chk && ui.is_hovered(ctx, to_mrect(chk_r)))
+                let row_hov: bool = ui.is_hovered(ctx, to_mrect(row_r)) && !over_ctrl
+
+                if is_sel {
+                    fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, row_sel_bg)
+                    fill_sharp(mut ctx, row_r.x, row_r.y, 2.0f32, row_r.h, th.tokens.border_focus)
+                    if hc {
+                        draw_frame_1px(mut ctx, row_r, th.tokens.border_focus)
+                    }
+                } else if row_hov {
+                    fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, row_hov_bg)
+                } else if (match_idx & 1u64) == 1u64 {
+                    fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, row_alt_bg)
+                }
+
+                let dot_col: u32 = if m_quar {
+                    th.tokens.accent
+                } else if m_traps > 0u32 {
+                    th.tokens.danger
+                } else if m_enabled {
+                    th.tokens.success
+                } else {
+                    th.tokens.text_muted
+                }
+
+                let right_limit: f32 = cursor_r
+                let show_badge: bool = right_limit - row_r.x >= MOD_EX_BADGE_W + 64.0f32
+                if show_badge {
+                    let bx: f32 = right_limit - MOD_EX_BADGE_W
+                    let bh: f32 = 13.0f32
+                    let by: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - bh) * 0.5f32)
+                    mod_ex_flat_badge(
+                        mut ctx,
+                        th,
+                        "${id_prefix}.${m_id}.badge",
+                        badge_label,
+                        badge_tone,
+                        layout.rect(bx, by, MOD_EX_BADGE_W, bh),
+                        content_r,
+                    )
+                    right_limit = bx - MOD_CTRL_GAP
+                }
+
+                let text_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - ui.FONT_LINE_H) * 0.5f32)
+                let lx: f32 = row_r.x + MOD_ROW_PAD_L + 1.0f32
+                if right_limit - row_r.x >= MOD_ROW_PAD_L + MOD_DOT_SIZE + 3.0f32 {
+                    let dy: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_DOT_SIZE) * 0.5f32)
+                    fill_sharp(mut ctx, lx, dy, MOD_DOT_SIZE, MOD_DOT_SIZE, dot_col)
+                    lx += MOD_DOT_SIZE + MOD_DOT_GAP
+                }
+
+                let timing: str = format_mod_timing(m_traps, m_us)
+                if timing.len() > 0u64 && right_limit - lx >= MOD_TIMING_W + MOD_CTRL_GAP + 48.0f32 {
+                    let max_tw: f32 = min_f32(44.0f32, max_f32(right_limit - lx - 48.0f32, 0.0f32))
+                    let fit_m: str = truncate_head(ctx, timing, max_tw)
+                    let mw: f32 = ui.measure_text_ctx(ctx, fit_m, 1.0f32)
+                    let mx: f32 = max_f32(lx, right_limit - mw)
+                    let mcol: u32 = if m_quar || m_traps > 0u32 { th.tokens.danger } else { th.tokens.text_muted }
+                    draw_text_shadowed(mut ctx, fit_m, mx, text_y, mcol)
+                    let col_left: f32 = min_f32(mx, right_limit - MOD_TIMING_W)
+                    right_limit = col_left - MOD_CTRL_GAP
+                }
+
+                if m_has_rev {
+                    let rev_txt: str = "r${m_rev}"
+                    let rw: f32 = snap_f32(ui.measure_text_ctx(ctx, rev_txt, 1.0f32)) + 6.0f32
+                    if right_limit - lx >= rw + MOD_CTRL_GAP + 28.0f32 {
+                        let rx: f32 = right_limit - rw
+                        let rh: f32 = 11.0f32
+                        let ry_tag: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - rh) * 0.5f32)
+                        let rev_r: layout.Rect = layout.rect(rx, ry_tag, rw, rh)
+                        let rev_bg: u32 = if hc {
+                            th.tokens.slot_bg
+                        } else {
+                            blend_over(th.tokens.slot_bg, th.tokens.surface_3, 110u32)
+                        }
+                        fill_sharp(mut ctx, rev_r.x, rev_r.y, rev_r.w, rev_r.h, rev_bg)
+                        if hc {
+                            draw_frame_1px(mut ctx, rev_r, th.tokens.border_inner)
+                        }
+                        let rtw: f32 = ui.measure_text_ctx(ctx, rev_txt, 1.0f32)
+                        let rtx: f32 = rev_r.x + floor_f32((rev_r.w - rtw) * 0.5f32)
+                        draw_text_shadowed(mut ctx, rev_txt, rtx, text_y, th.tokens.text_secondary)
+                        if mod_ex_clip_rect(rev_r, content_r) is .Some(rnr) {
+                            ui.push_ui_node(mut ctx, "${id_prefix}.${m_id}.rev", marrow.UiRole.Text, rev_txt, m_rev.to_f32(), false, true, false, rnr)
+                        }
+                        right_limit = rx - MOD_CTRL_GAP
+                    }
+                }
+
+                let label: str = if m_name.len() > 0u64 { m_name } else { m_id.clone() }
+                if label.len() > 0u64 && right_limit > lx {
+                    let avail_l: f32 = right_limit - lx
+                    let lcol: u32 = if is_sel {
+                        COL_WHITE
+                    } else if m_enabled {
+                        th.tokens.text_primary
+                    } else {
+                        th.tokens.text_muted
+                    }
+                    let fit_l: str = truncate_head(ctx, label, avail_l)
+                    let lw: f32 = ui.measure_text_ctx(ctx, fit_l, 1.0f32)
+                    draw_text_shadowed(mut ctx, fit_l, lx, text_y, lcol)
+                    if m_ver.len() > 0u64 && fit_l == label {
+                        let vx: f32 = lx + snap_f32(lw) + 4.0f32
+                        if right_limit - vx >= 14.0f32 {
+                            let fit_v: str = truncate_head(ctx, m_ver, right_limit - vx)
+                            draw_text_shadowed(mut ctx, fit_v, vx, text_y, th.tokens.text_muted)
+                        }
+                    }
+                }
+
+                let left_w: f32 = max_f32(right_limit - row_r.x, 0.0f32)
+                let left_r: layout.Rect = layout.rect(row_r.x, row_r.y, left_w, MOD_ROW_HEIGHT)
+                let row_id: str = "${id_prefix}.${m_id}"
+                if row_hov { ui.set_capture_mouse(mut ctx, true) }
+                let row_inj: bool = poll_injected_click(mut ctx, row_id, marrow.UiRole.Button)
+                let row_clicked: bool = (row_hov && ctx.mouse_clicked) || row_inj
+                let node_lbl: std.bytes.Bytes = std.bytes.Bytes.new()
+                node_lbl.push_str(label)
+                if m_ver.len() > 0u64 {
+                    node_lbl.push_byte(' ')
+                    node_lbl.push_str(m_ver)
+                }
+                if m_has_rev {
+                    node_lbl.push_str(" r")
+                    node_lbl.push_u64(m_rev.to_u64())
+                }
+                node_lbl.push_str(" [")
+                node_lbl.push_str(badge_label)
+                node_lbl.push_byte(']')
+                let node_lbl_s: str = try {
+                    node_lbl.to_str()?
+                } catch {
+                    std.Malformed { .. } => label.clone(),
+                }
+                if mod_ex_clip_rect(left_r, content_r) is .Some(nr) {
+                    ui.push_ui_node(mut ctx, row_id, marrow.UiRole.Button, node_lbl_s, m_slot.to_f32(), is_sel, true, row_hov && ctx.mouse_down, nr)
+                }
+
+                let next_on: bool = if show_chk {
+                    let chk_id: str = "${id_prefix}.${m_id}.toggle"
+                    let ch_mr: marrow.Rect = to_mrect(chk_r)
+                    let ch_hov: bool = ui.is_hovered(ctx, ch_mr)
+                    if ch_hov { ui.set_capture_mouse(mut ctx, true) }
+                    let ch_inj: bool = poll_injected_click(mut ctx, chk_id, marrow.UiRole.Button)
+                    let ch_clk: bool = (ch_hov && ctx.mouse_clicked) || ch_inj
+                    let want: bool = if ch_clk { !m_enabled } else { m_enabled }
+                    let ch_rim: u32 = if ch_hov { th.tokens.border_focus } else { th.tokens.border_inner }
+                    fill_sharp(mut ctx, chk_r.x, chk_r.y, chk_r.w, chk_r.h, th.tokens.surface_1)
+                    draw_frame_1px(mut ctx, chk_r, ch_rim)
+                    if want {
+                        draw_pixel_checkmark(mut ctx, chk_r.x, chk_r.y, th.tokens.success)
+                    }
+                    if mod_ex_clip_rect(chk_r, content_r) is .Some(cnr) {
+                        ui.push_ui_node(mut ctx, chk_id, marrow.UiRole.Toggle, "", if want { 1.0f32 } else { 0.0f32 }, want, true, ch_hov && ctx.mouse_down, cnr)
+                    }
+                    want
+                } else {
+                    m_enabled
+                }
+                let rb_clicked: bool = if show_rb {
+                    mod_ex_themed_button(mut ctx, th, "${id_prefix}.${m_id}.rollback", "Rollback", rb_r, content_r)
+                } else {
+                    false
+                }
+                let reload_clicked: bool = if show_reload {
+                    mod_ex_themed_button(mut ctx, th, "${id_prefix}.${m_id}.reload", "Reload", reload_r, content_r)
+                } else {
+                    false
+                }
+
+                if reload_clicked {
+                    action = ModListActionEx.Reload { slot: m_slot }
+                } else if rb_clicked {
+                    action = ModListActionEx.Rollback { slot: m_slot }
+                } else if next_on != m_enabled {
+                    action = ModListActionEx.Toggle { slot: m_slot, enabled: next_on }
+                } else if row_clicked && action == ModListActionEx.None {
+                    action = ModListActionEx.Select { slot: m_slot }
+                }
+            }
+            ry += MOD_ROW_HEIGHT
+            match_idx += 1u64
+        }
+        i += 1u64
+    }
+
+    if total_matches == 0u64 && inner.h >= ui.FONT_LINE_H {
+        let empty_msg: str = if mods.len() == 0u64 {
+            "No mods loaded"
+        } else {
+            "No matching mods"
+        }
+        let ey: f32 = inner.y + floor_f32((min_f32(MOD_ROW_HEIGHT, inner.h) - ui.FONT_LINE_H) * 0.5f32)
+        draw_text_shadowed(mut ctx, empty_msg, inner.x + 6.0f32, ey, th.tokens.text_muted)
+    }
+    ui.pop_clip(mut ctx)
+
+    if has_scroll {
+        draw_bevel_1px(mut ctx, track, th.tokens.slot_bevel_dark, th.tokens.slot_bevel_dark, th.tokens.border_inner)
+        let thumb: layout.Rect = layout.clamp_inside(
+            snap_lrect(layout.scrollbar_thumb(track, inner.h, content_h, scroll_px, 12.0f32)),
+            track,
+        )
+        if !layout.rect_is_empty(thumb) {
+            draw_bevel_1px(mut ctx, thumb, th.tokens.surface_2, th.tokens.bevel_light, th.tokens.bevel_dark)
+        }
+    }
+
+    action
+}
+
 /// Draws a tactile sharp-cornered beveled keycap (for example `B`, `F6`, `Ctrl+K`)
 /// at `(x, y)` with a 1px outer border and 2px bottom bevel, returning its width.
 pub fn keycap(mut ctx: ui.UiContext, th: StudioTheme, label: str, x: f32, y: f32) -> f32 {
