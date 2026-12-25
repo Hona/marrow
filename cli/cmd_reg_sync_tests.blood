@@ -1303,6 +1303,33 @@ test "reg_sync_source_archive_security_and_extraction" {
     assert verify_source_assets_bytes(sh_assets.view_of(), rs_test_b3(sh_assets.view_of())) is .Err
     let sym_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/lang/en_us.json", "/etc/passwd", 0xA1FF_0000u32)])
     assert verify_source_assets_bytes(sym_assets.view_of(), rs_test_b3(sym_assets.view_of())) is .Err
+    // Scoped plain-data and .mcfunction entries stay consistent with marrow pack while keeping
+    // executable mode bits, forbidden binaries, scripts, and misplaced paths blocked.
+    let data_fn_assets: Vec<u8> = rs_test_raw_zip([
+        rs_test_stored_entry("assets/demo_src/data/table.bin", "0123", 0x81A4_0000u32),
+        rs_test_stored_entry("data/demo_src/function/tick.mcfunction", "say hi\n", 0x81A4_0000u32),
+    ])
+    assert verify_source_assets_bytes(data_fn_assets.view_of(), rs_test_b3(data_fn_assets.view_of())) == .Ok(2u64)
+    let exec_bin_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/data/table.bin", "0123", 0x81ED_0000u32)])
+    assert verify_source_assets_bytes(exec_bin_assets.view_of(), rs_test_b3(exec_bin_assets.view_of())) is .Err
+    let exe_data_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("assets/demo_src/data/evil.exe", "MZ", 0x81A4_0000u32)])
+    match verify_source_assets_bytes(exe_data_assets.view_of(), rs_test_b3(exe_data_assets.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("assets/demo_src/data/evil.exe"),
+    }
+    let bad_fn_assets: Vec<u8> = rs_test_raw_zip([rs_test_stored_entry("data/demo_src/functions/tick.mcfunction", "say hi\n", 0x81A4_0000u32)])
+    match verify_source_assets_bytes(bad_fn_assets.view_of(), rs_test_b3(bad_fn_assets.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("data/demo_src/functions/tick.mcfunction") && error.contains("data/<ns>/function/"),
+    }
+    // Data-only .clot VFS rejects non-UTF-8 .mcfunction payloads.
+    let cb_bad_fn: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb_bad_fn.add_asset("data/demo_src/function/bad.mcfunction", [0xFFu8, 0xFEu8])
+    let clot_bad_fn: Vec<u8> = pack.ClotBuilder.finish(move cb_bad_fn)
+    match sync_verify_data_vfs(clot_bad_fn.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("data/demo_src/function/bad.mcfunction") && error.contains("UTF-8"),
+    }
 
     // Extraction rewrites package.blood to synthesized clean output and rejects collisions.
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {

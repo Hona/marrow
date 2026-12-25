@@ -1472,8 +1472,8 @@ priv fn sb_walk_mod_dir(
                     let is_asset: bool = rel.starts_with("assets/") || rel.starts_with("data/") || rel.starts_with("resourcepacks/")
                     let rel_raw: [u8] = rel
                     if is_asset {
-                        if !manifest.is_allowed_asset_entry_path(rel_raw) {
-                            sb_push(mut out, "forbidden_file", rel, 0u64, "file extension or path is not allowed in sandboxed mod assets")
+                        if manifest.asset_entry_path_error(rel_raw) is .Some(reason) {
+                            sb_push(mut out, "forbidden_file", rel, 0u64, "file is not allowed in sandboxed mod assets: ${reason}")
                         }
                     } else {
                         if !manifest.is_allowed_marrow_entry_path(rel_raw) {
@@ -1673,9 +1673,8 @@ pub fn check_archive_file_sandbox(
     let raw: [u8] = bytes.view_of()
     let path_raw: [u8] = archive_path
     if prim.has_ext_ci(path_raw, ".zip") {
-        let res: Result<u64, manifest.ManifestError> = try manifest.validate_assets_archive(raw)
-        if res is .Err { .. } {
-            sb_push(mut out, "archive_invalid", label, 0u64, "assets .zip failed strict archive validation (allowlist, LFH, overlap, symlink, traversal, duplicate, or ratio check)")
+        if manifest.validate_assets_archive_detailed(raw) is .Err { error } {
+            sb_push(mut out, "archive_invalid", label, 0u64, "assets .zip failed strict archive validation: ${manifest.format_archive_error(error)}")
         }
         return out
     }

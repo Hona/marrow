@@ -1300,8 +1300,8 @@ priv fn sync_verify_data_vfs(raw: [u8]) -> Result<u64, str> {
         } catch {
             std.Malformed { .. } => return .Err("SECT_ASSET_VFS entry ${i} path is not valid UTF-8"),
         }
-        if !manifest.is_allowed_asset_entry_path(p_bytes) {
-            return .Err("data-only .clot contains disallowed VFS path '${p_str}'")
+        if manifest.asset_entry_path_error(p_bytes) is .Some(reason) {
+            return .Err("data-only .clot contains disallowed VFS path '${p_str}': ${reason}")
         }
         if std.hash.xxh64(p_bytes, 0u64) != stored_h {
             return .Err("SECT_ASSET_VFS entry '${p_str}' hash does not match path")
@@ -1322,6 +1322,10 @@ priv fn sync_verify_data_vfs(raw: [u8]) -> Result<u64, str> {
         } else if prim.has_ext_ci(p_bytes, ".ogg") {
             if sync_verify_ogg_header(d_bytes, p_str) is .Err { error } {
                 return .Err(move error)
+            }
+        } else if prim.has_ext_ci(p_bytes, ".mcfunction") {
+            if !std.bytes.is_valid_utf8(d_bytes) {
+                return .Err("data-only .clot .mcfunction '${p_str}' is not valid UTF-8")
             }
         }
         i += 1u64

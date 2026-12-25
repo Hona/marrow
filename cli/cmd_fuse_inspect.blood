@@ -880,6 +880,24 @@ priv fn fuse_detect_unwired_hook_warnings(
     out
 }
 
+priv fn fuse_detect_unpackable_asset_warnings(
+    mods: Vec<manifest.ModManifest>,
+    mod_dirs: Vec<str>,
+    order: [u32],
+    excluded_keys: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < order.len() {
+        let idx: u64 = order[i].to_u64()
+        if idx < mods.len() && idx < mod_dirs.len() {
+            collect_mod_pack_asset_warnings(mods[idx].id, mod_dirs[idx], excluded_keys, mut out)
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn fuse_append_warnings(mut dst: Vec<str>, src: Vec<str>) {
     let i: u64 = 0u64
     while i < src.len() {
@@ -1347,6 +1365,7 @@ priv fn fuse_mods_from_dir_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, false)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
+    fuse_append_warnings(mut warnings, fuse_detect_unpackable_asset_warnings(mods, mod_dirs, solved.order.view_of(), excluded_keys))
     fuse_append_warnings(mut warnings, fin.item_warnings)
     let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
     let timings: FuseTimings = FuseTimings {
@@ -7185,6 +7204,7 @@ priv fn assemble_compiled_clot_with_outputs(
     let mcnt_count: u64 = inspect_clot_metrics(image.view_of()).mcnt
     let warnings: Vec<str> = fuse_detect_missing_mcnt_warnings(mods, mod_dirs, solved.order.view_of(), mcnt_count, true)
     fuse_append_warnings(mut warnings, fuse_detect_unwired_hook_warnings(mods, solved.order.view_of(), mc_code))
+    fuse_append_warnings(mut warnings, fuse_detect_unpackable_asset_warnings(mods, mod_dirs, solved.order.view_of(), excluded_keys))
     fuse_append_warnings(mut warnings, fin.item_warnings)
     let top_blood: Vec<FuseInputSize> = fuse_collect_top_blood_files(mods, mod_dirs, solved.order.view_of(), excluded_keys, FUSE_TOP_INPUTS_LIMIT)
     let timings: FuseTimings = FuseTimings {

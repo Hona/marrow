@@ -350,8 +350,11 @@ priv fn src_check_zip_entry_mode_and_path(raw: [u8], e: zip.ZipEntry, is_assets:
         return .Err("archive contains an unsafe or traversal entry path '${rel}'")
     }
     if is_assets {
-        if !is_pack_asset_file(rel) || !manifest.is_allowed_asset_entry_path(nraw) {
-            return .Err("assets archive contains a disallowed entry path '${rel}'")
+        if !is_pack_asset_file(rel) {
+            return .Err("assets archive contains a disallowed entry path '${rel}' (must be under assets/, data/, or resourcepacks/)")
+        }
+        if manifest.asset_entry_path_error(nraw) is .Some(reason) {
+            return .Err("assets archive contains a disallowed entry path '${rel}': ${reason}")
         }
     } else if !manifest.is_allowed_marrow_entry_path(nraw) {
         return .Err("source archive contains a disallowed entry path '${rel}'")
@@ -501,10 +504,9 @@ pub fn verify_source_assets_bytes(raw: [u8], expected_blake3_hex: str) -> Result
     if got_b3 != want_b3 {
         return .Err("source assets.zip BLAKE3 digest mismatch (expected ${want_b3}, got ${got_b3})")
     }
-    let vres: Result<u64, manifest.ManifestError> = try manifest.validate_assets_archive(raw)
-    let count: u64 = match vres {
+    let count: u64 = match manifest.validate_assets_archive_detailed(raw) {
         .Ok { value } => value,
-        .Err { .. } => return .Err("source assets.zip failed strict archive validation (allowlist, symlink, traversal, duplicate, overlap, or zip-bomb ratio check)"),
+        .Err { error } => return .Err("source assets.zip failed strict archive validation: ${manifest.format_archive_error(error)}"),
     }
     let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ASSETS_ARCHIVE_ENTRIES, manifest.MAX_ASSETS_ARCHIVE_BYTES)
     let .Ok { value: arch } = arch_res else {
