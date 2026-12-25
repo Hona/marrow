@@ -57,6 +57,7 @@ public final class McntExtensionsTest {
         testMttpAndTooltipWire();
         testMblxV1AndV2DescKey();
         testMblxFlagsHi();
+        testMvprV1AndV2HeroGift();
         System.out.println("McntExtensionsTest: OK (" + checks + " checks)");
     }
 
@@ -827,6 +828,146 @@ public final class McntExtensionsTest {
             byte[] badV2R1 = v2.clone();
             ByteBuffer.wrap(badV2R1).order(ByteOrder.LITTLE_ENDIAN).putInt(v2R1 + 28, unassigned);
             checkThrows(() -> McntDefs.decodeBlocksFromMcnt(badV2R1, 0), "MBLX v2 rec 1 all unassigned flags_hi");
+        }
+    }
+
+    private static byte[] buildMvprMcnt(
+        int dirVer, int hdrVer, int hdrStride, int recStride,
+        String gift0, int gift0OffOverride, int gift0LenOverride,
+        boolean includeSecond, boolean swapOrder
+    ) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] sId0 = addStr(pool, "modern_industrialization:industrialist");
+        int[] sPoi0 = addStr(pool, "modern_industrialization:forge_hammer");
+        int[] sSnd0 = addStr(pool, "minecraft:entity.villager.work_toolsmith");
+        int[] sKey0 = addStr(pool, "entity.minecraft.villager.industrialist");
+        int[] sTrd0 = addStr(pool, "1=modern_industrialization:industrialist/level_1");
+        int[] sGift0 = (gift0 != null && !gift0.isEmpty()) ? addStr(pool, gift0) : new int[] { 0, 0 };
+        int[] sId1 = addStr(pool, "aa:engineer");
+        int[] sPoi1 = addStr(pool, "aa:engineer");
+        byte[] poolBytes = pool.toByteArray();
+
+        int cnt = includeSecond ? 2 : 1;
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int mvprOff = align8(poolOff + poolBytes.length);
+        int mvprLen = 16 + cnt * recStride;
+        int mextOff = align8(mvprOff + mvprLen);
+        int total = mextOff + McntExtDir.MEXT_HEADER_BYTES + McntExtDir.MEXT_ENTRY_BYTES;
+
+        byte[] raw = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, ItemDef88.MCNT_MAGIC);
+        bb.putInt(4, ItemDef88.MCNT_VERSION);
+        bb.putInt(8, 1 | McntExtDir.MCNT_FLAG_EXT_DIR);
+        bb.putInt(12, ItemDef88.MCNT_TABLE_COUNT);
+        bb.putLong(16, total);
+        bb.putInt(24, poolOff);
+        bb.putInt(28, poolBytes.length);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        bb.putInt(McntExtDir.MCNT_MEXT_DIR_EXT_OFF, mextOff);
+
+        bb.putInt(mvprOff, McntExtDir.MVPR_MAGIC);
+        bb.putInt(mvprOff + 4, cnt);
+        bb.putInt(mvprOff + 8, hdrStride);
+        bb.putInt(mvprOff + 12, hdrVer);
+
+        long h0 = Xxh64.hash("modern_industrialization:industrialist");
+        long h1 = Xxh64.hash("aa:engineer");
+        boolean firstIs0 = !includeSecond || (Long.compareUnsigned(h0, h1) < 0) ^ swapOrder;
+        int r0 = mvprOff + 16 + (firstIs0 ? 0 : recStride);
+        bb.putLong(r0, h0);
+        bb.putInt(r0 + 8, sId0[0]);
+        bb.putInt(r0 + 12, sId0[1]);
+        bb.putInt(r0 + 16, sPoi0[0]);
+        bb.putInt(r0 + 20, sPoi0[1]);
+        bb.putInt(r0 + 24, sSnd0[0]);
+        bb.putInt(r0 + 28, sSnd0[1]);
+        bb.putInt(r0 + 32, sKey0[0]);
+        bb.putInt(r0 + 36, sKey0[1]);
+        bb.putInt(r0 + 40, sTrd0[0]);
+        bb.putInt(r0 + 44, sTrd0[1]);
+        if (recStride >= McntExtDir.STRIDE_VILLAGER_PROF_V2) {
+            bb.putInt(r0 + 48, gift0OffOverride >= 0 ? gift0OffOverride : sGift0[0]);
+            bb.putInt(r0 + 52, gift0LenOverride != Integer.MIN_VALUE ? gift0LenOverride : sGift0[1]);
+        }
+        if (includeSecond) {
+            int r1 = mvprOff + 16 + (firstIs0 ? recStride : 0);
+            bb.putLong(r1, h1);
+            bb.putInt(r1 + 8, sId1[0]);
+            bb.putInt(r1 + 12, sId1[1]);
+            bb.putInt(r1 + 16, sPoi1[0]);
+            bb.putInt(r1 + 20, sPoi1[1]);
+        }
+
+        bb.putInt(mextOff, McntExtDir.MEXT_MAGIC);
+        bb.putShort(mextOff + 4, (short) McntExtDir.MEXT_VERSION);
+        bb.putShort(mextOff + 6, (short) 1);
+        bb.putInt(mextOff + 8, 0);
+        bb.putInt(mextOff + 12, 0);
+        bb.putInt(mextOff + 16, McntExtDir.MVPR_MAGIC);
+        bb.putInt(mextOff + 20, mvprOff);
+        bb.putInt(mextOff + 24, mvprLen);
+        bb.putShort(mextOff + 28, (short) dirVer);
+        bb.putShort(mextOff + 30, (short) 0);
+        return raw;
+    }
+
+    private static void testMvprV1AndV2HeroGift() {
+        String gift = "modern_industrialization:gameplay/hero_of_the_village/industrialist_gift";
+        McntExtDir.VillagerProfDef legacy = new McntExtDir.VillagerProfDef(1L, "a:b", "a:p", "", "", "");
+        check(legacy.heroGiftLootTable().isEmpty(), "VillagerProfDef 6-arg ctor defaults empty gift");
+        McntExtDir.VillagerProfDef nullGift = new McntExtDir.VillagerProfDef(1L, "a:b", "a:p", "", "", "", null);
+        check(nullGift.heroGiftLootTable().isEmpty(), "VillagerProfDef null gift normalizes to empty");
+
+        // MVPR v1 (48 B) decodes with empty heroGiftLootTable.
+        byte[] v1 = buildMvprMcnt(1, 1, 48, 48, "", -1, Integer.MIN_VALUE, false, false);
+        McntExtDir.Parsed p1 = McntExtDir.parse(v1);
+        check(p1.villagerProfs().length == 1
+            && "modern_industrialization:industrialist".equals(p1.villagerProfs()[0].id())
+            && "modern_industrialization:forge_hammer".equals(p1.villagerProfs()[0].poiId())
+            && p1.villagerProfs()[0].heroGiftLootTable().isEmpty(),
+            "MVPR v1 decodes with empty heroGiftLootTable");
+
+        // MVPR v2 (56 B) decodes both populated and empty gift spans.
+        byte[] v2 = buildMvprMcnt(2, 2, 56, 56, gift, -1, Integer.MIN_VALUE, true, false);
+        McntExtDir.Parsed p2 = McntExtDir.parse(v2);
+        check(p2.villagerProfs().length == 2, "MVPR v2 count == 2");
+        boolean foundInd = false;
+        boolean foundEng = false;
+        for (McntExtDir.VillagerProfDef d : p2.villagerProfs()) {
+            if ("modern_industrialization:industrialist".equals(d.id())) {
+                check(gift.equals(d.heroGiftLootTable()), "MVPR v2 industrialist gift");
+                foundInd = true;
+            } else if ("aa:engineer".equals(d.id())) {
+                check(d.heroGiftLootTable().isEmpty(), "MVPR v2 engineer empty gift");
+                foundEng = true;
+            }
+        }
+        check(foundInd && foundEng, "MVPR v2 both professions decoded");
+
+        // Malformed versions, strides, lengths, ordering, and spans fail closed.
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(0, 0, 48, 48, "", -1, Integer.MIN_VALUE, false, false)), "MVPR ver 0");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(3, 3, 56, 56, gift, -1, Integer.MIN_VALUE, false, false)), "MVPR ver 3");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 1, 56, 56, gift, -1, Integer.MIN_VALUE, false, false)), "MVPR dir 2 hdr 1");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(1, 2, 48, 48, "", -1, Integer.MIN_VALUE, false, false)), "MVPR dir 1 hdr 2");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(1, 1, 56, 56, "", -1, Integer.MIN_VALUE, false, false)), "MVPR v1 stride 56");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 48, 48, "", -1, Integer.MIN_VALUE, false, false)), "MVPR v2 stride 48");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 56, 48, "", -1, Integer.MIN_VALUE, false, false)), "MVPR v2 truncated len");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 56, 56, "", 4, 0, false, false)), "MVPR v2 non-zero off for empty gift");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 56, 56, gift, -1, -1, false, false)), "MVPR v2 negative gift len");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 56, 56, gift, 99999, Integer.MIN_VALUE, false, false)), "MVPR v2 OOB gift off");
+        checkThrows(() -> McntExtDir.parse(buildMvprMcnt(2, 2, 56, 56, gift, -1, Integer.MIN_VALUE, true, true)), "MVPR v2 unsorted id_hash");
+
+        byte[] badUtf8 = buildMvprMcnt(2, 2, 56, 56, "mi:gift", -1, Integer.MIN_VALUE, false, false);
+        int mextOff = Xxh64.le32(badUtf8, McntExtDir.MCNT_MEXT_DIR_EXT_OFF);
+        int mvprOff = Xxh64.le32(badUtf8, mextOff + 20);
+        int gOff = Xxh64.le32(badUtf8, mvprOff + 16 + 48);
+        badUtf8[ItemDef88.MCNT_HEADER_AND_DIR_BYTES + gOff + 3] = (byte) 0xFF;
+        checkThrows(() -> McntExtDir.parse(badUtf8), "MVPR v2 invalid UTF-8 gift");
+
+        for (String bad : new String[] { "no_colon", ":path", "ns:", "ns:a:b", "NS:gift", "ns:Gift", "ns:bad space", "ns:bad\ngift" }) {
+            byte[] raw = buildMvprMcnt(2, 2, 56, 56, bad, -1, Integer.MIN_VALUE, false, false);
+            checkThrows(() -> McntExtDir.parse(raw), "MVPR v2 invalid Identifier: " + bad);
         }
     }
 }

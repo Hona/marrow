@@ -1498,6 +1498,42 @@ public final class CrossLangWireTest {
                 passed++;
             }
         }
+
+        // Cross-language MEXT/MVPR v1 (no hero gift, 48 B) and v2 (with hero gift, 56 B) decode.
+        byte[] mvprV1 = Files.readAllBytes(ioDir.resolve("c4_mvpr_v1.bin"));
+        McntExtDir.Parsed vp1 = McntExtDir.parse(mvprV1);
+        McntExtDir.DirEntry ve1 = vp1.entries().get(Integer.valueOf(McntExtDir.MVPR_MAGIC));
+        check(ve1 != null && ve1.version() == McntExtDir.MVPR_VERSION, "C4 MVPR v1 dir version == 1");
+        if (ve1 != null) {
+            checkEq(McntExtDir.STRIDE_VILLAGER_PROF, le32(mvprV1, ve1.offset() + 8), "C4 MVPR v1 stride == 48");
+            checkEq(McntExtDir.MVPR_VERSION, le32(mvprV1, ve1.offset() + 12), "C4 MVPR v1 header version == 1");
+        }
+        checkEq(1L, vp1.villagerProfs().length, "C4 MVPR v1 count == 1");
+        check("aa:engineer".equals(vp1.villagerProfs()[0].id())
+            && vp1.villagerProfs()[0].heroGiftLootTable().isEmpty(),
+            "C4 MVPR v1 decodes empty heroGiftLootTable");
+
+        byte[] mvprV2 = Files.readAllBytes(ioDir.resolve("c4_mvpr_v2.bin"));
+        McntExtDir.Parsed vp2 = McntExtDir.parse(mvprV2);
+        McntExtDir.DirEntry ve2 = vp2.entries().get(Integer.valueOf(McntExtDir.MVPR_MAGIC));
+        check(ve2 != null && ve2.version() == McntExtDir.MVPR_VERSION_V2, "C4 MVPR v2 dir version == 2");
+        if (ve2 != null) {
+            checkEq(McntExtDir.STRIDE_VILLAGER_PROF_V2, le32(mvprV2, ve2.offset() + 8), "C4 MVPR v2 stride == 56");
+            checkEq(McntExtDir.MVPR_VERSION_V2, le32(mvprV2, ve2.offset() + 12), "C4 MVPR v2 header version == 2");
+        }
+        checkEq(2L, vp2.villagerProfs().length, "C4 MVPR v2 count == 2");
+        Map<String, McntExtDir.VillagerProfDef> vpById = new HashMap<String, McntExtDir.VillagerProfDef>();
+        for (McntExtDir.VillagerProfDef d : vp2.villagerProfs()) {
+            vpById.put(d.id(), d);
+        }
+        McntExtDir.VillagerProfDef ind = vpById.get("modern_industrialization:industrialist");
+        McntExtDir.VillagerProfDef eng = vpById.get("aa:engineer");
+        check(ind != null
+            && "modern_industrialization:forge_hammer".equals(ind.poiId())
+            && "modern_industrialization:gameplay/hero_of_the_village/industrialist_gift".equals(ind.heroGiftLootTable()),
+            "C4 MVPR v2 industrialist heroGiftLootTable");
+        check(eng != null && eng.heroGiftLootTable().isEmpty(),
+            "C4 MVPR v2 engineer empty heroGiftLootTable");
     }
 
     private static void verifyMalformedItemTables(byte[] mcnt, int dirBase, int tblOff) {
@@ -2947,6 +2983,16 @@ public final class CrossLangWireTest {
         s.append("    let _: bool = content.ContentPackBuilder.set_block_extras(mut cb_x2, \"enderio\", \"wild_crop\", ex2b)\n");
         s.append("    let mcnt_x2: Vec<u8> = content.ContentPackBuilder.finish(move cb_x2)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c4_mblx_v2.bin\", mcnt_x2.view_of())?\n");
+        s.append("    let cb_v1: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.add_villager_profession(mut cb_v1, \"aa\", \"engineer\", \"aa:engineer\", \"\", \"\", \"1=aa:engineer/level_1\")\n");
+        s.append("    let mcnt_v1: Vec<u8> = content.ContentPackBuilder.finish(move cb_v1)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mvpr_v1.bin\", mcnt_v1.view_of())?\n");
+        s.append("    let cb_v2: content.ContentPackBuilder = content.ContentPackBuilder.new()\n");
+        s.append("    content.ContentPackBuilder.add_villager_profession(mut cb_v2, \"aa\", \"engineer\", \"aa:engineer\", \"\", \"\", \"\")\n");
+        s.append("    content.ContentPackBuilder.add_villager_profession(mut cb_v2, \"modern_industrialization\", \"industrialist\", \"modern_industrialization:forge_hammer\", \"minecraft:entity.villager.work_toolsmith\", \"entity.minecraft.villager.industrialist\", \"1=modern_industrialization:industrialist/level_1\")\n");
+        s.append("    let _: bool = content.ContentPackBuilder.set_villager_hero_gift(mut cb_v2, \"modern_industrialization\", \"industrialist\", \"modern_industrialization:gameplay/hero_of_the_village/industrialist_gift\")\n");
+        s.append("    let mcnt_v2: Vec<u8> = content.ContentPackBuilder.finish(move cb_v2)\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c4_mvpr_v2.bin\", mcnt_v2.view_of())?\n");
         s.append("    let c4m: Vec<u8> = Vec.new<u8>()\n");
         s.append("    prim.push_u32_le(mut c4m, content.STRIDE_ITEM)\n");
         s.append("    prim.push_u64_le(mut c4m, hb)\n");

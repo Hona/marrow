@@ -274,7 +274,9 @@ public final class McntExtDir {
     /** Little-endian {@code "MVPR"} magic word ({@code 0x5250564D}) for declarative {@code VillagerProfession} registration. */
     public static final int MVPR_MAGIC = 0x5250_564D;
     public static final int MVPR_VERSION = 1;
+    public static final int MVPR_VERSION_V2 = 2;
     public static final int STRIDE_VILLAGER_PROF = 48;
+    public static final int STRIDE_VILLAGER_PROF_V2 = 56;
     public static final int VILLAGER_PROF_MAX_COUNT = 2048;
 
     /** One validated {@code MEXT} directory entry. */
@@ -449,10 +451,20 @@ public final class McntExtDir {
     /** Decoded 32-byte {@code MPOI} declarative {@code PoiType} record. */
     public record PoiTypeDef(long idHash, String id, String blocksCsv, int maxTickets, int validRange) {}
 
-    /** Decoded 48-byte {@code MVPR} declarative {@code VillagerProfession} record. */
+    /** Decoded 48-byte {@code MVPR} v1 or 56-byte v2 declarative {@code VillagerProfession} record. */
     public record VillagerProfDef(
-        long idHash, String id, String poiId, String workSoundId, String nameKey, String tradeSetsCsv
-    ) {}
+        long idHash, String id, String poiId, String workSoundId, String nameKey, String tradeSetsCsv,
+        String heroGiftLootTable
+    ) {
+        public VillagerProfDef(
+            long idHash, String id, String poiId, String workSoundId, String nameKey, String tradeSetsCsv
+        ) {
+            this(idHash, id, poiId, workSoundId, nameKey, tradeSetsCsv, "");
+        }
+        public VillagerProfDef {
+            heroGiftLootTable = heroGiftLootTable == null ? "" : heroGiftLootTable;
+        }
+    }
 
     /** Parsed {@code MEXT} payload bundle (empty when {@link #MCNT_FLAG_EXT_DIR} is clear). */
     public record Parsed(
@@ -798,13 +810,18 @@ public final class McntExtDir {
     }
 
     private static VillagerProfDef[] parseVillagerProfs(byte[] mcnt, DirEntry e, int poolOff, int poolLen) {
-        if (e.version() != MVPR_VERSION) throw new IllegalArgumentException("unsupported MVPR version: " + e.version());
-        int cnt = validateFixedHeader(mcnt, e, MVPR_MAGIC, STRIDE_VILLAGER_PROF, MVPR_VERSION, VILLAGER_PROF_MAX_COUNT, "MVPR");
+        int ver = e.version();
+        if (ver != MVPR_VERSION && ver != MVPR_VERSION_V2) {
+            throw new IllegalArgumentException("unsupported MVPR version: " + ver);
+        }
+        boolean hasV2 = ver == MVPR_VERSION_V2;
+        int stride = hasV2 ? STRIDE_VILLAGER_PROF_V2 : STRIDE_VILLAGER_PROF;
+        int cnt = validateFixedHeader(mcnt, e, MVPR_MAGIC, stride, ver, VILLAGER_PROF_MAX_COUNT, "MVPR");
         VillagerProfDef[] out = new VillagerProfDef[cnt];
         long prev = 0L;
         int base = e.offset() + 16;
         for (int i = 0; i < cnt; i++) {
-            int at = base + i * STRIDE_VILLAGER_PROF;
+            int at = base + i * stride;
             long h = le64(mcnt, at);
             if (h == 0L || (i > 0 && Long.compareUnsigned(h, prev) <= 0)) {
                 throw new IllegalArgumentException("MVPR id_hash invalid or unsorted at " + i);
@@ -822,13 +839,28 @@ public final class McntExtDir {
             if (nLen <= 0 || pLen <= 0 || sLen < 0 || kLen < 0 || tLen < 0) {
                 throw new IllegalArgumentException("MVPR invalid record at " + i);
             }
+            String heroGift = "";
+            if (hasV2) {
+                int gOff = Xxh64.le32(mcnt, at + 48);
+                int gLen = Xxh64.le32(mcnt, at + 52);
+                if (gLen < 0 || (gLen == 0 && gOff != 0)) {
+                    throw new IllegalArgumentException("MVPR invalid hero_gift span at " + i);
+                }
+                if (gLen > 0) {
+                    heroGift = readUtf8(mcnt, poolOff, poolLen, gOff, gLen);
+                    if (!ItemExtras.isValidNsId(heroGift)) {
+                        throw new IllegalArgumentException("MVPR invalid hero_gift identifier at " + i);
+                    }
+                }
+            }
             out[i] = new VillagerProfDef(
                 h,
                 readUtf8(mcnt, poolOff, poolLen, nOff, nLen),
                 readUtf8(mcnt, poolOff, poolLen, pOff, pLen),
                 sLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, sOff, sLen),
                 kLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, kOff, kLen),
-                tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen));
+                tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen),
+                heroGift);
             prev = h;
         }
         return out;

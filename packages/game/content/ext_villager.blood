@@ -1,7 +1,7 @@
 namespace content
 
 // Declarative MEXT sub-tables for pre-freeze Minecraft 26.4.1 PoiType (`MPOI`, 32 B)
-// and VillagerProfession (`MVPR`, 48 B) registration.
+// and VillagerProfession (`MVPR`, v1 48 B / v2 56 B) registration.
 
 /// Decoded 32-byte `MEXT`/`MPOI` v1 `PoiType` definition, sorted strictly ascending by `id_hash`.
 @derive(Copy, Eq)
@@ -22,7 +22,7 @@ pub struct PoiTypeDef {
     pub valid_range: u16
 }
 
-/// Decoded 48-byte `MEXT`/`MVPR` v1 `VillagerProfession` definition, sorted strictly ascending by `id_hash`.
+/// Decoded `MEXT`/`MVPR` v1 (`48` bytes) or v2 (`56` bytes) `VillagerProfession` definition, sorted strictly ascending by `id_hash`.
 @derive(Copy, Eq)
 pub struct VillagerProfDef {
     /// `xxh64("ns:path", 0)` of the `VillagerProfession` ID.
@@ -47,6 +47,10 @@ pub struct VillagerProfDef {
     pub trades_off: u32
     /// String-pool byte length of `trade_sets_csv`.
     pub trades_len: u32
+    /// String-pool offset of optional Hero of the Village gift loot table ID (`"ns:path"`, `0` when absent or `MVPR` v1).
+    pub hero_gift_off: u32
+    /// String-pool byte length of `hero_gift_loot_table` (`0` when absent or `MVPR` v1).
+    pub hero_gift_len: u32
 }
 
 @derive(Copy)
@@ -87,7 +91,36 @@ pub fn ContentPackBuilder.add_villager_profession(
     trade_sets_csv: str,
 ) {
     let full: str = make_full_id(ns, path)
-    add_villager_prof_raw(mut b, id_hash(ns, path), full, poi_id, work_sound_id, name_key, trade_sets_csv)
+    add_villager_prof_raw(mut b, id_hash(ns, path), full, poi_id, work_sound_id, name_key, trade_sets_csv, "")
+}
+
+/// Sets or clears the optional Hero of the Village gift loot table ID (`"ns:path"`, or `""` to clear)
+/// on the most recently added `VillagerProfession` (`MEXT`/`MVPR`) matching `ns:path`.
+///
+/// Returns `true` if a matching profession was updated, or `false` if none exists in the builder.
+/// Setting a non-empty loot table emits `MVPR` v2 (`56` bytes/record); otherwise `MVPR` stays v1 (`48` bytes/record).
+/// Invalid non-empty `Identifier` syntax fails `finish_checked` with `.MalformedPacket`.
+pub fn ContentPackBuilder.set_villager_hero_gift(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    loot_table_id: str,
+) -> bool {
+    let h: u64 = id_hash(ns, path)
+    let i: u64 = b.villager_profs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b.villager_profs[i].def.id_hash == h {
+            let sid: u32 = b.villager_profs[i].def.name_off
+            if sid != EMPTY_STR_ID && sid.to_u64() < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid.to_u64()], ns, path) {
+                let gid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, loot_table_id)
+                b.villager_profs[i].def.hero_gift_off = gid
+                b.villager_profs[i].def.hero_gift_len = 0u32
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn add_poi_type_raw(
@@ -118,12 +151,14 @@ priv fn add_villager_prof_raw(
     work_sound_id: str,
     name_key: str,
     trade_sets_csv: str,
+    hero_gift_loot_table: str,
 ) {
     let nid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full_id)
     let pid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, poi_id)
     let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, work_sound_id)
     let kid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, name_key)
     let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, trade_sets_csv)
+    let gid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, hero_gift_loot_table)
     b.villager_profs.push(VillagerProfEntry {
         seq: b.villager_profs.len(),
         def: VillagerProfDef {
@@ -133,6 +168,7 @@ priv fn add_villager_prof_raw(
             sound_off: sid, sound_len: 0u32,
             name_key_off: kid, name_key_len: 0u32,
             trades_off: tid, trades_len: 0u32,
+            hero_gift_off: gid, hero_gift_len: 0u32,
         },
     })
 }
@@ -202,7 +238,7 @@ priv fn append_mpoi_subtable(
 }
 
 priv fn append_mvpr_subtable(
-    mut b: ContentPackBuilder, spans: Vec<StrSpan>, mut out: std.bytes.Bytes,
+    mut b: ContentPackBuilder, spans: Vec<StrSpan>, pool_view: [u8], mut out: std.bytes.Bytes,
 ) -> Result<Option<MextDirRec>, ContentError> {
     let n: u64 = b.villager_profs.len()
     if n == 0u64 { return .Ok(.None) }
@@ -215,6 +251,7 @@ priv fn append_mvpr_subtable(
         let s2: StrSpan = resolve_span(spans, d.sound_off)
         let s3: StrSpan = resolve_span(spans, d.name_key_off)
         let s4: StrSpan = resolve_span(spans, d.trades_off)
+        let s5: StrSpan = resolve_span(spans, d.hero_gift_off)
         if d.id_hash == 0u64 || s0.len == 0u32 || s1.len == 0u32 {
             return .Err(.MalformedPacket)
         }
@@ -223,6 +260,7 @@ priv fn append_mvpr_subtable(
         b.villager_profs[i].def.sound_off = s2.off; b.villager_profs[i].def.sound_len = s2.len
         b.villager_profs[i].def.name_key_off = s3.off; b.villager_profs[i].def.name_key_len = s3.len
         b.villager_profs[i].def.trades_off = s4.off; b.villager_profs[i].def.trades_len = s4.len
+        b.villager_profs[i].def.hero_gift_off = s5.off; b.villager_profs[i].def.hero_gift_len = s5.len
         i += 1u64
     }
     if n > 1u64 {
@@ -246,13 +284,29 @@ priv fn append_mvpr_subtable(
         }
         i += 1u64
     }
+    let any_hero_gift: bool = false
+    i = 0u64
+    while i < uniq.len() {
+        let d: VillagerProfDef = uniq[i]
+        if d.hero_gift_len > 0u32 {
+            let go: u64 = d.hero_gift_off.to_u64()
+            let gl: u64 = d.hero_gift_len.to_u64()
+            if !is_valid_block_id(pool_view[go..go + gl]) {
+                return .Err(.MalformedPacket)
+            }
+            any_hero_gift = true
+        }
+        i += 1u64
+    }
+    let out_stride: u32 = if any_hero_gift { STRIDE_VILLAGER_PROF_V2 } else { STRIDE_VILLAGER_PROF }
+    let out_ver: u32 = if any_hero_gift { VILLAGER_PROF_VERSION_V2 } else { VILLAGER_PROF_VERSION }
     pad_8(mut out)
     let start: u64 = out.len()
     if start > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
     out.push_u32_le(VILLAGER_PROF_MAGIC)
     out.push_u32_le(uniq.len().to_u32())
-    out.push_u32_le(STRIDE_VILLAGER_PROF)
-    out.push_u32_le(VILLAGER_PROF_VERSION)
+    out.push_u32_le(out_stride)
+    out.push_u32_le(out_ver)
     i = 0u64
     while i < uniq.len() {
         let d: VillagerProfDef = uniq[i]
@@ -262,11 +316,14 @@ priv fn append_mvpr_subtable(
         out.push_u32_le(d.sound_off); out.push_u32_le(d.sound_len)
         out.push_u32_le(d.name_key_off); out.push_u32_le(d.name_key_len)
         out.push_u32_le(d.trades_off); out.push_u32_le(d.trades_len)
+        if any_hero_gift {
+            out.push_u32_le(d.hero_gift_off); out.push_u32_le(d.hero_gift_len)
+        }
         i += 1u64
     }
     let len: u64 = out.len() - start
     if len > MCNT_U32_MAX_U64 { return .Err(.TableOutOfBounds) }
-    .Ok(.Some(MextDirRec { tag_magic: VILLAGER_PROF_MAGIC, off: start.to_u32(), len: len.to_u32(), version: VILLAGER_PROF_VERSION.to_u16(), flags: 0u16 }))
+    .Ok(.Some(MextDirRec { tag_magic: VILLAGER_PROF_MAGIC, off: start.to_u32(), len: len.to_u32(), version: out_ver.to_u16(), flags: 0u16 }))
 }
 
 @budget(max_heap_allocs: 0)
@@ -283,7 +340,7 @@ priv fn read_mpoi_at(raw: [u8], at: u64) -> PoiTypeDef {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn read_mvpr_at(raw: [u8], at: u64) -> VillagerProfDef {
+priv fn read_mvpr_at(raw: [u8], at: u64, has_v2: bool) -> VillagerProfDef {
     VillagerProfDef {
         id_hash: wire.get_u64_le(raw, at),
         name_off: wire.get_u32_le(raw, at + 8u64),
@@ -296,6 +353,8 @@ priv fn read_mvpr_at(raw: [u8], at: u64) -> VillagerProfDef {
         name_key_len: wire.get_u32_le(raw, at + 36u64),
         trades_off: wire.get_u32_le(raw, at + 40u64),
         trades_len: wire.get_u32_le(raw, at + 44u64),
+        hero_gift_off: if has_v2 { wire.get_u32_le(raw, at + 48u64) } else { 0u32 },
+        hero_gift_len: if has_v2 { wire.get_u32_le(raw, at + 52u64) } else { 0u32 },
     }
 }
 
@@ -321,11 +380,12 @@ priv fn validate_mext_villager_body(raw: [u8], po: u64, pl: u64, spans: MextSpan
         }
     }
     if spans.has_mvpr {
+        let has_v2: bool = spans.mvpr.stride == STRIDE_VILLAGER_PROF_V2.to_u64()
         let prev: u64 = 0u64
         let i: u64 = 0u64
         while i < spans.mvpr.count {
             let rec: u64 = spans.mvpr.off + i * spans.mvpr.stride
-            let d: VillagerProfDef = read_mvpr_at(raw, rec)
+            let d: VillagerProfDef = read_mvpr_at(raw, rec, has_v2)
             if d.id_hash == 0u64 || (i > 0u64 && d.id_hash <= prev) { return .Err(.TableOutOfBounds) }
             if d.name_len == 0u32 || d.poi_len == 0u32 { return .Err(.MalformedPacket) }
             if check_pool_span(raw, po, pl, d.name_off.to_u64(), d.name_len.to_u64()) is .Err(e) { return .Err(e) }
@@ -338,6 +398,16 @@ priv fn validate_mext_villager_body(raw: [u8], po: u64, pl: u64, spans: MextSpan
             }
             if d.trades_len > 0u32 {
                 if check_pool_span(raw, po, pl, d.trades_off.to_u64(), d.trades_len.to_u64()) is .Err(e) { return .Err(e) }
+            }
+            if has_v2 {
+                if d.hero_gift_len > 0u32 {
+                    let go: u64 = d.hero_gift_off.to_u64()
+                    let gl: u64 = d.hero_gift_len.to_u64()
+                    if check_pool_span(raw, po, pl, go, gl) is .Err(e) { return .Err(e) }
+                    if !is_valid_block_id(raw[po + go..po + go + gl]) { return .Err(.MalformedPacket) }
+                } else if d.hero_gift_off != 0u32 {
+                    return .Err(.MalformedPacket)
+                }
             }
             prev = d.id_hash
             i += 1u64
@@ -367,7 +437,8 @@ pub fn ContentPackView.villager_prof_count(v: ContentPackView) -> u32 { v.villag
 pub fn ContentPackView.villager_prof_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<VillagerProfDef> {
     let i: u64 = idx.to_u64()
     if i >= v.villager_profs.count || raw.len() < v.total_bytes { return .None }
-    .Some(read_mvpr_at(raw, v.villager_profs.off + i * v.villager_profs.stride))
+    let has_v2: bool = v.villager_profs.stride == STRIDE_VILLAGER_PROF_V2.to_u64()
+    .Some(read_mvpr_at(raw, v.villager_profs.off + i * v.villager_profs.stride, has_v2))
 }
 
 priv fn mext_read_opt_str(view: ContentPackView, raw: [u8], off: u32, len: u32) -> str {
@@ -413,7 +484,8 @@ priv fn merge_mext_villager_tables(raw: [u8], view: ContentPackView, mut b: Cont
                     mext_read_opt_str(view, raw, d.poi_off, d.poi_len),
                     mext_read_opt_str(view, raw, d.sound_off, d.sound_len),
                     mext_read_opt_str(view, raw, d.name_key_off, d.name_key_len),
-                    mext_read_opt_str(view, raw, d.trades_off, d.trades_len))
+                    mext_read_opt_str(view, raw, d.trades_off, d.trades_len),
+                    mext_read_opt_str(view, raw, d.hero_gift_off, d.hero_gift_len))
             }
         }
         vi += 1u32

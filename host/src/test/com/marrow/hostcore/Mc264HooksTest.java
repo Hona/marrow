@@ -3992,6 +3992,95 @@ public final class Mc264HooksTest {
             esCls.getMethod("storeEntities", ceCls).invoke(storage, ce);
             check(adCls.getField("lastChunkEntities").get(null) == ce,
                 "synthetic EntityStorage.storeEntities passes ChunkEntities to onStoreChunkEntities");
+
+            // Synthetic GiveGiftToHero.getLootTableToThrow (private static, two areturns) verifies
+            // tailFilterReturn passes (orig, villager) and returns the filtered ResourceKey.
+            Map<String, byte[]> giftMap = new HashMap<>();
+            ClassDesc cdVillager = ClassDesc.ofInternalName("net/minecraft/world/entity/npc/villager/Villager");
+            ClassDesc cdResKey = ClassDesc.ofInternalName("net/minecraft/resources/ResourceKey");
+            ClassDesc cdGift = ClassDesc.ofInternalName(Mc264Hooks.CLS_GIVE_GIFT_TO_HERO);
+            ClassDesc cdVp = ClassDesc.ofInternalName(Mc264Hooks.VILLAGER_POI);
+            giftMap.put("net.minecraft.world.entity.npc.villager.Villager",
+                ClassFile.of().build(cdVillager, cb -> {
+                    cb.withFlags(ClassFile.ACC_PUBLIC);
+                    cb.withField("baby", ConstantDescs.CD_boolean, ClassFile.ACC_PUBLIC);
+                    cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, c ->
+                        c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_());
+                }));
+            giftMap.put("net.minecraft.resources.ResourceKey",
+                ClassFile.of().build(cdResKey, cb -> {
+                    cb.withFlags(ClassFile.ACC_PUBLIC);
+                    cb.withMethodBody("<init>", ConstantDescs.MTD_void, ClassFile.ACC_PUBLIC, c ->
+                        c.aload(0).invokespecial(ConstantDescs.CD_Object, "<init>", ConstantDescs.MTD_void).return_());
+                }));
+            giftMap.put("com.marrow.mc264.Mc264VillagerPoi",
+                ClassFile.of().build(cdVp, cb -> {
+                    cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+                    cb.withField("lastOrig", cdResKey, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+                    cb.withField("lastVillager", cdVillager, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+                    cb.withField("overrideKey", cdResKey, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+                    cb.withMethodBody("filterHeroGiftLootTable",
+                        MethodTypeDesc.of(cdResKey, cdResKey, cdVillager),
+                        ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, c -> {
+                            var keepOrig = c.newLabel();
+                            c.aload(0).putstatic(cdVp, "lastOrig", cdResKey)
+                                .aload(1).putstatic(cdVp, "lastVillager", cdVillager)
+                                .getstatic(cdVp, "overrideKey", cdResKey)
+                                .ifnull(keepOrig)
+                                .getstatic(cdVp, "overrideKey", cdResKey).areturn()
+                                .labelBinding(keepOrig)
+                                .aload(0).areturn();
+                        });
+                }));
+            byte[] giftRaw = ClassFile.of().build(cdGift, cb -> {
+                cb.withFlags(ClassFile.ACC_PUBLIC);
+                cb.withField("babyKey", cdResKey, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+                cb.withField("adultKey", cdResKey, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC);
+                cb.withMethodBody("getLootTableToThrow",
+                    MethodTypeDesc.of(cdResKey, cdVillager),
+                    ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, c -> {
+                        var adult = c.newLabel();
+                        c.aload(0).getfield(cdVillager, "baby", ConstantDescs.CD_boolean)
+                            .ifeq(adult)
+                            .getstatic(cdGift, "babyKey", cdResKey).areturn()
+                            .labelBinding(adult)
+                            .getstatic(cdGift, "adultKey", cdResKey).areturn();
+                    });
+                cb.withMethodBody("call",
+                    MethodTypeDesc.of(cdResKey, cdVillager),
+                    ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, c ->
+                        c.aload(0).invokestatic(cdGift, "getLootTableToThrow", MethodTypeDesc.of(cdResKey, cdVillager)).areturn());
+            });
+            ClassHierarchyResolver giftResolver = resolverForByteMap(giftMap);
+            byte[] giftPatched = Mc264Hooks.patchClass(Mc264Hooks.CLS_GIVE_GIFT_TO_HERO, giftRaw, true, giftResolver);
+            check(giftPatched != null && giftPatched.length > 0, "patched synthetic GiveGiftToHero");
+            List<VerifyError> giftErrs = ClassFileHooker.verify(giftPatched, giftResolver);
+            check(giftErrs.isEmpty(), "verified synthetic GiveGiftToHero: " + giftErrs);
+            giftMap.put("net.minecraft.world.entity.ai.behavior.GiveGiftToHero", giftPatched);
+            ClassLoader giftCl = new ByteMapClassLoader(giftMap, Mc264HooksTest.class.getClassLoader());
+            Class<?> vilCls = giftCl.loadClass("net.minecraft.world.entity.npc.villager.Villager");
+            Class<?> rkCls = giftCl.loadClass("net.minecraft.resources.ResourceKey");
+            Class<?> vpCls = giftCl.loadClass("com.marrow.mc264.Mc264VillagerPoi");
+            Class<?> gCls = giftCl.loadClass("net.minecraft.world.entity.ai.behavior.GiveGiftToHero");
+            Object babyKey = rkCls.getConstructor().newInstance();
+            Object adultKey = rkCls.getConstructor().newInstance();
+            Object customKey = rkCls.getConstructor().newInstance();
+            gCls.getField("babyKey").set(null, babyKey);
+            gCls.getField("adultKey").set(null, adultKey);
+            Object vil = vilCls.getConstructor().newInstance();
+            vpCls.getField("overrideKey").set(null, customKey);
+            Object gotAdult = gCls.getMethod("call", vilCls).invoke(null, vil);
+            check(gotAdult == customKey
+                    && vpCls.getField("lastOrig").get(null) == adultKey
+                    && vpCls.getField("lastVillager").get(null) == vil,
+                "synthetic GiveGiftToHero adult return filtered with (adultKey, villager)");
+            vilCls.getField("baby").setBoolean(vil, true);
+            vpCls.getField("overrideKey").set(null, null);
+            Object gotBaby = gCls.getMethod("call", vilCls).invoke(null, vil);
+            check(gotBaby == babyKey
+                    && vpCls.getField("lastOrig").get(null) == babyKey
+                    && vpCls.getField("lastVillager").get(null) == vil,
+                "synthetic GiveGiftToHero baby return filtered with (babyKey, villager)");
         }
     }
 
@@ -7592,22 +7681,31 @@ public final class Mc264HooksTest {
     public static void main(String[] args) throws Exception {
         Set<String> serverTargets = Mc264Hooks.targetClasses(true);
         Set<String> clientTargets = Mc264Hooks.targetClasses(false);
-        check(serverTargets.size() == 144, "expected 144 dedicated-server target classes, got " + serverTargets.size());
+        check(serverTargets.size() == 145, "expected 145 dedicated-server target classes, got " + serverTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_NOTE_BLOCK, true), "server targets NoteBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 235,
-            "expected 235 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 236,
+            "expected 236 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 236,
-            "expected 236 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 237,
+            "expected 237 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 237, "expected 237 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 238, "expected 238 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_ABSTRACT_HORSE, true), "server targets AbstractHorse");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, true), "server skips CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CREATE_BUFFET_BIOME_LIST, false), "client targets CreateBuffetWorldScreen$BiomeList");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_EXPLOSION, true), "server targets ServerExplosion");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_POI_TYPES, true), "server targets PoiTypes");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GIVE_GIFT_TO_HERO, true), "server targets GiveGiftToHero");
+        check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_GIVE_GIFT_TO_HERO, false, false, false),
+            "base client targets GiveGiftToHero");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_GIVE_GIFT_TO_HERO, true).stream().anyMatch(hook ->
+            hook.methodName().equals("getLootTableToThrow")
+                && hook.point() == ClassFileHooker.Point.TAIL_FILTER_RETURN
+                && hook.targetOwner().equals(Mc264Hooks.VILLAGER_POI)
+                && hook.targetName().equals("filterHeroGiftLootTable")),
+            "server hooks GiveGiftToHero.getLootTableToThrow tailFilterReturn");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, true), "server targets BlockCollisions");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_COLLISIONS, false, false, false),
             "base client targets BlockCollisions");
@@ -8905,6 +9003,11 @@ public final class Mc264HooksTest {
                                 "(Lnet/minecraft/client/gui/screens/worldselection/CreateWorldScreen;)V")
                                 .contains(Mc264Hooks.SCREEN_HOOKS + ".onCreateWorldMoreTabInit"),
                             "patched 26.4.1 CreateWorldScreen$MoreTab.<init> calls onCreateWorldMoreTabInit");
+                    } else if (Mc264Hooks.CLS_GIVE_GIFT_TO_HERO.equals(internal)) {
+                        check(methodInvokes(patched, "getLootTableToThrow",
+                                "(Lnet/minecraft/world/entity/npc/villager/Villager;)Lnet/minecraft/resources/ResourceKey;")
+                                .contains(Mc264Hooks.VILLAGER_POI + ".filterHeroGiftLootTable"),
+                            "patched 26.4.1 GiveGiftToHero.getLootTableToThrow calls filterHeroGiftLootTable");
                     } else if (Mc264Hooks.CLS_DEDICATED_SERVER.equals(internal)) {
                         check(methodInvokes(patched, "isUnderSpawnProtection",
                                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z")
