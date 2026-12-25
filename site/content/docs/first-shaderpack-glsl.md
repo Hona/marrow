@@ -10,9 +10,9 @@ Marrow's clean-room shaderpack compiler lives in `packages/core/glsl` (Tier 2, `
 
 | Component | Input format | Execution model | Current status |
 |---|---|---|---|
-| Bloodstream native shaders | `Off` (`0`), `30` classic presets (`1..30`), and `14` Signature Shaders (`31..44`) in `packages/engine/gpu/shader_presets.blood` and `shader_styles.blood` | Native 11-pass HDR `Renderpearl` SPIR-V pipeline driven by a `512 B` `BSV2` packet (instant swap, no recompile) | Live on `26.4.1` Vulkan; Metal 3 SPIR-V to MSL 3.0 validated (live macOS capture pending) |
+| Bloodstream native shaders | `Off` (`0`), `30` classic presets (`1..30`), and `14` Signature Shaders (`31..44`) in `packages/engine/gpu/shader_presets.blood` and `shader_styles.blood` | Native 11-pass HDR `Renderpearl` SPIR-V pipeline driven by a `512 B` `BSV2` packet (instant swap, no recompile) | Live on `26.4.1` Vulkan and Apple M4 native Metal 3 (`Solstice` and `Flashline` captured and benchmarked) |
 | glsl PassGraph compiler | Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`) | Full `#include` expansion, option scanning, stage fallback resolution, `program.*.enabled`, and `CompiledPassGraph` | Live in `packages/core/glsl` |
-| glsl Vulkan 450 & `BSZP` v1 | Paired VS/FS stages from `compat.blood` (`vulkan.blood`, `vulkan_terrain.blood`, `vulkan_bundle.blood`) | Packs `std140` UBOs, compacts `set = 0` samplers, lowers `sampler2DShadow` to 4-tap PCF, adds `UberGpuBuffer` vertex pulling, and serializes `BSZP` v1 | Live on `26.4.1` Vulkan (4 verified packs, fail-closed on unsupported packs); Metal 3 `UNORM16`/`SNORM` compiled on Apple M4 (live macOS capture pending) |
+| glsl Vulkan 450 & `BSZP` v1 | Paired VS/FS stages from `compat.blood` (`vulkan.blood`, `vulkan_terrain.blood`, `vulkan_bundle.blood`) | Packs `std140` UBOs, compacts `set = 0` samplers, lowers `sampler2DShadow` to 4-tap PCF, adds `UberGpuBuffer` vertex pulling, and serializes `BSZP` v1 | Live on `26.4.1` Vulkan and Apple M4 native Metal 3 (4 verified packs, fail-closed on unsupported packs) |
 
 ## 1. Shaderpack archive layout and ZIP safety bounds {#glsl-layout}
 
@@ -151,7 +151,7 @@ On selection, Bloodstream lowers paired stages to Vulkan GLSL `450`, writes an a
 | Bliss `2.1.2` | Fail closed | n/a | Vanilla fallback (`highp` builtin overload) |
 | photon `v1.4` | Fail closed | n/a | Vanilla fallback (struct varyings) |
 
-On macOS, Metal 3 `UNORM16` and `SNORM` pixel formats are supported via `#317`; live macOS Bloodstream capture is pending. For measured RTX 5070 Ti frame rates, swap times, and default feature parity against Iris `1.12.5`, see [Measured 26.4.1 Vulkan results](coming-from-sodium-iris.md#si-bench). Offline, `1,020/1,020` stages across 5 packs and 3 draw-uniform modes compile to Vulkan GLSL `450` SPIR-V and translate to Metal 3 MSL `3.0`, and `1,200/1,200` pass pairs pass `glslangValidator` at GLSL `330`/`410` Core.
+On macOS, all four live `.zip` packs plus native `Solstice` and `Flashline` are verified live on Apple M4 native Metal 3 (using `UNORM16`/`SNORM` formats from `#317` and TBDR optimizations from `#464`; MAE `0.0058` to `0.0426` vs Iris `1.12.5` MoltenVK `1.4.2`, `30/30` valid in `mc264_air_1080p_bloodstream_v2.json`). For measured RTX 5070 Ti Vulkan and Apple M4 Metal 3 frame rates, swap times, and default feature parity against Iris `1.12.5`, see [Measured 26.4.1 Vulkan and Metal 3 shader results](coming-from-sodium-iris.md#si-bench). Offline, `1,020/1,020` stages across 5 packs and 3 draw-uniform modes compile to Vulkan GLSL `450` SPIR-V and translate to Metal 3 MSL `3.0`, and `1,200/1,200` pass pairs pass `glslangValidator` at GLSL `330`/`410` Core.
 
 When targeting GLSL `410 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for explicit host binding.
 

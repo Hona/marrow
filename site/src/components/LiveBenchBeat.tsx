@@ -51,15 +51,6 @@ const MC264_VANILLA_PANE = pane(
   "Unmodified vanilla Minecraft 26.4.1 S1_water benchmark scene (seed 2641, RD 12, Vulkan)"
 );
 
-const MC264_SOLSTICE_PANE = pane(
-  "/media/bs-v2-solstice.webp",
-  "Bloodstream v2 Solstice Crimson on Minecraft 26.4.1 S1_water (seed 2641, RD 12, Vulkan)"
-);
-
-const MC264_COMPU_IRIS_PANE = pane(
-  "/media/bs-264-compu-iris.webp",
-  "Complementary Unbound r5.10.1 on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 S1_water (Vulkan)"
-);
 
 function formatGiB(mib: number): string {
   return `${(mib / 1024).toFixed(2)}\u00A0GiB`;
@@ -95,11 +86,19 @@ function pctWidth(value: number, max: number): string {
 }
 
 function formatShaderMeta(m: ShaderArmMetrics, mae: number | null = null): string {
-  const parts = [
-    `P1 ${m.p1LowFps.toFixed(1)}`,
-    `${Math.round(m.vramPeakMib).toLocaleString("en-US")} MiB`,
-    `${m.fpsPerWatt.toFixed(2)} FPS/W`,
-  ];
+  const parts = [`P1 ${m.p1LowFps.toFixed(1)}`];
+  if (m.vramPeakMib !== null) {
+    parts.push(`${Math.round(m.vramPeakMib).toLocaleString("en-US")} MiB`);
+  }
+  if (m.footprintPeakMib !== undefined) {
+    parts.push(`${formatGiB(m.footprintPeakMib)} fp`);
+  }
+  if (m.fpsPerWatt !== null) {
+    parts.push(`${m.fpsPerWatt.toFixed(2)} FPS/W`);
+  }
+  if (m.joinMs !== undefined) {
+    parts.push(`${(m.joinMs / 1000).toFixed(1)} s join`);
+  }
   if (mae !== null) parts.push(`MAE ${mae.toFixed(4)}`);
   if (m.validTrials < m.totalTrials) parts.push(`${m.validTrials}/${m.totalTrials} trials`);
   return parts.join(" · ");
@@ -149,7 +148,7 @@ export function LiveBenchBeat() {
   const activeZip = suite.zipPairs.find((p) => p.id === shaderPack) ?? suite.zipPairs[0];
   const solsticeRow = suite.nativeRows.find((r) => r.id === "bs-solstice-crimson");
   const compuIrisRow = suite.nativeRows.find((r) => r.id === "iris-compu");
-  const captureNote = shaderRes === "1440p-uw" ? " · 1080p capture" : "";
+  const captureNote = suite.captureNote;
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
     let next: number | null = null;
@@ -354,7 +353,7 @@ export function LiveBenchBeat() {
               );
             })}
           </div>
-          <div className="whispers is-end" role="group" aria-label="Resolution">
+          <div className="whispers is-end" role="group" aria-label="Hardware and resolution">
             {MC264_SHADER_RES_ORDER.map((resId) => {
               const s = MC264_SHADER_SUITES[resId];
               const active = shaderRes === resId;
@@ -387,7 +386,7 @@ export function LiveBenchBeat() {
                     <div className="bench-rows">
                       <div className={`bench-row${irisFaster ? " is-peak" : ""}`}>
                         <div className="bench-row-head">
-                          <span className="bench-row-label">Iris 1.12.5 + Sodium 0.9.4</span>
+                          <span className="bench-row-label">{suite.irisRowLabel}</span>
                           <span className="bench-row-meta">{formatShaderMeta(pair.iris)}</span>
                         </div>
                         <div className="bench-track" aria-hidden="true">
@@ -404,7 +403,7 @@ export function LiveBenchBeat() {
 
                       <div className={`bench-row${marrowFaster ? " is-peak" : ""}`}>
                         <div className="bench-row-head">
-                          <span className="bench-row-label">Marrow + Vessel + Bloodstream</span>
+                          <span className="bench-row-label">{suite.marrowRowLabel}</span>
                           <span className="bench-row-meta">
                             {formatShaderMeta(pair.marrow, pair.maeVsIris)}
                           </span>
@@ -451,20 +450,20 @@ export function LiveBenchBeat() {
             </div>
 
             <SplitCompare
-              key={activeZip.id}
+              key={`${shaderRes}-${activeZip.id}`}
               framed
               active={!isUnshaded && isZipView}
               left={pane(
                 activeZip.irisSrc,
-                `${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 (Vulkan)`
+                `${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 (${suite.irisBackendLabel})`
               )}
               right={pane(
                 activeZip.marrowSrc,
-                `${activeZip.pack} on standalone Marrow, Vessel, and Bloodstream in Minecraft 26.4.1 (Vulkan)`
+                `${activeZip.pack} on standalone Marrow, Vessel, and Bloodstream in Minecraft 26.4.1 (${suite.marrowBackendLabel})`
               )}
               leftLabel={`Iris 1.12.5 · ${formatFps(activeZip.iris.avgFps)} FPS`}
               rightLabel={`Marrow · ${formatFps(activeZip.marrow.avgFps)} FPS`}
-              ariaLabel={`Compare ${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 versus Marrow, Vessel, and Bloodstream on Minecraft 26.4.1 Vulkan. Drag or press arrow keys.`}
+              ariaLabel={`Compare ${activeZip.pack} on Iris 1.12.5 and Sodium 0.9.4 (${suite.irisBackendLabel}) versus Marrow, Vessel, and Bloodstream (${suite.marrowBackendLabel}) on Minecraft 26.4.1. Drag or press arrow keys.`}
             />
           </>
         ) : (
@@ -516,39 +515,49 @@ export function LiveBenchBeat() {
               </div>
               <span className="stage-meta-quiet">
                 Solstice Crimson includes 64x32x64 colored blocklight and Auto-PBR{captureNote}
+                {nativeCmp === "vanilla" && suite.vanillaIsRef
+                  ? " · Vanilla is S1_water Vulkan ref"
+                  : ""}
               </span>
             </div>
 
             <SplitCompare
-              key={nativeCmp}
+              key={`${shaderRes}-${nativeCmp}`}
               framed
               active={!isUnshaded && !isZipView}
-              left={nativeCmp === "vanilla" ? MC264_VANILLA_PANE : MC264_COMPU_IRIS_PANE}
-              right={MC264_SOLSTICE_PANE}
+              left={
+                nativeCmp === "vanilla"
+                  ? MC264_VANILLA_PANE
+                  : pane(
+                      suite.compuIrisSrc,
+                      `Complementary Unbound r5.10.1 on Iris 1.12.5 and Sodium 0.9.4 in Minecraft 26.4.1 S1_water (${suite.irisBackendLabel})`
+                    )
+              }
+              right={pane(
+                suite.solsticeSrc,
+                `Bloodstream v2 Solstice Crimson on Minecraft 26.4.1 S1_water (seed 2641, RD 12, ${suite.marrowBackendLabel})`
+              )}
               leftLabel={
                 nativeCmp === "vanilla"
-                  ? "Vanilla 26.4.1"
+                  ? suite.vanillaIsRef
+                    ? "Vanilla 26.4.1 (ref)"
+                    : "Vanilla 26.4.1"
                   : `Iris Comp. Unbound · ${compuIrisRow ? formatFps(compuIrisRow.avgFps) : ""} FPS`
               }
               rightLabel={`Solstice Crimson · ${solsticeRow ? formatFps(solsticeRow.avgFps) : ""} FPS`}
               ariaLabel={
                 nativeCmp === "vanilla"
-                  ? "Compare Vanilla Minecraft 26.4.1 and Bloodstream Solstice Crimson. Drag or press arrow keys."
-                  : "Compare Complementary Unbound r5.10.1 on Iris 1.12.5 and Bloodstream Solstice Crimson. Drag or press arrow keys."
+                  ? `Compare ${suite.vanillaIsRef ? "the S1_water Vulkan reference capture of Vanilla Minecraft 26.4.1" : "Vanilla Minecraft 26.4.1"} and Bloodstream Solstice Crimson (${suite.marrowBackendLabel}). Drag or press arrow keys.`
+                  : `Compare Complementary Unbound r5.10.1 on Iris 1.12.5 (${suite.irisBackendLabel}) and Bloodstream Solstice Crimson (${suite.marrowBackendLabel}). Drag or press arrow keys.`
               }
             />
           </>
         )}
 
         <p className="hero-caption">
-          RTX 5070 Ti (NVIDIA 617.42) · Ryzen 9 9950X3D · MC 26.4.1 Vulkan · S1_water (seed 2641) ·{" "}
-          {suite.label} · RD 12 · 10 s sample · 3-trial interleaved snake ({suite.validSummary}) ·
-          strict idle gate · ZGC 4 GiB · PDH peak VRAM · commit ef6011b6 (built from af2c591b). All
-          7 Iris packs default colored blocklight OFF; Mellow defaults shadows/SSAO/TAA/god rays
-          OFF; BSZP v1 .zip runner omits entity shadows and behind-camera shadow compilation
-          (Complementary skips 5-MRT gbuffers_entities_translucent).{" "}
+          {suite.caption}{" "}
           <a
-            href={`${RECEIPTS_REPO_URL.replace("/tree/", "/blob/")}/${suite.receiptFile}`}
+            href={`${receiptBlobBase}/${suite.receiptFile}`}
             target="_blank"
             rel="noopener noreferrer"
           >

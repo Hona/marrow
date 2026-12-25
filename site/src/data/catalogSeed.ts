@@ -163,6 +163,15 @@ const THUMB_FILES = new Set([
   "bs-264-bsl-marrow.webp",
   "bs-264-makeup-iris.webp",
   "bs-264-makeup-marrow.webp",
+  "bs-m4-compr-iris.webp",
+  "bs-m4-compr-marrow.webp",
+  "bs-m4-compu-iris.webp",
+  "bs-m4-compu-marrow.webp",
+  "bs-m4-bsl-iris.webp",
+  "bs-m4-bsl-marrow.webp",
+  "bs-m4-makeup-iris.webp",
+  "bs-m4-makeup-marrow.webp",
+  "bs-m4-solstice.webp",
 ]);
 
 /** Responsive sizes attribute for .detail-stage hero media (1032px desktop, 348px at 412px mobile). */
@@ -204,10 +213,10 @@ export const SEED_MODS: readonly CatalogMod[] = [
     official: true,
     license: "MIT",
     side: "Client only",
-    version: "0.0.2",
+    version: "0.0.3",
     mc: CATALOG_MC_VERSION,
     repoUrl: "https://github.com/MarrowMC/bloodstream",
-    permissions: ["Graphics & shaders", "Read nearby world", "On-screen UI", "Keyboard shortcuts", "Save mod settings"],
+    permissions: ["Graphics & effects", "Keyboard & mouse input", "On-screen UI", "Save mod data"],
     needsPcAccess: false,
     cover: {
       src: "/media/bs-v2-solstice.webp",
@@ -268,13 +277,21 @@ export const SEED_MODS: readonly CatalogMod[] = [
     ],
     highlights: [
       "14 Signature Shaders and 30 classic presets with instant switching",
-      "Live BSZP v1 .zip shaderpack runner on 26.4.1 Vulkan (fails closed to vanilla on unsupported packs)",
+      "Live BSZP v1 .zip shaderpack runner on 26.4.1 Vulkan and Metal 3 (fails closed to vanilla on unsupported packs)",
       "11-pass native HDR Renderpearl engine on Vulkan and Metal 3 MSL 3.0",
       "5 quality profiles and a live B drawer with 5 tabs (Packs, Tune, FX, Photo, Perf)",
       "Built-in Photo Mode, V split-screen, and \\ vanilla peek",
       "20 Hz GPU profiler with per-pass timings; client only on any server",
     ],
     versions: [
+      {
+        version: "0.0.3",
+        mc: CATALOG_MC_VERSION,
+        released: "2026-12-25",
+        notes: "Drops the unused WorldRead capability so the 26.4.1 host does not enable chunk-section ingestion or per-tick world-mirror drains on Bloodstream's behalf (matches vessel 0.0.2). Pairs with Marrow v0.3.6+.",
+        sourceUrl: "https://github.com/MarrowMC/bloodstream",
+        parts: [{ label: "Mod code", kind: "code", note: "Updated on bugfixes" }],
+      },
       {
         version: "0.0.2",
         mc: CATALOG_MC_VERSION,
