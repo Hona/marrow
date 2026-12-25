@@ -2,19 +2,24 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.ClientMediaCodec;
 import com.marrow.hostcore.ComponentInternBridge;
+import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostQueryCodec;
+import com.marrow.hostcore.HudBridgeCodec;
 import com.marrow.hostcore.ItemExtras;
 import com.marrow.hostcore.McntExtDir;
 import com.marrow.hostcore.ModExportWriter;
 import com.marrow.hostcore.ScreenMetaCodec;
 import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.Xxh64;
+import com.mojang.blaze3d.font.GlyphInfo;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -22,11 +27,22 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GlyphSource;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.font.TextRenderable;
+import net.minecraft.client.gui.font.glyphs.BakedGlyph;
+import net.minecraft.client.gui.font.glyphs.EffectGlyph;
+import net.minecraft.client.gui.screens.inventory.AnvilScreen;
 import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.FontDescription;
+import net.minecraft.network.chat.Style;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.item.ItemStack;
@@ -405,6 +421,55 @@ public final class Mc264PillarNPr3Test {
         }
         checkEq(50, McntExtDir.MIT2_MIN_ANVIL_NAME_LEN, "MIT2 min anvil len");
         checkEq(200, McntExtDir.MIT2_MAX_ANVIL_NAME_LEN, "MIT2 max anvil len");
+
+        // Null screen and non-zero slot guards work without a live Minecraft client.
+        Mc264HeldCanvas.onAnvilSlotChanged(null, 0, null);
+        Mc264HeldCanvas.onAnvilSlotChanged(null, 1, null);
+
+        // UTF-16 code-point-safe truncation for EditBox shrink (compile-only CP safe).
+        checkEq("", Mc264HeldCanvas.truncateUtf16CodePointSafe(null, 50), "utf16 null");
+        checkEq("", Mc264HeldCanvas.truncateUtf16CodePointSafe("", 50), "utf16 empty");
+        checkEq("", Mc264HeldCanvas.truncateUtf16CodePointSafe("abc", 0), "utf16 zero max");
+        checkEq("", Mc264HeldCanvas.truncateUtf16CodePointSafe("abc", -5), "utf16 neg max");
+        checkEq("Excalibur", Mc264HeldCanvas.truncateUtf16CodePointSafe("Excalibur", 50), "utf16 normal");
+        checkEq("a".repeat(50), Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(50), 50), "utf16 exact 50");
+        checkEq("a".repeat(50), Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(113), 50), "utf16 ascii 113");
+        checkEq("a".repeat(49) + "\u00E9",
+            Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(49) + "\u00E9b", 50), "utf16 2-byte utf8 bmp");
+        checkEq("a".repeat(49) + "\u5199",
+            Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(49) + "\u5199b", 50), "utf16 3-byte utf8 bmp");
+        checkEq("a".repeat(49),
+            Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(49) + "\uD83D\uDE00b", 50), "utf16 emoji split");
+        checkEq("a".repeat(48) + "\uD83D\uDE00",
+            Mc264HeldCanvas.truncateUtf16CodePointSafe("a".repeat(48) + "\uD83D\uDE00b", 50), "utf16 emoji aligned");
+        checkEq("", Mc264HeldCanvas.truncateUtf16CodePointSafe("\uD83D\uDE00", 1), "utf16 emoji max 1");
+        checkEq("\uD83D\uDE00", Mc264HeldCanvas.truncateUtf16CodePointSafe("\uD83D\uDE00", 2), "utf16 emoji max 2");
+
+        // MAV1 (.AnvilEval) 128-byte UTF-8 truncation stays on code-point boundaries.
+        int cap = HostCoreRuntime.ANVIL_RENAME_MAX_BYTES;
+        checkEq(128, cap, "ANVIL_RENAME_MAX_BYTES");
+        checkEq(0, HostCoreRuntime.truncateUtf8Len(new byte[0], cap), "utf8 empty");
+        byte[] normalUtf8 = "Excalibur".getBytes(StandardCharsets.UTF_8);
+        checkEq(normalUtf8.length, HostCoreRuntime.truncateUtf8Len(normalUtf8, cap), "utf8 normal");
+        byte[] ascii200 = "a".repeat(200).getBytes(StandardCharsets.UTF_8);
+        checkEq(128, HostCoreRuntime.truncateUtf8Len(ascii200, cap), "utf8 ascii 200");
+        byte[] twoByte = ("a".repeat(127) + "\u00E9z").getBytes(StandardCharsets.UTF_8);
+        int twoLen = HostCoreRuntime.truncateUtf8Len(twoByte, cap);
+        checkEq(127, twoLen, "utf8 2-byte straddling 128");
+        checkEq("a".repeat(127), HudBridgeCodec.decodeStrictUtf8(twoByte, 0, twoLen), "utf8 2-byte valid");
+        byte[] threeByte = ("a".repeat(126) + "\u5199z").getBytes(StandardCharsets.UTF_8);
+        int threeLen = HostCoreRuntime.truncateUtf8Len(threeByte, cap);
+        checkEq(126, threeLen, "utf8 3-byte straddling 128");
+        checkEq("a".repeat(126), HudBridgeCodec.decodeStrictUtf8(threeByte, 0, threeLen), "utf8 3-byte valid");
+        byte[] fourByte = ("a".repeat(125) + "\uD83D\uDE00z").getBytes(StandardCharsets.UTF_8);
+        int fourLen = HostCoreRuntime.truncateUtf8Len(fourByte, cap);
+        checkEq(125, fourLen, "utf8 4-byte emoji straddling 128");
+        checkEq("a".repeat(125), HudBridgeCodec.decodeStrictUtf8(fourByte, 0, fourLen), "utf8 4-byte valid");
+        byte[] fourByteFit = ("a".repeat(124) + "\uD83D\uDE00z").getBytes(StandardCharsets.UTF_8);
+        int fourFitLen = HostCoreRuntime.truncateUtf8Len(fourByteFit, cap);
+        checkEq(128, fourFitLen, "utf8 4-byte emoji fitting 128");
+        checkEq("a".repeat(124) + "\uD83D\uDE00",
+            HudBridgeCodec.decodeStrictUtf8(fourByteFit, 0, fourFitLen), "utf8 4-byte fit valid");
     }
 
     private static void testLecternCodecAndConstants() {
@@ -426,7 +491,7 @@ public final class Mc264PillarNPr3Test {
         checkEq(-1, Mc264Lectern.handleSyncCall(null, null, ClientMediaCodec.SYNC_OP_LECTERN_SET, setReq, 28, out, 1), "bad lectern op");
     }
 
-    private static void testBootstrapDependent() {
+    private static void testBootstrapDependent() throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         net.minecraft.core.HolderLookup.Provider worldLookup =
@@ -446,6 +511,7 @@ public final class Mc264PillarNPr3Test {
             String s51 = "a".repeat(51);
             checkEq(s50, Mc264ItemDisplay.validateAnvilName(s50, null), "50 ok default");
             check(Mc264ItemDisplay.validateAnvilName(s51, null) == null, "51 rejected default");
+            testAnvilSlotChangedEditBoxShrink();
 
             // PotionContents override respects customColor and customEffects.
             long awkwardHash = Xxh64.hash("minecraft:awkward");
@@ -485,5 +551,246 @@ public final class Mc264PillarNPr3Test {
         ItemStack st = new ItemStack(Items.PAPER);
         st.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
         return st;
+    }
+
+    /**
+     * Regression test for #849: shrinking {@code AnvilScreen}'s {@link EditBox} from an extended
+     * {@code MIT2} {@code max_anvil_name_len} back to {@code 50} (or a smaller limit) while
+     * scrolled past the new limit must not throw {@link StringIndexOutOfBoundsException} in
+     * {@code EditBox.updateTextPosition}, emit the old item's truncated name, or split a UTF-16
+     * surrogate pair.
+     */
+    private static void testAnvilSlotChangedEditBoxShrink() throws Exception {
+        Mc264ItemDisplay.registerMaxAnvilNameLen(Items.BOOK, 80);
+        Font font = makeMonospaceFont(6.0f);
+        Field displayPosField = EditBox.class.getDeclaredField("displayPos");
+        displayPosField.setAccessible(true);
+        Field nameField = AnvilScreen.class.getDeclaredField("name");
+        nameField.setAccessible(true);
+        Field isEditableField = EditBox.class.getDeclaredField("isEditable");
+        isEditableField.setAccessible(true);
+
+        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+        Field uf = unsafeCls.getDeclaredField("theUnsafe");
+        uf.setAccessible(true);
+        Object unsafe = uf.get(null);
+        StubAnvilScreen screen = (StubAnvilScreen) unsafeCls
+            .getMethod("allocateInstance", Class.class)
+            .invoke(unsafe, StubAnvilScreen.class);
+
+        // Null name box before subInit() is a safe no-op.
+        screen.box = null;
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, ItemStack.EMPTY);
+
+        // Match AnvilScreen.subInit(): 103x12 borderless EditBox (17 visible 6px glyphs).
+        EditBox box = new EditBox(font, 0, 0, 103, 12, Component.literal("container.repair"));
+        box.setBordered(false);
+        box.setMaxLength(50);
+        List<String> seen = new ArrayList<>();
+        box.setResponder(seen::add);
+        screen.box = box;
+        nameField.set(screen, box);
+
+        // 1. Exact 113-char ASCII name from #849: place 150-cap item, scroll to end, clear slot 0.
+        String longAscii =
+            "cozy_cottage_garden_golden_hour_captured_live_on_standalone_marrow_minecraft_26_4_1_with_real_renderpearl_gpu.png";
+        checkEq(113, longAscii.length(), "113-char repro name");
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue(longAscii);
+        checkEq(longAscii, box.getValue(), "150-cap keeps 113-char name");
+        check(displayPosField.getInt(box) > 50, "113-char name scrolls displayPos past 50");
+
+        // Non-zero slot indices must leave slot 0's EditBox untouched.
+        seen.clear();
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 1, ItemStack.EMPTY);
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 2, ItemStack.EMPTY);
+        checkEq(longAscii, box.getValue(), "slot 1/2 change keeps 113-char name");
+        check(seen.isEmpty(), "slot 1/2 change does not fire responder");
+
+        // Taking the item clears slot 0 (HEAD hook followed by vanilla AnvilScreen.slotChanged).
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, ItemStack.EMPTY);
+        checkEq("", box.getValue(), "113-char cleared to empty");
+        checkEq(0, displayPosField.getInt(box), "113-char displayPos reset to 0");
+        checkEq(0, box.getCursorPosition(), "113-char cursorPos reset to 0");
+        checkEq("", box.getHighlighted(), "113-char selection cleared");
+        checkEq(List.of(""), seen, "113-char clear does not emit truncated prefix");
+        screen.slotChanged(null, 0, ItemStack.EMPTY);
+        checkEq("", box.getValue(), "vanilla slotChanged keeps empty");
+        check(!isEditableField.getBoolean(box), "vanilla slotChanged disables box");
+        box.setValue("z".repeat(80));
+        checkEq(50, box.getValue().length(), "maxLength shrunk back to 50");
+
+        // 2. 69-char ASCII (just above ~68 threshold) and null stack.
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue("x".repeat(69));
+        check(displayPosField.getInt(box) > 50, "69-char name scrolls displayPos past 50");
+        seen.clear();
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, null);
+        checkEq("", box.getValue(), "69-char cleared on null stack");
+        checkEq(0, displayPosField.getInt(box), "69-char displayPos reset");
+        checkEq(List.of(""), seen, "69-char clear emits only empty");
+
+        // 3. 55-char ASCII with selection spanning past 50 (cursorPos/highlightPos > 50).
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue("m".repeat(55));
+        box.moveCursorTo(10, true);
+        checkEq(45, box.getHighlighted().length(), "55-char selection active");
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, ItemStack.EMPTY);
+        checkEq("", box.getValue(), "55-char cleared");
+        checkEq(0, box.getCursorPosition(), "55-char cursor reset");
+        checkEq("", box.getHighlighted(), "55-char highlight reset");
+
+        // 4. Empty, normal, and exact 50-char names shrink without firing responder.
+        for (String shortName : List.of("", "Excalibur", "a".repeat(50))) {
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+            box.setValue(shortName);
+            seen.clear();
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, ItemStack.EMPTY);
+            checkEq(shortName, box.getValue(), "len<=50 untouched before vanilla setValue: " + shortName.length());
+            check(seen.isEmpty(), "len<=50 does not fire extra responder: " + shortName.length());
+            box.setValue("z".repeat(60));
+            checkEq(50, box.getValue().length(), "len<=50 maxLength is 50: " + shortName.length());
+        }
+
+        // 5. Multi-byte UTF-8 (2-byte, 3-byte) and 4-byte emoji (surrogate pairs) cleared while scrolled.
+        String oldSplitEmoji = "a".repeat(49) + "\uD83D\uDE00" + "b".repeat(40);
+        List<String> unicodeNames = List.of(
+            "\u00E9".repeat(90),
+            "\u5199".repeat(90),
+            oldSplitEmoji,
+            "\uD83D\uDE00".repeat(45)
+        );
+        for (String uName : unicodeNames) {
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+            box.setValue(uName);
+            check(displayPosField.getInt(box) > 50, "unicode name scrolls displayPos past 50: len=" + uName.length());
+            seen.clear();
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, ItemStack.EMPTY);
+            checkEq("", box.getValue(), "unicode cleared: len=" + uName.length());
+            checkEq(0, displayPosField.getInt(box), "unicode displayPos reset: len=" + uName.length());
+            checkEq(List.of(""), seen, "unicode clear emits only empty: len=" + uName.length());
+            for (String cb : seen) {
+                check(!hasUnpairedSurrogate(cb), "no unpaired surrogate in responder");
+            }
+        }
+
+        // 6. Direct swap from 150-cap (113-char ASCII and emoji-straddling text) to unnamed 50-cap stick.
+        ItemStack stick = new ItemStack(Items.STICK);
+        String stickName = stick.getHoverName().getString();
+        for (String prev : List.of(longAscii, oldSplitEmoji)) {
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+            box.setValue(prev);
+            seen.clear();
+            Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, stick);
+            checkEq(stickName, box.getValue(), "swap to stick uses stick hover name");
+            checkEq(List.of(stickName), seen, "swap to stick skips old item truncated prefix");
+            check(!hasUnpairedSurrogate(seen.get(0)), "swap to stick emits no unpaired surrogate");
+            check(displayPosField.getInt(box) <= stickName.length(), "swap to stick displayPos in bounds");
+            box.setValue("z".repeat(80));
+            checkEq(50, box.getValue().length(), "swap to stick maxLength is 50");
+        }
+
+        // 7. Direct swap to 50-cap stick with emoji straddling and aligned on index 50.
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue(longAscii);
+        ItemStack splitEmojiStick = new ItemStack(Items.STICK);
+        splitEmojiStick.set(DataComponents.CUSTOM_NAME,
+            Component.literal("a".repeat(49) + "\uD83D\uDE00" + "b".repeat(25)));
+        seen.clear();
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, splitEmojiStick);
+        checkEq("a".repeat(49), box.getValue(), "swap drops split trailing high surrogate");
+        check(!hasUnpairedSurrogate(box.getValue()), "swap value has no unpaired surrogate");
+        checkEq(List.of("a".repeat(49)), seen, "swap responder gets code-point-safe prefix");
+        check(displayPosField.getInt(box) <= 49, "swap split emoji displayPos in bounds");
+
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue(longAscii);
+        ItemStack alignedEmojiStick = new ItemStack(Items.STICK);
+        alignedEmojiStick.set(DataComponents.CUSTOM_NAME, Component.literal("\uD83D\uDE00".repeat(40)));
+        seen.clear();
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, alignedEmojiStick);
+        checkEq("\uD83D\uDE00".repeat(25), box.getValue(), "swap keeps 25 aligned emoji (50 UTF-16)");
+        check(!hasUnpairedSurrogate(box.getValue()), "aligned emoji has no unpaired surrogate");
+        checkEq(List.of("\uD83D\uDE00".repeat(25)), seen, "aligned emoji responder intact");
+
+        // 8. Direct swap from 150-cap (113-char text) to 80-cap book named 75 chars.
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, new ItemStack(Items.PAPER));
+        box.setValue(longAscii);
+        ItemStack book = new ItemStack(Items.BOOK);
+        String name75 = "b".repeat(75);
+        book.set(DataComponents.CUSTOM_NAME, Component.literal(name75));
+        seen.clear();
+        Mc264HeldCanvas.onAnvilSlotChanged(screen, 0, book);
+        checkEq(name75, box.getValue(), "swap to 80-cap book preserves 75-char name");
+        checkEq(List.of(name75), seen, "swap to 80-cap book emits 75-char name");
+        box.setValue("z".repeat(120));
+        checkEq(80, box.getValue().length(), "swap to 80-cap book sets maxLength 80");
+    }
+
+    private static boolean hasUnpairedSurrogate(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= s.length() || !Character.isLowSurrogate(s.charAt(i + 1))) {
+                    return true;
+                }
+                i++;
+            } else if (Character.isLowSurrogate(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Font makeMonospaceFont(float advance) {
+        GlyphInfo info = GlyphInfo.simple(advance);
+        BakedGlyph glyph = new BakedGlyph() {
+            @Override
+            public GlyphInfo info() {
+                return info;
+            }
+
+            @Override
+            public TextRenderable.Styled createGlyph(
+                float x, float y, int color, int shadowColor, Style style, float boldOffset, float shadowOffset
+            ) {
+                return null;
+            }
+        };
+        GlyphSource source = new GlyphSource() {
+            @Override
+            public BakedGlyph getGlyph(int codePoint) {
+                return glyph;
+            }
+
+            @Override
+            public BakedGlyph getRandomGlyph(RandomSource random, int width) {
+                return glyph;
+            }
+        };
+        return new Font(new Font.Provider() {
+            @Override
+            public GlyphSource glyphs(FontDescription desc) {
+                return source;
+            }
+
+            @Override
+            public EffectGlyph effect() {
+                return null;
+            }
+        });
+    }
+
+    private static final class StubAnvilScreen extends AnvilScreen implements AnvilScreenAccess {
+        EditBox box;
+
+        private StubAnvilScreen() {
+            super(null, null, Component.empty());
+        }
+
+        @Override
+        public EditBox marrow$getNameBox() {
+            return box;
+        }
     }
 }

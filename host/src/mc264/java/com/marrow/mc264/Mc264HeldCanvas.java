@@ -569,6 +569,15 @@ public final class Mc264HeldCanvas {
      * {@code HEAD} hook on {@code AnvilScreen.slotChanged(AbstractContainerMenu, int, ItemStack)V}.
      * Updates {@code EditBox.setMaxLength} before vanilla calls {@code setValue(hoverName)} so
      * existing extended names are not truncated to 50 characters.
+     *
+     * <p>In Minecraft {@code 26.4.1}, {@link EditBox#setMaxLength(int)} truncates {@code value}
+     * with {@code substring(0, maxLength)} and calls {@code onValueChange} (which invokes
+     * {@code updateTextPosition() -> value.substring(displayPos)}) without clamping
+     * {@code displayPos}, {@code cursorPos}, or {@code highlightPos}, and without guarding UTF-16
+     * surrogate pairs. When shrinking below the current value length, update the box to the
+     * incoming slot's name (truncated without splitting a surrogate pair) via
+     * {@link EditBox#setValue(String)} first so offsets stay in bounds and the responder never
+     * sees a truncated prefix of the previous item's name or a split surrogate (#849).
      */
     public static void onAnvilSlotChanged(AnvilScreen screen, int slotIndex, ItemStack stack) {
         if (slotIndex != 0 || !(screen instanceof AnvilScreenAccess acc)) {
@@ -578,9 +587,8 @@ public final class Mc264HeldCanvas {
         if (box != null) {
             int maxLen = Mc264ItemDisplay.maxAnvilNameLen(stack);
             if (shouldResetAnvilCursor(box.getValue().length(), maxLen)) {
-                // EditBox.setMaxLength truncates value and calls updateTextPosition() without
-                // clamping displayPos; reset cursor and scroll offset first (#849).
-                box.moveCursorToStart(false);
+                String next = (stack == null || stack.isEmpty()) ? "" : stack.getHoverName().getString();
+                box.setValue(truncateUtf16CodePointSafe(next, maxLen));
             }
             box.setMaxLength(maxLen);
         }
@@ -588,6 +596,24 @@ public final class Mc264HeldCanvas {
 
     static boolean shouldResetAnvilCursor(int currentLen, int maxLen) {
         return currentLen > maxLen;
+    }
+
+    /**
+     * Truncates {@code text} to at most {@code maxChars} UTF-16 code units without leaving a
+     * trailing high surrogate at the cut boundary (matching {@link EditBox#insertText}).
+     */
+    static String truncateUtf16CodePointSafe(String text, int maxChars) {
+        if (text == null || maxChars <= 0) {
+            return "";
+        }
+        if (text.length() <= maxChars) {
+            return text;
+        }
+        int end = maxChars;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) {
+            end--;
+        }
+        return text.substring(0, end);
     }
 
     // ---- TextureManager pool helpers ----
