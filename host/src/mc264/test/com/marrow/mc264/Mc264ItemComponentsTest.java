@@ -217,6 +217,7 @@ public final class Mc264ItemComponentsTest {
             testSkipImplicitLiquidBlockPairing();
             testKeepCraftRemainderComponents(worldLookup, reloadable);
             testMarrowItemHandledUseSyncsInventory();
+            testItemCraftedVanillaAndMarrow();
             return checks;
         }
 
@@ -1497,6 +1498,358 @@ public final class Mc264ItemComponentsTest {
                 checkEq(0, clientSync.initialCount,
                     "handled use does not call sendAllDataToRemote on non-ServerPlayer");
             } finally {
+                rt.shutdown();
+            }
+        }
+
+        private static void testItemCraftedVanillaAndMarrow() throws Exception {
+            unfreezeRegistry(BuiltInRegistries.ITEM);
+
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            NativeBackend real = NativeBackend.create();
+            List<long[]> events = new java.util.ArrayList<>();
+            Runnable[] onDispatch = new Runnable[1];
+            NativeBackend mod = (NativeBackend) Proxy.newProxyInstance(
+                Mc264ItemComponentsTest.class.getClassLoader(),
+                new Class<?>[] { NativeBackend.class },
+                (p, m, a) -> {
+                    if (m.getName().equals("isBound")) {
+                        return true;
+                    }
+                    if (m.getName().equals("dispatch")) {
+                        if ((Long) a[1] != HostAbi.HOOK_ITEM_ACTION) {
+                            return 0;
+                        }
+                        if (onDispatch[0] != null) {
+                            onDispatch[0].run();
+                        }
+                        return 0;
+                    }
+                    try {
+                        return m.invoke(real, a);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            );
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-item-crafted-");
+            HostCoreRuntime rt = new HostCoreRuntime(mod, tmp, HostAbi.MC_26_4_1, true, false, true);
+            Field activeField = Mc264Adapter.class.getDeclaredField("active");
+            activeField.setAccessible(true);
+            Object prevActive = activeField.get(null);
+            try {
+                setField(rt, HostCoreRuntime.class, "initialized", true);
+                OffHeapRegion fr = rt.hostFrame();
+                Mc264Adapter ad = new Mc264Adapter(rt);
+                ad.install();
+
+                // Register stackable MarrowItem, MarrowBlockItem, MarrowArrowItem, and a vanilla-base
+                // Item that stamps custom_data inside onCraftedBy (like MapItem.onCraftedPostProcess).
+                ResourceKey<Item> miKey = ResourceKey.create(Registries.ITEM, Identifier.parse("marrowtest:craft_torch"));
+                MarrowItem marrowTorch = Registry.register(
+                    BuiltInRegistries.ITEM, miKey,
+                    new MarrowItem(200, 0, new Item.Properties().setId(miKey).stacksTo(64), rt));
+                DataComponentMap stack64 = DataComponentMap.builder()
+                    .addAll(DataComponents.COMMON_ITEM_COMPONENTS)
+                    .set(DataComponents.MAX_STACK_SIZE, 64)
+                    .build();
+                BuiltInRegistries.ITEM.getOrThrow(miKey).bindComponents(stack64);
+
+                ResourceKey<Item> mbiKey = ResourceKey.create(Registries.ITEM, Identifier.parse("marrowtest:craft_block"));
+                MarrowBlockItem marrowBlockItem = Registry.register(
+                    BuiltInRegistries.ITEM, mbiKey,
+                    new MarrowBlockItem(201, 0, Blocks.STONE, new Item.Properties().setId(mbiKey).stacksTo(64), rt));
+                BuiltInRegistries.ITEM.getOrThrow(mbiKey).bindComponents(stack64);
+
+                long arrowHash = Xxh64.hash("marrowtest:craft_arrow");
+                ResourceKey<Item> maiKey = ResourceKey.create(Registries.ITEM, Identifier.parse("marrowtest:craft_arrow"));
+                MarrowRangedItems.MarrowArrowItem marrowArrow = Registry.register(
+                    BuiltInRegistries.ITEM, maiKey,
+                    new MarrowRangedItems.MarrowArrowItem(
+                        arrowHash, 0L, 0.0f, new Item.Properties().setId(maiKey).stacksTo(64), rt));
+                BuiltInRegistries.ITEM.getOrThrow(maiKey).bindComponents(stack64);
+
+                int[] postProcCalls = new int[1];
+                boolean[] throwInCraft = new boolean[1];
+                ResourceKey<Item> ppKey = ResourceKey.create(Registries.ITEM, Identifier.parse("marrowtest:post_proc"));
+                Item postProcItem = Registry.register(
+                    BuiltInRegistries.ITEM, ppKey,
+                    new Item(new Item.Properties().setId(ppKey).stacksTo(64)) {
+                        @Override
+                        public void onCraftedBy(ItemStack stack, Player player) {
+                            postProcCalls[0]++;
+                            CompoundTag tag = new CompoundTag();
+                            tag.putInt("stamped", 9);
+                            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
+                        }
+                    });
+                BuiltInRegistries.ITEM.getOrThrow(ppKey).bindComponents(stack64);
+
+                ResourceKey<Item> throwKey = ResourceKey.create(Registries.ITEM, Identifier.parse("marrowtest:throw_craft"));
+                MarrowItem throwingMarrow = Registry.register(
+                    BuiltInRegistries.ITEM, throwKey,
+                    new MarrowItem(202, 0, new Item.Properties().setId(throwKey).stacksTo(64), rt) {
+                        @Override
+                        public void onCraftedBy(ItemStack stack, Player player) {
+                            if (throwInCraft[0]) {
+                                throw new IllegalStateException("onCraftedBy boom");
+                            }
+                            super.onCraftedBy(stack, player);
+                        }
+                    });
+                BuiltInRegistries.ITEM.getOrThrow(throwKey).bindComponents(stack64);
+
+                // 1. Classification checks.
+                check(!Mc264WorldOps.isMarrowCraftedItem(Items.TORCH), "i999: torch is vanilla");
+                check(!Mc264WorldOps.isMarrowCraftedItem(Items.AIR), "i999: air is vanilla");
+                check(!Mc264WorldOps.isMarrowCraftedItem(Items.OAK_BOAT), "i999: boat is vanilla-class");
+                check(!Mc264WorldOps.isMarrowCraftedItem(Items.OAK_SIGN), "i999: sign is vanilla-class");
+                check(!Mc264WorldOps.isMarrowCraftedItem(Items.FILLED_MAP), "i999: map is vanilla");
+                check(Mc264WorldOps.isMarrowCraftedItem(marrowTorch), "i999: MarrowItem classified");
+                check(Mc264WorldOps.isMarrowCraftedItem(marrowBlockItem), "i999: MarrowBlockItem classified");
+                check(Mc264WorldOps.isMarrowCraftedItem(marrowArrow), "i999: MarrowArrowItem classified");
+                checkEq(0L, Mc264WorldOps.marrowItemHash(Items.TORCH), "i999: torch marrowItemHash 0");
+                checkEq(arrowHash, Mc264WorldOps.marrowItemHash(marrowArrow), "i999: arrow marrowItemHash");
+
+                UseSyncServerLevel serverLevel = allocUnsafe(unsafe, UseSyncServerLevel.class);
+                setField(serverLevel, Level.class, "isClientSide", false);
+                setField(serverLevel, Level.class, "random", RandomSource.create(11L));
+                setField(serverLevel, Level.class, "dimension", Level.OVERWORLD);
+
+                UseSyncClientLevel clientLevel = allocUnsafe(unsafe, UseSyncClientLevel.class);
+                setField(clientLevel, Level.class, "isClientSide", true);
+                setField(clientLevel, Level.class, "random", RandomSource.create(12L));
+                setField(clientLevel, Level.class, "dimension", Level.OVERWORLD);
+
+                MarrowEntity serverData = new MarrowEntity(EntityTypes.PIG, clientLevel, 198, 0L, List.of(), false);
+                MarrowEntity clientData = new MarrowEntity(EntityTypes.PIG, clientLevel, 199, 0L, List.of(), false);
+
+                ServerPlayer serverPlayer = allocUnsafe(unsafe, ServerPlayer.class);
+                EntityEquipment serverEq = new PlayerEquipment(serverPlayer);
+                Inventory serverInv = new Inventory(serverPlayer, serverEq);
+                InventoryMenu serverMenu = new InventoryMenu(serverInv, false, serverPlayer);
+                initTestPlayerBase(serverPlayer, serverLevel, serverData, serverEq, serverInv, serverMenu);
+                setField(serverPlayer, ServerPlayer.class, "gameMode", new ServerPlayerGameMode(serverPlayer));
+
+                LocalPlayer clientPlayer = allocUnsafe(unsafe, LocalPlayer.class);
+                EntityEquipment clientEq = new PlayerEquipment(clientPlayer);
+                Inventory clientInv = new Inventory(clientPlayer, clientEq);
+                InventoryMenu clientMenu = new InventoryMenu(clientInv, true, clientPlayer);
+                initTestPlayerBase(clientPlayer, clientLevel, clientData, clientEq, clientInv, clientMenu);
+                setField(clientPlayer, AbstractClientPlayer.class, "playerInfo", allocUnsafe(unsafe, PlayerInfo.class));
+                clientPlayer.input = new ClientInput();
+
+                int[] trySetMetaId = { -2 };
+                int[] lastSetMetaOk = { -1 };
+                boolean[] throwInDispatch = { false };
+                onDispatch[0] = () -> {
+                    events.add(new long[] {
+                        fr.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR),
+                        fr.getLong(HostAbi.HF_COMBAT_LOOT_HASH),
+                        fr.getInt(HostAbi.HF_HELD_STACK + 8L),
+                        fr.getInt(HostAbi.HF_TARGET_BLOCK_ID),
+                        fr.getInt(HostAbi.HF_HELD_STACK + 12L),
+                        fr.getInt(HostAbi.HF_INTERACT_FLAGS),
+                    });
+                    if (trySetMetaId[0] != -2) {
+                        byte[] out = new byte[1];
+                        int rc = Mc264WorldOps.handleSyncCall(
+                            null, ad, com.marrow.hostcore.PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META,
+                            i32(trySetMetaId[0]), 4, out, 1);
+                        checkEq(1, rc, "i999: set_meta rc");
+                        lastSetMetaOk[0] = out[0];
+                    }
+                    if (throwInDispatch[0]) {
+                        throw new IllegalStateException("dispatch boom");
+                    }
+                };
+
+                // Intern a valid CUSTOM_DATA patch for set_meta and meta_id checks.
+                ItemStack patchProto = new ItemStack(Items.TORCH, 1);
+                CompoundTag patchTag = new CompoundTag();
+                patchTag.putString("quest", "marked");
+                patchProto.set(DataComponents.CUSTOM_DATA, CustomData.of(patchTag));
+                int patchMetaId = ad.internItemStackMeta(patchProto);
+                check(patchMetaId != ComponentInternBridge.META_ID_EMPTY
+                    && patchMetaId != ComponentInternBridge.META_ID_INVALID,
+                    "i999: interned CUSTOM_DATA meta_id valid");
+
+                // 2. Unsubscribed HOOK_ITEM_ACTION: still calls item.onCraftedBy, zero dispatches.
+                fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+                rt.syncHooksMask();
+                Mc264WorldOps.onItemStackCraftedBy(Items.TORCH, new ItemStack(Items.TORCH, 4), serverPlayer, 4);
+                Mc264WorldOps.onItemStackCraftedBy(marrowTorch, new ItemStack(marrowTorch, 4), serverPlayer, 4);
+                Mc264WorldOps.onItemStackCraftedBy(postProcItem, new ItemStack(postProcItem, 1), serverPlayer, 1);
+                checkEq(1, postProcCalls[0], "i999: unsubscribed still calls Item.onCraftedBy");
+                checkEq(0, events.size(), "i999: unsubscribed produces 0 dispatches");
+
+                // 3. Subscribe HOOK_ITEM_ACTION; client LocalPlayer still skipped.
+                fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ITEM_ACTION);
+                rt.syncHooksMask();
+                Mc264WorldOps.onItemStackCraftedBy(Items.TORCH, new ItemStack(Items.TORCH, 4), clientPlayer, 4);
+                Mc264WorldOps.onItemStackCraftedBy(marrowTorch, new ItemStack(marrowTorch, 4), clientPlayer, 4);
+                checkEq(0, events.size(), "i999: client player produces 0 dispatches");
+
+                // 4. Vanilla 4x4=16 torches; item_crafted_set_meta refused for vanilla items.
+                long torchHash = Xxh64.hash("minecraft:torch");
+                trySetMetaId[0] = patchMetaId;
+                ItemStack vanillaTorch = new ItemStack(Items.TORCH, 4);
+                for (int i = 0; i < 4; i++) {
+                    lastSetMetaOk[0] = -1;
+                    Mc264WorldOps.onItemStackCraftedBy(Items.TORCH, vanillaTorch, serverPlayer, 4);
+                    checkEq(0, lastSetMetaOk[0], "i999: vanilla rejects item_crafted_set_meta(patch)");
+                }
+                check(vanillaTorch.getComponentsPatch().isEmpty(), "i999: vanilla stack untouched");
+                checkEq(4, events.size(), "i999: 4 vanilla torch events");
+                long sum = 0L;
+                for (long[] ev : events) {
+                    checkEq(77L, ev[0], "i999: vanilla actor 77");
+                    checkEq(torchHash, ev[1], "i999: vanilla torch hash");
+                    checkEq(4L, ev[2], "i999: vanilla HF_HELD_STACK count 4");
+                    checkEq(4L, ev[3], "i999: vanilla block_state_id count 4");
+                    checkEq(0L, ev[4], "i999: bare vanilla meta_id 0");
+                    checkEq((long) HostCoreRuntime.EV_FLAG_ITEM_CRAFTED, ev[5], "i999: vanilla flag");
+                    sum += ev[3];
+                }
+                checkEq(16L, sum, "i999: 4x4 == 16 torches");
+
+                // Vanilla also rejects META_ID_EMPTY set_meta.
+                events.clear();
+                trySetMetaId[0] = ComponentInternBridge.META_ID_EMPTY;
+                lastSetMetaOk[0] = -1;
+                Mc264WorldOps.onItemStackCraftedBy(Items.TORCH, vanillaTorch, serverPlayer, 4);
+                checkEq(0, lastSetMetaOk[0], "i999: vanilla rejects item_crafted_set_meta(EMPTY)");
+                trySetMetaId[0] = -2;
+
+                // 5. Vanilla onCraftedBy post-processing runs before meta_id is interned.
+                events.clear();
+                ItemStack ppStack = new ItemStack(postProcItem, 2);
+                Mc264WorldOps.onItemStackCraftedBy(postProcItem, ppStack, serverPlayer, 2);
+                checkEq(1, events.size(), "i999: post-proc item dispatched once");
+                int expectedPpMeta = ad.internItemStackMeta(ppStack);
+                check(expectedPpMeta != 0, "i999: post-proc stamped non-empty meta");
+                checkEq((long) expectedPpMeta, events.get(0)[4], "i999: meta_id reflects post-processed stack");
+                checkEq(2L, events.get(0)[3], "i999: post-proc count 2");
+
+                // 6. Vanilla partial furnace shift-click (copy=10, amount=6) + onTake (rem=4, amount=0) + neg.
+                events.clear();
+                Mc264WorldOps.onItemStackCraftedBy(Items.IRON_INGOT, new ItemStack(Items.IRON_INGOT, 10), serverPlayer, 6);
+                Mc264WorldOps.onItemStackCraftedBy(Items.IRON_INGOT, new ItemStack(Items.IRON_INGOT, 4), serverPlayer, 0);
+                Mc264WorldOps.onItemStackCraftedBy(Items.IRON_INGOT, new ItemStack(Items.IRON_INGOT, 4), serverPlayer, -1);
+                checkEq(1, events.size(), "i999: vanilla partial shift-click fires once");
+                checkEq(6L, events.get(0)[2], "i999: vanilla partial count uses amount 6, not stack 10");
+                checkEq(6L, events.get(0)[3], "i999: vanilla partial block_state_id 6");
+
+                // 7. MarrowItem normal craft: fires ONCE (no double-fire) and item_crafted_set_meta patches stack.
+                events.clear();
+                trySetMetaId[0] = patchMetaId;
+                lastSetMetaOk[0] = -1;
+                ItemStack mtStack = new ItemStack(marrowTorch, 4);
+                Mc264WorldOps.onItemStackCraftedBy(marrowTorch, mtStack, serverPlayer, 4);
+                checkEq(1, events.size(), "i999: MarrowItem normal craft fires once");
+                checkEq(Xxh64.hash("marrowtest:craft_torch"), events.get(0)[1], "i999: MarrowItem hash");
+                checkEq(4L, events.get(0)[3], "i999: MarrowItem count 4");
+                checkEq(1, lastSetMetaOk[0], "i999: MarrowItem accepts item_crafted_set_meta");
+                check(mtStack.has(DataComponents.CUSTOM_DATA), "i999: MarrowItem stack patched in place");
+                trySetMetaId[0] = -2;
+                byte[] afterOut = { 1 };
+                Mc264WorldOps.handleSyncCall(
+                    null, ad, com.marrow.hostcore.PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META, i32(0), 4, afterOut, 1);
+                checkEq(0, (int) afterOut[0], "i999: ACTIVE_CRAFT cleared after return");
+
+                // 8. MarrowItem partial furnace shift-click (copy=10, amount=6) + onTake (rem=4, amount=0).
+                events.clear();
+                Mc264WorldOps.onItemStackCraftedBy(marrowTorch, new ItemStack(marrowTorch, 10), serverPlayer, 6);
+                Mc264WorldOps.onItemStackCraftedBy(marrowTorch, new ItemStack(marrowTorch, 4), serverPlayer, 0);
+                checkEq(1, events.size(), "i999: MarrowItem partial shift-click fires once");
+                checkEq(6L, events.get(0)[3], "i999: MarrowItem partial count 6, not 10");
+
+                // 9. CraftingMenu.quickMoveStack sequence: MarrowItem fires once (pre-move, patched),
+                //    vanilla torch fires once (post-move via onQuickCraft).
+                net.minecraft.world.SimpleContainer dummyCont = new net.minecraft.world.SimpleContainer(1);
+                boolean[] throwInSlot = { false };
+                net.minecraft.world.inventory.Slot probeSlot =
+                    new net.minecraft.world.inventory.Slot(dummyCont, 0, 0, 0, net.minecraft.world.inventory.Slot.Section.RESULT) {
+                        @Override
+                        protected void onQuickCraft(ItemStack original, int diff) {
+                            if (throwInSlot[0]) {
+                                throw new IllegalStateException("slot boom");
+                            }
+                            Mc264WorldOps.onItemStackCraftedBy(original.getItem(), original, serverPlayer, diff);
+                        }
+                    };
+                events.clear();
+                trySetMetaId[0] = patchMetaId;
+                ItemStack liveMarrow = new ItemStack(marrowTorch, 4);
+                ItemStack copyMarrow = liveMarrow.copy();
+                marrowTorch.onCraftedBy(liveMarrow, serverPlayer); // CraftingMenu line 55 (pre-move)
+                check(liveMarrow.has(DataComponents.CUSTOM_DATA), "i999: pre-move live MarrowItem patched");
+                liveMarrow.setCount(0); // moved into inventory
+                Mc264WorldOps.onCraftingMenuQuickCraft(probeSlot, liveMarrow, copyMarrow); // line 81
+                checkEq(1, events.size(), "i999: MarrowItem 3x3 shift-click fires once, not twice");
+                checkEq(4L, events.get(0)[3], "i999: MarrowItem 3x3 shift-click count 4");
+                check(!Mc264WorldOps.isMarrowCraftDispatchSuppressed(), "i999: suppression cleared after quickCraft");
+                trySetMetaId[0] = -2;
+
+                events.clear();
+                ItemStack liveVanilla = new ItemStack(Items.TORCH, 4);
+                ItemStack copyVanilla = liveVanilla.copy();
+                Items.TORCH.onCraftedBy(liveVanilla, serverPlayer); // line 55 (no dispatch for vanilla)
+                liveVanilla.setCount(0);
+                Mc264WorldOps.onCraftingMenuQuickCraft(probeSlot, liveVanilla, copyVanilla); // line 81
+                checkEq(1, events.size(), "i999: vanilla 3x3 shift-click fires once");
+                checkEq(4L, events.get(0)[3], "i999: vanilla 3x3 shift-click count 4");
+
+                // 10. MarrowBlockItem and MarrowArrowItem each fire once (no double-fire).
+                events.clear();
+                Mc264WorldOps.onItemStackCraftedBy(marrowBlockItem, new ItemStack(marrowBlockItem, 2), serverPlayer, 2);
+                Mc264WorldOps.onItemStackCraftedBy(marrowArrow, new ItemStack(marrowArrow, 4), serverPlayer, 4);
+                checkEq(2, events.size(), "i999: MarrowBlockItem + MarrowArrowItem each fire once");
+                checkEq(Xxh64.hash("marrowtest:craft_block"), events.get(0)[1], "i999: MarrowBlockItem hash");
+                checkEq(2L, events.get(0)[3], "i999: MarrowBlockItem count");
+                checkEq(arrowHash, events.get(1)[1], "i999: MarrowArrowItem hash");
+                checkEq(4L, events.get(1)[3], "i999: MarrowArrowItem count");
+
+                // 11. ThreadLocal cleanup on exceptions (onCraftedBy, onQuickCraft, dispatch).
+                throwInCraft[0] = true;
+                try {
+                    Mc264WorldOps.onItemStackCraftedBy(throwingMarrow, new ItemStack(throwingMarrow, 1), serverPlayer, 1);
+                    check(false, "i999: expected onCraftedBy throw");
+                } catch (IllegalStateException expected) {
+                    check(!Mc264WorldOps.isMarrowCraftDispatchSuppressed(), "i999: suppression cleared on item throw");
+                } finally {
+                    throwInCraft[0] = false;
+                }
+
+                throwInSlot[0] = true;
+                try {
+                    Mc264WorldOps.onCraftingMenuQuickCraft(
+                        probeSlot, ItemStack.EMPTY, new ItemStack(marrowTorch, 4));
+                    check(false, "i999: expected slot throw");
+                } catch (IllegalStateException expected) {
+                    check(!Mc264WorldOps.isMarrowCraftDispatchSuppressed(), "i999: suppression cleared on slot throw");
+                } finally {
+                    throwInSlot[0] = false;
+                }
+
+                throwInDispatch[0] = true;
+                try {
+                    Mc264WorldOps.onItemStackCraftedBy(marrowTorch, new ItemStack(marrowTorch, 1), serverPlayer, 1);
+                    check(false, "i999: expected dispatch throw");
+                } catch (IllegalStateException expected) {
+                    afterOut[0] = 1;
+                    Mc264WorldOps.handleSyncCall(
+                        null, ad, com.marrow.hostcore.PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META, i32(0), 4, afterOut, 1);
+                    checkEq(0, (int) afterOut[0], "i999: ACTIVE_CRAFT cleared on dispatch throw");
+                } finally {
+                    throwInDispatch[0] = false;
+                }
+            } finally {
+                activeField.set(null, prevActive);
                 rt.shutdown();
             }
         }

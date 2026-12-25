@@ -332,6 +332,7 @@ public final class Mc264WorldOpsTest {
         checkEq(rev0 + 1L, dr.clientRevision(), "invalidateClient bumps clientRevision");
 
         testSyncSpawnEntityNbtPure();
+        testItemCraftedPure();
         testChunkBlockEntitiesPure();
         if (ranDigBoot) {
             testChunkBlockEntitiesBootstrapped();
@@ -1079,5 +1080,224 @@ public final class Mc264WorldOpsTest {
         // Queued SUB_SPAWN_ENTITY_NBT fails closed on null server and OOB offset.
         check(!Mc264WorldOps.handleSpawnEntityNbt(null, null, new byte[56], 0, 56), "queued null srv rejected");
         check(!Mc264WorldOps.handleSpawnEntityNbt(null, null, new byte[56], -1, 56), "queued neg off rejected");
+    }
+
+    /**
+     * Issue #999 pure checks (runs on the 18-JAR compile-only {@code MARROW_MC264_CP} without
+     * initializing {@code Bootstrap}, {@code Item}, or {@code ItemStack}).
+     */
+    private static void testItemCraftedPure() {
+        check(!Mc264WorldOps.isMarrowCraftedItem(null), "i999: null is not Marrow crafted item");
+        checkEq(0L, Mc264WorldOps.marrowItemHash(null), "i999: null marrowItemHash == 0");
+        check(!Mc264WorldOps.isMarrowCraftDispatchSuppressed(), "i999: suppression initially false");
+        Mc264WorldOps.onItemStackCraftedBy(null, null, null, 4);
+        Mc264WorldOps.onCraftingMenuQuickCraft(null, null, null);
+        Mc264WorldOps.onCraftingMenuQuickCraft(null, null, null, null);
+        check(!Mc264WorldOps.isMarrowCraftDispatchSuppressed(), "i999: suppression stays false after null calls");
+
+        // Bytecode contract: hook targets are public static with exact descriptors and zero reflection.
+        try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream("Mc264WorldOps.class")) {
+            check(is != null, "i999: Mc264WorldOps.class readable");
+            java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+            boolean sawStackHook = false;
+            boolean sawQuickHook = false;
+            boolean sawReflect = false;
+            for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                String mn = mm.methodName().stringValue();
+                String md = mm.methodType().stringValue();
+                int flags = mm.flags().flagsMask();
+                boolean pubStatic = (flags & (java.lang.classfile.ClassFile.ACC_PUBLIC
+                    | java.lang.classfile.ClassFile.ACC_STATIC))
+                    == (java.lang.classfile.ClassFile.ACC_PUBLIC | java.lang.classfile.ClassFile.ACC_STATIC);
+                if (mn.equals("onItemStackCraftedBy")
+                    && md.equals("(Lnet/minecraft/world/item/Item;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/player/Player;I)V")
+                    && pubStatic) {
+                    sawStackHook = true;
+                } else if (mn.equals("onCraftingMenuQuickCraft")
+                    && md.equals("(Lnet/minecraft/world/inventory/Slot;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)V")
+                    && pubStatic) {
+                    sawQuickHook = true;
+                }
+                if ((mn.equals("onItemStackCraftedBy") || mn.equals("onCraftingMenuQuickCraft")
+                    || mn.equals("onItemCraftedBy") || mn.equals("dispatchItemCrafted")
+                    || mn.equals("dispatchItemCraftedRaw")) && mm.code().isPresent()) {
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                            String owner = inv.owner().asInternalName();
+                            if (owner.startsWith("java/lang/reflect/") || owner.equals("java/lang/Class")) {
+                                sawReflect = true;
+                            }
+                        }
+                    }
+                }
+            }
+            check(sawStackHook, "i999: onItemStackCraftedBy public static signature");
+            check(sawQuickHook, "i999: onCraftingMenuQuickCraft public static signature");
+            check(!sawReflect, "i999: crafted hooks use zero reflection");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] failed reading Mc264WorldOps.class", ioe);
+        }
+
+        // Every Marrow item subclass that overrides onCraftedBy routes through Mc264WorldOps.onItemCraftedBy.
+        String[] marrowItemClasses = {
+            "MarrowItem.class",
+            "MarrowBlockItem.class",
+            "MarrowRangedItems$MarrowArrowItem.class",
+            "MarrowRangedItems$MarrowBowItem.class",
+            "MarrowRangedItems$MarrowCrossbowItem.class",
+            "MarrowRangedItems$MarrowFishingRodItem.class",
+            "MarrowRangedItems$MarrowShearsItem.class"
+        };
+        for (String cls : marrowItemClasses) {
+            try (java.io.InputStream is = Mc264WorldOpsTest.class.getResourceAsStream(cls)) {
+                check(is != null, "i999: readable " + cls);
+                java.lang.classfile.ClassModel cm = java.lang.classfile.ClassFile.of().parse(is.readAllBytes());
+                boolean delegates = false;
+                for (java.lang.classfile.MethodModel mm : cm.methods()) {
+                    if (!mm.methodName().stringValue().equals("onCraftedBy") || mm.code().isEmpty()) {
+                        continue;
+                    }
+                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                            && inv.owner().asInternalName().equals("com/marrow/mc264/Mc264WorldOps")
+                            && inv.name().stringValue().equals("onItemCraftedBy")) {
+                            delegates = true;
+                        }
+                    }
+                }
+                check(delegates, "i999: " + cls + " delegates onCraftedBy to Mc264WorldOps");
+            } catch (java.io.IOException ioe) {
+                throw new AssertionError("[Mc264WorldOpsTest] failed reading " + cls, ioe);
+            }
+        }
+
+        // dispatchItemCraftedRaw gating, 4x4=16 torch accumulation, meta_id, and re-entrancy guard.
+        java.nio.file.Path tmp;
+        try {
+            tmp = java.nio.file.Files.createTempDirectory("marrow-wops-craft-");
+        } catch (java.io.IOException ioe) {
+            throw new AssertionError("[Mc264WorldOpsTest] temp dir failed", ioe);
+        }
+        StubCraftBackend be = new StubCraftBackend(com.marrow.hostcore.NativeBackend.create());
+        HostCoreRuntime rt = new HostCoreRuntime(be, tmp, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            check(rt.init(0L), "i999: runtime init");
+            com.marrow.hostcore.OffHeapRegion fr = rt.hostFrame();
+            long torchHash = Xxh64.hash("minecraft:torch");
+            int[] calls = new int[1];
+            int[] totalCount = new int[1];
+            boolean[] reentrantBlocked = new boolean[1];
+            byte[] setMetaReq = new byte[4];
+            byte[] setMetaOut = new byte[1];
+            be.onDispatch = hookBit -> {
+                if (hookBit != HostAbi.HOOK_ITEM_ACTION) {
+                    return 0;
+                }
+                calls[0]++;
+                int c = fr.getInt(HostAbi.HF_HELD_STACK + 8L);
+                checkEq(c, fr.getInt(HostAbi.HF_TARGET_BLOCK_ID), "i999: block_state_id matches count");
+                checkEq(torchHash, fr.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "i999: item hash");
+                checkEq(77L, fr.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "i999: actor");
+                checkEq(55, fr.getInt(HostAbi.HF_HELD_STACK + 12L), "i999: meta_id");
+                checkEq(-1, fr.getInt(HostAbi.HF_CLICKED_FACE), "i999: face -1");
+                checkEq(HostCoreRuntime.EV_FLAG_ITEM_CRAFTED | com.marrow.hostcore.WorldEventGate.EV_FLAG_SNEAKING,
+                    fr.getInt(HostAbi.HF_INTERACT_FLAGS), "i999: flags");
+                checkEq(12, fr.getInt(HostAbi.HF_PLAYER_BLOCK_POS), "i999: x");
+                checkEq(65, fr.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L), "i999: y");
+                checkEq(-8, fr.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L), "i999: z");
+                totalCount[0] += c;
+                // Vanilla (allowSetMeta=false) rejects item_crafted_set_meta.
+                setMetaOut[0] = 1;
+                checkEq(1, Mc264WorldOps.handleSyncCall(
+                    null, null, PlayerOpsCodec.SYNC_OP_ITEM_CRAFTED_SET_META, setMetaReq, 4, setMetaOut, 1),
+                    "i999: set_meta sync len");
+                checkEq(0, setMetaOut[0], "i999: set_meta rejected when allowSetMeta=false");
+                // Re-entrant dispatch is blocked while inside native dispatch.
+                reentrantBlocked[0] = !Mc264WorldOps.dispatchItemCraftedRaw(
+                    rt, null, 77L, 0, 12, 65, -8, false, false, torchHash, 4, 0, false);
+                return 0;
+            };
+
+            // Unsubscribed: zero dispatches.
+            fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, 0L);
+            rt.syncHooksMask();
+            check(!Mc264WorldOps.dispatchItemCraftedRaw(
+                rt, null, 77L, 0, 12, 65, -8, true, false, torchHash, 4, 55, false),
+                "i999: unsubscribed returns false");
+            checkEq(0, calls[0], "i999: unsubscribed 0 calls");
+
+            // Subscribed: non-positive count and zero hash are skipped.
+            fr.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_ITEM_ACTION);
+            rt.syncHooksMask();
+            check(!Mc264WorldOps.dispatchItemCraftedRaw(
+                rt, null, 77L, 0, 12, 65, -8, true, false, torchHash, 0, 55, false),
+                "i999: count 0 skipped");
+            check(!Mc264WorldOps.dispatchItemCraftedRaw(
+                rt, null, 77L, 0, 12, 65, -8, true, false, torchHash, -4, 55, false),
+                "i999: negative count skipped");
+            check(!Mc264WorldOps.dispatchItemCraftedRaw(
+                rt, null, 77L, 0, 12, 65, -8, true, false, 0L, 4, 55, false),
+                "i999: zero hash skipped");
+            checkEq(0, calls[0], "i999: invalid calls skipped");
+
+            // 4 shift-click iterations of 4 torches = 16.
+            for (int i = 0; i < 4; i++) {
+                check(Mc264WorldOps.dispatchItemCraftedRaw(
+                    rt, null, 77L, 0, 12, 65, -8, true, false, torchHash, 4, 55, false),
+                    "i999: torch craft " + i);
+            }
+            checkEq(4, calls[0], "i999: 4 dispatches");
+            checkEq(16, totalCount[0], "i999: 16 torches total");
+            check(reentrantBlocked[0], "i999: re-entrant dispatch skipped");
+        } finally {
+            rt.shutdown();
+            try {
+                java.nio.file.Files.deleteIfExists(tmp);
+            } catch (java.io.IOException ignored) {
+                // Best-effort temp directory cleanup (may contain runtime files).
+            }
+        }
+    }
+
+    private static final class StubCraftBackend implements com.marrow.hostcore.NativeBackend {
+        private final com.marrow.hostcore.NativeBackend delegate;
+        java.util.function.LongToIntFunction onDispatch = hookBit -> 0;
+
+        StubCraftBackend(com.marrow.hostcore.NativeBackend delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override public String backendName() { return delegate.backendName(); }
+        @Override public long hostCapBit() { return delegate.hostCapBit(); }
+        @Override public boolean bind(String absDllPath) { return true; }
+        @Override public boolean isBound() { return true; }
+        @Override public com.marrow.hostcore.OffHeapRegion allocAligned(long bytes, long align) {
+            return delegate.allocAligned(bytes, align);
+        }
+        @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+        @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+        @Override public void shutdown() {}
+        @Override public int dispatch(long frameAddr, long hookBit) {
+            return onDispatch.applyAsInt(hookBit);
+        }
+        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public void onResize(long frameAddr, int width, int height) {}
+        @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+        @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+        @Override public int setConfig(long flags, String key, String val) { return 0; }
+        @Override public long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH && outAddr != 0L && outCap >= 8L) {
+                delegate.storeLongRelease(outAddr, HostAbi.ABI_SCHEMA_HASH);
+                return 8L;
+            }
+            return -1L;
+        }
+        @Override public int threadEnter() { return 0; }
+        @Override public void threadLeave() {}
+        @Override public int lastTrap() { return 0; }
+        @Override public void releaseFence() { delegate.releaseFence(); }
+        @Override public void acquireFence() { delegate.acquireFence(); }
+        @Override public long loadLongAcquire(long addr) { return delegate.loadLongAcquire(addr); }
+        @Override public void storeLongRelease(long addr, long value) { delegate.storeLongRelease(addr, value); }
     }
 }

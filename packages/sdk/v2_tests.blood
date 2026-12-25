@@ -4936,3 +4936,69 @@ test "issue_981_sim_host_input_window_focused_parity" {
     assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
     assert is_compatible_sdk_schema_hash(0xC49AAAA7E45C1A9Eu64)
 }
+
+test "issue_999_event_crafted_count_and_flags" {
+    assert wire.HOOK_ITEM_ACTION == (1u64 << 35u64)
+    assert EV_FLAG_ITEM_CRAFTED == (1u32 << 13u32)
+    assert (EV_FLAG_ITEM_SUBEVENT_MASK & EV_FLAG_ITEM_CRAFTED) == EV_FLAG_ITEM_CRAFTED
+
+    let torch_hash: u64 = std.hash.xxh64("minecraft:torch", 0u64)
+    let ev: EventContext = event_context_empty()
+    ev.hook_id = 35u16
+    ev.face = 255u8
+    ev.player_id = 77u32
+    ev.item_hash = torch_hash
+    ev.block_state_id = 16u32
+    ev.flags = EV_FLAG_ITEM_CRAFTED | EV_FLAG_CREATIVE | 1u32
+    assert !event_is_plain_item_use(ev)
+    assert event_crafted_count(ev) == 16u32
+
+    // Synthetic SimHost contexts with hook_id == 0 are also accepted.
+    ev.hook_id = 0u16
+    ev.block_state_id = 4u32
+    assert event_crafted_count(ev) == 4u32
+
+    // Non-crafted HOOK_ITEM_ACTION sub-events return 0 even when block_state_id is non-zero.
+    ev.hook_id = 35u16
+    ev.block_state_id = 12u32
+    let other_flags: [u32; 5] = [
+        0u32,
+        EV_FLAG_ITEM_FINISH_USE,
+        EV_FLAG_ITEM_USE_TICK,
+        EV_FLAG_ITEM_RELEASE_USE,
+        EV_FLAG_ITEM_BROKEN,
+    ]
+    for f in other_flags {
+        ev.flags = f
+        assert event_crafted_count(ev) == 0u32
+    }
+
+    // Block events pack state_meta in bits 8..=19, so state_meta = 32 sets bit 13; must return 0.
+    let blk: EventContext = event_context_empty()
+    blk.hook_id = 20u16
+    blk.flags = 32u32 << EV_STATE_META_SHIFT
+    blk.block_state_id = 99u32
+    assert (blk.flags & EV_FLAG_ITEM_CRAFTED) != 0u32
+    assert event_crafted_count(blk) == 0u32
+
+    // SimHost round-trip preserves crafted count and item_hash.
+    let s = sim_new()
+    defer sim_close(move s)
+    ev.hook_id = 35u16
+    ev.flags = EV_FLAG_ITEM_CRAFTED
+    ev.block_state_id = 64u32
+    ev.meta_id = 55u32
+    sim_set_event_context(s, ev)
+    provide { SimHost(s) } {
+        let got: EventContext = Core.event_context()
+        assert got.item_hash == torch_hash
+        assert got.player_id == 77u32
+        assert got.meta_id == 55u32
+        assert event_crafted_count(got) == 64u32
+    }
+
+    // Schema hashes stay unchanged.
+    assert is_compatible_sdk_schema_hash(SDK_SCHEMA_HASH)
+    assert is_compatible_sdk_schema_hash(0x47C895948F105D80u64)
+    assert wire.ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+}

@@ -399,6 +399,7 @@ public final class Mc264Hooks {
     public static final String CLS_CRAFTING_RECIPE = "net/minecraft/world/item/crafting/CraftingRecipe";
     public static final String CLS_BLOCK_ITEM = "net/minecraft/world/item/BlockItem";
     public static final String CLS_ITEM_STACK = "net/minecraft/world/item/ItemStack";
+    public static final String CLS_CRAFTING_MENU = "net/minecraft/world/inventory/CraftingMenu";
     public static final String CLS_CROSSBOW_ITEM = "net/minecraft/world/item/CrossbowItem";
     public static final String CLS_FISHING_HOOK = "net/minecraft/world/entity/projectile/FishingHook";
     public static final String CLS_SHEEP = "net/minecraft/world/entity/animal/sheep/Sheep";
@@ -1197,7 +1198,35 @@ public final class Mc264Hooks {
                 InvokeMatch.first("java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V"),
                 WORLD_OPS, "onItemBroken",
                 "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/server/level/ServerPlayer;)V",
-                Arg.aload(4), Arg.aload(2))
+                Arg.aload(4), Arg.aload(2)),
+            // Report both vanilla and Marrow crafted outputs through EV_FLAG_ITEM_CRAFTED with the
+            // exact ItemStack.onCraftedBy amount, without double-firing MarrowItem overrides.
+            Hook.redirectInvoke(
+                "onCraftedBy",
+                "(Lnet/minecraft/world/entity/player/Player;I)V",
+                InvokeMatch.first(
+                    CLS_ITEM,
+                    "onCraftedBy",
+                    "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/player/Player;)V"),
+                WORLD_OPS, "onItemStackCraftedBy",
+                "(Lnet/minecraft/world/item/Item;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/player/Player;I)V",
+                Arg.iload(2))
+        )),
+        Map.entry(CLS_CRAFTING_MENU, List.of(
+            // CraftingMenu.quickMoveStack calls Item.onCraftedBy before moveItemStackTo (so Marrow
+            // items already fired EV_FLAG_ITEM_CRAFTED and item_crafted_set_meta on the live stack)
+            // and then calls Slot.onQuickCraft -> ItemStack.onCraftedBy on the pre-move copy.
+            // Suppress only the duplicate Marrow-item dispatch while keeping Stats.ITEM_CRAFTED and
+            // vanilla-item dispatch intact.
+            Hook.redirectInvoke(
+                "quickMoveStack",
+                "(Lnet/minecraft/world/entity/player/Player;I)Lnet/minecraft/world/item/ItemStack;",
+                InvokeMatch.first(
+                    "net/minecraft/world/inventory/Slot",
+                    "onQuickCraft",
+                    "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)V"),
+                WORLD_OPS, "onCraftingMenuQuickCraft",
+                "(Lnet/minecraft/world/inventory/Slot;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)V")
         )),
         // Enforce ITEM_NO_CONTAINER_NEST (including hopper insertion) and ITEM_NO_CONTAINER_WHEN_META.
         Map.entry(CLS_SHULKER_BOX_SLOT, List.of(
