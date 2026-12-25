@@ -2181,26 +2181,55 @@ public final class HostCoreLifecycleStressTest {
 
     private static void phase9ExitOrder(Path tmpRoot) throws Exception {
         String[][] cases = {
-            { "game", "exit: save installed=true", "exit: cleanup" },
-            { "gameHookThrows", "exit: save installed=true", "exit: cleanup", "exit: provoked" },
+            { "game", "exit: thread=game shutdown same=true tccl=true own=marrow-hostcore-shutdown",
+                "exit: save installed=true", "exit: cleanup" },
+            { "gameHookThrows", "exit: save installed=true", "exit: ueh same=true provoked", "exit: cleanup" },
+            { "gameHookError", "exit: save installed=true", "exit: ueh same=true provoked-error", "exit: cleanup" },
             { "ownHookStays", "exit: own hook registered=true", "exit: save installed=true", "exit: cleanup" },
-            { "installTwice", "exit: cleanup", "exit: cleanup", "exit: game hook 1", "exit: game hook 2" },
-            { "duringExit", "exit: cleanup", "exit: java.lang.IllegalStateException: Shutdown in progress" },
+            { "twoGameHooks", "exit: hook-a installed=true", "exit: hook-b installed=true", "exit: cleanup" },
+            { "validation", "exit: null=NullPointerException",
+                "exit: dup=IllegalArgumentException: Hook previously registered",
+                "exit: alive=IllegalArgumentException: Hook already running",
+                "exit: self=IllegalArgumentException: Hook previously registered",
+                "exit: save installed=true", "exit: cleanup" },
+            { "unregistered", "exit: direct hook" },
+            { "installTwice", "exit: cleanup-1", "exit: game hook 1", "exit: game hook 2", "exit: cleanup-2" },
+            { "duringGameHook", "exit: active=true",
+                "exit: during=IllegalStateException: Shutdown in progress",
+                "exit: save installed=true", "exit: cleanup" },
+            { "reentrantShutdown", "exit: cleanup", "exit: after shutdown" },
+            { "afterExitHook", "exit: cleanup", "exit: after=IllegalStateException: Shutdown in progress" },
             { "beforeGameHook", "exit: cleanup" },
             { "shutdownFirst", "exit: cleanup", "exit: save installed=false" },
+            { "directRunThenShutdown", "exit: save installed=true", "exit: cleanup", "exit: removed=true" },
         };
+        String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        String cp = System.getProperty("java.class.path");
         for (String[] c : cases) {
+            Path caseDir = Files.createDirectories(tmpRoot.resolve("exit-" + c[0]));
             String out = HostSuite.runProcess(12L, new ProcessBuilder(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(), "--enable-native-access=ALL-UNNAMED",
-                "-cp", System.getProperty("java.class.path"), GameExit.class.getName(), c[0], tmpRoot.toString()));
+                javaBin, "--enable-native-access=ALL-UNNAMED",
+                "-cp", cp, GameExit.class.getName(), c[0], caseDir.toString()));
             List<String> seen = new ArrayList<String>();
             for (String line : out.split("\n")) {
                 if (line.startsWith("exit: ")) {
                     seen.add(line);
                 }
             }
-            if ("installTwice".equals(c[0])) {
+            if ("twoGameHooks".equals(c[0])) {
+                checkEq(3, seen.size(), "JVM exit order count, twoGameHooks: " + seen);
+                checkEq("exit: cleanup", seen.get(2), "twoGameHooks runs cleanup after both hooks");
+                Collections.sort(seen.subList(0, 2));
+            } else if ("installTwice".equals(c[0])) {
+                int idxH2 = seen.indexOf("exit: game hook 2");
+                int idxC2 = seen.indexOf("exit: cleanup-2");
+                check(idxH2 >= 0 && idxC2 > idxH2, "installTwice runs hook 2 before cleanup-2: " + seen);
+                List<String> expected = new ArrayList<String>(Arrays.asList(c).subList(1, c.length));
+                Collections.sort(expected);
                 Collections.sort(seen);
+                checkEq(expected, seen, "JVM exit order, installTwice");
+                step(c[0]);
+                continue;
             }
             checkEq(Arrays.asList(c).subList(1, c.length), seen, "JVM exit order, " + c[0]);
             step(c[0]);
@@ -2211,21 +2240,49 @@ public final class HostCoreLifecycleStressTest {
         private GameExit() {}
 
         public static void main(String[] args) throws Exception {
+            String mode = args[0];
+            Path gameDir = Path.of(args[1]);
+            if ("unregistered".equals(mode)) {
+                HostCoreAgent.Boot.addGameShutdownHook(
+                    Runtime.getRuntime(), new Thread(() -> System.out.println("exit: direct hook")));
+                System.exit(0);
+            }
             ClassLoader loader = GameExit.class.getClassLoader();
             Instrumentation inst = (Instrumentation) Proxy.newProxyInstance(
                 loader, new Class<?>[] { Instrumentation.class },
                 (proxy, method, a) -> method.getReturnType() == boolean.class ? Boolean.FALSE : null);
+            String firstLabel = "installTwice".equals(mode) ? "cleanup-1" : "cleanup";
             HostCoreRuntime runtime =
-                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, Path.of(args[1]), loudBackend(loader));
+                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, gameDir, loudBackend(loader, firstLabel));
             Thread ownHook = (Thread) readStaticField(HostCoreAgent.Boot.class, "activeShutdownHook");
-            if ("installTwice".equals(args[0])) {
+            if ("installTwice".equals(mode)) {
                 addPrintingGameHook("game hook 1");
                 HostCoreAgent.Boot.shutdown();
-                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, Path.of(args[1]), loudBackend(loader));
+                HostCoreAgent.Boot.install(inst, "mc=26.1.2", null, gameDir, loudBackend(loader, "cleanup-2"));
                 addPrintingGameHook("game hook 2");
                 System.exit(0);
             }
-            if ("duringExit".equals(args[0])) {
+            if ("twoGameHooks".equals(mode)) {
+                for (String name : new String[] { "hook-a", "hook-b" }) {
+                    HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), new Thread(() -> {
+                        try {
+                            Thread.sleep(100L);
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                        System.out.println("exit: " + name + " installed=" + !runtime.isShutdown());
+                    }, name));
+                }
+                System.exit(0);
+            }
+            if ("reentrantShutdown".equals(mode)) {
+                HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), new Thread(() -> {
+                    HostCoreAgent.Boot.shutdown();
+                    System.out.println("exit: after shutdown");
+                }, "game shutdown"));
+                System.exit(0);
+            }
+            if ("afterExitHook".equals(mode)) {
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                     try {
                         while (ownHook.getState() == Thread.State.NEW) {
@@ -2234,7 +2291,7 @@ public final class HostCoreLifecycleStressTest {
                         ownHook.join();
                         addPrintingGameHook("too late");
                     } catch (InterruptedException | IllegalStateException e) {
-                        System.out.println("exit: " + e);
+                        System.out.println("exit: after=" + e.getClass().getSimpleName() + ": " + e.getMessage());
                     }
                 }));
                 System.exit(0);
@@ -2243,52 +2300,105 @@ public final class HostCoreLifecycleStressTest {
             Thread server = new Thread(() -> {
                 try {
                     stop.await();
-                    Thread.sleep(500L);
+                    Thread.sleep(200L);
                 } catch (InterruptedException e) {
                     throw new AssertionError(e);
                 }
                 System.out.println("exit: save installed=" + !runtime.isShutdown());
             }, "server");
+            server.setDaemon(true);
             server.start();
-            if (!"beforeGameHook".equals(args[0])) {
+            if (!"beforeGameHook".equals(mode)) {
+                ClassLoader markerLoader = new ClassLoader(loader) {};
                 Thread gameHook = new Thread("game shutdown") {
                     @Override
                     public void run() {
+                        if ("game".equals(mode)) {
+                            Thread cur = Thread.currentThread();
+                            System.out.println("exit: thread=" + cur.getName()
+                                + " same=" + (cur == this)
+                                + " tccl=" + (cur.getContextClassLoader() == markerLoader)
+                                + " own=" + ownHook.getName());
+                        }
+                        if ("duringGameHook".equals(mode)) {
+                            try {
+                                Object active = readStaticField(HostCoreAgent.Boot.class, "activeShutdownHook");
+                                System.out.println("exit: active=" + (active == ownHook));
+                                addPrintingGameHook("too late");
+                            } catch (IllegalStateException e) {
+                                System.out.println("exit: during=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        }
                         stop.countDown();
                         try {
                             server.join();
                         } catch (InterruptedException e) {
                             throw new AssertionError(e);
                         }
-                        if ("gameHookThrows".equals(args[0])) {
+                        if ("gameHookThrows".equals(mode)) {
                             throw new IllegalStateException("provoked");
+                        }
+                        if ("gameHookError".equals(mode)) {
+                            throw new AssertionError("provoked-error");
                         }
                     }
                 };
-                gameHook.setUncaughtExceptionHandler((thread, e) -> System.out.println("exit: " + e.getMessage()));
+                gameHook.setContextClassLoader(markerLoader);
+                gameHook.setUncaughtExceptionHandler((thread, e) ->
+                    System.out.println("exit: ueh same=" + (thread == gameHook) + " " + e.getMessage()));
                 HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), gameHook);
+                if ("validation".equals(mode)) {
+                    try {
+                        HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), null);
+                    } catch (NullPointerException e) {
+                        System.out.println("exit: null=" + e.getClass().getSimpleName());
+                    }
+                    try {
+                        HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), gameHook);
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("exit: dup=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    }
+                    try {
+                        HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), server);
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("exit: alive=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    }
+                    try {
+                        HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), ownHook);
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("exit: self=" + e.getClass().getSimpleName() + ": " + e.getMessage());
+                    }
+                }
             }
-            if ("ownHookStays".equals(args[0])) {
+            if ("ownHookStays".equals(mode)) {
                 System.out.println("exit: own hook registered=" + Runtime.getRuntime().removeShutdownHook(ownHook));
                 Runtime.getRuntime().addShutdownHook(ownHook);
             }
-            if ("shutdownFirst".equals(args[0])) {
+            if ("shutdownFirst".equals(mode)) {
                 HostCoreAgent.Boot.shutdown();
+            }
+            if ("directRunThenShutdown".equals(mode)) {
+                ownHook.run();
+                HostCoreAgent.Boot.shutdown();
+                System.out.println("exit: removed=" + Runtime.getRuntime().removeShutdownHook(ownHook));
             }
             System.exit(0);
         }
 
         private static void addPrintingGameHook(String name) {
-            HostCoreAgent.Boot.addGameShutdownHook(Runtime.getRuntime(), new Thread(() -> System.out.println("exit: " + name)));
+            HostCoreAgent.Boot.addGameShutdownHook(
+                Runtime.getRuntime(), new Thread(() -> System.out.println("exit: " + name)));
         }
 
-        private static NativeBackend loudBackend(ClassLoader loader) {
+        private static NativeBackend loudBackend(ClassLoader loader, String label) {
             NativeBackend real = NativeBackend.create();
             return (NativeBackend) Proxy.newProxyInstance(
                 loader, new Class<?>[] { NativeBackend.class },
                 (proxy, method, a) -> {
                     if ("shutdown".equals(method.getName())) {
-                        System.out.println("exit: cleanup");
+                        System.out.println("exit: " + label);
                     }
                     try {
                         return method.invoke(real, a);

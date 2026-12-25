@@ -45,6 +45,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2251,46 +2252,115 @@ public final class HostCoreAgent {
         }
 
         /**
-         * Runs the shutdown hook of Minecraft on the thread of Marrow's own hook, before Marrow cleans up.
+         * Registers a Minecraft JVM shutdown hook so it finishes before Marrow cleans up.
          *
-         * <p>The JVM starts all shutdown hooks at once and waits for each of them. The one of Minecraft stops and
-         * saves the server, so mods must stay installed until it returns.
+         * <p>The JVM starts all shutdown hooks concurrently. Minecraft's hook stops and saves the
+         * server, so Marrow keeps mods installed until it exits and then runs cleanup in a
+         * {@code finally} block.
          */
         public static synchronized void addGameShutdownHook(Runtime jvm, Thread gameHook) {
+            Objects.requireNonNull(jvm, "jvm");
             ExitHook ownHook = activeShutdownHook;
-            if (ownHook == null || !ownHook.runFirst(gameHook)) {
+            if (ownHook == null || gameHook == null || gameHook.isAlive() || !ownHook.tryAdd(gameHook)) {
                 jvm.addShutdownHook(gameHook);
             }
         }
 
         private static final class ExitHook extends Thread {
-            private static final Thread STARTED = new Thread();
-            private final AtomicReference<Thread> gameHook = new AtomicReference<>();
+            // Private lock (never `this`, which Thread.start/join use). Lock order:
+            // Boot.class -> ExitHook.lock -> ApplicationShutdownHooks.class.
+            // Never held while starting or joining game hooks or running cleanup.
+            private final Object lock = new Object();
+            private final List<Thread> gameHooks = new ArrayList<>(1);
             private final Runnable cleanup;
+            private boolean closed;
 
             ExitHook(Runnable cleanup) {
                 super("marrow-hostcore-shutdown");
                 this.cleanup = cleanup;
             }
 
-            boolean runFirst(Thread hook) {
-                if (!gameHook.compareAndSet(null, hook)) {
-                    return false;
+            boolean tryAdd(Thread hook) {
+                synchronized (lock) {
+                    if (closed || getState() != State.NEW) {
+                        return false;
+                    }
+                    if (hook == this) {
+                        throw new IllegalArgumentException("Hook previously registered");
+                    }
+                    for (int i = 0; i < gameHooks.size(); i++) {
+                        if (gameHooks.get(i) == hook) {
+                            throw new IllegalArgumentException("Hook previously registered");
+                        }
+                    }
+                    gameHooks.add(hook);
+                    return true;
                 }
-                setName(hook.getName());
-                setUncaughtExceptionHandler(hook.getUncaughtExceptionHandler());
-                return true;
+            }
+
+            void detachTo(Runtime jvm) {
+                synchronized (lock) {
+                    closed = true;
+                    while (!gameHooks.isEmpty()) {
+                        Thread next = gameHooks.get(0);
+                        try {
+                            jvm.addShutdownHook(next);
+                        } catch (IllegalArgumentException alreadyActive) {
+                            System.err.println("[Marrow] Skipped re-registering game shutdown hook: " + alreadyActive);
+                        }
+                        // Remove only after addShutdownHook returns (not on IllegalStateException)
+                        // so a concurrent JVM shutdown runs each hook exactly once.
+                        gameHooks.remove(0);
+                    }
+                }
+                jvm.removeShutdownHook(this);
             }
 
             @Override
             public void run() {
-                Thread hook = gameHook.getAndSet(STARTED);
+                List<Thread> hooks;
+                synchronized (lock) {
+                    closed = true;
+                    if (gameHooks.isEmpty()) {
+                        hooks = List.of();
+                    } else {
+                        hooks = new ArrayList<>(gameHooks);
+                        gameHooks.clear();
+                    }
+                }
+                boolean interrupted = false;
                 try {
-                    if (hook != null) {
-                        hook.run();
+                    for (int i = 0; i < hooks.size(); i++) {
+                        Thread hook = hooks.get(i);
+                        try {
+                            hook.start();
+                        } catch (IllegalThreadStateException alreadyStarted) {
+                            // Match ApplicationShutdownHooks when a hook was started elsewhere.
+                        } catch (RejectedExecutionException rejected) {
+                            if (!hook.isVirtual()) {
+                                throw rejected;
+                            }
+                        }
+                    }
+                    for (int i = 0; i < hooks.size(); i++) {
+                        Thread hook = hooks.get(i);
+                        while (true) {
+                            try {
+                                hook.join();
+                                break;
+                            } catch (InterruptedException e) {
+                                interrupted = true;
+                            }
+                        }
                     }
                 } finally {
-                    cleanup.run();
+                    try {
+                        cleanup.run();
+                    } finally {
+                        if (interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                 }
             }
         }
@@ -2331,11 +2401,7 @@ public final class HostCoreAgent {
             activeInstrumentation = null;
             if (hook != null) {
                 try {
-                    Thread gameHook = hook.gameHook.get();
-                    if (gameHook != null) {
-                        Runtime.getRuntime().addShutdownHook(gameHook);
-                    }
-                    Runtime.getRuntime().removeShutdownHook(hook);
+                    hook.detachTo(Runtime.getRuntime());
                 } catch (IllegalStateException shutdownInProgress) {
                     System.err.println("[Marrow] Shutdown in progress while removing hook: " + shutdownInProgress);
                 }

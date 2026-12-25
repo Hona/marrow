@@ -7921,14 +7921,20 @@ public final class Mc264HooksTest {
             "server hooks MinecraftServer.stopServer exit (FINALLY) with onServerStop");
         check(HostCoreAgent.Boot.class.getName().replace('.', '/').equals(Mc264Hooks.AGENT_BOOT),
             "AGENT_BOOT names HostCoreAgent.Boot");
+        check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_CLIENT_MAIN, true),
+            "dedicated server skips client.main.Main");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_MAIN, true).isEmpty(),
+            "dedicated server has no hooks for client.main.Main");
         for (boolean dedicated : new boolean[] { true, false }) {
             String mainClass = dedicated ? Mc264Hooks.CLS_SERVER_MAIN : Mc264Hooks.CLS_CLIENT_MAIN;
             check(Mc264Hooks.hooksFor(mainClass, dedicated).stream().anyMatch(hook ->
                 hook.methodName().equals("main")
+                    && hook.methodDesc().equals("([Ljava/lang/String;)V")
                     && hook.point() == ClassFileHooker.Point.REDIRECT_INVOKE
                     && hook.targetOwner().equals(Mc264Hooks.AGENT_BOOT)
-                    && hook.targetName().equals("addGameShutdownHook")),
-                mainClass + ".main registers its shutdown hook through addGameShutdownHook");
+                    && hook.targetName().equals("addGameShutdownHook")
+                    && hook.targetDesc().equals("(Ljava/lang/Runtime;Ljava/lang/Thread;)V")),
+                mainClass + ".main redirects addShutdownHook to addGameShutdownHook");
         }
         testFinallyHookRunsOnReturnAndThrowNotVeto();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_SERVER_CHUNK_CACHE, true), "server targets ServerChunkCache");
