@@ -1445,3 +1445,83 @@ test "compact shaped recipe requires one item per pattern cell" {
     assert !one.ok
     assert CraftPlan.reserved_of(two, oak) == 2i64
 }
+
+test "compact shaped recipe lets each cell pick its own alternative" {
+    let stone: u64 = mrcp_t_hash("minecraft:stone")
+    let dirt: u64 = mrcp_t_hash("minecraft:dirt")
+    let pillar: u64 = mrcp_t_hash("test:pillar")
+    let rid: u64 = mrcp_t_hash("test:pillar_recipe")
+    let ty: u64 = mrcp_t_hash("minecraft:crafting_shaped")
+    let k0: u64 = if stone < dirt { stone } else { dirt }
+    let k1: u64 = if stone < dirt { dirt } else { stone }
+    let payload_off: u64 = 64u64 + 56u64 + 8u64 + 32u64 + 16u64 + 40u64 + (8u64 + 8u64 + 4u64) + (16u64 + 12u64 + 8u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_off)
+    out.push_u32_le(MRCP_MAGIC)
+    out.push_u32_le(MRCP_VERSION)
+    out.push_u32_le(1u32) // rn
+    out.push_u32_le(1u32) // sln
+    out.push_u32_le(2u32) // an
+    out.push_u32_le(1u32) // on
+    out.push_u32_le(1u32) // shn
+    out.push_u32_le(1u32) // okn
+    out.push_u32_le(1u32) // oen
+    out.push_u32_le(2u32) // ikn
+    out.push_u32_le(2u32) // ien
+    out.push_u32_le(0u32) // pln
+    out.push_u32_le(2u32) // flags
+    out.push_u32_le(260401u32)
+    out.push_u32_le(64u32)
+    out.push_u32_le(payload_off.to_u32())
+    // RecipeRecord (56 B): 1x2 shaped, 1 shared slot [stone | dirt].
+    out.push_u64_le(rid)
+    out.push_u64_le(ty)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32) // shaped_idx
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_byte(0u8) // CraftingShaped
+    out.push_byte(1u8) // in_len
+    out.push_byte(1u8) // out_len
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    // Slot 0: 2 atoms [stone, dirt].
+    out.push_u32_le(0u32); out.push_u16_le(2u16); out.push_byte(0u8); out.push_byte(0u8)
+    out.push_u64_le(stone); out.push_byte(0u8); out.push_byte(0u8); out.push_u16_le(0u16); out.push_u32_le(1u32)
+    out.push_u64_le(dirt); out.push_byte(0u8); out.push_byte(0u8); out.push_u16_le(0u16); out.push_u32_le(1u32)
+    // Output: pillar x1 (guaranteed).
+    out.push_u64_le(pillar); out.push_u32_le(1u32); out.push_u16_le(65535u16); out.push_byte(0u8); out.push_byte(0u8)
+    // Shaped (40 B): 1x2, both cells point to local slot 0.
+    out.push_byte(1u8); out.push_byte(2u8); out.push_u16_le(0u16)
+    out.push_u32_le(0u32); out.push_u32_le(0u32)
+    let k: u64 = 2u64
+    while k < 9u64 { out.push_u32_le(MRCP_NO_PATTERN); k += 1u64 }
+    // Output CSR + Input CSR.
+    out.push_u64_le(pillar); out.push_u32_le(0u32); out.push_u32_le(1u32); out.push_u32_le(0u32)
+    out.push_u64_le(k0); out.push_u64_le(k1)
+    out.push_u32_le(0u32); out.push_u32_le(1u32); out.push_u32_le(2u32)
+    out.push_u32_le(0u32); out.push_u32_le(0u32)
+
+    let blob: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let idx: RecipeIndex = RecipeIndex.new()
+    assert mrcp_load_any_into(blob.view_of(), mut idx).is_ok()
+    assert idx.ingredients.len() == 4u64
+    assert idx.ingredients[0u64].slot == idx.ingredients[1u64].slot
+    assert idx.ingredients[2u64].slot == idx.ingredients[3u64].slot
+    assert idx.ingredients[0u64].slot != idx.ingredients[2u64].slot
+    assert idx.ingredients[0u64].count == 1i64 && idx.ingredients[2u64].count == 1i64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let mixed: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(stone, 1i64), (dirt, 1i64)], pillar, 1i64)
+    assert mixed.ok
+    assert CraftPlan.reserved_of(mixed, stone) == 1i64
+    assert CraftPlan.reserved_of(mixed, dirt) == 1i64
+    let same: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(dirt, 2i64)], pillar, 1i64)
+    assert same.ok && CraftPlan.reserved_of(same, dirt) == 2i64
+    assert !AutocraftSolver.plan(solver, idx, tags, [(stone, 1i64)], pillar, 1i64).ok
+}

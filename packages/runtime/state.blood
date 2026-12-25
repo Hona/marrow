@@ -7561,6 +7561,37 @@ priv fn rt_mrc2_q16_to_bps(q16: u16) -> u16 {
     }
 }
 
+priv fn rt_mrc2_alloc_free_slot(mut used_slots: [u64; 4], mut next_free: u64) -> Option<u8> {
+    while next_free < 255u64 && (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+        next_free += 1u64
+    }
+    if next_free >= 255u64 {
+        return .None
+    }
+    let w: u64 = next_free >> 6u64
+    used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
+    let chosen: u8 = next_free.to_u8()
+    next_free += 1u64
+    .Some(chosen)
+}
+
+priv fn rt_mrc2_dp_slot_cell_count(raw: [u8], shaped_off: u64, sh: u32, local_slot: u64) -> u64 {
+    if sh == RT_MRC2_NO_PATTERN {
+        return 1u64
+    }
+    let poff: u64 = shaped_off + sh.to_u64() * RT_MRC2_DP_SHAPED_STRIDE
+    let active: u64 = raw[poff].to_u64() * raw[poff + 1u64].to_u64()
+    let n: u64 = 0u64
+    let c: u64 = 0u64
+    while c < active {
+        if std.bytes.load_u32_le(raw, poff + 4u64 + c * 4u64).to_u64() == local_slot {
+            n += 1u64
+        }
+        c += 1u64
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
 priv fn rt_mrc2_merge_signed(
     blobs: Vec<Vec<u8>>,
     kinds: Vec<u8>,
@@ -7798,41 +7829,53 @@ priv fn rt_mrc2_merge_signed(
                     let slot_idx: u8 = if mapped != 0xFFu8 {
                         mapped
                     } else {
-                        while (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
-                            next_free += 1u64
+                        let .Some(chosen) = rt_mrc2_alloc_free_slot(mut used_slots, mut next_free) else {
+                            return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
                         }
-                        let w: u64 = next_free >> 6u64
-                        used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
-                        let chosen: u8 = next_free.to_u8()
-                        next_free += 1u64
                         chosen
                     }
-                    if al > 65535u64 - rec_in_len
-                        || al > RT_MRC2_U32_MAX - total_i
+                    let cell_cnt: u64 = rt_mrc2_dp_slot_cell_count(raw, info.shaped_off, sh, lsi)
+                    let emit_slots: u64 = if al > 1u64 { cell_cnt } else { 1u64 }
+                    let count_mul: u64 = if al > 1u64 { 1u64 } else { cell_cnt }
+                    let need_ins: u64 = al * emit_slots
+                    if need_ins > 65535u64 - rec_in_len
+                        || need_ins > RT_MRC2_U32_MAX - total_i
                         || ing_buf.len() > MAX_CONTENT_SECTION_BYTES
-                        || al > (MAX_CONTENT_SECTION_BYTES - ing_buf.len()) / RT_MRC2_ING_STRIDE
+                        || need_ins > (MAX_CONTENT_SECTION_BYTES - ing_buf.len()) / RT_MRC2_ING_STRIDE
                     {
                         return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
                     }
-                    let ai: u64 = 0u64
-                    while ai < al {
-                        let aoff: u64 = info.atoms_off + (ao + ai) * RT_MRC2_DP_ATOM_STRIDE
-                        let akind: u8 = raw[aoff + 8u64]
-                        let aflags: u8 = raw[aoff + 9u64]
-                        let iflags: u8 = (if akind == 1u8 { 1u8 } else { 0u8 })
-                            | (if (aflags & 2u8) != 0u8 { 2u8 } else { 0u8 })
-                            | (if (aflags & 1u8) != 0u8 { 4u8 } else { 0u8 })
-                        ing_buf.push_u64_le(std.bytes.load_u64_le(raw, aoff))
-                        ing_buf.push_u64_le(std.bytes.load_u32_le(raw, aoff + 12u64).to_u64())
-                        ing_buf.push_byte(iflags)
-                        ing_buf.push_byte(slot_idx)
-                        ing_buf.push_u16_le(0u16)
-                        ing_buf.push_u32_le(0u32)
-                        ing_buf.push_u64_le(0u64)
-                        ai += 1u64
+                    let ci: u64 = 0u64
+                    while ci < emit_slots {
+                        let cell_slot: u8 = if ci == 0u64 {
+                            slot_idx
+                        } else {
+                            let .Some(chosen) = rt_mrc2_alloc_free_slot(mut used_slots, mut next_free) else {
+                                return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
+                            }
+                            chosen
+                        }
+                        let ai: u64 = 0u64
+                        while ai < al {
+                            let aoff: u64 = info.atoms_off + (ao + ai) * RT_MRC2_DP_ATOM_STRIDE
+                            let akind: u8 = raw[aoff + 8u64]
+                            let aflags: u8 = raw[aoff + 9u64]
+                            let iflags: u8 = (if akind == 1u8 { 1u8 } else { 0u8 })
+                                | (if (aflags & 2u8) != 0u8 { 2u8 } else { 0u8 })
+                                | (if (aflags & 1u8) != 0u8 { 4u8 } else { 0u8 })
+                            ing_buf.push_u64_le(std.bytes.load_u64_le(raw, aoff))
+                            ing_buf.push_u64_le(std.bytes.load_u32_le(raw, aoff + 12u64).to_u64() * count_mul)
+                            ing_buf.push_byte(iflags)
+                            ing_buf.push_byte(cell_slot)
+                            ing_buf.push_u16_le(0u16)
+                            ing_buf.push_u32_le(0u32)
+                            ing_buf.push_u64_le(0u64)
+                            ai += 1u64
+                        }
+                        ci += 1u64
                     }
-                    rec_in_len += al
-                    total_i += al
+                    rec_in_len += need_ins
+                    total_i += need_ins
                     lsi += 1u64
                 }
                 let rid: u32 = (base_r + ri).to_u32()

@@ -1282,6 +1282,19 @@ priv fn dp_decode_pattern(
     })
 }
 
+priv fn dp_alloc_free_slot(mut used_slots: [u64; 4], mut next_free: u64) -> u16 {
+    while next_free < 255u64 && (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
+        next_free += 1u64
+    }
+    if next_free < 255u64 {
+        let w: u64 = next_free >> 6u64
+        used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
+    }
+    let chosen: u16 = next_free.to_u16()
+    next_free += 1u64
+    chosen
+}
+
 priv fn dp_slot_cell_count(view: MrcpView, raw: [u8], pat_index: u32, local_slot: u32) -> i64 {
     if pat_index >= view.patterns_cnt {
         return 1i64
@@ -1744,37 +1757,45 @@ priv fn mrcp_load_into_with_limit(
                 let slot_id: u16 = if mapped != MRCP_SLOT_ANY {
                     mapped.to_u16()
                 } else {
-                    while (used_slots[next_free >> 6u64] & (1u64 << (next_free & 63u64))) != 0u64 {
-                        next_free += 1u64
-                    }
-                    let w: u64 = next_free >> 6u64
-                    used_slots[w] = used_slots[w] | (1u64 << (next_free & 63u64))
-                    let chosen: u16 = next_free.to_u16()
-                    next_free += 1u64
-                    chosen
+                    dp_alloc_free_slot(mut used_slots, mut next_free)
                 }
                 let alt_cnt: u16 = MrcpView.ingredient_alt_count(verified, raw, rec.in_off + ii)
                 if alt_cnt == 0u16 {
                     mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                     return .Err(MrcpError.InvalidRecord)
                 }
-                if alt_cnt.to_u64() > RECIPE_MAX_ENTRIES - tmp_ins.len() {
+                // Single-atom slots multiply count by pattern cells to stay compact (tags still mix).
+                // Multi-alternative slots get one distinct slot per cell so AutocraftSolver can pick
+                // different alternatives in different cells instead of requiring one item for all.
+                let cells: i64 = dp_slot_cell_count(verified, raw, rec.pattern_idx, ii)
+                let emit_slots: u64 = if alt_cnt > 1u16 { cells.to_u64() } else { 1u64 }
+                let count_mul: i64 = if alt_cnt > 1u16 { 1i64 } else { cells }
+                let need_ins: u64 = alt_cnt.to_u64() * emit_slots
+                if need_ins > RECIPE_MAX_ENTRIES - tmp_ins.len() {
                     mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                     return .Err(MrcpError.TableOutOfBounds)
                 }
-                let cells: i64 = dp_slot_cell_count(verified, raw, rec.pattern_idx, ii)
-                let ai: u32 = 0u32
-                let alt_end: u32 = alt_cnt.to_u32()
-                while ai < alt_end {
-                    let .Some(ing) = MrcpView.ingredient_alt_at(verified, raw, rec.in_off + ii, ai.to_u16()) else {
-                        mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
-                        return .Err(MrcpError.InvalidRecord)
+                let ci: u64 = 0u64
+                while ci < emit_slots {
+                    let cell_slot: u16 = if ci == 0u64 {
+                        slot_id
+                    } else {
+                        dp_alloc_free_slot(mut used_slots, mut next_free)
                     }
-                    let conv: Ingredient = MrcpIngredient.to_ingredient(ing)
-                    conv.slot = slot_id
-                    conv.count = conv.count * cells
-                    tmp_ins.push(conv)
-                    ai += 1u32
+                    let ai: u32 = 0u32
+                    let alt_end: u32 = alt_cnt.to_u32()
+                    while ai < alt_end {
+                        let .Some(ing) = MrcpView.ingredient_alt_at(verified, raw, rec.in_off + ii, ai.to_u16()) else {
+                            mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+                            return .Err(MrcpError.InvalidRecord)
+                        }
+                        let conv: Ingredient = MrcpIngredient.to_ingredient(ing)
+                        conv.slot = cell_slot
+                        conv.count = conv.count * count_mul
+                        tmp_ins.push(conv)
+                        ai += 1u32
+                    }
+                    ci += 1u64
                 }
                 ii += 1u32
             }
@@ -1846,7 +1867,9 @@ priv fn mrcp_load_into_with_limit(
 /// returns the number of recipes loaded.
 ///
 /// For compact `MRC2` blobs, every alternative atom of each input slot is emitted as an
-/// `Ingredient` sharing that slot's `slot` index. Returns `.Err(MrcpError.TableOutOfBounds)`
+/// `Ingredient` sharing that slot's `slot` index. Shaped pattern slots referenced by multiple
+/// cells multiply `count` when single-atom, and expand to one distinct `slot` per cell when
+/// multi-alternative so cells can pick different alternatives. Returns `.Err(MrcpError.TableOutOfBounds)`
 /// without keeping partially appended recipes if a recipe exceeds `RECIPE_MAX_ENTRIES` (`65535`)
 /// expanded entries or would overflow `RecipeIndex`'s `u32` pool limits.
 pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Result<u32, MrcpError> {
