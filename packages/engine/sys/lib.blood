@@ -704,6 +704,47 @@ test "mmap read package manifest and null mem guard" {
     }
 }
 
+test "mem_copy reads mapped slots and skips ranges past the mapping end" {
+    provide { SysC } {
+        let sz: i64 = SysC.msys_mmap_open(0u32, "packages/engine/sys/package.blood")
+        assert sz > 16i64
+        defer SysC.msys_mmap_close(0u32)
+        let sz255: i64 = SysC.msys_mmap_open(255u32, "packages/engine/sys/package.blood")
+        assert sz255 == sz
+        defer SysC.msys_mmap_close(255u32)
+        let a0: u64 = SysC.msys_mmap_addr(0u32)
+        let a255: u64 = SysC.msys_mmap_addr(255u32)
+        assert a0 != 0u64 && a255 != 0u64
+
+        let head: [u8; 7] = [0u8; 7]
+        SysC.msys_mem_copy(a0, mut head)
+        assert head[0] == 'P' && head[6] == 'e'
+        SysC.msys_mem_copy(a255, mut head)
+        assert head[0] == 'P' && head[6] == 'e'
+
+        let last: [u8; 4] = [9u8; 4]
+        SysC.msys_mem_copy(a0 + sz.to_u64() - 1u64, mut last)
+        assert last[0] == 9u8
+        let one: [u8; 1] = [0u8; 1]
+        SysC.msys_mem_copy(a0 + sz.to_u64() - 1u64, mut one)
+        assert one[0] != 9u8
+
+        SysC.msys_mmap_close(0u32)
+        let head2: [u8; 7] = [0u8; 7]
+        SysC.msys_mem_copy(a255, mut head2)
+        assert head2[0] == 'P' && head2[6] == 'e'
+
+        let src: u64 = SysC.msys_mem_alloc_zero(64u64)
+        assert src != 0u64
+        defer SysC.msys_mem_free(src)
+        let payload: [u8; 64] = [33u8; 64]
+        SysC.msys_mem_write(src, payload)
+        let got: [u8; 64] = [0u8; 64]
+        SysC.msys_mem_copy(src, mut got)
+        assert got[0] == 33u8 && got[63] == 33u8
+    }
+}
+
 test "ipc loopback listen poll and timeout" {
     provide { SysC } {
         let port = SysC.msys_ipc_listen(0u32)
