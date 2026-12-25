@@ -296,3 +296,49 @@ test "cli_check_standalone_mod_from_new" {
         assert install_capture_take(err_cap).len() == 0u64
     }
 }
+
+test "marrow test finds a mod from the same folder that this mod uses" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        sys.SysC,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let scratch_dir: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-test-sibling") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert scratch_dir.len() > 0u64
+        defer { fs_remove_tree_quiet(scratch_dir) }
+
+        // mod_b uses mod_a, which uses mod_c. Nobody uses mod_broken.
+        let names: [str; 4] = ["mod_a", "mod_b", "mod_c", "mod_broken"]
+        let uses: [str; 4] = ["mod_c", "mod_a", "", "missing_dep"]
+        let i: u64 = 0u64
+        while i < names.len() {
+            let dir: str = pjoin(scratch_dir, names[i])
+            assert fs_mkdir_all(dir)
+            let dep: str = if uses[i].len() > 0u64 { "Dep { name: \"${uses[i]}\", caps: [] }, " } else { "" }
+            assert fs_write_text(
+                pjoin(dir, "package.blood"),
+                "Package {\n    name: \"${names[i]}\"\n    caps: []\n    unloaded: [\"marrow.blood\"]\n    deps: [${dep}Dep { name: \"marrow\", caps: [] }]\n}\n",
+            )
+            assert fs_write_text(pjoin(dir, "marrow.blood"), "Mod { id: \"${names[i]}\" version: \"0.1.0\" sdk: \"^${wire.MARROW_VERSION}\" side: .Client mc: [\"26.4.1\"] caps: [] hooks: [] }\n")
+            assert fs_write_text(pjoin(dir, "lib.blood"), "namespace ${names[i]}\n\npub fn answer() -> u64 {\n    42u64\n}\n")
+            i += 1u64
+        }
+        let mod_b: str = pjoin(scratch_dir, "mod_b")
+        assert fs_write_text(pjoin(mod_b, "tests.blood"), "namespace mod_b\n\ntest \"uses mod_a\" {\n    assert mod_a.answer() == answer()\n}\n")
+        let rc: u8 = cmd_test(["test", mod_b.clone()])
+        assert install_capture_take(err_cap) == ""
+        assert rc == 0u8
+    }
+}
