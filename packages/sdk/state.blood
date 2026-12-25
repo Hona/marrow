@@ -107,6 +107,284 @@ pub fn state_drop<T: std.Storable>() needs { Core } {
     }
 }
 
+/// Shared per-mod state-handle domain (`0`), aliasing `Core.state_handle_get` and `state_handle_set`.
+pub const STATE_DOMAIN_SHARED: u32 = 0u32
+/// Client-side per-mod state-handle domain (`1`), accessible on client, `.AudioTick`, and
+/// exclusive lifecycle hooks (denied on server hooks and dedicated servers).
+pub const STATE_DOMAIN_CLIENT: u32 = 1u32
+/// Server-side per-mod state-handle domain (`2`), accessible on server and exclusive lifecycle
+/// hooks (denied on client and `.AudioTick` hooks).
+pub const STATE_DOMAIN_SERVER: u32 = 2u32
+/// Number of valid `STATE_DOMAIN_*` identifiers accepted by `Core.state_handle_*_domain`.
+pub const STATE_DOMAIN_COUNT: u32 = 3u32
+
+/// Attempts to claim the calling mod's existing `T` state box in `domain` without allocating.
+///
+/// Note: the runtime also serializes a multi-domain (`.Both` or `.AudioTick`) mod slot's own
+/// concurrent client, server, and audio hooks via a per-slot lock (`g_mrt_slot_locks`).
+/// Separate `STATE_DOMAIN_CLIENT` and `STATE_DOMAIN_SERVER` slots isolate client and server
+/// `std.hot` boxes and enforce side gating without changing `Core.state_handle_get`/`set`.
+pub fn state_try_claim_domain<T: std.Storable>(domain: u32) -> StateClaim<T> needs { Core } {
+    if domain >= STATE_DOMAIN_COUNT {
+        return .Missing
+    }
+    let h: u64 = Core.state_handle_get_domain(domain)
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<T>(h) {
+        .Claimed { value } => .Ready { lease: StateLease { handle: h, value: move value } },
+        .Busy => .Busy,
+        .Invalid => {
+            // Never drop a handle that belongs to a different type; just clear the slot.
+            let _ = Core.state_handle_set_domain(domain, 0u64)
+            .Missing
+        },
+    }
+}
+
+/// Installs `initial` as the calling mod's persistent `T` state box in `domain` and returns
+/// an exclusive lease. Returns `.None` (reclaiming the box) when `domain` is invalid, denied
+/// on the active hook, or concurrently busy.
+pub fn state_init_domain<T: std.Storable>(domain: u32, move initial: T) -> Option<StateLease<T>> needs { Core } {
+    if domain >= STATE_DOMAIN_COUNT {
+        return .None
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<T>(move initial) {
+        .Ok(val) => val,
+        .Err(_unboxed) => return .None,
+    }
+    if !Core.state_handle_set_domain(domain, new_h) || Core.state_handle_get_domain(domain) != new_h {
+        let _: Option<T> = std.hot.try_box_into_inner<T>(new_h)
+        return .None
+    }
+    match std.hot.try_box_claim<T>(new_h) {
+        .Claimed { value } => .Some(StateLease { handle: new_h, value: move value }),
+        .Busy => .None,
+        .Invalid => {
+            let _ = Core.state_handle_set_domain(domain, 0u64)
+            .None
+        },
+    }
+}
+
+/// Claims the calling mod's persistent `T` state box in `domain`, calling `init` only when unset.
+/// Returns `.None` when busy, invalid, or denied on the active hook. Release with `state_release`.
+pub fn state_claim_domain<T: std.Storable>(domain: u32, init: () -> T) -> Option<StateLease<T>> needs { Core } {
+    if domain >= STATE_DOMAIN_COUNT {
+        return .None
+    }
+    match state_try_claim_domain<T>(domain) {
+        .Ready { lease } => .Some(move lease),
+        .Busy => .None,
+        .Missing => state_init_domain<T>(domain, init()),
+    }
+}
+
+/// Drops the calling mod's persistent `T` state box in `domain` and resets that slot handle to `0`.
+/// Safe and idempotent when empty, busy, denied, or pointing at a foreign-type handle.
+pub fn state_drop_domain<T: std.Storable>(domain: u32) needs { Core } {
+    if domain >= STATE_DOMAIN_COUNT {
+        return
+    }
+    let h: u64 = Core.state_handle_get_domain(domain)
+    if h == 0u64 {
+        return
+    }
+    match std.hot.try_box_claim<T>(h) {
+        .Claimed { value } => {
+            let _: Option<T> = std.hot.try_box_put<T>(h, move value)
+            let _: bool = std.hot.try_box_drop<T>(h)
+            let _ = Core.state_handle_set_domain(domain, 0u64)
+        },
+        .Busy => {},
+        .Invalid => {
+            let _ = Core.state_handle_set_domain(domain, 0u64)
+        },
+    }
+}
+
+/// Attempts to claim the calling mod's `STATE_DOMAIN_CLIENT` state box without allocating.
+pub fn state_try_claim_client<T: std.Storable>() -> StateClaim<T> needs { Core } {
+    state_try_claim_domain<T>(STATE_DOMAIN_CLIENT)
+}
+
+/// Claims (or lazily initializes) the calling mod's `STATE_DOMAIN_CLIENT` state box.
+/// Release with `state_release`.
+pub fn state_claim_client<T: std.Storable>(init: () -> T) -> Option<StateLease<T>> needs { Core } {
+    state_claim_domain<T>(STATE_DOMAIN_CLIENT, init)
+}
+
+/// Drops the calling mod's `STATE_DOMAIN_CLIENT` state box and resets its handle to `0`.
+pub fn state_drop_client<T: std.Storable>() needs { Core } {
+    state_drop_domain<T>(STATE_DOMAIN_CLIENT)
+}
+
+/// Attempts to claim the calling mod's `STATE_DOMAIN_SERVER` state box without allocating.
+pub fn state_try_claim_server<T: std.Storable>() -> StateClaim<T> needs { Core } {
+    state_try_claim_domain<T>(STATE_DOMAIN_SERVER)
+}
+
+/// Claims (or lazily initializes) the calling mod's `STATE_DOMAIN_SERVER` state box.
+/// Release with `state_release`.
+pub fn state_claim_server<T: std.Storable>(init: () -> T) -> Option<StateLease<T>> needs { Core } {
+    state_claim_domain<T>(STATE_DOMAIN_SERVER, init)
+}
+
+/// Drops the calling mod's `STATE_DOMAIN_SERVER` state box and resets its handle to `0`.
+pub fn state_drop_server<T: std.Storable>() needs { Core } {
+    state_drop_domain<T>(STATE_DOMAIN_SERVER)
+}
+
+/// Exclusive lease over a mod's persistent background-job `T` state inside `on_job`.
+///
+/// Always return the lease with `job_state_release(move lease)` before `on_job` returns
+/// so the runtime commits the handle and unlocks the slot for the next job.
+/// Pair with `JOB_FLAG_SERIAL` on `Core.job_submit` to queue stateful jobs without `.Busy`.
+pub struct JobStateLease<T> {
+    /// Opaque `std.hot` shared-box handle (`0` when unanchored).
+    pub handle: u64
+    /// Owned mutable worker state for the duration of the `on_job` call.
+    pub value: T
+}
+
+/// Result of attempting to claim an existing persistent `on_job` state box without initializing one.
+pub enum JobStateClaim<T> {
+    /// Existing worker state box claimed exclusively for this `on_job` call.
+    Ready { pub lease: JobStateLease<T> }
+    /// No worker state box is currently installed (the empty slot lease has been released).
+    Missing
+    /// Another concurrent `on_job` worker holds the lease, or the call was denied/stale.
+    Busy
+}
+
+/// Attempts to claim the calling mod's existing persistent `on_job` `T` state box without allocating.
+pub fn job_state_try_claim<T: std.Storable>() -> JobStateClaim<T> needs { Core } {
+    let .Some(h) = Core.job_state_take() else {
+        return .Busy
+    }
+    if h == 0u64 {
+        let _ = Core.job_state_put(0u64)
+        return .Missing
+    }
+    match std.hot.try_box_claim<T>(h) {
+        .Claimed { value } => .Ready { lease: JobStateLease { handle: h, value: move value } },
+        .Busy => {
+            let _ = Core.job_state_put(h)
+            .Busy
+        },
+        .Invalid => {
+            let _ = Core.job_state_put(0u64)
+            .Missing
+        },
+    }
+}
+
+priv fn job_state_alloc_held<T: std.Storable>(move initial: T) -> Option<JobStateLease<T>> needs { Core } {
+    let new_h: u64 = match std.hot.try_box_new_shared<T>(move initial) {
+        .Ok(val) => val,
+        .Err(_unboxed) => {
+            let _ = Core.job_state_put(0u64)
+            return .None
+        },
+    }
+    match std.hot.try_box_claim<T>(new_h) {
+        .Claimed { value } => .Some(JobStateLease { handle: new_h, value: move value }),
+        .Busy => {
+            let _ = Core.job_state_put(0u64)
+            .None
+        },
+        .Invalid => {
+            let _ = Core.job_state_put(0u64)
+            .None
+        },
+    }
+}
+
+/// Installs `initial` as the calling mod's persistent `on_job` `T` state box and returns an
+/// exclusive lease (replacing and dropping any prior same-type box). Returns `.None` if busy or denied.
+pub fn job_state_init<T: std.Storable>(move initial: T) -> Option<JobStateLease<T>> needs { Core } {
+    let .Some(old_h) = Core.job_state_take() else {
+        return .None
+    }
+    if old_h != 0u64 {
+        match std.hot.try_box_claim<T>(old_h) {
+            .Claimed { value } => {
+                let _: Option<T> = std.hot.try_box_put<T>(old_h, move value)
+                let _: bool = std.hot.try_box_drop<T>(old_h)
+            },
+            .Busy => {
+                let _ = Core.job_state_put(old_h)
+                return .None
+            },
+            .Invalid => {},
+        }
+    }
+    job_state_alloc_held<T>(move initial)
+}
+
+/// Exclusively claims the calling mod's persistent `on_job` `T` state box, invoking `init`
+/// while holding the runtime's per-slot lease so concurrent workers never double-initialize
+/// or double-take the same `std.hot` box. Returns `.None` if busy or denied.
+/// Always return the lease with `job_state_release`.
+pub fn job_state_claim<T: std.Storable>(init: () -> T) -> Option<JobStateLease<T>> needs { Core } {
+    let .Some(h) = Core.job_state_take() else {
+        return .None
+    }
+    if h != 0u64 {
+        match std.hot.try_box_claim<T>(h) {
+            .Claimed { value } => return .Some(JobStateLease { handle: h, value: move value }),
+            .Busy => {
+                let _ = Core.job_state_put(h)
+                return .None
+            },
+            .Invalid => {},
+        }
+    }
+    job_state_alloc_held<T>(init())
+}
+
+/// Commits an exclusive `JobStateLease<T>` back to the calling mod's persistent `on_job` slot.
+/// If the slot was cleared while the job ran (world unload, reload, disable, quarantine, or
+/// shutdown), `Core.job_state_put` returns `false` and the `std.hot` box is dropped cleanly.
+pub fn job_state_release<T: std.Storable>(move lease: JobStateLease<T>) needs { Core } {
+    let JobStateLease { handle, value } = move lease
+    if handle != 0u64 {
+        let _: Option<T> = std.hot.try_box_put<T>(handle, move value)
+        if !Core.job_state_put(handle) {
+            let _: bool = std.hot.try_box_drop<T>(handle)
+        }
+    }
+}
+
+/// Drops the calling mod's persistent `on_job` `T` state box and clears its slot handle to `0`.
+/// Returns `true` when cleared (or already empty), or `false` when busy or denied.
+pub fn job_state_drop<T: std.Storable>() -> bool needs { Core } {
+    let .Some(h) = Core.job_state_take() else {
+        return false
+    }
+    if h == 0u64 {
+        let _ = Core.job_state_put(0u64)
+        return true
+    }
+    match std.hot.try_box_claim<T>(h) {
+        .Claimed { value } => {
+            let _: Option<T> = std.hot.try_box_put<T>(h, move value)
+            let _: bool = std.hot.try_box_drop<T>(h)
+            let _ = Core.job_state_put(0u64)
+            true
+        },
+        .Busy => {
+            let _ = Core.job_state_put(h)
+            false
+        },
+        .Invalid => {
+            let _ = Core.job_state_put(0u64)
+            true
+        },
+    }
+}
+
 /// Explicit return value for cancellable or modifying event hooks.
 @derive(Copy, Eq)
 pub enum EventOutcome {
@@ -203,6 +481,127 @@ test "state_claim_persists_isolates_types_and_drops" {
         apply_event_outcome(.SuppressDrops)
         apply_event_outcome(.Cancel)
         apply_damage_outcome(.Modify { amount: 3.5f32 })
+    }
+    std.sync.Shared.release_mutex<SimState>(move sim)
+}
+
+test "state_claim_domain_and_job_state_claim_isolation_and_lifecycle" {
+    let sim = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    provide { SimHost(sim) } {
+        // SHARED aliases legacy state_handle_get/set.
+        assert Core.state_handle_set_domain(STATE_DOMAIN_SHARED, 0x1234u64)
+        assert Core.state_handle_get() == 0x1234u64
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SHARED) == 0x1234u64
+        Core.state_handle_set(0u64)
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SHARED) == 0u64
+
+        // Invalid domain rejected.
+        assert Core.state_handle_get_domain(STATE_DOMAIN_COUNT) == 0u64
+        assert !Core.state_handle_set_domain(STATE_DOMAIN_COUNT, 99u64)
+        assert state_claim_domain<StateTestBox>(99u32, || StateTestBox { count: 1u32, label_id: 1u64 }) is .None
+
+        // Client and server boxes are distinct and can both be held simultaneously in lifecycle.
+        let .Some(cl) = state_claim_client<StateTestBox>(|| StateTestBox { count: 1u32, label_id: 10u64 }) else {
+            assert false
+            return
+        }
+        let .Some(sv) = state_claim_server<StateTestBox>(|| StateTestBox { count: 2u32, label_id: 20u64 }) else {
+            assert false
+            return
+        }
+        assert cl.handle != sv.handle
+        assert Core.state_handle_get() == 0u64
+        cl.value.count = 11u32
+        sv.value.count = 22u32
+        state_release<StateTestBox>(move cl)
+        state_release<StateTestBox>(move sv)
+
+        // Side gating in SimHost: CLIENT denies SERVER, SERVER denies CLIENT.
+        sim_set_active_state_domain(sim, STATE_DOMAIN_CLIENT)
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SERVER) == 0u64
+        assert !Core.state_handle_set_domain(STATE_DOMAIN_SERVER, 0x55u64)
+        assert state_claim_server<StateTestBox>(|| StateTestBox { count: 9u32, label_id: 9u64 }) is .None
+        let .Some(cl2) = state_claim_client<StateTestBox>(|| StateTestBox { count: 0u32, label_id: 0u64 }) else {
+            assert false
+            return
+        }
+        assert cl2.value.count == 11u32
+        state_release<StateTestBox>(move cl2)
+
+        sim_set_active_state_domain(sim, STATE_DOMAIN_SERVER)
+        assert Core.state_handle_get_domain(STATE_DOMAIN_CLIENT) == 0u64
+        assert !Core.state_handle_set_domain(STATE_DOMAIN_CLIENT, 0x66u64)
+        assert state_claim_client<StateTestBox>(|| StateTestBox { count: 9u32, label_id: 9u64 }) is .None
+        let .Some(sv2) = state_claim_server<StateTestBox>(|| StateTestBox { count: 0u32, label_id: 0u64 }) else {
+            assert false
+            return
+        }
+        assert sv2.value.count == 22u32
+        state_release<StateTestBox>(move sv2)
+
+        // Lifecycle allows dropping both cleanly.
+        sim_set_active_state_domain(sim, STATE_DOMAIN_SHARED)
+        state_drop_client<StateTestBox>()
+        state_drop_server<StateTestBox>()
+        assert Core.state_handle_get_domain(STATE_DOMAIN_CLIENT) == 0u64
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SERVER) == 0u64
+
+        // Persistent on_job state lease: exclusive, persists, handles world-change invalidation.
+        assert job_state_try_claim<StateTestBox>() is .Missing
+        assert !Core.job_state_put(0xBEEFu64)
+        let .Some(jl1) = job_state_claim<StateTestBox>(|| StateTestBox { count: 100u32, label_id: 5u64 }) else {
+            assert false
+            return
+        }
+        // Second claim while held is strictly Busy (no double-take or double-init).
+        assert job_state_try_claim<StateTestBox>() is .Busy
+        assert job_state_claim<StateTestBox>(|| StateTestBox { count: 777u32, label_id: 0u64 }) is .None
+        assert !job_state_drop<StateTestBox>()
+        jl1.value.count = 101u32
+        job_state_release<StateTestBox>(move jl1)
+
+        let .Some(jl2) = job_state_claim<StateTestBox>(|| StateTestBox { count: 999u32, label_id: 0u64 }) else {
+            assert false
+            return
+        }
+        assert jl2.value.count == 101u32 && jl2.value.label_id == 5u64
+        let stale_h: u64 = jl2.handle
+        // World change clears the slot while jl2 is held; release must drop stale_h and leave slot empty.
+        let _ = sim_jobs_on_world_change(sim)
+        job_state_release<StateTestBox>(move jl2)
+        assert std.hot.try_box_claim<StateTestBox>(stale_h) is .Invalid
+        assert job_state_try_claim<StateTestBox>() is .Missing
+
+        // job_state_init + job_state_drop + foreign-type safety.
+        let .Some(jl3) = job_state_init<StateTestBox>(StateTestBox { count: 7u32, label_id: 8u64 }) else {
+            assert false
+            return
+        }
+        job_state_release<StateTestBox>(move jl3)
+        assert job_state_drop<StateTestBox>()
+        assert job_state_try_claim<StateTestBox>() is .Missing
+
+        let .Ok(other_h) = std.hot.try_box_new_shared<StateTestOther>(StateTestOther { flag: true }) else {
+            assert false
+            return
+        }
+        assert Core.job_state_take() == .Some(0u64)
+        assert Core.job_state_put(other_h)
+        assert job_state_try_claim<StateTestBox>() is .Missing
+        assert std.hot.try_box_drop<StateTestOther>(other_h)
+
+        // sim_reset_state_handle clears all four slot maps.
+        assert Core.state_handle_set_domain(STATE_DOMAIN_SHARED, 1u64)
+        assert Core.state_handle_set_domain(STATE_DOMAIN_CLIENT, 2u64)
+        assert Core.state_handle_set_domain(STATE_DOMAIN_SERVER, 3u64)
+        assert Core.job_state_take() == .Some(0u64)
+        assert Core.job_state_put(4u64)
+        sim_reset_state_handle(sim, 0u16)
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SHARED) == 0u64
+        assert Core.state_handle_get_domain(STATE_DOMAIN_CLIENT) == 0u64
+        assert Core.state_handle_get_domain(STATE_DOMAIN_SERVER) == 0u64
+        assert Core.job_state_take() == .Some(0u64)
+        assert Core.job_state_put(0u64)
     }
     std.sync.Shared.release_mutex<SimState>(move sim)
 }

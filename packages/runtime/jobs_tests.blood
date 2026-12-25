@@ -54,6 +54,15 @@ int32_t rtj_call_tramp(uint64_t fn_addr, uint32_t mod_slot) {
     uint8_t out[8] = {0};
     return fn(0u, mod_slot, 1u, 0u, 0u, (uint64_t)(uintptr_t)out, 8u);
 }
+int32_t rtj_call_svc(uint64_t fn_addr, uint32_t mod_slot, uint32_t op, const uint8_t *in_p, size_t in_n, uint8_t *out_p, size_t out_n) {
+    if (!fn_addr) return -99;
+    svc_fn_t fn = NULL;
+    uintptr_t a = (uintptr_t)fn_addr;
+    memcpy(&fn, &a, sizeof(fn));
+    uint64_t ip = in_n ? (uint64_t)(uintptr_t)in_p : 0u;
+    uint64_t op_a = out_n ? (uint64_t)(uintptr_t)out_p : 0u;
+    return fn(0u, mod_slot, op, ip, (uint32_t)in_n, op_a, (uint32_t)out_n);
+}
 uint32_t rtj_cancelled(uint64_t p) {
     return p ? atomic_load_explicit((_Atomic uint32_t *)(uintptr_t)p, memory_order_acquire) : 0u;
 }
@@ -77,6 +86,7 @@ priv shareable extern service RtjC {
     fn rtj_write(dst: u64, src: [u8]) = "rtj_write"
     fn rtj_alloc(fn_addr: u64, len: u64) -> u64 = "rtj_alloc"
     fn rtj_call_tramp(fn_addr: u64, mod_slot: u32) -> i32 = "rtj_call_tramp"
+    fn rtj_call_svc(fn_addr: u64, mod_slot: u32, op: u32, in_b: [u8], mut out_b: [u8]) -> i32 = "rtj_call_svc"
     fn rtj_cancelled(p: u64) -> u32 = "rtj_cancelled"
     fn rtj_set_progress(p: u64, d: u32, t: u32) = "rtj_set_progress"
     fn rtj_sleep_ms(ms: u32) = "rtj_sleep_ms"
@@ -105,6 +115,13 @@ priv fn emit_out(desc_ptr: u64, alloc_fn: u64, data: [u8]) -> i64 needs { RtjC }
     }
     RtjC.rtj_write(desc_ptr + 48u64, hdr)
     0i64
+}
+
+@derive(Copy, Eq)
+priv struct RtjModel {
+    pub total_len: u64
+    pub tag_sum: u64
+    pub runs: u32
 }
 
 // kind 1: call mrt_svc_tramp_0(tramp_addr, mod_slot) and return its i32 rc as 4 LE bytes.
@@ -156,6 +173,118 @@ pub fn bmod_entry(op: u64, a0: u64, _a1: u64) -> i64 {
                 RtjC.rtj_sleep_ms(2u32)
                 w += 2u32
             }
+            return 0i64
+        }
+        // kind 5: stateful 17 MiB .clot reader. input = (core_tramp: u64, assets_tramp: u64, path_hash: u64, slot: u32, sleep_ms: u32).
+        // output (24 B) = (was_cached: u32, runs: u32, total_len: u64, tag_sum: u64), or (0xFFFF_FFFF, ...) if busy/err.
+        if kind == 5u32 && inp.len() == 32u64 {
+            let core_t: u64 = std.bytes.load_u64_le(inp.view_of(), 0u64)
+            let assets_t: u64 = std.bytes.load_u64_le(inp.view_of(), 8u64)
+            let ph: u64 = std.bytes.load_u64_le(inp.view_of(), 16u64)
+            let slot: u32 = std.bytes.load_u32_le(inp.view_of(), 24u64)
+            let sleep_ms: u32 = std.bytes.load_u32_le(inp.view_of(), 28u64)
+            let take_out: [u8; 9] = [0u8; 9]
+            let trc: i32 = RtjC.rtj_call_svc(core_t, slot, 0x0026u32, "", mut take_out)
+            let res: [u8; 24] = [0u8; 24]
+            if trc != 9i32 || take_out[0u64] != 1u8 {
+                put_u32(mut res, 0u64, 0xFFFF_FFFFu32)
+                put_u32(mut res, 4u64, trc.to_u32())
+                return emit_out(a0, alloc_fn, res)
+            }
+            let h: u64 = std.bytes.load_u64_le(take_out, 1u64)
+            if sleep_ms > 0u32 {
+                RtjC.rtj_sleep_ms(sleep_ms)
+            }
+            let was_cached: u32 = 0u32
+            let runs: u32 = 0u32
+            let total_len: u64 = 0u64
+            let tag_sum: u64 = 0u64
+            let store_h: u64 = h
+            if h == 0u64 {
+                // Probe total length via OP_ASSETS_READ_ASSET (0x0201) with max=0.
+                let preq: [u8; 12] = [0u8; 12]
+                put_u64(mut preq, 0u64, ph)
+                put_u32(mut preq, 8u64, 0u32)
+                let phdr: [u8; 12] = [0u8; 12]
+                let prc: i32 = RtjC.rtj_call_svc(assets_t, slot, 0x0201u32, preq, mut phdr)
+                if prc != 12i32 {
+                    let z: [u8; 8] = [0u8; 8]
+                    let po: [u8; 1] = [0u8; 1]
+                    let _ = RtjC.rtj_call_svc(core_t, slot, 0x0027u32, z, mut po)
+                    put_u32(mut res, 0u64, 0xFFFF_FFFEu32)
+                    put_u32(mut res, 4u64, prc.to_u32())
+                    return emit_out(a0, alloc_fn, res)
+                }
+                total_len = std.bytes.load_u64_le(phdr, 0u64)
+                // Read 8 bytes crossing the 16 MiB boundary and 4 bytes at the tail via OP_ASSETS_READ_ASSET_RANGE (0x0204).
+                let rreq: [u8; 20] = [0u8; 20]
+                let rbuf: [u8; 20] = [0u8; 20]
+                put_u64(mut rreq, 0u64, ph)
+                put_u64(mut rreq, 8u64, (16u64 * 1024u64 * 1024u64) - 4u64)
+                put_u32(mut rreq, 16u64, 8u32)
+                let rrc1: i32 = RtjC.rtj_call_svc(assets_t, slot, 0x0204u32, rreq, mut rbuf)
+                if rrc1 != 20i32 || std.bytes.load_u32_le(rbuf, 8u64) != 8u32 {
+                    let z: [u8; 8] = [0u8; 8]
+                    let po: [u8; 1] = [0u8; 1]
+                    let _ = RtjC.rtj_call_svc(core_t, slot, 0x0027u32, z, mut po)
+                    return -11i64
+                }
+                let mid_word: u64 = std.bytes.load_u64_le(rbuf, 12u64)
+                put_u64(mut rreq, 8u64, total_len - 4u64)
+                put_u32(mut rreq, 16u64, 4u32)
+                let rrc2: i32 = RtjC.rtj_call_svc(assets_t, slot, 0x0204u32, rreq, mut rbuf[0u64..16u64])
+                if rrc2 != 16i32 || std.bytes.load_u32_le(rbuf, 8u64) != 4u32 {
+                    let z: [u8; 8] = [0u8; 8]
+                    let po: [u8; 1] = [0u8; 1]
+                    let _ = RtjC.rtj_call_svc(core_t, slot, 0x0027u32, z, mut po)
+                    return -12i64
+                }
+                let tail_word: u64 = std.bytes.load_u32_le(rbuf, 12u64).to_u64()
+                tag_sum = mid_word ^ tail_word
+                runs = 1u32
+                let model: RtjModel = RtjModel { total_len, tag_sum, runs }
+                let .Ok(nh) = std.hot.try_box_new_shared<RtjModel>(model) else { return -13i64 }
+                store_h = nh
+            } else {
+                let .Claimed { value } = std.hot.try_box_claim<RtjModel>(h) else { return -14i64 }
+                was_cached = 1u32
+                value.runs += 1u32
+                runs = value.runs
+                total_len = value.total_len
+                tag_sum = value.tag_sum
+                let _: Option<RtjModel> = std.hot.try_box_put<RtjModel>(h, value)
+            }
+            let put_in: [u8; 8] = [0u8; 8]
+            put_u64(mut put_in, 0u64, store_h)
+            let put_out: [u8; 1] = [0u8; 1]
+            let put_rc: i32 = RtjC.rtj_call_svc(core_t, slot, 0x0027u32, put_in, mut put_out)
+            if put_rc != 1i32 || put_out[0u64] != 1u8 {
+                let _: bool = std.hot.try_box_drop<RtjModel>(store_h)
+            }
+            put_u32(mut res, 0u64, was_cached)
+            put_u32(mut res, 4u64, runs)
+            put_u64(mut res, 8u64, total_len)
+            put_u64(mut res, 16u64, tag_sum)
+            return emit_out(a0, alloc_fn, res)
+        }
+        // kind 6: generic trampoline probe. input = (tramp: u64, slot: u32, op: u32). output = i32 rc.
+        if kind == 6u32 && inp.len() == 16u64 {
+            let tramp: u64 = std.bytes.load_u64_le(inp.view_of(), 0u64)
+            let slot: u32 = std.bytes.load_u32_le(inp.view_of(), 8u64)
+            let op_id: u32 = std.bytes.load_u32_le(inp.view_of(), 12u64)
+            let ob: [u8; 32] = [0u8; 32]
+            let rc: i32 = RtjC.rtj_call_svc(tramp, slot, op_id, "", mut ob)
+            let out: [u8; 4] = [0u8; 4]
+            put_u32(mut out, 0u64, rc.to_u32())
+            return emit_out(a0, alloc_fn, out)
+        }
+        // kind 7: take job_state lease and trap without calling put (verifies no permanent wedge).
+        if kind == 7u32 && inp.len() == 12u64 {
+            let core_t: u64 = std.bytes.load_u64_le(inp.view_of(), 0u64)
+            let slot: u32 = std.bytes.load_u32_le(inp.view_of(), 8u64)
+            let take_out: [u8; 9] = [0u8; 9]
+            let _ = RtjC.rtj_call_svc(core_t, slot, 0x0026u32, "", mut take_out)
+            assert kind == 999u32
             return 0i64
         }
         -3i64
@@ -255,12 +384,14 @@ test "rt_jobs_vtable_guard_traps_quarantine_and_lifecycle" {
     provide {
         sys.SysC,
         RtC,
+        RtAudioTickSym,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemProcess,
         std.sys.Clock.Live,
         std.sys.Random.Live,
     } {
+        rt_audio_tick_register_syms()
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rtjobs")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let lib_path: str = rtj_build_mod(tmp.path())?
@@ -316,6 +447,37 @@ test "rt_jobs_vtable_guard_traps_quarantine_and_lifecycle" {
         assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATS, 0u64, 0u32, out_a, 32u32) == 32i32
         RtC.mrt_set_in_job_worker(1i32)
         assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATS, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        // Without a BMOD_OP_JOB context (or inside BMOD_OP_TERRAIN_PREVIEW = 9), even job_state and Assets are denied.
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATE_TAKE, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_set_job_worker_ctx(1i32, 10u32, 9u64, 0u32)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 10u32, marrow.OP_CORE_JOB_STATE_TAKE, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_ASSETS, 0u64, 10u32, marrow.OP_ASSETS_ASSET_EXISTS, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        // Exhaustive allowlist check across all 17 services while in BMOD_OP_JOB for slot 10.
+        RtC.mrt_set_job_worker_ctx(1i32, 10u32, wire.BMOD_OP_JOB, gen)
+        let sv_i: u32 = 0u32
+        while sv_i < abi_vtable.SVC_COUNT {
+            let cnt_i: u32 = marrow.op_count_for_service(sv_i)
+            let loc_i: u32 = 1u32
+            while loc_i <= cnt_i {
+                let op_i: u32 = (sv_i << 8u32) | loc_i
+                let expect_ok: bool = (sv_i == abi_vtable.SVC_ASSETS)
+                    || (sv_i == abi_vtable.SVC_CORE
+                        && (op_i == marrow.OP_CORE_JOB_STATE_TAKE || op_i == marrow.OP_CORE_JOB_STATE_PUT))
+                assert rt_job_worker_svc_op_allowed(sv_i, op_i) == expect_ok
+                if !expect_ok {
+                    assert mrt_svc_dispatch(sv_i, 0u64, 10u32, op_i, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+                }
+                loc_i += 1u32
+            }
+            sv_i += 1u32
+        }
+        // Slot 10 lacks .Assets -> Assets denied; cross-slot spoof (slot 11) -> denied.
+        assert mrt_svc_dispatch(abi_vtable.SVC_ASSETS, 0u64, 10u32, marrow.OP_ASSETS_ASSET_EXISTS, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 11u32, marrow.OP_CORE_JOB_STATE_TAKE, 0u64, 0u32, out_a, 32u32) == abi_vtable.SVC_ERR_DENIED
+        // Opcode parity with rt_slot.c constants.
+        assert marrow.OP_CORE_JOB_STATE_TAKE == 0x0026u32
+        assert marrow.OP_CORE_JOB_STATE_PUT == 0x0027u32
+        assert marrow.OP_ASSETS_READ_ASSET_RANGE == 0x0204u32
         RtC.mrt_set_in_job_worker(0i32)
 
         let ctx10: marrow.VtableCallCtx = marrow.VtableCallCtx { vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: 10u32, granted_caps: abi_vtable.SVC_BIT_CORE }
@@ -391,5 +553,212 @@ test "rt_jobs_vtable_guard_traps_quarantine_and_lifecycle" {
 
         let _ = rt_shutdown()
         assert job_pool_handle() == 0u64
+    }
+}
+
+test "rt_jobs_stateful_worker_reads_17mib_clot_and_clears_on_lifecycle" {
+    provide {
+        sys.SysC,
+        RtC,
+        RtAudioTickSym,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+    } {
+        rt_audio_tick_register_syms()
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow-rtjobs-592b")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lib_path: str = rtj_build_mod(tmp.path())?
+
+        // Build and mmap a 17 MiB .clot asset with known bytes across the 16 MiB boundary and tail.
+        let total_len: u64 = 17u64 * 1024u64 * 1024u64
+        let m16: u64 = 16u64 * 1024u64 * 1024u64
+        let blob: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+        let expected_mid: u64 = 0x1122_3344_5566_7788u64
+        let expected_tail: u32 = 0xCAFE_BABEu32
+        let mid_b: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut mid_b, 0u64, expected_mid)
+        let mi: u64 = 0u64
+        while mi < 8u64 {
+            blob[m16 - 4u64 + mi] = mid_b[mi]
+            mi += 1u64
+        }
+        let tail_b: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut tail_b, 0u64, expected_tail)
+        let ti: u64 = 0u64
+        while ti < 4u64 {
+            blob[total_len - 4u64 + ti] = tail_b[ti]
+            ti += 1u64
+        }
+        let expected_tag: u64 = expected_mid ^ expected_tail.to_u64()
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/bee/weights.gguf", blob.view_of())
+        let clot_raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let clot_path: str = "${tmp.path()}/weights.clot"
+        std.sys.Fs.write_atomic(clot_path, clot_raw.view_of())?
+        let path_hash: u64 = std.hash.xxh64("assets/bee/weights.gguf", 0u64)
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_4_1)
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer { let _ = rt_shutdown() }
+
+        let mmap_slot: u32 = 19u32
+        let mmap_gen: u64 = 0u64
+        let mmap_sz: i64 = sys.SysC.msys_mmap_open_ex(mmap_slot, clot_path, mut mmap_gen)
+        assert mmap_sz == clot_raw.len().to_i64() && mmap_gen != 0u64
+        defer sys.SysC.msys_mmap_close(mmap_slot)
+
+        let bh: u64 = bridge_handle()
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        b_sl[0u64].clot_addrs[mmap_slot.to_u64()] = sys.SysC.msys_mmap_addr(mmap_slot)
+        b_sl[0u64].clot_lens[mmap_slot.to_u64()] = mmap_sz.to_u64()
+        b_sl[0u64].clot_gens[mmap_slot.to_u64()] = mmap_gen
+        rt_box_put<HostBridge>(bh, move b_bx)
+
+        let slot: u32 = 12u32
+        let dyn_slot: u32 = 245u32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+        assert apply_config_inner(mut c_sl[0u64], 0u64, "marrow.jobs.threads", "4") == 0i32
+        assert apply_config_inner(mut c_sl[0u64], 0u64, "world_dir", "${tmp.path()}/w1") == 0i32
+        assert sys.SysC.msys_dyn_load_slot(dyn_slot, lib_path, "${tmp.path()}/shadow") == 0i32
+        let gen: u32 = sys.SysC.msys_dyn_gen(dyn_slot)
+        let caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_ASSETS
+        RtC.mrt_slot_caps_set(slot, caps, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+        RtC.mrt_slot_caps_set(13u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+        c_sl[0u64].loader.slots[slot.to_u64()].active = true
+        c_sl[0u64].loader.slots[slot.to_u64()].enabled = true
+        c_sl[0u64].loader.slots[slot.to_u64()].has_jobs = true
+        c_sl[0u64].loader.slots[slot.to_u64()].dyn_slot = dyn_slot
+        c_sl[0u64].loader.slots[slot.to_u64()].granted_caps = caps
+        job_pool_bind_slot(slot, dyn_slot, gen, 0u32)
+        rt_box_put<RuntimeCore>(ch, move c_bx)
+
+        let jh: u64 = job_pool_handle()
+        let core_t: u64 = RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_CORE)
+        let assets_t: u64 = RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_ASSETS)
+        let req5: [u8; 32] = [0u8; 32]
+        wire.put_u64_le(mut req5, 0u64, core_t)
+        wire.put_u64_le(mut req5, 8u64, assets_t)
+        wire.put_u64_le(mut req5, 16u64, path_hash)
+        wire.put_u32_le(mut req5, 24u64, slot)
+        wire.put_u32_le(mut req5, 28u64, 0u32)
+
+        let ctx12: marrow.VtableCallCtx = marrow.VtableCallCtx { vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: caps }
+        provide { marrow.VtableInvoker = RtjMrtInvoker } {
+            provide { marrow.Core = marrow.BmodCoreLayer(ctx12) } {
+                // 1. Two sequential JOB_FLAG_SERIAL jobs: job 1 parses 17 MiB .clot into std.hot box, job 2 reuses it!
+                let j1: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                let j2: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                assert j1 != 0u64 && j2 != 0u64
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                let done: [marrow.JobDone; 4] = [marrow.job_done_empty(); 4]
+                assert marrow.Core.job_poll(mut done) == 2u32
+                assert done[0u64].status == marrow.JOB_STATUS_OK && done[1u64].status == marrow.JOB_STATUS_OK
+                let o1: [u8; 24] = [0u8; 24]
+                let o2: [u8; 24] = [0u8; 24]
+                assert marrow.Core.job_take(j1, mut o1) == 24i64
+                assert marrow.Core.job_take(j2, mut o2) == 24i64
+                assert wire.get_u32_le(o1, 0u64) == 0u32 && wire.get_u32_le(o1, 4u64) == 1u32
+                assert wire.get_u64_le(o1, 8u64) == total_len && wire.get_u64_le(o1, 16u64) == expected_tag
+                assert wire.get_u32_le(o2, 0u64) == 1u32 && wire.get_u32_le(o2, 4u64) == 2u32
+                assert wire.get_u64_le(o2, 8u64) == total_len && wire.get_u64_le(o2, 16u64) == expected_tag
+                assert RtC.mrt_job_state_peek(slot) != 0u64
+
+                // 2. Concurrent non-serial contention: while job A sleeps holding the lease, job B gets busy (0xFFFF_FFFF), never double-takes.
+                let req_slow: [u8; 32] = req5
+                wire.put_u32_le(mut req_slow, 28u64, 60u32)
+                let ja: u64 = marrow.Core.job_submit(5u32, 0u8, 0u32, req_slow)
+                let jb: u64 = marrow.Core.job_submit(5u32, 0u8, 0u32, req_slow)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 2u32
+                assert marrow.Core.job_take(ja, mut o1) == 24i64
+                assert marrow.Core.job_take(jb, mut o2) == 24i64
+                let a_busy: bool = wire.get_u32_le(o1, 0u64) == 0xFFFF_FFFFu32
+                let b_busy: bool = wire.get_u32_le(o2, 0u64) == 0xFFFF_FFFFu32
+                assert (a_busy && !b_busy) || (!a_busy && b_busy)
+
+                // 3. Real worker trampoline denies cross-slot job_state_take, WorldRead, Net, and Core.service_exists.
+                let probe: [u8; 16] = [0u8; 16]
+                wire.put_u64_le(mut probe, 0u64, core_t)
+                wire.put_u32_le(mut probe, 8u64, 13u32)
+                wire.put_u32_le(mut probe, 12u64, marrow.OP_CORE_JOB_STATE_TAKE)
+                let p_spoof: u64 = marrow.Core.job_submit(6u32, 0u8, 0u32, probe)
+                wire.put_u64_le(mut probe, 0u64, RtC.mrt_svc_trampoline_addr(abi_vtable.SVC_WORLD_READ))
+                wire.put_u32_le(mut probe, 8u64, slot)
+                wire.put_u32_le(mut probe, 12u64, 0x0701u32)
+                let p_wr: u64 = marrow.Core.job_submit(6u32, 0u8, 0u32, probe)
+                wire.put_u64_le(mut probe, 0u64, core_t)
+                wire.put_u32_le(mut probe, 12u64, marrow.OP_CORE_SERVICE_EXISTS)
+                let p_sb: u64 = marrow.Core.job_submit(6u32, 0u8, 0u32, probe)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 3u32
+                let rc4: [u8; 4] = [0u8; 4]
+                assert marrow.Core.job_take(p_spoof, mut rc4) == 4i64 && wire.get_i32_le(rc4, 0u64) == abi_vtable.SVC_ERR_DENIED
+                assert marrow.Core.job_take(p_wr, mut rc4) == 4i64 && wire.get_i32_le(rc4, 0u64) == abi_vtable.SVC_ERR_DENIED
+                assert marrow.Core.job_take(p_sb, mut rc4) == 4i64 && wire.get_i32_le(rc4, 0u64) == abi_vtable.SVC_ERR_DENIED
+
+                // 4. World unload (world_dir = "") clears persistent job_state; next job re-reads fresh (was_cached = 0, runs = 1).
+                let c_w: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_ws: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_w)
+                assert apply_config_inner(mut c_ws[0u64], 0u64, "world_dir", "") == 0i32
+                rt_box_put<RuntimeCore>(ch, move c_w)
+                assert RtC.mrt_job_state_peek(slot) == 0u64
+                let j3: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 1u32
+                assert marrow.Core.job_take(j3, mut o1) == 24i64
+                assert wire.get_u32_le(o1, 0u64) == 0u32 && wire.get_u32_le(o1, 4u64) == 1u32
+                assert RtC.mrt_job_state_peek(slot) != 0u64
+
+                // 5. Trapping while holding the job_state lease releases it and clears the handle (no wedge).
+                let req7: [u8; 12] = [0u8; 12]
+                wire.put_u64_le(mut req7, 0u64, core_t)
+                wire.put_u32_le(mut req7, 8u64, slot)
+                let _jt: u64 = marrow.Core.job_submit(7u32, 0u8, marrow.JOB_FLAG_SERIAL, req7)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 1u32 && done[0u64].status == marrow.JOB_STATUS_TRAPPED
+                assert RtC.mrt_job_state_peek(slot) == 0u64
+                let j4: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 1u32 && done[0u64].status == marrow.JOB_STATUS_OK
+                assert marrow.Core.job_take(j4, mut o1) == 24i64 && wire.get_u32_le(o1, 0u64) == 0u32
+                assert RtC.mrt_job_state_peek(slot) != 0u64
+
+                // 6. Revoking .Assets denies Assets.read_asset on worker (returns 0xFFFF_FFFE, SVC_ERR_DENIED).
+                job_pool_purge_slot(slot)
+                assert RtC.mrt_job_state_peek(slot) == 0u64
+                RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+                let j_noa: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 1u32
+                assert marrow.Core.job_take(j_noa, mut o1) == 24i64
+                assert wire.get_u32_le(o1, 0u64) == 0xFFFF_FFFEu32
+                assert wire.get_i32_le(o1, 4u64) == abi_vtable.SVC_ERR_DENIED
+
+                // 7. Re-populate and verify unload_bmod_slot drains and clears job_state.
+                RtC.mrt_slot_caps_set(slot, caps, BMOD_SLOT_FLAG_ACTIVE | BMOD_SLOT_FLAG_HAS_JOBS)
+                let j5: u64 = marrow.Core.job_submit(5u32, 0u8, marrow.JOB_FLAG_SERIAL, req5)
+                assert sys.SysC.msys_jp_wait_slot_idle(jh, slot, 5000u32) == 1i32
+                assert marrow.Core.job_poll(mut done) == 1u32
+                assert marrow.Core.job_take(j5, mut o1) == 24i64
+                assert RtC.mrt_job_state_peek(slot) != 0u64
+            }
+        }
+        let c_u: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+        let c_us: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_u)
+        assert unload_bmod_slot(mut c_us[0u64].loader, slot)
+        rt_box_put<RuntimeCore>(ch, move c_u)
+        assert RtC.mrt_job_state_peek(slot) == 0u64
+        let _ = rt_shutdown()
+        assert RtC.mrt_job_state_peek(slot) == 0u64
     }
 }

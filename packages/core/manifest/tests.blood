@@ -2406,6 +2406,26 @@ test "has_jobs parses, round-trips, rejects bad values, and wires BMOD_OP_JOB" {
     assert fused.contains("provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) }")
     assert fused.contains("lod.on_job(kind, in_vec.view_of())")
     assert !fused.contains("quiet.on_job(")
+    // Worker without .Assets gets Core only (never Assets or WorldRead) in bmod_run_job.
+    assert SVC_MASK_JOB == (SVC_BIT_CORE | SVC_BIT_ASSETS)
+    assert job_allowed_svc_mask() == SVC_MASK_JOB
+    assert caps_to_svc_mask_for_job(CAP_WORLD_READ | CAP_NET) == SVC_BIT_CORE
+    assert caps_to_svc_mask_for_job(CAP_WORLD_READ | CAP_ASSETS) == (SVC_BIT_CORE | SVC_BIT_ASSETS)
+    let job_only_no_assets: ModManifest = parse_manifest(
+        "Mod { id: \"jonly\", version: \"1.0.0\", caps: [.WorldRead], has_jobs: true }",
+    )?
+    let jonly_shim: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [job_only_no_assets], [0u32], ["jonly"])
+    assert jonly_shim.contains("priv layer BmodCInvoker")
+    assert jonly_shim.contains("marrow.Core = marrow.BmodCoreLayer(ctx)")
+    assert !jonly_shim.contains("marrow.Assets = marrow.BmodAssetsLayer(ctx)")
+    assert !jonly_shim.contains("marrow.WorldRead = marrow.BmodWorldReadLayer(ctx)")
+    let job_with_assets: ModManifest = parse_manifest(
+        "Mod { id: \"jasset\", version: \"1.0.0\", caps: [.Assets, .WorldRead], has_jobs: true }",
+    )?
+    let jasset_shim: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [job_with_assets], [0u32], ["jasset"])
+    assert jasset_shim.contains("marrow.Core = marrow.BmodCoreLayer(ctx)")
+    assert jasset_shim.contains("marrow.Assets = marrow.BmodAssetsLayer(ctx)")
+    assert !jasset_shim.contains("marrow.WorldRead = marrow.BmodWorldReadLayer(ctx)")
 
     let no_jobs: str = emit_fused_bmod_shim("fused_pack", "fused_pack", [plain], [0u32], ["quiet"])
     assert !no_jobs.contains("8u64 => provide { BmodC } { bmod_run_job(a0, a1) },")

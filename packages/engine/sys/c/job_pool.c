@@ -107,7 +107,8 @@ _Static_assert((MSYS_JP_MAX_SLOTS & (MSYS_JP_MAX_SLOTS - 1u)) == 0u, "MSYS_JP_MA
 
 #define MSYS_JP_FLAG_CANCEL_ON_DIM 1u
 #define MSYS_JP_FLAG_CANCEL_ON_WORLD 2u
-#define MSYS_JP_FLAG_VALID_MASK (MSYS_JP_FLAG_CANCEL_ON_DIM | MSYS_JP_FLAG_CANCEL_ON_WORLD)
+#define MSYS_JP_FLAG_SERIAL 4u
+#define MSYS_JP_FLAG_VALID_MASK (MSYS_JP_FLAG_CANCEL_ON_DIM | MSYS_JP_FLAG_CANCEL_ON_WORLD | MSYS_JP_FLAG_SERIAL)
 
 #define MSYS_JP_BMOD_OP_JOB 8ULL
 #define MSYS_JP_BMOD_ERR_TOO_SMALL (-4)
@@ -215,6 +216,7 @@ _Static_assert(offsetof(MsysJobDesc, out_len) == 56u, "JobDesc.out_len offset");
 _Static_assert(offsetof(MsysJobDesc, out_cap) == 60u, "JobDesc.out_cap offset");
 
 typedef void (*msys_jp_guard_fn)(int32_t active);
+typedef void (*msys_jp_job_ctx_fn)(int32_t entering, uint32_t mod_slot, uint64_t op, uint32_t dyn_gen);
 typedef uint64_t (*msys_jp_alloc_fn)(uint64_t len);
 typedef void (*msys_jp_purge_fn)(uint64_t handle, uint32_t mod_slot);
 
@@ -257,6 +259,8 @@ typedef struct MsysJpSlot {
     uint32_t heap_len;
     uint32_t heap_cap;
     uint32_t running_count;
+    uint32_t serial_queued_count;
+    uint32_t serial_running;
     uint32_t done_count;
     uint32_t unclaimed_count;
     uint32_t int_queued_count;
@@ -308,6 +312,7 @@ typedef struct MsysJpPool {
     int has_dim;
     int32_t last_dim;
     msys_jp_guard_fn guard_fn;
+    msys_jp_job_ctx_fn job_ctx_fn;
     msys_jp_thread_t workers[MSYS_JP_MAX_THREADS];
     uint8_t worker_state[MSYS_JP_MAX_THREADS];
     MsysJpWorkerArg worker_args[MSYS_JP_MAX_THREADS];
@@ -637,6 +642,7 @@ static int msys_jp_heap_push(MsysJpSlot *s, MsysJpJob *j) {
     s->heap[idx] = j;
     j->heap_idx = idx;
     if (j->internal) s->int_queued_count++;
+    if ((j->flags & MSYS_JP_FLAG_SERIAL) != 0u) s->serial_queued_count++;
     msys_jp_heap_sift_up(s, idx);
     return 1;
 }
@@ -646,6 +652,7 @@ static MsysJpJob *msys_jp_heap_remove_at(MsysJpSlot *s, uint32_t idx) {
     MsysJpJob *removed = s->heap[idx];
     s->heap_len--;
     if (removed->internal && s->int_queued_count > 0u) s->int_queued_count--;
+    if ((removed->flags & MSYS_JP_FLAG_SERIAL) != 0u && s->serial_queued_count > 0u) s->serial_queued_count--;
     if (idx < s->heap_len) {
         s->heap[idx] = s->heap[s->heap_len];
         s->heap[idx]->heap_idx = idx;
@@ -799,6 +806,7 @@ static uint32_t msys_jp_purge_slot_kind_locked(MsysJpPool *p, uint32_t mod_slot,
             if (j->internal == want) {
                 if (p->total_queued > 0u) p->total_queued--;
                 if (j->internal && s->int_queued_count > 0u) s->int_queued_count--;
+                if ((j->flags & MSYS_JP_FLAG_SERIAL) != 0u && s->serial_queued_count > 0u) s->serial_queued_count--;
                 j->heap_idx = UINT32_MAX;
                 msys_jp_free_job_locked(p, s, j);
                 affected++;
@@ -906,7 +914,21 @@ static uint64_t msys_jp_alloc_out(uint64_t len) {
 static int msys_jp_slot_eligible(const MsysJpSlot *s) {
     if (s->heap_len == 0u) return 0;
     if (s->max_threads != 0u && s->running_count >= s->max_threads) return 0;
+    if (s->serial_running > 0u && s->serial_queued_count >= s->heap_len) return 0;
     return 1;
+}
+
+static uint32_t msys_jp_best_runnable_idx(const MsysJpSlot *s) {
+    if (s->serial_running == 0u) return 0u;
+    uint32_t best = UINT32_MAX;
+    for (uint32_t i = 0u; i < s->heap_len; i++) {
+        const MsysJpJob *cand = s->heap[i];
+        if ((cand->flags & MSYS_JP_FLAG_SERIAL) != 0u) continue;
+        if (best == UINT32_MAX || msys_jp_job_less(cand, s->heap[best])) {
+            best = i;
+        }
+    }
+    return best;
 }
 
 static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
@@ -929,7 +951,9 @@ static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
                 s->deficit = MSYS_JP_DRR_MAX_DEFICIT_US;
             }
             if (s->deficit > 0) {
-                MsysJpJob *j = msys_jp_heap_remove_at(s, 0u);
+                uint32_t pick_idx = msys_jp_best_runnable_idx(s);
+                if (pick_idx == UINT32_MAX) continue;
+                MsysJpJob *j = msys_jp_heap_remove_at(s, pick_idx);
                 if (p->total_queued > 0u) p->total_queued--;
                 s->deficit -= MSYS_JP_DRR_QUANTUM_US;
                 if (s->deficit < MSYS_JP_DRR_MIN_DEFICIT_US) {
@@ -938,6 +962,7 @@ static MsysJpJob *msys_jp_pick_next_locked(MsysJpPool *p) {
                 p->rr_cursor = (idx + 1u < hw) ? (idx + 1u) : 0u;
                 msys_jp_list_push_front(&s->run_head, j);
                 s->running_count++;
+                if ((j->flags & MSYS_JP_FLAG_SERIAL) != 0u) s->serial_running++;
                 if (j->internal) s->int_running_count++;
                 return j;
             }
@@ -977,6 +1002,16 @@ static void msys_jp_run_worker(MsysJpPool *p, uint32_t worker_idx) {
         uint32_t flags = j->flags;
         uint8_t *in_buf = j->in_buf;
         uint32_t in_len = j->in_len;
+        uint8_t is_internal = j->internal;
+        msys_jp_job_ctx_fn ctx_fn = p->job_ctx_fn;
+        /* Snapshot per-job runtime epoch while holding p->lock so a concurrent
+         * purge or world-change (which locks p->lock before bumping epochs)
+         * cannot race between pick and context entry. ctx_fn takes only a
+         * strict leaf mutex and never calls back into job_pool.c. */
+        if (ctx_fn != NULL) {
+            uint64_t ctx_op = (is_internal == 0u && j->discard == 0u) ? op : 0ULL;
+            ctx_fn(1, mod_slot, ctx_op, dyn_gen);
+        }
         msys_jp_unlock(&p->lock);
 
         MsysJobDesc desc;
@@ -1010,6 +1045,9 @@ static void msys_jp_run_worker(MsysJpPool *p, uint32_t worker_idx) {
             trap_buf,
             sizeof(trap_buf)
         );
+        if (ctx_fn != NULL) {
+            ctx_fn(0, mod_slot, 0ULL, dyn_gen);
+        }
         uint64_t t1 = msys_monotonic_ns();
         uint64_t dur_us_u64 = (t1 > t0) ? ((t1 - t0) / 1000ULL) : 0ULL;
         uint32_t dur_us = dur_us_u64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)dur_us_u64;
@@ -1031,6 +1069,7 @@ static void msys_jp_run_worker(MsysJpPool *p, uint32_t worker_idx) {
         MsysJpSlot *s = &p->slots[mod_slot];
         msys_jp_list_remove(&s->run_head, j);
         if (s->running_count > 0u) s->running_count--;
+        if ((flags & MSYS_JP_FLAG_SERIAL) != 0u && s->serial_running > 0u) s->serial_running--;
         if (j->internal && s->int_running_count > 0u) s->int_running_count--;
 
         /* Attach TLS-tracked output allocation to j so accounting stays exact. */
@@ -1259,6 +1298,20 @@ uint64_t msys_jp_create(uint32_t thread_count, uint64_t worker_guard_fn) {
     g_jp_reg[reg_idx].reserved = 0;
     msys_jp_unlock(&g_jp_reg_lock);
     return msys_jp_encode_handle(reg_idx, reg_gen);
+}
+
+void msys_jp_set_job_ctx_fn(uint64_t h, uint64_t fn_addr) {
+    MsysJpPool *p = msys_jp_pin(h);
+    if (!p) return;
+    msys_jp_job_ctx_fn fn = NULL;
+    if (fn_addr != 0u) {
+        uintptr_t addr = (uintptr_t)fn_addr;
+        memcpy(&fn, &addr, sizeof(fn));
+    }
+    msys_jp_lock(&p->lock);
+    p->job_ctx_fn = fn;
+    msys_jp_unlock(&p->lock);
+    msys_jp_unpin(p);
 }
 
 uint32_t msys_jp_set_thread_count(uint64_t h, uint32_t thread_count) {
@@ -1665,6 +1718,7 @@ static uint32_t msys_jp_cancel_by_flags_locked(MsysJpPool *p, uint32_t flag_mask
                 if ((j->flags & flag_mask) != 0u) {
                     if (p->total_queued > 0u) p->total_queued--;
                     if (j->internal && s->int_queued_count > 0u) s->int_queued_count--;
+                    if ((j->flags & MSYS_JP_FLAG_SERIAL) != 0u && s->serial_queued_count > 0u) s->serial_queued_count--;
                     j->heap_idx = UINT32_MAX;
                     msys_jp_free_job_input_locked(p, s, j);
                     j->status = MSYS_JP_STATUS_CANCELLED;

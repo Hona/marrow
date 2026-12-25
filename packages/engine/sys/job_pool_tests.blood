@@ -550,6 +550,18 @@ test "job_pool_priority_drr_limits_cancel_and_8_worker_stress" {
         }
         assert SysC.msys_jp_wait_slot_idle(h4, 0u32, 5000u32) == 1i32
         assert SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 100u64, 0u64, 0u64, mut trap) == 1i64
+
+        // 2b. MSYS_JP_FLAG_SERIAL (4) serializes same-slot serial jobs even with max_threads = 0 (unlimited).
+        SysC.msys_jp_set_slot_max_threads(h4, 0u32, 0u32)
+        let _ = SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 101u64, 0u64, 0u64, mut trap)
+        assert SysC.msys_jp_submit(h4, 0u32, 3u32, 0u32, 8u32, jp_u32_bytes(1u32)) == 0u64
+        let si_ser: u32 = 0u32
+        while si_ser < 4u32 {
+            assert SysC.msys_jp_submit(h4, 0u32, 3u32, 0u32, 4u32, jp_u32_bytes(15u32)) != 0u64
+            si_ser += 1u32
+        }
+        assert SysC.msys_jp_wait_slot_idle(h4, 0u32, 5000u32) == 1i32
+        assert SysC.msys_dyn_call(JP_TEST_DYN_SLOT_A, 100u64, 0u64, 0u64, mut trap) == 1i64
         assert SysC.msys_jp_destroy(h4, 2000u32) == 0u32
 
         // 3. Mandatory 8-worker stress test: small (<=64 B) & large Vec<u8> allocs,

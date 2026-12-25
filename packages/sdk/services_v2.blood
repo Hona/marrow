@@ -684,6 +684,30 @@ pub shareable service Core {
     /// (`UPDATE_CHANNEL_*`) into `out` (decode with `decode_mod_update_info`). Returns total byte
     /// length (probe with empty `out`), or `-1` when no update is cached or update checks are disabled.
     fn mod_update_info(mod_id: str, min_channel: u8, mut out: [u8]) -> i64
+    /// Returns this mod slot's in-memory `u64` state handle for `domain`
+    /// (`STATE_DOMAIN_SHARED = 0`, `STATE_DOMAIN_CLIENT = 1`, `STATE_DOMAIN_SERVER = 2`).
+    /// `STATE_DOMAIN_SHARED` aliases `state_handle_get`/`state_handle_set`.
+    /// `STATE_DOMAIN_CLIENT` is denied on server hooks and dedicated servers;
+    /// `STATE_DOMAIN_SERVER` is denied on client and `.AudioTick` hooks. Both are allowed
+    /// during exclusive lifecycle hooks (`on_init`, `on_shutdown`, `on_state_save`,
+    /// `on_state_load`, `on_config_reload`). Returns `0` when unset, invalid, or denied.
+    fn state_handle_get_domain(domain: u32) -> u64
+    /// Stores `handle` in this mod slot's in-memory state handle slot for `domain`
+    /// (`STATE_DOMAIN_SHARED`, `STATE_DOMAIN_CLIENT`, or `STATE_DOMAIN_SERVER`), following
+    /// the same side-gating rules as `state_handle_get_domain`. Returns `true` when stored,
+    /// or `false` when `domain` is invalid or denied on the active hook.
+    fn state_handle_set_domain(domain: u32, handle: u64) -> bool
+    /// Exclusively leases this mod slot's persistent background-job state handle inside
+    /// `on_job` (`BMOD_OP_JOB`). Returns `.Some(0)` when empty (caller holds the exclusive
+    /// lease to initialize it), `.Some(handle)` when populated, or `.None` when another
+    /// concurrent `on_job` worker holds the lease, the slot epoch was cleared, or the call
+    /// is made outside `on_job`. Pair every `.Some(_)` with `job_state_put` before returning.
+    fn job_state_take() -> Option<u64>
+    /// Releases the exclusive `on_job` state-handle lease acquired by `job_state_take` and
+    /// stores `handle` (`0` clears the slot). Returns `true` when committed, or `false` when
+    /// the caller does not hold the current-epoch lease (for example after world unload,
+    /// reload, disable, quarantine, or shutdown cleared the slot while the job ran).
+    fn job_state_put(handle: u64) -> bool
 }
 
 /// Logical player action: move forward (bound `Options.keyUp`).
@@ -825,6 +849,13 @@ pub shareable service Assets {
     fn localize(key_hash: u64, mut out: [u8]) -> u32
     /// Returns `true` when an immutable pack asset exists for `path_hash`.
     fn asset_exists(path_hash: u64) -> bool
+    /// Reads a byte slice from immutable pack asset `path_hash` starting at `offset` into `out`,
+    /// including `SECT_ASSET_VFS` entries larger than 16 MiB. Copies at most
+    /// `min(out.len(), BMOD_MAX_RESP_BYTES - 12)` bytes per call and returns bytes copied (`>= 0`),
+    /// `0` at EOF (`offset >= asset_len`) or when `out` is empty and the asset exists, or `-1`
+    /// when missing, stale, or denied. Use `read_asset(path_hash, mut empty)` to probe total
+    /// byte length (including assets over 16 MiB), and loop advancing `offset` for full reads.
+    fn read_asset_range(path_hash: u64, offset: u64, mut out: [u8]) -> i64
 }
 
 /// Service `3` (`abi_vtable.SVC_NET`): framed channel messaging across server, player,

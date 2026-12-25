@@ -992,6 +992,13 @@ priv fn reset_bridge_slot_range(base_slot: u32, count: u32) needs { RtC } {
     defer rt_box_put<HostBridge>(bh, move b_bx4)
     let b_sl4: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx4)
     reset_bridge_slot_range_in(mut b_sl4[0u64], base_slot, count)
+    let max_js: u32 = MAX_MOD_SLOTS - base_slot
+    let lim_js: u32 = if count < max_js { count } else { max_js }
+    let ji: u32 = 0u32
+    while ji < lim_js {
+        RtC.mrt_job_state_invalidate_slot(base_slot + ji)
+        ji += 1u32
+    }
     rt_cache_drop_slot_range(base_slot, count)
 }
 
@@ -1025,6 +1032,7 @@ priv fn reset_bridge_slot_keep_id(slot: u32) needs { RtC } {
     rt_tp_clear_provider_cfg(mut b_sl5[0u64], slot)
     rt_hud_phase_clear_slot(mut b_sl5[0u64], slot)
     rt_screen_meta_clear_slot(mut b_sl5[0u64], slot)
+    RtC.mrt_job_state_invalidate_slot(slot)
     rt_cache_drop_slot(slot)
 }
 
@@ -1069,6 +1077,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     defer rt_box_put<HostBridge>(bh, move b_bx7)
     let b_sl7: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx7)
     rt_cache_drop_all_slots()
+    RtC.mrt_job_state_invalidate_all()
     rt_state_handles_reset_all(mut b_sl7[0u64])
     rt_slot_mod_ids_reset_all(mut b_sl7[0u64])
     rt_input_write_clear_all(mut b_sl7[0u64])
@@ -2320,6 +2329,11 @@ priv fn stop_module(slot: u32, run_len: u32, dyn_slot: u32) needs { RtC, LoaderD
         pi += 1u32
     }
     let trap: str = LoaderDyn.retire_slot(dyn_slot)
+    let ci_js: u32 = 0u32
+    while ci_js < run_len && slot + ci_js < MAX_MOD_SLOTS {
+        RtC.mrt_job_state_clear_slot(slot + ci_js)
+        ci_js += 1u32
+    }
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
@@ -5402,9 +5416,166 @@ priv fn svc_dispatch_assets(
         }
         rt_box_put<HostBridge>(bh, move b_bx38)
         svc_reply_bool(out_ptr, out_cap, exists)
+    } else if op == marrow.OP_ASSETS_READ_ASSET_RANGE {
+        svc_dispatch_asset_read_range(bh, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_dispatch_asset_read_range(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != marrow.ASSET_RANGE_REQ_WIRE_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 12u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if out_ptr == 0u64 || out_ptr > std.u64.MAX - out_cap.to_u64() {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let path_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
+    let offset: u64 = wire.get_u64_le(in_bytes, 8u64)
+    let max_u32: u32 = wire.get_u32_le(in_bytes, 16u64)
+    let cap: u64 = svc_clamp_resp_cap(max_u32, 12u64, 1u64, out_cap)
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let total: i64 = clot_slots_copy_asset_range_to(
+        b_sl[0u64].clot_addrs.view_of(),
+        b_sl[0u64].clot_lens.view_of(),
+        b_sl[0u64].clot_gens.view_of(),
+        path_hash,
+        offset,
+        out_ptr + 12u64,
+        cap,
+    )
+    // Only fall back to sim.assets on a clean miss; stale mmap slots fail closed with -1.
+    if total == CLOT_COPY_MISS {
+        if b_sl[0u64].sim.assets.get_view(path_hash) is .Some(data) {
+            let dlen: u64 = data.len()
+            total = dlen.to_i64()
+            let rem: u64 = if offset >= dlen { 0u64 } else { dlen - offset }
+            let cn: u64 = if rem < cap { rem } else { cap }
+            let chunk: [u8; 4096] = [0u8; 4096]
+            let copied: u64 = 0u64
+            while copied < cn {
+                let take: u64 = if cn - copied < 4096u64 { cn - copied } else { 4096u64 }
+                let ci: u64 = 0u64
+                while ci < take {
+                    chunk[ci] = data[offset + copied + ci]
+                    ci += 1u64
+                }
+                sys.SysC.msys_mem_write(out_ptr + 12u64 + copied, chunk[0u64..take])
+                copied += take
+            }
+        }
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    let hdr: [u8; 12] = [0u8; 12]
+    if total < 0i64 {
+        wire.put_i64_le(mut hdr, 0u64, -1i64)
+        wire.put_u32_le(mut hdr, 8u64, 0u32)
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        return 12i32
+    }
+    let tu: u64 = total.to_u64()
+    let rem: u64 = if offset >= tu { 0u64 } else { tu - offset }
+    let hard: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+    let rm: u64 = if max_u32.to_u64() < hard { max_u32.to_u64() } else { hard }
+    let want: u64 = if rem < rm { rem } else { rm }
+    if out_cap.to_u64() < 12u64 + want {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let copy_n: u64 = if rem < cap { rem } else { cap }
+    wire.put_i64_le(mut hdr, 0u64, copy_n.to_i64())
+    wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+    sys.SysC.msys_mem_write(out_ptr, hdr)
+    (12u64 + copy_n).to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_dispatch_core_state_domain(
+    bh: u64,
+    dom_tag: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let is_excl: bool = dom_tag == 0u64 || dom_tag > 3u64
+    let active_dom: u32 = if is_excl { MRT_DOMAIN_EXCLUSIVE } else { (dom_tag - 1u64).to_u32() }
+    if op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN {
+        if in_len != 4u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let req_dom: u32 = wire.get_u32_le(req, 0u64)
+        if req_dom >= marrow.STATE_DOMAIN_COUNT {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let allowed: bool = rt_state_domain_allowed(
+            active_dom,
+            is_excl,
+            b_sl[0u64].is_server_hook,
+            b_sl[0u64].host_flags,
+            req_dom,
+        )
+        let handle: u64 = if allowed {
+            rt_state_handle_get_domain(b_sl[0u64], mod_slot, req_dom)
+        } else {
+            0u64
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if !allowed {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        return svc_reply_u64(out_ptr, out_cap, handle)
+    }
+    if op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN {
+        if in_len != 12u32 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let req: [u8; 12] = [0u8; 12]
+        sys.SysC.msys_mem_copy(in_ptr, mut req)
+        let req_dom: u32 = wire.get_u32_le(req, 0u64)
+        let handle: u64 = wire.get_u64_le(req, 4u64)
+        if req_dom >= marrow.STATE_DOMAIN_COUNT {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let allowed: bool = rt_state_domain_allowed(
+            active_dom,
+            is_excl,
+            b_sl[0u64].is_server_hook,
+            b_sl[0u64].host_flags,
+            req_dom,
+        )
+        let stored: bool = if allowed && out_cap >= 1u32 {
+            rt_state_handle_set_domain(mut b_sl[0u64], mod_slot, req_dom, handle)
+        } else {
+            false
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        if !allowed {
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        return svc_reply_bool(out_ptr, out_cap, stored)
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
 }
 
 priv fn svc_dispatch_net(
@@ -10746,6 +10917,16 @@ priv fn svc_dispatch_with_handles_aux(
     if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_TERRAIN_PREVIEW_CONFIG {
         return rt_tp_dispatch_core_cfg(bh, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
     }
+    if svc_id == abi_vtable.SVC_CORE
+        && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN)
+    {
+        return svc_dispatch_core_state_domain(bh, ah, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
+    }
+    if svc_id == abi_vtable.SVC_CORE
+        && (op == marrow.OP_CORE_JOB_STATE_TAKE || op == marrow.OP_CORE_JOB_STATE_PUT)
+    {
+        return if bh == 0u64 { abi_vtable.SVC_ERR_UNSUPPORTED } else { abi_vtable.SVC_ERR_DENIED }
+    }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
@@ -11048,7 +11229,7 @@ priv fn mrt_svc_dispatch_inner(
     out_cap: u32,
 ) -> i32 needs { sys.SysC, RtC } {
     if RtC.mrt_is_in_job_worker() != 0i32 {
-        return abi_vtable.SVC_ERR_DENIED
+        return rt_jobs_dispatch_worker_svc(svc_id, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)
     }
     let dom: u32 = RtC.mrt_active_domain()
     if dom == MRT_DOMAIN_AUDIO && !rt_audio_tick_svc_op_allowed(svc_id, op) {
@@ -11086,6 +11267,14 @@ priv fn mrt_svc_dispatch_inner(
             && (op == marrow.OP_WR_WORLD_QUERY_CANCEL || op == marrow.OP_WR_WORLD_QUERY_POLL))
     {
         job_pool_handle()
+    } else if svc_id == abi_vtable.SVC_CORE
+        && (op == marrow.OP_CORE_STATE_HANDLE_GET_DOMAIN || op == marrow.OP_CORE_STATE_HANDLE_SET_DOMAIN)
+    {
+        let is_excl: bool = dom >= 3u32
+            || RtC.mrt_is_entered() != 0i32
+            || (RtC.mrt_domain_is_entered(MRT_DOMAIN_CLIENT) != 0i32
+                && RtC.mrt_domain_is_entered(MRT_DOMAIN_SERVER) != 0i32)
+        if is_excl { 0u64 } else { (dom + 1u32).to_u64() }
     } else if svc_id == abi_vtable.SVC_CACHE
         && (granted & abi_vtable.SVC_BIT_CACHE) != 0u64
         && (flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32

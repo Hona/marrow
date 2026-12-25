@@ -706,9 +706,19 @@ pub fn emit_bmod_tramp_c() -> str {
     b.push_str("#endif\n\n")
     b.push_str("typedef int32_t (*mbmod_svc_fn)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t);\n")
     b.push_str("typedef uint64_t (*mbmod_alloc_out_fn)(uint64_t);\n\n")
-    b.push_str("static uint64_t g_vt_addr = 0u;\n\n")
+    b.push_str("#if !defined(__STDC_NO_ATOMICS__)\n")
+    b.push_str("static _Atomic uint64_t g_vt_addr = 0u;\n")
+    b.push_str("void mbmod_store_vtable(uint64_t vt_addr) { atomic_store_explicit(&g_vt_addr, vt_addr, memory_order_release); }\n")
+    b.push_str("uint64_t mbmod_load_vtable(void) { return atomic_load_explicit(&g_vt_addr, memory_order_acquire); }\n")
+    b.push_str("#elif defined(__GNUC__) || defined(__clang__)\n")
+    b.push_str("static uint64_t g_vt_addr = 0u;\n")
+    b.push_str("void mbmod_store_vtable(uint64_t vt_addr) { __atomic_store_n(&g_vt_addr, vt_addr, __ATOMIC_RELEASE); }\n")
+    b.push_str("uint64_t mbmod_load_vtable(void) { return __atomic_load_n(&g_vt_addr, __ATOMIC_ACQUIRE); }\n")
+    b.push_str("#else\n")
+    b.push_str("static volatile uint64_t g_vt_addr = 0u;\n")
     b.push_str("void mbmod_store_vtable(uint64_t vt_addr) { g_vt_addr = vt_addr; }\n")
-    b.push_str("uint64_t mbmod_load_vtable(void) { return g_vt_addr; }\n\n")
+    b.push_str("uint64_t mbmod_load_vtable(void) { return g_vt_addr; }\n")
+    b.push_str("#endif\n\n")
     b.push_str("void mbmod_mem_read(uint64_t src, uint8_t *dst, size_t n) { if (n > 0u) memcpy(dst, (const void *)(uintptr_t)src, n); }\n")
     b.push_str("void mbmod_mem_write(uint64_t dst, const uint8_t *src, size_t n) { if (n > 0u) memcpy((void *)(uintptr_t)dst, src, n); }\n\n")
     b.push_str("int32_t mbmod_read_vtable(uint64_t vt_addr, uint8_t *out_p, size_t out_n) {\n")
@@ -1351,6 +1361,7 @@ priv fn bmod_run_job(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
     } else {
         Vec.new<u8>()
     }
+    let base_ctx: marrow.VtableCallCtx = bmod_load_ctx()
     let out_vec: Vec<u8> = match slot_off {
 """)
         b.push_byte('\n')
@@ -1358,8 +1369,21 @@ priv fn bmod_run_job(desc_ptr: u64, slot_off: u64) -> i64 needs { BmodC } {
         while js < slots.len() && js < BMOD_MAX_MOD_SLOTS {
             let midx: u64 = slots[js].to_u64()
             if mods[midx].has_jobs {
-                b.push_str("        ${js}u64 => provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) } {\n")
-                b.push_str("            ${slot_ns[js]}.on_job(kind, in_vec.view_of())\n")
+                let m_caps: u64 = mods[midx].caps_mask & CAP_VALID_MASK
+                let m_svc: u64 = caps_to_svc_mask_for_job(m_caps)
+                b.push_str("        ${js}u64 => {\n")
+                b.push_str("            let ctx: marrow.VtableCallCtx = bmod_scope_ctx(base_ctx, ")
+                push_hex_u64(mut b, m_svc)
+                b.push_str("u64, ${js}u32)\n")
+                b.push_str("            provide { marrow.VtableInvoker = BmodCInvoker } {\n")
+                b.push_str("                provide { marrow.JobCtx = BmodJobCtxLayer(cancel_ptr, progress_ptr) } {\n")
+                b.push_str("                    provide { ")
+                push_bmod_provide_list_for_svc(mut b, m_svc)
+                b.push_str(" } {\n")
+                b.push_str("                        ${slot_ns[js]}.on_job(kind, in_vec.view_of())\n")
+                b.push_str("                    }\n")
+                b.push_str("                }\n")
+                b.push_str("            }\n")
                 b.push_str("        },\n")
             }
             js += 1u64
@@ -1940,7 +1964,7 @@ pub fn emit_fused_bmod_shim_checked(
         canon_id,
         union_hooks,
         union_caps,
-        union_hooks != 0u64 || has_ext_hooks || has_audio_tick || keeps_state || has_services,
+        union_hooks != 0u64 || has_ext_hooks || has_audio_tick || has_jobs || keeps_state || has_services,
         BMOD_FN_DISPATCH_PER_SLOT,
     )
 

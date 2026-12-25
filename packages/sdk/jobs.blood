@@ -18,8 +18,11 @@ pub const JOB_STATUS_FAILED: u8 = 4u8
 pub const JOB_FLAG_CANCEL_ON_DIM: u32 = 1u32
 /// Cancel this job automatically when the world changes or unloads.
 pub const JOB_FLAG_CANCEL_ON_WORLD: u32 = 2u32
+/// Serialize this job against other `JOB_FLAG_SERIAL` jobs from the same mod slot
+/// (at most one runs at a time per mod; non-serial jobs and other mods stay concurrent).
+pub const JOB_FLAG_SERIAL: u32 = 4u32
 /// Bitmask of all valid `JOB_FLAG_*` bits accepted by `Core.job_submit`.
-pub const JOB_FLAG_VALID_MASK: u32 = 3u32
+pub const JOB_FLAG_VALID_MASK: u32 = 7u32
 
 /// Maximum queued (unstarted) background jobs allowed per mod slot.
 pub const JOB_MAX_QUEUED_PER_MOD: u32 = 1024u32
@@ -51,6 +54,10 @@ pub const JOB_TAKE_REQ_WIRE_BYTES: u64 = 12u64
 pub const JOB_TAKE_RESP_HDR_WIRE_BYTES: u64 = 12u64
 /// Maximum `JobDone` records fetched per single `OP_CORE_JOB_POLL` vtable call.
 pub const JOB_POLL_MAX_BATCH: u64 = 1024u64
+/// Exact wire response byte size for `OP_CORE_JOB_STATE_TAKE` (`acquired: u8, handle: u64`).
+pub const JOB_STATE_TAKE_RESP_WIRE_BYTES: u64 = 9u64
+/// Exact wire request byte size for `OP_ASSETS_READ_ASSET_RANGE` (`path_hash: u64, offset: u64, max_bytes: u32`).
+pub const ASSET_RANGE_REQ_WIRE_BYTES: u64 = 20u64
 
 /// Exact 64-byte C-ABI descriptor passed to `bmod_entry(BMOD_OP_JOB, desc_ptr, slot_off)`.
 @repr(C)
@@ -621,15 +628,35 @@ pub fn sim_pop_queued_job(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Optio
         if st.jobs.queued.is_empty() {
             return .None
         }
+        let serial_busy: bool = false
+        let ri: u64 = 0u64
+        while ri < st.jobs.running.len() {
+            if (st.jobs.running[ri].flags & JOB_FLAG_SERIAL) != 0u32 {
+                serial_busy = true
+                break
+            }
+            ri += 1u64
+        }
+        let has_best: bool = false
         let best: u64 = 0u64
-        let i: u64 = 1u64
+        let i: u64 = 0u64
         while i < st.jobs.queued.len() {
-            let bp: u8 = st.jobs.queued[best].priority
-            let cp: u8 = st.jobs.queued[i].priority
-            if cp < bp || (cp == bp && st.jobs.queued[i].id < st.jobs.queued[best].id) {
-                best = i
+            if !(serial_busy && (st.jobs.queued[i].flags & JOB_FLAG_SERIAL) != 0u32) {
+                if !has_best {
+                    best = i
+                    has_best = true
+                } else {
+                    let bp: u8 = st.jobs.queued[best].priority
+                    let cp: u8 = st.jobs.queued[i].priority
+                    if cp < bp || (cp == bp && st.jobs.queued[i].id < st.jobs.queued[best].id) {
+                        best = i
+                    }
+                }
             }
             i += 1u64
+        }
+        if !has_best {
+            return .None
         }
         let .Some(job) = sim_job_remove_queued(mut st.jobs.queued, best) else {
             return .None
@@ -779,6 +806,15 @@ pub fn sim_cancel_jobs_by_flags(s: std.sync.Shared<std.sync.Mutex<SimState>>, fl
         }
         count
     })
+}
+
+/// Simulates a world change or unload on `SimHost`: cancels `JOB_FLAG_CANCEL_ON_WORLD` and
+/// `JOB_FLAG_CANCEL_ON_DIM` jobs and clears all persistent `on_job` state handles (invalidating
+/// any in-flight lease). Returns the number of cancelled jobs.
+pub fn sim_jobs_on_world_change(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    let n: u32 = sim_cancel_jobs_by_flags(s, JOB_FLAG_CANCEL_ON_WORLD | JOB_FLAG_CANCEL_ON_DIM)
+    sim_reset_all_job_states(s)
+    n
 }
 
 /// Runs the next highest-priority queued job synchronously with `handler`.

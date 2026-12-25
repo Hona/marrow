@@ -996,6 +996,21 @@ pub fn caps_to_svc_mask_for_audio_tick(caps_mask: u64) -> u64 {
     caps_to_svc_mask(caps_mask) & SVC_MASK_AUDIO_TICK
 }
 
+/// Strict SDK service bitmask allowed inside background `on_job` workers (`BMOD_OP_JOB`).
+/// Only `Core` (`job_state_take` and `job_state_put` for the slot's own worker state)
+/// and read-only `Assets` (when the mod grants `.Assets`) are permitted.
+pub const SVC_MASK_JOB: u64 = SVC_BIT_CORE | SVC_BIT_ASSETS
+
+/// Returns the strict SDK service bitmask allowed inside `on_job` (`SVC_MASK_JOB`).
+pub fn job_allowed_svc_mask() -> u64 {
+    SVC_MASK_JOB
+}
+
+/// Translates `caps_mask` into the SDK service bitmask permitted inside `on_job`.
+pub fn caps_to_svc_mask_for_job(caps_mask: u64) -> u64 {
+    caps_to_svc_mask(caps_mask) & SVC_MASK_JOB
+}
+
 /// Returns `true` when the live host for packed Minecraft version `mc_code` dispatches `.AudioTick`.
 pub fn host_dispatches_audio_tick(mc_code: u32) -> bool {
     mc_code == wire.MC_26_4_1

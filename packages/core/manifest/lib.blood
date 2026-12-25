@@ -111,7 +111,8 @@ pub struct ModManifest {
     /// carry its state across a live reload.
     pub keeps_state: bool = false
     /// `true` when the mod defines `pub fn on_job(kind: u32, input: [u8]) -> Vec<u8>` (optionally
-    /// `needs { marrow.JobCtx }`) to run background jobs via `marrow.Core.job_submit`.
+    /// `needs { marrow.JobCtx, marrow.Core, marrow.Assets }` for cancellation/progress, persistent
+    /// `job_state_take`/`job_state_put`, and read-only `.Assets` reads) via `marrow.Core.job_submit`.
     pub has_jobs: bool = false
     /// `true` when the mod defines `pub fn on_terrain_preview(req: marrow.TerrainPreviewReq, cfg: [u8], base: [u8]) -> Vec<u8>`
     /// (optionally `needs { marrow.JobCtx }`) to provide distant terrain previews (requires `.Gen`).

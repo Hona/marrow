@@ -36,9 +36,17 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MRT_VTABLE_WORDS 25u // 25 * 8 = 200 bytes
 #define MRT_SVC_COUNT 17u
 #define MRT_SVC_CORE 0u
+#define MRT_SVC_ASSETS 2u
 #define MRT_SVC_NET 3u
 #define MRT_SVC_AUDIO 13u
 #define MRT_SVC_MIC 14u
+#define MRT_BMOD_OP_JOB 8ULL
+#define MRT_OP_CORE_JOB_STATE_TAKE 0x0026u
+#define MRT_OP_CORE_JOB_STATE_PUT 0x0027u
+#define MRT_OP_ASSETS_READ_ASSET 0x0201u
+#define MRT_OP_ASSETS_LOCALIZE 0x0202u
+#define MRT_OP_ASSETS_ASSET_EXISTS 0x0203u
+#define MRT_OP_ASSETS_READ_ASSET_RANGE 0x0204u
 #define MRT_SVC_ERR_DENIED (-1)
 #define MRT_SLOT_FLAG_ACTIVE 1u
 #define MRT_SLOT_FLAG_QUARANTINED 2u
@@ -125,8 +133,140 @@ static MRT_THREAD_LOCAL int32_t g_mrt_in_job_worker = 0;
 static mrt_atomic_u64 g_mrt_job_purge_fn;
 static mrt_atomic_u64 g_mrt_cache_drop_fn;
 
+typedef int32_t (*mrt_blood_thread_enter_fn)(void);
+typedef void (*mrt_blood_thread_leave_fn)(void);
+static void mrt_resolve_self_sym(const char *name, void *dst, size_t dst_size);
+
+/* Per-slot persistent background-job state handle and epoch table.
+ * Guarded by g_mrt_job_state_lock (strict leaf mutex, level 7, below both
+ * g_mrt_lock and job_pool.c's p->lock; NEVER acquires any other lock).
+ * Sized by MRT_MOD_SLOTS and zero-initialized in BSS. */
+typedef struct MrtJobStateSlot {
+    uint64_t handle;
+    uint64_t state_epoch;
+    uint64_t svc_epoch;
+    uint64_t owner_id;
+    uint32_t dyn_gen;
+    uint32_t held;
+} MrtJobStateSlot;
+
+#ifdef _WIN32
+static SRWLOCK g_mrt_job_state_lock = SRWLOCK_INIT;
+static void mrt_js_lock(void) { AcquireSRWLockExclusive(&g_mrt_job_state_lock); }
+static void mrt_js_unlock(void) { ReleaseSRWLockExclusive(&g_mrt_job_state_lock); }
+#else
+static pthread_mutex_t g_mrt_job_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mrt_js_lock(void) { (void)pthread_mutex_lock(&g_mrt_job_state_lock); }
+static void mrt_js_unlock(void) { (void)pthread_mutex_unlock(&g_mrt_job_state_lock); }
+#endif
+
+static MrtJobStateSlot g_mrt_job_state[MRT_MOD_SLOTS];
+static uint64_t g_mrt_job_owner_seq = 0u;
+static mrt_atomic_u32 g_mrt_job_draining;
+
+static MRT_THREAD_LOCAL int32_t g_mrt_job_allow_svc = 0;
+static MRT_THREAD_LOCAL uint32_t g_mrt_job_slot = UINT32_MAX;
+static MRT_THREAD_LOCAL uint64_t g_mrt_job_state_epoch = 0u;
+static MRT_THREAD_LOCAL uint64_t g_mrt_job_svc_epoch = 0u;
+static MRT_THREAD_LOCAL uint64_t g_mrt_job_owner_id = 0u;
+static MRT_THREAD_LOCAL int32_t g_mrt_jp_blood_entered = 0;
+static MRT_THREAD_LOCAL int32_t g_mrt_jp_blood_failed = 0;
+static MRT_THREAD_LOCAL mrt_blood_thread_leave_fn g_mrt_jp_blood_leave = NULL;
+
+void mrt_set_job_worker_ctx(int32_t entering, uint32_t mod_slot, uint64_t op, uint32_t dyn_gen) {
+    if (entering == 0) {
+        if (g_mrt_job_slot < MRT_MOD_SLOTS && g_mrt_job_owner_id != 0u) {
+            mrt_js_lock();
+            MrtJobStateSlot *st = &g_mrt_job_state[g_mrt_job_slot];
+            if (st->held != 0u
+                && st->owner_id == g_mrt_job_owner_id
+                && st->state_epoch == g_mrt_job_state_epoch
+                && st->svc_epoch == g_mrt_job_svc_epoch) {
+                /* Job returned or trapped while holding the lease: clear the
+                 * handle and release the lease so later jobs never wedge. */
+                st->handle = 0u;
+                st->held = 0u;
+                st->owner_id = 0u;
+            }
+            mrt_js_unlock();
+        }
+        g_mrt_job_allow_svc = 0;
+        g_mrt_job_slot = UINT32_MAX;
+        g_mrt_job_state_epoch = 0u;
+        g_mrt_job_svc_epoch = 0u;
+        g_mrt_job_owner_id = 0u;
+        return;
+    }
+    g_mrt_job_allow_svc = 0;
+    g_mrt_job_slot = UINT32_MAX;
+    g_mrt_job_state_epoch = 0u;
+    g_mrt_job_svc_epoch = 0u;
+    g_mrt_job_owner_id = 0u;
+    if (op != MRT_BMOD_OP_JOB || mod_slot >= MRT_MOD_SLOTS || mrt_load_u32_acq(&g_mrt_job_draining) != 0u) {
+        return;
+    }
+    mrt_js_lock();
+    MrtJobStateSlot *st = &g_mrt_job_state[mod_slot];
+    if (st->dyn_gen == 0u || dyn_gen == 0u || st->dyn_gen == dyn_gen) {
+        g_mrt_job_owner_seq++;
+        if (g_mrt_job_owner_seq == 0u) g_mrt_job_owner_seq = 1u;
+        g_mrt_job_owner_id = g_mrt_job_owner_seq;
+        g_mrt_job_slot = mod_slot;
+        g_mrt_job_state_epoch = st->state_epoch;
+        g_mrt_job_svc_epoch = st->svc_epoch;
+        g_mrt_job_allow_svc = 1;
+    }
+    mrt_js_unlock();
+}
+
+uint64_t mrt_job_worker_ctx_fn_addr(void) {
+    void (*fn)(int32_t, uint32_t, uint64_t, uint32_t) = &mrt_set_job_worker_ctx;
+    uintptr_t addr = 0u;
+    memcpy(&addr, &fn, sizeof(addr));
+    return (uint64_t)addr;
+}
+
 void mrt_set_in_job_worker(int32_t active) {
-    g_mrt_in_job_worker = (active != 0) ? 1 : 0;
+    if (active != 0) {
+        g_mrt_in_job_worker = 1;
+    } else {
+        mrt_set_job_worker_ctx(0, UINT32_MAX, 0ULL, 0u);
+        g_mrt_in_job_worker = 0;
+    }
+}
+
+/* Worker-thread lifecycle hook passed to msys_jp_create. Attaches the raw OS
+ * worker thread to the hosting Blood runtime so allowlisted mrt_svc_dispatch
+ * callbacks (read-only Assets and Core.job_state_take/put) can execute safely. */
+static void mrt_jp_worker_guard(int32_t active) {
+    if (active != 0) {
+        g_mrt_in_job_worker = 1;
+        g_mrt_jp_blood_entered = 0;
+        g_mrt_jp_blood_failed = 0;
+        g_mrt_jp_blood_leave = NULL;
+        mrt_blood_thread_enter_fn enter_fn = NULL;
+        mrt_blood_thread_leave_fn leave_fn = NULL;
+        mrt_resolve_self_sym("blood_thread_enter", &enter_fn, sizeof(enter_fn));
+        mrt_resolve_self_sym("blood_thread_leave", &leave_fn, sizeof(leave_fn));
+        if (enter_fn != NULL && leave_fn != NULL) {
+            if (enter_fn() >= 0) {
+                g_mrt_jp_blood_entered = 1;
+                g_mrt_jp_blood_leave = leave_fn;
+            } else {
+                g_mrt_jp_blood_failed = 1;
+            }
+        }
+    } else {
+        mrt_set_job_worker_ctx(0, UINT32_MAX, 0ULL, 0u);
+        g_mrt_in_job_worker = 0;
+        if (g_mrt_jp_blood_entered != 0 && g_mrt_jp_blood_leave != NULL) {
+            mrt_blood_thread_leave_fn leave_fn = g_mrt_jp_blood_leave;
+            g_mrt_jp_blood_entered = 0;
+            g_mrt_jp_blood_leave = NULL;
+            leave_fn();
+        }
+        g_mrt_jp_blood_failed = 0;
+    }
 }
 
 int32_t mrt_is_in_job_worker(void) {
@@ -134,10 +274,194 @@ int32_t mrt_is_in_job_worker(void) {
 }
 
 uint64_t mrt_in_job_worker_setter_addr(void) {
-    void (*fn)(int32_t) = &mrt_set_in_job_worker;
+    void (*fn)(int32_t) = &mrt_jp_worker_guard;
     uintptr_t addr = 0u;
     memcpy(&addr, &fn, sizeof(addr));
     return (uint64_t)addr;
+}
+
+void mrt_job_state_bind_gen(uint32_t slot, uint32_t dyn_gen) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    mrt_js_lock();
+    g_mrt_job_state[slot].dyn_gen = dyn_gen;
+    mrt_js_unlock();
+}
+
+void mrt_job_state_set_draining(int32_t draining) {
+    mrt_store_u32_rel(&g_mrt_job_draining, (draining != 0) ? 1u : 0u);
+}
+
+void mrt_job_state_clear_slot(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    mrt_js_lock();
+    MrtJobStateSlot *st = &g_mrt_job_state[slot];
+    st->state_epoch++;
+    st->handle = 0u;
+    st->held = 0u;
+    st->owner_id = 0u;
+    mrt_js_unlock();
+}
+
+void mrt_job_state_clear_all(void) {
+    mrt_js_lock();
+    for (uint32_t i = 0u; i < MRT_MOD_SLOTS; i++) {
+        MrtJobStateSlot *st = &g_mrt_job_state[i];
+        st->state_epoch++;
+        st->handle = 0u;
+        st->held = 0u;
+        st->owner_id = 0u;
+    }
+    mrt_js_unlock();
+}
+
+void mrt_job_state_invalidate_slot(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    mrt_js_lock();
+    MrtJobStateSlot *st = &g_mrt_job_state[slot];
+    st->state_epoch++;
+    st->svc_epoch++;
+    st->handle = 0u;
+    st->held = 0u;
+    st->owner_id = 0u;
+    mrt_js_unlock();
+}
+
+void mrt_job_state_invalidate_all(void) {
+    mrt_js_lock();
+    for (uint32_t i = 0u; i < MRT_MOD_SLOTS; i++) {
+        MrtJobStateSlot *st = &g_mrt_job_state[i];
+        st->state_epoch++;
+        st->svc_epoch++;
+        st->handle = 0u;
+        st->held = 0u;
+        st->owner_id = 0u;
+        st->dyn_gen = 0u;
+    }
+    mrt_js_unlock();
+}
+
+uint64_t mrt_job_state_peek(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return 0u;
+    mrt_js_lock();
+    uint64_t h = g_mrt_job_state[slot].handle;
+    mrt_js_unlock();
+    return h;
+}
+
+int32_t mrt_job_worker_is_own_slot(uint32_t slot) {
+    return (g_mrt_in_job_worker != 0
+        && g_mrt_job_allow_svc != 0
+        && g_mrt_jp_blood_failed == 0
+        && slot < MRT_MOD_SLOTS
+        && slot == g_mrt_job_slot) ? 1 : 0;
+}
+
+int32_t mrt_job_worker_is_current(uint32_t slot) {
+    if (g_mrt_in_job_worker == 0
+        || g_mrt_job_allow_svc == 0
+        || g_mrt_jp_blood_failed != 0
+        || slot >= MRT_MOD_SLOTS
+        || slot != g_mrt_job_slot
+        || mrt_load_u32_acq(&g_mrt_job_draining) != 0u) {
+        return 0;
+    }
+    uint32_t flags = mrt_load_u32_acq(&g_mrt_slot_flags[slot]);
+    if ((flags & MRT_SLOT_FLAG_ACTIVE) == 0u
+        || (flags & MRT_SLOT_FLAG_QUARANTINED) != 0u
+        || (flags & MRT_SLOT_FLAG_HAS_JOBS) == 0u) {
+        return 0;
+    }
+    mrt_js_lock();
+    int32_t ok = (g_mrt_job_state[slot].svc_epoch == g_mrt_job_svc_epoch) ? 1 : 0;
+    mrt_js_unlock();
+    return ok;
+}
+
+int32_t mrt_job_state_take(uint32_t slot, uint64_t *out_handle) {
+    if (out_handle != NULL) *out_handle = 0u;
+    if (out_handle == NULL
+        || g_mrt_in_job_worker == 0
+        || g_mrt_job_allow_svc == 0
+        || g_mrt_jp_blood_failed != 0
+        || slot >= MRT_MOD_SLOTS
+        || slot != g_mrt_job_slot
+        || g_mrt_job_owner_id == 0u
+        || mrt_load_u32_acq(&g_mrt_job_draining) != 0u) {
+        return 0;
+    }
+    uint32_t flags = mrt_load_u32_acq(&g_mrt_slot_flags[slot]);
+    if ((flags & MRT_SLOT_FLAG_ACTIVE) == 0u
+        || (flags & MRT_SLOT_FLAG_QUARANTINED) != 0u
+        || (flags & MRT_SLOT_FLAG_HAS_JOBS) == 0u) {
+        return 0;
+    }
+    mrt_js_lock();
+    MrtJobStateSlot *st = &g_mrt_job_state[slot];
+    if (st->svc_epoch != g_mrt_job_svc_epoch
+        || st->state_epoch != g_mrt_job_state_epoch
+        || st->held != 0u) {
+        mrt_js_unlock();
+        return 0;
+    }
+    st->held = 1u;
+    st->owner_id = g_mrt_job_owner_id;
+    *out_handle = st->handle;
+    mrt_js_unlock();
+    return 1;
+}
+
+int32_t mrt_job_state_put(uint32_t slot, uint64_t handle) {
+    if (g_mrt_in_job_worker == 0
+        || g_mrt_job_allow_svc == 0
+        || g_mrt_jp_blood_failed != 0
+        || slot >= MRT_MOD_SLOTS
+        || slot != g_mrt_job_slot
+        || g_mrt_job_owner_id == 0u
+        || mrt_load_u32_acq(&g_mrt_job_draining) != 0u) {
+        return 0;
+    }
+    uint32_t flags = mrt_load_u32_acq(&g_mrt_slot_flags[slot]);
+    if ((flags & MRT_SLOT_FLAG_ACTIVE) == 0u
+        || (flags & MRT_SLOT_FLAG_QUARANTINED) != 0u
+        || (flags & MRT_SLOT_FLAG_HAS_JOBS) == 0u) {
+        return 0;
+    }
+    mrt_js_lock();
+    MrtJobStateSlot *st = &g_mrt_job_state[slot];
+    if (st->svc_epoch != g_mrt_job_svc_epoch
+        || st->state_epoch != g_mrt_job_state_epoch
+        || st->held == 0u
+        || st->owner_id != g_mrt_job_owner_id) {
+        mrt_js_unlock();
+        return 0;
+    }
+    st->handle = handle;
+    st->held = 0u;
+    st->owner_id = 0u;
+    mrt_js_unlock();
+    return 1;
+}
+
+static int32_t mrt_job_worker_svc_allowed(uint32_t svc_id, uint32_t mod_slot, uint32_t op) {
+    if (g_mrt_job_allow_svc == 0
+        || g_mrt_jp_blood_failed != 0
+        || mod_slot >= MRT_MOD_SLOTS
+        || mod_slot != g_mrt_job_slot) {
+        return 0;
+    }
+    if (svc_id == MRT_SVC_CORE) {
+        /* Allow job_state_take/put through even while draining so stale workers
+         * receive .None/false cleanly and drop their std.hot box without trapping. */
+        return (op == MRT_OP_CORE_JOB_STATE_TAKE
+            || op == MRT_OP_CORE_JOB_STATE_PUT) ? 1 : 0;
+    }
+    if (svc_id == MRT_SVC_ASSETS && mrt_load_u32_acq(&g_mrt_job_draining) == 0u) {
+        return (op == MRT_OP_ASSETS_READ_ASSET
+            || op == MRT_OP_ASSETS_LOCALIZE
+            || op == MRT_OP_ASSETS_ASSET_EXISTS
+            || op == MRT_OP_ASSETS_READ_ASSET_RANGE) ? 1 : 0;
+    }
+    return 0;
 }
 
 void mrt_set_job_purge_fn(uint64_t fn_addr) {
@@ -148,11 +472,15 @@ void mrt_job_purge_slot(uint32_t slot) {
     if (slot >= MRT_MOD_SLOTS) return;
     uint64_t h = mrt_load_u64_acq(&g_mrt_slots[MRT_SLOT_IDX_JOB_POOL]);
     uint64_t fn_raw = mrt_load_u64_acq(&g_mrt_job_purge_fn);
-    if (h == 0u || fn_raw == 0u) return;
-    void (*fn)(uint64_t, uint32_t) = NULL;
-    uintptr_t addr = (uintptr_t)fn_raw;
-    memcpy(&fn, &addr, sizeof(fn));
-    if (fn != NULL) fn(h, slot);
+    if (h != 0u && fn_raw != 0u) {
+        void (*fn)(uint64_t, uint32_t) = NULL;
+        uintptr_t addr = (uintptr_t)fn_raw;
+        memcpy(&fn, &addr, sizeof(fn));
+        if (fn != NULL) fn(h, slot);
+    }
+    /* Invalidate after purging p->lock so any worker that already picked a job
+     * sees the bumped svc_epoch/state_epoch and exits without blocking on g_mrt_lock. */
+    mrt_job_state_invalidate_slot(slot);
 }
 
 void mrt_set_cache_drop_fn(uint64_t fn_addr) {
@@ -197,6 +525,10 @@ void mrt_cache_drop_all_slots(void) {
  *                                domain-dispatched bmod_entry calls)
  *   6. g_mrt_audio_ctl_lock     (leaf mutex guarding audio timer thread state;
  *                                NEVER held across join or any lock above)
+ *   7. g_mrt_job_state_lock     (strict leaf mutex guarding per-slot persistent
+ *                                on_job state handles and epochs; below both
+ *                                g_mrt_lock and job_pool.c's p->lock; NEVER held
+ *                                across any other lock or callback)
  *
  * Exclusive lifecycle callers (mrt_lock / mrt_try_enter) acquire 1 -> 2 -> 3 -> 5.
  * Because g_mrt_slot_locks[s] is only acquired while holding domain 0, 1, or 2,
@@ -452,6 +784,49 @@ int32_t mrt_state_lock_if_needed(void) {
     return 1;
 }
 
+/* Acquires g_mrt_lock on behalf of an active BMOD_OP_JOB worker without ever
+ * deadlocking or stalling against rt_reload_mod / rt_shutdown (which hold
+ * g_mrt_lock while draining job_refs after bumping svc_epoch or setting
+ * g_mrt_job_draining). Returns 1 when newly acquired (caller must call
+ * mrt_state_unlock), 0 when already held on this thread, or -1 when the job
+ * context is stale, cancelled/purged, or shutting down. */
+int32_t mrt_state_lock_for_job(uint32_t slot) {
+    if (mrt_job_worker_is_current(slot) == 0) {
+        return -1;
+    }
+    if (g_mrt_state_entered != 0) {
+        return 0;
+    }
+    uint32_t spins = 0u;
+    for (;;) {
+        if (mrt_job_worker_is_current(slot) == 0) {
+            return -1;
+        }
+        if (mrt_raw_trylock(&g_mrt_lock) != 0) {
+            g_mrt_state_entered = 1;
+            if (mrt_job_worker_is_current(slot) == 0) {
+                g_mrt_state_entered = 0;
+                mrt_raw_unlock(&g_mrt_lock);
+                return -1;
+            }
+            return 1;
+        }
+#ifdef _WIN32
+        if (spins < 8u) {
+            (void)SwitchToThread();
+        } else {
+            Sleep(1u);
+        }
+#else
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = (spins < 8u) ? 50000L : 500000L;
+        (void)nanosleep(&ts, NULL);
+#endif
+        if (spins < 1000u) spins++;
+    }
+}
+
 /* Top-level leaf entry for rt_query / rt_set_config: fails fast with 0 on any
  * same-thread runtime re-entry, else acquires only g_mrt_lock without waiting
  * on an in-flight bmod_entry in either domain. */
@@ -674,6 +1049,7 @@ void mrt_slot_caps_reset_all(void) {
         mrt_store_u64_rel(&g_mrt_slot_caps[i], 0u);
     }
     memset(g_mrt_vtables, 0, sizeof(g_mrt_vtables));
+    mrt_job_state_invalidate_all();
 }
 
 typedef int32_t (*mrt_svc_dispatch_fn)(
@@ -755,7 +1131,9 @@ static int32_t mrt_svc_forward(
     uint64_t out_ptr,
     uint32_t out_cap
 ) {
-    if (g_mrt_in_job_worker != 0) return MRT_SVC_ERR_DENIED;
+    if (g_mrt_in_job_worker != 0 && mrt_job_worker_svc_allowed(svc_id, mod_slot, op) == 0) {
+        return MRT_SVC_ERR_DENIED;
+    }
     if (g_mrt_active_domain == MRT_DOMAIN_AUDIO
         && svc_id != MRT_SVC_CORE
         && svc_id != MRT_SVC_NET
@@ -854,8 +1232,6 @@ uint64_t mrt_svc_trampoline_addr(uint32_t svc_id) {
 #endif
 
 typedef int32_t (*mrt_audio_tick_fn)(uint32_t dt_ms);
-typedef int32_t (*mrt_blood_thread_enter_fn)(void);
-typedef void (*mrt_blood_thread_leave_fn)(void);
 
 typedef struct MrtAudioThread {
     mrt_atomic_u32 stop;

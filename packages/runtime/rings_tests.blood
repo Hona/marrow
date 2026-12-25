@@ -1036,6 +1036,117 @@ test "svc OP_ASSETS_READ_ASSET writes header and payload into mapped output" {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn rt_svc_asset_range_budget(bh: u64, path_hash: u64, offset: u64, max_u32: u32, out_addr: u64, out_cap: u32) -> i32 needs { sys.SysC } {
+    let req: [u8; 20] = [0u8; 20]
+    wire.put_u64_le(mut req, 0u64, path_hash)
+    wire.put_u64_le(mut req, 8u64, offset)
+    wire.put_u32_le(mut req, 16u64, max_u32)
+    svc_dispatch_assets(bh, marrow.OP_ASSETS_READ_ASSET_RANGE, req, out_addr, out_cap)
+}
+
+test "svc OP_ASSETS_READ_ASSET_RANGE reads 17 MiB mmap asset, handles EOF and overflow, and fails closed on stale" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir: str = rt_test_temp_dir("asset_range_17m")
+        let slot: u32 = 18u32
+        let path: str = path_join(dir, "big.clot")
+        let total_len: u64 = 17u64 * 1024u64 * 1024u64
+        let m16: u64 = 16u64 * 1024u64 * 1024u64
+        let blob: Vec<u8> = Vec.filled<u8>(total_len, 0x2Au8)
+        // Stamp deterministic sentinels at head, 16 MiB boundary, and 17 MiB tail.
+        blob[0u64] = 0x47u8
+        blob[1u64] = 0x47u8
+        blob[2u64] = 0x55u8
+        blob[3u64] = 0x46u8
+        let bi: u64 = 0u64
+        while bi < 16u64 {
+            blob[m16 - 8u64 + bi] = (0xA0u64 + bi).to_u8()
+            blob[total_len - 16u64 + bi] = (0xD0u64 + bi).to_u8()
+            bi += 1u64
+        }
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/bee/model.gguf", blob.view_of())
+        let raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+        defer {
+            let _rm: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let gen: u64 = 0u64
+        let sz: i64 = sys.SysC.msys_mmap_open_ex(slot, path, mut gen)
+        assert sz == raw.len().to_i64() && gen != 0u64
+        defer sys.SysC.msys_mmap_close(slot)
+
+        let h: u64 = std.hash.xxh64("assets/bee/model.gguf", 0u64)
+        let miss_h: u64 = std.hash.xxh64("assets/bee/missing.gguf", 0u64)
+        let bh: u64 = rt_slot_new<HostBridge>(HostBridge.new())
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        b.clot_addrs[slot.to_u64()] = sys.SysC.msys_mmap_addr(slot)
+        b.clot_lens[slot.to_u64()] = sz.to_u64()
+        b.clot_gens[slot.to_u64()] = gen
+        // Also seed sim.assets under the same hash to verify stale mmap does NOT fall back to it.
+        b.sim.assets.insert(h, std.bytes.of_str("STALE-FALLBACK"))
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let out: u64 = RtC.mrt_alloc_zero(64u64)
+        assert out != 0u64
+        defer RtC.mrt_free(out)
+        let hdr: [u8; 12] = [0u8; 12]
+        let buf16: [u8; 16] = [0u8; 16]
+
+        // Empty read_asset probe reports full 17 MiB length (> 16 MiB).
+        assert rt_svc_asset_read_budget(bh, h, 0u32, out, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == total_len.to_i64() && wire.get_u32_le(hdr, 8u64) == 0u32
+
+        // Empty read_asset_range probe returns (0, 0) on hit, (-1, 0) on miss.
+        assert rt_svc_asset_range_budget(bh, h, 0u64, 0u32, out, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == 0i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        assert rt_svc_asset_range_budget(bh, miss_h, 0u64, 0u32, out, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == -1i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+
+        // Head slice ("GGUF").
+        assert rt_svc_asset_range_budget(bh, h, 0u64, 4u32, out, 16u32) == 16i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        sys.SysC.msys_mem_copy(out + 12u64, mut buf16[0u64..4u64])
+        assert wire.get_i64_le(hdr, 0u64) == 4i64 && wire.get_u32_le(hdr, 8u64) == 4u32
+        assert std.slice.eq<u8>(buf16[0u64..4u64], "GGUF")
+
+        // Straddling the 16 MiB boundary.
+        assert rt_svc_asset_range_budget(bh, h, m16 - 8u64, 16u32, out, 28u32) == 28i32
+        sys.SysC.msys_mem_copy(out + 12u64, mut buf16)
+        assert buf16[0u64] == 0xA0u8 && buf16[7u64] == 0xA7u8 && buf16[8u64] == 0xA8u8 && buf16[15u64] == 0xAFu8
+
+        // Tail short read past 17 MiB.
+        assert rt_svc_asset_range_budget(bh, h, total_len - 4u64, 16u32, out, 28u32) == 16i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        sys.SysC.msys_mem_copy(out + 12u64, mut buf16[0u64..4u64])
+        assert wire.get_i64_le(hdr, 0u64) == 4i64 && wire.get_u32_le(hdr, 8u64) == 4u32
+        assert buf16[0u64] == 0xDCu8 && buf16[3u64] == 0xDFu8
+
+        // EOF and overflow-safe u64.MAX offsets.
+        assert rt_svc_asset_range_budget(bh, h, total_len, 16u32, out, 28u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == 0i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        assert rt_svc_asset_range_budget(bh, h, std.u64.MAX, 16u32, out, 28u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == 0i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+
+        // Too-small out_cap -> SVC_ERR_TOO_SMALL.
+        assert rt_svc_asset_range_budget(bh, h, 0u64, 16u32, out, 16u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Closing the mmap slot makes read_asset_range fail closed with (-1, 0), ignoring sim.assets.
+        sys.SysC.msys_mmap_close(slot)
+        assert rt_svc_asset_range_budget(bh, h, 0u64, 4u32, out, 16u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == -1i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+        assert rt_svc_asset_range_budget(bh, h, total_len, 4u32, out, 16u32) == 12i32
+        sys.SysC.msys_mem_copy(out, mut hdr)
+        assert wire.get_i64_le(hdr, 0u64) == -1i64 && wire.get_u32_le(hdr, 8u64) == 0u32
+    }
+}
+
 priv fn rt_make_recipe_and_bin_clot(
     elem_count: u32,
     mrcp_count: u32,
