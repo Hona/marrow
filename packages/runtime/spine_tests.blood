@@ -377,7 +377,8 @@ test "spine_ctl_router_binary_safe_blocking_and_queries" {
         assert rt_query(QUERY_CLOT_SLOT_SPANS, 0u64, 0u64, 0u64) == 0i64
         assert rt_query(QUERY_CLOT_SLOT_SPANS, 1024u64, 0u64, 0u64) == -1i64
         assert rt_query(QUERY_TOOLTIP_LINES, 0u64, 0u64, 0u64) == 0i64
-        assert rt_query(34u64, 0u64, 0u64, 0u64) == -1i64
+        assert rt_query(QUERY_AGENT_DIG_TARGET, 0u64, 0u64, 0u64) == 0i64
+        assert rt_query(35u64, 0u64, 0u64, 0u64) == -1i64
 
         // Shutdown resets dev_flags_locked; post-init dispatch locks dev_flags even if never set.
         rt_shutdown()

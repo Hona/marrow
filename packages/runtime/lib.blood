@@ -24,6 +24,7 @@ priv const CFG_AGENT_WORLD_PROBE_JSON: str = "agent.world_probe_json"
 priv const CFG_AGENT_SERVER_STATE_JSON: str = "agent.server_state_json"
 priv const CFG_AGENT_HOST_SYNTH_INPUT: str = "agent.host_synth_input"
 priv const CFG_AGENT_ASSET_RELOAD_RESULT: str = "agent.asset_reload_result"
+priv const CFG_AGENT_DIG_STATE: str = "agent.dig_state"
 priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const CFG_MRHI_ARENA_REGION: str = "mrhi.arena_region"
 priv const CFG_UI_CLIPBOARD: str = "ui.clipboard"
@@ -96,6 +97,14 @@ pub const QUERY_AGENT_ASSET_RELOAD: u64 = 21u64
 /// dynamic item tooltip lines queued via `Ui.add_tooltip_line` during the last `HOOK_HUD_2D` frame
 /// (`0` bytes when empty).
 pub const QUERY_TOOLTIP_LINES: u64 = 33u64
+
+/// Additive `marrow_query` kind (`HostCoreRuntime.QUERY_AGENT_DIG_TARGET`) returning the packed
+/// 16-byte little-endian active `bot.JobKind.Dig` target (`job_id: u32`, `x: i32`, `y: i32`,
+/// `z: i32`), or `0` when no `Dig` job is active.
+pub const QUERY_AGENT_DIG_TARGET: u64 = 34u64
+
+/// Byte length of the packed `QUERY_AGENT_DIG_TARGET` response buffer (`16` bytes).
+pub const QUERY_AGENT_DIG_TARGET_BYTES: u64 = 16u64
 // Additive QUERY_* opcodes 22..32 are exported from ctl_router.blood (same namespace runtime).
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
@@ -6714,6 +6723,7 @@ priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
         || key == CFG_AGENT_SERVER_STATE_JSON
         || key == CFG_AGENT_HOST_SYNTH_INPUT
         || key == CFG_AGENT_WORLD_PROBE_JSON
+        || key == CFG_AGENT_DIG_STATE
         || key == CFG_LOG_LEVEL
         || key == CFG_CHUNK_MIRROR_MAX_SECTIONS
         || key == CFG_BLOODSTREAM_GPU_STATS
@@ -10395,6 +10405,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].bot_hotbar_key = 0u32
     core_sl56[0u64].bot_input = NO_INPUT
     core_sl56[0u64].prev_target_block_id = 0u32
+    core_sl56[0u64].bot_dig_watch = BotDigWatch.empty()
     core_sl56[0u64].frame_begin_ns = 0u64
     core_sl56[0u64].last_control_poll_ns = 0u64
     core_sl56[0u64].has_polled_control = false
@@ -10430,6 +10441,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         if b_init_sl57[0u64].game_dir != core_sl56[0u64].game_dir {
             b_init_sl57[0u64].game_dir = core_sl56[0u64].game_dir.clone()
         }
+        b_init_sl57[0u64].bot_input = NO_INPUT
         b_init_sl57[0u64].screen_open = false
         b_init_sl57[0u64].marrow_screen_open = false
         b_init_sl57[0u64].marrow_screen_host_acked = false
@@ -10795,6 +10807,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_reset_agent_mouse_mirror()
     rt_reset_runtime_flags()
     core_sl59[0u64].prev_target_block_id = 0u32
+    core_sl59[0u64].bot_dig_watch = BotDigWatch.empty()
     core_sl59[0u64].frame_begin_ns = 0u64
     core_sl59[0u64].ui_icons_dirty = false
     core_sl59[0u64].cmd_ring_dropped = 0u64
@@ -11619,7 +11632,31 @@ priv fn rt_dispatch_client_tick_pre(
     }
     write_fog_override(mut core, frame_addr)
     let _world_ok: bool = drain_world_actions(mut core)
-    let out_flags: u32 = step_bot_controller(mut core, frame_addr)
+    let borrowed_dig_state: Option<u32> = if core.world_borrowed_to_bridge {
+        match bot.active_dig_target(core.agent.bot_ctrl) {
+            .None => .None,
+            .Some((_jid, bx, by, bz)) => {
+                let bh_dig: u64 = bridge_handle()
+                if bh_dig == 0u64 {
+                    .None
+                } else {
+                    let dim_dig: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+                    let b_dig_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_dig)
+                    let b_dig_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_dig_bx)
+                    let st_dig: Option<u32> = if b_dig_sl[0u64].world_borrowed {
+                        sample_chunk_mirror_block(b_dig_sl[0u64].world_mirror.chunks, dim_dig, bx, by, bz)
+                    } else {
+                        .None
+                    }
+                    rt_box_put<HostBridge>(bh_dig, move b_dig_bx)
+                    st_dig
+                }
+            },
+        }
+    } else {
+        .None
+    }
+    let out_flags: u32 = step_bot_controller_with_mirror(mut core, frame_addr, borrowed_dig_state)
     sync_bridge_from_core(mut core, false, false, frame_addr)
     if core.pending_builtin_screen != 0u16 || core.builtin_screen != 0u16 {
         out_flags = out_flags | rt_builtin_ui_tick(mut core, frame_addr)
@@ -13851,6 +13888,18 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         write_query_bytes(core_sl79[0u64].lights.view_of(), out_ptr, out_len)
     } else if kind == QUERY_TOOLTIP_LINES {
         write_query_bytes(core_sl79[0u64].tooltip_lines_wire.view_of(), out_ptr, out_len)
+    } else if kind == QUERY_AGENT_DIG_TARGET {
+        match bot.active_dig_target(core_sl79[0u64].agent.bot_ctrl) {
+            .None => 0i64,
+            .Some((job_id, bx, by, bz)) => {
+                let buf: [u8; 16] = [0u8; 16]
+                wire.put_u32_le(mut buf, 0u64, job_id)
+                wire.put_i32_le(mut buf, 4u64, bx)
+                wire.put_i32_le(mut buf, 8u64, by)
+                wire.put_i32_le(mut buf, 12u64, bz)
+                write_query_bytes(buf, out_ptr, out_len)
+            },
+        }
     } else if kind == QUERY_AGENT_PROBE_BLOCKS {
         let need: u64 = agent.probe_blocks_byte_len(core_sl79[0u64].agent)
         if need == 0u64 {
@@ -14597,6 +14646,8 @@ priv fn apply_config_inner(
         return if rt_apply_chunk_mirror_max_sections(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_AGENT_WORLD_PROBE_JSON {
         return if agent.set_world_probe_json(mut core.agent, val) { 0i32 } else { -2i32 }
+    } else if key == CFG_AGENT_DIG_STATE {
+        return if rt_apply_agent_dig_state(mut core, val) { 0i32 } else { -2i32 }
     } else if key == CFG_AGENT_ASSET_RELOAD_RESULT {
         return if agent.complete_asset_reload_result(mut core.agent, val) { 0i32 } else { -2i32 }
     } else if key == "fog.rgba" {
@@ -15045,6 +15096,9 @@ priv fn apply_config_inner(
             } else if world_dir_changed {
                 world_mirror.clear_entity_aliases_all(mut core.world_mirror.entities)
             }
+        }
+        if cleared_world_dir || world_dir_changed {
+            core.bot_dig_watch = BotDigWatch.empty()
         }
         if cleared_world_dir {
             core.world_seed = prim.CANONICAL_SEED

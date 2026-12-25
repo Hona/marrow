@@ -781,6 +781,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private int pendingModClickMask;
     private float pendingTurnDyaw;
     private float pendingTurnDpitch;
+    private boolean agentBotActiveLastTick;
+    private boolean agentDigTargetActive;
     private final java.util.concurrent.ConcurrentHashMap<java.util.UUID, Long> pendingHandshakes =
         new java.util.concurrent.ConcurrentHashMap<>();
     private final ChunkIngestQueue chunkIngestQueue;
@@ -1208,6 +1210,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     public void uninstall() {
         releaseModHolds(this.client, true);
         desiredModHoldMask = 0;
+        agentBotActiveLastTick = false;
+        agentDigTargetActive = false;
         pendingScreenPresses.set(0);
         physicalMouseButtons = 0;
         hasSentActionState = false;
@@ -7981,7 +7985,13 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             mc.level != null ? dimensionId(asLevel(mc.level)) : 0
         );
         ad.lossyNet.onClientTickBefore(ad.currentClientConnection(), mc.level != null);
+        if (ad.runtime.isAgentEnabled() && ad.runtime.isInitialized() && ad.agentBotActiveLastTick) {
+            ad.syncAgentDigTarget(mc.level != null ? asLevel(mc.level) : null);
+        }
         int out = ad.runtime.onClientTick(mc, HostAbi.MC_26_4_1);
+        if (ad.runtime.isAgentEnabled()) {
+            ad.agentBotActiveLastTick = ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) || ad.agentDigTargetActive;
+        }
         ad.dispatchPerfHooksOnTick();
         if (remoteOnly && ad.activeRemoteServerDir != null
             && ++ad.remoteSaveTickCounter >= REMOTE_AUTOSAVE_INTERVAL_TICKS) {
@@ -9399,6 +9409,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         ad.releaseModHolds(mc, false);
         ad.desiredModHoldMask = 0;
+        ad.agentBotActiveLastTick = false;
+        ad.agentDigTargetActive = false;
         ad.pendingScreenPresses.set(0);
         ad.syncTextInput(mc, false);
         ad.drawerCursorOwned = false;
@@ -12171,6 +12183,29 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         if (runtime.publishWorldProbeJson(sb.toString())) {
             hadPublishedWorldProbe = true;
         }
+    }
+
+    private void syncAgentDigTarget(Level clientLevel) {
+        HostCoreRuntime.DigTarget target = runtime.pollAgentDigTarget();
+        if (target == null) {
+            agentDigTargetActive = false;
+            return;
+        }
+        agentDigTargetActive = true;
+        if (clientLevel == null || !clientLevel.hasChunk(target.x() >> 4, target.z() >> 4)) {
+            return;
+        }
+        BlockPos pos = new BlockPos(target.x(), target.y(), target.z());
+        BlockState st = clientLevel.getBlockState(pos);
+        int stateId = isCollapsedAir(st) ? 0 : Math.max(0, Block.getId(st));
+        runtime.publishAgentDigState(
+            target.jobId(),
+            dimensionId(clientLevel),
+            target.x(),
+            target.y(),
+            target.z(),
+            stateId
+        );
     }
 
     private static final int MAX_WATCHED_REDSTONE = 4096;

@@ -2066,3 +2066,49 @@ test "block_reach_enforces_max_6_blocks_for_dig_interact_place" {
     }
     assert is_idle(ctrl)
 }
+
+test "active_dig_target tracks only the running Dig job" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = BotPose {
+        x: 0.5f64
+        y: 64.0f64
+        z: 0.5f64
+        eye_y: 65.62f64
+        yaw: 0.0f32
+        pitch: 0.0f32
+        vx: 0.0f32
+        vy: 0.0f32
+        vz: 0.0f32
+        on_ground: true
+        in_water: false
+    }
+    assert active_dig_target(ctrl) is .None
+
+    let jm: u32 = enqueue_move(mut ctrl, true, false, false, false, false, false, false, 1u32)
+    let jd1: u32 = enqueue_dig(mut ctrl, -1i32, 65i32, 2i32, mesh.FACE_NORTH, 5u32, 20u32)
+    let jd2: u32 = enqueue_dig(mut ctrl, 1i32, 64i32, -2i32, mesh.FACE_SOUTH, 5u32, 20u32)
+    assert jm > 0u32 && jd1 > 0u32 && jd2 > 0u32
+    // Queued Dig is not reported until activated.
+    assert active_dig_target(ctrl) is .None
+
+    // Move runs and finishes; Dig is still queued.
+    let _vm: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    assert active_dig_target(ctrl) is .None
+
+    // First Dig activates on its aim tick and remains reported while running.
+    let va1: VirtualInput = step_tick(mut ctrl, pose, false, 2u64)
+    assert !va1.attack_hold
+    assert active_dig_target(ctrl) == .Some((jd1, -1i32, 65i32, 2i32))
+    let vd1: VirtualInput = step_tick(mut ctrl, pose, false, 3u64)
+    assert vd1.attack_hold
+    assert active_dig_target(ctrl) == .Some((jd1, -1i32, 65i32, 2i32))
+
+    // Completing jd1 clears active_dig_target until jd2 activates.
+    let _vf1: VirtualInput = step_tick(mut ctrl, pose, true, 4u64)
+    assert active_dig_target(ctrl) is .None
+
+    let _va2: VirtualInput = step_tick(mut ctrl, pose, false, 5u64)
+    assert active_dig_target(ctrl) == .Some((jd2, 1i32, 64i32, -2i32))
+    assert cancel_job(mut ctrl, jd2)
+    assert active_dig_target(ctrl) is .None
+}
