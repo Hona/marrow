@@ -6923,10 +6923,14 @@ public final class HostCoreRuntime {
      * Dispatches a server-side item-use lifecycle event ({@link #EV_FLAG_ITEM_FINISH_USE},
      * {@link #EV_FLAG_ITEM_USE_TICK}, or {@link #EV_FLAG_ITEM_RELEASE_USE}) on
      * {@link HostAbi#HOOK_ITEM_ACTION}, storing {@code remainingTicks} in {@code block_state_id}.
+     * {@code x}, {@code y} and {@code z} are the player's block position, as for a use in the air.
      */
     public boolean dispatchItemUseLifecycle(
         long playerEntityId,
         int dimId,
+        int x,
+        int y,
+        int z,
         int handOrdinal,
         boolean sneaking,
         boolean creative,
@@ -6967,7 +6971,13 @@ public final class HostCoreRuntime {
             long prevHeldHash = frame.getLong(HostAbi.HF_HELD_STACK);
             int prevHeldCount = frame.getInt(HostAbi.HF_HELD_STACK + 8L);
             int prevHeldMeta = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+            int prevX = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS);
+            int prevY = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L);
+            int prevZ = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L);
             try {
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, x);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, y);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, z);
                 frame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                 frame.putInt(HostAbi.HF_TARGET_BLOCK_ID, Math.max(0, remainingTicks));
                 frame.putByte(HostAbi.HF_TARGET_BLOCK_FACE, (byte) 255);
@@ -6985,6 +6995,9 @@ public final class HostCoreRuntime {
                 frame.putLong(HostAbi.HF_HELD_STACK, prevHeldHash);
                 frame.putInt(HostAbi.HF_HELD_STACK + 8L, prevHeldCount);
                 frame.putInt(HostAbi.HF_HELD_STACK + 12L, prevHeldMeta);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS, prevX);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L, prevY);
+                frame.putInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L, prevZ);
             }
         }
         drainServerCommandsForActor(playerEntityId);
