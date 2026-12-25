@@ -275,6 +275,8 @@ public final class SyncOpRegistryTest {
             WearablesCodec.WEARABLES_SYNC_OP_BASE, WearablesCodec.WEARABLES_SYNC_OP_END, reflected);
         checkReflectedClass(ClientVfxCodec.class,
             ClientVfxCodec.CLIENT_VFX_SYNC_OP_BASE, ClientVfxCodec.CLIENT_VFX_SYNC_OP_END, reflected);
+        checkReflectedClass(CombatEntityCodec.class,
+            CombatEntityCodec.COMBAT_ENTITY_SYNC_OP_BASE, CombatEntityCodec.COMBAT_ENTITY_SYNC_OP_END, reflected);
 
         // 2. Dispatch predicates used by Mc264Adapter are pairwise disjoint across 0..1000.
         for (int op = 0; op <= 1000; op++) {
@@ -287,6 +289,7 @@ public final class SyncOpRegistryTest {
             if (WearablesCodec.isAttrSyncOp(op)) hits++;
             if (ClientVfxCodec.isClientSyncOp(op)) hits++;
             if (ClientVfxCodec.isCommonSyncOp(op)) hits++;
+            if (CombatEntityCodec.isCombatEntitySyncOp(op)) hits++;
             check(hits <= 1, "multiple CFG_HOST_SYNC_CALL dispatch predicates claimed op " + op);
         }
         check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DETAILS), "entity_details routed to playerOps");

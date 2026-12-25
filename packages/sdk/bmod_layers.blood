@@ -6560,6 +6560,22 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         res
     }
+    fn match_cooking(dim: i32, kind: u8, item_hash: u64, meta_id: u32) -> Option<CookingMatch> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || kind > COOKING_KIND_MAX || item_hash == 0u64 {
+            return .None
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_i32_le(mut req, 0u64, dim)
+        req[4u64] = kind
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        wire.put_u32_le(mut req, 16u64, meta_id)
+        let resp: [u8; 25] = [0u8; 25]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_MATCH_COOKING, req, mut resp) else {
+            return .None
+        }
+        if n < 25u64 || resp[0u64] == 0u8 { return .None }
+        decode_cooking_match(resp[1u64..25u64])
+    }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
         let req: [u8; 20] = [0u8; 20]
@@ -9487,6 +9503,90 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
             start += chunk
         }
         true
+    }
+    fn entity_effect_ex(entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, flags: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || entity_id == 0u64 || effect_hash == 0u64 || (flags & (~EFFECT_APPLY_FLAGS_MASK)) != 0u8
+        {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        wire.put_u64_le(mut req, 0u64, entity_id)
+        wire.put_u64_le(mut req, 8u64, effect_hash)
+        wire.put_i32_le(mut req, 16u64, duration_ticks)
+        req[20u64] = amplifier
+        req[21u64] = flags
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_EFFECT_EX, req)
+    }
+    fn set_container_loot_table(dim: i32, x: i32, y: i32, z: i32, table_id: str, seed: u64) -> bool {
+        let tb: [u8] = table_id
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || tb.len() > LOOT_TABLE_ID_MAX_BYTES {
+            return false
+        }
+        let req: [u8; 284] = [0u8; 284]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        wire.put_u64_le(mut req, 16u64, seed)
+        wire.put_u32_le(mut req, 24u64, tb.len().to_u32())
+        let i: u64 = 0u64
+        while i < tb.len() { req[28u64 + i] = tb[i]; i += 1u64 }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_CONTAINER_LOOT_TABLE, req[0u64..(28u64 + tb.len())])
+    }
+    fn loot_actors() -> Option<LootActors> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return .None }
+        let resp: [u8; 17] = [0u8; 17]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LOOT_ACTORS, "", mut resp) else {
+            return .None
+        }
+        if n < 17u64 || resp[0u64] == 0u8 { return .None }
+        .Some(LootActors {
+            this_entity: ai.EntityId { bits: wire.get_u64_le(resp, 1u64) }
+            attacker_entity: ai.EntityId { bits: wire.get_u64_le(resp, 9u64) }
+        })
+    }
+    fn emit_game_event(dim: i32, pos: Vec3d, event_hash: u64, source_entity: ai.EntityId) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || event_hash == 0u64
+            || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z)
+        {
+            return false
+        }
+        let req: [u8; 44] = [0u8; 44]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_u64_le(mut req, 4u64, pos.x.to_bits())
+        wire.put_u64_le(mut req, 12u64, pos.y.to_bits())
+        wire.put_u64_le(mut req, 20u64, pos.z.to_bits())
+        wire.put_u64_le(mut req, 28u64, event_hash)
+        wire.put_u64_le(mut req, 36u64, source_entity.bits)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_EMIT_GAME_EVENT, req)
+    }
+    fn entity_set_aabb(entity_id: u64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE)
+            || !entity_aabb_args_ok(entity_id, min_x, min_y, min_z, max_x, max_y, max_z)
+        {
+            return false
+        }
+        let req: [u8; 56] = [0u8; 56]
+        wire.put_u64_le(mut req, 0u64, entity_id)
+        wire.put_u64_le(mut req, 8u64, min_x.to_bits())
+        wire.put_u64_le(mut req, 16u64, min_y.to_bits())
+        wire.put_u64_le(mut req, 24u64, min_z.to_bits())
+        wire.put_u64_le(mut req, 32u64, max_x.to_bits())
+        wire.put_u64_le(mut req, 40u64, max_y.to_bits())
+        wire.put_u64_le(mut req, 48u64, max_z.to_bits())
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_AABB, req)
+    }
+    fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) || entity_id == 0u64 {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        wire.put_u64_le(mut req, 0u64, entity_id)
+        wire.put_u64_le(mut req, 8u64, item_hash)
+        wire.put_u32_le(mut req, 16u64, meta_id)
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_ENTITY_SET_PICK_ITEM, req)
     }
 }
 

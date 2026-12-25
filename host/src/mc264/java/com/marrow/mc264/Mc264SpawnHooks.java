@@ -21,6 +21,8 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.DifficultyInstance;
+import net.minecraft.world.entity.SpawnGroupData;
 import net.minecraft.world.entity.SpawnPlacements;
 import net.minecraft.world.entity.monster.PatrollingMonster;
 import net.minecraft.world.level.BlockGetter;
@@ -51,6 +53,7 @@ public final class Mc264SpawnHooks {
 
     private static final ThreadLocal<byte[]> SCRATCH =
         ThreadLocal.withInitial(() -> new byte[ServerEventCodec.ENTITY_SPAWN_EVENT_BYTES]);
+    private static final ThreadLocal<Mob> ACTIVE_FINALIZING_MOB = new ThreadLocal<>();
     private static volatile long[] cachedTypeHashes = new long[0];
 
     private Mc264SpawnHooks() {}
@@ -281,6 +284,81 @@ public final class Mc264SpawnHooks {
         boolean veto = isVetoed(ServerEventCodec.SPAWN_KIND_VILLAGE_SIEGE, EntitySpawnReason.EVENT,
             EntityTypes.ZOMBIE, 0, level, 0, candidate.x, candidate.y, candidate.z);
         return veto ? null : candidate;
+    }
+
+    /** Returns the currently finalizing {@link Mob} when its ID matches {@code mcId} (before {@code addFreshEntity}). */
+    static Mob findActiveFinalizingMob(int mcId) {
+        Mob m = ACTIVE_FINALIZING_MOB.get();
+        return (m != null && m.getId() == mcId) ? m : null;
+    }
+
+    /**
+     * Redirect target for {@code Mob.finalizeSpawn} call sites: invokes the subclass
+     * {@code finalizeSpawn} first (so default equipment and {@code isBaby} are populated), then
+     * emits non-cancellable {@link ServerEventCodec#SPAWN_KIND_FINALIZE} on {@link HostAbi#HOOK_ENTITY_SPAWN}.
+     */
+    public static SpawnGroupData onMobFinalizeSpawn(
+        Mob mob,
+        ServerLevelAccessor level,
+        DifficultyInstance difficulty,
+        EntitySpawnReason reason,
+        SpawnGroupData groupData
+    ) {
+        SpawnGroupData res = mob.finalizeSpawn(level, difficulty, reason, groupData);
+        HostCoreRuntime rt = Mc264Adapter.activeRuntime();
+        if (rt == null || (rt.activeHooksMask() & HostAbi.HOOK_ENTITY_SPAWN) == 0L) {
+            return res;
+        }
+        ServerLevel sl = resolveServerLevel(level);
+        if (sl == null) {
+            return res;
+        }
+        EntityType<?> type = mob.getType();
+        MobCategory cat = type != null ? type.getCategory() : MobCategory.MISC;
+        int flags = 0;
+        if (cat != null && cat.isFriendly()) flags |= ServerEventCodec.SPAWN_FLAG_FRIENDLY;
+        if (cat != null && cat.isPersistent()) flags |= ServerEventCodec.SPAWN_FLAG_PERSISTENT;
+        boolean onServerThread = sl.getServer() != null && sl.getServer().isSameThread();
+        if (!(level instanceof ServerLevel) || reason == EntitySpawnReason.CHUNK_GENERATION || !onServerThread) {
+            flags |= ServerEventCodec.SPAWN_FLAG_CHUNK_GEN;
+        }
+        if (difficulty != null && difficulty.getDifficulty() == net.minecraft.world.Difficulty.HARD) {
+            flags |= ServerEventCodec.SPAWN_FLAG_HARD;
+        }
+        if (mob.isBaby()) flags |= ServerEventCodec.SPAWN_FLAG_BABY;
+        float mult = difficulty != null ? difficulty.getSpecialMultiplier() : 0.0f;
+        if (!Float.isFinite(mult) || mult < 0.0f) mult = 0.0f;
+        else if (mult > 1.0f) mult = 1.0f;
+        int dim = Mc264Adapter.dimensionId(sl);
+        int reasonOrd = reason != null ? reason.ordinal() : EntitySpawnReason.NATURAL.ordinal();
+        int catOrd = cat != null ? cat.ordinal() : MobCategory.MISC.ordinal();
+        double x = mob.getX();
+        double y = mob.getY();
+        double z = mob.getZ();
+        byte[] buf = SCRATCH.get();
+        int len = ServerEventCodec.encodeEntitySpawnEvent(
+            buf, 0, ServerEventCodec.SPAWN_KIND_FINALIZE, reasonOrd, catOrd, flags,
+            dim, mob.getId(), Float.floatToRawIntBits(mult), entityTypeHash(type), x, y, z);
+        if (len == 0) {
+            return res;
+        }
+        Mob prev = ACTIVE_FINALIZING_MOB.get();
+        ACTIVE_FINALIZING_MOB.set(mob);
+        try {
+            rt.dispatchServerEvent(
+                HostAbi.HOOK_ENTITY_SPAWN, ServerEventCodec.KIND_ENTITY_SPAWN, buf, len, dim,
+                net.minecraft.util.Mth.floor(x), net.minecraft.util.Mth.floor(y), net.minecraft.util.Mth.floor(z));
+            if (onServerThread) {
+                rt.drainServerCommands();
+            }
+        } finally {
+            if (prev != null) {
+                ACTIVE_FINALIZING_MOB.set(prev);
+            } else {
+                ACTIVE_FINALIZING_MOB.remove();
+            }
+        }
+        return res;
     }
 
     private static ServerLevel resolveServerLevel(LevelAccessor level) {

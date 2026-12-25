@@ -68,7 +68,8 @@ public final class WearablesCodec {
     public static final int ATTACH_FLAG_FULLBRIGHT = 1 << 2;
     public static final int ATTACH_FLAG_SLIM_ONLY = 1 << 3;
     public static final int ATTACH_FLAG_WIDE_ONLY = 1 << 4;
-    public static final int ATTACH_FLAG_MASK = 0x1F;
+    public static final int ATTACH_FLAG_HURT_OVERLAY = 1 << 5;
+    public static final int ATTACH_FLAG_MASK = 0x3F;
 
     public static final int DISPLAY_CTX_MAX = 9;
 

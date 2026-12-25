@@ -1,0 +1,630 @@
+namespace content
+
+// Optional trailing `MEXT` v1 chained extension directory inside `MCNT` v1.
+//
+// Stored at the 8-byte-aligned offset written to `TBL_KEYBIND` directory entry `+12` (`0x11C`)
+// when `CONTENT_FLAG_EXT_DIR` (`1 << 16`) is set. Because `TBL_KEYBIND` is the 16th and final
+// directory-entry `+12` slot, `MEXT` unlocks an open-ended set of future `MCNT` extension tables
+// without consuming another fixed header slot or changing existing table strides.
+//
+// Directory block header (16 B, LE):
+//   0..4   magic        u32  "MEXT" (0x5458454D)
+//   4..6   version      u16  1
+//   6..8   entry_count  u16  0..=256 (entries sorted strictly ascending by tag_magic)
+//   8..12  next_off     u32  0 or 8-byte-aligned offset of next MEXT block (strictly > block end)
+//   12..16 reserved     u32  0
+//
+// Directory entry (16 B, LE):
+//   0..4   tag_magic    u32  4-byte LE sub-table magic (unique across the full chain)
+//   4..8   offset       u32  8-byte-aligned byte offset within `total_bytes` (>= layout.max_end)
+//   8..12  length       u32  byte length of the sub-table (<= total_bytes - offset)
+//   12..14 version      u16  sub-table format version
+//   14..16 flags        u16  MEXT_ENTRY_FLAG_* (bit 0 = REQUIRED; unknown non-required skipped)
+//
+// Registered `MEXT` sub-tables in this file:
+//   - `MGEV` v1 (0x5645474D): custom `BuiltInRegistries.GAME_EVENT` definitions (24 B stride)
+//   - `MSEG` v1 (0x4745534D): `SpawnEggItem` bindings keyed by `item_hash` (24 B stride)
+
+/// Byte offset of the `MEXT` extension directory offset inside `MCNT` (`TBL_KEYBIND` dir `+12`, `0x11C`).
+priv const MCNT_MEXT_DIR_EXT_OFF: u64 = CONTENT_HEADER_BYTES + TBL_KEYBIND * MCNT_DIR_ENTRY_BYTES + 12u64
+
+/// Declarative definition for a custom `BuiltInRegistries.GAME_EVENT` entry stored in `MGEV` v1 (`24` bytes).
+@derive(Copy, Eq)
+pub struct GameEventDef {
+    /// `xxh64("ns:path", 0)` lookup key.
+    pub id_hash: u64
+    /// Byte offset of UTF-8 `"ns:path"` inside the string pool.
+    pub name_off: u32
+    /// Byte length of UTF-8 `"ns:path"` inside the string pool.
+    pub name_len: u32
+    /// Notification radius in blocks (`1..=256`, vanilla default `16`).
+    pub radius: u16
+    /// Sculk vibration frequency (`0` = none, `1..=15` = registered in `VibrationSystem`).
+    pub vibration_freq: u8
+    /// Reserved flags (must be `0`).
+    pub flags: u8
+}
+
+/// Declarative `SpawnEggItem` binding stored in `MSEG` v1 (`24` bytes), keyed by `item_hash`.
+@derive(Copy, Eq)
+pub struct SpawnEggDef {
+    /// `xxh64("ns:path", 0)` of the spawn-egg item.
+    pub item_hash: u64
+    /// Byte offset of UTF-8 target entity `"ns:path"` inside the string pool.
+    pub entity_id_off: u32
+    /// Byte length of UTF-8 target entity `"ns:path"` inside the string pool.
+    pub entity_id_len: u32
+    /// `xxh64(entity_id, 0)` of the target `EntityType`.
+    pub entity_hash: u64
+}
+
+@derive(Copy)
+priv struct GameEventEntry {
+    pub seq: u64
+    pub def: GameEventDef
+}
+
+@derive(Copy)
+priv struct SpawnEggEntry {
+    pub seq: u64
+    pub def: SpawnEggDef
+}
+
+@derive(Copy, Eq)
+priv struct MextDirRec {
+    pub tag_magic: u32
+    pub off: u32
+    pub len: u32
+    pub version: u16
+    pub flags: u16
+}
+
+@derive(Copy, Eq)
+priv struct MextRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+priv struct MextSpans {
+    pub present: bool
+    pub min_off: u64
+    pub max_end: u64
+    pub has_mgev: bool
+    pub mgev: TableSpan
+    pub has_mseg: bool
+    pub mseg: TableSpan
+}
+
+priv fn empty_mext_spans() -> MextSpans {
+    MextSpans {
+        present: false
+        min_off: 0u64
+        max_end: 0u64
+        has_mgev: false
+        mgev: empty_span()
+        has_mseg: false
+        mseg: empty_span()
+    }
+}
+
+/// Adds a custom `GameEvent` (`BuiltInRegistries.GAME_EVENT`) keyed by `id_hash(ns, path)`.
+///
+/// `radius` is clamped/validated to `1..=GAME_EVENT_MAX_RADIUS` (`256`; `0` fails `finish_checked`).
+/// `vibration_freq` is `0` (not a sculk vibration) or `1..=15` (registered in `VibrationSystem`).
+pub fn ContentPackBuilder.add_game_event(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    radius: u16,
+    vibration_freq: u8,
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: GameEventDef = GameEventDef {
+        id_hash: id_hash(ns, path)
+        name_off: sid
+        name_len: 0u32
+        radius: radius
+        vibration_freq: vibration_freq
+        flags: 0u8
+    }
+    b.game_events.push(GameEventEntry { seq: b.game_events.len(), def: d })
+}
+
+/// Binds item `ns:path` to register as a vanilla `SpawnEggItem` spawning `entity_id` (`"ns:path"`).
+///
+/// Uses `Item.Properties.spawns(EntityType)` and `DispenseBehaviorIds.SPAWN_EGG` on Minecraft `26.4.1`
+/// so the item carries `ENTITY_DATA`, configures spawners, and dispenses like a vanilla spawn egg.
+pub fn ContentPackBuilder.set_item_spawn_egg(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    entity_id: str,
+) {
+    add_spawn_egg_by_hash(mut b, id_hash(ns, path), entity_id)
+}
+
+priv fn add_spawn_egg_by_hash(mut b: ContentPackBuilder, item_hash: u64, entity_id: str) {
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, entity_id)
+    let d: SpawnEggDef = SpawnEggDef {
+        item_hash: item_hash
+        entity_id_off: sid
+        entity_id_len: 0u32
+        entity_hash: std.hash.xxh64(entity_id, 0u64)
+    }
+    b.spawn_eggs.push(SpawnEggEntry { seq: b.spawn_eggs.len(), def: d })
+}
+
+priv fn append_mgev_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.game_events.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > GAME_EVENT_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: GameEventDef = b.game_events[i].def
+        if d.radius == 0u16 || d.radius > GAME_EVENT_MAX_RADIUS || d.vibration_freq > GAME_EVENT_MAX_FREQ || d.flags != 0u8 {
+            return .Err(.MalformedPacket)
+        }
+        let sp: StrSpan = resolve_span(spans, d.name_off)
+        if sp.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        b.game_events[i].def.name_off = sp.off
+        b.game_events[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.game_events.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: GameEventEntry, c: GameEventEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    let uniq: Vec<GameEventDef> = Vec.with_capacity<GameEventDef>(n)
+    i = 0u64
+    while i < n {
+        let d: GameEventDef = b.game_events[i].def
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64].id_hash != d.id_hash {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(GAME_EVENT_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_GAME_EVENT)
+    out.push_u32_le(GAME_EVENT_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: GameEventDef = uniq[i]
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u16_le(d.radius)
+        out.push_byte(d.vibration_freq)
+        out.push_byte(0u8)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: GAME_EVENT_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: GAME_EVENT_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+priv fn append_mseg_subtable(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<Option<MextDirRec>, ContentError> {
+    let n: u64 = b.spawn_eggs.len()
+    if n == 0u64 {
+        return .Ok(.None)
+    }
+    if n > SPAWN_EGG_MAX_COUNT {
+        return .Err(.TableOutOfBounds)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let d: SpawnEggDef = b.spawn_eggs[i].def
+        if d.item_hash == 0u64 {
+            return .Err(.MalformedPacket)
+        }
+        let sp: StrSpan = resolve_span(spans, d.entity_id_off)
+        if sp.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        b.spawn_eggs[i].def.entity_id_off = sp.off
+        b.spawn_eggs[i].def.entity_id_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.spawn_eggs.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: SpawnEggEntry, c: SpawnEggEntry| -> Ordering {
+            if a.def.item_hash < c.def.item_hash { .Less }
+            else if a.def.item_hash > c.def.item_hash { .Greater }
+            else if a.seq < c.seq { .Less }
+            else if a.seq > c.seq { .Greater }
+            else { .Equal }
+        })
+    }
+    // Keep the last binding for a duplicate item_hash when called repeatedly in one builder.
+    let uniq: Vec<SpawnEggDef> = Vec.with_capacity<SpawnEggDef>(n)
+    i = 0u64
+    while i < n {
+        let d: SpawnEggDef = b.spawn_eggs[i].def
+        if uniq.len() > 0u64 && uniq[uniq.len() - 1u64].item_hash == d.item_hash {
+            uniq[uniq.len() - 1u64] = d
+        } else {
+            uniq.push(d)
+        }
+        i += 1u64
+    }
+    pad_8(mut out)
+    let start: u64 = out.len()
+    if start > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    out.push_u32_le(SPAWN_EGG_MAGIC)
+    out.push_u32_le(uniq.len().to_u32())
+    out.push_u32_le(STRIDE_SPAWN_EGG)
+    out.push_u32_le(SPAWN_EGG_VERSION)
+    i = 0u64
+    while i < uniq.len() {
+        let d: SpawnEggDef = uniq[i]
+        out.push_u64_le(d.item_hash)
+        out.push_u32_le(d.entity_id_off)
+        out.push_u32_le(d.entity_id_len)
+        out.push_u64_le(d.entity_hash)
+        i += 1u64
+    }
+    let len: u64 = out.len() - start
+    if len > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(.Some(MextDirRec {
+        tag_magic: SPAWN_EGG_MAGIC
+        off: start.to_u32()
+        len: len.to_u32()
+        version: SPAWN_EGG_VERSION.to_u16()
+        flags: 0u16
+    }))
+}
+
+/// Appends any present `MEXT` sub-tables followed by a sorted `MEXT` v1 directory block.
+/// Returns `0` (and emits zero bytes) when no `MEXT` sub-table is populated.
+priv fn append_mext_tables(
+    mut b: ContentPackBuilder,
+    spans: Vec<StrSpan>,
+    mut out: std.bytes.Bytes,
+) -> Result<u32, ContentError> {
+    let recs: Vec<MextDirRec> = Vec.new<MextDirRec>()
+    match append_mseg_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => {
+            if value is .Some(r) { recs.push(r) }
+        },
+    }
+    match append_mgev_subtable(mut b, spans, mut out) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => {
+            if value is .Some(r) { recs.push(r) }
+        },
+    }
+    if recs.len() == 0u64 {
+        return .Ok(0u32)
+    }
+    if recs.len() > 1u64 {
+        let rn: u64 = recs.len()
+        let sl = recs.items.slice_mut(0u64, rn)
+        std.slice.sort_by(mut sl, |a: MextDirRec, c: MextDirRec| -> Ordering {
+            if a.tag_magic < c.tag_magic { .Less } else if a.tag_magic > c.tag_magic { .Greater } else { .Equal }
+        })
+    }
+    pad_8(mut out)
+    if out.len() > MCNT_U32_MAX_U64 {
+        return .Err(.TableOutOfBounds)
+    }
+    let dir_off: u32 = out.len().to_u32()
+    out.push_u32_le(EXT_DIR_MAGIC)
+    out.push_u16_le(EXT_DIR_VERSION)
+    out.push_u16_le(recs.len().to_u16())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let r: MextDirRec = recs[i]
+        out.push_u32_le(r.tag_magic)
+        out.push_u32_le(r.off)
+        out.push_u32_le(r.len)
+        out.push_u16_le(r.version)
+        out.push_u16_le(r.flags)
+        i += 1u64
+    }
+    .Ok(dir_off)
+}
+
+priv fn validate_fixed_subtable_header(
+    raw: [u8],
+    off: u64,
+    len: u64,
+    want_magic: u32,
+    want_stride: u32,
+    want_version: u32,
+    max_count: u64,
+) -> Result<TableSpan, ContentError> {
+    if len < 16u64 {
+        return .Err(.TableOutOfBounds)
+    }
+    if wire.get_u32_le(raw, off) != want_magic {
+        return .Err(.BadMagic)
+    }
+    let count: u64 = wire.get_u32_le(raw, off + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, off + 8u64)
+    let ver: u32 = wire.get_u32_le(raw, off + 12u64)
+    if stride != want_stride {
+        return .Err(.BadStride)
+    }
+    if ver != want_version {
+        return .Err(.BadVersion)
+    }
+    let s64: u64 = want_stride.to_u64()
+    let rem: u64 = len - 16u64
+    if count > max_count || count > rem / s64 || count * s64 != rem {
+        return .Err(.TableOutOfBounds)
+    }
+    .Ok(TableSpan { off: off + 16u64, count: count, stride: s64 })
+}
+
+priv fn mext_push_disjoint(mut ranges: Vec<MextRange>, start: u64, end: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        if ranges_overlap(ranges[i].start, ranges[i].end, start, end) {
+            return false
+        }
+        i += 1u64
+    }
+    ranges.push(MextRange { start: start, end: end })
+    true
+}
+
+priv fn validate_mext_header(raw: [u8], layout: DirLayout) -> Result<MextSpans, ContentError> {
+    let cur_off: u64 = wire.get_u32_le(raw, MCNT_MEXT_DIR_EXT_OFF).to_u64()
+    let spans: MextSpans = empty_mext_spans()
+    spans.present = true
+    spans.min_off = layout.total
+    spans.max_end = 0u64
+    let ranges: Vec<MextRange> = Vec.new<MextRange>()
+    let seen_tags: Vec<u32> = Vec.new<u32>()
+    let depth: u64 = 0u64
+    let min_next: u64 = layout.max_end
+    while true {
+        if depth >= EXT_DIR_MAX_CHAIN {
+            return .Err(.TableOutOfBounds)
+        }
+        if cur_off < min_next
+            || (cur_off & MCNT_ALIGN_MASK) != 0u64
+            || cur_off > layout.total
+            || EXT_DIR_HEADER_BYTES > layout.total - cur_off
+        {
+            return .Err(.TableOutOfBounds)
+        }
+        if wire.get_u32_le(raw, cur_off) != EXT_DIR_MAGIC {
+            return .Err(.BadMagic)
+        }
+        let ver: u16 = wire.get_u16_le(raw, cur_off + 4u64)
+        let cnt: u64 = wire.get_u16_le(raw, cur_off + 6u64).to_u64()
+        let next_off: u64 = wire.get_u32_le(raw, cur_off + 8u64).to_u64()
+        let reserved: u32 = wire.get_u32_le(raw, cur_off + 12u64)
+        if ver != EXT_DIR_VERSION {
+            return .Err(.BadVersion)
+        }
+        if reserved != 0u32 {
+            return .Err(.MalformedPacket)
+        }
+        let rem: u64 = layout.total - cur_off - EXT_DIR_HEADER_BYTES
+        if cnt > EXT_DIR_MAX_ENTRIES || cnt > rem / EXT_DIR_ENTRY_BYTES {
+            return .Err(.TableOutOfBounds)
+        }
+        let block_end: u64 = cur_off + EXT_DIR_HEADER_BYTES + cnt * EXT_DIR_ENTRY_BYTES
+        if !mext_push_disjoint(mut ranges, cur_off, block_end) {
+            return .Err(.TableOutOfBounds)
+        }
+        if cur_off < spans.min_off { spans.min_off = cur_off }
+        if block_end > spans.max_end { spans.max_end = block_end }
+
+        let prev_tag: u32 = 0u32
+        let i: u64 = 0u64
+        while i < cnt {
+            let at: u64 = cur_off + EXT_DIR_HEADER_BYTES + i * EXT_DIR_ENTRY_BYTES
+            let tag: u32 = wire.get_u32_le(raw, at)
+            let e_off: u64 = wire.get_u32_le(raw, at + 4u64).to_u64()
+            let e_len: u64 = wire.get_u32_le(raw, at + 8u64).to_u64()
+            let e_ver: u16 = wire.get_u16_le(raw, at + 12u64)
+            let e_flags: u16 = wire.get_u16_le(raw, at + 14u64)
+            if tag == 0u32 || (i > 0u64 && tag <= prev_tag) {
+                return .Err(.MalformedPacket)
+            }
+            if (e_flags & (~MEXT_ENTRY_FLAGS_MASK)) != 0u16 {
+                return .Err(.MalformedPacket)
+            }
+            let ti: u64 = 0u64
+            while ti < seen_tags.len() {
+                if seen_tags[ti] == tag {
+                    return .Err(.MalformedPacket)
+                }
+                ti += 1u64
+            }
+            seen_tags.push(tag)
+            if e_off < layout.max_end
+                || (e_off & MCNT_ALIGN_MASK) != 0u64
+                || e_off > layout.total
+                || e_len > layout.total - e_off
+            {
+                return .Err(.TableOutOfBounds)
+            }
+            let e_end: u64 = e_off + e_len
+            if e_len > 0u64 {
+                if !mext_push_disjoint(mut ranges, e_off, e_end) {
+                    return .Err(.TableOutOfBounds)
+                }
+                if e_off < spans.min_off { spans.min_off = e_off }
+                if e_end > spans.max_end { spans.max_end = e_end }
+            }
+            if tag == GAME_EVENT_MAGIC {
+                if e_ver.to_u32() != GAME_EVENT_VERSION {
+                    return .Err(.BadVersion)
+                }
+                match validate_fixed_subtable_header(raw, e_off, e_len, GAME_EVENT_MAGIC, STRIDE_GAME_EVENT, GAME_EVENT_VERSION, GAME_EVENT_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => {
+                        spans.has_mgev = true
+                        spans.mgev = value
+                    },
+                }
+            } else if tag == SPAWN_EGG_MAGIC {
+                if e_ver.to_u32() != SPAWN_EGG_VERSION {
+                    return .Err(.BadVersion)
+                }
+                match validate_fixed_subtable_header(raw, e_off, e_len, SPAWN_EGG_MAGIC, STRIDE_SPAWN_EGG, SPAWN_EGG_VERSION, SPAWN_EGG_MAX_COUNT) {
+                    .Err { error } => return .Err(error),
+                    .Ok { value } => {
+                        spans.has_mseg = true
+                        spans.mseg = value
+                    },
+                }
+            } else if (e_flags & MEXT_ENTRY_FLAG_REQUIRED) != 0u16 {
+                return .Err(.BadVersion)
+            }
+            prev_tag = tag
+            i += 1u64
+        }
+        if next_off == 0u64 {
+            break
+        }
+        min_next = block_end
+        cur_off = next_off
+        depth += 1u64
+    }
+    .Ok(spans)
+}
+
+priv fn validate_mext_body(raw: [u8], layout: DirLayout, spans: MextSpans) -> Result<(), ContentError> {
+    let po: u64 = layout.pool_off
+    let pl: u64 = layout.pool_len
+    if spans.has_mgev {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mgev.count {
+            let rec: u64 = spans.mgev.off + i * spans.mgev.stride
+            let h: u64 = wire.get_u64_le(raw, rec)
+            if i > 0u64 && h <= prev_h {
+                return .Err(.TableOutOfBounds)
+            }
+            let noff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+            let nlen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+            if nlen == 0u64 {
+                return .Err(.MalformedPacket)
+            }
+            match check_pool_span(raw, po, pl, noff, nlen) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            let radius: u16 = wire.get_u16_le(raw, rec + 16u64)
+            let freq: u8 = raw[rec + 18u64]
+            let flags: u8 = raw[rec + 19u64]
+            let rsv: u32 = wire.get_u32_le(raw, rec + 20u64)
+            if radius == 0u16 || radius > GAME_EVENT_MAX_RADIUS || freq > GAME_EVENT_MAX_FREQ || flags != 0u8 || rsv != 0u32 {
+                return .Err(.MalformedPacket)
+            }
+            prev_h = h
+            i += 1u64
+        }
+    }
+    if spans.has_mseg {
+        let prev_h: u64 = 0u64
+        let i: u64 = 0u64
+        while i < spans.mseg.count {
+            let rec: u64 = spans.mseg.off + i * spans.mseg.stride
+            let h: u64 = wire.get_u64_le(raw, rec)
+            if h == 0u64 || (i > 0u64 && h <= prev_h) {
+                return .Err(.TableOutOfBounds)
+            }
+            let eoff: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
+            let elen: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
+            if elen == 0u64 {
+                return .Err(.MalformedPacket)
+            }
+            match check_pool_span(raw, po, pl, eoff, elen) {
+                .Err { error } => return .Err(error),
+                .Ok { value } => { let _ = value },
+            }
+            prev_h = h
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+/// Returns the number of custom `GameEvent` definitions in this view's `MEXT`/`MGEV` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.game_event_count(v: ContentPackView) -> u32 {
+    v.game_events.count.to_u32()
+}
+
+/// Returns the `GameEventDef` at sorted index `idx` from this view's `MEXT`/`MGEV` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.game_event_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<GameEventDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.game_events.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.game_events.off + i * v.game_events.stride
+    .Some(GameEventDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        radius: wire.get_u16_le(raw, at + 16u64)
+        vibration_freq: raw[at + 18u64]
+        flags: raw[at + 19u64]
+    })
+}
+
+/// Returns the number of `SpawnEggItem` bindings in this view's `MEXT`/`MSEG` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.spawn_egg_count(v: ContentPackView) -> u32 {
+    v.spawn_eggs.count.to_u32()
+}
+
+/// Returns the `SpawnEggDef` at sorted index `idx` from this view's `MEXT`/`MSEG` table.
+@budget(max_heap_allocs: 0)
+pub fn ContentPackView.spawn_egg_at(v: ContentPackView, raw: [u8], idx: u32) -> Option<SpawnEggDef> {
+    let i: u64 = idx.to_u64()
+    if i >= v.spawn_eggs.count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let at: u64 = v.spawn_eggs.off + i * v.spawn_eggs.stride
+    .Some(SpawnEggDef {
+        item_hash: wire.get_u64_le(raw, at)
+        entity_id_off: wire.get_u32_le(raw, at + 8u64)
+        entity_id_len: wire.get_u32_le(raw, at + 12u64)
+        entity_hash: wire.get_u64_le(raw, at + 16u64)
+    })
+}

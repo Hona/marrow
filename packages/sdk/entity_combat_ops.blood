@@ -1,0 +1,446 @@
+namespace marrow
+
+// SDK types, wire codecs, and `SimHost` state for cooking recipe lookup, extended status effects,
+// container loot-table assignment, `HOOK_LOOT_MODIFY` actor IDs, `GameEvent` emission, and
+// `MarrowPlainEntity` synced custom AABB / pick-item overrides.
+
+/// `WorldRead.match_cooking` recipe kind: `RecipeType.SMELTING` (`0`).
+pub const COOKING_SMELTING: u8 = 0u8
+/// `WorldRead.match_cooking` recipe kind: `RecipeType.BLASTING` (`1`).
+pub const COOKING_BLASTING: u8 = 1u8
+/// `WorldRead.match_cooking` recipe kind: `RecipeType.SMOKING` (`2`).
+pub const COOKING_SMOKING: u8 = 2u8
+/// `WorldRead.match_cooking` recipe kind: `RecipeType.CAMPFIRE_COOKING` (`3`).
+pub const COOKING_CAMPFIRE: u8 = 3u8
+/// Highest valid `COOKING_*` recipe kind.
+pub const COOKING_KIND_MAX: u8 = 3u8
+
+/// Exact wire byte size of an `OP_WR_MATCH_COOKING` request (`20` bytes).
+pub const MATCH_COOKING_REQ_BYTES: u64 = 20u64
+/// Exact wire byte size of a `CookingMatch` payload (`24` bytes).
+pub const COOKING_MATCH_WIRE_BYTES: u64 = 24u64
+
+/// `WorldWrite.entity_effect_ex` flag bit 0: ambient beacon-style status effect.
+pub const EFFECT_APPLY_AMBIENT: u8 = 1u8 << 0u8
+/// `WorldWrite.entity_effect_ex` flag bit 1: render status-effect particles on the target entity.
+pub const EFFECT_APPLY_SHOW_PARTICLES: u8 = 1u8 << 1u8
+/// `WorldWrite.entity_effect_ex` flag bit 2: show the status-effect icon in the HUD and inventory.
+pub const EFFECT_APPLY_SHOW_ICON: u8 = 1u8 << 2u8
+/// `WorldWrite.entity_effect_ex` flag bit 3: remove an active longer (or infinite) instance of the
+/// same effect before applying so mods can shorten vanilla-applied durations.
+pub const EFFECT_APPLY_REPLACE_SHORTER: u8 = 1u8 << 3u8
+/// `WorldWrite.entity_effect_ex` flag bit 4: for instantaneous `MobEffect`s (for example
+/// `minecraft:instant_damage`), apply immediately while temporarily clearing `invulnerableTime`.
+pub const EFFECT_APPLY_BYPASS_HURT_TIME: u8 = 1u8 << 4u8
+/// Bitmask of all valid `EFFECT_APPLY_*` flags.
+pub const EFFECT_APPLY_FLAGS_MASK: u8 = 0x1Fu8
+
+/// Maximum UTF-8 byte length of `table_id` in `WorldWrite.set_container_loot_table` (`256`).
+pub const LOOT_TABLE_ID_MAX_BYTES: u64 = 256u64
+/// Exact wire byte size of a `LootActors` payload (`16` bytes).
+pub const LOOT_ACTORS_WIRE_BYTES: u64 = 16u64
+/// Maximum per-axis coordinate magnitude for `WorldWrite.entity_set_aabb` (`4.0` blocks).
+pub const ENTITY_AABB_MAX_EXTENT: f64 = 4.0f64
+
+/// Matched server-side cooking recipe returned by `WorldRead.match_cooking`.
+@derive(Copy, Eq)
+pub struct CookingMatch {
+    /// Assembled output stack (`key.bits = xxh64("ns:path", 0)`, `amount = count`, `aux_val = meta_id`).
+    pub result: StackHandle
+    /// Recipe experience awarded per smelted item.
+    pub experience: f32
+    /// Recipe cooking duration in ticks.
+    pub cooking_time: u32
+}
+
+/// Actor entity IDs associated with the active `HOOK_LOOT_MODIFY` dispatch.
+@derive(Copy, Eq)
+pub struct LootActors {
+    /// `LootContextParams.THIS_ENTITY` (`ai.ENTITY_NULL` when absent).
+    pub this_entity: ai.EntityId
+    /// `LootContextParams.ATTACKING_ENTITY`, falling back to `LAST_DAMAGE_PLAYER` (`ai.ENTITY_NULL` when absent).
+    pub attacker_entity: ai.EntityId
+}
+
+/// Encodes a `CookingMatch` into `24` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_cooking_match(m: CookingMatch, mut dst: [u8]) -> bool {
+    if dst.len() < COOKING_MATCH_WIRE_BYTES || !encode_craft_stack(mut dst[0u64..16u64], m.result) {
+        return false
+    }
+    let xp: f32 = if std.f32.is_finite(m.experience) && m.experience >= 0.0f32 { m.experience } else { 0.0f32 }
+    wire.put_u32_le(mut dst, 16u64, xp.to_bits())
+    wire.put_u32_le(mut dst, 20u64, m.cooking_time)
+    true
+}
+
+/// Decodes a `24`-byte little-endian `CookingMatch`, returning `.None` if truncated or empty.
+@budget(max_heap_allocs: 0)
+pub fn decode_cooking_match(src: [u8]) -> Option<CookingMatch> {
+    if src.len() < COOKING_MATCH_WIRE_BYTES {
+        return .None
+    }
+    let res: StackHandle = decode_craft_stack(src[0u64..16u64])
+    if stack_handle_is_empty(res) {
+        return .None
+    }
+    let xp: f32 = f32.from_bits(wire.get_u32_le(src, 16u64))
+    if !std.f32.is_finite(xp) || xp < 0.0f32 {
+        return .None
+    }
+    .Some(CookingMatch {
+        result: res
+        experience: xp
+        cooking_time: wire.get_u32_le(src, 20u64)
+    })
+}
+
+/// Validates relative AABB bounds for `WorldWrite.entity_set_aabb` (all-zero clears the override).
+@budget(max_heap_allocs: 0)
+pub fn entity_aabb_args_ok(
+    entity_id: u64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if entity_id == 0u64 {
+        return false
+    }
+    if !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(min_z)
+        || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) || !std.f64.is_finite(max_z)
+    {
+        return false
+    }
+    min_x <= max_x && min_y <= max_y && min_z <= max_z
+}
+
+/// Clamps one relative AABB coordinate to `[-ENTITY_AABB_MAX_EXTENT, +ENTITY_AABB_MAX_EXTENT]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_entity_aabb_coord(v: f64) -> f64 {
+    if v < -ENTITY_AABB_MAX_EXTENT {
+        -ENTITY_AABB_MAX_EXTENT
+    } else if v > ENTITY_AABB_MAX_EXTENT {
+        ENTITY_AABB_MAX_EXTENT
+    } else {
+        v
+    }
+}
+
+/// Simulated cooking recipe entry stored in `SimEntityCombatState`.
+@derive(Copy, Eq)
+pub struct SimCookingRecipe {
+    /// `COOKING_*` recipe kind.
+    pub kind: u8
+    /// Input item `xxh64("ns:path", 0)`.
+    pub input_hash: u64
+    /// Matched recipe output.
+    pub out: CookingMatch
+}
+
+/// Simulated `WorldWrite.set_container_loot_table` record.
+pub struct SimContainerLootTable {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Loot table identifier (`""` when cleared).
+    pub table_id: str
+    /// Loot table seed (`0` for random).
+    pub seed: u64
+}
+
+/// Simulated `WorldWrite.emit_game_event` record.
+@derive(Copy)
+pub struct SimGameEventEmit {
+    /// Dimension ID.
+    pub dim: i32
+    /// World-space emission position.
+    pub pos: Vec3d
+    /// `xxh64("ns:path", 0)` of the emitted `GameEvent`.
+    pub event_hash: u64
+    /// Optional source entity (`ai.ENTITY_NULL` when none).
+    pub source_entity: ai.EntityId
+}
+
+/// Simulated custom relative AABB for one entity.
+@derive(Copy, Eq)
+pub struct SimEntityAabb {
+    /// Target entity ID bits.
+    pub entity_id: u64
+    /// Relative minimum X in `[-4.0, 4.0]`.
+    pub min_x: f64
+    /// Relative minimum Y in `[-4.0, 4.0]`.
+    pub min_y: f64
+    /// Relative minimum Z in `[-4.0, 4.0]`.
+    pub min_z: f64
+    /// Relative maximum X in `[-4.0, 4.0]`.
+    pub max_x: f64
+    /// Relative maximum Y in `[-4.0, 4.0]`.
+    pub max_y: f64
+    /// Relative maximum Z in `[-4.0, 4.0]`.
+    pub max_z: f64
+}
+
+/// Simulated pick-result item for one entity.
+@derive(Copy, Eq)
+pub struct SimEntityPickItem {
+    /// Target entity ID bits.
+    pub entity_id: u64
+    /// Item `xxh64("ns:path", 0)`.
+    pub item_hash: u64
+    /// Interned `meta_id`.
+    pub meta_id: u32
+}
+
+/// Simulated `WorldWrite.entity_effect_ex` call record.
+@derive(Copy, Eq)
+pub struct SimEntityEffectEx {
+    /// Target entity ID bits.
+    pub entity_id: u64
+    /// Status effect `xxh64("ns:path", 0)`.
+    pub effect_hash: u64
+    /// Duration in ticks (`<= 0` removes).
+    pub duration_ticks: i32
+    /// Zero-based amplifier.
+    pub amplifier: u8
+    /// `EFFECT_APPLY_*` flags.
+    pub flags: u8
+}
+
+/// `SimHost` state for cooking lookups, loot actors/tables, game events, extended effects, and plain-entity overrides.
+pub struct SimEntityCombatState {
+    /// Registered simulated cooking recipes.
+    pub cooking_recipes: Vec<SimCookingRecipe>
+    /// Active `HOOK_LOOT_MODIFY` actor IDs (`.None` outside a simulated loot hook).
+    pub loot_actors: Option<LootActors>
+    /// Recorded `set_container_loot_table` calls.
+    pub loot_tables: Vec<SimContainerLootTable>
+    /// Recorded `emit_game_event` calls.
+    pub game_events: Vec<SimGameEventEmit>
+    /// Active per-entity custom relative AABBs.
+    pub entity_aabbs: Vec<SimEntityAabb>
+    /// Active per-entity pick-result items.
+    pub entity_pick_items: Vec<SimEntityPickItem>
+    /// Active/recorded `entity_effect_ex` entries keyed by `(entity_id, effect_hash)`.
+    pub entity_effects_ex: Vec<SimEntityEffectEx>
+}
+
+/// Creates an empty `SimEntityCombatState`.
+pub fn SimEntityCombatState.new() -> SimEntityCombatState {
+    SimEntityCombatState {
+        cooking_recipes: Vec.new<SimCookingRecipe>()
+        loot_actors: .None
+        loot_tables: Vec.new<SimContainerLootTable>()
+        game_events: Vec.new<SimGameEventEmit>()
+        entity_aabbs: Vec.new<SimEntityAabb>()
+        entity_pick_items: Vec.new<SimEntityPickItem>()
+        entity_effects_ex: Vec.new<SimEntityEffectEx>()
+    }
+}
+
+/// Registers a simulated cooking recipe in `SimHost`.
+pub fn sim_add_cooking_recipe(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    kind: u8,
+    input_hash: u64,
+    out: CookingMatch,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.cooking_recipes.push(SimCookingRecipe { kind, input_hash, out })
+    })
+}
+
+/// Sets or clears the simulated `HOOK_LOOT_MODIFY` actor IDs returned by `WorldWrite.loot_actors`.
+pub fn sim_set_loot_actors(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    actors: Option<LootActors>,
+) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.entity_combat.loot_actors = actors
+    })
+}
+
+/// Locked `SimHost` lookup for `WorldRead.match_cooking`.
+pub fn sim_match_cooking_locked(st: SimState, kind: u8, item_hash: u64) -> Option<CookingMatch> {
+    if kind > COOKING_KIND_MAX || item_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.cooking_recipes.len() {
+        let r: SimCookingRecipe = st.entity_combat.cooking_recipes[i]
+        if r.kind == kind && r.input_hash == item_hash {
+            return .Some(r.out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Locked `SimHost` handler for `WorldWrite.entity_effect_ex`.
+pub fn sim_entity_effect_ex_locked(
+    mut st: SimState,
+    entity_id: u64,
+    effect_hash: u64,
+    duration_ticks: i32,
+    amplifier: u8,
+    flags: u8,
+) -> bool {
+    if entity_id == 0u64 || effect_hash == 0u64 || (flags & (~EFFECT_APPLY_FLAGS_MASK)) != 0u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.entity_effects_ex.len() {
+        let cur: SimEntityEffectEx = st.entity_combat.entity_effects_ex[i]
+        if cur.entity_id == entity_id && cur.effect_hash == effect_hash {
+            if duration_ticks <= 0i32 {
+                let last: u64 = st.entity_combat.entity_effects_ex.len() - 1u64
+                if i != last {
+                    st.entity_combat.entity_effects_ex[i] = st.entity_combat.entity_effects_ex[last]
+                }
+                let _: Option<SimEntityEffectEx> = try { .Some(st.entity_combat.entity_effects_ex.pop()?) } catch { std.NotFound { .. } => .None }
+                return true
+            }
+            if cur.duration_ticks > duration_ticks && (flags & EFFECT_APPLY_REPLACE_SHORTER) == 0u8 && amplifier <= cur.amplifier {
+                return true
+            }
+            st.entity_combat.entity_effects_ex[i] = SimEntityEffectEx { entity_id, effect_hash, duration_ticks, amplifier, flags }
+            return true
+        }
+        i += 1u64
+    }
+    if duration_ticks <= 0i32 {
+        return false
+    }
+    st.entity_combat.entity_effects_ex.push(SimEntityEffectEx { entity_id, effect_hash, duration_ticks, amplifier, flags })
+    true
+}
+
+/// Locked `SimHost` handler for `WorldWrite.set_container_loot_table`.
+pub fn sim_set_container_loot_table_locked(
+    mut st: SimState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    table_id: str,
+    seed: u64,
+) -> bool {
+    if table_id.len() > LOOT_TABLE_ID_MAX_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.loot_tables.len() {
+        if st.entity_combat.loot_tables[i].dim == dim
+            && st.entity_combat.loot_tables[i].x == x
+            && st.entity_combat.loot_tables[i].y == y
+            && st.entity_combat.loot_tables[i].z == z
+        {
+            st.entity_combat.loot_tables[i] = SimContainerLootTable { dim, x, y, z, table_id: table_id.clone(), seed }
+            return true
+        }
+        i += 1u64
+    }
+    st.entity_combat.loot_tables.push(SimContainerLootTable { dim, x, y, z, table_id: table_id.clone(), seed })
+    true
+}
+
+/// Locked `SimHost` handler for `WorldWrite.emit_game_event`.
+pub fn sim_emit_game_event_locked(
+    mut st: SimState,
+    dim: i32,
+    pos: Vec3d,
+    event_hash: u64,
+    source_entity: ai.EntityId,
+) -> bool {
+    if event_hash == 0u64 || !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) || !std.f64.is_finite(pos.z) {
+        return false
+    }
+    st.entity_combat.game_events.push(SimGameEventEmit { dim, pos, event_hash, source_entity })
+    true
+}
+
+/// Locked `SimHost` handler for `WorldWrite.entity_set_aabb`.
+pub fn sim_entity_set_aabb_locked(
+    mut st: SimState,
+    entity_id: u64,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if !entity_aabb_args_ok(entity_id, min_x, min_y, min_z, max_x, max_y, max_z) {
+        return false
+    }
+    let clear: bool = min_x == 0.0f64 && min_y == 0.0f64 && min_z == 0.0f64
+        && max_x == 0.0f64 && max_y == 0.0f64 && max_z == 0.0f64
+    let rec: SimEntityAabb = SimEntityAabb {
+        entity_id
+        min_x: clamp_entity_aabb_coord(min_x)
+        min_y: clamp_entity_aabb_coord(min_y)
+        min_z: clamp_entity_aabb_coord(min_z)
+        max_x: clamp_entity_aabb_coord(max_x)
+        max_y: clamp_entity_aabb_coord(max_y)
+        max_z: clamp_entity_aabb_coord(max_z)
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.entity_aabbs.len() {
+        if st.entity_combat.entity_aabbs[i].entity_id == entity_id {
+            if clear {
+                let last: u64 = st.entity_combat.entity_aabbs.len() - 1u64
+                if i != last {
+                    st.entity_combat.entity_aabbs[i] = st.entity_combat.entity_aabbs[last]
+                }
+                let _: Option<SimEntityAabb> = try { .Some(st.entity_combat.entity_aabbs.pop()?) } catch { std.NotFound { .. } => .None }
+            } else {
+                st.entity_combat.entity_aabbs[i] = rec
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if !clear {
+        st.entity_combat.entity_aabbs.push(rec)
+    }
+    true
+}
+
+/// Locked `SimHost` handler for `WorldWrite.entity_set_pick_item`.
+pub fn sim_entity_set_pick_item_locked(
+    mut st: SimState,
+    entity_id: u64,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool {
+    if entity_id == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.entity_combat.entity_pick_items.len() {
+        if st.entity_combat.entity_pick_items[i].entity_id == entity_id {
+            if item_hash == 0u64 {
+                let last: u64 = st.entity_combat.entity_pick_items.len() - 1u64
+                if i != last {
+                    st.entity_combat.entity_pick_items[i] = st.entity_combat.entity_pick_items[last]
+                }
+                let _: Option<SimEntityPickItem> = try { .Some(st.entity_combat.entity_pick_items.pop()?) } catch { std.NotFound { .. } => .None }
+            } else {
+                st.entity_combat.entity_pick_items[i] = SimEntityPickItem { entity_id, item_hash, meta_id }
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if item_hash != 0u64 {
+        st.entity_combat.entity_pick_items.push(SimEntityPickItem { entity_id, item_hash, meta_id })
+    }
+    true
+}

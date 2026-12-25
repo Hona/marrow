@@ -2762,7 +2762,7 @@ priv fn rt_event_from_frame(
         }
         let mb_flags: u32 = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
             | (if hook_bit == wire.HOOK_COMBAT_DAMAGE { wire.get_u16_le(frame_bytes, wire.HF_COMBAT_LOOT_TICKS_HELD).to_u32() << 8u32 } else { 0u32 })
-        if hook_bit == wire.HOOK_COMBAT_DAMAGE && (mb_flags & marrow.COMBAT_FLAG_ITEM_ENTITY) != 0u32 {
+        if hook_bit == wire.HOOK_COMBAT_DAMAGE && (mb_flags & (marrow.COMBAT_FLAG_ITEM_ENTITY | marrow.COMBAT_FLAG_PLAIN_ENTITY)) != 0u32 {
             ctx.flags = mb_flags
             ctx.block_hash = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
             if frame_bytes.len() >= wire.HF_COMBAT_LOOT_DROPS + 8u64 && frame_bytes[wire.HF_COMBAT_LOOT_DROP_COUNT] != 0u8 {

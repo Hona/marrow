@@ -524,6 +524,10 @@ pub const COMBAT_FLAG_IS_EXPLOSION: u32 = 1u32 << 7u32
 /// `CombatEventInfo.flags` bit 8: victim is an `ItemEntity` (`ItemEntity.hurtServer`); `weapon_hash` holds
 /// `damage_type_hash`, and `Core.event_context()` carries `(dim, x, y, z)`, `item_hash`, and `block_hash = damage_type_hash`.
 pub const COMBAT_FLAG_ITEM_ENTITY: u32 = 1u32 << 8u32
+/// `CombatEventInfo.flags` bit 9: victim is a non-living `MarrowPlainEntity` (`MarrowPlainEntity.hurtServer`);
+/// `weapon_hash` and `Core.event_context().block_hash` hold `damage_type_hash`, `item_hash` holds the attacker
+/// weapon hash (or `0`), and cancelling or setting damage `<= 0.0` prevents discarding the entity.
+pub const COMBAT_FLAG_PLAIN_ENTITY: u32 = 1u32 << 9u32
 
 /// Compact snapshot of the active `HOOK_COMBAT_DAMAGE` mailbox (`32` bytes, `@repr(C)`).
 @repr(C)
@@ -3206,6 +3210,9 @@ pub shareable service WorldRead {
     /// (`RecipeType.CRAFTING`, including vanilla special/transmute recipes and component-bearing outputs),
     /// writing per-slot remainders into `remainders` and returning the assembled output (empty if unmatched).
     fn match_crafting(dim: i32, width: u8, height: u8, grid: [StackHandle], mut remainders: [StackHandle]) -> StackHandle
+    /// Matches a single input stack against the live server `RecipeManager` for cooking recipe `kind`
+    /// (`COOKING_SMELTING`, `COOKING_BLASTING`, `COOKING_SMOKING`, or `COOKING_CAMPFIRE`). Server-only.
+    fn match_cooking(dim: i32, kind: u8, item_hash: u64, meta_id: u32) -> Option<CookingMatch>
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -3972,6 +3979,12 @@ pub const PLAYER_FLAG_FALL_FLYING: u32 = 1u32 << 13u32
 pub const PLAYER_FLAG_LEFT_HANDED: u32 = 1u32 << 14u32
 /// `PlayerVitals.flags` bit 15: player's eyes are submerged in water (`Entity.isUnderWater()`).
 pub const PLAYER_FLAG_UNDER_WATER: u32 = 1u32 << 15u32
+/// `PlayerVitals.flags` bit 16: player is on a climbable block (`LivingEntity.onClimbable()`).
+pub const PLAYER_FLAG_ON_CLIMBABLE: u32 = 1u32 << 16u32
+/// `PlayerVitals.flags` bit 17: player is actively using an item (`LivingEntity.isUsingItem()`).
+pub const PLAYER_FLAG_USING_ITEM: u32 = 1u32 << 17u32
+/// `PlayerVitals.flags` bit 18: player's arm swing animation is active (`LivingEntity.isSwinging()`).
+pub const PLAYER_FLAG_SWINGING: u32 = 1u32 << 18u32
 
 /// Vanilla survival game mode discriminant (`0`).
 pub const GAME_MODE_SURVIVAL: u8 = 0u8
@@ -4743,6 +4756,25 @@ pub shareable service WorldWrite {
     /// `on_redstone_wire()` returns so synchronous nested wire events avoid hook re-entry skips.
     /// Nested (`RWE_EV_FLAG_NESTED`) dispatches must pass an empty `ops` slice without `RWE_SUBMIT_HAS_MORE`.
     fn redstone_wire_submit_ops(ops: [u8], flags: u32) -> bool
+    /// Applies (`duration_ticks > 0`) or removes (`duration_ticks <= 0`) status effect `effect_hash` on
+    /// `entity_id` with explicit `EFFECT_APPLY_*` flags (independent `showIcon`, `REPLACE_SHORTER`, and
+    /// `BYPASS_HURT_TIME` for instantaneous effects). Removes vanilla-applied effects in live mode.
+    fn entity_effect_ex(entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, flags: u8) -> bool
+    /// Assigns (`table_id` non-empty `"ns:path"`, `<= 256` B) or clears (`""`) the `LootTable` and `seed`
+    /// (`0` picks a random seed) on a `RandomizableContainer` block entity at `(dim, x, y, z)`. Queued after
+    /// `set_block` and safe during `HOOK_CHUNK_GEN`.
+    fn set_container_loot_table(dim: i32, x: i32, y: i32, z: i32, table_id: str, seed: u64) -> bool
+    /// Returns the `THIS_ENTITY` and `ATTACKING_ENTITY` (or `LAST_DAMAGE_PLAYER`) IDs for the active
+    /// `HOOK_LOOT_MODIFY` dispatch, or `.None` outside that hook.
+    fn loot_actors() -> Option<LootActors>
+    /// Emits a vanilla or custom (`MGEV`) `GameEvent` at `(dim, pos)` with optional `source_entity`.
+    fn emit_game_event(dim: i32, pos: Vec3d, event_hash: u64, source_entity: ai.EntityId) -> bool
+    /// Sets (or clears when all six coordinates are `0.0`) a synced, persisted custom bounding box relative
+    /// to a `MarrowPlainEntity`'s position, clamped to `[-4.0, +4.0]` per axis.
+    fn entity_set_aabb(entity_id: u64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool
+    /// Sets (or clears when `item_hash == 0`) the synced, persisted `ItemStack` returned by
+    /// `MarrowPlainEntity.getPickResult()` on middle-click pick-block.
+    fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,

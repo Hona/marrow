@@ -83,7 +83,7 @@ public final class Mc264PillarGPr2Test {
         long h = Xxh64.hash("minecraft:zombie");
         int n = ServerEventCodec.encodeEntitySpawnEvent(
             buf, 0, ServerEventCodec.SPAWN_KIND_VILLAGE_SIEGE, 7, 0,
-            ServerEventCodec.SPAWN_FLAG_CHUNK_GEN | 0x80, -1, 12, h, 1.5, 64.0, -3.25);
+            ServerEventCodec.SPAWN_FLAG_CHUNK_GEN | 0x100, -1, 12, h, 1.5, 64.0, -3.25);
         checkEq(48, n, "encoded 48 B");
         ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
         checkEq((byte) 3, buf[0], "kind");

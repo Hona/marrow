@@ -1177,6 +1177,8 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == HC_MATCH_CRAFTING
         || op == HC_REDSTONE_WIRE_PROBE_BOX
         || op == HC_REDSTONE_WIRE_PROBE_BATCH
+        // 500..599: CombatEntityCodec (1 read-only)
+        || op == SYNC_OP_MATCH_COOKING
         // 200..299: DebugScreenCodec (5 read-only)
         || op == SYNC_OP_DEBUG_OVERLAY_STATE
         || op == SYNC_OP_DEBUG_ENTRIES_SNAPSHOT

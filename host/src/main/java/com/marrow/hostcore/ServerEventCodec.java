@@ -36,7 +36,9 @@ public final class ServerEventCodec {
     public static final int SPAWN_KIND_PATROL = 2;
     /** {@code EntitySpawnEvent.kind}: zombie village siege setup check. */
     public static final int SPAWN_KIND_VILLAGE_SIEGE = 3;
-    public static final int SPAWN_KIND_MAX = 3;
+    /** {@code EntitySpawnEvent.kind}: post-{@code Mob.finalizeSpawn} notification (non-cancellable). */
+    public static final int SPAWN_KIND_FINALIZE = 4;
+    public static final int SPAWN_KIND_MAX = 4;
     public static final int SPAWN_REASON_MAX = 18;
     public static final int MOB_CAT_MAX = 7;
 
@@ -46,7 +48,9 @@ public final class ServerEventCodec {
     public static final int SPAWN_FLAG_FRIENDLY = 1 << 3;
     public static final int SPAWN_FLAG_PERSISTENT = 1 << 4;
     public static final int SPAWN_FLAG_CHUNK_GEN = 1 << 5;
-    public static final int SPAWN_FLAGS_MASK = 0x3F;
+    public static final int SPAWN_FLAG_HARD = 1 << 6;
+    public static final int SPAWN_FLAG_BABY = 1 << 7;
+    public static final int SPAWN_FLAGS_MASK = 0xFF;
 
     /** Encodes a 48-byte {@code EntitySpawnEvent} into {@code dst} at {@code off}. */
     public static int encodeEntitySpawnEvent(
@@ -58,6 +62,25 @@ public final class ServerEventCodec {
         int flags,
         int dim,
         int playerId,
+        long entityTypeHash,
+        double x,
+        double y,
+        double z
+    ) {
+        return encodeEntitySpawnEvent(dst, off, kind, reason, category, flags, dim, playerId, 0, entityTypeHash, x, y, z);
+    }
+
+    /** Encodes a 48-byte {@code EntitySpawnEvent} with an explicit {@code padWord} (used for {@link #SPAWN_KIND_FINALIZE}). */
+    public static int encodeEntitySpawnEvent(
+        byte[] dst,
+        int off,
+        int kind,
+        int reason,
+        int category,
+        int flags,
+        int dim,
+        int playerId,
+        int padWord,
         long entityTypeHash,
         double x,
         double y,
@@ -75,7 +98,7 @@ public final class ServerEventCodec {
         dst[off + 3] = (byte) (flags & SPAWN_FLAGS_MASK);
         PlayerOpsCodec.putLe32(dst, off + 4, dim);
         PlayerOpsCodec.putLe32(dst, off + 8, playerId);
-        PlayerOpsCodec.putLe32(dst, off + 12, 0);
+        PlayerOpsCodec.putLe32(dst, off + 12, kind == SPAWN_KIND_FINALIZE ? padWord : 0);
         PlayerOpsCodec.putLe64(dst, off + 16, entityTypeHash);
         PlayerOpsCodec.putLe64(dst, off + 24, Double.doubleToRawLongBits(Double.isFinite(x) ? x : 0.0));
         PlayerOpsCodec.putLe64(dst, off + 32, Double.doubleToRawLongBits(Double.isFinite(y) ? y : 0.0));
@@ -133,6 +156,7 @@ public final class ServerEventCodec {
     public static final int ED_FLAG_HAS_COLLAR = 1 << 9;
     public static final int ED_FLAG_IS_PLAYER = 1 << 10;
     public static final int ED_FLAG_SPECTATOR = 1 << 11;
+    public static final int ED_FLAG_PICKUP_DELAY = 1 << 12;
 
     /** Exact wire size of one {@code EntityEffect} entry ({@code 20 B}). */
     public static final int ENTITY_EFFECT_BYTES = 20;

@@ -6479,6 +6479,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         while ri < rn { remainders[ri] = rem[ri]; ri += 1u64 }
         res
     }
+    fn match_cooking(_dim: i32, kind: u8, item_hash: u64, _meta_id: u32) -> Option<CookingMatch> {
+        std.sync.Shared.with_mutex<SimState, Option<CookingMatch>>(s, |mut st: SimState| -> Option<CookingMatch> {
+            sim_match_cooking_locked(st, kind, item_hash)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -9107,6 +9112,36 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn redstone_wire_submit_ops(ops: [u8], flags: u32) -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
             sim_rwe_submit_ops_locked(mut st.redstone_wire, ops, flags)
+        })
+    }
+    fn entity_effect_ex(entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, flags: u8) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_effect_ex_locked(mut st, entity_id, effect_hash, duration_ticks, amplifier, flags)
+        })
+    }
+    fn set_container_loot_table(dim: i32, x: i32, y: i32, z: i32, table_id: str, seed: u64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_set_container_loot_table_locked(mut st, dim, x, y, z, table_id, seed)
+        })
+    }
+    fn loot_actors() -> Option<LootActors> {
+        std.sync.Shared.with_mutex<SimState, Option<LootActors>>(s, |mut st: SimState| -> Option<LootActors> {
+            st.entity_combat.loot_actors
+        })
+    }
+    fn emit_game_event(dim: i32, pos: Vec3d, event_hash: u64, source_entity: ai.EntityId) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_emit_game_event_locked(mut st, dim, pos, event_hash, source_entity)
+        })
+    }
+    fn entity_set_aabb(entity_id: u64, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_aabb_locked(mut st, entity_id, min_x, min_y, min_z, max_x, max_y, max_z)
+        })
+    }
+    fn entity_set_pick_item(entity_id: u64, item_hash: u64, meta_id: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_entity_set_pick_item_locked(mut st, entity_id, item_hash, meta_id)
         })
     }
 

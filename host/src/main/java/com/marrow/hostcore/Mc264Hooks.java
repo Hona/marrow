@@ -225,6 +225,11 @@ public final class Mc264Hooks {
     public static final String CLS_PHANTOM_SPAWNER = "net/minecraft/world/level/levelgen/PhantomSpawner";
     public static final String CLS_PATROL_SPAWNER = "net/minecraft/world/level/levelgen/PatrolSpawner";
     public static final String CLS_VILLAGE_SIEGE = "net/minecraft/world/entity/ai/village/VillageSiege";
+    public static final String CLS_SUMMON_COMMAND = "net/minecraft/server/commands/SummonCommand";
+    public static final String DESC_MOB_FINALIZE_SPAWN =
+        "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/world/entity/SpawnGroupData;)Lnet/minecraft/world/entity/SpawnGroupData;";
+    public static final String DESC_ON_MOB_FINALIZE_SPAWN =
+        "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/DifficultyInstance;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/world/entity/SpawnGroupData;)Lnet/minecraft/world/entity/SpawnGroupData;";
     public static final String CLS_DEFAULT_ATTRIBUTES = "net/minecraft/world/entity/ai/attributes/DefaultAttributes";
     public static final String CLS_ENTITY_RENDERERS = "net/minecraft/client/renderer/entity/EntityRenderers";
     public static final String CLS_PARTICLE_RESOURCES = "net/minecraft/client/particle/ParticleResources";
@@ -719,7 +724,17 @@ public final class Mc264Hooks {
                     "checkSpawnRules",
                     "(Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
                 SPAWN_HOOKS, "onChunkGenCheckSpawnRules",
-                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z")
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;)Z"),
+            Hook.redirectInvoke(
+                "spawnCategoryForPosition",
+                "(Lnet/minecraft/world/entity/MobCategory;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/level/chunk/ChunkAccess;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/NaturalSpawner$SpawnPredicate;Lnet/minecraft/world/level/NaturalSpawner$AfterSpawnCallback;)V",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN),
+            Hook.redirectInvoke(
+                "spawnMobsForChunkGeneration",
+                "(Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/ChunkPos;Lnet/minecraft/util/RandomSource;)V",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
         )),
         Map.entry(CLS_BASE_SPAWNER, List.of(
             Hook.redirectInvoke(
@@ -730,7 +745,12 @@ public final class Mc264Hooks {
                     "checkSpawnObstruction",
                     "(Lnet/minecraft/world/level/LevelReader;)Z"),
                 SPAWN_HOOKS, "onBaseSpawnerCheckObstruction",
-                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelReader;)Z")
+                "(Lnet/minecraft/world/entity/Mob;Lnet/minecraft/world/level/LevelReader;)Z"),
+            Hook.redirectInvoke(
+                "serverTick",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
         )),
         Map.entry(CLS_SPAWN_UTIL, List.of(
             Hook.redirectInvoke(
@@ -752,7 +772,12 @@ public final class Mc264Hooks {
                     "checkSpawnRules",
                     "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
                 SPAWN_HOOKS, "onSpawnPlacementsCheck",
-                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z")
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
+            Hook.redirectInvoke(
+                "hurtServer",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+                InvokeMatch.first(CLS_ZOMBIE, "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
         )),
         Map.entry(CLS_TRIAL_SPAWNER, List.of(
             Hook.redirectInvoke(
@@ -763,7 +788,19 @@ public final class Mc264Hooks {
                     "checkSpawnRules",
                     "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
                 SPAWN_HOOKS, "onSpawnPlacementsCheck",
-                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z")
+                "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/world/level/ServerLevelAccessor;Lnet/minecraft/world/entity/EntitySpawnReason;Lnet/minecraft/core/BlockPos;Lnet/minecraft/util/RandomSource;)Z"),
+            Hook.redirectInvoke(
+                "spawnMob",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)Ljava/util/Optional;",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
+        )),
+        Map.entry(CLS_SUMMON_COMMAND, List.of(
+            Hook.redirectInvoke(
+                "createEntity",
+                "(Lnet/minecraft/commands/CommandSourceStack;Lnet/minecraft/core/Holder$Reference;Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/nbt/CompoundTag;Z)Lnet/minecraft/world/entity/Entity;",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
         )),
         Map.entry(CLS_PHANTOM_SPAWNER, List.of(
             Hook.redirectInvoke(
@@ -841,7 +878,12 @@ public final class Mc264Hooks {
                 "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/PostSpawnProcessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/EntitySpawnReason;ZZ)Lnet/minecraft/world/entity/Entity;",
                 SPAWN_HOOKS, "shouldVetoEntityTypeSpawn",
                 "(Lnet/minecraft/world/entity/EntityType;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/EntitySpawnReason;)Z",
-                Arg.THIS, Arg.aload(1), Arg.aload(3), Arg.aload(4))
+                Arg.THIS, Arg.aload(1), Arg.aload(3), Arg.aload(4)),
+            Hook.redirectInvoke(
+                "create",
+                "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/PostSpawnProcessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/EntitySpawnReason;ZZ)Lnet/minecraft/world/entity/Entity;",
+                InvokeMatch.first("net/minecraft/world/entity/Mob", "finalizeSpawn", DESC_MOB_FINALIZE_SPAWN),
+                SPAWN_HOOKS, "onMobFinalizeSpawn", DESC_ON_MOB_FINALIZE_SPAWN)
         )),
         Map.entry(CLS_SERVER_ENTITY_CALLBACKS, List.of(
             Hook.head("onTrackingStart", "(Lnet/minecraft/world/entity/Entity;)V",

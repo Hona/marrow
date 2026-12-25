@@ -88,6 +88,8 @@ pub const ED_FLAG_HAS_COLLAR: u32 = 1u32 << 9u32
 pub const ED_FLAG_IS_PLAYER: u32 = 1u32 << 10u32
 /// `EntityDetails.flags` bit 11: entity is in spectator mode.
 pub const ED_FLAG_SPECTATOR: u32 = 1u32 << 11u32
+/// `EntityDetails.flags` bit 12: entity is an `ItemEntity` with `hasPickUpDelay() == true`.
+pub const ED_FLAG_PICKUP_DELAY: u32 = 1u32 << 12u32
 /// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).
