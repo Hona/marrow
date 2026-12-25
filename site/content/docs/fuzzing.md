@@ -45,9 +45,9 @@ marrow fuzz --replay ./repros/repro.json --clot pack.clot --json
 
 | Mode | Behavior |
 |---|---|
-| `auto` | Strict equality on spill-on-break blocks. Unrecovered stateful container drops are recorded as non-failing `retained_unrecovered`. |
-| `strict` | Strict equality on every block. Unrecovered stateful container drops fail as `void`. |
-| `no-dupe` | Fails only on `dupe`, `over_max_stack`, surplus `self_drop_mismatch`, `trap`, or `timeout`. |
+| `auto` | Strict equality on spill-on-break blocks. Unrecovered stateful container drops are recorded as non-failing `retained_unrecovered`. Credits verified once-per-player first-join grants (1x mod-owned `TBL_ITEM`, 0x on empty-inventory rejoin and save/reload). |
+| `strict` | Strict equality on every block and join. Unrecovered stateful container drops fail as `void`, and first-join starter grants fail as `dupe`. |
+| `no-dupe` | Fails only on `dupe`, `over_max_stack`, surplus `self_drop_mismatch`, `trap`, or `timeout` (excluding verified once-per-player first-join grants). |
 
 Reported violation `kind` values are `dupe`, `void`, `meta_loss`, `over_max_stack`, `self_drop_mismatch`, `retained_unrecovered`, `trap`, and `timeout`.
 

@@ -1480,3 +1480,166 @@ test "cmd_fuzz_validator_drop_item_ex_full_hash_and_meta" {
     assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_PLAYER_OP, 0u16, fzt_make_drop_item_ex(pick, 256i64, 0u64))
     assert storage.MassLedger.get(v.dropped_canaries, pick, 0u32) == 256i64
 }
+
+test "cmd_fuzz_committed_break_self_drop_slack_and_dupe_guards" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let bh: u64 = std.hash.xxh64("fwaystones:waystone", 0u64)
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    FuzzValidator.register_item(mut v, "fwaystones:waystone", bh, 64i32, true)
+    let info_loot: FuzzBlockInfo = FuzzBlockInfo {
+        id: "fwaystones:waystone",
+        id_hash: bh,
+        wire_def_id: 1u32,
+        owner_mod: "fwaystones",
+        has_gui: true,
+        retains_on_break: false,
+        has_block_item: true,
+        has_loot_table: true,
+        self_drop_hash: bh,
+        self_drop_count: 1u8,
+    }
+    let info_noloot: FuzzBlockInfo = FuzzBlockInfo.clone_info(info_loot)
+    info_noloot.has_loot_table = false
+    let sh: [u64; 1] = [bh]
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+
+    // 1. Committed passive removal dropping 0 (with or without loot table / suppress) is Ok.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_noloot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+    assert FuzzValidator.check_final(v, .Strict, empty_pb).0 == .Ok
+
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_loot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, 0u32)
+    assert storage.MassLedger.get(v.dropped_self, bh, 0u32) == 0i64
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    // 2. Committed break dropping 1 (e.g. stateful retain-on-break) is Ok; dropping 2 is still SelfDropMismatch.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_noloot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(bh, 1i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    assert storage.MassLedger.get(v.committed_self_slack, bh, 0u32) == 0i64
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_noloot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(bh, 2i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .SelfDropMismatch
+    assert FuzzValidator.check_final(v, .NoDupe, empty_pb).0 == .SelfDropMismatch
+
+    // 3. Committed break dropping 1 must NOT grant slack to mask a subsequent normal break dropping 0.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_noloot, false)
+    FuzzValidator.record_block_place(mut v, 1u8, info_noloot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_DROP_ITEMS, 0u16, fzt_make_drop_items_1(bh, 1i64))
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    FuzzValidator.begin_block_break(mut v, 1u8)
+    assert FuzzValidator.finish_block_break(mut v, 1u8, false, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .SelfDropMismatch
+
+    // 4. Committed break dropping 0 + normal break dropping 0 still fails with min expected = 1, actual = 0.
+    FuzzValidator.reset_episode(mut v, empty_inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_noloot, false)
+    FuzzValidator.record_block_place(mut v, 1u8, info_noloot, false)
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    FuzzValidator.begin_block_break(mut v, 1u8)
+    assert FuzzValidator.finish_block_break(mut v, 1u8, false, wire.OUT_SUPPRESS_VANILLA_DROPS)
+    let (k4, d4): (storage.ViolationKind, Vec<FuzzDeltaRow>) = FuzzValidator.check_final(v, .Auto, empty_pb)
+    assert k4 == .SelfDropMismatch && d4.len() == 1u64 && d4[0u64].expected == 1i64 && d4[0u64].actual == 0i64
+
+    // 5. Committed break never relaxes canary-item conservation.
+    let inv: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 2i32, max_stack: 64i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv, sh)
+    FuzzValidator.record_block_place(mut v, 0u8, info_loot, false)
+    v.slots[0u64] = FuzzSlot.empty()
+    FuzzValidator.begin_block_break(mut v, 0u8)
+    assert FuzzValidator.finish_block_break(mut v, 0u8, true, 0u32)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+}
+
+test "cmd_fuzz_first_join_starter_grant_classification_and_budget" {
+    let v: FuzzValidator = FuzzValidator.new()
+    let note: u64 = std.hash.xxh64("theoneprobe:probenote", 0u64)
+    let coin: u64 = std.hash.xxh64("demo:coin", 0u64)
+    let iron: u64 = std.hash.xxh64("minecraft:iron_ingot", 0u64)
+    FuzzValidator.register_item(mut v, "theoneprobe:probenote", note, 1i32, true)
+    FuzzValidator.register_item(mut v, "demo:coin", coin, 64i32, true)
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+
+    // 1. Only mod-owned TBL_ITEM with exact total count 1 and plain/mod-created meta_id qualifies.
+    FuzzValidator.reset_episode(mut v, empty_inv, empty_sh)
+    let first: storage.MassLedger = storage.MassLedger.new()
+    storage.MassLedger.add(mut first, note, 0u32, 1i64)
+    storage.MassLedger.add(mut first, coin, 0u32, 2i64) // >1 rejected
+    storage.MassLedger.add(mut first, iron, 0u32, 1i64) // vanilla rejected
+    let cands: Vec<u64> = fh_classify_first_join_candidates(v, first)
+    assert cands.len() == 1u64 && cands[0u64] == note
+
+    // Host-seeded meta_id (1..=3) is rejected.
+    let seeded: storage.MassLedger = storage.MassLedger.new()
+    storage.MassLedger.add(mut seeded, note, 1u32, 1i64)
+    assert fh_classify_first_join_candidates(v, seeded).len() == 0u64
+
+    // 2. Rejoin / reload filter drops any item granted again on an empty-inventory rejoin.
+    let empty_l: storage.MassLedger = storage.MassLedger.new()
+    assert fh_filter_first_join_candidates(cands.view_of(), empty_l).len() == 1u64
+    let repeat_l: storage.MassLedger = storage.MassLedger.new()
+    storage.MassLedger.add(mut repeat_l, note, 0u32, 1i64)
+    assert fh_filter_first_join_candidates(cands.view_of(), repeat_l).len() == 0u64
+
+    // 3. Budget credits at most 1x on join; a second grant on rejoin is still caught as Dupe,
+    //    and losing the credited note later is still caught as Void.
+    FuzzValidator.reset_episode(mut v, empty_inv, empty_sh)
+    storage.MassLedger.add(mut v.first_join_budget, note, 0u32, 1i64)
+    let b1: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, note, FUZZ_PLAYER_EID, 0u32))
+    FuzzValidator.credit_first_join_grants(mut v, b1)
+    assert FuzzValidator.check_mid_episode(v, .Auto).is_none()
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Ok
+
+    // Second grant on rejoin -> Dupe.
+    let b2: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(1i32, 1i32, note, FUZZ_PLAYER_EID, 0u32))
+    FuzzValidator.credit_first_join_grants(mut v, b2)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Dupe
+
+    // Voiding the credited first-join note -> Void.
+    v.slots[0u64] = FuzzSlot.empty()
+    v.slots[1u64] = FuzzSlot.empty()
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+
+    // 4. Overwriting an existing vanilla slot during first join is still caught as Void.
+    let inv_i: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "minecraft:iron_ingot", item_hash: iron, count: 1i32, max_stack: 64i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv_i, empty_sh)
+    storage.MassLedger.add(mut v.first_join_budget, note, 0u32, 1i64)
+    let b3: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, note, FUZZ_PLAYER_EID, 0u32))
+    FuzzValidator.credit_first_join_grants(mut v, b3)
+    assert FuzzValidator.check_final(v, .Auto, empty_pb).0 == .Void
+
+    // 5. Pure meta_id shift (net +0) does not consume budget or inflate start_canaries.
+    let inv_n: [FuzzInvEntry; 1] = [FuzzInvEntry { slot: 0u8, item: "theoneprobe:probenote", item_hash: note, count: 1i32, max_stack: 1i32, meta_id: 0u32 }]
+    FuzzValidator.reset_episode(mut v, inv_n, empty_sh)
+    storage.MassLedger.add(mut v.first_join_budget, note, 0u32, 1i64)
+    let b4: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    let nblob: Vec<u8> = fzt_make_mcp1(component.KEY_CUSTOM_NAME, "note-read")
+    let ci: Vec<u8> = fzt_make_intern(0xA000_0001u32, 0u32, nblob.view_of(), false)
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_COMPONENT_INTERN, 0u16, ci.view_of())
+    assert FuzzValidator.apply_cmd(mut v, true, wire.CMD_SET_PLAYER_SLOT, 0u16, fzt_make_set_slot_v2(0i32, 1i32, note, FUZZ_PLAYER_EID, 0xA000_0001u32))
+    FuzzValidator.credit_first_join_grants(mut v, b4)
+    assert storage.MassLedger.get(v.first_join_budget, note, 0u32) == 1i64
+    assert storage.MassLedger.total_for_item(v.start_canaries, note) == 1i64
+}

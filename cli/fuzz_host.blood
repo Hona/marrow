@@ -1478,8 +1478,12 @@ pub struct FuzzValidator {
     pub self_block_hashes: Set<u64>
     /// Expected total placed self-block counts (keyed by `(block_hash, 0)`).
     pub expected_self: storage.MassLedger
+    /// Self-block counts permitted to be omitted on `EV_FLAG_COMMITTED` passive removals (never allows surplus).
+    pub committed_self_slack: storage.MassLedger
     /// Dropped self-block counts (keyed by `(block_hash, 0)`, ignoring `meta_id`).
     pub dropped_self: storage.MassLedger
+    /// Remaining once-per-episode verified first-join mod-item starter grants (keyed by `(item_hash, 0)`).
+    pub first_join_budget: storage.MassLedger
     /// Pending stateful `(block_hash, meta_id)` self-drops eligible for re-place + drain.
     pub stateful_self_drops: Vec<(u64, u32)>
     /// `true` when any stateful `meta_id != 0` self-drop or newly-interned mod-item drop occurred.
@@ -1488,6 +1492,8 @@ pub struct FuzzValidator {
     pub saw_over_max_stack: bool
     /// `true` while executing a `BlockBreak` dispatch (keeps `target.active` until `out_flags` check).
     pub in_block_break: bool
+    /// Observed self-drop count for the active breaking target right before `HOOK_BLOCK_BREAK`.
+    priv break_self_before: i64
     /// Placed target `A` (`0, 64, 2`).
     pub target_a: FuzzPlacedTarget
     /// Placed target `B` (`2, 64, 2`).
@@ -1580,11 +1586,14 @@ pub fn FuzzValidator.new() -> FuzzValidator {
         neighbor_gen: 0u64,
         self_block_hashes: Set.new<u64>(),
         expected_self: storage.MassLedger.new(),
+        committed_self_slack: storage.MassLedger.new(),
         dropped_self: storage.MassLedger.new(),
+        first_join_budget: storage.MassLedger.new(),
         stateful_self_drops: Vec.new<(u64, u32)>(),
         saw_stateful_container_drop: false,
         saw_over_max_stack: false,
         in_block_break: false,
+        break_self_before: 0i64,
         target_a: fh_empty_target(FH_TARGET_A_X, FH_TARGET_A_Y, FH_TARGET_A_Z),
         target_b: fh_empty_target(FH_TARGET_B_X, FH_TARGET_B_Y, FH_TARGET_B_Z),
         rejections: Vec.new<str>(),
@@ -2197,11 +2206,14 @@ pub fn FuzzValidator.reset_episode(mut v: FuzzValidator, initial_inv: [FuzzInvEn
     v.neighbor_face = 255u8
     v.self_block_hashes.clear()
     storage.MassLedger.clear(mut v.expected_self)
+    storage.MassLedger.clear(mut v.committed_self_slack)
     storage.MassLedger.clear(mut v.dropped_self)
+    storage.MassLedger.clear(mut v.first_join_budget)
     v.stateful_self_drops.clear()
     v.saw_stateful_container_drop = false
     v.saw_over_max_stack = false
     v.in_block_break = false
+    v.break_self_before = 0i64
     v.target_a = fh_empty_target(FH_TARGET_A_X, FH_TARGET_A_Y, FH_TARGET_A_Z)
     v.target_b = fh_empty_target(FH_TARGET_B_X, FH_TARGET_B_Y, FH_TARGET_B_Z)
     v.rejections.clear()
@@ -2859,16 +2871,45 @@ pub fn FuzzValidator.record_block_place(
     }
 }
 
+priv fn fh_observed_self_count(v: FuzzValidator, drop_h: u64) -> i64 {
+    if drop_h == 0u64 { return 0i64 }
+    let total: i64 = storage.MassLedger.get(v.dropped_self, drop_h, 0u32)
+    let i: u64 = 0u64
+    while i < FUZZ_PLAYER_INV_SLOTS {
+        let s: FuzzSlot = v.slots[i]
+        if !FuzzSlot.is_empty(s) && s.item_hash == drop_h {
+            total += s.count.to_i64()
+        }
+        i += 1u64
+    }
+    if !FuzzSlot.is_empty(v.carried) && v.carried.item_hash == drop_h {
+        total += v.carried.count.to_i64()
+    }
+    total
+}
+
+/// Marks the start of a `HOOK_BLOCK_BREAK` dispatch for `target_idx` and snapshots its
+/// currently observed self-drop count so `finish_block_break` can measure per-break gains.
+pub fn FuzzValidator.begin_block_break(mut v: FuzzValidator, target_idx: u8) {
+    let drop_h: u64 = if target_idx == 0u8 { v.target_a.self_drop_hash } else { v.target_b.self_drop_hash }
+    v.in_block_break = true
+    v.break_self_before = fh_observed_self_count(v, drop_h)
+}
+
 /// Applies `OUT_SUPPRESS_VANILLA_DROPS` and `OUT_CANCEL_EVENT` self-block accounting
-/// after a Survival `HOOK_BLOCK_BREAK` dispatch and `server_cmd` drain.
+/// after a `HOOK_BLOCK_BREAK` dispatch and `server_cmd` drain.
 /// Returns `true` when the block was actually removed.
 pub fn FuzzValidator.finish_block_break(mut v: FuzzValidator, target_idx: u8, committed: bool, out_flags: u32) -> bool {
     v.in_block_break = false
+    let before_self: i64 = v.break_self_before
+    v.break_self_before = 0i64
     let active: bool = if target_idx == 0u8 { v.target_a.active } else { v.target_b.active }
     if !active { return false }
     let cleared: bool = if target_idx == 0u8 { v.target_a.cleared_by_cmd } else { v.target_b.cleared_by_cmd }
     let bh: u64 = if target_idx == 0u8 { v.target_a.block_hash } else { v.target_b.block_hash }
     let has_vanilla: bool = if target_idx == 0u8 { v.target_a.has_vanilla_self_drop } else { v.target_b.has_vanilla_self_drop }
+    let drop_h: u64 = if target_idx == 0u8 { v.target_a.self_drop_hash } else { v.target_b.self_drop_hash }
+    let drop_c: u8 = if target_idx == 0u8 { v.target_a.self_drop_count } else { v.target_b.self_drop_count }
     let cancelled: bool = (out_flags & wire.OUT_CANCEL_EVENT) != 0u32
     let suppress: bool = (out_flags & wire.OUT_SUPPRESS_VANILLA_DROPS) != 0u32
     if cancelled && !committed && !cleared {
@@ -2881,11 +2922,66 @@ pub fn FuzzValidator.finish_block_break(mut v: FuzzValidator, target_idx: u8, co
         v.target_b.active = false
         v.target_b.cleared_by_cmd = false
     }
-    // Only synthesize a 1x vanilla self-drop when the block has both a TBL_ITEM and a block loot table.
-    if !suppress && !cancelled && has_vanilla && bh != 0u64 {
+    if committed {
+        // Match MarrowBlock.affectNeighborsAfterRemoval / /setblock air: EV_FLAG_COMMITTED is a
+        // passive, non-cancellable removal that never runs vanilla playerDestroy. Allow omitting
+        // the self-drop (0..=drop_c) while keeping expected_self as a hard upper bound against
+        // dupes and keeping canary-item conservation unchanged.
+        if drop_h != 0u64 && drop_c > 0u8 {
+            let after_self: i64 = fh_observed_self_count(v, drop_h)
+            let gained: i64 = if after_self > before_self { after_self - before_self } else { 0i64 }
+            let want: i64 = drop_c.to_i64()
+            if gained < want {
+                storage.MassLedger.add(mut v.committed_self_slack, drop_h, 0u32, want - gained)
+            }
+        }
+    } else if !suppress && !cancelled && has_vanilla && bh != 0u64 {
+        // Only synthesize a 1x vanilla self-drop when the block has both a TBL_ITEM and a block loot table.
         storage.MassLedger.add(mut v.dropped_self, bh, 0u32, 1i64)
     }
     true
+}
+
+/// Credits up to the remaining per-episode `first_join_budget` for verified once-per-player
+/// mod-owned starter items actually gained during a `HOOK_PLAYER_JOIN` dispatch.
+/// Never subtracts missing items, never credits vanilla or host-seeded items, and never exceeds
+/// the net per-item increase (so pure `meta_id` shifts and slot overwrites are never masked).
+pub fn FuzzValidator.credit_first_join_grants(mut v: FuzzValidator, before: storage.MassLedger) {
+    if storage.MassLedger.is_empty(v.first_join_budget) || v.saw_over_max_stack || before.overflowed {
+        return
+    }
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let after: storage.MassLedger = FuzzValidator.outside_canary_ledger(v, empty_pb)
+    if after.overflowed {
+        return
+    }
+    let i: u64 = 0u64
+    while i < after.entries.len() {
+        let e: storage.MassEntry = after.entries[i]
+        i += 1u64
+        if e.count <= 0i64 { continue }
+        let rem: i64 = storage.MassLedger.get(v.first_join_budget, e.item_hash, 0u32)
+        if rem <= 0i64 { continue }
+        if !FuzzValidator.is_mod_item(v, e.item_hash) || v.self_block_hashes.contains(e.item_hash) {
+            continue
+        }
+        if e.meta_id != 0u32 && !fh_cid_is_mod_created(v, e.meta_id) {
+            continue
+        }
+        let prev: i64 = storage.MassLedger.get(before, e.item_hash, e.meta_id)
+        if prev < 0i64 || e.count <= prev { continue }
+        let prev_tot: i64 = storage.MassLedger.total_for_item(before, e.item_hash)
+        let after_tot: i64 = storage.MassLedger.total_for_item(after, e.item_hash)
+        if prev_tot < 0i64 || after_tot <= prev_tot { continue }
+        let gained: i64 = e.count - prev
+        let tot_gained: i64 = after_tot - prev_tot
+        let cap: i64 = if gained < tot_gained { gained } else { tot_gained }
+        let credit: i64 = if cap < rem { cap } else { rem }
+        if credit > 0i64 {
+            storage.MassLedger.add(mut v.start_canaries, e.item_hash, e.meta_id, credit)
+            storage.MassLedger.sub(mut v.first_join_budget, e.item_hash, 0u32, credit)
+        }
+    }
 }
 
 priv fn fh_is_target_pos(v: FuzzValidator, dim: i32, x: i32, y: i32, z: i32) -> bool {
@@ -3032,6 +3128,62 @@ priv fn fh_is_benign_mod_meta_shift(v: FuzzValidator, deltas: [storage.MassDelta
     true
 }
 
+/// Checks `actual_self` against `v.expected_self`, allowing shortfall up to `v.committed_self_slack`
+/// from `EV_FLAG_COMMITTED` passive removals while always rejecting any surplus above `expected_self`.
+priv fn fh_check_self_conservation(
+    v: FuzzValidator,
+    actual_self: storage.MassLedger,
+    mode: FuzzOracleMode,
+) -> Option<Vec<FuzzDeltaRow>> {
+    if mode == .NoDupe {
+        let srep: storage.ConservationReport = storage.MassLedger.check_le(v.expected_self, actual_self)
+        if srep.kind != .Ok {
+            return .Some(fh_label_deltas(v, srep.deltas.view_of()))
+        }
+        return .None
+    }
+    if storage.MassLedger.is_empty(v.committed_self_slack) && !v.committed_self_slack.overflowed {
+        let srep: storage.ConservationReport = storage.MassLedger.check_eq(v.expected_self, actual_self)
+        if srep.kind != .Ok {
+            return .Some(fh_label_deltas(v, srep.deltas.view_of()))
+        }
+        return .None
+    }
+    let diffs: Vec<storage.MassDelta> = storage.MassLedger.diff(v.expected_self, actual_self)
+    if v.expected_self.overflowed || actual_self.overflowed || v.committed_self_slack.overflowed {
+        return .Some(fh_label_deltas(v, diffs.view_of()))
+    }
+    let bad: Vec<storage.MassDelta> = Vec.new<storage.MassDelta>()
+    let i: u64 = 0u64
+    while i < diffs.len() {
+        let d: storage.MassDelta = diffs[i]
+        if d.actual > d.expected || d.actual < 0i64 || d.expected < 0i64 {
+            bad.push(d)
+        } else {
+            let slack: i64 = storage.MassLedger.get(v.committed_self_slack, d.item_hash, d.meta_id)
+            let min_exp: i64 = if slack > 0i64 {
+                if slack >= d.expected { 0i64 } else { d.expected - slack }
+            } else {
+                d.expected
+            }
+            if d.actual < min_exp {
+                bad.push(storage.MassDelta {
+                    item_hash: d.item_hash,
+                    meta_id: d.meta_id,
+                    expected: min_exp,
+                    actual: d.actual,
+                })
+            }
+        }
+        i += 1u64
+    }
+    if bad.len() > 0u64 {
+        .Some(fh_label_deltas(v, bad.view_of()))
+    } else {
+        .None
+    }
+}
+
 /// Checks end-of-episode canary and self-block conservation after teardown.
 pub fn FuzzValidator.check_final(
     v: FuzzValidator,
@@ -3079,13 +3231,8 @@ pub fn FuzzValidator.check_final(
     if !FuzzSlot.is_empty(v.carried) && v.self_block_hashes.contains(v.carried.item_hash) {
         storage.MassLedger.add(mut actual_self, v.carried.item_hash, 0u32, v.carried.count.to_i64())
     }
-    let srep: storage.ConservationReport = if mode == .NoDupe {
-        storage.MassLedger.check_le(v.expected_self, actual_self)
-    } else {
-        storage.MassLedger.check_eq(v.expected_self, actual_self)
-    }
-    if srep.kind != .Ok {
-        return (.SelfDropMismatch, fh_label_deltas(v, srep.deltas.view_of()))
+    if fh_check_self_conservation(v, actual_self, mode) is .Some(sdeltas) {
+        return (.SelfDropMismatch, move sdeltas)
     }
     (.Ok, Vec.new<FuzzDeltaRow>())
 }
@@ -3522,6 +3669,9 @@ pub struct FuzzHost {
     pub all_blocks: Vec<FuzzBlockInfo>
     /// Mod-owned items discovered from merged `MCNT` `TBL_ITEM`.
     pub mod_items: Vec<FuzzItemInfo>
+    /// Mod-owned `TBL_ITEM` hashes verified to grant strictly 1x on a fresh world's first join and 0x on rejoin/reload.
+    pub first_join_grants: Vec<u64>
+    priv first_join_probed: bool
     /// `true` once `QUERY_PORT_BUS_JSON` (`31`) succeeded, or `false` if unsupported/empty.
     pub port_bus_supported: bool
 }
@@ -3680,6 +3830,8 @@ pub fn FuzzHost.open(
         val: FuzzValidator.new(),
         all_blocks: Vec.new<FuzzBlockInfo>(),
         mod_items: Vec.new<FuzzItemInfo>(),
+        first_join_grants: Vec.new<u64>(),
+        first_join_probed: false,
         port_bus_supported: false,
     }
 
@@ -4551,6 +4703,19 @@ priv fn fh_join_player(mut h: FuzzHost) needs { sys.SysC } {
     let _of: u32 = fh_dispatch(mut h, wire.HOOK_PLAYER_JOIN)
 }
 
+priv fn fh_join_player_and_credit(mut h: FuzzHost) needs { sys.SysC } {
+    if storage.MassLedger.is_empty(h.val.first_join_budget) {
+        fh_join_player(mut h)
+        fh_drain_rings(mut h)
+        return
+    }
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    let before: storage.MassLedger = FuzzValidator.outside_canary_ledger(h.val, empty_pb)
+    fh_join_player(mut h)
+    fh_drain_rings(mut h)
+    FuzzValidator.credit_first_join_grants(mut h.val, before)
+}
+
 priv fn fh_leave_player(mut h: FuzzHost) needs { sys.SysC } {
     if !h.val.player_joined { return }
     let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(FUZZ_PLAYER_EID)
@@ -4685,7 +4850,7 @@ priv fn fh_break_target(mut h: FuzzHost, target_idx: u8, committed: bool) -> boo
     let z: i32 = if target_idx == 0u8 { h.val.target_a.z } else { h.val.target_b.z }
     let def_id: u32 = if target_idx == 0u8 { h.val.target_a.wire_def_id } else { h.val.target_b.wire_def_id }
     if target_idx == 0u8 { h.val.target_a.cleared_by_cmd = false } else { h.val.target_b.cleared_by_cmd = false }
-    h.val.in_block_break = true
+    FuzzValidator.begin_block_break(mut h.val, target_idx)
     let pos64: u64 = fuzz_pack_pos64(x, y, z)
     let (lo, hi): (i32, i32) = fh_u64_to_i32_pair(pos64)
     // Survival break with valid harvest tool: set RT_EV_MOD_CAN_HARVEST (128), never RT_EV_MOD_CREATIVE (32).
@@ -4954,6 +5119,7 @@ pub fn FuzzHost.discover_target_blocks(
         h.val.saw_stateful_container_drop = false
         h.val.self_block_hashes.clear()
         storage.MassLedger.clear(mut h.val.expected_self)
+        storage.MassLedger.clear(mut h.val.committed_self_slack)
         storage.MassLedger.clear(mut h.val.dropped_self)
         storage.MassLedger.clear(mut h.val.dropped_canaries)
         h.val.stateful_self_drops.clear()
@@ -4967,7 +5133,11 @@ pub fn FuzzHost.discover_target_blocks(
         h.all_blocks[bi].has_gui = is_gui
         info.has_gui = is_gui
         fh_close_screen_clean(mut h)
-        let _br: bool = fh_break_target(mut h, 0u8, true)
+        // Match Mc264Adapter.onBeforeDestroyBlock and run_episode teardown: probe a normal
+        // cancellable Survival break first, falling back to committed only if cancelled.
+        if !fh_break_target(mut h, 0u8, false) && h.val.target_a.active {
+            let _br: bool = fh_break_target(mut h, 0u8, true)
+        }
         if h.val.saw_stateful_container_drop {
             h.all_blocks[bi].retains_on_break = true
             info.retains_on_break = true
@@ -5010,6 +5180,156 @@ pub fn FuzzHost.discover_target_blocks(
         move all_out
     }
     FuzzDiscoveryResult { targets: move chosen, trapped_block: move trapped_block }
+}
+
+/// Returns distinct mod-owned `TBL_ITEM` hashes granted at exact count `1` (plain or freshly
+/// mod-interned `meta_id`, never vanilla canaries or host-seeded patches) on an empty-inventory
+/// first `HOOK_PLAYER_JOIN`.
+priv fn fh_classify_first_join_candidates(v: FuzzValidator, first_out: storage.MassLedger) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if v.saw_over_max_stack || first_out.overflowed || first_out.entries.len() == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < first_out.entries.len() {
+        let e: storage.MassEntry = first_out.entries[i]
+        i += 1u64
+        if e.count != 1i64 { continue }
+        if !FuzzValidator.is_mod_item(v, e.item_hash) { continue }
+        if e.meta_id != 0u32 && !fh_cid_is_mod_created(v, e.meta_id) { continue }
+        if storage.MassLedger.total_for_item(first_out, e.item_hash) != 1i64 { continue }
+        if !out.contains(e.item_hash) {
+            out.push(e.item_hash)
+        }
+    }
+    out
+}
+
+/// Retains only candidate first-join item hashes that produced zero items on a subsequent
+/// empty-inventory join (rejecting every-join and toss-and-relog dupes).
+priv fn fh_filter_first_join_candidates(cands: [u64], later_out: storage.MassLedger) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if later_out.overflowed {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let ih: u64 = cands[i]
+        if storage.MassLedger.total_for_item(later_out, ih) == 0i64 {
+            out.push(ih)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fh_clear_probe_items(mut v: FuzzValidator) {
+    v.slots = [FuzzSlot.empty(); 41]
+    v.carried = FuzzSlot.empty()
+    storage.MassLedger.clear(mut v.dropped_canaries)
+    storage.MassLedger.clear(mut v.external_ports)
+}
+
+/// Reloads the currently bound `world_dir` after `HOOK_WORLD_SAVE` (matching `.SaveAndReload`).
+priv fn fh_reload_bound_world(mut h: FuzzHost) needs { sys.SysC } {
+    fh_clear_input_frame(h.frame)
+    fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+    h.val.screen_open = false
+    h.val.active_screen_id = 0u16
+    h.active_target_owner = ""
+    fh_sync_screen_to_runtime(mut h)
+    h.last_ui = FuzzUiTree.empty()
+    // Match HostCoreRuntime.stopServerInternal -> clearComponentInterns (without HOOK_SHUTDOWN):
+    // clear interned meta_ids, reset cursor to JVM_META_ID_MIN, discard stale mirror/delta
+    // frames, notify marrow.ctl.component_reset, and emit MCD1 eviction tombstones before
+    // any post-reload definition frame.
+    let had_comp_ring: bool = fh_ring_clear_had_data(h.component_delta)
+    let snap: FuzzReloadSnapshot = FuzzValidator.begin_world_reload(mut h.val)
+    if snap.evicted_meta_ids.len() > 0u64 || had_comp_ring {
+        fh_notify_component_reset(h.rt, h.val.component_epoch)
+    }
+    let evict_rec_bytes: u64 = FH_RING_PREFIX_BYTES + component.DELTA_HEADER_BYTES
+    if snap.evicted_meta_ids.len() <= (FH_COMPONENT_DELTA_CAP / 2u64) / evict_rec_bytes {
+        let _ev: u64 = fh_publish_mcd1_evicts(h.component_delta, snap.evicted_meta_ids.view_of())
+    }
+    fh_ring_discard_all(h.item_details)
+    fh_ring_discard_all(h.port_mirror)
+    fh_ring_discard_all(h.entity_mirror)
+    fh_ring_discard_all(h.chunk_ingest)
+    fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, 0u64)
+    let _ld: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_LOAD)
+    fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, h.chunk_ingest)
+    // Drain HOOK_WORLD_LOAD commands while the table is empty so stale meta_ids fail closed
+    // and mods re-interning saved MCP1 bytes register before saved host items re-intern.
+    fh_drain_rings(mut h)
+    let published: Vec<u32> = FuzzValidator.finish_world_reload(mut h.val, move snap)
+    let _pub: u64 = fh_publish_mcd1_ids(h.component_delta, mut h.val, published.view_of())
+    fh_publish_arena_chunks(mut h)
+    // Clear both keys_tapped_tick and keys_tapped_frame across reload (matches fh_load_fresh_empty_world).
+    let _ct: u32 = fh_dispatch(mut h, wire.HOOK_CLIENT_TICK)
+    let _fe: u32 = fh_dispatch(mut h, wire.HOOK_FRAME_END)
+    fh_drain_rings(mut h)
+}
+
+/// Probes once per worker for idempotent, persisted, once-per-player first-join starter items
+/// (such as a mod's guide book or note). Grants are recorded only when a fresh empty world with
+/// an empty inventory receives strictly 1x of a mod-owned `TBL_ITEM` on the first join, 0x after
+/// clearing the inventory and rejoining, and 0x after saving, reloading, clearing, and rejoining.
+/// Returns `true` when a runtime trap or blocked world load occurred.
+pub fn FuzzHost.probe_first_join_grants(mut h: FuzzHost) -> bool needs { sys.SysC, std.sys.Fs } {
+    if h.first_join_probed {
+        return false
+    }
+    h.first_join_probed = true
+    h.first_join_grants.clear()
+    if h.mod_items.len() == 0u64 {
+        return false
+    }
+    if !fh_load_fresh_empty_world(mut h) {
+        return true
+    }
+    let empty_inv: [FuzzInvEntry; 0] = []
+    let empty_sh: [u64; 0] = []
+    let empty_pb: [FuzzPortBusEntry; 0] = []
+    FuzzValidator.reset_episode(mut h.val, empty_inv, empty_sh)
+    let _pub: u64 = fh_publish_all_mcd1(h.component_delta, mut h.val)
+    fh_join_player(mut h)
+    fh_drain_rings(mut h)
+    if fh_check_trapped(mut h) {
+        return true
+    }
+    let first_out: storage.MassLedger = FuzzValidator.outside_canary_ledger(h.val, empty_pb)
+    let cands: Vec<u64> = fh_classify_first_join_candidates(h.val, first_out)
+    if cands.len() > 0u64 {
+        // 1. Toss-and-relog check (same live world, empty inventory).
+        fh_leave_player(mut h)
+        fh_clear_probe_items(mut h.val)
+        fh_join_player(mut h)
+        fh_drain_rings(mut h)
+        if fh_check_trapped(mut h) {
+            return true
+        }
+        let rejoin_out: storage.MassLedger = FuzzValidator.outside_canary_ledger(h.val, empty_pb)
+        cands = fh_filter_first_join_candidates(cands.view_of(), rejoin_out)
+    }
+    if cands.len() > 0u64 {
+        // 2. Persistence check (leave, save, reload same world, empty inventory, rejoin).
+        fh_leave_player(mut h)
+        let _sv: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
+        fh_drain_rings(mut h)
+        fh_clear_probe_items(mut h.val)
+        fh_reload_bound_world(mut h)
+        fh_join_player(mut h)
+        fh_drain_rings(mut h)
+        if fh_check_trapped(mut h) {
+            return true
+        }
+        let reload_out: storage.MassLedger = FuzzValidator.outside_canary_ledger(h.val, empty_pb)
+        cands = fh_filter_first_join_candidates(cands.view_of(), reload_out)
+    }
+    h.first_join_grants = move cands
+    fh_leave_and_save_current_world(mut h)
+    fh_check_trapped(mut h)
 }
 
 /// Computes `(self_drop_hash, self_drop_count)` (count capped at `0` or `1`) from a clean
@@ -5233,8 +5553,7 @@ priv fn fh_exec_net_c2s(mut h: FuzzHost, st: FuzzStep) needs { sys.SysC } {
 
 priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys.SysC } {
     if !h.val.player_joined && st.op != .ServerTick && st.op != .SaveAndReload {
-        fh_join_player(mut h)
-        fh_drain_rings(mut h)
+        fh_join_player_and_credit(mut h)
     }
 
     fh_advance_time_ms(mut h, st.dt_ms)
@@ -5404,7 +5723,7 @@ priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys
             fh_leave_player(mut h)
             if st.flag_a {
                 fh_clear_faults(mut h)
-                fh_join_player(mut h)
+                fh_join_player_and_credit(mut h)
             }
         },
         .SaveAndReload => {
@@ -5421,47 +5740,11 @@ priv fn fh_exec_step(mut h: FuzzHost, ep: FuzzEpisode, st: FuzzStep) needs { sys
                 let _sv_retry: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_SAVE)
                 fh_drain_rings(mut h)
             }
-            fh_clear_input_frame(h.frame)
-            fh_mem_write_u64(h.frame + wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
-            h.val.screen_open = false
-            h.val.active_screen_id = 0u16
-            h.active_target_owner = ""
-            fh_sync_screen_to_runtime(mut h)
-            h.last_ui = FuzzUiTree.empty()
-            // Match HostCoreRuntime.stopServerInternal -> clearComponentInterns (without HOOK_SHUTDOWN):
-            // clear interned meta_ids, reset cursor to JVM_META_ID_MIN, discard stale mirror/delta
-            // frames, notify marrow.ctl.component_reset, and emit MCD1 eviction tombstones before
-            // any post-reload definition frame.
-            let had_comp_ring: bool = fh_ring_clear_had_data(h.component_delta)
-            let snap: FuzzReloadSnapshot = FuzzValidator.begin_world_reload(mut h.val)
-            if snap.evicted_meta_ids.len() > 0u64 || had_comp_ring {
-                fh_notify_component_reset(h.rt, h.val.component_epoch)
-            }
-            let evict_rec_bytes: u64 = FH_RING_PREFIX_BYTES + component.DELTA_HEADER_BYTES
-            if snap.evicted_meta_ids.len() <= (FH_COMPONENT_DELTA_CAP / 2u64) / evict_rec_bytes {
-                let _ev: u64 = fh_publish_mcd1_evicts(h.component_delta, snap.evicted_meta_ids.view_of())
-            }
-            fh_ring_discard_all(h.item_details)
-            fh_ring_discard_all(h.port_mirror)
-            fh_ring_discard_all(h.entity_mirror)
-            fh_ring_discard_all(h.chunk_ingest)
-            fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, 0u64)
-            let _ld: u32 = fh_dispatch(mut h, wire.HOOK_WORLD_LOAD)
-            fh_mem_write_u64(h.frame + wire.HF_MAIN_CHUNK_BUF_ADDR, h.chunk_ingest)
-            // Drain HOOK_WORLD_LOAD commands while the table is empty so stale meta_ids fail closed
-            // and mods re-interning saved MCP1 bytes register before saved host items re-intern.
-            fh_drain_rings(mut h)
-            let published: Vec<u32> = FuzzValidator.finish_world_reload(mut h.val, move snap)
-            let _pub: u64 = fh_publish_mcd1_ids(h.component_delta, mut h.val, published.view_of())
-            fh_publish_arena_chunks(mut h)
-            // Clear both keys_tapped_tick and keys_tapped_frame across reload (matches fh_load_fresh_empty_world).
-            let _ct: u32 = fh_dispatch(mut h, wire.HOOK_CLIENT_TICK)
-            let _fe: u32 = fh_dispatch(mut h, wire.HOOK_FRAME_END)
-            fh_drain_rings(mut h)
+            fh_reload_bound_world(mut h)
             if h.val.neighbor_active {
                 fh_republish_neighbor_port(mut h)
             }
-            fh_join_player(mut h)
+            fh_join_player_and_credit(mut h)
         },
         .NetC2s => {
             fh_exec_net_c2s(mut h, st)
@@ -5573,6 +5856,24 @@ pub fn FuzzHost.run_episode(
         bi += 1u64
     }
 
+    if mode != .Strict && !h.first_join_probed {
+        if FuzzHost.probe_first_join_grants(mut h) {
+            let why: str = if h.last_world_load_err.len() > 0u64 {
+                h.last_world_load_err.clone()
+            } else {
+                "FIRST_JOIN_PROBE_TRAP"
+            }
+            return FuzzEpisodeOutcome {
+                kind: .Trap,
+                fail_step: .None,
+                steps_executed: 0u64,
+                trapped: true,
+                deltas: Vec.new<FuzzDeltaRow>(),
+                host_rejections: [move why],
+            }
+        }
+    }
+
     if !fh_load_fresh_empty_world(mut h) {
         let why: str = if h.last_world_load_err.len() > 0u64 {
             h.last_world_load_err.clone()
@@ -5590,9 +5891,18 @@ pub fn FuzzHost.run_episode(
     }
 
     FuzzValidator.reset_episode(mut h.val, ep.initial_inv.view_of(), self_hashes.view_of())
+    if mode != .Strict {
+        let gi: u64 = 0u64
+        while gi < h.first_join_grants.len() {
+            let gh: u64 = h.first_join_grants[gi]
+            if !h.val.self_block_hashes.contains(gh) {
+                storage.MassLedger.add(mut h.val.first_join_budget, gh, 0u32, 1i64)
+            }
+            gi += 1u64
+        }
+    }
     let _pub_ep: u64 = fh_publish_all_mcd1(h.component_delta, mut h.val)
-    fh_join_player(mut h)
-    fh_drain_rings(mut h)
+    fh_join_player_and_credit(mut h)
 
     // Place target A (and B if listed) and open A's GUI so step 0 can interact immediately.
     if ep.blocks.len() > 0u64 {
@@ -5669,8 +5979,7 @@ pub fn FuzzHost.run_episode(
     // Teardown: ALWAYS faults OFF + K=8 ticks + close screen + flush ticks + retain-on-break drain + Survival break + K=8 ticks + save.
     fh_clear_faults(mut h)
     if !h.val.player_joined {
-        fh_join_player(mut h)
-        fh_drain_rings(mut h)
+        fh_join_player_and_credit(mut h)
     }
     fh_dispatch_server_ticks(mut h, FUZZ_TEARDOWN_TICKS, true)
     fh_close_screen_clean(mut h)
