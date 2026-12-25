@@ -365,6 +365,7 @@ public final class SyncOpRegistryTest {
         check(mutatingOps.contains("HC_LEVEL_EVENT"), "level_event must be mutating");
         check(mutatingOps.contains("HC_SET_BLOCK_IMITATE"), "set_block_imitate must be mutating");
         check(mutatingOps.contains("SYNC_OP_CLIENT_OPTION_INT_SET"), "client_option_int_set must be mutating");
+        check(mutatingOps.contains("SYNC_OP_EXPLODE"), "explode must be mutating");
         check(readOnlyOps.contains("HC_MATCH_CRAFTING"), "match_crafting must stay read-only");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_DAMAGE_EVENTS"), "client_damage_events is a read-only ring read");
         check(readOnlyOps.contains("SYNC_OP_CLIENT_BLOCK_EVENTS"), "client_block_events is a read-only ring read");

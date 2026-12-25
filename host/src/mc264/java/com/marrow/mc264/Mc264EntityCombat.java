@@ -20,12 +20,21 @@ import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
+import net.minecraft.core.particles.ExplosionParticleInfo;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.util.Mth;
+import net.minecraft.util.random.WeightedList;
 import net.minecraft.world.RandomizableContainer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageType;
@@ -33,6 +42,7 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -42,10 +52,14 @@ import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Explosion;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.ServerExplosion;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.gameevent.GameEvent;
 import net.minecraft.world.level.gameevent.vibrations.VibrationSystem;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.phys.Vec3;
 
@@ -88,7 +102,222 @@ final class Mc264EntityCombat {
         if (op == CombatEntityCodec.SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT) {
             return Mc264WorldOps.syncItemSetDefaultComponentsSnbt(srv, adapter, in, inLen, out, outCap);
         }
+        if (op == CombatEntityCodec.SYNC_OP_EXPLODE) {
+            return syncExplode(srv, adapter, in, inLen, out, outCap);
+        }
         return -3;
+    }
+
+    /** Lazily initialized mirror of {@code Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES} (avoids Bootstrap in clinit). */
+    private static volatile WeightedList<ExplosionParticleInfo> defaultExplosionBlockParticles;
+
+    private static WeightedList<ExplosionParticleInfo> defaultExplosionBlockParticles() {
+        WeightedList<ExplosionParticleInfo> cached = defaultExplosionBlockParticles;
+        if (cached == null) {
+            cached = WeightedList.<ExplosionParticleInfo>builder()
+                .add(new ExplosionParticleInfo(ParticleTypes.POOF, 0.5f, 1.0f))
+                .add(new ExplosionParticleInfo(ParticleTypes.SMOKE, 1.0f, 1.0f))
+                .build();
+            defaultExplosionBlockParticles = cached;
+        }
+        return cached;
+    }
+
+    /** Returns {@code true} when {@code source} is a {@link Mob} or indirectly attributed to a {@link Mob}. */
+    static boolean isMobAttributed(Entity source) {
+        if (source == null) {
+            return false;
+        }
+        if (source instanceof Mob) {
+            return true;
+        }
+        return Explosion.getIndirectSourceEntity(source) instanceof Mob;
+    }
+
+    /** Pure mapping target for {@link Level.ExplosionInteraction} (testable on compile-only {@code MARROW_MC264_CP}). */
+    enum ExplosionMode {
+        NONE,
+        BLOCK,
+        MOB,
+        TNT;
+
+        Level.ExplosionInteraction toVanilla() {
+            return switch (this) {
+                case NONE -> Level.ExplosionInteraction.NONE;
+                case BLOCK -> Level.ExplosionInteraction.BLOCK;
+                case MOB -> Level.ExplosionInteraction.MOB;
+                case TNT -> Level.ExplosionInteraction.TNT;
+            };
+        }
+    }
+
+    /**
+     * Maps {@code WorldWrite.explode} flags and source attribution to {@link ExplosionMode}
+     * (1:1 with {@link Level.ExplosionInteraction}). When {@code mobSource && !mobGriefing},
+     * returns {@link ExplosionMode#MOB} so {@code ServerLevel.explode} keeps blocks intact.
+     */
+    static ExplosionMode resolveExplosionMode(
+        int flags,
+        boolean mobSource,
+        boolean mobGriefing
+    ) {
+        if ((flags & CombatEntityCodec.EXPLODE_BLOCKS) == 0) {
+            return ExplosionMode.NONE;
+        }
+        if (mobSource && !mobGriefing) {
+            return ExplosionMode.MOB;
+        }
+        if ((flags & CombatEntityCodec.EXPLODE_DROPS) != 0) {
+            return ExplosionMode.TNT;
+        }
+        return mobSource ? ExplosionMode.MOB : ExplosionMode.BLOCK;
+    }
+
+    /** Returns {@code true} when an explosion should ignite fires (suppressed for mob sources when {@code !mobGriefing}). */
+    static boolean resolveExplosionFire(int flags, boolean mobSource, boolean mobGriefing) {
+        return (flags & CombatEntityCodec.EXPLODE_FIRE) != 0 && (!mobSource || mobGriefing);
+    }
+
+    /**
+     * Returns {@code true} when {@link CombatEntityCodec#EXPLODE_DROPS} must bypass
+     * {@code GameRules.TNT_EXPLOSION_DROP_DECAY == true} via {@link Explosion.BlockInteraction#DESTROY}.
+     */
+    static boolean requiresDirectDestroy(
+        int flags,
+        boolean mobSource,
+        boolean mobGriefing,
+        boolean tntDropDecay
+    ) {
+        return (flags & CombatEntityCodec.EXPLODE_BLOCKS) != 0
+            && (flags & CombatEntityCodec.EXPLODE_DROPS) != 0
+            && (!mobSource || mobGriefing)
+            && tntDropDecay;
+    }
+
+    private static int syncExplode(
+        MinecraftServer srv,
+        Mc264Adapter adapter,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || out == null
+            || inLen != CombatEntityCodec.EXPLODE_REQ_BYTES
+            || in.length < CombatEntityCodec.EXPLODE_REQ_BYTES
+            || outCap < CombatEntityCodec.EXPLODE_RESP_BYTES
+            || out.length < CombatEntityCodec.EXPLODE_RESP_BYTES) {
+            return -2;
+        }
+        out[0] = 0;
+        if (srv == null || adapter == null || !srv.isSameThread()) {
+            return CombatEntityCodec.EXPLODE_RESP_BYTES;
+        }
+        int dim = PlayerOpsCodec.le32(in, 0);
+        double x = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 4));
+        double y = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 12));
+        double z = Double.longBitsToDouble(PlayerOpsCodec.le64(in, 20));
+        float power = Float.intBitsToFloat(PlayerOpsCodec.le32(in, 28));
+        int flags = PlayerOpsCodec.le32(in, 32);
+        long byBits = PlayerOpsCodec.le64(in, 36);
+        if (!CombatEntityCodec.isValidExplodeArgs(x, y, z, power, flags)) {
+            return CombatEntityCodec.EXPLODE_RESP_BYTES;
+        }
+        ServerLevel lvl = adapter.levelForDim(dim);
+        if (lvl == null) {
+            return CombatEntityCodec.EXPLODE_RESP_BYTES;
+        }
+        int cx = Mth.floor(x) >> 4;
+        int cz = Mth.floor(z) >> 4;
+        if (!lvl.hasChunk(cx, cz)) {
+            return CombatEntityCodec.EXPLODE_RESP_BYTES;
+        }
+        // Capture an existing source now (so a same-hook entity_despawn keeps attribution);
+        // if null and byBits is non-zero, re-resolve at drain time for same-hook transient spawns.
+        Entity resolvedAtCall = byBits != 0L ? adapter.resolveTargetEntity(srv, byBits, (int) byBits) : null;
+        if (resolvedAtCall != null && resolvedAtCall.isRemoved()) {
+            resolvedAtCall = null;
+        }
+        final Entity capturedSource = resolvedAtCall;
+        HostCoreRuntime rt = adapter.runtime();
+        if (rt != null && rt.isInNativeDispatch()) {
+            boolean queued = rt.enqueueServerDrainAction(() -> {
+                if (adapter.server() != srv || !srv.isSameThread()) {
+                    return;
+                }
+                ServerLevel cur = adapter.levelForDim(dim);
+                if (cur == null || !cur.hasChunk(cx, cz)) {
+                    return;
+                }
+                Entity src = capturedSource;
+                if (src == null && byBits != 0L) {
+                    Entity late = adapter.resolveTargetEntity(srv, byBits, (int) byBits);
+                    if (late != null && !late.isRemoved()) {
+                        src = late;
+                    }
+                }
+                executeExplosion(cur, src, x, y, z, power, flags);
+            });
+            out[0] = (byte) (queued ? 1 : 0);
+            return CombatEntityCodec.EXPLODE_RESP_BYTES;
+        }
+        executeExplosion(lvl, capturedSource, x, y, z, power, flags);
+        out[0] = 1;
+        return CombatEntityCodec.EXPLODE_RESP_BYTES;
+    }
+
+    static void executeExplosion(
+        ServerLevel lvl,
+        Entity source,
+        double x,
+        double y,
+        double z,
+        float power,
+        int flags
+    ) {
+        boolean mobSource = isMobAttributed(source);
+        boolean mobGriefing = !mobSource || Boolean.TRUE.equals(lvl.getGameRules().get(GameRules.MOB_GRIEFING));
+        boolean fire = resolveExplosionFire(flags, mobSource, mobGriefing);
+        ExplosionMode mode = resolveExplosionMode(flags, mobSource, mobGriefing);
+        boolean tntDropDecay = mode == ExplosionMode.TNT
+            && Boolean.TRUE.equals(lvl.getGameRules().get(GameRules.TNT_EXPLOSION_DROP_DECAY));
+        if (requiresDirectDestroy(flags, mobSource, mobGriefing, tntDropDecay)) {
+            detonateWithoutDecay(lvl, source, x, y, z, power, fire);
+            return;
+        }
+        lvl.explode(source, x, y, z, power, fire, mode.toVanilla());
+    }
+
+    /** Mirrors {@code ServerLevel.explode} with {@link Explosion.BlockInteraction#DESTROY} when {@code tnt_explosion_drop_decay} is true. */
+    private static void detonateWithoutDecay(
+        ServerLevel lvl,
+        Entity source,
+        double x,
+        double y,
+        double z,
+        float power,
+        boolean fire
+    ) {
+        Vec3 center = new Vec3(x, y, z);
+        DamageSource dmg = Explosion.getDefaultDamageSource(lvl, source);
+        ServerExplosion explosion = new ServerExplosion(
+            lvl, source, dmg, null, center, power, fire, Explosion.BlockInteraction.DESTROY
+        );
+        int blockCount = explosion.explode();
+        Optional<ParticleOptions> particle = Optional.ofNullable(
+            explosion.isSmall() ? ParticleTypes.EXPLOSION : ParticleTypes.EXPLOSION_EMITTER
+        );
+        Optional<Holder<SoundEvent>> sound = (source != null && source.isSilent())
+            ? Optional.empty()
+            : Optional.ofNullable(SoundEvents.GENERIC_EXPLODE);
+        WeightedList<ExplosionParticleInfo> blockParticles = defaultExplosionBlockParticles();
+        for (ServerPlayer player : lvl.players()) {
+            if (player.distanceToSqr(center) < 4096.0d) {
+                player.connection.send(new ClientboundExplodePacket(
+                    center, power, blockCount, particle, sound, blockParticles
+                ));
+            }
+        }
     }
 
     private static int syncMatchCooking(

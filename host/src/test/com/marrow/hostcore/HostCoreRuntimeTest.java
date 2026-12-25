@@ -115,6 +115,7 @@ public final class HostCoreRuntimeTest {
             testStreamMinecraftFontsIncludesAccentedSheet(tmp);
             testServerCommandsOfOneHook(tmp);
             testIssue676DropItemExBatchMetaPoisonAndFlags(tmp);
+            testIssue733ServerDrainActionsOrderingCapAndReset(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -14464,6 +14465,81 @@ public final class HostCoreRuntimeTest {
         } finally {
             rt.shutdown();
         }
+    }
+
+    private static void testIssue733ServerDrainActionsOrderingCapAndReset(Path tmp) throws Exception {
+        Path gd = Files.createDirectories(tmp.resolve("i733-drain-actions"));
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), gd, HostAbi.MC_26_4_1, true, false, true);
+        try {
+            rt.init(0L);
+            check(!rt.enqueueServerDrainAction(null), "i733: null action rejected");
+            check(!rt.hasPendingServerCommands(), "i733: initially empty");
+
+            java.util.List<String> order = new java.util.ArrayList<>();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int off, int len) {
+                    order.add("cmd:" + opcode);
+                    return true;
+                }
+            });
+            byte[] setBlk = new byte[20];
+            check(rt.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, setBlk, 0, setBlk.length)),
+                "i733: push CMD_SET_BLOCK");
+            check(rt.enqueueServerDrainAction(() -> {
+                check(!rt.isInNativeDispatch() && !rt.isInHostCall(), "i733: runs outside native dispatch and host call");
+                order.add("act:1");
+                // Queuing a serverCmd from inside a cascading hook runs in the same drain.
+                rt.rings().serverCmd.tryPush(
+                    HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, setBlk, 0, setBlk.length));
+            }), "i733: enqueue act 1");
+            check(rt.enqueueServerDrainAction(() -> {
+                throw new IllegalStateException("boom");
+            }), "i733: enqueue throwing act");
+            check(rt.enqueueServerDrainAction(() -> order.add("act:2")), "i733: enqueue act 2");
+            check(rt.hasPendingServerCommands(), "i733: hasPendingServerCommands true");
+
+            int n = rt.drainServerCommands();
+            checkEq(5, n, "i733: drained 2 cmds + 3 actions");
+            checkEq(List.of("cmd:" + HostAbi.CMD_SET_BLOCK, "act:1", "cmd:" + HostAbi.CMD_SET_BLOCK, "act:2"),
+                order, "i733: FIFO ordering and exception isolation");
+            check(!rt.hasPendingServerCommands(), "i733: empty after drain");
+            boolean sawFail = false;
+            for (HostDiagRing.Entry e : rt.diagnostics().snapshot()) {
+                if ("SERVER_DRAIN_ACTION_FAIL".equals(e.code())) {
+                    sawFail = true;
+                }
+            }
+            check(sawFail, "i733: logged SERVER_DRAIN_ACTION_FAIL");
+
+            // Recursive re-enqueue is strictly capped at MAX_PENDING_SERVER_DRAIN_ACTIONS per drain.
+            int[] ran = { 0 };
+            boolean[] rejected = { false };
+            Runnable[] chain = new Runnable[1];
+            chain[0] = () -> {
+                ran[0]++;
+                if (!rt.enqueueServerDrainAction(chain[0])) {
+                    rejected[0] = true;
+                }
+            };
+            check(rt.enqueueServerDrainAction(chain[0]), "i733: seed chain");
+            rt.drainServerCommands();
+            checkEq(HostCoreRuntime.MAX_PENDING_SERVER_DRAIN_ACTIONS, ran[0], "i733: chain bounded to cap");
+            check(rejected[0], "i733: overflow action returned false");
+            check(!rt.hasPendingServerCommands(), "i733: no leftover chain actions");
+
+            // Pre-drain queue cap + clear on onServerStop.
+            for (int i = 0; i < HostCoreRuntime.MAX_PENDING_SERVER_DRAIN_ACTIONS; i++) {
+                check(rt.enqueueServerDrainAction(() -> ran[0]++), "i733: fill slot " + i);
+            }
+            check(!rt.enqueueServerDrainAction(() -> ran[0]++), "i733: reject past cap");
+            rt.onServerStop();
+            check(!rt.hasPendingServerCommands(), "i733: cleared on server stop");
+        } finally {
+            rt.shutdown();
+        }
+        check(!rt.enqueueServerDrainAction(() -> {}), "i733: rejected after shutdown");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

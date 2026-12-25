@@ -16,6 +16,8 @@ public final class CombatEntityCodec {
     public static final int SYNC_OP_MATCH_COOKING = 500;
     /** Merge or restore a bounded SNBT {@code DataComponentPatch} on an item's default components. */
     public static final int SYNC_OP_ITEM_SET_DEFAULT_COMPONENTS_SNBT = 501;
+    /** Server-only validated Minecraft explosion ({@code WorldWrite.explode}). */
+    public static final int SYNC_OP_EXPLODE = 502;
 
     /** Returns {@code true} when {@code op} belongs to {@link CombatEntityCodec}'s server/common range. */
     public static boolean isCombatEntitySyncOp(int op) {
@@ -47,4 +49,41 @@ public final class CombatEntityCodec {
     public static final int ENTITY_SET_AABB_BYTES = 64;
     public static final int ENTITY_SET_PICK_ITEM_BYTES = 28;
     public static final double ENTITY_AABB_MAX_EXTENT = 4.0d;
+
+    // --- WorldWrite.explode (SYNC_OP_EXPLODE = 502) ---
+    /** Exact little-endian request length: dim(i32) + x/y/z(f64*3) + power(f32) + flags(u32) + by(u64). */
+    public static final int EXPLODE_REQ_BYTES = 44;
+    /** Exact little-endian response length: accepted(u8). */
+    public static final int EXPLODE_RESP_BYTES = 1;
+    /** Flag bit 0: break blocks by blast resistance (respecting {@code mob_griefing} for mob sources). */
+    public static final int EXPLODE_BLOCKS = 1 << 0;
+    /** Flag bit 1: ignite fires on exposed exploded blocks (suppressed for mob sources when {@code !mob_griefing}). */
+    public static final int EXPLODE_FIRE = 1 << 1;
+    /** Flag bit 2: when {@link #EXPLODE_BLOCKS} is set, drop broken-block loot without explosion drop decay. */
+    public static final int EXPLODE_DROPS = 1 << 2;
+    /** Bitmask of all valid {@code EXPLODE_*} flags. */
+    public static final int EXPLODE_FLAGS_MASK = EXPLODE_BLOCKS | EXPLODE_FIRE | EXPLODE_DROPS;
+    /** Maximum allowed explosion power ({@code 0.0 < power <= EXPLODE_MAX_POWER}). */
+    public static final float EXPLODE_MAX_POWER = 32.0f;
+    /** Exclusive upper / inclusive negative horizontal world bound (matches {@code Level.MAX_LEVEL_SIZE}). */
+    public static final double EXPLODE_MAX_XZ = 30_000_000.0d;
+    /** Inclusive vertical magnitude bound (matches {@code Level.MIN_ENTITY_SPAWN_Y}/{@code MAX_ENTITY_SPAWN_Y}). */
+    public static final double EXPLODE_MAX_Y = 20_000_000.0d;
+
+    /** Returns {@code true} when {@code (x, y, z, power, flags)} satisfy {@code WorldWrite.explode} bounds. */
+    public static boolean isValidExplodeArgs(double x, double y, double z, float power, int flags) {
+        return Double.isFinite(x)
+            && Double.isFinite(y)
+            && Double.isFinite(z)
+            && x >= -EXPLODE_MAX_XZ
+            && x < EXPLODE_MAX_XZ
+            && z >= -EXPLODE_MAX_XZ
+            && z < EXPLODE_MAX_XZ
+            && y >= -EXPLODE_MAX_Y
+            && y <= EXPLODE_MAX_Y
+            && Float.isFinite(power)
+            && power > 0.0f
+            && power <= EXPLODE_MAX_POWER
+            && (flags & ~EXPLODE_FLAGS_MASK) == 0;
+    }
 }

@@ -42,6 +42,29 @@ pub const LOOT_ACTORS_WIRE_BYTES: u64 = 16u64
 /// Maximum per-axis coordinate magnitude for `WorldWrite.entity_set_aabb` (`4.0` blocks).
 pub const ENTITY_AABB_MAX_EXTENT: f64 = 4.0f64
 
+/// `WorldWrite.explode` flag bit 0: break blocks by blast resistance (respecting `mob_griefing`
+/// when `by` is a mob or owned by a mob).
+pub const EXPLODE_BLOCKS: u32 = 1u32 << 0u32
+/// `WorldWrite.explode` flag bit 1: set fires on exposed exploded air positions above solid-render
+/// blocks (suppressed when `by` is a mob and `mob_griefing` is `false`, matching vanilla fireballs).
+pub const EXPLODE_FIRE: u32 = 1u32 << 1u32
+/// `WorldWrite.explode` flag bit 2: when `EXPLODE_BLOCKS` is also set, always drop broken-block
+/// loot without explosion drop decay (`Explosion.BlockInteraction.DESTROY`), even if
+/// `tnt_explosion_drop_decay` is enabled. Still respects `mob_griefing` for mob sources.
+pub const EXPLODE_DROPS: u32 = 1u32 << 2u32
+/// Bitmask of all valid `EXPLODE_*` flags (`EXPLODE_BLOCKS | EXPLODE_FIRE | EXPLODE_DROPS`).
+pub const EXPLODE_FLAGS_MASK: u32 = 7u32
+/// Maximum explosion power accepted by `WorldWrite.explode` (`32.0`, 8x TNT).
+pub const EXPLODE_MAX_POWER: f32 = 32.0f32
+/// Horizontal world coordinate bound for `WorldWrite.explode` (`x, z` in `[-30000000.0, 30000000.0)`).
+pub const EXPLODE_MAX_XZ: f64 = 30000000.0f64
+/// Vertical world coordinate magnitude bound for `WorldWrite.explode` (`y` in `[-20000000.0, 20000000.0]`).
+pub const EXPLODE_MAX_Y: f64 = 20000000.0f64
+/// Exact little-endian wire byte size of an `OP_WW_EXPLODE` / `SYNC_OP_EXPLODE` request (`44` bytes).
+pub const EXPLODE_REQ_BYTES: u64 = 44u64
+/// Exact little-endian wire byte size of an `OP_WW_EXPLODE` / `SYNC_OP_EXPLODE` response (`1` byte).
+pub const EXPLODE_RESP_BYTES: u64 = 1u64
+
 /// Matched server-side cooking recipe returned by `WorldRead.match_cooking`.
 @derive(Copy, Eq)
 pub struct CookingMatch {
@@ -236,6 +259,8 @@ pub struct SimEntityCombatState {
     pub trait_scalars: Vec<SimTraitScalar>
     /// Active per-item default-component SNBT overrides.
     pub item_default_snbt: Vec<SimItemDefaultSnbt>
+    /// Recorded `WorldWrite.explode` calls accepted on loaded chunks.
+    pub explosions: Vec<SimExplosion>
 }
 
 /// Creates an empty `SimEntityCombatState`.
@@ -251,6 +276,7 @@ pub fn SimEntityCombatState.new() -> SimEntityCombatState {
         combat_extra: .None
         trait_scalars: Vec.new<SimTraitScalar>()
         item_default_snbt: Vec.new<SimItemDefaultSnbt>()
+        explosions: Vec.new<SimExplosion>()
     }
 }
 
@@ -689,4 +715,126 @@ pub fn sim_item_set_default_components_snbt_locked(
         st.entity_combat.item_default_snbt.push(SimItemDefaultSnbt { item_hash, snbt: snbt.clone() })
     }
     true
+}
+
+/// Simulated `WorldWrite.explode` call record stored in `SimEntityCombatState` (also returned by `decode_explode_req`).
+@derive(Copy, Eq)
+pub struct SimExplosion {
+    /// Dimension ID.
+    pub dim: i32
+    /// Explosion center X coordinate.
+    pub x: f64
+    /// Explosion center Y coordinate.
+    pub y: f64
+    /// Explosion center Z coordinate.
+    pub z: f64
+    /// Explosion power in `(0.0, EXPLODE_MAX_POWER]`.
+    pub power: f32
+    /// Validated `EXPLODE_*` flag bitmask.
+    pub flags: u32
+    /// Attributed source entity (`ai.ENTITY_NULL` when none).
+    pub by: ai.EntityId
+}
+
+/// Returns `true` when `(x, y, z, power, flags)` satisfy `WorldWrite.explode` validation bounds.
+@budget(max_heap_allocs: 0)
+pub fn explode_args_ok(x: f64, y: f64, z: f64, power: f32, flags: u32) -> bool {
+    std.f64.is_finite(x)
+        && std.f64.is_finite(y)
+        && std.f64.is_finite(z)
+        && x >= -EXPLODE_MAX_XZ
+        && x < EXPLODE_MAX_XZ
+        && z >= -EXPLODE_MAX_XZ
+        && z < EXPLODE_MAX_XZ
+        && y >= -EXPLODE_MAX_Y
+        && y <= EXPLODE_MAX_Y
+        && std.f32.is_finite(power)
+        && power > 0.0f32
+        && power <= EXPLODE_MAX_POWER
+        && (flags & (~EXPLODE_FLAGS_MASK)) == 0u32
+}
+
+/// Encodes a validated `WorldWrite.explode` request into `44` little-endian bytes.
+@budget(max_heap_allocs: 0)
+pub fn encode_explode_req(
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    power: f32,
+    flags: u32,
+    by: ai.EntityId,
+    mut dst: [u8],
+) -> bool {
+    if dst.len() < EXPLODE_REQ_BYTES || !explode_args_ok(x, y, z, power, flags) {
+        return false
+    }
+    wire.put_i32_le(mut dst, 0u64, dim)
+    wire.put_u64_le(mut dst, 4u64, x.to_bits())
+    wire.put_u64_le(mut dst, 12u64, y.to_bits())
+    wire.put_u64_le(mut dst, 20u64, z.to_bits())
+    wire.put_u32_le(mut dst, 28u64, power.to_bits())
+    wire.put_u32_le(mut dst, 32u64, flags)
+    wire.put_u64_le(mut dst, 36u64, by.bits)
+    true
+}
+
+/// Decodes and validates an exact `44`-byte little-endian `WorldWrite.explode` request.
+@budget(max_heap_allocs: 0)
+pub fn decode_explode_req(src: [u8]) -> Option<SimExplosion> {
+    if src.len() != EXPLODE_REQ_BYTES {
+        return .None
+    }
+    let dim: i32 = wire.get_i32_le(src, 0u64)
+    let x: f64 = f64.from_bits(wire.get_u64_le(src, 4u64))
+    let y: f64 = f64.from_bits(wire.get_u64_le(src, 12u64))
+    let z: f64 = f64.from_bits(wire.get_u64_le(src, 20u64))
+    let power: f32 = f32.from_bits(wire.get_u32_le(src, 28u64))
+    let flags: u32 = wire.get_u32_le(src, 32u64)
+    let by: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(src, 36u64) }
+    if !explode_args_ok(x, y, z, power, flags) {
+        return .None
+    }
+    .Some(SimExplosion { dim, x, y, z, power, flags, by })
+}
+
+/// Locked `SimHost` handler for `WorldWrite.explode`. Validates arguments and requires the center
+/// chunk `(floor(x) >> 4, floor(z) >> 4)` to be loaded or force-loaded in `dim`.
+pub fn sim_explode_locked(
+    mut st: SimState,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    power: f32,
+    flags: u32,
+    by: ai.EntityId,
+) -> bool {
+    if !explode_args_ok(x, y, z, power, flags) {
+        return false
+    }
+    let .Some(idx) = find_dim_idx(st, dim) else {
+        return false
+    }
+    let cx: i32 = std.f64.floor(x).to_i32() >> 4i32
+    let cz: i32 = std.f64.floor(z).to_i32() >> 4i32
+    let ck: u64 = pack_chunk_pos(cx, cz)
+    if !st.dims[idx].loaded_chunks.contains(ck) && !st.dims[idx].forced_chunks.contains(ck) {
+        return false
+    }
+    st.entity_combat.explosions.push(SimExplosion { dim, x, y, z, power, flags, by })
+    true
+}
+
+/// Returns a copy of all `WorldWrite.explode` calls accepted by `SimHost`.
+pub fn sim_explosions(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Vec<SimExplosion> {
+    std.sync.Shared.with_mutex<SimState, Vec<SimExplosion>>(s, |mut st: SimState| -> Vec<SimExplosion> {
+        let out: Vec<SimExplosion> = Vec.with_capacity<SimExplosion>(st.entity_combat.explosions.len())
+        let i: u64 = 0u64
+        while i < st.entity_combat.explosions.len() {
+            out.push(st.entity_combat.explosions[i])
+            i += 1u64
+        }
+        out
+    })
 }

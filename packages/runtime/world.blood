@@ -7722,6 +7722,13 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         if ok && snbt.len() > 0u64 { wb_mark_slot(h, slot, true) }
         ok
     }
+    fn explode(dim: i32, x: f64, y: f64, z: f64, power: f32, flags: u32, by: ai.EntityId) -> bool {
+        if h == 0u64 { return false }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(h)
+        defer rt_box_put<HostBridge>(h, move b_bx)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        rtw_explode(mut b_sl[0u64], dim, x, y, z, power, flags, by)
+    }
     fn item_stack_click_context() -> Option<marrow.ItemStackClickContext> {
         rtw_item_stack_click_context(h)
     }

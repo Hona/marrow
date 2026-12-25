@@ -181,6 +181,7 @@ public final class CrossLangWireTest {
             verifyContract10ModSlotCapParity(repoRoot, ioDir);
             verifyContract11ClientOptionParity(repoRoot);
             verifyContract12PlayerOpenMenuParity(repoRoot);
+            verifyContract13ExplodeParity(repoRoot);
         } finally {
             try {
                 backend.shutdown();
@@ -1795,6 +1796,47 @@ public final class CrossLangWireTest {
             String src = new String(Files.readAllBytes(repoRoot.resolve(rel)), StandardCharsets.UTF_8);
             check(src.contains(needle), "C9 " + rel + " contains '" + needle + "'");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Contract 13: EXPLODE_* parity (Blood sdk/entity_combat_ops.blood <-> Java CombatEntityCodec)
+    // -------------------------------------------------------------------------
+
+    private static void verifyContract13ExplodeParity(Path repoRoot) throws Exception {
+        System.out.println("[C13] EXPLODE_* parity (Blood sdk/entity_combat_ops.blood <-> Java CombatEntityCodec)");
+        String src = new String(
+            Files.readAllBytes(repoRoot.resolve("packages/sdk/entity_combat_ops.blood")),
+            StandardCharsets.UTF_8
+        );
+        check(src.contains("pub const EXPLODE_BLOCKS: u32 = 1u32 << 0u32"), "C13 EXPLODE_BLOCKS");
+        check(src.contains("pub const EXPLODE_FIRE: u32 = 1u32 << 1u32"), "C13 EXPLODE_FIRE");
+        check(src.contains("pub const EXPLODE_DROPS: u32 = 1u32 << 2u32"), "C13 EXPLODE_DROPS");
+        check(src.contains("pub const EXPLODE_FLAGS_MASK: u32 = 7u32"), "C13 EXPLODE_FLAGS_MASK");
+        check(src.contains("pub const EXPLODE_MAX_POWER: f32 = 32.0f32"), "C13 EXPLODE_MAX_POWER");
+        check(src.contains("pub const EXPLODE_MAX_XZ: f64 = 30000000.0f64"), "C13 EXPLODE_MAX_XZ");
+        check(src.contains("pub const EXPLODE_MAX_Y: f64 = 20000000.0f64"), "C13 EXPLODE_MAX_Y");
+        check(src.contains("pub const EXPLODE_REQ_BYTES: u64 = 44u64"), "C13 EXPLODE_REQ_BYTES");
+        check(src.contains("pub const EXPLODE_RESP_BYTES: u64 = 1u64"), "C13 EXPLODE_RESP_BYTES");
+        checkEq(1L, CombatEntityCodec.EXPLODE_BLOCKS, "C13 Java EXPLODE_BLOCKS");
+        checkEq(2L, CombatEntityCodec.EXPLODE_FIRE, "C13 Java EXPLODE_FIRE");
+        checkEq(4L, CombatEntityCodec.EXPLODE_DROPS, "C13 Java EXPLODE_DROPS");
+        checkEq(7L, CombatEntityCodec.EXPLODE_FLAGS_MASK, "C13 Java EXPLODE_FLAGS_MASK");
+        checkEq(44L, CombatEntityCodec.EXPLODE_REQ_BYTES, "C13 Java EXPLODE_REQ_BYTES");
+        checkEq(1L, CombatEntityCodec.EXPLODE_RESP_BYTES, "C13 Java EXPLODE_RESP_BYTES");
+        checkEq(Float.floatToRawIntBits(32.0f), Float.floatToRawIntBits(CombatEntityCodec.EXPLODE_MAX_POWER), "C13 Java EXPLODE_MAX_POWER");
+        checkEq(Double.doubleToRawLongBits(30_000_000.0d), Double.doubleToRawLongBits(CombatEntityCodec.EXPLODE_MAX_XZ), "C13 Java EXPLODE_MAX_XZ");
+        checkEq(Double.doubleToRawLongBits(20_000_000.0d), Double.doubleToRawLongBits(CombatEntityCodec.EXPLODE_MAX_Y), "C13 Java EXPLODE_MAX_Y");
+        check(CombatEntityCodec.isValidExplodeArgs(-30_000_000.0d, -20_000_000.0d, -30_000_000.0d, 0.001f, 0), "C13 min valid");
+        check(CombatEntityCodec.isValidExplodeArgs(29_999_999.9d, 20_000_000.0d, 29_999_999.9d, 32.0f, 7), "C13 max valid");
+        check(!CombatEntityCodec.isValidExplodeArgs(30_000_000.0d, 64.0d, 0.0d, 4.0f, 0), "C13 x==MAX_XZ rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 20_000_001.0d, 0.0d, 4.0f, 0), "C13 y>MAX_Y rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(Double.NaN, 64.0d, 0.0d, 4.0f, 0), "C13 NaN x rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, Double.POSITIVE_INFINITY, 4.0f, 0), "C13 Inf z rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, 0.0d, 0.0f, 0), "C13 power 0 rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, 0.0d, -1.0f, 0), "C13 power <0 rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, 0.0d, 32.01f, 0), "C13 power >max rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, 0.0d, Float.NaN, 0), "C13 power NaN rejected");
+        check(!CombatEntityCodec.isValidExplodeArgs(0.0d, 64.0d, 0.0d, 4.0f, 8), "C13 unknown flag rejected");
     }
 
     // -------------------------------------------------------------------------

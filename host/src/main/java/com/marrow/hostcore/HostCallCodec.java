@@ -26,7 +26,7 @@ public final class HostCallCodec {
     //   200..299 DebugScreenCodec   (200..210 client-only F3 debug screen & options, 211..212 clipboard; 213..299 reserved)
     //   300..399 WearablesCodec     (300..304 client wearables/mount, 305..314 attrs/traits/equip/trigger/dispense/trait-scalar; 315..399 reserved)
     //   400..499 ClientVfxCodec     (400..409 client particles/filter/tint/events/weather/wind, 410..413 heightmap/climate/visual/item-attr; 414..499 reserved)
-    //   500..599 CombatEntityCodec  (500 match_cooking, 501 item_set_default_components_snbt; 502..599 reserved for entity/combat/projectile/brewing ops)
+    //   500..599 CombatEntityCodec  (500 match_cooking, 501 item_set_default_components_snbt, 502 explode; 503..599 reserved for entity/combat/projectile/brewing ops)
     //   600+     Unassigned (allocate a new 100-wide block here before adding constants)
     public static final int HC_BLOCK_OPS_BASE = 100;
     public static final int HC_BLOCK_OPS_END = 199;
