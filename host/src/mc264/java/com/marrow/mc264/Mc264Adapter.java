@@ -1046,6 +1046,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                 return 0;
             }
         });
+        runtime.setBlockEventMirrorFlusher(this::flushMirrorBeforeBlockEvent);
         runtime.setHeldItemHashResolver(obj -> {
             if (obj instanceof ItemStack stack && !stack.isEmpty()) {
                 Identifier id = BuiltInRegistries.ITEM.getKey(stack.getItem());
@@ -1287,6 +1288,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         runtime.setClientAudioPump(null);
         runtime.clearDefaultNetC2sSender(defaultNetC2sSender);
         runtime.setPackSourceWrapper(null);
+        runtime.setBlockEventMirrorFlusher(null);
         runtime.setHeldItemHashResolver(null);
         runtime.clearAllHandledItemUseOn();
         runtime.setComponentSerializer(null);
@@ -12602,6 +12604,87 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             source.chunkMap.forEachReadyToSendChunk(chunk -> enqueueServerChunkForIngest(dim, chunk));
             source.chunkMap.forEachBlockTickingChunk(chunk -> enqueueServerChunkForIngest(dim, chunk));
         }
+    }
+
+    /**
+     * Marks the server chunk section containing {@code pos} dirty in {@link #chunkIngestQueue}
+     * before a block event fires from inside {@code LevelChunk.setBlockState} (prior to
+     * {@code markUnsaved} and {@link #onLevelChunkBlockChanged}).
+     */
+    static void markServerSectionDirty(Level level, BlockPos pos) {
+        Mc264Adapter ad = active;
+        if (ad == null || level == null || level.isClientSide() || pos == null) {
+            return;
+        }
+        if (!ad.shouldEnqueueChunkIngest()) {
+            return;
+        }
+        ad.chunkIngestTouched = true;
+        ad.chunkIngestQueue.enqueueSection(
+            dimensionId(level), pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4, true
+        );
+        ad.warnIfChunkQueueOverflowed();
+    }
+
+    private LevelChunk resolveLoadedServerChunk(ServerLevel level, int cx, int cz) {
+        LevelChunk target = this.activeChunkGenTarget;
+        if (target != null && level == target.getLevel()) {
+            ChunkPos tp = target.getPos();
+            if (tp.x() == cx && tp.z() == cz) {
+                return target;
+            }
+        }
+        return level.getChunkSource().getChunkNow(cx, cz);
+    }
+
+    /**
+     * Synchronously pushes the target section (when queued) and a bounded batch of pending
+     * priority (block-edit) sections into {@code ChunkIngestRing} on the server thread right
+     * before a subscribed block hook runs, so {@code WorldRead.get_block} and {@code get_blocks}
+     * observe the live {@code LevelChunkSection} without waiting for the next server tick.
+     */
+    void flushMirrorBeforeBlockEvent(int eventKind, int dim, long blockPos64) {
+        if (serverStopping || !runtime.isWorldReadActive() || !runtime.isInitialized() || runtime.isShutdown()) {
+            return;
+        }
+        ServerLevel sl = levelForDim(dim);
+        if (sl == null || !isOnServerThread(sl)) {
+            return;
+        }
+        int sx = WorldEventGate.unpackX(blockPos64) >> 4;
+        int sy = WorldEventGate.unpackY(blockPos64) >> 4;
+        int sz = WorldEventGate.unpackZ(blockPos64) >> 4;
+        syncChunkMirrorBudget();
+        if (!chunkIngestQueue.isColumnLoaded(dim, sx, sz)) {
+            LevelChunk chunk = resolveLoadedServerChunk(sl, sx, sz);
+            if (chunk != null && !chunk.isEmpty()) {
+                enqueueServerChunkForIngest(dim, chunk);
+            }
+        }
+        if (!chunkIngestQueue.hasPendingSectionOrPriority(dim, sx, sy, sz)) {
+            return;
+        }
+        OffHeapRegion ring = chunkIngestRingForDrain(true);
+        if (ring == null) {
+            return;
+        }
+        chunkIngestTouched = true;
+        chunkIngestQueue.flushSectionAndPriorityNow(
+            ring,
+            dim,
+            sx,
+            sy,
+            sz,
+            ChunkIngestQueue.DEFAULT_MAX_PRIORITY_FLUSH_PER_EVENT,
+            (r, d, rx, ry, rz, gen, playerEdit, extraFlags) -> {
+                ServerLevel level = d == dim ? sl : levelForDim(d);
+                if (level == null) {
+                    return ChunkIngestQueue.WriteOutcome.SKIP;
+                }
+                LevelChunk chunk = resolveLoadedServerChunk(level, rx, rz);
+                return writeChunkSection(r, level, chunk, d, rx, ry, rz, gen, playerEdit, extraFlags);
+            }
+        );
     }
 
     private void drainServerChunkIngest(MinecraftServer srv) {

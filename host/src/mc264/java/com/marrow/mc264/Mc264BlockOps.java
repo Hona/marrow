@@ -409,6 +409,8 @@ public final class Mc264BlockOps {
         }
         Identifier blockId = BuiltInRegistries.BLOCK.getKey(state.getBlock());
         long blockHash = blockId != null ? Xxh64.hash(blockId.toString()) : 0L;
+        // LevelChunk.setBlockState invokes removeBlockEntity before markUnsaved.
+        Mc264Adapter.markServerSectionDirty(sl, pos);
         rt.onBlockEvent(
             false,
             true,

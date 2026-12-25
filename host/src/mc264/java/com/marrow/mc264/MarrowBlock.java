@@ -1499,6 +1499,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             // Emit EV_BLOCK_PLACE for non-player placements (/setblock, /fill, /clone, structures,
             // pistons, WorldWrite.set_block); MarrowBlockItem.place fires setPlacedBy with the real placer.
             if ((oldState == null || !oldState.is(this)) && !MarrowBlockItem.isInsideBlockItemPlace()) {
+                // LevelChunk.setBlockState invokes onPlace before markUnsaved/onLevelChunkBlockChanged.
+                Mc264Adapter.markServerSectionDirty(level, pos);
                 runtime.onBlockEvent(
                     false,
                     false,
@@ -1730,6 +1732,8 @@ public sealed class MarrowBlock extends Block implements WorldlyContainerHolder,
             Mc264CollisionPolicy.clearPos(level, dim, pos);
             Mc264Adapter.onMarrowBlockRemoved(level, pos);
             runtime.publishRedstoneSignal(dim, pos.getX(), pos.getY(), pos.getZ(), 0);
+            // LevelChunk.setBlockState invokes affectNeighborsAfterRemoval before markUnsaved.
+            Mc264Adapter.markServerSectionDirty(level, pos);
             runtime.onBlockEvent(
                 false,
                 true,

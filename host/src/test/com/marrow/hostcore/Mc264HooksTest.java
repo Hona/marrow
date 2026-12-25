@@ -3224,8 +3224,57 @@ public final class Mc264HooksTest {
                     && blockRefs.contains("net/minecraft/stats/Stats.BLOCK_MINED")
                     && blockRefs.contains("net/minecraft/server/level/ServerPlayer.causeFoodExhaustion"),
                 "MarrowBlock.playerDestroy suppresses drops while keeping stats and exhaustion");
+            // #948: pre-markUnsaved callbacks inside LevelChunk.setBlockState mark the section dirty
+            // strictly before calling HostCoreRuntime.onBlockEvent.
+            byte[] blockBytes = Files.readAllBytes(blockClass);
+            check(invokesBefore(blockBytes, "onPlace",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V",
+                    "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
+                    "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
+                "MarrowBlock.onPlace marks server section dirty before onBlockEvent (#948)");
+            check(invokesBefore(blockBytes, "affectNeighborsAfterRemoval",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V",
+                    "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
+                    "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
+                "MarrowBlock.affectNeighborsAfterRemoval marks server section dirty before onBlockEvent (#948)");
             check(!stateKeyReadsWaterlogged,
                 "MarrowBlock.stateKeyFor excludes STATE_WATERLOGGED to avoid MSH2 connection-arm collisions");
+        }
+        {
+            // #948: Mc264Adapter wires/unwires BlockEventMirrorFlusher and flushes on the server thread.
+            Set<String> instInv = methodInvokes(adapterBytes, "install", "()V");
+            Set<String> uninstInv = methodInvokes(adapterBytes, "uninstall", "()V");
+            check(instInv.contains("com/marrow/hostcore/HostCoreRuntime.setBlockEventMirrorFlusher"),
+                "Mc264Adapter.install registers BlockEventMirrorFlusher (#948)");
+            check(uninstInv.contains("com/marrow/hostcore/HostCoreRuntime.setBlockEventMirrorFlusher"),
+                "Mc264Adapter.uninstall clears BlockEventMirrorFlusher (#948)");
+            Set<String> flushInv = methodInvokes(adapterBytes, "flushMirrorBeforeBlockEvent", "(IIJ)V");
+            check(flushInv.contains("com/marrow/mc264/Mc264Adapter.isOnServerThread")
+                    && flushInv.contains("com/marrow/hostcore/WorldEventGate.unpackX")
+                    && flushInv.contains("com/marrow/hostcore/WorldEventGate.unpackY")
+                    && flushInv.contains("com/marrow/hostcore/WorldEventGate.unpackZ")
+                    && flushInv.contains("com/marrow/hostcore/ChunkIngestQueue.isColumnLoaded")
+                    && flushInv.contains("com/marrow/hostcore/ChunkIngestQueue.hasPendingSectionOrPriority")
+                    && flushInv.contains("com/marrow/hostcore/ChunkIngestQueue.flushSectionAndPriorityNow"),
+                "Mc264Adapter.flushMirrorBeforeBlockEvent checks server thread and flushes target+priority (#948)");
+            Path basesClass = adapterClass.resolveSibling("MarrowBlockBases.class");
+            if (Files.isRegularFile(basesClass)) {
+                byte[] basesBytes = Files.readAllBytes(basesClass);
+                check(invokesBefore(basesBytes, "fireRemoved",
+                        "(Lcom/marrow/hostcore/HostCoreRuntime;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;)V",
+                        "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
+                        "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
+                    "MarrowBlockBases.fireRemoved marks server section dirty before onBlockEvent (#948)");
+            }
+            Path blockOpsClass = adapterClass.resolveSibling("Mc264BlockOps.class");
+            if (Files.isRegularFile(blockOpsClass)) {
+                byte[] blockOpsBytes = Files.readAllBytes(blockOpsClass);
+                check(invokesBefore(blockOpsBytes, "onBeforeRemoveBlockEntity",
+                        "(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/core/BlockPos;)V",
+                        "com/marrow/mc264/Mc264Adapter.markServerSectionDirty",
+                        "com/marrow/hostcore/HostCoreRuntime.onBlockEvent"),
+                    "Mc264BlockOps.onBeforeRemoveBlockEntity marks server section dirty before onBlockEvent (#948)");
+            }
         }
 
         Path blockItemClass = adapterClass.resolveSibling("MarrowBlockItem.class");
@@ -4633,6 +4682,35 @@ public final class Mc264HooksTest {
         return out;
     }
 
+    private static boolean invokesBefore(
+        byte[] classBytes, String methodName, String methodDesc, String firstInvoke, String secondInvoke
+    ) {
+        ClassModel cm = ClassFile.of().parse(classBytes);
+        for (java.lang.classfile.MethodModel mm : cm.methods()) {
+            if (methodName.equals(mm.methodName().stringValue())
+                && methodDesc.equals(mm.methodType().stringValue())
+                && mm.code().isPresent()) {
+                int firstIdx = -1;
+                int secondIdx = -1;
+                int idx = 0;
+                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction ii) {
+                        String ref = ii.owner().asInternalName() + "." + ii.name().stringValue();
+                        if (firstIdx < 0 && firstInvoke.equals(ref)) {
+                            firstIdx = idx;
+                        }
+                        if (secondIdx < 0 && secondInvoke.equals(ref)) {
+                            secondIdx = idx;
+                        }
+                        idx++;
+                    }
+                }
+                return firstIdx >= 0 && secondIdx > firstIdx;
+            }
+        }
+        return false;
+    }
+
     private static Path findMc264Jar() {
         String env = System.getenv("MARROW_MC264_JAR");
         if (env != null && !env.isBlank()) {
@@ -5630,6 +5708,113 @@ public final class Mc264HooksTest {
         }
         check(capQ.transientColumnCount() == ChunkIngestQueue.DEFAULT_MAX_TRANSIENT_COLUMNS,
             "transientColumnCount capped at 64");
+
+        // #948: flushSectionAndPriorityNow writes target + face-adjacent + bounded FIFO priority,
+        // drains stale unloads first, preserves COLUMN_END and u32 state IDs > 65535, requeues on
+        // RING_FULL, and leaves over-budget un-emitted or deferred columns queued without deferring.
+        {
+            OffHeapRegion pRing = ChunkIngestBridge.allocateRing(backend, 65536L);
+            ChunkIngestQueue pq = new ChunkIngestQueue(256, 128, 256);
+            check(!pq.isColumnLoaded(0, 0, 0), "i948: unloaded column reports false");
+            check(!pq.hasPendingSectionOrPriority(0, 0, 3, 0), "i948: empty queue has nothing pending");
+
+            // Load target column (0, 0) [sy 0..4] plus 10 unrelated columns (10..19, 0) [sy 0].
+            check(pq.enqueueColumnLoad(0, 0, 0, 0, 4), "i948: enqueue target col");
+            check(pq.isColumnLoaded(0, 0, 0), "i948: loaded column reports true");
+            check(pq.hasPendingSectionOrPriority(0, 0, 3, 0), "i948: bulk-loaded target reports pending");
+
+            // Flushing target from pendingLoads writes playerEdit=false and omits premature COLUMN_END.
+            check(pq.flushSectionAndPriorityNow(pRing, 0, 0, 3, 0, 4, flaggedWriter) == 1,
+                "i948: flushes target from pendingLoads");
+            check(ChunkIngestBridge.readSection(pRing, rec) && rec.sx == 0 && rec.sy == 3
+                    && !rec.isPlayerEdit() && !rec.isColumnEnd(),
+                "i948: pendingLoads target keeps playerEdit=false and no premature COLUMN_END");
+            check(!pq.hasPendingSectionOrPriority(0, 0, 3, 0), "i948: flushed target no longer pending");
+            check(pq.flushSectionAndPriorityNow(pRing, 0, 0, 3, 0, 4, flaggedWriter) == 0,
+                "i948: repeat flush is zero-write no-op");
+
+            // Drain remaining 4 bulk sections of (0, 0) and 10 unrelated columns.
+            for (int cx = 10; cx < 20; cx++) {
+                check(pq.enqueueColumnLoad(0, cx, 0, 0, 0), "i948: enqueue unrelated col " + cx);
+            }
+            check(pq.drainFlagged(pRing, 32, 64, List.of(), flaggedWriter) == 14, "i948: drain initial cols");
+            while (ChunkIngestBridge.readSection(pRing, rec)) {
+                // clear ring
+            }
+
+            // Queue 10 unrelated priority edits BEFORE target (0,3,0) and companion upper half (0,4,0).
+            for (int cx = 10; cx < 20; cx++) {
+                check(pq.enqueueSection(0, cx, 0, 0, true), "i948: pri unrelated " + cx);
+            }
+            check(pq.enqueueSection(0, 0, 3, 0, true), "i948: pri target sy=3");
+            check(pq.enqueueSection(0, 0, 4, 0, true), "i948: pri companion sy=4");
+            // maxExtraPriority = 2 -> target (0,3,0), adjacent (0,4,0), and first FIFO unrelated (10,0,0).
+            int[] u32States = new int[ChunkIngestBridge.SECTION_VOLUME];
+            u32States[(15 << 8) | (2 << 4) | 3] = 70_001; // (3, 63, 2) > 65535 (#707)
+            ChunkIngestQueue.FlaggedSectionWriter u32Writer = (r, d, sx, sy, sz, gen, pe, extra) -> {
+                if (sx == 0 && sy == 3 && sz == 0) {
+                    return enc.encodeAndWriteIfFits(r, d, sx, sy, sz, gen, pe, u32States, 15, 0, null, null, null, extra)
+                        ? ChunkIngestQueue.WriteOutcome.WRITTEN
+                        : ChunkIngestQueue.WriteOutcome.RING_FULL;
+                }
+                return flaggedWriter.write(r, d, sx, sy, sz, gen, pe, extra);
+            };
+            check(pq.flushSectionAndPriorityNow(pRing, 0, 0, 3, 0, 2, u32Writer) == 3,
+                "i948: flushes target + adjacent + 1 FIFO extra");
+            check(ChunkIngestBridge.readSection(pRing, rec) && rec.sx == 0 && rec.sy == 3
+                    && rec.isPlayerEdit() && !rec.isColumnEnd()
+                    && rec.opMode == ChunkIngestBridge.OP_INDIRECT_PALETTED_U32
+                    && rec.paletteLen == 2
+                    && (rec.paletteU32[0] == 70_001 || rec.paletteU32[1] == 70_001),
+                "i948: target flushed first with u32 state ID 70001 and no COLUMN_END while sy=4 queued");
+            check(ChunkIngestBridge.readSection(pRing, rec) && rec.sx == 0 && rec.sy == 4
+                    && rec.isPlayerEdit() && rec.isColumnEnd(),
+                "i948: face-adjacent companion sy=4 flushed second with COLUMN_END");
+            check(ChunkIngestBridge.readSection(pRing, rec) && rec.sx == 10 && rec.sy == 0
+                    && rec.isPlayerEdit(),
+                "i948: FIFO unrelated (10,0,0) flushed third");
+            check(!ChunkIngestBridge.readSection(pRing, rec), "i948: no 4th record written");
+            check(pq.pendingSectionCount() == 9, "i948: remaining 9 unrelated priority sections stay queued");
+
+            // RING_FULL requeues target without dropping it.
+            check(pq.enqueueSection(0, 0, 2, 0, true), "i948: pri sy=2");
+            check(pq.flushSectionAndPriorityNow(pRing, 0, 0, 2, 0, 4,
+                    (r, d, sx, sy, sz, gen, pe, extra) -> ChunkIngestQueue.WriteOutcome.RING_FULL) == 0,
+                "i948: RING_FULL returns 0");
+            check(pq.pendingSectionCount() == 10, "i948: RING_FULL keeps target queued");
+
+            // Pending OP_UNLOAD_COLUMN drains ahead of reloaded target section.
+            pq.enqueueColumnUnload(0, 0, 0);
+            check(pq.enqueueColumnLoad(0, 0, 0, 0, 0), "i948: reload (0,0)");
+            check(pq.enqueueSection(0, 0, 0, 0, true), "i948: edit reloaded (0,0)");
+            check(pq.flushSectionAndPriorityNow(pRing, 0, 0, 0, 0, 0, flaggedWriter) == 1,
+                "i948: reloaded target written after draining unload");
+            check(ChunkIngestBridge.readSection(pRing, rec)
+                    && rec.opMode == ChunkIngestBridge.OP_UNLOAD_COLUMN && rec.sx == 0,
+                "i948: OP_UNLOAD_COLUMN precedes reloaded section");
+            check(ChunkIngestBridge.readSection(pRing, rec)
+                    && rec.opMode == ChunkIngestBridge.OP_UNIFORM && rec.sx == 0 && rec.sy == 0
+                    && rec.isPlayerEdit() && rec.isColumnEnd(),
+                "i948: reloaded section follows OP_UNLOAD_COLUMN");
+
+            // Budget boundary: already-emitted column flushes at full budget; un-emitted over-budget
+            // column stays queued (not prematurely deferred without anchors).
+            ChunkIngestQueue i948Bq = new ChunkIngestQueue(32, 16, 2);
+            check(i948Bq.enqueueColumnLoad(0, 1, 0, 0, 1), "i948: bq load col 1 (2 secs)");
+            check(i948Bq.drainFlagged(pRing, 8, 8, List.of(), flaggedWriter) == 2, "i948: bq emit col 1");
+            while (ChunkIngestBridge.readSection(pRing, rec)) {
+                // clear ring
+            }
+            check(i948Bq.enqueueColumnLoad(0, 2, 0, 0, 1), "i948: bq load col 2 (over budget)");
+            check(i948Bq.enqueueSection(0, 2, 0, 0, true), "i948: bq pri col 2");
+            check(i948Bq.enqueueSection(0, 1, 1, 0, true), "i948: bq pri emitted col 1");
+            check(i948Bq.flushSectionAndPriorityNow(pRing, 0, 2, 0, 0, 4, flaggedWriter) == 1,
+                "i948: skips over-budget col 2 and still flushes emitted col 1");
+            check(ChunkIngestBridge.readSection(pRing, rec) && rec.sx == 1 && rec.sy == 1,
+                "i948: emitted col 1 flushed at full budget");
+            check(i948Bq.deferredColumnCount() == 0 && i948Bq.pendingSectionCount() == 2,
+                "i948: over-budget col 2 stays queued without premature deferral");
+        }
 
         testForceLoadedColumnsLast(backend);
 
