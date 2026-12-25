@@ -2565,3 +2565,144 @@ test "cli_capture_site_rebuild_clots_planning_and_execution" {
         }
     }
 }
+
+priv fn cst_push_stored_zip_entry(
+    mut out: std.bytes.Bytes,
+    mut cd: std.bytes.Bytes,
+    name: [u8],
+    data: [u8],
+    method: u16,
+    uncomp_size: u32,
+) {
+    let crc: u32 = std.hash.crc32(data)
+    let loff: u32 = out.len().to_u32()
+    out.push_u32_le(0x0403_4B50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0x0800u16)
+    out.push_u16_le(method)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(crc)
+    out.push_u32_le(data.len().to_u32())
+    out.push_u32_le(uncomp_size)
+    out.push_u16_le(name.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name)
+    out.push_bytes(data)
+
+    cd.push_u32_le(0x0201_4B50u32)
+    cd.push_u16_le(0x0314u16)
+    cd.push_u16_le(20u16)
+    cd.push_u16_le(0x0800u16)
+    cd.push_u16_le(method)
+    cd.push_u16_le(0u16)
+    cd.push_u16_le(0u16)
+    cd.push_u32_le(crc)
+    cd.push_u32_le(data.len().to_u32())
+    cd.push_u32_le(uncomp_size)
+    cd.push_u16_le(name.len().to_u16())
+    cd.push_u16_le(0u16)
+    cd.push_u16_le(0u16)
+    cd.push_u16_le(0u16)
+    cd.push_u16_le(0u16)
+    cd.push_u32_le(0x81A4_0000u32)
+    cd.push_u32_le(loff)
+    cd.push_bytes(name)
+}
+
+priv fn cst_finish_zip(mut out: std.bytes.Bytes, cd: std.bytes.Bytes, count: u16) {
+    let cd_off: u32 = out.len().to_u32()
+    let cd_len: u32 = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_len)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+}
+
+test "cli_capture_site_zip_limits_match_manifest_assets_caps" {
+    assert CS_MAX_ZIP_ENTRIES == manifest.MAX_ASSETS_ARCHIVE_ENTRIES
+    assert CS_MAX_ZIP_ENTRIES == 32768u32
+    assert CS_MAX_ZIP_UNCOMP == manifest.MAX_ASSETS_ARCHIVE_BYTES
+    assert CS_MAX_ZIP_UNCOMP == 268_435_456u64
+    // .marrow code archive cap stays separate at 4,096 entries.
+    assert manifest.MAX_ARCHIVE_ENTRIES == 4096u32
+
+    // Exact 32,768-entry EOCD passes the entry-count gate (fails only on empty CD);
+    // 32,769 is rejected with TooManyEntries in both launcher and cmd_capture_site.
+    let eocd_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(22u64)
+    let empty_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    cst_finish_zip(mut eocd_ok, empty_cd, 32768u16)
+    let eocd_ok_v: Vec<u8> = std.bytes.Bytes.into_vec(move eocd_ok)
+    match try zip.open_zip(eocd_ok_v.view_of(), CS_MAX_ZIP_ENTRIES, CS_MAX_ZIP_UNCOMP) {
+        .Err { error } => assert error == zip.ZipError.BadCentralDir,
+        .Ok { .. } => assert false,
+    }
+    match try launcher.list_extractable_natives(eocd_ok_v.view_of(), .Windows) {
+        .Err { error } => assert error == zip.ZipError.BadCentralDir,
+        .Ok { .. } => assert false,
+    }
+
+    let eocd_over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(22u64)
+    cst_finish_zip(mut eocd_over, empty_cd, 32769u16)
+    let eocd_over_v: Vec<u8> = std.bytes.Bytes.into_vec(move eocd_over)
+    match try zip.open_zip(eocd_over_v.view_of(), CS_MAX_ZIP_ENTRIES, CS_MAX_ZIP_UNCOMP) {
+        .Err { error } => assert error == zip.ZipError.TooManyEntries,
+        .Ok { .. } => assert false,
+    }
+    match try launcher.list_extractable_natives(eocd_over_v.view_of(), .Windows) {
+        .Err { error } => assert error == zip.ZipError.TooManyEntries,
+        .Ok { .. } => assert false,
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-cs-zip-i920") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        // 16,385 entries (above the old 16,384 cap) extracts cleanly through site_media_extract_natives.
+        let n_pad: u64 = 16384u64
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((n_pad + 1u64) * 100u64 + 64u64)
+        let cd: std.bytes.Bytes = std.bytes.Bytes.with_capacity((n_pad + 1u64) * 60u64)
+        let i: u64 = 0u64
+        while i < n_pad {
+            let nm: str = "f${i}.txt"
+            cst_push_stored_zip_entry(mut out, mut cd, nm, [], 0u16, 0u32)
+            i += 1u64
+        }
+        cst_push_stored_zip_entry(mut out, mut cd, "natives/sample.dll", "MZ", 0u16, 2u32)
+        cst_finish_zip(mut out, cd, 16385u16)
+        let jar_ok: str = pjoin_os(root, "many.jar")
+        let nat_out: str = pjoin_os(root, "natives")
+        assert fs_write_bytes(jar_ok, out.view_of())
+        assert site_media_extract_natives(jar_ok, nat_out, .Windows) == .Ok(1u64)
+        assert fs_read_text(pjoin_os(nat_out, "sample.dll")) == .Some("MZ")
+
+        // 32,769 entries is refused by site_media_extract_natives.
+        let jar_over: str = pjoin_os(root, "over.jar")
+        assert fs_write_bytes(jar_over, eocd_over_v.view_of())
+        match site_media_extract_natives(jar_over, nat_out, .Windows) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("too_many_entries"),
+        }
+
+        // Declared total uncompressed size of 256 MiB + 1 byte is refused by CS_MAX_ZIP_UNCOMP.
+        let bomb_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let bomb_cd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        cst_push_stored_zip_entry(mut bomb_out, mut bomb_cd, "sample.dll", "xxxx", 8u16, 268_435_457u32)
+        cst_finish_zip(mut bomb_out, bomb_cd, 1u16)
+        let jar_bomb: str = pjoin_os(root, "bomb.jar")
+        assert fs_write_bytes(jar_bomb, bomb_out.view_of())
+        match site_media_extract_natives(jar_bomb, nat_out, .Windows) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("zip_bomb"),
+        }
+    }
+}

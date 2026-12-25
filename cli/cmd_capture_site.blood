@@ -36,8 +36,8 @@ priv const CS_MAX_ACTIONS: u64 = 256u64
 priv const CS_MAX_CUES: u64 = 128u64
 priv const CS_MAX_SEGMENTS: u64 = 64u64
 priv const CS_MAX_CMD_BYTES: u64 = 4096u64
-priv const CS_MAX_ZIP_ENTRIES: u32 = 16384u32
-priv const CS_MAX_ZIP_UNCOMP: u64 = 268435456u64
+priv const CS_MAX_ZIP_ENTRIES: u32 = manifest.MAX_ASSETS_ARCHIVE_ENTRIES
+priv const CS_MAX_ZIP_UNCOMP: u64 = manifest.MAX_ASSETS_ARCHIVE_BYTES
 
 /// Camera eye and look-at target pose in world coordinates.
 @derive(Copy, Eq)
