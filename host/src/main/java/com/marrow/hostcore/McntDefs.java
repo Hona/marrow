@@ -528,51 +528,6 @@ public final class McntDefs {
         return raw & 0x00FF_FFFF;
     }
 
-    /**
-     * Normalizes a {@code TBL_KEYBIND} category string into a {@code "ns:path"} identifier string
-     * for {@code KeyMapping.Category.register} (whose label is {@code key.category.<ns>.<path>}).
-     */
-    public static String normalizeKeybindCategoryId(String keybindId, String category) {
-        String ns = "marrow";
-        if (keybindId != null) {
-            int col = keybindId.indexOf(':');
-            if (col > 0) {
-                ns = keybindId.substring(0, col).toLowerCase(Locale.ROOT);
-            }
-        }
-        if (category != null && !category.isEmpty()) {
-            String c = category.trim().toLowerCase(Locale.ROOT);
-            if (c.indexOf(':') > 0) {
-                return c;
-            }
-            if (c.startsWith("key.category.")) {
-                String rest = c.substring("key.category.".length());
-                int dot = rest.indexOf('.');
-                if (dot > 0 && dot + 1 < rest.length()) {
-                    return rest.substring(0, dot) + ":" + rest.substring(dot + 1);
-                }
-                if (!rest.isEmpty()) {
-                    return rest + ":keys";
-                }
-            }
-            if (c.startsWith("key.categories.")) {
-                String rest = c.substring("key.categories.".length());
-                return switch (rest) {
-                    case "movement", "misc", "multiplayer", "gameplay", "inventory",
-                         "creative", "spectator", "debug" -> "minecraft:" + rest;
-                    default -> {
-                        int dot = rest.indexOf('.');
-                        if (dot > 0 && dot + 1 < rest.length()) {
-                            yield rest.substring(0, dot) + ":" + rest.substring(dot + 1);
-                        }
-                        yield rest.isEmpty() ? (ns + ":keys") : (rest + ":main");
-                    }
-                };
-            }
-        }
-        return ns + ":keys";
-    }
-
     /** Decoded 32-byte {@code MCNT} {@code TBL_STATE_PROP} (table 15) specification. */
     public record StatePropDef(
         int propIdx,

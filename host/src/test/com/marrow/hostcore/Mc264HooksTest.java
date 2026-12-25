@@ -7558,6 +7558,9 @@ public final class Mc264HooksTest {
             "dedicated server skips AbstractContainerScreen");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, false), "client targets Options");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_OPTIONS, true), "dedicated server skips Options");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_OPTIONS, false).stream()
+                .noneMatch(h -> "<init>".equals(h.methodName())),
+            "Options has no duplicate <init> keybind hook");
         for (String swapCls : List.of(
             Mc264Hooks.CLS_MAPPED_REGISTRY,
             Mc264Hooks.CLS_ID_MAPPER,
@@ -8942,13 +8945,6 @@ public final class Mc264HooksTest {
                             "patched 26.4.1 ItemModels.bootstrap calls onItemModelsBootstrap: " + imInv);
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ItemModels");
-                    } else if (Mc264Hooks.CLS_OPTIONS.equals(internal)) {
-                        check(methodInvokes(patched, "<init>",
-                                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V")
-                                .contains(Mc264Hooks.ADAPTER + ".appendModKeyMappings"),
-                            "patched 26.4.1 Options.<init> calls appendModKeyMappings");
-                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
-                            "dedicated server skips patching 26.4.1 Options");
                     } else if (Mc264Hooks.CLS_SERVER_COMMON_NET.equals(internal)) {
                         check(methodInvokes(patched, "<init>",
                                 "(Lnet/minecraft/server/MinecraftServer;Lnet/minecraft/network/Connection;Lnet/minecraft/server/network/CommonListenerCookie;)V")
@@ -9082,10 +9078,12 @@ public final class Mc264HooksTest {
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientChunkCache");
                     } else if (Mc264Hooks.CLS_OPTIONS.equals(internal)) {
-                        check(methodInvokes(patched, "<init>",
-                                "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V")
-                                .contains(Mc264Hooks.ADAPTER + ".appendModKeyMappings"),
-                            "patched 26.4.1 Options.<init> calls appendModKeyMappings");
+                        Set<String> optInitInv = methodInvokes(patched, "<init>",
+                            "(Lnet/minecraft/client/Minecraft;Ljava/io/File;)V");
+                        check(!optInitInv.contains(Mc264Hooks.ADAPTER + ".appendModKeyMappings"),
+                            "patched 26.4.1 Options.<init> does not call appendModKeyMappings");
+                        check(optInitInv.contains(Mc264Hooks.CLS_OPTIONS + ".load"),
+                            "patched 26.4.1 Options.<init> calls Options.load");
                         ClassModel optModel = ClassFile.of().parse(patched);
                         boolean hasOptIface = optModel.interfaces().stream()
                             .anyMatch(ie -> Mc264Hooks.OPTIONS_ACCESS.equals(ie.asInternalName()));
@@ -9094,15 +9092,60 @@ public final class Mc264HooksTest {
                             .filter(fm -> "keyMappings".equals(fm.fieldName().stringValue()))
                             .anyMatch(fm -> (fm.flags().flagsMask() & ClassFile.ACC_FINAL) == 0);
                         check(kmNonFinal, "patched 26.4.1 Options.keyMappings clears ACC_FINAL");
-                        Set<String> loadInv = methodInvokes(patched, "load", "()V");
-                        check(loadInv.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadHead"),
-                            "patched 26.4.1 Options.load calls onOptionsLoadHead");
-                        check(loadInv.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadTail"),
+                        java.util.List<String> loadOrder = new java.util.ArrayList<>();
+                        for (java.lang.classfile.MethodModel mm : optModel.methods()) {
+                            if ("load".equals(mm.methodName().stringValue())
+                                && "()V".equals(mm.methodType().stringValue())
+                                && mm.code().isPresent()) {
+                                for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                    if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                        loadOrder.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                    }
+                                }
+                            }
+                        }
+                        int headIdx = loadOrder.indexOf(Mc264Hooks.KEYBINDS + ".onOptionsLoadHead");
+                        int existsIdx = loadOrder.indexOf("java/io/File.exists");
+                        check(headIdx >= 0 && existsIdx > headIdx,
+                            "patched 26.4.1 Options.load calls onOptionsLoadHead before File.exists: " + loadOrder);
+                        check(loadOrder.contains(Mc264Hooks.KEYBINDS + ".onOptionsLoadTail"),
                             "patched 26.4.1 Options.load calls onOptionsLoadTail");
                         Set<String> loadRpInv = methodInvokes(patched, "loadSelectedResourcePacks",
                             "(Lnet/minecraft/server/packs/repository/PackRepository;)V");
                         check(loadRpInv.contains(Mc264Hooks.ADAPTER + ".onBeforeLoadSelectedResourcePacks"),
                             "patched 26.4.1 Options.loadSelectedResourcePacks calls onBeforeLoadSelectedResourcePacks");
+                        try (java.io.InputStream kbIn = Mc264HooksTest.class.getClassLoader()
+                                .getResourceAsStream(Mc264Hooks.KEYBINDS + ".class")) {
+                            if (kbIn != null) {
+                                ClassModel kbModel = ClassFile.of().parse(kbIn.readAllBytes());
+                                Set<String> regInv = new java.util.HashSet<>();
+                                for (java.lang.classfile.MethodModel mm : kbModel.methods()) {
+                                    if ("registerIntoOptionsLocked".equals(mm.methodName().stringValue())
+                                        && mm.code().isPresent()) {
+                                        for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                            if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                                regInv.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                            }
+                                        }
+                                    }
+                                }
+                                check(regInv.contains(Mc264Hooks.KEYBINDS + "$MarrowKeyMapping.<init>"),
+                                    "Mc264Keybinds constructs MarrowKeyMapping: " + regInv);
+                                check(!regInv.contains(Mc264Hooks.CLS_KEY_MAPPING + ".<init>"),
+                                    "Mc264Keybinds never constructs plain KeyMapping: " + regInv);
+                                check(!regInv.contains("net/minecraft/resources/Identifier.tryParse"),
+                                    "Mc264Keybinds does not gate keybind IDs on Identifier.tryParse: " + regInv);
+                            }
+                        }
+                        try (java.io.InputStream adIn = Mc264HooksTest.class.getClassLoader()
+                                .getResourceAsStream(Mc264Hooks.ADAPTER + ".class")) {
+                            if (adIn != null) {
+                                ClassModel adModel = ClassFile.of().parse(adIn.readAllBytes());
+                                check(adModel.methods().stream()
+                                        .noneMatch(mm -> "appendModKeyMappings".equals(mm.methodName().stringValue())),
+                                    "Mc264Adapter removes appendModKeyMappings");
+                            }
+                        }
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 Options");
                     } else if (Mc264Hooks.CLS_KEY_MAPPING.equals(internal)) {

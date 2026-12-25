@@ -6421,31 +6421,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         return block;
     }
 
-    private static final ConcurrentHashMap<Identifier, KeyMapping.Category> KEY_CATEGORIES = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Long, KeyMapping> REGISTERED_KEY_MAPPINGS = new ConcurrentHashMap<>();
-
-    private static KeyMapping.Category resolveKeyCategory(String keybindId, String rawCategory) {
-        String norm = McntDefs.normalizeKeybindCategoryId(keybindId, rawCategory);
-        Identifier id = Identifier.tryParse(norm);
-        if (id == null) {
-            return KeyMapping.Category.MISC;
-        }
-        if ("minecraft".equals(id.getNamespace())) {
-            return switch (id.getPath()) {
-                case "movement" -> KeyMapping.Category.MOVEMENT;
-                case "misc" -> KeyMapping.Category.MISC;
-                case "multiplayer" -> KeyMapping.Category.MULTIPLAYER;
-                case "gameplay" -> KeyMapping.Category.GAMEPLAY;
-                case "inventory" -> KeyMapping.Category.INVENTORY;
-                case "creative" -> KeyMapping.Category.CREATIVE;
-                case "spectator" -> KeyMapping.Category.SPECTATOR;
-                case "debug" -> KeyMapping.Category.DEBUG;
-                default -> KEY_CATEGORIES.computeIfAbsent(id, KeyMapping.Category::register);
-            };
-        }
-        return KEY_CATEGORIES.computeIfAbsent(id, KeyMapping.Category::register);
-    }
-
     /**
      * Head hook on {@code Options.loadSelectedResourcePacks(PackRepository)}. Seeds unseen
      * {@code default_enabled} and missing {@code always_enabled} built-in mod resource packs
@@ -6503,72 +6478,6 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             options.save();
         }
-    }
-
-    /**
-     * Redirect hook on the second {@code Stream.toArray(IntFunction)} in {@code Options.<init>}
-     * (building {@code Options.keyMappings} before {@code Options.load()}). Appends
-     * {@code TBL_KEYBIND} entries so players can view, rebind, and persist them in
-     * {@code options.txt}.
-     */
-    @SuppressWarnings("unchecked")
-    public static Object[] appendModKeyMappings(
-        java.util.stream.Stream<?> stream,
-        java.util.function.IntFunction<?> generator
-    ) {
-        Object[] base = ((java.util.stream.Stream<Object>) stream)
-            .toArray((java.util.function.IntFunction<Object[]>) generator);
-        Mc264Adapter ad = active;
-        if (ad == null || ad.runtime == null || ad.runtime.isDedicatedServer() || !(base instanceof KeyMapping[] vanilla)) {
-            return base;
-        }
-        McntDefs.KeybindDef[] defs = ad.runtime.keybindDefs();
-        if (defs.length == 0) {
-            return base;
-        }
-        ArrayList<KeyMapping> added = new ArrayList<>(defs.length);
-        for (McntDefs.KeybindDef kd : defs) {
-            Identifier parsed = Identifier.tryParse(kd.id());
-            if (parsed == null) {
-                ad.runtime.diagnostics().warn("MCNT_KEYBIND_ID", "Skipping invalid keybind ID: " + kd.id());
-                continue;
-            }
-            String name = "key." + parsed.getNamespace() + "." + parsed.getPath().replace('/', '.');
-            KeyMapping existing = KeyMapping.get(name);
-            if (existing != null) {
-                REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), existing);
-                continue;
-            }
-            KeyMapping.Category cat = resolveKeyCategory(kd.id(), kd.category());
-            KeyMapping km;
-            if (kd.keyType() == McntDefs.KEYTYPE_MOUSE) {
-                km = new KeyMapping(name, InputConstants.Type.MOUSE, kd.defaultKey(), cat);
-            } else {
-                int sdlKey = InputConstants.UNKNOWN.getValue();
-                if (kd.defaultKey() != 0) {
-                    int mapped = com.marrow.hostcore.InputDpiNormalizer.glfwToSdlScancode(kd.defaultKey());
-                    if (mapped > 0) {
-                        sdlKey = mapped;
-                    }
-                }
-                km = new KeyMapping(name, sdlKey, cat);
-            }
-            REGISTERED_KEY_MAPPINGS.put(Long.valueOf(kd.idHash()), km);
-            added.add(km);
-        }
-        if (added.isEmpty()) {
-            return base;
-        }
-        KeyMapping[] merged = java.util.Arrays.copyOf(vanilla, vanilla.length + added.size());
-        for (int i = 0; i < added.size(); i++) {
-            merged[vanilla.length + i] = added.get(i);
-        }
-        return merged;
-    }
-
-    /** Returns the registered {@link KeyMapping} for a {@code TBL_KEYBIND} {@code idHash}, or {@code null}. */
-    static KeyMapping registeredKeyMapping(long idHash) {
-        return REGISTERED_KEY_MAPPINGS.get(Long.valueOf(idHash));
     }
 
     /** Maps a {@code BlockDef.mapColor} word to the nearest vanilla {@link net.minecraft.world.level.material.MapColor}. */
