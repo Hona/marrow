@@ -160,10 +160,8 @@ priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
 
 priv fn copy_bytes_into(src: [u8], mut dst: [u8]) -> u64 {
     let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
-    let i: u64 = 0u64
-    while i < n {
-        dst[i] = src[i]
-        i += 1u64
+    if n > 0u64 {
+        let _: u64 = std.slice.copy_bytes(mut dst[0u64..n], src[0u64..n])
     }
     n
 }

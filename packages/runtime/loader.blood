@@ -4848,9 +4848,9 @@ priv fn svc_dispatch_assets(
         let path_hash: u64 = wire.get_u64_le(in_bytes, 0u64)
         let max_u32: u32 = wire.get_u32_le(in_bytes, 8u64)
         if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if out_ptr == 0u64 || out_ptr > std.u64.MAX - 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let cap: u64 = svc_clamp_resp_cap(max_u32, 12u64, 1u64, out_cap)
-        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
-        let total: i64 = provide { RuntimeHost(bh) } { RtHost.asset(path_hash, mut tmp.view_of_mut()) }
+        let total: i64 = provide { RuntimeHost(bh) } { RtHost.asset_to(path_hash, out_ptr + 12u64, cap) }
         if total < 0i64 {
             let b_bx37: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl37: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx37)
@@ -4858,10 +4858,17 @@ priv fn svc_dispatch_assets(
                 let dlen: u64 = data.len()
                 total = dlen.to_i64()
                 let cn: u64 = if dlen < cap { dlen } else { cap }
-                let ci: u64 = 0u64
-                while ci < cn {
-                    tmp[ci] = data[ci]
-                    ci += 1u64
+                let chunk: [u8; 4096] = [0u8; 4096]
+                let off: u64 = 0u64
+                while off < cn {
+                    let take: u64 = if cn - off < 4096u64 { cn - off } else { 4096u64 }
+                    let ci: u64 = 0u64
+                    while ci < take {
+                        chunk[ci] = data[off + ci]
+                        ci += 1u64
+                    }
+                    sys.SysC.msys_mem_write(out_ptr + 12u64 + off, chunk[0u64..take])
+                    off += take
                 }
             }
             rt_box_put<HostBridge>(bh, move b_bx37)
@@ -4883,12 +4890,11 @@ priv fn svc_dispatch_assets(
         if out_cap.to_u64() < 12u64 + want {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(12u64 + copy_n)
-        w.push_i64_le(total)
-        w.push_u32_le(copy_n.to_u32())
-        w.push_bytes(tmp.view_of()[0u64..copy_n])
-        let resp: Vec<u8> = w.into_vec()
-        svc_reply_bytes(out_ptr, out_cap, resp.view_of())
+        let hdr: [u8; 12] = [0u8; 12]
+        wire.put_i64_le(mut hdr, 0u64, total)
+        wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        (12u64 + copy_n).to_i32()
     } else if op == marrow.OP_ASSETS_LOCALIZE {
         if in_bytes.len() != 12u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         let key_hash: u64 = wire.get_u64_le(in_bytes, 0u64)

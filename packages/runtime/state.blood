@@ -5881,6 +5881,61 @@ priv fn clot_copy_locale_slot_mmap_tag(
     CLOT_COPY_MISS
 }
 
+priv fn clot_slots_copy_asset_to(
+    addrs: [u64; 256],
+    lens: [u64; 256],
+    gens: [u64; 256],
+    path_hash: u64,
+    dst_addr: u64,
+    dst_cap: u64,
+) -> i64 needs { sys.SysC } {
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        let gen: u64 = gens[s]
+        if gen != 0u64 {
+            let slot: u32 = s.to_u32()
+            if sys.SysC.msys_mmap_gen(slot) != gen {
+                return CLOT_COPY_STALE
+            }
+            if clot_locate_asset(addr, len, path_hash) is .Some((src, dlen)) {
+                if sys.SysC.msys_mmap_gen(slot) != gen || src < addr {
+                    return CLOT_COPY_STALE
+                }
+                let off: u64 = src - addr
+                let n: u64 = if dlen < dst_cap { dlen } else { dst_cap }
+                if n > 0u64 {
+                    if sys.SysC.msys_mmap_copy_to(slot, gen, off, dst_addr, n) != n.to_i64() {
+                        return CLOT_COPY_STALE
+                    }
+                } else if sys.SysC.msys_mmap_copy_to(slot, gen, off + dlen, 0u64, 0u64) != 0i64 {
+                    return CLOT_COPY_STALE
+                }
+                return dlen.to_i64()
+            }
+            if sys.SysC.msys_mmap_gen(slot) != gen {
+                return CLOT_COPY_STALE
+            }
+        } else if addr != 0u64 && len != 0u64 {
+            if clot_locate_asset(addr, len, path_hash) is .Some((src, dlen)) {
+                let n: u64 = if dlen < dst_cap { dlen } else { dst_cap }
+                let chunk: [u8; 1024] = [0u8; 1024]
+                let off: u64 = 0u64
+                while off < n {
+                    let take: u64 = if n - off < 1024u64 { n - off } else { 1024u64 }
+                    sys.SysC.msys_mem_copy(src + off, mut chunk[0u64..take])
+                    sys.SysC.msys_mem_write(dst_addr + off, chunk[0u64..take])
+                    off += take
+                }
+                return dlen.to_i64()
+            }
+        }
+        s += 1u64
+    }
+    CLOT_COPY_MISS
+}
+
 /// Scans mounted `.clot` slots `0..255` in order and copies asset `path_hash` into `out`.
 ///
 /// For active `msys_mmap`-backed slots (`gens[slot] != 0`), every header, index, and payload
