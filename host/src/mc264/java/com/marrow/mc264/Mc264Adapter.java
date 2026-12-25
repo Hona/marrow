@@ -503,8 +503,8 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private final Mc264ItemDetails.PlayerTracker serverItemDetails = new Mc264ItemDetails.PlayerTracker();
     private final Mc264ItemDetails.PlayerTracker clientItemDetails = new Mc264ItemDetails.PlayerTracker();
     private final Mc264ItemDetails.MenuTracker menuItemDetails = new Mc264ItemDetails.MenuTracker();
-    private final Mc264EntityExtras.Tracker serverEntityExtras = new Mc264EntityExtras.Tracker();
-    private final Mc264EntityExtras.Tracker clientEntityExtras = new Mc264EntityExtras.Tracker();
+    private final Mc264EntityExtras.Tracker serverEntityExtras = new Mc264EntityExtras.Tracker(true);
+    private final Mc264EntityExtras.Tracker clientEntityExtras = new Mc264EntityExtras.Tracker(false);
 
     private static final int BOSS_BAR_TRACK_CAP = 256;
     private static final java.util.Comparator<net.minecraft.world.scores.PlayerScoreEntry> SIDEBAR_SCORE_ORDER =

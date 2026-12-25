@@ -2302,7 +2302,31 @@ public final class HostCoreRuntimeTest {
         checkEq(12, wEmptyName, "i329: explicit empty name is 12B");
         checkEq(EntityExtrasCodec.HAS_CUSTOM_NAME, batch[pos + 9], "i329: explicit empty name sets HAS_CUSTOM_NAME");
         pos += wEmptyName;
-        checkEq(16, EntityExtrasCodec.encodeHeader(batch, 0, 0, 3, 9), "i329: batch header");
+
+        // 4b. Issue #455: trailing 8-byte server-side attack target (HAS_TARGET = 16).
+        checkEq(668, EntityExtrasCodec.MAX_RECORD_BYTES, "i455: MAX_RECORD_BYTES is 668");
+        checkEq(36, EntityExtrasCodec.setRecordSize(true, -1, false, false, true), "i455: uuid+target size");
+        checkEq(20, EntityExtrasCodec.setRecordSize(false, -1, false, false, true), "i455: target-only size");
+        checkEq(0, EntityExtrasCodec.encodeSet(
+            new byte[35], 0, 0x1_0000_0004L, true, 0x55L, 0x66L, null, null, null, null, null, 0x1_0000_0099L
+        ), "i455: short target buffer rejected");
+        int wZeroTarget = EntityExtrasCodec.encodeSet(
+            new byte[64], 0, 0x1_0000_0004L, true, 0x55L, 0x66L, null, null, null, null, null, 0L
+        );
+        checkEq(28, wZeroTarget, "i455: zero target omits HAS_TARGET");
+        byte[] name4 = EntityExtrasCodec.encodeCustomName("Grim");
+        long wantTarget = 0x1_0000_0099L;
+        int wTarget = EntityExtrasCodec.encodeSet(
+            batch, pos, 0x1_0000_0004L, true, 0x55L, 0x66L, name4, stack24, sum, null, null, wantTarget
+        );
+        checkEq(12 + 16 + 60 + 4 + 8, wTarget, "i455: full record with trailing target");
+        checkEq(EntityExtrasCodec.HAS_UUID | EntityExtrasCodec.HAS_CUSTOM_NAME
+                | EntityExtrasCodec.HAS_MAIN_ITEM | EntityExtrasCodec.HAS_TARGET,
+            batch[pos + 9] & 0xFF, "i455: HAS_TARGET mask bit set");
+        long gotTarget = ByteBuffer.wrap(batch, pos + wTarget - 8, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
+        checkEq(wantTarget, gotTarget, "i455: trailing LE target entity ID");
+        pos += wTarget;
+        checkEq(16, EntityExtrasCodec.encodeHeader(batch, 0, 0, 4, 9), "i329: batch header");
 
         // 5. Publish onto entity_mirror_ring and verify disconnect clears ring & bumps componentBridgeEpoch.
         MockBackend be = new MockBackend();

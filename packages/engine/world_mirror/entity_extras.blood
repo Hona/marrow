@@ -2,7 +2,7 @@ namespace world_mirror
 
 // Bounded `EEX1` v1 entity-extras codec and O(1) sparse store owned by
 // `EntityMirror` (`WorldRead.entity_uuid`, `entity_custom_name`, `entity_item`,
-// and `entity_item_details`).
+// `entity_item_details`, and server-only `entity_target`).
 //
 // Frames travel on `marrow.entity_mirror_ring` alongside `MEM1` and `SNS1`.
 // Unnamed, empty-handed entities take 28 bytes once on spawn/load and 0 bytes
@@ -37,8 +37,11 @@ pub const EEX1_ITEM_BYTES: u64 = PLAYER_SLOT_BYTES + EEX1_ITEM_DETAILS_BYTES
 /// Maximum retained UTF-8 bytes for one entity's plain-text custom name (`512`).
 pub const ENTITY_CUSTOM_NAME_MAX_BYTES: u64 = 512u64
 
-/// Hard upper bound on one encoded `EEX1` record (`12 + 16 + 60 + 60 + 512 = 660` bytes).
-pub const EEX1_MAX_RECORD_BYTES: u64 = EEX1_RECORD_HEADER_BYTES + EEX1_UUID_BYTES + EEX1_ITEM_BYTES * 2u64 + ENTITY_CUSTOM_NAME_MAX_BYTES
+/// Byte length of an encoded server-side attack target entity ID (`8` bytes).
+pub const EEX1_TARGET_BYTES: u64 = 8u64
+
+/// Hard upper bound on one encoded `EEX1` record (`12 + 16 + 60 + 60 + 512 + 8 = 668` bytes).
+pub const EEX1_MAX_RECORD_BYTES: u64 = EEX1_RECORD_HEADER_BYTES + EEX1_UUID_BYTES + EEX1_ITEM_BYTES * 2u64 + ENTITY_CUSTOM_NAME_MAX_BYTES + EEX1_TARGET_BYTES
 
 /// Maximum number of records accepted in one `EEX1` batch (`4096`).
 pub const EEX1_MAX_RECORDS_PER_BATCH: u64 = 4096u64
@@ -67,8 +70,11 @@ pub const EEX1_HAS_MAIN_ITEM: u8 = 1u8 << 2u8
 /// `EEX1_OP_SET` presence bit 3: off-hand `60`-byte stack and summary are present.
 pub const EEX1_HAS_OFF_ITEM: u8 = 1u8 << 3u8
 
+/// `EEX1_OP_SET` presence bit 4: trailing non-zero `8`-byte server-side attack target entity ID is present.
+pub const EEX1_HAS_TARGET: u8 = 1u8 << 4u8
+
 /// Bitmask of all valid `EEX1_HAS_*` presence bits.
-pub const EEX1_MASK_ALL: u8 = 0x0Fu8
+pub const EEX1_MASK_ALL: u8 = 0x1Fu8
 
 /// Hand selector for a living entity's main hand or a dropped item entity's stack (`0`).
 pub const ENTITY_HAND_MAIN: u8 = 0u8
@@ -98,6 +104,7 @@ priv struct EntityExtrasEntry {
     priv mask: u8
     priv uuid_hi: u64
     priv uuid_lo: u64
+    priv target_id: u64
     priv main_stack: MirrorStack
     priv main_details: MirroredItemDetails
     priv off_stack: MirrorStack
@@ -263,6 +270,7 @@ priv fn entity_extras_put(
     off_stack: MirrorStack,
     off_details: MirroredItemDetails,
     name_src: [u8],
+    target_id: u64,
 ) -> bool {
     if entity_id == 0u64 {
         return false
@@ -281,6 +289,10 @@ priv fn entity_extras_put(
         mirrored_item_details_empty()
     } else {
         off_details
+    }
+    let tid: u64 = if (mask & EEX1_HAS_TARGET) != 0u8 { target_id } else { 0u64 }
+    if tid == 0u64 {
+        mask = mask & (0xFFu8 ^ EEX1_HAS_TARGET)
     }
     if mask == 0u8 {
         let _rm: bool = entity_extras_remove(mut store, entity_id)
@@ -319,6 +331,7 @@ priv fn entity_extras_put(
         mask,
         uuid_hi: if (mask & EEX1_HAS_UUID) != 0u8 { uuid_hi } else { 0u64 },
         uuid_lo: if (mask & EEX1_HAS_UUID) != 0u8 { uuid_lo } else { 0u64 },
+        target_id: tid,
         main_stack: ms,
         main_details: md,
         off_stack: os,
@@ -471,6 +484,27 @@ pub fn encode_eex1_set(
     main_item: Option<(MirrorStack, MirroredItemDetails)>,
     off_item: Option<(MirrorStack, MirroredItemDetails)>,
 ) -> u64 {
+    encode_eex1_set_with_target(mut dst, off, entity_id, uuid, has_name, name_utf8, main_item, off_item, 0u64)
+}
+
+/// Encodes one variable-length `EEX1_OP_SET` record at `dst[off..]`, including an optional
+/// trailing server-side attack target entity ID (`0` omits `EEX1_HAS_TARGET`).
+///
+/// Pass `has_name = true` with an empty `name_utf8` for an explicit empty custom name,
+/// or `has_name = false` when the entity has no custom name. Returns the number of bytes
+/// written, or `0` when arguments are invalid or `dst` cannot hold the record.
+@budget(max_heap_allocs: 0)
+pub fn encode_eex1_set_with_target(
+    mut dst: [u8],
+    off: u64,
+    entity_id: u64,
+    uuid: Option<(u64, u64)>,
+    has_name: bool,
+    name_utf8: [u8],
+    main_item: Option<(MirrorStack, MirroredItemDetails)>,
+    off_item: Option<(MirrorStack, MirroredItemDetails)>,
+    target_id: u64,
+) -> u64 {
     if entity_id == 0u64 || off > dst.len() {
         return 0u64
     }
@@ -512,6 +546,10 @@ pub fn encode_eex1_set(
         mask = mask | EEX1_HAS_CUSTOM_NAME
         need += nlen
     }
+    if target_id != 0u64 {
+        mask = mask | EEX1_HAS_TARGET
+        need += EEX1_TARGET_BYTES
+    }
     if dst.len() - off < need {
         return 0u64
     }
@@ -546,6 +584,10 @@ pub fn encode_eex1_set(
             i += 1u64
         }
         cur += nlen
+    }
+    if target_id != 0u64 {
+        wire.put_u64_le(mut dst, cur, target_id)
+        cur += EEX1_TARGET_BYTES
     }
     cur - off
 }
@@ -641,6 +683,12 @@ pub fn decode_entity_extras_into(mut store: EntityExtrasStore, raw: [u8]) -> Opt
                 }
                 vcur += nlen
             }
+            if (mask & EEX1_HAS_TARGET) != 0u8 {
+                if raw.len() - vcur < EEX1_TARGET_BYTES || wire.get_u64_le(raw, vcur) == 0u64 {
+                    return .None
+                }
+                vcur += EEX1_TARGET_BYTES
+            }
         } else {
             return .None
         }
@@ -689,6 +737,13 @@ pub fn decode_entity_extras_into(mut store: EntityExtrasStore, raw: [u8]) -> Opt
             let name_start: u64 = cur
             let name_end: u64 = if (mask & EEX1_HAS_CUSTOM_NAME) != 0u8 { cur + nlen } else { cur }
             cur = name_end
+            let target_id: u64 = if (mask & EEX1_HAS_TARGET) != 0u8 {
+                let tv: u64 = wire.get_u64_le(raw, cur)
+                cur += EEX1_TARGET_BYTES
+                tv
+            } else {
+                0u64
+            }
             let _ok: bool = entity_extras_put(
                 mut store,
                 eid,
@@ -700,6 +755,7 @@ pub fn decode_entity_extras_into(mut store: EntityExtrasStore, raw: [u8]) -> Opt
                 os,
                 od,
                 raw[name_start..name_end],
+                target_id,
             )
         }
         i += 1u64
@@ -827,4 +883,21 @@ pub fn get_entity_item_details(em: EntityMirror, entity_id: u64, hand: u8) -> Op
         }
         .Some(em.extras.entries[du].off_details)
     }
+}
+
+/// Returns the mirrored server-side attack target entity ID for a currently mirrored entity,
+/// or `0` when `entity_id` is absent or has no mirrored target.
+@budget(max_heap_allocs: 0)
+pub fn get_entity_target(em: EntityMirror, entity_id: u64) -> u64 {
+    if entity_id_find(em, entity_id) is .None {
+        return 0u64
+    }
+    let .Some(bi) = entity_extras_find_bucket(em.extras, entity_id) else {
+        return 0u64
+    }
+    let du: u64 = em.extras.buckets[bi].dense_idx.to_u64()
+    if (em.extras.entries[du].mask & EEX1_HAS_TARGET) == 0u8 {
+        return 0u64
+    }
+    em.extras.entries[du].target_id
 }

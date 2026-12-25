@@ -14,12 +14,17 @@ import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 
 /**
  * Change-tracking {@code EEX1} v1 publisher for mirrored entity UUIDs, plain custom names,
- * and held or dropped item stacks (plus {@code ItemDetails} summaries).
+ * held or dropped item stacks (plus {@code ItemDetails} summaries), and server-only mob
+ * attack targets ({@link Mob#getTarget()}).
  *
  * <p>Uses only common (dedicated-server-safe), public Minecraft {@code 26.4.1} APIs with
  * zero reflection. Reuses {@link Mc264Adapter#putMirrorStack} so {@code StackHandle} encoding
@@ -37,6 +42,40 @@ final class Mc264EntityExtras {
 
     private Mc264EntityExtras() {}
 
+    /**
+     * Resolves a living server-side mob's current attack target as a live Marrow entity ID,
+     * or {@code 0L} when absent, dead, removed, self, or in another dimension.
+     *
+     * <p>In Minecraft {@code 26.4.1}, {@link Mob#getTarget()} is overridden by most brain-based
+     * mobs (warden, breeze, piglins, hoglin, zoglin, axolotl, frog, and creaking) to read
+     * {@code ATTACK_TARGET} through {@code asValidTarget}. When {@code getTarget()} returns
+     * {@code null}, this also checks {@code MemoryModuleType.ATTACK_TARGET} with the same
+     * creative/spectator and {@code canAttack} guard for brain mobs such as {@code Nautilus}
+     * that do not override {@code getTarget()}.
+     */
+    static long resolveServerTargetId(Entity e) {
+        if (!(e instanceof Mob mob) || !mob.isAlive()) {
+            return 0L;
+        }
+        LivingEntity target = mob.getTarget();
+        if (target == null) {
+            Brain<?> brain = mob.getBrain();
+            if (brain != null && brain.hasMemoryValue(MemoryModuleType.ATTACK_TARGET)) {
+                LivingEntity brainTarget = brain.getMemory(MemoryModuleType.ATTACK_TARGET).orElse(null);
+                if (brainTarget != null
+                    && !(brainTarget instanceof Player p && (p.isCreative() || p.isSpectator()))
+                    && mob.canAttack(brainTarget)) {
+                    target = brainTarget;
+                }
+            }
+        }
+        if (target == null || target == mob || target.isRemoved() || !target.isAlive()
+            || target.level() != mob.level()) {
+            return 0L;
+        }
+        return Mc264Adapter.liveEntityId(target.getId());
+    }
+
     private static final class Tracked {
         final long entityId;
         final boolean hasUuid;
@@ -49,6 +88,7 @@ final class Mc264EntityExtras {
         final ItemStack offSnap;
         final int offCount;
         final byte[] offSummary;
+        final long targetId;
         long seenStamp;
 
         Tracked(
@@ -63,6 +103,7 @@ final class Mc264EntityExtras {
             ItemStack offSnap,
             int offCount,
             byte[] offSummary,
+            long targetId,
             long seenStamp
         ) {
             this.entityId = entityId;
@@ -76,12 +117,14 @@ final class Mc264EntityExtras {
             this.offSnap = offSnap;
             this.offCount = offCount;
             this.offSummary = offSummary;
+            this.targetId = targetId;
             this.seenStamp = seenStamp;
         }
     }
 
     /** Single-threaded tracker; keep separate instances for the server and remote-client threads. */
     static final class Tracker {
+        private final boolean includeTargets;
         private final HashMap<Long, Tracked> tracked = new HashMap<>();
         private final ArrayList<Tracked> pendingSets = new ArrayList<>();
         private final Mc264ItemDetails.EncodeScratch itemScratch = new Mc264ItemDetails.EncodeScratch();
@@ -101,6 +144,10 @@ final class Mc264EntityExtras {
         private long lastComponentEpoch = -1L;
         private Language lastLanguage;
         private boolean pendingClearAll;
+
+        Tracker(boolean includeTargets) {
+            this.includeTargets = includeTargets;
+        }
 
         private byte[] ensureBatchBuf() {
             if (batchBuf == null) {
@@ -245,12 +292,15 @@ final class Mc264EntityExtras {
                 int mainCount = mainEmpty ? 0 : main.getCount();
                 int offCount = offEmpty ? 0 : off.getCount();
 
+                long targetId = includeTargets ? resolveServerTargetId(e) : 0L;
+
                 boolean sameMainComp = prev != null && Mc264ItemDetails.sameStackDetails(prev.mainSnap, main);
                 boolean sameOffComp = prev != null && Mc264ItemDetails.sameStackDetails(prev.offSnap, off);
                 if (prev != null
                     && prev.hasUuid == hasUuid
                     && prev.uuidHi == uuidHi
                     && prev.uuidLo == uuidLo
+                    && prev.targetId == targetId
                     && Objects.equals(prev.customName, plainName)
                     && sameMainComp && prev.mainCount == mainCount
                     && sameOffComp && prev.offCount == offCount) {
@@ -297,7 +347,8 @@ final class Mc264EntityExtras {
                     hasUuid,
                     nameBytes != null ? nameBytes.length : -1,
                     mainStack != null,
-                    offStack != null
+                    offStack != null,
+                    targetId != 0L
                 );
                 if (!ensureRoom(runtime, tick, need)) {
                     aborted = true;
@@ -315,7 +366,8 @@ final class Mc264EntityExtras {
                     mainStack,
                     mainSum,
                     offStack,
-                    offSum
+                    offSum,
+                    targetId
                 );
                 if (written <= 0) {
                     continue;
@@ -334,6 +386,7 @@ final class Mc264EntityExtras {
                     nextOffSnap,
                     nextOffSnap != null ? offCount : 0,
                     offSum,
+                    targetId,
                     stamp
                 ));
             }

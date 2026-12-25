@@ -4447,6 +4447,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_entity_uuid_locked(st, entity)
         })
     }
+    fn entity_target(entity: ai.EntityId) -> ai.EntityId {
+        if entity.bits == 0u64 {
+            return ai.ENTITY_NULL
+        }
+        std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_WRITE) == 0u64 {
+                return ai.ENTITY_NULL
+            }
+            sim_entity_target_locked(st, entity)
+        })
+    }
     fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         if entity.bits == 0u64 {
             return -1i64

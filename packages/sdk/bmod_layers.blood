@@ -4458,6 +4458,14 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         }
         .Some((wire.get_u64_le(out, 1u64), wire.get_u64_le(out, 9u64)))
     }
+    fn entity_target(entity: ai.EntityId) -> ai.EntityId {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 {
+            return ai.ENTITY_NULL
+        }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        ai.EntityId { bits: bmod_call_u64(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_TARGET, req) }
+    }
     fn entity_custom_name(entity: ai.EntityId, mut out: [u8]) -> i64 {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) || entity.bits == 0u64 {
             return -1i64
