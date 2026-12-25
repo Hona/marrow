@@ -1470,6 +1470,66 @@ test "POST /act look turns from where the player stands and looks, not from the 
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn read_and_clear_player_pose_no_alloc(mut srv: AgentServer) -> Option<bot.BotPose> {
+    let snap: Option<bot.BotPose> = client_player_pose(srv)
+    clear_client_player_pose(mut srv)
+    snap
+}
+
+test "client_player_pose validates finiteness, caches without allocating, and clears cleanly (pure)" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 40102u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Crawling and zero eye heights are accepted.
+    assert set_client_state_json(mut srv, "{\"ready\":true,\"player\":{\"pos\":[1.0,64.0,-2.0],\"eye_height\":0.4,\"yaw\":-90.0,\"pitch\":0.0}}")
+    let .Some(crawl) = client_player_pose(srv) else { assert false; return }
+    assert std.f64.abs(crawl.eye_y - 64.4f64) < 1.0e-9f64
+    assert set_client_state_json(mut srv, "{\"ready\":true,\"player\":{\"pos\":[1.0,64.0,-2.0],\"eye_height\":0.0,\"yaw\":0.0,\"pitch\":0.0}}")
+    let .Some(zero_eye) = client_player_pose(srv) else { assert false; return }
+    assert zero_eye.eye_y == 64.0f64
+
+    // Rejected JSON leaves the previously cached pose untouched.
+    assert !set_client_state_json(mut srv, "{bad")
+    assert client_player_pose(srv) is .Some
+
+    // Overflowing f32 angles, negative/overflowing eye_height, overflowing y + eye_height,
+    // missing eye_height, and 4-element pos all yield .None.
+    let bad_poses: [str; 8] = [
+        "{\"player\":{\"pos\":[0,64,0],\"eye_height\":1.62,\"yaw\":1e300,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,64,0],\"eye_height\":1.62,\"yaw\":-1e300,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,64,0],\"eye_height\":1.62,\"yaw\":0,\"pitch\":1e300}}",
+        "{\"player\":{\"pos\":[0,64,0],\"eye_height\":-0.1,\"yaw\":0,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,64,0],\"eye_height\":1e400,\"yaw\":0,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,1.5e308,0],\"eye_height\":1.5e308,\"yaw\":0,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,64,0],\"yaw\":0,\"pitch\":0}}",
+        "{\"player\":{\"pos\":[0,64,0,1],\"eye_height\":1.62,\"yaw\":0,\"pitch\":0}}",
+    ]
+    for bp in bad_poses {
+        assert set_client_state_json(mut srv, bp)
+        assert client_player_pose(srv) is .None
+    }
+
+    // Zero-alloc read + clear_client_player_pose keeps the rest of GET /state client telemetry.
+    assert set_client_state_json(mut srv, "{\"ready\":true,\"player\":{\"pos\":[2.0,70.0,3.0],\"eye_height\":1.62,\"yaw\":10.0,\"pitch\":-5.0}}")
+    assert read_and_clear_player_pose_no_alloc(mut srv) is .Some
+    assert client_player_pose(srv) is .None
+    let (st, body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 10u64, "")
+    assert st == 200u16 && body.contains("\"client\":")
+
+    // Empty/whitespace set_client_state_json and clear_extra_state also clear the cached pose.
+    assert set_client_state_json(mut srv, "{\"player\":{\"pos\":[2.0,70.0,3.0],\"eye_height\":1.62,\"yaw\":10.0,\"pitch\":-5.0}}")
+    assert client_player_pose(srv) is .Some
+    assert set_client_state_json(mut srv, "  ")
+    assert client_player_pose(srv) is .None
+    assert set_client_state_json(mut srv, "{\"player\":{\"pos\":[2.0,70.0,3.0],\"eye_height\":1.62,\"yaw\":10.0,\"pitch\":-5.0}}")
+    assert client_player_pose(srv) is .Some
+    clear_extra_state(mut srv)
+    assert client_player_pose(srv) is .None
+}
+
 test "wave6 POST /act dispatches bot locomotion, interaction, and world-mutation verbs (pure)" {
     let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40102u32)
     let frame: wire.HostFrame = make_frame()

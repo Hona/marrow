@@ -6036,6 +6036,9 @@ public final class HostCoreRuntimeTest {
             int afterSrvStop = onBackend.setConfigCalls.get();
             check(onRt.publishServerStateJson(sSnap), "server state republishes after onServerStop");
             checkEq(afterSrvStop + 1, onBackend.setConfigCalls.get(), "onServerStop clears server state dedup cache");
+            int afterSrvStopClient = onBackend.setConfigCalls.get();
+            check(onRt.publishClientStateJson(cSnap), "client state republishes after onServerStop");
+            checkEq(afterSrvStopClient + 1, onBackend.setConfigCalls.get(), "onServerStop clears client state dedup cache");
 
             // 4c. QUERY_AGENT_DIG_TARGET (34) and CFG_AGENT_DIG_STATE ("agent.dig_state") (#632).
             checkEq(34L, HostCoreRuntime.QUERY_AGENT_DIG_TARGET, "QUERY_AGENT_DIG_TARGET opcode");

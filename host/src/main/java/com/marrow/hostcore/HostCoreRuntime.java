@@ -6975,11 +6975,15 @@ public final class HostCoreRuntime {
             }
             Path prevWorldDir = this.worldDir;
             this.worldDir = abs;
-            if (prevWorldDir != null && !abs.equals(prevWorldDir)) {
+            boolean worldDirChanged = !abs.equals(prevWorldDir);
+            if (worldDirChanged && prevWorldDir != null) {
                 clearComponentInterns();
             }
             if (backend.isBound()) {
                 sendConfig(0L, "world_dir", abs.toString());
+            }
+            if (worldDirChanged) {
+                lastPublishedClientStateJson = null;
             }
         }
         worldEventGate.reset();
@@ -7126,8 +7130,11 @@ public final class HostCoreRuntime {
         Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : prev;
         if (dir != null) {
             this.worldDir = dir;
-            if (!dir.equals(prev) && backend.isBound()) {
-                sendConfig(0L, "world_dir", dir.toString());
+            if (!dir.equals(prev)) {
+                if (backend.isBound()) {
+                    sendConfig(0L, "world_dir", dir.toString());
+                }
+                lastPublishedClientStateJson = null;
             }
         }
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
@@ -7262,6 +7269,7 @@ public final class HostCoreRuntime {
             publishSessionState(false, false);
         }
         lastPublishedWorldProbeJson = null;
+        lastPublishedClientStateJson = null;
         lastPublishedServerStateJson = null;
         lastPublishedDigState = null;
         lastBlockBreakSuppressVanillaDrops.set(false);

@@ -726,7 +726,8 @@ final class Mc264AgentDriver {
             sb.append(',');
             Mc264ServerState.appendFinite(sb, p.getZ());
             sb.append("],\"eye_height\":");
-            Mc264ServerState.appendFinite(sb, p.getEyeHeight());
+            double eyeHeight = p.getEyeHeight();
+            Mc264ServerState.appendFinite(sb, eyeHeight > 0.0 ? eyeHeight : 0.0);
             sb.append(",\"yaw\":");
             Mc264ServerState.appendFinite(sb, p.getYRot());
             sb.append(",\"pitch\":");

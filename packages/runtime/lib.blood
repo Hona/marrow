@@ -10517,6 +10517,10 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].bot_input = NO_INPUT
     core_sl56[0u64].prev_target_block_id = 0u32
     core_sl56[0u64].bot_dig_watch = BotDigWatch.empty()
+    core_sl56[0u64].view_yaw = 0.0f32
+    core_sl56[0u64].view_pitch = 0.0f32
+    core_sl56[0u64].has_view_angles = false
+    agent.clear_client_player_pose(mut core_sl56[0u64].agent)
     core_sl56[0u64].frame_begin_ns = 0u64
     core_sl56[0u64].last_control_poll_ns = 0u64
     core_sl56[0u64].has_polled_control = false
@@ -10920,6 +10924,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     rt_reset_runtime_flags()
     core_sl59[0u64].prev_target_block_id = 0u32
     core_sl59[0u64].bot_dig_watch = BotDigWatch.empty()
+    core_sl59[0u64].view_yaw = 0.0f32
+    core_sl59[0u64].view_pitch = 0.0f32
+    core_sl59[0u64].has_view_angles = false
+    agent.clear_client_player_pose(mut core_sl59[0u64].agent)
     core_sl59[0u64].frame_begin_ns = 0u64
     core_sl59[0u64].ui_icons_dirty = false
     core_sl59[0u64].cmd_ring_dropped = 0u64
@@ -15297,8 +15305,15 @@ priv fn apply_config_inner(
         }
         if cleared_world_dir || world_dir_changed {
             core.bot_dig_watch = BotDigWatch.empty()
+            agent.clear_client_player_pose(mut core.agent)
         }
         if cleared_world_dir {
+            core.view_yaw = 0.0f32
+            core.view_pitch = 0.0f32
+            core.has_view_angles = false
+            b_sl87[0u64].view_yaw = 0.0f32
+            b_sl87[0u64].view_pitch = 0.0f32
+            b_sl87[0u64].has_view_angles = false
             core.world_seed = prim.CANONICAL_SEED
             core.world_seed_explicit = false
             b_sl87[0u64].sim.rng_seed = prim.CANONICAL_SEED
