@@ -748,7 +748,7 @@ test "compile_pack_zip_end_to_end_determinism_and_zero_alloc_budget" {
     assert std.bytes.eq(r1.mloc.view_of(), r2.mloc.view_of())
 
     assert r1.stats.zip_entries == 8u32
-    assert r1.stats.conventional_tags_seeded == 314u32
+    assert r1.stats.conventional_tags_seeded == 320u32
     assert r1.stats.tag_files == 1u32
     assert r1.stats.recipe_files == 3u32
     assert r1.stats.recipes_filtered == 1u32

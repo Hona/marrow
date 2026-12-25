@@ -210,7 +210,7 @@ test "MBLB rejects invalid kinds, flags, stairs targets, and conflicting state p
     let bad_kind: Vec<u8> = ok_raw.clone()
     bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 0u8
     assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
-    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 16u8
+    bad_kind[mblb_off + BLOCK_BASE_HEADER_BYTES + 4u64] = 18u8
     assert ContentPackView.open_fast(bad_kind.view_of()) is .Err(.InvalidBlockBase)
 
     let bad_ver: Vec<u8> = ok_raw.clone()
