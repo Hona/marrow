@@ -52,6 +52,7 @@ import net.minecraft.world.item.equipment.Equippable;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.loot.providers.number.floats.ContextFloatProviders;
 import net.minecraft.world.level.storage.loot.providers.number.floats.ResolvableFloat;
@@ -133,6 +134,17 @@ public final class Mc264ItemProps {
         return props.useBlockDescriptionPrefix();
     }
 
+    /**
+     * Returns {@code true} when {@code candidate} may be implicitly paired with an item sharing
+     * its registry ID. {@link LiquidBlock} instances (including {@link Mc264Fluids.MarrowLiquidBlock})
+     * are excluded so a standalone item sharing an ID with a fluid stays a plain item instead of
+     * becoming a {@link MarrowBlockItem} that places liquid. Explicit {@code MITX.block_id} pairing
+     * is unaffected.
+     */
+    static boolean canImplicitlyPairBlock(Block candidate) {
+        return candidate != null && !(candidate instanceof LiquidBlock);
+    }
+
     /** Resolves the paired {@link Block} for {@code it} (including {@code MITX.block_id}) and registers the item. */
     static Item registerModItem(
         ItemDef88 it,
@@ -157,7 +169,10 @@ public final class Mc264ItemProps {
             }
         }
         if (paired == null) {
-            paired = byId.get(it.id);
+            Block cand = byId.get(it.id);
+            if (canImplicitlyPairBlock(cand)) {
+                paired = cand;
+            }
         }
         if (paired == null && it.category == ItemDef88.ITEM_BLOCK_ITEM) {
             paired = byDefId.get(it.blockId);

@@ -9,14 +9,18 @@ import com.marrow.hostcore.HostQueryCodec;
 import com.marrow.hostcore.ItemDef88;
 import com.marrow.hostcore.ItemDetailsCodec;
 import com.marrow.hostcore.ItemExtras;
+import com.marrow.hostcore.McntDefs;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.Xxh64;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +28,9 @@ import java.util.Objects;
 import net.minecraft.ChatFormatting;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.NonNullList;
+import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponentPatch;
@@ -46,6 +52,7 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemStackTemplate;
@@ -69,7 +76,11 @@ import net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.equipment.EquipmentAssets;
 import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntityTypes;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.providers.number.ints.ResolvableInt;
 
@@ -156,6 +167,7 @@ public final class Mc264ItemComponentsTest {
             testItemNameAndCustomBar(worldLookup, byHash);
             testComponentQueriesMergeExtractAndBounds(worldLookup, byHash);
             testMitxItemProps(reloadable);
+            testSkipImplicitLiquidBlockPairing();
             return checks;
         }
 
@@ -577,6 +589,157 @@ public final class Mc264ItemComponentsTest {
             check(eq != null && eq.slot() == EquipmentSlot.HEAD, "helmet slot HEAD");
             checkEq(EquipmentAssets.IRON, eq.assetId().orElse(null), "helmet assetId IRON");
             check(eq.equipSound().isPresent(), "helmet equipSound present");
+        }
+
+        private static void unfreezeRegistry(Object reg) throws Exception {
+            Field fr = MappedRegistry.class.getDeclaredField("frozen");
+            fr.setAccessible(true);
+            fr.setBoolean(reg, false);
+            Field ih = MappedRegistry.class.getDeclaredField("unregisteredIntrusiveHolders");
+            ih.setAccessible(true);
+            ih.set(reg, new IdentityHashMap<>());
+        }
+
+        private static ItemDef88 simpleItemDef(int defId, String id, int maxStack, int category, int blockId) {
+            return new ItemDef88(
+                defId, id, Xxh64.hash(id), 0, 0, maxStack, 0, 0,
+                ItemDef88.RARITY_COMMON, category, 0, ItemDef88.ARMOR_NONE,
+                0f, 0f, 0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, blockId, 0,
+                McntDefs.CREATIVE_TAB_UNASSIGNED, 0
+            );
+        }
+
+        private static void testSkipImplicitLiquidBlockPairing() throws Exception {
+            unfreezeRegistry(BuiltInRegistries.FLUID);
+            unfreezeRegistry(BuiltInRegistries.BLOCK);
+            unfreezeRegistry(BuiltInRegistries.ITEM);
+
+            Path tmp = Files.createTempDirectory("marrow-mc264-liq-pair-");
+            HostCoreRuntime rt = new HostCoreRuntime(
+                NativeBackend.create(), tmp, HostAbi.MC_26_4_1, true, false, true);
+            try {
+                String slimeId = "industrialforegoing:pink_slime";
+                String bucketId = "industrialforegoing:pink_slime_bucket";
+                String solidId = "industrialforegoing:pink_slime_block";
+                String crateId = "iftest:implicit_crate";
+                String nectarId = "iftest:water_nectar";
+                String explicitId = "iftest:explicit_slime_placer";
+
+                ItemDef88 slimeDef = simpleItemDef(0, slimeId, 64, ItemDef88.ITEM_PLAIN, 0);
+                ItemDef88 bucketDef = simpleItemDef(1, bucketId, 1, ItemDef88.ITEM_BUCKET, 0);
+                ItemDef88 solidDef = simpleItemDef(2, solidId, 64, ItemDef88.ITEM_BLOCK_ITEM, 0);
+                ItemDef88 crateDef = simpleItemDef(3, crateId, 64, ItemDef88.ITEM_PLAIN, 0);
+                ItemDef88 nectarDef = simpleItemDef(4, nectarId, 16, ItemDef88.ITEM_FOOD, 0);
+                ItemExtras explicitEx = new ItemExtras(
+                    0, 0f, 0, 0, 0, ItemExtras.USE_ANIM_NONE, 0, 0, 0,
+                    "", "", "", "", slimeId, "", "", "", "", List.of(), List.of()
+                );
+                ItemDef88 explicitDef = simpleItemDef(5, explicitId, 1, ItemDef88.ITEM_PLAIN, 0).withExtras(explicitEx);
+
+                long slimeHash = Xxh64.hash(slimeId);
+                long bucketHash = Xxh64.hash(bucketId);
+                McntDefs.FluidExtras flx = new McntDefs.FluidExtras(
+                    slimeHash, 0L, bucketHash, "", "", "", 0, 4, 1, 5, 100.0f, 1.0f, 0, 0.25f, 1.0f, 0, 0
+                );
+                McntDefs.FluidDef fluidDef = new McntDefs.FluidDef(
+                    0, slimeId, slimeHash, 0xFF88CCFF, 1000, 1000, 300_000, 0, false, 0, flx
+                );
+
+                Map<String, Block> byId = new LinkedHashMap<>();
+                Map<Integer, Block> byDefId = new LinkedHashMap<>();
+                Map<Long, Block> blocksByHash = new HashMap<>();
+                int fluidRegCount = Mc264Fluids.registerLoadedFluids(
+                    rt,
+                    new McntDefs.FluidDef[] { fluidDef },
+                    new McntDefs.BlockDef[0],
+                    new ItemDef88[] { slimeDef, bucketDef },
+                    byId,
+                    blocksByHash
+                );
+                checkEq(2, fluidRegCount, "registerLoadedFluids registers fluid and MarrowLiquidBlock only");
+                Block liquidBlock = byId.get(slimeId);
+                check(liquidBlock instanceof Mc264Fluids.MarrowLiquidBlock,
+                    "registerLoadedFluids stores MarrowLiquidBlock in byId");
+                checkEq(liquidBlock, blocksByHash.get(slimeHash),
+                    "registerLoadedFluids stores MarrowLiquidBlock in registeredBlocksByHash");
+                check(!BuiltInRegistries.ITEM.containsKey(Identifier.parse(slimeId)),
+                    "registerLoadedFluids does not auto-register a BlockItem for MarrowLiquidBlock");
+
+                ResourceKey<Block> solidKey = ResourceKey.create(Registries.BLOCK, Identifier.parse(solidId));
+                Block solidBlock = Registry.register(
+                    BuiltInRegistries.BLOCK, solidKey,
+                    new MarrowBlock(0, BlockBehaviour.Properties.of().setId(solidKey), false, null, null, rt));
+                byId.put(solidId, solidBlock);
+                byDefId.put(0, solidBlock);
+
+                ResourceKey<Block> crateKey = ResourceKey.create(Registries.BLOCK, Identifier.parse(crateId));
+                Block crateBlock = Registry.register(
+                    BuiltInRegistries.BLOCK, crateKey,
+                    new MarrowBlock(1, BlockBehaviour.Properties.of().setId(crateKey), false, null, null, rt));
+                byId.put(crateId, crateBlock);
+                byDefId.put(1, crateBlock);
+
+                // Vanilla LiquidBlock in byId also must not be implicitly paired.
+                byId.put(nectarId, Blocks.WATER);
+
+                check(!Mc264ItemProps.canImplicitlyPairBlock(null), "null cannot implicitly pair");
+                check(!Mc264ItemProps.canImplicitlyPairBlock(liquidBlock), "MarrowLiquidBlock cannot implicitly pair");
+                check(!Mc264ItemProps.canImplicitlyPairBlock(Blocks.WATER), "vanilla LiquidBlock cannot implicitly pair");
+                check(Mc264ItemProps.canImplicitlyPairBlock(solidBlock), "normal MarrowBlock can implicitly pair");
+
+                // 1. Standalone ITEM_PLAIN sharing an ID with MarrowLiquidBlock stays a plain MarrowItem.
+                Item slimeItem = Mc264ItemProps.registerModItem(slimeDef, Identifier.parse(slimeId), byId, byDefId, rt);
+                check(slimeItem instanceof MarrowItem,
+                    "pink_slime is MarrowItem (got " + slimeItem.getClass().getSimpleName() + ")");
+                check(!(slimeItem instanceof BlockItem), "pink_slime is not a BlockItem");
+                checkEq("item.industrialforegoing.pink_slime", slimeItem.getDescriptionId(),
+                    "pink_slime keeps item.* description key");
+                check(!Item.BY_BLOCK.containsKey(liquidBlock),
+                    "MarrowLiquidBlock is not added to Item.BY_BLOCK for standalone ITEM_PLAIN");
+
+                // 2. Fluid bucket stays a standalone MarrowItem with BUCKET craft remainder and fluid binding.
+                Item bucketItem = Mc264ItemProps.registerModItem(bucketDef, Identifier.parse(bucketId), byId, byDefId, rt);
+                check(bucketItem instanceof MarrowItem && !(bucketItem instanceof BlockItem),
+                    "pink_slime_bucket stays a standalone MarrowItem");
+                checkEq("item.industrialforegoing.pink_slime_bucket", bucketItem.getDescriptionId(),
+                    "pink_slime_bucket keeps item.* description key");
+                ItemStackTemplate rem = bucketItem.getCraftingRemainder();
+                check(rem != null && rem.item().value() == Items.BUCKET,
+                    "pink_slime_bucket keeps Items.BUCKET crafting remainder");
+                Fluid fluid = BuiltInRegistries.FLUID.getValue(Identifier.parse(slimeId));
+                checkEq(ResourceKey.create(Registries.ITEM, Identifier.parse(bucketId)), fluid.getBucket(),
+                    "fluid keeps bucketItem key binding");
+
+                // 3. Other non-block-item categories (ITEM_FOOD) also skip vanilla LiquidBlock.
+                Item nectarItem = Mc264ItemProps.registerModItem(nectarDef, Identifier.parse(nectarId), byId, byDefId, rt);
+                check(nectarItem instanceof MarrowItem && !(nectarItem instanceof BlockItem),
+                    "ITEM_FOOD sharing ID with LiquidBlock stays MarrowItem");
+                checkEq("item.iftest.water_nectar", nectarItem.getDescriptionId(),
+                    "water_nectar keeps item.* description key");
+                check(!Item.BY_BLOCK.containsKey(Blocks.WATER),
+                    "Blocks.WATER is not added to Item.BY_BLOCK");
+
+                // 4. Normal block+item pairs (both ITEM_BLOCK_ITEM and implicit ITEM_PLAIN) stay paired.
+                Item solidItem = Mc264ItemProps.registerModItem(solidDef, Identifier.parse(solidId), byId, byDefId, rt);
+                check(solidItem instanceof MarrowBlockItem, "pink_slime_block registers as MarrowBlockItem");
+                checkEq("block.industrialforegoing.pink_slime_block", solidItem.getDescriptionId(),
+                    "pink_slime_block keeps block.* description key");
+                checkEq(solidItem, Item.BY_BLOCK.get(solidBlock), "pink_slime_block enters Item.BY_BLOCK");
+
+                Item crateItem = Mc264ItemProps.registerModItem(crateDef, Identifier.parse(crateId), byId, byDefId, rt);
+                check(crateItem instanceof MarrowBlockItem, "implicit same-ID normal block stays MarrowBlockItem");
+                checkEq("block.iftest.implicit_crate", crateItem.getDescriptionId(),
+                    "implicit_crate keeps block.* description key");
+                checkEq(crateItem, Item.BY_BLOCK.get(crateBlock), "implicit_crate enters Item.BY_BLOCK");
+
+                // 5. Explicit MITX.block_id pairing remains untouched.
+                Item explicitItem = Mc264ItemProps.registerModItem(
+                    explicitDef, Identifier.parse(explicitId), byId, byDefId, rt);
+                check(explicitItem instanceof MarrowBlockItem mbi && mbi.getBlock() == liquidBlock,
+                    "explicit MITX.block_id still pairs with targeted block");
+            } finally {
+                rt.shutdown();
+            }
         }
 
         private static byte[] i32(int v) {

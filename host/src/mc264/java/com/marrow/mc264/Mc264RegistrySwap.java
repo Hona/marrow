@@ -1558,9 +1558,15 @@ public final class Mc264RegistrySwap {
                 ArrayList<Mc264Adapter.RegisteredModItem> newModItems = new ArrayList<>(pendingItems.size());
                 for (PendingItem pi : pendingItems) {
                     ItemDef88 raw = pi.raw();
-                    Block paired = localBlocksById.get(raw.id);
-                    if (paired == null && BuiltInRegistries.BLOCK.containsKey(pi.id())) {
-                        paired = BuiltInRegistries.BLOCK.getValue(pi.id());
+                    Block paired = null;
+                    Block localCand = localBlocksById.get(raw.id);
+                    if (Mc264ItemProps.canImplicitlyPairBlock(localCand)) {
+                        paired = localCand;
+                    } else if (localCand == null && BuiltInRegistries.BLOCK.containsKey(pi.id())) {
+                        Block regCand = BuiltInRegistries.BLOCK.getValue(pi.id());
+                        if (Mc264ItemProps.canImplicitlyPairBlock(regCand)) {
+                            paired = regCand;
+                        }
                     }
                     if (paired == null && raw.category == ItemDef88.ITEM_BLOCK_ITEM
                         && raw.blockId >= 0 && raw.blockId < slotBlocks.length) {
