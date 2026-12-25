@@ -2129,6 +2129,7 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
 }
 
 priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let want_json_err: bool = args.contains("--json")
     let mod_dir: str = "."
     let out_dir: str = "dist"
     let as_json: bool = false
@@ -2148,7 +2149,7 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             mod_dir = move a
             saw_dir = true
         } else {
-            cli_err_out(as_json, "unknown argument '${a}'")
+            cli_err_out(as_json || want_json_err, "unknown argument '${a}'")
             return 2u8
         }
         i += 1u64
@@ -2324,9 +2325,10 @@ priv fn install_shader_look(
 }
 
 priv fn cmd_add(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let want_json_err: bool = args.contains("--json")
     let opts: RegCliOpts = match parse_reg_opts(args) {
         .Ok { value } => move value,
-        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+        .Err { error } => { cli_err_out(want_json_err, error); return 2u8 },
     }
     if opts.help {
         out_line("usage: marrow add <id[@ver]>... [--instance <dir>] [--plan] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
@@ -3302,9 +3304,10 @@ priv fn cmd_sync(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 }
 
 priv fn cmd_update(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let want_json_err: bool = args.contains("--json")
     let opts: RegCliOpts = match parse_reg_opts(args) {
         .Ok { value } => move value,
-        .Err { error } => { err_line("error: ${error}"); return 2u8 },
+        .Err { error } => { cli_err_out(want_json_err, error); return 2u8 },
     }
     if opts.help {
         out_line("usage: marrow update [id...] [--instance <dir>] [--apply] [--allow-pc-access] [--registry <url|dir>] [--offline] [--json]")
@@ -3443,6 +3446,7 @@ priv fn collect_lock_roots(lock_path: str, mut keep: Set<str>) -> Result<(), str
 }
 
 priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let want_json_err: bool = args.contains("--json")
     let apply: bool = false
     let as_json: bool = false
     let home_ov: str = ""
@@ -3464,7 +3468,7 @@ priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.
             i += 1u64
             extra_insts.push(args[i].clone())
         } else {
-            cli_err_out(as_json, "unknown flag '${a}'")
+            cli_err_out(as_json || want_json_err, "unknown flag '${a}'")
             return 2u8
         }
         i += 1u64

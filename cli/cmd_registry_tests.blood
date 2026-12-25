@@ -1133,3 +1133,54 @@ test "a pack release that is yanked or made for another Minecraft is never picke
         .Err { .. } => assert false,
     }
 }
+
+priv fn assert_json_err_output(out: str, bad_flag: str) {
+    assert out.starts_with("{\"ok\":false,\"error\":")
+    assert out.contains(bad_flag)
+}
+
+test "registry, tree, and cache commands print json errors for unknown flags with --json" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { E2eCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        assert cmd_add(["add", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_add(["add", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_update(["update", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_update(["update", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_pack(["pack", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_pack(["pack", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_gc(["gc", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_gc(["gc", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_play(["play", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_play(["play", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_sync(["sync", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_sync(["sync", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_tree(["tree", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_tree(["tree", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+
+        assert cmd_cache(["cache", "list", "--json", "--bogus"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+        assert cmd_cache(["cache", "list", "--bogus", "--json"]) == 2u8
+        assert_json_err_output(e2e_test_take(cap), "--bogus")
+    }
+}

@@ -1439,10 +1439,11 @@ priv fn tree_print_usage() needs { std.sys.Stdio } {
 }
 
 priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let want_json_err: bool = args.contains("--json")
     let opts: TreeOptions = match parse_tree_args(args) {
         .Ok { value } => move value,
         .Err { error } => {
-            err_line("error: ${error}")
+            cli_err_out(want_json_err, error)
             return 2u8
         },
     }
