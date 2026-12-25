@@ -27,6 +27,8 @@
 #include <unistd.h>
 #endif
 
+#include "stack_probe.h"
+
 #define MSYS_MMAP_MAX_SLOTS 1024u
 #define MSYS_MMAP_PATH_CAP 1024u
 #define MSYS_MMAP_MAX_BYTES ((uint64_t)INT64_MAX)
@@ -472,6 +474,7 @@ int32_t msys_host_sync_call(
     if (fn == NULL) return -1;
     uint64_t in_addr = in_len > 0u ? (uint64_t)(uintptr_t)in_ptr : 0u;
     uint64_t out_addr = out_cap > 0u ? (uint64_t)(uintptr_t)out_ptr : 0u;
+    msys_stack_probe_upcall();
     return fn((int32_t)op, in_addr, (int32_t)in_len, out_addr, (int32_t)out_cap);
 }
 

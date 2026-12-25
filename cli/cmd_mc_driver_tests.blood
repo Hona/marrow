@@ -233,6 +233,8 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
         headless: true
     })
     assert str_vec_contains(jvm26, "-Xss8m")
+    assert str_vec_contains(jvm26, "-XX:+UnlockDiagnosticVMOptions")
+    assert str_vec_contains(jvm26, "-XX:+AlwaysPreTouchStacks")
     assert str_vec_contains(jvm26, "-javaagent:host/build/marrow-agent-core.jar")
     assert str_vec_contains(jvm26, "--enable-native-access=ALL-UNNAMED")
     assert str_vec_contains(jvm26, "-Dmarrow.mc=26.4.1")
@@ -267,6 +269,8 @@ test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
     assert str_vec_contains(jvm_custom, "-Xbootclasspath/a:other/marrow-bridge-core.jar")
     assert str_vec_contains(jvm_custom, "--enable-native-access=ALL-UNNAMED")
     assert str_vec_contains(jvm_custom, "-XstartOnFirstThread")
+    assert !str_vec_contains(jvm_custom, "-XX:+AlwaysPreTouchStacks")
+    assert !str_vec_contains(jvm_custom, "-XX:+UnlockDiagnosticVMOptions")
     assert !str_vec_contains(jvm_custom, "-Dmarrow.headless=true")
 
     // Kill-tree command vectors.

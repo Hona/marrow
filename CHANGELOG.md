@@ -22,6 +22,9 @@ What changed in Marrow, newest first.
 
 #### Bug fixes
 
+- Probe 256 KiB of Windows thread stack headroom page-by-page (read-only 4 KiB volatile loads bounded above `DeallocationStack` and HotSpot's bottom guard zone) before every FFM upcall and on `marrow_dispatch` entry, keeping `PAGE_GUARD` and `TEB.StackLimit` intact against upstream `JDK-8394484` crashes without requiring `-XX:+AlwaysPreTouchStacks`. ([#935](https://github.com/MarrowMC/marrow/issues/935))
+- Prevent same-frame click-through when popping a local screen stack during `HOOK_HUD_2D`. ([#942](https://github.com/MarrowMC/marrow/pull/942))
+- Split `MOD_LOG` rate limiting by severity so noisy info/debug logs do not suppress warnings or errors. ([#947](https://github.com/MarrowMC/marrow/pull/947))
 - Size the x-ray overlay budget by the real byte count of non-empty `Vertex32` mesh draws, including mixed-pass batches and pass headers. Thanks [@G9Pedro](https://github.com/G9Pedro). ([#874](https://github.com/MarrowMC/marrow/pull/874))
 - Flush pending wearable clears before resetting `is_server_hook`. ([#872](https://github.com/MarrowMC/marrow/pull/872))
 - Fail closed on `POST /record/start` when unsupported, returning HTTP `501` for unimplemented codecs or missing live frame-readback backends (including `26.4.1` Renderpearl), HTTP `409` on dedicated servers, and actionable JSON messages on `400`/`403`. ([#871](https://github.com/MarrowMC/marrow/pull/871))
@@ -31,6 +34,8 @@ What changed in Marrow, newest first.
 
 #### Improvements
 
+- Add additive `MENU_SCREEN_FLAG_PAUSES`, `MENU_SCREEN_FLAG_NON_CONTAINER`, `MENU_SCREEN_FLAG_DISABLE_OVERLAYS`, `SCREEN_FLAG_NO_OVERLAYS`, and `SCREEN_REPLACE_NO_OVERLAYS` flags so overlays can distinguish non-container `MarrowScreen`s in `MenuScreenInfo`. ([#950](https://github.com/MarrowMC/marrow/pull/950))
+- Add `TAG_KIND_STRUCTURE` for querying structure tags without changing `SDK_SCHEMA_HASH` or `ABI_SCHEMA_HASH`. ([#943](https://github.com/MarrowMC/marrow/pull/943))
 - Add entity and item tag collision matchers plus per-block-type default collision policies. ([#934](https://github.com/MarrowMC/marrow/pull/934))
 - Add `DMG_EX_SUPPRESS_DROPS` to `WorldWrite.apply_damage_ex` so synchronous lethal hits can suppress vanilla mob item drops and XP orbs without blocking death hooks or animations. ([#933](https://github.com/MarrowMC/marrow/pull/933))
 - Support `16` to `64 KiB` entity SNBT payloads in `WorldWrite.spawn_entity_nbt`. ([#918](https://github.com/MarrowMC/marrow/pull/918))
@@ -65,6 +70,8 @@ What changed in Marrow, newest first.
 
 #### Bug fixes
 
+- Raise the internal `HC_MATCH_CRAFTING` (`WorldRead.match_crafting`) active `marrow:custom_crafting` recipe hash cap from `255` to `32,768`. ([#949](https://github.com/MarrowMC/marrow/pull/949))
+- Align `BlockMiningOverride.min_tool_tier` (`0..=5`) with `BlockDef.min_tool_tier` and add shared `TOOL_TIER_*` constants. ([#946](https://github.com/MarrowMC/marrow/pull/946))
 - Read `WorldRead.heightmap_y` and `biome_climate_at` from `activeChunkGenTarget` during `HOOK_CHUNK_GEN` instead of returning `None`. ([#930](https://github.com/MarrowMC/marrow/pull/930))
 - Drain deferred post-dispatch tasks iteratively outside `eventContextLock` to avoid crashes on back-to-back `marrow:feature` placements. ([#929](https://github.com/MarrowMC/marrow/pull/929))
 - Pass `javac` arguments via an argument file under `host/build` in `build-core.ps1` and `build-core.sh` to avoid Windows command-line length limits. Thanks [@andresmarpz](https://github.com/andresmarpz). ([#863](https://github.com/MarrowMC/marrow/pull/863))
@@ -100,6 +107,7 @@ What changed in Marrow, newest first.
 
 #### Bug fixes
 
+- Pass `-XX:+UnlockDiagnosticVMOptions -XX:+AlwaysPreTouchStacks` on Windows in `marrow mc-driver` and `launcher` as defense-in-depth for `JDK-8394484`, and add a `java_stack_guard` warning in `marrow doctor` on Windows JDK 25 when the flag is not set in JVM options environment variables. ([#935](https://github.com/MarrowMC/marrow/issues/935))
 - Align `CS_MAX_ZIP_ENTRIES` with `MAX_ASSETS_ARCHIVE_ENTRIES` (`32,768`) in CLI and launcher capture/archive handling. ([#928](https://github.com/MarrowMC/marrow/pull/928))
 - Stage `world.difficulty` and make `/difficulty` idempotent on `26.4.1`. ([#888](https://github.com/MarrowMC/marrow/pull/888))
 

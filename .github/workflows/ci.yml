@@ -281,6 +281,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "All $($paths.Count) C11 shim files passed strict syntax check on Windows."
 
+          $probeExe = Join-Path $env:RUNNER_TEMP 'stack_probe_test.exe'
+          Write-Host "Building and running Windows stack_probe_test (-O2)..."
+          & $clang -std=c11 -O2 -Wall -Wextra -Wshadow -Wpedantic -Werror -DWIN32_LEAN_AND_MEAN -DNOMINMAX `
+            packages/engine/sys/c/stack_probe_test.c `
+            packages/engine/sys/c/mmap_file.c `
+            packages/engine/sys/c/rt_host.c `
+            -o $probeExe -lkernel32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $probeExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   host-java:
     name: Host Java (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

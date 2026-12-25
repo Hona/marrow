@@ -15768,6 +15768,7 @@ pub fn c_dispatch(frame_addr: u64, hook_bit: u64) -> u32 {
         std.sys.SystemFs,
         std.sys.Clock.Live,
     } {
+        sys.SysC.msys_ensure_upcall_stack()
         rt_dispatch(frame_addr, hook_bit)
     }
 }
