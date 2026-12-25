@@ -478,6 +478,7 @@ test "audio_tick_config_allowlist_and_zero_tax" {
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_WALL_TIME_NS)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_MONOTONIC_NS)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_LOG)
+    assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_DEV_EMIT)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_CFG_GET_STR)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_GET)
     assert rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_STATE_HANDLE_SET)

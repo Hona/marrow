@@ -1876,6 +1876,13 @@ priv fn flush_pending_logs_vec_with_hint(
     flush_pending_logs_vec_at(mut core, logs, diag_addr, now_ns)
 }
 
+priv fn rt_flush_pending_dev_events_from_bridge(mut core: RuntimeCore, mut b: HostBridge) {
+    if b.pending_dev_events.is_empty() {
+        return
+    }
+    agent.flush_dev_event_ring(mut core.agent, mut b.pending_dev_events[0u64])
+}
+
 priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
     queue_denial_logs(mut b)
     if b.pending_logs.len() == 0u64 {
@@ -1987,6 +1994,7 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
             sync_loader_mods_into_tables(mut core, mut b_sl8[0u64])
             sync_clot_mod_tables(mut core, mut b_sl8[0u64])
             flush_pending_logs_from_bridge(mut core, mut b_sl8[0u64])
+            rt_flush_pending_dev_events_from_bridge(mut core, mut b_sl8[0u64])
             core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl8[0u64])
             core.active_caps_mask = compute_active_caps(core, b_sl8[0u64].mods)
             rt_box_put<HostBridge>(bh, move b_bx8)
@@ -5112,6 +5120,7 @@ priv fn reload_slot_with_dyn(
             }
         }
         flush_pending_logs_from_bridge(mut core, mut b_sl32[0u64])
+        rt_flush_pending_dev_events_from_bridge(mut core, mut b_sl32[0u64])
         core.active_hooks_mask = rt_compute_active_hooks_for_bridge(core, b_sl32[0u64])
         core.active_caps_mask = compute_active_caps(core, b_sl32[0u64].mods)
         write_active_masks(core.frame_addr, core.active_hooks_mask, core.active_caps_mask)
@@ -6000,6 +6009,7 @@ priv fn flush_bridge_outputs(
     queue_denial_logs(mut b_sl37[0u64])
     let logs_diag_hint: u64 = b_sl37[0u64].diag_ring_addr
     let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b_sl37[0u64].pending_logs, Vec.new<PendingLog>())
+    rt_flush_pending_dev_events_from_bridge(mut core, mut b_sl37[0u64])
     let toggles: Vec<(u32, bool)> = std.mem.replace<Vec<(u32, bool)>>(mut b_sl37[0u64].pending_toggles, Vec.new<(u32, bool)>())
     let reloads: Vec<u32> = std.mem.replace<Vec<u32>>(mut b_sl37[0u64].pending_reloads, Vec.new<u32>())
     let beam_draws: Vec<marrow.BeamDrawCall> = if defer_client_out {
@@ -6630,6 +6640,7 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
         let b_bx45: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl45: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx45)
         flush_pending_logs_from_bridge(mut core, mut b_sl45[0u64])
+        rt_flush_pending_dev_events_from_bridge(mut core, mut b_sl45[0u64])
         if mask_dirty {
             sync_loader_mods_into_tables(mut core, mut b_sl45[0u64])
             if !rt_shader_host_active(core)
@@ -10075,6 +10086,7 @@ priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
         || a.pending_configs.len() > 0u64
         || a.pending_pack >= 0i32
         || a.quit_requested
+        || agent.streams_have_pending_work(a)
     {
         return true
     }
@@ -10101,6 +10113,14 @@ priv fn poll_control_inner(
     }
     if !core.agent.ready {
         return 0i32
+    }
+    let dev_bh: u64 = bridge_handle()
+    if dev_bh != 0u64 {
+        let db_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(dev_bh)
+        let db_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut db_bx)
+        db_sl[0u64].agent_ready = true
+        rt_flush_pending_dev_events_from_bridge(mut core, mut db_sl[0u64])
+        rt_box_put<HostBridge>(dev_bh, move db_bx)
     }
     let frame_idx: u64 = if frame_addr != 0u64 {
         raw_read_u64(frame_addr + wire.HF_FRAME_INDEX)
@@ -10514,6 +10534,8 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     defer rt_box_put<HostBridge>(bh, move b_bx58)
     let b_sl58: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx58)
     rt_bridge_reset_domains(mut b_sl58[0u64])
+    b_sl58[0u64].agent_ready = core_sl56[0u64].agent.ready
+    b_sl58[0u64].pending_dev_events = Vec.new<agent.DevEventRing>()
     if b_sl58[0u64].mods.len() < BUILTIN_MOD_COUNT.to_u64() {
         b_sl58[0u64].mods = default_mod_metas()
     }
@@ -10648,6 +10670,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         if bh_bs != 0u64 {
             let b_bs_bx61: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_bs)
             let b_bs_sl61: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bs_bx61)
+            b_bs_sl61[0u64].agent_ready = false
+            b_bs_sl61[0u64].pending_dev_events = Vec.new<agent.DevEventRing>()
             let l_out: gpu.ShaderHostSyncOut = gpu.ShaderHostSyncOut.empty()
             gpu.sh_collect_lighting_sync(mut core_sl59[0u64].shader_host, mut l_out)
             rt_apply_shader_host_sync_out(mut core_sl59[0u64], mut b_bs_sl61[0u64], l_out)
@@ -10893,6 +10917,8 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     b_sl62[0u64].merged_def_hashes_valid_mcnt = 0u32
     b_sl62[0u64].merged_def_hashes_only_mcnt = 0u64
     b_sl62[0u64].pending_logs.clear()
+    b_sl62[0u64].agent_ready = false
+    b_sl62[0u64].pending_dev_events = Vec.new<agent.DevEventRing>()
     b_sl62[0u64].active_mod_id = "runtime"
     b_sl62[0u64].active_mod_slot = NO_ACTIVE_MOD_SLOT
     b_sl62[0u64].partial_tick = 0.0f32
@@ -12315,6 +12341,7 @@ priv fn rt_dispatch_post_core(
         if b_log_sl[0u64].pending_logs.len() > 0u64 || core.mod_log_has_suppressed {
             flush_pending_logs_from_bridge(mut core, mut b_log_sl[0u64])
         }
+        rt_flush_pending_dev_events_from_bridge(mut core, mut b_log_sl[0u64])
         let _bn_idle: u64 = rt_flush_pending_bulk_net(mut b_log_sl[0u64])
         let _wq_idle: u64 = rt_flush_pending_world_query(mut b_log_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_log_bx)

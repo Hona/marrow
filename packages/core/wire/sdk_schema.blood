@@ -51,11 +51,11 @@ pub struct SdkSchema {
     pub ops: Vec<SdkOpSpec>
 }
 
-/// Returns the canonical Marrow SDK v3 schema (17 services, 519 opcodes).
+/// Returns the canonical Marrow SDK v3 schema (17 services, 520 opcodes).
 pub fn canonical_sdk_schema() -> SdkSchema {
     let svcs: Vec<SdkServiceSpec> = Vec.with_capacity<SdkServiceSpec>(17u64)
-    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(519u64)
-    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 39u32 })
+    let ops: Vec<SdkOpSpec> = Vec.with_capacity<SdkOpSpec>(520u64)
+    svcs.push(SdkServiceSpec { id: 0u32, name: "Core", side: .Common, cap_bit: 1u64 << 0u64, op_count: 40u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 1u32, name: "OP_CORE_TICK", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 2u32, name: "OP_CORE_DT", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 3u32, name: "OP_CORE_WALL_TIME_NS", wire_rev: 1u32 })
@@ -95,6 +95,7 @@ pub fn canonical_sdk_schema() -> SdkSchema {
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 37u32, name: "OP_CORE_STATE_HANDLE_SET_DOMAIN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 38u32, name: "OP_CORE_JOB_STATE_TAKE", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 39u32, name: "OP_CORE_JOB_STATE_PUT", wire_rev: 1u32 })
+    ops.push(SdkOpSpec { svc_id: 0u32, local_idx: 40u32, name: "OP_CORE_DEV_EMIT", wire_rev: 1u32 })
     svcs.push(SdkServiceSpec { id: 1u32, name: "Input", side: .Client, cap_bit: 1u64 << 1u64, op_count: 25u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 1u32, name: "OP_INPUT_KEY_DOWN", wire_rev: 1u32 })
     ops.push(SdkOpSpec { svc_id: 1u32, local_idx: 2u32, name: "OP_INPUT_MOUSE_POS", wire_rev: 1u32 })
@@ -777,6 +778,13 @@ pub fn sdk_compat_schema_hashes(schema: SdkSchema) -> Vec<u64> {
     if cur != 0u64 {
         out.push(cur)
     }
+    // 519-opcode ABI v4 snapshot (17 services, #623 custom crafting, MBLX block extras, .BlockEvent, dispenser hook).
+    let p519_counts: [u32; 17] = [39u32, 25u32, 4u32, 18u32, 4u32, 117u32, 46u32, 116u32, 88u32, 5u32, 14u32, 13u32, 9u32, 6u32, 5u32, 2u32, 8u32]
+    if sdk_schema_hash_prefix(schema, p519_counts) is .Some(h519) {
+        if !out.contains(h519) {
+            out.push(h519)
+        }
+    }
     // 512-opcode ABI v4 snapshot (17 services, #622 extended menu metadata, creative order, server menu ops).
     let p512_counts: [u32; 17] = [39u32, 25u32, 4u32, 18u32, 4u32, 117u32, 46u32, 115u32, 82u32, 5u32, 14u32, 13u32, 9u32, 6u32, 5u32, 2u32, 8u32]
     if sdk_schema_hash_prefix(schema, p512_counts) is .Some(h512) {
@@ -1302,7 +1310,7 @@ pub fn emit_sdk_opcodes(schema: SdkSchema) -> str {
 test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     let schema: SdkSchema = canonical_sdk_schema()
     assert schema.services.len() == 17u64
-    assert validate_sdk_schema(schema) == .Ok(519u32)
+    assert validate_sdk_schema(schema) == .Ok(520u32)
     assert sdk_schema_hash(schema) != 0u64
     let emitted: str = emit_sdk_opcodes(schema)
     assert emitted.contains("pub const OP_CORE_TICK: u32 = 0x0001u32")
@@ -1597,7 +1605,9 @@ test "canonical_sdk_schema_validates_and_emits_136_opcodes" {
     assert emitted.contains("pub const OP_CORE_MOD_UPDATE_INFO: u32 = 0x0023u32")
     assert emitted.contains("pub const OP_UI_OPEN_LOCAL_SCREEN_EX: u32 = 0x0563u32")
     assert emitted.contains("pub const OP_UI_REQUEST_CURSOR: u32 = 0x0571u32")
-    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 519u32")
+    assert emitted.contains("pub const OP_CORE_DEV_EMIT: u32 = 0x0028u32")
+    assert emitted.contains("pub const SDK_OP_COUNT: u32 = 520u32")
+    assert emitted.contains("0x820F30BED43AFD52u64 => true,")
     assert emitted.contains("pub const OP_UI_MENU_SLOT_META_EX: u32 = 0x0572u32")
     assert emitted.contains("pub const OP_UI_MENU_ITEM_CREATIVE_ORDER: u32 = 0x0575u32")
     assert emitted.contains("pub const OP_WR_PLAYER_MENU_INFO: u32 = 0x0771u32")
@@ -1954,6 +1964,10 @@ test "sdk_schema_hash_prefix accepts additive prefixes and rejects newer or muta
     assert sdk_schema_hash_prefix(schema, p512) == .Some(0x52CC_7F83_AC81_651Fu64)
     assert sdk_schema_is_compat_prefix_63(schema, p512, 0x52CC_7F83_AC81_651Fu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_abi_v4_prefix(schema, p512, 0x52CC_7F83_AC81_651Fu64)
+    let p519: [u32; 17] = [39u32, 25u32, 4u32, 18u32, 4u32, 117u32, 46u32, 116u32, 88u32, 5u32, 14u32, 13u32, 9u32, 6u32, 5u32, 2u32, 8u32]
+    assert sdk_schema_hash_prefix(schema, p519) == .Some(0x820F_30BE_D43A_FD52u64)
+    assert sdk_schema_is_compat_prefix_63(schema, p519, 0x820F_30BE_D43A_FD52u64 & 0x7FFF_FFFF_FFFF_FFFFu64)
+    assert sdk_schema_is_compat_abi_v4_prefix(schema, p519, 0x820F_30BE_D43A_FD52u64)
     assert sdk_schema_is_compat_prefix_63(schema, p153, 0x8609_CD48_96C8_48AFu64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p169, 0xADA5_1886_094E_9D5Du64 & 0x7FFF_FFFF_FFFF_FFFFu64)
     assert sdk_schema_is_compat_prefix_63(schema, p174, 0xB0DC_C11B_2FC9_317Au64 & 0x7FFF_FFFF_FFFF_FFFFu64)

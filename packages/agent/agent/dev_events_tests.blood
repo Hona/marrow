@@ -1,0 +1,616 @@
+namespace agent
+
+// Unit and state-machine tests for `DevEventRing`, `GET /dev-events`, and
+// non-blocking HTTP/1.1 chunked NDJSON streaming (`stream=1`) on `GET /logs`
+// and `GET /dev-events`.
+
+@budget(max_heap_allocs: 0)
+priv fn de_record_zero_alloc(mut srv: AgentServer, mod_id: str, tag: u32, ts_ns: u64, payload: [u8]) -> bool {
+    record_dev_event(mut srv, mod_id, tag, ts_ns, payload)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn de_pending_work_zero_alloc(srv: AgentServer) -> bool {
+    streams_have_pending_work(srv)
+}
+
+priv fn de_get(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    cid: i32,
+    now_ns: u64,
+    target: str,
+) -> Option<(u16, str, str)> {
+    let req: Vec<u8> = make_req("GET", target, srv.port, TEST_TOKEN, "", "")
+    match dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, cid, now_ns, req.view_of()) {
+        .Some(bytes) => .Some(split_resp(bytes.view_of())),
+        .None => .None,
+    }
+}
+
+priv fn de_raw(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    cid: i32,
+    now_ns: u64,
+    raw: str,
+) -> (u16, str) {
+    let rb: [u8] = raw
+    match dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, cid, now_ns, rb) {
+        .Some(bytes) => {
+            let (code, _h, body) = split_resp(bytes.view_of())
+            (code, move body)
+        },
+        .None => (0u16, ""),
+    }
+}
+
+priv struct MockStreamPeer {
+    priv cid: i32
+    priv buf: Vec<u8>
+    priv max_write: u64
+    priv would_block: bool
+    priv disconnected: bool
+    priv closed_by_server: bool
+    priv probes: u32
+}
+
+priv fn de_find_peer(peers: [MockStreamPeer], cid: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if peers[i].cid == cid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn de_ensure_peer(mut peers: Vec<MockStreamPeer>, cid: i32) -> u64 {
+    if de_find_peer(peers.view_of(), cid) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = peers.len()
+    peers.push(MockStreamPeer {
+        cid: cid,
+        buf: Vec.new<u8>(),
+        max_write: 1_048_576u64,
+        would_block: false,
+        disconnected: false,
+        closed_by_server: false,
+        probes: 0u32,
+    })
+    idx
+}
+
+/// Drives the exact same `stream_stage_into` + `stream_apply_io` state machine as `flush_streams`
+/// against in-memory `MockStreamPeer` sockets (supporting partial writes, `EWOULDBLOCK`, and EOF).
+priv fn de_flush_mock(mut srv: AgentServer, mut peers: Vec<MockStreamPeer>, now_ns: u64) {
+    if srv.active_stream_count == 0u32 || srv.dev_ext.is_empty() {
+        return
+    }
+    let n: u64 = srv.dev_ext[0u64].streams.len()
+    let i: u64 = 0u64
+    while i < n {
+        if srv.dev_ext[0u64].streams[i].active {
+            let st: PendingStream = std.mem.replace<PendingStream>(
+                mut srv.dev_ext[0u64].streams[i],
+                pending_stream_empty(),
+            )
+            stream_stage_into(srv, mut st, now_ns)
+            let cid: i32 = st.client_id
+            let pi: u64 = de_ensure_peer(mut peers, cid)
+            let had_data: bool = st.out_off < st.out_buf.len()
+            let rc: i32 = if peers[pi].disconnected || peers[pi].closed_by_server {
+                -1i32
+            } else if !had_data {
+                peers[pi].probes += 1u32
+                0i32
+            } else if peers[pi].would_block {
+                0i32
+            } else {
+                let rem: u64 = st.out_buf.len() - st.out_off
+                let take: u64 = if rem > peers[pi].max_write { peers[pi].max_write } else { rem }
+                let k: u64 = 0u64
+                while k < take {
+                    peers[pi].buf.push(st.out_buf[st.out_off + k])
+                    k += 1u64
+                }
+                take.to_i32()
+            }
+            let (keep, need_close): (bool, bool) = stream_apply_io(mut st, had_data, rc, now_ns)
+            if need_close {
+                peers[pi].closed_by_server = true
+            }
+            if keep {
+                srv.dev_ext[0u64].streams[i] = move st
+            } else if srv.active_stream_count > 0u32 {
+                srv.active_stream_count -= 1u32
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Decodes an HTTP/1.1 chunked body into `(decoded_bytes, saw_eof_chunk)`.
+/// Returns `.None` on malformed chunk framing.
+priv fn de_decode_chunked(body: [u8]) -> Option<(Vec<u8>, bool)> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n: u64 = body.len()
+    while pos < n {
+        let cr: u64 = pos
+        while cr + 1u64 < n && !(body[cr] == 13u8 && body[cr + 1u64] == 10u8) {
+            cr += 1u64
+        }
+        if cr + 1u64 >= n || cr == pos {
+            return .None
+        }
+        let sz: u64 = 0u64
+        let k: u64 = pos
+        while k < cr {
+            let .Some(nib) = prim.hex_nibble(body[k]) else {
+                return .None
+            }
+            sz = (sz << 4u64) | nib.to_u64()
+            k += 1u64
+        }
+        let data_start: u64 = cr + 2u64
+        if sz == 0u64 {
+            if data_start + 2u64 != n || body[data_start] != 13u8 || body[data_start + 1u64] != 10u8 {
+                return .None
+            }
+            return .Some((std.bytes.Bytes.into_vec(move out), true))
+        }
+        if data_start + sz + 2u64 > n {
+            return .None
+        }
+        if body[data_start + sz] != 13u8 || body[data_start + sz + 1u64] != 10u8 {
+            return .None
+        }
+        out.push_bytes(body[data_start..(data_start + sz)])
+        pos = data_start + sz + 2u64
+    }
+    .Some((std.bytes.Bytes.into_vec(move out), false))
+}
+
+priv fn de_split_ndjson_lines(raw: [u8]) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 10u8 {
+            if i > start {
+                lines.push(std.text.from_utf8_lossy(raw[start..i]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < raw.len() {
+        lines.push(std.text.from_utf8_lossy(raw[start..raw.len()]))
+    }
+    lines
+}
+
+priv fn de_json_u64(s: str, key: str) -> u64 {
+    let b: [u8] = s
+    try {
+        std.json.Cursor.new(b).field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => 0xFFFF_FFFF_FFFF_FFFFu64,
+    }
+}
+
+priv fn de_json_str(s: str, key: str) -> str {
+    let b: [u8] = s
+    try {
+        std.json.Cursor.new(b).field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => "<BAD>",
+    }
+}
+
+test "dev_events_constants_match_sdk_and_inactive_is_zero_alloc" {
+    assert DEV_EVENT_MAX_PAYLOAD_BYTES == marrow.DEV_EVENT_MAX_PAYLOAD_BYTES
+    assert DEV_EVENT_MAX_ENTRIES == marrow.DEV_EVENT_MAX_ENTRIES
+    assert DEV_EVENT_MAX_BYTES == marrow.DEV_EVENT_MAX_BYTES
+
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 42100u32)
+    assert !srv.ready
+    assert srv.dev_ext.is_empty()
+
+    let small: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let full_16k: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES, 0xABu8)
+    let over_16k: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES + 1u64, 0xCDu8)
+
+    // --agent off: returns false immediately with zero heap allocation and no ring created.
+    assert !de_record_zero_alloc(mut srv, "synapse", 1u32, 100u64, "")
+    assert !de_record_zero_alloc(mut srv, "synapse", 2u32, 200u64, small)
+    assert !de_record_zero_alloc(mut srv, "synapse", 3u32, 300u64, full_16k.view_of())
+    assert !de_record_zero_alloc(mut srv, "synapse", 4u32, 400u64, over_16k.view_of())
+    assert srv.dev_ext.is_empty()
+    assert dev_event_count(srv) == 0u64
+    assert dev_event_bytes(srv) == 0u64
+    assert dev_event_dropped(srv) == 0u64
+    assert dev_event_next_seq(srv) == 1u64
+    assert srv.logs.is_empty()
+    assert !de_pending_work_zero_alloc(srv)
+
+    // --agent on: oversized (> 16 KiB) still returns false with zero heap allocation.
+    srv.ready = true
+    assert !de_record_zero_alloc(mut srv, "synapse", 9u32, 500u64, over_16k.view_of())
+    assert srv.dev_ext.is_empty()
+
+    // Exact 0 B and 16 KiB payloads are accepted and never touch srv.logs.
+    assert record_dev_event(mut srv, "synapse", 10u32, 600u64, "")
+    assert record_dev_event(mut srv, "synapse", 11u32, 700u64, full_16k.view_of())
+    assert dev_event_count(srv) == 2u64
+    assert dev_event_bytes(srv) == DEV_EVENT_MAX_PAYLOAD_BYTES
+    assert dev_event_dropped(srv) == 0u64
+    assert dev_event_next_seq(srv) == 3u64
+    assert srv.logs.is_empty()
+}
+
+test "dev_events_ring_drop_oldest_by_count_bytes_and_drain" {
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 42101u32)
+    srv.ready = true
+
+    // 1. Drop-oldest by entry count (1024).
+    let i: u64 = 0u64
+    while i < DEV_EVENT_MAX_ENTRIES + 5u64 {
+        let b: [u8; 1] = [(i & 0xFFu64).to_u8()]
+        assert record_dev_event(mut srv, "m", i.to_u32(), i * 10u64, b)
+        i += 1u64
+    }
+    assert dev_event_count(srv) == DEV_EVENT_MAX_ENTRIES
+    assert dev_event_bytes(srv) == DEV_EVENT_MAX_ENTRIES
+    assert dev_event_dropped(srv) == 5u64
+    assert dev_event_next_seq(srv) == DEV_EVENT_MAX_ENTRIES + 6u64
+    assert srv.dev_ext[0u64].ring.slots[srv.dev_ext[0u64].ring.head].seq == 6u64
+
+    // 2. Drop-oldest by byte cap (1 MiB = 64 * 16 KiB).
+    clear_dev_events(mut srv)
+    assert dev_event_count(srv) == 0u64 && dev_event_bytes(srv) == 0u64 && dev_event_dropped(srv) == 0u64
+    let chunk: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES, 0x5Au8)
+    let k: u64 = 0u64
+    while k < 66u64 {
+        assert record_dev_event(mut srv, "voice", k.to_u32(), k, chunk.view_of())
+        k += 1u64
+    }
+    assert dev_event_count(srv) == 64u64
+    assert dev_event_bytes(srv) == DEV_EVENT_MAX_BYTES
+    assert dev_event_dropped(srv) == 2u64
+    assert dev_event_next_seq(srv) == 67u64
+    assert srv.dev_ext[0u64].ring.slots[srv.dev_ext[0u64].ring.head].seq == 3u64
+
+    // 3. Staged drain_into preserves drop count and monotonic seq gap.
+    let staged: DevEventRing = DevEventRing.with_limits(3u64, 1024u64)
+    let s: u64 = 0u64
+    while s < 5u64 {
+        let p: Vec<u8> = Vec.filled<u8>(2u64, s.to_u8())
+        assert dev_event_ring_push_owned(mut staged, "st", s.to_u32(), s, move p)
+        s += 1u64
+    }
+    assert dev_event_ring_len(staged) == 3u64
+    assert dev_event_ring_dropped(staged) == 2u64
+    let dst: DevEventRing = DevEventRing.with_limits(8u64, 1024u64)
+    assert dev_event_ring_push_owned(mut dst, "d", 99u32, 0u64, Vec.new<u8>())
+    dev_event_ring_drain_into(mut staged, mut dst)
+    assert dev_event_ring_len(staged) == 0u64 && dev_event_ring_dropped(staged) == 0u64
+    assert dev_event_ring_len(dst) == 4u64
+    assert dev_event_ring_dropped(dst) == 2u64
+    assert dev_event_ring_next_seq(dst) == 7u64
+    assert dst.slots[0u64].seq == 1u64
+    assert dst.slots[1u64].seq == 4u64 && dst.slots[1u64].tag == 2u32
+    assert dst.slots[3u64].seq == 6u64 && dst.slots[3u64].tag == 4u32
+
+    // 4. Flushing into an inactive server discards staged events without allocating dev_ext.
+    let off: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, 42102u32)
+    flush_dev_event_ring(mut off, mut dst)
+    assert off.dev_ext.is_empty()
+    assert dev_event_ring_len(dst) == 0u64
+}
+
+test "dev_events_http_auth_firewall_filters_pagination_and_binary_b64" {
+    let port: u32 = 42103u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    srv.ready = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Auth & firewall: 401 missing/wrong token, 403 Origin / Sec-Fetch-Site / bad Host, 405 POST.
+    let (c_noauth, _) = de_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "GET /dev-events HTTP/1.1\r\nHost: 127.0.0.1:42103\r\n\r\n")
+    assert c_noauth == 401u16
+    let (c_noauth_s, _) = de_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "GET /dev-events?stream=1 HTTP/1.1\r\nHost: 127.0.0.1:42103\r\n\r\n")
+    assert c_noauth_s == 401u16
+    let (c_noauth_ls, _) = de_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "GET /logs?stream=1 HTTP/1.1\r\nHost: 127.0.0.1:42103\r\n\r\n")
+    assert c_noauth_ls == 401u16
+    let bad_tok: Vec<u8> = make_req("GET", "/dev-events", port, "deadbeef", "", "")
+    let (c_badtok, _, _) = split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, bad_tok.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+    assert c_badtok == 401u16
+    let orig_req: Vec<u8> = make_req("GET", "/dev-events", port, TEST_TOKEN, "Origin: http://evil.example\r\n", "")
+    let (c_orig, _, _) = split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, orig_req.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+    assert c_orig == 403u16
+    let sfs_req: Vec<u8> = make_req("GET", "/dev-events", port, TEST_TOKEN, "Sec-Fetch-Site: cross-site\r\n", "")
+    let (c_sfs, _, _) = split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, sfs_req.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+    assert c_sfs == 403u16
+    let (c_host, _) = de_raw(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "GET /dev-events HTTP/1.1\r\nHost: evil.example:42103\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert c_host == 403u16
+    let post_req: Vec<u8> = make_req("POST", "/dev-events", port, TEST_TOKEN, "", "{}")
+    let (c_post, _, _) = split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, post_req.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+    assert c_post == 405u16
+    assert active_stream_count(srv) == 0u32
+
+    // Empty poll does not allocate dev_ext.
+    let .Some((ce, _he, be)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "/dev-events") else { assert false; return }
+    assert ce == 200u16 && be == "{\"next_seq\":1,\"dropped\":0,\"entries\":[]}"
+    assert srv.dev_ext.is_empty()
+
+    // Bad query parameters -> 400.
+    let bad_qs: Vec<str> = [
+        "/dev-events?since=abc",
+        "/dev-events?tag=abc",
+        "/dev-events?tag=4294967296",
+        "/dev-events?limit=0",
+        "/dev-events?limit=nope",
+        "/dev-events?stream=maybe",
+        "/dev-events?stream=1&timeout_ms=xyz",
+        "/logs?stream=2",
+        "/logs?timeout_ms=-1",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_qs.len() {
+        let .Some((cb, _, _)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, bad_qs[bi]) else {
+            assert false
+            return
+        }
+        assert cb == 400u16
+        bi += 1u64
+    }
+
+    // All 256 byte values binary payload + UTF-8 JSON + empty payload.
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let bv: u64 = 0u64
+    while bv < 256u64 {
+        all_bytes.push(bv.to_u8())
+        bv += 1u64
+    }
+    assert record_dev_event(mut srv, "synapse", 1u32, 1000u64, all_bytes.view_of())      // seq 1
+    assert record_dev_event(mut srv, "other", 1u32, 2000u64, "skip")                     // seq 2
+    assert record_dev_event(mut srv, "synapse", 2u32, 3000u64, "{\"ok\":true}")          // seq 3
+    assert record_dev_event(mut srv, "synapse", 0xFFFF_FFFFu32, 4000u64, "")             // seq 4
+    assert record_dev_event(mut srv, "mod:a", 1u32, 5000u64, "hi")                       // seq 5
+
+    // Verify lossless base64 round-trip for seq 1 (all 256 bytes).
+    let .Some((c1, _, b1)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 2i32, 0u64, "/dev-events?mod=synapse&tag=1") else { assert false; return }
+    assert c1 == 200u16
+    let b1_raw: [u8] = b1
+    let ok_rt: bool = try {
+        let cur = std.json.Cursor.new(b1_raw)
+        assert cur.field("next_seq")?.as_u64()? == 6u64
+        assert cur.field("dropped")?.as_u64()? == 0u64
+        let ents: std.json.Cursor = cur.field("entries")?
+        let e0: std.json.Cursor = ents.index(0u64)?
+        assert e0.field("seq")?.as_u64()? == 1u64
+        assert e0.field("mod_id")?.as_str()? == "synapse"
+        assert e0.field("tag")?.as_u64()? == 1u64
+        assert e0.field("ts_ns")?.as_u64()? == 1000u64
+        assert e0.field("len")?.as_u64()? == 256u64
+        let has_second: bool = try { let _ = ents.index(1u64)?; true } catch { std.json.Bad { .. } => false }
+        assert !has_second
+        let enc: str = e0.field("data_b64")?.as_str()?
+        let dec: Vec<u8> = http.base64_decode(enc) ?? Vec.new<u8>()
+        assert eq_bytes(dec.view_of(), all_bytes.view_of())
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok_rt
+
+    // Pagination with limit + mod filter must not skip seq 4 or seq 3.
+    let .Some((cp1, _, bp1)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 3i32, 0u64, "/dev-events?mod=synapse&limit=2") else { assert false; return }
+    assert cp1 == 200u16
+    let next1: u64 = de_json_u64(bp1, "next_seq")
+    assert next1 == 4u64
+    let .Some((cp2, _, bp2)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 4i32, 0u64, "/dev-events?mod=synapse&since=${next1}&limit=2") else { assert false; return }
+    assert cp2 == 200u16
+    assert de_json_u64(bp2, "next_seq") == 6u64
+    assert bp2.contains("\"tag\":4294967295")
+    assert bp2.contains("\"len\":0,\"data_b64\":\"\"")
+
+    // URL-decoded mod filter + max u32 tag filter.
+    let .Some((cu, _, bu)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 5i32, 0u64, "/dev-events?mod=mod%3Aa") else { assert false; return }
+    assert cu == 200u16 && bu.contains("\"seq\":5") && bu.contains("\"data_b64\":\"aGk=\"")
+    let .Some((ct, _, bt)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 6i32, 0u64, "/dev-events?tag=4294967295") else { assert false; return }
+    assert ct == 200u16 && bt.contains("\"seq\":4") && !bt.contains("\"seq\":1")
+
+    // GET /logs stays completely empty.
+    let .Some((cl, _, bl)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 7i32, 0u64, "/logs?since=0") else { assert false; return }
+    assert cl == 200u16 && bl == "{\"next_seq\":1,\"entries\":[]}"
+}
+
+test "ndjson_stream_logs_and_dev_events_incremental_filters_and_limit" {
+    let port: u32 = 42104u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    srv.ready = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let peers: Vec<MockStreamPeer> = Vec.new<MockStreamPeer>()
+
+    // Seed backlog before opening streams.
+    record_log(mut srv, 0u8, "other", "ignore-me", "")
+    record_log(mut srv, 0u8, "synapse", "boot", "")
+    assert record_dev_event(mut srv, "synapse", 7u32, 10u64, "one")
+    assert record_dev_event(mut srv, "synapse", 8u32, 20u64, "wrong-tag")
+
+    // Open GET /logs?stream=1&mod=synapse&since=1&timeout_ms=1000 (cid 10).
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 10i32, 1_000_000u64, "/logs?stream=1&mod=synapse&since=1&timeout_ms=1000") is .None
+    // Open GET /dev-events?stream=1&mod=synapse&tag=7&limit=2&timeout_ms=5000 (cid 11).
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 1_000_000u64, "/dev-events?stream=1&mod=synapse&tag=7&limit=2&timeout_ms=5000") is .None
+    assert active_stream_count(srv) == 2u32
+    assert de_pending_work_zero_alloc(srv)
+    // Open streams must not block POST /wait {"idle": true}.
+    assert is_server_idle(srv, ui_ctx)
+
+    // Tick 1: flushes headers + backlog without closing either stream.
+    de_flush_mock(mut srv, mut peers, 2_000_000u64)
+    assert active_stream_count(srv) == 2u32
+    assert !de_pending_work_zero_alloc(srv)
+
+    // Idle tick 2: probes both peers, sends nothing new.
+    de_flush_mock(mut srv, mut peers, 10_000_000u64)
+    assert peers[0u64].probes == 1u32 && peers[1u64].probes == 1u32
+
+    // Emit new log + dev event -> streams_have_pending_work turns true immediately.
+    record_log(mut srv, 1u8, "synapse", "ready", "")
+    assert record_dev_event(mut srv, "synapse", 7u32, 30u64, "two")
+    assert record_dev_event(mut srv, "synapse", 7u32, 40u64, "three")
+    assert de_pending_work_zero_alloc(srv)
+
+    // Tick 3: dev-events stream hits limit=2 and closes cleanly with 0\r\n\r\n; log stream stays open.
+    de_flush_mock(mut srv, mut peers, 20_000_000u64)
+    assert active_stream_count(srv) == 1u32
+    assert !peers[0u64].closed_by_server
+    assert peers[1u64].closed_by_server
+
+    // Tick 4 at deadline: log stream expires and closes cleanly with 0\r\n\r\n.
+    de_flush_mock(mut srv, mut peers, 1_001_000_000u64)
+    assert active_stream_count(srv) == 0u32
+    assert peers[0u64].closed_by_server
+
+    // Decode and verify log stream response.
+    let (lc, lh, lb) = split_resp(peers[0u64].buf.view_of())
+    assert lc == 200u16
+    assert lh.contains("Content-Type: application/x-ndjson")
+    assert lh.contains("Transfer-Encoding: chunked")
+    assert lh.contains("Connection: close")
+    let lb_raw: [u8] = lb
+    let .Some((l_dec, l_eof)) = de_decode_chunked(lb_raw) else { assert false; return }
+    assert l_eof
+    let l_lines: Vec<str> = de_split_ndjson_lines(l_dec.view_of())
+    assert l_lines.len() == 2u64
+    assert de_json_u64(l_lines[0u64], "seq") == 2u64 && de_json_str(l_lines[0u64], "msg") == "boot"
+    assert de_json_u64(l_lines[1u64], "seq") == 3u64 && de_json_str(l_lines[1u64], "msg") == "ready"
+
+    // Decode and verify dev-events stream response (stopped cleanly at limit=2).
+    let (dc, dh, db) = split_resp(peers[1u64].buf.view_of())
+    assert dc == 200u16
+    assert dh.contains("Content-Type: application/x-ndjson")
+    assert dh.contains("Transfer-Encoding: chunked")
+    let db_raw: [u8] = db
+    let .Some((d_dec, d_eof)) = de_decode_chunked(db_raw) else { assert false; return }
+    assert d_eof
+    let d_lines: Vec<str> = de_split_ndjson_lines(d_dec.view_of())
+    assert d_lines.len() == 2u64
+    assert de_json_u64(d_lines[0u64], "seq") == 1u64 && de_json_str(d_lines[0u64], "data_b64") == "b25l"
+    assert de_json_u64(d_lines[1u64], "seq") == 3u64 && de_json_str(d_lines[1u64], "data_b64") == "dHdv"
+}
+
+test "ndjson_stream_cap_disconnect_partial_write_backpressure_and_shutdown" {
+    let port: u32 = 42105u32
+    let srv: AgentServer = new_offline("", "26.4.1", TEST_TOKEN, port)
+    srv.ready = true
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let peers: Vec<MockStreamPeer> = Vec.new<MockStreamPeer>()
+
+    // 1. Cap of MAX_STREAMS = 4; 5th gets 503 stream_limit_reached.
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, "/logs?stream=1&timeout_ms=1000") is .None
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 2i32, 0u64, "/logs?stream=1&timeout_ms=1000") is .None
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 3i32, 0u64, "/dev-events?stream=1&timeout_ms=1000") is .None
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 4i32, 0u64, "/dev-events?stream=1&timeout_ms=1000") is .None
+    assert active_stream_count(srv) == 4u32
+    let .Some((c5, _, b5)) = de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 5i32, 0u64, "/logs?stream=1") else { assert false; return }
+    assert c5 == 503u16 && b5.contains("stream_limit_reached")
+
+    // Flush initial headers; configure peer 1 to disconnect while idle, peer 2 to accept 7 bytes/tick,
+    // peer 3 to stall forever (EWOULDBLOCK), peer 4 to disconnect on write.
+    let p2: u64 = de_ensure_peer(mut peers, 2i32)
+    peers[p2].max_write = 7u64
+    let p3: u64 = de_ensure_peer(mut peers, 3i32)
+    peers[p3].would_block = true
+    de_flush_mock(mut srv, mut peers, 1_000_000u64)
+    assert active_stream_count(srv) == 4u32
+
+    // Peer 1 disconnects while idle -> detected by MSG_PEEK probe, slot freed.
+    let p1: u64 = de_ensure_peer(mut peers, 1i32)
+    peers[p1].disconnected = true
+    // Peer 4 disconnects before receiving a new dev event -> detected on write, slot freed.
+    let p4: u64 = de_ensure_peer(mut peers, 4i32)
+    peers[p4].disconnected = true
+
+    // Push 6 * 16 KiB dev events (~132 KiB base64) to verify stalled peer 3 stays bounded at <= 64 KiB.
+    let big: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES, 0x42u8)
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        assert record_dev_event(mut srv, "voice", 1u32, bi, big.view_of())
+        bi += 1u64
+    }
+    record_log(mut srv, 0u8, "app", "partial-ok", "")
+
+    de_flush_mock(mut srv, mut peers, 2_000_000u64)
+    assert active_stream_count(srv) == 2u32
+    assert !peers[p1].closed_by_server
+    assert !peers[p4].closed_by_server
+    // Stalled peer 3's out_buf must stay strictly within STREAM_MAX_OUT_BUF_BYTES.
+    let si: u64 = 0u64
+    while si < srv.dev_ext[0u64].streams.len() {
+        if srv.dev_ext[0u64].streams[si].active && srv.dev_ext[0u64].streams[si].client_id == 3i32 {
+            assert srv.dev_ext[0u64].streams[si].out_buf.len() <= STREAM_MAX_OUT_BUF_BYTES
+        }
+        si += 1u64
+    }
+
+    // Freed slot can be reused immediately (with timeout_ms=0 -> immediate flush + EOF).
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 6i32, 3_000_000u64, "/logs?stream=1&timeout_ms=0") is .None
+    assert active_stream_count(srv) == 3u32
+    de_flush_mock(mut srv, mut peers, 3_000_000u64)
+    let p6: u64 = de_ensure_peer(mut peers, 6i32)
+    assert peers[p6].closed_by_server
+    let (c6, _, b6) = split_resp(peers[p6].buf.view_of())
+    assert c6 == 200u16
+    let b6_raw: [u8] = b6
+    let .Some((d6, eof6)) = de_decode_chunked(b6_raw) else { assert false; return }
+    assert eof6 && std.text.from_utf8_lossy(d6.view_of()).contains("partial-ok")
+
+    // Drain peer 2 (7 bytes/tick) until after its 1000 ms timeout and verify byte-exact chunked output.
+    let t_ns: u64 = 10_000_000u64
+    let step: u32 = 0u32
+    while step < 80u32 {
+        de_flush_mock(mut srv, mut peers, t_ns)
+        t_ns += 1_000_000u64
+        step += 1u32
+    }
+    // Now trigger timeout at 1_000_000_000 ns (peer 2 drains 5-byte EOF immediately; peer 3 stays stalled).
+    de_flush_mock(mut srv, mut peers, 1_000_000_000u64)
+    assert peers[p2].closed_by_server
+    assert !peers[p3].closed_by_server
+    let (c2, _, b2) = split_resp(peers[p2].buf.view_of())
+    assert c2 == 200u16
+    let b2_raw: [u8] = b2
+    let .Some((d2, eof2)) = de_decode_chunked(b2_raw) else { assert false; return }
+    assert eof2 && std.text.from_utf8_lossy(d2.view_of()).contains("partial-ok")
+
+    // After STREAM_CLOSE_GRACE_NS, stalled peer 3 is force-closed so it cannot leak a slot.
+    de_flush_mock(mut srv, mut peers, 1_000_000_000u64 + STREAM_CLOSE_GRACE_NS)
+    assert peers[p3].closed_by_server
+    assert active_stream_count(srv) == 0u32
+
+    // Shutdown clears both active streams and retained dev events.
+    assert de_get(mut srv, mut frame, mut ui_ctx, gpu_ctx, 7i32, 2_000_000_000u64, "/dev-events?stream=1") is .None
+    assert active_stream_count(srv) == 1u32 && dev_event_count(srv) == 6u64
+    provide { std.sys.MemFs } {
+        reset_server_stopped(mut srv)
+    }
+    assert active_stream_count(srv) == 0u32
+    assert dev_event_count(srv) == 0u64
+    assert srv.dev_ext.is_empty()
+}

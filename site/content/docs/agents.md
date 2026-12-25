@@ -39,11 +39,32 @@ Under the hood, `marrow/bot` queues structured jobs onto a `BotController` and e
 | interact \<x> \<y> \<z> \[face\] | Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down\|up\|north\|south\|west\|east` or `0..5`. |
 | wait --frames \<n> | Pauses wall time and advances an exact number of rendered frames (`POST /wait`). |
 | shot -o \<file.png> | Captures a PNG (`--stage final\|world\|ui`, optional `--region x,y,w,h`). |
-| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`, optional `--mod <id>` and `--all` to include `runtime` `slow_frame` entries; each entry has `seq`, `level`, `mod_id`, `msg`, `trap_msg`, and `quarantined`). |
+| bench / logs | Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`, optional `--mod <id>` and `--all` to include `runtime` `slow_frame` entries; each entry has `seq`, `level`, `mod_id`, `msg`, `trap_msg`, and `quarantined`). Pass `stream=1` on `GET /logs` for chunked NDJSON streaming. |
+| GET /dev-events | Reads non-log `Core.dev_emit` events (`since`, `mod`, `tag`, `limit`, `stream=1`, `timeout_ms`) with `next_seq`, `dropped`, and base64 `data_b64` payloads. |
 | POST /act (JSON) | Covers additional verbs: `dig`, `attack`, `fill_blocks`, `click_slot`, `teleport`, `give`, `spawn_entity`, `save_world`, `reload_world`, `set_time`, `set_weather`, and more. |
 | GET /events | Reads structured bot events (job done, chat, damage, stuck) via loopback HTTP. |
 | POST /record/start\|stop | Records `.mp4`, `.webm`, or lossless `.mvid` in `realtime` or `fixed_step` pacing (`GET /record/status`). |
 | GET /trace/export | Exports a Perfetto-compatible timing trace after `POST /trace/start` and `POST /trace/stop`. |
+
+## Dev events and NDJSON streaming {#dev-events}
+
+Developer-tool mods (such as an in-game agent bridge or a voice-prompted editor reading `marrow.Mic`) can send structured or binary payloads to a local companion with `marrow.Core.dev_emit(tag, payload) -> bool` without polluting `logs/latest.log` or hitting `Core.log`'s 20-lines-per-second limit. `marrow.Files` stays strictly read-only, and `Core.dev_emit` adds no new capability bit.
+
+- **Strictly behind `--agent`:** When the loopback control server is inactive, `Core.dev_emit` returns `false` immediately with zero heap allocation and zero exposure. Payloads larger than `DEV_EVENT_MAX_PAYLOAD_BYTES` (`16,384` bytes) also return `false` with zero allocation.
+- **Safe in `.AudioTick`:** `Core.dev_emit` is permitted on the steady client audio-tick thread, so mods can emit encoded voice frames even while the render thread is paused.
+- **Bounded, drop-oldest ring:** Events are stored in a lazily allocated ring capped at `1,024` entries and `1 MiB` of total payload bytes, with a 1-based monotonic `seq` and a `dropped` eviction counter. The ring never writes to `latest.log`, `GET /logs`, or `host_diag`, and clears on shutdown.
+- **Polling `GET /dev-events`:** Requires the same Bearer token and loopback `Host` check as every other route (`401` when missing or invalid, `403` on bad `Host`, `Origin`, or `Sec-Fetch-Site`). Supports `since=<seq>` (inclusive, `seq >= since`, default `0`), `mod=<id>`, `tag=<u32>`, and `limit=<n>` (`>= 1`, clamped to `1024` in poll mode; `0` returns `400`). Returns `{"next_seq":...,"dropped":...,"entries":[...]}` where each entry has `seq`, `mod_id`, `tag`, `ts_ns`, `len`, and RFC 4648 `data_b64` so binary frames and UTF-8 JSON both round-trip losslessly. When `limit` stops before the last matching entry, `next_seq` points to the next matching `seq` so paging never skips entries.
+- **Unit testing with `SimHost`:** Capture is off by default. Call `marrow.sim_set_agent_active(sim, true)` to enable it and `marrow.sim_take_dev_events(sim)` to drain recorded `SimDevEvent` items (or inspect `SimState.dev_events` and `SimState.dev_events_dropped`).
+
+Both `GET /logs` and `GET /dev-events` accept `stream=1` (or `stream=true`) and optional `timeout_ms=<ms>` (default `30000`, clamped to `600000`; `0` flushes the current ready batch and closes at once) for non-blocking streaming:
+
+- **Wire format:** Responds with `200 OK`, `Content-Type: application/x-ndjson`, `Transfer-Encoding: chunked`, `Cache-Control: no-store`, and `Connection: close`. Each line is one JSON entry object matching `entries[]` followed by `\n`, ending with the `0\r\n\r\n` chunk on `timeout_ms`, `limit` (on `GET /dev-events`), or graceful shutdown.
+- **Bounds and cleanup:** At most `4` streams can stay open at once (`503 {"error":"stream_limit_reached"}` beyond that), keeping at least 4 of the 8 loopback client slots free for normal requests. Writes are strictly non-blocking with a `64 KiB` pending buffer per stream, idle peers are probed for disconnect, and stalled clients are closed after a `250 ms` grace window once EOF is queued. Open streams do not block `POST /wait` idle checks.
+
+```sh title=Terminal
+curl -sN "http://127.0.0.1:$PORT/logs?stream=1&mod=synapse&since=1&timeout_ms=30000" -H "Authorization: Bearer $TOKEN"
+curl -sN "http://127.0.0.1:$PORT/dev-events?stream=1&mod=synapse&tag=1&since=1" -H "Authorization: Bearer $TOKEN"
+```
 
 ## Realtime vs. fixed-step video {#recording}
 

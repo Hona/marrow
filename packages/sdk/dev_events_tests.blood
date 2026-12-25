@@ -1,0 +1,167 @@
+namespace marrow
+
+// Unit tests for `Core.dev_emit` (`OP_CORE_DEV_EMIT`), wire codec,
+// `BmodCoreLayer` zero-allocation framing, and `SimHost` capture.
+
+priv layer DevEmitCheckInvoker(reply_ok: bool, want_tag: u32, want_len: u64, want_fill: u8): VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {
+        assert false
+    }
+    fn call(_ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        if svc_id != abi_vtable.SVC_CORE || op != OP_CORE_DEV_EMIT {
+            return abi_vtable.SVC_ERR_UNKNOWN_OP
+        }
+        let .Some((tag, decl)) = decode_dev_emit_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if tag != want_tag || decl.to_u64() != want_len || in_bytes.len() != DEV_EVENT_REQ_HDR_BYTES + want_len {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if want_len > 0u64 {
+            if in_bytes[DEV_EVENT_REQ_HDR_BYTES] != want_fill
+                || in_bytes[DEV_EVENT_REQ_HDR_BYTES + want_len - 1u64] != want_fill
+            {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+        }
+        if out_buf.len() < 1u64 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        out_buf[0u64] = if reply_ok { 1u8 } else { 0u8 }
+        1i32
+    }
+}
+
+priv layer DevEmitNeverCallInvoker: VtableInvoker {
+    fn on_error(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {
+        assert false
+    }
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, _op: u32, _in_bytes: [u8], mut _out_buf: [u8]) -> i32 {
+        assert false
+        abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_de_bmod_zero_alloc(ctx: VtableCallCtx, reply_ok: bool, tag: u32, payload: [u8], fill: u8) -> bool {
+    provide { VtableInvoker = DevEmitCheckInvoker(reply_ok, tag, payload.len(), fill) } {
+        provide { Core = BmodCoreLayer(ctx) } {
+            Core.dev_emit(tag, payload)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_de_bmod_reject_zero_alloc(ctx: VtableCallCtx, tag: u32, payload: [u8]) -> bool {
+    provide { VtableInvoker = DevEmitNeverCallInvoker } {
+        provide { Core = BmodCoreLayer(ctx) } {
+            Core.dev_emit(tag, payload)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdk_de_sim_zero_alloc(tag: u32, payload: [u8]) -> bool needs { Core } {
+    Core.dev_emit(tag, payload)
+}
+
+test "dev_emit_codec_and_bmod_layer_zero_alloc" {
+    assert OP_CORE_DEV_EMIT == 0x0028u32
+    assert DEV_EVENT_MAX_PAYLOAD_BYTES == 16_384u64
+    assert DEV_EVENT_MAX_ENTRIES == 1024u64
+    assert DEV_EVENT_MAX_BYTES == 1_048_576u64
+    assert DEV_EVENT_REQ_HDR_BYTES == 8u64
+
+    // Codec bounds and round-trip.
+    let short: [u8; 7] = [0u8; 7]
+    assert !encode_dev_emit_hdr(mut short, 1u32, 0u32)
+    assert decode_dev_emit_hdr(short) is .None
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = encode_dev_emit_req_into(mut buf, 0xDEAD_BEEFu32, "abc")
+    assert n == 11u64
+    assert decode_dev_emit_hdr(buf[0u64..n]) == .Some((0xDEAD_BEEFu32, 3u32))
+    assert buf[8u64] == 'a' && buf[9u64] == 'b' && buf[10u64] == 'c'
+    assert encode_dev_emit_req_into(mut buf[0u64..10u64], 1u32, "abc") == 0u64
+
+    let ctx: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0x1000u64,
+        host_ctx: 0u64,
+        mod_slot: 2u32,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    let p_200: Vec<u8> = Vec.filled<u8>(200u64, 0x11u8)
+    let p_1000: Vec<u8> = Vec.filled<u8>(1000u64, 0x22u8)
+    let p_16k: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES, 0x33u8)
+    let p_over: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES + 1u64, 0x44u8)
+
+    // All three stack tiers (<=256, <=2048, <=16392) run with 0 heap allocations.
+    assert !sdk_de_bmod_zero_alloc(ctx, false, 1u32, "", 0u8)
+    assert sdk_de_bmod_zero_alloc(ctx, true, 2u32, p_200.view_of(), 0x11u8)
+    assert sdk_de_bmod_zero_alloc(ctx, true, 3u32, p_1000.view_of(), 0x22u8)
+    assert !sdk_de_bmod_zero_alloc(ctx, false, 4u32, p_16k.view_of(), 0x33u8)
+    assert sdk_de_bmod_zero_alloc(ctx, true, 5u32, p_16k.view_of(), 0x33u8)
+
+    // > 16 KiB is rejected before invoking the vtable, with 0 heap allocations.
+    assert !sdk_de_bmod_reject_zero_alloc(ctx, 6u32, p_over.view_of())
+}
+
+test "dev_emit_sim_host_gating_capture_and_bounds" {
+    let sim: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move sim)
+
+    let p_over: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES + 1u64, 0x55u8)
+    let p_16k: Vec<u8> = Vec.filled<u8>(DEV_EVENT_MAX_PAYLOAD_BYTES, 0x66u8)
+
+    // Inactive by default: returns false with 0 heap allocations and does not touch logs.
+    provide { SimHost(sim) } {
+        assert !sdk_de_sim_zero_alloc(1u32, "hello")
+        assert !sdk_de_sim_zero_alloc(2u32, p_16k.view_of())
+        assert !sdk_de_sim_zero_alloc(3u32, p_over.view_of())
+    }
+    assert sim_take_dev_events(sim).is_empty()
+
+    // Active: captures binary payloads with monotonic seq and ts_ns, rejects > 16 KiB.
+    sim_set_agent_active(sim, true)
+    std.sync.Shared.with_mutex<SimState, ()>(sim, |mut st: SimState| {
+        st.monotonic_ns = 12345u64
+    })
+    let bin: [u8; 4] = [0u8, 255u8, 10u8, 13u8]
+    provide { SimHost(sim) } {
+        assert !sdk_de_sim_zero_alloc(9u32, p_over.view_of())
+        assert Core.dev_emit(42u32, bin)
+        assert Core.dev_emit(43u32, "")
+    }
+    let evs: Vec<SimDevEvent> = sim_take_dev_events(sim)
+    assert evs.len() == 2u64
+    assert evs[0u64].seq == 1u64 && evs[0u64].tag == 42u32 && evs[0u64].ts_ns == 12345u64
+    assert evs[0u64].payload.len() == 4u64 && evs[0u64].payload[1u64] == 255u8
+    assert evs[1u64].seq == 2u64 && evs[1u64].tag == 43u32 && evs[1u64].payload.is_empty()
+    assert sim_take_dev_events(sim).is_empty()
+
+    // Drop-oldest by byte cap (65 * 16 KiB -> keeps 64, drops 1) and logs remain empty.
+    provide { SimHost(sim) } {
+        let i: u32 = 0u32
+        while i < 65u32 {
+            assert Core.dev_emit(i, p_16k.view_of())
+            i += 1u32
+        }
+    }
+    let (dropped, log_len, bytes): (u64, u64, u64) = std.sync.Shared.with_mutex<SimState, (u64, u64, u64)>(
+        sim,
+        |mut st: SimState| -> (u64, u64, u64) {
+            (st.dev_events_dropped, st.logs.len(), st.dev_events_bytes)
+        },
+    )
+    assert dropped == 1u64 && log_len == 0u64 && bytes == DEV_EVENT_MAX_BYTES
+    let kept: Vec<SimDevEvent> = sim_take_dev_events(sim)
+    assert kept.len() == 64u64
+    assert kept[0u64].seq == 4u64 && kept[0u64].tag == 1u32
+    assert kept[63u64].seq == 67u64 && kept[63u64].tag == 64u32
+
+    // Turning agent back off stops capture immediately with 0 heap allocations.
+    sim_set_agent_active(sim, false)
+    provide { SimHost(sim) } {
+        assert !sdk_de_sim_zero_alloc(100u32, "off")
+    }
+    assert sim_take_dev_events(sim).is_empty()
+}

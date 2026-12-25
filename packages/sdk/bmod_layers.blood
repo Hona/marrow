@@ -1865,6 +1865,42 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
         wire.put_u64_le(mut req, 0u64, handle)
         bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_JOB_STATE_PUT, req)
     }
+    fn dev_emit(tag: u32, payload: [u8]) -> bool {
+        let n: u64 = payload.len()
+        if n > DEV_EVENT_MAX_PAYLOAD_BYTES || !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return false
+        }
+        let total: u64 = DEV_EVENT_REQ_HDR_BYTES + n
+        if total <= 256u64 {
+            let req: [u8; 256] = [0u8; 256]
+            if encode_dev_emit_req_into(mut req, tag, payload) != total {
+                return false
+            }
+            return bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_DEV_EMIT, req[0u64..total])
+        }
+        if total <= 2048u64 {
+            return bmod_call_dev_emit_2k(ctx, tag, payload)
+        }
+        bmod_call_dev_emit_16k(ctx, tag, payload)
+    }
+}
+
+priv fn bmod_call_dev_emit_2k(ctx: VtableCallCtx, tag: u32, payload: [u8]) -> bool needs { VtableInvoker } {
+    let req: [u8; 2048] = [0u8; 2048]
+    let total: u64 = encode_dev_emit_req_into(mut req, tag, payload)
+    if total == 0u64 {
+        return false
+    }
+    bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_DEV_EMIT, req[0u64..total])
+}
+
+priv fn bmod_call_dev_emit_16k(ctx: VtableCallCtx, tag: u32, payload: [u8]) -> bool needs { VtableInvoker } {
+    let req: [u8; 16392] = [0u8; 16392]
+    let total: u64 = encode_dev_emit_req_into(mut req, tag, payload)
+    if total == 0u64 {
+        return false
+    }
+    bmod_call_bool(ctx, abi_vtable.SVC_CORE, OP_CORE_DEV_EMIT, req[0u64..total])
 }
 
 priv fn bmod_call_service_io(

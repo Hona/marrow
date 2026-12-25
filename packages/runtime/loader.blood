@@ -2154,6 +2154,8 @@ priv fn host_copy_boxed(b: HostBridge, slot: u32, run_len: u32, scratch: u64) ->
     out_sl[0u64].ring_routes = ring_routes_empty()
     out_sl[0u64].cmd_ring_addr = 0u64
     out_sl[0u64].gl_ready = false
+    out_sl[0u64].agent_ready = false
+    out_sl[0u64].pending_dev_events = Vec.new<agent.DevEventRing>()
     if b.frame_addr != 0u64 {
         RtC.mrt_mem_copy_raw(scratch, b.frame_addr, wire.HOST_FRAME_BYTES)
         out_sl[0u64].frame_addr = scratch
@@ -10890,6 +10892,84 @@ priv fn queue_denial_logs(mut b: HostBridge) {
     }
 }
 
+priv fn rt_resolve_dev_emit_mod_id(b: HostBridge, mod_slot: u32) -> str {
+    let su: u64 = mod_slot.to_u64()
+    if su < b.mod_ids.len() && b.mod_ids[su].len() > 0u64 {
+        return b.mod_ids[su].clone()
+    }
+    if svc_find_mod_meta_idx(b.mods, mod_slot) is .Some(mi) {
+        if b.mods[mi].id.len() > 0u64 {
+            return b.mods[mi].id.clone()
+        }
+    }
+    if b.active_mod_id.len() > 0u64 {
+        return b.active_mod_id.clone()
+    }
+    "runtime"
+}
+
+/// Dispatches `OP_CORE_DEV_EMIT` (`0x0028`) before the generic `in_len > 256` heap spill.
+/// Returns `false` with zero heap allocation when the loopback agent server is inactive
+/// or when the declared payload exceeds `marrow.DEV_EVENT_MAX_PAYLOAD_BYTES` (`16 KiB`).
+/// Never writes to `pending_logs`, `HF_DIAG_RING_ADDR`, or `mod_log_rates`.
+priv fn rt_dispatch_core_dev_emit(
+    bh: u64,
+    mod_slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if bh == 0u64 {
+        return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    let in_u: u64 = in_len.to_u64()
+    if in_u < marrow.DEV_EVENT_REQ_HDR_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(in_ptr, mut hdr)
+    let .Some((tag, decl_u32)) = marrow.decode_dev_emit_hdr(hdr) else {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let decl: u64 = decl_u32.to_u64()
+    if decl != in_u - marrow.DEV_EVENT_REQ_HDR_BYTES {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if out_cap < 1u32 {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    if decl > marrow.DEV_EVENT_MAX_PAYLOAD_BYTES {
+        return svc_reply_bool(out_ptr, out_cap, false)
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    defer rt_box_put<HostBridge>(bh, move b_bx)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if !b_sl[0u64].agent_ready {
+        return svc_reply_bool(out_ptr, out_cap, false)
+    }
+    let mod_id: str = rt_resolve_dev_emit_mod_id(b_sl[0u64], mod_slot)
+    let payload: Vec<u8> = if decl == 0u64 {
+        Vec.new<u8>()
+    } else {
+        let buf: Vec<u8> = Vec.filled<u8>(decl, 0u8)
+        sys.SysC.msys_mem_copy(in_ptr + marrow.DEV_EVENT_REQ_HDR_BYTES, mut buf.view_of_mut())
+        move buf
+    }
+    let ts_ns: u64 = sys.SysC.msys_monotonic_ns()
+    if b_sl[0u64].pending_dev_events.is_empty() {
+        b_sl[0u64].pending_dev_events.push(agent.DevEventRing.new())
+    }
+    let ok: bool = agent.dev_event_ring_push_owned(
+        mut b_sl[0u64].pending_dev_events[0u64],
+        move mod_id,
+        tag,
+        ts_ns,
+        move payload,
+    )
+    svc_reply_bool(out_ptr, out_cap, ok)
+}
+
 priv fn svc_dispatch_with_handles_aux(
     svc_id: u32,
     granted_caps: u64,
@@ -10939,6 +11019,9 @@ priv fn svc_dispatch_with_handles_aux(
         && (op == marrow.OP_CORE_JOB_STATE_TAKE || op == marrow.OP_CORE_JOB_STATE_PUT)
     {
         return if bh == 0u64 { abi_vtable.SVC_ERR_UNSUPPORTED } else { abi_vtable.SVC_ERR_DENIED }
+    }
+    if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_DEV_EMIT {
+        return rt_dispatch_core_dev_emit(bh, mod_slot, in_ptr, in_len, out_ptr, out_cap)
     }
     if svc_id == abi_vtable.SVC_UI && rt_is_ui_debug_op(op) {
         return rt_dispatch_ui_debug_svc(bh, granted_caps, mod_slot, op, in_ptr, in_len, out_ptr, out_cap)

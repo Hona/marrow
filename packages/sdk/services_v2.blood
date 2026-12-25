@@ -709,7 +709,24 @@ pub shareable service Core {
     /// the caller does not hold the current-epoch lease (for example after world unload,
     /// reload, disable, quarantine, or shutdown cleared the slot while the job ran).
     fn job_state_put(handle: u64) -> bool
+    /// Emits an opaque, non-log developer event `(tag, payload)` to the bounded,
+    /// drop-oldest loopback agent ring (`GET /dev-events`, including `stream=1`).
+    /// Strictly gated on an active `--agent` control server: returns `false`
+    /// immediately with zero heap allocation when the agent server is inactive or
+    /// when `payload.len() > DEV_EVENT_MAX_PAYLOAD_BYTES` (`16 KiB`). Never writes
+    /// to `latest.log`, `GET /logs`, or the per-mod `Core.log` rate limiter. Safe
+    /// to call from `.AudioTick`. Requires no extra capability.
+    fn dev_emit(tag: u32, payload: [u8]) -> bool
 }
+
+/// Maximum payload byte length accepted by `Core.dev_emit` (`16 KiB`).
+pub const DEV_EVENT_MAX_PAYLOAD_BYTES: u64 = 16_384u64
+/// Maximum number of entries retained in the bounded drop-oldest `Core.dev_emit` ring.
+pub const DEV_EVENT_MAX_ENTRIES: u64 = 1024u64
+/// Maximum total payload bytes retained across all entries in the `Core.dev_emit` ring (`1 MiB`).
+pub const DEV_EVENT_MAX_BYTES: u64 = 1_048_576u64
+/// Fixed little-endian request header size for `OP_CORE_DEV_EMIT` (`tag: u32, payload_len: u32`).
+pub const DEV_EVENT_REQ_HDR_BYTES: u64 = 8u64
 
 /// Logical player action: move forward (bound `Options.keyUp`).
 pub const ACTION_FORWARD: u32 = 0u32

@@ -818,6 +818,108 @@ int32_t msys_ipc_send_resp(int32_t client_id, const uint8_t *resp, size_t resp_l
     return (int32_t)sent;
 }
 
+/* Writes up to data_len bytes to an active waiting_resp client without blocking
+ * and without closing the socket on success or EWOULDBLOCK/EAGAIN.
+ * When data_len == 0, runs a non-blocking MSG_PEEK liveness probe: returns 0
+ * while the peer stays open, or -1 (detaching and closing the slot) on EOF or
+ * socket error. When data_len > 0, returns bytes sent (> 0, possibly partial),
+ * 0 when the socket would block, or -1 (detaching and closing the slot) on an
+ * invalid/stale client_id or socket error. */
+int32_t msys_ipc_send_nonblock(int32_t client_id, const uint8_t *data, size_t data_len) {
+    if (client_id < 0) return -1;
+    if (!data && data_len > 0u) return -1;
+    uint32_t uid = (uint32_t)client_id;
+    uint32_t slot = uid & MSYS_IPC_SLOT_MASK;
+    uint32_t gen = (uid >> MSYS_IPC_SLOT_BITS) & MSYS_IPC_GEN_MASK;
+    if (slot >= (uint32_t)MSYS_IPC_MAX_CLIENTS) return -1;
+
+    msys_sock_t close_fd = MSYS_INVALID_SOCK;
+    int32_t rc = -1;
+
+    msys_ipc_lock();
+    MsysIpcClient *c = &g_clients[slot];
+    if (!c->active || !c->waiting_resp || c->gen != gen || !msys_sock_valid(c->fd)) {
+        msys_ipc_unlock();
+        return -1;
+    }
+
+    if (data_len == 0u) {
+        uint8_t probe = 0u;
+        int intr_count = 0;
+        for (;;) {
+#ifdef _WIN32
+            int n = recv(c->fd, (char *)&probe, 1, MSG_PEEK);
+#else
+            ssize_t n = recv(c->fd, &probe, 1u, MSG_PEEK);
+#endif
+            if (n > 0) {
+                rc = 0;
+                break;
+            }
+            if (n == 0) {
+                close_fd = msys_detach_client_locked((int)slot);
+                rc = -1;
+                break;
+            }
+            if (msys_is_intr()) {
+                if (intr_count < MSYS_IPC_MAX_INTR) {
+                    intr_count++;
+                    continue;
+                }
+                rc = 0;
+                break;
+            }
+            if (msys_would_block()) {
+                rc = 0;
+                break;
+            }
+            close_fd = msys_detach_client_locked((int)slot);
+            rc = -1;
+            break;
+        }
+    } else {
+        int flags = 0;
+#if !defined(_WIN32) && !defined(__APPLE__)
+        flags = MSG_NOSIGNAL;
+#endif
+        size_t chunk = data_len > (size_t)INT32_MAX ? (size_t)INT32_MAX : data_len;
+        int intr_count = 0;
+        for (;;) {
+#ifdef _WIN32
+            int n = send(c->fd, (const char *)data, (int)chunk, flags);
+#else
+            ssize_t n = send(c->fd, data, chunk, flags);
+#endif
+            if (n > 0) {
+                c->last_activity_ms = msys_now_ms();
+                rc = msys_clamp_i32((size_t)n);
+                break;
+            }
+            if (n < 0 && msys_is_intr()) {
+                if (intr_count < MSYS_IPC_MAX_INTR) {
+                    intr_count++;
+                    continue;
+                }
+                rc = 0;
+                break;
+            }
+            if (n < 0 && msys_would_block()) {
+                rc = 0;
+                break;
+            }
+            close_fd = msys_detach_client_locked((int)slot);
+            rc = -1;
+            break;
+        }
+    }
+    msys_ipc_unlock();
+
+    if (msys_sock_valid(close_fd)) {
+        (void)msys_closesock(close_fd);
+    }
+    return rc;
+}
+
 int32_t msys_http_get_local(
     uint32_t port,
     const uint8_t *req, size_t req_len,
