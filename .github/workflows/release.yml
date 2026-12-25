@@ -388,9 +388,56 @@ jobs:
           path: ${{ runner.temp }}/rel-out/*
           if-no-files-found: error
 
+  smoke-server:
+    name: Smoke-test dedicated server (linux-x86_64, MC 26.4.1)
+    needs: [verify-tag, build-host, build-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ALSOFT_DRIVERS: "null"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: java25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Download Linux release tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: ${{ runner.temp }}/smoke-in/native
+      - name: Download host JARs
+        uses: actions/download-artifact@v4
+        with:
+          name: host-jars
+          path: ${{ runner.temp }}/smoke-in/host
+      - name: Cache Minecraft 26.4.1 server.jar
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mc-26.4.1-server
+          key: mc-26.4.1-server-v1
+      - name: Start and stop vanilla 26.4.1 dedicated server with Marrow
+        shell: bash
+        env:
+          JAVA_BIN: ${{ steps.java25.outputs.path }}/bin/java
+          MC_VERSION: "26.4.1"
+          MC_CACHE_DIR: ${{ runner.temp }}/mc-26.4.1-server
+          RELEASE_TARBALL: ${{ runner.temp }}/smoke-in/native/marrow-${{ needs.verify-tag.outputs.tag }}-linux-x86_64.tar.gz
+          AGENT_JAR: ${{ runner.temp }}/smoke-in/host/marrow-agent-core.jar
+          BRIDGE_JAR: ${{ runner.temp }}/smoke-in/host/marrow-bridge-core.jar
+          SMOKE_TIMEOUT_SECS: "180"
+          STOP_TIMEOUT_SECS: "60"
+          BASELINE_TIMEOUT_SECS: "180"
+        run: bash .github/scripts/smoke-server.sh
+
   publish:
     name: Package SDK, checksums, and publish release
-    needs: [verify-tag, build-host, build-native]
+    needs: [verify-tag, build-host, build-native, smoke-server]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
