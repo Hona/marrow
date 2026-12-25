@@ -25,6 +25,8 @@ priv const SL_HOLD_HUD: u32 = 3u32
 
 priv const SL_PATH_PORT: u32 = 0u32
 priv const SL_PATH_CONFIG: u32 = 1u32
+priv const SL_PATH_CRAFT: u32 = 2u32
+priv const SL_OFF_STATE_FREE: u64 = 80u64
 
 // Stands in for the mod in slot SL_MOD. The holder waits at most 300 ms, so a second path
 // that waits for the slot lock without a time limit still gets its turn.
@@ -91,11 +93,30 @@ priv fn sl_path(kind: u32, frame: u64) needs { sys.SysC, RtC, std.sys.Fs, std.sy
     }
     RtC.mrt_state_lock()
     rt_bridge_begin_domain_boxed(MRT_DOMAIN_SERVER)
-    let req: marrow.PortIoRequest = marrow.port_io_request_empty()
-    req.op = marrow.PORT_IO_OP_QUERY
-    req.amount = 1i64
-    let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
-    let _p: (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bridge_handle(), SL_OTHER, SL_MOD, req, true, mut out)
+    if kind == SL_PATH_CRAFT {
+        let bh: u64 = bridge_handle()
+        let tg_opt: Option<CraftEvalTarget> = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            if b_sl[0u64].craft_block.craft_targets.len() > 0u64 {
+                .Some(b_sl[0u64].craft_block.craft_targets[0u64])
+            } else {
+                .None
+            }
+        }
+        if tg_opt is .Some(tg) {
+            let trap_buf: [u8; 256] = [0u8; 256]
+            let allowed: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_CRAFT_EVAL)
+            let _inv: bool = rt_invoke_craft_eval_target_with_dyn(bh, SL_OTHER, tg, 1u64, allowed, true, mut trap_buf)
+        }
+    } else {
+        let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+        req.op = marrow.PORT_IO_OP_QUERY
+        req.amount = 1i64
+        let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+        let _p: (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bridge_handle(), SL_OTHER, SL_MOD, req, true, mut out)
+    }
     rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
     RtC.mrt_state_unlock()
     RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
@@ -140,6 +161,7 @@ priv fn sl_open(mods: [SlMod]) -> (u64, u64) needs {
     }
     rt_rebuild_active_dyn_slots(mut c_sl[0u64])
     rt_sync_port_io_targets(c_sl[0u64], mut b_sl[0u64])
+    rt_sync_craft_eval_targets(c_sl[0u64], mut b_sl[0u64])
     rt_box_put<HostBridge>(bh, move b_bx)
     rt_box_put<RuntimeCore>(ch, move c_bx)
     (f, c)
@@ -465,5 +487,299 @@ test "slot lock: a mod reached again on its own thread is refused, not waited fo
             sl_close(frame, ctl)
             round += 1u32
         }
+    }
+}
+
+test "slot lock: .CraftEval on the server thread stays out of a mod inside .AudioTick or a client service call" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let (e1, o1, _n1): (bool, bool, u64) = sl_run(
+            wire.HOOK_SERVER_TICK, wire.EXT_HOOK_CRAFT_EVAL, true, false, SL_HOLD_AUDIO, SL_PATH_CRAFT,
+        )
+        assert e1 && !o1
+        let (e2, o2, _n2): (bool, bool, u64) = sl_run(
+            wire.HOOK_SERVER_TICK, wire.EXT_HOOK_CRAFT_EVAL, false, true, SL_HOLD_SERVICE_FROM_CLIENT, SL_PATH_CRAFT,
+        )
+        assert e2 && !o2
+    }
+}
+
+// Records whether SL_MOD was already occupied when entered via a nested call.
+priv layer SlProbeDyn(ctl: u64): LoaderDyn needs { sys.SysC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, _op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if slot == SL_MOD {
+            if dl_load(ctl, SL_OFF_HOLD_IN) != 0u64 {
+                dl_store(ctl, SL_OFF_OVERLAP, 1u64)
+            }
+            dl_store(ctl, SL_OFF_PATH_CALLS, dl_load(ctl, SL_OFF_PATH_CALLS) + 1u64)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+// Single-domain target (SL_PEER) checks that g_mrt_lock was dropped across bmod_entry, then calls
+// SL_MOD's service through the same mrt_state_lock_if_needed contract as mrt_svc_dispatch_inner.
+priv layer SlRelayDyn(ctl: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, _op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        if trap_out.len() > 0u64 { trap_out[0u64] = 0u8 }
+        if slot != SL_PEER { return 0i64 }
+        let lh: bool = RtC.mrt_state_lock_if_needed() != 0i32
+        if lh {
+            dl_store(ctl, SL_OFF_STATE_FREE, 1u64)
+        }
+        let bh: u64 = bridge_handle()
+        if RtC.mrt_mounted_domain_get() != MRT_DOMAIN_SERVER {
+            rt_bridge_mount_domain_boxed(bh, MRT_DOMAIN_SERVER.to_u8())
+        }
+        let entry: ServiceSlotEntry = ServiceSlotEntry {
+            mod_slot: SL_MOD, dyn_slot: SL_MOD, slot_off: 0u32, topo_rank: 0u32, active: true,
+        }
+        provide { SlProbeDyn(ctl) } {
+            let _s: (i64, u32) = sb_invoke_one(
+                bh, MRT_DOMAIN_SERVER, lh, SL_PEER, 0u64, entry, 1u64, 1u16, false, 0u64, 0u32, 0u64, 0u32,
+            )
+        }
+        if lh {
+            RtC.mrt_state_unlock()
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "slot lock: single-domain .PortIo and .CraftEval release g_mrt_lock before nested IPC" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let mode: u32 = 0u32
+        while mode < 3u32 {
+            // mode 0: .PortIo into SL_PEER; mode 1: .CraftEval into SL_PEER; mode 2: self .CraftEval on SL_PEER.
+            let (frame, ctl): (u64, u64) = sl_open([
+                SlMod { slot: SL_OTHER, hooks: wire.HOOK_SERVER_TICK, ext_hooks: 0u64, audio_tick: false, has_services: false },
+                SlMod { slot: SL_MOD, hooks: wire.HOOK_HUD_2D, ext_hooks: 0u64, audio_tick: false, has_services: true },
+                SlMod { slot: SL_PEER, hooks: wire.HOOK_SERVER_TICK, ext_hooks: wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL, audio_tick: false, has_services: false },
+            ])
+            let entered: bool = scope {
+                let holder = fork {
+                    provide { SlotLockDyn(ctl) } { sl_hold(SL_HOLD_HUD, frame) }
+                    true
+                }
+                let srv = fork {
+                    let ok: bool = dl_wait_eq(ctl, SL_OFF_ENTERED, 1u64, 5_000_000_000u64)
+                    if ok && RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) != 0i32 {
+                        RtC.mrt_state_lock()
+                        rt_bridge_begin_domain_boxed(MRT_DOMAIN_SERVER)
+                        let bh: u64 = bridge_handle()
+                        provide { SlRelayDyn(ctl) } {
+                            if mode == 0u32 {
+                                let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+                                req.op = marrow.PORT_IO_OP_QUERY
+                                req.amount = 1i64
+                                let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+                                let _p: (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bh, SL_OTHER, SL_PEER, req, true, mut out)
+                            } else {
+                                let tg: CraftEvalTarget = CraftEvalTarget {
+                                    mod_slot: SL_PEER,
+                                    dyn_slot: SL_PEER,
+                                    ext_a1: wire.EXT_HOOK_ID_CRAFT_EVAL.to_u64(),
+                                    dual_domain: false,
+                                }
+                                let caller: u32 = if mode == 2u32 { SL_PEER } else { SL_OTHER }
+                                let tb: [u8; 256] = [0u8; 256]
+                                let allowed: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_CRAFT_EVAL)
+                                let _inv: bool = rt_invoke_craft_eval_target_with_dyn(bh, caller, tg, 1u64, allowed, true, mut tb)
+                            }
+                        }
+                        rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
+                        RtC.mrt_state_unlock()
+                        RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+                    }
+                    dl_store(ctl, SL_OFF_RELEASE, 1u64)
+                    ok
+                }
+                let _h: bool = std.tasks.Task.join_ok(move holder)
+                std.tasks.Task.join_ok(move srv)
+            }
+            assert entered
+            assert dl_load(ctl, SL_OFF_STATE_FREE) == 1u64
+            assert dl_load(ctl, SL_OFF_OVERLAP) == 0u64
+            sl_close(frame, ctl)
+            mode += 1u32
+        }
+    }
+}
+
+// Traps and simulates concurrent quarantine of SL_MOD while g_mrt_lock is free.
+priv layer SlTrapQuarantineDyn(slot_to_q: u32): LoaderDyn needs { RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, _op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        RtC.mrt_slot_caps_set(slot_to_q, 0u64, BMOD_SLOT_FLAG_QUARANTINED)
+        mock_write_trap(mut trap_out, "simulated trap")
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "slot lock: quarantine while waiting skips config screen, .PortIo, and .CraftEval without leaking locks" {
+    provide {
+        sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() < 2u64 { return }
+        let path: u32 = 0u32
+        while path < 3u32 {
+            let is_cfg: bool = path == SL_PATH_CONFIG
+            let (frame, ctl): (u64, u64) = sl_open([
+                SlMod { slot: SL_OTHER, hooks: wire.HOOK_CLIENT_TICK, ext_hooks: 0u64, audio_tick: false, has_services: false },
+                SlMod {
+                    slot: SL_MOD,
+                    hooks: wire.HOOK_SCREEN_LIFECYCLE | wire.HOOK_SERVER_TICK,
+                    ext_hooks: wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL,
+                    audio_tick: false,
+                    has_services: true,
+                },
+            ])
+            if is_cfg {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].screen_meta.pending_open_config = .Some(PendingOpenConfig {
+                    caller_slot: SL_OTHER, provider_slot: SL_MOD, target_mod_id: "sl_mod",
+                })
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            let hold_dom: u32 = if is_cfg { MRT_DOMAIN_SERVER } else { MRT_DOMAIN_CLIENT }
+            let hold_ns: u64 = if is_cfg { 40_000_000u64 } else { 10_000_000u64 }
+            let ok: bool = scope {
+                let holder = fork {
+                    let held: bool = false
+                    if RtC.mrt_domain_try_enter(hold_dom) != 0i32 {
+                        if RtC.mrt_slot_lock(SL_MOD) != 0i32 {
+                            dl_store(ctl, SL_OFF_ENTERED, 1u64)
+                            dl_pause_ns(hold_ns)
+                            RtC.mrt_state_lock()
+                            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                            let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                            let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                            quarantine_slot(mut c_sl[0u64].loader, SL_MOD, "quarantined while waiting")
+                            assert !c_sl[0u64].loader.slots[SL_MOD.to_u64()].has_services
+                            rt_box_put<RuntimeCore>(ch, move c_bx)
+                            RtC.mrt_state_unlock()
+                            RtC.mrt_slot_unlock(SL_MOD)
+                            held = true
+                        }
+                        RtC.mrt_domain_leave(hold_dom)
+                    }
+                    held
+                }
+                let waiter = fork {
+                    let ready: bool = dl_wait_eq(ctl, SL_OFF_ENTERED, 1u64, 5_000_000_000u64)
+                    if ready {
+                        provide { SlProbeDyn(ctl) } { sl_path(path, frame) }
+                    }
+                    ready
+                }
+                let h: bool = std.tasks.Task.join_ok(move holder)
+                let w: bool = std.tasks.Task.join_ok(move waiter)
+                h && w
+            }
+            assert ok
+            assert dl_load(ctl, SL_OFF_PATH_CALLS) == 0u64
+            assert RtC.mrt_slot_caps_get(SL_MOD) == 0u64
+            if is_cfg {
+                let bh: u64 = bridge_handle()
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                assert b_sl[0u64].screen_meta.last_config_open_status == marrow.CONFIG_OPEN_DISABLED_OR_QUARANTINED
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert RtC.mrt_domain_try_enter(MRT_DOMAIN_CLIENT) == 1i32
+            assert RtC.mrt_slot_lock_ipc(SL_MOD) == 1i32
+            RtC.mrt_slot_unlock_ipc(SL_MOD)
+            RtC.mrt_domain_leave(MRT_DOMAIN_CLIENT)
+            sl_close(frame, ctl)
+            path += 1u32
+        }
+    }
+}
+
+test "slot lock: slot 1023 bounds, trap cap-restore guard, and fail-closed locked_here=false" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let last: u32 = MAX_MOD_SLOTS - 1u32
+        assert last == 1023u32
+        let (frame, ctl): (u64, u64) = sl_open([
+            SlMod { slot: SL_OTHER, hooks: wire.HOOK_SERVER_TICK, ext_hooks: 0u64, audio_tick: false, has_services: false },
+            SlMod { slot: last, hooks: wire.HOOK_SERVER_TICK, ext_hooks: wire.EXT_HOOK_PORT_IO | wire.EXT_HOOK_CRAFT_EVAL, audio_tick: false, has_services: true },
+        ])
+        let bh: u64 = bridge_handle()
+        let tg: CraftEvalTarget = {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            assert b_sl[0u64].port_io.targets[last.to_u64()].dual_domain
+            assert b_sl[0u64].craft_block.craft_targets.len() == 1u64
+            assert b_sl[0u64].craft_block.craft_targets[0u64].mod_slot == last
+            assert b_sl[0u64].craft_block.craft_targets[0u64].dual_domain
+            b_sl[0u64].craft_block.craft_targets[0u64]
+        }
+        assert RtC.mrt_domain_try_enter(MRT_DOMAIN_SERVER) == 1i32
+        assert RtC.mrt_slot_lock(last) == 1i32
+        RtC.mrt_slot_unlock(last)
+        assert RtC.mrt_slot_lock_ipc(last) == 1i32
+        RtC.mrt_slot_unlock_ipc(last)
+        assert RtC.mrt_slot_lock(MAX_MOD_SLOTS) == 0i32
+        assert RtC.mrt_slot_lock_ipc(MAX_MOD_SLOTS) == 0i32
+
+        // Non-exclusive domain with locked_here=false must refuse multi-domain targets.
+        RtC.mrt_state_lock()
+        rt_bridge_begin_domain_boxed(MRT_DOMAIN_SERVER)
+        let allowed: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_CRAFT_EVAL)
+        provide { SlLeafDyn(ctl) } {
+            let entry: ServiceSlotEntry = ServiceSlotEntry {
+                mod_slot: last, dyn_slot: last, slot_off: 0u32, topo_rank: 0u32, active: true,
+            }
+            let (st, _n): (i64, u32) = sb_invoke_one(
+                bh, MRT_DOMAIN_SERVER, false, SL_OTHER, 0u64, entry, 1u64, 1u16, false, 0u64, 0u32, 0u64, 0u32,
+            )
+            assert st == marrow.SERVICE_ERR_REENTRANT
+            let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+            req.op = marrow.PORT_IO_OP_QUERY
+            req.amount = 1i64
+            let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+            let (pok, _pa, _pc, _pt): (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bh, SL_OTHER, last, req, false, mut out)
+            assert !pok
+            let tb: [u8; 256] = [0u8; 256]
+            assert !rt_invoke_craft_eval_target_with_dyn(bh, SL_OTHER, tg, 1u64, allowed, false, mut tb)
+        }
+        assert dl_load(ctl, SL_OFF_PATH_CALLS) == 0u64
+
+        // Trap + mid-call quarantine must release the slot lock and keep caps zeroed.
+        provide { SlTrapQuarantineDyn(last) } {
+            let req: marrow.PortIoRequest = marrow.port_io_request_empty()
+            req.op = marrow.PORT_IO_OP_QUERY
+            req.amount = 1i64
+            let out: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty(); 1]
+            let (pok, _pa, _pc, pt): (bool, i64, u32, str) = rt_invoke_port_io_slot_with_dyn(bh, SL_OTHER, last, req, true, mut out)
+            assert !pok && pt.len() > 0u64
+            assert RtC.mrt_slot_caps_get(last) == 0u64
+
+            RtC.mrt_slot_caps_set(last, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            let tb: [u8; 256] = [0u8; 256]
+            assert rt_invoke_craft_eval_target_with_dyn(bh, SL_OTHER, tg, 1u64, allowed, true, mut tb)
+            assert tb[0u64] != 0u8
+            assert RtC.mrt_slot_caps_get(last) == 0u64
+        }
+        rt_bridge_end_domain_boxed(MRT_DOMAIN_SERVER)
+        RtC.mrt_state_unlock()
+        assert RtC.mrt_slot_lock_ipc(last) == 1i32
+        RtC.mrt_slot_unlock_ipc(last)
+        RtC.mrt_domain_leave(MRT_DOMAIN_SERVER)
+        sl_close(frame, ctl)
     }
 }

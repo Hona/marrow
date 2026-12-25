@@ -48,7 +48,7 @@ pub struct PortIoTarget {
     pub ext_a1: u64
     /// `true` when the slot is active, enabled, non-quarantined, and subscribes to `.PortIo`.
     pub enabled: bool
-    /// `true` when the slot also subscribes to any client-domain hook (requires peer slot lock).
+    /// `true` when calls into the slot require `g_mrt_slot_locks[slot]` (client hooks, `.AudioTick`, or services).
     pub dual_domain: bool
 }
 
@@ -275,50 +275,53 @@ priv fn rt_invoke_port_io_slot_with_dyn(
     }
 
     let allowed_svc: u64 = manifest.ext_hook_allowed_svc_mask(wire.EXT_HOOK_PORT_IO)
-    let prev_caps: u64 = RtC.mrt_slot_caps_get(owner_slot)
-    let side_caps: u64 = prev_caps & allowed_svc
-    let owner_flags: u32 = RtC.mrt_slot_flags_get(owner_slot)
     let trap_buf: [u8; 256] = [0u8; 256]
     let invoked: bool = false
-    if (owner_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (owner_flags & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
-        let need_peer_lock: bool = can_release_state_lock && target.dual_domain && RtC.mrt_is_entered() == 0i32
+    if sb_slot_is_live_c(owner_slot) {
+        let can_unlock: bool = can_release_state_lock && RtC.mrt_is_entered() == 0i32
+        let need_peer_lock: bool = can_unlock && target.dual_domain
+        let dom: u32 = RtC.mrt_active_domain()
+        let got_peer: bool = false
+        let live: bool = true
         if need_peer_lock {
-            let dom: u32 = RtC.mrt_active_domain()
             RtC.mrt_state_unlock()
-            let got_peer: bool = RtC.mrt_slot_lock_ipc(owner_slot) != 0i32
-            if got_peer {
-                RtC.mrt_state_lock()
-                if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
-                    rt_bridge_mount_domain_boxed(bh, dom.to_u8())
-                }
-                let pc2: u64 = RtC.mrt_slot_caps_get(owner_slot)
-                let sc2: u64 = pc2 & allowed_svc
-                if sc2 != pc2 {
-                    RtC.mrt_slot_caps_set(owner_slot, sc2, RtC.mrt_slot_flags_get(owner_slot))
-                }
-                RtC.mrt_state_unlock()
-                let _rc: i64 = LoaderDyn.call(target.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, target.ext_a1, mut trap_buf)
-                invoked = true
-                RtC.mrt_state_lock()
-                if sc2 != pc2 {
-                    RtC.mrt_slot_caps_set(owner_slot, pc2, RtC.mrt_slot_flags_get(owner_slot))
-                }
-                RtC.mrt_state_unlock()
-                RtC.mrt_slot_unlock_ipc(owner_slot)
-            }
+            got_peer = RtC.mrt_slot_lock_ipc(owner_slot) != 0i32
             RtC.mrt_state_lock()
             if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
                 rt_bridge_mount_domain_boxed(bh, dom.to_u8())
             }
-        } else {
+            live = got_peer && sb_slot_is_live_c(owner_slot)
+        } else if !can_unlock && target.dual_domain && dom < MRT_DOMAIN_EXCLUSIVE && !rt_holds_all_domains() {
+            live = false
+        }
+        if live {
+            let prev_caps: u64 = RtC.mrt_slot_caps_get(owner_slot)
+            let side_caps: u64 = prev_caps & allowed_svc
             if side_caps != prev_caps {
-                RtC.mrt_slot_caps_set(owner_slot, side_caps, owner_flags)
+                RtC.mrt_slot_caps_set(owner_slot, side_caps, RtC.mrt_slot_flags_get(owner_slot))
+            }
+            // Release g_mrt_lock across bmod_entry even for single-domain targets so nested IPC
+            // sees locked_here == true and still acquires its peer slot lock.
+            if can_unlock {
+                RtC.mrt_state_unlock()
             }
             let _rc: i64 = LoaderDyn.call(target.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, target.ext_a1, mut trap_buf)
             invoked = true
-            if side_caps != prev_caps {
-                RtC.mrt_slot_caps_set(owner_slot, prev_caps, RtC.mrt_slot_flags_get(owner_slot))
+            if can_unlock {
+                RtC.mrt_state_lock()
+                if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                    rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+                }
             }
+            if side_caps != prev_caps {
+                let cur_fl: u32 = RtC.mrt_slot_flags_get(owner_slot)
+                if (cur_fl & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_fl & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+                    RtC.mrt_slot_caps_set(owner_slot, prev_caps, cur_fl)
+                }
+            }
+        }
+        if got_peer {
+            RtC.mrt_slot_unlock_ipc(owner_slot)
         }
     }
 
@@ -406,7 +409,7 @@ priv fn rt_port_io_exec_insert_or_extract(
             }
             return (PIO1_STATUS_OK, moved, MAX_MOD_SLOTS, "")
         }
-        if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+        if (rt_bridge_uses_live_world(b_sl[0u64]) || RtC.mrt_active_domain() == MRT_DOMAIN_CLIENT) && !b_sl[0u64].is_server_hook {
             return (PIO1_STATUS_ERR, 0i64, MAX_MOD_SLOTS, "")
         }
         if (v.flags & world_mirror.PORT_SLOT_LOCKED) != 0u32 {
@@ -639,7 +642,7 @@ priv fn rt_try_svc_dynamic_port_io(
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             defer rt_box_put<HostBridge>(bh, move b_bx)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-            if rt_bridge_uses_live_world(b_sl[0u64]) && !b_sl[0u64].is_server_hook {
+            if (rt_bridge_uses_live_world(b_sl[0u64]) || RtC.mrt_active_domain() == MRT_DOMAIN_CLIENT) && !b_sl[0u64].is_server_hook {
                 return .None
             }
             rt_resolve_port_bus_endpoint(b_sl[0u64].port_bus, dim, x, y, z, face, domain)

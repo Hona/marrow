@@ -43,7 +43,7 @@ pub struct CraftEvalTarget {
     pub dyn_slot: u32
     /// Pre-encoded `BMOD_OP_EXT_HOOK` `a1` argument for `EXT_HOOK_ID_CRAFT_EVAL`.
     pub ext_a1: u64
-    /// `true` when the slot also subscribes to any client-domain hook.
+    /// `true` when calls into the slot require `g_mrt_slot_locks[slot]` (client hooks, `.AudioTick`, or services).
     pub dual_domain: bool
 }
 
@@ -588,6 +588,68 @@ priv fn svc_ww_craft_block_ops(
     abi_vtable.SVC_ERR_UNKNOWN_OP
 }
 
+// Invokes one `.CraftEval` target while releasing `g_mrt_lock` across `bmod_entry` whenever
+// `locked_here` allows it, and taking `g_mrt_slot_locks[tg.mod_slot]` for multi-domain peers.
+// Pre/postcondition: `bh` is PUT (not taken) and caller holds `g_mrt_lock`.
+priv fn rt_invoke_craft_eval_target_with_dyn(
+    bh: u64,
+    caller_slot: u32,
+    tg: CraftEvalTarget,
+    payload_ptr: u64,
+    allowed_svc: u64,
+    locked_here: bool,
+    mut trap_buf: [u8],
+) -> bool needs { RtC, LoaderDyn } {
+    if tg.mod_slot >= MAX_MOD_SLOTS || !sb_slot_is_live_c(tg.mod_slot) {
+        return false
+    }
+    let can_unlock: bool = locked_here && RtC.mrt_is_entered() == 0i32
+    let need_peer: bool = can_unlock && tg.dual_domain && tg.mod_slot != caller_slot
+    let dom: u32 = RtC.mrt_active_domain()
+    let got_peer: bool = false
+    let live: bool = true
+    if need_peer {
+        RtC.mrt_state_unlock()
+        got_peer = RtC.mrt_slot_lock_ipc(tg.mod_slot) != 0i32
+        RtC.mrt_state_lock()
+        if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+            rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+        }
+        live = got_peer && sb_slot_is_live_c(tg.mod_slot)
+    } else if !can_unlock && tg.dual_domain && tg.mod_slot != caller_slot && dom < MRT_DOMAIN_EXCLUSIVE && !rt_holds_all_domains() {
+        live = false
+    }
+    let invoked: bool = false
+    if live {
+        let pc: u64 = RtC.mrt_slot_caps_get(tg.mod_slot)
+        let sc: u64 = pc & allowed_svc
+        if sc != pc {
+            RtC.mrt_slot_caps_set(tg.mod_slot, sc, RtC.mrt_slot_flags_get(tg.mod_slot))
+        }
+        if can_unlock {
+            RtC.mrt_state_unlock()
+        }
+        let _cr: i64 = LoaderDyn.call(tg.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, tg.ext_a1, mut trap_buf)
+        invoked = true
+        if can_unlock {
+            RtC.mrt_state_lock()
+            if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
+                rt_bridge_mount_domain_boxed(bh, dom.to_u8())
+            }
+        }
+        if sc != pc {
+            let cur_fl: u32 = RtC.mrt_slot_flags_get(tg.mod_slot)
+            if (cur_fl & BMOD_SLOT_FLAG_ACTIVE) != 0u32 && (cur_fl & BMOD_SLOT_FLAG_QUARANTINED) == 0u32 {
+                RtC.mrt_slot_caps_set(tg.mod_slot, pc, cur_fl)
+            }
+        }
+    }
+    if got_peer {
+        RtC.mrt_slot_unlock_ipc(tg.mod_slot)
+    }
+    invoked
+}
+
 /// Intercepts `OP_WR_MATCH_CRAFTING` when `.CraftEval` subscribers exist so loaded
 /// `marrow:custom_crafting` recipes also match without JVM-to-Blood re-entrancy.
 priv fn rt_try_svc_match_crafting(
@@ -707,39 +769,8 @@ priv fn rt_try_svc_match_crafting(
                     b_sl[0u64].active_mod_slot = tg.mod_slot
                 }
                 let trap_buf: [u8; 256] = [0u8; 256]
-                let need_peer: bool = locked_here && tg.dual_domain && tg.mod_slot != mod_slot && RtC.mrt_is_entered() == 0i32
-                if need_peer {
-                    let dom: u32 = RtC.mrt_active_domain()
-                    RtC.mrt_state_unlock()
-                    if RtC.mrt_slot_lock_ipc(tg.mod_slot) != 0i32 {
-                        RtC.mrt_state_lock()
-                        if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
-                            rt_bridge_mount_domain_boxed(bh, dom.to_u8())
-                        }
-                        let pc: u64 = RtC.mrt_slot_caps_get(tg.mod_slot)
-                        let sc: u64 = pc & allowed_svc
-                        if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, sc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
-                        RtC.mrt_state_unlock()
-                        let _cr: i64 = provide { LoaderDyn = LiveLoaderDyn } {
-                            LoaderDyn.call(tg.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, tg.ext_a1, mut trap_buf)
-                        }
-                        RtC.mrt_state_lock()
-                        if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, pc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
-                        RtC.mrt_state_unlock()
-                        RtC.mrt_slot_unlock_ipc(tg.mod_slot)
-                    }
-                    RtC.mrt_state_lock()
-                    if dom < 2u32 && RtC.mrt_mounted_domain_get() != dom {
-                        rt_bridge_mount_domain_boxed(bh, dom.to_u8())
-                    }
-                } else {
-                    let pc: u64 = RtC.mrt_slot_caps_get(tg.mod_slot)
-                    let sc: u64 = pc & allowed_svc
-                    if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, sc, oflags) }
-                    let _cr: i64 = provide { LoaderDyn = LiveLoaderDyn } {
-                        LoaderDyn.call(tg.dyn_slot, wire.BMOD_OP_EXT_HOOK, payload_ptr, tg.ext_a1, mut trap_buf)
-                    }
-                    if sc != pc { RtC.mrt_slot_caps_set(tg.mod_slot, pc, RtC.mrt_slot_flags_get(tg.mod_slot)) }
+                let _inv: bool = provide { LoaderDyn = LiveLoaderDyn } {
+                    rt_invoke_craft_eval_target_with_dyn(bh, mod_slot, tg, payload_ptr, allowed_svc, locked_here, mut trap_buf)
                 }
                 let already: bool = {
                     let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)

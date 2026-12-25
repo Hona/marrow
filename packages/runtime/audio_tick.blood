@@ -352,7 +352,7 @@ priv fn rt_audio_tick_step_with(dt_ms: u32) -> i32 needs {
         RtC.mrt_state_lock()
         rt_bridge_mount_domain_boxed(bridge_handle(), dom_u8)
 
-        let (ready, dslot, slot_off): (bool, u32, u64) = if RtC.mrt_audio_thread_stop_requested() != 0i32 {
+        let (ready, dslot, slot_off): (bool, u32, u64) = if !slot_locked || RtC.mrt_audio_thread_stop_requested() != 0i32 {
             (false, NO_DYN_SLOT, 0u64)
         } else {
             rt_audio_tick_prepare_slot_locked(ch, slot_u)
