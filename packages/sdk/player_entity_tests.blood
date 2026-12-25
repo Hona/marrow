@@ -152,3 +152,41 @@ test "issue_451_sim_host_resolves_player_entity_without_slot_collision" {
         assert WorldRead.entity_get(reused).is_some()
     }
 }
+
+test "sim_host_player_effect_and_apply_damage_accept_player_entity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+    let origin: Vec3d = Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let back: ai.EntityId = sim_add_player(s, 7u32, 0i32, origin)
+    let other: ai.EntityId = sim_add_player(s, 8u32, 0i32, origin)
+    let live: ai.EntityId = player_entity(7u32)
+    let speed: u64 = content.id_hash_full("minecraft:speed")
+
+    provide { SimHost(s) } {
+        // Applied by one id, the effect is found and replaced by the others.
+        assert WorldWrite.player_effect(live.bits, speed, 200i32, 0u8, false, true)
+        assert WorldWrite.player_effect(back.bits, speed, 100i32, 1u8, false, true)
+        let .Some(fx) = sim_player_effect_get(s, live.bits, speed) else { assert false; return }
+        assert fx.duration_ticks == 100i32 && fx.amplifier == 1u8
+        assert sim_player_effect_get(s, back.bits, speed) == .Some(fx)
+        assert sim_player_effect_get(s, other.bits, speed) is .None
+
+        // One removal is enough, so there was one entry.
+        assert WorldWrite.player_effect(live.bits, speed, 0i32, 0u8, false, true)
+        assert sim_player_effect_get(s, back.bits, speed) is .None
+
+        assert WorldWrite.player_effect(live.bits, speed, 200i32, 0u8, false, true)
+        assert WorldWrite.player_clear_effects(7u32)
+        assert sim_player_effect_get(s, live.bits, speed) is .None
+
+        let hit: DamageEvent = WorldWrite.apply_damage(live, content.id_hash_full("minecraft:magic"), 5.0f32, ai.ENTITY_NULL)
+        assert !hit.cancelled && hit.target == live && hit.final_damage == 5.0f32
+
+        assert !WorldWrite.player_effect(player_entity(999u32).bits, speed, 200i32, 0u8, false, true)
+        assert WorldWrite.apply_damage(player_entity(999u32), 0u64, 5.0f32, ai.ENTITY_NULL).cancelled
+    }
+    let hp: (f32, f32) = std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) {
+        (st.players[0u64].hp, st.players[1u64].hp)
+    })
+    assert hp.0 == 15.0f32 && hp.1 == 20.0f32
+}
