@@ -3935,7 +3935,11 @@ priv fn svc_reply_cfg_with_overlay(
     out_ptr: u64,
     out_cap: u32,
 ) -> i32 needs { sys.SysC } {
-    if b.mod_cfg.server_overlay.len() > 0u64 {
+    let is_client: bool = rt_cfg_is_declared_client_key_bytes(b.mod_cfg, key_raw)
+    if is_client && rt_cfg_client_key_blocked_in_domain(b) {
+        return svc_reply_u8(out_ptr, out_cap, 0u8)
+    }
+    if !is_client && b.mod_cfg.server_overlay.len() > 0u64 {
         if svc_config_find_idx(b.mod_cfg.server_overlay, key_raw) is .Some(oidx) {
             let ovals: [str] = b.mod_cfg.server_overlay.values_view()
             return svc_reply_tagged_bytes(out_ptr, out_cap, 1u8, ovals[oidx])

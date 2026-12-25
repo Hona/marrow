@@ -1091,6 +1091,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let provides_config_for: Vec<str> = []
     let namespaces: Vec<str> = []
     let raw_commands: Vec<(CommandSpec, bool, u32)> = []
+    let client_config: Vec<str> = []
 
     let has_id: bool = false
     let has_name: bool = false
@@ -1127,8 +1128,10 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
     let has_provides_config_for: bool = false
     let has_namespaces: bool = false
     let has_commands: bool = false
+    let has_client_config: bool = false
     let terrain_preview_line: u32 = start_line
     let config_screen_line: u32 = start_line
+    let client_config_line: u32 = start_line
 
     let id_line: u32 = start_line
     let version_line: u32 = start_line
@@ -1419,6 +1422,29 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             if has_commands { fail_dup_field(collect, mut detail, head, "commands", field_line)? }
             raw_commands = parse_commands_list(src, mut pos, mut line, collect, mut detail)?
             has_commands = true
+        } else if key == "client_config" {
+            if has_client_config { fail_dup_field(collect, mut detail, head, "client_config", field_line)? }
+            let raw_cc: Vec<str> = parse_str_list(src, mut pos, mut line)?
+            if raw_cc.len() > MCFG_MAX_KEYS_PER_MOD {
+                if collect { detail = "client_config exceeds maximum of ${MCFG_MAX_KEYS_PER_MOD} keys at line ${field_line}" }
+                fail ManifestError.Syntax { line: field_line }
+            }
+            let seen_cc: Set<str> = Set.new<str>()
+            let cci: u64 = 0u64
+            while cci < raw_cc.len() {
+                if !is_valid_client_cfg_key(raw_cc[cci]) {
+                    if collect { detail = "invalid client_config key '${raw_cc[cci]}' at line ${field_line} (expected unprefixed non-ephemeral .bcfg key)" }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                if !seen_cc.insert(raw_cc[cci].clone()) {
+                    if collect { detail = "duplicate client_config key '${raw_cc[cci]}' at line ${field_line}" }
+                    fail ManifestError.Syntax { line: field_line }
+                }
+                cci += 1u64
+            }
+            client_config = move raw_cc
+            has_client_config = true
+            client_config_line = field_line
         } else {
             if collect {
                 detail = "unknown ${head} field '${key}' at line ${field_line} (valid: ${VALID_MOD_FIELDS})"
@@ -1502,6 +1528,24 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
             fail ManifestError.Syntax { line: config_screen_line }
         }
     }
+    if client_config.len() > 0u64 {
+        if side is Side.Server {
+            if collect { detail = "client_config cannot be declared on side: .Server at line ${client_config_line}" }
+            fail ManifestError.Syntax { line: client_config_line }
+        }
+        if !is_valid_mcfg_mod_id(id) {
+            if collect { detail = "client_config requires a valid lowercase .bcfg mod id ([a-z0-9_-], 1..=64 bytes, not 'marrow' or reserved) at line ${client_config_line}" }
+            fail ManifestError.Syntax { line: client_config_line }
+        }
+        let cci: u64 = 0u64
+        while cci < client_config.len() {
+            if !is_valid_client_cfg_key_for_mod(id, client_config[cci]) {
+                if collect { detail = "invalid client_config key '${client_config[cci]}' for mod '${id}' at line ${client_config_line}" }
+                fail ManifestError.Syntax { line: client_config_line }
+            }
+            cci += 1u64
+        }
+    }
     let commands: Vec<CommandSpec> = Vec.with_capacity<CommandSpec>(raw_commands.len())
     let rci: u64 = 0u64
     while rci < raw_commands.len() {
@@ -1566,6 +1610,7 @@ priv fn parse_manifest_impl(src: str, collect: bool, mut detail: str) -> ModMani
         provides_config_for: move provides_config_for
         namespaces: move namespaces
         commands: move commands
+        client_config: move client_config
     }
 }
 
@@ -1640,6 +1685,10 @@ pub fn format_manifest(m: ModManifest) -> str {
     if m.has_services {
         b.push_str("\n    has_services: true")
     }
+    if m.client_config.len() > 0u64 {
+        b.push_str("\n    client_config: ")
+        push_str_list(mut b, m.client_config)
+    }
     b.push_str("\n}\n")
     finish_utf8(b)
 }
@@ -1648,7 +1697,7 @@ priv const VALID_HEADINGS: str = "Mod, Library, Kit, Pack"
 priv const VALID_SIDE_VARIANTS: str = ".Client, .Server, .Both"
 priv const VALID_KIND_VARIANTS: str = ".Mod, .Library, .Kit, .Pack"
 priv const VALID_DEP_FIELDS: str = "id, req"
-priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands"
+priv const VALID_MOD_FIELDS: str = "id, name, version, side, mc, caps, hooks, deps, kind, provides, optional_deps, breaks, license, authors, repo, exports, allow_caps, keeps_state, has_jobs, terrain_preview, has_services, sdk, description, icon, homepage, issues, parent, badges, links, contributors, update_checker, has_config_screen, provides_config_for, namespaces, commands, client_config"
 priv const MAX_ERROR_SNIPPET_LEN: u64 = 120u64
 
 priv fn strip_outer_brackets(s: str) -> str {

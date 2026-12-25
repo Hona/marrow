@@ -7765,7 +7765,10 @@ priv fn rtw_scoped_cfg_key(mod_id: str, key: str) -> str {
 
 priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     if mod_id.len() == 0u64 {
-        if rt_is_host_only_cfg_key(key) || rt_cfg_is_overlay_locked(b.mod_cfg, key) {
+        if rt_is_host_only_cfg_key(key)
+            || rt_cfg_is_overlay_locked(b.mod_cfg, key)
+            || (rt_cfg_client_key_blocked_in_domain(b) && rt_cfg_is_declared_client_key(b.mod_cfg, key))
+        {
             return
         }
         if key.starts_with("bloodstream.") {
@@ -7787,6 +7790,9 @@ priv fn rtw_save_cfg_set(mut b: HostBridge, mod_id: str, key: str, val: str) {
     // stay unscoped and in-memory only so they are never persisted to any `<mod>.bcfg` file.
     if rt_is_shared_ephemeral_ui_cfg_key(scoped) {
         b.config.insert(move scoped, val.clone())
+        return
+    }
+    if rt_cfg_client_key_blocked_in_domain(b) && rt_cfg_is_declared_client_key(b.mod_cfg, scoped) {
         return
     }
     if rt_cfg_is_overlay_locked(b.mod_cfg, scoped) {

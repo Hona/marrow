@@ -255,11 +255,199 @@ pub fn rt_cfg_overlay_entry_allowed(server_mod_ids: Set<str>, key: str, val: str
     rt_cfg_overlay_key_allowed(server_mod_ids, key)
 }
 
+/// Returns `true` when scoped `scoped_key` (`<mod_id>.<subkey>`) is declared in a mounted
+/// `.clot`'s `MCFG` v1 `client_config` table (bound to that slot's own `SECT_MOD_TABLE`).
+@budget(max_heap_allocs: 0)
+pub fn rt_cfg_is_declared_client_key(store: ModCfgStore, scoped_key: str) -> bool {
+    store.client_cfg_keys.len() > 0u64 && store.client_cfg_keys.contains(scoped_key)
+}
+
+/// Zero-allocation byte-slice probe matching `rt_cfg_is_declared_client_key`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn rt_cfg_is_declared_client_key_bytes(store: ModCfgStore, key_raw: [u8]) -> bool {
+    if store.client_cfg_keys.len() == 0u64 {
+        return false
+    }
+    try {
+        let _idx: u64 = store.client_cfg_keys.find(key_raw.hash(), |k: str| -> bool { std.bytes.eq(k, key_raw) })?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Returns `true` when unprefixed `subkey` of `mod_id` is declared in `store.client_cfg_keys`.
+///
+/// Zero-allocation for scoped keys up to 256 bytes.
+pub fn rt_cfg_is_declared_client_subkey(store: ModCfgStore, mod_id: str, subkey: str) -> bool {
+    if store.client_cfg_keys.len() == 0u64 || !store.client_cfg_mods.contains(mod_id) {
+        return false
+    }
+    let mraw: [u8] = mod_id
+    let kraw: [u8] = subkey
+    if mraw.len() > std.u64.MAX - 1u64 || kraw.len() > std.u64.MAX - 1u64 - mraw.len() {
+        return false
+    }
+    let total: u64 = mraw.len() + 1u64 + kraw.len()
+    if total <= 256u64 {
+        let buf: [u8; 256] = [0u8; 256]
+        svc_write_scoped_cfg_bytes(mut buf, mraw, kraw)
+        return rt_cfg_is_declared_client_key_bytes(store, buf[0u64..total])
+    }
+    let scoped: str = "${mod_id}.${subkey}"
+    store.client_cfg_keys.contains(scoped)
+}
+
+/// Returns `true` when `mod_id` is an active remote-session server mod that is verified locally
+/// installed (`local_mod_ids`) AND declares at least one `client_config` key, so its
+/// `client_config` keys route to `<game_dir>/config/<mod_id>.bcfg` while all other keys stay
+/// isolated in `<remote_cfg_dir>/<mod_id>.bcfg`.
+///
+/// Server-pushed (non-local or hash-mismatched) mods always return `false` and stay strictly
+/// isolated in `remote_cfg_dir`.
+@budget(max_heap_allocs: 0)
+pub fn rt_cfg_is_split_remote_mod(store: ModCfgStore, mod_id: str) -> bool {
+    store.remote_session
+        && store.local_mod_ids.len() > 0u64
+        && store.client_cfg_mods.len() > 0u64
+        && is_valid_mod_cfg_id(mod_id)
+        && !rt_cfg_is_denied_overlay_mod_id(mod_id)
+        && store.server_mod_ids.contains(mod_id)
+        && store.local_mod_ids.contains(mod_id)
+        && store.client_cfg_mods.contains(mod_id)
+}
+
+/// Returns `true` when the active execution context must not read or write player-owned
+/// `client_config` keys (server-side hook or dedicated server during a remote session).
+@budget(max_heap_allocs: 0)
+pub fn rt_cfg_client_key_blocked_in_domain(b: HostBridge) -> bool {
+    b.mod_cfg.remote_session
+        && (b.is_server_hook || (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32)
+}
+
+priv fn rt_cfg_prune_client_keys_from_overlay(mut store: ModCfgStore) {
+    if store.server_overlay.len() == 0u64 || store.client_cfg_keys.len() == 0u64 {
+        return
+    }
+    let drop_keys: Vec<str> = Vec.new<str>()
+    {
+        let okeys: [str] = store.server_overlay.keys_view()
+        let i: u64 = 0u64
+        while i < okeys.len() {
+            if store.client_cfg_keys.contains(okeys[i]) {
+                drop_keys.push(okeys[i].clone())
+            }
+            i += 1u64
+        }
+    }
+    let di: u64 = 0u64
+    while di < drop_keys.len() {
+        let _rm: Option<str> = store.server_overlay.remove(drop_keys[di])
+        di += 1u64
+    }
+}
+
+/// Reads and merges `MCFG` v1 `client_config` subtables across all mounted `.clot` slots into
+/// `b.mod_cfg.client_cfg_keys` and `b.mod_cfg.client_cfg_mods`.
+///
+/// Each slot's `MCFG` entries are strictly bound to mod IDs present in that same slot's
+/// `SECT_MOD_TABLE` so one `.clot` can never declare `client_config` keys for another mod.
+/// Malformed `MCFG` subtables, reserved/denied mod IDs, ephemeral keys, and shared `jei.*` UI
+/// intent keys are ignored (fail-closed). Also prunes any newly declared `client_config` keys from
+/// `b.mod_cfg.server_overlay`.
+pub fn rt_sync_clot_mcfg(core: RuntimeCore, mut b: HostBridge) needs { sys.SysC } {
+    let next_keys: Map<str, bool> = Map.new<str, bool>()
+    let next_mods: Set<str> = Set.new<str>()
+    let cs: u32 = 0u32
+    while cs < MAX_MMAP_SLOTS {
+        let cidx: u64 = cs.to_u64()
+        let addr: u64 = core.clot_addrs[cidx]
+        let clen: u64 = core.clot_lens[cidx]
+        let gen: u64 = core.clot_gens[cidx]
+        if addr != 0u64 && clen >= CLOT_HEADER_AND_DIR {
+            let raw_opt: Option<Vec<u8>> = if gen != 0u64 {
+                let probe: [u8; 0] = []
+                let sz: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCFG, mut probe)
+                if sz >= manifest.MCFG_HEADER_BYTES.to_i64() && sz.to_u64() <= manifest.MCFG_MAX_BYTES {
+                    let buf: Vec<u8> = Vec.filled<u8>(sz.to_u64(), 0u8)
+                    let got: i64 = clot_copy_bin_subtable_slot_mmap(cs, gen, clen, wire.FOURCC_MCFG, mut buf.view_of_mut())
+                    if got == sz { .Some(move buf) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                match clot_locate_bin_subtable(addr, clen, wire.FOURCC_MCFG) {
+                    .Some((src, dlen)) => if dlen >= manifest.MCFG_HEADER_BYTES && dlen <= manifest.MCFG_MAX_BYTES {
+                        let buf: Vec<u8> = Vec.filled<u8>(dlen, 0u8)
+                        sys.SysC.msys_mem_copy(src, mut buf.view_of_mut())
+                        .Some(move buf)
+                    } else {
+                        .None
+                    },
+                    .None => .None,
+                }
+            }
+            if raw_opt is .Some(raw) {
+                if manifest.decode_mcfg_v1(raw.view_of()) is .Ok(tbl) {
+                    let slot_mods: Vec<ClotModEntry> = read_clot_mod_table_entries(cs, addr, clen, gen)
+                    let allowed: Set<str> = Set.new<str>()
+                    let si: u64 = 0u64
+                    while si < slot_mods.len() {
+                        let _ins: bool = allowed.insert(slot_mods[si].id.clone())
+                        si += 1u64
+                    }
+                    let mi: u64 = 0u64
+                    while mi < tbl.mods.len() {
+                        let mid: str = tbl.mods[mi].mod_id
+                        if allowed.contains(mid)
+                            && is_valid_mod_cfg_id(mid)
+                            && !rt_cfg_is_denied_overlay_mod_id(mid)
+                        {
+                            let ki: u64 = 0u64
+                            while ki < tbl.mods[mi].keys.len() {
+                                if next_keys.len() >= manifest.MCFG_MAX_TOTAL_KEYS {
+                                    break
+                                }
+                                let k: str = tbl.mods[mi].keys[ki]
+                                if is_valid_mod_cfg_key(k)
+                                    && !rt_is_ephemeral_mod_cfg_subkey(k)
+                                    && !rt_is_shared_ephemeral_ui_cfg_key(k)
+                                {
+                                    let scoped: str = "${mid}.${k}"
+                                    if !rt_is_host_only_cfg_key(scoped)
+                                        && !rt_is_shared_ephemeral_ui_cfg_key(scoped)
+                                    {
+                                        next_keys.insert(move scoped, true)
+                                        let _im: bool = next_mods.insert(mid.clone())
+                                    }
+                                }
+                                ki += 1u64
+                            }
+                        }
+                        mi += 1u64
+                    }
+                }
+            }
+        }
+        cs += 1u32
+    }
+    b.mod_cfg.client_cfg_keys = move next_keys
+    b.mod_cfg.client_cfg_mods = move next_mods
+    rt_cfg_prune_client_keys_from_overlay(mut b.mod_cfg)
+}
+
 /// Reads `key` using `server_overlay` -> `b.config` -> `fallback` precedence.
 ///
-/// Fast-skips `server_overlay` in a single length check when empty.
+/// Declared `client_config` keys are never shadowed by `server_overlay`, and return `fallback`
+/// when read from a server-side hook or dedicated server during a remote session. Fast-skips
+/// `server_overlay` in a single length check when empty.
 pub fn rt_cfg_lookup_with_overlay(b: HostBridge, key: str, fallback: str) -> str {
-    if b.mod_cfg.server_overlay.len() > 0u64 {
+    let is_client: bool = rt_cfg_is_declared_client_key(b.mod_cfg, key)
+    if is_client && rt_cfg_client_key_blocked_in_domain(b) {
+        return fallback.clone()
+    }
+    if !is_client && b.mod_cfg.server_overlay.len() > 0u64 {
         if b.mod_cfg.server_overlay.lookup(key) is .Some(v) {
             return v
         }
@@ -271,11 +459,13 @@ pub fn rt_cfg_lookup_with_overlay(b: HostBridge, key: str, fallback: str) -> str
 }
 
 /// Returns `true` when `scoped_key` is currently locked by an active remote `server_overlay`
-/// and must not be overwritten by `Save.cfg_set`.
+/// and must not be overwritten by `Save.cfg_set`. Declared `client_config` keys are never locked
+/// by `server_overlay`.
 @budget(max_heap_allocs: 0)
 pub fn rt_cfg_is_overlay_locked(store: ModCfgStore, scoped_key: str) -> bool {
     store.remote_session
         && store.server_overlay.len() > 0u64
+        && !rt_cfg_is_declared_client_key(store, scoped_key)
         && store.server_overlay.contains(scoped_key)
 }
 
@@ -312,7 +502,10 @@ pub fn rt_cfg_effective_bcfg_dir_and_path(
 /// Loads per-server `<remote_cfg_dir>/<mod_id>.bcfg` files for every mod in `server_mod_ids`
 /// while `remote_session` is active, in sorted order.
 pub fn rt_cfg_load_remote_server_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
-    if !b.mod_cfg.remote_session || b.mod_cfg.remote_cfg_dir.len() == 0u64 {
+    let can_load_local_client: bool = game_dir.len() > 0u64
+        && b.mod_cfg.local_mod_ids.len() > 0u64
+        && b.mod_cfg.client_cfg_mods.len() > 0u64
+    if !b.mod_cfg.remote_session || (b.mod_cfg.remote_cfg_dir.len() == 0u64 && !can_load_local_client) {
         return 0u32
     }
     let ids: Vec<str> = Vec.with_capacity<str>(b.mod_cfg.server_mod_ids.len())
@@ -359,6 +552,9 @@ pub fn rt_mod_cfg_reset_for_pack_swap(mut b: HostBridge) {
     b.mod_cfg.buckets.clear()
     b.mod_cfg.server_overlay.clear()
     b.mod_cfg.server_mod_ids.clear()
+    b.mod_cfg.local_mod_ids.clear()
+    b.mod_cfg.client_cfg_keys.clear()
+    b.mod_cfg.client_cfg_mods.clear()
     b.mod_cfg.remote_session = false
     b.mod_cfg.remote_cfg_dir = ""
     b.mod_cfg.any_dirty = false
@@ -475,7 +671,8 @@ priv fn rt_cfg_server_apply_with(
         return CTL_ERR_BAD_ARG
     }
     let changed: bool = false
-    let applied: u64 = frame.sets.len() + frame.unsets.len()
+    let applied: u64 = 0u64
+    let skipped_client: u64 = 0u64
     let fire_reload: bool = (frame.flags & wire.MCS1_CFG_FLAG_FIRE_RELOAD) != 0u8
     let err_rc: i32 = 0i32
     let err_msg: str = ""
@@ -516,14 +713,28 @@ priv fn rt_cfg_server_apply_with(
             } else {
                 cfg_overlay_clone_map(b_sl[0u64].mod_cfg.server_overlay)
             }
+            // Never let a server-pushed MCS1 frame set, shadow, or lock declared client_config keys;
+            // skip them cleanly so legitimate server-scoped keys in the same frame still apply.
             let ai: u64 = 0u64
             while ai < frame.sets.len() {
-                next.insert(frame.sets[ai].key.clone(), frame.sets[ai].val.clone())
+                if rt_cfg_is_declared_client_key(b_sl[0u64].mod_cfg, frame.sets[ai].key) {
+                    let _rm: Option<str> = next.remove(frame.sets[ai].key)
+                    skipped_client += 1u64
+                } else {
+                    next.insert(frame.sets[ai].key.clone(), frame.sets[ai].val.clone())
+                    applied += 1u64
+                }
                 ai += 1u64
             }
             let ri: u64 = 0u64
             while ri < frame.unsets.len() {
-                let _rm: Option<str> = next.remove(frame.unsets[ri])
+                if rt_cfg_is_declared_client_key(b_sl[0u64].mod_cfg, frame.unsets[ri]) {
+                    let _rm: Option<str> = next.remove(frame.unsets[ri])
+                    skipped_client += 1u64
+                } else {
+                    let _rm: Option<str> = next.remove(frame.unsets[ri])
+                    applied += 1u64
+                }
                 ri += 1u64
             }
             if next.len() > CFG_OVERLAY_MAX_KEYS || cfg_overlay_total_utf8(next) > CFG_OVERLAY_MAX_TOTAL_UTF8_BYTES {
@@ -542,6 +753,15 @@ priv fn rt_cfg_server_apply_with(
         let _d: bool = rt_emit_diag(core, DIAG_SEV_WARN, DIAG_NO_MOD_SLOT, "CFG_OVERLAY_REJECTED", err_msg)
         return err_rc
     }
+    if skipped_client > 0u64 {
+        let _d: bool = rt_emit_diag(
+            core,
+            DIAG_SEV_WARN,
+            DIAG_NO_MOD_SLOT,
+            "CFG_OVERLAY_CLIENT_KEY_SKIPPED",
+            "Ignored ${skipped_client} player-owned client_config key(s) in MCS1 frame",
+        )
+    }
     if changed {
         rt_cfg_bump_generation(mut core)
         if fire_reload && core.initialized && !core.pack_swap_staging {
@@ -558,15 +778,42 @@ priv fn rt_cfg_server_apply(mut core: RuntimeCore, payload: [u8]) -> i32 needs {
     }
 }
 
-/// Maximum byte length accepted for `marrow.ctl.cfg.set_remote_scope` JSON payloads (`128 KiB`,
-/// covering up to `MAX_MOD_SLOTS` 64-byte mod IDs plus `MAX_FS_PATH_BYTES`).
-priv const CFG_REMOTE_SCOPE_MAX_BYTES: u64 = 131072u64
+/// Maximum byte length accepted for `marrow.ctl.cfg.set_remote_scope` JSON payloads (`256 KiB`,
+/// covering up to `MAX_MOD_SLOTS` 64-byte mod IDs in both `server_mod_ids` and `local_mod_ids`
+/// plus `MAX_FS_PATH_BYTES`).
+priv const CFG_REMOTE_SCOPE_MAX_BYTES: u64 = 262144u64
 
-/// Parses `{"server_mod_ids":[...],"remote_cfg_dir":"..."}` using `ps_json_str` and
-/// `is_safe_path_str`. Rejects empty/oversized payloads, traversal/UNC/control paths, unknown
-/// or duplicate fields, invalid mod save IDs (`CTL_ERR_INVALID`), and reserved overlay mod IDs
-/// (`CTL_ERR_DENIED`).
-priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>), i32> {
+priv fn cfg_parse_mod_id_array(cur: std.json.Cursor) -> Result<Vec<str>, i32> {
+    let ak: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+    if !(ak is .Array) {
+        return .Err(CTL_ERR_INVALID)
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let ait: std.json.Cursor = cur
+    loop {
+        let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
+        let .Some(ec) = el else { break }
+        if out.len() >= MAX_MOD_SLOTS.to_u64() {
+            return .Err(CTL_ERR_INVALID)
+        }
+        let .Some(mid) = ps_json_str(ec) else { return .Err(CTL_ERR_INVALID) }
+        if !save.is_valid_mod_save_id(mid) {
+            return .Err(CTL_ERR_INVALID)
+        }
+        if rt_cfg_is_denied_overlay_mod_id(mid) {
+            return .Err(CTL_ERR_DENIED)
+        }
+        out.push(move mid)
+    }
+    .Ok(move out)
+}
+
+/// Parses `{"server_mod_ids":[...],"remote_cfg_dir":"...","local_mod_ids":[...]}` using
+/// `ps_json_str` and `is_safe_path_str`. `local_mod_ids` is optional (defaults to empty,
+/// fail-closed) and must be a subset of `server_mod_ids`. Rejects empty/oversized payloads,
+/// traversal/UNC/control paths, unknown or duplicate fields, invalid mod save IDs
+/// (`CTL_ERR_INVALID`), and reserved overlay mod IDs (`CTL_ERR_DENIED`).
+priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>, Vec<str>), i32> {
     if payload.len() == 0u64 || payload.len() > CFG_REMOTE_SCOPE_MAX_BYTES {
         return .Err(CTL_ERR_INVALID)
     }
@@ -580,8 +827,10 @@ priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>), i32> {
     }
     let saw_dir: bool = false
     let saw_ids: bool = false
+    let saw_local: bool = false
     let remote_cfg_dir: str = ""
     let server_mod_ids: Vec<str> = Vec.new<str>()
+    let local_mod_ids: Vec<str> = Vec.new<str>()
     let it: std.json.Cursor = root
     loop {
         let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
@@ -600,27 +849,20 @@ priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>), i32> {
             if saw_ids {
                 return .Err(CTL_ERR_INVALID)
             }
-            let ak: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
-            if !(ak is .Array) {
-                return .Err(CTL_ERR_INVALID)
-            }
-            let ait: std.json.Cursor = f.value
-            loop {
-                let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => return .Err(CTL_ERR_INVALID) }
-                let .Some(ec) = el else { break }
-                if server_mod_ids.len() >= MAX_MOD_SLOTS.to_u64() {
-                    return .Err(CTL_ERR_INVALID)
-                }
-                let .Some(mid) = ps_json_str(ec) else { return .Err(CTL_ERR_INVALID) }
-                if !save.is_valid_mod_save_id(mid) {
-                    return .Err(CTL_ERR_INVALID)
-                }
-                if rt_cfg_is_denied_overlay_mod_id(mid) {
-                    return .Err(CTL_ERR_DENIED)
-                }
-                server_mod_ids.push(move mid)
+            server_mod_ids = match cfg_parse_mod_id_array(f.value) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
             }
             saw_ids = true
+        } else if f.key_eq("local_mod_ids") {
+            if saw_local {
+                return .Err(CTL_ERR_INVALID)
+            }
+            local_mod_ids = match cfg_parse_mod_id_array(f.value) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            saw_local = true
         } else {
             return .Err(CTL_ERR_INVALID)
         }
@@ -628,7 +870,22 @@ priv fn cfg_parse_remote_scope(payload: [u8]) -> Result<(str, Vec<str>), i32> {
     if !saw_dir || !saw_ids {
         return .Err(CTL_ERR_INVALID)
     }
-    .Ok((move remote_cfg_dir, move server_mod_ids))
+    if local_mod_ids.len() > 0u64 {
+        let srv_set: Set<str> = Set.new<str>()
+        let si: u64 = 0u64
+        while si < server_mod_ids.len() {
+            let _ins: bool = srv_set.insert(server_mod_ids[si].clone())
+            si += 1u64
+        }
+        let li: u64 = 0u64
+        while li < local_mod_ids.len() {
+            if !srv_set.contains(local_mod_ids[li]) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            li += 1u64
+        }
+    }
+    .Ok((move remote_cfg_dir, move server_mod_ids, move local_mod_ids))
 }
 
 /// Switches a same-pack (0 ms skip) client session into an isolated remote config scope without
@@ -648,7 +905,7 @@ priv fn rt_cfg_set_remote_scope_with(
         core.last_error = "set_remote_scope rejected while pack swap is staging"
         return PACK_SWAP_ERR_STATE
     }
-    let (remote_cfg_dir, ids_vec): (str, Vec<str>) = match cfg_parse_remote_scope(payload) {
+    let (remote_cfg_dir, ids_vec, local_vec): (str, Vec<str>, Vec<str>) = match cfg_parse_remote_scope(payload) {
         .Ok { value } => move value,
         .Err { error } => {
             core.last_error = if error == CTL_ERR_DENIED {
@@ -668,6 +925,12 @@ priv fn rt_cfg_set_remote_scope_with(
     while ni < ids_vec.len() {
         let _ins: bool = next_ids.insert(ids_vec[ni].clone())
         ni += 1u64
+    }
+    let next_local_ids: Set<str> = Set.new<str>()
+    let li: u64 = 0u64
+    while li < local_vec.len() {
+        let _ins: bool = next_local_ids.insert(local_vec[li].clone())
+        li += 1u64
     }
     let had_change: bool = false
     {
@@ -715,9 +978,11 @@ priv fn rt_cfg_set_remote_scope_with(
         }
         b_sl[0u64].mod_cfg.remote_session = true
         b_sl[0u64].mod_cfg.server_mod_ids = move next_ids
+        b_sl[0u64].mod_cfg.local_mod_ids = move next_local_ids
         b_sl[0u64].mod_cfg.remote_cfg_dir = move remote_cfg_dir
         b_sl[0u64].sim.host_caps_mask = RT_SVC_CLIENT_REMOTE_MASK
         world_mirror.clear_entity_aliases_all(mut b_sl[0u64].world_mirror.entities)
+        rt_sync_clot_mcfg(core, mut b_sl[0u64])
         if rt_cfg_load_remote_server_mod_configs(core.game_dir, mut b_sl[0u64]) > 0u32 {
             had_change = true
         }
@@ -828,6 +1093,7 @@ priv fn rt_cfg_server_clear_with(
         }
         b_sl[0u64].mod_cfg.server_overlay.clear()
         b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        b_sl[0u64].mod_cfg.local_mod_ids.clear()
         b_sl[0u64].mod_cfg.remote_session = false
         b_sl[0u64].mod_cfg.remote_cfg_dir = ""
         if was_remote && !core.pack_swap_staging && core.host_svc_caps_mask == RT_SVC_CLIENT_REMOTE_MASK {
@@ -918,11 +1184,13 @@ priv fn rt_cfg_reload_local_with(
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         defer rt_box_put<HostBridge>(bh, move b_bx)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
-        // Drop previously loaded local buckets so deleted keys/files disappear cleanly.
+        // Drop previously loaded local buckets (and only declared client_config keys of
+        // split-scoped locally installed remote mods) so deleted keys/files disappear cleanly.
         let bi: u64 = 0u64
         while bi < b_sl[0u64].mod_cfg.buckets.len() {
+            let mid: str = b_sl[0u64].mod_cfg.buckets[bi].mod_id.clone()
             let is_remote_mod: bool = b_sl[0u64].mod_cfg.remote_session
-                && b_sl[0u64].mod_cfg.server_mod_ids.contains(b_sl[0u64].mod_cfg.buckets[bi].mod_id)
+                && b_sl[0u64].mod_cfg.server_mod_ids.contains(mid)
             if !is_remote_mod {
                 cfg_remove_bucket_keys_from_config(mut b_sl[0u64], bi)
                 let _: Option<ModCfgBucket> = try {
@@ -932,6 +1200,31 @@ priv fn rt_cfg_reload_local_with(
                 }
                 removed_any = true
             } else {
+                if rt_cfg_is_split_remote_mod(b_sl[0u64].mod_cfg, mid) {
+                    let drop_cli: Vec<str> = Vec.new<str>()
+                    {
+                        let bkeys: [str] = b_sl[0u64].mod_cfg.buckets[bi].entries.keys_view()
+                        let ki: u64 = 0u64
+                        while ki < bkeys.len() {
+                            if rt_cfg_is_declared_client_subkey(b_sl[0u64].mod_cfg, mid, bkeys[ki]) {
+                                drop_cli.push(bkeys[ki].clone())
+                            }
+                            ki += 1u64
+                        }
+                    }
+                    let di2: u64 = 0u64
+                    while di2 < drop_cli.len() {
+                        let scoped: str = "${mid}.${drop_cli[di2]}"
+                        if !b_sl[0u64].mod_cfg.host_overrides.contains(scoped) {
+                            let _rc: Option<str> = b_sl[0u64].config.remove(scoped)
+                        }
+                        let _rb: Option<str> = b_sl[0u64].mod_cfg.buckets[bi].entries.remove(drop_cli[di2])
+                        removed_any = true
+                        di2 += 1u64
+                    }
+                    b_sl[0u64].mod_cfg.buckets[bi].client_dirty = false
+                    b_sl[0u64].mod_cfg.buckets[bi].dirty = b_sl[0u64].mod_cfg.buckets[bi].remote_dirty
+                }
                 bi += 1u64
             }
         }
@@ -947,6 +1240,10 @@ priv fn rt_cfg_reload_local_with(
                     if b_sl[0u64].mod_cfg.buckets[idx].loaded {
                         reloaded_files += 1u32
                     }
+                }
+            } else if rt_cfg_is_split_remote_mod(b_sl[0u64].mod_cfg, mid) {
+                if mod_cfg_load_split_client_only(core.game_dir, mid, mut b_sl[0u64]) {
+                    reloaded_files += 1u32
                 }
             }
             si += 1u64

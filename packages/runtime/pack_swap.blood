@@ -122,6 +122,9 @@ pub struct StagedSwapPlan {
     pub remote_cfg_dir: str
     /// Mod IDs owned by the remote server pack (excludes retained local client-only mods).
     pub server_mod_ids: Vec<str>
+    /// Subset of `server_mod_ids` verified by the host as locally installed (exact baseline
+    /// `.clot` match) and permitted to route declared `client_config` keys to local `config/`.
+    pub local_mod_ids: Vec<str>
     /// Target `.clot` slots sorted ascending by `slot`.
     pub slots: Vec<StagedSwapSlot>
 }
@@ -777,6 +780,8 @@ priv fn ps_validate_remote_mod_id_binding(
         }
         li += 1u64
     }
+    let seen_srv_ids: Set<str> = Set.new<str>()
+    let dup_srv_ids: Set<str> = Set.new<str>()
     let si: u64 = 0u64
     while si < plan.slots.len() && si < slot_mod_ids.len() {
         if plan.slots[si].is_server {
@@ -793,6 +798,9 @@ priv fn ps_validate_remote_mod_id_binding(
                 if local_ids.contains(mid) {
                     return .Err("remote server mod '${mid}' collides with a retained local client-only mod")
                 }
+                if !seen_srv_ids.insert(mid.clone()) {
+                    let _d: bool = dup_srv_ids.insert(mid.clone())
+                }
                 if !is_do {
                     if rt_cfg_is_denied_overlay_mod_id(mid) {
                         return .Err("remote server .clot declares reserved mod_id '${mid}'")
@@ -805,6 +813,20 @@ priv fn ps_validate_remote_mod_id_binding(
             }
         }
         si += 1u64
+    }
+    let lmi: u64 = 0u64
+    while lmi < plan.local_mod_ids.len() {
+        let mid: str = plan.local_mod_ids[lmi]
+        if !is_valid_mod_cfg_id(mid) || rt_cfg_is_denied_overlay_mod_id(mid) {
+            return .Err("local_mod_ids contains invalid or reserved mod_id '${mid}'")
+        }
+        if !ps_vec_contains_str(plan.server_mod_ids.view_of(), mid) || local_ids.contains(mid) {
+            return .Err("local_mod_ids entry '${mid}' must be listed in server_mod_ids")
+        }
+        if dup_srv_ids.contains(mid) {
+            return .Err("local_mod_ids entry '${mid}' appears in multiple remote server .clot slots")
+        }
+        lmi += 1u64
     }
     .Ok(())
 }
@@ -1629,6 +1651,8 @@ priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
     let is_remote: bool = false
     let remote_cfg_dir: str = ""
     let server_mod_ids: Vec<str> = Vec.new<str>()
+    let local_mod_ids: Vec<str> = Vec.new<str>()
+    let saw_local_ids: bool = false
     let saw_slots: bool = false
     let it: std.json.Cursor = root
     loop {
@@ -1670,6 +1694,15 @@ priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
                 }
                 server_mod_ids.push(move mid)
             }
+        } else if f.key_eq("local_mod_ids") {
+            if saw_local_ids {
+                return .Err(CTL_ERR_INVALID)
+            }
+            local_mod_ids = match cfg_parse_mod_id_array(f.value) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            saw_local_ids = true
         } else if f.key_eq("slots") {
             if saw_slots {
                 return .Err(CTL_ERR_INVALID)
@@ -1714,12 +1747,22 @@ priv fn ps_parse_swap_begin(payload: [u8]) -> Result<StagedSwapPlan, i32> {
     if !is_remote {
         remote_cfg_dir = ""
         server_mod_ids.clear()
+        local_mod_ids.clear()
+    } else if local_mod_ids.len() > 0u64 {
+        let li: u64 = 0u64
+        while li < local_mod_ids.len() {
+            if !ps_vec_contains_str(server_mod_ids.view_of(), local_mod_ids[li]) {
+                return .Err(CTL_ERR_INVALID)
+            }
+            li += 1u64
+        }
     }
     ps_sort_swap_slots(mut slots)
     .Ok(StagedSwapPlan {
         is_remote: is_remote,
         remote_cfg_dir: move remote_cfg_dir,
         server_mod_ids: move server_mod_ids,
+        local_mod_ids: move local_mod_ids,
         slots: move slots,
     })
 }
@@ -2525,14 +2568,21 @@ priv fn rt_pack_swap_begin_with(
         let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        b_sl[0u64].mod_cfg.local_mod_ids.clear()
         if plan.is_remote {
             let si: u64 = 0u64
             while si < plan.server_mod_ids.len() {
                 let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert(plan.server_mod_ids[si].clone())
                 si += 1u64
             }
+            let lsi: u64 = 0u64
+            while lsi < plan.local_mod_ids.len() {
+                let _ins: bool = b_sl[0u64].mod_cfg.local_mod_ids.insert(plan.local_mod_ids[lsi].clone())
+                lsi += 1u64
+            }
             b_sl[0u64].mod_cfg.remote_cfg_dir = plan.remote_cfg_dir.clone()
         }
+        rt_sync_clot_mcfg(core, mut b_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bx)
     }
 
@@ -2603,17 +2653,24 @@ priv fn rt_pack_swap_commit_with(
         let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
         b_sl[0u64].mod_cfg.remote_session = plan.is_remote
         b_sl[0u64].mod_cfg.server_mod_ids.clear()
+        b_sl[0u64].mod_cfg.local_mod_ids.clear()
         if plan.is_remote {
             let si: u64 = 0u64
             while si < plan.server_mod_ids.len() {
                 let _ins: bool = b_sl[0u64].mod_cfg.server_mod_ids.insert(plan.server_mod_ids[si].clone())
                 si += 1u64
             }
+            let lsi: u64 = 0u64
+            while lsi < plan.local_mod_ids.len() {
+                let _ins: bool = b_sl[0u64].mod_cfg.local_mod_ids.insert(plan.local_mod_ids[lsi].clone())
+                lsi += 1u64
+            }
             b_sl[0u64].mod_cfg.remote_cfg_dir = plan.remote_cfg_dir.clone()
         } else {
             b_sl[0u64].mod_cfg.remote_cfg_dir = ""
             b_sl[0u64].mod_cfg.server_overlay.clear()
         }
+        rt_sync_clot_mcfg(core, mut b_sl[0u64])
         let _loaded_cfg: u32 = load_all_mod_configs(core.game_dir, mut b_sl[0u64])
         rt_box_put<HostBridge>(bh, move b_bx)
     }

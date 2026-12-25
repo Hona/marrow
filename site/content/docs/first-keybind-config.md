@@ -180,6 +180,33 @@ test "keybind conflict check, config round-trip, and server-only sync" {
 ```
 :::
 
+## 2b. Keep player settings across remote servers {#client-config}
+
+While a player is connected to a remote server, `marrow.Save.cfg_get` and `marrow.Save.cfg_set` isolate each mod in the server pack inside `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg`. This keeps server rules and server-pushed mods away from local files.
+
+For a `side: .Both` mod, list player-owned unprefixed `.bcfg` keys (such as volume, mute, keybinds, or photosensitivity options) in `marrow.blood` under `client_config`:
+
+```blood title=ember/marrow.blood
+Mod {
+    id: "ember"
+    name: "Ember"
+    version: "0.1.0"
+    side: .Both
+    mc: ["26.4.1"]
+    caps: [.Input, .Hud, .Save]
+    hooks: [.Init, .ClientTick, .Hud2d]
+    client_config: ["client.show_hud", "client.hud_theme", "keys"]
+}
+```
+
+`marrow fuse` writes these keys into an optional `MCFG` v1 subtable in the `.clot` (omitted when empty, so existing `.clot` files stay unchanged).
+
+- **Locally installed mods:** On a same-pack join, or a synced pack swap where the server's `.clot` matches a locally installed baseline `.clot` by exact BLAKE3 digest, `client_config` keys load eagerly from `<game_dir>/config/<mod_id>.bcfg` before `on_init` and before the first frame. Edits from the client domain merge back into `config/<mod_id>.bcfg` without wiping singleplayer non-`client_config` keys, and never leak into the per-server file.
+- **All other keys:** Unlisted keys stay isolated in `<game_dir>/.marrow/servers/<key>/config/<mod_id>.bcfg` and never leak back into singleplayer or another server.
+- **No server override:** Servers do not broadcast `client_config` keys in `marrow:cfg_sync` (`MCS1`), clients ignore any `MCS1` entry or per-server `.bcfg` copy of a `client_config` key, and server-side hooks cannot read or write them during a remote session.
+- **Server-pushed mods:** A mod that is not installed locally (or whose `.clot` digest differs from the local copy) stays strictly isolated in the per-server `.bcfg` file, even for `client_config` keys, so a remote mod cannot read or overwrite local files.
+- **Validation:** `client_config` rejects `side: .Server` (when non-empty), duplicate keys, `__`-prefixed session-only keys, shared ephemeral `jei.*` UI intent keys, and invalid `.bcfg` identifiers (up to 1024 keys per mod).
+
 ## 3. Test and fuse {#build}
 
 ```sh title=Terminal

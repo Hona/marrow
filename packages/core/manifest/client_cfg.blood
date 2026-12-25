@@ -1,0 +1,525 @@
+namespace manifest
+
+// Declarative player-owned configuration keys (`marrow.blood` `client_config: [...]`)
+// and bounded, fail-closed `MCFG` v1 binary codec stored in `SECT_BIN_TABLES`
+// (`wire.FOURCC_MCFG = 0x4746_434D`).
+
+/// Little-endian magic of the `MCFG` v1 `SECT_BIN_TABLES` subtable (`"MCFG"`).
+pub const MCFG_MAGIC: u32 = wire.FOURCC_MCFG
+/// Supported `MCFG` v1 format version.
+pub const MCFG_VERSION: u16 = wire.MCFG_FORMAT_VERSION
+/// Fixed header byte size of an `MCFG` v1 subtable.
+pub const MCFG_HEADER_BYTES: u64 = 12u64
+/// Maximum total `MCFG` v1 payload byte size (1 MiB).
+pub const MCFG_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum distinct mod entries in one `MCFG` v1 subtable.
+pub const MCFG_MAX_MODS: u64 = 1024u64
+/// Maximum declared `client_config` keys per mod (matches `MOD_CFG_MAX_ENTRIES_PER_MOD`).
+pub const MCFG_MAX_KEYS_PER_MOD: u64 = 1024u64
+/// Maximum total declared `client_config` keys across one `MCFG` v1 subtable or runtime session.
+pub const MCFG_MAX_TOTAL_KEYS: u64 = 8192u64
+/// Maximum UTF-8 byte length of a `mod_id` in `MCFG` v1.
+pub const MCFG_MAX_MOD_ID_BYTES: u64 = 64u64
+/// Maximum UTF-8 byte length of an unprefixed `client_config` key (matches `MOD_CFG_MAX_KEY_BYTES`).
+pub const MCFG_MAX_KEY_BYTES: u64 = 1024u64
+/// Maximum dot-separated segment depth for a `client_config` key (matches `bcfg`).
+pub const MCFG_MAX_KEY_DEPTH: u64 = 64u64
+
+/// Declared player-owned `client_config` keys for a single mod inside an `MCFG` v1 subtable.
+pub struct McfgModEntry {
+    /// Validated lowercase mod identifier (`is_valid_mcfg_mod_id`).
+    pub mod_id: str
+    /// Sorted, deduplicated, unprefixed `.bcfg` keys owned by the player.
+    pub keys: Vec<str>
+}
+
+/// Decoded `MCFG` v1 `SECT_BIN_TABLES` subtable.
+pub struct McfgTable {
+    /// Per-mod `client_config` key lists.
+    pub mods: Vec<McfgModEntry>
+}
+
+/// Errors produced when decoding a malformed `MCFG` v1 payload.
+@derive(Copy, Eq)
+pub enum McfgError {
+    /// Input ended before the header or a declared record finished.
+    Truncated
+    /// Header magic did not match `MCFG_MAGIC`.
+    BadMagic
+    /// Header version did not match `MCFG_VERSION` or reserved bytes were non-zero.
+    BadVersion
+    /// Payload size, mod count, key count, or string length exceeded a hard bound.
+    LimitExceeded
+    /// A `mod_id` or key contained invalid UTF-8 bytes.
+    BadUtf8
+    /// A `mod_id` failed `is_valid_mcfg_mod_id`.
+    BadModId
+    /// A key failed `is_valid_client_cfg_key` or a mod entry had zero keys.
+    BadKey
+    /// A `mod_id` or per-mod key appeared more than once.
+    Duplicate
+    /// Unexpected bytes remained after the final declared record.
+    TrailingBytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcfg_is_windows_reserved(id: str) -> bool {
+    id == "con" || id == "prn" || id == "aux" || id == "nul"
+        || id == "com1" || id == "com2" || id == "com3" || id == "com4" || id == "com5"
+        || id == "com6" || id == "com7" || id == "com8" || id == "com9"
+        || id == "lpt1" || id == "lpt2" || id == "lpt3" || id == "lpt4" || id == "lpt5"
+        || id == "lpt6" || id == "lpt7" || id == "lpt8" || id == "lpt9"
+}
+
+/// Returns `true` when `mod_id` is a valid lowercase `.bcfg` mod identifier (`[a-z0-9_-]`,
+/// `1..=64` bytes, excluding `"marrow"` and Windows reserved device names).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_mcfg_mod_id(mod_id: str) -> bool {
+    let raw: [u8] = mod_id
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MCFG_MAX_MOD_ID_BYTES || mod_id == "marrow" {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !mcfg_is_windows_reserved(mod_id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mcfg_is_shared_ephemeral_ui_key(key: str) -> bool {
+    key == "jei.open_category"
+        || key == "jei.show_recipes"
+        || key == "jei.show_uses"
+        || key == "jei.search"
+}
+
+/// Returns `true` when unprefixed `key` is a valid, non-ephemeral `.bcfg` identifier for
+/// `marrow.blood` `client_config` (`1..=1024` bytes, depth `<= 64`, not starting with `"__"`,
+/// and not a shared ephemeral `jei.*` UI intent key).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_client_cfg_key(key: str) -> bool {
+    let raw: [u8] = key
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MCFG_MAX_KEY_BYTES {
+        return false
+    }
+    if n >= 2u64 && raw[0u64] == '_' && raw[1u64] == '_' {
+        return false
+    }
+    if mcfg_is_shared_ephemeral_ui_key(key) {
+        return false
+    }
+    if raw[0u64] == '.' || raw[n - 1u64] == '.' {
+        return false
+    }
+    let prev_dot: bool = false
+    let depth: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c == 0xEFu8 && i + 2u64 < n && raw[i + 1u64] == 0xBBu8 && raw[i + 2u64] == 0xBFu8 {
+            return false
+        }
+        if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
+            return false
+        }
+        if c == '/' && i + 1u64 < n && raw[i + 1u64] == '/' {
+            return false
+        }
+        if c == '.' {
+            if prev_dot {
+                return false
+            }
+            depth += 1u64
+            if depth > MCFG_MAX_KEY_DEPTH {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `key` is valid as a `client_config` key owned by `mod_id` (also rejecting
+/// unprefixed shared ephemeral `jei.*` keys on `mod_id == "jei"`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_client_cfg_key_for_mod(mod_id: str, key: str) -> bool {
+    if !is_valid_client_cfg_key(key) {
+        return false
+    }
+    if mod_id == "jei"
+        && (key == "open_category" || key == "show_recipes" || key == "show_uses" || key == "search")
+    {
+        return false
+    }
+    true
+}
+
+priv fn mcfg_find_mod(mods: [McfgModEntry], mod_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if mods[i].mod_id == mod_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mcfg_total_keys(tbl: McfgTable) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tbl.mods.len() {
+        total += tbl.mods[i].keys.len()
+        i += 1u64
+    }
+    total
+}
+
+/// Merges `src` into `dst`, deduplicating mod IDs and keys and keeping both sorted within `MCFG`
+/// v1 bounds. Invalid mod IDs, invalid keys, and empty mod entries are skipped.
+pub fn merge_mcfg_into(mut dst: McfgTable, src: McfgTable) {
+    let total: u64 = mcfg_total_keys(dst)
+    let i: u64 = 0u64
+    while i < src.mods.len() {
+        let mid: str = src.mods[i].mod_id
+        if is_valid_mcfg_mod_id(mid) && src.mods[i].keys.len() > 0u64 {
+            let existing: Option<u64> = mcfg_find_mod(dst.mods.view_of(), mid)
+            let ki: u64 = 0u64
+            let dst_idx: Option<u64> = existing
+            let added_any: bool = false
+            while ki < src.mods[i].keys.len() {
+                let k: str = src.mods[i].keys[ki]
+                if is_valid_client_cfg_key_for_mod(mid, k) && total < MCFG_MAX_TOTAL_KEYS {
+                    if dst_idx is .None {
+                        if dst.mods.len() < MCFG_MAX_MODS {
+                            let ni: u64 = dst.mods.len()
+                            dst.mods.push(McfgModEntry {
+                                mod_id: mid.clone(),
+                                keys: Vec.new<str>(),
+                            })
+                            dst_idx = .Some(ni)
+                        }
+                    }
+                    if dst_idx is .Some(di) {
+                        if dst.mods[di].keys.len() < MCFG_MAX_KEYS_PER_MOD
+                            && !dst.mods[di].keys.contains(k)
+                        {
+                            dst.mods[di].keys.push(k.clone())
+                            total += 1u64
+                            added_any = true
+                        }
+                    }
+                }
+                ki += 1u64
+            }
+            if added_any {
+                if dst_idx is .Some(di) {
+                    dst.mods[di].keys.sort()
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Keep mod entries deterministically sorted by mod_id (insertion sort; MCFG_MAX_MODS <= 1024).
+    let si: u64 = 1u64
+    while si < dst.mods.len() {
+        let j: u64 = si
+        while j > 0u64 && str_lt(dst.mods[j].mod_id, dst.mods[j - 1u64].mod_id) {
+            let tmp_id: str = std.mem.replace<str>(mut dst.mods[j].mod_id, "")
+            let tmp_keys: Vec<str> = std.mem.replace<Vec<str>>(mut dst.mods[j].keys, Vec.new<str>())
+            dst.mods[j].mod_id = std.mem.replace<str>(mut dst.mods[j - 1u64].mod_id, move tmp_id)
+            dst.mods[j].keys = std.mem.replace<Vec<str>>(mut dst.mods[j - 1u64].keys, move tmp_keys)
+            j -= 1u64
+        }
+        si += 1u64
+    }
+}
+
+/// Encodes `mods` into the canonical, deterministically sorted little-endian `MCFG` v1 binary
+/// format. Skips empty or invalid entries and enforces `MCFG_MAX_*` bounds.
+pub fn encode_mcfg_v1(mods: [McfgModEntry]) -> Vec<u8> {
+    let norm: McfgTable = McfgTable { mods: Vec.new<McfgModEntry>() }
+    let src_copy: Vec<McfgModEntry> = Vec.with_capacity<McfgModEntry>(mods.len())
+    let ci: u64 = 0u64
+    while ci < mods.len() {
+        src_copy.push(McfgModEntry {
+            mod_id: mods[ci].mod_id.clone(),
+            keys: clone_str_vec(mods[ci].keys),
+        })
+        ci += 1u64
+    }
+    merge_mcfg_into(mut norm, McfgTable { mods: move src_copy })
+    let w: std.bytes.Bytes = std.bytes.Bytes.new()
+    w.push_u32_le(MCFG_MAGIC)
+    w.push_u16_le(MCFG_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(norm.mods.len().to_u32())
+    let i: u64 = 0u64
+    while i < norm.mods.len() {
+        let mb: [u8] = norm.mods[i].mod_id
+        w.push_u16_le(mb.len().to_u16())
+        w.push_bytes(mb)
+        let kn: u64 = norm.mods[i].keys.len()
+        w.push_u16_le(kn.to_u16())
+        let ki: u64 = 0u64
+        while ki < kn {
+            let kb: [u8] = norm.mods[i].keys[ki]
+            w.push_u16_le(kb.len().to_u16())
+            w.push_bytes(kb)
+            ki += 1u64
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Strictly decodes and validates an `MCFG` v1 binary payload (fail-closed, bounded).
+pub fn decode_mcfg_v1(raw: [u8]) -> Result<McfgTable, McfgError> {
+    if raw.len() > MCFG_MAX_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    if raw.len() < MCFG_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return .Err(.Truncated) }
+    if magic != MCFG_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let .Some(ver) = r.read_u16_le() else { return .Err(.Truncated) }
+    let .Some(rsv) = r.read_u16_le() else { return .Err(.Truncated) }
+    if ver != MCFG_VERSION || rsv != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let .Some(mod_cnt_u32) = r.read_u32_le() else { return .Err(.Truncated) }
+    let mod_cnt: u64 = mod_cnt_u32.to_u64()
+    if mod_cnt > MCFG_MAX_MODS {
+        return .Err(.LimitExceeded)
+    }
+    // Minimum per-mod record: u16 id_len + 1B id + u16 key_cnt + u16 key_len + 1B key = 8 bytes.
+    if mod_cnt * 8u64 > raw.len() - MCFG_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    let mods: Vec<McfgModEntry> = Vec.with_capacity<McfgModEntry>(mod_cnt)
+    let seen_mods: Set<str> = Set.new<str>()
+    let total_keys: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mod_cnt {
+        let .Some(id_len_u16) = r.read_u16_le() else { return .Err(.Truncated) }
+        let id_len: u64 = id_len_u16.to_u64()
+        if id_len == 0u64 {
+            return .Err(.BadModId)
+        }
+        if id_len > MCFG_MAX_MOD_ID_BYTES {
+            return .Err(.LimitExceeded)
+        }
+        let .Some(id_raw) = r.take(id_len) else { return .Err(.Truncated) }
+        let mod_id: str = try {
+            std.text.from_utf8_slice(id_raw)?
+        } catch {
+            std.Malformed { .. } => return .Err(.BadUtf8),
+        }
+        if !is_valid_mcfg_mod_id(mod_id) {
+            return .Err(.BadModId)
+        }
+        if !seen_mods.insert(mod_id.clone()) {
+            return .Err(.Duplicate)
+        }
+        let .Some(key_cnt_u16) = r.read_u16_le() else { return .Err(.Truncated) }
+        let key_cnt: u64 = key_cnt_u16.to_u64()
+        if key_cnt == 0u64 {
+            return .Err(.BadKey)
+        }
+        if key_cnt > MCFG_MAX_KEYS_PER_MOD || key_cnt > MCFG_MAX_TOTAL_KEYS - total_keys {
+            return .Err(.LimitExceeded)
+        }
+        if key_cnt * 3u64 > r.remaining() {
+            return .Err(.Truncated)
+        }
+        let keys: Vec<str> = Vec.with_capacity<str>(key_cnt)
+        let seen_keys: Set<str> = Set.new<str>()
+        let ki: u64 = 0u64
+        while ki < key_cnt {
+            let .Some(klen_u16) = r.read_u16_le() else { return .Err(.Truncated) }
+            let klen: u64 = klen_u16.to_u64()
+            if klen == 0u64 {
+                return .Err(.BadKey)
+            }
+            if klen > MCFG_MAX_KEY_BYTES {
+                return .Err(.LimitExceeded)
+            }
+            let .Some(kraw) = r.take(klen) else { return .Err(.Truncated) }
+            let key: str = try {
+                std.text.from_utf8_slice(kraw)?
+            } catch {
+                std.Malformed { .. } => return .Err(.BadUtf8),
+            }
+            if !is_valid_client_cfg_key_for_mod(mod_id, key) {
+                return .Err(.BadKey)
+            }
+            if !seen_keys.insert(key.clone()) {
+                return .Err(.Duplicate)
+            }
+            keys.push(move key)
+            ki += 1u64
+        }
+        total_keys += key_cnt
+        mods.push(McfgModEntry {
+            mod_id: move mod_id,
+            keys: move keys,
+        })
+        mi += 1u64
+    }
+    if r.remaining() != 0u64 {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(McfgTable { mods: move mods })
+}
+
+/// Returns `true` when `raw` is a strictly valid `MCFG` v1 subtable.
+pub fn verify_mcfg_v1(raw: [u8]) -> bool {
+    decode_mcfg_v1(raw) is .Ok { .. }
+}
+
+test "manifest client_config parses, formats, clones, merges, and round-trips through MCFG v1" {
+    let src: str = "Mod {\n  id: \"earshot\"\n  name: \"Earshot\"\n  version: \"0.0.2\"\n  side: .Both\n  mc: [\"26.4.1\"]\n  caps: [.Save]\n  hooks: [.Init]\n  deps: []\n  client_config: [\"volume\", \"key.talk\", \"muted\", \"copy\"]\n}\n"
+    let m: ModManifest = try { parse_manifest(src)? } catch { _ => { assert false; return } }
+    assert m.client_config.len() == 4u64
+    assert m.client_config[0u64] == "volume"
+    assert m.client_config[1u64] == "key.talk"
+    let mc: ModManifest = clone_manifest(m)
+    assert mc.client_config.len() == 4u64 && mc.client_config[3u64] == "copy"
+    let fmt: str = format_manifest(mc)
+    assert fmt.contains("client_config:")
+    let m2: ModManifest = try { parse_manifest(fmt)? } catch { _ => { assert false; return } }
+    assert m2.client_config.len() == 4u64 && m2.client_config[1u64] == "key.talk"
+
+    // Deterministic sort + dedup across mods and keys.
+    let entries: Vec<McfgModEntry> = [
+        McfgModEntry { mod_id: "earshot", keys: ["volume", "copy", "volume", "key.talk"] },
+        McfgModEntry { mod_id: "arcana", keys: ["reduce_flashes", "notice_seen"] },
+        McfgModEntry { mod_id: "empty_mod", keys: [] },
+    ]
+    let raw: Vec<u8> = encode_mcfg_v1(entries.view_of())
+    assert verify_mcfg_v1(raw.view_of())
+    let .Ok(dec) = decode_mcfg_v1(raw.view_of()) else { assert false; return }
+    assert dec.mods.len() == 2u64
+    assert dec.mods[0u64].mod_id == "arcana"
+    assert dec.mods[0u64].keys.len() == 2u64
+    assert dec.mods[0u64].keys[0u64] == "notice_seen"
+    assert dec.mods[0u64].keys[1u64] == "reduce_flashes"
+    assert dec.mods[1u64].mod_id == "earshot"
+    assert dec.mods[1u64].keys.len() == 3u64
+    assert dec.mods[1u64].keys[0u64] == "copy"
+    assert dec.mods[1u64].keys[1u64] == "key.talk"
+    assert dec.mods[1u64].keys[2u64] == "volume"
+
+    // Merge adds new keys without duplicating existing ones.
+    let merged: McfgTable = move dec
+    let extra: McfgTable = McfgTable {
+        mods: [McfgModEntry { mod_id: "arcana", keys: ["about", "reduce_flashes"] }],
+    }
+    merge_mcfg_into(mut merged, extra)
+    assert merged.mods[0u64].keys.len() == 3u64
+    assert merged.mods[0u64].keys[0u64] == "about"
+
+    // Malformed payloads fail closed.
+    let bad_magic: Vec<u8> = raw.clone()
+    bad_magic[0u64] = 'X'
+    assert decode_mcfg_v1(bad_magic.view_of()) is .Err(.BadMagic)
+    let bad_ver: Vec<u8> = raw.clone()
+    bad_ver[4u64] = 2u8
+    assert decode_mcfg_v1(bad_ver.view_of()) is .Err(.BadVersion)
+    let bad_rsv: Vec<u8> = raw.clone()
+    bad_rsv[6u64] = 1u8
+    assert decode_mcfg_v1(bad_rsv.view_of()) is .Err(.BadVersion)
+    assert decode_mcfg_v1(raw.view_of()[0u64..10u64]) is .Err(.Truncated)
+    let trailing: Vec<u8> = raw.clone()
+    trailing.push(0u8)
+    assert decode_mcfg_v1(trailing.view_of()) is .Err(.TrailingBytes)
+
+    // Duplicate key, zero key_count, duplicate mod_id, invalid mod_id, ephemeral key.
+    let dup_k: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup_k.push_u32_le(MCFG_MAGIC); dup_k.push_u16_le(1u16); dup_k.push_u16_le(0u16); dup_k.push_u32_le(1u32)
+    dup_k.push_u16_le(1u16); dup_k.push_str("a"); dup_k.push_u16_le(2u16)
+    dup_k.push_u16_le(1u16); dup_k.push_str("k"); dup_k.push_u16_le(1u16); dup_k.push_str("k")
+    assert decode_mcfg_v1(dup_k.view_of()) is .Err(.Duplicate)
+
+    let zero_k: std.bytes.Bytes = std.bytes.Bytes.new()
+    zero_k.push_u32_le(MCFG_MAGIC); zero_k.push_u16_le(1u16); zero_k.push_u16_le(0u16); zero_k.push_u32_le(1u32)
+    zero_k.push_u16_le(4u16); zero_k.push_str("abcd"); zero_k.push_u16_le(0u16)
+    assert decode_mcfg_v1(zero_k.view_of()) is .Err(.BadKey)
+
+    let dup_m: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup_m.push_u32_le(MCFG_MAGIC); dup_m.push_u16_le(1u16); dup_m.push_u16_le(0u16); dup_m.push_u32_le(2u32)
+    dup_m.push_u16_le(1u16); dup_m.push_str("a"); dup_m.push_u16_le(1u16); dup_m.push_u16_le(1u16); dup_m.push_str("x")
+    dup_m.push_u16_le(1u16); dup_m.push_str("a"); dup_m.push_u16_le(1u16); dup_m.push_u16_le(1u16); dup_m.push_str("y")
+    assert decode_mcfg_v1(dup_m.view_of()) is .Err(.Duplicate)
+
+    let bad_id: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_id.push_u32_le(MCFG_MAGIC); bad_id.push_u16_le(1u16); bad_id.push_u16_le(0u16); bad_id.push_u32_le(1u32)
+    bad_id.push_u16_le(6u16); bad_id.push_str("marrow"); bad_id.push_u16_le(1u16); bad_id.push_u16_le(1u16); bad_id.push_str("x")
+    assert decode_mcfg_v1(bad_id.view_of()) is .Err(.BadModId)
+
+    let bad_ephem: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ephem.push_u32_le(MCFG_MAGIC); bad_ephem.push_u16_le(1u16); bad_ephem.push_u16_le(0u16); bad_ephem.push_u32_le(1u32)
+    bad_ephem.push_u16_le(3u16); bad_ephem.push_str("jei"); bad_ephem.push_u16_le(1u16); bad_ephem.push_u16_le(6u16); bad_ephem.push_str("search")
+    assert decode_mcfg_v1(bad_ephem.view_of()) is .Err(.BadKey)
+}
+
+test "manifest rejects invalid client_config declarations" {
+    let cases: [str; 10] = [
+        "Mod { id: \"s\" version: \"1.0.0\" side: .Server client_config: [\"vol\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"vol\", \"vol\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"__tmp\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"a..b\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\".lead\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"a=b\"] }",
+        "Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [\"jei.search\"] }",
+        "Mod { id: \"jei\" version: \"1.0.0\" side: .Both client_config: [\"open_category\"] }",
+        "Mod { id: \"BadId\" version: \"1.0.0\" side: .Both client_config: [\"vol\"] }",
+    ]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let ok: bool = try { let _ = parse_manifest(cases[i])?; true } catch { _ => false }
+        assert !ok
+        i += 1u64
+    }
+    // Duplicate field rejected; empty list on .Server is a harmless no-op.
+    let dup_field: bool = try {
+        let _ = parse_manifest("Mod { id: \"a\" version: \"1.0.0\" side: .Both client_config: [] client_config: [] }")?
+        true
+    } catch {
+        _ => false,
+    }
+    assert !dup_field
+    let srv_empty: bool = try {
+        let _ = parse_manifest("Mod { id: \"s\" version: \"1.0.0\" side: .Server client_config: [] }")?
+        true
+    } catch {
+        _ => false,
+    }
+    assert srv_empty
+    assert !is_valid_mcfg_mod_id("con")
+    assert !is_valid_mcfg_mod_id("../evil")
+    assert !is_valid_mcfg_mod_id("a/b")
+    assert is_valid_mcfg_mod_id("earshot-1_0")
+}

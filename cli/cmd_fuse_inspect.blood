@@ -103,6 +103,8 @@ pub const FOURCC_MMET: u32 = wire.FOURCC_MMET
 pub const FOURCC_MCAT: u32 = wire.FOURCC_MCAT
 /// Little-endian FourCC for the declarative Brigadier command-tree subtable (`"MCMD"`, v1).
 pub const FOURCC_MCMD: u32 = wire.FOURCC_MCMD
+/// Little-endian FourCC for the declarative player-owned `client_config` subtable (`"MCFG"`, v1).
+pub const FOURCC_MCFG: u32 = wire.FOURCC_MCFG
 
 priv fn mmet_data_version_for_mc(mc_code: u32) -> u32 {
     if mc_code == wire.MC_26_4_1 {
@@ -2669,6 +2671,8 @@ priv struct FuseAssetStage {
     pub mcat: manifest.McatTable
     /// Structured `MCMD` v1 declarative Brigadier command trees merged across manifests and `--merge-clot`.
     pub mcmd: manifest.McmdTable
+    /// Structured `MCFG` v1 player-owned `client_config` keys merged across manifests and `--merge-clot`.
+    pub mcfg: manifest.McfgTable
     /// Extra loaded mod ID hashes unlocked by imported companion addon JARs.
     pub extra_loaded_mods: Vec<u64>
     /// Count of external `.clot` images ingested.
@@ -2773,6 +2777,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         bmod_alias_idx: -1i64
         mcat: manifest.McatTable { records: Vec.new<manifest.CatalogRecord>(), config_providers: Vec.new<manifest.CatalogConfigProvider>() }
         mcmd: manifest.McmdTable { commands: Vec.new<manifest.CommandSpec>() }
+        mcfg: manifest.McfgTable { mods: Vec.new<manifest.McfgModEntry>() }
         extra_loaded_mods: Vec.new<u64>()
         merged_clot_count: 0u64
         upstream_imported: Vec.new<str>()
@@ -3872,6 +3877,10 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
             if manifest.decode_mcmd_v1(payload) is .Ok(ctbl) {
                 manifest.merge_mcmd_into(mut st.mcmd, ctbl)
             }
+        } else if sub.fourcc == FOURCC_MCFG {
+            if manifest.decode_mcfg_v1(payload) is .Ok(ftbl) {
+                manifest.merge_mcfg_into(mut st.mcfg, ftbl)
+            }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
                 deferred_bmod = .Some(sub)
@@ -4564,6 +4573,14 @@ priv fn fuse_stage_finalize_sections(
         bin_tags.push(FOURCC_MCMD)
         bin_payloads.push(move mcmd_bytes)
     }
+    if st.mcfg.mods.len() > 0u64 {
+        let mcfg_bytes: Vec<u8> = manifest.encode_mcfg_v1(st.mcfg.mods.view_of())
+        if mcfg_bytes.len() > manifest.MCFG_MAX_BYTES {
+            return .Err("MCFG client_config subtable exceeds 1 MiB limit (${mcfg_bytes.len()} bytes)")
+        }
+        bin_tags.push(FOURCC_MCFG)
+        bin_payloads.push(move mcfg_bytes)
+    }
     if mc_code != 0u32 {
         let mmet: Vec<u8> = encode_mmet_v1(mc_code, both_mods_hash, mcnt_bytes.view_of())
         bin_tags.push(FOURCC_MMET)
@@ -4687,6 +4704,30 @@ priv fn fuse_stage_seed_mcat(
     }
     if cmds.len() > 0u64 {
         manifest.merge_mcmd_into(mut st.mcmd, manifest.McmdTable { commands: move cmds })
+    }
+    let cfg_mods: Vec<manifest.McfgModEntry> = Vec.new<manifest.McfgModEntry>()
+    let fi: u64 = 0u64
+    while fi < order.len() {
+        let oi: u64 = order[fi].to_u64()
+        if oi < mods.len()
+            && !(mods[oi].side is manifest.Side.Server)
+            && mods[oi].client_config.len() > 0u64
+        {
+            let keys: Vec<str> = Vec.with_capacity<str>(mods[oi].client_config.len())
+            let ki: u64 = 0u64
+            while ki < mods[oi].client_config.len() {
+                keys.push(mods[oi].client_config[ki].clone())
+                ki += 1u64
+            }
+            cfg_mods.push(manifest.McfgModEntry {
+                mod_id: mods[oi].id.clone(),
+                keys: move keys,
+            })
+        }
+        fi += 1u64
+    }
+    if cfg_mods.len() > 0u64 {
+        manifest.merge_mcfg_into(mut st.mcfg, manifest.McfgTable { mods: move cfg_mods })
     }
 }
 
@@ -11863,5 +11904,63 @@ test "cli_fuse_accepts_300_mods_and_rejects_1025_with_clear_message" {
         }
         let big_run: FuseRunResult = fuse_mods_from_dir_with_opts(mods_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
         assert big_run.summary.err == "this pack has 1025 mods, Marrow can load at most 1024"
+    }
+}
+
+test "fuse emits MCFG v1 only when client_config is declared and merges across clots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-mcfg-${std.sys.Clock.now()}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        // 1. Mod without client_config omits FOURCC_MCFG completely.
+        let plain_dir: str = pjoin(base, "plain")
+        assert fs_mkdir_all(pjoin(plain_dir, "p"))
+        assert fs_write_text(
+            pjoin(pjoin(plain_dir, "p"), "marrow.blood"),
+            "Mod {\n    id: \"plain\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let plain_run: FuseRunResult = fuse_mods_from_dir_with_opts(plain_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert plain_run.summary.err.len() == 0u64
+        let plain_s5: [u8] = pack.section_slice(plain_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        assert lookup_bin_subtable(plain_s5, FOURCC_MCFG).is_none()
+
+        // 2. Mod with client_config emits sorted, valid MCFG v1.
+        let a_dir: str = pjoin(base, "a")
+        assert fs_mkdir_all(pjoin(a_dir, "earshot"))
+        assert fs_write_text(
+            pjoin(pjoin(a_dir, "earshot"), "marrow.blood"),
+            "Mod {\n    id: \"earshot\"\n    version: \"0.0.2\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Save]\n    hooks: []\n    deps: []\n    client_config: [\"volume\", \"key.talk\"]\n}\n",
+        )
+        let a_run: FuseRunResult = fuse_mods_from_dir_with_opts(a_dir, "", "26.4.1", false, false, fuse_extra_opts_empty())
+        assert a_run.summary.err.len() == 0u64
+        let a_s5: [u8] = pack.section_slice(a_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        let .Some((off_a, len_a)) = lookup_bin_subtable(a_s5, FOURCC_MCFG) else { assert false; return }
+        let .Ok(dec_a) = manifest.decode_mcfg_v1(a_s5[off_a..off_a + len_a]) else { assert false; return }
+        assert dec_a.mods.len() == 1u64
+        assert dec_a.mods[0u64].mod_id == "earshot"
+        assert dec_a.mods[0u64].keys.len() == 2u64
+        assert dec_a.mods[0u64].keys[0u64] == "key.talk"
+        assert dec_a.mods[0u64].keys[1u64] == "volume"
+
+        // 3. Merging an existing .clot carrying MCFG combines both mods' client_config keys.
+        let a_clot: str = pjoin(base, "earshot.clot")
+        assert fs_write_bytes(a_clot, a_run.summary.image.view_of())
+        let b_dir: str = pjoin(base, "b")
+        assert fs_mkdir_all(pjoin(b_dir, "arcana"))
+        assert fs_write_text(
+            pjoin(pjoin(b_dir, "arcana"), "marrow.blood"),
+            "Mod {\n    id: \"arcana\"\n    version: \"0.0.1\"\n    side: .Both\n    mc: [\"26.4.1\"]\n    caps: [.Save]\n    hooks: []\n    deps: []\n    client_config: [\"reduce_flashes\"]\n}\n",
+        )
+        let opts: FuseExtraOptions = fuse_extra_opts_empty()
+        opts.merge_clots.push(a_clot)
+        let b_run: FuseRunResult = fuse_mods_from_dir_with_opts(b_dir, "", "26.4.1", false, false, opts)
+        assert b_run.summary.err.len() == 0u64
+        let b_s5: [u8] = pack.section_slice(b_run.summary.image.view_of(), pack.SECT_BIN_TABLES)
+        let .Some((off_b, len_b)) = lookup_bin_subtable(b_s5, FOURCC_MCFG) else { assert false; return }
+        let .Ok(dec_b) = manifest.decode_mcfg_v1(b_s5[off_b..off_b + len_b]) else { assert false; return }
+        assert dec_b.mods.len() == 2u64
+        assert dec_b.mods[0u64].mod_id == "arcana"
+        assert dec_b.mods[1u64].mod_id == "earshot"
     }
 }

@@ -336,14 +336,22 @@ public final class Mc264PackSync {
     /** Snapshot of {@code QUERY_PACK_SWAP_STATUS_JSON} fields used by the client swap driver. */
     public record SwapStatus(boolean staging, int activeSlots, String lastError) {}
 
-    /** Resolved remote swap slot plan (server slots + retained client-only slots + {@code server_mod_ids}). */
+    /**
+     * Resolved remote swap slot plan (server slots, retained client-only slots,
+     * {@code server_mod_ids}, and the subset {@code local_mod_ids} whose {@code .clot} matches a
+     * locally installed baseline {@code .clot} byte-for-byte).
+     */
     public record RemoteSwapPlan(
         List<SwapSlotSpec> slots,
         List<Path> slotPaths,
         List<ClotSummary> serverSummaries,
         List<String> serverModIds,
+        List<String> localModIds,
         int retainedClientOnlyCount
     ) {}
+
+    /** Maximum {@code .clot} byte size hashed when matching a remote slot against local baseline (128 MiB). */
+    private static final long MAX_LOCAL_MATCH_HASH_BYTES = 134_217_728L;
 
     private final HostCoreRuntime runtime;
     private final MarrowServerConfigSync configSync;
@@ -508,7 +516,8 @@ public final class Mc264PackSync {
             server,
             nonce,
             offer,
-            () -> configSync.buildSnapshotFrame(serverDir, offer.serverModIds(), true),
+            () -> configSync.buildSnapshotFrame(
+                serverDir, offer.serverModIds(), collectClientConfigKeys(runtime.mountedClotPaths()), true),
             readyHash -> recordReadyPackHash(connection, readyHash),
             reason -> listener.disconnect(Component.literal(reason)),
             () -> {
@@ -688,7 +697,9 @@ public final class Mc264PackSync {
     public MarrowServerConfigSync.ReloadResult reloadAndBroadcastConfig(MinecraftServer server) {
         Objects.requireNonNull(server, "server");
         Set<String> serverModIds = currentServerModIds(server);
-        return configSync.reloadAndBroadcast(server, runtime, serverModIds, p -> isMemoryListener(p.connection));
+        Set<String> clientKeys = collectClientConfigKeys(runtime.mountedClotPaths());
+        return configSync.reloadAndBroadcast(
+            server, runtime, serverModIds, clientKeys, p -> isMemoryListener(p.connection));
     }
 
     private Set<String> currentServerModIds(MinecraftServer server) {
@@ -1694,8 +1705,32 @@ public final class Mc264PackSync {
         List<Path> slotPaths = new ArrayList<>();
         List<ClotSummary> serverSummaries = new ArrayList<>();
         LinkedHashSet<String> serverModIds = new LinkedHashSet<>();
+        LinkedHashSet<String> matchedLocalModIds = new LinkedHashSet<>();
+        HashSet<String> unmatchedServerModIds = new HashSet<>();
         HashSet<String> allServerSlotModIds = new HashSet<>();
         HashSet<Path> seenServerPaths = new HashSet<>();
+        HashSet<Path> baselinePaths = new HashSet<>();
+        HashMap<Long, List<Path>> baselineBySize = new HashMap<>();
+        HashMap<Path, String> blake3Cache = new HashMap<>();
+        if (localBaselineClots != null) {
+            for (Path bp : localBaselineClots) {
+                if (bp == null) {
+                    continue;
+                }
+                Path absBp = bp.toAbsolutePath().normalize();
+                if (!Files.isRegularFile(absBp, LinkOption.NOFOLLOW_LINKS) || !baselinePaths.add(absBp)) {
+                    continue;
+                }
+                try {
+                    long sz = Files.size(absBp);
+                    if (sz > 0L && sz <= MAX_LOCAL_MATCH_HASH_BYTES) {
+                        baselineBySize.computeIfAbsent(Long.valueOf(sz), k -> new ArrayList<>()).add(absBp);
+                    }
+                } catch (IOException ignored) {
+                    // Fail closed for unreadable baseline .clot.
+                }
+            }
+        }
 
         for (int i = 0; i < appliedMods.size(); i++) {
             SyncModReport mod = appliedMods.get(i);
@@ -1739,6 +1774,7 @@ public final class Mc264PackSync {
                         throw new IllegalArgumentException("data_only .clot '" + mod.id() + "' has invalid mod_id.");
                     }
                     allServerSlotModIds.add(e.id());
+                    unmatchedServerModIds.add(e.id());
                 }
             } else {
                 if (summary.hasAnyBmod() && summary.mods().isEmpty()) {
@@ -1756,6 +1792,8 @@ public final class Mc264PackSync {
                         "Remote .clot '" + mod.id() + "' requires unconsented sensitive capabilities."
                     );
                 }
+                boolean isLocalBaselineMatch = matchesLocalBaselineClot(
+                    path, summary.fileSize(), baselinePaths, baselineBySize, blake3Cache);
                 for (ClotModEntry e : summary.mods()) {
                     if (!MarrowServerConfigSync.isValidModCfgId(e.id())) {
                         throw new IllegalArgumentException(
@@ -1766,6 +1804,14 @@ public final class Mc264PackSync {
                         throw new IllegalArgumentException(
                             "Remote .clot '" + mod.id() + "' declares reserved mod_id '" + e.id() + "'."
                         );
+                    }
+                    if (isLocalBaselineMatch && e.side() != SIDE_SERVER) {
+                        if (!matchedLocalModIds.add(e.id())) {
+                            // Duplicate mod_id across server slots fails closed.
+                            unmatchedServerModIds.add(e.id());
+                        }
+                    } else {
+                        unmatchedServerModIds.add(e.id());
                     }
                     serverModIds.add(e.id());
                     allServerSlotModIds.add(e.id());
@@ -1811,11 +1857,13 @@ public final class Mc264PackSync {
                 retained++;
             }
         }
+        matchedLocalModIds.removeAll(unmatchedServerModIds);
         return new RemoteSwapPlan(
             List.copyOf(slots),
             List.copyOf(slotPaths),
             List.copyOf(serverSummaries),
             List.copyOf(serverModIds),
+            List.copyOf(matchedLocalModIds),
             retained
         );
     }
@@ -1846,11 +1894,150 @@ public final class Mc264PackSync {
         return count;
     }
 
-    /** Serializes a {@code marrow.ctl.pack.swap_begin} UTF-8 JSON payload. */
+    private static boolean matchesLocalBaselineClot(
+        Path serverPath,
+        long serverSize,
+        Set<Path> baselinePaths,
+        Map<Long, List<Path>> baselineBySize,
+        Map<Path, String> blake3Cache
+    ) {
+        if (baselinePaths.isEmpty() || !Files.isRegularFile(serverPath, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        if (baselinePaths.contains(serverPath)) {
+            return true;
+        }
+        if (serverSize <= 0L || serverSize > MAX_LOCAL_MATCH_HASH_BYTES) {
+            return false;
+        }
+        List<Path> cands = baselineBySize.get(Long.valueOf(serverSize));
+        if (cands == null || cands.isEmpty()) {
+            return false;
+        }
+        String srvHash = cachedBlake3Hex(serverPath, blake3Cache);
+        if (srvHash == null) {
+            return false;
+        }
+        for (Path bp : cands) {
+            String bpHash = cachedBlake3Hex(bp, blake3Cache);
+            if (srvHash.equals(bpHash)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String cachedBlake3Hex(Path path, Map<Path, String> cache) {
+        if (cache.containsKey(path)) {
+            return cache.get(path);
+        }
+        try {
+            String hex = computeFileBlake3Hex(path, MAX_LOCAL_MATCH_HASH_BYTES);
+            cache.put(path, hex);
+            return hex;
+        } catch (IOException e) {
+            cache.put(path, null);
+            return null;
+        }
+    }
+
+    /**
+     * Collects all declared scoped {@code <mod_id>.<subkey>} {@code client_config} keys from
+     * {@code MCFG} v1 subtables across {@code clotPaths}, strictly binding each {@code .clot}'s
+     * {@code MCFG} entries to its own {@code SECT_MOD_TABLE}. Unreadable or malformed
+     * {@code .clot}s and {@code MCFG} subtables are skipped.
+     */
+    public static Set<String> collectClientConfigKeys(List<Path> clotPaths) {
+        if (clotPaths == null || clotPaths.isEmpty()) {
+            return Set.of();
+        }
+        HashSet<String> out = new HashSet<>();
+        for (Path p : clotPaths) {
+            if (p == null) {
+                continue;
+            }
+            Path abs = p.toAbsolutePath().normalize();
+            if (!Files.isRegularFile(abs, LinkOption.NOFOLLOW_LINKS)) {
+                continue;
+            }
+            try {
+                ClotSummary summary = inspectClot(abs);
+                if (summary.mods().isEmpty()) {
+                    continue;
+                }
+                byte[] mcfgRaw = readMcfgSubtable(abs);
+                if (mcfgRaw == null) {
+                    continue;
+                }
+                HashSet<String> allowed = new HashSet<>();
+                for (ClotModEntry m : summary.mods()) {
+                    if (m.side() != SIDE_SERVER) {
+                        allowed.add(m.id());
+                    }
+                }
+                out.addAll(MarrowServerConfigSync.decodeMcfgScopedKeys(mcfgRaw, allowed));
+            } catch (IOException | IllegalArgumentException ignored) {
+                // Skip unreadable or malformed .clot.
+            }
+        }
+        return out.isEmpty() ? Set.of() : Set.copyOf(out);
+    }
+
+    private static byte[] readMcfgSubtable(Path abs) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(abs.toFile(), "r")) {
+            if (raf.length() < CLOT_HEADER_AND_DIR_BYTES) {
+                return null;
+            }
+            byte[] hdr = readFullyAt(raf, 0L, CLOT_HEADER_AND_DIR_BYTES);
+            SectionBound binBound = sectionBound(hdr, SECT_BIN_TABLES);
+            if (binBound == null || binBound.byteLen() < 16L) {
+                return null;
+            }
+            byte[] head16 = readFullyAt(raf, binBound.offset(), 16);
+            long count = Integer.toUnsignedLong(le32(head16, 0));
+            if (count == 0L || count > CLOT_MAX_BIN_ENTRIES || count * 16L > binBound.byteLen() - 16L) {
+                return null;
+            }
+            byte[] dir = readFullyAt(raf, binBound.offset() + 16L, (int) (count * 16L));
+            long dirBytes = 16L + count * 16L;
+            for (int i = 0; i < (int) count; i++) {
+                int e = i * 16;
+                if (le32(dir, e) == MarrowServerConfigSync.FOURCC_MCFG) {
+                    long off = Integer.toUnsignedLong(le32(dir, e + 4));
+                    long len = Integer.toUnsignedLong(le32(dir, e + 8));
+                    if (off < dirBytes || off > binBound.byteLen()
+                        || len < MarrowServerConfigSync.MCFG_HEADER_BYTES
+                        || len > binBound.byteLen() - off
+                        || len > MarrowServerConfigSync.MCFG_MAX_BYTES) {
+                        return null;
+                    }
+                    return readFullyAt(raf, binBound.offset() + off, (int) len);
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Serializes a {@code marrow.ctl.pack.swap_begin} UTF-8 JSON payload without {@code local_mod_ids}. */
     public static String buildSwapBeginJson(
         boolean remote,
         Path remoteCfgDir,
         Collection<String> serverModIds,
+        List<SwapSlotSpec> slots
+    ) {
+        return buildSwapBeginJson(remote, remoteCfgDir, serverModIds, List.of(), slots);
+    }
+
+    /**
+     * Serializes a {@code marrow.ctl.pack.swap_begin} UTF-8 JSON payload, including
+     * {@code local_mod_ids} when {@code remote} is {@code true} and {@code localModIds} is
+     * non-empty.
+     */
+    public static String buildSwapBeginJson(
+        boolean remote,
+        Path remoteCfgDir,
+        Collection<String> serverModIds,
+        Collection<String> localModIds,
         List<SwapSlotSpec> slots
     ) {
         JsonObject root = new JsonObject();
@@ -1866,6 +2053,13 @@ public final class Mc264PackSync {
             }
         }
         root.add("server_mod_ids", idsArr);
+        if (remote && localModIds != null && !localModIds.isEmpty()) {
+            JsonArray localArr = new JsonArray();
+            for (String id : localModIds) {
+                localArr.add(id);
+            }
+            root.add("local_mod_ids", localArr);
+        }
         JsonArray slotsArr = new JsonArray();
         if (slots != null) {
             for (SwapSlotSpec s : slots) {

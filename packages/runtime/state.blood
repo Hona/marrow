@@ -9797,6 +9797,10 @@ pub struct ModCfgBucket {
     pub entries: Map<str, str>
     /// `true` when `entries` holds unsaved `Save.cfg_set` mutations.
     pub dirty: bool
+    /// `true` when a declared `client_config` key in `entries` holds an unsaved mutation.
+    pub client_dirty: bool
+    /// `true` when a non-`client_config` key in `entries` holds an unsaved mutation.
+    pub remote_dirty: bool
     /// `true` once `<game_dir>/config/<mod_id>.bcfg` has been loaded in this session.
     pub loaded: bool
 }
@@ -9818,6 +9822,15 @@ pub struct ModCfgStore {
     pub server_overlay: Map<str, str>
     /// Mod IDs owned by the active remote server pack (excludes retained local client-only mods).
     pub server_mod_ids: Set<str>
+    /// Subset of `server_mod_ids` verified by the host as locally installed by the player
+    /// (same-pack baseline mount or exact `.clot` BLAKE3 match against local baseline).
+    /// Empty by default (fail-closed); only these mods route `client_cfg_keys` to local `config/`.
+    pub local_mod_ids: Set<str>
+    /// Scoped `<mod_id>.<subkey>` keys declared in mounted `.clot` `MCFG` v1 subtables
+    /// (bound to each slot's own `SECT_MOD_TABLE`). Stored as `Map` for zero-alloc byte probes.
+    pub client_cfg_keys: Map<str, bool>
+    /// Mod IDs that have at least one entry in `client_cfg_keys`.
+    pub client_cfg_mods: Set<str>
     /// `true` while connected to a remote server session.
     pub remote_session: bool
     /// Per-server config directory (`<game_dir>/.marrow/servers/<key>/config`) for redirected remote writes.
@@ -9833,6 +9846,9 @@ pub fn ModCfgStore.new() -> ModCfgStore {
         dirty_since_ns: 0u64,
         server_overlay: Map.new<str, str>(),
         server_mod_ids: Set.new<str>(),
+        local_mod_ids: Set.new<str>(),
+        client_cfg_keys: Map.new<str, bool>(),
+        client_cfg_mods: Set.new<str>(),
         remote_session: false,
         remote_cfg_dir: "",
     }
@@ -9943,6 +9959,8 @@ priv fn mod_cfg_find_or_add_bucket(mut store: ModCfgStore, mod_id: str) -> Optio
         mod_id: mod_id.clone(),
         entries: Map.new<str, str>(),
         dirty: false,
+        client_dirty: false,
+        remote_dirty: false,
         loaded: false,
     })
     .Some(idx)
@@ -10009,7 +10027,13 @@ pub fn mod_cfg_record_set(mut store: ModCfgStore, mod_id: str, subkey: str, val:
     } else if store.buckets[idx].entries.len() >= MOD_CFG_MAX_ENTRIES_PER_MOD {
         return false
     }
+    let is_client: bool = rt_cfg_is_declared_client_subkey(store, mod_id, subkey)
     store.buckets[idx].entries.insert(subkey.clone(), val.clone())
+    if is_client {
+        store.buckets[idx].client_dirty = true
+    } else {
+        store.buckets[idx].remote_dirty = true
+    }
     store.buckets[idx].dirty = true
     store.any_dirty = true
     true
@@ -10037,27 +10061,54 @@ priv fn mod_cfg_read_doc(path: str) -> Option<bcfg.BcfgDoc> needs { std.sys.Fs }
     .Some(bcfg.parse(txt))
 }
 
-/// Loads `<game_dir>/config/<mod_id>.bcfg` into `b` if not already loaded this session.
-///
-/// Preserves explicit `rt_set_config` overrides recorded in `b.mod_cfg.host_overrides` and any
-/// in-session `Save.cfg_set` writes already recorded for `mod_id`. Returns the number of entries
-/// loaded into `b.mod_cfg`.
-pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
-    let .Some((_dir, path)) = rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) else {
-        return 0u32
+priv const MOD_CFG_FILTER_ALL: u8 = 0u8
+priv const MOD_CFG_FILTER_CLIENT_ONLY: u8 = 1u8
+priv const MOD_CFG_FILTER_NON_CLIENT_ONLY: u8 = 2u8
+
+priv enum ModCfgReadStatus {
+    Missing
+    Ok(bcfg.BcfgDoc)
+    RetryIo
+    Unwritable
+}
+
+priv fn mod_cfg_read_doc_for_merge(path: str) -> ModCfgReadStatus needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .RetryIo,
     }
-    if mod_cfg_find_bucket(b.mod_cfg, mod_id) is .Some(existing) {
-        if b.mod_cfg.buckets[existing].loaded {
-            return 0u32
-        }
+    if !exists {
+        return .Missing
     }
-    let .Some(doc) = mod_cfg_read_doc(path) else {
-        return 0u32
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => return .RetryIo,
     }
-    let .Some(idx) = mod_cfg_find_or_add_bucket(mut b.mod_cfg, mod_id) else {
-        return 0u32
+    let .Some(st) = st_opt else { return .RetryIo }
+    if st.kind != std.sys.FileKind.File || st.len > MOD_CFG_MAX_FILE_BYTES {
+        return .Unwritable
     }
-    b.mod_cfg.buckets[idx].loaded = true
+    let txt: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .RetryIo,
+        std.Malformed { .. } => return .Unwritable,
+    }
+    if txt.len() > MOD_CFG_MAX_FILE_BYTES {
+        return .Unwritable
+    }
+    .Ok(bcfg.parse(txt))
+}
+
+priv fn mod_cfg_apply_doc_entries(
+    mut b: HostBridge,
+    idx: u64,
+    mod_id: str,
+    doc: bcfg.BcfgDoc,
+    filter_mode: u8,
+) -> u32 {
     let applied: u32 = 0u32
     let i: u64 = 0u64
     while i < doc.entries.len() {
@@ -10065,7 +10116,13 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
         let v: str = doc.entries[i].value.clone()
         let skip_ephem: bool = rt_is_ephemeral_mod_cfg_subkey(k)
             || (mod_id == "bloodstream" && rt_is_ephemeral_bs_subkey(k))
-        if !skip_ephem && is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
+        let scope_ok: bool = if filter_mode == MOD_CFG_FILTER_ALL {
+            true
+        } else {
+            let is_cli: bool = rt_cfg_is_declared_client_subkey(b.mod_cfg, mod_id, k)
+            if filter_mode == MOD_CFG_FILTER_CLIENT_ONLY { is_cli } else { !is_cli }
+        }
+        if scope_ok && !skip_ephem && is_valid_mod_cfg_key(k) && is_valid_mod_cfg_val(v) {
             if !b.mod_cfg.buckets[idx].entries.contains(k)
                 && b.mod_cfg.buckets[idx].entries.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
             {
@@ -10081,6 +10138,91 @@ pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs
         }
         i += 1u64
     }
+    applied
+}
+
+/// Reloads only declared `client_config` entries from `<game_dir>/config/<mod_id>.bcfg` for a
+/// split-scoped locally installed remote mod, leaving its remote non-client entries untouched.
+/// Returns `true` when the local `.bcfg` file was read.
+priv fn mod_cfg_load_split_client_only(
+    game_dir: str,
+    mod_id: str,
+    mut b: HostBridge,
+) -> bool needs { std.sys.Fs } {
+    if !rt_cfg_is_split_remote_mod(b.mod_cfg, mod_id) {
+        return false
+    }
+    let .Some(local_path) = mod_bcfg_path(game_dir, mod_id) else {
+        return false
+    }
+    let .Some(doc) = mod_cfg_read_doc(local_path) else {
+        return false
+    }
+    let .Some(idx) = mod_cfg_find_or_add_bucket(mut b.mod_cfg, mod_id) else {
+        return false
+    }
+    let _n: u32 = mod_cfg_apply_doc_entries(mut b, idx, mod_id, doc, MOD_CFG_FILTER_CLIENT_ONLY)
+    true
+}
+
+/// Loads `<game_dir>/config/<mod_id>.bcfg` (or the active remote-scoped `.bcfg`) into `b` if not
+/// already loaded this session.
+///
+/// For a locally installed remote-session mod declaring `client_config` keys, loads declared
+/// `client_config` keys strictly from `<game_dir>/config/<mod_id>.bcfg` and all other keys
+/// strictly from `<remote_cfg_dir>/<mod_id>.bcfg` (so a per-server file can never shadow or
+/// overwrite a player-owned key). Non-local server-pushed mods read strictly from
+/// `<remote_cfg_dir>/<mod_id>.bcfg`. Preserves explicit `rt_set_config` overrides recorded in
+/// `b.mod_cfg.host_overrides` and any in-session `Save.cfg_set` writes already recorded for
+/// `mod_id`. Returns the number of entries loaded into `b.mod_cfg`.
+pub fn load_mod_bcfg(game_dir: str, mod_id: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
+    if rt_cfg_is_split_remote_mod(b.mod_cfg, mod_id) {
+        if mod_cfg_find_bucket(b.mod_cfg, mod_id) is .Some(existing) {
+            if b.mod_cfg.buckets[existing].loaded {
+                return 0u32
+            }
+        }
+        let local_doc: Option<bcfg.BcfgDoc> = match mod_bcfg_path(game_dir, mod_id) {
+            .Some(lp) => mod_cfg_read_doc(lp),
+            .None => .None,
+        }
+        let remote_doc: Option<bcfg.BcfgDoc> = if b.mod_cfg.remote_cfg_dir.len() > 0u64 {
+            mod_cfg_read_doc(path_join(b.mod_cfg.remote_cfg_dir, "${mod_id}.bcfg"))
+        } else {
+            .None
+        }
+        if (local_doc is .None) && (remote_doc is .None) {
+            return 0u32
+        }
+        let .Some(idx) = mod_cfg_find_or_add_bucket(mut b.mod_cfg, mod_id) else {
+            return 0u32
+        }
+        b.mod_cfg.buckets[idx].loaded = true
+        let applied: u32 = 0u32
+        if local_doc is .Some(ld) {
+            applied += mod_cfg_apply_doc_entries(mut b, idx, mod_id, ld, MOD_CFG_FILTER_CLIENT_ONLY)
+        }
+        if remote_doc is .Some(rd) {
+            applied += mod_cfg_apply_doc_entries(mut b, idx, mod_id, rd, MOD_CFG_FILTER_NON_CLIENT_ONLY)
+        }
+        return applied
+    }
+    let .Some((_dir, path)) = rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) else {
+        return 0u32
+    }
+    if mod_cfg_find_bucket(b.mod_cfg, mod_id) is .Some(existing) {
+        if b.mod_cfg.buckets[existing].loaded {
+            return 0u32
+        }
+    }
+    let .Some(doc) = mod_cfg_read_doc(path) else {
+        return 0u32
+    }
+    let .Some(idx) = mod_cfg_find_or_add_bucket(mut b.mod_cfg, mod_id) else {
+        return 0u32
+    }
+    b.mod_cfg.buckets[idx].loaded = true
+    let applied: u32 = mod_cfg_apply_doc_entries(mut b, idx, mod_id, doc, MOD_CFG_FILTER_ALL)
     if mod_id == "bloodstream" && applied > 0u32 {
         b.shader_cfg_dirty = true
     }
@@ -10122,11 +10264,11 @@ pub fn load_all_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std
     total + rt_cfg_load_remote_server_mod_configs(game_dir, mut b)
 }
 
-priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
+priv fn mod_cfg_encode_map(mod_id: str, entries: Map<str, str>) -> str {
     let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
-    bcfg.BcfgDoc.set_header(mut doc, "Marrow mod configuration (${bucket.mod_id})")
-    let keys: [str] = bucket.entries.keys_view()
-    let vals: [str] = bucket.entries.values_view()
+    bcfg.BcfgDoc.set_header(mut doc, "Marrow mod configuration (${mod_id})")
+    let keys: [str] = entries.keys_view()
+    let vals: [str] = entries.values_view()
     let i: u64 = 0u64
     while i < keys.len() {
         bcfg.BcfgDoc.set(mut doc, keys[i], vals[i])
@@ -10135,10 +10277,176 @@ priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
     bcfg.encode_with(doc, false, bcfg.EncodeOrder.Sorted)
 }
 
-/// Atomically flushes every dirty per-mod config bucket in `b` to `<game_dir>/config/<mod_id>.bcfg`.
+priv fn mod_cfg_encode_bucket(bucket: ModCfgBucket) -> str {
+    mod_cfg_encode_map(bucket.mod_id, bucket.entries)
+}
+
+/// Writes `encoded` atomically to `path` after ensuring `dir` exists.
+/// Returns `(written, keep_dirty)`.
+priv fn mod_cfg_write_encoded(dir: str, path: str, encoded: str) -> (bool, bool) needs { std.sys.Fs } {
+    if encoded.len() > MOD_CFG_MAX_FILE_BYTES {
+        return (false, false)
+    }
+    let dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return (false, true)
+    }
+    let raw: [u8] = encoded
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(path, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { (true, false) } else { (false, true) }
+}
+
+/// Split-flushes a locally installed remote-session mod that declares `client_config` keys:
+/// - Declared `client_config` keys merge into `<game_dir>/config/<mod_id>.bcfg`, preserving all
+///   existing non-`client_config` keys (and untouched `client_config` keys) from singleplayer.
+/// - Non-`client_config` keys write strictly to `<remote_cfg_dir>/<mod_id>.bcfg`, never leaking
+///   `client_config` keys into the per-server directory or non-client keys into local `config/`.
+priv fn mod_cfg_flush_split_remote_bucket(
+    game_dir: str,
+    mut store: ModCfgStore,
+    idx: u64,
+    mod_id: str,
+) -> u32 needs { std.sys.Fs } {
+    let written: u32 = 0u32
+    let need_client: bool = store.buckets[idx].client_dirty
+    let need_remote: bool = store.buckets[idx].remote_dirty
+        || (store.buckets[idx].dirty && !store.buckets[idx].client_dirty)
+    let keep_client_dirty: bool = false
+    let keep_remote_dirty: bool = false
+
+    if need_client && game_dir.len() > 0u64 {
+        let local_dir: str = path_join(game_dir, "config")
+        let local_path: str = path_join(local_dir, "${mod_id}.bcfg")
+        let merged: Map<str, str> = Map.new<str, str>()
+        let can_write: bool = true
+        match mod_cfg_read_doc_for_merge(local_path) {
+            .Missing => (),
+            .RetryIo => {
+                can_write = false
+                keep_client_dirty = true
+            },
+            .Unwritable => {
+                can_write = false
+                keep_client_dirty = false
+            },
+            .Ok(prev_doc) => {
+                let pi: u64 = 0u64
+                while pi < prev_doc.entries.len() {
+                    let pk: str = prev_doc.entries[pi].key.clone()
+                    let pv: str = prev_doc.entries[pi].value.clone()
+                    let scoped: str = "${mod_id}.${pk}"
+                    if !rt_is_ephemeral_mod_cfg_subkey(pk)
+                        && !rt_is_shared_ephemeral_ui_cfg_key(pk)
+                        && !rt_is_shared_ephemeral_ui_cfg_key(scoped)
+                        && is_valid_mod_cfg_key(pk)
+                        && is_valid_mod_cfg_val(pv)
+                        && merged.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
+                    {
+                        merged.insert(move pk, move pv)
+                    }
+                    pi += 1u64
+                }
+            },
+        }
+        if can_write {
+            let keys: [str] = store.buckets[idx].entries.keys_view()
+            let vals: [str] = store.buckets[idx].entries.values_view()
+            let ki: u64 = 0u64
+            let has_client_entry: bool = false
+            while ki < keys.len() {
+                if rt_cfg_is_declared_client_subkey(store, mod_id, keys[ki]) {
+                    if merged.contains(keys[ki]) || merged.len() < MOD_CFG_MAX_ENTRIES_PER_MOD {
+                        merged.insert(keys[ki].clone(), vals[ki].clone())
+                        has_client_entry = true
+                    }
+                }
+                ki += 1u64
+            }
+            if has_client_entry {
+                let encoded: str = mod_cfg_encode_map(mod_id, merged)
+                let (did_write, retry): (bool, bool) = mod_cfg_write_encoded(local_dir, local_path, encoded)
+                if did_write {
+                    written += 1u32
+                }
+                keep_client_dirty = retry
+            }
+        }
+    }
+
+    if need_remote && store.remote_cfg_dir.len() > 0u64 {
+        let remote_dir: str = store.remote_cfg_dir.clone()
+        let remote_path: str = path_join(remote_dir, "${mod_id}.bcfg")
+        let rmap: Map<str, str> = Map.new<str, str>()
+        if !store.buckets[idx].loaded {
+            if mod_cfg_read_doc(remote_path) is .Some(prev_doc) {
+                let pi: u64 = 0u64
+                while pi < prev_doc.entries.len() {
+                    let pk: str = prev_doc.entries[pi].key.clone()
+                    let pv: str = prev_doc.entries[pi].value.clone()
+                    let scoped: str = "${mod_id}.${pk}"
+                    if !rt_cfg_is_declared_client_subkey(store, mod_id, pk)
+                        && !rt_is_ephemeral_mod_cfg_subkey(pk)
+                        && !rt_is_shared_ephemeral_ui_cfg_key(pk)
+                        && !rt_is_shared_ephemeral_ui_cfg_key(scoped)
+                        && is_valid_mod_cfg_key(pk)
+                        && is_valid_mod_cfg_val(pv)
+                        && rmap.len() < MOD_CFG_MAX_ENTRIES_PER_MOD
+                    {
+                        rmap.insert(move pk, move pv)
+                    }
+                    pi += 1u64
+                }
+            }
+        }
+        let keys: [str] = store.buckets[idx].entries.keys_view()
+        let vals: [str] = store.buckets[idx].entries.values_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            if !rt_cfg_is_declared_client_subkey(store, mod_id, keys[ki]) {
+                if rmap.contains(keys[ki]) || rmap.len() < MOD_CFG_MAX_ENTRIES_PER_MOD {
+                    rmap.insert(keys[ki].clone(), vals[ki].clone())
+                }
+            }
+            ki += 1u64
+        }
+        let remote_exists: bool = if rmap.len() == 0u64 {
+            try { std.sys.Fs.exists(remote_path)? } catch { std.sys.IoError { .. } => false }
+        } else {
+            true
+        }
+        if rmap.len() > 0u64 || remote_exists {
+            let encoded: str = mod_cfg_encode_map(mod_id, rmap)
+            let (did_write, retry): (bool, bool) = mod_cfg_write_encoded(remote_dir, remote_path, encoded)
+            if did_write {
+                written += 1u32
+            }
+            keep_remote_dirty = retry
+        }
+    }
+
+    store.buckets[idx].client_dirty = keep_client_dirty
+    store.buckets[idx].remote_dirty = keep_remote_dirty
+    store.buckets[idx].dirty = keep_client_dirty || keep_remote_dirty
+    written
+}
+
+/// Atomically flushes every dirty per-mod config bucket in `b` to its effective `.bcfg` file
+/// (`<game_dir>/config/<mod_id>.bcfg`, `<remote_cfg_dir>/<mod_id>.bcfg`, or split across both for
+/// locally installed remote-session mods that declare `client_config` keys).
 ///
-/// Returns the number of files written. Does nothing and touches no filesystem when `game_dir`
-/// is empty or no bucket is dirty. Buckets whose write fails with an I/O error stay dirty for retry.
+/// Returns the number of files written. Does nothing and touches no filesystem when neither
+/// `game_dir` nor an active `remote_cfg_dir` is set, or when no bucket is dirty. Buckets whose
+/// write fails with an I/O error stay dirty for retry.
 pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sys.Fs } {
     let has_remote_dir: bool = b.mod_cfg.remote_session && b.mod_cfg.remote_cfg_dir.len() > 0u64
     if !b.mod_cfg.any_dirty || (game_dir.len() == 0u64 && !has_remote_dir) {
@@ -10150,7 +10458,12 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
     while i < b.mod_cfg.buckets.len() {
         if b.mod_cfg.buckets[i].dirty {
             let mod_id: str = b.mod_cfg.buckets[i].mod_id.clone()
-            if rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) is .Some((target_dir, path)) {
+            if rt_cfg_is_split_remote_mod(b.mod_cfg, mod_id) {
+                written += mod_cfg_flush_split_remote_bucket(game_dir, mut b.mod_cfg, i, mod_id)
+                if b.mod_cfg.buckets[i].dirty {
+                    still_dirty = true
+                }
+            } else if rt_cfg_effective_bcfg_dir_and_path(game_dir, b.mod_cfg, mod_id) is .Some((target_dir, path)) {
                 let dir_ok: bool = try {
                     std.sys.Fs.make_dir_all(target_dir)?
                     true
@@ -10184,6 +10497,8 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
                 let encoded: str = mod_cfg_encode_bucket(b.mod_cfg.buckets[i])
                 if encoded.len() > MOD_CFG_MAX_FILE_BYTES {
                     b.mod_cfg.buckets[i].dirty = false
+                    b.mod_cfg.buckets[i].client_dirty = false
+                    b.mod_cfg.buckets[i].remote_dirty = false
                 } else {
                     let raw: [u8] = encoded
                     let ok: bool = try {
@@ -10194,6 +10509,8 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
                     }
                     if ok {
                         b.mod_cfg.buckets[i].dirty = false
+                        b.mod_cfg.buckets[i].client_dirty = false
+                        b.mod_cfg.buckets[i].remote_dirty = false
                         written += 1u32
                     } else {
                         still_dirty = true
@@ -10201,6 +10518,8 @@ pub fn flush_mod_configs(game_dir: str, mut b: HostBridge) -> u32 needs { std.sy
                 }
             } else {
                 b.mod_cfg.buckets[i].dirty = false
+                b.mod_cfg.buckets[i].client_dirty = false
+                b.mod_cfg.buckets[i].remote_dirty = false
             }
         }
         i += 1u64
@@ -10264,6 +10583,9 @@ pub fn mod_cfg_reset_session(mut b: HostBridge) {
     b.mod_cfg.host_overrides.clear()
     b.mod_cfg.server_overlay.clear()
     b.mod_cfg.server_mod_ids.clear()
+    b.mod_cfg.local_mod_ids.clear()
+    b.mod_cfg.client_cfg_keys.clear()
+    b.mod_cfg.client_cfg_mods.clear()
     b.mod_cfg.remote_session = false
     b.mod_cfg.remote_cfg_dir = ""
     b.mod_cfg.any_dirty = false
