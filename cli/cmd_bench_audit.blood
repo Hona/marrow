@@ -157,6 +157,8 @@ priv fn bench_build_synth_pack(mod_count: u32) -> FusedPackSummary needs { std.s
         asset_count: a_len
         clot_bytes: img_len
         union_hooks: union_hooks
+        union_ext_hooks: 0u64
+        has_audio_tick: false
         union_caps: union_caps
         parse_ns: t_parse - t0
         solve_ns: t_solve - t_parse

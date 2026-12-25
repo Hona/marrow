@@ -1,0 +1,400 @@
+namespace manifest
+
+// Bounded, fail-closed `MEHK` v1 binary codec stored as an optional subtable in
+// `SECT_BIN_TABLES` (`wire.FOURCC_MEHK = 0x4B48_454D`).
+//
+// Persists per-mod extended hook subscriptions (`EXT_HOOK_*`) and `.AudioTick`
+// outside the fixed 32-byte `SECT_MOD_TABLE` records so static readers such as
+// `marrow inspect` can show the full subscribed hook set without loading or
+// running native `.bmod` code (where `BMF1` and `BMH1` are only returned at
+// runtime by `bmod_entry`). Omitted when no mod declares an extended hook or
+// `.AudioTick`.
+//
+// Little-endian layout:
+//   Header (12 bytes):
+//     0..4   magic           u32  FOURCC_MEHK ("MEHK", 0x4B48_454D)
+//     4..6   version         u16  MEHK_FORMAT_VERSION (1)
+//     6..8   reserved        u16  0 (must be 0)
+//     8..12  mod_count       u32  0..=MEHK_MAX_MODS
+//   Records (sorted by `mod_id`, unique, each non-empty):
+//     id_len                 u16  1..=MAX_PKG_ID_LEN
+//     mod_id                 [u8; id_len]  UTF-8 passing `is_safe_pkg_id`
+//     ext_hooks_mask         u64  `EXT_HOOK_*` subscription bitmask
+//     flags                  u32  `MEHK_FLAG_*` bitmask
+
+/// Little-endian magic of the `MEHK` v1 `SECT_BIN_TABLES` subtable (`"MEHK"`).
+pub const MEHK_MAGIC: u32 = wire.FOURCC_MEHK
+/// Supported `MEHK` v1 format version.
+pub const MEHK_VERSION: u16 = wire.MEHK_FORMAT_VERSION
+/// Fixed header byte size of an `MEHK` v1 subtable.
+pub const MEHK_HEADER_BYTES: u64 = 12u64
+/// Maximum total `MEHK` v1 payload byte size (512 KiB).
+pub const MEHK_MAX_BYTES: u64 = 524_288u64
+/// Maximum distinct mod entries in one `MEHK` v1 subtable.
+pub const MEHK_MAX_MODS: u64 = 1024u64
+/// `MEHK` v1 per-mod flag bit indicating the mod subscribes to `.AudioTick`.
+pub const MEHK_FLAG_AUDIO_TICK: u32 = 1u32 << 0u32
+/// Bitmask of all defined `MEHK_FLAG_*` bits.
+pub const MEHK_FLAGS_VALID_MASK: u32 = MEHK_FLAG_AUDIO_TICK
+
+// Minimum per-mod record: u16 id_len + 1B id + u64 ext_hooks_mask + u32 flags.
+priv const MEHK_MIN_RECORD_BYTES: u64 = 15u64
+
+/// Declared non-canonical hook subscriptions for one mod inside an `MEHK` v1 subtable.
+pub struct MehkModEntry {
+    /// Canonical package identifier passing `is_safe_pkg_id`.
+    pub mod_id: str
+    /// Subscribed `EXT_HOOK_*` bitmask.
+    pub ext_hooks_mask: u64
+    /// `true` when the mod subscribes to `.AudioTick`.
+    pub audio_tick: bool
+}
+
+/// Decoded `MEHK` v1 `SECT_BIN_TABLES` subtable.
+pub struct MehkTable {
+    /// Per-mod extended-hook entries, sorted by `mod_id` when produced by `merge_mehk_into` or `encode_mehk_v1`.
+    pub mods: Vec<MehkModEntry>
+}
+
+/// Errors produced when decoding a malformed `MEHK` v1 payload.
+@derive(Copy, Eq)
+pub enum MehkError {
+    /// Input ended before the header or a declared record finished.
+    Truncated
+    /// Header magic did not match `MEHK_MAGIC`.
+    BadMagic
+    /// Header version did not match `MEHK_VERSION` or reserved bytes were non-zero.
+    BadVersion
+    /// Payload size, mod count, or `mod_id` length exceeded a hard bound.
+    LimitExceeded
+    /// A `mod_id` contained invalid UTF-8 bytes.
+    BadUtf8
+    /// A `mod_id` was empty or failed `is_safe_pkg_id`.
+    BadModId
+    /// A record set an undefined bit in `flags`.
+    BadFlags
+    /// A record had both `ext_hooks_mask == 0` and `flags == 0`.
+    EmptyEntry
+    /// A `mod_id` appeared more than once.
+    Duplicate
+    /// Unexpected bytes remained after the final declared record.
+    TrailingBytes
+}
+
+/// Looks up `(ext_hooks_mask, audio_tick)` for `mod_id` in `tbl`, or returns `.None` when absent.
+pub fn mehk_lookup(tbl: MehkTable, mod_id: str) -> Option<(u64, bool)> {
+    let i: u64 = 0u64
+    while i < tbl.mods.len() {
+        if tbl.mods[i].mod_id == mod_id {
+            return .Some((tbl.mods[i].ext_hooks_mask, tbl.mods[i].audio_tick))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Merges `incoming` into `dst` (first-wins by `mod_id`), skipping empty or invalid entries
+/// and keeping `dst.mods` deterministically sorted by `mod_id`.
+pub fn merge_mehk_into(mut dst: MehkTable, incoming: MehkTable) {
+    let i: u64 = 0u64
+    while i < incoming.mods.len() {
+        let mid: str = incoming.mods[i].mod_id
+        let em: u64 = incoming.mods[i].ext_hooks_mask
+        let at: bool = incoming.mods[i].audio_tick
+        if is_safe_pkg_id(mid) && (em != 0u64 || at) && dst.mods.len() < MEHK_MAX_MODS {
+            let exists: bool = false
+            let j: u64 = 0u64
+            while j < dst.mods.len() {
+                if dst.mods[j].mod_id == mid {
+                    exists = true
+                    break
+                }
+                j += 1u64
+            }
+            if !exists {
+                dst.mods.push(MehkModEntry {
+                    mod_id: mid.clone(),
+                    ext_hooks_mask: em,
+                    audio_tick: at,
+                })
+            }
+        }
+        i += 1u64
+    }
+    // Keep mod entries deterministically sorted by mod_id (insertion sort; MEHK_MAX_MODS <= 1024).
+    let si: u64 = 1u64
+    while si < dst.mods.len() {
+        let j: u64 = si
+        while j > 0u64 && str_lt(dst.mods[j].mod_id, dst.mods[j - 1u64].mod_id) {
+            let tmp_id: str = std.mem.replace<str>(mut dst.mods[j].mod_id, "")
+            let tmp_em: u64 = dst.mods[j].ext_hooks_mask
+            let tmp_at: bool = dst.mods[j].audio_tick
+            dst.mods[j].mod_id = std.mem.replace<str>(mut dst.mods[j - 1u64].mod_id, move tmp_id)
+            dst.mods[j].ext_hooks_mask = dst.mods[j - 1u64].ext_hooks_mask
+            dst.mods[j].audio_tick = dst.mods[j - 1u64].audio_tick
+            dst.mods[j - 1u64].ext_hooks_mask = tmp_em
+            dst.mods[j - 1u64].audio_tick = tmp_at
+            j -= 1u64
+        }
+        si += 1u64
+    }
+}
+
+/// Encodes `mods` into the canonical, deterministically sorted little-endian `MEHK` v1 binary
+/// format. Skips empty or invalid entries, deduplicates first-wins, and enforces `MEHK_MAX_MODS`.
+pub fn encode_mehk_v1(mods: [MehkModEntry]) -> Vec<u8> {
+    let norm: MehkTable = MehkTable { mods: Vec.new<MehkModEntry>() }
+    let src_copy: Vec<MehkModEntry> = Vec.with_capacity<MehkModEntry>(mods.len())
+    let ci: u64 = 0u64
+    while ci < mods.len() {
+        src_copy.push(MehkModEntry {
+            mod_id: mods[ci].mod_id.clone(),
+            ext_hooks_mask: mods[ci].ext_hooks_mask,
+            audio_tick: mods[ci].audio_tick,
+        })
+        ci += 1u64
+    }
+    merge_mehk_into(mut norm, MehkTable { mods: move src_copy })
+    let w: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MEHK_HEADER_BYTES + norm.mods.len() * 32u64)
+    w.push_u32_le(MEHK_MAGIC)
+    w.push_u16_le(MEHK_VERSION)
+    w.push_u16_le(0u16)
+    w.push_u32_le(norm.mods.len().to_u32())
+    let i: u64 = 0u64
+    while i < norm.mods.len() {
+        let mb: [u8] = norm.mods[i].mod_id
+        w.push_u16_le(mb.len().to_u16())
+        w.push_bytes(mb)
+        w.push_u64_le(norm.mods[i].ext_hooks_mask)
+        let flags: u32 = if norm.mods[i].audio_tick { MEHK_FLAG_AUDIO_TICK } else { 0u32 }
+        w.push_u32_le(flags)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// Strictly decodes and validates an `MEHK` v1 binary payload (fail-closed, bounded).
+///
+/// Preserves the full 64-bit `ext_hooks_mask` so older CLI builds can still inspect
+/// known bits and the raw mask of packs fused with newer `EXT_HOOK_*` assignments.
+pub fn decode_mehk_v1(raw: [u8]) -> Result<MehkTable, MehkError> {
+    if raw.len() > MEHK_MAX_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    if raw.len() < MEHK_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    let r: prim.ByteReader = prim.ByteReader.new(raw)
+    let .Some(magic) = r.read_u32_le() else { return .Err(.Truncated) }
+    if magic != MEHK_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let .Some(ver) = r.read_u16_le() else { return .Err(.Truncated) }
+    let .Some(rsv) = r.read_u16_le() else { return .Err(.Truncated) }
+    if ver != MEHK_VERSION || rsv != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let .Some(mod_cnt_u32) = r.read_u32_le() else { return .Err(.Truncated) }
+    let mod_cnt: u64 = mod_cnt_u32.to_u64()
+    if mod_cnt > MEHK_MAX_MODS {
+        return .Err(.LimitExceeded)
+    }
+    if mod_cnt * MEHK_MIN_RECORD_BYTES > raw.len() - MEHK_HEADER_BYTES {
+        return .Err(.Truncated)
+    }
+    let mods: Vec<MehkModEntry> = Vec.with_capacity<MehkModEntry>(mod_cnt)
+    let seen_mods: Set<str> = Set.new<str>()
+    let mi: u64 = 0u64
+    while mi < mod_cnt {
+        let .Some(id_len_u16) = r.read_u16_le() else { return .Err(.Truncated) }
+        let id_len: u64 = id_len_u16.to_u64()
+        if id_len == 0u64 {
+            return .Err(.BadModId)
+        }
+        if id_len > MAX_PKG_ID_LEN {
+            return .Err(.LimitExceeded)
+        }
+        let .Some(id_raw) = r.take(id_len) else { return .Err(.Truncated) }
+        let mod_id: str = try {
+            std.text.from_utf8_slice(id_raw)?
+        } catch {
+            std.Malformed { .. } => return .Err(.BadUtf8),
+        }
+        if !is_safe_pkg_id(id_raw) {
+            return .Err(.BadModId)
+        }
+        if !seen_mods.insert(mod_id.clone()) {
+            return .Err(.Duplicate)
+        }
+        let .Some(ext_hooks_mask) = r.read_u64_le() else { return .Err(.Truncated) }
+        let .Some(flags) = r.read_u32_le() else { return .Err(.Truncated) }
+        if (flags & (~MEHK_FLAGS_VALID_MASK)) != 0u32 {
+            return .Err(.BadFlags)
+        }
+        if ext_hooks_mask == 0u64 && flags == 0u32 {
+            return .Err(.EmptyEntry)
+        }
+        mods.push(MehkModEntry {
+            mod_id: move mod_id,
+            ext_hooks_mask: ext_hooks_mask,
+            audio_tick: (flags & MEHK_FLAG_AUDIO_TICK) != 0u32,
+        })
+        mi += 1u64
+    }
+    if r.remaining() != 0u64 {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(MehkTable { mods: move mods })
+}
+
+/// Returns `true` when `raw` is a strictly valid `MEHK` v1 subtable.
+pub fn verify_mehk_v1(raw: [u8]) -> bool {
+    decode_mehk_v1(raw) is .Ok { .. }
+}
+
+test "manifest MEHK v1 sorts, deduplicates first-wins, round-trips, and rejects malformed inputs" {
+    let entries: Vec<MehkModEntry> = [
+        MehkModEntry { mod_id: "zeta", ext_hooks_mask: EXT_HOOK_REDSTONE_WIRE, audio_tick: false },
+        MehkModEntry { mod_id: "earshot", ext_hooks_mask: 0u64, audio_tick: true },
+        MehkModEntry { mod_id: "zeta", ext_hooks_mask: EXT_HOOK_PLAYER_DEATH, audio_tick: true },
+        MehkModEntry { mod_id: "marrow/kit_a", ext_hooks_mask: EXT_HOOK_PLAYER_DEATH | (1u64 << 40u64), audio_tick: true },
+        MehkModEntry { mod_id: "empty", ext_hooks_mask: 0u64, audio_tick: false },
+        MehkModEntry { mod_id: "../bad", ext_hooks_mask: EXT_HOOK_DISPENSE, audio_tick: false },
+    ]
+    let raw: Vec<u8> = encode_mehk_v1(entries.view_of())
+    assert verify_mehk_v1(raw.view_of())
+    let .Ok(dec) = decode_mehk_v1(raw.view_of()) else { assert false; return }
+    assert dec.mods.len() == 3u64
+    assert dec.mods[0u64].mod_id == "earshot"
+    assert dec.mods[0u64].ext_hooks_mask == 0u64 && dec.mods[0u64].audio_tick
+    assert dec.mods[1u64].mod_id == "marrow/kit_a"
+    assert dec.mods[1u64].ext_hooks_mask == (EXT_HOOK_PLAYER_DEATH | (1u64 << 40u64)) && dec.mods[1u64].audio_tick
+    assert dec.mods[2u64].mod_id == "zeta"
+    assert dec.mods[2u64].ext_hooks_mask == EXT_HOOK_REDSTONE_WIRE && !dec.mods[2u64].audio_tick
+    assert mehk_lookup(dec, "zeta") == .Some((EXT_HOOK_REDSTONE_WIRE, false))
+    assert mehk_lookup(dec, "earshot") == .Some((0u64, true))
+    assert mehk_lookup(dec, "missing") is .None
+
+    // Empty table round-trips cleanly.
+    let empty_raw: Vec<u8> = encode_mehk_v1([])
+    assert empty_raw.len() == MEHK_HEADER_BYTES
+    let .Ok(empty_dec) = decode_mehk_v1(empty_raw.view_of()) else { assert false; return }
+    assert empty_dec.mods.len() == 0u64
+
+    // Truncated header and truncated body.
+    assert decode_mehk_v1(raw.view_of()[0u64..11u64]) is .Err(.Truncated)
+    assert decode_mehk_v1(raw.view_of()[0u64..raw.len() - 1u64]) is .Err(.Truncated)
+
+    // Bad magic, bad version, non-zero reserved, trailing bytes.
+    let bad_magic: Vec<u8> = raw.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_mehk_v1(bad_magic.view_of()) is .Err(.BadMagic)
+
+    let bad_ver: Vec<u8> = raw.clone()
+    bad_ver[4u64] = 2u8
+    assert decode_mehk_v1(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_rsv: Vec<u8> = raw.clone()
+    bad_rsv[6u64] = 1u8
+    assert decode_mehk_v1(bad_rsv.view_of()) is .Err(.BadVersion)
+
+    let trailing: Vec<u8> = raw.clone()
+    trailing.push(0u8)
+    assert decode_mehk_v1(trailing.view_of()) is .Err(.TrailingBytes)
+
+    // Mod count over MEHK_MAX_MODS.
+    let over_cnt: std.bytes.Bytes = std.bytes.Bytes.new()
+    over_cnt.push_u32_le(MEHK_MAGIC)
+    over_cnt.push_u16_le(MEHK_VERSION)
+    over_cnt.push_u16_le(0u16)
+    over_cnt.push_u32_le(1025u32)
+    assert decode_mehk_v1(over_cnt.view_of()) is .Err(.LimitExceeded)
+
+    // Empty mod_id.
+    let zero_id: std.bytes.Bytes = std.bytes.Bytes.new()
+    zero_id.push_u32_le(MEHK_MAGIC)
+    zero_id.push_u16_le(MEHK_VERSION)
+    zero_id.push_u16_le(0u16)
+    zero_id.push_u32_le(1u32)
+    zero_id.push_u16_le(0u16)
+    zero_id.push_u64_le(1u64)
+    zero_id.push_u32_le(0u32)
+    zero_id.push_byte(0u8)
+    assert decode_mehk_v1(zero_id.view_of()) is .Err(.BadModId)
+
+    // Oversized mod_id length.
+    let long_id: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_id.push_u32_le(MEHK_MAGIC)
+    long_id.push_u16_le(MEHK_VERSION)
+    long_id.push_u16_le(0u16)
+    long_id.push_u32_le(1u32)
+    long_id.push_u16_le(257u16)
+    long_id.push_u64_le(1u64)
+    long_id.push_u32_le(0u32)
+    long_id.push_byte(0u8)
+    assert decode_mehk_v1(long_id.view_of()) is .Err(.LimitExceeded)
+
+    // Invalid UTF-8 mod_id.
+    let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8.push_u32_le(MEHK_MAGIC)
+    bad_utf8.push_u16_le(MEHK_VERSION)
+    bad_utf8.push_u16_le(0u16)
+    bad_utf8.push_u32_le(1u32)
+    bad_utf8.push_u16_le(1u16)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_u64_le(1u64)
+    bad_utf8.push_u32_le(0u32)
+    assert decode_mehk_v1(bad_utf8.view_of()) is .Err(.BadUtf8)
+
+    // Unsafe mod_id.
+    let bad_id: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_id.push_u32_le(MEHK_MAGIC)
+    bad_id.push_u16_le(MEHK_VERSION)
+    bad_id.push_u16_le(0u16)
+    bad_id.push_u32_le(1u32)
+    bad_id.push_u16_le(2u16)
+    bad_id.push_str("..")
+    bad_id.push_u64_le(1u64)
+    bad_id.push_u32_le(0u32)
+    assert decode_mehk_v1(bad_id.view_of()) is .Err(.BadModId)
+
+    // Unknown flags bit.
+    let bad_flags: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_flags.push_u32_le(MEHK_MAGIC)
+    bad_flags.push_u16_le(MEHK_VERSION)
+    bad_flags.push_u16_le(0u16)
+    bad_flags.push_u32_le(1u32)
+    bad_flags.push_u16_le(1u16)
+    bad_flags.push_str("a")
+    bad_flags.push_u64_le(1u64)
+    bad_flags.push_u32_le(2u32)
+    assert decode_mehk_v1(bad_flags.view_of()) is .Err(.BadFlags)
+
+    // Empty entry (mask == 0 and flags == 0).
+    let empty_rec: std.bytes.Bytes = std.bytes.Bytes.new()
+    empty_rec.push_u32_le(MEHK_MAGIC)
+    empty_rec.push_u16_le(MEHK_VERSION)
+    empty_rec.push_u16_le(0u16)
+    empty_rec.push_u32_le(1u32)
+    empty_rec.push_u16_le(1u16)
+    empty_rec.push_str("a")
+    empty_rec.push_u64_le(0u64)
+    empty_rec.push_u32_le(0u32)
+    assert decode_mehk_v1(empty_rec.view_of()) is .Err(.EmptyEntry)
+
+    // Duplicate mod_id.
+    let dup: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup.push_u32_le(MEHK_MAGIC)
+    dup.push_u16_le(MEHK_VERSION)
+    dup.push_u16_le(0u16)
+    dup.push_u32_le(2u32)
+    dup.push_u16_le(1u16)
+    dup.push_str("a")
+    dup.push_u64_le(1u64)
+    dup.push_u32_le(0u32)
+    dup.push_u16_le(1u16)
+    dup.push_str("a")
+    dup.push_u64_le(2u64)
+    dup.push_u32_le(0u32)
+    assert decode_mehk_v1(dup.view_of()) is .Err(.Duplicate)
+}
