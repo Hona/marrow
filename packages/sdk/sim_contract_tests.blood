@@ -691,3 +691,29 @@ test "a storage port of SimHost reports the meta id of a stack in aux_val, as th
         assert WorldRead.port_slot_get(0i32, 0i32, 64i32, 0i32, 0u8, 1u16) == StackHandle { key: variant, amount: 250i64, aux_val: 7u64 }
     }
 }
+
+test "an open screen in SimHost takes the actions, clicks and view turns, and closes only once" {
+    let s = sim_new()
+    defer sim_close(move s)
+    sim_set_raw_action(s, ACTION_JUMP, true)
+    provide { SimHost(s) } {
+        InputWrite.action_set_held(ACTION_FORWARD, true)
+        assert Input.action_down(ACTION_FORWARD) && Input.action_raw_down(ACTION_JUMP)
+        assert !Ui.close_local_screen()
+
+        assert Ui.open_local_screen(7u16)
+        assert !Input.action_down(ACTION_FORWARD) && !Input.action_just_pressed(ACTION_FORWARD)
+        assert !Input.action_down(ACTION_JUMP) && !Input.action_raw_down(ACTION_JUMP)
+        let before: (f32, f32) = Input.view_angles()
+        InputWrite.turn_view(10.0f32, 5.0f32)
+        InputWrite.action_click(ACTION_ATTACK)
+        assert Input.view_angles() == before
+        assert sim_action_clicks(s) == 0u32
+        assert sim_pending_turn(s) == (0.0f32, 0.0f32)
+
+        // The hold comes back when the screen closes.
+        assert Ui.close_local_screen()
+        assert !Ui.close_local_screen()
+        assert Input.action_down(ACTION_FORWARD) && Input.action_raw_down(ACTION_JUMP)
+    }
+}

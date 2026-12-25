@@ -5111,6 +5111,21 @@ pub fn sim_add_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, tag_hash: u64, 
     })
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sim_screen_open(st: SimState) -> bool {
+    st.gui_screen_open || st.gui_screen_id != 0u32
+}
+
+/// Actions that are down now. An open screen takes the keyboard, so then there are none.
+@budget(max_heap_allocs: 0)
+priv fn sim_effective_actions(st: SimState) -> u32 {
+    if sim_screen_open(st) {
+        0u32
+    } else {
+        (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
+    }
+}
+
 /// Advances the simulation by one frame: increments `frame`, advances `time_ns` by `dt`,
 /// clears single-frame taps, typed characters, pending clicks, emitted UI trees/draws/stacks,
 /// hovered ingredient, `mouse_captured`, and per-frame GPU draw lists, and resets `scroll` to `0.0`.
@@ -5128,7 +5143,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         }
         st.prev_keys_down = st.keys_down
         st.keys_tapped = [0u64; 8]
-        st.prev_actions_down = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
+        st.prev_actions_down = sim_effective_actions(st)
         st.action_clicks = 0u32
         st.pending_turn_yaw = 0.0f32
         st.pending_turn_pitch = 0.0f32

@@ -2543,7 +2543,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn gui_screen_open() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            st.gui_screen_open || st.gui_screen_id != 0u32
+            sim_screen_open(st)
         })
     }
     fn gui_screen_id() -> u32 {
@@ -2710,8 +2710,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         let bit: u32 = 1u32 << action
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let eff: u32 = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
-            (eff & bit) != 0u32
+            (sim_effective_actions(st) & bit) != 0u32
         })
     }
     fn action_raw_down(action: u32) -> bool {
@@ -2720,7 +2719,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         let bit: u32 = 1u32 << action
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            (st.raw_actions & bit) != 0u32
+            !sim_screen_open(st) && (st.raw_actions & bit) != 0u32
         })
     }
     fn action_just_pressed(action: u32) -> bool {
@@ -2729,8 +2728,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         let bit: u32 = 1u32 << action
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
-            let eff: u32 = (st.raw_actions | st.mod_held_actions) & ACTION_VALID_MASK
-            (eff & bit) != 0u32 && (st.prev_actions_down & bit) == 0u32
+            (sim_effective_actions(st) & bit) != 0u32 && (st.prev_actions_down & bit) == 0u32
         })
     }
     fn view_angles() -> (f32, f32) {
@@ -6005,6 +6003,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn close_local_screen() -> bool {
         std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if !sim_screen_open(st) {
+                return false
+            }
             st.gui_screen_open = false
             st.gui_screen_id = 0u32
             st.cursor_grabbed = true
@@ -7684,7 +7685,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         let bit: u32 = 1u32 << action
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.action_clicks = (st.action_clicks | bit) & ACTION_VALID_MASK
+            if !sim_screen_open(st) {
+                st.action_clicks = (st.action_clicks | bit) & ACTION_VALID_MASK
+            }
         })
     }
     fn turn_view(delta_yaw: f32, delta_pitch: f32) {
@@ -7692,6 +7695,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             return
         }
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            if sim_screen_open(st) {
+                return
+            }
             let next_dy: f32 = st.pending_turn_yaw + delta_yaw
             let next_dp: f32 = st.pending_turn_pitch + delta_pitch
             let next_yaw: f32 = st.yaw + delta_yaw
