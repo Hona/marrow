@@ -1371,6 +1371,7 @@ priv fn as_verify_lib_parity(schema: AbiSchema) -> Result<(), str> {
     match as_expect_hook(schema, "HOOK_CLIENT_COMMAND", HOOK_CLIENT_COMMAND) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_SCREEN_MOUSE", HOOK_SCREEN_MOUSE) { .Err(e) => return .Err(e), .Ok(()) => {} }
     match as_expect_hook(schema, "HOOK_HUD_PHASE", HOOK_HUD_PHASE) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match as_expect_hook(schema, "HOOK_XP_ORB", HOOK_XP_ORB) { .Err(e) => return .Err(e), .Ok(()) => {} }
 
     // All 23 existing EV_* discriminants.
     match as_expect_event(schema, "EV_KEY", EV_KEY) { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -2047,6 +2048,7 @@ priv fn as_build_hooks() -> Vec<AbiHookSpec> {
     as_push_h(mut h, 45u8, "HOOK_CLIENT_COMMAND", "", "on_client_command", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired before a player-typed command is sent; set OUT_CANCEL_EVENT to veto.")
     as_push_h(mut h, 46u8, "HOOK_SCREEN_MOUSE", "", "on_screen_mouse", .Client, ABI_CAP_INPUT, .Wired, "Client hook fired around open-screen mouse press, release, drag, scroll, and menu continuation; set OUT_CANCEL_EVENT to veto.")
     as_push_h(mut h, 47u8, "HOOK_HUD_PHASE", "", "on_hud_phase", .Client, ABI_CAP_HUD, .Wired, "Client hook fired at vanilla HUD and debug-overlay extraction phases to draw inside GuiGraphicsExtractor strata.")
+    as_push_h(mut h, 48u8, "HOOK_XP_ORB", "", "on_xp_orb", .Server, ABI_CAP_WORLD_READ, .Wired, "Server hook fired on ExperienceOrb spawn-merge, merge, player pickup, tracking start, and tracking end; set OUT_CANCEL_EVENT to veto.")
     h
 }
 

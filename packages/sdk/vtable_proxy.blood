@@ -4829,6 +4829,33 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         }
         total
     }
+    fn xp_orb_event() -> Option<XpOrbEvent> {
+        std.sync.Shared.with_mutex<SimState, Option<XpOrbEvent>>(s, |mut st: SimState| -> Option<XpOrbEvent> {
+            st.xp.current_event
+        })
+    }
+    fn xp_orb_get(entity: ai.EntityId) -> Option<XpOrbInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<XpOrbInfo>>(s, |mut st: SimState| -> Option<XpOrbInfo> {
+            sim_xp_orb_get_locked(st, entity)
+        })
+    }
+    fn entity_data_get(entity: ai.EntityId, mut out: [u8]) -> i64 {
+        let want: u64 = if out.len() < ENTITY_DATA_MAX_BYTES { out.len() } else { ENTITY_DATA_MAX_BYTES }
+        let (total, buf): (i64, Vec<u8>) = std.sync.Shared.with_mutex<SimState, (i64, Vec<u8>)>(
+            s,
+            |mut st: SimState| -> (i64, Vec<u8>) {
+                let tmp: Vec<u8> = Vec.filled<u8>(want, 0u8)
+                let mid: str = st.xp.active_mod_id.clone()
+                let n: i64 = sim_entity_data_get_locked(st, entity, mid, mut tmp.view_of_mut())
+                (n, move tmp)
+            },
+        )
+        if total > 0i64 {
+            let n: u64 = if total.to_u64() < want { total.to_u64() } else { want }
+            let _w: u64 = copy_bytes_into(buf.view_of()[0u64..n], mut out)
+        }
+        total
+    }
 
     fn saved_regions_req(dim: i32) -> u64 {
         std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
@@ -6566,6 +6593,49 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 {
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
             sim_player_slot_container_extract_locked(mut st, player_id, slot, item_hash, meta_id, max_count)
+        })
+    }
+    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_xp_orb_set_locked(mut st, entity, value, count, age, mask)
+        })
+    }
+    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_take_entity_locked(mut st, player_id, entity, amount)
+        })
+    }
+    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_set_xp_delay_locked(mut st, player_id, ticks)
+        })
+    }
+    fn player_absorb_xp_batch(player_id: u32, buckets: [XpAbsorbBucket], direct_xp: u64) -> bool {
+        let bv: Vec<XpAbsorbBucket> = Vec.with_capacity<XpAbsorbBucket>(buckets.len())
+        let i: u64 = 0u64
+        while i < buckets.len() {
+            bv.push(buckets[i])
+            i += 1u64
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_player_absorb_xp_batch_locked(mut st, player_id, bv.view_of(), direct_xp)
+        })
+    }
+    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool {
+        let dv: Vec<u8> = copy_slice_to_vec(data)
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let mid: str = st.xp.active_mod_id.clone()
+            sim_entity_data_set_locked(mut st, entity, mid, dv.view_of())
+        })
+    }
+    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            sim_player_add_xp_levels_locked(mut st, player_id, delta_levels)
+        })
+    }
+    fn spawn_xp_orb(dim: i32, pos: Vec3d, amount: i32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_spawn_xp_orb_locked(mut st, dim, pos, amount)
         })
     }
 

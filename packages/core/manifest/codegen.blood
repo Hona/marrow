@@ -802,6 +802,8 @@ priv fn push_bmod_shim_prelude(
         b.push_str("pub const BMOD_FN_DISPATCH_PER_SLOT: u64 = 2u64\n")
         b.push_str("/// Tag bit (`1 << 63`) in `a1` requesting single-slot dispatch or serialization.\n")
         b.push_str("pub const BMOD_DISPATCH_SLOT_TAG: u64 = 0x8000_0000_0000_0000u64\n")
+        b.push_str("/// Tag bit (`1 << 62`) set alongside `BMOD_DISPATCH_SLOT_TAG` when bits `0..5` encode a hook index (`48..62`).\n")
+        b.push_str("pub const BMOD_DISPATCH_INDEX_TAG: u64 = 0x4000_0000_0000_0000u64\n")
         b.push_str("/// Bit shift (`48`) of the 8-bit child slot offset in a tagged `a1` word.\n")
         b.push_str("pub const BMOD_DISPATCH_SLOT_SHIFT: u64 = 48u64\n")
     }
@@ -1515,7 +1517,7 @@ priv fn push_bmod_entry_fn(
 /// (deriving `hook_fn_name(bit)`), list matching canonical names, or supply one
 /// custom (or qualified `ns.fn`) function name per set bit in ascending order.
 ///
-/// Covers all `HOOK_COUNT` bits (`0..47`) in `HOOK_VALID_MASK`, including bits
+/// Covers all `HOOK_COUNT` bits (`0..48`) in `HOOK_VALID_MASK`, including bits
 /// `40..44` (`HOOK_VESSEL_*`, mapped via `hook_fn_name` to `on_vessel_*`, or
 /// overridden positionally via `hook_fns`), and strips unassigned bits `45..63`.
 /// Hooks are invoked with 0 arguments (`let _ = <ns>.<fn>()`) and
@@ -1603,7 +1605,7 @@ pub fn emit_bmod_entry_shim(mod_id: str, hooks_mask: u64, caps_mask: u64, hook_f
 /// `mod_namespaces` is indexed by the original `mods` index; empty entries fall
 /// back to the sanitized `mods[idx].id`.
 ///
-/// Covers all `HOOK_COUNT` bits (`0..47`) in `HOOK_VALID_MASK` (stripping bits
+/// Covers all `HOOK_COUNT` bits (`0..48`) in `HOOK_VALID_MASK` (stripping bits
 /// `45..63`) and emits dispatch code only for child slots subscribed to each
 /// bit, skipping empty or unsubscribed children without shifting later slot
 /// offsets. Like `emit_bmod_entry_shim`, hooks run with 0 arguments
@@ -1700,7 +1702,8 @@ pub fn emit_fused_bmod_shim_checked(
     } else {
         b.push_str("    let filter_slot: bool = (hook_arg & BMOD_DISPATCH_SLOT_TAG) != 0u64\n")
         b.push_str("    let target_slot: u64 = (hook_arg >> BMOD_DISPATCH_SLOT_SHIFT) & 0xFFu64\n")
-        b.push_str("    let hook_bit: u64 = hook_arg & ")
+        b.push_str("    let raw_hook: u64 = if filter_slot { if (hook_arg & BMOD_DISPATCH_INDEX_TAG) != 0u64 { 1u64 << (hook_arg & 0x3Fu64) } else { hook_arg & 0x0000_FFFF_FFFF_FFFFu64 } } else { hook_arg }\n")
+        b.push_str("    let hook_bit: u64 = raw_hook & ")
         push_hex_u64(mut b, HOOK_VALID_MASK)
         b.push_str("u64\n")
         b.push_str("    if (hook_bit & BMOD_HOOKS_MASK) == 0u64 {\n")

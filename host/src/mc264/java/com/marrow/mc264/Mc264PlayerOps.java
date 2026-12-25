@@ -553,6 +553,9 @@ public final class Mc264PlayerOps {
         if (subOp == PlayerOpsCodec.SUB_MESSAGE) {
             return handleMessage(srv, mcId, payload, offset, length);
         }
+        if (subOp == PlayerOpsCodec.SUB_SPAWN_XP_ORB) {
+            return adapter.xpOrbBridge().handleSpawnXpOrb(adapter, payload, offset, length);
+        }
         ServerPlayer sp = findPlayerByMcId(srv, mcId);
         if (sp == null) {
             // Player disconnected between hook emission and drain; treat as consumed.
@@ -705,6 +708,12 @@ public final class Mc264PlayerOps {
                 }
                 yield true;
             }
+            case PlayerOpsCodec.SUB_TAKE_ENTITY ->
+                adapter.xpOrbBridge().handleTakeEntity(srv, adapter, sp, payload, offset, length);
+            case PlayerOpsCodec.SUB_SET_XP_DELAY ->
+                adapter.xpOrbBridge().handleSetXpDelay(sp, payload, offset, length);
+            case PlayerOpsCodec.SUB_ABSORB_XP_BATCH ->
+                adapter.xpOrbBridge().handleAbsorbXpBatch(sp, adapter, payload, offset, length);
             default -> false;
         };
     }
@@ -884,6 +893,11 @@ public final class Mc264PlayerOps {
                 syncDamagePlayerItem(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENDER_CHEST_SLOTS ->
                 syncEnderChestSlots(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
+                 PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,
+                 PlayerOpsCodec.SYNC_OP_ENTITY_DATA_SET ->
+                adapter.xpOrbBridge().handleSyncCall(srv, adapter, op, in, inLen, out, outCap);
             default -> -1;
         };
     }

@@ -3363,6 +3363,13 @@ priv layer V2tGatedCloseWorldWrite(
     fn grant_advancement(player_id: u32, adv_id: str, criterion: str) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.grant_advancement(player_id, adv_id, criterion) } }
     fn component_merge(base_meta_id: u32, overlay_mcp1: [u8]) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.component_merge(base_meta_id, overlay_mcp1) } }
     fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_slot_container_extract(player_id, slot, item_hash, meta_id, max_count) } }
+    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.xp_orb_set(entity, value, count, age, mask) } }
+    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_take_entity(player_id, entity, amount) } }
+    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_set_xp_delay(player_id, ticks) } }
+    fn player_absorb_xp_batch(player_id: u32, buckets: [marrow.XpAbsorbBucket], direct_xp: u64) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_absorb_xp_batch(player_id, buckets, direct_xp) } }
+    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.entity_data_set(entity, data) } }
+    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32 { provide { marrow.SimHost(s) } { marrow.WorldWrite.player_add_xp_levels(player_id, delta_levels) } }
+    fn spawn_xp_orb(dim: i32, pos: marrow.Vec3d, amount: i32) -> bool { provide { marrow.SimHost(s) } { marrow.WorldWrite.spawn_xp_orb(dim, pos, amount) } }
 }
 
 priv fn v2t_forge_interact_event(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> marrow.EventContext {

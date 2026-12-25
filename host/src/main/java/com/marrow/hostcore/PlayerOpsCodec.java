@@ -27,6 +27,14 @@ public final class PlayerOpsCodec {
     public static final int SUB_MESSAGE = 9;
     /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code PlayerAdvancements.award} (12 + adv + crit B). */
     public static final int SUB_GRANT_ADVANCEMENT = 10;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code LivingEntity.take(Entity, int)} pickup packet (20 B). */
+    public static final int SUB_TAKE_ENTITY = 11;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: set {@code Player.takeXpDelay} (12 B). */
+    public static final int SUB_SET_XP_DELAY = 12;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: batch Mending ({@code REPAIR_WITH_XP}) + XP grant (20 + 12*n B). */
+    public static final int SUB_ABSORB_XP_BATCH = 13;
+    /** {@link HostAbi#CMD_PLAYER_OP} sub-op: {@code ExperienceOrb.award(ServerLevel, Vec3, int)} (40 B). */
+    public static final int SUB_SPAWN_XP_ORB = 14;
 
     /** {@link #SUB_SET_FOOD} flag bit 0: update food level. */
     public static final int FOOD_MASK_FOOD = 1;
@@ -82,6 +90,14 @@ public final class PlayerOpsCodec {
     public static final int SYNC_OP_DAMAGE_PLAYER_ITEM = 1;
     /** Synchronous host upcall opcode: read a player's 27-slot Ender Chest. */
     public static final int SYNC_OP_ENDER_CHEST_SLOTS = 2;
+    /** Synchronous host upcall opcode: read {@code ExperienceOrb} {@code value/count/age/health}. */
+    public static final int SYNC_OP_XP_ORB_GET = 3;
+    /** Synchronous host upcall opcode: update {@code ExperienceOrb} {@code value/count/age}. */
+    public static final int SYNC_OP_XP_ORB_SET = 4;
+    /** Synchronous host upcall opcode: read mod-scoped entity {@code CUSTOM_DATA} byte array. */
+    public static final int SYNC_OP_ENTITY_DATA_GET = 5;
+    /** Synchronous host upcall opcode: write or delete mod-scoped entity {@code CUSTOM_DATA} byte array. */
+    public static final int SYNC_OP_ENTITY_DATA_SET = 6;
 
     /** Exact request byte size of {@link #SYNC_OP_DAMAGE_PLAYER_ITEM}. */
     public static final int SYNC_DAMAGE_REQ_BYTES = 12;

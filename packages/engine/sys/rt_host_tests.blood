@@ -13,7 +13,7 @@ priv const RT_TEST_HOST_FLAG_HEADLESS: u32 = 1u32
 priv const RT_TEST_QUERY_BOOT_US: u64 = 1u64
 priv const RT_TEST_QUERY_MOD_LIST_JSON: u64 = 3u64
 priv const RT_TEST_QUERY_ABI_SCHEMA_HASH: u64 = 13u64
-priv const RT_TEST_ABI_SCHEMA_HASH: u64 = 0x91BB175C2DA2780Du64
+priv const RT_TEST_ABI_SCHEMA_HASH: u64 = 0xFCFF118FD76C8DA1u64
 priv const RT_TEST_HOOK_CLIENT_TICK: u64 = 1u64 << 2u64
 
 priv fn rt_test_last_error_str() -> str needs { SysC } {

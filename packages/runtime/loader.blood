@@ -6973,6 +6973,8 @@ priv fn svc_dispatch_world_read(
         }
         let target: ai.EntityId = rtw_entity_target(mut b_sl[0u64], eid)
         svc_reply_u64(out_ptr, out_cap, target.bits)
+    } else if op >= marrow.OP_WR_XP_ORB_EVENT && op <= marrow.OP_WR_ENTITY_DATA_GET {
+        svc_wr_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -7932,6 +7934,8 @@ priv fn svc_dispatch_world_write(
         svc_ww_player_ops(bh, op, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_WW_COMPONENT_MERGE || op == marrow.OP_WW_PLAYER_SLOT_CONTAINER_EXTRACT {
         svc_ww_item_comp(bh, op, in_bytes, out_ptr, out_cap)
+    } else if op >= marrow.OP_WW_XP_ORB_SET && op <= marrow.OP_WW_SPAWN_XP_ORB {
+        svc_ww_xp_orb(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -8238,8 +8242,10 @@ priv fn svc_op_uses_active_mod(svc_id: u32, op: u32) -> bool {
         op == marrow.OP_SAVE_SAVE_BLOB
             || op == marrow.OP_SAVE_LOAD_BLOB
             || op == marrow.OP_SAVE_MARK_DIRTY
+    } else if svc_id == abi_vtable.SVC_WORLD_READ {
+        op == marrow.OP_WR_ENTITY_DATA_GET
     } else if svc_id == abi_vtable.SVC_WORLD_WRITE {
-        op == marrow.OP_WW_STORAGE_TRANSFER || op == marrow.OP_WW_ACT
+        op == marrow.OP_WW_STORAGE_TRANSFER || op == marrow.OP_WW_ACT || op == marrow.OP_WW_ENTITY_DATA_SET
     } else {
         false
     }

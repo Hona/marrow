@@ -2146,6 +2146,15 @@ pub shareable service WorldRead {
     /// client hook (including in singleplayer with an integrated server) is denied on the vtable
     /// (`SVC_ERR_DENIED`) and returns `ai.ENTITY_NULL` through `WorldRead`.
     fn entity_target(entity: ai.EntityId) -> ai.EntityId
+    /// Returns the active `XpOrbEvent` during `HOOK_XP_ORB`, or `.None` outside `HOOK_XP_ORB`.
+    fn xp_orb_event() -> Option<XpOrbEvent>
+    /// Reads live `ExperienceOrb` `value`, `count`, `age`, and `health` for `entity`.
+    /// Returns `.None` when absent, not an `ExperienceOrb`, or called on a live client hook.
+    fn xp_orb_get(entity: ai.EntityId) -> Option<XpOrbInfo>
+    /// Reads this mod's persistent byte array stored under `entity`'s `DataComponents.CUSTOM_DATA`
+    /// (`marrow:mods.<mod_id>`), copying up to `out.len()` bytes into `out`. Returns the full stored
+    /// byte length (`>= 0`), `-1` when absent, or `-2` on error, unknown entity, or live client hook.
+    fn entity_data_get(entity: ai.EntityId, mut out: [u8]) -> i64
 }
 
 /// Fixed wire size in bytes of a `WorldRead.block_acks` reply (`sent: u32, confirmed: u32`, LE).
@@ -3345,6 +3354,26 @@ pub shareable service WorldWrite {
     /// `minecraft:container_loot` stacks and `count != 1`. Returns the exact count extracted.
     /// Server-only (`SVC_ERR_DENIED` outside server hooks on a live host).
     fn player_slot_container_extract(player_id: u32, slot: u16, item_hash: u64, meta_id: u32, max_count: u32) -> u32
+    /// Synchronously updates the selected `ExperienceOrb` fields (`XP_ORB_SET_*` mask).
+    /// Rejects `mask == 0`, unknown mask bits, `value < 0`, `count < 1`, or `age` outside `0..=32767`.
+    fn xp_orb_set(entity: ai.EntityId, value: i32, count: i32, age: i32, mask: u32) -> bool
+    /// Broadcasts vanilla's `LivingEntity.take(entity, amount)` pickup animation for `player_id`.
+    /// Queue before `entity_despawn(entity)` so tracking clients animate the orb/item before removal.
+    fn player_take_entity(player_id: u32, entity: ai.EntityId, amount: i32) -> bool
+    /// Sets `Player.takeXpDelay` to `ticks` (`>= 0`) on `player_id`. Server-only.
+    fn player_set_xp_delay(player_id: u32, ticks: i32) -> bool
+    /// Applies vanilla/datapack `REPAIR_WITH_XP` (Mending) across each `(value, count)` bucket in order
+    /// with `O(1)` fast-forward once no damaged repairable item remains, then awards leftover XP plus
+    /// `direct_xp` once, saturating `totalExperience` and `score` at `i32.MAX`. Max `4096` buckets.
+    fn player_absorb_xp_batch(player_id: u32, buckets: [XpAbsorbBucket], direct_xp: u64) -> bool
+    /// Synchronously writes (or deletes when `data` is empty) this mod's persistent byte array on
+    /// `entity`'s `DataComponents.CUSTOM_DATA` (`marrow:mods.<mod_id>`). Max `ENTITY_DATA_MAX_BYTES` (`60 KiB`).
+    fn entity_data_set(entity: ai.EntityId, data: [u8]) -> bool
+    /// Adds signed whole XP levels to `player_id` via `ServerPlayer.giveExperienceLevels`, preserving
+    /// `experienceProgress` when non-negative and clamping to `0..=i32.MAX`. Returns new level or `-1`.
+    fn player_add_xp_levels(player_id: u32, delta_levels: i32) -> i32
+    /// Spawns (or merges) experience orbs worth `amount` (`> 0`) at `pos` in `dim` via `ExperienceOrb.award`.
+    fn spawn_xp_orb(dim: i32, pos: Vec3d, amount: i32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
