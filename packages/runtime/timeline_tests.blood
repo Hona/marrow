@@ -1496,12 +1496,13 @@ test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
             let .Some(cfg) = rt_timeline_bcfg_read(wdir) else { assert false; return }
             assert cfg.schema == 1u64 && cfg.last_saved_unix_ms == t0 && cfg.last_server_tick == 24_000u64
             assert cfg.pack_hash == "deadbeef00112233" && cfg.max_ticks == TIMELINE_MAX_TICKS
+            assert !cfg.has_sim_activity
 
             // Empty factory (0 PortBus, 0 server-tick mods) -> returns 0 even after 24h.
             let t_24h: u64 = t0 + 86_400_000u64
             assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
 
-            // Add a server-tick mod -> now eligible!
+            // Add a server-tick mod alone (no PortBus ports, no note_sim_activity) -> still ineligible (#890).
             {
                 let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
                 let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
@@ -1509,6 +1510,22 @@ test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
                 tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK)
                 rt_box_put<RuntimeCore>(ch, move c_bx)
             }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t_24h};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+
+            // Register PortBus ports, save (records has_sim_activity = true), then clear PortBus
+            // so load= exercises persisted eligibility before machines re-register ports.
+            {
+                let bh_p: u64 = bridge_handle()
+                let bp_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh_p)
+                let bp_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bp_bx)
+                tlt_register_factory_ports(mut bp_sl[0u64], 4i64, 1i64)
+                rt_box_put<HostBridge>(bh_p, move bp_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t0}") == CTL_OK
+            let .Some(cfg_act) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert cfg_act.has_sim_activity
+            rt_clear_bridge_port_bus()
 
             // Clock skew & < 60s -> 0.
             assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0 - 1000u64};dedicated=0;headless=0;pack_hash=deadbeef00112233") == CTL_OK
@@ -1545,6 +1562,7 @@ test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
             assert q3.contains("\"pending_catchup\":null")
             let .Some(cfg2) = rt_timeline_bcfg_read(wdir) else { assert false; return }
             assert cfg2.last_saved_unix_ms == t_24h
+            assert cfg2.has_sim_activity
 
             // Snapshot / restore / malformed JSON via c_set_config ABI.
             assert sp_call_c_set_config(0u64, "marrow.ctl.sim.snapshot", "{\"label\":\"abi\",\"unix_ms\":42}") == 1i32
@@ -1564,6 +1582,7 @@ test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
                 pack_hash: "aaaa1111bbbb2222",
                 catchup_mode: CatchupMode.Off,
                 max_ticks: 1_234u64,
+                has_sim_activity: true,
             })
             assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=0;headless=0;pack_hash=aaaa1111bbbb2222") == CTL_OK
             let wdir_b: str = path_join(wdir, "world_b")
@@ -1575,6 +1594,7 @@ test "timeline_bcfg_roundtrip_skew_cap_and_ctl_abi" {
                 let t_bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(th)
                 let t_sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut t_bx)
                 assert t_sl[0u64].file_catchup_mode == CatchupMode.Prompt
+                assert !t_sl[0u64].file_has_sim_activity
                 assert t_sl[0u64].max_ticks == TIMELINE_MAX_TICKS
                 assert t_sl[0u64].pack_hash == TL_DEFAULT_PACK_HASH
                 rt_box_put<TimelineBox>(th, move t_bx)
@@ -2919,6 +2939,21 @@ priv fn tlt_read_sim_activity_seq(bh: u64) -> u64 {
     seq
 }
 
+priv fn tlt_read_session_sim_activity(bh: u64) -> bool {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let seen: bool = b_sl[0u64].session_sim_activity
+    rt_box_put<HostBridge>(bh, move b_bx)
+    seen
+}
+
+priv fn tlt_set_session_sim_activity(bh: u64, val: bool) {
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].session_sim_activity = val
+    rt_box_put<HostBridge>(bh, move b_bx)
+}
+
 priv fn tlt_assert_receipt(core: RuntimeCore, want_req: u64, want_run: u64, want_reason: str) needs { RtC } {
     let js: str = rt_timeline_build_json(core)
     let raw: [u8] = js
@@ -2973,7 +3008,20 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
         assert !rt_audio_tick_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_NOTE_SIM_ACTIVITY)
         assert !rt_job_worker_svc_op_allowed(abi_vtable.SVC_CORE, marrow.OP_CORE_NOTE_SIM_ACTIVITY)
 
-        // 1. SIM_CMD_LIVE + server hook -> zero-alloc no-op.
+        // 1a. SIM_CMD_LIVE + client hook -> zero-alloc no-op (neither seq nor session latch).
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
+            assert !b_sl[0u64].session_sim_activity
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        assert tlt_read_sim_activity_seq(bh) == 0u64
+        assert !tlt_read_session_sim_activity(bh)
+
+        // 1b. SIM_CMD_LIVE + server hook -> zero-alloc, leaves seq at 0, latches session_sim_activity.
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
@@ -2983,6 +3031,7 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
         }
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
         assert tlt_read_sim_activity_seq(bh) == 0u64
+        assert tlt_read_session_sim_activity(bh)
 
         // 2. SIM_CMD_COALESCE + client hook -> zero-alloc no-op.
         {
@@ -2990,12 +3039,14 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
             rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_COALESCE)
             b_sl[0u64].is_server_hook = false
+            b_sl[0u64].session_sim_activity = false
             rt_box_put<HostBridge>(bh, move b_bx)
         }
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
         assert tlt_read_sim_activity_seq(bh) == 0u64
+        assert !tlt_read_session_sim_activity(bh)
 
-        // 3. SIM_CMD_COALESCE + server hook -> increments with 0 heap allocations.
+        // 3. SIM_CMD_COALESCE + server hook -> increments seq and latches session_sim_activity (0 allocs).
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
@@ -3005,6 +3056,7 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
         assert tlt_read_sim_activity_seq(bh) == 2u64
+        assert tlt_read_session_sim_activity(bh)
 
         // 4. Non-empty request (both <= 256 B and > 256 B) -> SVC_ERR_BAD_ARG, zero-alloc, unchanged.
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, bad_in, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
@@ -3021,10 +3073,12 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
         assert tlt_read_sim_activity_seq(bh) == 2u64
         RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
 
-        // 6. SIM_CMD_FORECAST resets on enter, increments, and wraps cleanly from std.u64.MAX to 0.
+        // 6. SIM_CMD_FORECAST resets seq on enter, increments, wraps from std.u64.MAX to 0,
+        //    and never latches session_sim_activity (dry-run isolation).
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].session_sim_activity = false
             rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_FORECAST)
             assert b_sl[0u64].sim_activity_seq == 0u64
             b_sl[0u64].sim_activity_seq = std.u64.MAX
@@ -3034,14 +3088,17 @@ test "timeline_note_sim_activity_dispatch_and_gating" {
         assert tlt_read_sim_activity_seq(bh) == 0u64
         assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
         assert tlt_read_sim_activity_seq(bh) == 1u64
+        assert !tlt_read_session_sim_activity(bh)
 
-        // 7. Leaving simulation mode resets sim_activity_seq to 0.
+        // 7. Leaving simulation mode resets sim_activity_seq to 0 while preserving session_sim_activity.
         {
             let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
             let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].session_sim_activity = true
             rt_sim_sink_leave(mut b_sl[0u64])
             b_sl[0u64].is_server_hook = false
             assert b_sl[0u64].sim_activity_seq == 0u64
+            assert b_sl[0u64].session_sim_activity
             rt_box_put<HostBridge>(bh, move b_bx)
         }
     }
@@ -3170,7 +3227,9 @@ test "timeline_note_sim_activity_quiet_window_and_caps" {
                 tlt_assert_receipt(c_sl[0u64], TIMELINE_MAX_TICKS, 64u64, "budget_ms")
                 assert tlt_read_sim_activity_seq(bh) == 0u64
 
-                // 6. Non-exact forecast honors note_sim_activity, rolls back mod state, and clears seq.
+                // 6. Non-exact forecast honors note_sim_activity, rolls back mod state, clears seq,
+                //    and does not latch session_sim_activity (including rollback HOOK_WORLD_LOAD).
+                tlt_set_session_sim_activity(bh, false)
                 let s5: TltBatchState = std.hot.box_take<TltBatchState>(sh)
                 s5.ore = 8i64
                 s5.ingot = 0i64
@@ -3188,6 +3247,7 @@ test "timeline_note_sim_activity_quiet_window_and_caps" {
                     let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
                     assert b_sl[0u64].sim_cmd_mode == SIM_CMD_LIVE
                     assert b_sl[0u64].sim_activity_seq == 0u64
+                    assert !b_sl[0u64].session_sim_activity
                     rt_box_put<HostBridge>(bh, move b_bx)
                 }
 
@@ -3402,5 +3462,243 @@ test "timeline_sim_sink_drop_item_ex_coalesce_forecast_and_bounds" {
         assert b_off.sim.ei.drops.len() == 1u64
         rt_sim_sink_leave(mut b_off)
         b.world_borrowed = false
+    }
+}
+
+test "timeline_catchup_only_offered_when_world_active" {
+    // 1. Codec: legacy schema 1 without has_sim_activity and invalid values default to false
+    //    while preserving catchup_mode and max_ticks; true/false round-trip cleanly.
+    let legacy_raw: str = "schema = 1\nlast_saved_unix_ms = 1000\nlast_server_tick = 5\nlast_world_time = 5\npack_hash = \"abcdef01\"\ncatchup_mode = \"off\"\nmax_ticks = 4321\n"
+    let .Some(legacy_cfg) = rt_timeline_bcfg_decode(legacy_raw) else { assert false; return }
+    assert !legacy_cfg.has_sim_activity
+    assert legacy_cfg.catchup_mode == CatchupMode.Off
+    assert legacy_cfg.max_ticks == 4_321u64
+
+    let bad_raw: str = "schema = 1\nlast_saved_unix_ms = 1000\nhas_sim_activity = maybe\n"
+    let .Some(bad_cfg) = rt_timeline_bcfg_decode(bad_raw) else { assert false; return }
+    assert !bad_cfg.has_sim_activity
+
+    let enc_true: str = rt_timeline_bcfg_encode(TimelineBcfg {
+        schema: 1u64,
+        last_saved_unix_ms: 2_000u64,
+        last_server_tick: 10u64,
+        last_world_time: 10i64,
+        pack_hash: "0123456789abcdef",
+        catchup_mode: CatchupMode.Prompt,
+        max_ticks: 576_000u64,
+        has_sim_activity: true,
+    })
+    assert enc_true.contains("has_sim_activity = true\n")
+    let .Some(dec_true) = rt_timeline_bcfg_decode(enc_true) else { assert false; return }
+    assert dec_true.has_sim_activity
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv } {
+        let ok_run: bool = try {
+            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("marrow_tl_890_")?
+            let wdir: str = td.path().clone()
+            defer std.r#test.TempDir.close_quiet(move td)
+            let wdir_other: str = path_join(wdir, "other")
+            std.sys.Fs.make_dir_all(wdir_other)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            rt_shutdown()
+            sp_reset_clean_core_flags()
+            defer {
+                rt_shutdown()
+                sp_reset_clean_core_flags()
+            }
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, 0u32)
+            assert rt_init(f_addr, 0u64) == 0i32
+
+            let bh: u64 = bridge_handle()
+            let slot: u32 = 0u32
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+            let t0: u64 = 1_766_620_800_000u64
+            // 1m 41s offline (2,020 ticks), matching the #890 report.
+            let away_ms: u64 = 101_000u64
+            let ph: str = "1122334455667788"
+            let bcfg_path: str = path_join(path_join(wdir, save.WORLD_SAVE_REL_DIR), TIMELINE_BCFG_FILE)
+
+            assert sp_call_c_set_config(0u64, "world_dir", wdir) == CTL_OK
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_SERVER_TICK)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+
+            // 2. Non-factory server-tick mod (no PortBus ports, no server-hook note_sim_activity):
+            //    client-hook and forecast pulses plus Save.mark_dirty must not mark the world active.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t0};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = false
+                save.DirtySaveTracker.mark_dirty(mut b_sl[0u64].dirty_saves, 0u64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_sim_sink_enter(mut b_sl[0u64], SIM_CMD_FORECAST)
+                b_sl[0u64].is_server_hook = true
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                rt_sim_sink_leave(mut b_sl[0u64])
+                b_sl[0u64].is_server_hook = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t0};dedicated=0;pack_hash=${ph}") == CTL_OK
+            let .Some(c_idle) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert !c_idle.has_sim_activity
+
+            let t1: u64 = t0 + away_ms
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t1};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+            // Also stays skipped in `auto` mode.
+            assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "auto") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t1};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+            // Manual /marrow timeline (0xFF02) and manual /marrow catchup <ticks> still work.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "0xFF02") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.ui.open_builtin", "close") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.start_ff", "{\"ticks\":100,\"reason\":\"catchup\"}") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.cancel_ff", "") == CTL_OK
+            assert sp_call_c_set_config(0u64, "marrow.catchup.mode", "prompt") == CTL_OK
+
+            // 3. PortBus machine world with deferred registration on next load, plus skip & dismantle.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                tlt_register_factory_ports(mut b_sl[0u64], 8i64, 0i64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t1};dedicated=0;pack_hash=${ph}") == CTL_OK
+            rt_clear_bridge_port_bus()
+            let t2: u64 = t1 + away_ms
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t2};dedicated=0;headless=0;pack_hash=${ph}") == 1i32
+            assert tlt_query_timeline_str().contains("\"ticks\":2020")
+            // Skipping before ports re-register keeps has_sim_activity = true in timeline.bcfg.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.skip_catchup", "${t2}") == CTL_OK
+            let .Some(c_skip) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert c_skip.has_sim_activity
+            // Normal save after all machines are gone writes has_sim_activity = false.
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t2};dedicated=0;pack_hash=${ph}") == CTL_OK
+            let .Some(c_gone) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert !c_gone.has_sim_activity
+            let t3: u64 = t2 + away_ms
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t3};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+
+            // 4. Internal-only Core.note_sim_activity() world (0 PortBus ports):
+            //    stays latched across multiple saves in one session, clears on load, and
+            //    clears in timeline.bcfg after a subsequent idle session saves.
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = true
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert tlt_note_sim_activity_dispatch_zero_alloc(slot, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                b_sl[0u64].is_server_hook = false
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t3};dedicated=0;pack_hash=${ph}") == CTL_OK
+            let t3_quit: u64 = t3 + 5_000u64
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t3_quit};dedicated=0;pack_hash=${ph}") == CTL_OK
+            let .Some(c_note) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert c_note.has_sim_activity
+            let t4: u64 = t3_quit + away_ms
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t4};dedicated=0;headless=0;pack_hash=${ph}") == 1i32
+            assert !tlt_read_session_sim_activity(bh)
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "save=${t4};dedicated=0;pack_hash=${ph}") == CTL_OK
+            let .Some(c_after_idle) = rt_timeline_bcfg_read(wdir) else { assert false; return }
+            assert !c_after_idle.has_sim_activity
+            let t5: u64 = t4 + away_ms
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t5};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+
+            // 5. Legacy schema 1 file (no has_sim_activity key): skipped when PortBus is empty,
+            //    still offered when HOOK_WORLD_LOAD already registered PortBus ports.
+            let legacy_file: str = "schema = 1\nlast_saved_unix_ms = ${t4}\nlast_server_tick = 1\nlast_world_time = 1\npack_hash = \"${ph}\"\ncatchup_mode = \"prompt\"\nmax_ticks = 576000\n"
+            std.sys.Fs.write(bcfg_path, std.bytes.of_str(legacy_file))?
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t5};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            {
+                let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+                let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+                tlt_register_factory_ports(mut b_sl[0u64], 2i64, 0i64)
+                rt_box_put<HostBridge>(bh, move b_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t5};dedicated=0;headless=0;pack_hash=${ph}") == 1i32
+
+            // 6. Client-only mod or 0 mods: never offered even with has_sim_activity = true and live ports.
+            assert rt_timeline_bcfg_write(wdir, TimelineBcfg {
+                schema: 1u64,
+                last_saved_unix_ms: t4,
+                last_server_tick: 1u64,
+                last_world_time: 1i64,
+                pack_hash: ph.clone(),
+                catchup_mode: CatchupMode.Prompt,
+                max_ticks: TIMELINE_MAX_TICKS,
+                has_sim_activity: true,
+            })
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                tlt_install_mock_mod(mut c_sl[0u64], wire.HOOK_CLIENT_TICK)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t5};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+            {
+                let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+                let c_bx: std.Box<RuntimeCore> = rt_box_take<RuntimeCore>(ch)
+                let c_sl: [RuntimeCore] = std.Box.view_of_mut<RuntimeCore>(mut c_bx)
+                c_sl[0u64].loader.slots[0u64].active = false
+                c_sl[0u64].loader.slots[0u64].hooks_mask = 0u64
+                loader_refresh_hooks(mut c_sl[0u64].loader)
+                rt_box_put<RuntimeCore>(ch, move c_bx)
+            }
+            assert sp_call_c_set_config(0u64, "marrow.ctl.sim.world_time_ms", "load=${t5};dedicated=0;headless=0;pack_hash=${ph}") == CTL_OK
+            assert tlt_query_timeline_str().contains("\"pending_catchup\":null")
+
+            // 7. session_sim_activity resets on HOOK_WORLD_LOAD, world_dir change/clear,
+            //    reset_all_bridge_slot_states, and rt_timeline_reset.
+            tlt_set_session_sim_activity(bh, true)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert !tlt_read_session_sim_activity(bh)
+
+            tlt_set_session_sim_activity(bh, true)
+            assert sp_call_c_set_config(0u64, "world_dir", wdir_other) == CTL_OK
+            assert !tlt_read_session_sim_activity(bh)
+
+            tlt_set_session_sim_activity(bh, true)
+            assert sp_call_c_set_config(0u64, "world_dir", "") == CTL_OK
+            assert !tlt_read_session_sim_activity(bh)
+
+            tlt_set_session_sim_activity(bh, true)
+            reset_all_bridge_slot_states()
+            assert !tlt_read_session_sim_activity(bh)
+
+            tlt_set_session_sim_activity(bh, true)
+            rt_timeline_reset()
+            assert !tlt_read_session_sim_activity(bh)
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok_run
     }
 }

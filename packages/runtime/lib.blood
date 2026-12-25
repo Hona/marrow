@@ -12524,6 +12524,7 @@ priv fn rt_dispatch_world_load_core(
     if bh != 0u64 {
         let b_wl_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_wl_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_wl_bx)
+        b_wl_sl[0u64].session_sim_activity = false
         rt_world_meta_clear_local(mut b_wl_sl[0u64])
         rt_bulk_net_reset_world(mut b_wl_sl[0u64])
         rt_lossy_net_reset_world(mut b_wl_sl[0u64])
@@ -15409,6 +15410,7 @@ priv fn apply_config_inner(
             }
         }
         if cleared_world_dir || world_dir_changed {
+            b_sl87[0u64].session_sim_activity = false
             core.bot_dig_watch = BotDigWatch.empty()
             agent.clear_client_player_pose(mut core.agent)
         }

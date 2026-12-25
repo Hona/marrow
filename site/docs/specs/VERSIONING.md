@@ -132,7 +132,7 @@ Every fused `.clot` writes a canonical `MMET` subtable inside `SECT_BIN_TABLES` 
 ## 6. World Saves, Worldgen, and Downgrade Protection
 
 - **No numeric IDs in saves:** `MCNT` assigns `defId = baseDefIndex + i`, which shifts when mods are added or removed. Mid-world `APPEND_ONLY` loads (used by live `/mod` and `POST /pack/load`) preserve existing in-memory `defId`s via `AppendDefTable` for the current session, but mods and core MUST still persist `xxh64("ns:path")` and `save.SchemaPlan` versions, never raw `defId`, `mod_slot`, or numeric `BlockState` IDs.
-- **Singleplayer timeline metadata (`<world>/data/marrow/timeline.bcfg`):** Written atomically (schema `1`) on singleplayer saves only, recording `last_saved_unix_ms`, `last_server_tick`, `last_world_time`, `pack_hash`, `catchup_mode`, and `max_ticks`. A changed `pack_hash` warns on load instead of silently auto-simulating.
+- **Singleplayer timeline metadata (`<world>/data/marrow/timeline.bcfg`):** Written atomically (schema `1`) on singleplayer saves only, recording `last_saved_unix_ms`, `last_server_tick`, `last_world_time`, `pack_hash`, `catchup_mode`, `max_ticks`, and `has_sim_activity` (optional in older schema `1` files, defaulting to `false`). A changed `pack_hash` warns on load instead of silently auto-simulating.
 - **Worldgen stability:** Patch releases (`x.y.Z`) of Marrow or a modpack MUST NOT alter noise, biome, or structure output for an existing seed. Breaking worldgen changes require a minor/major bump and must stay opt-in for existing worlds.
 - **World lock snapshot (`<world>/.marrow/pack.lock.json`):** Written atomically (temp file + replace) on `HostCoreRuntime.onWorldSave`:
   ```json

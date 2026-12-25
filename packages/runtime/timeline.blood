@@ -118,6 +118,9 @@ pub struct TimelineBcfg {
     pub catchup_mode: CatchupMode
     /// Per-world maximum catch-up ticks (clamped to `TIMELINE_MAX_TICKS`).
     pub max_ticks: u64
+    /// `true` when the last saved session had registered `PortBus` ports or a
+    /// server-hook `Core.note_sim_activity` pulse (defaults to `false` when absent).
+    pub has_sim_activity: bool
 }
 
 /// One retained in-memory factory snapshot inside `SnapshotStore`.
@@ -323,6 +326,8 @@ pub struct TimelineBox {
     pub catchup_mode_explicit: bool
     /// Last `catchup_mode` loaded from `timeline.bcfg`.
     pub file_catchup_mode: CatchupMode
+    /// Last `has_sim_activity` loaded from or written to `timeline.bcfg`.
+    pub file_has_sim_activity: bool
     /// Last `max_ticks` loaded from `timeline.bcfg` (clamped to `TIMELINE_MAX_TICKS`).
     pub max_ticks: u64
     /// Last pack hash reported by `marrow.ctl.sim.world_time_ms`.
@@ -358,6 +363,7 @@ pub fn TimelineBox.new() -> TimelineBox {
         catchup_mode: CatchupMode.Prompt,
         catchup_mode_explicit: false,
         file_catchup_mode: CatchupMode.Prompt,
+        file_has_sim_activity: false,
         max_ticks: TIMELINE_MAX_TICKS,
         pack_hash: TL_DEFAULT_PACK_HASH,
         last_dedicated: false,
@@ -546,7 +552,8 @@ pub fn rt_timeline_has_active_job() -> bool needs { RtC } {
 }
 
 /// Drops and zeroes both `SLOT_TIMELINE` (`9`) and `SLOT_SIM_SINK` (`12`) when allocated,
-/// and clears `HostBridge.sim_cmd_mode` / `sim_sink_handle` on `SLOT_BRIDGE` when present.
+/// and clears `HostBridge.sim_cmd_mode`, `sim_sink_handle`, and `session_sim_activity`
+/// on `SLOT_BRIDGE` when present.
 ///
 /// Callers must NOT currently hold `SLOT_BRIDGE` taken via `rt_box_take`.
 pub fn rt_timeline_reset() needs { RtC } {
@@ -556,6 +563,7 @@ pub fn rt_timeline_reset() needs { RtC } {
         let _dropped: bool = rt_slot_try_drop<TimelineBox>(h)
     }
     rt_sim_sink_reset()
+    tl_clear_bridge_session_activity()
 }
 
 /// Validates and applies the public `marrow.catchup.mode` config key (`"prompt" | "auto" | "off"`).
@@ -637,8 +645,9 @@ priv fn tl_set_bridge_sim_mode(mode: u8, is_server: bool) needs { RtC } {
     rt_box_put<HostBridge>(bh, move b_bx)
 }
 
+@budget(max_heap_allocs: 0)
 priv fn tl_bridge_port_bus_len() -> u64 needs { RtC } {
-    let bh: u64 = bridge_handle()
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
     if bh == 0u64 {
         return 0u64
     }
@@ -647,6 +656,32 @@ priv fn tl_bridge_port_bus_len() -> u64 needs { RtC } {
     let n: u64 = world_mirror.PortBus.len(b_sl[0u64].port_bus)
     rt_box_put<HostBridge>(bh, move b_bx)
     n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_bridge_has_sim_activity() -> bool needs { RtC } {
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+    if bh == 0u64 {
+        return false
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    let active: bool = b_sl[0u64].session_sim_activity
+        || world_mirror.PortBus.len(b_sl[0u64].port_bus) > 0u64
+    rt_box_put<HostBridge>(bh, move b_bx)
+    active
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tl_clear_bridge_session_activity() needs { RtC } {
+    let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+    if bh == 0u64 {
+        return
+    }
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    b_sl[0u64].session_sim_activity = false
+    rt_box_put<HostBridge>(bh, move b_bx)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1988,7 +2023,7 @@ priv fn tl_bcfg_dir(world_dir: str) -> str {
 
 /// Encodes `cfg` in the canonical `timeline.bcfg` text format.
 pub fn rt_timeline_bcfg_encode(cfg: TimelineBcfg) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(224u64)
     let ph: str = if tl_is_valid_hex(cfg.pack_hash) { cfg.pack_hash.clone() } else { TL_DEFAULT_PACK_HASH }
     let mt: u64 = if cfg.max_ticks > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { cfg.max_ticks }
     out.push_str("schema = ")
@@ -2005,6 +2040,8 @@ pub fn rt_timeline_bcfg_encode(cfg: TimelineBcfg) -> str {
     out.push_str(tl_mode_to_str(cfg.catchup_mode))
     out.push_str("\"\nmax_ticks = ")
     out.push_u64(mt)
+    out.push_str("\nhas_sim_activity = ")
+    out.push_str(if cfg.has_sim_activity { "true" } else { "false" })
     out.push_byte('\n')
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
@@ -2042,6 +2079,9 @@ pub fn rt_timeline_bcfg_decode(raw: [u8]) -> Option<TimelineBcfg> {
         .None => TIMELINE_MAX_TICKS,
     }
     let max_ticks: u64 = if max_ticks_raw > TIMELINE_MAX_TICKS { TIMELINE_MAX_TICKS } else { max_ticks_raw }
+    // Keep schema 1 backward compatible: older files without this key default to false
+    // so existing per-world catchup_mode and max_ticks stay intact.
+    let has_sim_activity: bool = bcfg.BcfgDoc.get_bool_or(doc, "has_sim_activity", false)
     .Some(TimelineBcfg {
         schema,
         last_saved_unix_ms,
@@ -2050,6 +2090,7 @@ pub fn rt_timeline_bcfg_decode(raw: [u8]) -> Option<TimelineBcfg> {
         pack_hash: move pack_hash,
         catchup_mode,
         max_ticks,
+        has_sim_activity,
     })
 }
 
@@ -2202,6 +2243,7 @@ priv fn tl_handle_world_time_ms(
         if skip_ded || core.world_dir.len() == 0u64 {
             return CTL_OK
         }
+        let has_act: bool = tl_bridge_has_sim_activity()
         let cfg: TimelineBcfg = TimelineBcfg {
             schema: TIMELINE_BCFG_SCHEMA,
             last_saved_unix_ms: unix_ms,
@@ -2210,8 +2252,16 @@ priv fn tl_handle_world_time_ms(
             pack_hash: move ph_use,
             catchup_mode: mode_use,
             max_ticks: mt_use,
+            has_sim_activity: has_act,
         }
-        return if rt_timeline_bcfg_write(core.world_dir, cfg) { CTL_OK } else { SIM_ERR_IO }
+        if !rt_timeline_bcfg_write(core.world_dir, cfg) {
+            return SIM_ERR_IO
+        }
+        let bx_s: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+        let sl_s: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx_s)
+        sl_s[0u64].file_has_sim_activity = has_act
+        rt_box_put<TimelineBox>(h, move bx_s)
+        return CTL_OK
     }
 
     // `load=` path
@@ -2229,12 +2279,14 @@ priv fn tl_handle_world_time_ms(
         sl[0u64].last_dedicated = eff_ded
         sl[0u64].last_headless = eff_hl
         sl[0u64].file_catchup_mode = CatchupMode.Prompt
+        sl[0u64].file_has_sim_activity = false
         sl[0u64].max_ticks = TIMELINE_MAX_TICKS
         sl[0u64].pack_hash = if saw_ph { pack_hash.clone() } else { TL_DEFAULT_PACK_HASH.clone() }
         rt_box_put<TimelineBox>(h, move bx)
     }
     rt_sim_sink_clear()
     tl_set_bridge_sim_mode(SIM_CMD_LIVE, false)
+    tl_clear_bridge_session_activity()
     if eff_ded || core.world_dir.len() == 0u64 {
         return CTL_OK
     }
@@ -2245,6 +2297,7 @@ priv fn tl_handle_world_time_ms(
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
         sl[0u64].file_catchup_mode = cfg.catchup_mode
+        sl[0u64].file_has_sim_activity = cfg.has_sim_activity
         sl[0u64].max_ticks = cfg.max_ticks
         let m: CatchupMode = tl_effective_mode(sl[0u64], eff_hl)
         rt_box_put<TimelineBox>(h, move bx)
@@ -2257,8 +2310,12 @@ priv fn tl_handle_world_time_ms(
     if elapsed_ms < TIMELINE_MIN_CATCHUP_MS {
         return CTL_OK
     }
-    let has_factory: bool = tl_bridge_port_bus_len() > 0u64
-        || has_subscribed_dyn_mods_with(core, wire.HOOK_SERVER_TICK)
+    // Require a server-tick mod (otherwise fast-forward dispatches nothing) plus either
+    // saved session activity (covers machines that register ports after load and
+    // internal-only Core.note_sim_activity mods) or ports already registered on load.
+    let has_srv_mods: bool = has_subscribed_dyn_mods_with(core, wire.HOOK_SERVER_TICK)
+    let has_factory: bool = has_srv_mods
+        && (cfg.has_sim_activity || tl_bridge_port_bus_len() > 0u64)
     if !has_factory {
         return CTL_OK
     }
@@ -2306,7 +2363,7 @@ priv fn tl_handle_skip_catchup(core: RuntimeCore, payload: [u8]) -> i32 needs { 
     }
     let is_srv_host: bool = (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32
     let h: u64 = tl_ensure_slot()
-    let (skip_ded, ph_use, mode_use, mt_use): (bool, str, CatchupMode, u64) = {
+    let (skip_ded, ph_use, mode_use, mt_use, file_act): (bool, str, CatchupMode, u64, bool) = {
         let bx: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
         let sl: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx)
         sl[0u64].pending_catchup = .None
@@ -2318,12 +2375,16 @@ priv fn tl_handle_skip_catchup(core: RuntimeCore, payload: [u8]) -> i32 needs { 
             sl[0u64].file_catchup_mode
         }
         let mt: u64 = sl[0u64].max_ticks
+        let fa: bool = sl[0u64].file_has_sim_activity
         rt_box_put<TimelineBox>(h, move bx)
-        (sd, ph, md, mt)
+        (sd, ph, md, mt, fa)
     }
     if skip_ded || core.world_dir.len() == 0u64 {
         return CTL_OK
     }
+    // Preserve the loaded activity flag when skipping before machines finish
+    // re-registering ports; the next normal save records the live session state.
+    let has_act: bool = file_act || tl_bridge_has_sim_activity()
     let cfg: TimelineBcfg = TimelineBcfg {
         schema: TIMELINE_BCFG_SCHEMA,
         last_saved_unix_ms: unix_ms,
@@ -2332,8 +2393,16 @@ priv fn tl_handle_skip_catchup(core: RuntimeCore, payload: [u8]) -> i32 needs { 
         pack_hash: move ph_use,
         catchup_mode: mode_use,
         max_ticks: mt_use,
+        has_sim_activity: has_act,
     }
-    if rt_timeline_bcfg_write(core.world_dir, cfg) { CTL_OK } else { SIM_ERR_IO }
+    if !rt_timeline_bcfg_write(core.world_dir, cfg) {
+        return SIM_ERR_IO
+    }
+    let bx_k: std.Box<TimelineBox> = rt_box_take<TimelineBox>(h)
+    let sl_k: [TimelineBox] = std.Box.view_of_mut<TimelineBox>(mut bx_k)
+    sl_k[0u64].file_has_sim_activity = has_act
+    rt_box_put<TimelineBox>(h, move bx_k)
+    CTL_OK
 }
 
 // -----------------------------------------------------------------------------

@@ -774,9 +774,11 @@ pub shareable service Core {
     /// reset their `1,200`-tick quiet window instead of stopping early with
     /// `steady_state_idle`.
     ///
-    /// Zero-allocation and requires no extra capability. In live play (outside
-    /// fast-forward, catch-up, and forecast) and on client hooks it is a no-op;
-    /// it is denied inside `.AudioTick` and background `on_job` workers. Call it
+    /// Zero-allocation and requires no extra capability. In live play on a server
+    /// hook it only latches a per-session flag so singleplayer saves mark
+    /// `timeline.bcfg` eligible for offline catch-up (dry-run forecasts do not
+    /// set it). On client hooks it is a no-op; it is denied inside `.AudioTick`
+    /// and background `on_job` workers. Call it
     /// only on real progress (such as an active recipe tick or completion), never
     /// unconditionally every tick, or idle worlds will keep simulating until the
     /// requested tick count, `576,000`-tick cap, or wall-clock `max_ms` budget
