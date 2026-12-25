@@ -4377,6 +4377,15 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): Ui needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_DRAW_GPU_TEX, req)
     }
+    fn set_potion_color_override(potion_id_hash: u64, argb: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) || (potion_id_hash == 0u64 && argb != 0u32) {
+            return false
+        }
+        let req: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut req, 0u64, argb)
+        wire.put_u64_le(mut req, 4u64, potion_id_hash)
+        bmod_call_bool(ctx, abi_vtable.SVC_UI, OP_UI_SET_POTION_COLOR_OVERRIDE, req)
+    }
 }
 
 priv fn bmod_call_debug_blob(
@@ -5239,6 +5248,36 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let out: [u8; 4] = [0u8; 4]
         let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_BLOCK_TINT_BATCH, buf.view_of(), mut out)
         if rc < 4i32 { 0u32 } else { wire.get_u32_le(out, 0u64) }
+    }
+    fn capture_world_request_rect(stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32) -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u64
+        }
+        let req: [u8; 32] = [0u8; 32]
+        if !encode_capture_world_rect_req(mut req, stage, x, y, w, h, max_w, max_h, flags) {
+            return 0u64
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_GPU, OP_GPU_CAPTURE_WORLD_REQUEST_RECT, req)
+    }
+    fn set_held_canvas(hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 16] = [0u8; 16]
+        if !encode_held_canvas_req(mut req, hand, tex_id, frame_tex_id, mode, scale, stack_count) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_HELD_CANVAS, req)
+    }
+    fn set_item_frame_canvas(item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        if !encode_item_frame_canvas_req(mut req, item_hash, meta_id, tex_id, frame_tex_id, flags) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_SET_ITEM_FRAME_CANVAS, req)
     }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
@@ -7068,6 +7107,18 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         let slen: u64 = wire.get_u32_le(resp, 0u64).to_u64()
         if slen == 0u64 || slen > POTION_ID_MAX_BYTES || 4u64 + slen > rc.to_u64() { return .None }
         try { .Some(std.text.from_utf8_slice(resp[4u64..(4u64 + slen)])?) } catch { std.Malformed { .. } => .None }
+    }
+    fn lectern_get(dim: i32, x: i32, y: i32, z: i32) -> Option<LecternInfo> {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return .None }
+        let req: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut req, 0u64, dim)
+        wire.put_i32_le(mut req, 4u64, x)
+        wire.put_i32_le(mut req, 8u64, y)
+        wire.put_i32_le(mut req, 12u64, z)
+        let resp: [u8; 24] = [0u8; 24]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_LECTERN_GET, req, mut resp)
+        if rc != LECTERN_INFO_WIRE_BYTES.to_i32() { return .None }
+        decode_lectern_info(resp)
     }
     fn player_may_interact(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) { return false }
@@ -10390,6 +10441,12 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         wire.put_u32_le(mut req, 20u64, flags)
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_BLOCK_BLAST_RESISTANCE, req)
     }
+    fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) { return false }
+        let req: [u8; 28] = [0u8; 28]
+        if !encode_lectern_set_req(mut req, dim, x, y, z, op, page, player_id) { return false }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_LECTERN_SET, req)
+    }
 }
 
 priv fn bmod_call_loot_stacks(ctx: VtableCallCtx, mut out: [LootStack]) -> u32 needs { VtableInvoker } {
@@ -11547,5 +11604,26 @@ pub layer BmodFilesLayer(ctx: VtableCallCtx): Files needs { VtableInvoker } {
     }
     fn read(path: str, mut out: [u8]) -> i64 {
         bmod_call_files_chunked(ctx, OP_FILES_READ, path, false, mut out)
+    }
+    fn write_export(rel_path: str, bytes: [u8]) -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_FILES) {
+            return FILES_EXPORT_ERR_IO
+        }
+        let vrc: i32 = files_validate_export(rel_path, bytes)
+        if vrc != FILES_EXPORT_OK {
+            return vrc
+        }
+        let pb: [u8] = rel_path
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + pb.len() + bytes.len())
+        w.push_u32_le(pb.len().to_u32())
+        w.push_u32_le(bytes.len().to_u32())
+        w.push_bytes(pb)
+        if bytes.len() > 0u64 {
+            w.push_bytes(bytes)
+        }
+        let req: Vec<u8> = w.into_vec()
+        let resp: [u8; 4] = [0u8; 4]
+        let rc: i32 = bmod_invoke(ctx, abi_vtable.SVC_FILES, OP_FILES_WRITE_EXPORT, req.view_of(), mut resp)
+        if rc < 4i32 { FILES_EXPORT_ERR_IO } else { wire.get_i32_le(resp, 0u64) }
     }
 }

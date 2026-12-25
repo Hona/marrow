@@ -412,7 +412,7 @@ public final class Mc264ScreenHooks {
                     }
                 }
                 case ScreenMetaCodec.ACT_CONFIRM_OPEN_URL -> handleConfirmOpenUrl(mc, ad, rt, act.text());
-                case ScreenMetaCodec.ACT_OPEN_KNOWN_FOLDER -> handleOpenKnownFolder(mc, rt, act.byteArg());
+                case ScreenMetaCodec.ACT_OPEN_KNOWN_FOLDER -> handleOpenKnownFolder(mc, rt, act.byteArg(), act.text());
                 case ScreenMetaCodec.ACT_OPEN_VANILLA_SCREEN -> handleOpenVanillaScreen(mc, ad, act.byteArg());
                 case ScreenMetaCodec.ACT_SET_ACCEPT_MOD_DROP -> acceptModDrop = act.byteArg() != 0;
                 case ScreenMetaCodec.ACT_REQUEST_CURSOR -> {
@@ -604,21 +604,40 @@ public final class Mc264ScreenHooks {
         openVanillaChild(mc, ad, confirm);
     }
 
-    private static void handleOpenKnownFolder(Minecraft mc, HostCoreRuntime rt, int kind) {
+    private static void handleOpenKnownFolder(Minecraft mc, HostCoreRuntime rt, int kind, String modId) {
         if (mc == null || mc.gameDirectory == null || mc.gui == null || !(mc.gui.screen() instanceof MarrowScreen)) {
             return;
         }
         String sub = ScreenMetaCodec.knownFolderName(kind);
         if (sub == null) return;
-        Path dir = mc.gameDirectory.toPath().toAbsolutePath().normalize().resolve(sub);
-        try {
-            Files.createDirectories(dir);
-        } catch (IOException e) {
-            rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Could not create " + sub + ": " + e.getMessage());
-            return;
+        Path dir;
+        String label = sub;
+        if (kind == ScreenMetaCodec.FOLDER_MOD_EXPORTS) {
+            if (!com.marrow.hostcore.ModExportWriter.isValidModId(modId)) {
+                return;
+            }
+            label = sub + "/" + modId;
+            try {
+                dir = com.marrow.hostcore.ModExportWriter.ensureModExportDir(mc.gameDirectory.toPath(), modId);
+            } catch (IOException e) {
+                rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Could not create " + label + ": " + e.getMessage());
+                return;
+            }
+            if (dir == null) {
+                rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Refused unsafe export folder " + label);
+                return;
+            }
+        } else {
+            dir = mc.gameDirectory.toPath().toAbsolutePath().normalize().resolve(sub);
+            try {
+                Files.createDirectories(dir);
+            } catch (IOException e) {
+                rt.diagnostics().warn("OPEN_FOLDER_FAIL", "Could not create " + sub + ": " + e.getMessage());
+                return;
+            }
         }
         if (isHeadless(rt)) {
-            rt.diagnostics().info("HOST_ACTION_HEADLESS", "open_known_folder=" + sub);
+            rt.diagnostics().info("HOST_ACTION_HEADLESS", "open_known_folder=" + label);
         } else {
             Blaze3D.openPath(dir);
         }

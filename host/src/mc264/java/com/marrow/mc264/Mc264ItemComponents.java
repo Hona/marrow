@@ -83,6 +83,7 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
     private static final int MAX_BUNDLE_SEL_CACHE = 128;
     private static final long HASH_CUSTOM_DATA = Xxh64.hash(ComponentInternBridge.KEY_CUSTOM_DATA);
     private static final long HASH_BAR = Xxh64.hash(ComponentInternBridge.KEY_BAR);
+    private static final long HASH_PAGE_COUNT = Xxh64.hash(ComponentInternBridge.KEY_PAGE_COUNT);
 
     /** Client-injected dynamic item-name resolver (null on dedicated servers). */
     @FunctionalInterface
@@ -1313,6 +1314,31 @@ public final class Mc264ItemComponents implements HostQueryCodec.Handler {
         }
         int rgb = le32(raw, span[0] + 1) & 0x00FF_FFFF;
         return (width << 24) | rgb;
+    }
+
+    /**
+     * Reads the {@code MCP1} {@code marrow:page_count} {@code u16} LE value from {@code stack},
+     * returning {@code -1} when absent or malformed (caller clamps to {@code 1..=1024}).
+     */
+    static int readPageCount(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return -1;
+        }
+        CustomData cd = stack.get(DataComponents.CUSTOM_DATA);
+        if (cd == null || cd.isEmpty()) {
+            return -1;
+        }
+        CompoundTag tag = cd.copyTag();
+        Optional<byte[]> rawOpt = tag.getByteArray(Mc264StackSerializer.CUSTOM_DATA_RAW_MCP1_TAG);
+        if (rawOpt.isEmpty()) {
+            return -1;
+        }
+        byte[] raw = rawOpt.get();
+        int[] span = findCanonicalEntrySpan(raw, HASH_PAGE_COUNT);
+        if (span == null || span[1] != ComponentInternBridge.PAGE_COUNT_PAYLOAD_BYTES) {
+            return -1;
+        }
+        return (raw[span[0]] & 0xFF) | ((raw[span[0] + 1] & 0xFF) << 8);
     }
 
     // -----------------------------------------------------------------------

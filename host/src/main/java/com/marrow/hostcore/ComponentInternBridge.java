@@ -152,6 +152,10 @@ public final class ComponentInternBridge {
     public static final String KEY_BAR = "marrow:bar";
     /** Exact byte length of a {@link #KEY_BAR} payload ({@code 5}). */
     public static final int BAR_PAYLOAD_BYTES = 5;
+    /** Canonical key for Marrow's custom lectern-book page count ({@code marrow:page_count}, 2 bytes: {@code u16 LE}, clamped {@code 1..=1024}). */
+    public static final String KEY_PAGE_COUNT = "marrow:page_count";
+    /** Exact byte length of a {@link #KEY_PAGE_COUNT} payload ({@code 2}). */
+    public static final int PAGE_COUNT_PAYLOAD_BYTES = 2;
 
     private static final int ENCH_KIND_NUMERIC = 0;
     private static final int ENCH_KIND_NAMED = 1;

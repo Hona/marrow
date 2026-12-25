@@ -83,6 +83,7 @@ public final class ScreenMetaCodec {
     public static final int FOLDER_RESOURCEPACKS = 2;
     public static final int FOLDER_SHADERPACKS = 3;
     public static final int FOLDER_SCREENSHOTS = 4;
+    public static final int FOLDER_MOD_EXPORTS = 5;
 
     public static final int VANILLA_OPTIONS = 0;
     public static final int VANILLA_CREDITS = 1;
@@ -351,7 +352,20 @@ public final class ScreenMetaCodec {
                 if (u == null || bb.hasRemaining() || parseSafeConfirmUri(u) == null) yield null;
                 yield new ScreenAction(kind, ownerSlot, 0L, 0, u, null);
             }
-            case ACT_OPEN_KNOWN_FOLDER, ACT_OPEN_VANILLA_SCREEN, ACT_SET_ACCEPT_MOD_DROP, ACT_REQUEST_CURSOR -> {
+            case ACT_OPEN_KNOWN_FOLDER -> {
+                if (bb.remaining() < 4) yield null;
+                int arg = bb.get() & 0xFF;
+                bb.get();
+                bb.getShort();
+                if (arg == FOLDER_MOD_EXPORTS) {
+                    String modId = readStr(bb, ModExportWriter.MAX_MOD_ID_BYTES);
+                    if (modId == null || bb.hasRemaining() || !ModExportWriter.isValidModId(modId)) yield null;
+                    yield new ScreenAction(kind, ownerSlot, 0L, arg, modId, null);
+                }
+                if (bb.hasRemaining()) yield null;
+                yield new ScreenAction(kind, ownerSlot, 0L, arg, "", null);
+            }
+            case ACT_OPEN_VANILLA_SCREEN, ACT_SET_ACCEPT_MOD_DROP, ACT_REQUEST_CURSOR -> {
                 if (bb.remaining() != 4) yield null;
                 int arg = bb.get() & 0xFF;
                 yield new ScreenAction(kind, ownerSlot, 0L, arg, "", null);
@@ -441,6 +455,7 @@ public final class ScreenMetaCodec {
             case FOLDER_RESOURCEPACKS -> "resourcepacks";
             case FOLDER_SHADERPACKS -> "shaderpacks";
             case FOLDER_SCREENSHOTS -> "screenshots";
+            case FOLDER_MOD_EXPORTS -> ModExportWriter.EXPORTS_DIR_NAME;
             default -> null;
         };
     }

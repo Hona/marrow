@@ -3759,6 +3759,9 @@ priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
     if svc_id == abi_vtable.SVC_CORE && op == marrow.OP_CORE_JOB_SUBMIT {
         return SVC_MAX_IN_BYTES + marrow.JOB_SUBMIT_HDR_WIRE_BYTES.to_u32()
     }
+    if svc_id == abi_vtable.SVC_FILES && op == marrow.OP_FILES_WRITE_EXPORT {
+        return (marrow.FILES_MAX_EXPORT_BYTES + marrow.FILES_MAX_PATH_BYTES + 16u64).to_u32()
+    }
     if svc_id == abi_vtable.SVC_GPU {
         if op == marrow.OP_GPU_MESH_UPLOAD_V32 {
             return SVC_MAX_MESH_IN_BYTES
@@ -7237,6 +7240,22 @@ priv fn svc_dispatch_world_read(
     if bh == 0u64 {
         return abi_vtable.SVC_ERR_UNSUPPORTED
     }
+    if op == marrow.OP_WR_LECTERN_GET {
+        if in_bytes.len() != 16u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 24u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let dim: i32 = wire.get_i32_le(in_bytes, 0u64)
+        let x: i32 = wire.get_i32_le(in_bytes, 4u64)
+        let y: i32 = wire.get_i32_le(in_bytes, 8u64)
+        let z: i32 = wire.get_i32_le(in_bytes, 12u64)
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let info_opt: Option<marrow.LecternInfo> = rtw_lectern_get(b_sl[0u64], dim, x, y, z)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let .Some(info) = info_opt else { return 0i32 }
+        let buf: [u8; 24] = [0u8; 24]
+        let _ = marrow.encode_lectern_info(mut buf, info)
+        return svc_reply_bytes(out_ptr, out_cap, buf)
+    }
     if op == marrow.OP_WR_GET_BLOCK {
         if in_bytes.len() != marrow.BLOCK_POS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
         let .Some((dim, x, y, z)) = marrow.decode_block_pos_req(in_bytes) else {
@@ -8294,6 +8313,17 @@ priv fn svc_dispatch_world_write(
 ) -> i32 needs { sys.SysC } {
     if bh == 0u64 {
         return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_WW_LECTERN_SET {
+        let .Some((dim, x, y, z, lop, page, player_id)) = marrow.decode_lectern_set_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        let ok: bool = rtw_lectern_set(mut b_sl[0u64], dim, x, y, z, lop, page, player_id)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return svc_reply_bool(out_ptr, out_cap, ok)
     }
     if op == marrow.OP_WW_SET_BLOCK {
         if in_bytes.len() != marrow.SET_BLOCK_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -10975,6 +11005,9 @@ priv fn svc_dispatch_files(
 ) -> i32 needs { sys.SysC } {
     if bh == 0u64 {
         return abi_vtable.SVC_ERR_UNSUPPORTED
+    }
+    if op == marrow.OP_FILES_WRITE_EXPORT {
+        return svc_dispatch_files_write_export(bh, mod_slot, in_bytes, out_ptr, out_cap)
     }
     let is_list: bool = if op == marrow.OP_FILES_LIST {
         true

@@ -119,7 +119,7 @@ Every mod crosses two capability firewalls:
 
 ## 4. SDK v3 & Append-Only `.bmod` Vtable ABI v4
 
-`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **644** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0xA7F67FB6E97AB12F`):
+`packages/sdk` (`namespace marrow`, `SDK_VERSION = 3`) exposes **17** capability-split, side-scoped services and **651** opcodes generated from `packages/core/wire/sdk_schema.blood` into `packages/sdk/opcodes_gen.blood` (`SDK_SCHEMA_HASH = 0x726AA560EC18A9F7`):
 
 | ID | Service | Ops | Capability | Side |
 |---:|---|---:|---|---|
@@ -128,17 +128,17 @@ Every mod crosses two capability firewalls:
 | `2` | `Assets` | 4 | `.Assets` | Common |
 | `3` | `Net` | 22 | `.Net` | Common |
 | `4` | `Admin` | 4 | `.Host` | Server |
-| `5` | `Ui` | 128 | `.Hud` | Client |
-| `6` | `Gpu` | 80 | `.Render` | Client |
-| `7` | `WorldRead` | 143 | `.WorldRead` | Common |
-| `8` | `WorldWrite` | 131 | `.WorldWrite` | Server |
+| `5` | `Ui` | 129 | `.Hud` | Client |
+| `6` | `Gpu` | 83 | `.Render` | Client |
+| `7` | `WorldRead` | 144 | `.WorldRead` | Common |
+| `8` | `WorldWrite` | 132 | `.WorldWrite` | Server |
 | `9` | `Save` | 5 | `.Save` (or `.WorldWrite`) | Common |
 | `10` | `Data` | 14 | `.WorldRead`, `.Assets`, `.Gen`, or `.Machine` | Common |
 | `11` | `InputWrite` | 15 | `.InputWrite` | Client |
 | `12` | `MenuWrite` | 8 | `.MenuWrite` | Client |
 | `13` | `Audio` | 7 | `.Audio` | Client |
 | `14` | `Mic` | 5 | `.Mic` | Client |
-| `15` | `Files` | 2 | `.Files` | Client |
+| `15` | `Files` | 3 | `.Files` | Client |
 | `16` | `Cache` | 8 | `.Cache` | Common |
 
 - **No silent defaults:** Service traits have no silent fallback bodies; denied or broken `.bmod` calls fail loudly via `VtableInvoker.on_error`.

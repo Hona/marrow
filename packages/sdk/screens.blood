@@ -126,8 +126,10 @@ pub const KNOWN_FOLDER_RESOURCEPACKS: u8 = 2u8
 pub const KNOWN_FOLDER_SHADERPACKS: u8 = 3u8
 /// `Ui.open_known_folder`: `<gameDir>/screenshots`.
 pub const KNOWN_FOLDER_SCREENSHOTS: u8 = 4u8
+/// Known folder: calling mod's sandboxed export directory `<gameDir>/exports/<mod_id>/`.
+pub const KNOWN_FOLDER_MOD_EXPORTS: u8 = 5u8
 /// Number of `KNOWN_FOLDER_*` variants.
-pub const KNOWN_FOLDER_COUNT: u8 = 5u8
+pub const KNOWN_FOLDER_COUNT: u8 = 6u8
 
 /// `Ui.open_vanilla_screen`: vanilla `OptionsScreen`.
 pub const VANILLA_SCREEN_OPTIONS: u8 = 0u8

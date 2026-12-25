@@ -10404,6 +10404,9 @@ public final class HostCoreRuntime {
             if (op == HostQueryCodec.OP_COMPONENT_INTERN_BLOOD) {
                 return handleComponentInternBloodQuery(in, out);
             }
+            if (op == HostQueryCodec.OP_FILES_WRITE_EXPORT) {
+                return ModExportWriter.handleHostQuery(gameDir(), isDedicatedServer(), in, out);
+            }
             HostQueryCodec.Handler cur = this.hostQueryHandler;
             return cur != null ? cur.handle(op, in, out) : HostQueryCodec.ERR_NOT_FOUND;
         });

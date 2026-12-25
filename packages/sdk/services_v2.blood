@@ -1624,6 +1624,13 @@ pub shareable service Ui {
     /// mod slot to own `tex_id` (or have read-only access via `Gpu.resource_share`); returns `false`
     /// for destroyed, unknown, or cross-slot handles. Client-only; denied on `.Server` hooks.
     fn draw_gpu_tex(tex_id: u32, dst: Rect, u0: f32, v0: f32, u1: f32, v1: f32, tint_rgba: u32, flags: u32) -> bool
+    /// Sets or clears (`argb == 0`) a per-mod-slot base `PotionContents` `0xAARRGGBB` color override
+    /// for `potion_id_hash` (`xxh64("ns:path", 0)`, e.g. `minecraft:mundane`, `awkward`, `thick`).
+    /// Pass `potion_id_hash == 0 && argb == 0` to clear all overrides owned by this mod slot.
+    /// Applied only when `customColor` and `customEffects` are empty. Capped at `64` entries per
+    /// mod slot and auto-cleared on disable, quarantine, unload, world swap, disconnect, and shutdown.
+    /// Client-only; denied on `.Server` hooks.
+    fn set_potion_color_override(potion_id_hash: u64, argb: u32) -> bool
 }
 
 /// `RecipeInfo.kind`: shaped crafting recipe (`width * height` row-major ingredient cells).
@@ -2798,6 +2805,30 @@ pub shareable service Gpu {
     /// this slot when `coords` is empty). Auto-cleared on disable, quarantine, unload, disconnect, and
     /// `clear_block_mimics`. Returns the number of positions updated or cleared. Client-only.
     fn set_block_tint_batch(dim: i32, tint_rgba: u32, coords: [i32]) -> u32
+    /// Enqueues an async, fence-polled `Renderpearl` `RGBA8_UNORM` framebuffer readback at `stage`
+    /// (`CAPTURE_STAGE_WORLD_POST` or `CAPTURE_STAGE_POST_GUI`) cropped to top-left `(x, y, w, h)`
+    /// (`0, 0, 0, 0` = full framebuffer; set `CAPTURE_FLAG_RECT_GUI_SPACE` for logical GUI pixels,
+    /// otherwise framebuffer pixels), downsampled preserving aspect ratio into `<= max_w x max_h`
+    /// (each `1..=1024`). Poll with `Gpu.capture_world_poll`. Shares the same per-slot limits
+    /// (`2` active/slot, `8` total, `16/s`) and auto-cancellation. Client-only.
+    fn capture_world_request_rect(stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32) -> u64
+    /// Sets or clears (`mode == HELD_CANVAS_MODE_OFF`) the calling mod slot's first-person map-style
+    /// held dynamic `Gpu` texture canvas for `hand` (`HELD_CANVAS_HAND_MAIN` / `OFF`), reusing
+    /// vanilla `FirstPersonHandsAndItemsRenderer` map pose, tilt, swing, and lighting. `mode` is
+    /// `0` (off), `1` (one-handed), or `2` (two-handed on main hand when offhand is empty).
+    /// `frame_tex_id` is an optional paper-frame backing (`0` = none), `scale` is in `[0.25, 4.0]`,
+    /// and `stack_count` (`1..=3`) renders subtle peeking backing cards. Requires `tex_id` (and
+    /// non-zero `frame_tex_id`) ownership or `Gpu.resource_share` access. Auto-cleared on disable,
+    /// quarantine, unload, world swap, disconnect, and shutdown. Client-only.
+    fn set_held_canvas(hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8) -> bool
+    /// Binds or clears (`tex_id == 0`) a dynamic `Gpu` texture canvas rendered inside vanilla
+    /// `ItemFrame` and `GlowItemFrame` (fullbright) for stacks matching `(item_hash, meta_id)`.
+    /// Pass `item_hash == 0 && tex_id == 0` to clear all bindings owned by this mod slot. `flags`
+    /// accepts `ITEM_FRAME_CANVAS_FLAG_INSET` (`10/16` inside the regular wooden frame; default is
+    /// full-block map style) and `ITEM_FRAME_CANVAS_FLAG_LINEAR`. Capped at `64` entries per mod
+    /// slot; auto-cleared on disable, quarantine, unload, world swap, disconnect, and shutdown.
+    /// Client-only.
+    fn set_item_frame_canvas(item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -3449,6 +3480,10 @@ pub shareable service WorldRead {
     fn potion_list(offset: u32, mut out: [PotionInfo]) -> u32
     /// Resolves a `PotionInfo.id_hash` back to its `"ns:path"` registry identifier, or `.None`. Common.
     fn potion_id(potion_hash: u64) -> Option<str>
+    /// Reads the book currently placed on a vanilla `minecraft:lectern` at `(dim, x, y, z)`,
+    /// including `MITX_FLAG_LECTERN_BOOK` items and their clamped `marrow:page_count` and
+    /// comparator signal. Returns `.None` when unloaded, not a lectern, empty, or off the server thread.
+    fn lectern_get(dim: i32, x: i32, y: i32, z: i32) -> Option<LecternInfo>
     /// Reads the live effective value of `BuiltInRegistries.ATTRIBUTE` entry `attr_hash`
     /// (`xxh64("ns:path", 0)`, for example `"minecraft:entity_interaction_range"`) on `entity`.
     fn entity_attr_value(entity: ai.EntityId, attr_hash: u64) -> Option<f64>
@@ -5116,6 +5151,12 @@ pub shareable service WorldWrite {
     /// Wither, Ender Dragon, and dangerous Wither skull destruction). Auto-cleared on block removal,
     /// mod disable/quarantine/unload, and server stop. Server-only.
     fn set_block_blast_resistance(dim: i32, x: i32, y: i32, z: i32, resistance: f32, flags: u32) -> bool
+    /// Mutates a vanilla `minecraft:lectern` at `(dim, x, y, z)` using `LECTERN_OP_SET_PAGE` (`0`,
+    /// clamps and pulses redstone), `LECTERN_OP_TAKE_BOOK` (`1`, gives to `player_id` or drops if
+    /// `0`/full and resets `has_book=false`), `LECTERN_OP_PLACE_FROM_HAND` (`2`, `page`: `0` = main,
+    /// `1` = off hand), or `LECTERN_OP_SET_BOOK_META` (`3`, `page` = new interned `meta_id`).
+    /// Server-only.
+    fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
@@ -5745,4 +5786,11 @@ pub shareable service Files {
     /// empty), `FILES_ERR_NOT_FOUND` (`-1`) if missing, `FILES_ERR_TOO_LARGE` (`-3`) if the file
     /// exceeds `FILES_MAX_FILE_BYTES` (`1 MiB`), or another negative `FILES_ERR_*` code.
     fn read(path: str, mut out: [u8]) -> i64
+    /// Atomically writes `bytes` to `<gameDir>/exports/<mod_id>/<rel_path>` (never `config/`,
+    /// `mods/`, `saves/`, or outside `<gameDir>`). Rejects traversal, backslashes, absolute paths,
+    /// colons/ADS, control bytes, Windows reserved names, and symlinks/junctions/reparse points on
+    /// any ancestor or leaf. Allows only `.png` (must start with the 8-byte PNG signature), `.json`,
+    /// `.txt`, and `.csv`. Enforces `4 MiB`/file, `256 MiB` and `4,096` files per mod, and `16`
+    /// writes/s. Returns `FILES_EXPORT_OK` (`0`) or a negative `FILES_EXPORT_ERR_*` code. Client-only.
+    fn write_export(rel_path: str, bytes: [u8]) -> i32
 }

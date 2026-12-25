@@ -257,3 +257,21 @@ test "mext_mbtn_block_tint_roundtrip_merge_and_mblx_flags" {
     bad_idx.set_block_tint_layer("ma", "bad", 8u8, BLOCK_TINT_FOLIAGE, 0u32)
     assert bad_idx.finish_checked() is .Err(.MalformedPacket)
 }
+
+test "MIT2 max_anvil_name_len and MITX_FLAG_LECTERN_BOOK round-trip and bounds" {
+    assert MITX_FLAG_LECTERN_BOOK == (1u32 << 17u32)
+    assert (MITX_FLAGS_MASK & MITX_FLAG_LECTERN_BOOK) == MITX_FLAG_LECTERN_BOOK
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.set_item_max_anvil_name_len("exposure", "interplanar_projector", 150u8)
+    let .Ok(raw) = b.finish_checked() else { assert false; return }
+    let .Ok(view) = ContentPackView.open(raw.view_of()) else { assert false; return }
+    assert view.item_ext2_count() == 1u32
+    let .Some(d) = view.item_ext2_at(raw.view_of(), 0u32) else { assert false; return }
+    assert d.max_anvil_name_len == 150u8
+    let bad_lo: ContentPackBuilder = ContentPackBuilder.new()
+    bad_lo.set_item_max_anvil_name_len("exposure", "x", 49u8)
+    assert bad_lo.finish_checked() is .Err { .. }
+    let bad_hi: ContentPackBuilder = ContentPackBuilder.new()
+    bad_hi.set_item_max_anvil_name_len("exposure", "x", 201u8)
+    assert bad_hi.finish_checked() is .Err { .. }
+}

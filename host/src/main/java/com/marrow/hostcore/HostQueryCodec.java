@@ -119,6 +119,8 @@ public final class HostQueryCodec {
     public static final int OP_MENU_CREATIVE_APPLY = 37;
     /** Server: synchronously insert a Blood-range {@code (meta_id, MCP1)} entry into {@link ComponentInternBridge} (1-byte bool result). */
     public static final int OP_COMPONENT_INTERN_BLOOD = 38;
+    /** Client: atomically write a sandboxed export file under {@code <gameDir>/exports/<mod_id>/} (4-byte i32 result). */
+    public static final int OP_FILES_WRITE_EXPORT = 39;
 
     /** Extended menu and server-menu wire sizes, flags, and error codes matching {@code packages/sdk/menu_ex.blood}. */
     public static final int MENU_SLOT_META_EX_BYTES = 16;

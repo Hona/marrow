@@ -134,6 +134,8 @@ final class Mc264ClientVoices {
             clearSlot(slot);
             Mc264CreativeVariants.clearSlot(slot);
             Mc264FrameReadback.clearSlot(slot);
+            Mc264HeldCanvas.clearSlot(slot);
+            Mc264ItemDisplay.clearPotionColorsForSlot(slot);
             out[0] = 1;
             return 1;
         }
@@ -153,6 +155,12 @@ final class Mc264ClientVoices {
                 Mc264FrameReadback.handleSyncCapturePoll(in, inLen, out, outCap);
             case ClientMediaCodec.SYNC_OP_SET_LOOK_SENSITIVITY ->
                 Mc264FrameReadback.handleSyncSetLookSensitivity(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_SET_HELD_CANVAS ->
+                Mc264HeldCanvas.handleSyncSetHeldCanvas(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_SET_ITEM_FRAME_CANVAS ->
+                Mc264HeldCanvas.handleSyncSetItemFrameCanvas(in, inLen, out, outCap);
+            case ClientMediaCodec.SYNC_OP_SET_POTION_COLOR_OVERRIDE ->
+                Mc264ItemDisplay.handleSyncSetPotionColorOverride(in, inLen, out, outCap);
             default -> -1;
         };
     }
@@ -390,6 +398,7 @@ final class Mc264ClientVoices {
             return;
         }
         Mc264FrameReadback.onClientTick(mc);
+        Mc264HeldCanvas.onClientTick(mc);
         long curEpoch = Mc264CreativeVariants.overrideEpoch();
         if (curEpoch != lastCreativeOverrideEpoch) {
             lastCreativeOverrideEpoch = curEpoch;
@@ -500,6 +509,8 @@ final class Mc264ClientVoices {
     /** Stops all active client voices across all slots (world swap, disconnect, or shutdown). */
     static void reset() {
         Mc264FrameReadback.reset();
+        Mc264HeldCanvas.reset();
+        Mc264ItemDisplay.resetPotionColors();
         ArrayList<ModClientVoice> all = new ArrayList<>();
         synchronized (LOCK) {
             for (HashMap<Long, ModClientVoice> map : BY_SLOT.values()) {

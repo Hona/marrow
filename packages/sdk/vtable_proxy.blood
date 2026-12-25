@@ -4620,6 +4620,37 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_block_tint_batch_locked(mut st.block_policy, slot, dim, tint_rgba, coords)
         })
     }
+    fn capture_world_request_rect(stage: u32, x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32, flags: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return 0u64 }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_capture_world_request_rect_locked(mut st.frame_capture, slot, stage, x, y, w, h, max_w, max_h, flags)
+        })
+    }
+    fn set_held_canvas(hand: u8, tex_id: u32, frame_tex_id: u32, mode: u8, scale: f32, stack_count: u8) -> bool {
+        if !held_canvas_args_valid(hand, tex_id, frame_tex_id, mode, scale, stack_count) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if mode != HELD_CANVAS_MODE_OFF {
+                if !sim_gpu_can_bind(st, slot, GPU_BIND_TEXTURE, tex_id) { return false }
+                if frame_tex_id != 0u32 && !sim_gpu_can_bind(st, slot, GPU_BIND_TEXTURE, frame_tex_id) { return false }
+            }
+            sim_set_held_canvas_locked(mut st.media_extras, slot, hand, tex_id, frame_tex_id, mode, scale, stack_count)
+        })
+    }
+    fn set_item_frame_canvas(item_hash: u64, meta_id: u32, tex_id: u32, frame_tex_id: u32, flags: u32) -> bool {
+        if !item_frame_canvas_args_valid(item_hash, meta_id, tex_id, frame_tex_id, flags) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            if tex_id != 0u32 {
+                if !sim_gpu_can_bind(st, slot, GPU_BIND_TEXTURE, tex_id) { return false }
+                if frame_tex_id != 0u32 && !sim_gpu_can_bind(st, slot, GPU_BIND_TEXTURE, frame_tex_id) { return false }
+            }
+            sim_set_item_frame_canvas_locked(mut st.media_extras, slot, item_hash, meta_id, tex_id, frame_tex_id, flags)
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false
@@ -6873,6 +6904,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             .None
         })
     }
+    fn lectern_get(dim: i32, x: i32, y: i32, z: i32) -> Option<LecternInfo> {
+        std.sync.Shared.with_mutex<SimState, Option<LecternInfo>>(s, |mut st: SimState| -> Option<LecternInfo> {
+            sim_lectern_get_locked(st.media_extras, dim, x, y, z)
+        })
+    }
 
     // --- 8: WorldWrite ---
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
@@ -8637,6 +8673,14 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn set_potion_color_override(potion_id_hash: u64, argb: u32) -> bool {
+        if potion_id_hash == 0u64 && argb != 0u32 { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 { return false }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_set_potion_color_override_locked(mut st.media_extras, slot, potion_id_hash, argb)
+        })
+    }
     fn client_option_int_set(opt_id: u32, val: i32) -> bool {
         let .Some((lo, hi)) = client_option_int_bounds(opt_id) else { return false }
         if !client_option_int_is_writable(opt_id) { return false }
@@ -9699,6 +9743,12 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_set_block_blast_resistance_locked(mut st.block_policy, slot, dim, x, y, z, resistance, flags)
         })
     }
+    fn lectern_set(dim: i32, x: i32, y: i32, z: i32, op: u8, page: u32, player_id: u32) -> bool {
+        if !lectern_op_valid(op) { return false }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            sim_lectern_set_locked(mut st.media_extras, dim, x, y, z, op, page, player_id)
+        })
+    }
 
     fn player_menu_permute(player_id: u32, container_id: i32, pairs: [u16]) -> i32 {
         let cp: Vec<u16> = Vec.with_capacity<u16>(pairs.len())
@@ -10721,6 +10771,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 total.to_i64()
             },
         }
+    }
+
+    fn write_export(rel_path: str, bytes: [u8]) -> i32 {
+        let vrc: i32 = files_validate_export(rel_path, bytes)
+        if vrc != FILES_EXPORT_OK { return vrc }
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_FILES) == 0u64 { return FILES_EXPORT_ERR_IO }
+            let slot: u32 = st.active_mod_slot.to_u32()
+            sim_files_write_export_locked(mut st.media_extras, slot, rel_path, bytes)
+        })
     }
 
     // --- 16: Cache ---

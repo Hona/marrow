@@ -1,0 +1,105 @@
+namespace runtime
+
+test "pillar_n_pr3_dispatch_caps_side_and_slot_cleanup" {
+    provide { sys.SysC, RtC } {
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        let b: HostBridge = HostBridge.new()
+        marrow.sim_seed_lectern_locked(mut b.sim.media_extras, 0i32, 5i32, 64i32, 5i32, 0xBEEFu64, 7u32, 0u32, 4u32)
+        let bh: u64 = std.hot.box_new<std.Box<HostBridge>>(std.Box.new<HostBridge>(move b))
+        defer {
+            let _drop: std.Box<HostBridge> = std.hot.box_take<std.Box<HostBridge>>(bh)
+        }
+        let fl: u32 = BMOD_SLOT_FLAG_ACTIVE
+
+        // 1. Capability denial across all 7 new opcodes.
+        let rreq: [u8; 32] = [0u8; 32]
+        assert marrow.encode_capture_world_rect_req(mut rreq, marrow.CAPTURE_STAGE_POST_GUI, 0u32, 0u32, 32u32, 32u32, 64u32, 64u32, marrow.CAPTURE_FLAG_RECT_GUI_SPACE)
+        sys.SysC.msys_mem_write(in_addr, rreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 2u32, marrow.OP_GPU_CAPTURE_WORLD_REQUEST_RECT, in_addr, 32u32, out_addr, 8u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let hreq: [u8; 16] = [0u8; 16]
+        assert marrow.encode_held_canvas_req(mut hreq, 0u8, 1u32, 0u32, 2u8, 1.0f32, 1u8)
+        sys.SysC.msys_mem_write(in_addr, hreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 2u32, marrow.OP_GPU_SET_HELD_CANVAS, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let freq: [u8; 24] = [0u8; 24]
+        assert marrow.encode_item_frame_canvas_req(mut freq, 0x11u64, 0u32, 1u32, 0u32, 0u32)
+        sys.SysC.msys_mem_write(in_addr, freq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, 0u64, fl, 0u64, 2u32, marrow.OP_GPU_SET_ITEM_FRAME_CANVAS, in_addr, 24u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let preq: [u8; 12] = [0u8; 12]
+        wire.put_u32_le(mut preq, 0u64, 0xFF424D8Fu32)
+        wire.put_u64_le(mut preq, 4u64, 0x777u64)
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, 0u64, fl, 0u64, 2u32, marrow.OP_UI_SET_POTION_COLOR_OVERRIDE, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let lgreq: [u8; 16] = [0u8; 16]
+        wire.put_i32_le(mut lgreq, 0u64, 0i32)
+        wire.put_i32_le(mut lgreq, 4u64, 5i32)
+        wire.put_i32_le(mut lgreq, 8u64, 64i32)
+        wire.put_i32_le(mut lgreq, 12u64, 5i32)
+        sys.SysC.msys_mem_write(in_addr, lgreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, 0u64, fl, 0u64, 2u32, marrow.OP_WR_LECTERN_GET, in_addr, 16u32, out_addr, 24u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let lsreq: [u8; 28] = [0u8; 28]
+        assert marrow.encode_lectern_set_req(mut lsreq, 0i32, 5i32, 64i32, 5i32, marrow.LECTERN_OP_SET_PAGE, 3u32, 0u32)
+        sys.SysC.msys_mem_write(in_addr, lsreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, 0u64, fl, 0u64, 2u32, marrow.OP_WW_LECTERN_SET, in_addr, 28u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        let wreq: [u8; 15] = [0u8; 15]
+        wire.put_u32_le(mut wreq, 0u64, 5u32)
+        wire.put_u32_le(mut wreq, 4u64, 2u32)
+        wreq[8u64] = 'a'; wreq[9u64] = '.'; wreq[10u64] = 't'; wreq[11u64] = 'x'; wreq[12u64] = 't'
+        wreq[13u64] = 'h'; wreq[14u64] = 'i'
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, 0u64, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. Unowned texture fails closed (returns false, not trap).
+        sys.SysC.msys_mem_write(in_addr, hreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_SET_HELD_CANVAS, in_addr, 16u32, out_addr, 1u32, 0u64, bh) == 1i32
+        let r1: [u8; 1] = [9u8]
+        sys.SysC.msys_mem_copy(out_addr, mut r1)
+        assert r1[0u64] == 0u8
+
+        // 3. Potion color override + POST_GUI rect capture + lectern get/set + slot cleanup.
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 2u32, marrow.OP_UI_SET_POTION_COLOR_OVERRIDE, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut r1)
+        assert r1[0u64] == 1u8
+
+        sys.SysC.msys_mem_write(in_addr, rreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_GPU, abi_vtable.SVC_BIT_GPU, fl, 0u64, 2u32, marrow.OP_GPU_CAPTURE_WORLD_REQUEST_RECT, in_addr, 32u32, out_addr, 8u32, 0u64, bh) == 8i32
+
+        sys.SysC.msys_mem_write(in_addr, lsreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, fl, 0u64, 2u32, marrow.OP_WW_LECTERN_SET, in_addr, 28u32, out_addr, 1u32, 0u64, bh) == 1i32
+        sys.SysC.msys_mem_write(in_addr, lgreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, fl, 0u64, 2u32, marrow.OP_WR_LECTERN_GET, in_addr, 16u32, out_addr, 24u32, 0u64, bh) == 24i32
+        let r24: [u8; 24] = [0u8; 24]
+        sys.SysC.msys_mem_copy(out_addr, mut r24)
+        let .Some(li) = marrow.decode_lectern_info(r24) else { assert false; return }
+        assert li.page == 3u32 && li.redstone_signal == 15u32
+
+        // 4. Server-hook denial on client-only ops + clear_slot resets potion_colors and marks pending_clear.
+        {
+            let bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut bx)
+            assert sl[0u64].sim.media_extras.potion_colors.len() == 1u64
+            rt_client_media_clear_slot(mut sl[0u64], 2u32)
+            assert sl[0u64].sim.media_extras.potion_colors.len() == 0u64
+            assert (sl[0u64].client_media.pending_clear_slots[0u64] & (1u64 << 2u64)) != 0u64
+            sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move bx)
+        }
+        sys.SysC.msys_mem_write(in_addr, wreq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_FILES, abi_vtable.SVC_BIT_FILES, fl, 0u64, 2u32, marrow.OP_FILES_WRITE_EXPORT, in_addr, 15u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        sys.SysC.msys_mem_write(in_addr, preq)
+        assert svc_dispatch_with_handles(abi_vtable.SVC_UI, abi_vtable.SVC_BIT_UI, fl, 0u64, 2u32, marrow.OP_UI_SET_POTION_COLOR_OVERRIDE, in_addr, 12u32, out_addr, 1u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+
+        // 5. svc_max_in_for_op allows 4 MiB + path + header for OP_FILES_WRITE_EXPORT.
+        assert svc_max_in_for_op(abi_vtable.SVC_FILES, marrow.OP_FILES_WRITE_EXPORT) >= (marrow.FILES_MAX_EXPORT_BYTES + 1024u64 + 8u64).to_u32()
+    }
+}

@@ -58,7 +58,12 @@ final class Mc264FrameReadback {
     private static final class CaptureEntry {
         final long reqId;
         final int ownerSlot;
+        final int stage;
         final int cropMode;
+        final int rectX;
+        final int rectY;
+        final int rectW;
+        final int rectH;
         final int maxW;
         final int maxH;
         final int flags;
@@ -72,10 +77,19 @@ final class Mc264FrameReadback {
         GpuFence fence;
         byte[] payload; // 8-byte (w:u32, h:u32) LE header + w*h*4 top-down RGBA8 bytes
 
-        CaptureEntry(long reqId, int ownerSlot, int cropMode, int maxW, int maxH, int flags, long createdNs) {
+        CaptureEntry(
+            long reqId, int ownerSlot, int stage, int cropMode,
+            int rectX, int rectY, int rectW, int rectH,
+            int maxW, int maxH, int flags, long createdNs
+        ) {
             this.reqId = reqId;
             this.ownerSlot = ownerSlot;
+            this.stage = stage;
             this.cropMode = cropMode;
+            this.rectX = rectX;
+            this.rectY = rectY;
+            this.rectW = rectW;
+            this.rectH = rectH;
             this.maxW = maxW;
             this.maxH = maxH;
             this.flags = flags;
@@ -120,6 +134,11 @@ final class Mc264FrameReadback {
     /** Returns {@code true} when a capture issued on this frame requested hiding the first-person hand. */
     static boolean shouldHideHand() {
         return hideHandThisFrame;
+    }
+
+    /** Returns {@code true} when any capture is queued/in-flight or GPU handles await render-thread close. */
+    static boolean hasPendingWork() {
+        return hasWork || !PENDING_CLOSE.isEmpty();
     }
 
     /** Sets or clears ({@code scale == 1.0f}) one mod slot's look-sensitivity multiplier. */
@@ -174,9 +193,11 @@ final class Mc264FrameReadback {
         return 1;
     }
 
-    /** Handles {@link ClientMediaCodec#SYNC_OP_CAPTURE_WORLD_REQUEST}. */
+    /** Handles {@link ClientMediaCodec#SYNC_OP_CAPTURE_WORLD_REQUEST} (24 B standard or 40 B explicit-rect). */
     static int handleSyncCaptureRequest(Minecraft mc, byte[] in, int inLen, byte[] out, int outCap) {
-        if (in == null || inLen != ClientMediaCodec.CAPTURE_REQ_SYNC_BYTES || out == null || outCap < 8) {
+        if (in == null || out == null || outCap < 8
+            || (inLen != ClientMediaCodec.CAPTURE_REQ_SYNC_BYTES
+                && inLen != ClientMediaCodec.CAPTURE_REQ_RECT_SYNC_BYTES)) {
             return -1;
         }
         int modSlot = PlayerOpsCodec.le32(in, 0);
@@ -185,19 +206,47 @@ final class Mc264FrameReadback {
         int maxW = PlayerOpsCodec.le32(in, 12);
         int maxH = PlayerOpsCodec.le32(in, 16);
         int flags = PlayerOpsCodec.le32(in, 20);
-        if (modSlot < 0 || modSlot >= ClientMediaCodec.MAX_MOD_SLOTS
-            || !ClientMediaCodec.isValidCaptureRequest(stage, cropMode, maxW, maxH, flags)) {
+        int rx = 0;
+        int ry = 0;
+        int rw = 0;
+        int rh = 0;
+        if (modSlot < 0 || modSlot >= ClientMediaCodec.MAX_MOD_SLOTS) {
             return -1;
         }
-        long reqId = (mc == null || mc.level == null)
-            ? 0L
-            : enqueueRequest(modSlot, cropMode, maxW, maxH, flags, System.nanoTime());
+        if (inLen == ClientMediaCodec.CAPTURE_REQ_RECT_SYNC_BYTES) {
+            rx = PlayerOpsCodec.le32(in, 24);
+            ry = PlayerOpsCodec.le32(in, 28);
+            rw = PlayerOpsCodec.le32(in, 32);
+            rh = PlayerOpsCodec.le32(in, 36);
+            if (cropMode != ClientMediaCodec.CAPTURE_CROP_RECT
+                || !ClientMediaCodec.isValidCaptureRectRequest(stage, rx, ry, rw, rh, maxW, maxH, flags)) {
+                return -1;
+            }
+        } else if (!ClientMediaCodec.isValidCaptureRequest(stage, cropMode, maxW, maxH, flags)) {
+            return -1;
+        }
+        boolean ready = mc != null && (stage == ClientMediaCodec.CAPTURE_STAGE_POST_GUI || mc.level != null);
+        long reqId = ready
+            ? enqueueRequest(modSlot, stage, cropMode, rx, ry, rw, rh, maxW, maxH, flags, System.nanoTime())
+            : 0L;
         putLe64(out, 0, reqId);
         return 8;
     }
 
-    /** Enqueues a validated capture request (package-private for deterministic unit tests). */
+    /** Enqueues a validated pre-HUD capture request (package-private for deterministic unit tests). */
     static long enqueueRequest(int modSlot, int cropMode, int maxW, int maxH, int flags, long nowNs) {
+        return enqueueRequest(
+            modSlot, ClientMediaCodec.CAPTURE_STAGE_WORLD_POST, cropMode,
+            0, 0, 0, 0, maxW, maxH, flags, nowNs
+        );
+    }
+
+    /** Enqueues a validated capture request with explicit stage and optional crop rect. */
+    static long enqueueRequest(
+        int modSlot, int stage, int cropMode,
+        int rectX, int rectY, int rectW, int rectH,
+        int maxW, int maxH, int flags, long nowNs
+    ) {
         synchronized (LOCK) {
             pruneExpiredLocked(nowNs);
             if (ENTRIES.size() >= ClientMediaCodec.CAPTURE_MAX_IN_FLIGHT_TOTAL) {
@@ -224,7 +273,8 @@ final class Mc264FrameReadback {
             if (id == 0L) {
                 id = NEXT_REQ_ID.getAndIncrement();
             }
-            ENTRIES.put(Long.valueOf(id), new CaptureEntry(id, modSlot, cropMode, maxW, maxH, flags, nowNs));
+            ENTRIES.put(Long.valueOf(id), new CaptureEntry(
+                id, modSlot, stage, cropMode, rectX, rectY, rectW, rectH, maxW, maxH, flags, nowNs));
             refreshFlagsLocked();
             return id;
         }
@@ -315,14 +365,28 @@ final class Mc264FrameReadback {
         if (!hasWork && PENDING_CLOSE.isEmpty()) {
             return;
         }
-        frameSeq++;
         long curFrame = frameSeq;
         drainPendingCloses();
         if (!hasWork || mc == null || mc.level == null) {
             return;
         }
         pollInFlight(curFrame, runtime);
-        issueQueued(mc, curFrame, runtime);
+        issueQueued(mc, curFrame, runtime, ClientMediaCodec.CAPTURE_STAGE_WORLD_POST);
+    }
+
+    /** Called on the render thread at the end of {@code RenderpearlWorldBridge.flushPostGui} (post-GUI). */
+    static void onPostGui(Minecraft mc, HostCoreRuntime runtime) {
+        if (!hasWork && PENDING_CLOSE.isEmpty()) {
+            return;
+        }
+        long curFrame = frameSeq;
+        drainPendingCloses();
+        if (hasWork && mc != null) {
+            pollInFlight(curFrame, runtime);
+            issueQueued(mc, curFrame, runtime, ClientMediaCodec.CAPTURE_STAGE_POST_GUI);
+        }
+        // Advance once per rendered frame after both WORLD_POST and POST_GUI have recorded into the encoder.
+        frameSeq = curFrame + 1L;
     }
 
     /** Called on the render thread from {@code Mc264ClientVoices.onClientTick} to drain closes/fences while paused. */
@@ -400,11 +464,11 @@ final class Mc264FrameReadback {
         }
     }
 
-    private static void issueQueued(Minecraft mc, long curFrame, HostCoreRuntime runtime) {
+    private static void issueQueued(Minecraft mc, long curFrame, HostCoreRuntime runtime, int stage) {
         ArrayList<CaptureEntry> queued = null;
         synchronized (LOCK) {
             for (CaptureEntry e : ENTRIES.values()) {
-                if (e.state == STATE_QUEUED) {
+                if (e.state == STATE_QUEUED && e.stage == stage) {
                     if (queued == null) {
                         queued = new ArrayList<>(4);
                     }
@@ -431,8 +495,14 @@ final class Mc264FrameReadback {
         int fbH = rt.height;
         CommandEncoder enc = device.createCommandEncoder();
         boolean anyHideHand = false;
+        double guiScale = (mc.getWindow() != null) ? mc.getWindow().getGuiScale() : 1.0d;
         for (CaptureEntry e : queued) {
-            int[] rect = computeCropRect(fbW, fbH, e.cropMode);
+            boolean guiSpace = (e.flags & ClientMediaCodec.CAPTURE_FLAG_RECT_GUI_SPACE) != 0;
+            int[] rect = computeCropRect(fbW, fbH, e.cropMode, e.rectX, e.rectY, e.rectW, e.rectH, guiSpace, guiScale);
+            if (rect == null) {
+                failEntry(e, runtime, "Capture crop rect lies outside framebuffer");
+                continue;
+            }
             int rx = rect[0];
             int ry = rect[1];
             int rw = rect[2];
@@ -477,7 +547,9 @@ final class Mc264FrameReadback {
                 closeNow(new PendingGpuClose(rb, fence));
             }
         }
-        hideHandThisFrame = anyHideHand;
+        if (stage == ClientMediaCodec.CAPTURE_STAGE_WORLD_POST) {
+            hideHandThisFrame = anyHideHand;
+        }
     }
 
     private static void failEntry(CaptureEntry e, HostCoreRuntime runtime, String reason) {
@@ -494,13 +566,45 @@ final class Mc264FrameReadback {
         }
     }
 
-    /** Computes {@code [rx, ry, rw, rh]} for {@code cropMode} inside {@code fbW x fbH}. */
+    /** Computes bottom-up {@code [rx, ry, rw, rh]} for {@code cropMode} inside {@code fbW x fbH}. */
     static int[] computeCropRect(int fbW, int fbH, int cropMode) {
+        return computeCropRect(fbW, fbH, cropMode, 0, 0, 0, 0, false, 1.0d);
+    }
+
+    /**
+     * Computes bottom-up {@code [rx, ry, rw, rh]} for {@code copyTextureToBuffer} inside
+     * {@code fbW x fbH}. For {@link ClientMediaCodec#CAPTURE_CROP_RECT}, {@code (x, y, w, h)} is
+     * top-left (in logical GUI pixels when {@code guiSpace} is {@code true}, else framebuffer
+     * pixels; {@code 0,0,0,0} selects the full framebuffer), clamped to the framebuffer and
+     * returning {@code null} when completely outside.
+     */
+    static int[] computeCropRect(
+        int fbW, int fbH, int cropMode,
+        int x, int y, int w, int h, boolean guiSpace, double guiScale
+    ) {
         if (cropMode == ClientMediaCodec.CAPTURE_CROP_CENTER_SQUARE) {
             int side = Math.min(fbW, fbH);
             int rx = (fbW - side) / 2;
             int ry = (fbH - side) / 2;
             return new int[] { rx, ry, side, side };
+        }
+        if (cropMode == ClientMediaCodec.CAPTURE_CROP_RECT && !(x == 0 && y == 0 && w == 0 && h == 0)) {
+            double s = (guiSpace && Double.isFinite(guiScale) && guiScale > 0.0d) ? guiScale : 1.0d;
+            long x0 = Math.round(x * s);
+            long y0 = Math.round(y * s);
+            long x1 = Math.round((x + (long) w) * s);
+            long y1 = Math.round((y + (long) h) * s);
+            if (x0 < 0L) x0 = 0L;
+            if (y0 < 0L) y0 = 0L;
+            if (x1 > fbW) x1 = fbW;
+            if (y1 > fbH) y1 = fbH;
+            if (x1 <= x0 || y1 <= y0) {
+                return null;
+            }
+            int rw = (int) (x1 - x0);
+            int rh = (int) (y1 - y0);
+            int bottomY = fbH - (int) y1;
+            return new int[] { (int) x0, bottomY, rw, rh };
         }
         return new int[] { 0, 0, fbW, fbH };
     }
@@ -610,7 +714,8 @@ final class Mc264FrameReadback {
         for (CaptureEntry e : ENTRIES.values()) {
             if (e.state == STATE_QUEUED || e.state == STATE_IN_FLIGHT) {
                 anyWork = true;
-                if (e.state == STATE_QUEUED && (e.flags & ClientMediaCodec.CAPTURE_FLAG_HIDE_OUTLINE) != 0) {
+                if (e.state == STATE_QUEUED && e.stage == ClientMediaCodec.CAPTURE_STAGE_WORLD_POST
+                    && (e.flags & ClientMediaCodec.CAPTURE_FLAG_HIDE_OUTLINE) != 0) {
                     anyOutline = true;
                 }
             }

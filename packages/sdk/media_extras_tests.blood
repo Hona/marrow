@@ -1,0 +1,111 @@
+namespace marrow
+
+@budget(max_heap_allocs: 0)
+priv fn me_codecs_zero_alloc() -> bool {
+    let rbuf: [u8; 32] = [0u8; 32]
+    if !encode_capture_world_rect_req(mut rbuf, CAPTURE_STAGE_POST_GUI, 10u32, 20u32, 100u32, 50u32, 256u32, 256u32, CAPTURE_FLAG_RECT_GUI_SPACE) {
+        return false
+    }
+    let .Some((st, x, y, w, h, mw, mh, fl)) = decode_capture_world_rect_req(rbuf) else { return false }
+    if st != CAPTURE_STAGE_POST_GUI || x != 10u32 || y != 20u32 || w != 100u32 || h != 50u32 || mw != 256u32 || mh != 256u32 || fl != CAPTURE_FLAG_RECT_GUI_SPACE {
+        return false
+    }
+    let hbuf: [u8; 16] = [0u8; 16]
+    if !encode_held_canvas_req(mut hbuf, HELD_CANVAS_HAND_MAIN, 5u32, 6u32, HELD_CANVAS_MODE_TWO_HANDED, 1.25f32, 3u8) {
+        return false
+    }
+    let .Some((hh, ht, hf, hm, hs, hc)) = decode_held_canvas_req(hbuf) else { return false }
+    if hh != 0u8 || ht != 5u32 || hf != 6u32 || hm != 2u8 || hs != 1.25f32 || hc != 3u8 {
+        return false
+    }
+    let fbuf: [u8; 24] = [0u8; 24]
+    if !encode_item_frame_canvas_req(mut fbuf, 0x1234u64, 7u32, 8u32, 0u32, ITEM_FRAME_CANVAS_FLAG_INSET) {
+        return false
+    }
+    let .Some((fi, fm, ft, ff, ffl)) = decode_item_frame_canvas_req(fbuf) else { return false }
+    if fi != 0x1234u64 || fm != 7u32 || ft != 8u32 || ff != 0u32 || ffl != ITEM_FRAME_CANVAS_FLAG_INSET {
+        return false
+    }
+    let lbuf: [u8; 24] = [0u8; 24]
+    let info: LecternInfo = LecternInfo { item_hash: 99u64, meta_id: 3u32, page: 3u32, page_count: 4u32, redstone_signal: 15u32 }
+    if !encode_lectern_info(mut lbuf, info) { return false }
+    let .Some(li) = decode_lectern_info(lbuf) else { return false }
+    if li != info { return false }
+    let lsbuf: [u8; 28] = [0u8; 28]
+    if !encode_lectern_set_req(mut lsbuf, 0i32, 1i32, 64i32, -2i32, LECTERN_OP_SET_PAGE, 3u32, 42u32) {
+        return false
+    }
+    let .Some((ld, lx, ly, lz, lo, lp, lpid)) = decode_lectern_set_req(lsbuf) else { return false }
+    ld == 0i32 && lx == 1i32 && ly == 64i32 && lz == -2i32 && lo == 0u8 && lp == 3u32 && lpid == 42u32
+}
+
+test "media_extras_codecs_and_export_validation" {
+    assert me_codecs_zero_alloc()
+    assert KNOWN_FOLDER_MOD_EXPORTS == 5u8
+    assert KNOWN_FOLDER_COUNT == 6u8
+    assert capture_world_rect_req_valid(CAPTURE_STAGE_POST_GUI, 0u32, 0u32, 0u32, 0u32, 64u32, 64u32, 0u32)
+    assert !capture_world_rect_req_valid(CAPTURE_STAGE_POST_GUI, 1u32, 0u32, 0u32, 10u32, 64u32, 64u32, 0u32)
+    assert !capture_world_rect_req_valid(2u32, 0u32, 0u32, 0u32, 0u32, 64u32, 64u32, 0u32)
+
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let txt: [u8; 2] = ['o', 'k']
+    assert files_validate_export("sub/photo.png", png) == FILES_EXPORT_OK
+    assert files_validate_export("sub/photo.png", txt) == FILES_EXPORT_ERR_BAD_MAGIC
+    assert files_validate_export("palette.json", txt) == FILES_EXPORT_OK
+    assert files_validate_export("a.TXT", txt) == FILES_EXPORT_OK
+    assert files_validate_export("a.csv", txt) == FILES_EXPORT_OK
+    assert files_validate_export("evil.jar", txt) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_export(".png", png) == FILES_EXPORT_ERR_BAD_EXT
+    assert files_validate_export("../evil.png", png) == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export("C:\\evil.png", png) == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export("CON.png", png) == FILES_EXPORT_ERR_BAD_PATH
+    assert files_validate_export("a.png:ads", png) == FILES_EXPORT_ERR_BAD_PATH
+
+    assert lectern_redstone_signal(0u32, 4u32) == 1u32
+    assert lectern_redstone_signal(3u32, 4u32) == 15u32
+    assert lectern_redstone_signal(0u32, 1u32) == 15u32
+    assert lectern_redstone_signal(0u32, 0u32) == 0u32
+    let zero_lec: [u8; 24] = [0u8; 24]
+    assert decode_lectern_info(zero_lec).is_none()
+}
+
+test "media_extras_sim_host_roundtrip_and_slot_isolation" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let px: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+    sim_set_lectern_book(s, 0i32, 2i32, 64i32, 2i32, 0xABCDu64, 11u32, 0u32, 4u32)
+    provide { SimHost(s) } {
+        assert Files.write_export("sub/p.png", png) == FILES_EXPORT_OK
+        assert Files.write_export("bad.exe", png) == FILES_EXPORT_ERR_BAD_EXT
+        let tid: u32 = Gpu.texture_upload_rgba8(1u32, 1u32, px, 0u32)
+        assert tid != 0u32
+        assert Gpu.set_held_canvas(HELD_CANVAS_HAND_MAIN, tid, 0u32, HELD_CANVAS_MODE_TWO_HANDED, 1.0f32, 2u8)
+        assert !Gpu.set_held_canvas(HELD_CANVAS_HAND_MAIN, 9999u32, 0u32, HELD_CANVAS_MODE_ONE_HANDED, 1.0f32, 1u8)
+        assert Gpu.set_item_frame_canvas(0x55u64, 0u32, tid, 0u32, ITEM_FRAME_CANVAS_FLAG_INSET)
+        assert Ui.set_potion_color_override(prim.id_hash_full("minecraft:awkward"), 0xFF653594u32)
+        let rid: u64 = Gpu.capture_world_request_rect(CAPTURE_STAGE_POST_GUI, 4u32, 4u32, 16u32, 16u32, 64u32, 64u32, CAPTURE_FLAG_RECT_GUI_SPACE)
+        assert rid != 0u64
+
+        let .Some(l0) = WorldRead.lectern_get(0i32, 2i32, 64i32, 2i32) else { assert false; return }
+        assert l0.page == 0u32 && l0.page_count == 4u32 && l0.redstone_signal == 1u32 && l0.meta_id == 11u32
+        assert WorldWrite.lectern_set(0i32, 2i32, 64i32, 2i32, LECTERN_OP_SET_PAGE, 3u32, 0u32)
+        let .Some(l3) = WorldRead.lectern_get(0i32, 2i32, 64i32, 2i32) else { assert false; return }
+        assert l3.page == 3u32 && l3.redstone_signal == 15u32
+        assert WorldWrite.lectern_set(0i32, 2i32, 64i32, 2i32, LECTERN_OP_SET_BOOK_META, 22u32, 0u32)
+        let .Some(lm) = WorldRead.lectern_get(0i32, 2i32, 64i32, 2i32) else { assert false; return }
+        assert lm.meta_id == 22u32
+        assert WorldWrite.lectern_set(0i32, 2i32, 64i32, 2i32, LECTERN_OP_TAKE_BOOK, 0u32, 1u32)
+        assert WorldRead.lectern_get(0i32, 2i32, 64i32, 2i32).is_none()
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        assert st.media_extras.exports.len() == 1u64
+        assert st.media_extras.held_canvases.len() == 1u64
+        assert st.media_extras.frame_canvases.len() == 1u64
+        assert st.media_extras.potion_colors.len() == 1u64
+        sim_media_extras_clear_slot_locked(mut st.media_extras, 0u32)
+        assert st.media_extras.held_canvases.len() == 0u64
+        assert st.media_extras.frame_canvases.len() == 0u64
+        assert st.media_extras.potion_colors.len() == 0u64
+    })
+}

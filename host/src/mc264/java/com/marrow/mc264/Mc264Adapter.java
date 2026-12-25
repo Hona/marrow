@@ -1078,6 +1078,9 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
                     ? -1
                     : Mc264ClientVoices.handleSyncCall(this, op, in, inLen, out, outCap);
             }
+            if (com.marrow.hostcore.ClientMediaCodec.isCommonSyncOp(op)) {
+                return Mc264Lectern.handleSyncCall(this.server, this, op, in, inLen, out, outCap);
+            }
             if (op == com.marrow.hostcore.CombatEntityCodec.SYNC_OP_LOCAL_PLAYER_USE_STATE) {
                 return runtime.isDedicatedServer()
                     ? -1
@@ -8549,7 +8552,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
     }
 
-    private ServerPlayer findServerPlayerOnThread(int entityId) {
+    ServerPlayer findServerPlayerOnThread(int entityId) {
         MinecraftServer srv = this.server;
         if (srv == null || !srv.isSameThread()) {
             return null;

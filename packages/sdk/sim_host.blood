@@ -2156,6 +2156,8 @@ pub struct SimState {
     pub client_media: SimClientMediaState
     /// Simulated pre-HUD world framebuffer captures, `Ui.draw_gpu_tex` draws, and look sensitivity.
     pub frame_capture: SimFrameCaptureState
+    /// Simulated exports, held/item-frame canvases, potion color overrides, and lecterns.
+    pub media_extras: SimMediaExtrasState
     /// Last opt-out flags passed to `Ui.set_screen_menu_meta`.
     pub screen_menu_flags: u32
     /// Last carried `ItemView` passed to `Ui.set_screen_menu_meta`.
@@ -2876,6 +2878,7 @@ pub fn SimState.new() -> SimState {
         client_opt_weather_radius: 10i32
         client_media: SimClientMediaState.new()
         frame_capture: SimFrameCaptureState.new()
+        media_extras: SimMediaExtrasState.new()
         screen_menu_flags: 0u32
         screen_menu_carried: item_view_empty()
         ride_links: Vec.new<SimRideLink>()

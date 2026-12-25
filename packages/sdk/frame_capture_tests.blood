@@ -27,7 +27,8 @@ test "frame_capture_codecs_tooltip_and_hud_suppress" {
     assert (HUD_SUPPRESS_VALID_MASK & (HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA))
         == (HUD_SUPPRESS_CROSSHAIR | HUD_SUPPRESS_HOTBAR | HUD_SUPPRESS_ALL_VANILLA)
 
-    assert !capture_world_req_valid(1u32, 0u32, 64u32, 64u32, 0u32)
+    assert capture_world_req_valid(CAPTURE_STAGE_POST_GUI, 0u32, 64u32, 64u32, 0u32)
+    assert !capture_world_req_valid(2u32, 0u32, 64u32, 64u32, 0u32)
     assert !capture_world_req_valid(0u32, 2u32, 64u32, 64u32, 0u32)
     assert !capture_world_req_valid(0u32, 0u32, 0u32, 64u32, 0u32)
     assert !capture_world_req_valid(0u32, 0u32, 1025u32, 64u32, 0u32)

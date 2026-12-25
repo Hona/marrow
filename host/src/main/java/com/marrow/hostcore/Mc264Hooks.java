@@ -91,6 +91,10 @@ public final class Mc264Hooks {
     public static final String TOOLTIP_BRIDGE = "com/marrow/mc264/Mc264TooltipBridge";
     public static final String GUI_GRAPHICS_TOOLTIP_ACCESS = "com/marrow/hostcore/GuiGraphicsTooltipAccess";
     public static final String GUI_GRAPHICS_BLIT_ACCESS = "com/marrow/mc264/GuiGraphicsBlitAccess";
+    public static final String LECTERN = "com/marrow/mc264/Mc264Lectern";
+    public static final String LECTERN_ACCESS = "com/marrow/mc264/LecternAccess";
+    public static final String HELD_CANVAS = "com/marrow/mc264/Mc264HeldCanvas";
+    public static final String ANVIL_SCREEN_ACCESS = "com/marrow/mc264/AnvilScreenAccess";
     public static final String ENTITY_INSPECT = "com/marrow/mc264/Mc264EntityInspect";
     public static final String CRAFT_BLOCK_OPS = "com/marrow/mc264/Mc264CraftBlockOps";
 
@@ -258,6 +262,9 @@ public final class Mc264Hooks {
     public static final String CLS_EXPERIENCE_ORB = "net/minecraft/world/entity/ExperienceOrb";
     public static final String CLS_SIMPLE_CONTAINER = "net/minecraft/world/SimpleContainer";
     public static final String CLS_ANVIL_MENU = "net/minecraft/world/inventory/AnvilMenu";
+    public static final String CLS_LECTERN_BLOCK = "net/minecraft/world/level/block/LecternBlock";
+    public static final String CLS_LECTERN_BLOCK_ENTITY = "net/minecraft/world/level/block/entity/LecternBlockEntity";
+    public static final String CLS_POTION_CONTENTS = "net/minecraft/world/item/alchemy/PotionContents";
     public static final String CLS_NATURAL_SPAWNER = "net/minecraft/world/level/NaturalSpawner";
     public static final String CLS_BASE_SPAWNER = "net/minecraft/world/level/BaseSpawner";
     public static final String CLS_SPAWN_UTIL = "net/minecraft/util/SpawnUtil";
@@ -339,6 +346,10 @@ public final class Mc264Hooks {
         "net/minecraft/client/gui/components/toasts/ToastManager";
     public static final String CLS_GUI_GRAPHICS_EXTRACTOR =
         "net/minecraft/client/gui/GuiGraphicsExtractor";
+    public static final String CLS_ITEM_FRAME_RENDERER =
+        "net/minecraft/client/renderer/entity/ItemFrameRenderer";
+    public static final String CLS_ANVIL_SCREEN =
+        "net/minecraft/client/gui/screens/inventory/AnvilScreen";
     public static final String CLS_GUI_RENDER_STATE =
         "net/minecraft/client/renderer/state/gui/GuiRenderState";
     public static final String CLS_GUI_RENDERER =
@@ -1197,6 +1208,35 @@ public final class Mc264Hooks {
                 XP_ORB_BRIDGE, "onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1)),
             Hook.head("onTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V",
                 ATTRIBUTES, "onServerEntityTrackingEnd", "(Lnet/minecraft/world/entity/Entity;)V", Arg.aload(1))
+        )),
+        Map.entry(CLS_LECTERN_BLOCK, List.of(
+            Hook.redirectInvoke(
+                "useItemOn",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                InvokeMatch.first(
+                    "net/minecraft/world/item/ItemStack",
+                    "is",
+                    "(Lnet/minecraft/tags/TagKey;)Z"),
+                LECTERN, "isLecternBookOrTag",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/tags/TagKey;)Z"),
+            Hook.headVeto(
+                "openScreen",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)V",
+                LECTERN, "shouldSkipVanillaOpenScreen",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Z",
+                Arg.aload(1), Arg.aload(2), Arg.aload(3))
+        )),
+        Map.entry(CLS_LECTERN_BLOCK_ENTITY, List.of(
+            Hook.tailFilterReturn(
+                "hasBook", "()Z",
+                LECTERN, "filterHasBook",
+                "(ZLnet/minecraft/world/level/block/entity/LecternBlockEntity;)Z",
+                Arg.THIS),
+            Hook.tailFilterReturn(
+                "getPageCount", "(Lnet/minecraft/world/item/ItemStack;)I",
+                LECTERN, "filterGetPageCount",
+                "(ILnet/minecraft/world/item/ItemStack;)I",
+                Arg.aload(0))
         )),
         Map.entry(CLS_EXPERIENCE_ORB, List.of(
             Hook.headVeto(
@@ -2211,7 +2251,77 @@ public final class Mc264Hooks {
                     "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
                 ADAPTER, "onFirstPersonItemSubmit",
                 "(Lnet/minecraft/world/InteractionHand;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
-                Arg.aload(5), Arg.aload(9), Arg.aload(10), Arg.iload(11))
+                Arg.aload(5), Arg.aload(9), Arg.aload(10), Arg.iload(11)),
+            Hook.redirectInvoke(
+                "submitArmWithItem",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                InvokeMatch.first(
+                    "net/minecraft/world/item/ItemStack",
+                    "has",
+                    "(Lnet/minecraft/core/component/DataComponentType;)Z"),
+                HELD_CANVAS, "shouldTreatAsMap",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/component/DataComponentType;Lnet/minecraft/world/InteractionHand;)Z",
+                Arg.aload(5)),
+            Hook.redirectInvoke(
+                "submitArmWithItem",
+                "(Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;FFLnet/minecraft/world/InteractionHand;FLnet/minecraft/world/item/ItemStack;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;I)V",
+                new InvokeMatch(
+                    "net/minecraft/world/item/ItemStack",
+                    "isEmpty",
+                    "()Z",
+                    1),
+                HELD_CANVAS, "shouldUseTwoHandedMap",
+                "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/InteractionHand;)Z",
+                Arg.aload(5)),
+            Hook.headVeto(
+                "submitMap",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IZLnet/minecraft/client/renderer/state/level/FirstPersonHandsAndItemsRenderState;)V",
+                HELD_CANVAS, "onSubmitMap",
+                "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IZ)Z",
+                Arg.aload(1), Arg.aload(2), Arg.iload(3), Arg.iload(4))
+        )),
+        Map.entry(CLS_ITEM_FRAME_RENDERER, List.of(
+            Hook.head(
+                "extractRenderState",
+                "(Lnet/minecraft/world/entity/decoration/ItemFrame;Lnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;F)V",
+                HELD_CANVAS, "onExtractItemFrame",
+                "(Lnet/minecraft/world/entity/decoration/ItemFrame;Lnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;)V",
+                Arg.aload(1), Arg.aload(2)),
+            Hook.redirectInvoke(
+                "extractRenderState",
+                "(Lnet/minecraft/world/entity/decoration/ItemFrame;Lnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;F)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/block/BlockModelResolver",
+                    "updateForItemFrame",
+                    "(Lnet/minecraft/client/renderer/block/BlockModelRenderState;ZZ)V"),
+                HELD_CANVAS, "onUpdateItemFrameModel",
+                "(Lnet/minecraft/client/renderer/block/BlockModelResolver;Lnet/minecraft/client/renderer/block/BlockModelRenderState;ZZLnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;)V",
+                Arg.aload(2)),
+            Hook.redirectInvoke(
+                "submit",
+                "(Lnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+                InvokeMatch.first(
+                    "net/minecraft/client/renderer/item/ItemStackRenderState",
+                    "submit",
+                    "(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"),
+                HELD_CANVAS, "onSubmitItemFrameItem",
+                "(Lnet/minecraft/client/renderer/item/ItemStackRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIILnet/minecraft/client/renderer/entity/state/ItemFrameRenderState;)V",
+                Arg.aload(1))
+        )),
+        Map.entry(CLS_ANVIL_SCREEN, List.of(
+            Hook.head(
+                "slotChanged",
+                "(Lnet/minecraft/world/inventory/AbstractContainerMenu;ILnet/minecraft/world/item/ItemStack;)V",
+                HELD_CANVAS, "onAnvilSlotChanged",
+                "(Lnet/minecraft/client/gui/screens/inventory/AnvilScreen;ILnet/minecraft/world/item/ItemStack;)V",
+                Arg.THIS, Arg.iload(2), Arg.aload(3))
+        )),
+        Map.entry(CLS_POTION_CONTENTS, List.of(
+            Hook.tailFilterReturn(
+                "getColorOr", "(I)I",
+                ITEM_DISPLAY, "filterPotionColor",
+                "(ILnet/minecraft/world/item/alchemy/PotionContents;)I",
+                Arg.THIS)
         )),
         Map.entry(CLS_LEVEL_RENDERER, List.of(
             Hook.headVeto(
@@ -3390,6 +3500,29 @@ public final class Mc264Hooks {
             byte[] next = patchCreativeInstabuild(base, resolver, true);
             return next != null ? next : patched;
         }
+        if (CLS_LECTERN_BLOCK_ENTITY.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                LECTERN_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor("pageCount", "I", "marrow$getPageCount", null)),
+                List.of(new ClassFileHooker.MethodInvoker("setPage", "(I)V", "marrow$setPage")),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
+        if (!dedicatedServer && CLS_ANVIL_SCREEN.equals(internalName)) {
+            byte[] base = patched != null ? patched : classBytes;
+            byte[] next = ClassFileHooker.implementFieldAccessors(
+                base,
+                ANVIL_SCREEN_ACCESS,
+                List.of(new ClassFileHooker.FieldAccessor(
+                    "name", "Lnet/minecraft/client/gui/components/EditBox;", "marrow$getNameBox", null)),
+                List.of(),
+                resolver
+            );
+            return next != null ? next : patched;
+        }
         if (CLS_EXPERIENCE_ORB.equals(internalName)) {
             byte[] base = patched != null ? patched : classBytes;
             byte[] next = ClassFileHooker.implementFieldAccessors(
@@ -3889,6 +4022,7 @@ public final class Mc264Hooks {
             "onlyRenaming", "Z"
         );
         requireMethod(model, "createResult", "()V");
+        requireMethod(model, "setItemName", "(Ljava/lang/String;)Z");
         for (java.lang.classfile.MethodModel mm : model.methods()) {
             if ("createResult".equals(mm.methodName().stringValue())
                 && "()V".equals(mm.methodType().stringValue())
@@ -3921,7 +4055,9 @@ public final class Mc264Hooks {
         var mtdSetItem = java.lang.constant.MethodTypeDesc.ofDescriptor("(ILnet/minecraft/world/item/ItemStack;)V");
         var mtdSetInt = java.lang.constant.MethodTypeDesc.ofDescriptor("(I)V");
         var mtdVoid = java.lang.constant.MethodTypeDesc.ofDescriptor("()V");
-        return cf.transformClass(model, java.lang.classfile.ClassTransform.transformingMethodBodies(
+        var mtdValidate = java.lang.constant.MethodTypeDesc.ofDescriptor(
+            "(Ljava/lang/String;Lnet/minecraft/world/inventory/AnvilMenu;)Ljava/lang/String;");
+        var createResultXform = java.lang.classfile.ClassTransform.transformingMethodBodies(
             mm -> "createResult".equals(mm.methodName().stringValue())
                 && "()V".equals(mm.methodType().stringValue()),
             new java.lang.classfile.CodeTransform() {
@@ -3983,7 +4119,23 @@ public final class Mc264Hooks {
                     cb.with(ce);
                 }
             }
-        ));
+        );
+        var setItemNameXform = java.lang.classfile.ClassTransform.transformingMethodBodies(
+            mm -> "setItemName".equals(mm.methodName().stringValue())
+                && "(Ljava/lang/String;)Z".equals(mm.methodType().stringValue()),
+            (cb, ce) -> {
+                if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && CLS_ANVIL_MENU.equals(inv.owner().asInternalName())
+                    && "validateName".equals(inv.name().stringValue())
+                    && "(Ljava/lang/String;)Ljava/lang/String;".equals(inv.typeSymbol().descriptorString())) {
+                    cb.aload(0).invokestatic(cdDisplay, "validateAnvilName", mtdValidate);
+                } else {
+                    cb.with(ce);
+                }
+            }
+        );
+        byte[] step1 = cf.transformClass(model, createResultXform);
+        return cf.transformClass(cf.parse(step1), setItemNameXform);
     }
 
     /**

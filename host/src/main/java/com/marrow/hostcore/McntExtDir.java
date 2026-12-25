@@ -68,6 +68,10 @@ public final class McntExtDir {
     public static final int MIT2_VERSION = 1;
     public static final int STRIDE_ITEM_EXT2 = 64;
     public static final int ITEM_EXT2_MAX_COUNT = 8192;
+    /** Minimum non-zero {@code MIT2} {@code max_anvil_name_len} (vanilla {@code AnvilMenu.MAX_NAME_LENGTH}). */
+    public static final int MIT2_MIN_ANVIL_NAME_LEN = 50;
+    /** Maximum {@code MIT2} {@code max_anvil_name_len}. */
+    public static final int MIT2_MAX_ANVIL_NAME_LEN = 200;
     public static final int ITEM_BASE_DEFAULT = 0;
     public static final int ITEM_BASE_ARROW = 1;
     public static final int ITEM_BASE_BOW = 2;
@@ -162,7 +166,8 @@ public final class McntExtDir {
         String blockTransformerId,
         String extraEnchants,
         float armorPiercePct,
-        float velocityMult
+        float velocityMult,
+        int maxAnvilNameLen
     ) {
         public boolean blocksAttacks() { return (flags & MIT2_FLAG_BLOCKS_ATTACKS) != 0; }
         public boolean allowFireworks() { return (flags & MIT2_FLAG_ALLOW_FIREWORKS) != 0; }
@@ -523,7 +528,8 @@ public final class McntExtDir {
             int flags = mcnt[at + 9] & 0xFF;
             int range = le16u(mcnt, at + 10);
             int draw = le16u(mcnt, at + 12);
-            int rsv = le16u(mcnt, at + 14);
+            int maxAnvilLen = mcnt[at + 14] & 0xFF;
+            int rsv = mcnt[at + 15] & 0xFF;
             float dis = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 16));
             float bdel = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 20));
             float bfac = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 24));
@@ -536,7 +542,9 @@ public final class McntExtDir {
             int eLen = Xxh64.le32(mcnt, at + 52);
             float ap = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 56));
             float vm = Float.intBitsToFloat(Xxh64.le32(mcnt, at + 60));
-            if (rsv != 0 || ib > ITEM_BASE_MAX || (flags & ~MIT2_FLAGS_MASK) != 0
+            if (rsv != 0
+                || (maxAnvilLen != 0 && (maxAnvilLen < MIT2_MIN_ANVIL_NAME_LEN || maxAnvilLen > MIT2_MAX_ANVIL_NAME_LEN))
+                || ib > ITEM_BASE_MAX || (flags & ~MIT2_FLAGS_MASK) != 0
                 || rLen < 0 || tLen < 0 || eLen < 0 || (ib == ITEM_BASE_ARROW && rLen == 0)
                 || !Float.isFinite(dis) || dis < 0.0f || dis > 3600.0f
                 || !Float.isFinite(bdel) || bdel < 0.0f || bdel > 60.0f
@@ -549,7 +557,7 @@ public final class McntExtDir {
             String ref = rLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, rOff, rLen);
             String tr = tLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, tOff, tLen);
             String en = eLen == 0 ? "" : readUtf8(mcnt, poolOff, poolLen, eOff, eLen);
-            out[i] = new ItemExt2Def(ih, ib, flags, range, draw, dis, bdel, bfac, bang, ref, tr, en, ap, vm);
+            out[i] = new ItemExt2Def(ih, ib, flags, range, draw, dis, bdel, bfac, bang, ref, tr, en, ap, vm, maxAnvilLen);
             prev = ih;
         }
         return out;
