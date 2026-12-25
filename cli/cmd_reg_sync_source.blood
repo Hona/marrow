@@ -498,9 +498,10 @@ pub fn verify_source_archive_bytes(
 }
 
 /// Verifies an optional remote `assets.zip` companion archive strictly in memory
-/// before extraction: exact size bound, outer BLAKE3-256 digest,
-/// `manifest.validate_assets_archive`, `assets/`/`data/`/`resourcepacks/` prefix,
-/// and Unix executable/symlink rejection.
+/// before extraction: exact compressed size bound (`SOURCE_SYNC_MAX_ARCHIVE_BYTES`),
+/// outer BLAKE3-256 digest, `manifest.validate_assets_archive_detailed`, tight
+/// `SOURCE_SYNC_MAX_UNCOMP_BYTES` (`64 MiB`) uncompressed cap,
+/// `assets/`/`data/`/`resourcepacks/` prefix, and Unix executable/symlink rejection.
 pub fn verify_source_assets_bytes(raw: [u8], expected_blake3_hex: str) -> Result<u64, str> {
     let .Some(want_b3) = sync_normalize_hex(expected_blake3_hex, 64u64) else {
         return .Err("invalid expected assets blake3 digest (expected 64 hex characters)")
@@ -516,9 +517,15 @@ pub fn verify_source_assets_bytes(raw: [u8], expected_blake3_hex: str) -> Result
         .Ok { value } => value,
         .Err { error } => return .Err("source assets.zip failed strict archive validation: ${manifest.format_archive_error(error)}"),
     }
-    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ASSETS_ARCHIVE_ENTRIES, manifest.MAX_ASSETS_ARCHIVE_BYTES)
-    let .Ok { value: arch } = arch_res else {
-        return .Err("source assets.zip failed bounded ZIP open")
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, manifest.MAX_ASSETS_ARCHIVE_ENTRIES, SOURCE_SYNC_MAX_UNCOMP_BYTES)
+    let arch: zip.ZipArchive = match arch_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if error == zip.ZipError.ZipBomb {
+                return .Err("source assets.zip uncompressed size exceeds ${SOURCE_SYNC_MAX_UNCOMP_BYTES} bytes")
+            }
+            return .Err("source assets.zip failed bounded ZIP open")
+        },
     }
     let total_uncomp: u64 = 0u64
     let i: u64 = 0u64
@@ -529,8 +536,8 @@ pub fn verify_source_assets_bytes(raw: [u8], expected_blake3_hex: str) -> Result
             return .Err(move error)
         }
         if !e.is_dir {
-            if e.uncomp_size > manifest.MAX_ASSETS_ARCHIVE_BYTES - total_uncomp {
-                return .Err("source assets.zip uncompressed size exceeds ${manifest.MAX_ASSETS_ARCHIVE_BYTES} bytes")
+            if e.uncomp_size > SOURCE_SYNC_MAX_UNCOMP_BYTES - total_uncomp {
+                return .Err("source assets.zip uncompressed size exceeds ${SOURCE_SYNC_MAX_UNCOMP_BYTES} bytes")
             }
             total_uncomp += e.uncomp_size
         }
@@ -591,7 +598,7 @@ pub fn extract_verified_source_zip(
     }
     let abs_root: str = resolve_abs_path(dst_dir)
     let max_entries: u32 = if is_assets { manifest.MAX_ASSETS_ARCHIVE_ENTRIES } else { manifest.MAX_ARCHIVE_ENTRIES }
-    let max_total: u64 = if is_assets { manifest.MAX_ASSETS_ARCHIVE_BYTES } else { SOURCE_SYNC_MAX_UNCOMP_BYTES }
+    let max_total: u64 = SOURCE_SYNC_MAX_UNCOMP_BYTES
     let arch_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, max_total)
     let .Ok { value: arch } = arch_res else {
         return .Err("failed to open validated archive for extraction")

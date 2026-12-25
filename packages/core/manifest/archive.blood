@@ -12,8 +12,16 @@ pub const MAX_ASSETS_ARCHIVE_ENTRIES: u32 = 32768u32
 /// Maximum total declared uncompressed size (`64 MiB`) for a `.marrow` archive.
 pub const MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
 
-/// Maximum total declared uncompressed size (`64 MiB`) for an `assets` `.zip` archive.
-pub const MAX_ASSETS_ARCHIVE_BYTES: u64 = 67_108_864u64
+/// Maximum total declared uncompressed size (`256 MiB`) for an `assets` `.zip` archive.
+pub const MAX_ASSETS_ARCHIVE_BYTES: u64 = 268_435_456u64
+
+/// Maximum packed (raw ZIP file) size (`128 MiB`) for an `assets` `.zip` archive,
+/// matching the registry single-layer download cap.
+pub const MAX_ASSETS_ARCHIVE_PACKED_BYTES: u64 = 134_217_728u64
+
+/// Maximum declared uncompressed size (`64 MiB`) for a single entry inside an `assets`
+/// `.zip` archive, matching the host `VirtualPackV2` single-asset materialization cap.
+pub const MAX_ASSETS_ENTRY_BYTES: u64 = 67_108_864u64
 
 /// Maximum uncompressed size (`1 MiB`) permitted for `marrow.blood` inside an archive.
 pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
@@ -828,6 +836,14 @@ priv fn archive_global_err(move reason: str) -> ArchiveError {
     ArchiveError { path: "", reason: move reason }
 }
 
+priv fn format_byte_limit_label(max_bytes: u64) -> str {
+    if max_bytes >= 1_048_576u64 && max_bytes % 1_048_576u64 == 0u64 {
+        "${max_bytes / 1_048_576u64} MiB (${max_bytes} bytes)"
+    } else {
+        "${max_bytes} bytes"
+    }
+}
+
 /// Formats the standard reason string when an archive's total unpacked size exceeds `max_bytes`.
 pub fn format_unpacked_size_limit_reason(
     total_bytes: u64,
@@ -835,16 +851,23 @@ pub fn format_unpacked_size_limit_reason(
     entry_bytes: u64,
     overflowed: bool,
 ) -> str {
-    let limit_label: str = if max_bytes >= 1_048_576u64 && max_bytes % 1_048_576u64 == 0u64 {
-        "${max_bytes / 1_048_576u64} MiB (${max_bytes} bytes)"
-    } else {
-        "${max_bytes} bytes"
-    }
+    let limit_label: str = format_byte_limit_label(max_bytes)
     if overflowed {
         "total unpacked size overflows u64 and exceeds the ${limit_label} limit (entry is ${entry_bytes} bytes)"
     } else {
         "total unpacked size is ${total_bytes} bytes, exceeding the ${limit_label} limit (entry is ${entry_bytes} bytes)"
     }
+}
+
+/// Formats the standard reason string when a single archive entry exceeds `max_entry_bytes` unpacked.
+pub fn format_entry_size_limit_reason(entry_bytes: u64, max_entry_bytes: u64) -> str {
+    let limit_label: str = format_byte_limit_label(max_entry_bytes)
+    "entry unpacked size is ${entry_bytes} bytes, exceeding the ${limit_label} per-entry limit"
+}
+
+priv fn format_packed_size_limit_reason(packed_bytes: u64, max_packed_bytes: u64) -> str {
+    let limit_label: str = format_byte_limit_label(max_packed_bytes)
+    "packed archive size is ${packed_bytes} bytes, exceeding the ${limit_label} limit"
 }
 
 priv fn zip_error_reason(err: zip.ZipError, max_entries: u32) -> str {
@@ -872,8 +895,7 @@ priv fn describe_zip_size_error(raw: [u8], max_entries: u32, max_bytes: u64) -> 
     // and the first entry that pushes the archive over `max_bytes`.
     let probe: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, U64_MAX_VAL)
     let .Ok { value: arch } = probe else {
-        let limit_mib: u64 = max_bytes / 1_048_576u64
-        return archive_global_err("total unpacked size exceeds the ${limit_mib} MiB (${max_bytes} bytes) limit")
+        return archive_global_err("total unpacked size exceeds the ${format_byte_limit_label(max_bytes)} limit")
     }
     let total: u64 = 0u64
     let overflowed: bool = false
@@ -902,8 +924,7 @@ priv fn describe_zip_size_error(raw: [u8], max_entries: u32, max_bytes: u64) -> 
             reason: format_unpacked_size_limit_reason(total, max_bytes, over_size, overflowed)
         }
     }
-    let limit_mib: u64 = max_bytes / 1_048_576u64
-    archive_global_err("archive size overflows or exceeds the ${limit_mib} MiB (${max_bytes} bytes) limit")
+    archive_global_err("archive size overflows or exceeds the ${format_byte_limit_label(max_bytes)} limit")
 }
 
 priv fn validate_entry_limits_and_lfh(
@@ -911,6 +932,7 @@ priv fn validate_entry_limits_and_lfh(
     e: zip.ZipEntry,
     cd_name: [u8],
     min_cd_off: u64,
+    max_entry_bytes: u64,
     is_assets: bool,
 ) -> Result<u64, ArchiveError> {
     if e.is_symlink {
@@ -943,6 +965,9 @@ priv fn validate_entry_limits_and_lfh(
         if e.comp_size != e.uncomp_size {
             return .Err(archive_entry_err(cd_name, "stored entry compressed size (${e.comp_size} bytes) does not match unpacked size (${e.uncomp_size} bytes)"))
         }
+    }
+    if e.uncomp_size > max_entry_bytes {
+        return .Err(archive_entry_err(cd_name, format_entry_size_limit_reason(e.uncomp_size, max_entry_bytes)))
     }
     if e.uncomp_size > 0u64 {
         if e.comp_size == 0u64 {
@@ -1028,6 +1053,7 @@ priv fn validate_zip_archive_common(
     raw: [u8],
     max_entries: u32,
     max_bytes: u64,
+    max_entry_bytes: u64,
     is_assets: bool,
 ) -> Result<ValidatedZip, ArchiveError> {
     let open_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(raw, max_entries, max_bytes)
@@ -1083,7 +1109,7 @@ priv fn validate_zip_archive_common(
     while i < n {
         let e: zip.ZipEntry = arch.entries[i]
         let name: [u8] = zip.entry_name(raw, e)
-        let data_end: u64 = match validate_entry_limits_and_lfh(raw, e, name, min_cd_off, is_assets) {
+        let data_end: u64 = match validate_entry_limits_and_lfh(raw, e, name, min_cd_off, max_entry_bytes, is_assets) {
             .Ok { value } => value,
             .Err { error } => return .Err(move error),
         }
@@ -1226,6 +1252,7 @@ priv fn validate_marrow_archive_inner(raw: [u8]) -> Result<ModManifest, (Manifes
         raw,
         MAX_ARCHIVE_ENTRIES,
         MAX_ARCHIVE_BYTES,
+        MAX_ARCHIVE_BYTES,
         false,
     ) {
         .Ok { value } => move value,
@@ -1319,20 +1346,42 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
 /// Validates a Marrow `assets` `.zip` archive and returns the number of regular file
 /// entries it contains, or an `ArchiveError` naming the offending entry and violated rule.
 ///
-/// Applies the same structural checks as `validate_marrow_archive` (bounded entry
-/// count `MAX_ASSETS_ARCHIVE_ENTRIES` and total size `MAX_ASSETS_ARCHIVE_BYTES`,
-/// Local File Header parity, non-overlapping spans, no prepended polyglot bytes,
-/// safe UTF-8 paths without traversal or dot-prefixed segments, no case-insensitive
-/// duplicates or file/directory collisions, no symlinks/reparse points/special
-/// files, no encrypted or unsupported methods, and whole-archive expansion ratio
-/// `<= MAX_ARCHIVE_RATIO` above `ARCHIVE_RATIO_FLOOR_BYTES`), enforcing
-/// `is_allowed_asset_entry_path` on every file entry and allowing per-entry ratios
-/// up to `MAX_ASSETS_SMALL_ENTRY_RATIO` only for entries `<= ASSETS_RATIO_FLOOR_BYTES`.
+/// Applies the same structural checks as `validate_marrow_archive` (bounded packed
+/// size `MAX_ASSETS_ARCHIVE_PACKED_BYTES`, entry count `MAX_ASSETS_ARCHIVE_ENTRIES`,
+/// total unpacked size `MAX_ASSETS_ARCHIVE_BYTES`, and per-entry unpacked size
+/// `MAX_ASSETS_ENTRY_BYTES`, Local File Header parity, non-overlapping spans, no
+/// prepended polyglot bytes, safe UTF-8 paths without traversal or dot-prefixed
+/// segments, no case-insensitive duplicates or file/directory collisions, no
+/// symlinks/reparse points/special files, no encrypted or unsupported methods, and
+/// whole-archive expansion ratio `<= MAX_ARCHIVE_RATIO` above
+/// `ARCHIVE_RATIO_FLOOR_BYTES`), enforcing `is_allowed_asset_entry_path` on every
+/// file entry and allowing per-entry ratios up to `MAX_ASSETS_SMALL_ENTRY_RATIO`
+/// only for entries `<= ASSETS_RATIO_FLOOR_BYTES`.
 pub fn validate_assets_archive_detailed(raw: [u8]) -> Result<u64, ArchiveError> {
-    match validate_zip_archive_common(
+    validate_assets_archive_with_limits(
         raw,
+        MAX_ASSETS_ARCHIVE_PACKED_BYTES,
         MAX_ASSETS_ARCHIVE_ENTRIES,
         MAX_ASSETS_ARCHIVE_BYTES,
+        MAX_ASSETS_ENTRY_BYTES,
+    )
+}
+
+priv fn validate_assets_archive_with_limits(
+    raw: [u8],
+    max_packed_bytes: u64,
+    max_entries: u32,
+    max_bytes: u64,
+    max_entry_bytes: u64,
+) -> Result<u64, ArchiveError> {
+    if raw.len() > max_packed_bytes {
+        return .Err(archive_global_err(format_packed_size_limit_reason(raw.len(), max_packed_bytes)))
+    }
+    match validate_zip_archive_common(
+        raw,
+        max_entries,
+        max_bytes,
+        max_entry_bytes,
         true,
     ) {
         .Ok { value } => .Ok(value.file_count),

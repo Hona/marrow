@@ -32,6 +32,7 @@ priv const SYNC_MAX_SERVER_NAME_BYTES: u64 = 512u64
 priv const SYNC_MAX_SEMVER_BYTES: u64 = 64u64
 priv const SYNC_MMET_MAX_VER_BYTES: u64 = 64u64
 priv const SYNC_MAX_VFS_PATH_BYTES: u64 = 512u64
+priv const SYNC_MAX_DATA_VFS_BYTES: u64 = wire.MPS1_MAX_DATA_TOTAL_BYTES
 priv const SYNC_MAX_PNG_DIM: u64 = 16384u64
 priv const SYNC_MAX_PNG_PIXELS: u64 = 16_777_216u64
 priv const SYNC_MAX_LOCAL_CLOT_SCAN: u64 = 1024u64
@@ -1290,8 +1291,8 @@ priv fn sync_verify_data_vfs(raw: [u8]) -> Result<u64, str> {
         if p_off > arena.len() || p_len > arena.len() - p_off || d_off > arena.len() || d_len > arena.len() - d_off {
             return .Err("SECT_ASSET_VFS entry ${i} is out of DATA_ARENA bounds")
         }
-        if d_len > manifest.MAX_ASSETS_ARCHIVE_BYTES - total_bytes {
-            return .Err("SECT_ASSET_VFS total referenced payload exceeds ${manifest.MAX_ASSETS_ARCHIVE_BYTES} bytes")
+        if d_len > SYNC_MAX_DATA_VFS_BYTES - total_bytes {
+            return .Err("SECT_ASSET_VFS total referenced payload exceeds ${SYNC_MAX_DATA_VFS_BYTES} bytes")
         }
         total_bytes += d_len
         let p_bytes: [u8] = arena[p_off..(p_off + p_len)]

@@ -2934,15 +2934,6 @@ test "archive strict allowlists and ratio and overlap checks" {
     assert (try validate_assets_archive(z_big35.view_of())).is_err()
 }
 
-priv fn patch_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
-    write_bytes_at(mut buf, off, [
-        (v & 0xFFu32).to_u8(),
-        ((v >> 8u32) & 0xFFu32).to_u8(),
-        ((v >> 16u32) & 0xFFu32).to_u8(),
-        ((v >> 24u32) & 0xFFu32).to_u8(),
-    ])
-}
-
 test "archive asset data and mcfunction allowlist and detailed errors" {
     // Zero-allocation allowlist probes for new scoped rules.
     assert zero_alloc_allowlist_probe(
@@ -3264,44 +3255,46 @@ test "archive asset data and mcfunction allowlist and detailed errors" {
         },
     }
 
-    // Exact path and actual total size when unpacked size exceeds 64 MiB (67,108,864 bytes).
-    let w_over2: zip.ZipWriter = zip.ZipWriter.new()
-    w_over2.add_file("assets/demo/data/a.bin", "aaaa", true)?
-    w_over2.add_file("assets/demo/data/b.bin", "bbbb", true)?
-    let z_over2: Vec<u8> = w_over2.finish()
-    let la: u64 = find_first_bytes(z_over2, "assets/demo/data/a.bin")? - 30u64
-    let ca: u64 = find_second_bytes(z_over2, "assets/demo/data/a.bin")? - 46u64
-    let lb: u64 = find_first_bytes(z_over2, "assets/demo/data/b.bin")? - 30u64
-    let cb: u64 = find_second_bytes(z_over2, "assets/demo/data/b.bin")? - 46u64
-    patch_u32_le_at(mut z_over2, la + 22u64, 40_000_000u32)
-    patch_u32_le_at(mut z_over2, ca + 24u64, 40_000_000u32)
-    patch_u32_le_at(mut z_over2, lb + 22u64, 30_000_000u32)
-    patch_u32_le_at(mut z_over2, cb + 24u64, 30_000_000u32)
-    match validate_assets_archive_detailed(z_over2.view_of()) {
+    // Exact path and actual total size when unpacked size exceeds 256 MiB (268,435,456 bytes),
+    // even when every individual entry is within the 64 MiB per-entry cap.
+    let z_over5: Vec<u8> = build_declared_deflate_zip(
+        [
+            "assets/demo/data/a.bin",
+            "assets/demo/data/b.bin",
+            "assets/demo/data/c.bin",
+            "assets/demo/data/d.bin",
+            "assets/demo/data/e.bin",
+        ],
+        4u64,
+        [60_000_000u32, 60_000_000u32, 60_000_000u32, 60_000_000u32, 30_000_000u32],
+    )
+    match validate_assets_archive_detailed(z_over5.view_of()) {
         .Ok { .. } => assert false,
         .Err { error } => {
-            assert error.path == "assets/demo/data/b.bin"
-            assert error.reason.contains("70000000 bytes")
-            assert error.reason.contains("64 MiB")
-            assert error.reason.contains("67108864 bytes")
+            assert error.path == "assets/demo/data/e.bin"
+            assert error.reason.contains("270000000 bytes")
+            assert error.reason.contains("256 MiB")
+            assert error.reason.contains("268435456 bytes")
             assert error.reason.contains("30000000 bytes")
         },
     }
-    assert (try validate_assets_archive(z_over2.view_of())) == .Err(ManifestError.Syntax { line: 0u32 })
+    assert (try validate_assets_archive(z_over5.view_of())) == .Err(ManifestError.Syntax { line: 0u32 })
 
-    let w_over1: zip.ZipWriter = zip.ZipWriter.new()
-    w_over1.add_file("assets/demo/data/big.bin", "xxxx", true)?
-    let z_over1: Vec<u8> = w_over1.finish()
-    let l1: u64 = find_first_bytes(z_over1, "assets/demo/data/big.bin")? - 30u64
-    let c1: u64 = find_second_bytes(z_over1, "assets/demo/data/big.bin")? - 46u64
-    patch_u32_le_at(mut z_over1, l1 + 22u64, 67_108_865u32)
-    patch_u32_le_at(mut z_over1, c1 + 24u64, 67_108_865u32)
+    // Single entry exceeding the 64 MiB (67,108,864 bytes) per-entry cap is refused even though
+    // total unpacked size is well below 256 MiB.
+    let z_over1: Vec<u8> = build_declared_deflate_zip(
+        ["assets/demo/data/big.bin"],
+        4u64,
+        [67_108_865u32],
+    )
     match validate_assets_archive_detailed(z_over1.view_of()) {
         .Ok { .. } => assert false,
         .Err { error } => {
             assert error.path == "assets/demo/data/big.bin"
             assert error.reason.contains("67108865 bytes")
+            assert error.reason.contains("64 MiB")
             assert error.reason.contains("67108864 bytes")
+            assert error.reason.contains("per-entry")
         },
     }
 
@@ -3321,6 +3314,180 @@ test "archive asset data and mcfunction allowlist and detailed errors" {
         .Err { error } => {
             assert error.path == "marrow.blood"
             assert error.reason.contains("missing")
+        },
+    }
+}
+
+priv fn build_declared_deflate_zip(names: [str], comp_len: u64, uncomp_sizes: [u32]) -> Vec<u8> {
+    let n: u64 = names.len()
+    let payload: Vec<u8> = Vec.filled<u8>(comp_len, 0u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * (comp_len + 128u64) + 22u64)
+    let cd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 96u64)
+    let i: u64 = 0u64
+    while i < n {
+        let name: [u8] = names[i]
+        let uncomp: u32 = uncomp_sizes[i]
+        let loff: u32 = out.len().to_u32()
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(8u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(comp_len.to_u32())
+        out.push_u32_le(uncomp)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name)
+        out.push_bytes(payload.view_of())
+
+        cd.push_u32_le(0x0201_4B50u32)
+        cd.push_u16_le(0x0314u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0x0800u16)
+        cd.push_u16_le(8u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(comp_len.to_u32())
+        cd.push_u32_le(uncomp)
+        cd.push_u16_le(name.len().to_u16())
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0x81A4_0000u32)
+        cd.push_u32_le(loff)
+        cd.push_bytes(name)
+        i += 1u64
+    }
+    let cd_off: u32 = out.len().to_u32()
+    let cd_len: u32 = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(n.to_u16())
+    out.push_u16_le(n.to_u16())
+    out.push_u32_le(cd_len)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "assets archive allows up to 256 MiB unpacked with 64 MiB per-entry, 128 MiB packed, and 25:1 caps" {
+    assert MAX_ARCHIVE_BYTES == 67_108_864u64
+    assert MAX_ARCHIVE_ENTRIES == 4096u32
+    assert MAX_ASSETS_ARCHIVE_BYTES == 268_435_456u64
+    assert MAX_ASSETS_ARCHIVE_PACKED_BYTES == 134_217_728u64
+    assert MAX_ASSETS_ENTRY_BYTES == 67_108_864u64
+    assert MAX_ASSETS_ARCHIVE_ENTRIES == 32768u32
+    assert MAX_ARCHIVE_RATIO == 25u32
+
+    // Above 64 MiB (70 MB total, 2 x 35 MB) within exact 25:1 ratio (2 x 1.4 MB packed) passes.
+    let z_70m: Vec<u8> = build_declared_deflate_zip(
+        ["assets/demo/models/a.obj", "assets/demo/models/b.obj"],
+        1_400_000u64,
+        [35_000_000u32, 35_000_000u32],
+    )
+    assert validate_assets_archive_detailed(z_70m.view_of()) == .Ok(2u64)
+
+    // Exact 256 MiB total (4 x 64 MiB entries, each <= 25:1: 2,684,355 * 25 = 67,108,875) passes.
+    let z_256m: Vec<u8> = build_declared_deflate_zip(
+        [
+            "assets/demo/models/m0.obj",
+            "assets/demo/models/m1.obj",
+            "assets/demo/models/m2.obj",
+            "assets/demo/models/m3.obj",
+        ],
+        2_684_355u64,
+        [67_108_864u32, 67_108_864u32, 67_108_864u32, 67_108_864u32],
+    )
+    assert validate_assets_archive_detailed(z_256m.view_of()) == .Ok(4u64)
+
+    // Exact 256 MiB + 1 byte total is rejected and names the entry crossing the cap.
+    let z_256m_plus1: Vec<u8> = build_declared_deflate_zip(
+        [
+            "assets/demo/data/a.bin",
+            "assets/demo/data/b.bin",
+            "assets/demo/data/c.bin",
+            "assets/demo/data/d.bin",
+            "assets/demo/data/e.bin",
+        ],
+        4u64,
+        [67_108_864u32, 67_108_864u32, 67_108_864u32, 67_108_864u32, 1u32],
+    )
+    match validate_assets_archive_detailed(z_256m_plus1.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/e.bin"
+            assert error.reason.contains("268435457 bytes")
+            assert error.reason.contains("256 MiB")
+            assert error.reason.contains("268435456 bytes")
+        },
+    }
+
+    // Small zip bomb declaring 70 MB (<= 256 MiB total, each <= 64 MiB) is still refused by 25:1.
+    let z_bomb: Vec<u8> = build_declared_deflate_zip(
+        ["assets/demo/data/a.bin", "assets/demo/data/b.bin"],
+        4u64,
+        [35_000_000u32, 35_000_000u32],
+    )
+    match validate_assets_archive_detailed(z_bomb.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "assets/demo/data/a.bin"
+            assert error.reason.contains("compression ratio")
+            assert error.reason.contains("25:1")
+        },
+    }
+
+    // Packed-size boundary (tested via validate_assets_archive_with_limits to avoid allocating 128 MiB).
+    let w_small: zip.ZipWriter = zip.ZipWriter.new()
+    w_small.add_file("assets/demo/data/ok.bin", "hello", false)?
+    let z_small: Vec<u8> = w_small.finish()
+    let slen: u64 = z_small.len()
+    assert validate_assets_archive_with_limits(
+        z_small.view_of(),
+        slen,
+        MAX_ASSETS_ARCHIVE_ENTRIES,
+        MAX_ASSETS_ARCHIVE_BYTES,
+        MAX_ASSETS_ENTRY_BYTES,
+    ) == .Ok(1u64)
+    match validate_assets_archive_with_limits(
+        z_small.view_of(),
+        slen - 1u64,
+        MAX_ASSETS_ARCHIVE_ENTRIES,
+        MAX_ASSETS_ARCHIVE_BYTES,
+        MAX_ASSETS_ENTRY_BYTES,
+    ) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == ""
+            assert error.reason.contains("packed archive size is ${slen} bytes")
+            assert error.reason.contains("${slen - 1u64} bytes limit")
+        },
+    }
+    let packed_msg: str = format_packed_size_limit_reason(
+        MAX_ASSETS_ARCHIVE_PACKED_BYTES + 1u64,
+        MAX_ASSETS_ARCHIVE_PACKED_BYTES,
+    )
+    assert packed_msg.contains("134217729 bytes") && packed_msg.contains("128 MiB (134217728 bytes)")
+
+    // .marrow code archives stay strictly capped at 64 MiB unpacked.
+    let z_code_over: Vec<u8> = build_declared_deflate_zip(
+        ["marrow.blood", "lib.blood"],
+        4u64,
+        [100u32, 67_108_765u32],
+    )
+    match validate_marrow_archive_detailed(z_code_over.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.path == "lib.blood"
+            assert error.reason.contains("67108865 bytes")
+            assert error.reason.contains("64 MiB")
+            assert error.reason.contains("67108864 bytes")
         },
     }
 }

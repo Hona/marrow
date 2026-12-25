@@ -1806,6 +1806,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
     }
 
     let warnings: Vec<str> = Vec.new<str>()
+    let asset_usage: Vec<str> = Vec.new<str>()
     let data_errors: Vec<str> = Vec.new<str>()
     let mi: u64 = 0u64
     while mi < pkg_dirs.len() {
@@ -1814,7 +1815,7 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 .Ok { .. } => {
                     check_collect_unwired_hook_warnings(pkg_dirs[mi], mut warnings)
                     fuse_validate_mod_dir_data(pkg_dirs[mi], wire.MC_26_4_1, mut data_errors, mut warnings)
-                    check_collect_pack_asset_warnings(pkg_dirs[mi], mut warnings)
+                    check_collect_pack_asset_warnings(pkg_dirs[mi], mut warnings, mut asset_usage)
                 },
                 .Err { error } => {
                     if as_json {
@@ -1920,6 +1921,11 @@ priv fn cmd_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.s
                 err_line(format_sandbox_violations_text(sb_violations))
                 err_line("error: sandbox found ${sb_violations.len()} violation(s)")
             }
+        }
+        let ai: u64 = 0u64
+        while ai < asset_usage.len() {
+            out_line(asset_usage[ai])
+            ai += 1u64
         }
         let wi: u64 = 0u64
         while wi < warnings.len() {

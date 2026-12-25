@@ -1349,6 +1349,60 @@ test "reg_sync_source_archive_security_and_extraction" {
     let clot_bad_grid: Vec<u8> = pack.ClotBuilder.finish(move cb_bad_grid)
     assert sync_verify_data_vfs(clot_bad_grid.view_of()) is .Err
 
+    // Path B remote source assets.zip stays capped at 64 MiB unpacked even though
+    // manifest.validate_assets_archive_detailed allows up to 256 MiB for packed layers.
+    assert SOURCE_SYNC_MAX_UNCOMP_BYTES == 67_108_864u64
+    assert SYNC_MAX_DATA_VFS_BYTES == 67_108_864u64
+    let over64_assets: Vec<u8> = rs_test_raw_zip([
+        ("assets/demo_src/models/a.obj", Vec.filled<u8>(1_400_000u64, 0u8), 0x81A4_0000u32, 8u16, 35_000_000u32, 0u32),
+        ("assets/demo_src/models/b.obj", Vec.filled<u8>(1_400_000u64, 0u8), 0x81A4_0000u32, 8u16, 35_000_000u32, 0u32),
+    ])
+    assert manifest.validate_assets_archive_detailed(over64_assets.view_of()) == .Ok(2u64)
+    match verify_source_assets_bytes(over64_assets.view_of(), rs_test_b3(over64_assets.view_of())) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("67108864"),
+    }
+
+    // Path A.5 data-only .clot SECT_ASSET_VFS total referenced payload stays capped at 64 MiB
+    // (tested via 65 entries aliasing one 1 MiB arena slice, without allocating 64 MiB).
+    let cb_alias: pack.ClotBuilder = pack.ClotBuilder.new()
+    let one_mib: Vec<u8> = Vec.filled<u8>(1_048_576u64, 0u8)
+    cb_alias.add_asset("assets/demo_src/data/f0.bin", one_mib.view_of())
+    let ai: u64 = 1u64
+    while ai < 65u64 {
+        cb_alias.add_asset("assets/demo_src/data/f${ai}.bin", [0u8])
+        ai += 1u64
+    }
+    let clot_alias: Vec<u8> = pack.ClotBuilder.finish(move cb_alias)
+    let vfs_dir_off: u64 = pack.HEADER_BYTES + pack.SECT_ASSET_VFS * 16u64
+    let vfs_off: u64 = wire.get_u32_le(clot_alias.view_of(), vfs_dir_off).to_u64() * 64u64
+    let vfs_n: u64 = 65u64
+    let big_doff: u64 = 0u64
+    let found_big: bool = false
+    let fi: u64 = 0u64
+    while fi < vfs_n {
+        let dl: u32 = wire.get_u32_le(clot_alias.view_of(), vfs_off + 24u64 * vfs_n + fi * 4u64)
+        if dl == 1_048_576u32 {
+            big_doff = wire.get_u64_le(clot_alias.view_of(), vfs_off + 16u64 * vfs_n + fi * 8u64)
+            found_big = true
+        }
+        fi += 1u64
+    }
+    assert found_big
+    let pi: u64 = 0u64
+    while pi < vfs_n {
+        let want_len: u32 = if pi < 64u64 { 1_048_576u32 } else { 0u32 }
+        wire.put_u64_le(mut clot_alias.view_of_mut(), vfs_off + 16u64 * vfs_n + pi * 8u64, big_doff)
+        wire.put_u32_le(mut clot_alias.view_of_mut(), vfs_off + 24u64 * vfs_n + pi * 4u64, want_len)
+        pi += 1u64
+    }
+    assert sync_verify_data_vfs(clot_alias.view_of()) == .Ok(65u64)
+    wire.put_u32_le(mut clot_alias.view_of_mut(), vfs_off + 24u64 * vfs_n + 64u64 * 4u64, 1u32)
+    match sync_verify_data_vfs(clot_alias.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.contains("67108864"),
+    }
+
     // Extraction rewrites package.blood to synthesized clean output and rejects collisions.
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let root: str = temp_stage_dir("marrow-src-extract", std.sys.Clock.now())
@@ -1362,6 +1416,8 @@ test "reg_sync_source_archive_security_and_extraction" {
         assert extract_verified_source_zip(good_assets.view_of(), root, true, "") == .Ok(1u64)
         // Re-extracting onto an existing file fails closed.
         assert extract_verified_source_zip(good_assets.view_of(), root, true, "") is .Err
+        // Extracting an assets.zip declaring > 64 MiB unpacked also fails closed.
+        assert extract_verified_source_zip(over64_assets.view_of(), root, true, "") is .Err
         assert check_mod_dir_sandbox(root, def_opts).is_empty()
     }
 
